@@ -1118,7 +1118,7 @@ fn incremental_generation_commit_keeps_wal_unchanged() {
 fn v42_generation_dead_symbols_persists_test_reachability_with_min_reader_unchanged() {
     use devmap_analyze::{AnalysisSummary, DeadSymbolReport, TestReachability};
 
-    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 43);
+    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 44);
     assert_eq!(crate::schema::MIN_READER_SCHEMA_VERSION, 30);
 
     let store = Store::open_in_memory().expect("store");

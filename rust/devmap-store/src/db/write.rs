@@ -3700,6 +3700,154 @@ impl Store {
                     summary_blob,
                 ],
             )?;
+
+            // v43: Persist precomputed graph-intelligence summary tables
+            // (`generation_intel_meta`, `generation_god_nodes`,
+            // `generation_import_cycles`, `generation_file_coupling`) so
+            // `diagnostics` and `intel` read pre-aggregated rows in O(k).
+            let live_symbol_sizes: Vec<devmap_analyze::SymbolSizeRecord> = if extractions_cover_all
+            {
+                let mut records = Vec::new();
+                for ext in extractions {
+                    if deleted.contains(&ext.file_path) {
+                        continue;
+                    }
+                    for symbol in &ext.symbols {
+                        if symbol.kind == devmap_extract::model::SymbolKind::File {
+                            continue;
+                        }
+                        records.push(devmap_analyze::SymbolSizeRecord {
+                            file_path: ext.file_path.clone(),
+                            symbol_name: symbol.name.clone(),
+                            qualified_name: symbol.qualified_name.clone(),
+                            kind: symbol.kind,
+                            span_start: symbol.span.start_byte,
+                            span_end: symbol.span.end_byte,
+                            is_exported: symbol.is_exported,
+                            body_nodes: symbol.body_signature.map(|sig| sig.nodes),
+                        });
+                    }
+                }
+                records
+            } else {
+                let mut records = Vec::new();
+                let mut stmt = tx.prepare(
+                    "SELECT p.path, n.name, n.qualified_name, n.kind, n.span_start, n.span_end,
+                            n.is_exported, n.body_nodes
+                       FROM file_rows r
+                       JOIN payload_nodes n ON n.payload_id = r.payload_id
+                       JOIN paths p ON p.id = r.file_id
+                      WHERE r.valid_to IS NULL
+                        AND n.kind != 'File'",
+                )?;
+                let mut rows = stmt.query([])?;
+                while let Some(row) = rows.next()? {
+                    let path: String = row.get(0)?;
+                    let name: String = row.get(1)?;
+                    let qn: String = row.get(2)?;
+                    let kind_str: String = row.get(3)?;
+                    let Some(kind) = devmap_extract::model::SymbolKind::from_persisted(&kind_str)
+                    else {
+                        continue;
+                    };
+                    if kind == devmap_extract::model::SymbolKind::File {
+                        continue;
+                    }
+                    let start: i64 = row.get(4)?;
+                    let end: i64 = row.get(5)?;
+                    let (span_start, span_end) = crate::db::checked_span(&path, &name, start, end)?;
+                    let is_exported: i64 = row.get(6)?;
+                    let body_nodes: Option<i64> = row.get(7)?;
+                    records.push(devmap_analyze::SymbolSizeRecord {
+                        file_path: path,
+                        symbol_name: name,
+                        qualified_name: qn,
+                        kind,
+                        span_start,
+                        span_end,
+                        is_exported: is_exported != 0,
+                        body_nodes: body_nodes.and_then(|v| u32::try_from(v).ok()),
+                    });
+                }
+                records
+            };
+            let known_files_set: std::collections::BTreeSet<&str> =
+                live_file_inputs.iter().map(|f| f.path.as_str()).collect();
+            let precomputed = devmap_analyze::compute_precomputed_intel(
+                &resolution.edges,
+                &known_files_set,
+                &live_symbol_sizes,
+            );
+            {
+                let mut insert_god = tx.prepare(
+                    "INSERT INTO generation_god_nodes
+                     (generation_id, file_id, id, degree, fan_in, fan_out, body_nodes, byte_span)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )?;
+                for node in &precomputed.god_nodes {
+                    let file_id = Self::ensure_path_id_cached(&tx, &mut path_ids, &node.path)?;
+                    insert_god.execute(params![
+                        gen_id,
+                        i64::from(file_id),
+                        node.id,
+                        i64::from(node.degree),
+                        i64::from(node.fan_in),
+                        i64::from(node.fan_out),
+                        node.body_nodes.map(i64::from),
+                        node.byte_span.map(|b| i64::try_from(b).unwrap_or(i64::MAX)),
+                    ])?;
+                }
+            }
+            {
+                let mut insert_cycle = tx.prepare(
+                    "INSERT OR REPLACE INTO generation_import_cycles
+                     (generation_id, ordinal, length, nodes_json)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                for (ordinal, cycle) in precomputed.circular_imports.iter().enumerate() {
+                    let nodes_json = serde_json::to_string(&cycle.nodes).map_err(|err| {
+                        refusal(format!("could not serialize import cycle nodes: {err}"))
+                    })?;
+                    insert_cycle.execute(params![
+                        gen_id,
+                        i64::try_from(ordinal).unwrap_or(i64::MAX),
+                        i64::try_from(cycle.length).unwrap_or(i64::MAX),
+                        nodes_json,
+                    ])?;
+                }
+            }
+            {
+                let mut insert_coupling = tx.prepare(
+                    "INSERT OR REPLACE INTO generation_file_coupling
+                     (generation_id, path, fan_in, call_fan_in, symbol_count, total_body_nodes, total_symbol_bytes)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                )?;
+                for rec in &precomputed.file_coupling {
+                    insert_coupling.execute(params![
+                        gen_id,
+                        rec.path,
+                        i64::from(rec.fan_in),
+                        i64::from(rec.call_fan_in),
+                        rec.symbol_count
+                            .map(|c| i64::try_from(c).unwrap_or(i64::MAX)),
+                        rec.total_body_nodes
+                            .map(|n| i64::try_from(n).unwrap_or(i64::MAX)),
+                        rec.total_symbol_bytes
+                            .map(|b| i64::try_from(b).unwrap_or(i64::MAX)),
+                    ])?;
+                }
+            }
+            tx.execute(
+                "INSERT OR REPLACE INTO generation_intel_meta
+                 (generation_id, god_nodes_total, import_cycles_total, file_coupling_total)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    gen_id,
+                    i64::try_from(precomputed.god_nodes.len()).unwrap_or(i64::MAX),
+                    i64::try_from(precomputed.circular_imports.len()).unwrap_or(i64::MAX),
+                    i64::try_from(precomputed.file_coupling.len()).unwrap_or(i64::MAX),
+                ],
+            )?;
         }
 
         if let Some(manifests) = opts.package_manifests.as_ref() {

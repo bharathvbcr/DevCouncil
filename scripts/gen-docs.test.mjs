@@ -56,7 +56,7 @@ test("committed DevCouncil docs match live code registries deterministically", (
   assert.equal(reg.goToolSpecs.length, 9);
   assert.equal(reg.devmapCommands.length, 66);
   assert.equal(reg.devmapMcpTools.length, 38);
-  assert.equal(reg.schemas.storeSchema, 43);
+  assert.equal(reg.schemas.storeSchema, 44);
 
   const cliRef = first.results.find((r) => r.relPath === "docs/cli-reference.md").updated;
   assert.match(cliRef, /`devcouncil pr-gate`/);
@@ -68,7 +68,7 @@ test("committed DevCouncil docs match live code registries deterministically", (
   assert.match(cliRef, /`devmap breaking-check`/);
 
   const devmapReadme = first.results.find((r) => r.relPath === "docs/devmap/README.md").updated;
-  assert.match(devmapReadme, /Schema 43:/);
+  assert.match(devmapReadme, /Schema 44:/);
   assert.match(devmapReadme, /38-Tool Repository-Aware Stdio MCP/);
 });
 
