@@ -108,6 +108,8 @@ mod heritage_resolution;
 #[cfg(feature = "parse")]
 mod host_global_objects;
 #[cfg(feature = "parse")]
+mod html_script_resolution;
+#[cfg(feature = "parse")]
 mod implicit_receiver_dispatch;
 #[cfg(feature = "parse")]
 mod implicit_receiver_reference;

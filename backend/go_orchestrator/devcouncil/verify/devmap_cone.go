@@ -59,6 +59,7 @@ func HasDevMapIndex(root string) bool {
 		return true
 	}
 	candidates := []string{
+		repomap.StorePath(root),
 		repomap.CodeGraphPath(root),
 		repomap.RepoMapPath(root),
 		filepath.Join(repomap.StateDir(root), "codeintel.db"),
@@ -226,7 +227,7 @@ func CollectDevMapConeWithGrep(
 		} else {
 			blastEnv := devmap.CompletenessEnvelopeFromBlast(blast)
 			envelopes = append(envelopes, blastEnv)
-			if !blastEnv.Complete || blastEnv.WalkIncomplete {
+			if blastEnv.WalkIncomplete {
 				ev.WalkIncomplete = true
 			}
 			if blastEnv.Truncated {
