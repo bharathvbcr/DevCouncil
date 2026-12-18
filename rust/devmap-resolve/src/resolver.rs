@@ -365,6 +365,8 @@ impl Fingerprint for rust_site_scope::RustImplRecord {
     }
 }
 
+type RustLocalSummary = (Option<String>, Option<String>, Option<String>);
+
 pub struct Resolver {
     symbol_index: TrackedMap<String, Vec<IndexedSymbol>>,
     file_symbols: TrackedMap<String, Vec<String>>, // file_path -> symbol_names
@@ -1052,6 +1054,14 @@ pub struct Resolver {
     /// `[u8; 4]`) recorded in `type_methods` or `supertypes`, so extension
     /// guards on canonical `[T]` / `Vec` receivers find concrete slice impls.
     rust_slice_impl_types: TrackedValue<BTreeSet<String>>,
+    /// Per-(file, scope, name) byte-ordered, run-length-compressed timeline of
+    /// Rust `LocalBinding` facts `(start_byte, (declared_type, initializer,
+    /// element_of))` used to evaluate the base identifier of a Rust `element_of`
+    /// chain (e.g. `ext` in `for call in &ext.calls`) at the site's byte offset.
+    /// Keeping byte positions avoids poisoning an earlier typed binding when a
+    /// later loop or block in the same function rebinds the same name (such as
+    /// `for (ext, per) in extractions.iter().zip(...)` in `Resolver::resolve_pass`).
+    rust_local_bindings: TrackedMap<(String, String, String), Vec<(usize, RustLocalSummary)>>,
     /// File basename -> the one indexed file with that basename, or `None`
     /// when two or more share it.
     ///
@@ -1319,6 +1329,7 @@ impl Resolver {
             rust_blanket_methods: TrackedMap::new(TableId::RustBlanketMethods),
             max_indexed_path_depth: TrackedValue::new(TableId::MaxIndexedPathDepth, 0),
             rust_slice_impl_types: TrackedValue::new(TableId::RustSliceImplTypes, BTreeSet::new()),
+            rust_local_bindings: TrackedMap::new(TableId::RustLocalBindings),
             unique_basename: TrackedMap::new(TableId::UniqueBasename),
             cpp_index: cpp_using::CppIndex::default(),
             csharp_index: csharp_using::CSharpIndex::default(),
@@ -1482,6 +1493,7 @@ impl Resolver {
         self.max_indexed_path_depth
             .write_debug_fingerprint(&mut out);
         self.rust_slice_impl_types.write_debug_fingerprint(&mut out);
+        self.rust_local_bindings.write_fingerprints(&mut out);
         self.unique_basename.write_fingerprints(&mut out);
         self.cpp_index.write_fingerprints(&mut out);
         self.csharp_index.write_fingerprints(&mut out);

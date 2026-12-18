@@ -55,7 +55,7 @@ test("committed DevCouncil docs match live code registries deterministically", (
   assert.equal(reg.goSubcommands.length, 29);
   assert.equal(reg.goToolSpecs.length, 9);
   assert.equal(reg.devmapCommands.length, 66);
-  assert.equal(reg.devmapMcpTools.length, 35);
+  assert.equal(reg.devmapMcpTools.length, 38);
   assert.equal(reg.schemas.storeSchema, 44);
 
   const cliRef = first.results.find((r) => r.relPath === "docs/cli-reference.md").updated;
@@ -69,7 +69,7 @@ test("committed DevCouncil docs match live code registries deterministically", (
 
   const devmapReadme = first.results.find((r) => r.relPath === "docs/devmap/README.md").updated;
   assert.match(devmapReadme, /Schema 44:/);
-  assert.match(devmapReadme, /35-Tool Repository-Aware Stdio MCP/);
+  assert.match(devmapReadme, /38-Tool Repository-Aware Stdio MCP/);
 });
 
 test("adding a dummy tool to TOOLS surfaces in generator diff", () => {

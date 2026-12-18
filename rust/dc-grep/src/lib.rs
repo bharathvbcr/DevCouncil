@@ -67,7 +67,10 @@ mod index;
 mod lexical;
 #[cfg(any(test, feature = "schema"))]
 pub mod schema;
-pub use index::{CACHE_SCHEMA, IndexRequest, IndexResponse, LeftOut, SearchIndex, build_index};
+pub use index::{
+    CACHE_SCHEMA, CompactRequest, CompactResponse, IndexRequest, IndexResponse, LeftOut,
+    SearchIndex, build_index, compact_index,
+};
 pub use lexical::{
     RankedHit, RankedRequest, RankedResponse, ranked_engines, ranked_search, ranked_vocabularies,
     wordpiece_ids,

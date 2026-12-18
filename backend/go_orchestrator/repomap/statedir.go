@@ -31,6 +31,9 @@ const (
 	CodeGraphRelPath = "graph/code_graph.json"
 	// RepoMapRelPath is the authoritative subsystem manifest, relative to the state dir.
 	RepoMapRelPath = "graph/repo_map.json"
+	// StoreRelPath is the canonical relative path of the DevMap SQLite store
+	// within the resolved DevMap state directory.
+	StoreRelPath = "codeintel/devmap.sqlite"
 )
 
 // ResolveStateDir is the precedence itself, with the environment value and the
@@ -74,4 +77,10 @@ func CodeGraphPath(root string) string {
 // RepoMapPath is where DevMap writes root's authoritative subsystem manifest.
 func RepoMapPath(root string) string {
 	return filepath.Join(StateDir(root), filepath.FromSlash(RepoMapRelPath))
+}
+
+// StorePath returns the canonical DevMap SQLite store path for root resolved
+// through StateDir(root) ($DEVMAP_HOME > .devmap > .devcouncil).
+func StorePath(root string) string {
+	return filepath.Join(StateDir(root), filepath.FromSlash(StoreRelPath))
 }

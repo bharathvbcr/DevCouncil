@@ -460,12 +460,13 @@ fn enterprise_budgets_and_cache_ceiling_propagation_work_and_enforce_hard_ceilin
     );
     assert_eq!(reply["files_indexed"], 1);
 
-    // Verify current.json persisted the configured max_cache_file_bytes > 64 MiB.
-    let current: Value = serde_json::from_str(
-        &fs::read_to_string(repo.0.join(".devcouncil/dcgrep/current.json")).expect("current.json"),
+    // Verify manifest.json persisted the configured max_cache_file_bytes > 64 MiB.
+    let manifest: Value = serde_json::from_str(
+        &fs::read_to_string(repo.0.join(".devcouncil/dcgrep/manifest.json"))
+            .expect("manifest.json"),
     )
-    .expect("valid current.json");
-    assert_eq!(current["max_cache_file_bytes"], 256 * 1024 * 1024u64);
+    .expect("valid manifest.json");
+    assert_eq!(manifest["max_cache_file_bytes"], 256 * 1024 * 1024u64);
 
     // Rank must open the slot using the persisted >64 MiB ceiling.
     let (ok, ranked) = repo.call("rank", json!({ "query": "enterprise_budget_sentinel" }));
@@ -528,26 +529,18 @@ fn per_file_caps_exclude_by_default_and_index_when_raised() {
     // Normal baseline file
     repo.write("src/normal.rs", "pub fn normal_file_token() {}\n");
 
-    // Default build: oversized and dense files are excluded and reported by class.
+    // Default build: oversized (>2 MiB) and dense (>20,000 terms) files are
+    // admitted via windowed tokenization with explicit `windowed` provenance.
     let (ok, default_idx) = repo.call("index", json!({}));
     assert!(ok, "default index must succeed: {default_idx}");
-    let classes = default_idx["lexical_unindexed_by_class"]
-        .as_object()
-        .expect("lexical_unindexed_by_class object");
     assert_eq!(
-        classes
-            .get("oversized_text")
-            .and_then(|v| v["count"].as_u64()),
-        Some(1),
-        "oversized file must be reported under oversized_text: {default_idx}"
-    );
-    assert_eq!(
-        classes.get("term_cap").and_then(|v| v["count"].as_u64()),
-        Some(1),
-        "dense file must be reported under term_cap: {default_idx}"
+        default_idx["lexical_windowed_files"].as_u64(),
+        Some(2),
+        "oversized and dense files must be indexed via windowed tokenization by default: {default_idx}"
     );
 
-    // Raised caps: both files are indexed cleanly and searchable.
+    // Raised caps: both files fit within single-window bounds and are indexed
+    // without windowed provenance.
     let (ok, raised_idx) = repo.call(
         "index",
         json!({
@@ -560,6 +553,11 @@ fn per_file_caps_exclude_by_default_and_index_when_raised() {
     assert!(
         raised_classes.map(|m| m.is_empty()).unwrap_or(true),
         "no files should remain unindexed once caps are raised: {raised_idx}"
+    );
+    assert_eq!(
+        raised_idx["lexical_windowed_files"].as_u64().unwrap_or(0),
+        0,
+        "raised caps should index both files in a single window: {raised_idx}"
     );
 
     let (ok, big_rank) = repo.call("rank", json!({ "query": "oversized_monorepo_sentinel" }));
