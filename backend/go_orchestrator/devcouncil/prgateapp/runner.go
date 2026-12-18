@@ -34,6 +34,9 @@ const (
 	// defaultMaxDeepenAttempts caps how many `--deepen` retries Run will make
 	// after the initial fetch.
 	defaultMaxDeepenAttempts = 8
+	// defaultBaseIndexBuildTimeout bounds Stage 4's isolated base-commit
+	// `devmap build` so a slow index build degrades cleanly within the run timeout.
+	defaultBaseIndexBuildTimeout = 60 * time.Second
 )
 
 // RunRequest carries the validated PR or merge_group parameters handed to a gate Runner.
@@ -130,6 +133,31 @@ func (c *ephemeralCheckout) cleanup() {
 	}
 }
 
+func runHardenedGit(ctx context.Context, dir string, env []string, args ...string) (string, error) {
+	hardened := append([]string{
+		"-c", "core.hooksPath=/dev/null",
+		"-c", "core.fsmonitor=false",
+		"-c", "protocol.file.allow=never",
+		"-c", "submodule.recurse=false",
+	}, args...)
+	cmd := exec.CommandContext(ctx, "git", hardened...)
+	proc.ConfigureGroup(cmd)
+	cmd.WaitDelay = subprocessWaitDelay
+	cmd.Dir = dir
+	cmd.Env = env
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	err, timedOut := proc.RunBounded(ctx, cmd.Run)
+	if timedOut {
+		return "", fmt.Errorf("git %s did not finish within the run's deadline", args[0])
+	}
+	if err != nil {
+		return "", fmt.Errorf("git %s failed: %w", args[0], err)
+	}
+	return strings.TrimSpace(stdout.String()), nil
+}
+
 func (r *CLIRunner) prepareCheckout(runCtx context.Context, req RunRequest) (*ephemeralCheckout, error) {
 	if !gitrev.IsSHA40(req.BaseSHA) || !gitrev.IsSHA40(req.HeadSHA) {
 		return nil, errors.New("invalid base or head commit SHA")
@@ -198,28 +226,7 @@ func (r *CLIRunner) prepareCheckout(runCtx context.Context, req RunRequest) (*ep
 	defer purgeAuthFiles()
 
 	gitRun := func(env []string, args ...string) (string, error) {
-		hardened := append([]string{
-			"-c", "core.hooksPath=/dev/null",
-			"-c", "core.fsmonitor=false",
-			"-c", "protocol.file.allow=never",
-			"-c", "submodule.recurse=false",
-		}, args...)
-		cmd := exec.CommandContext(runCtx, "git", hardened...)
-		proc.ConfigureGroup(cmd)
-		cmd.WaitDelay = subprocessWaitDelay
-		cmd.Dir = repoDir
-		cmd.Env = env
-		var stdout, stderr bytes.Buffer
-		cmd.Stdout = &stdout
-		cmd.Stderr = &stderr
-		err, timedOut := proc.RunBounded(runCtx, cmd.Run)
-		if timedOut {
-			return "", fmt.Errorf("git %s did not finish within the run's deadline", args[0])
-		}
-		if err != nil {
-			return "", fmt.Errorf("git %s failed: %w", args[0], err)
-		}
-		return strings.TrimSpace(stdout.String()), nil
+		return runHardenedGit(runCtx, repoDir, env, args...)
 	}
 
 	initialDepth := r.InitialFetchDepth
@@ -582,10 +589,50 @@ func (r *CLIRunner) runMergeQueuePlanStage(
 			TargetsRequested: len(targets),
 		}, labels
 	}
+	if checkout == nil || strings.TrimSpace(checkout.workDir) == "" || strings.TrimSpace(checkout.repoDir) == "" || !gitrev.IsSHA40(req.BaseSHA) {
+		return &devmap.MergeQueuePlanReport{
+			Status:           "degraded",
+			Verified:         false,
+			DegradedReason:   "base worktree prerequisites unavailable; falling back to git merge-tree and FIFO ordering",
+			TargetsRequested: len(targets),
+		}, labels
+	}
 
-	client := devmap.New(r.DevMapBin, checkout.repoDir)
+	// Stage 3 indexed `req.HeadSHA` inside `checkout.repoDir`. Create an isolated
+	// detached worktree at `req.BaseSHA` inside `checkout.workDir` (deleted
+	// automatically by `checkout.cleanup()`) so Stage 4 builds and queries a
+	// per-worktree base-commit DevMap store without touching Stage 3's checkout.
+	baseWorktreeDir := filepath.Join(checkout.workDir, "base-worktree")
+	if _, err := runHardenedGit(ctx, checkout.repoDir, checkout.noAuthGitEnv, "worktree", "add", "--detach", "--force", baseWorktreeDir, req.BaseSHA); err != nil {
+		return &devmap.MergeQueuePlanReport{
+			Status:           "degraded",
+			Verified:         false,
+			DegradedReason:   "base worktree setup failed; falling back to git merge-tree and FIFO ordering",
+			TargetsRequested: len(targets),
+		}, labels
+	}
+	actualBase, err := runHardenedGit(ctx, baseWorktreeDir, checkout.noAuthGitEnv, "rev-parse", "HEAD")
+	if err != nil || actualBase != req.BaseSHA {
+		return &devmap.MergeQueuePlanReport{
+			Status:           "degraded",
+			Verified:         false,
+			DegradedReason:   "base worktree HEAD verification failed; falling back to git merge-tree and FIFO ordering",
+			TargetsRequested: len(targets),
+		}, labels
+	}
+
+	client := devmap.New(r.DevMapBin, baseWorktreeDir)
 	client.Timeout = 30 * time.Second
 	client.Env = append(append([]string(nil), checkout.baseEnv...), "GOTOOLCHAIN=local")
+
+	if _, err := client.Build(ctx, defaultBaseIndexBuildTimeout); err != nil {
+		return &devmap.MergeQueuePlanReport{
+			Status:           "degraded",
+			Verified:         false,
+			DegradedReason:   "base worktree devmap index build failed; falling back to git merge-tree and FIFO ordering",
+			TargetsRequested: len(targets),
+		}, labels
+	}
 
 	plan, err := client.MergeQueuePlan(ctx, targets, devmap.MergeQueuePlanOptions{
 		BaseRef:    req.BaseSHA,

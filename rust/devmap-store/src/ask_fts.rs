@@ -21,46 +21,61 @@ pub const ASK_FTS_BM25_WEIGHT_QUALIFIED_NAME: f64 = 1.0;
 pub const ASK_FTS_BM25_WEIGHT_DOCSTRING: f64 = 1.0;
 
 /// Split an identifier or prose string into lowercase terms on camelCase and
-/// non-alphanumerics.
+/// non-alphanumerics, emitting both the intact identifier and its split parts
+/// (matching `dc-grep::lexical::token::terms_of`).
 ///
-/// `parseHTTPResponse` yields `parse`, `http`, `response`: the run of capitals
-/// is one term, not three, because `HTTP` is a word and `H`, `T`, `T`, `P` are
-/// not. Digits attach to the term they sit in, so `utf8` stays whole.
+/// `parseHTTPResponse` yields `parsehttpresponse`, `parse`, `http`, `response`:
+/// the run of capitals is one term, not three, because `HTTP` is a word and
+/// `H`, `T`, `T`, `P` are not. Digits attach to the term they sit in, so `utf8`
+/// stays whole. Runs with no internal camelCase boundary are emitted once.
 /// Single-character terms are dropped.
 pub fn tokenize(text: &str) -> Vec<String> {
-    let chars: Vec<char> = text.chars().collect();
     let mut terms: Vec<String> = Vec::new();
-    let mut current = String::new();
 
-    for index in 0..chars.len() {
-        let ch = chars[index];
-        if !ch.is_alphanumeric() {
-            if !current.is_empty() {
-                terms.push(std::mem::take(&mut current));
-            }
+    for run in text.split(|c: char| !c.is_alphanumeric()) {
+        if run.is_empty() {
             continue;
         }
-        let previous_was_upper = index > 0 && chars[index - 1].is_uppercase();
-        let next_is_lower = chars.get(index + 1).is_some_and(|next| next.is_lowercase());
-
-        // Two boundaries, and the second is the one that matters. A
-        // lower-to-upper transition ends a word (`computeFreshness`). Inside a
-        // run of capitals, the boundary is *before the last one* when a
-        // lowercase follows: `LLMCache` is `llm` + `cache`, and
-        // `parseHTTPResponse` is `parse` + `http` + `response`.
-        let starts_new_word =
-            ch.is_uppercase() && !current.is_empty() && (!previous_was_upper || next_is_lower);
-        if starts_new_word {
-            terms.push(std::mem::take(&mut current));
+        let whole = run.to_lowercase();
+        if whole.chars().count() > 1 {
+            terms.push(whole.clone());
         }
-        current.extend(ch.to_lowercase());
+
+        let chars: Vec<char> = run.chars().collect();
+        let mut parts: Vec<String> = Vec::new();
+        let mut current = String::new();
+        for index in 0..chars.len() {
+            let ch = chars[index];
+            let previous_was_upper = index > 0 && chars[index - 1].is_uppercase();
+            let next_is_lower = chars.get(index + 1).is_some_and(|next| next.is_lowercase());
+
+            // Two boundaries, and the second is the one that matters. A
+            // lower-to-upper transition ends a word (`computeFreshness`). Inside a
+            // run of capitals, the boundary is *before the last one* when a
+            // lowercase follows: `LLMCache` is `llm` + `cache`, and
+            // `parseHTTPResponse` is `parse` + `http` + `response`.
+            let starts_new_word =
+                ch.is_uppercase() && !current.is_empty() && (!previous_was_upper || next_is_lower);
+            if starts_new_word {
+                parts.push(std::mem::take(&mut current));
+            }
+            current.extend(ch.to_lowercase());
+        }
+        if !current.is_empty() {
+            parts.push(current);
+        }
+
+        // Only emit split parts when the run actually split into multiple
+        // parts; otherwise `whole` already emitted it.
+        if parts.len() > 1 {
+            for part in parts {
+                if part.chars().count() > 1 {
+                    terms.push(part);
+                }
+            }
+        }
     }
-    if !current.is_empty() {
-        terms.push(current);
-    }
-    // Single characters are dropped: `a`, `x`, `i` appear everywhere and
-    // separate nothing.
-    terms.retain(|term| term.chars().count() > 1);
+
     terms
 }
 
@@ -225,12 +240,15 @@ mod tests {
 
     #[test]
     fn tokenize_preserves_camelcase_and_acronyms() {
-        assert_eq!(tokenize("computeFreshness"), vec!["compute", "freshness"]);
+        assert_eq!(
+            tokenize("computeFreshness"),
+            vec!["computefreshness", "compute", "freshness"]
+        );
         assert_eq!(
             tokenize("parseHTTPResponse"),
-            vec!["parse", "http", "response"]
+            vec!["parsehttpresponse", "parse", "http", "response"]
         );
-        assert_eq!(tokenize("LLMCache"), vec!["llm", "cache"]);
+        assert_eq!(tokenize("LLMCache"), vec!["llmcache", "llm", "cache"]);
         assert_eq!(tokenize("decode_utf8_line"), vec!["decode", "utf8", "line"]);
         assert_eq!(tokenize("a x i foo"), vec!["foo"]);
     }

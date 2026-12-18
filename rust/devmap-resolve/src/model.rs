@@ -101,7 +101,7 @@ impl LangFamily {
             // `Widget.svelte::renderWidget` resolved to
             // `Vault.sol::Vault.helperOnlyInSolidity` at 0.9, and the same
             // file's call to a real `helpers.ts` export produced no edge at all.
-            "svelte" | "vue" | "astro" | "liquid" => LangFamily::JsTs,
+            "svelte" | "vue" | "astro" | "liquid" | "html" => LangFamily::JsTs,
             "erlang" => LangFamily::Erlang,
             "nix" => LangFamily::Nix,
             "pascal" => LangFamily::Pascal,

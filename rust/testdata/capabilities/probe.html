@@ -1,7 +1,8 @@
 <!doctype html>
-<!-- Declares an id and a data-* hook, and uses a class and an IDREF, so the
-     `REFERENCES` bit this language declares is exercised rather than asserted
-     vacuously. -->
+<!-- Declares an id and a data-* hook, uses a class and an IDREF, and runs an
+     inline module script with an ES import and a call, so the `CALLS`,
+     `IMPORTS`, and `REFERENCES` bits this language declares are all exercised
+     rather than asserted vacuously. -->
 <html>
   <body>
     <label for="probe-field">Probe</label>
@@ -9,5 +10,9 @@
     <style>
       .probe { color: red; }
     </style>
+    <script type="module">
+      import { helper } from './helper.js';
+      helper();
+    </script>
   </body>
 </html>
