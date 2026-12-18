@@ -522,6 +522,7 @@ version = "0.2.5"
 dependencies = [
  "anyhow",
  "dc-glob",
+ "dc-grep",
  "devmap-analyze",
  "devmap-extract",
  "devmap-resolve",

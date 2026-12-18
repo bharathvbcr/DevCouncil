@@ -202,8 +202,10 @@ fn touch_unattributed(db_path: &Path) -> std::io::Result<()> {
     file.set_modified(SystemTime::now())
 }
 
-/// The existing store file beside which query telemetry may be recorded:
-/// either `devmap.sqlite` itself or a stacked worktree's `stack_lease.json`.
+/// The existing anchor file beside which query telemetry may be recorded:
+/// `devmap.sqlite`, a stacked worktree's `stack_lease.json`, or a store-free
+/// polyrepo's `.devmap/workspace.json` (whose parent is `<root>/.devmap`,
+/// writing telemetry to `<root>/.devmap/sessions/live.jsonl`).
 fn store_anchor_path(db_path: &Path) -> Option<PathBuf> {
     if db_path.is_file() {
         return Some(db_path.to_path_buf());
@@ -742,6 +744,39 @@ mod tests {
         assert!(!classify(&populated).empty);
         let vacant = json!({"items": []});
         assert!(classify(&vacant).empty);
+    }
+
+    #[test]
+    fn append_query_logs_under_devmap_sessions_for_store_free_workspace_registry() {
+        let root =
+            std::env::temp_dir().join(format!("devmap-session-ws-anchor-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let registry = root.join(".devmap").join("workspace.json");
+        fs::create_dir_all(registry.parent().unwrap()).unwrap();
+        fs::write(&registry, b"{}").unwrap();
+
+        append_query(
+            &registry,
+            Some("ws-sess-1"),
+            "devmap_workspace_search",
+            Some(&json!({"query": "shared_helper"})),
+            Some(&json!({"items": [{"repo": "lib"}], "truncated": false})),
+            None,
+            7,
+        );
+
+        let expected_log = root.join(".devmap").join("sessions").join("live.jsonl");
+        assert!(
+            expected_log.is_file(),
+            "expected workspace telemetry at {}",
+            expected_log.display()
+        );
+        let ledger = read_live(&registry).unwrap();
+        assert_eq!(ledger.records.len(), 1);
+        assert_eq!(ledger.records[0]["tool"], "devmap_workspace_search");
+        assert_eq!(ledger.records[0]["session_id"], "ws-sess-1");
+        assert!(session_has_queried(&registry, "ws-sess-1"));
+        let _ = fs::remove_dir_all(&root);
     }
 
     #[test]

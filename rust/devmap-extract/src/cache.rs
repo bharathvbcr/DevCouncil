@@ -1203,13 +1203,23 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// primitive/slice types untyped). A v136 Rust payload omits those local and
 /// parameter types and stdlib constructor prefixes.
 /// (Pull request #609 stamped 136 on its branch; the wave 17 merge takes 137.)
-/// v138 populates `LocalBinding.element_of` for Rust loops and iterator
+/// v138 skips bare in-scope Rust generic type parameters (`function_item`,
+/// `function_signature_item`, `impl_item`, `struct_item`, `enum_item`,
+/// `union_item`, `trait_item`, `type_item`) in `maybe_push_name_reference_inner`
+/// and `function_item` `param_type_bindings`, and stops inserting Rust type
+/// parameter names into value-level `scope_locals`. A v137 Rust payload still
+/// carries those generic `ReferenceKind::Type` entries and type-parameter
+/// `scope_locals` rows, which would remain in warm caches as `LocalBinding`
+/// noise without a bump.
+/// v139 populates `LocalBinding.element_of` for Rust loops and iterator
 /// closures over struct fields or chains when `declared_type` is absent, and
 /// extends Rust iterator/closure extraction to Rayon `par_iter`,
-/// `par_iter_mut`, and `into_par_iter`. A v137 Rust payload omits `element_of`
+/// `par_iter_mut`, and `into_par_iter`. A v138 Rust payload omits `element_of`
 /// and Rayon closure element types, leaving iterated field receivers in
 /// `uninferred_receiver`.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "138";
+/// (Pull request #672 stamped 138 on its branch; main took 138 in #632, so the
+/// merged payload takes 139.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "139";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

@@ -130,3 +130,79 @@ impl Fixture {
             && git(&self.app, &["commit", "-m", "registry", "--no-gpg-sign"])
     }
 }
+
+/// An unindexed polyrepo container directory holding `.devmap/workspace.json`
+/// without a root `devmap.sqlite`, with indexed child repositories `app` and `lib`.
+pub struct PolyrepoFixture {
+    /// The unindexed polyrepo parent directory owning `.devmap/workspace.json`.
+    pub root: PathBuf,
+    /// Indexed child repository `app` importing `pkg.shared_helper` from `lib`.
+    pub app: PathBuf,
+    /// Indexed child repository `lib` defining `pkg.shared_helper`.
+    pub lib: PathBuf,
+}
+
+impl Drop for PolyrepoFixture {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.root);
+    }
+}
+
+impl PolyrepoFixture {
+    pub fn new(label: &str) -> Option<Self> {
+        let seq = SEQUENCE.fetch_add(1, Ordering::SeqCst);
+        let root = std::env::temp_dir().join(format!(
+            "devmap-polyrepo-{label}-{}-{seq}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).ok()?;
+        let root = root.canonicalize().ok()?;
+        let app = root.join("app");
+        let lib = root.join("lib");
+        std::fs::create_dir_all(&app).ok()?;
+        std::fs::create_dir_all(&lib).ok()?;
+        if !git(&root, &["init", "--initial-branch=main"]) {
+            return None;
+        }
+        if !git(&app, &["init", "--initial-branch=main"]) {
+            return None;
+        }
+        if !git(&lib, &["init", "--initial-branch=main"]) {
+            return None;
+        }
+        index(
+            &lib,
+            &[
+                (
+                    "pkg/__init__.py",
+                    "def shared_helper(rows):\n    return sum(rows)\n",
+                ),
+                ("pkg/other.py", "def unrelated():\n    return 0\n"),
+            ],
+        );
+        index(
+            &app,
+            &[(
+                "main.py",
+                "from pkg import shared_helper\n\n\ndef run(rows):\n    return shared_helper(rows)\n",
+            )],
+        );
+        for (name, member) in [("app", &app), ("lib", &lib)] {
+            let (added, _) = devmap_query::workspace::Workspace::update(&root, |workspace| {
+                workspace.add(name.to_string(), member.clone())
+            })
+            .ok()?;
+            added.ok()?;
+        }
+        assert!(
+            !devmap_extract::paths::store_path(&root).exists(),
+            "polyrepo parent must not have a root SQLite store"
+        );
+        Some(Self { root, app, lib })
+    }
+
+    pub fn registry(&self) -> PathBuf {
+        devmap_query::workspace::workspace_path(&self.root)
+    }
+}

@@ -63,14 +63,65 @@ type DedupReport struct {
 }
 
 // HasBlockingCollision reports whether the dedup report detected a duplicate
-// patch or a 3-way merge conflict with any open sibling pull request.
+// patch, a 3-way merge conflict with any open sibling pull request, or a
+// blocking/unverified DevMap Stage 4 merge-queue plan.
 func (r DedupReport) HasBlockingCollision() bool {
 	for _, ov := range r.Overlaps {
 		if ov.DuplicatePatch || ov.HasConflict {
 			return true
 		}
 	}
-	return false
+	return mergeQueuePlanHasConflicts(r.MergeQueuePlan) || mergeQueuePlanIsDegraded(r.MergeQueuePlan)
+}
+
+func mergeQueuePlanHasConflicts(plan *devmap.MergeQueuePlanReport) bool {
+	if plan == nil {
+		return false
+	}
+	return plan.Status == "conflicts" || (plan.HasConflicts != nil && *plan.HasConflicts)
+}
+
+func mergeQueuePlanIsDegraded(plan *devmap.MergeQueuePlanReport) bool {
+	if plan == nil {
+		return false
+	}
+	return plan.Status == "degraded" || !plan.Verified
+}
+
+func mergeQueueTargetPlacement(plan *devmap.MergeQueuePlanReport, headSHA string) (rank int, batch int, ok bool) {
+	if plan == nil {
+		return 0, 0, false
+	}
+	for _, t := range plan.Targets {
+		if t.Target == headSHA {
+			return t.Rank, t.BatchIndex + 1, true
+		}
+	}
+	return 0, 0, false
+}
+
+func formatMergeQueueTitleMeta(plan *devmap.MergeQueuePlanReport, headSHA string) string {
+	if plan == nil {
+		return ""
+	}
+	status := sanitizeCode(plan.Status)
+	if status == "" {
+		status = "unknown"
+	}
+	if mergeQueuePlanIsDegraded(plan) {
+		reason := strings.Join(strings.Fields(strings.ReplaceAll(plan.DegradedReason, "`", "")), " ")
+		if len(reason) > 80 {
+			reason = reason[:77] + "..."
+		}
+		if reason != "" {
+			return fmt.Sprintf(" [merge-queue: %s, verified=%t, reason=%s]", status, plan.Verified, reason)
+		}
+		return fmt.Sprintf(" [merge-queue: %s, verified=%t]", status, plan.Verified)
+	}
+	if rank, batch, ok := mergeQueueTargetPlacement(plan, headSHA); ok {
+		return fmt.Sprintf(" [merge-queue: %s, verified=%t, rank %d, batch %d]", status, plan.Verified, rank, batch)
+	}
+	return fmt.Sprintf(" [merge-queue: %s, verified=%t]", status, plan.Verified)
 }
 
 // runLocalDedup computes canonical `git patch-id --stable` duplicates and
@@ -365,25 +416,33 @@ func (s *Server) buildDedupCheckRun(ctx context.Context, headSHA string, report 
 		}
 	}
 
+	planDegraded := mergeQueuePlanIsDegraded(report.MergeQueuePlan)
+	planHasConflicts := mergeQueuePlanHasConflicts(report.MergeQueuePlan)
+	planMeta := formatMergeQueueTitleMeta(report.MergeQueuePlan, headSHA)
+
 	conclusion := "success"
-	if isDegraded || hasDuplicate || hasConflict {
+	if isDegraded || planDegraded || hasDuplicate || hasConflict || planHasConflicts {
 		conclusion = "failure"
 	}
 
 	var title string
 	switch {
 	case isDegraded:
-		title = fmt.Sprintf("DevCouncil PR Dedup: degraded (%d incomplete check(s); failing closed)", len(report.Degraded))
+		title = fmt.Sprintf("DevCouncil PR Dedup: degraded (%d incomplete check(s); failing closed)%s", len(report.Degraded), planMeta)
 	case hasDuplicate && hasConflict:
-		title = fmt.Sprintf("DevCouncil PR Dedup: %d duplicate patch(es) and %d merge conflict(s) detected", duplicateCount, conflictCount)
+		title = fmt.Sprintf("DevCouncil PR Dedup: %d duplicate patch(es) and %d merge conflict(s) detected%s", duplicateCount, conflictCount, planMeta)
 	case hasDuplicate:
-		title = fmt.Sprintf("DevCouncil PR Dedup: duplicate patch detected (%d sibling PR(s))", duplicateCount)
+		title = fmt.Sprintf("DevCouncil PR Dedup: duplicate patch detected (%d sibling PR(s))%s", duplicateCount, planMeta)
 	case hasConflict:
-		title = fmt.Sprintf("DevCouncil PR Dedup: 3-way merge conflict detected (%d sibling PR(s))", conflictCount)
+		title = fmt.Sprintf("DevCouncil PR Dedup: 3-way merge conflict detected (%d sibling PR(s))%s", conflictCount, planMeta)
+	case planDegraded:
+		title = fmt.Sprintf("DevCouncil PR Dedup: merge-queue plan degraded (failing closed)%s", planMeta)
+	case planHasConflicts:
+		title = fmt.Sprintf("DevCouncil PR Dedup: merge-queue semantic conflict(s) detected (%d pair(s); failing closed)%s", len(report.MergeQueuePlan.ConflictMatrix), planMeta)
 	case len(report.Overlaps) > 0:
-		title = fmt.Sprintf("DevCouncil PR Dedup: clean merge (%d sibling PR(s) edit overlapping paths)", len(report.Overlaps))
+		title = fmt.Sprintf("DevCouncil PR Dedup: clean merge (%d sibling PR(s) edit overlapping paths)%s", len(report.Overlaps), planMeta)
 	default:
-		title = fmt.Sprintf("DevCouncil PR Dedup: clean (%d open sibling PR(s) checked)", report.InspectedSiblings)
+		title = fmt.Sprintf("DevCouncil PR Dedup: clean (%d open sibling PR(s) checked)%s", report.InspectedSiblings, planMeta)
 	}
 
 	var b strings.Builder
@@ -457,6 +516,20 @@ func (s *Server) buildDedupCheckRun(ctx context.Context, headSHA string, report 
 			},
 		}
 	}
+	scrubbedTitle, err := s.cfg.Scrubber.Scrub(ctx, title)
+	if err != nil {
+		return CheckRunRequest{
+			Name:       DedupCheckRunName,
+			HeadSHA:    headSHA,
+			Status:     "completed",
+			Conclusion: "failure",
+			Output: CheckRunOutput{
+				Title:   "DevCouncil PR Dedup: egress scrubbing failed (failing closed)",
+				Summary: "Egress redaction failed while rendering the PR Dedup title; failing closed.",
+			},
+		}
+	}
+	title = scrubbedTitle
 	summary = enforceMaxSummaryBytes(scrubbed)
 
 	annotations := buildDedupAnnotations(report)
@@ -571,6 +644,7 @@ func renderMergeQueuePlanMarkdown(b *strings.Builder, plan *devmap.MergeQueuePla
 		fmt.Fprintf(b, "- **Fallback:** %s\n", sanitizeCode(plan.DegradedReason))
 	}
 	if !plan.Verified || plan.Status == "degraded" {
+		b.WriteString("- **Remediation:** Failing closed because the DevMap merge-queue plan is unverified or degraded. Rebuild the DevMap CSR index with `devmap build` and re-run checks.\n")
 		return
 	}
 

@@ -84,11 +84,11 @@ fn system_clock() -> Clock {
     Arc::new(Instant::now)
 }
 
-/// Which repository a successful tool call answered from.
+/// Which repository or workspace root a successful tool call answered from.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RepositoryRef {
     pub root: PathBuf,
-    pub store: PathBuf,
+    pub store: Option<PathBuf>,
     pub resolved_from: &'static str,
 }
 
@@ -108,21 +108,31 @@ impl RepositoryRef {
         if explicit_db {
             return RepositoryRef {
                 root: infer_root_from_store(&store),
-                store,
+                store: Some(store),
                 resolved_from: "db",
             };
         }
         RepositoryRef {
             root: canonicalize_path(root_hint),
-            store,
+            store: Some(store),
             resolved_from: if explicit_root { "root" } else { "cwd" },
         }
+    }
+
+    /// Anchor file beside which session telemetry (`sessions/live.jsonl`) is
+    /// written: the SQLite store when present, or `<root>/.devmap/workspace.json`
+    /// for store-free workspace roots (whose parent is `<root>/.devmap`, yielding
+    /// `<root>/.devmap/sessions/live.jsonl`).
+    pub fn session_log_anchor(&self) -> PathBuf {
+        self.store
+            .clone()
+            .unwrap_or_else(|| devmap_extract::paths::workspace_path(&self.root))
     }
 
     pub fn to_json(&self) -> Value {
         devmap_query::contract::RepositoryAttribution::new(
             self.root.display().to_string(),
-            self.store.display().to_string(),
+            self.store.as_ref().map(|path| path.display().to_string()),
             self.resolved_from,
         )
         .to_json()
@@ -1410,38 +1420,78 @@ impl DamageMemory {
     }
 }
 
+/// Validate `repo_path` and resolve either a readable SQLite store (or valid
+/// `stack_lease.json` base snapshot) or a `.devmap/workspace.json` workspace
+/// registry, according to `kind`.
+///
+/// Never falls back to another repository or target kind: a missing store or
+/// missing workspace registry at the named root is a tool error naming that path.
+pub fn target_for_repo_path(
+    raw: &str,
+    kind: crate::root_resolve::TargetKind,
+) -> Result<RepositoryRef, devmap_store::IndexError> {
+    let validated = validate_repo_path(raw).map_err(|msg| {
+        devmap_store::IndexError::new(devmap_store::IndexState::Degraded, msg, None)
+    })?;
+    let root = crate::root_resolve::resolve_worktree_root_for_target(&validated, kind);
+    match kind {
+        crate::root_resolve::TargetKind::RepositoryStore => {
+            let store_opt =
+                crate::root_resolve::effective_store_for_root(&root).map_err(|msg| {
+                    devmap_store::IndexError::new(
+                        devmap_store::IndexState::Degraded,
+                        msg,
+                        Some(devmap_store::RecoveryAction::for_repo_root(&root)),
+                    )
+                })?;
+            let Some(store) = store_opt else {
+                let expected = devmap_extract::paths::store_path(&root);
+                return Err(devmap_store::IndexError::missing_store(&root, &expected));
+            };
+            let canonical_store =
+                devmap_extract::safe_fs::resolve_file_alias(&store).map_err(|error| {
+                    devmap_store::IndexError::new(
+                        devmap_store::IndexState::Degraded,
+                        format!("unsafe store path {}: {error}", store.display()),
+                        None,
+                    )
+                })?;
+            Ok(RepositoryRef {
+                root,
+                store: Some(canonical_store),
+                resolved_from: "repo_path",
+            })
+        }
+        crate::root_resolve::TargetKind::WorkspaceRegistry => {
+            let expected = devmap_extract::paths::workspace_path(&root);
+            if crate::root_resolve::workspace_registry_for_root(&root).is_none() {
+                return Err(devmap_store::IndexError::new(
+                    devmap_store::IndexState::Degraded,
+                    format!(
+                        "no workspace registry at {}: register the repositories to search together \
+                         with `devmap workspace add <path>` run in {}",
+                        expected.display(),
+                        root.display()
+                    ),
+                    None,
+                ));
+            }
+            Ok(RepositoryRef {
+                root,
+                store: None,
+                resolved_from: "repo_path",
+            })
+        }
+    }
+}
+
 /// Validate `repo_path` and require that `paths::store_path` (or a valid
 /// `stack_lease.json` base snapshot) is a readable file.
 ///
 /// Never falls back to another repository: a missing store or corrupt lease at
 /// the named root is a tool error naming that path.
 pub fn store_for_repo_path(raw: &str) -> Result<RepositoryRef, devmap_store::IndexError> {
-    let validated = validate_repo_path(raw).map_err(|msg| {
-        devmap_store::IndexError::new(devmap_store::IndexState::Degraded, msg, None)
-    })?;
-    let root = crate::root_resolve::resolve_worktree_root_for_store(&validated);
-    let store_opt = crate::root_resolve::effective_store_for_root(&root).map_err(|msg| {
-        devmap_store::IndexError::new(
-            devmap_store::IndexState::Degraded,
-            msg,
-            Some(devmap_store::RecoveryAction::for_repo_root(&root)),
-        )
-    })?;
-    let Some(store) = store_opt else {
-        let expected = devmap_extract::paths::store_path(&root);
-        return Err(devmap_store::IndexError::missing_store(&root, &expected));
-    };
-    Ok(RepositoryRef {
-        root,
-        store: devmap_extract::safe_fs::resolve_file_alias(&store).map_err(|error| {
-            devmap_store::IndexError::new(
-                devmap_store::IndexState::Degraded,
-                format!("unsafe store path {}: {error}", store.display()),
-                None,
-            )
-        })?,
-        resolved_from: "repo_path",
-    })
+    target_for_repo_path(raw, crate::root_resolve::TargetKind::RepositoryStore)
 }
 
 /// Whether `store_path` is a stacked worktree's private base snapshot
@@ -2435,7 +2485,7 @@ mod tests {
         let resolved = super::store_for_repo_path(&pkg.to_string_lossy())
             .expect("subdirectory inside indexed repo must resolve to worktree root");
         assert_eq!(resolved.root, repo.canonicalize().unwrap());
-        assert_eq!(resolved.store, store.canonicalize().unwrap());
+        assert_eq!(resolved.store, Some(store.canonicalize().unwrap()));
 
         // Linked worktree (.git gitfile) with store at root.
         let wt = base.join("linked-wt");

@@ -441,3 +441,126 @@ func TestShellQuoteDesyncBypassesAreDenied(t *testing.T) {
 		}
 	}
 }
+
+func TestGitHookBypassGuardsHardening(t *testing.T) {
+	gate := CommandGate{
+		GlobalAllowedCommands: []string{"git *", "env *"},
+		HardRules:             true,
+	}
+	task := &dc.Task{ID: "TASK-001", AllowedCommands: []string{"git *", "env *"}}
+
+	denied := []struct {
+		name string
+		cmd  string
+	}{
+		// 1. Redirections before git subcommands and in helper guards.
+		{"redirect_2>&1_commit_n", `git 2>&1 commit -n -m "bypass"`},
+		{"redirect_stdout_commit_n", `git >/dev/null commit -n -m "bypass"`},
+		{"redirect_amp_gt_commit_n", `git &> /dev/null commit -n -m "bypass"`},
+		{"redirect_sep_target_commit_n", `git 2> /dev/null commit -n -m "bypass"`},
+		{"redirect_2>&1_config_write", `git 2>&1 config user.name evil`},
+		{"redirect_stdout_config_write", `git >/dev/null config --local core.editor true`},
+		{"redirect_2>&1_update_ref", `git 2>&1 update-ref HEAD HEAD`},
+		{"redirect_amp_gt_update_ref", `git &>/dev/null update-ref HEAD HEAD`},
+		{"redirect_between_commit_args", `git commit -u 2>&1 -n -m "bypass"`},
+
+		// 2. Optional-argument commit flags before -n.
+		{"commit_short_u_then_n", `git commit -u -n -m "bypass"`},
+		{"commit_short_S_then_n", `git commit -S -n -m "bypass"`},
+		{"commit_clustered_au_then_n", `git commit -au -n -m "bypass"`},
+		{"commit_long_untracked_files_then_n", `git commit --untracked-files -n -m "bypass"`},
+		{"commit_long_gpg_sign_then_n", `git commit --gpg-sign -n -m "bypass"`},
+		{"commit_attached_S_then_n", `git commit -Smykey -n -m "bypass"`},
+
+		// 3. Unambiguous long-option prefixes for --no-verify and --no-gpg-sign.
+		{"prefix_no_verif", `git commit --no-verif -m "bypass"`},
+		{"prefix_no_veri", `git commit --no-veri -m "bypass"`},
+		{"prefix_no_verif_quoted", `git commit --no-'v'erif -m "bypass"`},
+		{"prefix_no_gpg_s", `git commit --no-gpg-s -m "bypass"`},
+		{"prefix_no_gpg", `git commit --no-gpg -m "bypass"`},
+		{"prefix_no_g", `git commit --no-g -m "bypass"`},
+		{"prefix_no_gpg_s_eq", `git commit --no-gpg-s=1 -m "bypass"`},
+
+		// 4. env -i with clustered short flags and redirections.
+		{"env_clustered_iu", `env -iu FOO git commit -m "bypass"`},
+		{"env_clustered_iu_attached", `env -iuFOO git commit -m "bypass"`},
+		{"env_clustered_vi", `env -vi git commit -m "bypass"`},
+		{"env_redirect_before_git", `env -i 2>&1 git commit -m "bypass"`},
+		{"env_redirect_sep_before_git", `env -i > /dev/null git commit -m "bypass"`},
+		{"env_redirect_amp_before_git", `env -i &> /dev/null git commit -m "bypass"`},
+		{"env_redirect_before_subcommand", `env -i git 2>&1 commit -m "bypass"`},
+		{"env_redirect_sep_before_subcommand", `env -i git > /dev/null commit -m "bypass"`},
+	}
+
+	for _, tc := range denied {
+		t.Run("deny/"+tc.name, func(t *testing.T) {
+			if d := GitSafety(tc.cmd); d.Action != Deny || d.Rule != RuleCommandBypassFlag {
+				t.Errorf("GitSafety(%q) = %v/%s (%s), want Deny/%s", tc.cmd, d.Action, d.Rule, d.Reason, RuleCommandBypassFlag)
+			}
+			if d := gate.EvaluateCommand(tc.cmd, task); d.Action != Deny || d.Rule != RuleCommandBypassFlag {
+				t.Errorf("EvaluateCommand(%q) = %v/%s (%s), want Deny/%s", tc.cmd, d.Action, d.Rule, d.Reason, RuleCommandBypassFlag)
+			}
+		})
+	}
+
+	// Hard bypass_flag outranks a Warn from gitSafetyVariant.
+	t.Run("deny/bypass_outranks_warn", func(t *testing.T) {
+		cmd := `git push --dry-run origin main; git commit -n -m ok`
+		if d := GitSafety(cmd); d.Action != Deny || d.Rule != RuleCommandBypassFlag {
+			t.Errorf("GitSafety(%q) = %v/%s (%s), want Deny/%s", cmd, d.Action, d.Rule, d.Reason, RuleCommandBypassFlag)
+		}
+		if d := gate.EvaluateCommand(cmd, task); d.Action != Deny || d.Rule != RuleCommandBypassFlag {
+			t.Errorf("EvaluateCommand(%q) = %v/%s (%s), want Deny/%s", cmd, d.Action, d.Rule, d.Reason, RuleCommandBypassFlag)
+		}
+	})
+
+	// env -iC /tmp is caught as RuleCommandBypassFlag by GitSafety and denied
+	// earlier as directory_change by CommandGate.EvaluateCommand.
+	t.Run("deny/env_clustered_iC", func(t *testing.T) {
+		cmd := `env -iC /tmp git commit -m "bypass"`
+		if d := GitSafety(cmd); d.Action != Deny || d.Rule != RuleCommandBypassFlag {
+			t.Errorf("GitSafety(%q) = %v/%s (%s), want Deny/%s", cmd, d.Action, d.Rule, d.Reason, RuleCommandBypassFlag)
+		}
+		if d := gate.EvaluateCommand(cmd, task); d.Action != Deny {
+			t.Errorf("EvaluateCommand(%q) = %v/%s (%s), want Deny", cmd, d.Action, d.Rule, d.Reason)
+		}
+	})
+
+	// git config --get is read-only under GitSafety (CommandGate under HardRules
+	// separately blocks unmodelled git subcommands).
+	t.Run("allow/git_safety_config_get", func(t *testing.T) {
+		cmd := `git config --get user.name`
+		if d := GitSafety(cmd); d.Action != Allow {
+			t.Errorf("GitSafety(%q) = %v/%s (%s), want Allow", cmd, d.Action, d.Rule, d.Reason)
+		}
+	})
+
+	allowed := []struct {
+		name string
+		cmd  string
+	}{
+		{"git_status", `git status`},
+		{"git_log_n", `git log -n 5`},
+		{"commit_msg_with_n", `git commit -m "fix -n"`},
+		{"commit_uno_attached", `git commit -uno -m "fix -n"`},
+		{"commit_Skeyn_attached", `git commit -Skeyn -m "ok"`},
+		{"commit_no_verbose", `git commit --no-verbose -m "ok"`},
+		{"commit_no_graph", `git log --no-graph -n 5`},
+		{"commit_no_guess", `git checkout --no-guess main`},
+		{"env_i_git_status", `env -i git status`},
+		{"env_i_redirect_git_status", `env -i 2>&1 git status`},
+		{"env_i_git_redirect_status", `env -i git 2>&1 status`},
+		{"env_u_attached_with_i", `env -uFOO_i git commit -m "ok"`},
+	}
+
+	for _, tc := range allowed {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			if d := GitSafety(tc.cmd); d.Action != Allow {
+				t.Errorf("GitSafety(%q) = %v/%s (%s), want Allow", tc.cmd, d.Action, d.Rule, d.Reason)
+			}
+			if d := gate.EvaluateCommand(tc.cmd, task); d.Action != Allow {
+				t.Errorf("EvaluateCommand(%q) = %v/%s (%s), want Allow", tc.cmd, d.Action, d.Rule, d.Reason)
+			}
+		})
+	}
+}

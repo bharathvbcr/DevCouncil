@@ -1,0 +1,738 @@
+{
+  "schema_version": 1,
+  "run_id": "20261216-multirepo",
+  "provenance": {
+    "timestamp_utc": "2026-12-17T00:32:00Z",
+    "repeats": 1,
+    "offline_measurement": true,
+    "excluded_owner_repos": [
+      "devcouncil",
+      "gitpulse",
+      "manvi",
+      "portfolio-vbcr"
+    ],
+    "binaries": {
+      "devmap": {
+        "path": "/app/DevCouncil/rust/target/release/devmap",
+        "sha256": "da8d44cf2b572b89bfcab069cae5e5647d6d35d3565fab189c4c28505d76208c"
+      },
+      "rg": {
+        "path": "/usr/bin/rg",
+        "sha256": "be2fbcdd985161603bfa268c7647eec670b9e94374f0e972da708d7de670a8fb"
+      },
+      "rust-analyzer": {
+        "path": "/opt/cargo/bin/rust-analyzer",
+        "sha256": "b1c8cb14e30889e7e2999e6b69e62d9e9b9ffc0f4df8180564d306d9680e6c55"
+      },
+      "gopls": {
+        "path": "/tmp/lsp-tools/bin/gopls",
+        "sha256": "7daacd1b370ae816c613c0f579c5ebf1bcecddc0a96584d824d9e03c138674a1"
+      },
+      "typescript-language-server": {
+        "path": "/tmp/lsp-tools/node_modules/.bin/typescript-language-server",
+        "sha256": "4fa973334a19e60d5447d1761cd0e55edb7f400194f424afe30a6934752dbc34"
+      }
+    },
+    "repositories": [
+      {
+        "name": "ripgrep",
+        "repo": "BurntSushi/ripgrep",
+        "url": "https://github.com/BurntSushi/ripgrep.git",
+        "language": "rust",
+        "extensions": [
+          ".rs"
+        ],
+        "pinned_commit": "3e85c6c148fdce38a99ceeb9d2780dc7b03b4a4f",
+        "lsp_server": "rust-analyzer"
+      },
+      {
+        "name": "zap",
+        "repo": "uber-go/zap",
+        "url": "https://github.com/uber-go/zap.git",
+        "language": "go",
+        "extensions": [
+          ".go"
+        ],
+        "pinned_commit": "4892335e05f14bce8a98a69a577fcf3844a42623",
+        "lsp_server": "gopls"
+      },
+      {
+        "name": "zod",
+        "repo": "colinhacks/zod",
+        "url": "https://github.com/colinhacks/zod.git",
+        "language": "typescript",
+        "extensions": [
+          ".ts",
+          ".tsx"
+        ],
+        "pinned_commit": "3202cedf255f9cb1df1b790ae481b8aa04009813",
+        "lsp_server": "typescript-language-server"
+      }
+    ],
+    "corpus_scale": {
+      "blast_cases": 113,
+      "suspects_cases": 55,
+      "by_repo": {
+        "ripgrep": {
+          "blast_cases": 40,
+          "suspects_cases": 15
+        },
+        "zap": {
+          "blast_cases": 33,
+          "suspects_cases": 20
+        },
+        "zod": {
+          "blast_cases": 40,
+          "suspects_cases": 20
+        }
+      }
+    },
+    "load_1m_range": [
+      0.937,
+      7.577
+    ]
+  },
+  "blast_radius": {
+    "cases": 113,
+    "overall": {
+      "devmap_impact": {
+        "cases": 113,
+        "tp": 68,
+        "fp": 290,
+        "fn": 137,
+        "micro_precision": 0.1899,
+        "micro_recall": 0.3317,
+        "micro_f1": 0.2416,
+        "macro_precision": 0.2881,
+        "macro_recall": 0.4187,
+        "macro_f1": 0.2968,
+        "median_wall_s": 0.0835,
+        "walk_incomplete_count": 97,
+        "walk_incomplete_rate": 0.8584,
+        "unavailable_count": 0,
+        "unavailable_rate": 0.0,
+        "truncated_count": 7
+      },
+      "devmap_impact_legacy": {
+        "cases": 113,
+        "tp": 68,
+        "fp": 290,
+        "fn": 137,
+        "micro_precision": 0.1899,
+        "micro_recall": 0.3317,
+        "micro_f1": 0.2416,
+        "macro_precision": 0.2881,
+        "macro_recall": 0.4187,
+        "macro_f1": 0.2968,
+        "median_wall_s": 0.1143,
+        "walk_incomplete_count": 97,
+        "walk_incomplete_rate": 0.8584,
+        "unavailable_count": 0,
+        "unavailable_rate": 0.0,
+        "truncated_count": 7
+      },
+      "devmap_impact_with_namesakes": {
+        "cases": 113,
+        "tp": 94,
+        "fp": 394,
+        "fn": 111,
+        "micro_precision": 0.1926,
+        "micro_recall": 0.4585,
+        "micro_f1": 0.2713,
+        "macro_precision": 0.3106,
+        "macro_recall": 0.5428,
+        "macro_f1": 0.3517,
+        "median_wall_s": 0.0835
+      },
+      "devmap_blast": {
+        "cases": 113,
+        "tp": 93,
+        "fp": 698,
+        "fn": 112,
+        "micro_precision": 0.1176,
+        "micro_recall": 0.4537,
+        "micro_f1": 0.1867,
+        "macro_precision": 0.2125,
+        "macro_recall": 0.5467,
+        "macro_f1": 0.2521,
+        "median_wall_s": 0.2047,
+        "complete_false_count": 110,
+        "complete_false_rate": 0.9735,
+        "walk_incomplete_count": 104,
+        "walk_incomplete_rate": 0.9204,
+        "seeds_capped_count": 3,
+        "seeds_capped_rate": 0.0265,
+        "change_unattributed_count": 82,
+        "change_unattributed_rate": 0.7257,
+        "walk_caveats_count": 15,
+        "walk_caveats_rate": 0.1327
+      },
+      "devmap_blast_at": {
+        "cases": 113,
+        "tp": 69,
+        "fp": 225,
+        "fn": 136,
+        "micro_precision": 0.2347,
+        "micro_recall": 0.3366,
+        "micro_f1": 0.2766,
+        "macro_precision": 0.2553,
+        "macro_recall": 0.4131,
+        "macro_f1": 0.274,
+        "median_wall_s": 0.1461,
+        "complete_false_count": 95,
+        "complete_false_rate": 0.8407,
+        "walk_incomplete_count": 93,
+        "walk_incomplete_rate": 0.823,
+        "seeds_capped_count": 0,
+        "seeds_capped_rate": 0.0,
+        "change_unattributed_count": 2,
+        "change_unattributed_rate": 0.0177,
+        "walk_caveats_count": 10,
+        "walk_caveats_rate": 0.0885
+      },
+      "rg": {
+        "cases": 113,
+        "tp": 174,
+        "fp": 831,
+        "fn": 31,
+        "micro_precision": 0.1731,
+        "micro_recall": 0.8488,
+        "micro_f1": 0.2876,
+        "macro_precision": 0.4766,
+        "macro_recall": 0.86,
+        "macro_f1": 0.5375,
+        "median_wall_s": 0.0148
+      },
+      "lsp": {
+        "cases": 113,
+        "tp": 20,
+        "fp": 20,
+        "fn": 185,
+        "micro_precision": 0.5,
+        "micro_recall": 0.0976,
+        "micro_f1": 0.1633,
+        "macro_precision": 0.1193,
+        "macro_recall": 0.137,
+        "macro_f1": 0.1161,
+        "median_wall_s": 0.9121,
+        "lsp_ok_count": 66,
+        "lsp_ok_rate": 0.5841
+      }
+    },
+    "by_repo": {
+      "ripgrep": {
+        "devmap_impact": {
+          "cases": 40,
+          "tp": 27,
+          "fp": 43,
+          "fn": 34,
+          "micro_precision": 0.3857,
+          "micro_recall": 0.4426,
+          "micro_f1": 0.4122,
+          "macro_precision": 0.3677,
+          "macro_recall": 0.4833,
+          "macro_f1": 0.3826,
+          "median_wall_s": 0.0739,
+          "walk_incomplete_count": 40,
+          "walk_incomplete_rate": 1.0,
+          "unavailable_count": 0,
+          "unavailable_rate": 0.0,
+          "truncated_count": 1
+        },
+        "devmap_impact_legacy": {
+          "cases": 40,
+          "tp": 27,
+          "fp": 43,
+          "fn": 34,
+          "micro_precision": 0.3857,
+          "micro_recall": 0.4426,
+          "micro_f1": 0.4122,
+          "macro_precision": 0.3677,
+          "macro_recall": 0.4833,
+          "macro_f1": 0.3826,
+          "median_wall_s": 0.1124,
+          "walk_incomplete_count": 40,
+          "walk_incomplete_rate": 1.0,
+          "unavailable_count": 0,
+          "unavailable_rate": 0.0,
+          "truncated_count": 1
+        },
+        "devmap_impact_with_namesakes": {
+          "cases": 40,
+          "tp": 34,
+          "fp": 79,
+          "fn": 27,
+          "micro_precision": 0.3009,
+          "micro_recall": 0.5574,
+          "micro_f1": 0.3908,
+          "macro_precision": 0.3747,
+          "macro_recall": 0.6417,
+          "macro_f1": 0.4288,
+          "median_wall_s": 0.0739
+        },
+        "devmap_blast": {
+          "cases": 40,
+          "tp": 43,
+          "fp": 250,
+          "fn": 18,
+          "micro_precision": 0.1468,
+          "micro_recall": 0.7049,
+          "micro_f1": 0.2429,
+          "macro_precision": 0.2391,
+          "macro_recall": 0.775,
+          "macro_f1": 0.3194,
+          "median_wall_s": 0.2085,
+          "complete_false_count": 40,
+          "complete_false_rate": 1.0,
+          "walk_incomplete_count": 39,
+          "walk_incomplete_rate": 0.975,
+          "seeds_capped_count": 2,
+          "seeds_capped_rate": 0.05,
+          "change_unattributed_count": 36,
+          "change_unattributed_rate": 0.9,
+          "walk_caveats_count": 3,
+          "walk_caveats_rate": 0.075
+        },
+        "devmap_blast_at": {
+          "cases": 40,
+          "tp": 27,
+          "fp": 50,
+          "fn": 34,
+          "micro_precision": 0.3506,
+          "micro_recall": 0.4426,
+          "micro_f1": 0.3913,
+          "macro_precision": 0.3073,
+          "macro_recall": 0.4792,
+          "macro_f1": 0.3372,
+          "median_wall_s": 0.1411,
+          "complete_false_count": 34,
+          "complete_false_rate": 0.85,
+          "walk_incomplete_count": 34,
+          "walk_incomplete_rate": 0.85,
+          "seeds_capped_count": 0,
+          "seeds_capped_rate": 0.0,
+          "change_unattributed_count": 0,
+          "change_unattributed_rate": 0.0,
+          "walk_caveats_count": 6,
+          "walk_caveats_rate": 0.15
+        },
+        "rg": {
+          "cases": 40,
+          "tp": 51,
+          "fp": 297,
+          "fn": 10,
+          "micro_precision": 0.1466,
+          "micro_recall": 0.8361,
+          "micro_f1": 0.2494,
+          "macro_precision": 0.4311,
+          "macro_recall": 0.8438,
+          "macro_f1": 0.4874,
+          "median_wall_s": 0.0132
+        },
+        "lsp": {
+          "cases": 40,
+          "tp": 0,
+          "fp": 0,
+          "fn": 61,
+          "micro_precision": 0.0,
+          "micro_recall": 0.0,
+          "micro_f1": 0.0,
+          "macro_precision": 0.0,
+          "macro_recall": 0.0,
+          "macro_f1": 0.0,
+          "median_wall_s": 0.3043,
+          "lsp_ok_count": 0,
+          "lsp_ok_rate": 0.0
+        }
+      },
+      "zap": {
+        "devmap_impact": {
+          "cases": 33,
+          "tp": 31,
+          "fp": 102,
+          "fn": 25,
+          "micro_precision": 0.2331,
+          "micro_recall": 0.5536,
+          "micro_f1": 0.328,
+          "macro_precision": 0.4732,
+          "macro_recall": 0.6662,
+          "macro_f1": 0.4754,
+          "median_wall_s": 0.0939,
+          "walk_incomplete_count": 23,
+          "walk_incomplete_rate": 0.697,
+          "unavailable_count": 0,
+          "unavailable_rate": 0.0,
+          "truncated_count": 1
+        },
+        "devmap_impact_legacy": {
+          "cases": 33,
+          "tp": 31,
+          "fp": 102,
+          "fn": 25,
+          "micro_precision": 0.2331,
+          "micro_recall": 0.5536,
+          "micro_f1": 0.328,
+          "macro_precision": 0.4732,
+          "macro_recall": 0.6662,
+          "macro_f1": 0.4754,
+          "median_wall_s": 0.1163,
+          "walk_incomplete_count": 23,
+          "walk_incomplete_rate": 0.697,
+          "unavailable_count": 0,
+          "unavailable_rate": 0.0,
+          "truncated_count": 1
+        },
+        "devmap_impact_with_namesakes": {
+          "cases": 33,
+          "tp": 43,
+          "fp": 124,
+          "fn": 13,
+          "micro_precision": 0.2575,
+          "micro_recall": 0.7679,
+          "micro_f1": 0.3857,
+          "macro_precision": 0.4917,
+          "macro_recall": 0.7949,
+          "macro_f1": 0.5438,
+          "median_wall_s": 0.0939
+        },
+        "devmap_blast": {
+          "cases": 33,
+          "tp": 25,
+          "fp": 363,
+          "fn": 31,
+          "micro_precision": 0.0644,
+          "micro_recall": 0.4464,
+          "micro_f1": 0.1126,
+          "macro_precision": 0.1603,
+          "macro_recall": 0.4914,
+          "macro_f1": 0.1847,
+          "median_wall_s": 0.1632,
+          "complete_false_count": 30,
+          "complete_false_rate": 0.9091,
+          "walk_incomplete_count": 26,
+          "walk_incomplete_rate": 0.7879,
+          "seeds_capped_count": 0,
+          "seeds_capped_rate": 0.0,
+          "change_unattributed_count": 12,
+          "change_unattributed_rate": 0.3636,
+          "walk_caveats_count": 11,
+          "walk_caveats_rate": 0.3333
+        },
+        "devmap_blast_at": {
+          "cases": 33,
+          "tp": 35,
+          "fp": 164,
+          "fn": 21,
+          "micro_precision": 0.1759,
+          "micro_recall": 0.625,
+          "micro_f1": 0.2745,
+          "macro_precision": 0.3957,
+          "macro_recall": 0.7278,
+          "macro_f1": 0.4285,
+          "median_wall_s": 0.1279,
+          "complete_false_count": 22,
+          "complete_false_rate": 0.6667,
+          "walk_incomplete_count": 22,
+          "walk_incomplete_rate": 0.6667,
+          "seeds_capped_count": 0,
+          "seeds_capped_rate": 0.0,
+          "change_unattributed_count": 0,
+          "change_unattributed_rate": 0.0,
+          "walk_caveats_count": 4,
+          "walk_caveats_rate": 0.1212
+        },
+        "rg": {
+          "cases": 33,
+          "tp": 53,
+          "fp": 95,
+          "fn": 3,
+          "micro_precision": 0.3581,
+          "micro_recall": 0.9464,
+          "micro_f1": 0.5196,
+          "macro_precision": 0.532,
+          "macro_recall": 0.9394,
+          "macro_f1": 0.6146,
+          "median_wall_s": 0.0171
+        },
+        "lsp": {
+          "cases": 33,
+          "tp": 20,
+          "fp": 20,
+          "fn": 36,
+          "micro_precision": 0.5,
+          "micro_recall": 0.3571,
+          "micro_f1": 0.4167,
+          "macro_precision": 0.4084,
+          "macro_recall": 0.4692,
+          "macro_f1": 0.3976,
+          "median_wall_s": 0.9121,
+          "lsp_ok_count": 26,
+          "lsp_ok_rate": 0.7879
+        }
+      },
+      "zod": {
+        "devmap_impact": {
+          "cases": 40,
+          "tp": 10,
+          "fp": 145,
+          "fn": 78,
+          "micro_precision": 0.0645,
+          "micro_recall": 0.1136,
+          "micro_f1": 0.0823,
+          "macro_precision": 0.0559,
+          "macro_recall": 0.15,
+          "macro_f1": 0.0636,
+          "median_wall_s": 0.0883,
+          "walk_incomplete_count": 34,
+          "walk_incomplete_rate": 0.85,
+          "unavailable_count": 0,
+          "unavailable_rate": 0.0,
+          "truncated_count": 5
+        },
+        "devmap_impact_legacy": {
+          "cases": 40,
+          "tp": 10,
+          "fp": 145,
+          "fn": 78,
+          "micro_precision": 0.0645,
+          "micro_recall": 0.1136,
+          "micro_f1": 0.0823,
+          "macro_precision": 0.0559,
+          "macro_recall": 0.15,
+          "macro_f1": 0.0636,
+          "median_wall_s": 0.1152,
+          "walk_incomplete_count": 34,
+          "walk_incomplete_rate": 0.85,
+          "unavailable_count": 0,
+          "unavailable_rate": 0.0,
+          "truncated_count": 5
+        },
+        "devmap_impact_with_namesakes": {
+          "cases": 40,
+          "tp": 17,
+          "fp": 191,
+          "fn": 71,
+          "micro_precision": 0.0817,
+          "micro_recall": 0.1932,
+          "micro_f1": 0.1149,
+          "macro_precision": 0.0971,
+          "macro_recall": 0.236,
+          "macro_f1": 0.116,
+          "median_wall_s": 0.0883
+        },
+        "devmap_blast": {
+          "cases": 40,
+          "tp": 25,
+          "fp": 85,
+          "fn": 63,
+          "micro_precision": 0.2273,
+          "micro_recall": 0.2841,
+          "micro_f1": 0.2525,
+          "macro_precision": 0.229,
+          "macro_recall": 0.3639,
+          "macro_f1": 0.2405,
+          "median_wall_s": 0.2089,
+          "complete_false_count": 40,
+          "complete_false_rate": 1.0,
+          "walk_incomplete_count": 39,
+          "walk_incomplete_rate": 0.975,
+          "seeds_capped_count": 1,
+          "seeds_capped_rate": 0.025,
+          "change_unattributed_count": 34,
+          "change_unattributed_rate": 0.85,
+          "walk_caveats_count": 1,
+          "walk_caveats_rate": 0.025
+        },
+        "devmap_blast_at": {
+          "cases": 40,
+          "tp": 7,
+          "fp": 11,
+          "fn": 81,
+          "micro_precision": 0.3889,
+          "micro_recall": 0.0795,
+          "micro_f1": 0.1321,
+          "macro_precision": 0.0875,
+          "macro_recall": 0.0875,
+          "macro_f1": 0.0833,
+          "median_wall_s": 0.1528,
+          "complete_false_count": 39,
+          "complete_false_rate": 0.975,
+          "walk_incomplete_count": 37,
+          "walk_incomplete_rate": 0.925,
+          "seeds_capped_count": 0,
+          "seeds_capped_rate": 0.0,
+          "change_unattributed_count": 2,
+          "change_unattributed_rate": 0.05,
+          "walk_caveats_count": 0,
+          "walk_caveats_rate": 0.0
+        },
+        "rg": {
+          "cases": 40,
+          "tp": 70,
+          "fp": 439,
+          "fn": 18,
+          "micro_precision": 0.1375,
+          "micro_recall": 0.7955,
+          "micro_f1": 0.2345,
+          "macro_precision": 0.4764,
+          "macro_recall": 0.8108,
+          "macro_f1": 0.524,
+          "median_wall_s": 0.0158
+        },
+        "lsp": {
+          "cases": 40,
+          "tp": 0,
+          "fp": 0,
+          "fn": 88,
+          "micro_precision": 0.0,
+          "micro_recall": 0.0,
+          "micro_f1": 0.0,
+          "macro_precision": 0.0,
+          "macro_recall": 0.0,
+          "macro_f1": 0.0,
+          "median_wall_s": 4.1883,
+          "lsp_ok_count": 40,
+          "lsp_ok_rate": 1.0
+        }
+      }
+    }
+  },
+  "regression_suspects": {
+    "cases": 55,
+    "overall": {
+      "devmap_suspects": {
+        "cases": 55,
+        "hit_at_1": 0.6909,
+        "hit_at_1_count": 38,
+        "hit_at_5": 0.7455,
+        "hit_at_5_count": 41,
+        "mrr": 0.7152,
+        "refusal_count": 9,
+        "refusal_rate": 0.1636,
+        "incomplete_count": 46,
+        "incomplete_rate": 0.8364,
+        "median_wall_s": 0.3348
+      },
+      "git_blame_recency": {
+        "cases": 55,
+        "hit_at_1": 0.4,
+        "hit_at_1_count": 22,
+        "hit_at_5": 0.8182,
+        "hit_at_5_count": 45,
+        "mrr": 0.5658,
+        "refusal_count": 0,
+        "refusal_rate": 0.0,
+        "incomplete_count": 0,
+        "incomplete_rate": 0.0,
+        "median_wall_s": 0.0309
+      }
+    },
+    "by_repo": {
+      "ripgrep": {
+        "devmap_suspects": {
+          "cases": 15,
+          "hit_at_1": 0.7333,
+          "hit_at_1_count": 11,
+          "hit_at_5": 0.7333,
+          "hit_at_5_count": 11,
+          "mrr": 0.7333,
+          "refusal_count": 4,
+          "refusal_rate": 0.2667,
+          "incomplete_count": 15,
+          "incomplete_rate": 1.0,
+          "median_wall_s": 0.4467
+        },
+        "git_blame_recency": {
+          "cases": 15,
+          "hit_at_1": 0.6667,
+          "hit_at_1_count": 10,
+          "hit_at_5": 0.8667,
+          "hit_at_5_count": 13,
+          "mrr": 0.7539,
+          "refusal_count": 0,
+          "refusal_rate": 0.0,
+          "incomplete_count": 0,
+          "incomplete_rate": 0.0,
+          "median_wall_s": 0.0464
+        }
+      },
+      "zap": {
+        "devmap_suspects": {
+          "cases": 20,
+          "hit_at_1": 0.6,
+          "hit_at_1_count": 12,
+          "hit_at_5": 0.7,
+          "hit_at_5_count": 14,
+          "mrr": 0.6417,
+          "refusal_count": 4,
+          "refusal_rate": 0.2,
+          "incomplete_count": 17,
+          "incomplete_rate": 0.85,
+          "median_wall_s": 0.2592
+        },
+        "git_blame_recency": {
+          "cases": 20,
+          "hit_at_1": 0.35,
+          "hit_at_1_count": 7,
+          "hit_at_5": 0.95,
+          "hit_at_5_count": 19,
+          "mrr": 0.5758,
+          "refusal_count": 0,
+          "refusal_rate": 0.0,
+          "incomplete_count": 0,
+          "incomplete_rate": 0.0,
+          "median_wall_s": 0.0218
+        }
+      },
+      "zod": {
+        "devmap_suspects": {
+          "cases": 20,
+          "hit_at_1": 0.75,
+          "hit_at_1_count": 15,
+          "hit_at_5": 0.8,
+          "hit_at_5_count": 16,
+          "mrr": 0.775,
+          "refusal_count": 1,
+          "refusal_rate": 0.05,
+          "incomplete_count": 14,
+          "incomplete_rate": 0.7,
+          "median_wall_s": 0.4148
+        },
+        "git_blame_recency": {
+          "cases": 20,
+          "hit_at_1": 0.25,
+          "hit_at_1_count": 5,
+          "hit_at_5": 0.65,
+          "hit_at_5_count": 13,
+          "mrr": 0.4147,
+          "refusal_count": 0,
+          "refusal_rate": 0.0,
+          "incomplete_count": 0,
+          "incomplete_rate": 0.0,
+          "median_wall_s": 0.0389
+        }
+      }
+    }
+  },
+  "verdicts": {
+    "blast_radius": {
+      "verdict": "REFUTED",
+      "thresholds": {
+        "min_recall": 0.8,
+        "max_incomplete_rate": 0.5
+      },
+      "reasons": [
+        "devmap impact micro recall 33.2% < 80% threshold",
+        "devmap impact walk_incomplete rate 85.8% > 50% threshold",
+        "devmap blast complete:false rate 97.4% > 50% threshold"
+      ]
+    },
+    "regression_suspects": {
+      "verdict": "REFUTED",
+      "criterion": "devmap_suspects.hit_at_5 > git_blame_recency.hit_at_5",
+      "reasons": [
+        "devmap suspects Hit@5 (74.6%) did not beat git blame recency Hit@5 (81.8%)"
+      ]
+    }
+  }
+}

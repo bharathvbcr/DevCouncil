@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"math"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -214,25 +215,88 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 				}
 			}
 			if blastErr == nil {
-				blast, blastErr = dm.Blast(gateCtx, mergeBaseSHA)
-				diffCheck, diffCheckErr = dm.DiffCheck(gateCtx, mergeBaseSHA)
-				breaking, breakingErr = dm.BreakingCheck(gateCtx, mergeBaseSHA, headSHA)
-				diag, diagErr = dm.Diagnostics(gateCtx, devmap.DiagnosticsOptions{
-					Paths: state.Changed,
-				})
-			}
-			if blastErr == nil {
-				previews = runPRGatePreviews(gateCtx, git, dm, mergeBaseSHA, rangeRes.ChangedFiles, blast)
-				shapeCheck, shapeCheckErr = dm.ShapeCheck(gateCtx, "")
-			}
-			if blastErr == nil && blast != nil && opts.AccessProvenance {
 				accessTimeout := prgate.DefaultAccessTimeout
 				if opts.Timeout > 0 && opts.Timeout < accessTimeout {
 					accessTimeout = opts.Timeout
 				}
-				accessSummary = prgate.CollectAccessProvenance(ctx, dmBin, opts.Root, blast.Seeds, prgate.AccessProvenanceOptions{
-					Timeout: accessTimeout,
+				perFileTimeout := prGatePreviewPerFileTimeout
+				if opts.Timeout > 0 && opts.Timeout < perFileTimeout {
+					perFileTimeout = opts.Timeout
+				}
+
+				bundle, bundleErr := dm.PRGateBundle(gateCtx, devmap.PRGateBundleOptions{
+					Since:               mergeBaseSHA,
+					Head:                headSHA,
+					DiagnosticPaths:     state.Changed,
+					ChangedFiles:        rangeRes.ChangedFiles,
+					AccessProvenance:    opts.AccessProvenance,
+					AccessMaxSeeds:      prgate.DefaultAccessMaxSeeds,
+					AccessTimeout:       accessTimeout,
+					PreviewTimeout:      perFileTimeout,
+					PreviewMaxFileBytes: prGatePreviewMaxFileBytes,
 				})
+				switch {
+				case bundleErr == nil:
+					blast, blastErr = bundle.Blast, bundle.BlastErr
+					diffCheck, diffCheckErr = bundle.DiffCheck, bundle.DiffCheckErr
+					breaking, breakingErr = bundle.BreakingCheck, bundle.BreakingCheckErr
+					diag, diagErr = bundle.Diagnostics, bundle.DiagnosticsErr
+					shapeCheck, shapeCheckErr = bundle.ShapeCheck, bundle.ShapeCheckErr
+					if len(bundle.Previews) > 0 {
+						previews = make([]prgate.PreviewCheckResult, len(bundle.Previews))
+						for i, item := range bundle.Previews {
+							rep := item.Report
+							if rep != nil {
+								normalizePRGatePreviewDirection(rep)
+							}
+							previews[i] = prgate.PreviewCheckResult{
+								Path:    item.Path,
+								Report:  rep,
+								Err:     item.Err,
+								Skipped: item.Skipped,
+							}
+						}
+					}
+					if opts.AccessProvenance && blastErr == nil && blast != nil {
+						if bundle.AccessProvenance != nil {
+							accessSummary = &prgate.AccessProvenanceSummary{
+								Probed:          bundle.AccessProvenance.Probed,
+								Available:       bundle.AccessProvenance.Available,
+								SeedsChecked:    bundle.AccessProvenance.SeedsChecked,
+								SeedsOmitted:    bundle.AccessProvenance.SeedsOmitted,
+								MutatingSeeds:   bundle.AccessProvenance.MutatingSeeds,
+								ReadOnlySeeds:   bundle.AccessProvenance.ReadOnlySeeds,
+								UnrecordedSites: bundle.AccessProvenance.UnrecordedSites,
+								TruncatedWalks:  bundle.AccessProvenance.TruncatedWalks,
+							}
+						} else if bundle.AccessProvenanceErr != nil {
+							accessSummary = &prgate.AccessProvenanceSummary{
+								Probed:    true,
+								Available: false,
+							}
+						}
+					}
+				case errors.Is(bundleErr, devmap.ErrPRGateBundleUnsupported):
+					blast, blastErr = dm.Blast(gateCtx, mergeBaseSHA)
+					diffCheck, diffCheckErr = dm.DiffCheck(gateCtx, mergeBaseSHA)
+					breaking, breakingErr = dm.BreakingCheck(gateCtx, mergeBaseSHA, headSHA)
+					diag, diagErr = dm.Diagnostics(gateCtx, devmap.DiagnosticsOptions{
+						Paths: state.Changed,
+					})
+					if blastErr == nil {
+						previews = runPRGatePreviews(gateCtx, git, dm, mergeBaseSHA, rangeRes.ChangedFiles, blast)
+						shapeCheck, shapeCheckErr = dm.ShapeCheck(gateCtx, "")
+					}
+					if blastErr == nil && blast != nil && opts.AccessProvenance {
+						accessSummary = prgate.CollectAccessProvenance(ctx, dmBin, opts.Root, blast.Seeds, prgate.AccessProvenanceOptions{
+							Timeout: accessTimeout,
+						})
+					}
+				default:
+					blastErr = fmt.Errorf("devmap prgate-bundle: %w", bundleErr)
+					diffCheckErr = blastErr
+					diagErr = blastErr
+				}
 			}
 		}
 	}
@@ -292,30 +356,34 @@ func runPRGateAction(args []string) int {
 	fs.SetOutput(os.Stderr)
 
 	var (
-		modeFlag         string
-		repoFlag         string
-		workspaceFlag    string
-		binDirFlag       string
-		dcredactFlag     string
-		coverageFlag     string
-		baseFlag         string
-		headFlag         string
-		buildIndexFlag   string
-		timeout          time.Duration
-		outDirFlag       string
-		postCommentFlag  string
-		postStatusFlag   string
-		uploadSARIFFlag  string
-		relayURL         string
-		relayAudience    string
-		repoVisibility   string
-		repoPrivate      string
-		githubRepository string
-		githubRepoIDFlag string
-		prHeadRepoIDFlag string
-		prNumberFlag     string
-		githubAPIBase    string
-		deferExitCode    bool
+		modeFlag               string
+		repoFlag               string
+		workspaceFlag          string
+		binDirFlag             string
+		dcredactFlag           string
+		coverageFlag           string
+		enforceCoverageFlag    string
+		minCoverageRatioFlag   string
+		strictUnattributedFlag string
+		fullSuiteVerifiedFlag  string
+		baseFlag               string
+		headFlag               string
+		buildIndexFlag         string
+		timeout                time.Duration
+		outDirFlag             string
+		postCommentFlag        string
+		postStatusFlag         string
+		uploadSARIFFlag        string
+		relayURL               string
+		relayAudience          string
+		repoVisibility         string
+		repoPrivate            string
+		githubRepository       string
+		githubRepoIDFlag       string
+		prHeadRepoIDFlag       string
+		prNumberFlag           string
+		githubAPIBase          string
+		deferExitCode          bool
 	)
 
 	fs.StringVar(&modeFlag, "mode", "enforce", "gate mode: enforce, advisory, or off")
@@ -324,6 +392,10 @@ func runPRGateAction(args []string) int {
 	fs.StringVar(&binDirFlag, "bin-dir", "", "directory outside workspace/repo containing devmap, dcverify, and optional dcredact")
 	fs.StringVar(&dcredactFlag, "dcredact", "", "optional dcredact binary path outside workspace/repo")
 	fs.StringVar(&coverageFlag, "coverage", "", "optional coverage profile path")
+	fs.StringVar(&enforceCoverageFlag, "enforce-coverage", "false", "require diff coverage measurement and block on uncovered added lines (true|false; never read from PR tree)")
+	fs.StringVar(&minCoverageRatioFlag, "min-coverage-ratio", "0.0", "minimum added-line coverage ratio in [0.0, 1.0] when enforce-coverage is true")
+	fs.StringVar(&strictUnattributedFlag, "strict-unattributed", "false", "promote outside_every_symbol blast notices to degraded checks (true|false; never read from PR tree)")
+	fs.StringVar(&fullSuiteVerifiedFlag, "full-suite-verified", "", "trusted CI 40-hex commit SHA verified by full test suite fallback (must match head SHA; never read from PR tree)")
 	fs.StringVar(&baseFlag, "base", "", "PR base commit SHA (40-hex)")
 	fs.StringVar(&headFlag, "head", "", "PR head commit SHA (40-hex)")
 	fs.StringVar(&buildIndexFlag, "build-index", "true", "whether to run devmap build before blast (true|false)")
@@ -369,6 +441,26 @@ func runPRGateAction(args []string) int {
 			emitWorkflowError("devcouncil pr-gate: head-sha must be a 40-char lowercase hex SHA")
 			return prgate.ExitUsage
 		}
+		if fullSuiteVerifiedFlag != "" && !gitrev.IsSHA40(fullSuiteVerifiedFlag) {
+			emitWorkflowError("devcouncil pr-gate: full-suite-verified must be a 40-char lowercase hex SHA")
+			return prgate.ExitUsage
+		}
+	}
+
+	enforceCoverage, err := parseStrictBool(enforceCoverageFlag)
+	if err != nil {
+		emitWorkflowError("devcouncil pr-gate: enforce-coverage must be true or false")
+		return prgate.ExitUsage
+	}
+	minCoverageRatio, err := parseCoverageRatio(minCoverageRatioFlag)
+	if err != nil {
+		emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: min-coverage-ratio must be a finite number in [0.0, 1.0] (got %q)", minCoverageRatioFlag))
+		return prgate.ExitUsage
+	}
+	strictUnattributed, err := parseStrictBool(strictUnattributedFlag)
+	if err != nil {
+		emitWorkflowError("devcouncil pr-gate: strict-unattributed must be true or false")
+		return prgate.ExitUsage
 	}
 
 	buildIndex, err := parseStrictBool(buildIndexFlag)
@@ -546,9 +638,13 @@ func runPRGateAction(args []string) int {
 		Timeout:      timeout,
 		// Same default as `pr-gate --access-provenance`: the advisory
 		// adapter never changes the exit code.
-		AccessProvenance: true,
+		AccessProvenance:     true,
+		StrictUnattributed:   strictUnattributed,
+		FullSuiteVerifiedSHA: fullSuiteVerifiedFlag,
 		// Same default as `pr-gate --check-collisions`.
-		CheckCollisions: true,
+		CheckCollisions:  true,
+		EnforceCoverage:  enforceCoverage,
+		MinCoverageRatio: minCoverageRatio,
 	})
 
 	outcome := rep.Outcome
@@ -862,6 +958,14 @@ func parseStrictBool(raw string) (bool, error) {
 	default:
 		return false, fmt.Errorf("invalid boolean %q", raw)
 	}
+}
+
+func parseCoverageRatio(raw string) (float64, error) {
+	v, err := strconv.ParseFloat(strings.TrimSpace(raw), 64)
+	if err != nil || math.IsNaN(v) || math.IsInf(v, 0) || v < 0.0 || v > 1.0 {
+		return 0, fmt.Errorf("invalid coverage ratio %q", raw)
+	}
+	return v, nil
 }
 
 func parsePositiveInt64(raw string) (int64, error) {

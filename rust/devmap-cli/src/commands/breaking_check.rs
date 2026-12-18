@@ -11,7 +11,7 @@ use dc_breaking_check::{
 
 use crate::cli::{default_root_hint, root_parser, Cli};
 use crate::commands::routes::repo_root_for;
-use crate::output::{emit_json, open_for_read};
+use crate::output::{emit_store_answer, open_for_read};
 
 #[derive(clap::Args)]
 #[group(id = "BreakingCheck")]
@@ -79,8 +79,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     }
 
     if cli.json {
-        let value = serde_json::to_value(&report)?;
-        emit_json(cli, &value)?;
+        emit_store_answer(cli, &store, serde_json::to_value(&report)?)?;
     } else {
         report_human(&report);
     }
@@ -93,7 +92,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             report.degraded.len(),
         );
         if cli.json {
-            // `emit_json` already wrote the structured `BreakingCheckReport`
+            // `emit_store_answer` already wrote the structured `BreakingCheckReport`
             // to stdout; write the gate failure synchronously to stderr and
             // exit 1 directly so `main` does not append a second JSON object
             // to stdout (and the async progress worker cannot be cut off by

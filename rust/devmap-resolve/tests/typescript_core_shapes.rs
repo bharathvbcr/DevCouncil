@@ -290,6 +290,7 @@ fn workspace(name: &str, dir: &str, entries: &[&str]) -> WorkspacePackage {
         name: name.to_string(),
         dir: dir.to_string(),
         entries: entries.iter().map(|e| e.to_string()).collect(),
+        ..WorkspacePackage::default()
     }
 }
 
@@ -336,4 +337,267 @@ fn a_workspace_package_resolves_to_its_source_entry_and_subpaths() {
         unresolved_class(&result, "apps/web/src/use.ts::f", "gone"),
         ["external"]
     );
+}
+
+#[test]
+fn workspace_subpath_exports_and_namespace_barrel_reexports_bind_factory_calls() {
+    let zod_pkg = devmap_extract::workspaces::parse_package_json(
+        r#"{
+            "name": "zod",
+            "exports": {
+                "./v4": {
+                    "types": "./v4/index.d.ts",
+                    "import": "./dist/v4/index.js"
+                },
+                "./v4/mini": {
+                    "import": "./dist/esm/v4/mini/index.js"
+                },
+                "./*": {
+                    "default": "./dist/*.js"
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let root_pkg =
+        devmap_extract::workspaces::parse_package_json(r#"{"workspaces": ["packages/*"]}"#)
+            .unwrap();
+    let linked = devmap_extract::workspaces::link_workspaces(&[
+        ("package.json".into(), root_pkg),
+        ("packages/zod/package.json".into(), zod_pkg),
+    ]);
+    let manifests = ProjectManifests {
+        ts_workspaces: linked.packages,
+        ..ProjectManifests::default()
+    };
+
+    let result = resolve_with(
+        &[
+            (
+                "packages/zod/src/v4/classic/schemas.ts",
+                "export function discriminatedUnion(key: string) { return key; }\n\
+                 export function literal(val: string) { return val; }\n\
+                 export const custom = (fn: unknown) => fn;\n",
+            ),
+            (
+                "packages/zod/src/v4/classic/index.ts",
+                "export * from './schemas.js';\n",
+            ),
+            (
+                "packages/zod/src/v4/index.ts",
+                "export * as z from './classic/index.js';\n\
+                 export * from './classic/index.js';\n",
+            ),
+            (
+                "packages/zod/src/v4/mini/schemas.ts",
+                "export function miniLiteral(val: string) { return val; }\n",
+            ),
+            (
+                "packages/zod/src/v4/mini/index.ts",
+                "import * as mini from './schemas.js';\n\
+                 export { mini };\n\
+                 export * from './schemas.js';\n",
+            ),
+            (
+                "packages/bench/use.ts",
+                "import * as zStar from 'zod/v4';\n\
+                 import { z } from 'zod/v4';\n\
+                 import { mini } from 'zod/v4/mini';\n\
+                 import { discriminatedUnion } from '../zod/src/v4/classic/schemas.js';\n\
+                 export function run() {\n\
+                   zStar.discriminatedUnion('kind');\n\
+                   z.discriminatedUnion('kind');\n\
+                   z.literal('ok');\n\
+                   z.custom(() => true);\n\
+                   mini.miniLiteral('m');\n\
+                   discriminatedUnion('direct');\n\
+                 }\n",
+            ),
+        ],
+        Some(manifests),
+    );
+
+    let found = calls(&result, "packages/bench/use.ts::run");
+    for expected in [
+        "packages/zod/src/v4/classic/schemas.ts::discriminatedUnion",
+        "packages/zod/src/v4/classic/schemas.ts::literal",
+        "packages/zod/src/v4/classic/schemas.ts::custom",
+        "packages/zod/src/v4/mini/schemas.ts::miniLiteral",
+    ] {
+        assert!(
+            found.contains(&(expected.to_string(), "ImportScoped".to_string())),
+            "{expected} not ImportScoped: {found:?}"
+        );
+    }
+    assert_eq!(
+        found
+            .iter()
+            .filter(|(t, _)| t == "packages/zod/src/v4/classic/schemas.ts::discriminatedUnion")
+            .count(),
+        3,
+        "zStar.discriminatedUnion, z.discriminatedUnion, and direct ESM .js import should all bind: {found:?}"
+    );
+    assert!(
+        result.unresolved.is_empty(),
+        "no call in run() should remain unresolved: {:?}",
+        result.unresolved
+    );
+}
+
+#[test]
+fn namespace_rooted_factory_chains_propagate_return_types_to_fluent_methods() {
+    let zod_pkg = devmap_extract::workspaces::parse_package_json(
+        r#"{
+            "name": "zod",
+            "exports": {
+                "./v4": { "import": "./dist/v4/index.js" }
+            }
+        }"#,
+    )
+    .unwrap();
+    let root_pkg =
+        devmap_extract::workspaces::parse_package_json(r#"{"workspaces": ["packages/*"]}"#)
+            .unwrap();
+    let linked = devmap_extract::workspaces::link_workspaces(&[
+        ("package.json".into(), root_pkg),
+        ("packages/zod/package.json".into(), zod_pkg),
+    ]);
+    let manifests = ProjectManifests {
+        ts_workspaces: linked.packages,
+        ..ProjectManifests::default()
+    };
+
+    let result = resolve_with(
+        &[
+            (
+                "packages/zod/src/v4/classic/schemas.ts",
+                "export class ZodString {\n\
+                   trim(): ZodString { return this; }\n\
+                   regex(re: RegExp): ZodString { return this; }\n\
+                   superRefine(fn: unknown): ZodString { return this; }\n\
+                 }\n\
+                 export class ZodObject {\n\
+                   partial(): ZodObject { return this; }\n\
+                   keyof(): ZodObject { return this; }\n\
+                 }\n\
+                 export function string(): ZodString { return new ZodString(); }\n\
+                 export const object = (): ZodObject => new ZodObject();\n",
+            ),
+            (
+                "packages/zod/src/v4/classic/index.ts",
+                "export * from './schemas.js';\n",
+            ),
+            (
+                "packages/zod/src/v4/index.ts",
+                "export * as z from './classic/index.js';\n",
+            ),
+            (
+                "packages/bench/fluent.ts",
+                "import { z } from 'zod/v4';\n\
+                 export function validate() {\n\
+                   z.string().regex(/^[a-z]+$/);\n\
+                   z.string().trim().regex(/^[0-9]+$/);\n\
+                   z.object().partial().keyof();\n\
+                   const schema = z.string();\n\
+                   schema.superRefine(() => {});\n\
+                 }\n",
+            ),
+        ],
+        Some(manifests),
+    );
+
+    let found = targets(&result, "packages/bench/fluent.ts::validate");
+    for expected in [
+        "packages/zod/src/v4/classic/schemas.ts::string",
+        "packages/zod/src/v4/classic/schemas.ts::object",
+        "packages/zod/src/v4/classic/schemas.ts::ZodString.regex",
+        "packages/zod/src/v4/classic/schemas.ts::ZodString.trim",
+        "packages/zod/src/v4/classic/schemas.ts::ZodString.superRefine",
+        "packages/zod/src/v4/classic/schemas.ts::ZodObject.partial",
+        "packages/zod/src/v4/classic/schemas.ts::ZodObject.keyof",
+    ] {
+        assert!(
+            found.contains(&expected.to_string()),
+            "{expected} not bound: {found:?}\nunresolved: {:?}",
+            result.unresolved
+        );
+    }
+    assert!(
+        result
+            .unresolved
+            .iter()
+            .filter(|row| row.source_symbol == "packages/bench/fluent.ts::validate")
+            .count()
+            == 0,
+        "expected zero unresolved calls in validate(): {:?}",
+        result.unresolved
+    );
+}
+
+#[test]
+fn typed_receiver_alloc_binds_and_ambiguous_untyped_receiver_abstains() {
+    let result = resolve(&[
+        (
+            "packages/zod/src/v4/core/memoizer.ts",
+            "export class Memoizer {\n\
+               alloc(size: number): number { return size; }\n\
+             }\n\
+             export class OtherPool {\n\
+               alloc(size: number): number { return size; }\n\
+             }\n",
+        ),
+        (
+            "packages/zod/src/v4/core/schemas.ts",
+            "import { Memoizer } from './memoizer.js';\n\
+             const memo = new Memoizer();\n\
+             export function boundCall() {\n\
+               return memo.alloc(16);\n\
+             }\n\
+             export function typedParam(m: Memoizer) {\n\
+               return m.alloc(32);\n\
+             }\n\
+             export function ambiguousCall(unknownReceiver: any) {\n\
+               return unknownReceiver.alloc(64);\n\
+             }\n",
+        ),
+    ]);
+
+    assert_eq!(
+        targets(&result, "packages/zod/src/v4/core/schemas.ts::boundCall"),
+        ["packages/zod/src/v4/core/memoizer.ts::Memoizer.alloc"]
+    );
+    assert_eq!(
+        targets(&result, "packages/zod/src/v4/core/schemas.ts::typedParam"),
+        ["packages/zod/src/v4/core/memoizer.ts::Memoizer.alloc"]
+    );
+    assert!(
+        targets(
+            &result,
+            "packages/zod/src/v4/core/schemas.ts::ambiguousCall"
+        )
+        .is_empty(),
+        "untyped receiver with two alloc methods must abstain"
+    );
+    assert!(
+        !unresolved_class(
+            &result,
+            "packages/zod/src/v4/core/schemas.ts::ambiguousCall",
+            "alloc"
+        )
+        .is_empty(),
+        "ambiguous receiver call must stay in unresolved ledger"
+    );
+}
+
+#[test]
+fn circular_namespace_reexports_terminate_safely_without_binding() {
+    let result = resolve(&[
+        ("a.ts", "export { z } from './b.js';\n"),
+        ("b.ts", "export { z } from './a.js';\n"),
+        (
+            "use.ts",
+            "import { z } from './a.js';\nexport function run() { return z.foo(); }\n",
+        ),
+    ]);
+    assert!(targets(&result, "use.ts::run").is_empty());
 }
