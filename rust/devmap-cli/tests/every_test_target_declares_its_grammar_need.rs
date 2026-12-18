@@ -112,6 +112,11 @@ const FEATURE_OFF_SAFE: &[(&str, &[&str])] = &[
         "devmap-analyze",
         &[
             "adversarial_analyze",
+            // Synthetic Extraction/ResolvedEdge/CloneCandidate fixtures only;
+            // no tree-sitter grammar. Verified with `cargo check -p devmap-analyze
+            // --no-default-features --all-targets` and `cargo test -p devmap-analyze
+            // --no-default-features --test partitioned_scc_and_streaming_clones`.
+            "partitioned_scc_and_streaming_clones",
             "pdg_bounds",
             "transitive_oracle",
             "traversal_allocation",
