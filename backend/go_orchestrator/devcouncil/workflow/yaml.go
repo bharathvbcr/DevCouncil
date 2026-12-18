@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -15,11 +14,6 @@ func ParseWorkflow(path string) (*WorkflowDefinition, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return nil, fmt.Errorf("failed to read workflow file %s: %w", path, err)
-	}
-
-	sourcePath := path
-	if absPath, absErr := filepath.Abs(path); absErr == nil {
-		sourcePath = absPath
 	}
 
 	content := strings.TrimSpace(string(data))
@@ -39,11 +33,44 @@ func ParseWorkflow(path string) (*WorkflowDefinition, error) {
 		}
 	}
 
-	def.SourcePath = sourcePath
 	if err := ValidateWorkflow(def); err != nil {
 		return nil, err
 	}
+
 	return def, nil
+}
+
+// ValidateWorkflow checks that a workflow definition has valid steps and only
+// uses implemented step types. Unimplemented or unknown step types are rejected.
+func ValidateWorkflow(def *WorkflowDefinition) error {
+	if def == nil {
+		return fmt.Errorf("workflow definition is nil")
+	}
+	if len(def.Steps) == 0 {
+		return fmt.Errorf("workflow has no steps")
+	}
+
+	seen := make(map[string]struct{}, len(def.Steps))
+	for i, step := range def.Steps {
+		if strings.TrimSpace(step.ID) == "" {
+			return fmt.Errorf("step at index %d has an empty id", i)
+		}
+		if _, dup := seen[step.ID]; dup {
+			return fmt.Errorf("duplicate step id %q", step.ID)
+		}
+		seen[step.ID] = struct{}{}
+
+		switch step.Type {
+		case StepTypeCommand, StepTypeGate, StepTypeIf, StepTypeSwitch:
+			// Supported runtime step types.
+		case StepTypePrompt, StepTypeSlot, StepTypeWhile, StepTypeFanOut:
+			return fmt.Errorf("step %q uses unimplemented step type %q", step.ID, step.Type)
+		default:
+			return fmt.Errorf("step %q has unknown step type %q", step.ID, step.Type)
+		}
+	}
+
+	return nil
 }
 
 func parseSimpleYAML(content string) (*WorkflowDefinition, error) {

@@ -33,6 +33,7 @@ pub mod freshness;
 pub mod guides;
 pub mod honesty;
 pub mod host;
+pub mod hybrid;
 pub mod hygiene;
 pub mod inventory;
 pub mod lean_tcb;
@@ -101,11 +102,12 @@ pub use code_graph::{
     CODE_GRAPH_SCHEMA_VERSION, CODE_GRAPH_TOP_LEVEL_KEYS, EDGE_KIND_LABELS,
 };
 pub use context_pack::{
-    is_context_pack_enabled, parse_exp_flag, ContextPackOmissions, ContextPackOptions,
-    ContextPackReport, FocalSymbol, NeighborSkeleton, CONTEXT_PACK_DEFAULT_BUDGET,
-    CONTEXT_PACK_DEFAULT_FOCAL_COUNT, CONTEXT_PACK_DEFAULT_HOPS, CONTEXT_PACK_DEFAULT_MAX_NODES,
-    CONTEXT_PACK_DEFAULT_MIN_CONFIDENCE, CONTEXT_PACK_MAX_FOCAL_COUNT, CONTEXT_PACK_MAX_HOPS,
-    CONTEXT_PACK_MAX_NODES, EXP_CONTEXT_PACK_ENV,
+    body_fts_path_for_store, is_context_pack_enabled, parse_exp_flag, BodyFtsBuildStats,
+    ContextPackOmissions, ContextPackOptions, ContextPackReport, FocalSymbol, NeighborSkeleton,
+    CONTEXT_PACK_DEFAULT_BUDGET, CONTEXT_PACK_DEFAULT_FOCAL_COUNT, CONTEXT_PACK_DEFAULT_HOPS,
+    CONTEXT_PACK_DEFAULT_MAX_NODES, CONTEXT_PACK_DEFAULT_MIN_CONFIDENCE,
+    CONTEXT_PACK_MAX_FOCAL_COUNT, CONTEXT_PACK_MAX_HOPS, CONTEXT_PACK_MAX_NODES,
+    EXP_CONTEXT_PACK_ENV,
 };
 pub use devmap_analyze::SubsystemGranularity;
 pub use diff_check::{
@@ -141,6 +143,12 @@ pub use federate::{
     DEFAULT_FEDERATE_LIMIT, MAX_FEDERATE_LIMIT, MAX_REEXPORT_HOPS,
 };
 pub use honesty::{HonestyCategory, HonestyCaveat, HonestySeverity, HonestySummary};
+pub use hybrid::{
+    fuse_calibrated, lexical_stale_caveat, lexical_unavailable_caveat, FusionConfig, ScoredPath,
+    CALIBRATED_FUSION_K, CALIBRATED_MAX_SYMMETRIC_DEPTH, CALIBRATED_MIN_SYMMETRIC_DEPTH,
+    CALIBRATED_OVERLAP_SCALE, CALIBRATED_PRIMARY_WEIGHT, CALIBRATED_SCORE_ALPHA,
+    CALIBRATED_SECONDARY_WEIGHT, HYBRID_CANDIDATE_DEPTH,
+};
 pub use lean_tcb::{
     analyze_lean_tcb, audit_lean_tcb_tree, audit_lean_tcb_tree_with_mode, LeanKernelMode,
     LeanTcbDeclaration, LeanTcbFileAudit, LeanTcbFileDeclaration, LeanTcbFileHole, LeanTcbHole,

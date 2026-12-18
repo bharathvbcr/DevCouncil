@@ -110,7 +110,7 @@ func runWorkflowRun(args []string) int {
 		return 1
 	}
 
-	state, err := workflow.StartWorkflowWithPath(root, resolvedDefPath, def, vars, featureID)
+	state, err := workflow.StartWorkflow(root, def, vars, featureID)
 	if err != nil {
 		console.Errorf("workflow execution failed: %v\n", err)
 		if state != nil {

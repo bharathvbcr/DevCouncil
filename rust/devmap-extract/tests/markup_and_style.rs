@@ -471,13 +471,6 @@ fn a_pattern_recovered_page_names_call_sites_without_call_edges() {
             .collect::<Vec<_>>()
     );
     assert_eq!(call_sites(&html), ["kept"]);
-    let durable = html.for_durable_store();
-    assert_eq!(
-        call_sites(&durable),
-        ["kept"],
-        "the Call reference is the only copy of the site, so the durable \
-         payload has to keep it"
-    );
 
     let css = extract_file("site.css", ".a { background: url(\"x.png\"); }\n");
     assert!(css.calls.is_empty(), "{:?}", css.calls);
@@ -485,6 +478,13 @@ fn a_pattern_recovered_page_names_call_sites_without_call_edges() {
         call_sites(&css).contains(&"url"),
         "url() is a call-shaped site: {:?}",
         call_sites(&css)
+    );
+    let durable_css = css.for_durable_store();
+    assert!(
+        call_sites(&durable_css).contains(&"url"),
+        "for a call-blind Fallback language like css, the Call reference is \
+         the only copy of the site, so the durable payload has to keep it: {:?}",
+        call_sites(&durable_css)
     );
 
     let quiet = extract_file(

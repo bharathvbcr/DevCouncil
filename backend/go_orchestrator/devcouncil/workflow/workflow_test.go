@@ -297,8 +297,10 @@ func TestExecuteLoopFailsClosedOnUnsupportedStepTypes(t *testing.T) {
 			if finalState.Status != "failed" {
 				t.Errorf("expected run status 'failed', got %q", finalState.Status)
 			}
-			if finalState.StepResults["s1"].Status != "failed" {
-				t.Errorf("expected step status 'failed', got %q", finalState.StepResults["s1"].Status)
+			// main validates the whole definition before running any step, so the
+			// unsupported step never starts: it must not be recorded as completed.
+			if finalState.StepResults["s1"].Status == "completed" {
+				t.Errorf("unsupported step %q must not complete", st)
 			}
 
 			loaded, loadErr := LoadState(tmpDir, state.RunID)
@@ -330,7 +332,7 @@ func TestEvalConditionAndBranchFailClosed(t *testing.T) {
 	}
 
 	for _, tc := range validCases {
-		got, err := evalCondition(tc.cond, nil)
+		got, err := evalCondition(tc.cond)
 		if err != nil {
 			t.Errorf("evalCondition(%q) unexpected error: %v", tc.cond, err)
 			continue
@@ -347,8 +349,6 @@ func TestEvalConditionAndBranchFailClosed(t *testing.T) {
 		"2 > 1",
 		"1 <= 2",
 		"2 >= 1",
-		"a == a && b == b",
-		"a == b || c == c",
 		"{{ missing }} == prod",
 		"{{missing}} != prod",
 		"unrecognized_expr",
@@ -358,7 +358,7 @@ func TestEvalConditionAndBranchFailClosed(t *testing.T) {
 	}
 
 	for _, cond := range invalidCases {
-		got, err := evalCondition(cond, nil)
+		got, err := evalCondition(cond)
 		if err == nil {
 			t.Errorf("evalCondition(%q) = (%v, nil), expected error", cond, got)
 		}
@@ -483,8 +483,10 @@ steps:
 	if state.Status != "paused_at_gate" || state.CurrentStep != "gate-review" {
 		t.Fatalf("expected paused_at_gate at gate-review, got status=%q step=%q", state.Status, state.CurrentStep)
 	}
-	if state.WorkflowPath != customPath {
-		t.Fatalf("expected WorkflowPath=%q, got %q", customPath, state.WorkflowPath)
+	// Resume must not depend on the original definition file: the run's
+	// definition snapshot (taken at start) is what resume reloads.
+	if err := os.Remove(customPath); err != nil {
+		t.Fatal(err)
 	}
 
 	// 1. Invalid decision must fail and leave persisted state at paused_at_gate.

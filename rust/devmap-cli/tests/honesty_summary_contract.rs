@@ -452,3 +452,125 @@ fn federate_impact_cli_emits_typed_honesty_complete_and_all_repos_examined() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn ask_and_ask_evidence_degrade_cleanly_when_lexical_index_is_missing() {
+    let root = temp_repo("ask-lexical-fallback");
+    std::fs::write(
+        root.join("auth.py"),
+        "def verify_token(token):\n    return token == 'ok'\n",
+    )
+    .unwrap();
+
+    let db = root.join("index.sqlite");
+    let (_, stderr, ok) = run(
+        &root,
+        &[
+            arg("--db"),
+            db.clone().into_os_string(),
+            arg("build"),
+            root.clone().into_os_string(),
+        ],
+    );
+    assert!(ok, "build failed: {stderr}");
+
+    // Plain `devmap ask` without `lexical.bin` exits 0, returns symbol hits,
+    // emits `note:` (not `warning:`) in text mode, and records the lexical.bin
+    // honesty caveat in JSON mode.
+    let (stdout, stderr, ok) = run(
+        &root,
+        &[
+            arg("--db"),
+            db.clone().into_os_string(),
+            arg("ask"),
+            arg("verify_token"),
+        ],
+    );
+    assert!(ok, "ask failed: {stderr}");
+    assert!(stdout.contains("verify_token"), "{stdout}");
+    assert!(
+        stdout.contains("note:") && stdout.contains("lexical.bin"),
+        "expected note caveat naming lexical.bin in clean ask output:\n{stdout}"
+    );
+    assert!(
+        !stdout.contains("warning:"),
+        "missing optional lexical.bin must not emit warning on clean repo:\n{stdout}"
+    );
+
+    let ask_json = json(
+        &root,
+        &[
+            arg("--json"),
+            arg("--db"),
+            db.clone().into_os_string(),
+            arg("ask"),
+            arg("verify_token"),
+        ],
+    );
+    assert!(
+        ask_json["items"]
+            .as_array()
+            .is_some_and(|items| !items.is_empty()),
+        "expected non-empty ask items: {ask_json}"
+    );
+    assert!(
+        ask_json["walk_incomplete"]
+            .as_str()
+            .is_some_and(|s| s.contains("lexical.bin")),
+        "expected lexical.bin caveat in walk_incomplete: {ask_json}"
+    );
+    assert!(
+        ask_json["honesty"]["caveats"].as_array().is_some_and(|cs| {
+            cs.iter().any(|c| {
+                c["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("lexical.bin"))
+            })
+        }),
+        "expected lexical.bin caveat in honesty.caveats: {ask_json}"
+    );
+
+    // `devmap ask --evidence` also exits 0 with the same graceful degradation.
+    let (ev_stdout, ev_stderr, ev_ok) = run(
+        &root,
+        &[
+            arg("--db"),
+            db.clone().into_os_string(),
+            arg("ask"),
+            arg("--evidence"),
+            arg("verify_token"),
+        ],
+    );
+    assert!(ev_ok, "ask --evidence failed: {ev_stderr}");
+    assert!(ev_stdout.contains("auth.py"), "{ev_stdout}");
+    assert!(
+        ev_stdout.contains("note:") && ev_stdout.contains("lexical.bin"),
+        "expected note caveat naming lexical.bin in ask --evidence output:\n{ev_stdout}"
+    );
+
+    let ev_json = json(
+        &root,
+        &[
+            arg("--json"),
+            arg("--db"),
+            db.clone().into_os_string(),
+            arg("ask"),
+            arg("--evidence"),
+            arg("verify_token"),
+        ],
+    );
+    assert!(
+        ev_json["files"]
+            .as_array()
+            .is_some_and(|files| !files.is_empty()),
+        "expected non-empty evidence files: {ev_json}"
+    );
+    assert!(
+        ev_json["walk_incomplete"]
+            .as_str()
+            .is_some_and(|s| s.contains("lexical.bin")),
+        "expected lexical.bin caveat in evidence walk_incomplete: {ev_json}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
