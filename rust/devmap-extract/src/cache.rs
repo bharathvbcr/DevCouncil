@@ -1241,7 +1241,14 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `uninferred_receiver`.
 /// (Pull request #672 stamped 138 on its branch; main took 138-141, so the
 /// merged payload takes 142.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "142";
+/// v143 adds `Extraction::structural_shapes` (JS/TS/TSX/Svelte factory return
+/// shapes, local initializers, TypeScript structural object type aliases,
+/// `createContext<T>`, and JSX `<Context.Provider value={...}>`) and populates
+/// `LocalBinding::initializer` for JS/TS destructured call locals
+/// (`makeStore().store`). A v142 payload omits those shapes and initializers.
+/// (Pull request #634 stamped 139 on its branch and 142 after merging main;
+/// #672 took 142 first, so the merge takes 143.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "143";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

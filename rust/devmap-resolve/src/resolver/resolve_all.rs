@@ -183,7 +183,14 @@ use super::*;
 /// v142's loop, iterator-closure and Rayon `par_iter*` element links) resolves
 /// through `rust_collection_element_type`, so stored Rust edges and unresolved
 /// classes are stale. (Pull request #672 did not bump; its merge takes 31.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "31";
+/// 32: JS/TS/TSX/Svelte structural object-type table (`structural_types`,
+/// extraction v143) resolves multi-hop factory return shapes, destructured
+/// factory locals, and single-provider structural `type` aliases (including
+/// React `createContext<T>` + `<Context.Provider value={...}>`), so stored
+/// JS/TS/TSX/Svelte edges and unresolved classes are stale. (Pull request #634
+/// stamped 28 on its branch and 31 after merging main; #672 took 31 first, so
+/// the merge takes 32.)
+pub const RESOLUTION_REUSE_EPOCH: &str = "32";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -1557,24 +1564,62 @@ impl Resolver {
                                     &call.callee_name,
                                     use_at,
                                 ) {
+                                    jsobjects::ObjectMember::Absent => {
+                                        match self.structural_member_target(
+                                            &ext.file_path,
+                                            call.caller_symbol.as_deref(),
+                                            recv,
+                                            None,
+                                            None,
+                                            chained_call,
+                                            &call.callee_name,
+                                            false,
+                                        ) {
+                                            jsobjects::ObjectMember::Absent => self
+                                                .factory_member_target(
+                                                    &ext.file_path,
+                                                    call.caller_symbol.as_deref(),
+                                                    recv,
+                                                    None,
+                                                    chained_call,
+                                                    &call.callee_name,
+                                                ),
+                                            decided => decided,
+                                        }
+                                    }
+                                    decided => decided,
+                                }
+                            } else if exact_binding.is_some() {
+                                match self.structural_member_target(
+                                    &ext.file_path,
+                                    call.caller_symbol.as_deref(),
+                                    recv,
+                                    first_binding,
+                                    exact_binding,
+                                    false,
+                                    &call.callee_name,
+                                    false,
+                                ) {
                                     jsobjects::ObjectMember::Absent => self.factory_member_target(
                                         &ext.file_path,
                                         call.caller_symbol.as_deref(),
                                         recv,
-                                        None,
-                                        chained_call,
+                                        exact_binding,
+                                        false,
                                         &call.callee_name,
                                     ),
                                     decided => decided,
                                 }
-                            } else if exact_binding.is_some() {
-                                self.factory_member_target(
+                            } else if first_binding.is_some() {
+                                self.structural_member_target(
                                     &ext.file_path,
                                     call.caller_symbol.as_deref(),
                                     recv,
-                                    exact_binding,
+                                    first_binding,
+                                    None,
                                     false,
                                     &call.callee_name,
+                                    false,
                                 )
                             } else {
                                 jsobjects::ObjectMember::Absent
