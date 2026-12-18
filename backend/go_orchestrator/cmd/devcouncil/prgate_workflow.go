@@ -215,25 +215,88 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 				}
 			}
 			if blastErr == nil {
-				blast, blastErr = dm.Blast(gateCtx, mergeBaseSHA)
-				diffCheck, diffCheckErr = dm.DiffCheck(gateCtx, mergeBaseSHA)
-				breaking, breakingErr = dm.BreakingCheck(gateCtx, mergeBaseSHA, headSHA)
-				diag, diagErr = dm.Diagnostics(gateCtx, devmap.DiagnosticsOptions{
-					Paths: state.Changed,
-				})
-			}
-			if blastErr == nil {
-				previews = runPRGatePreviews(gateCtx, git, dm, mergeBaseSHA, rangeRes.ChangedFiles, blast)
-				shapeCheck, shapeCheckErr = dm.ShapeCheck(gateCtx, "")
-			}
-			if blastErr == nil && blast != nil && opts.AccessProvenance {
 				accessTimeout := prgate.DefaultAccessTimeout
 				if opts.Timeout > 0 && opts.Timeout < accessTimeout {
 					accessTimeout = opts.Timeout
 				}
-				accessSummary = prgate.CollectAccessProvenance(ctx, dmBin, opts.Root, blast.Seeds, prgate.AccessProvenanceOptions{
-					Timeout: accessTimeout,
+				perFileTimeout := prGatePreviewPerFileTimeout
+				if opts.Timeout > 0 && opts.Timeout < perFileTimeout {
+					perFileTimeout = opts.Timeout
+				}
+
+				bundle, bundleErr := dm.PRGateBundle(gateCtx, devmap.PRGateBundleOptions{
+					Since:               mergeBaseSHA,
+					Head:                headSHA,
+					DiagnosticPaths:     state.Changed,
+					ChangedFiles:        rangeRes.ChangedFiles,
+					AccessProvenance:    opts.AccessProvenance,
+					AccessMaxSeeds:      prgate.DefaultAccessMaxSeeds,
+					AccessTimeout:       accessTimeout,
+					PreviewTimeout:      perFileTimeout,
+					PreviewMaxFileBytes: prGatePreviewMaxFileBytes,
 				})
+				switch {
+				case bundleErr == nil:
+					blast, blastErr = bundle.Blast, bundle.BlastErr
+					diffCheck, diffCheckErr = bundle.DiffCheck, bundle.DiffCheckErr
+					breaking, breakingErr = bundle.BreakingCheck, bundle.BreakingCheckErr
+					diag, diagErr = bundle.Diagnostics, bundle.DiagnosticsErr
+					shapeCheck, shapeCheckErr = bundle.ShapeCheck, bundle.ShapeCheckErr
+					if len(bundle.Previews) > 0 {
+						previews = make([]prgate.PreviewCheckResult, len(bundle.Previews))
+						for i, item := range bundle.Previews {
+							rep := item.Report
+							if rep != nil {
+								normalizePRGatePreviewDirection(rep)
+							}
+							previews[i] = prgate.PreviewCheckResult{
+								Path:    item.Path,
+								Report:  rep,
+								Err:     item.Err,
+								Skipped: item.Skipped,
+							}
+						}
+					}
+					if opts.AccessProvenance && blastErr == nil && blast != nil {
+						if bundle.AccessProvenance != nil {
+							accessSummary = &prgate.AccessProvenanceSummary{
+								Probed:          bundle.AccessProvenance.Probed,
+								Available:       bundle.AccessProvenance.Available,
+								SeedsChecked:    bundle.AccessProvenance.SeedsChecked,
+								SeedsOmitted:    bundle.AccessProvenance.SeedsOmitted,
+								MutatingSeeds:   bundle.AccessProvenance.MutatingSeeds,
+								ReadOnlySeeds:   bundle.AccessProvenance.ReadOnlySeeds,
+								UnrecordedSites: bundle.AccessProvenance.UnrecordedSites,
+								TruncatedWalks:  bundle.AccessProvenance.TruncatedWalks,
+							}
+						} else if bundle.AccessProvenanceErr != nil {
+							accessSummary = &prgate.AccessProvenanceSummary{
+								Probed:    true,
+								Available: false,
+							}
+						}
+					}
+				case errors.Is(bundleErr, devmap.ErrPRGateBundleUnsupported):
+					blast, blastErr = dm.Blast(gateCtx, mergeBaseSHA)
+					diffCheck, diffCheckErr = dm.DiffCheck(gateCtx, mergeBaseSHA)
+					breaking, breakingErr = dm.BreakingCheck(gateCtx, mergeBaseSHA, headSHA)
+					diag, diagErr = dm.Diagnostics(gateCtx, devmap.DiagnosticsOptions{
+						Paths: state.Changed,
+					})
+					if blastErr == nil {
+						previews = runPRGatePreviews(gateCtx, git, dm, mergeBaseSHA, rangeRes.ChangedFiles, blast)
+						shapeCheck, shapeCheckErr = dm.ShapeCheck(gateCtx, "")
+					}
+					if blastErr == nil && blast != nil && opts.AccessProvenance {
+						accessSummary = prgate.CollectAccessProvenance(ctx, dmBin, opts.Root, blast.Seeds, prgate.AccessProvenanceOptions{
+							Timeout: accessTimeout,
+						})
+					}
+				default:
+					blastErr = fmt.Errorf("devmap prgate-bundle: %w", bundleErr)
+					diffCheckErr = blastErr
+					diagErr = blastErr
+				}
 			}
 		}
 	}

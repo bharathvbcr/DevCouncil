@@ -66,6 +66,9 @@ tracing-subscriber.workspace = true
 libc.workspace = true
 sha2.workspace = true
 getrandom = "0.4.3"
+# Reuses the exact zstd version already pinned in devmap-store and Cargo.lock
+# for streaming DMC2 cache archives (zero new crates in Cargo.lock).
+zstd = { version = "=0.14.3", default-features = false }
 
 [dev-dependencies]
 # Retention tests assert that pruned generations leave no rows in any

@@ -374,7 +374,13 @@ fn cmd_context_pack(args: &Args) -> Result<(), String> {
 }
 
 fn cmd_fuse(args: &Args) -> Result<(), String> {
-    let k = args.num("k", 60.0f64)?;
+    let mode = args.opt("mode").unwrap_or("calibrated");
+    let default_k = if mode == "rrf" {
+        60.0f64
+    } else {
+        metrics::CALIBRATED_FUSION_K
+    };
+    let k = args.num("k", default_k)?;
     if args.positional.len() < 2 {
         return Err("fuse needs at least two run files".into());
     }
@@ -411,7 +417,16 @@ fn cmd_fuse(args: &Args) -> Result<(), String> {
             })
             .collect::<Result<Vec<_>, _>>()?;
         let refs: Vec<&[String]> = lists.iter().map(Vec::as_slice).collect();
-        rows.push((id.clone(), metrics::rrf(&refs, k)));
+        let fused = match mode {
+            "rrf" => metrics::rrf(&refs, k),
+            "calibrated" => metrics::calibrated_rrf(&refs, k),
+            other => {
+                return Err(format!(
+                    "unknown --mode {other:?} (expected 'calibrated' or 'rrf')"
+                ));
+            }
+        };
+        rows.push((id.clone(), fused));
     }
     runs::write_run(Path::new(args.one("out")?), &rows)
 }

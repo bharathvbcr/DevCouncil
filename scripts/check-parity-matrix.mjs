@@ -1,13 +1,13 @@
 #!/usr/bin/env node
 /**
- * Parity matrix validator and deterministic Markdown renderer.
+ * DevMap parity matrix validator and deterministic Markdown renderer.
  *
- * Single source of truth: docs/parity-matrix.json
- * Rendered output:        docs/parity-matrix.md
+ * Single source of truth: docs/parity/devmap.json
+ * Rendered output:        docs/parity/devmap.md
  *
  * Modes:
- *   node scripts/check-parity-matrix.mjs          # validate JSON and write docs/parity-matrix.md
- *   node scripts/check-parity-matrix.mjs --check  # validate JSON and fail if docs/parity-matrix.md drifted
+ *   node scripts/check-parity-matrix.mjs          # validate JSON and write docs/parity/devmap.md
+ *   node scripts/check-parity-matrix.mjs --check  # validate JSON and fail if docs/parity/devmap.md drifted
  */
 
 import fs from "node:fs";
@@ -18,12 +18,13 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 export const REPO_ROOT = path.resolve(__dirname, "..");
-export const DATA_PATH = path.join(REPO_ROOT, "docs", "parity-matrix.json");
-export const MARKDOWN_PATH = path.join(REPO_ROOT, "docs", "parity-matrix.md");
+export const DATA_PATH = path.join(REPO_ROOT, "docs", "parity", "devmap.json");
+export const MARKDOWN_PATH = path.join(REPO_ROOT, "docs", "parity", "devmap.md");
+
+export const SCHEMA_VERSION = 2;
 
 export const REQUIRED_INTERNAL_TOOLS = [
-  "devcouncil",
-  "manvi",
+  "devmap",
 ];
 
 export const REQUIRED_COMPETITORS = [
@@ -32,24 +33,16 @@ export const REQUIRED_COMPETITORS = [
   "semgrep",
   "aider-repo-map",
   "serena",
-  "greptile",
-  "coderabbit",
-  "claude-code",
-  "codex-cli",
-  "devcontainers",
 ];
 
 export const REQUIRED_DIMENSIONS = [
   "languages_covered",
   "symbol_reference_accuracy",
-  "call_graph_impact_recall",
+  "impact_affected_test_recall",
   "index_build_incremental_time",
   "query_latency",
+  "store_size",
   "mcp_tool_coverage",
-  "merge_conflict_intelligence",
-  "review_finding_precision",
-  "secret_containment",
-  "fail_closed_policy",
   "install_footprint",
 ];
 
@@ -140,8 +133,8 @@ export function validateParityMatrix(data, options = {}) {
 
   const doc = /** @type {Record<string, unknown>} */ (data);
 
-  if (doc.schema_version !== 1) {
-    errors.push(`root: expected "schema_version" to be 1, got ${JSON.stringify(doc.schema_version)}`);
+  if (doc.schema_version !== SCHEMA_VERSION) {
+    errors.push(`root: expected "schema_version" to be ${SCHEMA_VERSION}, got ${JSON.stringify(doc.schema_version)}`);
   }
   if (!isValidIsoDate(doc.updated_date)) {
     errors.push(`root: "updated_date" must be a valid YYYY-MM-DD date, got ${JSON.stringify(doc.updated_date)}`);
@@ -176,6 +169,13 @@ export function validateParityMatrix(data, options = {}) {
         );
       }
       toolMap.set(id, { id, name: typeof name === "string" ? name : id, category });
+    }
+  }
+
+  const allowedToolIds = new Set([...REQUIRED_INTERNAL_TOOLS, ...REQUIRED_COMPETITORS]);
+  for (const id of toolMap.keys()) {
+    if (!allowedToolIds.has(id)) {
+      errors.push(`tools (${id}): unexpected out-of-scope tool id`);
     }
   }
 
@@ -221,6 +221,13 @@ export function validateParityMatrix(data, options = {}) {
         errors.push(`dimensions[${i}] (${id}): missing or empty "name"`);
       }
       dimMap.set(id, { id, name: typeof name === "string" ? name : id });
+    }
+  }
+
+  const allowedDimIds = new Set(REQUIRED_DIMENSIONS);
+  for (const id of dimMap.keys()) {
+    if (!allowedDimIds.has(id)) {
+      errors.push(`dimensions (${id}): unexpected out-of-scope dimension id`);
     }
   }
 
@@ -296,7 +303,7 @@ export function validateParityMatrix(data, options = {}) {
     }
   }
 
-  // Verify complete matrix coverage (including all 110 competitor cells)
+  // Verify complete matrix coverage (including all 40 competitor cells)
   let competitorCellCount = 0;
   for (const [toolId, tool] of toolMap.entries()) {
     for (const [dimId, dim] of dimMap.entries()) {
@@ -336,7 +343,7 @@ export function escapeCell(text) {
 }
 
 /**
- * Formats a source_ref for linking from docs/parity-matrix.md.
+ * Formats a source_ref for linking from docs/parity/devmap.md.
  * @param {string} sourceRef
  * @returns {{ label: string, href: string }}
  */
@@ -345,13 +352,13 @@ function formatSourceLink(sourceRef) {
     return { label: sourceRef, href: sourceRef };
   }
   const [filePart, anchor] = sourceRef.split("#");
-  const rel = path.posix.relative("docs", filePart);
+  const rel = path.posix.relative("docs/parity", filePart);
   const href = anchor ? `${rel}#${anchor}` : rel;
   return { label: sourceRef, href };
 }
 
 /**
- * Deterministically renders docs/parity-matrix.md from a validated parity-matrix.json object.
+ * Deterministically renders docs/parity/devmap.md from a validated devmap.json object.
  *
  * @param {Record<string, any>} data
  * @returns {string}
@@ -378,13 +385,13 @@ export function renderParityMatrixMarkdown(data) {
   const totalCells = data.cells.length;
 
   const lines = [
-    "<!-- Generated by scripts/check-parity-matrix.mjs from docs/parity-matrix.json. DO NOT EDIT DIRECTLY. -->",
+    "<!-- Generated by scripts/check-parity-matrix.mjs from docs/parity/devmap.json. DO NOT EDIT DIRECTLY. -->",
     "",
-    "# DevCouncil & Manvi Parity Matrix",
+    "# DevMap Parity Matrix",
     "",
-    "Single, versioned, source-cited capability parity matrix comparing **DevCouncil (DevMap)** and **Manvi** against 10 leading code-intelligence, code-review, and coding-agent tools across 11 capability dimensions.",
+    "Versioned, source-cited capability parity matrix comparing **DevMap** against 5 leading code-intelligence tools across 8 capability dimensions. PR review parity is tracked separately in [`docs/parity/pr-review.md`](pr-review.md).",
     "",
-    "- **Source data:** [`docs/parity-matrix.json`](parity-matrix.json)",
+    "- **Source data:** [`docs/parity/devmap.json`](devmap.json)",
     `- **Last updated:** ${data.updated_date}`,
     `- **Coverage:** ${totalVerified}/${totalCells} total cells verified · ${competitorVerified}/${competitorTotal} competitor cells verified`,
     "- **Regenerate:** `npm run gen:parity-matrix`",
@@ -447,8 +454,8 @@ export function renderParityMatrixMarkdown(data) {
   lines.push("");
   lines.push("## Updating This Matrix");
   lines.push("");
-  lines.push("1. Edit `docs/parity-matrix.json` and update the target cell with `status: \"verified\"`, `summary`, `pinned_version`, `verified_date` (`YYYY-MM-DD`), `source_type` (`public_doc` or `reproduced_run`), and `source_ref` (HTTPS URL or repo-relative benchmark/doc path).");
-  lines.push("2. Run `npm run gen:parity-matrix` to regenerate `docs/parity-matrix.md`.");
+  lines.push("1. Edit `docs/parity/devmap.json` and update the target cell with `status: \"verified\"`, `summary`, `pinned_version`, `verified_date` (`YYYY-MM-DD`), `source_type` (`public_doc` or `reproduced_run`), and `source_ref` (HTTPS URL or repo-relative benchmark/doc path).");
+  lines.push("2. Run `npm run gen:parity-matrix` to regenerate `docs/parity/devmap.md`.");
   lines.push("3. Run `npm run check:parity-matrix` to verify schema compliance and zero Markdown drift.");
   lines.push("");
 
@@ -495,7 +502,7 @@ export function runParityMatrix(options = {}) {
       return {
         ok: false,
         errors: [
-          `parity matrix Markdown drifted from docs/parity-matrix.json (${markdownPath}). Run \`npm run gen:parity-matrix\` to regenerate.`,
+          `parity matrix Markdown drifted from docs/parity/devmap.json (${markdownPath}). Run \`npm run gen:parity-matrix\` to regenerate.`,
         ],
         drifted: true,
         rendered,
@@ -528,9 +535,9 @@ function main() {
   }
 
   if (check) {
-    console.log("Parity matrix JSON is valid and docs/parity-matrix.md is up to date.");
+    console.log("Parity matrix JSON is valid and docs/parity/devmap.md is up to date.");
   } else {
-    console.log("Validated docs/parity-matrix.json and generated docs/parity-matrix.md.");
+    console.log("Validated docs/parity/devmap.json and generated docs/parity/devmap.md.");
   }
 }
 

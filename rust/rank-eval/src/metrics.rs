@@ -221,6 +221,114 @@ pub fn rrf(lists: &[&[String]], k: f64) -> Vec<String> {
     out.into_iter().map(|(p, _)| p.to_string()).collect()
 }
 
+/// Default parameters matching `devmap-query::hybrid::FusionConfig::default()`.
+pub const CALIBRATED_FUSION_K: f64 = 10.0;
+pub const CALIBRATED_PRIMARY_WEIGHT: f64 = 1.15;
+pub const CALIBRATED_SECONDARY_WEIGHT: f64 = 1.0;
+pub const CALIBRATED_OVERLAP_SCALE: f64 = 0.35;
+pub const CALIBRATED_MIN_SYMMETRIC_DEPTH: usize = 20;
+pub const CALIBRATED_MAX_SYMMETRIC_DEPTH: usize = 50;
+
+/// Asymmetric-list-safe calibrated fusion matching the runtime algorithm in
+/// `devmap-query::hybrid::fuse_calibrated`.
+///
+/// Caps all non-empty input lists to a symmetric fusion window
+/// (`min_len.clamp(20, 50)`), weights list 0 at `1.15` and subsequent lists at
+/// `1.0`, scales secondary overlap contributions by `0.35` so weak dual-list
+/// overlaps cannot outrank a rank-1 single-list hit, preserves tail items
+/// strictly below the window minimum without boosting overlaps, and breaks all
+/// ties deterministically by ascending repository-relative path.
+pub fn calibrated_rrf(lists: &[&[String]], k: f64) -> Vec<String> {
+    let deduped: Vec<Vec<&str>> = lists
+        .iter()
+        .map(|list| {
+            let mut seen: HashSet<&str> = HashSet::with_capacity(list.len());
+            list.iter()
+                .map(String::as_str)
+                .filter(|p| !p.is_empty() && seen.insert(*p))
+                .collect()
+        })
+        .collect();
+
+    let non_empty: Vec<(usize, &Vec<&str>)> = deduped
+        .iter()
+        .enumerate()
+        .filter(|(_, l)| !l.is_empty())
+        .collect();
+
+    if non_empty.is_empty() {
+        return Vec::new();
+    }
+
+    let k = k.max(1e-6);
+    let weight_for = |idx: usize| -> f64 {
+        if idx == 0 {
+            CALIBRATED_PRIMARY_WEIGHT
+        } else {
+            CALIBRATED_SECONDARY_WEIGHT
+        }
+    };
+
+    if non_empty.len() == 1 {
+        return non_empty[0].1.iter().map(|p| (*p).to_string()).collect();
+    }
+
+    let min_len = non_empty.iter().map(|(_, l)| l.len()).min().unwrap_or(0);
+    let sym_depth = min_len.clamp(
+        CALIBRATED_MIN_SYMMETRIC_DEPTH,
+        CALIBRATED_MAX_SYMMETRIC_DEPTH,
+    );
+
+    let mut contribs: BTreeMap<&str, Vec<f64>> = BTreeMap::new();
+    for &(list_idx, list) in &non_empty {
+        let w = weight_for(list_idx);
+        for (idx, &path) in list.iter().take(sym_depth).enumerate() {
+            let rank = (idx + 1) as f64;
+            contribs.entry(path).or_default().push(w / (k + rank));
+        }
+    }
+
+    let mut scores: BTreeMap<&str, f64> = BTreeMap::new();
+    let mut min_window_score = f64::INFINITY;
+    for (path, mut cs) in contribs {
+        cs.sort_by(|a, b| b.total_cmp(a));
+        let fused = cs[0] + CALIBRATED_OVERLAP_SCALE * cs[1..].iter().sum::<f64>();
+        if fused < min_window_score {
+            min_window_score = fused;
+        }
+        scores.insert(path, fused);
+    }
+    if !min_window_score.is_finite() {
+        min_window_score = 1.0;
+    }
+
+    for &(list_idx, list) in &non_empty {
+        if list.len() <= sym_depth {
+            continue;
+        }
+        let w = weight_for(list_idx);
+        for (offset, &path) in list[sym_depth..].iter().enumerate() {
+            if scores.contains_key(path) {
+                continue;
+            }
+            let rank = (sym_depth + offset + 1) as f64;
+            let tail_score = min_window_score * 0.5 * (w / (k + rank));
+            scores
+                .entry(path)
+                .and_modify(|existing| {
+                    if tail_score > *existing {
+                        *existing = tail_score;
+                    }
+                })
+                .or_insert(tail_score);
+        }
+    }
+
+    let mut out: Vec<(&str, f64)> = scores.into_iter().collect();
+    out.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(b.0)));
+    out.into_iter().map(|(p, _)| p.to_string()).collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -335,6 +443,42 @@ mod tests {
         assert_eq!(fused[0], "b");
         assert_eq!(fused, rrf(&[&one, &two], 60.0));
         assert_eq!(fused.len(), 4);
+    }
+
+    #[test]
+    fn calibrated_rrf_protects_rank_1_against_weak_rank_50_plus_rank_8_overlap() {
+        let mut lex: Vec<String> = (1..=60)
+            .map(|i| match i {
+                1 => "src/target_rank1.ts".to_string(),
+                50 => "src/noisy_overlap.ts".to_string(),
+                _ => format!("src/lex_{i:02}.ts"),
+            })
+            .collect();
+        let ask: Vec<String> = (1..=10)
+            .map(|i| {
+                if i == 8 {
+                    "src/noisy_overlap.ts".to_string()
+                } else {
+                    format!("src/ask_{i:02}.ts")
+                }
+            })
+            .collect();
+        let fused = calibrated_rrf(&[&lex, &ask], CALIBRATED_FUSION_K);
+        assert_eq!(fused[0], "src/target_rank1.ts");
+        assert_eq!(fused, calibrated_rrf(&[&lex, &ask], CALIBRATED_FUSION_K));
+        // Also holds when both lists are deep (60 items each).
+        let deep_ask: Vec<String> = (1..=60)
+            .map(|i| {
+                if i == 8 {
+                    "src/noisy_overlap.ts".to_string()
+                } else {
+                    format!("src/ask_{i:02}.ts")
+                }
+            })
+            .collect();
+        let fused_deep = calibrated_rrf(&[&lex, &deep_ask], CALIBRATED_FUSION_K);
+        assert_eq!(fused_deep[0], "src/target_rank1.ts");
+        lex.clear();
     }
 
     #[test]
