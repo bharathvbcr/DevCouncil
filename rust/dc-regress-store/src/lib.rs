@@ -1353,36 +1353,21 @@ mod tests {
             // `walk_incomplete` into `WalkCompleteness`. At depth 3 the walk
             // runs out of graph, so a depth-cap reason here would be a defect.
             //
-            // What remains is the namesake cap: more than
-            // `MAX_NEIGHBOR_TARGETS` seeds is necessarily more than
-            // `MAX_NAMESAKE_NAMES` names, and devmap-query reports the names it
-            // did not look up rather than letting a capped ledger check read
-            // as a clean one. That reason is expected; any other (unmatched
-            // target, truncation, omitted band members, depth cap, a failed
-            // query) would mean the multi-seed walk lost something.
-            // `affected_tests` reads no namesake ledger, so it must be fully
-            // complete.
+            // With `MAX_NAMESAKE_NAMES` (512) covering all
+            // `MAX_NEIGHBOR_TARGETS + 4` seeds (68 <= 512), both `impacted`
+            // and `affected_tests` must come back fully complete; any
+            // incompleteness reason (unmatched target, truncation, omitted
+            // band members, depth cap, namesake cap, or a failed query) would
+            // mean the multi-seed walk lost something.
             let depth = 3;
-            let only_namesake_cap = |completeness: &dc_regress::WalkCompleteness, what: &str| {
-                let reason = completeness.reason().unwrap_or_else(|| {
-                    panic!("{what}: expected the namesake-cap reason, got {completeness:?}")
-                });
-                assert!(
-                    reason.contains("unresolved_namesakes.names_not_checked"),
-                    "{what}: expected the namesake-cap reason: {reason}"
-                );
-                for clause in reason.split(';').map(str::trim).filter(|c| !c.is_empty()) {
-                    assert!(
-                        clause.starts_with("the unresolved ledger was checked for")
-                            || clause.contains("unresolved_namesakes.names_not_checked"),
-                        "{what}: unexpected incompleteness clause {clause:?} in {reason}"
-                    );
-                }
-            };
 
             let graph = StoreGraph::new(&store, &root).unwrap();
             let (impacted, impact_completeness) = graph.impacted(&seeds, depth);
-            only_namesake_cap(&impact_completeness, "multi-seed impacted");
+            assert!(
+                !impact_completeness.is_incomplete(),
+                "multi-seed impacted with {seed_count} seeds (<= MAX_NAMESAKE_NAMES={}) must be complete: {impact_completeness:?}",
+                devmap_query::MAX_NAMESAKE_NAMES
+            );
             for i in 0..seed_count {
                 let expected = format!("src/callers.rs::caller_{i}");
                 assert!(
