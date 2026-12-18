@@ -1137,3 +1137,140 @@ fn cli_federate_clones_supports_near_blocks_and_include_tests() {
 
     let _ = std::fs::remove_dir_all(&base);
 }
+
+#[test]
+fn devmap_build_refreshes_workspace_index_for_declared_repo_and_survives_lock_contention() {
+    let base = scratch("build-ws-refresh");
+    let core = base.join("core");
+    let app = base.join("app");
+    std::fs::create_dir_all(&core).unwrap();
+    std::fs::create_dir_all(&app).unwrap();
+
+    std::fs::write(core.join("package.json"), r#"{"name": "@hook/core"}"#).unwrap();
+    std::fs::write(
+        core.join("tax.ts"),
+        "export function calculateTax(x: number): number { return x * 0.1; }\n",
+    )
+    .unwrap();
+
+    std::fs::write(app.join("package.json"), r#"{"name": "@hook/app"}"#).unwrap();
+    std::fs::write(
+        app.join("billing.ts"),
+        "import { calculateTax } from '@hook/core';\n\
+         export function calcInvoice(x: number): number { return calculateTax(x); }\n",
+    )
+    .unwrap();
+
+    let ws_path = base.join("workspace.json");
+    std::fs::write(
+        &ws_path,
+        serde_json::to_string_pretty(&serde_json::json!({
+            "version": 1,
+            "repos": [
+                { "name": "core", "root": core.display().to_string() },
+                { "name": "app", "root": app.display().to_string() },
+            ]
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_devmap");
+
+    // 1. Initial build of both repos. Because `workspace.json` is in `base`,
+    //    `devmap build` automatically creates/updates `workspace_index.sqlite`.
+    for repo in [&core, &app] {
+        let out = std::process::Command::new(bin)
+            .args(["build", repo.to_str().unwrap()])
+            .output()
+            .expect("run devmap build");
+        assert!(
+            out.status.success(),
+            "devmap build failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    let cache_path = devmap_query::workspace_index::workspace_index_path(&ws_path);
+    assert!(
+        cache_path.exists(),
+        "devmap build should materialize workspace_index.sqlite for declared repo"
+    );
+
+    let initial_app_gen: i64 = {
+        let conn = rusqlite::Connection::open(&cache_path).unwrap();
+        conn.query_row(
+            "SELECT generation_id FROM repo_stamps WHERE repo_name = 'app'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+
+    // 2. Edit `app` and run `devmap build` WITHOUT manual `devmap workspace sync`.
+    std::fs::write(
+        app.join("billing.ts"),
+        "import { calculateTax } from '@hook/core';\n\
+         export function calcInvoice(x: number): number { return calculateTax(x); }\n\
+         export function calcInvoiceV2(x: number): number { return calculateTax(x) * 2; }\n",
+    )
+    .unwrap();
+
+    let rebuild = std::process::Command::new(bin)
+        .args(["build", app.to_str().unwrap()])
+        .output()
+        .expect("run devmap build after edit");
+    assert!(
+        rebuild.status.success(),
+        "devmap build after edit failed: {}",
+        String::from_utf8_lossy(&rebuild.stderr)
+    );
+
+    let updated_app_gen: i64 = {
+        let conn = rusqlite::Connection::open(&cache_path).unwrap();
+        conn.query_row(
+            "SELECT generation_id FROM repo_stamps WHERE repo_name = 'app'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    assert!(
+        updated_app_gen > initial_app_gen,
+        "devmap build should refresh app's generation_id in workspace_index.sqlite ({initial_app_gen} -> {updated_app_gen})"
+    );
+
+    // 3. Simulated lock contention: hold an EXCLUSIVE lock on `workspace_index.sqlite`
+    //    while rebuilding `app`. The local build MUST NOT fail or block indefinitely.
+    std::fs::write(
+        app.join("billing.ts"),
+        "import { calculateTax } from '@hook/core';\n\
+         export function calcInvoice(x: number): number { return calculateTax(x); }\n\
+         export function calcInvoiceV2(x: number): number { return calculateTax(x) * 2; }\n\
+         export function calcInvoiceV3(x: number): number { return calculateTax(x) * 3; }\n",
+    )
+    .unwrap();
+
+    let lock_conn = rusqlite::Connection::open(&cache_path).unwrap();
+    lock_conn.execute_batch("BEGIN EXCLUSIVE;").unwrap();
+
+    let contended = std::process::Command::new(bin)
+        .args(["build", app.to_str().unwrap()])
+        .output()
+        .expect("run devmap build under lock contention");
+    lock_conn.execute_batch("ROLLBACK;").unwrap();
+    drop(lock_conn);
+
+    assert!(
+        contended.status.success(),
+        "devmap build must succeed cleanly even when workspace_index.sqlite is locked; stderr={}",
+        String::from_utf8_lossy(&contended.stderr)
+    );
+    let contended_stderr = String::from_utf8_lossy(&contended.stderr);
+    assert!(
+        contended_stderr.contains("workspace_index: could not refresh workspace index cache"),
+        "expected best-effort warning diagnostic under lock contention, got stderr={contended_stderr}"
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}

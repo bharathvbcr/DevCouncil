@@ -37,7 +37,30 @@ use crate::federate::{
 pub const WORKSPACE_INDEX_FILENAME: &str = "workspace_index.sqlite";
 
 /// Current SQLite `PRAGMA user_version` for `workspace_index.sqlite`.
-pub const WORKSPACE_INDEX_SCHEMA_VERSION: i32 = 3;
+pub const WORKSPACE_INDEX_SCHEMA_VERSION: i32 = 4;
+
+/// Default busy timeout (ms) for full `devmap workspace sync` writes.
+const SYNC_BUSY_TIMEOUT_MS: u32 = 5_000;
+
+/// Short bounded busy timeout (ms) for best-effort `devmap build` / `devmap serve`
+/// single-repo refreshes so lock contention never stalls a local build.
+const BEST_EFFORT_BUSY_TIMEOUT_MS: u32 = 250;
+
+/// Maximum ancestor directories walked when discovering an enclosing `workspace.json`
+/// for best-effort single-repo refresh hooks.
+const MAX_MANIFEST_DISCOVERY_ANCESTORS: usize = 4;
+
+#[cfg(test)]
+thread_local! {
+    /// Test-only counter incremented whenever a query reads precomputed
+    /// `resolved_reexport_edges` rows for an unchanged repository.
+    pub(crate) static PRECOMPUTED_REEXPORT_EDGE_READS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+    /// Test-only counter incremented whenever a query reads precomputed
+    /// `resolved_provider_links` rows for an unchanged repository.
+    pub(crate) static PRECOMPUTED_PROVIDER_LINK_READS: std::cell::Cell<usize> =
+        const { std::cell::Cell::new(0) };
+}
 
 /// Maximum parallel worker threads used when refreshing changed repositories.
 const MAX_SYNC_WORKERS: usize = 8;
@@ -68,6 +91,16 @@ pub struct WorkspaceSyncReport {
     pub unchanged_repos: Vec<String>,
 }
 
+/// Outcome returned by [`refresh_workspace_index_for_repo`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct WorkspaceSingleRepoRefresh {
+    pub workspace_path: String,
+    pub cache_path: String,
+    pub repo_name: String,
+    pub generation_id: u32,
+    pub updated: bool,
+}
+
 /// Cached per-repository stamp stored in `repo_stamps`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct RepoStamp {
@@ -76,6 +109,17 @@ struct RepoStamp {
     generation_id: u32,
     pending_count: usize,
     dynamic_import_count: usize,
+    intra_edges_truncated: bool,
+}
+
+/// Per-repository stamp recorded when `resolved_provider_links` and
+/// `resolved_reexport_edges` were last computed.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct CrossRepoStamp {
+    root_path: String,
+    db_path: String,
+    generation_id: u32,
+    pending_count: usize,
 }
 
 /// Normalized bare-name lookup key matching `federate::name_matches_target`.
@@ -276,7 +320,16 @@ CREATE TABLE IF NOT EXISTS repo_stamps (
     generation_id INTEGER NOT NULL,
     pending_count INTEGER NOT NULL,
     dynamic_import_count INTEGER NOT NULL,
+    intra_edges_truncated INTEGER NOT NULL DEFAULT 0,
     synced_at_ms INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS cross_repo_repo_stamps (
+    repo_name TEXT PRIMARY KEY,
+    root_path TEXT NOT NULL,
+    db_path TEXT NOT NULL,
+    generation_id INTEGER NOT NULL,
+    pending_count INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS exported_definitions (
@@ -345,7 +398,9 @@ CREATE TABLE IF NOT EXISTS resolved_provider_links (
     module_specifier TEXT NOT NULL,
     to_repo TEXT NOT NULL,
     evidence TEXT NOT NULL,
-    reach_json TEXT NOT NULL
+    reach_json TEXT NOT NULL,
+    from_generation_id INTEGER NOT NULL,
+    to_generation_id INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_resolved_provider_links_from_spec
     ON resolved_provider_links(from_repo, from_file, module_specifier);
@@ -360,21 +415,25 @@ CREATE TABLE IF NOT EXISTS resolved_reexport_edges (
     barrel_file TEXT NOT NULL,
     exported_name TEXT NOT NULL,
     local_name TEXT,
-    module_specifier TEXT NOT NULL
+    module_specifier TEXT NOT NULL,
+    source_generation_id INTEGER NOT NULL,
+    barrel_generation_id INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_resolved_reexport_edges_source
     ON resolved_reexport_edges(source_repo, source_file);
+CREATE INDEX IF NOT EXISTS idx_resolved_reexport_edges_barrel
+    ON resolved_reexport_edges(barrel_repo);
 
 CREATE TABLE IF NOT EXISTS intra_repo_call_edges (
     repo_name TEXT NOT NULL,
     caller_symbol TEXT NOT NULL,
-    callee_bare_name TEXT NOT NULL,
+    callee_symbol TEXT NOT NULL,
     file_path TEXT NOT NULL,
     start_byte INTEGER NOT NULL,
     end_byte INTEGER NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_intra_repo_call_edges_repo_callee
-    ON intra_repo_call_edges(repo_name, callee_bare_name);
+    ON intra_repo_call_edges(repo_name, callee_symbol);
 
 CREATE TABLE IF NOT EXISTS workspace_meta (
     key TEXT PRIMARY KEY,
@@ -422,6 +481,7 @@ CREATE TABLE IF NOT EXISTS repo_providers (
 
 const DROP_ALL_SQL: &str = r#"
 DROP TABLE IF EXISTS workspace_meta;
+DROP TABLE IF EXISTS cross_repo_repo_stamps;
 DROP TABLE IF EXISTS intra_repo_call_edges;
 DROP TABLE IF EXISTS resolved_reexport_edges;
 DROP TABLE IF EXISTS resolved_provider_links;
@@ -438,6 +498,13 @@ DROP TABLE IF EXISTS repo_stamps;
 "#;
 
 fn open_read_write_cache(cache_path: &Path) -> Result<Connection> {
+    open_read_write_cache_with_timeout(cache_path, SYNC_BUSY_TIMEOUT_MS)
+}
+
+fn open_read_write_cache_with_timeout(
+    cache_path: &Path,
+    busy_timeout_ms: u32,
+) -> Result<Connection> {
     if let Some(parent) = cache_path.parent().filter(|p| !p.as_os_str().is_empty()) {
         std::fs::create_dir_all(parent).with_context(|| {
             format!(
@@ -456,11 +523,11 @@ fn open_read_write_cache(cache_path: &Path) -> Result<Connection> {
     .with_context(|| format!("cannot open workspace cache {}", cache_path.display()))?;
     verify_cache_inode(cache_path, expected_dev_ino)?;
 
-    conn.execute_batch(
-        "PRAGMA busy_timeout = 5000;
+    conn.execute_batch(&format!(
+        "PRAGMA busy_timeout = {busy_timeout_ms};
          PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;",
-    )
+         PRAGMA synchronous = NORMAL;"
+    ))
     .with_context(|| {
         format!(
             "cannot configure WAL mode on workspace cache {}",
@@ -492,7 +559,7 @@ fn open_read_write_cache(cache_path: &Path) -> Result<Connection> {
 pub(crate) struct WorkspaceIndexReader {
     conn: Connection,
     stamps: BTreeMap<String, RepoStamp>,
-    workspace_digest: Option<String>,
+    cross_repo_stamps: BTreeMap<String, CrossRepoStamp>,
 }
 
 /// One precomputed re-export edge from `(source_repo, source_file)` to `(barrel_repo, barrel_file)`.
@@ -503,6 +570,8 @@ pub(crate) struct ResolvedReexportEdge {
     pub(crate) barrel_file: String,
     pub(crate) exported_name: String,
     pub(crate) local_name: Option<String>,
+    pub(crate) source_generation_id: u32,
+    pub(crate) barrel_generation_id: u32,
 }
 
 /// One precomputed cross-repo import -> provider binding.
@@ -511,13 +580,16 @@ pub(crate) struct CachedProvision {
     pub(crate) repo: String,
     pub(crate) evidence: String,
     pub(crate) reach: crate::engine::workspace::Reach,
+    pub(crate) from_generation_id: u32,
+    pub(crate) to_generation_id: u32,
 }
 
-/// One materialized intra-repo caller -> callee edge.
+/// One materialized intra-repo caller -> callee edge derived from resolved
+/// `EdgeKind::Calls` edges in `devmap.sqlite`.
 #[derive(Debug, Clone)]
 pub(crate) struct IntraRepoCallEdge {
     pub(crate) caller_symbol: String,
-    pub(crate) callee_bare_name: String,
+    pub(crate) callee_symbol: String,
     pub(crate) file_path: String,
     pub(crate) start_byte: usize,
     pub(crate) end_byte: usize,
@@ -608,7 +680,8 @@ impl WorkspaceIndexReader {
 
         let mut stmt = conn
             .prepare(
-                "SELECT repo_name, root_path, db_path, generation_id, pending_count, dynamic_import_count
+                "SELECT repo_name, root_path, db_path, generation_id, pending_count,
+                        dynamic_import_count, intra_edges_truncated
                  FROM repo_stamps",
             )
             .ok()?;
@@ -620,6 +693,7 @@ impl WorkspaceIndexReader {
                 let generation_id: i64 = row.get(3)?;
                 let pending_count: i64 = row.get(4)?;
                 let dynamic_import_count: i64 = row.get(5)?;
+                let intra_edges_truncated: i64 = row.get(6)?;
                 Ok((
                     repo_name,
                     RepoStamp {
@@ -628,6 +702,7 @@ impl WorkspaceIndexReader {
                         generation_id: u32::try_from(generation_id).unwrap_or(0),
                         pending_count: usize::try_from(pending_count).unwrap_or(0),
                         dynamic_import_count: usize::try_from(dynamic_import_count).unwrap_or(0),
+                        intra_edges_truncated: intra_edges_truncated != 0,
                     },
                 ))
             })
@@ -640,36 +715,67 @@ impl WorkspaceIndexReader {
         }
         drop(stmt);
 
-        let workspace_digest: Option<String> = conn
-            .query_row(
-                "SELECT value FROM workspace_meta WHERE key = ?1",
-                params![META_WORKSPACE_DIGEST_KEY],
-                |row| row.get(0),
-            )
-            .optional()
-            .ok()
-            .flatten();
+        let mut cross_repo_stamps = BTreeMap::new();
+        if let Ok(mut cstmt) = conn.prepare(
+            "SELECT repo_name, root_path, db_path, generation_id, pending_count
+             FROM cross_repo_repo_stamps",
+        ) {
+            if let Ok(crows) = cstmt.query_map([], |row| {
+                let repo_name: String = row.get(0)?;
+                let root_path: String = row.get(1)?;
+                let db_path: String = row.get(2)?;
+                let generation_id: i64 = row.get(3)?;
+                let pending_count: i64 = row.get(4)?;
+                Ok((
+                    repo_name,
+                    CrossRepoStamp {
+                        root_path,
+                        db_path,
+                        generation_id: u32::try_from(generation_id).unwrap_or(0),
+                        pending_count: usize::try_from(pending_count).unwrap_or(0),
+                    },
+                ))
+            }) {
+                for row in crows {
+                    let (name, stamp) = row.ok()?;
+                    cross_repo_stamps.insert(name, stamp);
+                }
+            }
+        }
 
         Some(Self {
             conn,
             stamps,
-            workspace_digest,
+            cross_repo_stamps,
         })
     }
 
-    /// Returns `true` when the stored workspace-level generation digest matches
-    /// the exact set of admitted live repositories.
-    pub(crate) fn workspace_digest_matches(
+    /// Returns `true` when `repo_name`'s precomputed cross-repo tables
+    /// (`resolved_provider_links`, `resolved_reexport_edges`) were built for
+    /// the exact live `(resolved_root, db_path, generation_id, pending_count)`.
+    pub(crate) fn repo_cross_repo_fresh(
         &self,
-        live_stamps: &[(&str, &str, &str, u32, usize)],
+        repo_name: &str,
+        resolved_root: &Path,
+        db_path: &Path,
+        generation_id: u32,
+        pending_count: usize,
     ) -> bool {
-        let Some(stored) = self.workspace_digest.as_deref() else {
+        let Some(stamp) = self.cross_repo_stamps.get(repo_name) else {
             return false;
         };
-        if live_stamps.len() != self.stamps.len() {
-            return false;
-        }
-        compute_workspace_digest(live_stamps) == stored
+        stamp.generation_id == generation_id
+            && stamp.pending_count == pending_count
+            && stamp.root_path == resolved_root.display().to_string()
+            && stamp.db_path == db_path.display().to_string()
+    }
+
+    /// Returns `true` when `repo_name`'s materialized `intra_repo_call_edges`
+    /// were truncated at [`MAX_INTRA_REPO_CALL_EDGES_PER_REPO`].
+    pub(crate) fn repo_intra_edges_truncated(&self, repo_name: &str) -> bool {
+        self.stamps
+            .get(repo_name)
+            .is_some_and(|stamp| stamp.intra_edges_truncated)
     }
 
     /// Precomputed re-export edges whose target resolves to `(source_repo, source_file)`.
@@ -678,19 +784,57 @@ impl WorkspaceIndexReader {
         source_repo: &str,
         source_file: &str,
     ) -> Result<Vec<ResolvedReexportEdge>> {
+        #[cfg(test)]
+        PRECOMPUTED_REEXPORT_EDGE_READS.with(|c| c.set(c.get() + 1));
         let mut stmt = self.conn.prepare_cached(
-            "SELECT reexport_id, barrel_repo, barrel_file, exported_name, local_name
+            "SELECT reexport_id, barrel_repo, barrel_file, exported_name, local_name,
+                    source_generation_id, barrel_generation_id
              FROM resolved_reexport_edges
              WHERE source_repo = ?1 AND source_file = ?2",
         )?;
         let rows = stmt.query_map(params![source_repo, source_file], |row| {
+            let source_gen: i64 = row.get(5)?;
+            let barrel_gen: i64 = row.get(6)?;
             Ok(ResolvedReexportEdge {
                 reexport_id: row.get(0)?,
                 barrel_repo: row.get(1)?,
                 barrel_file: row.get(2)?,
                 exported_name: row.get(3)?,
                 local_name: row.get(4)?,
+                source_generation_id: u32::try_from(source_gen).unwrap_or(0),
+                barrel_generation_id: u32::try_from(barrel_gen).unwrap_or(0),
             })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// Non-relative (cross-repo) re-export declarations cached for `repo_name`,
+    /// returning `(reexport_id, ReexportDecl)` for hybrid closure overlay when a
+    /// target repository is dirty.
+    pub(crate) fn cross_repo_reexports_for_repo(
+        &self,
+        repo_name: &str,
+    ) -> Result<Vec<(i64, crate::federate::ReexportDecl)>> {
+        let mut stmt = self.conn.prepare_cached(
+            "SELECT id, file_path, exported_name, local_name, module_specifier
+             FROM reexports
+             WHERE repo_name = ?1 AND module_specifier NOT LIKE '.%'",
+        )?;
+        let rows = stmt.query_map(params![repo_name], |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                crate::federate::ReexportDecl {
+                    repo: repo_name.to_string(),
+                    file_path: row.get(1)?,
+                    exported_name: row.get(2)?,
+                    local_name: row.get(3)?,
+                    module_specifier: row.get(4)?,
+                },
+            ))
         })?;
         let mut out = Vec::new();
         for row in rows {
@@ -768,8 +912,10 @@ impl WorkspaceIndexReader {
         from_file: &str,
         specifier: &str,
     ) -> Result<Vec<CachedProvision>> {
+        #[cfg(test)]
+        PRECOMPUTED_PROVIDER_LINK_READS.with(|c| c.set(c.get() + 1));
         let mut stmt = self.conn.prepare_cached(
-            "SELECT to_repo, evidence, reach_json
+            "SELECT to_repo, evidence, reach_json, from_generation_id, to_generation_id
              FROM resolved_provider_links
              WHERE from_repo = ?1 AND from_file = ?2 AND module_specifier = ?3",
         )?;
@@ -777,39 +923,49 @@ impl WorkspaceIndexReader {
             let repo: String = row.get(0)?;
             let evidence: String = row.get(1)?;
             let reach_json: String = row.get(2)?;
-            Ok((repo, evidence, reach_json))
+            let from_gen: i64 = row.get(3)?;
+            let to_gen: i64 = row.get(4)?;
+            Ok((
+                repo,
+                evidence,
+                reach_json,
+                u32::try_from(from_gen).unwrap_or(0),
+                u32::try_from(to_gen).unwrap_or(0),
+            ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (repo, evidence, reach_json) = row?;
+            let (repo, evidence, reach_json, from_generation_id, to_generation_id) = row?;
             if let Ok(reach) = serde_json::from_str(&reach_json) {
                 out.push(CachedProvision {
                     repo,
                     evidence,
                     reach,
+                    from_generation_id,
+                    to_generation_id,
                 });
             }
         }
         Ok(out)
     }
 
-    /// Materialized intra-repo callers of `callee_bare_name` within `repo_name`.
+    /// Materialized intra-repo callers of resolved `callee_symbol` within `repo_name`.
     pub(crate) fn intra_repo_callers(
         &self,
         repo_name: &str,
-        callee_bare_name: &str,
+        callee_symbol: &str,
     ) -> Result<Vec<IntraRepoCallEdge>> {
         let mut stmt = self.conn.prepare_cached(
-            "SELECT caller_symbol, callee_bare_name, file_path, start_byte, end_byte
+            "SELECT caller_symbol, callee_symbol, file_path, start_byte, end_byte
              FROM intra_repo_call_edges
-             WHERE repo_name = ?1 AND callee_bare_name = ?2",
+             WHERE repo_name = ?1 AND callee_symbol = ?2",
         )?;
-        let rows = stmt.query_map(params![repo_name, callee_bare_name], |row| {
+        let rows = stmt.query_map(params![repo_name, callee_symbol], |row| {
             let start_byte: i64 = row.get(3)?;
             let end_byte: i64 = row.get(4)?;
             Ok(IntraRepoCallEdge {
                 caller_symbol: row.get(0)?,
-                callee_bare_name: row.get(1)?,
+                callee_symbol: row.get(1)?,
                 file_path: row.get(2)?,
                 start_byte: usize::try_from(start_byte).unwrap_or(0),
                 end_byte: usize::try_from(end_byte).unwrap_or(0),
@@ -1206,6 +1362,7 @@ struct SymbolRefRow {
     end_byte: usize,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_repo_snapshot(
     repo_name: String,
     root_path: String,
@@ -1214,6 +1371,7 @@ fn build_repo_snapshot(
     pending_count: usize,
     provided: crate::engine::workspace::Provided,
     extractions: Vec<Extraction>,
+    resolved_edges: &[devmap_store::StoredEdge],
 ) -> RepoSnapshot {
     let mut file_paths = Vec::with_capacity(extractions.len());
     let mut definitions = Vec::new();
@@ -1224,7 +1382,41 @@ fn build_repo_snapshot(
     let mut symbol_refs = Vec::new();
     let mut intra_repo_call_edges = Vec::new();
     let mut seen_call_edges: BTreeSet<(String, String, String)> = BTreeSet::new();
+    let mut intra_edges_truncated = false;
     let mut dynamic_import_count = 0usize;
+
+    // Populate bounded intra-repo caller -> callee edges from resolved
+    // `EdgeKind::Calls` edges in `devmap.sqlite` (eliminating bare-name noise)
+    // and record `intra_edges_truncated` whenever the cap is exceeded.
+    for edge in resolved_edges {
+        if edge.edge_kind != "Calls" {
+            continue;
+        }
+        let caller = edge.source_symbol.trim();
+        let callee = edge.target_symbol.trim();
+        if caller.is_empty() || callee.is_empty() || caller == callee {
+            continue;
+        }
+        let key = (
+            caller.to_string(),
+            callee.to_string(),
+            edge.source_file.clone(),
+        );
+        if !seen_call_edges.insert(key) {
+            continue;
+        }
+        if intra_repo_call_edges.len() >= MAX_INTRA_REPO_CALL_EDGES_PER_REPO {
+            intra_edges_truncated = true;
+            break;
+        }
+        intra_repo_call_edges.push(IntraRepoCallEdge {
+            caller_symbol: caller.to_string(),
+            callee_symbol: callee.to_string(),
+            file_path: edge.source_file.clone(),
+            start_byte: 0,
+            end_byte: 0,
+        });
+    }
 
     for ext in &extractions {
         file_paths.push(ext.file_path.clone());
@@ -1320,33 +1512,11 @@ fn build_repo_snapshot(
             });
         }
 
-        // 4. Calls (+ bounded compact intra-repo caller -> callee adjacency)
+        // 4. Calls (for cross-repo call matching in `symbol_refs`)
         for call in &ext.calls {
             let bare = index_bare_key(&call.callee_name);
             if bare.is_empty() {
                 continue;
-            }
-            if let Some(caller) = call
-                .caller_symbol
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if intra_repo_call_edges.len() < MAX_INTRA_REPO_CALL_EDGES_PER_REPO
-                    && seen_call_edges.insert((
-                        caller.to_string(),
-                        bare.to_string(),
-                        ext.file_path.clone(),
-                    ))
-                {
-                    intra_repo_call_edges.push(IntraRepoCallEdge {
-                        caller_symbol: caller.to_string(),
-                        callee_bare_name: bare.to_string(),
-                        file_path: ext.file_path.clone(),
-                        start_byte: call.span.start_byte,
-                        end_byte: call.span.end_byte,
-                    });
-                }
             }
             symbol_refs.push(SymbolRefRow {
                 file_path: ext.file_path.clone(),
@@ -1407,6 +1577,7 @@ fn build_repo_snapshot(
             generation_id,
             pending_count,
             dynamic_import_count,
+            intra_edges_truncated,
         },
         provided,
         file_paths,
@@ -1560,14 +1731,14 @@ fn write_repo_snapshot(conn: &mut Connection, snapshot: &RepoSnapshot) -> Result
     {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO intra_repo_call_edges
-             (repo_name, caller_symbol, callee_bare_name, file_path, start_byte, end_byte)
+             (repo_name, caller_symbol, callee_symbol, file_path, start_byte, end_byte)
              VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
         )?;
         for edge in &snapshot.intra_repo_call_edges {
             stmt.execute(params![
                 &snapshot.repo_name,
                 &edge.caller_symbol,
-                &edge.callee_bare_name,
+                &edge.callee_symbol,
                 &edge.file_path,
                 edge.start_byte as i64,
                 edge.end_byte as i64,
@@ -1637,8 +1808,9 @@ fn write_repo_snapshot(conn: &mut Connection, snapshot: &RepoSnapshot) -> Result
 
     tx.execute(
         "INSERT OR REPLACE INTO repo_stamps
-         (repo_name, root_path, db_path, generation_id, pending_count, dynamic_import_count, synced_at_ms)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+         (repo_name, root_path, db_path, generation_id, pending_count,
+          dynamic_import_count, intra_edges_truncated, synced_at_ms)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         params![
             &snapshot.repo_name,
             &snapshot.stamp.root_path,
@@ -1646,6 +1818,7 @@ fn write_repo_snapshot(conn: &mut Connection, snapshot: &RepoSnapshot) -> Result
             i64::from(snapshot.stamp.generation_id),
             snapshot.stamp.pending_count as i64,
             snapshot.stamp.dynamic_import_count as i64,
+            i64::from(snapshot.stamp.intra_edges_truncated),
             now_ms,
         ],
     )?;
@@ -1673,7 +1846,8 @@ pub fn sync_workspace_index(workspace: &OpenedWorkspace) -> Result<WorkspaceSync
     let mut existing_stamps: BTreeMap<String, RepoStamp> = BTreeMap::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT repo_name, root_path, db_path, generation_id, pending_count, dynamic_import_count
+            "SELECT repo_name, root_path, db_path, generation_id, pending_count,
+                    dynamic_import_count, intra_edges_truncated
              FROM repo_stamps",
         )?;
         let rows = stmt.query_map([], |row| {
@@ -1683,6 +1857,7 @@ pub fn sync_workspace_index(workspace: &OpenedWorkspace) -> Result<WorkspaceSync
             let generation_id: i64 = row.get(3)?;
             let pending_count: i64 = row.get(4)?;
             let dynamic_import_count: i64 = row.get(5)?;
+            let intra_edges_truncated: i64 = row.get(6)?;
             Ok((
                 repo_name,
                 RepoStamp {
@@ -1691,6 +1866,7 @@ pub fn sync_workspace_index(workspace: &OpenedWorkspace) -> Result<WorkspaceSync
                     generation_id: u32::try_from(generation_id).unwrap_or(0),
                     pending_count: usize::try_from(pending_count).unwrap_or(0),
                     dynamic_import_count: usize::try_from(dynamic_import_count).unwrap_or(0),
+                    intra_edges_truncated: intra_edges_truncated != 0,
                 },
             ))
         })?;
@@ -1766,20 +1942,31 @@ pub fn sync_workspace_index(workspace: &OpenedWorkspace) -> Result<WorkspaceSync
                     let outcome = match workspace.open_entry_with(entry, Freshness::GenerationOnly)
                     {
                         Ok(opened) => match workspace.read_extractions(&opened) {
-                            Ok(extractions) => {
-                                let provided = crate::engine::workspace::provided_modules(
-                                    &opened.resolved_root,
-                                );
-                                Ok(build_repo_snapshot(
-                                    opened.spec.name.clone(),
-                                    opened.resolved_root.display().to_string(),
-                                    opened.db_path.display().to_string(),
-                                    opened.latest_generation,
-                                    opened.pending_count,
-                                    provided,
-                                    extractions,
-                                ))
-                            }
+                            Ok(extractions) => match opened.store.latest_edges(0.0) {
+                                Ok(resolved_edges) => {
+                                    let provided = crate::engine::workspace::provided_modules(
+                                        &opened.resolved_root,
+                                    );
+                                    Ok(build_repo_snapshot(
+                                        opened.spec.name.clone(),
+                                        opened.resolved_root.display().to_string(),
+                                        opened.db_path.display().to_string(),
+                                        opened.latest_generation,
+                                        opened.pending_count,
+                                        provided,
+                                        extractions,
+                                        &resolved_edges,
+                                    ))
+                                }
+                                Err(err) => Err(FederatedDegradedRepo {
+                                    repo: opened.spec.name.clone(),
+                                    root: opened.resolved_root.display().to_string(),
+                                    db_path: opened.db_path.display().to_string(),
+                                    degraded_reason: format!(
+                                        "stored call edges could not be read: {err}"
+                                    ),
+                                }),
+                            },
                             Err(unread) => {
                                 let reason = match unread {
                                     crate::federate::ExtractionsUnread::Failed(err) => {
@@ -1829,13 +2016,10 @@ pub fn sync_workspace_index(workspace: &OpenedWorkspace) -> Result<WorkspaceSync
     unchanged_repos.sort();
     repos_degraded.sort_by(|a, b| a.repo.cmp(&b.repo));
 
-    // Workspace-level post-pass: compute normalized cross-repo provider bindings,
-    // resolved re-export edges, and workspace generation digest in one atomic
-    // SQLite WAL transaction whenever any repository changed or the digest is stale.
-    rebuild_workspace_cross_repo_tables(
-        &mut conn,
-        !synced_repos.is_empty() || !stale_cached.is_empty(),
-    )?;
+    // Workspace-level post-pass: incrementally update cross-repo provider bindings,
+    // resolved re-export edges, and per-repo cross-repo stamps for repositories whose
+    // `repo_stamps` changed.
+    rebuild_workspace_cross_repo_tables(&mut conn, false)?;
 
     // Confirm a clean read of the cache after writes.
     let _stamp_count: Option<i64> = conn
@@ -1855,15 +2039,191 @@ pub fn sync_workspace_index(workspace: &OpenedWorkspace) -> Result<WorkspaceSync
     })
 }
 
-/// Workspace-level post-pass that precomputes `resolved_provider_links`,
-/// `resolved_reexport_edges`, and `workspace_meta('workspace_digest')` across all
-/// synced repositories and commits them in one atomic SQLite WAL transaction.
+/// Discover an enclosing workspace manifest (`workspace.json`) for `repo_root`,
+/// returning `(manifest_path, registry_owner)` for [`OpenedWorkspace::from_manifest`].
+///
+/// Checks `repo_root`'s own state directory first (`.devmap/workspace.json` or
+/// `.devcouncil/workspace.json`), then walks up at most [`MAX_MANIFEST_DISCOVERY_ANCESTORS`]
+/// parent directories checking `<dir>/.devmap/workspace.json`, `<dir>/.devcouncil/workspace.json`,
+/// and `<dir>/workspace.json`. Symlinks are never followed.
+fn discover_workspace_manifest_for_repo(repo_root: &Path) -> Option<(PathBuf, Option<PathBuf>)> {
+    let is_regular_non_symlink = |p: &Path| {
+        std::fs::symlink_metadata(p)
+            .map(|m| !m.file_type().is_symlink() && m.is_file())
+            .unwrap_or(false)
+    };
+
+    let own = crate::workspace::workspace_path(repo_root);
+    if is_regular_non_symlink(&own) {
+        return Some((own, Some(repo_root.to_path_buf())));
+    }
+
+    let mut current = repo_root.parent();
+    for _ in 0..MAX_MANIFEST_DISCOVERY_ANCESTORS {
+        let Some(dir) = current else {
+            break;
+        };
+        let state_own = crate::workspace::workspace_path(dir);
+        if is_regular_non_symlink(&state_own) {
+            return Some((state_own, Some(dir.to_path_buf())));
+        }
+        for rel in [
+            ".devmap/workspace.json",
+            ".devcouncil/workspace.json",
+            "workspace.json",
+        ] {
+            let candidate = dir.join(rel);
+            if is_regular_non_symlink(&candidate) {
+                let owner = if rel == "workspace.json" {
+                    None
+                } else {
+                    Some(dir.to_path_buf())
+                };
+                return Some((candidate, owner));
+            }
+        }
+        current = dir.parent();
+    }
+
+    None
+}
+
+/// Best-effort single-repository refresh of `workspace_index.sqlite` after a
+/// local `devmap build` or `devmap serve` generation commit.
+///
+/// Discovers the enclosing workspace manifest (if any), enforces symlink refusal
+/// and root confinement via [`OpenedWorkspace::from_manifest`], opens
+/// `workspace_index.sqlite` with a short bounded busy timeout (250 ms) and
+/// `(dev, ino)` TOCTOU verification, refreshes only the built repository's
+/// snapshot, and incrementally updates only cross-repo edges touching that
+/// repository.
+///
+/// Returns `Ok(None)` when no workspace manifest declares `repo_root` (or when
+/// `repo_root` is outside root confinement). Callers in `devmap build` and
+/// `devmap serve` log any `Err` as a warning and never fail the local build.
+pub fn refresh_workspace_index_for_repo(
+    repo_root: &Path,
+) -> Result<Option<WorkspaceSingleRepoRefresh>> {
+    let canonical_root = repo_root
+        .canonicalize()
+        .unwrap_or_else(|_| repo_root.to_path_buf());
+    let Some((manifest_path, registry_owner)) =
+        discover_workspace_manifest_for_repo(&canonical_root)
+    else {
+        return Ok(None);
+    };
+
+    let workspace = OpenedWorkspace::from_manifest(
+        &manifest_path,
+        &crate::federate::FederateOptions {
+            allow_external_roots: false,
+            registry_owner,
+        },
+        Freshness::GenerationOnly,
+    )?;
+
+    let matching_entry = workspace.entries.iter().find(|entry| {
+        entry
+            .admitted_root
+            .as_ref()
+            .is_some_and(|admitted| admitted == &canonical_root)
+    });
+    let Some(entry) = matching_entry else {
+        return Ok(None);
+    };
+
+    let opened = workspace
+        .open_entry_with(entry, Freshness::GenerationOnly)
+        .map_err(|refused| {
+            anyhow!(
+                "cannot open repository {} for workspace index refresh: {}",
+                refused.repo,
+                refused.degraded_reason
+            )
+        })?;
+
+    let cache_path = workspace_index_path(&manifest_path);
+    let mut conn = open_read_write_cache_with_timeout(&cache_path, BEST_EFFORT_BUSY_TIMEOUT_MS)?;
+
+    let root_str = opened.resolved_root.display().to_string();
+    let db_str = opened.db_path.display().to_string();
+    let existing: Option<(String, String, i64, i64)> = conn
+        .query_row(
+            "SELECT root_path, db_path, generation_id, pending_count
+             FROM repo_stamps
+             WHERE repo_name = ?1",
+            params![&opened.spec.name],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+        )
+        .optional()?;
+
+    let already_current = existing.is_some_and(|(r, d, g, p)| {
+        r == root_str
+            && d == db_str
+            && u32::try_from(g).ok() == Some(opened.latest_generation)
+            && usize::try_from(p).ok() == Some(opened.pending_count)
+    });
+    if already_current {
+        // Still ensure cross-repo tables are caught up if a previous write
+        // updated `repo_stamps` before cross-repo post-pass ran.
+        rebuild_workspace_cross_repo_tables(&mut conn, false)?;
+        return Ok(Some(WorkspaceSingleRepoRefresh {
+            workspace_path: manifest_path.display().to_string(),
+            cache_path: cache_path.display().to_string(),
+            repo_name: opened.spec.name,
+            generation_id: opened.latest_generation,
+            updated: false,
+        }));
+    }
+
+    let extractions = workspace
+        .read_extractions(&opened)
+        .map_err(|unread| match unread {
+            crate::federate::ExtractionsUnread::Failed(err) => {
+                anyhow!("stored extractions could not be decoded: {err}")
+            }
+            crate::federate::ExtractionsUnread::Stopped(why) => {
+                anyhow!("stopped while reading extractions: {why}")
+            }
+        })?;
+    let resolved_edges = opened
+        .store
+        .latest_edges(0.0)
+        .context("stored call edges could not be read")?;
+    let provided = crate::engine::workspace::provided_modules(&opened.resolved_root);
+    let snapshot = build_repo_snapshot(
+        opened.spec.name.clone(),
+        root_str,
+        db_str,
+        opened.latest_generation,
+        opened.pending_count,
+        provided,
+        extractions,
+        &resolved_edges,
+    );
+    write_repo_snapshot(&mut conn, &snapshot)?;
+    rebuild_workspace_cross_repo_tables(&mut conn, false)?;
+
+    Ok(Some(WorkspaceSingleRepoRefresh {
+        workspace_path: manifest_path.display().to_string(),
+        cache_path: cache_path.display().to_string(),
+        repo_name: opened.spec.name,
+        generation_id: opened.latest_generation,
+        updated: true,
+    }))
+}
+
+/// Workspace-level post-pass that incrementally updates `resolved_provider_links`,
+/// `resolved_reexport_edges`, `cross_repo_repo_stamps`, and
+/// `workspace_meta('workspace_digest')` for repositories whose `repo_stamps`
+/// changed, committing atomically in one SQLite WAL transaction.
 fn rebuild_workspace_cross_repo_tables(conn: &mut Connection, force: bool) -> Result<()> {
     // 1. Load all current stamps from `repo_stamps`.
-    let mut stamps: Vec<(String, RepoStamp)> = Vec::new();
+    let mut stamps: BTreeMap<String, RepoStamp> = BTreeMap::new();
     {
         let mut stmt = conn.prepare(
-            "SELECT repo_name, root_path, db_path, generation_id, pending_count, dynamic_import_count
+            "SELECT repo_name, root_path, db_path, generation_id, pending_count,
+                    dynamic_import_count, intra_edges_truncated
              FROM repo_stamps
              ORDER BY repo_name",
         )?;
@@ -1874,6 +2234,7 @@ fn rebuild_workspace_cross_repo_tables(conn: &mut Connection, force: bool) -> Re
             let generation_id: i64 = row.get(3)?;
             let pending_count: i64 = row.get(4)?;
             let dynamic_import_count: i64 = row.get(5)?;
+            let intra_edges_truncated: i64 = row.get(6)?;
             Ok((
                 repo_name,
                 RepoStamp {
@@ -1882,11 +2243,62 @@ fn rebuild_workspace_cross_repo_tables(conn: &mut Connection, force: bool) -> Re
                     generation_id: u32::try_from(generation_id).unwrap_or(0),
                     pending_count: usize::try_from(pending_count).unwrap_or(0),
                     dynamic_import_count: usize::try_from(dynamic_import_count).unwrap_or(0),
+                    intra_edges_truncated: intra_edges_truncated != 0,
                 },
             ))
         })?;
         for row in rows {
-            stamps.push(row?);
+            let (name, stamp) = row?;
+            stamps.insert(name, stamp);
+        }
+    }
+
+    // Load previous cross-repo stamps to determine the exact set of changed/added/removed repos.
+    let mut prev_cross_stamps: BTreeMap<String, CrossRepoStamp> = BTreeMap::new();
+    {
+        let mut stmt = conn.prepare(
+            "SELECT repo_name, root_path, db_path, generation_id, pending_count
+             FROM cross_repo_repo_stamps",
+        )?;
+        let rows = stmt.query_map([], |row| {
+            let repo_name: String = row.get(0)?;
+            let root_path: String = row.get(1)?;
+            let db_path: String = row.get(2)?;
+            let generation_id: i64 = row.get(3)?;
+            let pending_count: i64 = row.get(4)?;
+            Ok((
+                repo_name,
+                CrossRepoStamp {
+                    root_path,
+                    db_path,
+                    generation_id: u32::try_from(generation_id).unwrap_or(0),
+                    pending_count: usize::try_from(pending_count).unwrap_or(0),
+                },
+            ))
+        })?;
+        for row in rows {
+            let (name, stamp) = row?;
+            prev_cross_stamps.insert(name, stamp);
+        }
+    }
+
+    let mut changed_repos: BTreeSet<String> = BTreeSet::new();
+    for (name, stamp) in &stamps {
+        let same = prev_cross_stamps.get(name).is_some_and(|prev| {
+            prev.root_path == stamp.root_path
+                && prev.db_path == stamp.db_path
+                && prev.generation_id == stamp.generation_id
+                && prev.pending_count == stamp.pending_count
+        });
+        if !same {
+            changed_repos.insert(name.clone());
+        }
+    }
+    let mut removed_repos: BTreeSet<String> = BTreeSet::new();
+    for name in prev_cross_stamps.keys() {
+        if !stamps.contains_key(name) {
+            changed_repos.insert(name.clone());
+            removed_repos.insert(name.clone());
         }
     }
 
@@ -1904,18 +2316,13 @@ fn rebuild_workspace_cross_repo_tables(conn: &mut Connection, force: bool) -> Re
         .collect();
     let expected_digest = compute_workspace_digest(&digest_inputs);
 
-    if !force {
-        let current_digest: Option<String> = conn
-            .query_row(
-                "SELECT value FROM workspace_meta WHERE key = ?1",
-                params![META_WORKSPACE_DIGEST_KEY],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if current_digest.as_deref() == Some(expected_digest.as_str()) {
-            return Ok(());
-        }
+    if !force && changed_repos.is_empty() {
+        return Ok(());
     }
+
+    let full_rebuild = force
+        || prev_cross_stamps.is_empty()
+        || stamps.keys().all(|name| changed_repos.contains(name));
 
     // 2. Load cached `Provided` declarations for all synced repos and build `ImportProviders`.
     let mut provided_map: BTreeMap<String, crate::engine::workspace::Provided> = BTreeMap::new();
@@ -1946,6 +2353,13 @@ fn rebuild_workspace_cross_repo_tables(conn: &mut Connection, force: bool) -> Re
         &cached_provided_refs,
     );
 
+    let gen_of = |repo: &str| -> i64 {
+        stamps
+            .get(repo)
+            .map(|s| i64::from(s.generation_id))
+            .unwrap_or(0)
+    };
+
     // 3. Load all indexed file paths (`repo_files`).
     let mut repo_files: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     {
@@ -1961,9 +2375,24 @@ fn rebuild_workspace_cross_repo_tables(conn: &mut Connection, force: bool) -> Re
         }
     }
 
-    // 4. Precompute cross-repo provider bindings for distinct `(repo_name, file_path, specifier_trimmed)`.
-    let mut provider_link_rows: Vec<(String, String, String, String, String, String)> = Vec::new();
+    // 4. Precompute cross-repo provider bindings for affected repos only.
+    struct ProviderLinkRow {
+        from_repo: String,
+        from_file: String,
+        spec: String,
+        to_repo: String,
+        evidence: String,
+        reach_json: String,
+        from_gen: i64,
+        to_gen: i64,
+    }
+    let mut provider_link_rows: Vec<ProviderLinkRow> = Vec::new();
     {
+        let active_changed: BTreeSet<&str> = changed_repos
+            .iter()
+            .filter(|r| stamps.contains_key(*r))
+            .map(String::as_str)
+            .collect();
         let mut stmt = conn.prepare(
             "SELECT DISTINCT repo_name, file_path, specifier_trimmed
              FROM repo_imports
@@ -1981,22 +2410,31 @@ fn rebuild_workspace_cross_repo_tables(conn: &mut Connection, force: bool) -> Re
             if spec.starts_with('.') {
                 continue;
             }
+            let from_changed = full_rebuild || changed_repos.contains(&from_repo);
+            if !from_changed && active_changed.is_empty() {
+                continue;
+            }
             for prov in providers.providers_of(&from_repo, &from_file, &spec) {
+                if !from_changed && !active_changed.contains(prov.repo) {
+                    continue;
+                }
                 if let Ok(reach_json) = serde_json::to_string(&prov.reach) {
-                    provider_link_rows.push((
-                        from_repo.clone(),
-                        from_file.clone(),
-                        spec.clone(),
-                        prov.repo.to_string(),
-                        prov.evidence.to_string(),
+                    provider_link_rows.push(ProviderLinkRow {
+                        from_gen: gen_of(&from_repo),
+                        to_gen: gen_of(prov.repo),
+                        from_repo: from_repo.clone(),
+                        from_file: from_file.clone(),
+                        spec: spec.clone(),
+                        to_repo: prov.repo.to_string(),
+                        evidence: prov.evidence.to_string(),
                         reach_json,
-                    ));
+                    });
                 }
             }
         }
     }
 
-    // 5. Precompute resolved re-export edges across all synced repos.
+    // 5. Precompute resolved re-export edges for affected repos only.
     struct ReexportEdgeRow {
         reexport_id: i64,
         source_repo: String,
@@ -2006,9 +2444,16 @@ fn rebuild_workspace_cross_repo_tables(conn: &mut Connection, force: bool) -> Re
         exported_name: String,
         local_name: Option<String>,
         module_specifier: String,
+        source_gen: i64,
+        barrel_gen: i64,
     }
     let mut reexport_edge_rows: Vec<ReexportEdgeRow> = Vec::new();
     {
+        let active_changed: BTreeSet<&str> = changed_repos
+            .iter()
+            .filter(|r| stamps.contains_key(*r))
+            .map(String::as_str)
+            .collect();
         let mut stmt = conn.prepare(
             "SELECT id, repo_name, file_path, exported_name, local_name, module_specifier
              FROM reexports",
@@ -2025,6 +2470,11 @@ fn rebuild_workspace_cross_repo_tables(conn: &mut Connection, force: bool) -> Re
         })?;
         for row in rows {
             let (id, barrel_repo, barrel_file, exported_name, local_name, module_specifier) = row?;
+            let barrel_changed = full_rebuild || changed_repos.contains(&barrel_repo);
+            if !barrel_changed && (active_changed.is_empty() || module_specifier.starts_with('.')) {
+                // Relative re-exports in an unchanged repo can only target that same unchanged repo.
+                continue;
+            }
             let decl = crate::federate::ReexportDecl {
                 repo: barrel_repo.clone(),
                 file_path: barrel_file.clone(),
@@ -2034,8 +2484,13 @@ fn rebuild_workspace_cross_repo_tables(conn: &mut Connection, force: bool) -> Re
             };
             let targets = crate::federate::resolve_reexport_targets(&decl, &providers, &repo_files);
             for (source_repo, source_file) in targets {
+                if !barrel_changed && !active_changed.contains(source_repo.as_str()) {
+                    continue;
+                }
                 reexport_edge_rows.push(ReexportEdgeRow {
                     reexport_id: id,
+                    source_gen: gen_of(&source_repo),
+                    barrel_gen: gen_of(&barrel_repo),
                     source_repo,
                     source_file,
                     barrel_repo: barrel_repo.clone(),
@@ -2048,20 +2503,48 @@ fn rebuild_workspace_cross_repo_tables(conn: &mut Connection, force: bool) -> Re
         }
     }
 
-    // 6. Commit all precomputed cross-repo tables and the workspace generation digest atomically.
+    // 6. Commit only the affected cross-repo edges and per-repo cross-repo stamps atomically.
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    tx.execute("DELETE FROM resolved_provider_links", [])?;
-    tx.execute("DELETE FROM resolved_reexport_edges", [])?;
+    if full_rebuild {
+        tx.execute("DELETE FROM resolved_provider_links", [])?;
+        tx.execute("DELETE FROM resolved_reexport_edges", [])?;
+        tx.execute("DELETE FROM cross_repo_repo_stamps", [])?;
+    } else {
+        for repo in &changed_repos {
+            tx.execute(
+                "DELETE FROM resolved_provider_links WHERE from_repo = ?1 OR to_repo = ?1",
+                params![repo],
+            )?;
+            tx.execute(
+                "DELETE FROM resolved_reexport_edges WHERE source_repo = ?1 OR barrel_repo = ?1",
+                params![repo],
+            )?;
+        }
+        for repo in &removed_repos {
+            tx.execute(
+                "DELETE FROM cross_repo_repo_stamps WHERE repo_name = ?1",
+                params![repo],
+            )?;
+        }
+    }
 
     {
         let mut stmt = tx.prepare_cached(
             "INSERT INTO resolved_provider_links
-             (from_repo, from_file, module_specifier, to_repo, evidence, reach_json)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+             (from_repo, from_file, module_specifier, to_repo, evidence, reach_json,
+              from_generation_id, to_generation_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
         )?;
-        for (from_repo, from_file, spec, to_repo, evidence, reach_json) in &provider_link_rows {
+        for row in &provider_link_rows {
             stmt.execute(params![
-                from_repo, from_file, spec, to_repo, evidence, reach_json
+                row.from_repo,
+                row.from_file,
+                row.spec,
+                row.to_repo,
+                row.evidence,
+                row.reach_json,
+                row.from_gen,
+                row.to_gen,
             ])?;
         }
     }
@@ -2070,8 +2553,9 @@ fn rebuild_workspace_cross_repo_tables(conn: &mut Connection, force: bool) -> Re
         let mut stmt = tx.prepare_cached(
             "INSERT INTO resolved_reexport_edges
              (reexport_id, source_repo, source_file, barrel_repo, barrel_file,
-              exported_name, local_name, module_specifier)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+              exported_name, local_name, module_specifier,
+              source_generation_id, barrel_generation_id)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
         )?;
         for edge in &reexport_edge_rows {
             stmt.execute(params![
@@ -2083,7 +2567,28 @@ fn rebuild_workspace_cross_repo_tables(conn: &mut Connection, force: bool) -> Re
                 edge.exported_name,
                 edge.local_name.as_deref(),
                 edge.module_specifier,
+                edge.source_gen,
+                edge.barrel_gen,
             ])?;
+        }
+    }
+
+    {
+        let mut stmt = tx.prepare_cached(
+            "INSERT OR REPLACE INTO cross_repo_repo_stamps
+             (repo_name, root_path, db_path, generation_id, pending_count)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for (name, stamp) in &stamps {
+            if full_rebuild || changed_repos.contains(name) {
+                stmt.execute(params![
+                    name,
+                    &stamp.root_path,
+                    &stamp.db_path,
+                    i64::from(stamp.generation_id),
+                    stamp.pending_count as i64,
+                ])?;
+            }
         }
     }
 
@@ -2133,9 +2638,9 @@ mod tests {
         std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
         let store = devmap_store::Store::open(&db_path).unwrap();
         let extractions = devmap_extract::extract_tree(root).unwrap();
-        let resolution = devmap_resolve::Resolver::new()
-            .resolve_all(&extractions)
-            .unwrap();
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
         let analysis = devmap_analyze::analyze(&extractions, &resolution);
         store
             .save_generation_with_opts(
@@ -2544,6 +3049,589 @@ mod tests {
             "expected cyclic re-export CrossRepoSkipped caveat: {:?}",
             report.honesty.caveats
         );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn intra_repo_call_edges_use_resolved_calls_without_bare_name_collisions() {
+        let base = scratch_dir("resolved-calls-no-bare-collision");
+        let core = base.join("core");
+        let app = base.join("app");
+
+        build_indexed_repo(
+            &core,
+            &[
+                ("package.json", r#"{"name": "@acme/core"}"#),
+                (
+                    "tax.ts",
+                    "export function calculateTax(x: number): number { return x * 0.1; }\n",
+                ),
+            ],
+        );
+        build_indexed_repo(
+            &app,
+            &[
+                ("package.json", r#"{"name": "@acme/app"}"#),
+                (
+                    "billing.ts",
+                    "import { calculateTax } from '@acme/core';\n\
+                     export function helper(x: number): number { return calculateTax(x); }\n",
+                ),
+                (
+                    "checkout.ts",
+                    "import { helper } from './billing';\n\
+                     export function processOrder(x: number): number { return helper(x); }\n",
+                ),
+                (
+                    "unrelated.ts",
+                    "export function helper(x: number): number { return x + 1; }\n",
+                ),
+                (
+                    "noise.ts",
+                    "import { helper } from './unrelated';\n\
+                     export function unrelatedCaller(x: number): number { return helper(x); }\n",
+                ),
+            ],
+        );
+
+        let manifest = base.join("workspace.json");
+        let registry = serde_json::json!({
+            "version": 1,
+            "repos": [
+                { "name": "core", "root": core.display().to_string() },
+                { "name": "app", "root": app.display().to_string() },
+            ]
+        });
+        std::fs::write(&manifest, serde_json::to_string_pretty(&registry).unwrap()).unwrap();
+
+        let ws = OpenedWorkspace::from_manifest(
+            &manifest,
+            &FederateOptions {
+                allow_external_roots: true,
+                registry_owner: None,
+            },
+            Freshness::GenerationOnly,
+        )
+        .unwrap();
+
+        // Live mode (no cache) must report processOrder and NOT unrelatedCaller.
+        let live_report = federate_impact_in(&ws, "calculateTax", Some("core"), 200).unwrap();
+        assert!(
+            live_report.hits.iter().any(|h| h.repo == "app"
+                && h.kind == crate::federate::FederatedHitKind::TransitiveCaller
+                && h.enclosing_symbol
+                    .as_deref()
+                    .is_some_and(|s| s.ends_with("processOrder"))),
+            "live mode should report resolved caller processOrder: {:?}",
+            live_report.hits
+        );
+        assert!(
+            !live_report.hits.iter().any(|h| h
+                .enclosing_symbol
+                .as_deref()
+                .is_some_and(|s| s.ends_with("unrelatedCaller"))),
+            "live mode must not report bare-name collision unrelatedCaller: {:?}",
+            live_report.hits
+        );
+
+        // Cached mode (after sync) must match: resolved EdgeKind::Calls eliminates bare-name noise.
+        let sync = sync_workspace_index(&ws).unwrap();
+        assert_eq!(sync.repos_synced, 2);
+        let cached_report = federate_impact_in(&ws, "calculateTax", Some("core"), 200).unwrap();
+        assert!(cached_report.complete);
+        assert!(
+            cached_report.hits.iter().any(|h| h.repo == "app"
+                && h.kind == crate::federate::FederatedHitKind::TransitiveCaller
+                && h.enclosing_symbol
+                    .as_deref()
+                    .is_some_and(|s| s.ends_with("processOrder"))),
+            "cached mode should report resolved caller processOrder: {:?}",
+            cached_report.hits
+        );
+        assert!(
+            !cached_report.hits.iter().any(|h| h
+                .enclosing_symbol
+                .as_deref()
+                .is_some_and(|s| s.ends_with("unrelatedCaller"))),
+            "cached mode must not report bare-name collision unrelatedCaller: {:?}",
+            cached_report.hits
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn intra_repo_hop_cap_hit_cap_edge_cap_and_read_error_set_complete_false() {
+        let base = scratch_dir("honesty-caps");
+        let core = base.join("core");
+        let hop_app = base.join("hop-app");
+        let fanout_app = base.join("fanout-app");
+
+        build_indexed_repo(
+            &core,
+            &[
+                ("package.json", r#"{"name": "@caps/core"}"#),
+                (
+                    "tax.ts",
+                    "export function calculateTax(x: number): number { return x * 0.1; }\n",
+                ),
+            ],
+        );
+
+        // 1) 5-hop intra-repo call chain: f0 (direct) <- f1 <- f2 <- f3 <- f4 <- f5 (exceeds 4-hop cap)
+        build_indexed_repo(
+            &hop_app,
+            &[
+                ("package.json", r#"{"name": "@caps/hop-app"}"#),
+                (
+                    "f0.ts",
+                    "import { calculateTax } from '@caps/core';\n\
+                     export function f0(x: number): number { return calculateTax(x); }\n",
+                ),
+                (
+                    "f1.ts",
+                    "import { f0 } from './f0';\n\
+                     export function f1(x: number): number { return f0(x); }\n",
+                ),
+                (
+                    "f2.ts",
+                    "import { f1 } from './f1';\n\
+                     export function f2(x: number): number { return f1(x); }\n",
+                ),
+                (
+                    "f3.ts",
+                    "import { f2 } from './f2';\n\
+                     export function f3(x: number): number { return f2(x); }\n",
+                ),
+                (
+                    "f4.ts",
+                    "import { f3 } from './f3';\n\
+                     export function f4(x: number): number { return f3(x); }\n",
+                ),
+                (
+                    "f5.ts",
+                    "import { f4 } from './f4';\n\
+                     export function f5(x: number): number { return f4(x); }\n",
+                ),
+            ],
+        );
+
+        let hop_manifest = base.join("hop-workspace.json");
+        std::fs::write(
+            &hop_manifest,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": 1,
+                "repos": [
+                    { "name": "core", "root": core.display().to_string() },
+                    { "name": "hop-app", "root": hop_app.display().to_string() },
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let hop_ws = OpenedWorkspace::from_manifest(
+            &hop_manifest,
+            &FederateOptions {
+                allow_external_roots: true,
+                registry_owner: None,
+            },
+            Freshness::GenerationOnly,
+        )
+        .unwrap();
+        sync_workspace_index(&hop_ws).unwrap();
+
+        let hop_report = federate_impact_in(&hop_ws, "calculateTax", Some("core"), 200).unwrap();
+        assert!(!hop_report.complete, "5-hop chain must set complete=false");
+        assert!(hop_report.walk_incomplete);
+        assert!(
+            hop_report
+                .honesty
+                .caveats
+                .iter()
+                .any(|c| { c.category() == crate::honesty::HonestyCategory::DepthLimit }),
+            "expected DepthLimit WalkCap caveat for 5-hop chain: {:?}",
+            hop_report.honesty.caveats
+        );
+
+        // 2) >200 transitive callers (hit cap)
+        let mut fanout_body = String::from("import { seed } from './seed';\n");
+        for i in 0..205 {
+            fanout_body.push_str(&format!(
+                "export function caller_{i}(x: number): number {{ return seed(x); }}\n"
+            ));
+        }
+        build_indexed_repo(
+            &fanout_app,
+            &[
+                ("package.json", r#"{"name": "@caps/fanout-app"}"#),
+                (
+                    "seed.ts",
+                    "import { calculateTax } from '@caps/core';\n\
+                     export function seed(x: number): number { return calculateTax(x); }\n",
+                ),
+                ("callers.ts", &fanout_body),
+            ],
+        );
+
+        let fanout_manifest = base.join("fanout-workspace.json");
+        std::fs::write(
+            &fanout_manifest,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": 1,
+                "repos": [
+                    { "name": "core", "root": core.display().to_string() },
+                    { "name": "fanout-app", "root": fanout_app.display().to_string() },
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let fanout_ws = OpenedWorkspace::from_manifest(
+            &fanout_manifest,
+            &FederateOptions {
+                allow_external_roots: true,
+                registry_owner: None,
+            },
+            Freshness::GenerationOnly,
+        )
+        .unwrap();
+        sync_workspace_index(&fanout_ws).unwrap();
+
+        let fanout_report =
+            federate_impact_in(&fanout_ws, "calculateTax", Some("core"), 500).unwrap();
+        assert!(
+            !fanout_report.complete,
+            ">200 transitive callers must set complete=false"
+        );
+        assert!(fanout_report.walk_incomplete);
+        assert!(
+            fanout_report
+                .honesty
+                .caveats
+                .iter()
+                .any(|c| { c.category() == crate::honesty::HonestyCategory::NodeLimit }),
+            "expected NodeLimit WalkCap caveat for >200 callers: {:?}",
+            fanout_report.honesty.caveats
+        );
+
+        // 3) Persisted `intra_edges_truncated = 1` in `repo_stamps` (edge cap)
+        let small_app = base.join("small-app");
+        build_indexed_repo(
+            &small_app,
+            &[
+                ("package.json", r#"{"name": "@caps/small-app"}"#),
+                (
+                    "billing.ts",
+                    "import { calculateTax } from '@caps/core';\n\
+                     export function calcInvoice(x: number): number { return calculateTax(x); }\n",
+                ),
+                (
+                    "checkout.ts",
+                    "import { calcInvoice } from './billing';\n\
+                     export function processOrder(x: number): number { return calcInvoice(x); }\n",
+                ),
+            ],
+        );
+        let edge_manifest = base.join("edge-workspace.json");
+        std::fs::write(
+            &edge_manifest,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": 1,
+                "repos": [
+                    { "name": "core", "root": core.display().to_string() },
+                    { "name": "small-app", "root": small_app.display().to_string() },
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        let edge_ws = OpenedWorkspace::from_manifest(
+            &edge_manifest,
+            &FederateOptions {
+                allow_external_roots: true,
+                registry_owner: None,
+            },
+            Freshness::GenerationOnly,
+        )
+        .unwrap();
+        sync_workspace_index(&edge_ws).unwrap();
+
+        let edge_cache = workspace_index_path(&edge_manifest);
+        {
+            let conn = Connection::open(&edge_cache).unwrap();
+            conn.execute(
+                "UPDATE repo_stamps SET intra_edges_truncated = 1 WHERE repo_name = 'small-app'",
+                [],
+            )
+            .unwrap();
+        }
+        let edge_report = federate_impact_in(&edge_ws, "calculateTax", Some("core"), 200).unwrap();
+        assert!(
+            !edge_report.complete,
+            "intra_edges_truncated=1 must set complete=false"
+        );
+        assert!(edge_report.walk_incomplete);
+        assert!(
+            edge_report
+                .honesty
+                .caveats
+                .iter()
+                .any(|c| c.category() == crate::honesty::HonestyCategory::EdgeCap),
+            "expected EdgeCap WalkCap caveat when intra_edges_truncated=1: {:?}",
+            edge_report.honesty.caveats
+        );
+
+        // 4) Intra-repo caller read error propagates into HonestySummary CoverageGap and complete=false
+        {
+            let conn = Connection::open(&edge_cache).unwrap();
+            conn.execute("UPDATE repo_stamps SET intra_edges_truncated = 0", [])
+                .unwrap();
+            conn.execute("DROP TABLE intra_repo_call_edges", [])
+                .unwrap();
+        }
+        let err_report = federate_impact_in(&edge_ws, "calculateTax", Some("core"), 200).unwrap();
+        assert!(
+            !err_report.complete,
+            "intra-repo caller read error must set complete=false"
+        );
+        assert!(err_report.walk_incomplete);
+        assert!(
+            err_report
+                .honesty
+                .caveats
+                .iter()
+                .any(|c| c.category() == crate::honesty::HonestyCategory::CoverageGap),
+            "expected CoverageGap caveat when intra_repo_call_edges read fails: {:?}",
+            err_report.honesty.caveats
+        );
+
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn per_repo_invalidation_reuses_unchanged_precomputed_edges_and_matches_live_closure() {
+        let base = scratch_dir("per-repo-invalidation");
+        let core = base.join("core");
+        let barrel = base.join("barrel");
+        let app = base.join("app");
+        let extra = base.join("extra");
+
+        build_indexed_repo(
+            &core,
+            &[
+                ("package.json", r#"{"name": "@acme/core"}"#),
+                (
+                    "tax.ts",
+                    "export function calculateTax(x: number): number { return x * 0.1; }\n",
+                ),
+            ],
+        );
+        build_indexed_repo(
+            &barrel,
+            &[
+                ("package.json", r#"{"name": "@acme/barrel"}"#),
+                ("index.ts", "export { calculateTax } from '@acme/core';\n"),
+            ],
+        );
+        build_indexed_repo(
+            &app,
+            &[
+                ("package.json", r#"{"name": "@acme/app"}"#),
+                (
+                    "billing.ts",
+                    "import { calculateTax } from '@acme/barrel';\n\
+                     export function calcInvoice(x: number): number { return calculateTax(x); }\n",
+                ),
+                (
+                    "checkout.ts",
+                    "import { calcInvoice } from './billing';\n\
+                     export function processOrder(x: number): number { return calcInvoice(x); }\n",
+                ),
+            ],
+        );
+        build_indexed_repo(
+            &extra,
+            &[
+                ("package.json", r#"{"name": "@acme/extra"}"#),
+                (
+                    "report.ts",
+                    "import { calculateTax } from '@acme/core';\n\
+                     export function reportTax(x: number): number { return calculateTax(x); }\n",
+                ),
+            ],
+        );
+
+        let manifest = base.join("workspace.json");
+        std::fs::write(
+            &manifest,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": 1,
+                "repos": [
+                    { "name": "core", "root": core.display().to_string() },
+                    { "name": "barrel", "root": barrel.display().to_string() },
+                    { "name": "app", "root": app.display().to_string() },
+                    { "name": "extra", "root": extra.display().to_string() },
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let ws = OpenedWorkspace::from_manifest(
+            &manifest,
+            &FederateOptions {
+                allow_external_roots: true,
+                registry_owner: None,
+            },
+            Freshness::GenerationOnly,
+        )
+        .unwrap();
+        let sync1 = sync_workspace_index(&ws).unwrap();
+        assert_eq!(sync1.repos_synced, 4);
+
+        let cache_path = workspace_index_path(&manifest);
+        let unchanged_reexport_rowids: Vec<i64>;
+        let unchanged_provider_rowids: Vec<i64>;
+        {
+            let conn = Connection::open(&cache_path).unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT rowid FROM resolved_reexport_edges
+                     WHERE source_repo != 'extra' AND barrel_repo != 'extra'
+                     ORDER BY rowid",
+                )
+                .unwrap();
+            unchanged_reexport_rowids = stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT rowid FROM resolved_provider_links
+                     WHERE from_repo != 'extra' AND to_repo != 'extra'
+                     ORDER BY rowid",
+                )
+                .unwrap();
+            unchanged_provider_rowids = stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+        }
+        assert!(!unchanged_reexport_rowids.is_empty());
+        assert!(!unchanged_provider_rowids.is_empty());
+
+        // Edit and rebuild ONLY `extra` without syncing `workspace_index.sqlite`.
+        build_indexed_repo(
+            &extra,
+            &[
+                ("package.json", r#"{"name": "@acme/extra"}"#),
+                (
+                    "report.ts",
+                    "import { calculateTax } from '@acme/core';\n\
+                     export function reportTax(x: number): number { return calculateTax(x); }\n\
+                     export function reportTaxV2(x: number): number { return calculateTax(x) * 2; }\n",
+                ),
+            ],
+        );
+
+        // Query in hybrid mode: unchanged repos (`core`, `barrel`, `app`) must reuse
+        // precomputed edges while `extra` is overlaid live.
+        PRECOMPUTED_REEXPORT_EDGE_READS.with(|c| c.set(0));
+        PRECOMPUTED_PROVIDER_LINK_READS.with(|c| c.set(0));
+        let hybrid_report = federate_impact_in(&ws, "calculateTax", Some("core"), 200).unwrap();
+        let reexport_reads = PRECOMPUTED_REEXPORT_EDGE_READS.with(|c| c.get());
+        let provider_reads = PRECOMPUTED_PROVIDER_LINK_READS.with(|c| c.get());
+        assert!(
+            reexport_reads > 0,
+            "hybrid query should reuse precomputed re-export edges for unchanged repos"
+        );
+        assert!(
+            provider_reads > 0,
+            "hybrid query should reuse precomputed provider links for unchanged repos"
+        );
+        assert!(
+            hybrid_report.hits.iter().any(|h| h.repo == "extra"
+                && h.enclosing_symbol
+                    .as_deref()
+                    .is_some_and(|s| s.ends_with("reportTaxV2"))),
+            "hybrid query must include live hits from stale repo `extra`: {:?}",
+            hybrid_report.hits
+        );
+
+        // Differential check: temporarily move cache aside and verify full live closure
+        // produces the exact same hit set as hybrid mode.
+        let backup_cache = cache_path.with_extension("sqlite.bak");
+        std::fs::rename(&cache_path, &backup_cache).unwrap();
+        let live_report = federate_impact_in(&ws, "calculateTax", Some("core"), 200).unwrap();
+        std::fs::rename(&backup_cache, &cache_path).unwrap();
+
+        let normalize_hits = |hits: &[crate::federate::FederatedImpactHit]| {
+            let mut keys: Vec<(String, String, String, Option<String>)> = hits
+                .iter()
+                .map(|h| {
+                    (
+                        h.repo.clone(),
+                        h.file_path.clone(),
+                        format!("{:?}", h.kind),
+                        h.enclosing_symbol.clone(),
+                    )
+                })
+                .collect();
+            keys.sort();
+            keys
+        };
+        assert_eq!(
+            normalize_hits(&hybrid_report.hits),
+            normalize_hits(&live_report.hits),
+            "hybrid precomputed+live closure must match full live walk"
+        );
+
+        // Incremental cross-repo rebuild: syncing now must only sync `extra` and must NOT
+        // delete/reinsert rows for unchanged repos (`core`, `barrel`, `app`).
+        let sync2 = sync_workspace_index(&ws).unwrap();
+        assert_eq!(sync2.repos_synced, 1);
+        assert_eq!(sync2.synced_repos, vec!["extra".to_string()]);
+        assert_eq!(sync2.repos_unchanged, 3);
+
+        {
+            let conn = Connection::open(&cache_path).unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT rowid FROM resolved_reexport_edges
+                     WHERE source_repo != 'extra' AND barrel_repo != 'extra'
+                     ORDER BY rowid",
+                )
+                .unwrap();
+            let after_reexport_rowids: Vec<i64> = stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT rowid FROM resolved_provider_links
+                     WHERE from_repo != 'extra' AND to_repo != 'extra'
+                     ORDER BY rowid",
+                )
+                .unwrap();
+            let after_provider_rowids: Vec<i64> = stmt
+                .query_map([], |r| r.get(0))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            assert_eq!(
+                after_reexport_rowids, unchanged_reexport_rowids,
+                "incremental rebuild must preserve unchanged resolved_reexport_edges rows"
+            );
+            assert_eq!(
+                after_provider_rowids, unchanged_provider_rowids,
+                "incremental rebuild must preserve unchanged resolved_provider_links rows"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

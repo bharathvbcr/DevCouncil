@@ -2255,6 +2255,15 @@ impl Daemon {
         // while this batch was resolving re-enqueued the path with a newer
         // timestamp, and that row survives the acknowledgement.
         self.store.clear_claimed_pending_paths(&succeeded)?;
+        // Best-effort single-repo workspace index refresh: if a workspace
+        // manifest declares this repository, update its slice of
+        // `workspace_index.sqlite` and only the cross-repo edges touching it.
+        // Uses a bounded busy timeout and never fails or blocks the drain.
+        if let Err(error) = devmap_query::refresh_workspace_index_for_repo(&self.root) {
+            warn!(
+                "workspace_index: generation {generation_id} committed but workspace index refresh failed: {error:#}"
+            );
+        }
         Ok(succeeded.len())
     }
 
@@ -9171,5 +9180,125 @@ mod tests {
         assert_eq!(delete_arch.edges.len(), 1);
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn daemon_drain_refreshes_workspace_index_for_declared_repo() {
+        let base = std::env::temp_dir().join(format!(
+            "devmap-daemon-ws-refresh-{}",
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let core = base.join("core");
+        let app = base.join("app");
+        fs::create_dir_all(&core).unwrap();
+        fs::create_dir_all(&app).unwrap();
+
+        fs::write(core.join("package.json"), r#"{"name": "@dmn/core"}"#).unwrap();
+        fs::write(
+            core.join("tax.ts"),
+            "export function calculateTax(x: number): number { return x * 0.1; }\n",
+        )
+        .unwrap();
+        fs::write(app.join("package.json"), r#"{"name": "@dmn/app"}"#).unwrap();
+        fs::write(
+            app.join("billing.ts"),
+            "import { calculateTax } from '@dmn/core';\n\
+             export function calcInvoice(x: number): number { return calculateTax(x); }\n",
+        )
+        .unwrap();
+
+        // Build initial generations for both repos.
+        for repo in [&core, &app] {
+            let db_path = devmap_extract::paths::store_path(repo);
+            fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+            let store = Store::open(&db_path).unwrap();
+            let exts = devmap_extract::extract_tree(repo).unwrap();
+            let mut resolver = Resolver::new();
+            resolver.index_extractions(&exts);
+            let res = resolver.resolve_all(&exts).unwrap();
+            let ana = analyze(&exts, &res);
+            store
+                .save_generation_with_opts(
+                    &exts,
+                    &res,
+                    &ana,
+                    devmap_store::GenerationWriteOpts {
+                        repo_root: Some(repo.display().to_string()),
+                        ..Default::default()
+                    },
+                )
+                .unwrap();
+        }
+
+        let ws_path = base.join("workspace.json");
+        fs::write(
+            &ws_path,
+            serde_json::to_string_pretty(&serde_json::json!({
+                "version": 1,
+                "repos": [
+                    { "name": "core", "root": core.display().to_string() },
+                    { "name": "app", "root": app.display().to_string() },
+                ]
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let ws = devmap_query::OpenedWorkspace::from_manifest(
+            &ws_path,
+            &devmap_query::FederateOptions {
+                allow_external_roots: false,
+                registry_owner: None,
+            },
+            devmap_query::Freshness::GenerationOnly,
+        )
+        .unwrap();
+        devmap_query::sync_workspace_index(&ws).unwrap();
+
+        let cache_path = devmap_query::workspace_index::workspace_index_path(&ws_path);
+        let initial_gen: i64 = {
+            let conn = rusqlite::Connection::open(&cache_path).unwrap();
+            conn.query_row(
+                "SELECT generation_id FROM repo_stamps WHERE repo_name = 'app'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+
+        // Edit `app/billing.ts`, enqueue it, and drain via Daemon without manual workspace sync.
+        fs::write(
+            app.join("billing.ts"),
+            "import { calculateTax } from '@dmn/core';\n\
+             export function calcInvoice(x: number): number { return calculateTax(x); }\n\
+             export function calcInvoiceDaemon(x: number): number { return calculateTax(x) + 1; }\n",
+        )
+        .unwrap();
+        let app_store = Store::open(devmap_extract::paths::store_path(&app)).unwrap();
+        let daemon = Daemon::new(app_store, app.clone());
+        daemon
+            .store
+            .enqueue_pending_paths(&[app.join("billing.ts").display().to_string()])
+            .unwrap();
+        assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
+
+        let updated_gen: i64 = {
+            let conn = rusqlite::Connection::open(&cache_path).unwrap();
+            conn.query_row(
+                "SELECT generation_id FROM repo_stamps WHERE repo_name = 'app'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap()
+        };
+        assert!(
+            updated_gen > initial_gen,
+            "daemon drain should refresh app's generation_id in workspace_index.sqlite ({initial_gen} -> {updated_gen})"
+        );
+
+        let _ = fs::remove_dir_all(&base);
     }
 }

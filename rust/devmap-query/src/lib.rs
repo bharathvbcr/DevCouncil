@@ -181,7 +181,8 @@ pub use stacked::{
     DEFAULT_REBASE_DELTA_BYTES, DEFAULT_REBASE_DIRTY_FILES, STACK_FORMAT_VERSION,
 };
 pub use workspace_index::{
-    sync_workspace_index, workspace_index_path, WorkspaceSyncReport, WORKSPACE_INDEX_FILENAME,
+    refresh_workspace_index_for_repo, sync_workspace_index, workspace_index_path,
+    WorkspaceSingleRepoRefresh, WorkspaceSyncReport, WORKSPACE_INDEX_FILENAME,
     WORKSPACE_INDEX_SCHEMA_VERSION,
 };
 

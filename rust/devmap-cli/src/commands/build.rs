@@ -1303,6 +1303,30 @@ fn run_build(
             "build_history: could not extend build_ms over the prunes and vacuum: {error:#}"
         ));
     }
+    // Best-effort single-repo workspace index refresh: if a workspace manifest
+    // declares this repository, update its slice of `workspace_index.sqlite`
+    // and only the cross-repo edges touching it. Uses a bounded busy timeout
+    // and never fails or blocks the local build if locked, missing, or outside
+    // manifest root confinement.
+    match devmap_query::refresh_workspace_index_for_repo(path) {
+        Ok(Some(refresh)) => {
+            progress.note(format_args!(
+                "workspace_index: refreshed {} ({})",
+                refresh.repo_name, refresh.cache_path
+            ));
+        }
+        Ok(None) => {}
+        Err(error) => {
+            tracing::warn!(
+                repo = %path.display(),
+                error = %format!("{error:#}"),
+                "workspace_index: could not refresh workspace index cache after build"
+            );
+            progress.display.diagnostic(format_args!(
+                "workspace_index: could not refresh workspace index cache: {error:#}"
+            ));
+        }
+    }
     // Report what the reclaim decided, not just how long it took. A
     // decline and a reclaim-that-reclaimed-nothing both take ~0 ms and
     // leave the same file behind, so the duration alone cannot tell a
