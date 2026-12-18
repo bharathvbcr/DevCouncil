@@ -203,6 +203,8 @@ mod unwired_never_names_a_non_code_file;
 mod v35_explore_summary_snapshot;
 #[cfg(feature = "parse")]
 mod v43_precomputed_intel;
+#[cfg(feature = "parse")]
+mod v43_scoped_attribution_query;
 mod viz_projection;
 #[cfg(feature = "parse")]
 mod workspace_index_cache;

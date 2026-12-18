@@ -94,6 +94,8 @@ mod file_liveness_eligibility;
 mod grammar_matrix;
 #[cfg(feature = "parse")]
 mod heritage;
+#[cfg(feature = "parse")]
+mod html_embedded_scripts;
 mod ignore_rule_tolerance;
 #[cfg(feature = "parse")]
 mod js_object_facts;
@@ -200,6 +202,9 @@ mod scan_tree_bounded;
 mod sql_check_constraint_parse;
 #[cfg(feature = "parse")]
 mod stress_hardening;
+#[cfg(feature = "parse")]
+mod svelte5_runes_and_each;
+mod svelte5_runes_each_and_ts_alias_fields;
 #[cfg(feature = "parse")]
 mod svelte_snippets_and_stores;
 #[cfg(feature = "parse")]

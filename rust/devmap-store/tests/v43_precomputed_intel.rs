@@ -80,7 +80,7 @@ fn run_pipeline(
 
 #[test]
 fn v43_schema_populates_precomputed_intel_tables_and_preserves_v30_floor() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 43);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 44);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
 
     let dir = tmp_dir("populate");
@@ -104,7 +104,7 @@ fn v43_schema_populates_precomputed_intel_tables_and_preserves_v30_floor() {
     let user_ver: i32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(user_ver, 43);
+    assert_eq!(user_ver, 44);
 
     let reader_floor: i32 = conn
         .query_row(
@@ -246,7 +246,7 @@ fn v42_store_migrates_cleanly_to_v43() {
             .save_generation(&extractions, &resolution, &analysis)
             .unwrap();
     }
-    // Simulate a v42 store by dropping the four v43 tables and stamping user_version = 42.
+    // Simulate a v43 store by dropping the four v44 tables and stamping user_version = 43.
     {
         let conn = Connection::open(&db).unwrap();
         conn.execute_batch(
@@ -254,17 +254,17 @@ fn v42_store_migrates_cleanly_to_v43() {
              DROP TABLE generation_god_nodes;
              DROP TABLE generation_import_cycles;
              DROP TABLE generation_file_coupling;
-             PRAGMA user_version = 42;",
+             PRAGMA user_version = 43;",
         )
         .unwrap();
     }
-    // Re-open as writer: migrates v42 -> v43 cleanly.
+    // Re-open as writer: migrates v43 -> v44 cleanly.
     let _store = Store::open(&db).unwrap();
     let conn = Connection::open(&db).unwrap();
     let user_ver: i32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(user_ver, 43);
+    assert_eq!(user_ver, 44);
     for table in [
         "generation_intel_meta",
         "generation_god_nodes",
@@ -280,7 +280,7 @@ fn v42_store_migrates_cleanly_to_v43() {
             .unwrap();
         assert_eq!(
             exists, 1,
-            "table {table} must exist after v42->v43 migration"
+            "table {table} must exist after v43->v44 migration"
         );
     }
 }

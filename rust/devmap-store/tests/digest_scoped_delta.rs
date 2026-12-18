@@ -1323,10 +1323,10 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
     // tables), v37 (#307, sub-function clone blocks), v38 (build_history
     // structural summaries), v39 (package boundaries), v40 (#408, HTTP client
     // route sites), v41 (#417, generation summary snapshots), v42 (#522,
-    // dead-symbol test reachability) and v43 (precomputed graph-intelligence
-    // summary tables) each raised the store schema; the reader floor stays at
-    // v30.
-    assert_eq!(version, 43);
+    // dead-symbol test reachability), v43 (scoped attribution buckets), and v44
+    // (precomputed graph-intelligence summary tables) each raised the store
+    // schema; the reader floor stays at v30.
+    assert_eq!(version, 44);
     assert_eq!(floor, 30);
 
     let _ = fs::remove_dir_all(&dir);

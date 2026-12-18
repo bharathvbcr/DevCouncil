@@ -15,6 +15,7 @@ pub(crate) mod payload_codec;
 #[cfg(feature = "parse")]
 pub mod reuse_cache;
 pub mod schema;
+pub mod scoped_attribution;
 pub mod seed;
 pub mod summary_snapshot;
 
@@ -26,8 +27,8 @@ pub use architecture::{
 };
 pub use delta::{
     DeltaArchitectureOverrides, DeltaBatchOp, DeltaBusy, DeltaDamaged, DeltaEdgeRecord,
-    DeltaFileRecord, DeltaFileSubsystemRecord, DeltaSnapshot, DeltaStore, DeltaSubsystemEdgeRecord,
-    DeltaSymbolRecord, DEFAULT_READ_WAIT,
+    DeltaFileRecord, DeltaFileSubsystemRecord, DeltaScopedAttributionBucketRecord, DeltaSnapshot,
+    DeltaStore, DeltaSubsystemEdgeRecord, DeltaSymbolRecord, DEFAULT_READ_WAIT,
 };
 
 pub use coverage::{
@@ -68,6 +69,10 @@ pub use extract_cache::{
 };
 pub use index_state::{IndexError, IndexState, RecoveryAction};
 pub use schema::*;
+pub use scoped_attribution::{
+    build_scoped_attribution_buckets, AttributionScopeKind, ScopedAttributionBucket,
+    ScopedAttributionIndex, ScopedAttributionSite, ScopedBucketKey,
+};
 pub use summary_snapshot::{
     GenerationSummarySnapshot, SummaryFileInput, SummaryFileMeta, SummaryUnattributedSite,
     SummaryUnresolvedInput, SUMMARY_SNAPSHOT_FORMAT_VERSION, SUMMARY_UNATTRIBUTED_SITES_PER_KEY,

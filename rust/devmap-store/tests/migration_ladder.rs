@@ -189,13 +189,15 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
-        // MIGRATION_V42_TO_V43: precomputed graph-intelligence summary tables.
-        43 => {
+        // MIGRATION_V43_TO_V44: precomputed graph-intelligence summary tables.
+        44 => {
             "DROP TABLE generation_file_coupling;
              DROP TABLE generation_import_cycles;
              DROP TABLE generation_god_nodes;
              DROP TABLE generation_intel_meta;"
         }
+        // MIGRATION_V42_TO_V43: `generation_scoped_attribution_buckets`.
+        43 => "DROP TABLE generation_scoped_attribution_buckets;",
         // MIGRATION_V41_TO_V42: `generation_dead_symbols` test-reachability columns.
         42 => {
             "ALTER TABLE generation_dead_symbols DROP COLUMN test_caller_count;

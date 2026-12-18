@@ -2145,13 +2145,29 @@ ALTER TABLE generation_dead_symbols ADD COLUMN test_reachability TEXT;
 ALTER TABLE generation_dead_symbols ADD COLUMN test_caller_count INTEGER;
 "#;
 
-/// v43: precomputed per-generation graph-intelligence summary tables
+/// v43: precomputed visibility- and package-scoped unattributed call-site
+/// buckets per generation (`generation_scoped_attribution_buckets`). Additive
+/// table only, and v30 readers never select it, so `MIN_READER_SCHEMA_VERSION`
+/// stays 30.
+pub const MIGRATION_V42_TO_V43: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_scoped_attribution_buckets (
+    generation_id  INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
+    scope_kind     TEXT NOT NULL CHECK (scope_kind IN ('file', 'package', 'lang')),
+    scope_id       TEXT NOT NULL,
+    callee_name    TEXT NOT NULL,
+    sites_json     TEXT NOT NULL,
+    overflow_count INTEGER NOT NULL CHECK (overflow_count >= 0),
+    PRIMARY KEY (generation_id, scope_kind, scope_id, callee_name)
+) WITHOUT ROWID;
+"#;
+
+/// v44: precomputed per-generation graph-intelligence summary tables
 /// (`generation_intel_meta`, `generation_god_nodes`,
 /// `generation_import_cycles`, `generation_file_coupling`) so `diagnostics`
 /// and `intel` read pre-aggregated rows in O(k) without scanning
 /// `file_payloads` or `generation_edge_snapshots`. Additive tables only, so
 /// `MIN_READER_SCHEMA_VERSION` stays at 30.
-pub const MIGRATION_V42_TO_V43: &str = r#"
+pub const MIGRATION_V43_TO_V44: &str = r#"
 CREATE TABLE IF NOT EXISTS generation_intel_meta (
     generation_id       INTEGER PRIMARY KEY,
     god_nodes_total     INTEGER NOT NULL,
@@ -2196,7 +2212,7 @@ CREATE TABLE IF NOT EXISTS generation_file_coupling (
 ) WITHOUT ROWID;
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 43;
+pub const CURRENT_SCHEMA_VERSION: i32 = 44;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2253,6 +2269,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (41, 30),
     (42, 30),
     (43, 30),
+    (44, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2359,8 +2376,10 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V40_TO_V41,
     // v42 adds nullable test-reachability columns on `generation_dead_symbols`.
     MIGRATION_V41_TO_V42,
-    // v43 adds precomputed graph-intelligence summary tables.
+    // v43 adds `generation_scoped_attribution_buckets` for precomputed scoped attribution checks.
     MIGRATION_V42_TO_V43,
+    // v44 adds precomputed graph-intelligence summary tables.
+    MIGRATION_V43_TO_V44,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

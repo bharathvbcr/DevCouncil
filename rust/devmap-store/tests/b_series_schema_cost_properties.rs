@@ -47,13 +47,15 @@ fn plan(conn: &Connection, sql: &str) -> Vec<String> {
 /// the persisted edge snapshot and the status summary. v36 (#295) added the four
 /// normalized architecture tables, each with `generation_id` leading its
 /// primary key, v39 the three package boundary tables, keyed the same way,
-/// v41 (#417) the per-generation summary snapshot, and v43 the four precomputed
-/// graph-intelligence summary tables.
-const PRUNED_PER_GENERATION: [&str; 16] = [
+/// v41 (#417) the per-generation summary snapshot, v43 the scoped attribution
+/// buckets table, and v44 the four precomputed graph-intelligence summary
+/// tables.
+const PRUNED_PER_GENERATION: [&str; 17] = [
     "generation_coverage_gaps",
     "generation_dead_symbols",
     "generation_edge_snapshots",
     "generation_summary_snapshots",
+    "generation_scoped_attribution_buckets",
     "generation_intel_meta",
     "generation_god_nodes",
     "generation_import_cycles",
