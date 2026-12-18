@@ -1227,7 +1227,13 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// with `element_of: None`). A v139 Svelte payload omits those rune types,
 /// unwrapped initializers, general `$props()` types, and `{#each}` element
 /// links.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "140";
+/// v141 records TypeScript `property_signature` members of an `object_type`
+/// directly inside a `type_alias_declaration` (`type Foo = { svc: Service }`)
+/// like interface members: `Field` symbols owned by the alias, `FieldType`
+/// entries and `JS_ELEMENT_SLOT` collection element bindings. A v140 payload
+/// omits those alias fields. (Pull request #667 stamped 139 on its branch; its
+/// Svelte 5 rune, `$props()` and `{#each}` half landed first as v140.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "141";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
