@@ -446,6 +446,8 @@ fn impact(
             "import_and_call": "0.85-0.90: calls the name in a file whose import reaches the package \
                 or module holding a definition (0.90 when the import names the symbol).",
             "import_and_reference": "0.85: the same, for a non-call reference.",
+            "transitive_caller": "0.55-0.77: downstream intra-repo caller of a proven cross-repo \
+                call or reference site (bounded multi-hop traversal).",
             "cross_repo_import": "the import itself: 0.85 when it names the symbol and reaches a \
                 definition, 0.75 when it reaches the defining module, 0.6/0.5 when it reaches only the \
                 defining repository, 0.5 for the name imported from a module no registered \

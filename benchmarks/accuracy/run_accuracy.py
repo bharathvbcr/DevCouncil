@@ -119,7 +119,7 @@ def aggregate_blast_arm(rows: list[dict], arm: str) -> dict:
         "macro_f1": round(macro_f1, 4),
         "median_wall_s": round(statistics.median(walls), 4) if walls else None,
     }
-    if arm == "devmap_impact":
+    if arm in ("devmap_impact", "devmap_impact_legacy"):
         wi = sum(1 for r in rows if r[arm].get("walk_incomplete"))
         unavail = sum(1 for r in rows if r[arm].get("unavailable"))
         trunc = sum(1 for r in rows if r[arm].get("truncated"))
@@ -128,11 +128,12 @@ def aggregate_blast_arm(rows: list[dict], arm: str) -> dict:
         out["unavailable_count"] = unavail
         out["unavailable_rate"] = round(unavail / n, 4)
         out["truncated_count"] = trunc
-    elif arm == "devmap_blast":
+    elif arm in ("devmap_blast", "devmap_blast_at"):
         cf = sum(1 for r in rows if r[arm].get("complete") is False)
         wi = sum(1 for r in rows if r[arm].get("walk_incomplete"))
         sc = sum(1 for r in rows if r[arm].get("seeds_capped"))
         cu = sum(1 for r in rows if r[arm].get("change_unattributed"))
+        wc = sum(1 for r in rows if r[arm].get("walk_caveats"))
         out["complete_false_count"] = cf
         out["complete_false_rate"] = round(cf / n, 4)
         out["walk_incomplete_count"] = wi
@@ -141,6 +142,8 @@ def aggregate_blast_arm(rows: list[dict], arm: str) -> dict:
         out["seeds_capped_rate"] = round(sc / n, 4)
         out["change_unattributed_count"] = cu
         out["change_unattributed_rate"] = round(cu / n, 4)
+        out["walk_caveats_count"] = wc
+        out["walk_caveats_rate"] = round(wc / n, 4)
     elif arm == "lsp":
         ok_n = sum(1 for r in rows if r[arm].get("ok"))
         out["lsp_ok_count"] = ok_n
@@ -254,10 +257,53 @@ def run_rg_baseline(worktree: Path, symbol: str, def_file: str, extensions: list
     return {"files": sorted(files), "wall_s": wall}
 
 
-def run_devmap_impact(devmap_bin: Path, db: Path, worktree: Path, symbol: str, def_file: str) -> dict:
-    t0 = time.perf_counter()
-    # Try qualified def_file::symbol first if bare symbol is ambiguous or unavailable
-    query = symbol
+def _parse_impact_output(data: dict, def_file: str, query: str, wall: float) -> dict:
+    files: set[str] = set()
+    for item in data.get("items") or []:
+        sf = item.get("source_file")
+        if sf and sf != def_file:
+            files.add(sf)
+    namesake_obj = data.get("unresolved_namesakes") or {}
+    namesake_sites = namesake_obj.get("sites") or []
+    namesake_files: set[str] = set()
+    namesake_classifications: dict[str, int] = {}
+    namesake_sample_sites: list[dict] = []
+    for site in namesake_sites:
+        if not isinstance(site, dict):
+            continue
+        sf = site.get("source_file")
+        if sf and sf != def_file:
+            namesake_files.add(sf)
+        cls = str(site.get("classification") or "unknown")
+        namesake_classifications[cls] = namesake_classifications.get(cls, 0) + 1
+        if len(namesake_sample_sites) < 5:
+            namesake_sample_sites.append({
+                "source_file": sf,
+                "callee_name": site.get("callee_name"),
+                "receiver": site.get("receiver"),
+                "classification": cls,
+            })
+    wi = bool(data.get("walk_incomplete"))
+    unavail = data.get("resolution") != "Available"
+    trunc = bool(data.get("truncated"))
+    return {
+        "query": query,
+        "files": sorted(files),
+        "namesake_files": sorted(namesake_files),
+        "files_with_namesakes": sorted(files | namesake_files),
+        "namesake_sites_count": len(namesake_sites) + int(namesake_obj.get("sites_omitted") or 0),
+        "namesake_classifications": namesake_classifications,
+        "namesake_sample_sites": namesake_sample_sites,
+        "items": len(data.get("items") or []),
+        "walk_incomplete": wi,
+        "walk_incomplete_reason": data.get("walk_incomplete"),
+        "unavailable": unavail,
+        "truncated": trunc,
+        "wall_s": wall,
+    }
+
+
+def _invoke_impact(devmap_bin: Path, db: Path, worktree: Path, query: str) -> tuple[int, dict]:
     proc = run_cmd(
         [str(devmap_bin), "--db", str(db), "--root", str(worktree), "--json", "--progress", "never", "impact", query],
     )
@@ -267,38 +313,66 @@ def run_devmap_impact(devmap_bin: Path, db: Path, worktree: Path, symbol: str, d
             data = json.loads(proc.stdout)
         except json.JSONDecodeError:
             data = {}
-    res_status = data.get("resolution")
-    if (proc.returncode != 0 or res_status != "Available") and def_file:
-        proc2 = run_cmd(
-            [str(devmap_bin), "--db", str(db), "--root", str(worktree), "--json", "--progress", "never",
-             "impact", f"{def_file}::{symbol}"],
-        )
-        if proc2.returncode == 0 and proc2.stdout.strip():
-            try:
-                data2 = json.loads(proc2.stdout)
-                if data2.get("resolution") == "Available":
-                    data = data2
-                    query = f"{def_file}::{symbol}"
-            except json.JSONDecodeError:
-                pass
-    wall = time.perf_counter() - t0
+    return proc.returncode, data
 
+
+def run_devmap_impact(
+    devmap_bin: Path,
+    db: Path,
+    worktree: Path,
+    symbol: str,
+    def_file: str,
+    *,
+    qualified_first: bool = True,
+) -> dict:
+    t0 = time.perf_counter()
+    if qualified_first and def_file:
+        primary = f"{def_file}::{symbol}"
+        fallback = symbol
+    else:
+        primary = symbol
+        fallback = f"{def_file}::{symbol}" if def_file else None
+
+    query = primary
+    rc, data = _invoke_impact(devmap_bin, db, worktree, primary)
+    if (rc != 0 or data.get("resolution") != "Available") and fallback:
+        rc2, data2 = _invoke_impact(devmap_bin, db, worktree, fallback)
+        if rc2 == 0 and data2.get("resolution") == "Available":
+            data = data2
+            query = fallback
+    wall = time.perf_counter() - t0
+    return _parse_impact_output(data, def_file, query, wall)
+
+
+def _parse_blast_output(data: dict, def_file: str, wall: float) -> dict:
+    unavail_kinds = [u.get("kind", "") for u in (data.get("unavailable") or []) if isinstance(u, dict)]
+    caveat_kinds = [c.get("kind", "") for c in (data.get("walk_caveats") or []) if isinstance(c, dict)]
     files: set[str] = set()
-    for item in data.get("items") or []:
-        sf = item.get("source_file")
-        if sf and sf != def_file:
-            files.add(sf)
-    wi = bool(data.get("walk_incomplete"))
-    unavail = data.get("resolution") != "Available"
-    trunc = bool(data.get("truncated"))
+    for sym in data.get("impacted") or []:
+        fp = sym.get("file_path")
+        if fp and fp != def_file:
+            files.add(fp)
+    for fobj in data.get("files") or []:
+        fp = fobj.get("path")
+        if fp and fp != def_file and not fobj.get("changed", False):
+            files.add(fp)
+    seeded_caller_files: set[str] = set()
+    for seed in data.get("seeds") or []:
+        fp = seed.get("file_path")
+        if fp and fp != def_file:
+            seeded_caller_files.add(fp)
+    complete = data.get("complete")
+    walk_inc = any(k in ("impact_incomplete", "walk_incomplete", "affected_tests_incomplete") for k in unavail_kinds)
     return {
-        "query": query,
         "files": sorted(files),
-        "items": len(data.get("items") or []),
-        "walk_incomplete": wi,
-        "walk_incomplete_reason": data.get("walk_incomplete"),
-        "unavailable": unavail,
-        "truncated": trunc,
+        "seeded_caller_files": sorted(seeded_caller_files),
+        "complete": bool(complete) if complete is not None else False,
+        "walk_incomplete": walk_inc,
+        "seeds_capped": "seeds_capped" in unavail_kinds,
+        "change_unattributed": "change_unattributed" in unavail_kinds,
+        "unavailable": sorted(set(unavail_kinds)),
+        "walk_caveats": sorted(set(caveat_kinds)),
+        "seeds": len(data.get("seeds") or []),
         "wall_s": wall,
     }
 
@@ -316,28 +390,26 @@ def run_devmap_blast(devmap_bin: Path, db: Path, worktree: Path, parent_commit: 
             data = json.loads(proc.stdout)
         except json.JSONDecodeError:
             data = {}
-    unavail_kinds = [u.get("kind", "") for u in (data.get("unavailable") or []) if isinstance(u, dict)]
-    files: set[str] = set()
-    for sym in data.get("impacted") or []:
-        fp = sym.get("file_path")
-        if fp and fp != def_file:
-            files.add(fp)
-    for fobj in data.get("files") or []:
-        fp = fobj.get("path")
-        if fp and fp != def_file and not fobj.get("changed", False):
-            files.add(fp)
-    complete = data.get("complete")
-    walk_inc = any(k in ("impact_incomplete", "walk_incomplete", "affected_tests_incomplete") for k in unavail_kinds)
-    return {
-        "files": sorted(files),
-        "complete": bool(complete) if complete is not None else False,
-        "walk_incomplete": walk_inc,
-        "seeds_capped": "seeds_capped" in unavail_kinds,
-        "change_unattributed": "change_unattributed" in unavail_kinds or bool(data.get("unattributed")),
-        "unavailable": sorted(set(unavail_kinds)),
-        "seeds": len(data.get("seeds") or []),
-        "wall_s": wall,
-    }
+    return _parse_blast_output(data, def_file, wall)
+
+
+def run_devmap_blast_at(devmap_bin: Path, db: Path, worktree: Path, def_file: str, def_line: int) -> dict:
+    """Run `devmap blast --at <def_file>:<def_line>` on the pre-change parent commit
+    so caller files edited in the breaking commit are not double-penalized as seeds.
+    """
+    t0 = time.perf_counter()
+    proc = run_cmd(
+        [str(devmap_bin), "--db", str(db), "--root", str(worktree), "--json", "--progress", "never",
+         "blast", "--at", f"{def_file}:{def_line}"],
+    )
+    wall = time.perf_counter() - t0
+    data = {}
+    if proc.returncode == 0 and proc.stdout.strip():
+        try:
+            data = json.loads(proc.stdout)
+        except json.JSONDecodeError:
+            data = {}
+    return _parse_blast_output(data, def_file, wall)
 
 
 def run_devmap_suspects(
@@ -349,7 +421,9 @@ def run_devmap_suspects(
     since_commit: str,
 ) -> dict:
     t0 = time.perf_counter()
-    query = symptom_symbol
+    primary = f"{symptom_file}::{symptom_symbol}" if symptom_file else symptom_symbol
+    fallback = symptom_symbol if symptom_file else None
+    query = primary
     proc = run_cmd(
         [str(devmap_bin), "--db", str(db), "--root", str(worktree), "--json", "--progress", "never",
          "suspects", query, "--since", since_commit],
@@ -361,19 +435,21 @@ def run_devmap_suspects(
         except json.JSONDecodeError:
             data = {}
     unavail_kinds = [u.get("kind", "") for u in (data.get("unavailable") or []) if isinstance(u, dict)]
-    if "symptom_not_found" in unavail_kinds and symptom_file:
+    if ("symptom_not_found" in unavail_kinds or "symptom_ambiguous" in unavail_kinds) and fallback:
         proc2 = run_cmd(
             [str(devmap_bin), "--db", str(db), "--root", str(worktree), "--json", "--progress", "never",
-             "suspects", f"{symptom_file}::{symptom_symbol}", "--since", since_commit],
+             "suspects", fallback, "--since", since_commit],
         )
         if proc2.returncode == 0 and proc2.stdout.strip():
             try:
                 data2 = json.loads(proc2.stdout)
                 u2 = [u.get("kind", "") for u in (data2.get("unavailable") or []) if isinstance(u, dict)]
-                if "symptom_not_found" not in u2:
+                if "symptom_not_found" not in u2 and (
+                    "symptom_ambiguous" not in u2 or "symptom_not_found" in unavail_kinds
+                ):
                     data = data2
                     unavail_kinds = u2
-                    query = f"{symptom_file}::{symptom_symbol}"
+                    query = fallback
             except json.JSONDecodeError:
                 pass
     wall = time.perf_counter() - t0
@@ -466,27 +542,33 @@ def render_report(summary: dict) -> str:
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for label, key in [
-        ("`devmap impact`", "devmap_impact"),
-        ("`devmap blast`", "devmap_blast"),
+        ("`devmap impact` (qualified-first)", "devmap_impact"),
+        ("`devmap impact` (legacy bare-first)", "devmap_impact_legacy"),
+        ("`devmap impact` (+ `unresolved_namesakes`)", "devmap_impact_with_namesakes"),
+        ("`devmap blast` (`--since parent`)", "devmap_blast"),
+        ("`devmap blast` (`--at def_file:line`)", "devmap_blast_at"),
         ("`rg` (literal)", "rg"),
         ("LSP (`references`)", "lsp"),
     ]:
-        m = blast["overall"][key]
+        m = blast["overall"].get(key)
+        if not m:
+            continue
         wi = f"{m['walk_incomplete_rate']:.1%} ({m['walk_incomplete_count']})" if "walk_incomplete_rate" in m else "—"
         cf = f"{m['complete_false_rate']:.1%} ({m['complete_false_count']})" if "complete_false_rate" in m else "—"
         sc = f"{m['seeds_capped_rate']:.1%} ({m['seeds_capped_count']})" if "seeds_capped_rate" in m else "—"
         cu = f"{m['change_unattributed_rate']:.1%} ({m['change_unattributed_count']})" if "change_unattributed_rate" in m else "—"
+        med_wall = f"{m['median_wall_s']:.3f}" if m.get("median_wall_s") is not None else "—"
         lines.append(
             f"| {label} | {m['cases']} | {m['micro_precision']:.1%} | {m['micro_recall']:.1%} | {m['micro_f1']:.1%} | "
-            f"{m['macro_recall']:.1%} | {wi} | {cf} | {sc} | {cu} | {m['median_wall_s']:.3f} |"
+            f"{m['macro_recall']:.1%} | {wi} | {cf} | {sc} | {cu} | {med_wall} |"
         )
 
     lines.extend([
         "",
         "### Per-Repository Blast-Radius Breakdown",
         "",
-        "| Repo (Language) | Cases | `devmap impact` Recall / Prec | `devmap blast` Recall / `complete:false` | `rg` Recall / Prec | LSP Recall / Prec (ok%) |",
-        "|---|---:|---|---|---|---|",
+        "| Repo (Language) | Cases | `devmap impact` (qual / legacy / +namesakes) | `devmap blast` Recall / `complete:false` / `change_unattributed` | `devmap blast --at` Recall / `complete:false` | `rg` Recall / Prec | LSP Recall / Prec (ok%) |",
+        "|---|---:|---|---|---|---|---|",
     ])
     for repo_meta in prov["repositories"]:
         rname = repo_meta["name"]
@@ -494,13 +576,17 @@ def render_report(summary: dict) -> str:
         if not rm or rm.get("devmap_impact", {}).get("cases", 0) == 0:
             continue
         di = rm["devmap_impact"]
+        di_leg = rm.get("devmap_impact_legacy", di)
+        di_ns = rm.get("devmap_impact_with_namesakes", di)
         db = rm["devmap_blast"]
+        db_at = rm.get("devmap_blast_at", db)
         rgm = rm["rg"]
         lspm = rm["lsp"]
         lines.append(
             f"| `{repo_meta['repo']}` ({repo_meta['language']}) | {di['cases']} | "
-            f"{di['micro_recall']:.1%} / {di['micro_precision']:.1%} | "
-            f"{db['micro_recall']:.1%} / {db['complete_false_rate']:.1%} | "
+            f"{di['micro_recall']:.1%} / {di_leg['micro_recall']:.1%} / {di_ns['micro_recall']:.1%} | "
+            f"{db['micro_recall']:.1%} / {db['complete_false_rate']:.1%} / {db['change_unattributed_rate']:.1%} | "
+            f"{db_at['micro_recall']:.1%} / {db_at['complete_false_rate']:.1%} | "
             f"{rgm['micro_recall']:.1%} / {rgm['micro_precision']:.1%} | "
             f"{lspm['micro_recall']:.1%} / {lspm['micro_precision']:.1%} ({lspm['lsp_ok_rate']:.0%}) |"
         )
@@ -678,7 +764,15 @@ def main() -> int:
                 if build_p.returncode != 0:
                     raise RuntimeError(f"devmap build failed on {case['case_id']} parent: {build_p.stderr[-500:]}")
 
-                dm_imp = run_devmap_impact(devmap_bin, db_parent, wt, case["symbol"], case["def_file"])
+                dm_imp = run_devmap_impact(
+                    devmap_bin, db_parent, wt, case["symbol"], case["def_file"], qualified_first=True
+                )
+                dm_imp_legacy = run_devmap_impact(
+                    devmap_bin, db_parent, wt, case["symbol"], case["def_file"], qualified_first=False
+                )
+                dm_blast_at = run_devmap_blast_at(
+                    devmap_bin, db_parent, wt, case["def_file"], int(case["def_line"])
+                )
                 rg_res = run_rg_baseline(wt, case["symbol"], case["def_file"], rmeta["extensions"], rg_bin)
                 lsp_res = query_lsp_references(
                     wt,
@@ -698,6 +792,7 @@ def main() -> int:
                 if build_c.returncode != 0:
                     raise RuntimeError(f"devmap build failed on {case['case_id']} commit: {build_c.stderr[-500:]}")
                 dm_blast = run_devmap_blast(devmap_bin, db_commit, wt, case["parent_commit"], case["def_file"])
+                seeded_gt_overlap = sorted(set(dm_blast["seeded_caller_files"]) & gt)
 
                 local_blast.append({
                     "suite": "blast_radius",
@@ -710,7 +805,18 @@ def main() -> int:
                     "def_file": case["def_file"],
                     "ground_truth_count": len(gt),
                     "devmap_impact": {**compute_prf(set(dm_imp["files"]), gt), **dm_imp},
-                    "devmap_blast": {**compute_prf(set(dm_blast["files"]), gt), **dm_blast},
+                    "devmap_impact_legacy": {**compute_prf(set(dm_imp_legacy["files"]), gt), **dm_imp_legacy},
+                    "devmap_impact_with_namesakes": {
+                        **compute_prf(set(dm_imp["files_with_namesakes"]), gt),
+                        "files": dm_imp["files_with_namesakes"],
+                        "wall_s": dm_imp["wall_s"],
+                    },
+                    "devmap_blast": {
+                        **compute_prf(set(dm_blast["files"]), gt),
+                        **dm_blast,
+                        "seeded_gt_overlap": seeded_gt_overlap,
+                    },
+                    "devmap_blast_at": {**compute_prf(set(dm_blast_at["files"]), gt), **dm_blast_at},
                     "rg": {**compute_prf(set(rg_res["files"]), gt), **rg_res},
                     "lsp": {**compute_prf(lsp_files, gt), "ok": lsp_res["ok"], "error": lsp_res["error"],
                             "files": sorted(lsp_files), "wall_s": lsp_res["wall_s"]},
@@ -788,14 +894,23 @@ def main() -> int:
     if sha256_file(devmap_bin) != binaries_prov["devmap"]["sha256"]:
         raise SystemExit("devmap binary changed during benchmark; results invalid")
 
+    blast_arms = (
+        "devmap_impact",
+        "devmap_impact_legacy",
+        "devmap_impact_with_namesakes",
+        "devmap_blast",
+        "devmap_blast_at",
+        "rg",
+        "lsp",
+    )
     blast_overall = {
         arm: aggregate_blast_arm(blast_rows, arm)
-        for arm in ("devmap_impact", "devmap_blast", "rg", "lsp")
+        for arm in blast_arms
     }
     blast_by_repo = {
         rname: {
             arm: aggregate_blast_arm([r for r in blast_rows if r["repo"] == rname], arm)
-            for arm in ("devmap_impact", "devmap_blast", "rg", "lsp")
+            for arm in blast_arms
         }
         for rname in repo_by_name
     }

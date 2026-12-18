@@ -145,7 +145,9 @@ pub(crate) fn extract_field_type(
     // Go names a foreign type through its package (`*pkg.Lease`), and that is
     // the half saying which file the type lives in. `declared_types` namespaces
     // it under `@mod` rather than `@type`, so the two cannot overwrite.
-    if let Some(qualifier) = field.qualifier.filter(|q| !q.is_empty()) {
+    let qualifier = field.qualifier.filter(|q| !q.is_empty());
+    let has_qualifier = qualifier.is_some();
+    if let Some(qualifier) = qualifier {
         references.push(ExtractedReference {
             name: qualifier,
             kind: ReferenceKind::TypeQualifier,
@@ -181,6 +183,9 @@ pub(crate) fn extract_field_type(
         if let Some(target) = node
             .child_by_field_name("type")
             .and_then(|ty| crate::treesitter::rust_weak_target(ty, source))
+            .filter(|target| {
+                !crate::treesitter::rust_is_enclosing_type_parameter(node, source, target)
+            })
         {
             references.push(ExtractedReference {
                 name: target,
@@ -212,6 +217,12 @@ pub(crate) fn extract_field_type(
                 access_mode: None,
             });
         }
+    }
+    if lang == "rust"
+        && !has_qualifier
+        && crate::treesitter::rust_is_enclosing_type_parameter(node, source, &type_name)
+    {
+        return Some(());
     }
     references.push(ExtractedReference {
         name: type_name,

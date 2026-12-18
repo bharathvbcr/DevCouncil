@@ -88,8 +88,9 @@ fn db_override_wins_when_file_exists_else_discovery_continues() {
     }
     .resolve_with_db_override()
     .unwrap();
+    let got_store = got.store.expect("RepositoryStore must carry store path");
     assert_eq!(
-        got.store.canonicalize().unwrap_or(got.store),
+        got_store.canonicalize().unwrap_or(got_store),
         want.canonicalize().unwrap_or(want)
     );
     assert_eq!(got.resolved_from, "db");
@@ -104,8 +105,11 @@ fn db_override_wins_when_file_exists_else_discovery_continues() {
     }
     .resolve_with_db_override()
     .unwrap();
+    let recovered_store = recovered
+        .store
+        .expect("RepositoryStore must carry store path");
     assert_eq!(
-        recovered.store.canonicalize().unwrap_or(recovered.store),
+        recovered_store.canonicalize().unwrap_or(recovered_store),
         want_root.canonicalize().unwrap_or(want_root)
     );
     assert_eq!(recovered.resolved_from, "mcp_roots");
