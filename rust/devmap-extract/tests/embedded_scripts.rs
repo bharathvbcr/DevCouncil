@@ -1194,8 +1194,9 @@ fn the_cache_identity_covers_the_embedded_grammars() {
         // v139 routes standalone HTML <script> blocks through embedded JS/TS/TSX extraction and synthesizes static local <script src> imports.
         // v140 extracts Svelte 5 rune generic type arguments, unwraps transparent rune initializers, extracts general typed $props() destructuring types, and populates LocalBinding.element_of for Svelte {#each} item bindings.
         // v141 records TypeScript object type alias property_signature members as Field symbols, FieldType entries and JS_ELEMENT_SLOT element bindings (pull request #667).
+        // v142 populates LocalBinding.element_of and RUST_ELEMENT_SLOT for Rust collection fields/loops/closures and adds Rayon par_iter* support (pull request #672, stamped 138 on its branch).
         EXTRACTION_SCHEMA_VERSION,
-        "141",
+        "142",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

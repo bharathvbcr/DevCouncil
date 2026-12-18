@@ -291,12 +291,12 @@ fn a_tokeniser_that_disagrees_with_the_model_refuses_the_build() {
     assert!(error.contains("disagrees with the model"), "{error}");
     assert!(error.contains("not published"), "{error}");
 
-    // And nothing was published: no current.json exists, so `rank` runs live
+    // And nothing was published: no manifest.json exists, so `rank` runs live
     // code-v1 fallback with `files_indexed: 0` rather than answering from a
-    // half-written wordpiece-30522 slot.
+    // half-written wordpiece-30522 segment.
     assert!(
-        !repo.0.join(".devcouncil/dcgrep/current.json").exists(),
-        "a refused build must not publish current.json"
+        !repo.0.join(".devcouncil/dcgrep/manifest.json").exists(),
+        "a refused build must not publish manifest.json"
     );
     let (ok, ranked) = repo.call("rank", json!({ "query": "parse" }));
     assert!(ok, "{ranked}");
