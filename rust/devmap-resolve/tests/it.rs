@@ -227,6 +227,8 @@ mod rust_deref_fields_and_weak_upgrades;
 #[cfg(feature = "parse")]
 mod rust_direct_value_and_prelude_guard;
 #[cfg(feature = "parse")]
+mod rust_element_of_rayon_default_self;
+#[cfg(feature = "parse")]
 mod rust_glob_publication;
 #[cfg(feature = "parse")]
 mod rust_macro_and_glob_scope;
@@ -264,6 +266,8 @@ mod self_in_a_type_is_that_type;
 mod semantic_scope_and_identity;
 #[cfg(feature = "parse")]
 mod shell_source_resolves;
+#[cfg(feature = "parse")]
+mod svelte5_runes_each_and_ts_alias_fields;
 #[cfg(feature = "parse")]
 mod svelte_store_resolution;
 #[cfg(feature = "parse")]

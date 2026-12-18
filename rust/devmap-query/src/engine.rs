@@ -461,6 +461,10 @@ impl<'a> StoreQueryEngine<'a> {
         Ok(self.store.latest_generation_id()?)
     }
 
+    pub(crate) fn store(&self) -> &'a Store {
+        self.store
+    }
+
     /// Standard recovery action for an unbuilt or stale store backing this
     /// query engine (`devmap seed` in a linked worktree, `devmap build --manifest`
     /// otherwise).
@@ -472,6 +476,46 @@ impl<'a> StoreQueryEngine<'a> {
             return RecoveryAction::for_repo_root(Path::new(&root));
         }
         RecoveryAction::build_index()
+    }
+
+    /// Recovery action for a query that already knows the repository or
+    /// worktree root on disk.
+    pub(crate) fn index_recovery_action_for(&self, repo_root: &Path) -> RecoveryAction {
+        if let Some(stacked) = self.stacked {
+            return RecoveryAction::for_repo_root(stacked.worktree_root());
+        }
+        RecoveryAction::for_repo_root(repo_root)
+    }
+
+    /// Cross-branch and multi-worktree semantic conflict query routed through
+    /// [`Self::exit`] so generation pinning, source freshness, `HEAD` drift,
+    /// `IndexState`, and `RecoveryAction` follow the shared [`StoreVerdict`]
+    /// contract.
+    pub fn semantic_conflicts(
+        &self,
+        repo_root: &Path,
+        target_a: &str,
+        target_b: &str,
+        base_ref: Option<&str>,
+        limit: usize,
+    ) -> anyhow::Result<crate::overlay::SemanticConflictsReport> {
+        self.exit(|| {
+            crate::stacked::query_semantic_conflicts_inner(
+                self, repo_root, target_a, target_b, base_ref, limit,
+            )
+        })
+    }
+
+    /// N-by-N merge-queue planner routed through [`Self::exit`] so generation
+    /// pinning, source freshness, `HEAD` drift, `IndexState`, and
+    /// `RecoveryAction` follow the shared [`StoreVerdict`] contract.
+    pub fn merge_queue_plan(
+        &self,
+        repo_root: &Path,
+        targets: &[String],
+        opts: &crate::merge_queue::MergeQueuePlanOptions,
+    ) -> anyhow::Result<crate::merge_queue::MergeQueuePlanReport> {
+        self.exit(|| crate::merge_queue::plan_merge_queue_inner(self, repo_root, targets, opts))
     }
 
     fn exit<R: StoreVerdict>(
@@ -6169,15 +6213,23 @@ path, or `file::symbol` for both `from` and `to`"
                         crate::hybrid::lexical_unavailable_caveat(&err),
                     ));
                 }
+                // dc-grep answers a repository with no published `lexical.bin`
+                // from a bounded live scan (`fallback_used`, nothing indexed)
+                // rather than an error. That scan is not the body index this
+                // fusion is calibrated against: it stops at a file and time
+                // budget, and it reads whatever sits in the tree. `ask` keeps
+                // its documented degradation instead: symbol and call-graph
+                // ranking, with the caveat naming the missing index.
+                Ok(lex_resp) if lex_resp.fallback_used && lex_resp.files_indexed == 0 => {
+                    lex_caveat = Some(crate::honesty::HonestyCaveat::note(
+                        crate::honesty::HonestyCategory::SearchScope,
+                        crate::hybrid::lexical_unavailable_caveat(
+                            "no published index for this repository",
+                        ),
+                    ));
+                }
                 Ok(lex_resp) => {
-                    if lex_resp.fallback_used && lex_resp.files_indexed == 0 {
-                        lex_caveat = Some(crate::honesty::HonestyCaveat::note(
-                            crate::honesty::HonestyCategory::SearchScope,
-                            crate::hybrid::lexical_unavailable_caveat("no lexical.bin index found"),
-                        ));
-                    } else if !lex_resp.files.is_empty()
-                        && lex_resp.stale_files == lex_resp.files.len()
-                    {
+                    if !lex_resp.files.is_empty() && lex_resp.stale_files == lex_resp.files.len() {
                         lex_caveat = Some(crate::honesty::HonestyCaveat::coverage_gap(
                             crate::honesty::HonestyCategory::StaleStore,
                             None,
@@ -7906,6 +7958,146 @@ fn synthetic_file_symbol(path: &str, repo_root: Option<&str>) -> Option<StoredSy
 #[cfg(test)]
 #[path = "engine/tests/attribution_disclosure_tests.rs"]
 mod attribution_disclosure_tests;
+
+#[cfg(test)]
+#[cfg(feature = "parse")]
+mod conflict_and_merge_queue_verdict_tests {
+    use super::StoreQueryEngine;
+    use crate::merge_queue::MergeQueuePlanOptions;
+    use crate::model::IndexState;
+    use devmap_store::Store;
+    use std::process::Command;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    #[test]
+    fn engine_exit_preserves_degraded_and_stale_for_conflicts_and_merge_queue() {
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let id = NEXT.fetch_add(1, Ordering::Relaxed);
+        let root =
+            std::env::temp_dir().join(format!("devmap-engine-verdict-{}-{id}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let anchor = root.join("repo");
+        std::fs::create_dir_all(anchor.join("src")).unwrap();
+        std::fs::write(anchor.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+
+        let run_git = |args: &[&str]| {
+            let status = Command::new("git")
+                .args(args)
+                .current_dir(&anchor)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+
+        run_git(&["init", "-b", "main"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+        let head_sha = String::from_utf8(
+            Command::new("git")
+                .args(["rev-parse", "HEAD"])
+                .current_dir(&anchor)
+                .output()
+                .unwrap()
+                .stdout,
+        )
+        .unwrap()
+        .trim()
+        .to_string();
+
+        let db = anchor.join(".devmap").join("devmap.sqlite");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let store = Store::open(&db).unwrap();
+        store
+            .bind_repo_root(&anchor.canonicalize().unwrap())
+            .unwrap();
+        let exts = vec![devmap_extract::extract_file(
+            "src/lib.rs",
+            &std::fs::read_to_string(anchor.join("src/lib.rs")).unwrap(),
+        )];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).unwrap();
+        let analysis = devmap_analyze::analyze(&exts, &res);
+        store
+            .save_generation_with_metadata(
+                &exts,
+                &res,
+                &analysis,
+                devmap_store::GenerationWriteOpts::default(),
+                &head_sha,
+            )
+            .unwrap();
+        let _ = store.write_latest_csr_sidecar().unwrap();
+        // Record a fresh source-freshness verdict so StoreQueryEngine::exit would
+        // normally pass IndexState::Ready to apply_health.
+        let _ = store.status("test").unwrap();
+        drop(store);
+
+        // 1. Advance HEAD without editing tracked files -> working tree looks fresh,
+        //    so exit() passes Ready, but apply_health must preserve Stale.
+        run_git(&["commit", "--allow-empty", "-m", "head moved"]);
+        let store = Store::open(&db).unwrap();
+        let engine = StoreQueryEngine::new(&store);
+
+        let sc_stale = engine
+            .semantic_conflicts(&anchor, "main", "HEAD", None, 16)
+            .unwrap();
+        assert_eq!(sc_stale.index_state, IndexState::Stale);
+        assert!(!sc_stale.verified);
+        assert!(sc_stale.recovery_action.is_some());
+
+        let mq_stale = engine
+            .merge_queue_plan(
+                &anchor,
+                &["main".to_string()],
+                &MergeQueuePlanOptions::default(),
+            )
+            .unwrap();
+        assert_eq!(mq_stale.index_state, IndexState::Stale);
+        assert!(!mq_stale.verified);
+        assert!(mq_stale.recovery_action.is_some());
+        drop(engine);
+        drop(store);
+
+        // 2. Remove CSR sidecar and break edge materialization on a fresh built store ->
+        //    exit() passes Ready, and apply_health must preserve Degraded.
+        let store = Store::open_read_only(&db).unwrap();
+        let _ = std::fs::remove_file(Store::csr_sidecar_path(&db));
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute("DELETE FROM generation_edge_snapshots", [])
+            .unwrap();
+        raw.execute("DROP VIEW generation_edges", []).unwrap();
+        drop(raw);
+        let engine = StoreQueryEngine::new(&store);
+
+        let sc_degraded = engine
+            .semantic_conflicts(&anchor, "main", "HEAD", Some("main"), 16)
+            .unwrap();
+        assert_eq!(sc_degraded.index_state, IndexState::Degraded);
+        assert!(!sc_degraded.verified);
+        assert!(sc_degraded.recovery_action.is_some());
+
+        let mq_degraded = engine
+            .merge_queue_plan(
+                &anchor,
+                &["main".to_string()],
+                &MergeQueuePlanOptions {
+                    base_ref: Some("main".to_string()),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+        assert_eq!(mq_degraded.index_state, IndexState::Degraded);
+        assert!(!mq_degraded.verified);
+        assert!(mq_degraded.recovery_action.is_some());
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
 
 #[cfg(all(test, feature = "parse"))]
 #[path = "engine/tests/pruned_generation_namesake.rs"]

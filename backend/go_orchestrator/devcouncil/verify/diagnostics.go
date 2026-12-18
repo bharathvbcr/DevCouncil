@@ -30,6 +30,32 @@ type StructuralEvalResult struct {
 	Report          StructuralReport
 }
 
+// ObservationFacts projects a StructuralReport into the canonical
+// `devmap.diagnostics.*` observation fact keys consumed by `rust/dc-evidence`.
+// Returns nil when r is nil.
+func (r *StructuralReport) ObservationFacts() map[string]any {
+	if r == nil {
+		return nil
+	}
+	var genID any
+	if r.GenerationID > 0 {
+		genID = r.GenerationID
+	}
+	reasons := make([]string, len(r.DegradedReasons))
+	copy(reasons, r.DegradedReasons)
+	return map[string]any{
+		"devmap.diagnostics.schema_version":      1,
+		"devmap.diagnostics.generation_id":       genID,
+		"devmap.diagnostics.dead_symbol_count":   r.DeadSymbols,
+		"devmap.diagnostics.dead_cluster_count":  r.StrandedClusters,
+		"devmap.diagnostics.unwired_file_count":  r.UnwiredFiles,
+		"devmap.diagnostics.clone_group_count":   r.DuplicateGroups,
+		"devmap.diagnostics.bloat_finding_count": r.StructuralBloat,
+		"devmap.diagnostics.incomplete":          r.Degraded || !r.Available,
+		"devmap.diagnostics.degraded_reasons":    reasons,
+	}
+}
+
 // EvaluateStructuralDiagnostics converts a DevMap diagnostics envelope into
 // canonical read-only verification gaps and fail-closed degraded reasons.
 //

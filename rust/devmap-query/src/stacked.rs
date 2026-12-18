@@ -7349,76 +7349,119 @@ pub fn query_semantic_conflicts(
     base_ref: Option<&str>,
     limit: usize,
 ) -> Result<crate::overlay::SemanticConflictsReport> {
-    let candidate_base = base_ref
+    crate::engine::StoreQueryEngine::new(store)
+        .semantic_conflicts(repo_root, target_a, target_b, base_ref, limit)
+}
+
+pub(crate) fn query_semantic_conflicts_inner(
+    engine: &crate::engine::StoreQueryEngine<'_>,
+    repo_root: &Path,
+    target_a: &str,
+    target_b: &str,
+    base_ref: Option<&str>,
+    limit: usize,
+) -> Result<crate::overlay::SemanticConflictsReport> {
+    let store = engine.store();
+    let explicit_base = base_ref
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .or_else(|| {
-            store
-                .latest_generation_head_sha()
-                .ok()
-                .flatten()
-                .filter(|s| !s.is_empty())
-        })
-        .or_else(|| {
-            run_git_checked(repo_root, &["rev-parse", "HEAD"])
-                .ok()
-                .and_then(|b| String::from_utf8(b).ok())
-                .map(|s| s.trim().to_string())
-                .filter(|s| !s.is_empty())
-        });
+        .map(str::to_owned);
+    let indexed_head = store
+        .latest_generation_head_sha()
+        .ok()
+        .flatten()
+        .filter(|s| !s.is_empty());
+    let current_head = run_git_checked(repo_root, &["rev-parse", "HEAD"])
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    let head_drifted = explicit_base.is_none()
+        && matches!(
+            (indexed_head.as_deref(), current_head.as_deref()),
+            (Some(indexed), Some(current)) if indexed != current
+        );
+    let candidate_base = explicit_base.or(indexed_head).or(current_head);
+    let has_built_generation = store.latest_generation_id().ok().flatten().is_some();
+
+    let apply_head_drift = |report: &mut crate::overlay::SemanticConflictsReport| {
+        if head_drifted {
+            report.index_state = crate::model::IndexState::Stale;
+            report.recovery_action = Some(engine.index_recovery_action_for(repo_root));
+            report.verified = false;
+        }
+    };
 
     let Some(csr_reader) = store.open_latest_csr_sidecar().ok().flatten() else {
-        return Ok(crate::overlay::SemanticConflictsReport::degraded(
+        let mut report = crate::overlay::SemanticConflictsReport::degraded(
             target_a,
             target_b,
             candidate_base,
             "CSR graph sidecar unavailable; rebuild index with `devmap build` to enable semantic conflict detection",
-        ));
+        );
+        if has_built_generation {
+            report.index_state = crate::model::IndexState::Degraded;
+            report.recovery_action = Some(engine.index_recovery_action_for(repo_root));
+        }
+        return Ok(report);
     };
 
     let Some(raw_base) = candidate_base else {
-        return Ok(crate::overlay::SemanticConflictsReport::degraded(
+        let mut report = crate::overlay::SemanticConflictsReport::degraded(
             target_a,
             target_b,
             None,
             "base revision could not be resolved for semantic conflict comparison",
-        ));
+        );
+        apply_head_drift(&mut report);
+        return Ok(report);
     };
 
     let verify_base_spec = format!("{raw_base}^{{commit}}");
     let Ok(resolved_base_bytes) =
         run_git_checked(repo_root, &["rev-parse", "--verify", &verify_base_spec])
     else {
-        return Ok(crate::overlay::SemanticConflictsReport::degraded(
+        let mut report = crate::overlay::SemanticConflictsReport::degraded(
             target_a,
             target_b,
             None,
             format!(
                 "base revision '{raw_base}' could not be resolved for semantic conflict comparison"
             ),
-        ));
+        );
+        apply_head_drift(&mut report);
+        return Ok(report);
     };
     let Some(base_sha) = String::from_utf8(resolved_base_bytes)
         .ok()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
     else {
-        return Ok(crate::overlay::SemanticConflictsReport::degraded(
+        let mut report = crate::overlay::SemanticConflictsReport::degraded(
             target_a,
             target_b,
             None,
             format!("base revision '{raw_base}' resolved to an invalid commit SHA"),
-        ));
+        );
+        apply_head_drift(&mut report);
+        return Ok(report);
     };
 
     if let Err(reason) = verify_store_matches_base_sha(store, &base_sha) {
-        return Ok(crate::overlay::SemanticConflictsReport::degraded(
+        let mut report = crate::overlay::SemanticConflictsReport::degraded(
             target_a,
             target_b,
             Some(base_sha),
             reason,
-        ));
+        );
+        // A built store indexed at another commit cannot answer for this base:
+        // stamp it Stale with the rebuild command, like the HEAD-drift path.
+        if has_built_generation {
+            report.index_state = crate::model::IndexState::Stale;
+            report.recovery_action = Some(engine.index_recovery_action_for(repo_root));
+        }
+        apply_head_drift(&mut report);
+        return Ok(report);
     }
 
     let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr_reader);
@@ -7433,7 +7476,7 @@ pub fn query_semantic_conflicts(
             .to_string(),
     );
 
-    Ok(crate::overlay::compare_dirty_bitmaps_with_csr_and_deltas(
+    let mut report = crate::overlay::compare_dirty_bitmaps_with_csr_and_deltas(
         target_a,
         target_b,
         Some(base_sha),
@@ -7449,7 +7492,9 @@ pub fn query_semantic_conflicts(
         limit,
         col_a.truncated || col_b.truncated,
         diagnostic_note,
-    ))
+    );
+    apply_head_drift(&mut report);
+    Ok(report)
 }
 
 #[cfg(test)]
@@ -15493,6 +15538,89 @@ pub fn existing_independent() -> i32 {
 
     #[cfg(feature = "parse")]
     #[test]
+    fn semantic_conflicts_index_health_unbuilt_degraded_and_head_drift() {
+        use crate::model::IndexState;
+
+        let root = temp_repo_dir("sem-health-states");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        fs::write(anchor.join("src/lib.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+
+        // 1. Unbuilt store -> IndexState::Unbuilt, recovery_action, verified == false.
+        let db = store_path(&anchor);
+        fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let unbuilt_store = Store::open(&db).unwrap();
+        let unbuilt =
+            query_semantic_conflicts(&anchor, &unbuilt_store, "main", "HEAD", None, 16).unwrap();
+        assert_eq!(unbuilt.index_state, IndexState::Unbuilt);
+        assert!(!unbuilt.verified);
+        assert!(
+            unbuilt
+                .recovery_action
+                .as_ref()
+                .is_some_and(|r| !r.command.is_empty()),
+            "unbuilt store must attach recovery_action: {unbuilt:?}"
+        );
+        drop(unbuilt_store);
+
+        // Build index at initial commit.
+        index_tree(&anchor, &["src/lib.rs"]);
+
+        // 2. HEAD advances past the indexed commit with base_ref omitted ->
+        //    IndexState::Stale, verified == false, recovery_action.
+        run_git_ok(&anchor, &["commit", "--allow-empty", "-m", "advance head"]);
+        let stale_store = Store::open(&db).unwrap();
+        let stale =
+            query_semantic_conflicts(&anchor, &stale_store, "main", "HEAD", None, 16).unwrap();
+        assert_eq!(
+            stale.index_state,
+            IndexState::Stale,
+            "HEAD drift with omitted base_ref must stamp IndexState::Stale: {stale:?}"
+        );
+        assert!(!stale.verified);
+        assert!(
+            stale
+                .recovery_action
+                .as_ref()
+                .is_some_and(|r| !r.command.is_empty()),
+            "stale HEAD drift must attach recovery_action: {stale:?}"
+        );
+        drop(stale_store);
+
+        // 3. Built store with missing/unreadable CSR sidecar ->
+        //    IndexState::Degraded, verified == false, recovery_action.
+        let degraded_store = Store::open_read_only(&db).unwrap();
+        let _ = fs::remove_file(Store::csr_sidecar_path(&db));
+        let raw = rusqlite::Connection::open(&db).unwrap();
+        raw.execute("DELETE FROM generation_edge_snapshots", [])
+            .unwrap();
+        raw.execute("DROP VIEW generation_edges", []).unwrap();
+        drop(raw);
+        let degraded =
+            query_semantic_conflicts(&anchor, &degraded_store, "main", "HEAD", Some("main"), 16)
+                .unwrap();
+        assert_eq!(
+            degraded.index_state,
+            IndexState::Degraded,
+            "built store with missing CSR sidecar must stamp IndexState::Degraded: {degraded:?}"
+        );
+        assert!(!degraded.verified);
+        assert!(
+            degraded
+                .recovery_action
+                .as_ref()
+                .is_some_and(|r| !r.command.is_empty()),
+            "degraded CSR sidecar must attach recovery_action: {degraded:?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
     fn semantic_conflicts_degrades_when_store_indexed_at_different_commit() {
         let root = temp_repo_dir("sem-base-sha-mismatch");
         let anchor = root.join("anchor");
@@ -15555,6 +15683,18 @@ pub fn beta() -> i32 {
         );
         assert_eq!(report.has_conflicts, None);
         assert_eq!(report.base_head_sha.as_deref(), Some(base_sha.as_str()));
+        assert_eq!(
+            report.index_state,
+            crate::model::IndexState::Stale,
+            "a built store indexed at another commit must stamp IndexState::Stale: {report:?}"
+        );
+        assert!(
+            report
+                .recovery_action
+                .as_ref()
+                .is_some_and(|r| !r.command.is_empty()),
+            "a base-SHA mismatch must attach recovery_action: {report:?}"
+        );
         let reason = report
             .degraded_reason
             .as_deref()
