@@ -560,6 +560,9 @@ jobs:
           - runner: ubuntu-22.04
             os: linux
             arch: amd64
+          - runner: ubuntu-24.04-arm
+            os: linux
+            arch: arm64
           - runner: macos-15
             os: darwin
             arch: arm64
@@ -664,6 +667,9 @@ jobs:
           - runner: ubuntu-22.04
             os: linux
             arch: amd64
+          - runner: ubuntu-24.04-arm
+            os: linux
+            arch: arm64
           - runner: macos-15
             os: darwin
             arch: arm64
@@ -837,6 +843,24 @@ jobs:
         env:
           DIST_TAG: ${{ needs.plan.outputs.tag }}
         run: go -C backend/go_orchestrator run ./cmd/dcrelease --artifacts artifacts --tag "$DIST_TAG"
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22.22.2
+      - name: Generate and sign Waylode sidecar release manifest
+        env:
+          RELEASE_TAG: ${{ needs.plan.outputs.tag }}
+          WAYLODE_RELEASE_MANIFEST_SIGNING_KEY: ${{ secrets.WAYLODE_RELEASE_MANIFEST_SIGNING_KEY }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${WAYLODE_RELEASE_MANIFEST_SIGNING_KEY:-}" ]]; then
+            echo "ERROR: WAYLODE_RELEASE_MANIFEST_SIGNING_KEY secret is required to sign waylode-sidecar-manifest.json" >&2
+            exit 1
+          fi
+          node scripts/generate-sidecar-manifest.mjs \
+            --tag "$RELEASE_TAG" \
+            --artifacts artifacts \
+            --out artifacts/waylode-sidecar-manifest.json
       - name: Publish GitHub Release notes and archives
         # Notes come from docs/releases/vX.Y.Z.md via --notes-file. They must
         # not travel through GITHUB_ENV (48 KB cap). cargo-dist's

@@ -39,6 +39,7 @@ const DistPackage = "devmap-cli"
 // RequiredArchives is every archive a release must carry.
 var RequiredArchives = []string{
 	"devmap-cli-x86_64-unknown-linux-gnu.tar.xz",
+	"devmap-cli-aarch64-unknown-linux-gnu.tar.xz",
 	"devmap-cli-aarch64-apple-darwin.tar.xz",
 	"devmap-cli-x86_64-apple-darwin.tar.xz",
 	"devmap-cli-x86_64-pc-windows-msvc.zip",
@@ -58,6 +59,7 @@ var RequiredInstallers = []string{
 // release.yml. Each target ships a tarball and a matching .sha256 file.
 var StandaloneTargets = []string{
 	"linux_amd64",
+	"linux_arm64",
 	"darwin_arm64",
 	"darwin_amd64",
 }
