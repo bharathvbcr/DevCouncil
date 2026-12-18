@@ -49,8 +49,10 @@ pub use dead_clusters::{
     DEAD_CLUSTER_MEMBER_CAP, DEAD_CLUSTER_QUALIFIED_CONFIDENCE,
 };
 pub use graph_intel::{
-    graph_intel, graph_intel_with_options, graph_intel_with_sizes, FileChurn, GodNode, GraphIntel,
-    GraphIntelCaps, Hotspot, ImportCycle, GOD_NODE_CAP, HOTSPOT_CAP, IMPORT_CYCLE_CAP,
+    compute_precomputed_intel, god_node_path_and_name, graph_intel, graph_intel_with_options,
+    graph_intel_with_sizes, score_hotspots_from_coupling, FileChurn, FileCouplingRecord, GodNode,
+    GraphIntel, GraphIntelCaps, Hotspot, ImportCycle, PrecomputedGraphIntel, GOD_NODE_CAP,
+    HOTSPOT_CAP, IMPORT_CYCLE_CAP,
 };
 pub use liveness::{
     analyze_liveness, analyze_liveness_with_coverage, classify_confident_scope,

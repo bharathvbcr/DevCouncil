@@ -308,7 +308,7 @@ fn retention_pruning_removes_superseded_snapshots_and_summaries() {
 
 #[test]
 fn v32_store_migrates_cleanly_to_v33_and_preserves_v30_reader_floor() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 43);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 44);
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
     assert!(Store::schema_is_migratable(30));
     assert!(Store::schema_is_migratable(32));

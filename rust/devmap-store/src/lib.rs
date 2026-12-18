@@ -44,16 +44,17 @@ pub use csr::{
 };
 pub use db::{
     checked_min_confidence, current_git_head, resolve_base_branch_head_shas, AskFtsCandidate,
-    AskFtsOptions, AskFtsPage, BuildHistoryRow, CallersPage, DeadFilter, DeadPage, FileEdges,
-    FileSymbolsPage, GenerationKindStats, GenerationWriteOpts, KeywordNarrowing, LiteralPage,
-    MissingDeclaredIndexes, MultiFileSymbolsPage, PageSizeConversion, PendingClaim,
-    PendingEnqueueReport, PendingReconcile, PendingSupersede, PendingWatermark,
-    QuerySourceFreshness, ReaderMemory, ResolverStamp, SearchNarrowing, SearchPage,
-    SourceTreeDelta, Store, StoreStatus, StoredEdge, StoredFile, StoredGraphNode, StoredGraphRoute,
-    StoredLiteral, StoredRouteSite, StoredRouteSiteScan, StoredSymbol, StoredSymbolDefinition,
-    UnresolvedSiteRow, UnresolvedSitesByName, UnsupportedSchema, VacuumAction, VacuumOutcome,
-    WalCheckpointMode, WalCheckpointResult, WriteBreakdown, WriterLock, WriterLockWait,
-    MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON, UNAVAILABLE_HEAD,
+    AskFtsOptions, AskFtsPage, BuildHistoryRow, CallersPage, CypherEdgeRow, CypherNodeRow,
+    DeadFilter, DeadPage, FileEdges, FileSymbolsPage, GenerationKindStats, GenerationWriteOpts,
+    KeywordNarrowing, LiteralPage, MissingDeclaredIndexes, MultiFileSymbolsPage,
+    PageSizeConversion, PendingClaim, PendingEnqueueReport, PendingReconcile, PendingSupersede,
+    PendingWatermark, PrecomputedIntelMeta, QuerySourceFreshness, ReaderMemory, ResolverStamp,
+    SearchNarrowing, SearchPage, SourceTreeDelta, Store, StoreStatus, StoredEdge, StoredFile,
+    StoredGraphNode, StoredGraphRoute, StoredLiteral, StoredRouteSite, StoredRouteSiteScan,
+    StoredSymbol, StoredSymbolDefinition, UnresolvedSiteRow, UnresolvedSitesByName,
+    UnsupportedSchema, VacuumAction, VacuumOutcome, WalCheckpointMode, WalCheckpointResult,
+    WriteBreakdown, WriterLock, WriterLockWait, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON,
+    UNAVAILABLE_HEAD,
 };
 pub use devmap_analyze::ResolutionRate;
 pub use edge_index::{

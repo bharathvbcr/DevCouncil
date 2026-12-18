@@ -75,6 +75,8 @@ mod coupling_spans_inheritance;
 #[cfg(feature = "parse")]
 mod coverage_loss_artifacts;
 #[cfg(feature = "parse")]
+mod cypher_pushdown;
+#[cfg(feature = "parse")]
 mod dead_clusters_reach_a_query;
 #[cfg(feature = "parse")]
 mod dependencies_are_outbound;
@@ -199,6 +201,8 @@ mod unwired_is_not_import_blind;
 mod unwired_never_names_a_non_code_file;
 #[cfg(feature = "parse")]
 mod v35_explore_summary_snapshot;
+#[cfg(feature = "parse")]
+mod v43_precomputed_intel;
 #[cfg(feature = "parse")]
 mod v43_scoped_attribution_query;
 mod viz_projection;
