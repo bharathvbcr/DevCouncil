@@ -6057,7 +6057,8 @@ path, or `file::symbol` for both `from` and `to`"
         // Promote non-seed deterministic call-graph neighbors (both inbound
         // callers and outbound callees) with high PPR mass, excluding test
         // symbols/files (which `ask --evidence` surfaces separately under
-        // `related_tests`).
+        // `related_tests`) and secret paths (whose source is withheld and
+        // which should only appear when matched directly by the query).
         if max_graph > 0.0 {
             let test_symbols = self.latest_test_entry_symbols()?;
             let mut promoted: Vec<(&str, f32)> = nodes
@@ -6100,7 +6101,10 @@ path, or `file::symbol` for both `from` and `to`"
                                 .map(|&id| edges.target_file(id))
                         });
                     if let Some(file) = file_opt {
-                        if !is_test_path(file) && scope.is_none_or(|s| s.contains(file)) {
+                        if !is_test_path(file)
+                            && !devmap_extract::secret::is_secret_path(file)
+                            && scope.is_none_or(|s| s.contains(file))
+                        {
                             neighbor_files.insert(file.to_string());
                             promoted_scores.insert(
                                 qname.to_string(),
@@ -6115,7 +6119,10 @@ path, or `file::symbol` for both `from` and `to`"
                     let mut added: std::collections::HashSet<String> =
                         std::collections::HashSet::new();
                     for sym in loaded_symbols {
-                        if is_test_path(&sym.path) || test_symbols.contains(&sym.qualified_name) {
+                        if is_test_path(&sym.path)
+                            || devmap_extract::secret::is_secret_path(&sym.path)
+                            || test_symbols.contains(&sym.qualified_name)
+                        {
                             continue;
                         }
                         if let Some(&score) = promoted_scores.get(&sym.qualified_name) {
