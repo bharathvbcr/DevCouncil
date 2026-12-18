@@ -566,7 +566,10 @@ pub fn is_content_bearing_path(path: &str) -> bool {
 }
 
 /// Distinct target names an `impact` answer looks up in the ledger.
-pub const MAX_NAMESAKE_NAMES: usize = 8;
+/// Matches `MAX_RADIUS_LEDGER_KEYS` so multi-seed commits are checked in
+/// batches via `devmap-store`'s `MAX_CALLER_BATCH` chunking without truncating
+/// normal commits, while keeping a high fail-closed safety bound.
+pub const MAX_NAMESAKE_NAMES: usize = 512;
 /// Ledger rows read per name. A generic name (`get`, `run`) matches thousands;
 /// the cap keeps the answer bounded and `truncated` says it bit.
 pub const MAX_NAMESAKE_SITES_PER_NAME: usize = 50;

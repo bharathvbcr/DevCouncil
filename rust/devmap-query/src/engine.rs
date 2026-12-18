@@ -777,6 +777,7 @@ impl<'a> StoreQueryEngine<'a> {
                 snapshot.analysis.as_ref(),
                 &this_file,
                 RadiusSide::FileCallees,
+                None,
             )?;
             let corpus = self.radius_corpus_gap(
                 Some(snapshot.generation),
@@ -952,6 +953,7 @@ impl<'a> StoreQueryEngine<'a> {
                 index.analysis(),
                 &named,
                 RadiusSide::Callees,
+                Some(&index),
             )?,
         );
         // Distinct nodes, then distinct edges: a node named by several inbound
@@ -1641,6 +1643,7 @@ path, or `file::symbol` for both `from` and `to`"
                 index.analysis(),
                 &walked,
                 radius_side,
+                Some(&index),
             )?;
             let call_blind = self.call_blind_starts(
                 query_file(from)
@@ -2101,9 +2104,11 @@ path, or `file::symbol` for both `from` and `to`"
             wanted.into_iter().take(MAX_NAMESAKE_NAMES).collect();
         let names: Vec<String> = wanted.iter().map(|(name, _)| name.clone()).collect();
         self.cancel.check()?;
-        let Some(mut found) =
-            self.store
-                .unresolved_sites_naming(generation, &names, MAX_NAMESAKE_SITES_PER_NAME)?
+        let Some(mut found) = self.store.unattributed_sites_naming(
+            generation,
+            &names,
+            MAX_NAMESAKE_SITES_PER_NAME,
+        )?
         else {
             return Ok(NamesakeRead::GenerationGone);
         };
@@ -2437,6 +2442,7 @@ path, or `file::symbol` for both `from` and `to`"
                             &keys,
                             side,
                             summary,
+                            Some(index),
                         )?,
                         None,
                     ),
@@ -2602,6 +2608,7 @@ path, or `file::symbol` for both `from` and `to`"
                     &reached,
                     side,
                     summary,
+                    Some(index),
                 )?,
                 None,
             )
@@ -3049,6 +3056,7 @@ path, or `file::symbol` for both `from` and `to`"
                 index.analysis(),
                 &requests,
                 summary.as_deref(),
+                Some(&index),
             )?;
             for ((idx, is_callers, gap), note) in deferred_slots.into_iter().zip(notes) {
                 let response = if is_callers {
@@ -3466,6 +3474,7 @@ path, or `file::symbol` for both `from` and `to`"
             &reached,
             RadiusSide::Callers,
             summary,
+            Some(index),
         )?;
         // `walk.coverage_gap` holds the corpus half alone until here.
         let corpus = self.radius_corpus_gap(
@@ -5514,6 +5523,7 @@ path, or `file::symbol` for both `from` and `to`"
                         edges.analysis(),
                         &hits,
                         RadiusSide::Callees,
+                        Some(edges),
                     )?
                 }
                 None => None,

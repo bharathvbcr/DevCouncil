@@ -254,6 +254,67 @@ impl Store {
         Ok(keyed.into_iter().map(|(_, _, sym)| sym).collect())
     }
 
+    /// Look up `payload_nodes.is_exported` for every live symbol defined in
+    /// `paths` at `generation`, keyed by `qualified_name`.
+    ///
+    /// Chunked by [`Self::MAX_CALLER_BATCH`] so large file sets never hit
+    /// SQLite's bind-parameter limit. Joins `paths -> file_rows -> payload_nodes`
+    /// via `idx_file_rows_file` without requiring any schema changes.
+    pub fn symbol_exports_in_files(
+        &self,
+        generation: u32,
+        paths: &[&str],
+    ) -> Result<std::collections::HashMap<String, bool>> {
+        let mut exports = std::collections::HashMap::new();
+        if paths.is_empty() {
+            return Ok(exports);
+        }
+        let mut unique: Vec<&str> = paths.iter().copied().filter(|p| !p.is_empty()).collect();
+        unique.sort_unstable();
+        unique.dedup();
+        if unique.is_empty() {
+            return Ok(exports);
+        }
+
+        let conn = lock_conn(&self.conn)?;
+        let gen_param = i64::from(generation);
+        for chunk in unique.chunks(Self::MAX_CALLER_BATCH) {
+            let placeholders = (0..chunk.len())
+                .map(|idx| format!("?{}", idx + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT n.qualified_name, n.is_exported
+                   FROM paths p
+                   JOIN file_rows r
+                     ON r.file_id = p.id
+                    AND ?1 >= r.valid_from AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                   JOIN payload_nodes n
+                     ON n.payload_id = r.payload_id
+                  WHERE p.path IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut param_values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 1);
+            param_values.push(&gen_param);
+            for path in chunk {
+                param_values.push(path);
+            }
+            let rows = stmt.query_map(rusqlite::params_from_iter(param_values), |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? != 0))
+            })?;
+            for item in rows {
+                let (qualified_name, is_exported) = item?;
+                // If duplicate qualified names exist in a file, fail closed
+                // by treating the symbol as exported if any definition is.
+                exports
+                    .entry(qualified_name)
+                    .and_modify(|existing: &mut bool| *existing |= is_exported)
+                    .or_insert(is_exported);
+            }
+        }
+        Ok(exports)
+    }
+
     fn all_symbols_in(snapshot: &Connection, gen: u32) -> Result<Vec<StoredSymbol>> {
         let mut stmt = snapshot.prepare(
             // `ORDER BY r.row_id, n.ord_in_file` is the order v27 wrote the

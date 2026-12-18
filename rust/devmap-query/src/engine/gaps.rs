@@ -1,10 +1,11 @@
 use super::{bare_callee_name, family_of_path, QueryEngine, StoreQueryEngine};
 use crate::cancel::Cancel;
 use crate::model::Response;
-use devmap_extract::model::ParseOutcome;
+use devmap_extract::model::{EdgeKind, ParseOutcome};
+use devmap_extract::{PackageBoundary, PackageManifestSet};
 use devmap_resolve::model::{LangFamily, UnresolvedReference};
-use devmap_store::StoredSymbol;
-use std::collections::{BTreeMap, BTreeSet};
+use devmap_store::{GenerationEdges, StoredSymbol};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::Path;
 
 /// Why one file's edge list is a lower bound, or `None` when it is not.
@@ -1195,6 +1196,7 @@ impl StoreQueryEngine<'_> {
         analysis: Option<&devmap_analyze::model::AnalysisDisclosure>,
         reached: &BTreeSet<(String, String)>,
         side: RadiusSide,
+        edges: Option<&GenerationEdges>,
     ) -> anyhow::Result<Option<String>> {
         let summary = self.generation_summary(generation)?;
         self.radius_attribution_gap_with_summary(
@@ -1203,6 +1205,7 @@ impl StoreQueryEngine<'_> {
             reached,
             side,
             summary.as_deref(),
+            edges,
         )
     }
 
@@ -1213,6 +1216,7 @@ impl StoreQueryEngine<'_> {
         reached: &BTreeSet<(String, String)>,
         side: RadiusSide,
         summary: Option<&devmap_store::GenerationSummarySnapshot>,
+        edges: Option<&GenerationEdges>,
     ) -> anyhow::Result<Option<String>> {
         // An unreadable summary is already disclosed by `analysis_status_gap`.
         let Some(analysis) = analysis else {
@@ -1235,11 +1239,23 @@ impl StoreQueryEngine<'_> {
         if keys.is_empty() {
             return Ok(None);
         }
+        let caller_scope = if side == RadiusSide::Callers {
+            let key_names: HashSet<&str> = keys.iter().map(|(k, _)| k.as_str()).collect();
+            Some(self.build_caller_scope_context(generation, &[reached], &key_names, edges)?)
+        } else {
+            None
+        };
         if let Some(summary) = summary.filter(|s| s.generation_id() == generation) {
             self.cancel.check()?;
             let found =
                 self.radius_sites_from_summary(summary, side, keys.iter().map(|(k, _)| k.as_str()));
-            return Ok(radius_note(side, &keys, keys_not_checked, found));
+            return Ok(radius_note_ref(
+                side,
+                &keys,
+                keys_not_checked,
+                &found,
+                caller_scope.as_ref(),
+            ));
         }
         let lookup: Vec<String> = keys.iter().map(|(key, _)| key.clone()).collect();
         self.cancel.check()?;
@@ -1285,7 +1301,119 @@ impl StoreQueryEngine<'_> {
                 (key, (rows, truncated))
             })
             .collect();
-        Ok(radius_note(side, &keys, keys_not_checked, found))
+        Ok(radius_note_ref(
+            side,
+            &keys,
+            keys_not_checked,
+            &found,
+            caller_scope.as_ref(),
+        ))
+    }
+
+    fn build_caller_scope_context(
+        &self,
+        generation: u32,
+        reached_sets: &[&BTreeSet<(String, String)>],
+        checked_keys: &HashSet<&str>,
+        edges: Option<&GenerationEdges>,
+    ) -> anyhow::Result<CallerScopeContext> {
+        let mut reached_by_key: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        let mut reached_files: BTreeSet<String> = BTreeSet::new();
+        let mut reached_dirs: BTreeSet<String> = BTreeSet::new();
+        for reached in reached_sets {
+            for (node, file) in *reached {
+                if !node.contains("::") {
+                    continue;
+                }
+                let Some(name) = bare_callee_name(node) else {
+                    continue;
+                };
+                if !checked_keys.contains(name) {
+                    continue;
+                }
+                reached_by_key
+                    .entry(name.to_string())
+                    .or_default()
+                    .push((node.clone(), file.clone()));
+                reached_files.insert(file.clone());
+                reached_dirs.insert(parent_dir(file).to_string());
+            }
+        }
+        for targets in reached_by_key.values_mut() {
+            targets.sort();
+            targets.dedup();
+        }
+
+        let packages = self.store.package_manifests_for_generation(generation)?;
+        let file_refs: Vec<&str> = reached_files.iter().map(String::as_str).collect();
+        let mut exports = self.store.symbol_exports_in_files(generation, &file_refs)?;
+        if let Some(stacked) = self.stacked {
+            for file in &reached_files {
+                if let Some(ext) = stacked.overlay().added_extractions.get(file) {
+                    for sym in &ext.symbols {
+                        exports.insert(sym.qualified_name.clone(), sym.is_exported);
+                    }
+                }
+            }
+        }
+
+        let mut importers_by_file: HashMap<String, BTreeSet<String>> = HashMap::new();
+        let mut importers_by_dir: HashMap<String, BTreeSet<String>> = HashMap::new();
+        if let Some(index) = edges {
+            for (target_file, edge_ids) in index.files(true) {
+                let matches_file = reached_files.contains(target_file);
+                let target_dir = parent_dir(target_file);
+                let matches_dir = reached_dirs.contains(target_dir);
+                if !matches_file && !matches_dir {
+                    continue;
+                }
+                for &edge_id in edge_ids {
+                    if index.kind(edge_id) == EdgeKind::Imports {
+                        let source_file = index.source_file(edge_id);
+                        if matches_file {
+                            importers_by_file
+                                .entry(target_file.to_string())
+                                .or_default()
+                                .insert(source_file.to_string());
+                        }
+                        if matches_dir {
+                            importers_by_dir
+                                .entry(target_dir.to_string())
+                                .or_default()
+                                .insert(source_file.to_string());
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(stacked) = self.stacked {
+            for edge in &stacked.overlay().delta_edges {
+                if edge.kind == "Imports" {
+                    let target_file = edge.target.as_str();
+                    let target_dir = parent_dir(target_file);
+                    if reached_files.contains(target_file) {
+                        importers_by_file
+                            .entry(target_file.to_string())
+                            .or_default()
+                            .insert(edge.source.clone());
+                    }
+                    if reached_dirs.contains(target_dir) {
+                        importers_by_dir
+                            .entry(target_dir.to_string())
+                            .or_default()
+                            .insert(edge.source.clone());
+                    }
+                }
+            }
+        }
+
+        Ok(CallerScopeContext {
+            packages,
+            exports,
+            importers_by_file,
+            importers_by_dir,
+            reached_by_key,
+        })
     }
 
     fn radius_sites_from_summary<'k>(
@@ -1336,6 +1464,7 @@ impl StoreQueryEngine<'_> {
         analysis: Option<&devmap_analyze::model::AnalysisDisclosure>,
         requests: &[(RadiusSide, &BTreeSet<(String, String)>)],
         summary: Option<&devmap_store::GenerationSummarySnapshot>,
+        edges: Option<&GenerationEdges>,
     ) -> anyhow::Result<Vec<Option<String>>> {
         if requests.is_empty() {
             return Ok(Vec::new());
@@ -1440,6 +1569,18 @@ impl StoreQueryEngine<'_> {
             Ok(raw.map(filter_overlay))
         };
 
+        let callers_scope = if caller_keys.is_empty() {
+            None
+        } else {
+            let caller_reached: Vec<&BTreeSet<(String, String)>> = requests
+                .iter()
+                .filter(|(side, _)| *side == RadiusSide::Callers)
+                .map(|(_, reached)| *reached)
+                .collect();
+            let key_names: HashSet<&str> = caller_keys.iter().map(String::as_str).collect();
+            Some(self.build_caller_scope_context(generation, &caller_reached, &key_names, edges)?)
+        };
+
         let callers_found = read_side(RadiusSide::Callers, caller_keys)?;
         let callees_found = read_side(RadiusSide::Callees, callee_keys)?;
         let files_found = read_side(RadiusSide::FileCallees, file_keys)?;
@@ -1453,7 +1594,7 @@ impl StoreQueryEngine<'_> {
         };
 
         let mut notes = Vec::with_capacity(per_request.len());
-        for (side, keys, not_checked) in per_request {
+        for ((side, keys, not_checked), (_, req_reached)) in per_request.into_iter().zip(requests) {
             if keys.is_empty() {
                 notes.push(None);
                 continue;
@@ -1467,10 +1608,287 @@ impl StoreQueryEngine<'_> {
                 notes.push(Some(pruned_note()));
                 continue;
             };
-            notes.push(radius_note_ref(side, &keys, not_checked, found));
+            let req_scope = if side == RadiusSide::Callers {
+                callers_scope
+                    .as_ref()
+                    .map(|shared| shared.for_reached(req_reached, &keys))
+            } else {
+                None
+            };
+            notes.push(radius_note_ref(
+                side,
+                &keys,
+                not_checked,
+                found,
+                req_scope.as_ref(),
+            ));
         }
         Ok(notes)
     }
+}
+
+/// Scoped visibility, package, and import metadata for `RadiusSide::Callers`
+/// attribution checks, loaded once per generation walk.
+pub(super) struct CallerScopeContext {
+    pub(super) packages: PackageManifestSet,
+    pub(super) exports: HashMap<String, bool>,
+    pub(super) importers_by_file: HashMap<String, BTreeSet<String>>,
+    pub(super) importers_by_dir: HashMap<String, BTreeSet<String>>,
+    pub(super) reached_by_key: BTreeMap<String, Vec<(String, String)>>,
+}
+
+impl CallerScopeContext {
+    /// Narrow a shared batched scope to one request's reached symbols without
+    /// re-reading manifests, exports, or imports.
+    fn for_reached(
+        &self,
+        reached: &BTreeSet<(String, String)>,
+        keys: &[(String, BTreeSet<LangFamily>)],
+    ) -> Self {
+        let key_set: HashSet<&str> = keys.iter().map(|(k, _)| k.as_str()).collect();
+        let mut reached_by_key: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+        for (node, file) in reached {
+            if !node.contains("::") {
+                continue;
+            }
+            let Some(name) = bare_callee_name(node) else {
+                continue;
+            };
+            if key_set.contains(name) {
+                reached_by_key
+                    .entry(name.to_string())
+                    .or_default()
+                    .push((node.clone(), file.clone()));
+            }
+        }
+        Self {
+            packages: self.packages.clone(),
+            exports: self.exports.clone(),
+            importers_by_file: self.importers_by_file.clone(),
+            importers_by_dir: self.importers_by_dir.clone(),
+            reached_by_key,
+        }
+    }
+}
+
+fn parent_dir(path: &str) -> &str {
+    let norm = path.trim().trim_start_matches("./");
+    match norm.rsplit_once('/') {
+        Some((dir, _)) => dir,
+        None => "",
+    }
+}
+
+fn ecosystem_matches_family(ecosystem: &str, family: LangFamily) -> bool {
+    match ecosystem {
+        "rust" => family == LangFamily::Rust,
+        "go" => family == LangFamily::Go,
+        "ts_workspace" | "ts_project" => family == LangFamily::JsTs,
+        "python" => family == LangFamily::Python,
+        "swift" => family == LangFamily::Swift,
+        "gradle" => matches!(family, LangFamily::Java | LangFamily::Kotlin),
+        _ => false,
+    }
+}
+
+fn owner_of_with_root<'a>(
+    packages: &'a PackageManifestSet,
+    file_path: &str,
+    family: LangFamily,
+) -> Option<&'a PackageBoundary> {
+    if let Some(pkg) = packages.owner_of(file_path) {
+        return Some(pkg);
+    }
+    packages
+        .packages
+        .iter()
+        .find(|pkg| pkg.is_root && ecosystem_matches_family(&pkg.ecosystem, family))
+}
+
+fn normalize_ident(s: &str) -> String {
+    s.trim().replace('-', "_")
+}
+
+fn same_package_or_dir(
+    packages: &PackageManifestSet,
+    site_file: &str,
+    site_family: LangFamily,
+    target_file: &str,
+    target_family: LangFamily,
+) -> bool {
+    if site_file == target_file {
+        return true;
+    }
+    if target_family == LangFamily::Go {
+        return parent_dir(site_file) == parent_dir(target_file);
+    }
+    if let Some(target_pkg) = packages.owner_of(target_file) {
+        return packages
+            .owner_of(site_file)
+            .is_some_and(|site_pkg| site_pkg.package_id == target_pkg.package_id);
+    }
+    if let Some(target_pkg) = owner_of_with_root(packages, target_file, target_family) {
+        return owner_of_with_root(packages, site_file, site_family)
+            .is_some_and(|site_pkg| site_pkg.package_id == target_pkg.package_id);
+    }
+    parent_dir(site_file) == parent_dir(target_file)
+}
+
+fn qualified_root_matches_symbol(
+    root: &str,
+    symbol: &str,
+    file: &str,
+    target_pkg: Option<&PackageBoundary>,
+) -> bool {
+    let norm_root = normalize_ident(root);
+    if norm_root.is_empty() {
+        return true;
+    }
+    if let Some(pkg) = target_pkg {
+        if normalize_ident(&pkg.name) == norm_root {
+            return true;
+        }
+        if !pkg.root_dir.is_empty() {
+            let base = pkg.root_dir.rsplit('/').next().unwrap_or(&pkg.root_dir);
+            if normalize_ident(base) == norm_root {
+                return true;
+            }
+        }
+    }
+    // Check file path directory segments and stem (skipping generic layout names).
+    for segment in file.split('/') {
+        let stem = segment.rsplit_once('.').map(|(s, _)| s).unwrap_or(segment);
+        if matches!(stem, "" | "src" | "lib" | "mod" | "index" | "main") {
+            continue;
+        }
+        if normalize_ident(stem) == norm_root {
+            return true;
+        }
+    }
+    // Check qualifier segments in the symbol's qualified name (e.g. `file.rs::Mod::Type::fn`).
+    if let Some((_, sym_part)) = symbol.split_once("::") {
+        let parts: Vec<&str> = sym_part.split("::").collect();
+        if parts.len() > 1 {
+            for qualifier in &parts[..parts.len() - 1] {
+                if normalize_ident(qualifier) == norm_root {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn site_admitted_by_caller_scope(
+    row: &RadiusSite,
+    key: &str,
+    site_family: LangFamily,
+    scope: &CallerScopeContext,
+) -> bool {
+    let Some(targets) = scope.reached_by_key.get(key) else {
+        // Missing metadata for key: fail closed.
+        return true;
+    };
+    if targets.is_empty() {
+        return true;
+    }
+    for (symbol, file) in targets {
+        let target_family = family_of_path(file);
+        if !site_family.admits(target_family) {
+            continue;
+        }
+        let target_pkg = owner_of_with_root(&scope.packages, file, target_family);
+
+        // Requirement 5: match qualified path root against the reached symbol's
+        // crate or module prefix when `receiver` carries `::`.
+        if let Some(receiver) = row.receiver.as_deref() {
+            if receiver.contains("::") {
+                let root = receiver.split("::").next().unwrap_or("").trim();
+                if !root.is_empty() {
+                    let root_ok = match root {
+                        "self" => {
+                            row.source_file == *file
+                                || parent_dir(&row.source_file) == parent_dir(file)
+                        }
+                        "crate" | "super" => same_package_or_dir(
+                            &scope.packages,
+                            &row.source_file,
+                            site_family,
+                            file,
+                            target_family,
+                        ),
+                        _ => qualified_root_matches_symbol(root, symbol, file, target_pkg),
+                    };
+                    if !root_ok {
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Requirement 4 & Guardrail 2: scope by visibility, package boundary,
+        // package dependencies, and import reachability; fail closed when
+        // metadata is unavailable.
+        let is_exported = scope.exports.get(symbol).copied();
+        if is_exported == Some(false) {
+            let admitted = if row.source_file == *file {
+                true
+            } else if target_family == LangFamily::Go {
+                parent_dir(&row.source_file) == parent_dir(file)
+            } else if let Some(non_root_pkg) = scope.packages.owner_of(file) {
+                scope
+                    .packages
+                    .owner_of(&row.source_file)
+                    .is_some_and(|sp| sp.package_id == non_root_pkg.package_id)
+            } else {
+                parent_dir(&row.source_file) == parent_dir(file)
+            };
+            if admitted {
+                return true;
+            }
+            continue;
+        }
+
+        // Exported symbol (`Some(true)`) or unknown visibility (`None`, fail closed).
+        let Some(target_pkg) = target_pkg else {
+            // No package manifest covers this file: fall back to LangFamily scoping.
+            return true;
+        };
+
+        let site_pkg = owner_of_with_root(&scope.packages, &row.source_file, site_family);
+        let same_package = if target_family == LangFamily::Go && target_pkg.is_root {
+            parent_dir(&row.source_file) == parent_dir(file)
+        } else {
+            site_pkg.is_some_and(|sp| sp.package_id == target_pkg.package_id)
+        };
+        if same_package {
+            return true;
+        }
+
+        let in_dependent_pkg = site_pkg.is_some_and(|sp| {
+            scope
+                .packages
+                .dependents_of(&target_pkg.package_id)
+                .iter()
+                .any(|dep| dep.package_id == sp.package_id)
+        });
+        if in_dependent_pkg {
+            return true;
+        }
+
+        let imported_by_site = scope
+            .importers_by_file
+            .get(file)
+            .is_some_and(|set| set.contains(&row.source_file))
+            || scope
+                .importers_by_dir
+                .get(parent_dir(file))
+                .is_some_and(|set| set.contains(&row.source_file));
+        if imported_by_site {
+            return true;
+        }
+    }
+    false
 }
 
 /// One unattributed site, as either engine reads it.
@@ -1526,7 +1944,7 @@ pub(super) fn radius_note(
     keys_not_checked: usize,
     found: BTreeMap<String, (Vec<RadiusSite>, bool)>,
 ) -> Option<String> {
-    radius_note_ref(side, keys, keys_not_checked, &found)
+    radius_note_ref(side, keys, keys_not_checked, &found, None)
 }
 
 pub(super) fn radius_note_ref(
@@ -1534,6 +1952,7 @@ pub(super) fn radius_note_ref(
     keys: &[(String, BTreeSet<LangFamily>)],
     keys_not_checked: usize,
     found: &BTreeMap<String, (Vec<RadiusSite>, bool)>,
+    caller_scope: Option<&CallerScopeContext>,
 ) -> Option<String> {
     let mut sites = 0usize;
     let mut more = false;
@@ -1555,6 +1974,11 @@ pub(super) fn radius_note_ref(
                 let family = family_of_path(&row.source_file);
                 if !families.iter().any(|reached| family.admits(*reached)) {
                     continue;
+                }
+                if let Some(scope) = caller_scope {
+                    if !site_admitted_by_caller_scope(row, key, family, scope) {
+                        continue;
+                    }
                 }
             }
             // The receiver is text copied out of the file: it decides which
@@ -2044,6 +2468,262 @@ mod radius_note_tests {
 
         // Generic is inert: never admits even another Generic file.
         assert!(check(LangFamily::Generic, "misc/a.unknown_ext").is_none());
+    }
+
+    fn rust_packages() -> PackageManifestSet {
+        use devmap_extract::PackageDependency;
+        PackageManifestSet::from_packages(vec![
+            PackageBoundary {
+                package_id: "rust:crates/alpha".into(),
+                name: "alpha_crate".into(),
+                ecosystem: "rust".into(),
+                root_dir: "crates/alpha".into(),
+                manifest_path: "crates/alpha/Cargo.toml".into(),
+                is_root: false,
+                member_prefixes: vec!["crates/alpha".into()],
+                dependencies: vec![],
+            },
+            PackageBoundary {
+                package_id: "rust:crates/beta".into(),
+                name: "beta_crate".into(),
+                ecosystem: "rust".into(),
+                root_dir: "crates/beta".into(),
+                manifest_path: "crates/beta/Cargo.toml".into(),
+                is_root: false,
+                member_prefixes: vec!["crates/beta".into()],
+                dependencies: vec![PackageDependency {
+                    target_name: "alpha_crate".into(),
+                    target_package_id: Some("rust:crates/alpha".into()),
+                    kind: "cargo".into(),
+                }],
+            },
+            PackageBoundary {
+                package_id: "rust:crates/unrelated".into(),
+                name: "unrelated_crate".into(),
+                ecosystem: "rust".into(),
+                root_dir: "crates/unrelated".into(),
+                manifest_path: "crates/unrelated/Cargo.toml".into(),
+                is_root: false,
+                member_prefixes: vec!["crates/unrelated".into()],
+                dependencies: vec![],
+            },
+        ])
+    }
+
+    #[test]
+    fn unrelated_package_colliding_bare_name_does_not_trigger_reached_unresolved() {
+        let scope = CallerScopeContext {
+            packages: rust_packages(),
+            exports: HashMap::from([("crates/alpha/src/lib.rs::run".into(), true)]),
+            importers_by_file: HashMap::new(),
+            importers_by_dir: HashMap::new(),
+            reached_by_key: BTreeMap::from([(
+                "run".into(),
+                vec![(
+                    "crates/alpha/src/lib.rs::run".into(),
+                    "crates/alpha/src/lib.rs".into(),
+                )],
+            )]),
+        };
+        let keys = vec![("run".to_string(), BTreeSet::from([LangFamily::Rust]))];
+        let found = BTreeMap::from([(
+            "run".to_string(),
+            (
+                vec![RadiusSite {
+                    source_file: "crates/unrelated/src/worker.rs".into(),
+                    callee_name: "run".into(),
+                    receiver: Some("worker".into()),
+                }],
+                false,
+            ),
+        )]);
+        assert!(
+            radius_note_ref(RadiusSide::Callers, &keys, 0, &found, Some(&scope)).is_none(),
+            "unattributed site in unrelated package must not trigger reached_unresolved"
+        );
+    }
+
+    #[test]
+    fn same_package_dependent_package_and_importing_file_still_trigger_reached_unresolved() {
+        let scope = CallerScopeContext {
+            packages: rust_packages(),
+            exports: HashMap::from([("crates/alpha/src/lib.rs::run".into(), true)]),
+            importers_by_file: HashMap::from([(
+                "crates/alpha/src/lib.rs".into(),
+                BTreeSet::from(["crates/unrelated/src/importer.rs".into()]),
+            )]),
+            importers_by_dir: HashMap::new(),
+            reached_by_key: BTreeMap::from([(
+                "run".into(),
+                vec![(
+                    "crates/alpha/src/lib.rs::run".into(),
+                    "crates/alpha/src/lib.rs".into(),
+                )],
+            )]),
+        };
+        let keys = vec![("run".to_string(), BTreeSet::from([LangFamily::Rust]))];
+
+        for source_file in [
+            "crates/alpha/src/other.rs",        // same package
+            "crates/beta/src/consumer.rs",      // dependent package
+            "crates/unrelated/src/importer.rs", // importing file
+        ] {
+            let found = BTreeMap::from([(
+                "run".to_string(),
+                (
+                    vec![RadiusSite {
+                        source_file: source_file.into(),
+                        callee_name: "run".into(),
+                        receiver: Some("x".into()),
+                    }],
+                    false,
+                ),
+            )]);
+            let note = radius_note_ref(RadiusSide::Callers, &keys, 0, &found, Some(&scope));
+            assert!(
+                note.is_some(),
+                "expected reached_unresolved for reachable site in {source_file}"
+            );
+        }
+    }
+
+    #[test]
+    fn non_exported_symbol_ignores_sites_outside_own_file_or_package() {
+        let scope = CallerScopeContext {
+            packages: rust_packages(),
+            exports: HashMap::from([("crates/alpha/src/lib.rs::helper".into(), false)]),
+            importers_by_file: HashMap::from([(
+                "crates/alpha/src/lib.rs".into(),
+                BTreeSet::from(["crates/beta/src/consumer.rs".into()]),
+            )]),
+            importers_by_dir: HashMap::new(),
+            reached_by_key: BTreeMap::from([(
+                "helper".into(),
+                vec![(
+                    "crates/alpha/src/lib.rs::helper".into(),
+                    "crates/alpha/src/lib.rs".into(),
+                )],
+            )]),
+        };
+        let keys = vec![("helper".to_string(), BTreeSet::from([LangFamily::Rust]))];
+
+        // Dependent package + importing file must be ignored for non-exported symbol.
+        let outside = BTreeMap::from([(
+            "helper".to_string(),
+            (
+                vec![RadiusSite {
+                    source_file: "crates/beta/src/consumer.rs".into(),
+                    callee_name: "helper".into(),
+                    receiver: Some("x".into()),
+                }],
+                false,
+            ),
+        )]);
+        assert!(
+            radius_note_ref(RadiusSide::Callers, &keys, 0, &outside, Some(&scope)).is_none(),
+            "non-exported symbol must ignore unattributed sites outside its package"
+        );
+
+        // Same package must still be admitted.
+        let inside = BTreeMap::from([(
+            "helper".to_string(),
+            (
+                vec![RadiusSite {
+                    source_file: "crates/alpha/src/other.rs".into(),
+                    callee_name: "helper".into(),
+                    receiver: Some("x".into()),
+                }],
+                false,
+            ),
+        )]);
+        assert!(
+            radius_note_ref(RadiusSide::Callers, &keys, 0, &inside, Some(&scope)).is_some(),
+            "non-exported symbol must admit unattributed sites in its own package"
+        );
+    }
+
+    #[test]
+    fn qualified_path_receiver_filters_mismatched_crate_root_and_admits_matching_root() {
+        let scope = CallerScopeContext {
+            packages: rust_packages(),
+            exports: HashMap::from([("crates/alpha/src/lib.rs::dispatch".into(), true)]),
+            importers_by_file: HashMap::new(),
+            importers_by_dir: HashMap::new(),
+            reached_by_key: BTreeMap::from([(
+                "dispatch".into(),
+                vec![(
+                    "crates/alpha/src/lib.rs::dispatch".into(),
+                    "crates/alpha/src/lib.rs".into(),
+                )],
+            )]),
+        };
+        let keys = vec![("dispatch".to_string(), BTreeSet::from([LangFamily::Rust]))];
+
+        // Mismatched root (`other_crate::hooks`) in a dependent package is filtered out.
+        let mismatched = BTreeMap::from([(
+            "dispatch".to_string(),
+            (
+                vec![RadiusSite {
+                    source_file: "crates/beta/src/consumer.rs".into(),
+                    callee_name: "dispatch".into(),
+                    receiver: Some("other_crate::hooks".into()),
+                }],
+                false,
+            ),
+        )]);
+        assert!(
+            radius_note_ref(RadiusSide::Callers, &keys, 0, &mismatched, Some(&scope)).is_none(),
+            "mismatched qualified path root must be filtered out"
+        );
+
+        // Matching root (`alpha_crate::hooks`) in a dependent package is admitted.
+        let matched = BTreeMap::from([(
+            "dispatch".to_string(),
+            (
+                vec![RadiusSite {
+                    source_file: "crates/beta/src/consumer.rs".into(),
+                    callee_name: "dispatch".into(),
+                    receiver: Some("alpha_crate::hooks".into()),
+                }],
+                false,
+            ),
+        )]);
+        let note = radius_note_ref(RadiusSide::Callers, &keys, 0, &matched, Some(&scope));
+        assert!(
+            note.as_deref()
+                .is_some_and(|n| n.contains("not mapped to an indexed root")),
+            "matching qualified path root must be admitted: {note:?}"
+        );
+    }
+
+    #[test]
+    fn missing_package_manifests_falls_back_to_lang_family_for_exported_symbols() {
+        let scope = CallerScopeContext {
+            packages: PackageManifestSet::default(),
+            exports: HashMap::from([("pkg_a/lib.rs::run".into(), true)]),
+            importers_by_file: HashMap::new(),
+            importers_by_dir: HashMap::new(),
+            reached_by_key: BTreeMap::from([(
+                "run".into(),
+                vec![("pkg_a/lib.rs::run".into(), "pkg_a/lib.rs".into())],
+            )]),
+        };
+        let keys = vec![("run".to_string(), BTreeSet::from([LangFamily::Rust]))];
+        let found = BTreeMap::from([(
+            "run".to_string(),
+            (
+                vec![RadiusSite {
+                    source_file: "pkg_b/other.rs".into(),
+                    callee_name: "run".into(),
+                    receiver: Some("x".into()),
+                }],
+                false,
+            ),
+        )]);
+        assert!(
+            radius_note_ref(RadiusSide::Callers, &keys, 0, &found, Some(&scope)).is_some(),
+            "without package manifests, exported symbols must fail closed via LangFamily scoping"
+        );
     }
 }
 

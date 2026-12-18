@@ -143,7 +143,7 @@ fn a_checked_absence_is_an_empty_list_and_adds_no_warning() {
 
 #[test]
 fn another_languages_namesake_is_counted_not_listed() {
-    let go = "package pay\n\nfunc drain(x any) {\n\tv := load(x)\n\tv.Settle()\n\tv.settle()\n}\n";
+    let go = "package pay\n\ntype bookA struct{}\nfunc (bookA) settle() {}\ntype bookB struct{}\nfunc (bookB) settle() {}\n\nfunc drain(x any) {\n\tv := load(x)\n\tv.Settle()\n\tv.settle()\n}\n";
     let store = store_of(&[
         ("ledger.py", LEDGER.to_string()),
         ("untyped.py", UNTYPED.to_string()),
@@ -609,4 +609,186 @@ fn generic_family_namesake_is_counted_as_other_language_not_listed() {
         "LangFamily::Generic must not admit another Generic file via unresolved_namesakes: {namesakes:?}"
     );
     assert_eq!(namesakes.other_language_sites, 1, "{namesakes:?}");
+}
+
+#[test]
+fn explained_unresolved_sites_are_excluded_from_unresolved_namesakes() {
+    let store = store_of(&[
+        (
+            "src/util.py",
+            "def len(items):\n    return 0\n\ndef join(parts):\n    return ''\n".to_string(),
+        ),
+        (
+            "src/use_explained.py",
+            "import external_pkg\n\ndef f(xs):\n    a = len(xs)\n    b = external_pkg.join(xs)\n    return a, b\n"
+                .to_string(),
+        ),
+    ]);
+    let engine = StoreQueryEngine::new(&store);
+    let answer = engine.impact(req("src/util.py::len")).unwrap();
+    let namesakes = answer.unresolved_namesakes.expect("checked");
+    assert!(
+        namesakes.sites.is_empty(),
+        "builtin `len` call must not leak into unresolved_namesakes: {:?}",
+        namesakes.sites
+    );
+    assert!(
+        !answer
+            .walk_incomplete
+            .as_deref()
+            .unwrap_or_default()
+            .contains("unresolved_namesakes"),
+        "explained sites must not mark walk_incomplete: {:?}",
+        answer.walk_incomplete
+    );
+
+    let ext_answer = engine.impact(req("src/util.py::join")).unwrap();
+    let ext_namesakes = ext_answer.unresolved_namesakes.expect("checked");
+    assert!(
+        ext_namesakes.sites.is_empty(),
+        "external `external_pkg.join` call must not leak into unresolved_namesakes: {:?}",
+        ext_namesakes.sites
+    );
+}
+
+#[test]
+fn impact_layered_many_with_40_seeds_checks_all_without_names_not_checked() {
+    let mut lib = String::new();
+    let mut callers = String::new();
+    let mut targets = Vec::with_capacity(40);
+    for i in 0..40 {
+        lib.push_str(&format!("pub fn seed_{i}() -> i32 {{ {i} }}\n"));
+        callers.push_str(&format!(
+            "pub fn caller_{i}() -> i32 {{ crate::seed_{i}() }}\n"
+        ));
+        targets.push(format!("src/lib.rs::seed_{i}"));
+    }
+    let store = store_of(&[("src/lib.rs", lib), ("src/callers.rs", callers)]);
+    let engine = StoreQueryEngine::new(&store);
+    let layered = engine
+        .impact_layered_many(&targets, 32_000, 0.0, 3)
+        .unwrap();
+    let namesakes = layered
+        .edges
+        .unresolved_namesakes
+        .as_ref()
+        .expect("40 seeds should be checked");
+    assert_eq!(namesakes.names.len(), 40);
+    assert_eq!(namesakes.names_not_checked, 0);
+    assert!(
+        layered.edges.walk_incomplete.is_none(),
+        "expected complete walk for 40 clean seeds, got {:?}",
+        layered.edges.walk_incomplete
+    );
+}
+
+#[test]
+fn impact_scopes_reached_unresolved_by_package_visibility_and_dependencies() {
+    use devmap_extract::{PackageBoundary, PackageDependency, PackageManifestSet};
+
+    let packages = PackageManifestSet::from_packages(vec![
+        PackageBoundary {
+            package_id: "rust:crates/alpha".into(),
+            name: "alpha_crate".into(),
+            ecosystem: "rust".into(),
+            root_dir: "crates/alpha".into(),
+            manifest_path: "crates/alpha/Cargo.toml".into(),
+            is_root: false,
+            member_prefixes: vec!["crates/alpha".into()],
+            dependencies: vec![],
+        },
+        PackageBoundary {
+            package_id: "rust:crates/beta".into(),
+            name: "beta_crate".into(),
+            ecosystem: "rust".into(),
+            root_dir: "crates/beta".into(),
+            manifest_path: "crates/beta/Cargo.toml".into(),
+            is_root: false,
+            member_prefixes: vec!["crates/beta".into()],
+            dependencies: vec![PackageDependency {
+                target_name: "alpha_crate".into(),
+                target_package_id: Some("rust:crates/alpha".into()),
+                kind: "cargo".into(),
+            }],
+        },
+        PackageBoundary {
+            package_id: "rust:crates/unrelated".into(),
+            name: "unrelated_crate".into(),
+            ecosystem: "rust".into(),
+            root_dir: "crates/unrelated".into(),
+            manifest_path: "crates/unrelated/Cargo.toml".into(),
+            is_root: false,
+            member_prefixes: vec!["crates/unrelated".into()],
+            dependencies: vec![],
+        },
+    ]);
+
+    let files = [
+        (
+            "crates/alpha/src/lib.rs",
+            "pub fn entry() { terminate(); }\npub fn terminate() {}\nfn internal_step() {}\npub fn call_internal() { internal_step(); }\n",
+        ),
+        (
+            "crates/beta/src/consumer.rs",
+            "pub fn use_alpha(x: Unknown) { x.internal_step(); }\n",
+        ),
+        (
+            "crates/unrelated/src/worker.rs",
+            "pub fn other(w: Unknown) { w.terminate(); }\n",
+        ),
+    ];
+    let extractions: Vec<_> = files
+        .iter()
+        .map(|(path, body)| extract_file(path, body))
+        .collect();
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let store = Store::open_in_memory().unwrap();
+    store
+        .save_generation_with_opts(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts {
+                package_manifests: Some(packages),
+                ..GenerationWriteOpts::default()
+            },
+        )
+        .unwrap();
+
+    let engine = StoreQueryEngine::new(&store);
+
+    // `entry` calls `terminate`, so `terminate` is reached, and `crates/unrelated`
+    // has an unattributed `w.terminate()` call. Because `crates/unrelated` does not
+    // depend on or import `crates/alpha`, `reached_unresolved` must not fire.
+    let unrelated_answer = engine
+        .impact(req("crates/alpha/src/lib.rs::terminate"))
+        .unwrap();
+    assert!(
+        !unrelated_answer
+            .walk_incomplete
+            .as_deref()
+            .unwrap_or_default()
+            .contains("name a symbol this answer reached"),
+        "unrelated package bare-name collision must not trigger reached_unresolved: {:?}",
+        unrelated_answer.walk_incomplete
+    );
+
+    // `internal_step` is non-exported (`fn`, not `pub fn`). Even though `crates/beta`
+    // depends on `crates/alpha` and has an unattributed `x.internal_step()`, it must
+    // not trigger `reached_unresolved`.
+    let private_answer = engine
+        .impact(req("crates/alpha/src/lib.rs::internal_step"))
+        .unwrap();
+    assert!(
+        !private_answer
+            .walk_incomplete
+            .as_deref()
+            .unwrap_or_default()
+            .contains("name a symbol this answer reached"),
+        "non-exported symbol must ignore unattributed sites in dependent packages: {:?}",
+        private_answer.walk_incomplete
+    );
 }
