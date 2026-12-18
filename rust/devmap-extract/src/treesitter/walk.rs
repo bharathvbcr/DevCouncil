@@ -95,7 +95,12 @@ pub(super) fn unparsed_extraction(
     }
 }
 
-pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Extraction {
+pub(super) fn unavailable_extraction(
+    path: &str,
+    lang: &str,
+    source: &str,
+    deadline: std::time::Instant,
+) -> Extraction {
     // Whether a grammar was ever expected for this format. A `.proto` or `.ps1`
     // with no linked grammar is a gap in coverage; a `.md` is not, and K5 is
     // the record of what conflating them cost — 294 of 1,310 files reported as
@@ -194,7 +199,7 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
             scan.truncated
         ));
     }
-    Extraction {
+    let mut extraction = Extraction {
         file_path: path.to_string(),
         language: lang.to_string(),
         content_hash: source_identity(source),
@@ -380,7 +385,12 @@ pub(super) fn unavailable_extraction(path: &str, lang: &str, source: &str) -> Ex
         go_binary_hints: Vec::new(),
         embedded_assets: Vec::new(),
         http_client_calls: Vec::new(),
+    };
+    if lang == "html" {
+        crate::embedded::merge_embedded_scripts_text(&mut extraction, source, lang, deadline);
+        super::lang_helpers::drop_duplicate_callee_names(&mut extraction.references);
     }
+    extraction
 }
 
 // Iterative `TreeCursor` traversal avoids stack overflow on adversarially deep
