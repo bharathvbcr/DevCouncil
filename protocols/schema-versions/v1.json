@@ -5,9 +5,9 @@
     "min_reader_schema_version": 30
   },
   "devmap_formats": {
-    "extraction_schema_version": "141",
+    "extraction_schema_version": "142",
     "code_graph_schema_version": 2,
-    "resolution_reuse_epoch": "30",
+    "resolution_reuse_epoch": "31",
     "stack_lease_format": 2,
     "host_contract_version": 3
   },
@@ -25,9 +25,9 @@
   },
   "dc_grep": {
     "schema_version": 1,
-    "cache_schema": 5,
-    "lexical_schema": 5,
-    "lexical_store_schema": 5,
+    "cache_schema": 6,
+    "lexical_schema": 6,
+    "lexical_store_schema": 6,
     "lexical_encoded_schema": 1
   }
 }

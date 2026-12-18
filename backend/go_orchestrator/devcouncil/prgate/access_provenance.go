@@ -111,22 +111,38 @@ func ProbeAccessSupport(ctx context.Context, devmapBin, root string, timeout tim
 	return true
 }
 
-// CollectAccessProvenance runs the isolated, advisory access-provenance CLI
-// adapter for blast seeds. It probes subcommand availability first, falls back
-// cleanly on older devmap binaries, bounds seeds/output/timeouts, and never
-// collapses unrecorded access sites or truncated walks into read-only counts.
+// CollectAccessProvenance runs the isolated, advisory access-provenance
+// adapter for blast seeds. When dm has an active warm MCP session advertising
+// `devmap_access`, it skips the `devmap access --help` probe and evaluates up
+// to MaxSeeds (default 32) sorted seeds in one batched call. Otherwise it
+// probes subcommand availability first, falls back cleanly on older devmap
+// binaries (including binaries without multi-target batch support), bounds
+// seeds/output/timeouts, and never collapses unrecorded access sites or
+// truncated walks into read-only counts.
 func CollectAccessProvenance(
 	ctx context.Context,
-	devmapBin, root string,
+	dm *devmap.Client,
 	seeds []devmap.BlastSeed,
 	opts AccessProvenanceOptions,
 ) *AccessProvenanceSummary {
 	o := opts.withDefaults()
 	summary := &AccessProvenanceSummary{Probed: true}
 
-	if !ProbeAccessSupport(ctx, devmapBin, root, o.ProbeTimeout) {
+	if dm == nil || strings.TrimSpace(dm.Binary) == "" {
 		summary.Available = false
 		return summary
+	}
+
+	probeCtx, probeCancel := context.WithTimeout(ctx, o.ProbeTimeout)
+	warmAccess := dm.HasWarmTool(probeCtx, "devmap_access")
+	warmBatch := warmAccess && dm.HasWarmToolParam(probeCtx, "devmap_access", "targets")
+	probeCancel()
+
+	if !warmAccess {
+		if !ProbeAccessSupport(ctx, dm.Binary, dm.Root, o.ProbeTimeout) {
+			summary.Available = false
+			return summary
+		}
 	}
 	summary.Available = true
 
@@ -141,21 +157,60 @@ func CollectAccessProvenance(
 		summary.TruncatedWalks++
 	}
 
-	overallCtx, cancel := context.WithTimeout(ctx, o.Timeout)
-	defer cancel()
-
+	validSymbols := make([]string, 0, len(ordered))
 	for _, seed := range ordered {
-		if overallCtx.Err() != nil {
-			summary.TruncatedWalks++
-			break
-		}
 		sym, ok := safeAccessSymbol(seed.QualifiedName)
 		if !ok {
 			summary.TruncatedWalks++
 			continue
 		}
+		validSymbols = append(validSymbols, sym)
+	}
+	if len(validSymbols) == 0 {
+		return summary
+	}
+
+	overallCtx, cancel := context.WithTimeout(ctx, o.Timeout)
+	defer cancel()
+
+	// Scale the default output cap when batching multiple targets, while still
+	// honoring an explicit caller-supplied MaxOutputBytes limit.
+	batchMaxOut := o.MaxOutputBytes
+	if opts.MaxOutputBytes <= 0 && len(validSymbols) > 1 {
+		batchMaxOut = o.MaxOutputBytes * len(validSymbols)
+	}
+
+	// Fast path: evaluate all valid symbols in one batched request when there
+	// are multiple symbols and either warm MCP advertises batch `targets` or we
+	// are on the CLI path (where older binaries without multi-target support
+	// cleanly fall back below).
+	if len(validSymbols) > 1 && (!warmAccess || warmBatch) {
+		raw, err := dm.AccessRaw(overallCtx, o.Timeout, batchMaxOut, validSymbols...)
+		if err == nil {
+			recs, batchOK := decodeBatchAccessResponse(raw, len(validSymbols))
+			if batchOK {
+				summary.SeedsChecked += len(validSymbols)
+				for _, rec := range recs {
+					recordAccessResult(summary, rec)
+				}
+				return summary
+			}
+		} else if overallCtx.Err() != nil || errors.Is(err, context.DeadlineExceeded) || isAccessOutputCapped(err) {
+			summary.SeedsChecked += len(validSymbols)
+			summary.TruncatedWalks++
+			return summary
+		}
+		// Batch was rejected or returned a single-target object (older binary):
+		// fall back cleanly to sequential single-target calls under overallCtx.
+	}
+
+	for _, sym := range validSymbols {
+		if overallCtx.Err() != nil {
+			summary.TruncatedWalks++
+			break
+		}
 		summary.SeedsChecked++
-		raw, err := invokeAccessCLI(overallCtx, devmapBin, root, sym, o.MaxOutputBytes)
+		raw, err := dm.AccessRaw(overallCtx, o.Timeout, o.MaxOutputBytes, sym)
 		if err != nil {
 			summary.TruncatedWalks++
 			continue
@@ -165,23 +220,56 @@ func CollectAccessProvenance(
 			summary.TruncatedWalks++
 			continue
 		}
-
-		if rec.unrecordedSites > 0 {
-			summary.UnrecordedSites += rec.unrecordedSites
-		}
-		if rec.truncated {
-			summary.TruncatedWalks++
-		}
-		if rec.mutating {
-			summary.MutatingSeeds++
-		} else if rec.unrecordedSites == 0 && !rec.truncated {
-			// Strict invariant: never collapse unrecorded access sites or
-			// truncated walks into read-only counts.
-			summary.ReadOnlySeeds++
-		}
+		recordAccessResult(summary, rec)
 	}
 
 	return summary
+}
+
+func recordAccessResult(summary *AccessProvenanceSummary, rec decodedAccessRecord) {
+	if rec.unrecordedSites > 0 {
+		summary.UnrecordedSites += rec.unrecordedSites
+	}
+	if rec.truncated {
+		summary.TruncatedWalks++
+	}
+	if rec.mutating {
+		summary.MutatingSeeds++
+	} else if rec.unrecordedSites == 0 && !rec.truncated {
+		// Strict invariant: never collapse unrecorded access sites or
+		// truncated walks into read-only counts.
+		summary.ReadOnlySeeds++
+	}
+}
+
+func decodeBatchAccessResponse(raw []byte, expectedCount int) ([]decodedAccessRecord, bool) {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, false
+	}
+	var envelope struct {
+		Results []json.RawMessage `json:"results"`
+	}
+	if err := json.Unmarshal(trimmed, &envelope); err != nil || len(envelope.Results) != expectedCount {
+		return nil, false
+	}
+	out := make([]decodedAccessRecord, 0, len(envelope.Results))
+	for _, item := range envelope.Results {
+		rec, err := decodeAccessResponse(item)
+		if err != nil {
+			return nil, false
+		}
+		out = append(out, rec)
+	}
+	return out, true
+}
+
+func isAccessOutputCapped(err error) bool {
+	if err == nil {
+		return false
+	}
+	msg := strings.ToLower(err.Error())
+	return strings.Contains(msg, "exceeded") || strings.Contains(msg, "output cap") || strings.Contains(msg, "capped")
 }
 
 type decodedAccessRecord struct {
@@ -259,39 +347,6 @@ func isWalkIncomplete(raw json.RawMessage) bool {
 		return strings.TrimSpace(s) != ""
 	}
 	return false
-}
-
-func invokeAccessCLI(ctx context.Context, devmapBin, root, symbol string, maxOutputBytes int) ([]byte, error) {
-	args := []string{"access", "--root", root, "--json", symbol}
-	// #nosec G204 -- devmapBin is validated outside the repository; symbol is validated by safeAccessSymbol.
-	cmd := exec.CommandContext(ctx, devmapBin, args...)
-	proc.ConfigureGroup(cmd)
-	cmd.WaitDelay = accessProcWaitDelay
-	if root != "" {
-		cmd.Dir = root
-	}
-	stdout := &proc.CappedBuffer{Limit: maxOutputBytes}
-	stderr := &proc.CappedBuffer{Limit: DefaultAccessMaxStderrBytes}
-	cmd.Stdout = stdout
-	cmd.Stderr = stderr
-
-	runErr, timedOut := proc.RunBounded(ctx, func() error {
-		err := cmd.Run()
-		if cmd.Process != nil {
-			proc.KillGroup(cmd.Process.Pid)
-		}
-		return err
-	})
-	if timedOut {
-		return nil, context.DeadlineExceeded
-	}
-	if runErr != nil && !errors.Is(runErr, exec.ErrWaitDelay) {
-		return nil, runErr
-	}
-	if stdout.Overflowed() {
-		return nil, errors.New("access output exceeded byte limit")
-	}
-	return stdout.Bytes(), nil
 }
 
 func safeAccessSymbol(sym string) (string, bool) {

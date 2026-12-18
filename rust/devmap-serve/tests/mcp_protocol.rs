@@ -79,7 +79,7 @@ fn every_declared_tool_maps_to_a_command() {
     let specs = tool_specs();
     assert_eq!(
         specs.len(),
-        35,
+        38,
         "the tool surface changed; update this count"
     );
     for spec in &specs {
@@ -117,6 +117,9 @@ fn every_declared_tool_maps_to_a_command() {
             "devmap_api_impact" => json!({"route": "/api/users"}),
             "devmap_cypher" => json!({"query": "MATCH (a)-[r:calls]->(b) RETURN a, b"}),
             "devmap_access" | "devmap_writers" => json!({"target": "helper"}),
+            "devmap_diff_check" => json!({"since": "HEAD~1"}),
+            "devmap_breaking_check" => json!({"base": "HEAD~1"}),
+            "devmap_shape_check" => json!({}),
             "devmap_workspace_search" => json!({"query": "helper"}),
             "devmap_workspace_links" => json!({}),
             "devmap_federate_impact" => json!({"symbol": "helper"}),
@@ -1273,6 +1276,88 @@ async fn devmap_diagnostics_supports_full_dead_and_clone_filters_and_rejects_cro
             reply["result"]["isError"],
             json!(true),
             "expected cross-mode / invalid diagnostics args to be rejected for {bad_args}: {reply}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn diagnostics_snapshot_mode_returns_unified_envelope_and_supports_no_churn() {
+    let store = corpus();
+    let reply = call(
+        &store,
+        "devmap_diagnostics",
+        json!({
+            "check": "snapshot",
+            "paths": ["core.py"],
+            "no_churn": true
+        }),
+    )
+    .await;
+    assert_ne!(
+        reply["result"]["isError"],
+        json!(true),
+        "snapshot diagnostics with paths + no_churn must succeed: {reply}"
+    );
+    let sc = &reply["result"]["structuredContent"];
+    assert_eq!(
+        sc["schema_version"],
+        json!(1),
+        "snapshot schema_version: {sc}"
+    );
+    assert!(sc["generation_id"].is_u64(), "snapshot generation_id: {sc}");
+    assert!(sc["dead"].is_object(), "snapshot dead section: {sc}");
+    assert!(sc["unwired"].is_object(), "snapshot unwired section: {sc}");
+    assert!(sc["clones"].is_object(), "snapshot clones section: {sc}");
+    assert!(
+        sc["graph_intel"].is_object(),
+        "snapshot graph_intel section: {sc}"
+    );
+}
+
+#[tokio::test]
+async fn access_batch_targets_preserves_order_and_rejects_invalid_batch_shapes() {
+    let store = corpus();
+
+    // Valid batch preserves target order and returns batch envelope.
+    let batch_reply = call(
+        &store,
+        "devmap_access",
+        json!({
+            "targets": ["core.py::helper", "core.py::main"]
+        }),
+    )
+    .await;
+    assert_ne!(
+        batch_reply["result"]["isError"],
+        json!(true),
+        "batched devmap_access must succeed: {batch_reply}"
+    );
+    let sc = &batch_reply["result"]["structuredContent"];
+    assert_eq!(
+        sc["targets"],
+        json!(["core.py::helper", "core.py::main"]),
+        "batch targets must preserve input order: {sc}"
+    );
+    let results = sc["results"]
+        .as_array()
+        .expect("batch response must have results array");
+    assert_eq!(results.len(), 2, "results len must match targets len: {sc}");
+    assert_eq!(results[0]["target"], json!("core.py::helper"));
+    assert_eq!(results[1]["target"], json!("core.py::main"));
+
+    // Invalid batch shapes: >32 targets, empty targets, both target and targets, neither.
+    let over_32: Vec<String> = (0..33).map(|i| format!("sym_{i}")).collect();
+    for bad_args in [
+        json!({"targets": over_32}),
+        json!({"targets": []}),
+        json!({"target": "core.py::helper", "targets": ["core.py::main"]}),
+        json!({}),
+    ] {
+        let reply = call(&store, "devmap_access", bad_args.clone()).await;
+        assert_eq!(
+            reply["result"]["isError"],
+            json!(true),
+            "expected invalid devmap_access args to be rejected for {bad_args}: {reply}"
         );
     }
 }

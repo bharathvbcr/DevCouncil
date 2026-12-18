@@ -1233,7 +1233,15 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// entries and `JS_ELEMENT_SLOT` collection element bindings. A v140 payload
 /// omits those alias fields. (Pull request #667 stamped 139 on its branch; its
 /// Svelte 5 rune, `$props()` and `{#each}` half landed first as v140.)
-pub const EXTRACTION_SCHEMA_VERSION: &str = "141";
+/// v142 populates `LocalBinding.element_of` for Rust loops and iterator
+/// closures over struct fields or chains when `declared_type` is absent, and
+/// extends Rust iterator/closure extraction to Rayon `par_iter`,
+/// `par_iter_mut`, and `into_par_iter`. A v141 Rust payload omits `element_of`
+/// and Rayon closure element types, leaving iterated field receivers in
+/// `uninferred_receiver`.
+/// (Pull request #672 stamped 138 on its branch; main took 138-141, so the
+/// merged payload takes 142.)
+pub const EXTRACTION_SCHEMA_VERSION: &str = "142";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

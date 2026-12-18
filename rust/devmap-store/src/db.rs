@@ -2195,7 +2195,7 @@ struct UnresolvedTuple<'a> {
     receiver: Option<std::borrow::Cow<'a, str>>,
 }
 
-/// Row counts recorded in `generation_intel_meta` for a committed v43 generation.
+/// Row counts recorded in `generation_intel_meta` for a committed v44 generation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PrecomputedIntelMeta {
     pub god_nodes_total: usize,

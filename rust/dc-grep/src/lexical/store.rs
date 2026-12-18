@@ -99,7 +99,13 @@ pub(crate) const MAGIC: [u8; 8] = *b"DCLEX\0\0\x01";
 /// the postings it describes.
 /// Went to 5 alongside `CACHE_SCHEMA` when configurable budgets, per-slot
 /// reader locks, and incremental rebuild support were added.
-pub const SCHEMA: u32 = 5;
+///
+/// Went to 6 for segmented multi-index support: `CodeV1` postings store raw
+/// term frequencies (`tf`) instead of pre-normalizing against a single
+/// segment's local `avg_doc_len`, so multi-segment BM25 queries and compaction
+/// can apply exact global `N`, `avg_doc_len`, and `df` across all live
+/// non-tombstoned documents.
+pub const SCHEMA: u32 = 6;
 
 /// Default postings kept in one index.
 ///
@@ -128,7 +134,6 @@ pub(crate) const MAX_VOCAB_TOKEN_BYTES: usize = 64;
 ///
 /// The writer cannot exceed its configured byte ceiling: `Builder::add` refuses
 /// the document that would carry the file past it, with `Limit::Bytes`.
-#[cfg(test)]
 pub(crate) const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
 
 /// Hard safety ceiling on `lexical.bin` size when operators configure higher
@@ -145,6 +150,23 @@ pub(crate) const BM25_K1: f32 = 1.2;
 
 /// BM25 length normalisation.
 pub(crate) const BM25_B: f32 = 0.75;
+
+/// Robertson/Sparck-Jones IDF with `1 +` floor so common terms never score
+/// negative. Computed against global live document count across all segments.
+pub(crate) fn bm25_idf(live_docs: usize, df: usize) -> f32 {
+    let n = live_docs as f32;
+    let df = df as f32;
+    (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
+}
+
+/// BM25 document term-frequency factor computed against global average document
+/// length.
+pub(crate) fn bm25_doc_factor(tf: f32, doc_len: u32, avg_doc_len: f32) -> f32 {
+    let avg = if avg_doc_len > 0.0 { avg_doc_len } else { 1.0 };
+    let dl = f32::from(u16::try_from(doc_len.min(u32::from(u16::MAX))).unwrap_or(u16::MAX));
+    let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avg));
+    (tf * (BM25_K1 + 1.0)) / (tf + norm)
+}
 
 /// Which term space the ids in an index belong to.
 ///
@@ -188,6 +210,14 @@ impl Vocabulary {
         match self {
             Vocabulary::CodeV1 => "code-v1",
             Vocabulary::WordPiece30522 => "wordpiece-30522",
+        }
+    }
+
+    pub(crate) fn from_str_name(name: &str) -> Option<Self> {
+        match name {
+            "code-v1" => Some(Vocabulary::CodeV1),
+            "wordpiece-30522" => Some(Vocabulary::WordPiece30522),
+            _ => None,
         }
     }
 }
@@ -452,6 +482,7 @@ impl Builder {
         self.bytes
     }
 
+    #[allow(dead_code)]
     pub(crate) fn is_full(&self) -> bool {
         self.limit.is_some()
     }
@@ -539,11 +570,10 @@ impl Builder {
             (total_len as f64 / files as f64) as f32
         };
 
-        if self.vocabulary == Vocabulary::CodeV1 {
-            for (_, file_id, weight) in &mut self.raw {
-                *weight = bm25_doc_weight(*weight, self.doc_lens[*file_id as usize], avg_doc_len);
-            }
-        }
+        // Schema 6 stores raw term frequencies for `CodeV1` so multi-segment
+        // fan-out and compaction compute exact BM25 weights against global
+        // live `avg_doc_len` rather than a single segment's local average.
+        // `WordPiece30522` weights pass through untouched.
 
         // Sorted by term, then by file, so the term table is contiguous and a
         // posting list is in ascending file order — which lets a reader stop
@@ -633,8 +663,6 @@ pub(crate) struct Reader {
     files: usize,
     terms: usize,
     postings: usize,
-    avg_doc_len: f32,
-    doc_lens_at: usize,
     term_table_at: usize,
     postings_at: usize,
     path_offsets: Vec<(usize, usize)>,
@@ -651,9 +679,13 @@ pub(crate) struct Reader {
     query_weights: Vec<f32>,
     /// What the build that wrote this file says about how much of the tree it
     /// read. Carried so a ranking can say whether it ranked all of it.
+    #[allow(dead_code)]
     files_seen: usize,
+    #[allow(dead_code)]
     stopped_by: Option<Limit>,
+    #[allow(dead_code)]
     walk_errors: usize,
+    #[allow(dead_code)]
     unindexed: usize,
 }
 
@@ -673,9 +705,6 @@ impl fmt::Debug for Reader {
             .finish()
     }
 }
-
-/// Reconstructed `(doc_len, Vec<(term_id, tf)>)` for a single `CodeV1` document.
-pub(crate) type ExtractedDoc = (u32, Vec<(u32, f32)>);
 
 impl Reader {
     /// Validates and adopts `bytes`.
@@ -916,8 +945,6 @@ impl Reader {
             files,
             terms,
             postings,
-            avg_doc_len,
-            doc_lens_at,
             term_table_at,
             postings_at,
             path_offsets,
@@ -1017,11 +1044,13 @@ impl Reader {
         self.files
     }
 
+    #[allow(dead_code)]
     pub(crate) fn postings_len(&self) -> usize {
         self.postings
     }
 
     /// Files the build's walk reached, whether or not they were indexed.
+    #[allow(dead_code)]
     pub(crate) fn files_seen(&self) -> usize {
         self.files_seen
     }
@@ -1029,11 +1058,13 @@ impl Reader {
     /// The ceiling that ended the build short of the tree. `None` means none
     /// did — not that every file was admissible, only that nothing stopped the
     /// walk or filled the index.
+    #[allow(dead_code)]
     pub(crate) fn stopped_by(&self) -> Option<Limit> {
         self.stopped_by
     }
 
     /// Directory entries the build's walk could not read.
+    #[allow(dead_code)]
     pub(crate) fn walk_errors(&self) -> usize {
         self.walk_errors
     }
@@ -1042,6 +1073,7 @@ impl Reader {
     /// document here stands for: unreadable, too large, changed mid-read, over
     /// the per-document term cap, or missing from an imported encoding. Binary
     /// and non-UTF-8 files are not counted; they are not rankable by kind.
+    #[allow(dead_code)]
     pub(crate) fn unindexed(&self) -> usize {
         self.unindexed
     }
@@ -1051,6 +1083,7 @@ impl Reader {
     /// everything it was shown, and no admissible file was left out. A ranking
     /// for which this is false is over part of the tree, and a file missing
     /// from it may be missing because it was never ranked.
+    #[allow(dead_code)]
     pub(crate) fn complete(&self) -> bool {
         self.stopped_by.is_none() && self.walk_errors == 0 && self.unindexed == 0
     }
@@ -1059,6 +1092,34 @@ impl Reader {
         let (start, end) = *self.path_offsets.get(file_id as usize)?;
         // Checked at open; `from_utf8` here only to get a `&str` back.
         std::str::from_utf8(&self.bytes[start..end]).ok()
+    }
+
+    pub(crate) fn doc_len(&self, file_id: u32) -> Option<u32> {
+        let idx = file_id as usize;
+        if idx >= self.files {
+            return None;
+        }
+        Some(u32_at(&self.bytes, HEADER_BYTES as usize + idx * 4))
+    }
+
+    pub(crate) fn iter_terms(&self) -> impl Iterator<Item = (u32, Vec<Posting>)> + '_ {
+        (0..self.terms).map(|slot| {
+            let (term, first, count) = self.term_entry(slot);
+            let postings = (first as usize..first as usize + count as usize)
+                .map(|index| self.posting(index))
+                .collect();
+            (term, postings)
+        })
+    }
+
+    pub(crate) fn vocab_clone(&self) -> Vec<String> {
+        (0..self.vocab_starts.len() as u32)
+            .filter_map(|id| self.token_text(id).map(str::to_string))
+            .collect()
+    }
+
+    pub(crate) fn query_weights(&self) -> &[f32] {
+        &self.query_weights
     }
 
     fn term_entry(&self, slot: usize) -> (u32, u32, u32) {
@@ -1149,85 +1210,15 @@ impl Reader {
         None
     }
 
-    /// Average document length across indexed documents.
-    pub(crate) fn avg_doc_len(&self) -> f32 {
-        self.avg_doc_len
-    }
-
-    /// Reconstructs per-document `(doc_len, Vec<(term_id, tf)>)` from a `CodeV1`
-    /// index so incremental rebuilds can reuse unchanged files without reading
-    /// or re-tokenising them from disk.
-    ///
-    /// Returns `None` for any document whose stored BM25 weight is too close to
-    /// saturation (`tf > 2000`) for exact integer `tf` recovery in `f32`, so
-    /// the caller transparently re-reads that file to preserve bit-identical
-    /// scores.
-    pub(crate) fn extract_code_v1_docs(&self) -> Vec<Option<ExtractedDoc>> {
-        if self.vocabulary != Vocabulary::CodeV1 {
-            return vec![None; self.files];
-        }
-        let avg = if self.avg_doc_len > 0.0 {
-            f64::from(self.avg_doc_len)
-        } else {
-            1.0
-        };
-        let mut docs: Vec<Option<ExtractedDoc>> = (0..self.files)
-            .map(|id| Some((u32_at(&self.bytes, self.doc_lens_at + id * 4), Vec::new())))
-            .collect();
-        for slot in 0..self.terms {
-            let (term, first, count) = self.term_entry(slot);
-            for index in first as usize..(first as usize + count as usize) {
-                let posting = self.posting(index);
-                let fid = posting.file_id as usize;
-                let Some((doc_len, ref mut weights)) = docs[fid] else {
-                    continue;
-                };
-                let dl = f64::from(doc_len.min(u32::from(u16::MAX)));
-                let norm =
-                    f64::from(BM25_K1) * (1.0 - f64::from(BM25_B) + f64::from(BM25_B) * (dl / avg));
-                let denom = (f64::from(BM25_K1) + 1.0) - f64::from(posting.weight);
-                if denom <= 1e-4 {
-                    docs[fid] = None;
-                    continue;
-                }
-                let tf_f64 = (f64::from(posting.weight) * norm) / denom;
-                if !tf_f64.is_finite() || tf_f64 < 0.5 || tf_f64 > 2_000.0 {
-                    docs[fid] = None;
-                    continue;
-                }
-                let tf = tf_f64.round().max(1.0) as f32;
-                weights.push((term, tf));
-            }
-        }
-        docs
-    }
-
     /// Inverse document frequency for a term with `df` documents.
     ///
     /// The Robertson/Sparck-Jones form, with the `1 +` that keeps it positive:
     /// without it a term present in more than half the corpus scores negative
     /// and *subtracts* from the files that contain it.
-    #[cfg(test)]
+    #[allow(dead_code)]
     pub(crate) fn idf(&self, df: u32) -> f32 {
-        bm25_idf(df, self.files)
+        bm25_idf(self.files, df as usize)
     }
-}
-
-/// BM25 document factor for `CodeV1`, shared by `Builder::finish` and live
-/// fallback scoring so indexed and live-scored documents use identical math.
-pub(crate) fn bm25_doc_weight(tf: f32, doc_len: u32, avg_doc_len: f32) -> f32 {
-    let avg = if avg_doc_len > 0.0 { avg_doc_len } else { 1.0 };
-    let dl = f32::from(u16::try_from(doc_len.min(u32::from(u16::MAX))).unwrap_or(u16::MAX));
-    let norm = BM25_K1 * (1.0 - BM25_B + BM25_B * (dl / avg));
-    (tf * (BM25_K1 + 1.0)) / (tf + norm)
-}
-
-/// Robertson/Sparck-Jones IDF with `+ 1.0` floor, shared by `Reader::idf` and
-/// live fallback scoring.
-pub(crate) fn bm25_idf(df: u32, corpus_files: usize) -> f32 {
-    let n = corpus_files as f32;
-    let df = df as f32;
-    (1.0 + (n - df + 0.5) / (df + 0.5)).ln()
 }
 
 fn u32_at(bytes: &[u8], at: usize) -> u32 {

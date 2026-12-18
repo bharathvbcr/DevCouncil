@@ -341,8 +341,8 @@ exec env DEVMAP_AUTOSPAWN=0 "` + realDevmap + `" "$@"
 		t.Fatalf("bundle path spawned %d devmap processes (want 1):\n%s", len(bundleLines), strings.Join(bundleLines, "\n"))
 	}
 	legacyLines := strings.Split(strings.TrimSpace(string(mustReadBundleFile(t, legacyLog))), "\n")
-	if len(legacyLines) <= 2 {
-		t.Fatalf("legacy fallback expected >2 devmap processes, got %d:\n%s", len(legacyLines), strings.Join(legacyLines, "\n"))
+	if len(legacyLines) < 2 {
+		t.Fatalf("legacy fallback expected >=2 devmap processes (rejected prgate-bundle + warm mcp or cold stages), got %d:\n%s", len(legacyLines), strings.Join(legacyLines, "\n"))
 	}
 
 	// 2. Verify exact parity on ExitCode, Outcome, JSON, Markdown, and SARIF.

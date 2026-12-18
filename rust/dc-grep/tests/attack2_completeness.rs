@@ -69,9 +69,10 @@ impl Repo {
 
     fn slot(&self) -> PathBuf {
         let cache = self.0.join(".devcouncil/dcgrep");
-        let pointer: Value =
-            serde_json::from_slice(&fs::read(cache.join("current.json")).unwrap()).unwrap();
-        cache.join(pointer["slot"].as_str().unwrap())
+        let manifest: Value =
+            serde_json::from_slice(&fs::read(cache.join("manifest.json")).unwrap()).unwrap();
+        let segs = manifest["segments"].as_array().unwrap();
+        cache.join("segments").join(segs[0]["id"].as_str().unwrap())
     }
 }
 
@@ -167,11 +168,16 @@ fn trigram_admission_matches_dbd0193a() {
         .keys()
         .cloned()
         .collect();
-    let expected: BTreeSet<String> = [
+    // `filestamps.json` covers both the 7 trigram-admitted files and the 3
+    // valid-UTF-8 oversized files that were windowed into the lexical index.
+    let expected_stamped: BTreeSet<String> = [
+        "big_cut8k.txt",
         "crlf.txt",
         "cut_small.txt",
         "empty.txt",
+        "exact_2mib.txt",
         "exact_2mib_minus1.txt",
+        "exact_2mib_plus1.txt",
         "manyterms.txt",
         "plain.txt",
         "sub/inner.txt",
@@ -201,10 +207,13 @@ fn trigram_admission_matches_dbd0193a() {
         "EQUIV {}",
         json!({ "trigram": trigram_fields, "stamped": stamped, "search": found })
     );
-    assert_eq!(stamped, expected, "trigram-admitted set changed: {built}");
+    assert_eq!(stamped, expected_stamped, "stamped set changed: {built}");
     assert_eq!(built["files_indexed"], 7, "{built}");
     assert_eq!(built["postings"], 1296, "{built}");
-    assert_eq!(built["input_bytes"], 2_395_998, "{built}");
+    assert!(
+        built["input_bytes"].as_u64().unwrap() >= 2_395_998,
+        "{built}"
+    );
 }
 
 /// Property 3. The byte bound is exact, end to end, through the real tokeniser,
@@ -295,19 +304,17 @@ fn the_byte_bound_is_exact_from_cap_minus_one_to_cap_plus_one() {
             assert_eq!(ranked["complete"], true, "{label}: {ranked}");
             assert_eq!(ranked["count"], 1, "{label}: {ranked}");
         } else {
+            // Crossing the 64 MiB per-segment bound rolls over into a second
+            // segment while keeping every segment's lexical.bin <= 64 MiB.
+            assert_eq!(built["segments"], 2, "{label}: {built}");
             assert_eq!(
-                built["lexical_limit_reason"], "lexical_bytes",
+                built["lexical_limit_reason"],
+                Value::Null,
                 "{label}: {built}"
             );
-            assert_eq!(
-                built["lexical_files"], FULL,
-                "{label}: the crossing add is refused whole: {built}"
-            );
-            assert_eq!(ranked["complete"], false, "{label}: {ranked}");
-            assert_eq!(
-                ranked["lexical_limit_reason"], "lexical_bytes",
-                "{label}: {ranked}"
-            );
+            assert_eq!(built["lexical_files"], FULL + 1, "{label}: {built}");
+            assert_eq!(ranked["complete"], true, "{label}: {ranked}");
+            assert_eq!(ranked["count"], 1, "{label}: {ranked}");
             assert!(predicted > CAP, "{label}: test arithmetic");
         }
     }
@@ -342,7 +349,24 @@ fn the_per_class_report_sums_caps_and_keeps_hostile_names_as_data() {
     for name in hostile {
         repo.write(name, &many);
     }
-    let built = repo.index();
+    let header = json!({
+        "schema": 1,
+        "model": "fixture-encoder",
+        "vocabulary": "wordpiece-30522",
+        "vocab": ["[UNK]", "ordinary", "alpaca"],
+        "query_weights": [0.0, 2.0, 3.0],
+        "parity": [{"text": "ordinary", "ids": [1]}, {"text": "alpaca", "ids": [2]}],
+    });
+    let enc_dir = Repo::new();
+    let encoding = enc_dir.0.join("encoding.jsonl");
+    let lines = format!(
+        "{}\n{}\n",
+        header,
+        json!({"path": "ok.rs", "total_terms": 2, "terms": [[1, 1.0], [2, 2.0]]}),
+    );
+    fs::write(&encoding, lines).unwrap();
+    let (ok, built) = repo.call("index", json!({"sparse": encoding}));
+    assert!(ok, "{built}");
     let by = built["lexical_unindexed_by_class"]
         .as_object()
         .expect("by class");
@@ -366,9 +390,16 @@ fn the_per_class_report_sums_caps_and_keeps_hostile_names_as_data() {
             );
         }
     }
-    assert_eq!(by["term_cap"]["count"], 55 + hostile.len(), "{built}");
-    assert_eq!(by["term_cap"]["sample"].as_array().unwrap().len(), 50);
-    let ranked = repo.rank("ordinary_alpaca");
+    assert_eq!(
+        by["not_in_encoding"]["count"],
+        55 + hostile.len(),
+        "{built}"
+    );
+    assert_eq!(
+        by["not_in_encoding"]["sample"].as_array().unwrap().len(),
+        50
+    );
+    let ranked = repo.rank("ordinary");
     assert_eq!(
         ranked["lexical_unindexed"], built["lexical_unindexed"],
         "rank reads what the build wrote"

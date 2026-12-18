@@ -5164,10 +5164,10 @@ path, or `file::symbol` for both `from` and `to`"
             )?;
             clones.groups.source_freshness = freshness.clone();
 
-            // 3. Unwired candidates and graph_intel: use precomputed v43
+            // 3. Unwired candidates and graph_intel: use precomputed v44
             // SQLite summary tables + persisted `generations.analysis_json`
             // `$.unwired` on clean stores, falling back transparently on
-            // pre-v43 stores, out-of-band `edge_rows` anomalies, or dirty
+            // pre-v44 stores, out-of-band `edge_rows` anomalies, or dirty
             // stacked worktrees.
             self.cancel.check()?;
             let churn = if !include_churn {
