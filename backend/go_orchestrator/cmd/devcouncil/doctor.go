@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/console"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/agents"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/components"
@@ -1034,19 +1035,23 @@ func inspectWorkbenchStore(ctx context.Context, root string, snap gatescfg.Snaps
 }
 
 // devmapStorePath returns the active DevMap SQLite store path resolved through
-// repomap.StateDir(root) ($DEVMAP_HOME > .devmap > .devcouncil).
+// dc/devmap's canonical state-directory precedence ($DEVMAP_HOME > .devmap > .devcouncil).
 func devmapStorePath(root string) string {
-	return filepath.Join(repomap.StateDir(root), "codeintel", "devmap.sqlite")
+	return devmap.StorePath(root)
 }
 
-// checkDevmapStorePath verifies whether the resolved DevMap store file exists
-// on disk without creating it or migrating schemas. Returns true when a
-// regular store file is present.
+// checkDevmapStorePath verifies whether the resolved DevMap store file (or a
+// stacked worktree delta/lease store) exists on disk without creating it or
+// migrating schemas. Returns true when a regular store file is present.
 func checkDevmapStorePath(root string, report *doctorReport) bool {
 	dbPath := devmapStorePath(root)
 	info, err := os.Stat(dbPath)
 	if err != nil {
 		if os.IsNotExist(err) {
+			if stackedPath, ok := devmap.ResolveExistingStorePath(root); ok {
+				report.DevmapDB = stackedPath
+				return true
+			}
 			return false
 		}
 		report.DevmapDB = dbPath
