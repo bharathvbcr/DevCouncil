@@ -6205,7 +6205,14 @@ path, or `file::symbol` for both `from` and `to`"
                     ));
                 }
                 Ok(lex_resp) => {
-                    if !lex_resp.files.is_empty() && lex_resp.stale_files == lex_resp.files.len() {
+                    if lex_resp.files_indexed == 0 && lex_resp.fallback_used {
+                        lex_caveat = Some(crate::honesty::HonestyCaveat::note(
+                            crate::honesty::HonestyCategory::SearchScope,
+                            crate::hybrid::lexical_unavailable_caveat("no lexical index built"),
+                        ));
+                    } else if !lex_resp.files.is_empty()
+                        && lex_resp.stale_files == lex_resp.files.len()
+                    {
                         lex_caveat = Some(crate::honesty::HonestyCaveat::coverage_gap(
                             crate::honesty::HonestyCategory::StaleStore,
                             None,
