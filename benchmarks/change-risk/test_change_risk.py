@@ -1,0 +1,141 @@
+#!/usr/bin/env python3
+"""Unit tests for the change-risk benchmark harness.
+
+Verifies:
+- Owner-repository exclusions
+- Strict temporal leakage prevention (future fixes masked from training labels)
+- PR-AUC and Recall@20% LOC effort accuracy
+- Paired bootstrap 95% confidence interval determinism and significance detection
+- Shallow GBDT sidecar JSON schema compliance (`depth <= 3`, `trees <= 64`, cold-start guard)
+"""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+import unittest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+from extract_dataset import (
+    CANONICAL_FEATURES,
+    label_for_split,
+    parse_deleted_preimage_hunks,
+    validate_non_owner_repo,
+)
+from metrics import (
+    metric_pr_auc,
+    metric_recall_20pct_loc,
+    paired_bootstrap_ci,
+    pr_auc,
+    recall_at_20pct_loc,
+)
+from model import (
+    CHANGE_RISK_SCHEMA_VERSION,
+    MAX_TREE_COUNT,
+    MAX_TREE_DEPTH,
+    ShallowGBDT,
+)
+from run_benchmark import build_temporal_splits
+
+
+class TestChangeRiskHarness(unittest.TestCase):
+    def test_owner_repo_exclusions_enforced(self) -> None:
+        for forbidden in ("DevCouncil", "GitPulse", "Manvi", "Portfolio-VBCR"):
+            with self.assertRaises(ValueError):
+                validate_non_owner_repo(forbidden, f"bharathvbcr/{forbidden}")
+        # External corpus repos are accepted.
+        validate_non_owner_repo("ripgrep", "BurntSushi/ripgrep")
+        validate_non_owner_repo("zap", "uber-go/zap")
+        validate_non_owner_repo("zod", "colinhacks/zod")
+
+    def test_temporal_leakage_prevention_masks_future_fixes(self) -> None:
+        split_ts = 1_700_000_000
+        # Commit fixed BEFORE the split is visible in training.
+        past_fixed = {"sha": "aaa", "timestamp": 1_690_000_000, "first_fix_timestamp": 1_695_000_000}
+        # Commit fixed AFTER the split MUST be masked to 0 during training!
+        future_fixed = {"sha": "bbb", "timestamp": 1_699_000_000, "first_fix_timestamp": 1_705_000_000}
+        # Clean commit stays 0 in both train and test.
+        clean = {"sha": "ccc", "timestamp": 1_699_500_000, "first_fix_timestamp": None}
+
+        self.assertEqual(label_for_split(past_fixed, split_ts, is_train=True), 1)
+        self.assertEqual(label_for_split(future_fixed, split_ts, is_train=True), 0)
+        self.assertEqual(label_for_split(future_fixed, split_ts, is_train=False), 1)
+        self.assertEqual(label_for_split(clean, split_ts, is_train=True), 0)
+        self.assertEqual(label_for_split(clean, split_ts, is_train=False), 0)
+
+    def test_temporal_splits_are_strictly_chronological(self) -> None:
+        commits = [{"sha": f"c{i}", "timestamp": 1_000 + i * 10} for i in range(100)]
+        splits = build_temporal_splits(commits)
+        self.assertGreaterEqual(len(splits), 4)
+        for train_rows, test_rows, split_ts in splits:
+            self.assertLess(max(r["timestamp"] for r in train_rows), min(r["timestamp"] for r in test_rows))
+            self.assertEqual(split_ts, test_rows[0]["timestamp"])
+
+    def test_merge_combined_diff_refused(self) -> None:
+        combined = "diff --git a/src/lib.rs b/src/lib.rs\n--- a/src/lib.rs\n@@@ -10,2 -12,2 +10,3 @@@\n"
+        self.assertEqual(parse_deleted_preimage_hunks(combined, (".rs",)), [])
+
+    def test_pr_auc_and_recall_at_20pct_loc(self) -> None:
+        # Perfect ranking: all positives ranked above all negatives.
+        y = [1, 1, 0, 0, 0, 0, 0, 0, 0, 0]
+        perfect = [0.95, 0.90, 0.4, 0.3, 0.2, 0.1, 0.05, 0.04, 0.03, 0.01]
+        loc = [10.0] * 10  # total LOC = 100, 20% budget = 20 -> catches top 2 commits
+        self.assertAlmostEqual(pr_auc(y, perfect), 1.0, places=6)
+        self.assertAlmostEqual(recall_at_20pct_loc(y, perfect, loc), 1.0, places=6)
+
+        # Inverted ranking: positives ranked last -> Recall@20% LOC = 0.0.
+        inverted = list(reversed(perfect))
+        self.assertEqual(recall_at_20pct_loc(y, inverted, loc), 0.0)
+        self.assertLess(pr_auc(y, inverted), 0.25)
+
+    def test_paired_bootstrap_ci_determinism_and_separation(self) -> None:
+        y = [1 if i % 4 == 0 else 0 for i in range(80)]
+        good = [0.9 if yi == 1 else 0.1 for yi in y]
+        bad = [0.5 for _ in y]
+        loc = [10.0] * 80
+
+        res1 = paired_bootstrap_ci(y, good, bad, loc, metric_pr_auc, n_resamples=500, seed=42)
+        res2 = paired_bootstrap_ci(y, good, bad, loc, metric_pr_auc, n_resamples=500, seed=42)
+        self.assertEqual(res1, res2, "bootstrap CI must be deterministic for fixed seed")
+        self.assertTrue(res1["clears_zero"])
+        self.assertGreater(res1["ci_low"], 0.0)
+
+        # Identical models have zero diff and do not clear zero.
+        same = paired_bootstrap_ci(y, good, good, loc, metric_recall_20pct_loc, n_resamples=500, seed=42)
+        self.assertEqual(same["diff"], 0.0)
+        self.assertFalse(same["clears_zero"])
+
+    def test_gbdt_sidecar_export_bounds_and_cold_start(self) -> None:
+        # Sparse training set triggers cold-start guard.
+        X_small = [[float(i)] * len(CANONICAL_FEATURES) for i in range(20)]
+        y_small = [1 if i < 5 else 0 for i in range(20)]
+        cold = ShallowGBDT(min_labeled_fixes=30).fit(X_small, y_small)
+        self.assertTrue(cold.is_cold_start())
+        self.assertEqual(len(cold.trees), 0)
+
+        # Sufficiently labeled synthetic dataset fits bounded trees <= depth 3, <= 64 trees.
+        X = [[float(i % 10), float((i * 3) % 7)] + [0.0] * (len(CANONICAL_FEATURES) - 2) for i in range(160)]
+        y = [1 if (row[0] >= 6 and row[1] >= 3) else 0 for row in X]
+        model = ShallowGBDT(n_trees=16, max_depth=3, min_labeled_fixes=20).fit(X, y)
+        self.assertFalse(model.is_cold_start())
+        self.assertLessEqual(len(model.trees), MAX_TREE_COUNT)
+
+        sidecar = model.to_sidecar_dict("unit-test", "example/repo", "abc123")
+        self.assertEqual(sidecar["schema_version"], CHANGE_RISK_SCHEMA_VERSION)
+        # Verify JSON round-trip and depth <= MAX_TREE_DEPTH.
+        encoded = json.dumps(sidecar)
+        decoded = json.loads(encoded)
+        for tree in decoded["trees"]:
+            nodes = tree["nodes"]
+
+            def max_depth(idx: int) -> int:
+                node = nodes[idx]
+                if node["kind"] == "leaf":
+                    return 0
+                return 1 + max(max_depth(node["left"]), max_depth(node["right"]))
+
+            self.assertLessEqual(max_depth(0), MAX_TREE_DEPTH)
+
+
+if __name__ == "__main__":
+    unittest.main()

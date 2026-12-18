@@ -1,7 +1,7 @@
 {
   "contract": "devmap-stdio/v2",
   "host_contract_version": 2,
-  "about": "What `devmap --json` writes on stdout for the 29 invoked subcommands and modes across DevCouncil, Manvi, and GitPulse at host contract v2. v2 supersedes stdio.v1.json: `status` carries `host_contract_version: 2`, `binary_version`, `capabilities`, `db_path`, and the 4-field `source_freshness` object (`fresh`, `generation_id`, `reason`, `verified_age_ms`). Each entry names the fields a consumer may rely on and their JSON types (either a single JSON type string or an array of allowed types such as `[\"string\", \"null\"]`); additive-only within v2, so a producer may add optional fields, never remove or retype these. Note: PR #600 aligned `access_result` and `writers_result` within v2 (keeping `host_contract_version: 2`) so `walk_incomplete` is a nullable string (`[\"string\", \"null\"]`) and legacy `items` and `walk_incomplete_reason` are absent. A command that fails without producing a report writes the `error_envelope` instead, which has no `check_ok`: a consumer tells the two apart by that field and must never decode an envelope as a report. Replayed against the live binary by TestTheLiveStdioContractReplay (dc/devmap/stdio_contract_test.go) and devmap-cli's cli_json_contract.rs, which CI runs with devmap built from this tree. Stdout carries the data; stderr is prose and is not part of the contract.",
+  "about": "What `devmap --json` writes on stdout for the 29 invoked subcommands and modes across DevCouncil, Manvi, and GitPulse at host contract v2. v2 supersedes stdio.v1.json: `status` carries `host_contract_version: 2`, `binary_version`, `capabilities`, `db_path`, and the 4-field `source_freshness` object (`fresh`, `generation_id`, `reason`, `verified_age_ms`). Each entry names the fields a consumer may rely on and their JSON types; additive-only within v2, so a producer may add optional fields, never remove or retype these. A command that fails without producing a report writes the `error_envelope` instead, which has no `check_ok`: a consumer tells the two apart by that field and must never decode an envelope as a report. Replayed against the live binary by TestTheLiveStdioContractReplay (dc/devmap/stdio_contract_test.go), which CI runs with devmap built from this tree. Stdout carries the data; stderr is prose and is not part of the contract.",
   "documents": {
     "integrate_report": {
       "command": "devmap --json integrate HOST --project-root ROOT [--check|--dry-run] [--servers-stdin]",
@@ -203,16 +203,14 @@
     },
     "access_result": {
       "command": "devmap --root ROOT --json access [--depth D] [--budget N] [--limit L] TARGET",
-      "required": {"target": "string", "resolution": "string", "reads": "array", "writes": "array", "writers": "array", "read_count": "number", "write_count": "number", "writer_count": "number", "shown": "number", "total": "number", "hidden": "number", "truncated": "boolean", "walk_incomplete": ["string", "null"], "unrecorded_sites": "number", "tokens_used": "number", "repository": "object"},
+      "required": {"target": "string", "resolution": "string", "reads": "array", "writes": "array", "writers": "array", "read_count": "number", "write_count": "number", "writer_count": "number", "shown": "number", "total": "number", "hidden": "number", "truncated": "boolean", "walk_incomplete": "boolean", "unrecorded_sites": "number", "tokens_used": "number", "repository": "object"},
       "nested": {"repository": {"root": "string", "store": "string"}},
-      "absent": ["items", "walk_incomplete_reason"],
       "exit": "0 on access report"
     },
     "writers_result": {
       "command": "devmap --root ROOT --json writers [--depth D] [--budget N] [--limit L] TARGET",
-      "required": {"target": "string", "resolution": "string", "writers": "array", "writer_count": "number", "shown": "number", "total": "number", "hidden": "number", "truncated": "boolean", "walk_incomplete": ["string", "null"], "unrecorded_sites": "number", "tokens_used": "number", "repository": "object"},
+      "required": {"target": "string", "resolution": "string", "writers": "array", "writer_count": "number", "shown": "number", "total": "number", "hidden": "number", "truncated": "boolean", "walk_incomplete": "boolean", "unrecorded_sites": "number", "tokens_used": "number", "repository": "object"},
       "nested": {"repository": {"root": "string", "store": "string"}},
-      "absent": ["items", "walk_incomplete_reason"],
       "exit": "0 on writers report"
     },
     "error_envelope": {

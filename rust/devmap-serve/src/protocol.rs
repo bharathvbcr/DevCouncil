@@ -1115,6 +1115,9 @@ pub enum IpcCommand {
         /// Shared baseline generation delta mode (requires `since`).
         #[serde(default)]
         delta: bool,
+        /// Snapshot-only flag: skip git-log churn computation.
+        #[serde(default)]
+        no_churn: bool,
     },
     /// Compare two branches or worktree paths for hunk-scoped direct and
     /// 1-hop caller/callee semantic conflicts against the shared base CSR graph.
@@ -1137,9 +1140,12 @@ pub enum IpcCommand {
         #[serde(default = "default_merge_queue_max_targets")]
         max_targets: usize,
     },
-    /// Static read/write access provenance for a symbol, field, or file.
+    /// Static read/write access provenance for one target or a batch of up to 32 targets.
     Access {
-        target: String,
+        #[serde(default)]
+        target: Option<String>,
+        #[serde(default)]
+        targets: Vec<String>,
         #[serde(default = "default_access_depth")]
         depth: usize,
         #[serde(default = "default_budget")]
@@ -1157,6 +1163,65 @@ pub enum IpcCommand {
         #[serde(default = "default_access_limit")]
         limit: usize,
     },
+    /// Diff-scoped breaking-change and API shape check since a base revision.
+    DiffCheck {
+        since: String,
+        #[serde(default)]
+        head: Option<String>,
+        #[serde(default = "default_diff_check_min_confidence")]
+        min_confidence: f32,
+        #[serde(default = "default_route_max_files")]
+        max_files: usize,
+        #[serde(default = "default_route_max_file_bytes")]
+        max_file_bytes: u64,
+    },
+    /// Generation-cached breaking-change check over a git commit range (`base..head`).
+    BreakingCheck {
+        base: String,
+        #[serde(default = "default_breaking_check_head")]
+        head: String,
+        #[serde(default = "default_breaking_check_min_confidence")]
+        min_confidence: f32,
+        #[serde(default = "default_breaking_check_max_depth")]
+        max_depth: usize,
+        #[serde(default)]
+        no_cache: bool,
+        #[serde(default)]
+        no_routes: bool,
+    },
+    /// HTTP route response-shape comparison across handlers and client call sites.
+    ShapeCheck {
+        #[serde(default)]
+        filter: Option<String>,
+        #[serde(default = "default_route_max_files")]
+        max_files: usize,
+        #[serde(default = "default_route_max_file_bytes")]
+        max_file_bytes: u64,
+    },
+}
+
+fn default_diff_check_min_confidence() -> f32 {
+    devmap_query::PREVIEW_CALLER_MIN_CONFIDENCE
+}
+
+fn default_route_max_files() -> usize {
+    5_000
+}
+
+fn default_route_max_file_bytes() -> u64 {
+    1 << 20
+}
+
+fn default_breaking_check_head() -> String {
+    "HEAD".to_string()
+}
+
+fn default_breaking_check_min_confidence() -> f32 {
+    dc_breaking_check::DEFAULT_MIN_CONFIDENCE
+}
+
+fn default_breaking_check_max_depth() -> usize {
+    dc_breaking_check::DEFAULT_TRANSITIVE_DEPTH
 }
 
 fn default_access_depth() -> usize {
@@ -1489,6 +1554,82 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             }
             if route.len() > MAX_QUERY_BYTES {
                 return Err(format!("route exceeds {MAX_QUERY_BYTES} bytes"));
+            }
+            return Ok(());
+        }
+        IpcCommand::DiffCheck {
+            since,
+            head,
+            min_confidence,
+            max_files,
+            max_file_bytes,
+        } => {
+            if since.trim().is_empty() || since.starts_with('-') || since.len() > MAX_QUERY_BYTES {
+                return Err("diff_check `since` must be a valid non-empty git revision".to_string());
+            }
+            if let Some(h) = head.as_deref() {
+                if h.trim().is_empty() || h.starts_with('-') || h.len() > MAX_QUERY_BYTES {
+                    return Err(
+                        "diff_check `head` must be a valid non-empty git revision".to_string()
+                    );
+                }
+            }
+            if !min_confidence.is_finite() || !(0.0..=1.0).contains(min_confidence) {
+                return Err("min_confidence must be finite and within [0, 1]".to_string());
+            }
+            if *max_files == 0 || *max_files > 100_000 {
+                return Err("max_files must be between 1 and 100000".to_string());
+            }
+            if *max_file_bytes == 0 || *max_file_bytes > (16 << 20) {
+                return Err("max_file_bytes must be between 1 and 16777216".to_string());
+            }
+            return Ok(());
+        }
+        IpcCommand::BreakingCheck {
+            base,
+            head,
+            min_confidence,
+            max_depth,
+            ..
+        } => {
+            if base.trim().is_empty() || base.starts_with('-') || base.len() > MAX_QUERY_BYTES {
+                return Err(
+                    "breaking_check `base` must be a valid non-empty git revision".to_string(),
+                );
+            }
+            if head.trim().is_empty() || head.starts_with('-') || head.len() > MAX_QUERY_BYTES {
+                return Err(
+                    "breaking_check `head` must be a valid non-empty git revision".to_string(),
+                );
+            }
+            if !min_confidence.is_finite() || !(0.0..=1.0).contains(min_confidence) {
+                return Err("min_confidence must be finite and within [0, 1]".to_string());
+            }
+            if *max_depth == 0 || *max_depth > dc_breaking_check::MAX_TRANSITIVE_DEPTH {
+                return Err(format!(
+                    "max_depth must be between 1 and {}, got {max_depth}",
+                    dc_breaking_check::MAX_TRANSITIVE_DEPTH
+                ));
+            }
+            return Ok(());
+        }
+        IpcCommand::ShapeCheck {
+            filter,
+            max_files,
+            max_file_bytes,
+        } => {
+            if let Some(f) = filter.as_deref() {
+                if f.len() > MAX_QUERY_BYTES {
+                    return Err(format!(
+                        "shape_check filter exceeds {MAX_QUERY_BYTES} bytes"
+                    ));
+                }
+            }
+            if *max_files == 0 || *max_files > 100_000 {
+                return Err("max_files must be between 1 and 100000".to_string());
+            }
+            if *max_file_bytes == 0 || *max_file_bytes > (16 << 20) {
+                return Err("max_file_bytes must be between 1 and 16777216".to_string());
             }
             return Ok(());
         }
@@ -2028,9 +2169,13 @@ trace or pass a symbol name, file path, or `file::symbol`"
             granularity,
             since,
             delta,
+            no_churn,
         } => match check.as_str() {
             "dead_symbols" => {
                 let mut rejected = Vec::new();
+                if *no_churn {
+                    rejected.push("no_churn");
+                }
                 if kind.is_some() {
                     rejected.push("kind");
                 }
@@ -2122,6 +2267,9 @@ trace or pass a symbol name, file path, or `file::symbol`"
                 if *delta {
                     rejected.push("delta");
                 }
+                if *no_churn {
+                    rejected.push("no_churn");
+                }
                 if !rejected.is_empty() {
                     return Err(format!(
                         "filter parameter{} ({}) cannot be used when check is 'graph_health'",
@@ -2133,6 +2281,9 @@ trace or pass a symbol name, file path, or `file::symbol`"
             }
             "clones" => {
                 let mut rejected = Vec::new();
+                if *no_churn {
+                    rejected.push("no_churn");
+                }
                 if !languages.is_empty() {
                     rejected.push("languages");
                 }
@@ -2200,9 +2351,51 @@ trace or pass a symbol name, file path, or `file::symbol`"
                     None,
                 )
             }
+            "snapshot" => {
+                if *delta && since.is_none() {
+                    return Err("diagnostics `delta: true` requires `since`".to_string());
+                }
+                if let Some(rev) = since.as_deref() {
+                    if rev.trim().is_empty() {
+                        return Err("diagnostics `since` must not be empty".to_string());
+                    }
+                    if rev.len() > MAX_QUERY_BYTES {
+                        return Err(format!(
+                            "diagnostics `since` exceeds {MAX_QUERY_BYTES} bytes"
+                        ));
+                    }
+                }
+                if let Some(kind) = kind {
+                    if devmap_query::parse_clone_kind(kind).is_none() {
+                        return Err(format!(
+                            "clone kind must be 'exact', 'structural', or 'near', got '{kind}'"
+                        ));
+                    }
+                }
+                if let Some(gran) = granularity {
+                    if devmap_query::parse_clone_granularity(gran).is_none() {
+                        return Err(format!(
+                            "clone granularity must be 'symbols', 'blocks', or 'all', got '{gran}'"
+                        ));
+                    }
+                }
+                if let Some(sim) = min_similarity {
+                    if !sim.is_finite() || *sim <= 0.0 || *sim > 1.0 {
+                        return Err(format!(
+                            "clone min_similarity must be a finite number in (0.0, 1.0], got '{sim}'"
+                        ));
+                    }
+                }
+                for p in path.iter().chain(paths.iter()) {
+                    if p.len() > MAX_QUERY_BYTES {
+                        return Err(format!("diagnostics path exceeds {MAX_QUERY_BYTES} bytes"));
+                    }
+                }
+                ("", *budget, 1, Some(*min_confidence))
+            }
             other => {
                 return Err(format!(
-                        "diagnostics check must be 'dead_symbols', 'clones', or 'graph_health', got '{other}'"
+                        "diagnostics check must be 'dead_symbols', 'clones', 'graph_health', or 'snapshot', got '{other}'"
                     ));
             }
         },
@@ -2288,11 +2481,51 @@ trace or pass a symbol name, file path, or `file::symbol`"
         }
         IpcCommand::Access {
             target,
+            targets,
             depth,
             budget,
             limit,
+        } => {
+            if !(1..=devmap_query::access_report::MAX_ACCESS_LIMIT).contains(limit) {
+                return Err(format!(
+                    "limit must be between 1 and {}, got {limit}",
+                    devmap_query::access_report::MAX_ACCESS_LIMIT
+                ));
+            }
+            match (target.as_deref(), targets.is_empty()) {
+                (Some(_), false) => {
+                    return Err("access accepts either `target` or `targets`, not both".to_string());
+                }
+                (None, true) => {
+                    return Err("access requires `target` or non-empty `targets`".to_string());
+                }
+                (Some(t), true) => {
+                    if t.trim().is_empty() {
+                        return Err("target must not be empty".to_string());
+                    }
+                    (t, *budget, *depth, None)
+                }
+                (None, false) => {
+                    if targets.len() > devmap_query::access_report::MAX_ACCESS_BATCH_TARGETS {
+                        return Err(format!(
+                            "targets accepts at most {} entries, got {}",
+                            devmap_query::access_report::MAX_ACCESS_BATCH_TARGETS,
+                            targets.len()
+                        ));
+                    }
+                    for t in targets {
+                        if t.trim().is_empty() {
+                            return Err("targets entries must not be empty".to_string());
+                        }
+                        if t.len() > MAX_QUERY_BYTES {
+                            return Err(format!("query exceeds {MAX_QUERY_BYTES} bytes"));
+                        }
+                    }
+                    (targets[0].as_str(), *budget, *depth, None)
+                }
+            }
         }
-        | IpcCommand::Writers {
+        IpcCommand::Writers {
             target,
             depth,
             budget,
@@ -3036,30 +3269,70 @@ pub(crate) fn dispatch_with_stacked(
         }
         IpcCommand::Access {
             target,
+            targets,
             depth,
             budget,
             limit,
         } => {
-            let resp = engine.impact(Request {
-                query: target.clone(),
-                token_budget: budget,
-                min_confidence: 0.0,
-                max_depth: depth,
-            })?;
             let repo_root: Option<std::path::PathBuf> = match stacked {
                 Some(s) => Some(s.worktree_root().to_path_buf()),
                 None => store.latest_repo_root()?.map(std::path::PathBuf::from),
             };
-            // Stacked lane incompleteness is attached once by `lane_answer` via
-            // `StackedStore::attach_incompleteness`, matching every other lane tool.
-            let report = devmap_query::access_report::build_access_report(
-                &resp,
-                repo_root.as_deref(),
-                None,
-                &target,
-                limit,
-            );
-            Ok(report.to_json())
+            if targets.is_empty() {
+                let single = target.unwrap_or_default();
+                let resp = engine.impact(Request {
+                    query: single.clone(),
+                    token_budget: budget,
+                    min_confidence: 0.0,
+                    max_depth: depth,
+                })?;
+                // Stacked lane incompleteness is attached once by `lane_answer` via
+                // `StackedStore::attach_incompleteness`, matching every other lane tool.
+                let report = devmap_query::access_report::build_access_report(
+                    &resp,
+                    repo_root.as_deref(),
+                    None,
+                    &single,
+                    limit,
+                );
+                Ok(report.to_json())
+            } else {
+                let mut reports = Vec::with_capacity(targets.len());
+                for sym in &targets {
+                    cancel.check()?;
+                    let resp = engine.impact(Request {
+                        query: sym.clone(),
+                        token_budget: budget,
+                        min_confidence: 0.0,
+                        max_depth: depth,
+                    })?;
+                    reports.push(devmap_query::access_report::build_access_report(
+                        &resp,
+                        repo_root.as_deref(),
+                        None,
+                        sym,
+                        limit,
+                    ));
+                }
+                let index_state = reports[0].index_state;
+                let recovery_action = reports
+                    .iter()
+                    .find_map(|r| r.recovery_action.as_ref())
+                    .cloned();
+                let results_json: Vec<Value> = reports
+                    .iter()
+                    .map(devmap_query::access_report::AccessReport::to_json)
+                    .collect();
+                let mut payload = json!({
+                    "index_state": index_state,
+                    "targets": targets,
+                    "results": results_json,
+                });
+                if let (Some(map), Some(action)) = (payload.as_object_mut(), recovery_action) {
+                    map.insert("recovery_action".into(), json!(action));
+                }
+                Ok(payload)
+            }
         }
         IpcCommand::Writers {
             target,
@@ -3352,6 +3625,69 @@ pub(crate) fn dispatch_with_stacked(
             cancel.check()?;
             Ok(impact)
         }
+        IpcCommand::DiffCheck {
+            since,
+            head,
+            min_confidence,
+            max_files,
+            max_file_bytes,
+        } => {
+            let root = route_scan_root(store, stacked)?;
+            let options = devmap_query::DiffCheckOptions {
+                head,
+                min_confidence,
+                max_route_files: max_files,
+                max_route_file_bytes: max_file_bytes,
+                ..devmap_query::DiffCheckOptions::default()
+            };
+            let report = devmap_query::diff_check_store(store, &root, &since, &options)?;
+            cancel.check()?;
+            Ok(serde_json::to_value(report)?)
+        }
+        IpcCommand::BreakingCheck {
+            base,
+            head,
+            min_confidence,
+            max_depth,
+            no_cache,
+            no_routes,
+        } => {
+            let root = route_scan_root(store, stacked)?;
+            let opts = dc_breaking_check::BreakingCheckOptions {
+                min_confidence,
+                max_transitive_depth: max_depth,
+                use_cache: !no_cache,
+                include_routes: !no_routes,
+                expected_schema_version: devmap_store::CURRENT_SCHEMA_VERSION,
+            };
+            let report = dc_breaking_check::check_range(&root, store, &base, &head, &opts);
+            cancel.check()?;
+            Ok(serde_json::to_value(report)?)
+        }
+        IpcCommand::ShapeCheck {
+            filter,
+            max_files,
+            max_file_bytes,
+        } => {
+            let root = route_scan_root(store, stacked)?;
+            let mut budget = route_scan_budget(cancel);
+            budget.max_files = max_files;
+            budget.max_file_bytes = max_file_bytes;
+            let checked = match stacked {
+                Some(stacked) => {
+                    let graph = devmap_query::graph_core_for_stacked_cancellable(stacked, cancel)?;
+                    devmap_query::api_routes::shape_check(&root, &graph, &budget, filter.as_deref())
+                }
+                None => devmap_query::api_routes::shape_check_from_store(
+                    &root,
+                    store,
+                    &budget,
+                    filter.as_deref(),
+                )?,
+            };
+            cancel.check()?;
+            Ok(checked)
+        }
         IpcCommand::WorkspaceSearch { .. }
         | IpcCommand::WorkspaceLinks { .. }
         | IpcCommand::FederateImpact { .. }
@@ -3497,6 +3833,7 @@ pub(crate) fn dispatch_with_stacked(
             granularity,
             since,
             delta,
+            no_churn,
         } => match check.as_str() {
             "dead_symbols" => {
                 let mut all_paths = paths;
@@ -3550,8 +3887,41 @@ pub(crate) fn dispatch_with_stacked(
                 Ok(payload)
             }
             "graph_health" => load_graph_health_from_store(store, stacked, budget),
+            "snapshot" => {
+                let mut all_paths = paths;
+                if let Some(p) = path {
+                    all_paths.push(p);
+                }
+                let clone_kind = kind.as_deref().and_then(devmap_query::parse_clone_kind);
+                let gran = granularity
+                    .as_deref()
+                    .and_then(devmap_query::parse_clone_granularity)
+                    .unwrap_or(devmap_analyze::CloneGranularity::Symbols);
+                let options = devmap_query::DiagnosticsOptions {
+                    paths: &all_paths,
+                    include_churn: !no_churn,
+                    since: since.as_deref(),
+                    delta,
+                    languages: &languages,
+                    kinds: &kinds,
+                    min_confidence,
+                    clone_kind,
+                    min_nodes,
+                    include_tests,
+                    cross_file_only,
+                    min_similarity: min_similarity
+                        .unwrap_or(devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY),
+                    granularity: gran,
+                };
+                let report = engine.diagnostics_with_options(budget, &options)?;
+                let mut payload = serde_json::to_value(report)?;
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.insert("check".to_string(), json!("snapshot"));
+                }
+                Ok(payload)
+            }
             other => anyhow::bail!(
-                "diagnostics check must be 'dead_symbols', 'clones', or 'graph_health', got '{other}'"
+                "diagnostics check must be 'dead_symbols', 'clones', 'graph_health', or 'snapshot', got '{other}'"
             ),
         },
         IpcCommand::SemanticConflicts {
@@ -3560,10 +3930,9 @@ pub(crate) fn dispatch_with_stacked(
             base_ref,
             limit,
         } => {
-            let root = route_scan_root(store, stacked)?;
-            let report = devmap_query::query_semantic_conflicts(
+            let root = conflict_query_root(store, stacked)?;
+            let report = engine.semantic_conflicts(
                 &root,
-                store,
                 &target_a,
                 &target_b,
                 base_ref.as_deref(),
@@ -3578,17 +3947,38 @@ pub(crate) fn dispatch_with_stacked(
             limit,
             max_targets,
         } => {
-            let root = route_scan_root(store, stacked)?;
+            let root = conflict_query_root(store, stacked)?;
             let opts = devmap_query::MergeQueuePlanOptions {
                 base_ref,
                 limit,
                 max_targets,
                 ..Default::default()
             };
-            let report = devmap_query::plan_merge_queue(&root, store, &targets, &opts)?;
+            let report = engine.merge_queue_plan(&root, &targets, &opts)?;
             cancel.check()?;
             Ok(serde_json::to_value(report)?)
         }
+    }
+}
+
+/// Resolve the repository root for cross-branch conflict / merge-queue queries.
+/// When the store is unbuilt (0 persisted generations, so `latest_repo_root`
+/// has not been recorded yet), fall back to the parent of `.devmap/` so the
+/// query still runs through [`StoreQueryEngine::exit`] and returns a
+/// structured `IndexState::Unbuilt` verdict with a `RecoveryAction`.
+fn conflict_query_root(
+    store: &Store,
+    stacked: Option<&devmap_query::stacked::StackedStore>,
+) -> anyhow::Result<std::path::PathBuf> {
+    match route_scan_root(store, stacked) {
+        Ok(root) => Ok(root),
+        Err(_) if store.latest_generation_id()?.is_none() => Ok(store
+            .db_path()
+            .and_then(|p| p.parent())
+            .and_then(|p| p.parent())
+            .map(std::path::Path::to_path_buf)
+            .unwrap_or_default()),
+        Err(err) => Err(err),
     }
 }
 
@@ -8174,6 +8564,7 @@ mod workspace_socket_tests {
                     granularity: None,
                     since: None,
                     delta: false,
+                    no_churn: false,
                 },
             },
             &devmap_query::Cancel::new(),

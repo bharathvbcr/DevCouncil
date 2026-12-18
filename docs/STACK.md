@@ -51,7 +51,7 @@ One canonical owner per concern. Other repos hold thin adapters only.
 
 | Concern | Today | Target owner | Gap to close |
 |---|---|---|---|
-| Code graph, impact, affected tests | DevCouncil `devmap` (35 MCP tools). Waylode vendors the readers and serves 11 of them through `gitpulse-mcp` (legacy MCP server binary name); `devmap_parity.rs` checks parity | DevCouncil | Waylode does not vendor `devmap-serve`, so `check:schema-parity` reads upstream `TOOL_NAMES` at the vendored DevCouncil commit and checks Waylode's subset |
+| Code graph, impact, affected tests | DevCouncil `devmap` (38 MCP tools). Waylode vendors the readers and serves 11 of them through `gitpulse-mcp` (legacy MCP server binary name); `devmap_parity.rs` checks parity | DevCouncil | Waylode does not vendor `devmap-serve`, so `check:schema-parity` reads upstream `TOOL_NAMES` at the vendored DevCouncil commit and checks Waylode's subset |
 | Verification and evidence | `dc-verify` / `dc-evidence`. Manvi has its own `serve/verify.go` checks (V, overlap extent U) | DevCouncil | Manvi's `work.verify.task` delegates to dcverify, keeping only orchestration |
 | Task and lease state | `dc-store` defines `SCHEMA_VERSION` 11 and `WORKBENCH_SCHEMA` 19 (V). Waylode reads execution tasks read-only and vendors the workbench API; `tasks/file_tasks.rs` reads Markdown briefs, it is not a store (V) | DevCouncil schema; Manvi's `work.*` is a client; Waylode is the board UI | Keep schema ownership clear across consumer manifests |
 | Policy decisions (command/write gate, grants) | Code in DevCouncil `backend/go_orchestrator/policy`, `gate`, `grants` (V). Manvi wraps it (`serve/policy.go`, V). Waylode hooks reach it through Waylode's harness "guard_command" helper in its `src-tauri/` crate → `manvi serve` (I) | DevCouncil decides; Manvi and Waylode enforce | Marketing calls it "Manvi's command gate". Say "DevCouncil policy, enforced by Manvi and Waylode" |
@@ -330,9 +330,9 @@ Waylode's vendored copies record DevCouncil revisions that must be kept aligned.
 
 **The fix has two parts.**
 
-*A compatibility window.* Today `CURRENT_SCHEMA_VERSION` is 42 and `MIN_READER_SCHEMA_VERSION` is 30
+*A compatibility window.* Today `CURRENT_SCHEMA_VERSION` is 43 and `MIN_READER_SCHEMA_VERSION` is 30
 (`rust/devmap-store/src/schema.rs:2148,2180`, V), giving readers a compatibility window across
-schemas 30–42 without forcing every consumer to move on every additive bump. Target:
+schemas 30–43 without forcing every consumer to move on every additive bump. Target:
 
 - Each module publishes the schema it writes and the oldest reader it supports. Each consumer
   declares the range it accepts.

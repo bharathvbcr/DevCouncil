@@ -1453,6 +1453,12 @@ pub const RUST_HELD_BY: &str = ".<held_by>";
 /// [`RUST_WEAK_UPGRADE`] is the call's own spelling in an initializer shape.
 pub const RUST_UPGRADE_SLOT: &str = ".<upgrade>";
 
+/// The key a Rust collection field or parameter (`Vec<T>`, `VecDeque<T>`,
+/// `HashSet<T>`, `BTreeSet<T>`, `&[T]`, `[T; N]`, through `Arc`/`Rc`/`Box`)
+/// files its element type `T` under, beside its own name: `calls.<rust_element>`.
+/// Skipped by [`is_receiver_slot`] so it never emits a phantom `Type` use.
+pub const RUST_ELEMENT_SLOT: &str = ".<rust_element>";
+
 /// The receiver-typing slot a JS/TS explicit primitive or array annotation
 /// (`string`, `number`, `boolean`, `bigint`, `symbol`, `T[]`, `readonly T[]`)
 /// files its builtin type under: `xs.<js_builtin>`. `<` cannot appear in a
@@ -1488,6 +1494,7 @@ pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
         && reference.assigned_to.as_deref().is_some_and(|slot| {
             slot.ends_with(RUST_HELD_BY)
                 || slot.ends_with(RUST_UPGRADE_SLOT)
+                || slot.ends_with(RUST_ELEMENT_SLOT)
                 || slot.ends_with(JS_BUILTIN_SLOT)
                 || slot.ends_with(JS_LITERAL_SLOT)
                 || slot.ends_with(JS_ELEMENT_SLOT)
@@ -3735,9 +3742,10 @@ impl Extraction {
         // live in `calls`, still drop the duplicate.
         let call_site_is_the_reference = self.calls.is_empty()
             && matches!(self.engine, ExtractionEngine::RegexFallback { .. })
-            && !self
+            && (!self
                 .capabilities()
-                .contains(crate::languages::Capability::Calls);
+                .contains(crate::languages::Capability::Calls)
+                || matches!(self.parse_outcome, ParseOutcome::Fallback { .. }));
         durable.references.retain(|reference| {
             // A call-kind reference duplicates an entry in `calls` and carries
             // no extra information — *unless* it records a receiver binding.

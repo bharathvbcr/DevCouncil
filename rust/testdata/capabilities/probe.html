@@ -1,9 +1,12 @@
 <!doctype html>
-<!-- Declares an id and a data-* hook, uses a class and an IDREF, and runs an
-     inline module script with an ES import and a call, so the `CALLS`,
-     `IMPORTS`, and `REFERENCES` bits this language declares are all exercised
-     rather than asserted vacuously. -->
+<!-- Declares an id, a class, and a data-* hook, uses a class and an IDREF,
+     loads a local helper script, and runs an inline module script with an ES
+     import and a function call so `CALLS | IMPORTS | REFERENCES` are all
+     exercised rather than asserted vacuously. -->
 <html>
+  <head>
+    <script src="./helper.js"></script>
+  </head>
   <body>
     <label for="probe-field">Probe</label>
     <p id="probe-field" class="probe" data-probe-hook>Probe</p>
@@ -11,8 +14,11 @@
       .probe { color: red; }
     </style>
     <script type="module">
-      import { helper } from './helper.js';
-      helper();
+      import { formatProbe } from "./format.js";
+      function runProbe() {
+        return formatProbe("ok");
+      }
+      runProbe();
     </script>
   </body>
 </html>

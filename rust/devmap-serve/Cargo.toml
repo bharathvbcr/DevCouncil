@@ -20,6 +20,7 @@ devmap-wire-budget = { path = "../devmap-wire-budget" }
 # the walk direction or the basis.
 dc-regress = { path = "../dc-regress" }
 dc-regress-store = { path = "../dc-regress-store" }
+dc-breaking-check = { path = "../dc-breaking-check" }
 # The process's own disk-write counter, which paces the drain loop (see
 # `DEFAULT_DRAIN_WRITE_BUDGET`). Already in the tree through devmap-extract.
 dc-proc = { path = "../dc-proc" }

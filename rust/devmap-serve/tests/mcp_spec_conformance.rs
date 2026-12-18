@@ -632,6 +632,9 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
                 "devmap_merge_queue_plan",
                 json!({"targets": [base, "HEAD"]}),
             ),
+            ("devmap_diff_check", json!({"since": base})),
+            ("devmap_breaking_check", json!({"base": base})),
+            ("devmap_shape_check", json!({})),
         ],
         None => Vec::new(),
     };
@@ -662,6 +665,9 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
                         | "devmap_api_impact"
                         | "devmap_semantic_conflicts"
                         | "devmap_merge_queue_plan"
+                        | "devmap_diff_check"
+                        | "devmap_breaking_check"
+                        | "devmap_shape_check"
                 ) =>
             {
                 git_store

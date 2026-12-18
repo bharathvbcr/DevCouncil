@@ -362,6 +362,7 @@ pub(super) enum TableId {
     RustSliceImplTypes = 153,
     RustCargoExternalRoots = 154,
     RustDeclaredMethodNames = 155,
+    RustLocalBindings = 156,
 }
 
 #[inline]
