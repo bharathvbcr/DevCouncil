@@ -147,6 +147,38 @@ impl LangFamily {
     pub fn admits(self, other: Self) -> bool {
         self == other && self != LangFamily::Generic
     }
+
+    /// Deterministic lowercase scope identifier used as `scope_id` for
+    /// `scope_kind = 'lang'` rows in `generation_scoped_attribution_buckets`.
+    pub fn scope_id(self) -> &'static str {
+        match self {
+            LangFamily::Python => "python",
+            LangFamily::JsTs => "js_ts",
+            LangFamily::Go => "go",
+            LangFamily::Rust => "rust",
+            LangFamily::CStyle => "c_style",
+            LangFamily::Java => "java",
+            LangFamily::CSharp => "csharp",
+            LangFamily::Swift => "swift",
+            LangFamily::Kotlin => "kotlin",
+            LangFamily::Ruby => "ruby",
+            LangFamily::Php => "php",
+            LangFamily::Scala => "scala",
+            LangFamily::Lua => "lua",
+            LangFamily::R => "r",
+            LangFamily::Dart => "dart",
+            LangFamily::Erlang => "erlang",
+            LangFamily::Nix => "nix",
+            LangFamily::Pascal => "pascal",
+            LangFamily::Shell => "shell",
+            LangFamily::Solidity => "solidity",
+            LangFamily::Sql => "sql",
+            LangFamily::Hcl => "hcl",
+            LangFamily::Protobuf => "protobuf",
+            LangFamily::Powershell => "powershell",
+            LangFamily::Generic => "generic",
+        }
+    }
 }
 
 /// The evidence tier of a [`Resolution`], without its payload.

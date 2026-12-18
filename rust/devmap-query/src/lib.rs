@@ -16,6 +16,7 @@ pub mod block_layout;
 pub mod bounded;
 pub mod cancel;
 pub mod cas;
+pub mod change_risk;
 pub mod code_graph;
 pub use crate::engine::context_pack;
 pub mod contract;
@@ -95,6 +96,14 @@ pub use bounded::{
     bounded_reason, bounded_text, is_agent_unsafe, is_bidi_control, MAX_REASON_COMPONENT_BYTES,
 };
 pub use cancel::{cancelled_queries, Cancel, QueryCancelled};
+pub use change_risk::{
+    candidate_sidecar_paths, is_change_risk_enabled, load_change_risk_sidecar,
+    load_change_risk_sidecar_from_path, ChangeRiskError, ChangeRiskEvaluation, ChangeRiskFeatures,
+    ChangeRiskModel, DecisionTree, FeatureContribution, SidecarLoadOutcome, TreeNode,
+    CANONICAL_FEATURE_NAMES, CHANGE_RISK_SCHEMA_VERSION, CHANGE_RISK_SIDECAR_FILENAME,
+    DEFAULT_MIN_LABELED_FIXES, EXP_CHANGE_RISK_ENV, MAX_NODES_PER_TREE, MAX_SIDECAR_BYTES,
+    MAX_TREE_COUNT, MAX_TREE_DEPTH,
+};
 pub use code_graph::{
     build_code_graph_value, build_graph_core_value, decode_compact, encode_compact,
     generate_code_graph_encodings, generate_code_graph_json, write_code_graph_atomically,
@@ -166,7 +175,8 @@ pub use map_preview::{
     FileAttribution,
 };
 pub use merge_queue::{
-    plan_merge_queue, plan_merge_queue_from_targets, CompatibleBatch, ExternalConflictPair,
+    plan_merge_queue, plan_merge_queue_from_targets,
+    plan_merge_queue_from_targets_with_change_risk, CompatibleBatch, ExternalConflictPair,
     MergeQueueConflictEdge, MergeQueuePlanOptions, MergeQueuePlanReport, MergeQueueTargetRisk,
     PrecollectedMergeTarget, DEFAULT_MERGE_QUEUE_BUDGET_MS, DEFAULT_MERGE_QUEUE_DIAGNOSTICS_LIMIT,
     DEFAULT_MERGE_QUEUE_MAX_TARGETS, MAX_MERGE_QUEUE_TARGETS,

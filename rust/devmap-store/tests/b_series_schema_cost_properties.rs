@@ -48,11 +48,12 @@ fn plan(conn: &Connection, sql: &str) -> Vec<String> {
 /// normalized architecture tables, each with `generation_id` leading its
 /// primary key, v39 the three package boundary tables, keyed the same way,
 /// and v41 (#417) the per-generation summary snapshot.
-const PRUNED_PER_GENERATION: [&str; 12] = [
+const PRUNED_PER_GENERATION: [&str; 13] = [
     "generation_coverage_gaps",
     "generation_dead_symbols",
     "generation_edge_snapshots",
     "generation_summary_snapshots",
+    "generation_scoped_attribution_buckets",
     "generation_status_summary",
     "generation_layers",
     "generation_subsystems",
