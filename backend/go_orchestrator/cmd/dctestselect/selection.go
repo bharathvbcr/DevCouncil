@@ -20,24 +20,53 @@ import (
 // the crate is not run, but its non-excluded dependents are selected through
 // the same reverse closure, because the full suite builds them against it.
 type unitSel struct {
-	dir, why string
-	files    map[string]bool
-	skipped  bool
+	dir, why  string
+	files     map[string]bool
+	testFiles map[string]bool
+	wholeUnit bool
+	skipped   bool
 }
 
 // selection maps changed and reached paths onto the commands the job's full
 // suite also runs. A path inside the mapping is placed; a path it cannot place
 // is refused with a reason, and the caller runs everything.
+//
+// Drift guardrail: keep runner selection and command-flag rules aligned with
+// Manvi/manvi/serve/pr_review_verify.go:
+//   - Go: `go test -count=1 -json <importPaths...>`
+//   - Rust: `cargo test --locked -p <crate>... --no-fail-fast`
+//   - TypeScript/JS (.ts/.tsx/.mts/.cts/.js/.jsx/.mjs/.cjs, excluding .d.ts):
+//     nearest package.json with runner priority vitest > jest > node --test:
+//   - vitest: `npx --no-install vitest run [files...]`
+//   - jest:   `npx --no-install jest --no-cache [--runTestsByPath files...]`
+//   - node:   `node --test [files...]`
+//   - Python (.py): nearest pyproject.toml or pytest.ini ->
+//     `pytest -p no:cacheprovider [targets...]` with PYTHONDONTWRITEBYTECODE=1
+//     (conftest.py maps to its containing directory).
+//   - Swift (.swift): nearest Package.swift ->
+//     `swift test [--filter f1|f2]`
+//     where Tests/<Target>/.../<Stem>.swift -> `<Target>.<Stem>` (else `<Stem>`).
 type selection struct {
 	in       Inputs
 	excluded map[string]bool
 	rust     map[string]*unitSel
 	gos      map[string]*unitSel
+	ts       map[string]*unitSel
+	python   map[string]*unitSel
+	swift    map[string]*unitSel
 	dropped  []Dropped
 }
 
 func newSelection(in Inputs) *selection {
-	s := &selection{in: in, excluded: map[string]bool{}, rust: map[string]*unitSel{}, gos: map[string]*unitSel{}}
+	s := &selection{
+		in:       in,
+		excluded: map[string]bool{},
+		rust:     map[string]*unitSel{},
+		gos:      map[string]*unitSel{},
+		ts:       map[string]*unitSel{},
+		python:   map[string]*unitSel{},
+		swift:    map[string]*unitSel{},
+	}
 	for _, ex := range in.Excludes {
 		s.excluded[ex] = true
 	}
@@ -82,11 +111,165 @@ func (s *selection) goOwner(p string) (GoPackage, bool) {
 	return GoPackage{}, false
 }
 
+func dirContains(dir, p string) bool {
+	if dir == "" || dir == "." {
+		return true
+	}
+	return strings.HasPrefix(p, dir+"/")
+}
+
+func dirSpecificity(dir string) int {
+	if dir == "" || dir == "." {
+		return 0
+	}
+	return len(dir)
+}
+
+func relToDir(dir, p string) string {
+	if dir == "" || dir == "." {
+		return p
+	}
+	return strings.TrimPrefix(p, dir+"/")
+}
+
+func (s *selection) tsOwner(p string) (TypeScriptPackage, bool) {
+	if s.in.TypeScript == nil || !isTypeScriptFile(p) {
+		return TypeScriptPackage{}, false
+	}
+	var best TypeScriptPackage
+	found := false
+	for _, pkg := range s.in.TypeScript.Packages {
+		if dirContains(pkg.Dir, p) && (!found || dirSpecificity(pkg.Dir) > dirSpecificity(best.Dir)) {
+			best, found = pkg, true
+		}
+	}
+	return best, found
+}
+
+func (s *selection) pythonOwner(p string) (PythonRoot, bool) {
+	if s.in.Python == nil || !strings.HasSuffix(p, ".py") {
+		return PythonRoot{}, false
+	}
+	var best PythonRoot
+	found := false
+	for _, r := range s.in.Python.Roots {
+		if dirContains(r.Dir, p) && (!found || dirSpecificity(r.Dir) > dirSpecificity(best.Dir)) {
+			best, found = r, true
+		}
+	}
+	return best, found
+}
+
+func (s *selection) swiftOwner(p string) (SwiftPackage, bool) {
+	if s.in.Swift == nil || !strings.HasSuffix(p, ".swift") {
+		return SwiftPackage{}, false
+	}
+	var best SwiftPackage
+	found := false
+	for _, pkg := range s.in.Swift.Packages {
+		if dirContains(pkg.Dir, p) && (!found || dirSpecificity(pkg.Dir) > dirSpecificity(best.Dir)) {
+			best, found = pkg, true
+		}
+	}
+	return best, found
+}
+
+func isTypeScriptFile(p string) bool {
+	if strings.HasSuffix(p, ".d.ts") || strings.HasSuffix(p, ".d.mts") || strings.HasSuffix(p, ".d.cts") {
+		return false
+	}
+	for _, ext := range []string{".ts", ".tsx", ".mts", ".cts", ".js", ".jsx", ".mjs", ".cjs"} {
+		if strings.HasSuffix(p, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+func isPlannableChangedFile(p string, in Inputs) bool {
+	switch {
+	case strings.HasSuffix(p, ".rs"), strings.HasSuffix(p, ".go"):
+		return true
+	case isTypeScriptFile(p):
+		return in.TypeScript != nil && len(in.TypeScript.Packages) > 0
+	case strings.HasSuffix(p, ".py"):
+		return in.Python != nil && len(in.Python.Roots) > 0
+	case strings.HasSuffix(p, ".swift"):
+		return in.Swift != nil && len(in.Swift.Packages) > 0
+	default:
+		return false
+	}
+}
+
+func isTypeScriptTestFile(p string) bool {
+	base := strings.ToLower(path.Base(p))
+	for _, marker := range []string{".test.", ".spec."} {
+		if strings.Contains(base, marker) {
+			return true
+		}
+	}
+	for _, seg := range strings.Split(path.Dir(p), "/") {
+		switch strings.ToLower(seg) {
+		case "__tests__", "test", "tests", "spec", "specs":
+			return true
+		}
+	}
+	return false
+}
+
+func isPythonTestFile(p string) bool {
+	base := strings.ToLower(path.Base(p))
+	if base == "conftest.py" || strings.HasPrefix(base, "test_") || strings.HasSuffix(base, "_test.py") {
+		return true
+	}
+	for _, seg := range strings.Split(path.Dir(p), "/") {
+		switch strings.ToLower(seg) {
+		case "test", "tests":
+			return true
+		}
+	}
+	return false
+}
+
+func isSwiftTestFile(p string) bool {
+	base := path.Base(p)
+	stem := strings.TrimSuffix(base, ".swift")
+	if strings.HasSuffix(stem, "Tests") || strings.HasSuffix(stem, "Test") {
+		return true
+	}
+	for _, seg := range strings.Split(path.Dir(p), "/") {
+		if seg == "Tests" {
+			return true
+		}
+	}
+	return false
+}
+
+func swiftTestFilterForRel(relFile string) string {
+	base := path.Base(relFile)
+	stem := strings.TrimSuffix(base, ".swift")
+	if stem == "" || strings.HasPrefix(stem, "-") {
+		return ""
+	}
+	parts := strings.Split(relFile, "/")
+	if len(parts) >= 3 && parts[0] == "Tests" && parts[1] != "" && !strings.HasPrefix(parts[1], "-") {
+		return parts[1] + "." + stem
+	}
+	return stem
+}
+
+func safeRelArg(rel string) string {
+	if strings.HasPrefix(rel, "-") {
+		return "./" + rel
+	}
+	return rel
+}
+
 func unit(m map[string]*unitSel, name, dir string) *unitSel {
 	if u, ok := m[name]; ok {
 		return u
 	}
-	u := &unitSel{dir: dir, files: map[string]bool{}}
+	u := &unitSel{dir: dir, files: map[string]bool{}, testFiles: map[string]bool{}}
 	m[name] = u
 	return u
 }
@@ -108,7 +291,39 @@ func (s *selection) widenOwner(p, reason string) (string, bool) {
 		unit(s.gos, pkg.ImportPath, pkg.Dir).why = "go test " + pkg.ImportPath + ": " + p + " changed outside any symbol (" + reason + ")"
 		return "go package " + pkg.ImportPath, true
 	}
+	if pkg, ok := s.tsOwner(p); ok {
+		u := unit(s.ts, pkg.Dir, pkg.Dir)
+		u.wholeUnit = true
+		u.why = "typescript tests in " + pkg.Dir + ": " + p + " changed outside any symbol (" + reason + ")"
+		return "typescript package " + pkg.unitName(), true
+	}
+	if r, ok := s.pythonOwner(p); ok {
+		u := unit(s.python, r.Dir, r.Dir)
+		u.wholeUnit = true
+		u.why = "pytest in " + r.Dir + ": " + p + " changed outside any symbol (" + reason + ")"
+		return "python root " + r.Dir, true
+	}
+	if pkg, ok := s.swiftOwner(p); ok {
+		u := unit(s.swift, pkg.Dir, pkg.Dir)
+		u.wholeUnit = true
+		u.why = "swift test in " + pkg.Dir + ": " + p + " changed outside any symbol (" + reason + ")"
+		return "swift package " + pkg.unitName(), true
+	}
 	return "", false
+}
+
+func (p TypeScriptPackage) unitName() string {
+	if p.Name != "" {
+		return p.Name
+	}
+	return p.Dir
+}
+
+func (p SwiftPackage) unitName() string {
+	if p.Name != "" {
+		return p.Name
+	}
+	return p.Dir
 }
 
 // widenGoImporters selects the Go packages that drive Rust binaries: those
@@ -171,8 +386,50 @@ func (s *selection) place(p string) (reason string, ok bool) {
 			ps.why = "every target of " + pkg.Name + ": " + p
 		}
 		return "", true
+	case isTypeScriptFile(p):
+		pkg, found := s.tsOwner(p)
+		if !found {
+			return p + " is a TypeScript file in no discovered package", false
+		}
+		ts := unit(s.ts, pkg.Dir, pkg.Dir)
+		ts.files[p] = true
+		if isTypeScriptTestFile(p) {
+			ts.testFiles[p] = true
+		}
+		if ts.why == "" {
+			ts.why = "typescript tests in " + pkg.Dir
+		}
+		return "", true
+	case strings.HasSuffix(p, ".py"):
+		r, found := s.pythonOwner(p)
+		if !found {
+			return p + " is a Python file in no discovered project root", false
+		}
+		py := unit(s.python, r.Dir, r.Dir)
+		py.files[p] = true
+		if isPythonTestFile(p) {
+			py.testFiles[p] = true
+		}
+		if py.why == "" {
+			py.why = "pytest in " + r.Dir
+		}
+		return "", true
+	case strings.HasSuffix(p, ".swift"):
+		pkg, found := s.swiftOwner(p)
+		if !found {
+			return p + " is a Swift file in no discovered package", false
+		}
+		sw := unit(s.swift, pkg.Dir, pkg.Dir)
+		sw.files[p] = true
+		if isSwiftTestFile(p) {
+			sw.testFiles[p] = true
+		}
+		if sw.why == "" {
+			sw.why = "swift test in " + pkg.Dir
+		}
+		return "", true
 	}
-	return p + " is neither a Rust nor a Go file", false
+	return p + " is not a supported Rust, Go, TypeScript, Python, or Swift file", false
 }
 
 func sortedKeys[V any](m map[string]V) []string {
@@ -243,6 +500,100 @@ func (s *selection) commands(seeds []devmap.BlastSeed) []Selected {
 				func(names []string) Command {
 					return newCommand(s.in.GoDir, append([]string{"go", "test", "-count=1", "-json"}, names...)...)
 				}))
+		}
+	}
+	if len(s.ts) > 0 && s.in.TypeScript != nil {
+		byDir := map[string]TypeScriptPackage{}
+		for _, pkg := range s.in.TypeScript.Packages {
+			byDir[pkg.Dir] = pkg
+		}
+		for _, dir := range sortedKeys(s.ts) {
+			u := s.ts[dir]
+			pkg := byDir[dir]
+			var relTargets []string
+			if !u.wholeUnit && len(u.testFiles) > 0 {
+				for _, f := range sortedKeys(u.testFiles) {
+					relTargets = append(relTargets, safeRelArg(relToDir(dir, f)))
+				}
+			}
+			var argv []string
+			switch pkg.Runner {
+			case "vitest":
+				argv = append([]string{"npx", "--no-install", "vitest", "run"}, relTargets...)
+			case "jest":
+				argv = []string{"npx", "--no-install", "jest", "--no-cache"}
+				if len(relTargets) > 0 {
+					argv = append(argv, "--runTestsByPath")
+					argv = append(argv, relTargets...)
+				}
+			case "node":
+				argv = append([]string{"node", "--test"}, relTargets...)
+			default:
+				continue
+			}
+			own := seedsUnder(seeds, func(file string) bool { return dirContains(dir, file) })
+			out = append(out, Selected{
+				Command: logged(newCommand(dir, argv...)),
+				Units:   []Unit{{Kind: "typescript", Pkg: pkg.unitName()}},
+				Files:   sortedKeys(u.files),
+				Seeds:   own,
+				Why:     u.why,
+			})
+		}
+	}
+	if len(s.python) > 0 && s.in.Python != nil {
+		for _, dir := range sortedKeys(s.python) {
+			u := s.python[dir]
+			targetSet := map[string]bool{}
+			if !u.wholeUnit && len(u.testFiles) > 0 {
+				for _, f := range sortedKeys(u.testFiles) {
+					rel := relToDir(dir, f)
+					if strings.EqualFold(path.Base(rel), "conftest.py") {
+						targetSet[safeRelArg(path.Dir(rel))] = true
+					} else {
+						targetSet[safeRelArg(rel)] = true
+					}
+				}
+			}
+			argv := append([]string{"pytest", "-p", "no:cacheprovider"}, sortedKeys(targetSet)...)
+			own := seedsUnder(seeds, func(file string) bool { return dirContains(dir, file) })
+			out = append(out, Selected{
+				Command: logged(newCommand(dir, argv...)),
+				Units:   []Unit{{Kind: "python", Pkg: dir}},
+				Files:   sortedKeys(u.files),
+				Seeds:   own,
+				Why:     u.why,
+			})
+		}
+	}
+	if len(s.swift) > 0 && s.in.Swift != nil {
+		byDir := map[string]SwiftPackage{}
+		for _, pkg := range s.in.Swift.Packages {
+			byDir[pkg.Dir] = pkg
+		}
+		for _, dir := range sortedKeys(s.swift) {
+			u := s.swift[dir]
+			pkg := byDir[dir]
+			filterSet := map[string]bool{}
+			if !u.wholeUnit && len(u.testFiles) > 0 {
+				for _, f := range sortedKeys(u.testFiles) {
+					if flt := swiftTestFilterForRel(relToDir(dir, f)); flt != "" {
+						filterSet[flt] = true
+					}
+				}
+			}
+			argv := []string{"swift", "test"}
+			if len(filterSet) > 0 {
+				argv = append(argv, "--filter", strings.Join(sortedKeys(filterSet), "|"))
+			}
+			own := seedsUnder(seeds, func(file string) bool { return dirContains(dir, file) })
+			out = append(out, Selected{
+				Command: logged(newCommand(dir, argv...)),
+				Units:   []Unit{{Kind: "swift", Pkg: pkg.unitName()}},
+				Files:   sortedKeys(u.files),
+				Seeds:   own,
+				Why:     u.why,
+			})
 		}
 	}
 	return out
@@ -317,9 +668,20 @@ func seedsUnder(seeds []devmap.BlastSeed, in func(file string) bool) []string {
 // audit can tell a failure only the selected phase saw from one the full suite
 // also had. Go commands run with -json for the same reason.
 func logged(c Command) Command {
-	if len(c.Argv) > 0 && c.Argv[0] == "go" {
+	if len(c.Argv) == 0 {
+		c.Log = "selected-rust.log"
+		return c
+	}
+	switch c.Argv[0] {
+	case "go":
 		c.GoJSON, c.Log = true, "selected-go.jsonl"
-	} else {
+	case "npx", "node":
+		c.Log = "selected-typescript.log"
+	case "pytest", "python3":
+		c.Log = "selected-python.log"
+	case "swift":
+		c.Log = "selected-swift.log"
+	default:
 		c.Log = "selected-rust.log"
 	}
 	return c

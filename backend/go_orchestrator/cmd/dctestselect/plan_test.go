@@ -243,7 +243,7 @@ func TestReachedPathsOutsideTheJobsFullSuiteAreDroppedAndLoggedNeverRun(t *testi
 		"rust/dc-store/src/lib.rs":  "excluded",
 		"rust/elsewhere/tests/x.rs": "outside every main-workspace member",
 		"go/nowhere/n_test.go":      "in no package of the module",
-		"docs/notes.md":             "neither a Rust nor a Go file",
+		"docs/notes.md":             "not a supported Rust, Go, TypeScript, Python, or Swift file",
 		"rust/ca/benches/b.rs":      "outside src/ and tests/",
 	} {
 		if !strings.Contains(reasons[path], part) {
@@ -903,4 +903,194 @@ func TestAGoSelectionThatIsEveryTestedPackageCollapsesToEverything(t *testing.T)
 		{ImportPath: module + "/top", Dir: "go/top", TestFiles: []string{"go/top/t_test.go"}, Imports: []string{module + "/mid", "testing"}},
 	}}
 	wantCollapsed(t, BuildPlan(in), "go")
+}
+
+func TestTypeScriptPythonSwiftSelectiveCommands(t *testing.T) {
+	in := inputs(
+		withChanged(
+			"web/src/app.ts",
+			"admin/src/util.ts",
+			"cli/src/main.mjs",
+			"pyservice/app.py",
+			"ios/Sources/MyLib/Parser.swift",
+		),
+		withSeed("web/src/app.ts", "render"),
+		withSeed("pyservice/app.py", "handle"),
+		withSeed("ios/Sources/MyLib/Parser.swift", "parse"),
+		withTests(
+			"web/src/app.test.ts",
+			"admin/src/util.spec.ts",
+			"cli/test/cli.test.mjs",
+			"pyservice/tests/conftest.py",
+			"pyservice/tests/test_api.py",
+			"ios/Tests/MyLibTests/ParserTests.swift",
+			"ios/Tests/MyLibTests/RouterTests.swift",
+		),
+	)
+	in.TypeScript = &TypeScriptWorkspace{Packages: []TypeScriptPackage{
+		{Name: "web", Dir: "web", Runner: "vitest"},
+		{Name: "admin", Dir: "admin", Runner: "jest"},
+		{Name: "cli", Dir: "cli", Runner: "node"},
+	}}
+	in.Python = &PythonWorkspace{Roots: []PythonRoot{{Dir: "pyservice"}}}
+	in.Swift = &SwiftWorkspace{Packages: []SwiftPackage{{Name: "MyLib", Dir: "ios"}}}
+
+	p := BuildPlan(in)
+	if p.Everything {
+		t.Fatalf("expected selective commands for TS/Python/Swift, got everything: %+v", p.Widened)
+	}
+
+	vitestCmd := wantCmd(t, p, "npx --no-install vitest run src/app.test.ts")
+	if vitestCmd.Dir != "web" || !reflect.DeepEqual(vitestCmd.Units, []Unit{{Kind: "typescript", Pkg: "web"}}) || vitestCmd.Log != "selected-typescript.log" {
+		t.Errorf("vitest cmd = %+v", vitestCmd)
+	}
+
+	jestCmd := wantCmd(t, p, "npx --no-install jest --no-cache --runTestsByPath src/util.spec.ts")
+	if jestCmd.Dir != "admin" || !reflect.DeepEqual(jestCmd.Units, []Unit{{Kind: "typescript", Pkg: "admin"}}) {
+		t.Errorf("jest cmd = %+v", jestCmd)
+	}
+
+	nodeCmd := wantCmd(t, p, "node --test test/cli.test.mjs")
+	if nodeCmd.Dir != "cli" || !reflect.DeepEqual(nodeCmd.Units, []Unit{{Kind: "typescript", Pkg: "cli"}}) {
+		t.Errorf("node cmd = %+v", nodeCmd)
+	}
+
+	pyCmd := wantCmd(t, p, "pytest -p no:cacheprovider tests tests/test_api.py")
+	if pyCmd.Dir != "pyservice" || !reflect.DeepEqual(pyCmd.Units, []Unit{{Kind: "python", Pkg: "pyservice"}}) || pyCmd.Log != "selected-python.log" {
+		t.Errorf("python cmd = %+v", pyCmd)
+	}
+	if !reflect.DeepEqual(pyCmd.Env, []string{"PYTHONDONTWRITEBYTECODE=1"}) {
+		t.Errorf("python env = %v, want [PYTHONDONTWRITEBYTECODE=1]", pyCmd.Env)
+	}
+
+	swiftCmd := wantCmd(t, p, "swift test --filter MyLibTests.ParserTests|MyLibTests.RouterTests")
+	if swiftCmd.Dir != "ios" || !reflect.DeepEqual(swiftCmd.Units, []Unit{{Kind: "swift", Pkg: "MyLib"}}) || swiftCmd.Log != "selected-swift.log" {
+		t.Errorf("swift cmd = %+v", swiftCmd)
+	}
+}
+
+func TestTypeScriptPythonSwiftManifestChangesRunEverything(t *testing.T) {
+	manifests := []struct {
+		path string
+		part string
+	}{
+		{"web/package.json", "TypeScript/JS build or test config"},
+		{"web/package-lock.json", "TypeScript/JS build or test config"},
+		{"web/tsconfig.json", "TypeScript/JS build or test config"},
+		{"web/vitest.config.ts", "TypeScript/JS build or test config"},
+		{"web/jest.config.js", "TypeScript/JS build or test config"},
+		{"pyservice/pyproject.toml", "Python build or test config"},
+		{"pyservice/pytest.ini", "Python build or test config"},
+		{"pyservice/requirements.txt", "Python build or test config"},
+		{"ios/Package.swift", "Swift package manifest"},
+		{"ios/Package.resolved", "Swift package manifest"},
+	}
+	for _, tc := range manifests {
+		t.Run(tc.path, func(t *testing.T) {
+			in := inputs(withChanged(tc.path), withTests("web/src/app.test.ts"))
+			in.TypeScript = &TypeScriptWorkspace{Packages: []TypeScriptPackage{{Name: "web", Dir: "web", Runner: "vitest"}}}
+			in.Python = &PythonWorkspace{Roots: []PythonRoot{{Dir: "pyservice"}}}
+			in.Swift = &SwiftWorkspace{Packages: []SwiftPackage{{Name: "MyLib", Dir: "ios"}}}
+			wantEverything(t, BuildPlan(in), tc.part)
+		})
+	}
+}
+
+func TestTypeScriptPythonSwiftFailClosedOnErrorsAndUnownedFiles(t *testing.T) {
+	boom := errors.New("parse error")
+	t.Run("typescript_err", func(t *testing.T) {
+		in := inputs(withChanged("rust/ca/src/engine.rs"))
+		in.TypeScriptErr = boom
+		wantEverything(t, BuildPlan(in), "TypeScript workspace discovery failed")
+	})
+	t.Run("python_err", func(t *testing.T) {
+		in := inputs(withChanged("rust/ca/src/engine.rs"))
+		in.PythonErr = boom
+		wantEverything(t, BuildPlan(in), "Python workspace discovery failed")
+	})
+	t.Run("swift_err", func(t *testing.T) {
+		in := inputs(withChanged("rust/ca/src/engine.rs"))
+		in.SwiftErr = boom
+		wantEverything(t, BuildPlan(in), "Swift workspace discovery failed")
+	})
+	t.Run("unowned_ts_file", func(t *testing.T) {
+		in := inputs(withChanged("other/foo.ts"))
+		in.TypeScript = &TypeScriptWorkspace{Packages: []TypeScriptPackage{{Name: "web", Dir: "web", Runner: "vitest"}}}
+		wantEverything(t, BuildPlan(in), "in no discovered package")
+	})
+	t.Run("unowned_py_file", func(t *testing.T) {
+		in := inputs(withChanged("other/foo.py"))
+		in.Python = &PythonWorkspace{Roots: []PythonRoot{{Dir: "pyservice"}}}
+		wantEverything(t, BuildPlan(in), "in no discovered project root")
+	})
+	t.Run("unowned_swift_file", func(t *testing.T) {
+		in := inputs(withChanged("other/Foo.swift"))
+		in.Swift = &SwiftWorkspace{Packages: []SwiftPackage{{Name: "MyLib", Dir: "ios"}}}
+		wantEverything(t, BuildPlan(in), "in no discovered package")
+	})
+}
+
+func TestTypeScriptPythonSwiftOutsideEverySymbolWidensToOwningUnit(t *testing.T) {
+	in := inputs(
+		withChanged("web/src/app.ts", "pyservice/app.py", "ios/Sources/MyLib/Parser.swift"),
+		withUnattributed("web/src/app.ts", "outside_every_symbol"),
+		withUnattributed("pyservice/app.py", "outside_every_symbol"),
+		withUnattributed("ios/Sources/MyLib/Parser.swift", "outside_every_symbol"),
+	)
+	in.TypeScript = &TypeScriptWorkspace{Packages: []TypeScriptPackage{{Name: "web", Dir: "web", Runner: "vitest"}}}
+	in.Python = &PythonWorkspace{Roots: []PythonRoot{{Dir: "pyservice"}}}
+	in.Swift = &SwiftWorkspace{Packages: []SwiftPackage{{Name: "MyLib", Dir: "ios"}}}
+
+	p := BuildPlan(in)
+	if p.Everything {
+		t.Fatalf("expected owning unit widening, got everything: %+v", p.Widened)
+	}
+	wantCmd(t, p, "npx --no-install vitest run")
+	wantCmd(t, p, "pytest -p no:cacheprovider")
+	wantCmd(t, p, "swift test")
+}
+
+func TestDiscoverMultiLanguageWorkspacesAndFailClosedOnMalformedManifests(t *testing.T) {
+	repo := t.TempDir()
+	writeFile := func(rel, content string) {
+		t.Helper()
+		full := filepath.Join(repo, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(full), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(full, []byte(content), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeFile("web/package.json", `{"name":"web","devDependencies":{"vitest":"^2.0.0"}}`)
+	writeFile("py/pyproject.toml", "[project]\nname = \"py\"\n")
+	writeFile("ios/Package.swift", "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"MyLib\")\n")
+
+	tsWS, err := discoverTypeScript(repo)
+	if err != nil || tsWS == nil || len(tsWS.Packages) != 1 || tsWS.Packages[0] != (TypeScriptPackage{Name: "web", Dir: "web", Runner: "vitest"}) {
+		t.Fatalf("discoverTypeScript = (%+v, %v)", tsWS, err)
+	}
+	pyWS, err := discoverPython(repo)
+	if err != nil || pyWS == nil || len(pyWS.Roots) != 1 || pyWS.Roots[0] != (PythonRoot{Dir: "py"}) {
+		t.Fatalf("discoverPython = (%+v, %v)", pyWS, err)
+	}
+	swWS, err := discoverSwift(repo)
+	if err != nil || swWS == nil || len(swWS.Packages) != 1 || swWS.Packages[0] != (SwiftPackage{Name: "MyLib", Dir: "ios"}) {
+		t.Fatalf("discoverSwift = (%+v, %v)", swWS, err)
+	}
+
+	// Malformed manifests must return errors so BuildPlan fails closed.
+	writeFile("bad-ts/package.json", "{broken")
+	if _, err := discoverTypeScript(repo); err == nil {
+		t.Error("expected malformed package.json to fail closed")
+	}
+	writeFile("bad-py/pyproject.toml", "[project\n")
+	if _, err := discoverPython(repo); err == nil {
+		t.Error("expected malformed pyproject.toml to fail closed")
+	}
+	writeFile("bad-swift/Package.swift", "not a package\n")
+	if _, err := discoverSwift(repo); err == nil {
+		t.Error("expected malformed Package.swift to fail closed")
+	}
 }

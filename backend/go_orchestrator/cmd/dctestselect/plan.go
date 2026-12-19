@@ -21,14 +21,16 @@ type Widening struct {
 }
 
 // Unit is what a command covers, in the terms a failure is reported in: a
-// crate (every target cargo test -p runs) or a Go package.
+// crate (every target cargo test -p runs), a Go package, a TypeScript package,
+// a Python project root, or a Swift package.
 //
 // Audit decides whether a failed test was inside the selection by matching its
 // package against these, so the unit is the same shape cargo prints in its
 // `to rerun pass` line, not a path this program invented.
 type Unit struct {
-	Kind string `json:"kind"` // "rust" or "go"
-	// Pkg is a cargo package name or a Go import path.
+	Kind string `json:"kind"` // "rust", "go", "typescript", "python", or "swift"
+	// Pkg is a cargo package name, a Go import path, a TypeScript package name,
+	// a Python root directory, or a Swift package name.
 	Pkg string `json:"pkg"`
 	// Runs are the crate's test targets that cargo runs with no feature switched
 	// on. libtest prints a section for each, headed by its source and binary
@@ -207,6 +209,39 @@ type GoWorkspace struct {
 	Packages []GoPackage
 }
 
+// TypeScriptPackage is one package.json root with a recognized test runner.
+type TypeScriptPackage struct {
+	Name   string // package.json "name", or Dir when unnamed
+	Dir    string // repository-relative ("." for repo root)
+	Runner string // "vitest", "jest", or "node"
+}
+
+// TypeScriptWorkspace is the set of discovered TypeScript/JS test packages.
+type TypeScriptWorkspace struct {
+	Packages []TypeScriptPackage
+}
+
+// PythonRoot is one pyproject.toml or pytest.ini project root.
+type PythonRoot struct {
+	Dir string // repository-relative ("." for repo root)
+}
+
+// PythonWorkspace is the set of discovered Python test roots.
+type PythonWorkspace struct {
+	Roots []PythonRoot
+}
+
+// SwiftPackage is one Package.swift root.
+type SwiftPackage struct {
+	Name string // Package(name: ...), or Dir when unnamed
+	Dir  string // repository-relative ("." for repo root)
+}
+
+// SwiftWorkspace is the set of discovered SwiftPM packages.
+type SwiftWorkspace struct {
+	Packages []SwiftPackage
+}
+
 // Inputs is everything BuildPlan decides from. Every field that comes from a
 // process arrives with the error that process returned, so BuildPlan, not its
 // caller, decides that a failed question widens the selection.
@@ -225,6 +260,15 @@ type Inputs struct {
 
 	Go    *GoWorkspace
 	GoErr error
+
+	TypeScript    *TypeScriptWorkspace
+	TypeScriptErr error
+
+	Python    *PythonWorkspace
+	PythonErr error
+
+	Swift    *SwiftWorkspace
+	SwiftErr error
 
 	// GussetDirs are the repository directories rust/gusset-engine's
 	// Cargo.toml path-depends on. That crate is its own cargo workspace and is
@@ -257,6 +301,16 @@ func everythingTrigger(p, rustDir string) (string, bool) {
 		return "build definition " + p, true
 	case "go.mod", "go.sum", "go.work", "go.work.sum":
 		return "Go module definition " + p, true
+	case "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb",
+		"tsconfig.json",
+		"vitest.config.ts", "vitest.config.js", "vitest.config.mts", "vitest.config.mjs",
+		"jest.config.ts", "jest.config.js", "jest.config.cjs", "jest.config.mjs", "jest.config.json":
+		return "TypeScript/JS build or test config " + p, true
+	case "pyproject.toml", "pytest.ini", "setup.py", "setup.cfg",
+		"requirements.txt", "poetry.lock", "uv.lock", "Pipfile", "Pipfile.lock", "tox.ini":
+		return "Python build or test config " + p, true
+	case "Package.swift", "Package.resolved":
+		return "Swift package manifest " + p, true
 	}
 	if strings.HasPrefix(p, ".github/") {
 		return "workflow or action " + p, true
@@ -307,6 +361,12 @@ func BuildPlan(in Inputs) Plan {
 		return everything("go list failed: " + in.GoErr.Error())
 	case in.Go == nil:
 		return everything("go list returned no answer")
+	case in.TypeScriptErr != nil:
+		return everything("TypeScript workspace discovery failed: " + in.TypeScriptErr.Error())
+	case in.PythonErr != nil:
+		return everything("Python workspace discovery failed: " + in.PythonErr.Error())
+	case in.SwiftErr != nil:
+		return everything("Swift workspace discovery failed: " + in.SwiftErr.Error())
 	case in.GussetErr != nil:
 		return everything("rust/gusset-engine's dependencies could not be read: " + in.GussetErr.Error())
 	}
@@ -324,12 +384,13 @@ func BuildPlan(in Inputs) Plan {
 			return everything(reason)
 		}
 	}
-	// A file that is neither Rust nor Go has no rule here for which test reads
-	// it: a script a test spawns, a fixture it includes. The graph may index
-	// it and still have no edge to the test, so it cannot be trusted to select.
-	// Rust and Go sources keep the graph-based rule.
+	// A file outside the supported languages (or belonging to a language with
+	// no discovered workspace in this repository) has no rule here for which
+	// test reads it: a script a test spawns, a fixture it includes. The graph
+	// may index it and still have no edge to the test, so it cannot be trusted
+	// to select.
 	for _, file := range changedPaths(in) {
-		if !strings.HasSuffix(file, ".rs") && !strings.HasSuffix(file, ".go") {
+		if !isPlannableChangedFile(file, in) {
 			return everything(file + " changed with no graph edge to a test")
 		}
 	}

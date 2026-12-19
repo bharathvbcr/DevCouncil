@@ -37,8 +37,13 @@ type Command struct {
 
 func newCommand(dir string, argv ...string) Command {
 	c := Command{Display: strings.Join(argv, " "), Dir: dir, Argv: argv}
-	if len(argv) > 0 && argv[0] == "cargo" {
-		c.Env = []string{"CARGO_TERM_COLOR=never"}
+	if len(argv) > 0 {
+		switch argv[0] {
+		case "cargo":
+			c.Env = []string{"CARGO_TERM_COLOR=never"}
+		case "pytest", "python3":
+			c.Env = []string{"PYTHONDONTWRITEBYTECODE=1"}
+		}
 	}
 	return c
 }
@@ -490,7 +495,225 @@ func gather(ctx context.Context, run Runner, o Options, readFile func(string) ([
 	}
 	in.Rust, in.RustErr = loadRust(ctx, run, o.Repo, o.RustDir)
 	in.Go, in.GoErr = loadGo(ctx, run, o.Repo, o.GoDir)
+	in.TypeScript, in.TypeScriptErr = discoverTypeScript(o.Repo)
+	in.Python, in.PythonErr = discoverPython(o.Repo)
+	in.Swift, in.SwiftErr = discoverSwift(o.Repo)
 	return in
+}
+
+func shouldSkipWalkDir(name string) bool {
+	switch name {
+	case ".git", "node_modules", "target", ".build", "vendor", ".venv", "venv", "__pycache__", "testdata", "dist", "build":
+		return true
+	}
+	return false
+}
+
+type packageJSONWire struct {
+	Name            string            `json:"name"`
+	Scripts         map[string]string `json:"scripts"`
+	Dependencies    map[string]string `json:"dependencies"`
+	DevDependencies map[string]string `json:"devDependencies"`
+}
+
+func detectTSRunner(raw []byte) (name, runner string, err error) {
+	var m packageJSONWire
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return "", "", err
+	}
+	testScript := m.Scripts["test"]
+	hasToken := func(tok string) bool {
+		for _, field := range strings.Fields(testScript) {
+			trimmed := strings.Trim(field, `"'`)
+			if trimmed == tok || strings.HasSuffix(trimmed, "/"+tok) {
+				return true
+			}
+		}
+		return false
+	}
+	if _, ok := m.DevDependencies["vitest"]; ok || m.Dependencies["vitest"] != "" || hasToken("vitest") {
+		return m.Name, "vitest", nil
+	}
+	if _, ok := m.DevDependencies["jest"]; ok || m.Dependencies["jest"] != "" || hasToken("jest") {
+		return m.Name, "jest", nil
+	}
+	if hasToken("node") && hasToken("--test") {
+		return m.Name, "node", nil
+	}
+	return m.Name, "", nil
+}
+
+// discoverTypeScript walks repo for package.json manifests and registers those
+// with a recognized test runner (vitest, jest, or node --test). A malformed
+// package.json returns an error so BuildPlan fails closed to everything.
+func discoverTypeScript(repo string) (*TypeScriptWorkspace, error) {
+	if repo == "" {
+		return nil, nil
+	}
+	ws := &TypeScriptWorkspace{}
+	err := filepath.WalkDir(repo, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if p != repo && shouldSkipWalkDir(d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Name() != "package.json" {
+			return nil
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		name, runner, err := detectTSRunner(raw)
+		if err != nil {
+			rel, _ := filepath.Rel(repo, p)
+			return fmt.Errorf("parse %s: %w", filepath.ToSlash(rel), err)
+		}
+		if runner == "" {
+			return nil
+		}
+		relDir, err := filepath.Rel(repo, filepath.Dir(p))
+		if err != nil {
+			return err
+		}
+		relDir = filepath.ToSlash(relDir)
+		if name == "" {
+			name = relDir
+		}
+		ws.Packages = append(ws.Packages, TypeScriptPackage{Name: name, Dir: relDir, Runner: runner})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(ws.Packages) == 0 {
+		return nil, nil
+	}
+	sort.Slice(ws.Packages, func(i, j int) bool { return ws.Packages[i].Dir < ws.Packages[j].Dir })
+	return ws, nil
+}
+
+func validateTOMLBasic(text string) bool {
+	if strings.TrimSpace(text) == "" || strings.ContainsRune(text, 0) {
+		return false
+	}
+	for _, rawLine := range strings.Split(text, "\n") {
+		line := strings.TrimSpace(rawLine)
+		if idx := strings.IndexByte(line, '#'); idx >= 0 {
+			line = strings.TrimSpace(line[:idx])
+		}
+		if strings.HasPrefix(line, "[") && !strings.HasSuffix(line, "]") {
+			return false
+		}
+	}
+	return true
+}
+
+// discoverPython walks repo for pyproject.toml or pytest.ini project roots.
+// Malformed manifests return an error so BuildPlan fails closed to everything.
+func discoverPython(repo string) (*PythonWorkspace, error) {
+	if repo == "" {
+		return nil, nil
+	}
+	seen := map[string]bool{}
+	ws := &PythonWorkspace{}
+	err := filepath.WalkDir(repo, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if p != repo && shouldSkipWalkDir(d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Name() != "pyproject.toml" && d.Name() != "pytest.ini" {
+			return nil
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		if !validateTOMLBasic(string(raw)) {
+			rel, _ := filepath.Rel(repo, p)
+			return fmt.Errorf("malformed Python manifest %s", filepath.ToSlash(rel))
+		}
+		relDir, err := filepath.Rel(repo, filepath.Dir(p))
+		if err != nil {
+			return err
+		}
+		relDir = filepath.ToSlash(relDir)
+		if !seen[relDir] {
+			seen[relDir] = true
+			ws.Roots = append(ws.Roots, PythonRoot{Dir: relDir})
+		}
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(ws.Roots) == 0 {
+		return nil, nil
+	}
+	sort.Slice(ws.Roots, func(i, j int) bool { return ws.Roots[i].Dir < ws.Roots[j].Dir })
+	return ws, nil
+}
+
+var swiftPackageNameRe = regexp.MustCompile(`name\s*:\s*"([^"]+)"`)
+
+// discoverSwift walks repo for Package.swift manifests. Malformed manifests
+// return an error so BuildPlan fails closed to everything.
+func discoverSwift(repo string) (*SwiftWorkspace, error) {
+	if repo == "" {
+		return nil, nil
+	}
+	ws := &SwiftWorkspace{}
+	err := filepath.WalkDir(repo, func(p string, d os.DirEntry, walkErr error) error {
+		if walkErr != nil {
+			return walkErr
+		}
+		if d.IsDir() {
+			if p != repo && shouldSkipWalkDir(d.Name()) {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if d.Name() != "Package.swift" {
+			return nil
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		text := string(raw)
+		if strings.TrimSpace(text) == "" || strings.ContainsRune(text, 0) || !strings.Contains(text, "Package(") {
+			rel, _ := filepath.Rel(repo, p)
+			return fmt.Errorf("malformed Swift manifest %s", filepath.ToSlash(rel))
+		}
+		relDir, err := filepath.Rel(repo, filepath.Dir(p))
+		if err != nil {
+			return err
+		}
+		relDir = filepath.ToSlash(relDir)
+		name := relDir
+		if m := swiftPackageNameRe.FindStringSubmatch(text); len(m) == 2 && m[1] != "" {
+			name = m[1]
+		}
+		ws.Packages = append(ws.Packages, SwiftPackage{Name: name, Dir: relDir})
+		return nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if len(ws.Packages) == 0 {
+		return nil, nil
+	}
+	sort.Slice(ws.Packages, func(i, j int) bool { return ws.Packages[i].Dir < ws.Packages[j].Dir })
+	return ws, nil
 }
 
 var cargoPath = regexp.MustCompile(`path\s*=\s*"([^"]+)"`)
