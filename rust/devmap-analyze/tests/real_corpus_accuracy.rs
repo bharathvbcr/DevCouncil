@@ -1669,12 +1669,23 @@ fn regression_gates(
     out
 }
 
+/// Maps a key in [`RECALL_KEYS`] to the language name used in `corpora.json`
+/// pins (`rust_free_self` and `rust_non_self` are both covered by `"rust"`).
+fn recall_key_language(key: &str) -> &str {
+    match key {
+        "rust_free_self" | "rust_non_self" => "rust",
+        other => other,
+    }
+}
+
 /// Every gate the committed `record` does not meet, over every pinned corpus
-/// and language, whether or not this run measured it. A row measured at a
+/// and language, whether or not this run measured it, plus any key in
+/// [`RECALL_KEYS`] not covered by any pinned corpus. A row measured at a
 /// DevMap commit that does not include every `gates.must_include` commit is
 /// stale, and so is every number in it.
 fn open_gates(record: &Value, pins: &[Pin], gates: &Gates) -> Vec<String> {
     let mut out = BTreeSet::new();
+    let mut pinned_languages: BTreeSet<&str> = BTreeSet::new();
     let find = |list: &str, pin: &Pin| -> Option<Value> {
         record[list].as_array().and_then(|rows| {
             rows.iter()
@@ -1725,6 +1736,7 @@ fn open_gates(record: &Value, pins: &[Pin], gates: &Gates) -> Vec<String> {
                 .map(|r| r["entry"].clone())
         });
         for lang in &pin.languages {
+            pinned_languages.insert(lang.as_str());
             let current = labelled
                 .as_ref()
                 .map_or(Value::Null, |l| l["languages"][lang.as_str()].clone());
@@ -1741,21 +1753,13 @@ fn open_gates(record: &Value, pins: &[Pin], gates: &Gates) -> Vec<String> {
             }
         }
     }
-    let mut pinned_keys: BTreeSet<&str> = BTreeSet::new();
-    for pin in pins {
-        for lang in &pin.languages {
-            if lang == "rust" {
-                pinned_keys.insert("rust_free_self");
-                pinned_keys.insert("rust_non_self");
-            } else {
-                pinned_keys.insert(lang.as_str());
-            }
-        }
-    }
     for key in RECALL_KEYS {
-        if !pinned_keys.contains(key) {
+        let lang = recall_key_language(key);
+        if !pinned_languages.contains(lang) {
+            let floor = gates.floors.get(key).copied().unwrap_or(0.0);
+            let target = gates.targets.get(key).copied().unwrap_or(0.0);
             out.insert(format!(
-                "corpora.json: {key}: no pinned corpus covers recall key {key}, so it is unmeasured and cannot pass"
+                "{key}: no pinned corpus in corpora.json covers {lang} (floor {floor:.3}, card target {target:.3} unmeasured), so it cannot pass"
             ));
         }
     }
@@ -4024,6 +4028,11 @@ fn a_stale_or_missing_measurement_is_an_open_gate() {
         corpus_open.is_empty(),
         "fresh, labelled and meeting every claim: {corpus_open:?}"
     );
+    assert!(
+        open.iter()
+            .any(|f| f.starts_with("c: no pinned corpus in corpora.json covers c")),
+        "unpinned recall keys must still emit open gates: {open:?}"
+    );
 
     // A labelled row at another corpus commit is not a measurement of the pin.
     record["corpora"][0]["corpus_commit"] = json!("b".repeat(40));
@@ -4036,39 +4045,131 @@ fn a_stale_or_missing_measurement_is_an_open_gate() {
 }
 
 #[test]
-fn open_gates_reports_unpinned_recall_keys() {
+fn open_gates_flags_unpinned_recall_keys_including_c_and_java() {
     let (pins, g) = load_pins();
     let record = load_record();
     let open = open_gates(&record, &pins, &g);
-    for unpinned in ["c", "java"] {
+
+    // When `c` or `java` is absent from corpora.json pins, open_gates() must
+    // emit an explicit open gate rather than silently passing them.
+    let pinned_langs: BTreeSet<&str> = pins
+        .iter()
+        .flat_map(|p| p.languages.iter().map(String::as_str))
+        .collect();
+    for key in ["c", "java"] {
+        if !pinned_langs.contains(key) {
+            assert!(
+                open.iter()
+                    .any(|f| f.starts_with(&format!("{key}: no pinned corpus"))),
+                "expected open gate for unpinned recall key {key}, got: {open:?}"
+            );
+        }
+    }
+
+    // Synthetic check: omitting `c` and `java` from pins always emits open
+    // gates for both, and adding pins for them clears the unpinned-corpus gate
+    // (replacing it with per-corpus measurement/label gates).
+    let without_c_java = vec![
+        pin("go-ts", &["go", "typescript"]),
+        pin("py", &["python"]),
+        pin("rs", &["rust"]),
+        pin("mob", &["swift", "kotlin"]),
+    ];
+    let empty_record = json!({ "corpora": [], "measurements": [] });
+    let open_without = open_gates(&empty_record, &without_c_java, &g);
+    for key in ["c", "java"] {
         assert!(
-            open.iter()
-                .any(|f| f.contains(&format!("corpora.json: {unpinned}: no pinned corpus"))),
-            "expected unpinned recall key diagnostic for {unpinned}, got: {open:#?}"
+            open_without
+                .iter()
+                .any(|f| f.starts_with(&format!("{key}: no pinned corpus"))),
+            "expected unpinned gate for {key}: {open_without:?}"
+        );
+    }
+    for key in [
+        "go",
+        "python",
+        "typescript",
+        "rust_free_self",
+        "rust_non_self",
+        "swift",
+        "kotlin",
+    ] {
+        assert!(
+            !open_without
+                .iter()
+                .any(|f| f.starts_with(&format!("{key}: no pinned corpus"))),
+            "pinned key {key} should not emit an unpinned-corpus gate: {open_without:?}"
         );
     }
 
-    // When pins cover every language family in RECALL_KEYS, zero unpinned-key diagnostics are emitted.
-    let all_langs_pin = pin(
-        "all",
-        &[
-            "go",
-            "python",
-            "typescript",
-            "rust",
-            "swift",
-            "kotlin",
-            "c",
-            "java",
-        ],
-    );
-    let empty_record = json!({ "corpora": [], "measurements": [] });
-    let open_all = open_gates(&empty_record, std::slice::from_ref(&all_langs_pin), &g);
+    let mut with_c_java = without_c_java;
+    with_c_java.push(pin("c-repo", &["c"]));
+    with_c_java.push(pin("java-repo", &["java"]));
+    let open_with = open_gates(&empty_record, &with_c_java, &g);
+    for key in RECALL_KEYS {
+        assert!(
+            !open_with
+                .iter()
+                .any(|f| f.starts_with(&format!("{key}: no pinned corpus"))),
+            "key {key} is pinned and must not emit an unpinned-corpus gate: {open_with:?}"
+        );
+    }
     assert!(
-        !open_all
+        open_with
             .iter()
-            .any(|f| f.starts_with("corpora.json:") && f.contains("no pinned corpus")),
-        "unexpected unpinned-key diagnostic when all RECALL_KEYS are covered: {open_all:#?}"
+            .any(|f| f.starts_with("c-repo: c: recall card target")),
+        "pinned unlabelled c corpus must still fail recall target gate: {open_with:?}"
+    );
+    assert!(
+        open_with
+            .iter()
+            .any(|f| f.starts_with("java-repo: java: recall card target")),
+        "pinned unlabelled java corpus must still fail recall target gate: {open_with:?}"
+    );
+}
+
+#[test]
+fn dead_code_and_december_must_include_gates_catch_stale_october_rows() {
+    let mut g = gates();
+    let dec_commit = "d3679f8810000000000000000000000000000001".to_string();
+    g.must_include.push(dec_commit);
+
+    let p = pin("Lappi-decision", &["python"]);
+    // An October 2026 measurement row includes only the older commits and omits
+    // the refreshed December 2026 commit, and its labelled row lacks 0.9-tier
+    // dead-code labels (dead_unmeasured > 0).
+    let oct_includes: Vec<String> = gates().must_include;
+    let mut py_row = meeting_go_claims();
+    py_row["dead_unmeasured"] = json!({ "unlabelled": 3, "malformed": 0 });
+    py_row["dead_fp_by_tier"] = json!({});
+
+    let record = json!({
+        "measurements": [{
+            "name": "Lappi-decision",
+            "corpus_commit": "a".repeat(40),
+            "devmap_commit": "bcba2d60",
+            "date": "2026-10-15",
+            "includes_commits": oct_includes,
+            "languages": { "python": measured(0, 0) },
+        }],
+        "corpora": [{
+            "name": "Lappi-decision",
+            "corpus_commit": "a".repeat(40),
+            "languages": { "python": py_row },
+        }],
+    });
+
+    let open = open_gates(&record, std::slice::from_ref(&p), &g);
+    assert!(
+        open.iter()
+            .any(|f| f
+                .starts_with("Lappi-decision: stale - measured at DevMap bcba2d60 (2026-10-15)")),
+        "refreshed December 2026 must_include commit must flag stale October 2026 row: {open:?}"
+    );
+    assert!(
+        open.iter().any(|f| f
+            == "Lappi-decision: python: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass"),
+        "unlabelled 0.9-tier dead-code row must emit an open gate: {open:?}"
     );
 }
 

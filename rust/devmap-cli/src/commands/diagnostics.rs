@@ -171,13 +171,21 @@ fn emit_diagnostics(
     }
 
     // Unwired candidates
-    outln!(
-        "\nunwired candidates: {} in scope (generation total {})",
-        report.unwired.paths.len(),
-        report.unwired.total
-    );
-    for path in &report.unwired.paths {
-        outln!("  {path}");
+    for line in unwired_section_lines(&report.unwired) {
+        outln!("{line}");
+    }
+    if report.unwired.truncated {
+        let shown_u32 = u32::try_from(
+            report
+                .unwired
+                .shown
+                .max(report.unwired.candidates.len())
+                .max(report.unwired.paths.len()),
+        )
+        .unwrap_or(u32::MAX);
+        let total_u32 = u32::try_from(report.unwired.total).unwrap_or(u32::MAX);
+        let hidden_u32 = total_u32.saturating_sub(shown_u32);
+        emit_truncation(shown_u32, hidden_u32, total_u32, true, None);
     }
     if let Some(reason) = report.unwired.incomplete_reason.as_ref() {
         outln!("unwired incomplete: {reason}");
@@ -191,22 +199,7 @@ fn emit_diagnostics(
         report.clones.unsigned_symbols
     );
     for group in &report.clones.groups.items {
-        let kind = match group.kind {
-            devmap_analyze::CloneKind::Exact => "exact",
-            devmap_analyze::CloneKind::Structural => "structural",
-            devmap_analyze::CloneKind::Near => "near",
-        };
-        let tag = match group.delta_status {
-            Some(devmap_analyze::DeltaStatus::New) => "[new] ",
-            Some(devmap_analyze::DeltaStatus::Expanded) => "[expanded] ",
-            None => "",
-        };
-        outln!(
-            "  {tag}{kind}  {} members  {} nodes  #{:016x}",
-            group.members.len(),
-            group.min_nodes,
-            group.signature
-        );
+        outln!("{}", clone_group_line(group));
     }
 
     // Graph intel
@@ -228,4 +221,131 @@ fn emit_diagnostics(
         &TextFooter::freshness_and_lane(Some(&report.source_freshness), Some(store)),
         verbose,
     )
+}
+
+fn unwired_section_lines(unwired: &devmap_query::UnwiredReport) -> Vec<String> {
+    let shown = if !unwired.candidates.is_empty() {
+        unwired.candidates.len()
+    } else {
+        unwired.paths.len()
+    };
+    let mut lines = vec![format!(
+        "\nunwired candidates: {shown} in scope (generation total {})",
+        unwired.total
+    )];
+    if !unwired.candidates.is_empty() {
+        for cand in &unwired.candidates {
+            lines.push(format!(
+                "  {}  (confidence: {:.2}, reason: {})",
+                cand.path,
+                cand.confidence,
+                cand.reason.as_str()
+            ));
+        }
+    } else {
+        for path in &unwired.paths {
+            lines.push(format!("  {path}"));
+        }
+    }
+    lines
+}
+
+fn clone_group_line(group: &devmap_analyze::CloneGroup) -> String {
+    let kind = match group.kind {
+        devmap_analyze::CloneKind::Exact => "exact",
+        devmap_analyze::CloneKind::Structural => "structural",
+        devmap_analyze::CloneKind::Near => "near",
+    };
+    let tag = match group.delta_status {
+        Some(devmap_analyze::DeltaStatus::New) => "[new] ",
+        Some(devmap_analyze::DeltaStatus::Expanded) => "[expanded] ",
+        None => "",
+    };
+    if let Some(sim) = group.similarity {
+        format!(
+            "  {tag}{kind}  {} members  {} nodes  {:.0}% sim  conf {:.2}  #{:016x}",
+            group.members.len(),
+            group.min_nodes,
+            sim * 100.0,
+            group.confidence,
+            group.signature
+        )
+    } else {
+        format!(
+            "  {tag}{kind}  {} members  {} nodes  conf {:.2}  #{:016x}",
+            group.members.len(),
+            group.min_nodes,
+            group.confidence,
+            group.signature
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unwired_section_lines_render_confidence_and_reason() {
+        let report = devmap_query::UnwiredReport {
+            paths: vec!["src/orphan.py".to_string()],
+            candidates: vec![devmap_analyze::UnwiredCandidate {
+                path: "src/orphan.py".to_string(),
+                confidence: 0.90,
+                reason: devmap_analyze::UnwiredReason::DirectZeroInbound,
+            }],
+            shown: 1,
+            total: 3,
+            truncated: true,
+            ..Default::default()
+        };
+        let rendered = unwired_section_lines(&report).join("\n");
+        assert!(
+            rendered.contains("src/orphan.py")
+                && rendered.contains("confidence: 0.90")
+                && rendered.contains("reason: direct_zero_inbound"),
+            "expected confidence and reason in unwired text output: {rendered}"
+        );
+    }
+
+    #[test]
+    fn clone_group_line_renders_confidence_and_similarity() {
+        let near = devmap_analyze::CloneGroup {
+            kind: devmap_analyze::CloneKind::Near,
+            signature: 0xdeadbeef,
+            min_nodes: 64,
+            repo_count: 0,
+            members: Vec::new(),
+            members_omitted: 0,
+            similarity: Some(0.87),
+            confidence: 0.6612,
+            is_block: false,
+            delta_status: None,
+        };
+        let near_line = clone_group_line(&near);
+        assert!(
+            near_line.contains("87% sim") && near_line.contains("conf 0.66"),
+            "expected similarity and confidence on near clone line: {near_line}"
+        );
+
+        let structural = devmap_analyze::CloneGroup {
+            kind: devmap_analyze::CloneKind::Structural,
+            signature: 0x1234,
+            min_nodes: 40,
+            repo_count: 0,
+            members: Vec::new(),
+            members_omitted: 0,
+            similarity: None,
+            confidence: 0.765,
+            is_block: false,
+            delta_status: Some(devmap_analyze::DeltaStatus::New),
+        };
+        let structural_line = clone_group_line(&structural);
+        assert!(
+            structural_line.contains("[new] structural")
+                && structural_line.contains("conf 0.76")
+                && !structural_line.contains("% sim"),
+            "expected confidence without sim on structural clone line: {structural_line}"
+        );
+    }
 }

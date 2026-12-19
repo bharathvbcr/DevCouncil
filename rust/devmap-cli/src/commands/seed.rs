@@ -3,7 +3,7 @@
 //!   main checkout's into `<db>.seed-<pid>`, runs the incremental build on the
 //!   staged store, and atomically publishes `devmap.sqlite` only once the
 //!   worktree's own generation is committed.
-//! - `devmap seed [--from <checkout>] [--stacked] [--sync-delta] [--gc-bases] [path]`:
+//! - `devmap seed [--from <checkout>] [--stacked [--no-gc-bases]] [--sync-delta] [--gc-bases] [path]`:
 //!   sub-15ms CoW/WAL-healing standalone seeding from any registered checkout of
 //!   the same repository, or zero-copy stacked delta provisioning (`stack_lease.json`
 //!   and `delta.sqlite` over the lane's own clone of a base published to
@@ -17,8 +17,8 @@ use devmap_extract::paths::{
     registered_common_git_dir, repo_map_path, same_registered_repo, state_dir, store_path,
 };
 use devmap_query::{
-    gc_unused_bases, provision_stacked_worktree, seed_derived_artifacts_and_reuse_caches,
-    StackedStore, SyncTarget,
+    gc_unused_bases, provision_stacked_worktree_with_gc, seed_derived_artifacts_and_reuse_caches,
+    GcBasesPolicy, GcBasesReport, StackedStore, SyncTarget,
 };
 use devmap_store::seed::{self, SeedMethod};
 use devmap_store::Store;
@@ -44,10 +44,17 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) sync_delta: bool,
 
-    /// Garbage-collect superseded base snapshots under `<common_git_dir>/devmap/bases/`
-    /// (the newest per donor stays; lanes keep their own clones).
+    /// Garbage-collect base snapshots under `<common_git_dir>/devmap/bases/`:
+    /// superseded generations (the newest per live donor stays), every entry of a
+    /// donor checkout that is gone, entries past 7 days or a 1 GiB total, and
+    /// abandoned staging directories. Lanes keep their own clones.
     #[arg(long)]
     pub(crate) gc_bases: bool,
+
+    /// With `--stacked`: skip the bounded base-snapshot collection that runs
+    /// after the lane is provisioned.
+    #[arg(long, requires = "stacked")]
+    pub(crate) no_gc_bases: bool,
 
     /// Target worktree root.
     #[arg(default_value_os_t = default_root_hint(), value_parser = root_parser())]
@@ -72,9 +79,13 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             emit_json(cli, &serde_json::to_value(&report)?)?;
         } else {
             outln!(
-                "removed={} retained={}",
+                "removed={} retained={} orphaned_donors={} stale_stages={} deferred={} reclaimed_bytes={}",
                 report.removed_generations.len(),
                 report.retained_generations.len(),
+                report.removed_orphaned_donors,
+                report.removed_stale_stages,
+                report.deferred,
+                report.reclaimed_bytes,
             );
         }
         return Ok(());
@@ -143,7 +154,13 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
 
     let started = std::time::Instant::now();
     if args.stacked {
-        let lease = provision_stacked_worktree(&source, &root)?;
+        let gc_policy = GcBasesPolicy::automatic();
+        let (lease, bases_gc) = provision_stacked_worktree_with_gc(
+            &source,
+            &root,
+            (!args.no_gc_bases).then_some(&gc_policy),
+        )?;
+        let bases_gc = bases_gc.map(|outcome| report_automatic_bases_gc(&root, outcome));
         let mut stacked = StackedStore::open(&root)?;
         let sync = stacked.sync_worktree()?;
         let elapsed_ms = started.elapsed().as_millis();
@@ -157,6 +174,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             "synced_files": sync.synced_files,
             "deleted_files": sync.deleted_files,
             "rebased_to_standalone": sync.rebased_to_standalone,
+            "bases_gc": bases_gc,
             "elapsed_ms": elapsed_ms,
         });
         if cli.json {
@@ -327,6 +345,37 @@ pub(crate) struct Plan {
 
 /// Clear what killed seeds left beside `target`, with its writer lock held.
 /// Hygiene only: a failure is reported and the seed goes on.
+/// The automatic collection's outcome as the `bases_gc` field of the stacked
+/// seed's JSON. It never fails the seed; what it could not do goes to stderr.
+fn report_automatic_bases_gc(
+    root: &Path,
+    outcome: anyhow::Result<GcBasesReport>,
+) -> serde_json::Value {
+    match outcome {
+        Ok(report) => {
+            if !report.failures.is_empty() {
+                eprintln!(
+                    "devmap: the base snapshot collection after stacking {} could not remove {} entr{}: {}",
+                    root.display(),
+                    report.failures.len(),
+                    if report.failures.len() == 1 { "y" } else { "ies" },
+                    report.failures.join("; ")
+                );
+            }
+            serde_json::to_value(&report).unwrap_or_else(|err| {
+                serde_json::json!({ "error": format!("cannot encode the collection report: {err}") })
+            })
+        }
+        Err(err) => {
+            eprintln!(
+                "devmap: the base snapshot collection after stacking {} failed: {err:#}",
+                root.display()
+            );
+            serde_json::json!({ "error": format!("{err:#}") })
+        }
+    }
+}
+
 fn sweep_dead_staging(target: &Path) {
     let swept = seed::sweep_dead_staging(target);
     if swept.removed > 0 {

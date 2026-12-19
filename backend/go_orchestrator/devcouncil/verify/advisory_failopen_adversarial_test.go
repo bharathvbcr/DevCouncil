@@ -2,13 +2,19 @@ package verify
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
 	"encoding/json"
+	"os"
 	"os/exec"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gating"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
@@ -473,5 +479,131 @@ func TestAdversarialHardSafetySetMembership(t *testing.T) {
 		if gating.MayDemote(gapType, true) {
 			t.Errorf("MayDemote(%q, true) = true; want false", gapType)
 		}
+	}
+}
+
+// TestAdversarialUnwaivedAllowStubBlocksInAdvisoryAndWarnModes proves that an
+// inline `// allow-stub: <reason>` comment without a signed out-of-band waiver
+// cannot bypass hard-safety stub detection in advisory or warn gate modes.
+// Unwaived stubs must be reclassified as blocking `stub_detected` gaps, while
+// validly signed waivers emit a non-blocking `stub_declared` gap and pass.
+func TestAdversarialUnwaivedAllowStubBlocksInAdvisoryAndWarnModes(t *testing.T) {
+	dcBin := testsupport.DCVerify(t)
+	const diff = `diff --git a/src/handler.rs b/src/handler.rs
+new file mode 100644
+--- /dev/null
++++ b/src/handler.rs
+@@ -0,0 +1,2 @@
++// allow-stub: temp
++pub fn handle() { todo!() }
+`
+	newInput := func(root, gateMode string) Input {
+		return Input{
+			Root: root,
+			Task: &store.Task{
+				ID:           "TASK-ALLOW-STUB-ADV",
+				PlannedFiles: []dc.PlannedFile{{Path: "src/handler.rs", AllowedChange: dc.ChangeCreate}},
+			},
+			GateMode:     gateMode,
+			ChangedFiles: []string{"src/handler.rs"},
+			DiffContent:  diff,
+			WorkPresent:  true,
+			Commands:     []string{"cargo test"},
+			RunCommand:   func(string) CommandOutcome { return CommandOutcome{ExitCode: 0} },
+			Rigor:        dcverify.New(dcBin, root),
+		}
+	}
+
+	// Unwaived inline allow-stub must block as stub_detected in advisory, warn, and enforce modes.
+	for _, mode := range []string{"advisory", "warn", "enforce"} {
+		t.Run("unwaived/"+mode, func(t *testing.T) {
+			root := t.TempDir()
+			gaps, meta := Run(context.Background(), newInput(root, mode))
+			res := ToMCP("TASK-ALLOW-STUB-ADV", gaps, meta)
+			if res.Status != "blocked" || res.Passed {
+				t.Fatalf("mode %q without signed waiver: got status=%q passed=%v gaps=%+v; want status=blocked passed=false",
+					mode, res.Status, res.Passed, gaps)
+			}
+			var detected, declared []Gap
+			for _, g := range DemoteForMode(gaps, mode) {
+				switch g.GapType {
+				case "stub_detected":
+					detected = append(detected, g)
+				case "stub_declared":
+					declared = append(declared, g)
+				}
+			}
+			if len(detected) != 1 || !detected[0].Blocking || detected[0].Severity != "high" {
+				t.Fatalf("mode %q without signed waiver: stub_detected=%+v; want 1 blocking high-severity gap", mode, detected)
+			}
+			if len(declared) != 0 {
+				t.Fatalf("mode %q without signed waiver: stub_declared=%+v; want 0", mode, declared)
+			}
+			if len(res.BlockingGaps) != 1 || res.BlockingGaps[0].GapType != "stub_detected" {
+				t.Fatalf("mode %q without signed waiver: BlockingGaps=%+v; want 1 stub_detected gap", mode, res.BlockingGaps)
+			}
+		})
+	}
+
+	// Positive control: a valid out-of-band signed waiver emits a non-blocking
+	// stub_declared gap and allows verification to pass in all active modes.
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	waivedRoot := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(waivedRoot, ".devcouncil"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	signersJSON, err := json.Marshal(map[string]any{
+		"signers": []map[string]string{
+			{"key_id": "reviewer-1", "public_key": base64.StdEncoding.EncodeToString(pub)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(waivedRoot, filepath.FromSlash(dc.ReviewSignersRel)), signersJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waiver := dc.StubWaiver{TaskID: "TASK-ALLOW-STUB-ADV", Path: "src/handler.rs", Reason: "temp"}
+	if err := waiver.Sign("reviewer-1", priv); err != nil {
+		t.Fatal(err)
+	}
+	waiversJSON, err := json.Marshal(dc.StubWaiverSet{Waivers: []dc.StubWaiver{waiver}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(waivedRoot, filepath.FromSlash(dc.StubWaiversRel)), waiversJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	for _, mode := range []string{"advisory", "warn", "enforce"} {
+		t.Run("waived/"+mode, func(t *testing.T) {
+			gaps, meta := Run(context.Background(), newInput(waivedRoot, mode))
+			res := ToMCP("TASK-ALLOW-STUB-ADV", gaps, meta)
+			if res.Status != "verified" || !res.Passed {
+				t.Fatalf("mode %q with valid signed waiver: got status=%q passed=%v gaps=%+v; want status=verified passed=true",
+					mode, res.Status, res.Passed, gaps)
+			}
+			var detected, declared []Gap
+			for _, g := range DemoteForMode(gaps, mode) {
+				switch g.GapType {
+				case "stub_detected":
+					detected = append(detected, g)
+				case "stub_declared":
+					declared = append(declared, g)
+				}
+			}
+			if len(declared) != 1 || declared[0].Blocking || declared[0].Severity != "low" {
+				t.Fatalf("mode %q with valid signed waiver: stub_declared=%+v; want 1 non-blocking low-severity gap", mode, declared)
+			}
+			if len(detected) != 0 {
+				t.Fatalf("mode %q with valid signed waiver: stub_detected=%+v; want 0", mode, detected)
+			}
+			if len(res.BlockingGaps) != 0 {
+				t.Fatalf("mode %q with valid signed waiver: BlockingGaps=%+v; want 0", mode, res.BlockingGaps)
+			}
+		})
 	}
 }
