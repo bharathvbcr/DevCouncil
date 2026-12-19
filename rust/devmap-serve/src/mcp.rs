@@ -1849,7 +1849,7 @@ const TOOLS: &[ToolDef] = &[
         cmd: "arch_check",
         category: ToolCategory::DiffAudit,
         blurb: "arch rules",
-        narrowing_params: &["limit", "min_confidence"],
+        narrowing_params: &["budget", "limit", "min_confidence"],
         budget_note: None,
     },
     ToolDef {
@@ -1865,7 +1865,7 @@ const TOOLS: &[ToolDef] = &[
         cmd: "suspects",
         category: ToolCategory::DiffAudit,
         blurb: "regression commits",
-        narrowing_params: &["depth"],
+        narrowing_params: &["budget", "depth"],
         budget_note: None,
     },
     ToolDef {
@@ -1873,7 +1873,7 @@ const TOOLS: &[ToolDef] = &[
         cmd: "blast",
         category: ToolCategory::DiffAudit,
         blurb: "diff/line impact",
-        narrowing_params: &["depth"],
+        narrowing_params: &["budget", "depth"],
         budget_note: None,
     },
     ToolDef {
@@ -1889,7 +1889,7 @@ const TOOLS: &[ToolDef] = &[
         cmd: "api_impact",
         category: ToolCategory::Routes,
         blurb: "",
-        narrowing_params: &["route"],
+        narrowing_params: &["budget", "route"],
         budget_note: None,
     },
     ToolDef {
@@ -1985,7 +1985,7 @@ const TOOLS: &[ToolDef] = &[
         cmd: "diff_check",
         category: ToolCategory::DiffAudit,
         blurb: "",
-        narrowing_params: &["min_confidence", "max_files", "max_file_bytes"],
+        narrowing_params: &["budget", "min_confidence", "max_files", "max_file_bytes"],
         budget_note: None,
     },
     ToolDef {
@@ -1993,7 +1993,7 @@ const TOOLS: &[ToolDef] = &[
         cmd: "breaking_check",
         category: ToolCategory::DiffAudit,
         blurb: "",
-        narrowing_params: &["min_confidence", "max_depth", "no_routes"],
+        narrowing_params: &["budget", "min_confidence", "max_depth", "no_routes"],
         budget_note: None,
     },
     ToolDef {
@@ -2001,7 +2001,7 @@ const TOOLS: &[ToolDef] = &[
         cmd: "shape_check",
         category: ToolCategory::Routes,
         blurb: "",
-        narrowing_params: &["filter", "max_files", "max_file_bytes"],
+        narrowing_params: &["budget", "filter", "max_files", "max_file_bytes"],
         budget_note: None,
     },
     ToolDef {
@@ -2123,6 +2123,11 @@ impl ToolSet {
         }
     }
 }
+
+/// Default token budget corresponding to [`devmap_wire_budget::DEFAULT_MCP_RESULT_BYTES`]
+/// (64 KiB / 4 bytes per token = 16,384 tokens) for audit and impact tools.
+const DEFAULT_MCP_RESULT_BUDGET_TOKENS: u32 =
+    (devmap_wire_budget::DEFAULT_MCP_RESULT_BYTES / devmap_query::BYTES_PER_TOKEN as usize) as u32;
 
 fn budget_prop(default: u32) -> Value {
     json!({
@@ -2938,7 +2943,8 @@ or line range.",
                     "since": {"type": "string", "maxLength": 4096,
                         "description": "The last known-good revision. Commits after it are the \
             candidates. An empty value is refused rather than read as all of history."},
-                    "depth": depth_prop(dc_regress::DEFAULT_CONE_DEPTH)
+                    "depth": depth_prop(dc_regress::DEFAULT_CONE_DEPTH),
+                    "budget": budget_prop(DEFAULT_MCP_RESULT_BUDGET_TOKENS)
                 },
                 "required": ["symptom", "since"],
                 "additionalProperties": false
@@ -2965,7 +2971,8 @@ as a change that affects nothing.",
                         "description": "An explicit location instead of a diff: `path:start-end`, \
             `path:line`, or a bare `path` for the whole file, read at the indexed head. For \"what depends on \
             the line I am looking at\". Give this or `since`, never both."},
-                    "depth": depth_prop(dc_regress::DEFAULT_BLAST_DEPTH)
+                    "depth": depth_prop(dc_regress::DEFAULT_BLAST_DEPTH),
+                    "budget": budget_prop(DEFAULT_MCP_RESULT_BUDGET_TOKENS)
                 },
                 // Neither is required by the schema because exactly one is:
                 // JSON Schema can express that with `oneOf`, but a client that
@@ -2994,7 +3001,8 @@ as a change that affects nothing.",
                 "type": "object",
                 "properties": {
                     "route": {"type": "string", "minLength": 1, "maxLength": 4096,
-                        "description": "The route path (`/api/users/:id`) or its `VERB /path` id."}
+                        "description": "The route path (`/api/users/:id`) or its `VERB /path` id."},
+                    "budget": budget_prop(DEFAULT_MCP_RESULT_BUDGET_TOKENS)
                 },
                 "required": ["route"],
                 "additionalProperties": false
@@ -3053,7 +3061,8 @@ as a change that affects nothing.",
                     "max_files": {"type": "integer", "minimum": 1, "maximum": 100_000, "default": 5_000,
                         "description": "Maximum files scanned for API route shape checks."},
                     "max_file_bytes": {"type": "integer", "minimum": 1, "maximum": 16_777_216, "default": 1_048_576,
-                        "description": "Maximum per-file bytes scanned for API route shape checks."}
+                        "description": "Maximum per-file bytes scanned for API route shape checks."},
+                    "budget": budget_prop(DEFAULT_MCP_RESULT_BUDGET_TOKENS)
                 },
                 "required": ["since"],
                 "additionalProperties": false
@@ -3078,7 +3087,8 @@ as a change that affects nothing.",
                     "no_cache": {"type": "boolean", "default": false,
                         "description": "Disable reading the generation-keyed SQLite cache."},
                     "no_routes": {"type": "boolean", "default": false,
-                        "description": "Skip API route impact and response-shape checks."}
+                        "description": "Skip API route impact and response-shape checks."},
+                    "budget": budget_prop(DEFAULT_MCP_RESULT_BUDGET_TOKENS)
                 },
                 "required": ["base"],
                 "additionalProperties": false
@@ -3094,7 +3104,8 @@ as a change that affects nothing.",
                     "max_files": {"type": "integer", "minimum": 1, "maximum": 100_000, "default": 5_000,
                         "description": "Maximum files scanned for route consumer patterns."},
                     "max_file_bytes": {"type": "integer", "minimum": 1, "maximum": 16_777_216, "default": 1_048_576,
-                        "description": "Maximum per-file bytes scanned."}
+                        "description": "Maximum per-file bytes scanned."},
+                    "budget": budget_prop(DEFAULT_MCP_RESULT_BUDGET_TOKENS)
                 },
                 "additionalProperties": false
             }),
@@ -3369,7 +3380,8 @@ package:* import targets, and checks high-confidence Imports, Calls, Implements,
                         "type": "integer",
                         "minimum": 1,
                         "description": "Maximum number of subsystem cycles and boundary violations to return in each list; exact totals and `passed` verdicts are preserved."
-                    }
+                    },
+                    "budget": budget_prop(DEFAULT_MCP_RESULT_BUDGET_TOKENS)
                 },
                 "additionalProperties": false
             }),
@@ -5589,6 +5601,11 @@ async fn call_tool(
                 None,
                 latency_ms(),
             );
+            let explicit_budget_tokens = args
+                .as_ref()
+                .and_then(|v| v.get("budget"))
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
             Ok(tool_success_with_workspaces(
                 &name,
                 value,
@@ -5597,6 +5614,7 @@ async fn call_tool(
                 &workspace_candidates,
                 repo_path.is_some(),
                 store.tool_set(),
+                explicit_budget_tokens,
             ))
         }
         Ok(Ok(Err(err))) => {
@@ -6318,9 +6336,11 @@ fn tool_success(
         &[],
         repo_path_provided,
         tool_set,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tool_success_with_workspaces(
     name: &str,
     mut value: Value,
@@ -6329,6 +6349,7 @@ fn tool_success_with_workspaces(
     workspace_candidates: &[PathBuf],
     repo_path_provided: bool,
     tool_set: ToolSet,
+    explicit_budget_tokens: Option<u32>,
 ) -> Value {
     if let Some(object) = value.as_object_mut() {
         object.insert("repository".into(), attribution.to_json());
@@ -6359,20 +6380,37 @@ fn tool_success_with_workspaces(
     // budgeting and outputSchema validation so `content[0].text` and
     // `structuredContent` stay identical and schema-valid.
     normalize_recovery_hints(&mut value, tool_set);
-    // Fit the payload through the shared wire budgeter: cap `content[0].text`
-    // at `TEXT_MIRROR_BYTES` (256 KiB), trim eligible arrays in
-    // `structuredContent` when the frame exceeds the wire budget, and fall
-    // back to a tool-accurate refusal when no cuttable list remains.
+    // Fit a single canonical payload through the shared wire budgeter so
+    // `content[0].text` and `structuredContent` are always identical. Default
+    // MCP responses are capped at `DEFAULT_MCP_RESULT_BYTES` (64 KiB, ~16k
+    // tokens), while explicit `budget` arguments may raise the single-copy cap
+    // up to `MAX_RESULT_BYTES / 2 - ENVELOPE_RESERVE_BYTES` so both wire copies
+    // always stay inside the 8 MiB frame ceiling.
     // Decided before the budgeter takes ownership of `value`: trimming arrays
     // never removes `index_state`, so the verdict is the same either way.
     let is_error = value_has_error_index_state(&value);
     let wire_budget = MAX_RESULT_BYTES.saturating_sub(devmap_wire_budget::ENVELOPE_RESERVE_BYTES);
+    let max_single_copy =
+        (MAX_RESULT_BYTES / 2).saturating_sub(devmap_wire_budget::ENVELOPE_RESERVE_BYTES);
+    let payload_limit = explicit_budget_tokens
+        .map(|tokens| {
+            (tokens as usize)
+                .saturating_mul(devmap_query::BYTES_PER_TOKEN as usize)
+                .max(devmap_wire_budget::DEFAULT_MCP_RESULT_BYTES)
+                .min(max_single_copy)
+        })
+        .unwrap_or(devmap_wire_budget::DEFAULT_MCP_RESULT_BYTES);
     let budget_spec = tool_budget_spec(name);
-    let fitted =
-        match devmap_wire_budget::fit_for_tool(budget_spec.as_ref(), true, value, wire_budget) {
-            Ok(fitted) => fitted,
-            Err(refusal) => return tool_error(refusal),
-        };
+    let fitted = match devmap_wire_budget::fit_for_tool_with_limit(
+        budget_spec.as_ref(),
+        true,
+        value,
+        wire_budget,
+        payload_limit,
+    ) {
+        Ok(fitted) => fitted,
+        Err(refusal) => return tool_error(refusal),
+    };
     let structured = fitted.structured.unwrap_or(Value::Null);
     // Checked here, against the tool's own published `outputSchema`, because
     // declaring one makes conformance a MUST and a client is entitled to
@@ -9040,8 +9078,9 @@ mod cache_open_stat_and_poison_tests {
             store: Some("/tmp/repo/.devmap/devmap.sqlite".into()),
             resolved_from: "explicit",
         };
-        // 1. Medium payload (> 256 KiB, < 8 MiB): text mirror is capped,
-        //    structuredContent stays whole and passes schema validation.
+        // 1. Medium payload (> 64 KiB): unified default budget trims once so
+        //    `content[0].text` and `structuredContent` are identical, stay
+        //    under 64 KiB, and pass schema validation.
         let medium_items: Vec<Value> = (0..100)
             .map(|i| json!({"name": format!("sym_{i}"), "source_span": "a".repeat(4000)}))
             .collect();
@@ -9058,7 +9097,7 @@ mod cache_open_stat_and_poison_tests {
         });
         let medium_res = tool_success(
             "devmap_search",
-            medium,
+            medium.clone(),
             &attribution,
             &[],
             true,
@@ -9067,20 +9106,55 @@ mod cache_open_stat_and_poison_tests {
         assert_eq!(medium_res["isError"], json!(false), "{medium_res}");
         let text = medium_res["content"][0]["text"].as_str().unwrap();
         assert!(
-            text.len() <= devmap_wire_budget::TEXT_MIRROR_BYTES,
-            "text mirror was {} bytes",
-            text.len()
+            text.len() <= devmap_wire_budget::DEFAULT_MCP_RESULT_BYTES,
+            "default text payload was {} bytes (limit {})",
+            text.len(),
+            devmap_wire_budget::DEFAULT_MCP_RESULT_BYTES
+        );
+        let parsed_text: Value = serde_json::from_str(text).unwrap();
+        let medium_sc = &medium_res["structuredContent"];
+        assert_eq!(
+            &parsed_text, medium_sc,
+            "content[0].text and structuredContent must serialize the exact same fitted payload"
+        );
+        let medium_kept = medium_sc["items"].as_array().unwrap().len() as u64;
+        assert!(
+            medium_kept < 100,
+            "medium payload over 64 KiB must be trimmed"
+        );
+        assert_eq!(medium_sc["shown"].as_u64().unwrap(), medium_kept);
+        assert_eq!(medium_sc["hidden"].as_u64().unwrap(), 100 - medium_kept);
+        assert_eq!(medium_sc["truncated"], json!(true));
+        assert!(medium_sc[devmap_wire_budget::TRUNCATION_KEY].is_object());
+        assert!(
+            structured_content_violation("devmap_search", medium_sc).is_none(),
+            "trimmed medium structuredContent must pass outputSchema validation"
+        );
+
+        // 1b. Explicit larger budget raises the unified single-copy cap while
+        //     keeping `content[0].text` and `structuredContent` identical.
+        let explicit_res = super::tool_success_with_workspaces(
+            "devmap_search",
+            medium,
+            &attribution,
+            &[],
+            &[],
+            true,
+            super::ToolSet::All,
+            Some(50_000),
+        );
+        assert_eq!(explicit_res["isError"], json!(false), "{explicit_res}");
+        let explicit_text = explicit_res["content"][0]["text"].as_str().unwrap();
+        assert!(
+            explicit_text.len() > devmap_wire_budget::DEFAULT_MCP_RESULT_BYTES
+                && explicit_text.len() <= 50_000 * devmap_query::BYTES_PER_TOKEN as usize,
+            "explicit budget text was {} bytes",
+            explicit_text.len()
         );
         assert_eq!(
-            medium_res["structuredContent"]["items"]
-                .as_array()
-                .unwrap()
-                .len(),
-            100
+            serde_json::from_str::<Value>(explicit_text).unwrap(),
+            explicit_res["structuredContent"]
         );
-        assert!(medium_res["structuredContent"]
-            .get(devmap_wire_budget::TRUNCATION_KEY)
-            .is_none());
 
         // 2. Oversized payload (> 8 MiB) with cuttable array: trimmed to fit,
         //    shown + hidden == total, passes structured_content_violation, and
@@ -9225,6 +9299,196 @@ mod cache_open_stat_and_poison_tests {
             arch_alias_refusal.contains("`limit`"),
             "{arch_alias_refusal}"
         );
+    }
+
+    #[test]
+    fn seven_audit_and_impact_tools_declare_and_honor_budget_parameter() {
+        use crate::protocol::{
+            apply_optional_budget, validate_request, IpcRequest, PROTOCOL_VERSION,
+        };
+        use crate::repo_scope::RepositoryRef;
+
+        let attribution = RepositoryRef {
+            root: "/tmp/repo".into(),
+            store: Some("/tmp/repo/.devmap/devmap.sqlite".into()),
+            resolved_from: "explicit",
+        };
+        let specs = super::tool_specs();
+        let big_rows: Vec<Value> = (0..40)
+            .map(|i| json!({"id": i, "path": format!("src/mod_{i}.rs"), "detail": "x".repeat(200)}))
+            .collect();
+
+        let tools: [(&str, Value, Value); 7] = [
+            (
+                "devmap_arch_check",
+                json!({"budget": 500}),
+                json!({
+                    "index_state": "ready",
+                    "available": true,
+                    "granularity": "package",
+                    "min_confidence": 0.9,
+                    "subsystems_analyzed": 10,
+                    "cross_subsystem_edges_total": 40,
+                    "cross_subsystem_pairs": 12,
+                    "subsystem_cycles": big_rows,
+                    "subsystem_cycles_total": 40,
+                    "boundary_violations": [],
+                    "boundary_violations_total": 0,
+                    "budget_exceeded": false,
+                    "passed": false,
+                }),
+            ),
+            (
+                "devmap_suspects",
+                json!({"symptom": "foo", "since": "HEAD~1", "budget": 500}),
+                json!({
+                    "symptom": "foo",
+                    "resolved_targets": ["src/lib.rs::foo"],
+                    "suspects": big_rows,
+                    "cone_size": 40,
+                    "blamed_symbols": 40,
+                    "unavailable": [],
+                    "complete": true,
+                }),
+            ),
+            (
+                "devmap_blast",
+                json!({"since": "HEAD~1", "budget": 500}),
+                json!({
+                    "change": "HEAD~1..HEAD",
+                    "changed_files": [],
+                    "seeds": [],
+                    "unattributed": [],
+                    "impacted": big_rows,
+                    "files": [],
+                    "modules": [],
+                    "tests": [],
+                    "unavailable": [],
+                    "complete": true,
+                }),
+            ),
+            (
+                "devmap_api_impact",
+                json!({"route": "/api/users", "budget": 500}),
+                json!({
+                    "route": "/api/users",
+                    "found": true,
+                    "consumers": big_rows,
+                    "shape_mismatches": [],
+                    "risk": "high",
+                    "risk_reason": "multiple consumers",
+                    "scan": {"complete": true, "files_scanned": 10},
+                }),
+            ),
+            (
+                "devmap_diff_check",
+                json!({"since": "HEAD~1", "budget": 500}),
+                json!({
+                    "change": "HEAD~1..HEAD",
+                    "base_sha": "abc123",
+                    "head_sha": "def456",
+                    "complete": true,
+                    "findings": big_rows,
+                    "degraded": [],
+                }),
+            ),
+            (
+                "devmap_breaking_check",
+                json!({"base": "HEAD~1", "budget": 500}),
+                json!({
+                    "schema": "breaking_check.v1",
+                    "base_sha": "abc123",
+                    "head_sha": "def456",
+                    "verdict": "breaking",
+                    "findings": big_rows,
+                    "degraded": [],
+                    "cache_stats": {"hits": 0, "misses": 1},
+                }),
+            ),
+            (
+                "devmap_shape_check",
+                json!({"budget": 500}),
+                json!({
+                    "checks": [],
+                    "mismatch_count": 40,
+                    "mismatches": big_rows,
+                    "scan": {"complete": true, "files_scanned": 10},
+                }),
+            ),
+        ];
+
+        for (tool_name, args, sample_payload) in tools {
+            // 1. Declared in tools/list inputSchema.
+            let tool_spec = specs
+                .iter()
+                .find(|s| s["name"] == tool_name)
+                .unwrap_or_else(|| panic!("{tool_name} missing from tool_specs()"));
+            let budget_schema = &tool_spec["inputSchema"]["properties"]["budget"];
+            assert_eq!(
+                budget_schema["type"],
+                json!("integer"),
+                "{tool_name} must declare integer `budget` in inputSchema"
+            );
+            assert_eq!(budget_schema["minimum"], json!(1), "{tool_name}");
+            assert_eq!(
+                budget_schema["maximum"],
+                json!(devmap_query::params::MAX_TOKEN_BUDGET),
+                "{tool_name}"
+            );
+
+            // 2. Declared in TOOLS.narrowing_params.
+            let budget_spec = super::tool_budget_spec(tool_name)
+                .unwrap_or_else(|| panic!("missing ToolBudgetSpec for {tool_name}"));
+            assert!(
+                budget_spec.narrowing_params.contains(&"budget"),
+                "{tool_name} narrowing_params must include `budget`: {:?}",
+                budget_spec.narrowing_params
+            );
+
+            // 3. Deserializes and validates via to_ipc_command + validate_request.
+            let cmd = super::to_ipc_command(tool_name, Some(&args))
+                .unwrap_or_else(|e| panic!("{tool_name} failed to_ipc_command with budget: {e:?}"));
+            validate_request(&IpcRequest {
+                version: PROTOCOL_VERSION,
+                command: cmd,
+            })
+            .unwrap_or_else(|e| panic!("{tool_name} failed validate_request with budget: {e}"));
+
+            // 4. Budget=500 caps payload to ~2,000 bytes with result_truncation,
+            //    renders identical text and structuredContent, and passes outputSchema.
+            let budgeted = apply_optional_budget(tool_name, sample_payload, Some(500))
+                .unwrap_or_else(|e| panic!("{tool_name} apply_optional_budget failed: {e}"));
+            assert!(
+                devmap_wire_budget::compact_len(&budgeted) <= 2_000,
+                "{tool_name} budgeted payload exceeded 2000 bytes: {}",
+                devmap_wire_budget::compact_len(&budgeted)
+            );
+            assert!(
+                budgeted[devmap_wire_budget::TRUNCATION_KEY].is_object(),
+                "{tool_name} must include result_truncation when trimmed"
+            );
+            let res = super::tool_success_with_workspaces(
+                tool_name,
+                budgeted,
+                &attribution,
+                &[],
+                &[],
+                true,
+                super::ToolSet::All,
+                Some(500),
+            );
+            assert_eq!(
+                res["isError"],
+                json!(false),
+                "{tool_name} budgeted response must succeed and pass outputSchema: {res}"
+            );
+            let text = res["content"][0]["text"].as_str().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(text).unwrap(),
+                res["structuredContent"],
+                "{tool_name} text and structuredContent must match"
+            );
+        }
     }
 
     #[test]
