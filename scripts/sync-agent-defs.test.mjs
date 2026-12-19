@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { describe, it } from "node:test";
@@ -577,5 +577,36 @@ describe("Antigravity library", () => {
 
   it("reports no drift against this checkout", () => {
     assert.deepEqual(drift(repoRoot), []);
+  });
+
+  it("grants every devmap_* tool recommended in a .claude/agents/*.md body across all DevMap prefixes", () => {
+    const dir = path.join(repoRoot, CLAUDE_AGENTS_DIR);
+    const files = readdirSync(dir)
+      .filter((f) => f.endsWith(".md"))
+      .sort();
+    assert.ok(files.length >= 3, `expected at least 3 Claude agent defs, found ${files.length}`);
+
+    let checkedTools = 0;
+    for (const file of files) {
+      const rel = path.join(CLAUDE_AGENTS_DIR, file);
+      const def = parseAgentMarkdown(readFileSync(path.join(repoRoot, rel), "utf8"), rel);
+      const granted = new Set(def.tools);
+      const recommended = new Set();
+      for (const match of def.body.matchAll(/`(devmap_[a-z][a-z0-9_]*)`/g)) {
+        recommended.add(match[1]);
+      }
+      assert.ok(recommended.size > 0, `${rel}: expected at least one recommended devmap_* tool`);
+      for (const tool of recommended) {
+        checkedTools += 1;
+        for (const prefix of MCP_TOOL_PREFIXES.devmap) {
+          const fullId = `${prefix}${tool}`;
+          assert.ok(
+            granted.has(fullId),
+            `${rel} recommends \`${tool}\` in its body but omits \`${fullId}\` from its YAML tools allowlist`,
+          );
+        }
+      }
+    }
+    assert.ok(checkedTools >= 15, `expected at least 15 checked devmap_* grants, got ${checkedTools}`);
   });
 });

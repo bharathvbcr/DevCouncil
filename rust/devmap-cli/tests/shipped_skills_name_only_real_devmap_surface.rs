@@ -281,3 +281,90 @@ fn the_span_reader_sees_what_an_agent_sees() {
         code_spans("run `devmap status --json` then\n```sh\n$ devmap paths --json\n```\n`x`");
     assert_eq!(spans, ["devmap status --json", "devmap paths --json", "x"]);
 }
+
+/// (label, text) for every shipped agent definition across Claude, Codex,
+/// plugin, and Antigravity mirrors.
+fn agent_definitions() -> Vec<(String, String)> {
+    let root = repo_root();
+    let dirs = [
+        (".claude/agents", "md"),
+        (".codex/agents", "toml"),
+        (".devcouncil/claude-plugin/devcouncil/agents", "md"),
+        ("backend/go_orchestrator/devcouncil/agents/library", "md"),
+    ];
+    let mut out = Vec::new();
+    for (rel_dir, ext) in dirs {
+        let dir = root.join(rel_dir);
+        let mut count = 0usize;
+        for entry in std::fs::read_dir(&dir)
+            .unwrap_or_else(|e| panic!("read agent dir {}: {e}", dir.display()))
+        {
+            let path = entry.expect("entry").path();
+            if path.is_file() && path.extension().is_some_and(|e| e == ext) {
+                count += 1;
+                out.push((
+                    path.strip_prefix(&root).unwrap().display().to_string(),
+                    std::fs::read_to_string(&path).expect("read agent def"),
+                ));
+            }
+        }
+        assert!(
+            count >= 3,
+            "expected at least 3 agent definitions in {rel_dir}, found {count}"
+        );
+    }
+    out
+}
+
+/// Extracts every `devmap_<ident>` MCP tool name appearing in an agent
+/// definition — both in inline code spans (`devmap_access`) and in prefixed
+/// YAML `tools:` grants (`mcp__devmap__devmap_access`).
+fn extract_devmap_tool_names(text: &str) -> Vec<String> {
+    let bytes = text.as_bytes();
+    let needle = b"devmap_";
+    let mut tools = Vec::new();
+    let mut i = 0usize;
+    while i + needle.len() < bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let prev_is_ident = i > 0
+                && (bytes[i - 1].is_ascii_alphanumeric()
+                    || (bytes[i - 1] == b'_' && (i < 2 || bytes[i - 2] != b'_')));
+            let next = bytes[i + needle.len()];
+            if !prev_is_ident && next.is_ascii_lowercase() {
+                let mut end = i + needle.len();
+                while end < bytes.len()
+                    && (bytes[end].is_ascii_lowercase()
+                        || bytes[end].is_ascii_digit()
+                        || bytes[end] == b'_')
+                {
+                    end += 1;
+                }
+                tools.push(text[i..end].to_string());
+                i = end;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    tools
+}
+
+#[test]
+fn every_devmap_tool_in_agent_definitions_is_served() {
+    let mut seen = 0usize;
+    for (label, text) in agent_definitions() {
+        for tool in extract_devmap_tool_names(&text) {
+            seen += 1;
+            assert!(
+                devmap_serve::mcp::TOOL_NAMES.contains(&tool.as_str()),
+                "{label} names the DevMap MCP tool `{tool}`, which the server does not serve \
+                 (served: {:?})",
+                devmap_serve::mcp::TOOL_NAMES
+            );
+        }
+    }
+    assert!(
+        seen >= 20,
+        "expected agent definitions to name many devmap_* tools, found {seen}"
+    );
+}
