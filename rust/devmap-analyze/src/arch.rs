@@ -214,7 +214,8 @@ impl FromStr for SubsystemGranularity {
 /// Lower rank sits closer to external entry points (`ui`/`cli`/`api`); higher
 /// rank sits closer to storage, infrastructure, or tests.
 pub fn infer_layer(subsystem_id: &str, file_paths: &[&str]) -> (&'static str, i32) {
-    let lower_area = format!("/{}/", subsystem_id.replace('\\', "/").to_ascii_lowercase());
+    let normalized_sub = normalize_path(subsystem_id).to_ascii_lowercase();
+    let lower_area = format!("/{normalized_sub}/");
     let has_seg = |needle: &str| lower_area.contains(needle);
 
     if has_seg("/test/")
@@ -229,13 +230,53 @@ pub fn infer_layer(subsystem_id: &str, file_paths: &[&str]) -> (&'static str, i3
     {
         return ("tests", 6);
     }
-    if has_seg("/ui/")
+
+    // CI and repository automation prefixes take precedence over generic
+    // `/workflows/` (service) or `/src/` (core) substrings.
+    if normalized_sub == ".github"
+        || normalized_sub.starts_with(".github/")
+        || normalized_sub == ".gitlab"
+        || normalized_sub.starts_with(".gitlab/")
+        || normalized_sub == ".circleci"
+        || normalized_sub.starts_with(".circleci/")
+        || normalized_sub == ".buildkite"
+        || normalized_sub.starts_with(".buildkite/")
+    {
+        return ("infra", 5);
+    }
+
+    let has_frontend_ui_file = file_paths.iter().any(|p| is_frontend_ui_file(p));
+    let has_backend_prefix = normalized_sub == "backend"
+        || normalized_sub.starts_with("backend/")
+        || normalized_sub == "rust"
+        || normalized_sub.starts_with("rust/")
+        || normalized_sub == "crates"
+        || normalized_sub.starts_with("crates/")
+        || normalized_sub == "src-tauri"
+        || normalized_sub.starts_with("src-tauri/")
+        || normalized_sub == "go"
+        || normalized_sub.starts_with("go/")
+        || has_seg("/backend/")
+        || has_seg("/go_orchestrator/");
+    let all_backend_systems_files =
+        !file_paths.is_empty() && file_paths.iter().all(|p| is_backend_systems_file(p));
+    let is_backend = has_backend_prefix || all_backend_systems_files;
+
+    // Frontend UI files (`.svelte`, `.tsx`, `.jsx`, `.vue`), frontend roots
+    // (`src/lib/...`), and UI directories take precedence over generic `/src/`
+    // or `/lib/` substrings, while Go/Rust backend `components` folders do not
+    // map to `ui`.
+    let is_frontend_lib_root =
+        !is_backend && (normalized_sub == "src/lib" || normalized_sub.starts_with("src/lib/"));
+    if has_frontend_ui_file
+        || is_frontend_lib_root
+        || has_seg("/ui/")
         || has_seg("/web/")
         || has_seg("/frontend/")
-        || has_seg("/components/")
         || has_seg("/pages/")
         || has_seg("/views/")
         || has_seg("/app/")
+        || (!is_backend && has_seg("/components/"))
     {
         return ("ui", 0);
     }
@@ -300,6 +341,7 @@ pub fn infer_layer(subsystem_id: &str, file_paths: &[&str]) -> (&'static str, i3
         || has_seg("/src/")
         || has_seg("/pkg/")
         || has_seg("/internal/")
+        || (is_backend && has_seg("/components/"))
         || has_seg("/extract/")
         || has_seg("/resolve/")
         || has_seg("/analyze/")
@@ -310,6 +352,19 @@ pub fn infer_layer(subsystem_id: &str, file_paths: &[&str]) -> (&'static str, i3
         return ("core", 3);
     }
     ("other", 7)
+}
+
+fn is_frontend_ui_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".svelte")
+        || lower.ends_with(".tsx")
+        || lower.ends_with(".jsx")
+        || lower.ends_with(".vue")
+}
+
+fn is_backend_systems_file(path: &str) -> bool {
+    let lower = path.to_ascii_lowercase();
+    lower.ends_with(".go") || lower.ends_with(".rs")
 }
 
 /// Deterministic layer rank for a known layer name.
@@ -702,7 +757,11 @@ fn resolve_layer_for_subsystem<'a>(
     if let Some(layer) = context.subsystem_layers.get(subsystem) {
         return layer.as_str();
     }
-    let inferred = infer_layer(subsystem, &[]).0;
+    let inferred = if let Some(path) = file_path {
+        infer_layer(subsystem, &[path]).0
+    } else {
+        infer_layer(subsystem, &[]).0
+    };
     if inferred != "other" {
         return inferred;
     }
@@ -711,7 +770,7 @@ fn resolve_layer_for_subsystem<'a>(
         if let Some(layer) = context.subsystem_layers.get(&dir_sub) {
             return layer.as_str();
         }
-        return infer_layer(&dir_sub, &[]).0;
+        return infer_layer(&dir_sub, &[path]).0;
     }
     inferred
 }
@@ -749,7 +808,7 @@ pub fn resolve_subsystem_with_context(
                     return pkg_layer.to_string();
                 }
             }
-            infer_layer(&dir_sub, &[]).0.to_string()
+            infer_layer(&dir_sub, &[path]).0.to_string()
         }
     }
 }
@@ -1684,5 +1743,114 @@ action = "deny"
             capped.boundary_violations_total,
             uncapped.boundary_violations_total
         );
+    }
+
+    #[test]
+    fn infer_layer_handles_ci_workflows_frontend_files_and_backend_components() {
+        // .github/workflows must map to infra, not service
+        assert_eq!(
+            infer_layer(".github/workflows", &[".github/workflows/rust.yml"]),
+            ("infra", 5)
+        );
+        assert_eq!(infer_layer(".github/workflows", &[]), ("infra", 5));
+
+        // DevCouncil Go backend components folder must not map to ui
+        assert_eq!(
+            infer_layer(
+                "backend/go_orchestrator/devcouncil/components",
+                &[
+                    "backend/go_orchestrator/devcouncil/components/build.go",
+                    "backend/go_orchestrator/devcouncil/components/cli.go",
+                ]
+            ),
+            ("core", 3)
+        );
+        assert_eq!(
+            infer_layer("backend/go_orchestrator/devcouncil/components", &[]),
+            ("core", 3)
+        );
+
+        // Rust backend components folders must not map to ui
+        assert_eq!(
+            infer_layer(
+                "crates/engine/components",
+                &["crates/engine/components/mod.rs"]
+            ),
+            ("service", 3)
+        );
+        assert_eq!(
+            infer_layer(
+                "crates/runtime/components",
+                &["crates/runtime/components/mod.rs"]
+            ),
+            ("core", 3)
+        );
+
+        // Frontend UI files (.svelte, .tsx, .jsx, .vue) and frontend roots map to ui
+        assert_eq!(
+            infer_layer("src", &["src/App.svelte", "src/main.ts"]),
+            ("ui", 0)
+        );
+        assert_eq!(infer_layer("src", &["src/App.tsx"]), ("ui", 0));
+        assert_eq!(infer_layer("src", &["src/App.jsx"]), ("ui", 0));
+        assert_eq!(infer_layer("src", &["src/App.vue"]), ("ui", 0));
+        assert_eq!(
+            infer_layer("src/lib/stores", &["src/lib/stores/repoStore.ts"]),
+            ("ui", 0)
+        );
+        assert_eq!(
+            infer_layer("src/lib/tools", &["src/lib/tools/check.ts"]),
+            ("ui", 0)
+        );
+        assert_eq!(
+            infer_layer("src/lib/storage", &["src/lib/storage/cache.ts"]),
+            ("ui", 0)
+        );
+
+        // Rust/Go src/lib stays core, not ui
+        assert_eq!(infer_layer("src/lib", &["src/lib/mod.rs"]), ("core", 3));
+        assert_eq!(infer_layer("src", &["src/lib.rs"]), ("core", 3));
+
+        // GitPulse pattern: src/App.svelte and src/lib/stores importing
+        // src/lib/components and src/lib/ui must produce 0 default_layer_direction violations.
+        let gitpulse_edges = vec![
+            edge(
+                "src/App.svelte",
+                "src/lib/components/Sidebar.svelte",
+                EdgeKind::Imports,
+                1.0,
+            ),
+            edge(
+                "src/App.svelte",
+                "src/lib/ui/formatError.ts",
+                EdgeKind::Imports,
+                1.0,
+            ),
+            edge(
+                "src/lib/stores/repoStore.ts",
+                "src/lib/components/ToastContainer.svelte",
+                EdgeKind::Imports,
+                1.0,
+            ),
+            edge(
+                "src/lib/delivery/timeline.ts",
+                "src/lib/ui/previewList.ts",
+                EdgeKind::Imports,
+                1.0,
+            ),
+            edge(
+                "src/lib/tools/runner.ts",
+                "src/lib/ui/formatError.ts",
+                EdgeKind::Imports,
+                1.0,
+            ),
+        ];
+        let analysis = analyze_architecture(&gitpulse_edges, None, 0.9, 30);
+        assert_eq!(
+            analysis.boundary_violations_total, 0,
+            "GitPulse frontend imports should not trigger false layer violations: {:?}",
+            analysis.boundary_violations
+        );
+        assert!(analysis.passed());
     }
 }
