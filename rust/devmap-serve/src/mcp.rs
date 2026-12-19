@@ -1603,10 +1603,16 @@ pub fn tool_budget_spec(name: &str) -> Option<devmap_wire_budget::ToolBudgetSpec
     if let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) {
         return Some(tool.budget_spec());
     }
+    if name == EXP_CONTEXT_PACK_TOOL.0 {
+        return Some(EXP_CONTEXT_PACK_BUDGET_SPEC);
+    }
     if let Some(rest) = name.strip_prefix("waylode_codeintel_") {
         let canonical = format!("devmap_{rest}");
         if let Some(tool) = TOOLS.iter().find(|tool| tool.name == canonical) {
             return Some(tool.budget_spec());
+        }
+        if canonical == EXP_CONTEXT_PACK_TOOL.0 {
+            return Some(EXP_CONTEXT_PACK_BUDGET_SPEC);
         }
     }
     None
@@ -2062,6 +2068,20 @@ fn tool_manifest() -> &'static ToolManifest {
 }
 
 const EXP_CONTEXT_PACK_TOOL: (&str, &str) = ("devmap_context_pack", "context_pack");
+const EXP_CONTEXT_PACK_BUDGET_SPEC: devmap_wire_budget::ToolBudgetSpec =
+    devmap_wire_budget::ToolBudgetSpec {
+        name: EXP_CONTEXT_PACK_TOOL.0,
+        narrowing_params: &[
+            "budget",
+            "paths",
+            "languages",
+            "max_hops",
+            "max_nodes",
+            "focal_count",
+            "min_confidence",
+        ],
+        note: None,
+    };
 
 fn resolve_tool_cmd(name: &str, include_experimental: bool) -> Option<&'static str> {
     if let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) {
@@ -4949,7 +4969,7 @@ pub fn to_ipc_command_with_experimental(
         if let Err(reason) = fold_name_query_aliases(&mut object) {
             return Err(RpcError::tool_input(codes::INVALID_PARAMS, reason));
         }
-    } else if matches!(cmd, "ask" | "ask_evidence") {
+    } else if matches!(cmd, "ask" | "ask_evidence" | "context_pack") {
         if let Err(reason) = fold_one_alias(&mut object, "path", "paths")
             .and_then(|()| fold_one_alias(&mut object, "language", "languages"))
         {
@@ -9204,6 +9224,45 @@ mod cache_open_stat_and_poison_tests {
             arch_alias_refusal.contains("`limit`"),
             "{arch_alias_refusal}"
         );
+
+        let (_ctx_desc, ctx_schema) = super::describe("context_pack");
+        let ctx_props = ctx_schema["properties"]
+            .as_object()
+            .expect("context_pack schema missing properties");
+        for name in ["devmap_context_pack", "waylode_codeintel_context_pack"] {
+            let spec = super::tool_budget_spec(name)
+                .unwrap_or_else(|| panic!("missing ToolBudgetSpec for {name}"));
+            assert_eq!(spec.name, "devmap_context_pack");
+            assert!(
+                !spec.narrowing_params.is_empty(),
+                "{name} must declare at least one narrowing parameter"
+            );
+            for param in spec.narrowing_params {
+                assert!(
+                    ctx_props.contains_key(*param),
+                    "tool {name} cites narrowing param `{param}` not present in context_pack inputSchema properties: {:?}",
+                    ctx_props.keys().collect::<Vec<_>>()
+                );
+            }
+            let guidance = devmap_wire_budget::retry_guidance(Some(&spec));
+            assert!(
+                !guidance.contains("Ask for less"),
+                "tool {name} fell back to generic retry_guidance: {guidance}"
+            );
+        }
+
+        let ctx_alias_refusal =
+            super::oversized_result_refusal("waylode_codeintel_context_pack", &oversized_payload)
+                .expect("oversized context_pack alias refusal");
+        assert!(
+            ctx_alias_refusal.starts_with("waylode_codeintel_context_pack produced"),
+            "{ctx_alias_refusal}"
+        );
+        assert!(
+            ctx_alias_refusal.contains("`budget`"),
+            "{ctx_alias_refusal}"
+        );
+        assert!(ctx_alias_refusal.contains("`paths`"), "{ctx_alias_refusal}");
     }
 
     #[test]
@@ -10293,6 +10352,98 @@ pub fn entry() -> i32 {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn context_pack_folds_singular_aliases_and_rejects_non_string_aliases() {
+        let singular = super::to_ipc_command_with_experimental(
+            "devmap_context_pack",
+            Some(&json!({
+                "query": "how does lease work",
+                "path": "rust/devmap-serve",
+                "language": "rust"
+            })),
+            true,
+        )
+        .unwrap();
+        match singular {
+            crate::protocol::IpcCommand::ContextPack {
+                paths, languages, ..
+            } => {
+                assert_eq!(paths, vec!["rust/devmap-serve".to_string()]);
+                assert_eq!(languages, vec!["rust".to_string()]);
+            }
+            other => panic!("expected ContextPack, got {other:?}"),
+        }
+
+        let merged = super::to_ipc_command_with_experimental(
+            "devmap_context_pack",
+            Some(&json!({
+                "query": "how does lease work",
+                "path": "rust/devmap-serve",
+                "paths": ["rust/devmap-serve", "rust/devmap-query"],
+                "language": "go",
+                "languages": ["rust", "go"]
+            })),
+            true,
+        )
+        .unwrap();
+        match merged {
+            crate::protocol::IpcCommand::ContextPack {
+                paths, languages, ..
+            } => {
+                assert_eq!(
+                    paths,
+                    vec![
+                        "rust/devmap-serve".to_string(),
+                        "rust/devmap-query".to_string()
+                    ]
+                );
+                assert_eq!(languages, vec!["rust".to_string(), "go".to_string()]);
+            }
+            other => panic!("expected ContextPack, got {other:?}"),
+        }
+
+        let merged_new = super::to_ipc_command_with_experimental(
+            "devmap_context_pack",
+            Some(&json!({
+                "query": "how does lease work",
+                "path": "rust/devmap-cli",
+                "paths": ["rust/devmap-serve"],
+                "language": "python",
+                "languages": ["rust"]
+            })),
+            true,
+        )
+        .unwrap();
+        match merged_new {
+            crate::protocol::IpcCommand::ContextPack {
+                paths, languages, ..
+            } => {
+                assert_eq!(
+                    paths,
+                    vec![
+                        "rust/devmap-serve".to_string(),
+                        "rust/devmap-cli".to_string()
+                    ]
+                );
+                assert_eq!(languages, vec!["rust".to_string(), "python".to_string()]);
+            }
+            other => panic!("expected ContextPack, got {other:?}"),
+        }
+
+        for bad_args in [
+            json!({"query": "how does lease work", "path": 42}),
+            json!({"query": "how does lease work", "language": ["rust"]}),
+        ] {
+            let err = super::to_ipc_command_with_experimental(
+                "devmap_context_pack",
+                Some(&bad_args),
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, super::codes::INVALID_PARAMS, "{bad_args}");
+        }
     }
 
     #[tokio::test]
