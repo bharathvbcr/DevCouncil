@@ -35,8 +35,7 @@ func gitWrites(args []shellWord) argWrites {
 		}
 		return w
 	case "mv":
-		targets, opaque := copyWrites(rest, true)
-		return argWrites{targets: targets, opaque: opaque}
+		return copyWrites(rest, true)
 	case "clean":
 		p := parseOptArgs(rest, "e", "exclude")
 		if p.has("-n", "--dry-run") {
