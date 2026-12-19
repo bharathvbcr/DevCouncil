@@ -195,7 +195,12 @@ use super::*;
 /// a dispatch candidate only for test callers in its own package directory.
 /// Stored Go edges and unresolved classes are stale. (Neither pull request
 /// bumped; their merges take 33.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "33";
+/// 34: Unified TypeScript module export graph (`ts_export_graph`), multi-hop
+/// namespace path-walking, multi-step TypeScript fluent expression evaluator
+/// (`evaluate_ts_fluent_chain`), and callable `$constructor(...)` factory
+/// bindings (extraction v144), so stored JS/TS edges and unresolved classes
+/// are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "34";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -1671,10 +1676,11 @@ impl Resolver {
                             && ext.local_binding_at(call.span.start_byte, &recv).is_none()
                             && !self.rust_import_rung_declines(family, &ext.file_path, &recv, Site::of(call.span.start_byte)) {
                             {
+                                let recv_scope = read_scope(call.caller_symbol.as_deref(), &call.span);
                                 if let Some((target_f, imported)) = self.import_binding_for_site(
                                     family,
                                     &ext.file_path,
-                                    read_scope(call.caller_symbol.as_deref(), &call.span).as_deref(),
+                                    recv_scope.as_deref(),
                                     &recv,
                                     Site::of(call.span.start_byte),
                                 ) {
@@ -1776,6 +1782,25 @@ impl Resolver {
                                         resolution = Some(Arc::new(Resolution::Unresolved {
                                             reason: "the receiver is an imported value whose type is not known".to_string(),
                                         }));
+                                    }
+                                }
+                                if resolution.is_none() && family == LangFamily::JsTs && recv.contains('.') {
+                                    let root = Self::path_root(&recv);
+                                    if ext.local_binding_at(call.span.start_byte, root).is_none() {
+                                        if let Some((resolved_file, resolved_sym)) =
+                                            self.ts_export_graph_resolve_receiver_member(
+                                                &ext.file_path,
+                                                recv_scope.as_deref(),
+                                                &recv,
+                                                &method,
+                                            )
+                                        {
+                                            resolution = Some(Arc::new(Resolution::ImportScoped {
+                                                target_symbol: resolved_sym,
+                                                target_file: resolved_file,
+                                                imported_from: recv.clone(),
+                                            }));
+                                        }
                                     }
                                 }
                             }
