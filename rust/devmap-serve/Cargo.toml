@@ -47,3 +47,9 @@ devmap-store = { path = "../devmap-store", default-features = false, features = 
 # Already a workspace dependency built for devmap-store, so no new crate enters
 # the tree.
 rusqlite.workspace = true
+
+# Not `[lints] workspace = true`: cache_sync wipes a secret buffer with volatile writes, and the workspace's
+# `unsafe_code = "forbid"` would refuse that. Clippy is held at the workspace's
+# level.
+[lints.clippy]
+all = "warn"
