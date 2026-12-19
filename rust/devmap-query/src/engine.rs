@@ -44,11 +44,11 @@ use self::gaps::{
     file_edge_coverage_gap, qualify_response, query_file, rank_symbol_rows, ranking_coverage_gap,
     search_coverage_gap, CallBlindStarts, RadiusSide, MAX_CALL_BLIND_FILES_CHECKED,
 };
-pub(crate) use self::hits::search_hit_tokens;
 use self::hits::{
     cap_source_span, hit_from_stored, literal_site_tokens, resolve_skeleton_path,
-    scope_report_from_narrowing, skeleton_symbol_tokens, LITERAL_PAGE_CAP,
+    scope_report_from_narrowing, LITERAL_PAGE_CAP,
 };
+pub(crate) use self::hits::{search_hit_tokens, skeleton_symbol, skeleton_symbol_tokens};
 pub use self::hits::{EVIDENCE_TEST_BUDGET_SHARE, EVIDENCE_TEST_DEPTH};
 #[cfg(all(test, feature = "parse"))]
 use self::trace::shortest_path;
@@ -5477,7 +5477,6 @@ path, or `file::symbol` for both `from` and `to`"
             )
             .ok();
             let line_index = on_disk.as_deref().map(LineIndex::new);
-            let lines_from_bytes = line_index.is_none();
             // A secret file's declarations are its own text, so a skeleton of one
             // gives the spans and withholds the signatures.
             let withheld = devmap_extract::secret::is_secret_path(&path)
@@ -5486,39 +5485,7 @@ path, or `file::symbol` for both `from` and `to`"
             let mut items: Vec<SkeletonSymbol> = extraction
                 .symbols
                 .iter()
-                .map(|sym| {
-                    let (start_line, end_line) = match &line_index {
-                        Some(index) => byte_span_to_line_range_in(index, &sym.span),
-                        None => (
-                            (sym.span.start_byte as u32).saturating_add(1),
-                            (sym.span.end_byte as u32).saturating_add(1).max(1),
-                        ),
-                    };
-                    let (signature, signature_note) = match &sym.signature {
-                        _ if withheld.is_some() => (
-                            None,
-                            Some(format!(
-                                "withheld: {}",
-                                devmap_extract::secret::WITHHELD_SECRET_PATH
-                            )),
-                        ),
-                        Some(text) if !text.is_empty() => (Some(text.clone()), None),
-                        _ => (None, Some("not extracted".to_string())),
-                    };
-                    SkeletonSymbol {
-                        file_path: path.clone(),
-                        qualified_name: sym.qualified_name.clone(),
-                        kind: sym.kind.as_str().to_string(),
-                        start_line,
-                        end_line,
-                        start_byte: sym.span.start_byte,
-                        end_byte: sym.span.end_byte,
-                        lines_from_bytes,
-                        signature,
-                        signature_note,
-                        withheld: withheld.clone(),
-                    }
-                })
+                .map(|sym| skeleton_symbol(&path, sym, withheld.as_deref(), line_index.as_ref()))
                 .collect();
             // Stable order: declaration order in the file (by start byte), then name.
             items.sort_by(|a, b| {
@@ -5548,6 +5515,63 @@ path, or `file::symbol` for both `from` and `to`"
                 resolution: ResolutionAvailability::Available,
                 recovery: None,
             })
+        })
+    }
+
+    /// Whole-repository token-budgeted PageRank symbol map.
+    ///
+    /// Ranks symbols across the repository via [`crate::ask::personalized_pagerank`]
+    /// (optionally boosted by `query.focus_paths`) and formats signatures using
+    /// [`Self::skeleton`]-style metadata strictly fitted to `query.budget`.
+    pub fn repo_map(
+        &self,
+        query: &crate::repo_map::RepoMapQuery,
+    ) -> anyhow::Result<crate::repo_map::RepoMapReport> {
+        self.exit(|| {
+            self.cancel.check()?;
+            let source_root = self.latest_repo_root()?;
+            let freshness = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
+                stacked.delta_source_freshness()
+            } else {
+                SourceFreshness::from_store(self.store.query_source_freshness())
+            };
+            let budget = query.budget.min(MAX_TOKEN_BUDGET);
+            let unbuilt = || {
+                crate::repo_map::RepoMapReport::unbuilt(
+                    budget,
+                    freshness.clone(),
+                    self.index_recovery_action(),
+                )
+            };
+            if self.require_built_generation()?.is_none() {
+                return Ok(unbuilt());
+            }
+            let Some((_, scope_root, files)) = self.latest_scope_inputs()? else {
+                return Ok(unbuilt());
+            };
+            // Focus prefixes and the language filter are validated by the one
+            // scope owner: a prefix or language the index lacks is refused,
+            // never answered as an empty (or unboosted) map.
+            let focus = match crate::scope::SymbolScope::new(&query.focus_paths, &[])? {
+                Some(scope) => scope.resolve(&files, scope_root.as_deref())?.report.paths,
+                None => Vec::new(),
+            };
+            let language_scope = match crate::scope::SymbolScope::new(&[], &query.languages)? {
+                Some(scope) => Some(scope.resolve(&files, scope_root.as_deref())?),
+                None => None,
+            };
+            let extractions = latest_extractions_cancellable(self.store, &self.cancel)?;
+            let edges = self.generation_edges()?;
+            crate::repo_map::build_repo_map(
+                &extractions,
+                edges.as_deref(),
+                source_root.as_deref(),
+                query,
+                focus,
+                language_scope.as_ref(),
+                freshness,
+                &self.cancel,
+            )
         })
     }
 
@@ -8019,7 +8043,7 @@ fn stored_edge_to_resolved(edge: StoredEdge) -> anyhow::Result<ResolvedEdge> {
 /// true (`Partial` with named nonzero-width error regions, `Failed`,
 /// `Fallback`, or `Skipped`) or `decl_gaps` is non-empty, and `None`
 /// otherwise so cleanly parsed files omit `walk_incomplete` from JSON.
-fn skeleton_walk_incomplete(extraction: &Extraction) -> Option<String> {
+pub(crate) fn skeleton_walk_incomplete(extraction: &Extraction) -> Option<String> {
     let parse_reason = if extraction.parse_outcome.may_have_lost_declarations() {
         match &extraction.parse_outcome {
             ParseOutcome::Clean => None,
