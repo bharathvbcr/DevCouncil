@@ -278,7 +278,16 @@ pub(crate) fn refresh_devmap_skills_with_plugin_status(
         });
     }
 
-    apply_rendered_skills(&root, &receipt, &rendered, dry_run, check, matched, notes)
+    apply_rendered_skills(
+        &root,
+        &receipt,
+        &rendered,
+        dry_run,
+        check,
+        matched,
+        notes,
+        LOCK_TIMEOUT,
+    )
 }
 
 /// Install the five embedded DevMap skills under each destination.
@@ -358,6 +367,26 @@ pub fn install_skills(
     dry_run: bool,
     check: bool,
 ) -> anyhow::Result<SkillInstallReport> {
+    install_skills_waiting(
+        project_root,
+        destinations,
+        skills,
+        dry_run,
+        check,
+        LOCK_TIMEOUT,
+    )
+}
+
+/// [`install_skills`] that waits at most `lock_timeout` for another installer's
+/// `.devcouncil-skills.lock` before refusing as busy.
+fn install_skills_waiting(
+    project_root: &Path,
+    destinations: &[&str],
+    skills: &[Skill],
+    dry_run: bool,
+    check: bool,
+    lock_timeout: Duration,
+) -> anyhow::Result<SkillInstallReport> {
     let root = project_root
         .canonicalize()
         .with_context(|| format!("skill destination root {}", project_root.display()))?;
@@ -408,9 +437,11 @@ pub fn install_skills(
         check,
         matched,
         Vec::new(),
+        lock_timeout,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn apply_rendered_skills(
     root: &Path,
     receipt: &Path,
@@ -419,6 +450,7 @@ fn apply_rendered_skills(
     check: bool,
     matched: usize,
     notes: Vec<String>,
+    lock_timeout: Duration,
 ) -> anyhow::Result<SkillInstallReport> {
     let (plan, _hashes) = scaffold_plan(root, rendered, receipt, dry_run || check)?;
     let differing: Vec<PathBuf> = plan.iter().map(|p| p.target.clone()).collect();
@@ -435,7 +467,7 @@ fn apply_rendered_skills(
     }
 
     let lock = root.join(LOCK_REL);
-    acquire_lock(&lock)?;
+    acquire_lock(&lock, lock_timeout)?;
     let result = (|| -> anyhow::Result<SkillInstallReport> {
         let (plan, hashes) = scaffold_plan(root, rendered, receipt, false)?;
         let mut written = Vec::with_capacity(plan.len());
@@ -567,7 +599,7 @@ pub fn retire_plugin_skills(
     }
 
     let lock = root.join(LOCK_REL);
-    acquire_lock(&lock)?;
+    acquire_lock(&lock, LOCK_TIMEOUT)?;
     let result = (|| -> anyhow::Result<SkillRetireReport> {
         let mut hashes = read_receipt_hashes(&root, &receipt)?;
         let mut retired = Vec::with_capacity(planned.len());
@@ -778,8 +810,8 @@ fn lock_is_contended(err: &std::io::Error, windows: bool) -> bool {
     }
 }
 
-fn acquire_lock(lock: &Path) -> anyhow::Result<()> {
-    let deadline = Instant::now() + LOCK_TIMEOUT;
+fn acquire_lock(lock: &Path, timeout: Duration) -> anyhow::Result<()> {
+    let deadline = Instant::now() + timeout;
     loop {
         match fs::create_dir(lock) {
             Ok(()) => return Ok(()),
@@ -1180,6 +1212,13 @@ mod tests {
 
     #[test]
     fn concurrent_installs_converge_without_partial_files() {
+        // The 36 installs queue on one lock, and the 5 s LOCK_TIMEOUT is a
+        // per-caller wall-clock bound: on a loaded host the queue ahead of the
+        // last callers takes longer than that, and they refuse as busy (the
+        // behaviour `lock_timeout_when_busy` covers). This test is about what
+        // the installs leave behind, so each waits as long as the queue takes,
+        // bounded only so a lock that is never released fails the test.
+        let queue_wait = Duration::from_secs(120);
         let root = scratch("concurrent");
         let chosen: Vec<Skill> = (0..20u8)
             .map(|i| example(&format!("example-{}", (b'a' + i) as char), "Original"))
@@ -1188,7 +1227,7 @@ mod tests {
             let workers: Vec<_> = (0..36)
                 .map(|_| {
                     scope.spawn(|| {
-                        install_skills(&root, HOSTS, &chosen, false, false)
+                        install_skills_waiting(&root, HOSTS, &chosen, false, false, queue_wait)
                             .unwrap()
                             .written
                             .len()
