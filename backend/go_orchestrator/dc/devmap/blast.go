@@ -94,6 +94,10 @@ type BlastUnattributed struct {
 	Status string
 	// From is set only for file_renamed: the pre-image path before the rename.
 	From string
+	// NonSymbolKind is set only for outside_every_symbol when the range consists
+	// strictly of benign whitespace, comments, or non-re-export imports
+	// ("whitespace", "comment", or "import"). Unknown kinds are kept, not rejected.
+	NonSymbolKind string
 }
 
 // BlastUnavailable is one declared limit on the answer.
@@ -152,6 +156,7 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 				NearestSymbol string `json:"nearest_symbol"`
 				Status        string `json:"status"`
 				From          string `json:"from"`
+				NonSymbolKind string `json:"non_symbol_kind"`
 			} `json:"reason"`
 		} `json:"unattributed"`
 		Unavailable *[]json.RawMessage `json:"unavailable"`
@@ -247,6 +252,7 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 			NearestSymbol: u.Reason.NearestSymbol,
 			Status:        u.Reason.Status,
 			From:          u.Reason.From,
+			NonSymbolKind: u.Reason.NonSymbolKind,
 		})
 	}
 	for i, entry := range *w.Unavailable {

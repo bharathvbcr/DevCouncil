@@ -59,6 +59,27 @@ func TestBlastDecodesEveryFieldADecisionRestsOn(t *testing.T) {
 	}
 }
 
+func TestBlastDecodesNonSymbolKind(t *testing.T) {
+	doc := blastDoc("[]", `[
+		{"end_line": 3, "path": "rust/dc-grep/src/lib.rs", "start_line": 1, "reason": {"kind": "outside_every_symbol", "non_symbol_kind": "whitespace"}},
+		{"end_line": 6, "path": "rust/dc-grep/src/lib.rs", "start_line": 4, "reason": {"kind": "outside_every_symbol", "non_symbol_kind": "comment"}},
+		{"end_line": 9, "path": "rust/dc-grep/src/lib.rs", "start_line": 7, "reason": {"kind": "outside_every_symbol", "non_symbol_kind": "import"}}
+	]`)
+	b, err := DecodeBlast([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"whitespace", "comment", "import"}
+	if len(b.Unattributed) != len(want) {
+		t.Fatalf("len(unattributed) = %d, want %d", len(b.Unattributed), len(want))
+	}
+	for i, w := range want {
+		if b.Unattributed[i].NonSymbolKind != w {
+			t.Errorf("unattributed[%d].NonSymbolKind = %q, want %q", i, b.Unattributed[i].NonSymbolKind, w)
+		}
+	}
+}
+
 // Go fills an absent field with its zero value and says nothing, so a blast
 // with no `unavailable` key would decode to "nothing is missing". Every key a
 // decision rests on is required, and null is absent.
