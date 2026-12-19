@@ -145,6 +145,7 @@ func DecodeSlicePR(raw []byte) (*SlicePRResult, error) {
 			Reason *struct {
 				Kind          string `json:"kind"`
 				NearestSymbol string `json:"nearest_symbol"`
+				NonSymbolKind string `json:"non_symbol_kind"`
 			} `json:"reason"`
 		} `json:"unattributed"`
 		Unavailable *[]json.RawMessage `json:"unavailable"`
@@ -255,6 +256,7 @@ func DecodeSlicePR(raw []byte) (*SlicePRResult, error) {
 			Path:          u.Path,
 			Reason:        u.Reason.Kind,
 			NearestSymbol: u.Reason.NearestSymbol,
+			NonSymbolKind: u.Reason.NonSymbolKind,
 		})
 	}
 	for i, entry := range *w.Unavailable {
