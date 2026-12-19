@@ -250,7 +250,7 @@ func runDiffRigorGates(ctx context.Context, in Input, taskID string, planned []s
 
 	waivers, waiversErr, signers, signersErr := resolveStubWaiverContext(in)
 	out := rigorOutcome{
-		gaps:             gapsFromFindingsWithWaivers(taskID, result.Findings, in.GateMode, waivers, waiversErr, signers, signersErr),
+		gaps:             gapsFromFindingsWithWaivers(taskID, result.Findings, waivers, waiversErr, signers, signersErr),
 		applied:          result.GatesRun(),
 		coverageMeasured: result.Coverage().Measured,
 		orphans:          unseenOrphanPaths(in.ChangedFiles, result.Orphans),
@@ -579,19 +579,17 @@ func resolveStubWaiverContext(in Input) (dc.StubWaiverSet, error, dc.ReviewSigne
 // the verifier's to make — it is the thing that knows a credential is worse
 // than a TODO comment — so it is carried across rather than re-decided here.
 func gapsFromFindings(taskID string, findings []dcverify.Finding) []Gap {
-	return gapsFromFindingsWithWaivers(taskID, findings, "advisory", dc.StubWaiverSet{}, nil, dc.ReviewSigners{}, nil)
+	return gapsFromFindingsWithWaivers(taskID, findings, dc.StubWaiverSet{}, nil, dc.ReviewSigners{}, nil)
 }
 
 func gapsFromFindingsWithWaivers(
 	taskID string,
 	findings []dcverify.Finding,
-	gateMode string,
 	waivers dc.StubWaiverSet,
 	waiversErr error,
 	signers dc.ReviewSigners,
 	signersErr error,
 ) []Gap {
-	enforcing := modeEnforces(gateMode)
 	gaps := make([]Gap, 0, len(findings))
 	for _, f := range findings {
 		gapType := dc.GapTypeForRigorGate(f.Gate)
@@ -617,25 +615,20 @@ func gapsFromFindingsWithWaivers(
 			}
 		case dcverify.GateStubAllowed:
 			// A stub an `allow-stub: <reason>` marker declared intentional.
-			// In enforce mode, self-authored inline comments cannot waive a
-			// stub without an out-of-band signed waiver from ReviewSigners.
-			if enforcing {
-				authorized := waiversErr == nil && signersErr == nil &&
-					waivers.Authorizes(taskID, f.Path, f.Message, signers)
-				if authorized {
-					severity = "low"
-					blocking = false
-					fix = "Review the declared stub and its signed waiver; replace it before the work is called done."
-				} else {
-					severity = "high"
-					blocking = true
-					fix = "Remove the stub or add an out-of-band signed stub waiver in " +
-						dc.StubWaiversRel + " signed by a trusted key in " + dc.ReviewSignersRel + "."
-				}
-			} else {
+			// Self-authored inline comments cannot waive a stub in any
+			// verification mode without an out-of-band signed waiver from
+			// ReviewSigners.
+			authorized := waiversErr == nil && signersErr == nil &&
+				waivers.Authorizes(taskID, f.Path, f.Message, signers)
+			if authorized {
 				severity = "low"
 				blocking = false
-				fix = "Review the declared stub and its reason; replace it before the work is called done."
+				fix = "Review the declared stub and its signed waiver; replace it before the work is called done."
+			} else {
+				severity = "high"
+				blocking = true
+				fix = "Remove the stub or add an out-of-band signed stub waiver in " +
+					dc.StubWaiversRel + " signed by a trusted key in " + dc.ReviewSignersRel + "."
 			}
 		case dcverify.GateAssertFreeTest, dcverify.GateSkippedTest:
 			severity = "medium"

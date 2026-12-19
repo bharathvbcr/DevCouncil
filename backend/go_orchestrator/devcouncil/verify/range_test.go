@@ -242,7 +242,7 @@ func TestRunRangePassAndAllowStubCounting(t *testing.T) {
 	if enforced.StubAllowedCount != 1 || len(enforced.StubAllowed) != 1 {
 		t.Fatalf("StubAllowedCount=%d len=%d, want 1", enforced.StubAllowedCount, len(enforced.StubAllowed))
 	}
-	// In advisory mode, inline allow-stub remains non-blocking and counted.
+	// In advisory mode, an inline allow-stub without a signed out-of-band waiver also blocks and is counted.
 	advisory := RunRange(context.Background(), RangeInput{
 		GateMode: "advisory",
 		BaseSHA:  strings.Repeat("a", 40),
@@ -253,8 +253,8 @@ func TestRunRangePassAndAllowStubCounting(t *testing.T) {
 		},
 		Rigor: fakeDCVerify(t, reply),
 	})
-	if advisory.Status != "verified" || !advisory.Passed {
-		t.Fatalf("advisory: status=%q passed=%t degraded=%+v", advisory.Status, advisory.Passed, advisory.Degraded)
+	if advisory.Status != "blocked" || advisory.Passed {
+		t.Fatalf("advisory without signed waiver: status=%q passed=%t, want blocked", advisory.Status, advisory.Passed)
 	}
 	if advisory.StubAllowedCount != 1 || len(advisory.StubAllowed) != 1 {
 		t.Fatalf("StubAllowedCount=%d len=%d, want 1", advisory.StubAllowedCount, len(advisory.StubAllowed))
