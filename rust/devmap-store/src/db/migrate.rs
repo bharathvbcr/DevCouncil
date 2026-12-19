@@ -15,9 +15,9 @@ use crate::schema::{
     MIGRATION_V36_TO_V37_TABLE, MIGRATION_V37_TO_V38, MIGRATION_V38_TO_V39, MIGRATION_V39_TO_V40,
     MIGRATION_V39_TO_V40_BYTES_COLUMN, MIGRATION_V3_TO_V4, MIGRATION_V40_TO_V41,
     MIGRATION_V41_TO_V42, MIGRATION_V42_TO_V43, MIGRATION_V43_TO_V44, MIGRATION_V44_TO_V45,
-    MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7,
-    MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION,
-    READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
+    MIGRATION_V45_TO_V46, MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6,
+    MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10,
+    MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -571,6 +571,112 @@ impl Store {
         conn.execute_batch(MIGRATION_V44_TO_V45)?;
         Self::backfill_ask_fts(conn)?;
         Self::backfill_ask_body_fts(conn)?;
+        Ok(())
+    }
+
+    /// The v46 rung: create `generation_scoped_attribution_snapshots`
+    /// ([`MIGRATION_V45_TO_V46`]), compact any existing per-bucket rows in
+    /// `generation_scoped_attribution_buckets` into compressed per-generation
+    /// snapshots, and strip duplicate `$.dead_symbols` from existing
+    /// `generations.analysis_json` rows (keeping valid JSON `TEXT` with
+    /// `"dead_symbols": []` and `"dead_symbols_external": true`).
+    fn migrate_to_v46(conn: &Connection) -> Result<()> {
+        conn.execute_batch(MIGRATION_V45_TO_V46)?;
+
+        if Self::relation_is_table(conn, "generation_scoped_attribution_buckets")? {
+            let gen_ids: Vec<i64> = {
+                let mut stmt = conn.prepare(
+                    "SELECT DISTINCT generation_id
+                       FROM generation_scoped_attribution_buckets
+                      ORDER BY generation_id ASC",
+                )?;
+                let rows = stmt.query_map([], |row| row.get::<_, i64>(0))?;
+                rows.collect::<Result<Vec<_>>>()?
+            };
+
+            if !gen_ids.is_empty() {
+                let mut select_buckets = conn.prepare(
+                    "SELECT scope_kind, scope_id, callee_name, sites_json, overflow_count
+                       FROM generation_scoped_attribution_buckets
+                      WHERE generation_id = ?1",
+                )?;
+                let mut insert_snapshot = conn.prepare(
+                    "INSERT OR REPLACE INTO generation_scoped_attribution_snapshots
+                     (generation_id, payload)
+                     VALUES (?1, ?2)",
+                )?;
+                let mut delete_buckets = conn.prepare(
+                    "DELETE FROM generation_scoped_attribution_buckets
+                      WHERE generation_id = ?1",
+                )?;
+
+                for gen_id_i64 in gen_ids {
+                    let Ok(gen_id) = u32::try_from(gen_id_i64) else {
+                        continue;
+                    };
+                    let mut buckets = std::collections::BTreeMap::new();
+                    let mut rows = select_buckets.query(params![gen_id_i64])?;
+                    while let Some(row) = rows.next()? {
+                        let kind_str: String = row.get(0)?;
+                        let Some(scope_kind) =
+                            crate::scoped_attribution::AttributionScopeKind::parse(&kind_str)
+                        else {
+                            continue;
+                        };
+                        let scope_id: String = row.get(1)?;
+                        let callee_name: String = row.get(2)?;
+                        let sites_json: String = row.get(3)?;
+                        let overflow_count: i64 = row.get(4)?;
+                        let sites: Vec<crate::scoped_attribution::ScopedAttributionSite> =
+                            serde_json::from_str(&sites_json).map_err(|err| {
+                                refusal(format!(
+                                    "could not parse legacy scoped attribution bucket sites during v46 migration: {err}"
+                                ))
+                            })?;
+                        buckets.insert(
+                            crate::scoped_attribution::ScopedBucketKey {
+                                scope_kind,
+                                scope_id,
+                                callee_name,
+                            },
+                            crate::scoped_attribution::ScopedAttributionBucket {
+                                sites,
+                                overflow_count: u32::try_from(overflow_count.max(0))
+                                    .unwrap_or(u32::MAX),
+                            },
+                        );
+                    }
+                    drop(rows);
+                    if !buckets.is_empty() {
+                        let payload =
+                            crate::scoped_attribution::encode_scoped_attribution_snapshot(
+                                gen_id, &buckets,
+                            )
+                            .map_err(refusal)?;
+                        insert_snapshot.execute(params![gen_id_i64, payload])?;
+                    }
+                    delete_buckets.execute(params![gen_id_i64])?;
+                }
+            }
+        }
+
+        // Strip duplicate `dead_symbols` from existing valid JSON object rows
+        // in `generations.analysis_json` while keeping valid JSON TEXT with
+        // `"dead_symbols": []` and `"dead_symbols_external": true` so v30..v45
+        // readers continue to deserialize `AnalysisSummary` and run SQLite JSON
+        // functions cleanly.
+        conn.execute(
+            "UPDATE generations
+                SET analysis_json = json_set(
+                    analysis_json,
+                    '$.dead_symbols', json('[]'),
+                    '$.dead_symbols_external', json('true')
+                )
+              WHERE json_valid(analysis_json) = 1
+                AND json_type(analysis_json) = 'object'",
+            [],
+        )?;
+
         Ok(())
     }
 
@@ -1290,6 +1396,7 @@ impl Store {
             Self::migrate_to_v43(tx)?;
             Self::migrate_to_v44(tx)?;
             Self::migrate_to_v45(tx)?;
+            Self::migrate_to_v46(tx)?;
             // That rung drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1792,6 +1899,11 @@ impl Store {
             Self::migrate_to_v45(conn)?;
             conn.execute("PRAGMA user_version = 45", [])?;
             version = 45;
+        }
+        if version == 45 {
+            Self::migrate_to_v46(conn)?;
+            conn.execute("PRAGMA user_version = 46", [])?;
+            version = 46;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

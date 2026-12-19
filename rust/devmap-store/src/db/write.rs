@@ -93,15 +93,224 @@ const LITERAL_INSERT_SQL: &str = "INSERT OR IGNORE INTO payload_literals
 #[cfg(feature = "parse")]
 const PAYLOAD_WINDOW_PER_THREAD: usize = 2;
 
-/// What `generations.analysis_json` holds: the analysis summary, flattened, and
-/// the epoch of the resolver that produced the generation's edges. See
-/// `Store::latest_generation_resolver_stamp` for the reader.
+/// What `generations.analysis_json` holds: the analysis summary with an empty
+/// `dead_symbols` list (since dead rows are normalized in
+/// `generation_dead_symbols` and rehydrated by [`Store::latest_analysis`]),
+/// stamped with the resolver epoch and `"dead_symbols_external": true`.
+///
+/// Serializes straight from the borrowed [`AnalysisSummary`] via a thin
+/// `SerializeStruct` interceptor so `analysis.dead_symbols` is never cloned or
+/// JSON-encoded while every other field of `AnalysisSummary` is forwarded
+/// verbatim.
 #[cfg(feature = "parse")]
-#[derive(serde::Serialize)]
 struct StampedAnalysis<'a> {
-    #[serde(flatten)]
     summary: &'a AnalysisSummary,
     resolver_epoch: &'static str,
+}
+
+#[cfg(feature = "parse")]
+impl serde::Serialize for StampedAnalysis<'_> {
+    fn serialize<S>(&self, serializer: S) -> std::result::Result<S::Ok, S::Error>
+    where
+        S: serde::Serializer,
+    {
+        struct StripDeadSymbolsSerializer<S> {
+            inner: S,
+            resolver_epoch: &'static str,
+        }
+
+        struct StripDeadSymbolsStruct<SS> {
+            inner: SS,
+            resolver_epoch: &'static str,
+        }
+
+        impl<SS: serde::ser::SerializeStruct> serde::ser::SerializeStruct for StripDeadSymbolsStruct<SS> {
+            type Ok = SS::Ok;
+            type Error = SS::Error;
+
+            fn serialize_field<T: ?Sized + serde::Serialize>(
+                &mut self,
+                key: &'static str,
+                value: &T,
+            ) -> std::result::Result<(), Self::Error> {
+                if key == "dead_symbols" {
+                    let empty: &[()] = &[];
+                    self.inner.serialize_field(key, empty)
+                } else {
+                    self.inner.serialize_field(key, value)
+                }
+            }
+
+            fn end(mut self) -> std::result::Result<Self::Ok, Self::Error> {
+                self.inner
+                    .serialize_field("resolver_epoch", self.resolver_epoch)?;
+                self.inner.serialize_field("dead_symbols_external", &true)?;
+                self.inner.end()
+            }
+        }
+
+        impl<S: serde::Serializer> serde::Serializer for StripDeadSymbolsSerializer<S> {
+            type Ok = S::Ok;
+            type Error = S::Error;
+            type SerializeSeq = S::SerializeSeq;
+            type SerializeTuple = S::SerializeTuple;
+            type SerializeTupleStruct = S::SerializeTupleStruct;
+            type SerializeTupleVariant = S::SerializeTupleVariant;
+            type SerializeMap = S::SerializeMap;
+            type SerializeStruct = StripDeadSymbolsStruct<S::SerializeStruct>;
+            type SerializeStructVariant = S::SerializeStructVariant;
+
+            fn serialize_bool(self, v: bool) -> std::result::Result<Self::Ok, Self::Error> {
+                self.inner.serialize_bool(v)
+            }
+            fn serialize_i8(self, v: i8) -> std::result::Result<Self::Ok, Self::Error> {
+                self.inner.serialize_i8(v)
+            }
+            fn serialize_i16(self, v: i16) -> std::result::Result<Self::Ok, Self::Error> {
+                self.inner.serialize_i16(v)
+            }
+            fn serialize_i32(self, v: i32) -> std::result::Result<Self::Ok, Self::Error> {
+                self.inner.serialize_i32(v)
+            }
+            fn serialize_i64(self, v: i64) -> std::result::Result<Self::Ok, Self::Error> {
+                self.inner.serialize_i64(v)
+            }
+            fn serialize_u8(self, v: u8) -> std::result::Result<Self::Ok, Self::Error> {
+                self.inner.serialize_u8(v)
+            }
+            fn serialize_u16(self, v: u16) -> std::result::Result<Self::Ok, Self::Error> {
+                self.inner.serialize_u16(v)
+            }
+            fn serialize_u32(self, v: u32) -> std::result::Result<Self::Ok, Self::Error> {
+                self.inner.serialize_u32(v)
+            }
+            fn serialize_u64(self, v: u64) -> std::result::Result<Self::Ok, Self::Error> {
+                self.inner.serialize_u64(v)
+            }
+            fn serialize_f32(self, v: f32) -> std::result::Result<Self::Ok, Self::Error> {
+                self.inner.serialize_f32(v)
+            }
+            fn serialize_f64(self, v: f64) -> std::result::Result<Self::Ok, Self::Error> {
+                self.inner.serialize_f64(v)
+            }
+            fn serialize_char(self, v: char) -> std::result::Result<Self::Ok, Self::Error> {
+                self.inner.serialize_char(v)
+            }
+            fn serialize_str(self, v: &str) -> std::result::Result<Self::Ok, Self::Error> {
+                self.inner.serialize_str(v)
+            }
+            fn serialize_bytes(self, v: &[u8]) -> std::result::Result<Self::Ok, Self::Error> {
+                self.inner.serialize_bytes(v)
+            }
+            fn serialize_none(self) -> std::result::Result<Self::Ok, Self::Error> {
+                self.inner.serialize_none()
+            }
+            fn serialize_some<T: ?Sized + serde::Serialize>(
+                self,
+                value: &T,
+            ) -> std::result::Result<Self::Ok, Self::Error> {
+                self.inner.serialize_some(value)
+            }
+            fn serialize_unit(self) -> std::result::Result<Self::Ok, Self::Error> {
+                self.inner.serialize_unit()
+            }
+            fn serialize_unit_struct(
+                self,
+                name: &'static str,
+            ) -> std::result::Result<Self::Ok, Self::Error> {
+                self.inner.serialize_unit_struct(name)
+            }
+            fn serialize_unit_variant(
+                self,
+                name: &'static str,
+                variant_index: u32,
+                variant: &'static str,
+            ) -> std::result::Result<Self::Ok, Self::Error> {
+                self.inner
+                    .serialize_unit_variant(name, variant_index, variant)
+            }
+            fn serialize_newtype_struct<T: ?Sized + serde::Serialize>(
+                self,
+                name: &'static str,
+                value: &T,
+            ) -> std::result::Result<Self::Ok, Self::Error> {
+                self.inner.serialize_newtype_struct(name, value)
+            }
+            fn serialize_newtype_variant<T: ?Sized + serde::Serialize>(
+                self,
+                name: &'static str,
+                variant_index: u32,
+                variant: &'static str,
+                value: &T,
+            ) -> std::result::Result<Self::Ok, Self::Error> {
+                self.inner
+                    .serialize_newtype_variant(name, variant_index, variant, value)
+            }
+            fn serialize_seq(
+                self,
+                len: Option<usize>,
+            ) -> std::result::Result<Self::SerializeSeq, Self::Error> {
+                self.inner.serialize_seq(len)
+            }
+            fn serialize_tuple(
+                self,
+                len: usize,
+            ) -> std::result::Result<Self::SerializeTuple, Self::Error> {
+                self.inner.serialize_tuple(len)
+            }
+            fn serialize_tuple_struct(
+                self,
+                name: &'static str,
+                len: usize,
+            ) -> std::result::Result<Self::SerializeTupleStruct, Self::Error> {
+                self.inner.serialize_tuple_struct(name, len)
+            }
+            fn serialize_tuple_variant(
+                self,
+                name: &'static str,
+                variant_index: u32,
+                variant: &'static str,
+                len: usize,
+            ) -> std::result::Result<Self::SerializeTupleVariant, Self::Error> {
+                self.inner
+                    .serialize_tuple_variant(name, variant_index, variant, len)
+            }
+            fn serialize_map(
+                self,
+                len: Option<usize>,
+            ) -> std::result::Result<Self::SerializeMap, Self::Error> {
+                self.inner.serialize_map(len)
+            }
+            fn serialize_struct(
+                self,
+                name: &'static str,
+                len: usize,
+            ) -> std::result::Result<Self::SerializeStruct, Self::Error> {
+                Ok(StripDeadSymbolsStruct {
+                    inner: self.inner.serialize_struct(name, len + 2)?,
+                    resolver_epoch: self.resolver_epoch,
+                })
+            }
+            fn serialize_struct_variant(
+                self,
+                name: &'static str,
+                variant_index: u32,
+                variant: &'static str,
+                len: usize,
+            ) -> std::result::Result<Self::SerializeStructVariant, Self::Error> {
+                self.inner
+                    .serialize_struct_variant(name, variant_index, variant, len)
+            }
+        }
+
+        serde::Serialize::serialize(
+            self.summary,
+            StripDeadSymbolsSerializer {
+                inner: serializer,
+                resolver_epoch: self.resolver_epoch,
+            },
+        )
+    }
 }
 
 /// The most actual JSON, in bytes, the write holds that has been serialized and
@@ -3720,26 +3929,18 @@ impl Store {
                     opts.package_manifests.as_ref(),
                 );
                 if !scoped_buckets.is_empty() {
-                    let mut insert_bucket = tx.prepare(
-                        "INSERT OR REPLACE INTO generation_scoped_attribution_buckets
-                         (generation_id, scope_kind, scope_id, callee_name, sites_json, overflow_count)
-                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-                    )?;
-                    for (key, bucket) in &scoped_buckets {
-                        let sites_json = serde_json::to_string(&bucket.sites).map_err(|err| {
-                            refusal(format!(
-                                "could not encode scoped attribution bucket sites: {err}"
-                            ))
-                        })?;
-                        insert_bucket.execute(params![
+                    let snapshot_blob =
+                        crate::scoped_attribution::encode_scoped_attribution_snapshot(
                             gen_id,
-                            key.scope_kind.as_str(),
-                            key.scope_id,
-                            key.callee_name,
-                            sites_json,
-                            i64::from(bucket.overflow_count),
-                        ])?;
-                    }
+                            &scoped_buckets,
+                        )
+                        .map_err(refusal)?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO generation_scoped_attribution_snapshots
+                         (generation_id, payload)
+                         VALUES (?1, ?2)",
+                        params![gen_id, snapshot_blob],
+                    )?;
                 }
             }
             let unresolved_inputs: Vec<crate::summary_snapshot::SummaryUnresolvedInput<'_>> =

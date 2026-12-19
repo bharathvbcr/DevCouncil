@@ -3364,6 +3364,10 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "generation_scoped_attribution_snapshots",
+        &["generation_id", "payload"],
+    ),
+    (
         "generation_intel_meta",
         &[
             "generation_id",

@@ -1154,6 +1154,10 @@ impl Store {
                 params![old_gen],
             )?;
             tx.execute(
+                "DELETE FROM generation_scoped_attribution_snapshots WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
                 "DELETE FROM generation_intel_meta WHERE generation_id = ?1",
                 params![old_gen],
             )?;

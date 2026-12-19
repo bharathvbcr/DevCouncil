@@ -2227,7 +2227,21 @@ CREATE VIRTUAL TABLE IF NOT EXISTS ask_body_fts USING fts5(
 );
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 45;
+/// v46: pack per-generation scoped attribution buckets into a single
+/// checksummed zstd-compressed binary snapshot per generation
+/// (`generation_scoped_attribution_snapshots`), leaving
+/// `generation_scoped_attribution_buckets` empty for new generations and
+/// omitting duplicate `dead_symbols` from `generations.analysis_json`.
+/// Additive table only, and `generations.analysis_json` remains valid JSON
+/// `TEXT` with `dead_symbols: []`, so `MIN_READER_SCHEMA_VERSION` stays 30.
+pub const MIGRATION_V45_TO_V46: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_scoped_attribution_snapshots (
+    generation_id INTEGER PRIMARY KEY REFERENCES generations(id) ON DELETE CASCADE,
+    payload       BLOB NOT NULL
+);
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 46;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2286,6 +2300,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (43, 30),
     (44, 30),
     (45, 30),
+    (46, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2398,6 +2413,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V43_TO_V44,
     // v45 adds `ask_body_fts` for bounded symbol body-token BM25 seeding.
     MIGRATION_V44_TO_V45,
+    // v46 adds `generation_scoped_attribution_snapshots` for zstd-compressed scoped attribution buckets.
+    MIGRATION_V45_TO_V46,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

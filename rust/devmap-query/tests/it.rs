@@ -205,6 +205,8 @@ mod v35_explore_summary_snapshot;
 mod v43_precomputed_intel;
 #[cfg(feature = "parse")]
 mod v43_scoped_attribution_query;
+#[cfg(feature = "parse")]
+mod v46_storage_parity;
 mod viz_projection;
 #[cfg(feature = "parse")]
 mod workspace_index_cache;

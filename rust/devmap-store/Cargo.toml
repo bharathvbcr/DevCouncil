@@ -250,6 +250,11 @@ required-features = ["parse"]
 name = "v43_scoped_attribution_buckets"
 required-features = ["parse"]
 
+# v46: zstd-compressed scoped attribution snapshots and stripped analysis_json.
+[[test]]
+name = "v46_scoped_attribution_snapshots_and_analysis_strip"
+required-features = ["parse"]
+
 # Not `[lints] workspace = true`: its SQLite generation handling and the CSR graph use unsafe blocks, and the workspace's
 # `unsafe_code = "forbid"` would refuse that. Clippy is held at the workspace's
 # level.

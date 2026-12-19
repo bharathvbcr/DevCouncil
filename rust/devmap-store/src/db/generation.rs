@@ -1565,6 +1565,12 @@ impl Store {
         };
         let mut summary: AnalysisSummary = serde_json::from_str(&raw)
             .map_err(|error| refusal(format!("stored generation analysis is invalid: {error}")))?;
+        if summary.dead_symbols.is_empty() {
+            let rehydrated = Self::dead_symbols_in(&snapshot, generation)?;
+            if !rehydrated.is_empty() {
+                summary.dead_symbols = rehydrated;
+            }
+        }
         if summary.discovery_refused_files.is_some() {
             let refused: usize = snapshot.query_row(
                 "SELECT COUNT(*) FROM generation_coverage_gaps

@@ -70,8 +70,8 @@ pub use extract_cache::{
 pub use index_state::{IndexError, IndexState, RecoveryAction};
 pub use schema::*;
 pub use scoped_attribution::{
-    build_scoped_attribution_buckets, AttributionScopeKind, ScopedAttributionBucket,
-    ScopedAttributionIndex, ScopedAttributionSite, ScopedBucketKey,
+    build_scoped_attribution_buckets, encode_scoped_attribution_snapshot, AttributionScopeKind,
+    ScopedAttributionBucket, ScopedAttributionIndex, ScopedAttributionSite, ScopedBucketKey,
 };
 pub use summary_snapshot::{
     GenerationSummarySnapshot, SummaryFileInput, SummaryFileMeta, SummaryUnattributedSite,

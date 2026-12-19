@@ -50,12 +50,13 @@ fn plan(conn: &Connection, sql: &str) -> Vec<String> {
 /// v41 (#417) the per-generation summary snapshot, v43 the scoped attribution
 /// buckets table, and v44 the four precomputed graph-intelligence summary
 /// tables.
-const PRUNED_PER_GENERATION: [&str; 17] = [
+const PRUNED_PER_GENERATION: [&str; 18] = [
     "generation_coverage_gaps",
     "generation_dead_symbols",
     "generation_edge_snapshots",
     "generation_summary_snapshots",
     "generation_scoped_attribution_buckets",
+    "generation_scoped_attribution_snapshots",
     "generation_intel_meta",
     "generation_god_nodes",
     "generation_import_cycles",

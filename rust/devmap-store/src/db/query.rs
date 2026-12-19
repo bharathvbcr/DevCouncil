@@ -1975,56 +1975,101 @@ impl Store {
             let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
                 return Ok(None);
             };
-            if !Self::relation_is_table(&snapshot, "generation_scoped_attribution_buckets")? {
-                return Ok(None);
-            }
-            let mut stmt = snapshot.prepare(
-                "SELECT scope_kind, scope_id, callee_name, sites_json, overflow_count
-                   FROM generation_scoped_attribution_buckets
-                  WHERE generation_id = ?1",
-            )?;
-            let mut rows = stmt.query(params![generation])?;
-            let mut buckets = std::collections::HashMap::new();
-            while let Some(row) = rows.next()? {
-                let kind_str: String = row.get(0)?;
-                let Some(scope_kind) =
-                    crate::scoped_attribution::AttributionScopeKind::parse(&kind_str)
-                else {
-                    continue;
-                };
-                let scope_id: String = row.get(1)?;
-                let callee_name: String = row.get(2)?;
-                let sites_json: String = row.get(3)?;
-                let overflow_count: i64 = row.get(4)?;
-                let sites: Vec<crate::scoped_attribution::ScopedAttributionSite> =
-                    match serde_json::from_str(&sites_json) {
-                        Ok(parsed) => parsed,
-                        Err(_) => return Ok(None),
+            // v46 fast path: load single checksummed zstd snapshot per generation.
+            if Self::relation_is_table(&snapshot, "generation_scoped_attribution_snapshots")? {
+                let blob: Option<Vec<u8>> = snapshot
+                    .query_row(
+                        "SELECT payload
+                           FROM generation_scoped_attribution_snapshots
+                          WHERE generation_id = ?1",
+                        params![generation],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                if let Some(payload) = blob {
+                    match crate::scoped_attribution::ScopedAttributionIndex::decode_snapshot(
+                        &payload, generation,
+                    ) {
+                        Ok(index) if !index.is_empty() => std::sync::Arc::new(index),
+                        _ => return Ok(None),
+                    }
+                } else if Self::relation_is_table(
+                    &snapshot,
+                    "generation_scoped_attribution_buckets",
+                )? {
+                    // Pre-v46 generation fallback: load per-bucket rows.
+                    let Some(index) =
+                        Self::load_legacy_scoped_attribution_buckets(&snapshot, generation)?
+                    else {
+                        return Ok(None);
                     };
-                buckets.insert(
-                    crate::scoped_attribution::ScopedBucketKey {
-                        scope_kind,
-                        scope_id,
-                        callee_name,
-                    },
-                    crate::scoped_attribution::ScopedAttributionBucket {
-                        sites,
-                        overflow_count: u32::try_from(overflow_count.max(0)).unwrap_or(u32::MAX),
-                    },
-                );
-            }
-            if buckets.is_empty() {
+                    std::sync::Arc::new(index)
+                } else {
+                    return Ok(None);
+                }
+            } else if Self::relation_is_table(&snapshot, "generation_scoped_attribution_buckets")? {
+                let Some(index) =
+                    Self::load_legacy_scoped_attribution_buckets(&snapshot, generation)?
+                else {
+                    return Ok(None);
+                };
+                std::sync::Arc::new(index)
+            } else {
                 return Ok(None);
             }
-            std::sync::Arc::new(crate::scoped_attribution::ScopedAttributionIndex::new(
-                generation, buckets,
-            ))
         };
 
         if let Ok(mut cache) = self.scoped_attribution_cache.lock() {
             *cache = Some((generation, std::sync::Arc::clone(&loaded)));
         }
         Ok(Some(loaded))
+    }
+
+    fn load_legacy_scoped_attribution_buckets(
+        snapshot: &Connection,
+        generation: u32,
+    ) -> Result<Option<crate::scoped_attribution::ScopedAttributionIndex>> {
+        let mut stmt = snapshot.prepare(
+            "SELECT scope_kind, scope_id, callee_name, sites_json, overflow_count
+               FROM generation_scoped_attribution_buckets
+              WHERE generation_id = ?1",
+        )?;
+        let mut rows = stmt.query(params![generation])?;
+        let mut buckets = std::collections::HashMap::new();
+        while let Some(row) = rows.next()? {
+            let kind_str: String = row.get(0)?;
+            let Some(scope_kind) =
+                crate::scoped_attribution::AttributionScopeKind::parse(&kind_str)
+            else {
+                continue;
+            };
+            let scope_id: String = row.get(1)?;
+            let callee_name: String = row.get(2)?;
+            let sites_json: String = row.get(3)?;
+            let overflow_count: i64 = row.get(4)?;
+            let sites: Vec<crate::scoped_attribution::ScopedAttributionSite> =
+                match serde_json::from_str(&sites_json) {
+                    Ok(parsed) => parsed,
+                    Err(_) => return Ok(None),
+                };
+            buckets.insert(
+                crate::scoped_attribution::ScopedBucketKey {
+                    scope_kind,
+                    scope_id,
+                    callee_name,
+                },
+                crate::scoped_attribution::ScopedAttributionBucket {
+                    sites,
+                    overflow_count: u32::try_from(overflow_count.max(0)).unwrap_or(u32::MAX),
+                },
+            );
+        }
+        if buckets.is_empty() {
+            return Ok(None);
+        }
+        Ok(Some(
+            crate::scoped_attribution::ScopedAttributionIndex::new(generation, buckets),
+        ))
     }
 
     /// Batch-probe specific `(scope_kind, scope_id, callee_name)` buckets at
@@ -3183,7 +3228,10 @@ impl Store {
     /// generations for incremental-vs-cold equivalence, where an omitted row is
     /// the failure they exist to detect. The bounded, non-exempt read the query
     /// engine wants is [`Store::dead_symbols_page_in`].
-    fn dead_symbols_in(snapshot: &Connection, gen: u32) -> Result<Vec<DeadSymbolReport>> {
+    pub(super) fn dead_symbols_in(
+        snapshot: &Connection,
+        gen: u32,
+    ) -> Result<Vec<DeadSymbolReport>> {
         let mut stmt = snapshot.prepare(
             "SELECT symbol_name, file_path, confidence, is_exempt, exemption_reason,
                     evidence_sites, evidence_path, evidence_byte,
