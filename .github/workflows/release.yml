@@ -827,6 +827,7 @@ jobs:
             exit 1
           fi
           node scripts/generate-sidecar-manifest.mjs \
+            --tool devmap \
             --tag "$RELEASE_TAG" \
             --artifacts target/distrib \
             --out "${RUNNER_TEMP}/waylode-sidecar-manifest.json"
