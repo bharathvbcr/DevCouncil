@@ -1443,3 +1443,59 @@ fn explicit_go_mod_skips_synthetic_module_inference() {
         "synthetic inference must be skipped when go.mod is present"
     );
 }
+
+#[test]
+#[cfg(feature = "parse")]
+fn moduleless_go_repo_snapshot_roundtrip_preserves_synthetic_module() {
+    use devmap_extract::extract_file;
+
+    let files = [
+        (
+            "logger.go",
+            "package zap\nimport \"go.uber.org/zap/zapcore\"\nfunc Log() { zapcore.Write() }\n",
+        ),
+        (
+            "sugar.go",
+            "package zap\nimport \"go.uber.org/zap/zapcore\"\nfunc Sugar() { zapcore.Write() }\n",
+        ),
+        ("zapcore/core.go", "package zapcore\nfunc Write() {}\n"),
+        (
+            "cmd/main.go",
+            "package main\nimport \"go.uber.org/zap\"\nfunc main() { zap.Log() }\n",
+        ),
+    ];
+    let extractions: Vec<_> = files
+        .iter()
+        .map(|(path, source)| extract_file(path, source).for_durable_store())
+        .collect();
+    let empty_manifests = devmap_extract::ProjectManifests::default();
+
+    let mut resolver = Resolver::new();
+    resolver.index_project_manifests(&empty_manifests);
+    resolver.index_extractions(&extractions);
+    assert!(resolver.can_snapshot(), "resolver must be snapshottable");
+
+    let snap_bytes = resolver.to_snapshot_bytes().expect("serialize snapshot");
+    let restored = Resolver::from_snapshot_bytes(&snap_bytes, &empty_manifests)
+        .expect("deserialize snapshot with unchanged empty manifests");
+
+    assert_eq!(
+        restored.resolve_go_import("go.uber.org/zap/zapcore"),
+        ["zapcore/core.go"],
+        "snapshot restore must preserve synthetic Go module for subpackage imports"
+    );
+    assert_eq!(
+        restored.resolve_go_import("go.uber.org/zap"),
+        ["logger.go", "sugar.go"],
+        "snapshot restore must preserve synthetic Go module for root imports"
+    );
+
+    let mut manifests_with_gomod = devmap_extract::ProjectManifests::default();
+    manifests_with_gomod
+        .go_modules
+        .push(module("", "example.com/custom", &[]));
+    assert!(
+        Resolver::from_snapshot_bytes(&snap_bytes, &manifests_with_gomod).is_err(),
+        "adding a real go.mod must invalidate the snapshot and trigger full reindex"
+    );
+}

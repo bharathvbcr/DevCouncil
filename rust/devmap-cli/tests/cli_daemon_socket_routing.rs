@@ -104,9 +104,13 @@ fn spawn_daemon(root: &Path) -> (DaemonGuard, PathBuf) {
     wait_for_socket(&sock, Duration::from_secs(10));
     // Wait for the daemon's initial reconciliation sweep to settle so
     // `source_freshness` is deterministic between routed and direct runs.
-    let deadline = Instant::now() + Duration::from_secs(10);
-    while Instant::now() < deadline {
-        let out = run_cli(root, &["status", "--json"], &[]);
+    // The status is asked of the daemon itself (a status the probe answered
+    // locally says nothing about the daemon's verdict), and a daemon that has
+    // not settled within the bound fails here instead of letting the parity
+    // checks below compare its unverified verdict with a local fresh one.
+    let deadline = Instant::now() + Duration::from_secs(120);
+    loop {
+        let out = run_cli(root, &["status", "--json"], ROUTED);
         if out.status.success() {
             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&out.stdout) {
                 if val["source_freshness"]["fresh"] == serde_json::json!(true) {
@@ -114,6 +118,11 @@ fn spawn_daemon(root: &Path) -> (DaemonGuard, PathBuf) {
                 }
             }
         }
+        assert!(
+            Instant::now() < deadline,
+            "the daemon never reported a fresh index: {}",
+            String::from_utf8_lossy(&out.stdout)
+        );
         std::thread::sleep(Duration::from_millis(25));
     }
     (guard, sock)
@@ -144,7 +153,13 @@ fn run_cli(root: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
     cmd.args(["--root", &root.to_string_lossy()])
         .args(args)
         .env_remove("DEVMAP_NO_DAEMON")
-        .env_remove("DEVMAP_AUTOSPAWN");
+        .env_remove("DEVMAP_AUTOSPAWN")
+        // The lazy freshness walk's 30 ms CLI default is wall-clock: on a
+        // loaded host it is cancelled, and the local answer then says
+        // "unverified" where the daemon's says fresh, so routed and direct
+        // output differ for a reason these tests are not about. The walk
+        // still ends as soon as it has compared the tree.
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "120000");
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -153,6 +168,13 @@ fn run_cli(root: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
 
 /// Normalize strictly time-varying wall-clock fields (`verified_age_ms`) so
 /// daemon-routed and direct local runs can be compared deterministically.
+/// For a call that must be answered by the live daemon: the probe's 12 ms
+/// connect and handshake bounds are wall-clock, and a daemon the host did not
+/// schedule in time is read as wedged and the call answered locally (and an
+/// outdated daemon never sees the handshake that retires it). Not used
+/// by the stale and wedged socket tests, which need the 12 ms default.
+const ROUTED: &[(&str, &str)] = &[("DEVMAP_DAEMON_PROBE_TIMEOUT_MS", "120000")];
+
 fn normalize_volatile_json(mut value: serde_json::Value) -> serde_json::Value {
     match &mut value {
         serde_json::Value::Object(map) => {
@@ -207,7 +229,7 @@ fn daemon_routed_commands_match_no_daemon_output_for_all_seven_read_commands() {
     ];
 
     for args in cases {
-        let routed = run_cli(root, args, &[]);
+        let routed = run_cli(root, args, ROUTED);
         let direct = run_cli(root, args, &[("DEVMAP_NO_DAEMON", "1")]);
         assert!(
             routed.status.success(),
@@ -285,9 +307,9 @@ fn routed_cli_does_not_open_sqlite_when_daemon_serves_the_query() {
         std::fs::set_permissions(p, std::fs::Permissions::from_mode(0o000)).unwrap();
     }
 
-    let routed_impact = run_cli(root, &["impact", "compute_total", "--json"], &[]);
-    let routed_affected = run_cli(root, &["affected", "src/core.py", "--json"], &[]);
-    let routed_status = run_cli(root, &["status", "--json"], &[]);
+    let routed_impact = run_cli(root, &["impact", "compute_total", "--json"], ROUTED);
+    let routed_affected = run_cli(root, &["affected", "src/core.py", "--json"], ROUTED);
+    let routed_status = run_cli(root, &["status", "--json"], ROUTED);
     let direct_impact = run_cli(
         root,
         &["--no-daemon", "impact", "compute_total", "--json"],
@@ -397,8 +419,9 @@ fn outdated_daemon_build_id_triggers_clean_retirement_and_local_fallback() {
     wait_for_socket(&sock, Duration::from_secs(10));
 
     // CLI has the real compiled DEVMAP_BUILD_ID -> handshake reports mismatch,
-    // daemon retires, and CLI falls back locally and succeeds.
-    let out = run_cli(root, &["status", "--json"], &[]);
+    // daemon retires, and CLI falls back locally and succeeds. The handshake
+    // has to reach the daemon for it to retire, so the probe is not cut short.
+    let out = run_cli(root, &["status", "--json"], ROUTED);
     assert!(
         out.status.success(),
         "CLI must succeed via fallback on outdated daemon: {}",

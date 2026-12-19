@@ -240,7 +240,6 @@ fn build_ms_covers_the_commit_the_prunes_and_the_vacuum() {
     let build = run_build(&root, &db);
 
     let stages = build["timings"]["stages"].as_array().unwrap();
-    let waited = stage_seconds(stages, "writer:wait").unwrap_or(0.0);
     let after_save: f64 = [
         "persist:prune_generations",
         "persist:prune_extractions",
@@ -268,12 +267,47 @@ fn build_ms_covers_the_commit_the_prunes_and_the_vacuum() {
         .map(|subs| subs.iter().filter_map(|s| s["seconds"].as_f64()).sum())
         .unwrap_or(0.0);
     let tail = holder["seconds"].as_f64().unwrap() - holder_subs;
-    let through_vacuum = stages[..=vacuum_stage]
+    // `build_ms` starts when the writer lock is held. The stage that takes
+    // the lock (stage 1) also times work before it: the untimed owner check
+    // and directory creation, then `writer:wait`. Subtracting only the wait
+    // counted that pre-lock work as build time the measurement rightly omits,
+    // and on a loaded host it outgrew the 10 ms slack (build_ms 7792 against
+    // 7837). From that stage, count only its timed sub-phases after
+    // `writer:wait`; stages before it are not build time either. Untimed
+    // gaps after the lock in that stage are dropped, which only loosens the
+    // bound, as for the tail of the vacuum's stage.
+    let lock_stage = stages
         .iter()
-        .filter_map(|stage| stage["seconds"].as_f64())
-        .sum::<f64>()
-        - waited
-        - tail.max(0.0);
+        .position(|stage| {
+            stage["sub"]
+                .as_array()
+                .is_some_and(|subs| subs.iter().any(|sub| sub["stage"] == "writer:wait"))
+        })
+        .unwrap_or_else(|| panic!("precondition: some stage holds writer:wait: {build}"));
+    assert!(
+        lock_stage <= vacuum_stage,
+        "precondition: the lock is taken before the vacuum: {build}"
+    );
+    let locked_part_of_lock_stage: f64 = stages[lock_stage]["sub"]
+        .as_array()
+        .map(|subs| {
+            subs.iter()
+                .skip_while(|sub| sub["stage"] != "writer:wait")
+                .skip(1)
+                .filter_map(|sub| sub["seconds"].as_f64())
+                .sum()
+        })
+        .unwrap_or(0.0);
+    let through_vacuum = if lock_stage == vacuum_stage {
+        locked_part_of_lock_stage
+    } else {
+        locked_part_of_lock_stage
+            + stages[lock_stage + 1..=vacuum_stage]
+                .iter()
+                .filter_map(|stage| stage["seconds"].as_f64())
+                .sum::<f64>()
+            - tail.max(0.0)
+    };
 
     let build_ms = newest_build_ms(&root, &db) as f64;
     println!(

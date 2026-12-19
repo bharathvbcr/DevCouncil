@@ -178,6 +178,13 @@ class AccuracyMetricsTest(unittest.TestCase):
         self.assertEqual(res["unavailable"], ["symptom_ambiguous"])
         self.assertFalse(res["refused"])
 
+    def test_compute_spread_min_median_max_p90(self) -> None:
+        spread = ra.compute_spread([0.1, 0.2, 0.3, 0.4, 1.0])
+        self.assertEqual(spread["min"], 0.1)
+        self.assertEqual(spread["median"], 0.3)
+        self.assertEqual(spread["max"], 1.0)
+        self.assertAlmostEqual(spread["p90"], 0.76, places=4)
+
     def test_wall_spread_stats_edge_cases(self) -> None:
         single = ra.compute_wall_stats([0.25])
         self.assertAlmostEqual(single["wall_min_s"], 0.25)
@@ -414,12 +421,17 @@ class AccuracyMetricsTest(unittest.TestCase):
             self.assertAlmostEqual(imp_arm["median_wall_s"], 0.2)
             self.assertAlmostEqual(imp_arm["max_wall_s"], 0.4)
             self.assertAlmostEqual(imp_arm["iqr_wall_s"], 0.15)
+            self.assertEqual(set(imp_arm["spread"]["wall_s"].keys()), {"min", "median", "max", "p90"})
+            self.assertAlmostEqual(imp_arm["spread"]["wall_s"]["min"], 0.1)
+            self.assertAlmostEqual(imp_arm["spread"]["wall_s"]["median"], 0.2)
+            self.assertAlmostEqual(imp_arm["spread"]["wall_s"]["max"], 0.4)
 
             susp_arm = summary["regression_suspects"]["overall"]["devmap_suspects"]
             self.assertAlmostEqual(susp_arm["min_wall_s"], 0.12)
             self.assertAlmostEqual(susp_arm["median_wall_s"], 0.22)
             self.assertAlmostEqual(susp_arm["max_wall_s"], 0.52)
             self.assertAlmostEqual(susp_arm["iqr_wall_s"], 0.2)
+            self.assertEqual(set(susp_arm["spread"]["wall_s"].keys()), {"min", "median", "max", "p90"})
 
             rows = [
                 json.loads(line)
@@ -455,6 +467,121 @@ class AccuracyMetricsTest(unittest.TestCase):
                     "0",
                 ]
             )
+
+    def test_resolve_output_dir_refuses_to_overwrite_frozen_result_dir(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            results_root = Path(td) / "results" / "accuracy"
+            frozen = results_root / "20261216-multirepo"
+            frozen.mkdir(parents=True)
+            (frozen / "summary.json").write_text("{}\n")
+            with self.assertRaises(SystemExit):
+                ra.resolve_output_dir(frozen, results_root=results_root)
+            auto_dir = ra.resolve_output_dir(None, results_root=results_root)
+            self.assertEqual(auto_dir.parent, results_root.resolve())
+            self.assertFalse(auto_dir.exists())
+
+    def test_corpus_schema_and_covers_all_recall_keys(self) -> None:
+        import re
+
+        repo_root = Path(__file__).resolve().parent.parent.parent
+        corpus = json.loads((Path(__file__).resolve().parent / "corpus.json").read_text())
+        self.assertEqual(corpus.get("schema_version"), 1)
+        repos = corpus.get("repositories")
+        self.assertIsInstance(repos, list)
+
+        seen_names: set[str] = set()
+        covered_languages: set[str] = set()
+        required_fields = {"name", "repo", "url", "language", "extensions", "pinned_commit", "lsp_server"}
+        for entry in repos:
+            self.assertTrue(required_fields.issubset(entry.keys()), f"missing fields in {entry}")
+            self.assertNotIn(entry["name"], seen_names, f"duplicate repo name: {entry['name']}")
+            seen_names.add(entry["name"])
+            self.assertRegex(entry["pinned_commit"], r"^[0-9a-f]{40}$")
+            self.assertTrue(entry["url"].startswith("https://github.com/"))
+            self.assertIsInstance(entry["extensions"], list)
+            self.assertGreater(len(entry["extensions"]), 0)
+            for forbidden in ra.EXCLUDED_OWNER_REPOS:
+                self.assertNotIn(forbidden, entry["repo"].lower())
+                self.assertNotEqual(forbidden, entry["name"].lower())
+            covered_languages.add(entry["language"])
+
+        rs_src = (repo_root / "rust" / "devmap-analyze" / "tests" / "real_corpus_accuracy.rs").read_text()
+        m = re.search(r"const\s+RECALL_KEYS\s*:\s*\[&str;\s*\d+\]\s*=\s*\[(.*?)\];", rs_src, re.S)
+        self.assertIsNotNone(m, "RECALL_KEYS declaration not found in real_corpus_accuracy.rs")
+        recall_keys = re.findall(r'"([^"]+)"', m.group(1))
+        self.assertEqual(len(recall_keys), 9)
+
+        def recall_key_to_language(key: str) -> str:
+            return "rust" if key.startswith("rust_") else key
+
+        expected_languages = {recall_key_to_language(k) for k in recall_keys}
+        missing = sorted(expected_languages - covered_languages)
+        self.assertEqual(
+            missing,
+            [],
+            f"corpus.json is missing repositories for RECALL_KEYS language families: {missing}",
+        )
+
+
+    def test_missing_lsp_binary_exits_fail_closed(self) -> None:
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_devmap = root / "fake-devmap"
+            fake_devmap.write_text("#!/bin/sh\nexit 0\n")
+            fake_devmap.chmod(0o755)
+            fake_rg = root / "fake-rg"
+            fake_rg.write_text("#!/bin/sh\nexit 0\n")
+            fake_rg.chmod(0o755)
+
+            corpus_path = root / "corpus.json"
+            corpus_path.write_text(
+                json.dumps(
+                    {
+                        "repositories": [
+                            {
+                                "name": "sample-repo",
+                                "repo": "ext/sample-repo",
+                                "language": "rust",
+                                "pinned_commit": "0" * 40,
+                                "extensions": [".rs"],
+                                "lsp_server": "rust-analyzer",
+                            }
+                        ]
+                    }
+                )
+            )
+            cases_dir = root / "cases"
+            cases_dir.mkdir()
+            (cases_dir / "blast_cases.json").write_text("[]\n")
+            (cases_dir / "suspects_cases.json").write_text("[]\n")
+            out_dir = root / "out"
+
+            with (
+                mock.patch.object(ra.shutil, "which", return_value=str(fake_rg)),
+                mock.patch.object(ra, "resolve_lsp_binary", return_value=None),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    ra.main(
+                        [
+                            "--corpus",
+                            str(corpus_path),
+                            "--repos-dir",
+                            str(root),
+                            "--devmap",
+                            str(fake_devmap),
+                            "--cases-dir",
+                            str(cases_dir),
+                            "--out",
+                            str(out_dir),
+                        ]
+                    )
+            self.assertIn("LSP binary not found: rust-analyzer", str(ctx.exception))
+            self.assertFalse(out_dir.exists())
 
 
 if __name__ == "__main__":
