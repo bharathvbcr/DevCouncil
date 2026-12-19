@@ -212,3 +212,71 @@ func TestArgumentWritesToSecretsAreHardUnderDevPosture(t *testing.T) {
 		}
 	}
 }
+
+func TestMoveCommandsEnforceDeleteOperationUnderStrictPosture(t *testing.T) {
+	allowed := []string{"mv *", "git mv *", "cp *"}
+	modifyOnlyTask := &dc.Task{
+		ID: "TASK-MOVE-STRICT-NEG",
+		PlannedFiles: []dc.PlannedFile{
+			{Path: "src/a.go", AllowedChange: dc.ChangeModify},
+			{Path: "src/b.go", AllowedChange: dc.ChangeCreate},
+			{Path: "src/dir/a.go", AllowedChange: dc.ChangeCreate},
+		},
+		AllowedCommands: allowed,
+	}
+
+	for _, cmd := range []string{
+		"mv src/a.go src/b.go",
+		"git mv src/a.go src/b.go",
+		"mv -t src/dir src/a.go",
+	} {
+		t.Run("deny_modify_only/"+cmd, func(t *testing.T) {
+			g := newGate(t, map[string]string{flags.HarnessPosture: flags.PostureStrict})
+			d, err := g.EvaluateCommand(cmd, modifyOnlyTask)
+			if err != nil {
+				t.Fatalf("EvaluateCommand(%q): %v", cmd, err)
+			}
+			if !d.Blocked() || d.Rule != policy.RuleOperation {
+				t.Errorf("%q = %s/%s (%s); want deny/%s", cmd, d.Action, d.Rule, d.Reason, policy.RuleOperation)
+			}
+		})
+	}
+
+	t.Run("allow_cp_modify_only", func(t *testing.T) {
+		g := newGate(t, map[string]string{flags.HarnessPosture: flags.PostureStrict})
+		d, err := g.EvaluateCommand("cp src/a.go src/b.go", modifyOnlyTask)
+		if err != nil {
+			t.Fatalf("EvaluateCommand(cp): %v", err)
+		}
+		if d.Blocked() {
+			t.Errorf("cp src/a.go src/b.go = %s/%s (%s); want allow", d.Action, d.Rule, d.Reason)
+		}
+	})
+
+	deleteAllowedTask := &dc.Task{
+		ID: "TASK-MOVE-STRICT-POS",
+		PlannedFiles: []dc.PlannedFile{
+			{Path: "src/a.go", AllowedChange: dc.ChangeDelete},
+			{Path: "src/b.go", AllowedChange: dc.ChangeCreate},
+			{Path: "src/dir/a.go", AllowedChange: dc.ChangeCreate},
+		},
+		AllowedCommands: allowed,
+	}
+
+	for _, cmd := range []string{
+		"mv src/a.go src/b.go",
+		"git mv src/a.go src/b.go",
+		"mv -t src/dir src/a.go",
+	} {
+		t.Run("allow_delete_permitted/"+cmd, func(t *testing.T) {
+			g := newGate(t, map[string]string{flags.HarnessPosture: flags.PostureStrict})
+			d, err := g.EvaluateCommand(cmd, deleteAllowedTask)
+			if err != nil {
+				t.Fatalf("EvaluateCommand(%q): %v", cmd, err)
+			}
+			if d.Blocked() {
+				t.Errorf("%q = %s/%s (%s); want allow", cmd, d.Action, d.Rule, d.Reason)
+			}
+		})
+	}
+}
