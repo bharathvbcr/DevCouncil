@@ -2227,7 +2227,44 @@ CREATE VIRTUAL TABLE IF NOT EXISTS ask_body_fts USING fts5(
 );
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 45;
+/// v46: precomputed per-generation clone summary tables (`generation_clone_meta`
+/// and `generation_clone_groups`) so cold `clones` and `diagnostics --no-churn`
+/// read ranked default clone groups and denominator/LSH metadata in O(k)
+/// without scanning `payload_nodes` or `payload_clone_blocks`. Additive tables
+/// only, so `MIN_READER_SCHEMA_VERSION` stays at 30.
+pub const MIGRATION_V45_TO_V46: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_clone_meta (
+    generation_id                  INTEGER PRIMARY KEY,
+    signed_symbols                 INTEGER NOT NULL,
+    unsigned_symbols               INTEGER NOT NULL,
+    lsh_buckets_skipped            INTEGER NOT NULL,
+    lsh_candidates_affected        INTEGER NOT NULL,
+    lsh_incomplete                 INTEGER NOT NULL CHECK (lsh_incomplete IN (0, 1)),
+    symbol_lsh_buckets_skipped     INTEGER NOT NULL,
+    symbol_lsh_candidates_affected INTEGER NOT NULL,
+    symbol_lsh_incomplete          INTEGER NOT NULL CHECK (symbol_lsh_incomplete IN (0, 1)),
+    groups_total                   INTEGER NOT NULL
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS generation_clone_groups (
+    generation_id      INTEGER NOT NULL,
+    ordinal            INTEGER NOT NULL CHECK (ordinal >= 0),
+    kind               TEXT NOT NULL CHECK (kind IN ('exact', 'structural', 'near')),
+    signature          INTEGER NOT NULL,
+    min_nodes          INTEGER NOT NULL,
+    is_block           INTEGER NOT NULL CHECK (is_block IN (0, 1)),
+    is_cross_file      INTEGER NOT NULL CHECK (is_cross_file IN (0, 1)),
+    repo_count         INTEGER NOT NULL,
+    members_omitted    INTEGER NOT NULL,
+    similarity         REAL,
+    confidence         REAL NOT NULL,
+    members_json       TEXT NOT NULL,
+    omitted_paths_json TEXT,
+    PRIMARY KEY (generation_id, ordinal)
+) WITHOUT ROWID;
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 46;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2286,6 +2323,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (43, 30),
     (44, 30),
     (45, 30),
+    (46, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2398,6 +2436,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V43_TO_V44,
     // v45 adds `ask_body_fts` for bounded symbol body-token BM25 seeding.
     MIGRATION_V44_TO_V45,
+    // v46 adds precomputed per-generation clone summary tables.
+    MIGRATION_V45_TO_V46,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

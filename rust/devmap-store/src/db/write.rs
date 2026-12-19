@@ -1588,6 +1588,10 @@ impl Store {
         // Files this generation holds: the carried ones, then each fresh
         // extraction as the loop below reaches it.
         let mut member_files: std::collections::HashSet<u32> = carry_file_ids.clone();
+        // Tracks whether any file payload was added, replaced, or retired
+        // compared to `prev_gen`. Unchanged builds skip LSH recomputation and
+        // copy forward v46 `generation_clone_meta` / `generation_clone_groups`.
+        let mut file_membership_changed = prev_gen.is_none();
 
         // The extractions that get fresh rows, in iteration order.
         //
@@ -1766,6 +1770,7 @@ impl Store {
                             match open_rows.get(&file_id) {
                                 Some((_, open_payload)) if *open_payload == payload_id => {}
                                 existing => {
+                                    file_membership_changed = true;
                                     if let Some((row_id, _)) = existing {
                                         tx.prepare_cached(
                                             "UPDATE file_rows SET valid_to = ?2
@@ -1838,6 +1843,7 @@ impl Store {
             for (file_id, (row_id, _)) in &open_rows {
                 if !member_files.contains(file_id) {
                     close.execute(params![row_id, gen_id])?;
+                    file_membership_changed = true;
                 }
             }
         }
@@ -3920,6 +3926,170 @@ impl Store {
                     i64::try_from(precomputed.file_coupling.len()).unwrap_or(i64::MAX),
                 ],
             )?;
+
+            // v46: Persist precomputed default clone groups and denominator/LSH
+            // metadata (`generation_clone_meta`, `generation_clone_groups`) so
+            // cold `clones` and `diagnostics --no-churn` read ranked groups in
+            // O(k) without scanning `payload_nodes` or `payload_clone_blocks`.
+            // Unchanged incremental builds copy forward the prior generation's
+            // rows with zero LSH recomputation.
+            let copied_clones = if !file_membership_changed {
+                if let Some(pg) = prev_gen {
+                    let has_prev_clones: bool = tx.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM generation_clone_meta WHERE generation_id = ?1)",
+                        params![pg],
+                        |row| row.get(0),
+                    )?;
+                    if has_prev_clones {
+                        tx.execute(
+                            "INSERT OR REPLACE INTO generation_clone_groups
+                             (generation_id, ordinal, kind, signature, min_nodes, is_block,
+                              is_cross_file, repo_count, members_omitted, similarity, confidence,
+                              members_json, omitted_paths_json)
+                             SELECT ?2, ordinal, kind, signature, min_nodes, is_block,
+                                    is_cross_file, repo_count, members_omitted, similarity,
+                                    confidence, members_json, omitted_paths_json
+                               FROM generation_clone_groups
+                              WHERE generation_id = ?1",
+                            params![pg, gen_id],
+                        )?;
+                        tx.execute(
+                            "INSERT OR REPLACE INTO generation_clone_meta
+                             (generation_id, signed_symbols, unsigned_symbols,
+                              lsh_buckets_skipped, lsh_candidates_affected, lsh_incomplete,
+                              symbol_lsh_buckets_skipped, symbol_lsh_candidates_affected,
+                              symbol_lsh_incomplete, groups_total)
+                             SELECT ?2, signed_symbols, unsigned_symbols,
+                                    lsh_buckets_skipped, lsh_candidates_affected, lsh_incomplete,
+                                    symbol_lsh_buckets_skipped, symbol_lsh_candidates_affected,
+                                    symbol_lsh_incomplete, groups_total
+                               FROM generation_clone_meta
+                              WHERE generation_id = ?1",
+                            params![pg, gen_id],
+                        )?;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            } else {
+                false
+            };
+
+            if !copied_clones {
+                let (clone_candidates, clone_unsigned) = if extractions_cover_all {
+                    let mut cands = Vec::new();
+                    let mut unsigned = 0usize;
+                    for ext in extractions {
+                        if deleted.contains(&ext.file_path) {
+                            continue;
+                        }
+                        let is_test = devmap_extract::languages::is_test_path(&ext.file_path);
+                        for symbol in &ext.symbols {
+                            let Some(sig) = symbol.body_signature else {
+                                unsigned += 1;
+                                continue;
+                            };
+                            if is_test {
+                                continue;
+                            }
+                            cands.push(devmap_analyze::CloneCandidate {
+                                repo: None,
+                                file_path: ext.file_path.clone(),
+                                symbol_name: symbol.name.clone(),
+                                qualified_name: symbol.qualified_name.clone(),
+                                span_start: symbol.span.start_byte,
+                                span_end: symbol.span.end_byte,
+                                kind: symbol.kind,
+                                exact: sig.exact,
+                                structural: sig.structural,
+                                nodes: sig.nodes,
+                                sketch: sig.sketch,
+                                is_block: false,
+                                block_kind: None,
+                            });
+                        }
+                    }
+                    (cands, unsigned)
+                } else {
+                    let (mut cands, unsigned) =
+                        Self::clone_candidates_in(&tx, gen_id, &std::collections::HashSet::new())?;
+                    cands.retain(|c| !devmap_extract::languages::is_test_path(&c.file_path));
+                    (cands, unsigned)
+                };
+
+                let precomputed_clones =
+                    devmap_analyze::compute_precomputed_clones(&clone_candidates, clone_unsigned);
+                {
+                    let mut insert_group = tx.prepare(
+                        "INSERT OR REPLACE INTO generation_clone_groups
+                         (generation_id, ordinal, kind, signature, min_nodes, is_block,
+                          is_cross_file, repo_count, members_omitted, similarity, confidence,
+                          members_json, omitted_paths_json)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)",
+                    )?;
+                    for (ordinal, entry) in precomputed_clones.groups.iter().enumerate() {
+                        let g = &entry.group;
+                        let kind_str = match g.kind {
+                            devmap_analyze::CloneKind::Exact => "exact",
+                            devmap_analyze::CloneKind::Structural => "structural",
+                            devmap_analyze::CloneKind::Near => "near",
+                        };
+                        let members_json = serde_json::to_string(&g.members).map_err(|err| {
+                            refusal(format!("could not serialize clone group members: {err}"))
+                        })?;
+                        let omitted_paths_json = if entry.omitted_paths.is_empty() {
+                            None
+                        } else {
+                            Some(serde_json::to_string(&entry.omitted_paths).map_err(|err| {
+                                refusal(format!(
+                                    "could not serialize clone group omitted paths: {err}"
+                                ))
+                            })?)
+                        };
+                        insert_group.execute(params![
+                            gen_id,
+                            i64::try_from(ordinal).unwrap_or(i64::MAX),
+                            kind_str,
+                            g.signature as i64,
+                            i64::from(g.min_nodes),
+                            i64::from(g.is_block),
+                            i64::from(entry.is_cross_file),
+                            i64::try_from(g.repo_count).unwrap_or(i64::MAX),
+                            i64::try_from(g.members_omitted).unwrap_or(i64::MAX),
+                            g.similarity.map(f64::from),
+                            f64::from(g.confidence),
+                            members_json,
+                            omitted_paths_json,
+                        ])?;
+                    }
+                }
+                tx.execute(
+                    "INSERT OR REPLACE INTO generation_clone_meta
+                     (generation_id, signed_symbols, unsigned_symbols,
+                      lsh_buckets_skipped, lsh_candidates_affected, lsh_incomplete,
+                      symbol_lsh_buckets_skipped, symbol_lsh_candidates_affected,
+                      symbol_lsh_incomplete, groups_total)
+                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                    params![
+                        gen_id,
+                        i64::try_from(precomputed_clones.signed_symbols).unwrap_or(i64::MAX),
+                        i64::try_from(precomputed_clones.unsigned_symbols).unwrap_or(i64::MAX),
+                        i64::try_from(precomputed_clones.lsh_buckets_skipped).unwrap_or(i64::MAX),
+                        i64::try_from(precomputed_clones.lsh_candidates_affected)
+                            .unwrap_or(i64::MAX),
+                        i64::from(precomputed_clones.lsh_incomplete),
+                        i64::try_from(precomputed_clones.symbol_lsh_buckets_skipped)
+                            .unwrap_or(i64::MAX),
+                        i64::try_from(precomputed_clones.symbol_lsh_candidates_affected)
+                            .unwrap_or(i64::MAX),
+                        i64::from(precomputed_clones.symbol_lsh_incomplete),
+                        i64::try_from(precomputed_clones.groups.len()).unwrap_or(i64::MAX),
+                    ],
+                )?;
+            }
         }
 
         if let Some(manifests) = opts.package_manifests.as_ref() {

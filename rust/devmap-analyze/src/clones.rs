@@ -186,6 +186,39 @@ pub struct CloneSummary {
     pub lsh_incomplete: bool,
 }
 
+/// A precomputed clone group together with pre-truncation metadata required for
+/// exact query-time filtering (`--cross-file-only` and `--path`/`under`)
+/// without re-scanning candidate symbols or clone blocks.
+#[derive(Debug, Clone)]
+pub struct PrecomputedCloneGroup {
+    pub group: CloneGroup,
+    /// Whether the full (pre-truncation) member set spans at least two distinct
+    /// `(repo, file_path)` pairs.
+    pub is_cross_file: bool,
+    /// Distinct `file_path`s of members omitted past [`MAX_GROUP_MEMBERS`] that
+    /// do not already appear in `group.members`. Empty when `members_omitted == 0`.
+    pub omitted_paths: Vec<String>,
+}
+
+/// Complete default-option clone grouping result persisted per generation in
+/// schema v46 (`generation_clone_meta` + `generation_clone_groups`).
+#[derive(Debug, Clone, Default)]
+pub struct PrecomputedCloneData {
+    pub groups: Vec<PrecomputedCloneGroup>,
+    pub signed_symbols: usize,
+    pub unsigned_symbols: usize,
+    /// LSH truncation stats across all candidates (symbols + blocks; used by
+    /// `CloneGranularity::All` and `CloneGranularity::Blocks`).
+    pub lsh_buckets_skipped: usize,
+    pub lsh_candidates_affected: usize,
+    pub lsh_incomplete: bool,
+    /// LSH truncation stats across symbol candidates only (`!is_block`; used by
+    /// `CloneGranularity::Symbols`).
+    pub symbol_lsh_buckets_skipped: usize,
+    pub symbol_lsh_candidates_affected: usize,
+    pub symbol_lsh_incomplete: bool,
+}
+
 /// What a generation records about duplication: the denominator only.
 ///
 /// The groups themselves are *not* persisted. They are derivable from the three
@@ -429,6 +462,32 @@ pub fn group_clones_with_options(
     unsigned_symbols: usize,
     options: CloneGroupOptions<'_>,
 ) -> CloneSummary {
+    let data = group_clones_core(candidates, unsigned_symbols, options);
+    CloneSummary {
+        groups: data.groups.into_iter().map(|g| g.group).collect(),
+        signed_symbols: data.signed_symbols,
+        unsigned_symbols: data.unsigned_symbols,
+        lsh_buckets_skipped: data.lsh_buckets_skipped,
+        lsh_candidates_affected: data.lsh_candidates_affected,
+        lsh_incomplete: data.lsh_incomplete,
+    }
+}
+
+/// Compute default-option precomputed clone groups (all granularities, default
+/// `min_similarity`, `include_near = true`, unfiltered) for persistence in
+/// schema v46 (`generation_clone_meta` and `generation_clone_groups`).
+pub fn compute_precomputed_clones(
+    candidates: &[CloneCandidate],
+    unsigned_symbols: usize,
+) -> PrecomputedCloneData {
+    group_clones_core(candidates, unsigned_symbols, CloneGroupOptions::default())
+}
+
+fn group_clones_core(
+    candidates: &[CloneCandidate],
+    unsigned_symbols: usize,
+    options: CloneGroupOptions<'_>,
+) -> PrecomputedCloneData {
     let mut by_exact: HashMap<(bool, u64), Vec<usize>> = HashMap::new();
     let mut by_structural: HashMap<(bool, u64), Vec<usize>> = HashMap::new();
     for (index, candidate) in candidates.iter().enumerate() {
@@ -496,6 +555,9 @@ pub fn group_clones_with_options(
     let mut lsh_buckets_skipped = 0usize;
     let mut lsh_candidates_affected = 0usize;
     let mut lsh_incomplete = false;
+    let mut symbol_lsh_buckets_skipped = 0usize;
+    let mut symbol_lsh_candidates_affected = 0usize;
+    let mut symbol_lsh_incomplete = false;
 
     if options.include_near {
         let min_sim = options.min_similarity.clamp(0.0, 1.0);
@@ -525,14 +587,19 @@ pub fn group_clones_with_options(
         let mut checked_pairs: HashSet<(usize, usize)> = HashSet::new();
         let mut adj: HashMap<usize, Vec<(usize, f32)>> = HashMap::new();
         let mut lsh_affected_set: HashSet<usize> = HashSet::new();
+        let mut symbol_lsh_affected_set: HashSet<usize> = HashSet::new();
 
-        for indices in buckets.values() {
+        for (&(is_block, _, _), indices) in &buckets {
             if indices.len() < 2 {
                 continue;
             }
             if indices.len() > MAX_LSH_BUCKET {
                 lsh_buckets_skipped += 1;
                 lsh_affected_set.extend(indices.iter().copied());
+                if !is_block {
+                    symbol_lsh_buckets_skipped += 1;
+                    symbol_lsh_affected_set.extend(indices.iter().copied());
+                }
                 continue;
             }
             for a_pos in 0..indices.len() {
@@ -562,6 +629,8 @@ pub fn group_clones_with_options(
 
         lsh_candidates_affected = lsh_affected_set.len();
         lsh_incomplete = lsh_buckets_skipped > 0;
+        symbol_lsh_candidates_affected = symbol_lsh_affected_set.len();
+        symbol_lsh_incomplete = symbol_lsh_buckets_skipped > 0;
 
         // Bounded-linkage (complete-linkage clique) grouping:
         // Sort candidate seeds deterministically by (degree desc, stable key) so
@@ -698,25 +767,24 @@ pub fn group_clones_with_options(
         }
     }
 
-    let mut groups: Vec<CloneGroup> = Vec::new();
+    let mut groups: Vec<PrecomputedCloneGroup> = Vec::new();
     for (idx, raw) in raw_groups.into_iter().enumerate() {
         if !keep[idx] {
             continue;
         }
-        if options.cross_file_only {
-            let distinct_files: HashSet<(Option<&str>, &str)> = raw
-                .member_indices
-                .iter()
-                .map(|&mi| {
-                    (
-                        candidates[mi].repo.as_deref(),
-                        candidates[mi].file_path.as_str(),
-                    )
-                })
-                .collect();
-            if distinct_files.len() < 2 {
-                continue;
-            }
+        let distinct_files: HashSet<(Option<&str>, &str)> = raw
+            .member_indices
+            .iter()
+            .map(|&mi| {
+                (
+                    candidates[mi].repo.as_deref(),
+                    candidates[mi].file_path.as_str(),
+                )
+            })
+            .collect();
+        let is_cross_file = distinct_files.len() >= 2;
+        if options.cross_file_only && !is_cross_file {
+            continue;
         }
         if !options.under.is_empty() {
             let touches_under = raw.member_indices.iter().any(|&mi| {
@@ -729,14 +797,19 @@ pub fn group_clones_with_options(
                 continue;
             }
         }
-        groups.push(build_group(
+        let (group, omitted_paths) = build_group_with_omitted_paths(
             raw.kind,
             raw.signature,
             &raw.member_indices,
             candidates,
             raw.similarity,
             raw.is_block,
-        ));
+        );
+        groups.push(PrecomputedCloneGroup {
+            group,
+            is_cross_file,
+            omitted_paths,
+        });
     }
 
     // Largest bodies first: a 900-node duplication is worth more of a reader's
@@ -746,23 +819,28 @@ pub fn group_clones_with_options(
     // smaller group win on its hash instead. The report must rank the
     // population, not its sample (R7).
     groups.sort_by(|a, b| {
-        b.min_nodes
-            .cmp(&a.min_nodes)
+        b.group
+            .min_nodes
+            .cmp(&a.group.min_nodes)
             .then_with(|| {
-                (b.members.len() + b.members_omitted).cmp(&(a.members.len() + a.members_omitted))
+                (b.group.members.len() + b.group.members_omitted)
+                    .cmp(&(a.group.members.len() + a.group.members_omitted))
             })
-            .then_with(|| a.is_block.cmp(&b.is_block))
-            .then(a.signature.cmp(&b.signature))
+            .then_with(|| a.group.is_block.cmp(&b.group.is_block))
+            .then(a.group.signature.cmp(&b.group.signature))
     });
 
     let signed_symbols = candidates.iter().filter(|c| !c.is_block).count();
-    CloneSummary {
+    PrecomputedCloneData {
         groups,
         signed_symbols,
         unsigned_symbols,
         lsh_buckets_skipped,
         lsh_candidates_affected,
         lsh_incomplete,
+        symbol_lsh_buckets_skipped,
+        symbol_lsh_candidates_affected,
+        symbol_lsh_incomplete,
     }
 }
 
@@ -808,14 +886,14 @@ pub fn path_is_under(file: &str, under: &str) -> bool {
                 .is_some_and(|rest| rest.starts_with('/')))
 }
 
-fn build_group(
+fn build_group_with_omitted_paths(
     kind: CloneKind,
     signature: u64,
     member_indices: &[usize],
     candidates: &[CloneCandidate],
     similarity: Option<f32>,
     is_block: bool,
-) -> CloneGroup {
+) -> (CloneGroup, Vec<String>) {
     let min_nodes = member_indices
         .iter()
         .map(|index| candidates[*index].nodes)
@@ -856,21 +934,60 @@ fn build_group(
         ))
     });
     let members_omitted = members.len().saturating_sub(MAX_GROUP_MEMBERS);
+    let omitted_paths = if members_omitted > 0 {
+        let shown_paths: HashSet<&str> = members[..MAX_GROUP_MEMBERS]
+            .iter()
+            .map(|m| m.file_path.as_str())
+            .collect();
+        let mut extra: Vec<String> = members[MAX_GROUP_MEMBERS..]
+            .iter()
+            .map(|m| m.file_path.as_str())
+            .filter(|p| !shown_paths.contains(*p))
+            .map(ToOwned::to_owned)
+            .collect();
+        extra.sort();
+        extra.dedup();
+        extra
+    } else {
+        Vec::new()
+    };
     members.truncate(MAX_GROUP_MEMBERS);
 
     let confidence = clone_group_confidence(kind, similarity, min_nodes);
-    CloneGroup {
+    (
+        CloneGroup {
+            kind,
+            signature,
+            min_nodes,
+            repo_count,
+            members,
+            members_omitted,
+            similarity,
+            confidence,
+            is_block,
+            delta_status: None,
+        },
+        omitted_paths,
+    )
+}
+
+fn build_group(
+    kind: CloneKind,
+    signature: u64,
+    member_indices: &[usize],
+    candidates: &[CloneCandidate],
+    similarity: Option<f32>,
+    is_block: bool,
+) -> CloneGroup {
+    build_group_with_omitted_paths(
         kind,
         signature,
-        min_nodes,
-        repo_count,
-        members,
-        members_omitted,
+        member_indices,
+        candidates,
         similarity,
-        confidence,
         is_block,
-        delta_status: None,
-    }
+    )
+    .0
 }
 
 /// Maximum pairwise Jaccard comparisons allowed per `(is_block, band)` LSH

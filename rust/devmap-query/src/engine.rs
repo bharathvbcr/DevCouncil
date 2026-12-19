@@ -4353,6 +4353,129 @@ path, or `file::symbol` for both `from` and `to`"
                 .map(|s| s.worktree_root().to_string_lossy().into_owned())
                 .or_else(|| self.latest_repo_root().ok().flatten());
 
+            // Fast path (schema v46): on clean persisted stores with default
+            // grouping parameters, read precomputed clone groups and metadata
+            // directly from `generation_clone_meta` / `generation_clone_groups`
+            // without scanning `payload_nodes` or `payload_clone_blocks`.
+            let use_precomputed = self.view().is_clean_persisted()
+                && !options.include_tests
+                && options.granularity == devmap_analyze::CloneGranularity::Symbols
+                && (options.min_similarity - devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY).abs()
+                    <= f32::EPSILON
+                && options.since.is_none()
+                && !options.delta
+                && (options.kind.is_none()
+                    || options.kind == Some(devmap_analyze::CloneKind::Near));
+            if use_precomputed {
+                if let Some(meta) = self.store.precomputed_clone_meta(head_gen)? {
+                    self.cancel.check()?;
+                    let mut explicit_scopes: Vec<String> = Vec::new();
+                    let raw_explicit: Vec<&str> = options
+                        .under
+                        .into_iter()
+                        .chain(options.paths.iter().map(String::as_str))
+                        .collect();
+                    if !raw_explicit.is_empty() {
+                        let scope_files = self.latest_scope_inputs()?;
+                        for raw in raw_explicit {
+                            let scope = clone_path_scope(raw, repo_root.as_deref()).map_err(
+                                |message| anyhow::Error::new(InvalidParameter { message }),
+                            )?;
+                            let indexed = scope_files.as_ref().is_some_and(|(_, _, files)| {
+                                files
+                                    .iter()
+                                    .any(|(path, _)| devmap_analyze::path_is_under(path, &scope))
+                            });
+                            if !indexed {
+                                return Err(anyhow::Error::new(InvalidParameter {
+                                    message: format!(
+                                        "clone path {raw:?}: no indexed file is under {scope:?}, so a \
+                                         report narrowed to it would be empty for want of a file, not for \
+                                         want of duplicates; name a repository-relative file or directory \
+                                         the index holds"
+                                    ),
+                                }));
+                            }
+                            if !explicit_scopes.contains(&scope) {
+                                explicit_scopes.push(scope);
+                            }
+                        }
+                    }
+
+                    self.cancel.check()?;
+                    let min_conf_millis = (options.min_confidence > 0.0)
+                        .then(|| devmap_extract::model::confidence_millis(options.min_confidence));
+                    let count_in_sql = explicit_scopes.is_empty() && min_conf_millis.is_none();
+                    let mut collected = Vec::new();
+                    let mut used_tokens = 0u32;
+                    let mut budget_full = false;
+                    let mut filtered_total = 0usize;
+                    let sql_total = self.store.precomputed_clone_groups_stream(
+                        head_gen,
+                        options.granularity,
+                        options.kind,
+                        options.min_nodes,
+                        options.cross_file_only,
+                        count_in_sql,
+                        |group, omitted_paths| {
+                            if let Some(min) = min_conf_millis {
+                                if devmap_extract::model::confidence_millis(group.confidence) < min
+                                {
+                                    return true;
+                                }
+                            }
+                            if !explicit_scopes.is_empty() {
+                                let in_scope = group.members.iter().any(|m| {
+                                    explicit_scopes.iter().any(|prefix| {
+                                        devmap_analyze::path_is_under(&m.file_path, prefix)
+                                    })
+                                }) || omitted_paths.as_ref().is_some_and(|paths| {
+                                    paths.iter().any(|p| {
+                                        explicit_scopes.iter().any(|prefix| {
+                                            devmap_analyze::path_is_under(p, prefix)
+                                        })
+                                    })
+                                });
+                                if !in_scope {
+                                    return true;
+                                }
+                            }
+                            filtered_total += 1;
+                            if !budget_full {
+                                let cost = clone_group_tokens(&group);
+                                if cost > token_budget.saturating_sub(used_tokens) {
+                                    budget_full = true;
+                                    // When SQL already gave us the exact total, stop decoding immediately.
+                                    if count_in_sql {
+                                        return false;
+                                    }
+                                } else {
+                                    used_tokens += cost;
+                                    collected.push(group);
+                                }
+                            }
+                            true
+                        },
+                    )?;
+                    let total = sql_total.unwrap_or(filtered_total);
+                    let groups = budget_take_with_total(
+                        collected,
+                        u32::try_from(total).unwrap_or(u32::MAX),
+                        token_budget,
+                        clone_group_tokens,
+                    );
+                    return Ok(CloneReport {
+                        groups,
+                        signed_symbols: meta.signed_symbols,
+                        unsigned_symbols: meta.unsigned_symbols,
+                        lsh_buckets_skipped: meta.symbol_lsh_buckets_skipped,
+                        lsh_candidates_affected: meta.symbol_lsh_candidates_affected,
+                        lsh_incomplete: meta.symbol_lsh_incomplete,
+                        delta_basis: None,
+                    });
+                }
+            }
+
             // Both the candidate read and the grouping cover every signed symbol of
             // the generation before the budget cuts anything.
             self.cancel.check()?;

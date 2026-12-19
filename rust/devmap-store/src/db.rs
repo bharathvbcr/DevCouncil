@@ -2203,6 +2203,21 @@ pub struct PrecomputedIntelMeta {
     pub file_coupling_total: usize,
 }
 
+/// Denominator and LSH truncation metadata recorded in `generation_clone_meta`
+/// for a committed v46 generation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PrecomputedCloneMeta {
+    pub signed_symbols: usize,
+    pub unsigned_symbols: usize,
+    pub lsh_buckets_skipped: usize,
+    pub lsh_candidates_affected: usize,
+    pub lsh_incomplete: bool,
+    pub symbol_lsh_buckets_skipped: usize,
+    pub symbol_lsh_candidates_affected: usize,
+    pub symbol_lsh_incomplete: bool,
+    pub groups_total: usize,
+}
+
 /// Lightweight node projection returned by SQLite-pushed Cypher queries.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CypherNodeRow {
@@ -3399,6 +3414,39 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "symbol_count",
             "total_body_nodes",
             "total_symbol_bytes",
+        ],
+    ),
+    (
+        "generation_clone_meta",
+        &[
+            "generation_id",
+            "signed_symbols",
+            "unsigned_symbols",
+            "lsh_buckets_skipped",
+            "lsh_candidates_affected",
+            "lsh_incomplete",
+            "symbol_lsh_buckets_skipped",
+            "symbol_lsh_candidates_affected",
+            "symbol_lsh_incomplete",
+            "groups_total",
+        ],
+    ),
+    (
+        "generation_clone_groups",
+        &[
+            "generation_id",
+            "ordinal",
+            "kind",
+            "signature",
+            "min_nodes",
+            "is_block",
+            "is_cross_file",
+            "repo_count",
+            "members_omitted",
+            "similarity",
+            "confidence",
+            "members_json",
+            "omitted_paths_json",
         ],
     ),
     (

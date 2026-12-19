@@ -3259,7 +3259,7 @@ impl Store {
             .map(Some)
     }
 
-    fn clone_candidates_in(
+    pub(super) fn clone_candidates_in(
         snapshot: &Connection,
         gen: u32,
         excluded_paths: &std::collections::HashSet<&str>,
@@ -3355,7 +3355,10 @@ impl Store {
         Self::clone_block_candidates_in(&snapshot, generation).map(Some)
     }
 
-    fn clone_block_candidates_in(snapshot: &Connection, gen: u32) -> Result<Vec<CloneCandidate>> {
+    pub(super) fn clone_block_candidates_in(
+        snapshot: &Connection,
+        gen: u32,
+    ) -> Result<Vec<CloneCandidate>> {
         let mut stmt = snapshot.prepare(
             "SELECT p.path, b.owner_name, b.owner_qualified_name, b.block_kind,
                     b.span_start, b.span_end, b.body_exact, b.body_structural,
@@ -3415,6 +3418,332 @@ impl Store {
             });
         }
         Ok(candidates)
+    }
+
+    /// Check whether v46 precomputed clone summary tables are populated for
+    /// `generation`.
+    ///
+    /// Returns `Ok(None)` on pre-v46 stores or when `generation` has no
+    /// `generation_clone_meta` row.
+    pub fn precomputed_clone_meta(
+        &self,
+        generation: u32,
+    ) -> Result<Option<crate::db::PrecomputedCloneMeta>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(None);
+        };
+        if !Self::relation_is_table(&snapshot, "generation_clone_meta")? {
+            return Ok(None);
+        }
+        let row: Option<[i64; 9]> = snapshot
+            .query_row(
+                "SELECT signed_symbols, unsigned_symbols,
+                        lsh_buckets_skipped, lsh_candidates_affected, lsh_incomplete,
+                        symbol_lsh_buckets_skipped, symbol_lsh_candidates_affected,
+                        symbol_lsh_incomplete, groups_total
+                   FROM generation_clone_meta
+                  WHERE generation_id = ?1",
+                params![generation],
+                |row| {
+                    Ok([
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                        row.get(7)?,
+                        row.get(8)?,
+                    ])
+                },
+            )
+            .optional()?;
+        let Some(
+            [signed_symbols, unsigned_symbols, lsh_buckets_skipped, lsh_candidates_affected, lsh_incomplete, symbol_lsh_buckets_skipped, symbol_lsh_candidates_affected, symbol_lsh_incomplete, groups_total],
+        ) = row
+        else {
+            return Ok(None);
+        };
+        if signed_symbols < 0
+            || unsigned_symbols < 0
+            || lsh_buckets_skipped < 0
+            || lsh_candidates_affected < 0
+            || symbol_lsh_buckets_skipped < 0
+            || symbol_lsh_candidates_affected < 0
+            || groups_total < 0
+        {
+            return Ok(None);
+        }
+        Ok(Some(crate::db::PrecomputedCloneMeta {
+            signed_symbols: signed_symbols as usize,
+            unsigned_symbols: unsigned_symbols as usize,
+            lsh_buckets_skipped: lsh_buckets_skipped as usize,
+            lsh_candidates_affected: lsh_candidates_affected as usize,
+            lsh_incomplete: lsh_incomplete != 0,
+            symbol_lsh_buckets_skipped: symbol_lsh_buckets_skipped as usize,
+            symbol_lsh_candidates_affected: symbol_lsh_candidates_affected as usize,
+            symbol_lsh_incomplete: symbol_lsh_incomplete != 0,
+            groups_total: groups_total as usize,
+        }))
+    }
+
+    /// Read ranked precomputed clone groups from v46 `generation_clone_groups`
+    /// in primary-key order (`ordinal ASC`), pushing `granularity`, `kind`,
+    /// `min_nodes`, and `cross_file_only` filters into SQLite.
+    ///
+    /// Returns each [`devmap_analyze::CloneGroup`] paired with any omitted
+    /// member file paths (populated only when `members_omitted > 0`) so
+    /// path-prefix filters remain exact without re-scanning `payload_nodes` or
+    /// `payload_clone_blocks`.
+    pub fn precomputed_clone_groups(
+        &self,
+        generation: u32,
+        granularity: devmap_analyze::CloneGranularity,
+        kind: Option<devmap_analyze::CloneKind>,
+        min_nodes: u32,
+        cross_file_only: bool,
+    ) -> Result<Vec<(devmap_analyze::CloneGroup, Option<Vec<String>>)>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(Vec::new());
+        };
+        let kind_filter: Option<&str> = kind.map(|k| match k {
+            devmap_analyze::CloneKind::Exact => "exact",
+            devmap_analyze::CloneKind::Structural => "structural",
+            devmap_analyze::CloneKind::Near => "near",
+        });
+        let is_block_filter: Option<i64> = match granularity {
+            devmap_analyze::CloneGranularity::Symbols => Some(0),
+            devmap_analyze::CloneGranularity::Blocks => Some(1),
+            devmap_analyze::CloneGranularity::All => None,
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT kind, signature, min_nodes, is_block, repo_count,
+                    members_omitted, similarity, confidence, members_json,
+                    omitted_paths_json
+               FROM generation_clone_groups
+              WHERE generation_id = ?1
+                AND min_nodes >= ?2
+                AND (?3 IS NULL OR is_block = ?3)
+                AND (?4 IS NULL OR kind = ?4)
+                AND (?5 = 0 OR is_cross_file = 1)
+              ORDER BY ordinal ASC",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                generation,
+                i64::from(min_nodes),
+                is_block_filter,
+                kind_filter,
+                i64::from(cross_file_only),
+            ],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, Option<f64>>(6)?,
+                    row.get::<_, f64>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, Option<String>>(9)?,
+                ))
+            },
+        )?;
+        let mut out = Vec::new();
+        for row in rows {
+            let (
+                kind_str,
+                signature,
+                min_nodes_val,
+                is_block_val,
+                repo_count,
+                members_omitted,
+                similarity,
+                confidence,
+                members_json,
+                omitted_paths_json,
+            ) = row?;
+            let kind = match kind_str.as_str() {
+                "exact" => devmap_analyze::CloneKind::Exact,
+                "structural" => devmap_analyze::CloneKind::Structural,
+                "near" => devmap_analyze::CloneKind::Near,
+                other => {
+                    return Err(refusal(format!(
+                        "unknown clone kind {other:?} in generation_clone_groups"
+                    )));
+                }
+            };
+            let members: Vec<devmap_analyze::CloneMember> = serde_json::from_str(&members_json)
+                .map_err(|err| {
+                    refusal(format!(
+                        "corrupt members_json in generation_clone_groups: {err}"
+                    ))
+                })?;
+            let omitted_paths: Option<Vec<String>> = match omitted_paths_json {
+                Some(json) => Some(serde_json::from_str(&json).map_err(|err| {
+                    refusal(format!(
+                        "corrupt omitted_paths_json in generation_clone_groups: {err}"
+                    ))
+                })?),
+                None => None,
+            };
+            out.push((
+                devmap_analyze::CloneGroup {
+                    kind,
+                    signature: signature as u64,
+                    min_nodes: min_nodes_val.clamp(0, i64::from(u32::MAX)) as u32,
+                    repo_count: repo_count.max(0) as usize,
+                    members,
+                    members_omitted: members_omitted.max(0) as usize,
+                    similarity: similarity.map(|v| v as f32),
+                    confidence: confidence as f32,
+                    is_block: is_block_val != 0,
+                    delta_status: None,
+                },
+                omitted_paths,
+            ));
+        }
+        Ok(out)
+    }
+
+    /// Stream ranked precomputed clone groups from v46 `generation_clone_groups`
+    /// in primary-key order (`ordinal ASC`), stopping early as soon as
+    /// `on_group` returns `false`.
+    ///
+    /// When `count_in_sql` is `true`, executes a lightweight `SELECT COUNT(*)`
+    /// over the same `WHERE` predicate (without touching `members_json`) and
+    /// returns that exact SQL count as `Some(total)`. Callers with no
+    /// post-SQL filters can therefore decode only the O(k) prefix that fits in
+    /// the token budget.
+    #[allow(clippy::too_many_arguments)]
+    pub fn precomputed_clone_groups_stream<F>(
+        &self,
+        generation: u32,
+        granularity: devmap_analyze::CloneGranularity,
+        kind: Option<devmap_analyze::CloneKind>,
+        min_nodes: u32,
+        cross_file_only: bool,
+        count_in_sql: bool,
+        mut on_group: F,
+    ) -> Result<Option<usize>>
+    where
+        F: FnMut(devmap_analyze::CloneGroup, Option<Vec<String>>) -> bool,
+    {
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(count_in_sql.then_some(0));
+        };
+        let kind_filter: Option<&str> = kind.map(|k| match k {
+            devmap_analyze::CloneKind::Exact => "exact",
+            devmap_analyze::CloneKind::Structural => "structural",
+            devmap_analyze::CloneKind::Near => "near",
+        });
+        let is_block_filter: Option<i64> = match granularity {
+            devmap_analyze::CloneGranularity::Symbols => Some(0),
+            devmap_analyze::CloneGranularity::Blocks => Some(1),
+            devmap_analyze::CloneGranularity::All => None,
+        };
+        let total = if count_in_sql {
+            let count: i64 = snapshot.query_row(
+                "SELECT COUNT(*)
+                   FROM generation_clone_groups
+                  WHERE generation_id = ?1
+                    AND min_nodes >= ?2
+                    AND (?3 IS NULL OR is_block = ?3)
+                    AND (?4 IS NULL OR kind = ?4)
+                    AND (?5 = 0 OR is_cross_file = 1)",
+                params![
+                    generation,
+                    i64::from(min_nodes),
+                    is_block_filter,
+                    kind_filter,
+                    i64::from(cross_file_only),
+                ],
+                |row| row.get(0),
+            )?;
+            Some(count.max(0) as usize)
+        } else {
+            None
+        };
+        if total == Some(0) {
+            return Ok(total);
+        }
+        let mut stmt = snapshot.prepare(
+            "SELECT kind, signature, min_nodes, is_block, repo_count,
+                    members_omitted, similarity, confidence, members_json,
+                    omitted_paths_json
+               FROM generation_clone_groups
+              WHERE generation_id = ?1
+                AND min_nodes >= ?2
+                AND (?3 IS NULL OR is_block = ?3)
+                AND (?4 IS NULL OR kind = ?4)
+                AND (?5 = 0 OR is_cross_file = 1)
+              ORDER BY ordinal ASC",
+        )?;
+        let mut rows = stmt.query(params![
+            generation,
+            i64::from(min_nodes),
+            is_block_filter,
+            kind_filter,
+            i64::from(cross_file_only),
+        ])?;
+        while let Some(row) = rows.next()? {
+            let kind_str: String = row.get(0)?;
+            let signature: i64 = row.get(1)?;
+            let min_nodes_val: i64 = row.get(2)?;
+            let is_block_val: i64 = row.get(3)?;
+            let repo_count: i64 = row.get(4)?;
+            let members_omitted: i64 = row.get(5)?;
+            let similarity: Option<f64> = row.get(6)?;
+            let confidence: f64 = row.get(7)?;
+            let members_json: String = row.get(8)?;
+            let omitted_paths_json: Option<String> = row.get(9)?;
+            let kind = match kind_str.as_str() {
+                "exact" => devmap_analyze::CloneKind::Exact,
+                "structural" => devmap_analyze::CloneKind::Structural,
+                "near" => devmap_analyze::CloneKind::Near,
+                other => {
+                    return Err(refusal(format!(
+                        "unknown clone kind {other:?} in generation_clone_groups"
+                    )));
+                }
+            };
+            let members: Vec<devmap_analyze::CloneMember> = serde_json::from_str(&members_json)
+                .map_err(|err| {
+                    refusal(format!(
+                        "corrupt members_json in generation_clone_groups: {err}"
+                    ))
+                })?;
+            let omitted_paths: Option<Vec<String>> = match omitted_paths_json {
+                Some(json) => Some(serde_json::from_str(&json).map_err(|err| {
+                    refusal(format!(
+                        "corrupt omitted_paths_json in generation_clone_groups: {err}"
+                    ))
+                })?),
+                None => None,
+            };
+            let group = devmap_analyze::CloneGroup {
+                kind,
+                signature: signature as u64,
+                min_nodes: min_nodes_val.clamp(0, i64::from(u32::MAX)) as u32,
+                repo_count: repo_count.max(0) as usize,
+                members,
+                members_omitted: members_omitted.max(0) as usize,
+                similarity: similarity.map(|v| v as f32),
+                confidence: confidence as f32,
+                is_block: is_block_val != 0,
+                delta_status: None,
+            };
+            if !on_group(group, omitted_paths) {
+                break;
+            }
+        }
+        Ok(total)
     }
 
     /// Read symbol spans, `body_nodes`, symbol kinds, and export flags from

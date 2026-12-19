@@ -1170,6 +1170,14 @@ impl Store {
                 params![old_gen],
             )?;
             tx.execute(
+                "DELETE FROM generation_clone_meta WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
+                "DELETE FROM generation_clone_groups WHERE generation_id = ?1",
+                params![old_gen],
+            )?;
+            tx.execute(
                 "DELETE FROM generation_status_summary WHERE generation_id = ?1",
                 params![old_gen],
             )?;

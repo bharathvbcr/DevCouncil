@@ -341,6 +341,8 @@ fn a_one_file_edit_writes_one_files_worth_of_rows_to_every_relation() {
                     | "generation_god_nodes"
                     | "generation_import_cycles"
                     | "generation_file_coupling"
+                    | "generation_clone_meta"
+                    | "generation_clone_groups"
             )
         {
             assert!(

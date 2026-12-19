@@ -1326,7 +1326,7 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
     // dead-symbol test reachability), v43 (scoped attribution buckets), v44
     // (precomputed graph-intelligence summary tables), and v45 (body-token
     // FTS) each raised the store schema; the reader floor stays at v30.
-    assert_eq!(version, 45);
+    assert_eq!(version, 46);
     assert_eq!(floor, 30);
 
     let _ = fs::remove_dir_all(&dir);
