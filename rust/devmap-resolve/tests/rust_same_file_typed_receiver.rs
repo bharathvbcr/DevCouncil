@@ -255,3 +255,184 @@ pub fn t_n() {
         .collect();
     assert!(n.is_empty(), "{n:?}");
 }
+
+#[test]
+fn split_file_impl_use_super_resolves_self_field_and_bare_self_across_colliding_crates() {
+    let result = resolve(&[
+        (
+            "crate_a/src/lib.rs",
+            "\
+mod state;
+pub struct Engine;
+impl Engine {
+    pub fn tick(&self) {}
+}
+pub struct Dummy;
+impl Dummy {
+    pub fn tick(&self) {}
+}
+pub struct State {
+    pub engine: Engine,
+}
+impl State {
+    pub fn helper(&self) {}
+}
+",
+        ),
+        (
+            "crate_a/src/state.rs",
+            "\
+use super::*;
+mod actions;
+mod direct;
+",
+        ),
+        (
+            "crate_a/src/state/actions.rs",
+            "\
+use super::*;
+impl State {
+    pub fn run(&self) {
+        self.engine.tick();
+        self.helper();
+    }
+}
+impl crate::State {
+    pub fn run_qualified(&self) {
+        self.engine.tick();
+    }
+}
+",
+        ),
+        (
+            "crate_a/src/state/direct.rs",
+            "\
+impl crate::State {
+    pub fn run_direct(&self) {
+        self.engine.tick();
+    }
+}
+",
+        ),
+        ("crate_b/src/lib.rs", "mod state;\n"),
+        (
+            "crate_b/src/state.rs",
+            "\
+pub struct Other;
+impl Other {
+    pub fn tick(&self) {}
+}
+pub struct State {
+    pub engine: Other,
+}
+impl State {
+    pub fn helper(&self) {}
+}
+",
+        ),
+    ]);
+
+    let has_edge = |from: &str, to: &str| {
+        result
+            .edges
+            .iter()
+            .any(|e| e.source_symbol == from && e.target_symbol == to)
+    };
+    assert!(
+        has_edge(
+            "crate_a/src/state/actions.rs::State.run",
+            "crate_a/src/lib.rs::Engine.tick"
+        ),
+        "self.engine.tick() in split-file impl must resolve to crate_a's Engine.tick despite crate_b::State collision; edges={:?} unresolved={:?}",
+        result
+            .edges
+            .iter()
+            .filter(|e| e.source_symbol.contains("actions.rs"))
+            .map(|e| (&e.source_symbol, &e.target_symbol))
+            .collect::<Vec<_>>(),
+        result.unresolved
+    );
+    assert!(
+        has_edge(
+            "crate_a/src/state/actions.rs::State.run",
+            "crate_a/src/lib.rs::State.helper"
+        ),
+        "self.helper() in split-file impl must resolve to crate_a's State.helper despite crate_b::State collision; edges={:?} unresolved={:?}",
+        result
+            .edges
+            .iter()
+            .filter(|e| e.source_symbol.contains("actions.rs"))
+            .map(|e| (&e.source_symbol, &e.target_symbol))
+            .collect::<Vec<_>>(),
+        result.unresolved
+    );
+    assert!(
+        has_edge(
+            "crate_a/src/state/direct.rs::crate::State.run_direct",
+            "crate_a/src/lib.rs::Engine.tick"
+        ),
+        "self.engine.tick() in split-file impl without explicit use must resolve to crate_a's Engine.tick despite crate_b::State collision; edges={:?} unresolved={:?}",
+        result
+            .edges
+            .iter()
+            .filter(|e| e.source_symbol.contains("direct.rs"))
+            .map(|e| (&e.source_symbol, &e.target_symbol))
+            .collect::<Vec<_>>(),
+        result.unresolved
+    );
+}
+
+#[test]
+fn two_colliding_structs_in_same_crate_without_parent_or_import_abstain() {
+    let result = resolve(&[
+        ("crate_a/src/lib.rs", "mod left;\nmod right;\nmod consumer;\n"),
+        (
+            "crate_a/src/left.rs",
+            "\
+pub struct EngineA;
+impl EngineA {
+    pub fn tick(&self) {}
+}
+pub struct State {
+    pub engine: EngineA,
+}
+",
+        ),
+        (
+            "crate_a/src/right.rs",
+            "\
+pub struct EngineB;
+impl EngineB {
+    pub fn tick(&self) {}
+}
+pub struct State {
+    pub engine: EngineB,
+}
+",
+        ),
+        (
+            "crate_a/src/consumer.rs",
+            "\
+impl State {
+    pub fn run(&self) {
+        self.engine.tick();
+    }
+}
+",
+        ),
+    ]);
+
+    let tick_edges: Vec<_> = result
+        .edges
+        .iter()
+        .filter(|e| {
+            e.source_symbol == "crate_a/src/consumer.rs::State.run"
+                && e.target_symbol.ends_with(".tick")
+        })
+        .collect();
+    assert!(
+        tick_edges.is_empty(),
+        "ambiguous same-crate State declarations must abstain, got {tick_edges:?}"
+    );
+}
+
