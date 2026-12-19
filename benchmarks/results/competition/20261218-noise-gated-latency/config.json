@@ -1,0 +1,11 @@
+{
+  "devmap": "/app/DevCouncil/rust/target/release/devmap",
+  "devmap_b": "/app/DevCouncil/rust/target/release/devmap",
+  "repositories": [
+    {
+      "name": "devcouncil_scripts",
+      "path": "/tmp/bench-corpus",
+      "revision": "62a18e15d58c17027fe7d02be713e4e90c85cd78"
+    }
+  ]
+}
