@@ -195,7 +195,15 @@ use super::*;
 /// a dispatch candidate only for test callers in its own package directory.
 /// Stored Go edges and unresolved classes are stale. (Neither pull request
 /// bumped; their merges take 33.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "33";
+/// 34: Rust numeric tuple-struct field projections (`self.0`, `x.1`, against
+/// extraction v144), crate-scoped split-file `impl` lookup in `type_elsewhere`
+/// (parent module then same-crate before corpus-wide uniqueness, abstaining on
+/// intra-crate ambiguity), `UnresolvedClass::Builtin` classification for Rust
+/// string and numeric literal receivers, and `unresolved_member` noise
+/// exclusion for derived `Clone::clone`/`clone_from` and external crate types
+/// inherited via `use super::*` or Cargo external roots; stored Rust edges and
+/// unresolved classes are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "34";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
