@@ -743,3 +743,50 @@ pub fn shadow_in_closure(items: &[u32]) {
         }
     }
 }
+
+#[test]
+fn rust_tuple_struct_self_0_and_indexed_field_calls_resolve() {
+    let src = "\
+pub struct Inner;
+impl Inner {
+    pub fn run(&self) {}
+}
+
+pub struct Other;
+impl Other {
+    pub fn ping(&self) {}
+}
+
+pub struct Wrapper(pub Inner, pub std::sync::Arc<Other>);
+impl Wrapper {
+    pub fn forward(&self) {
+        self.0.run();
+        self.1.ping();
+    }
+}
+
+pub fn call_via_param(w: &Wrapper) {
+    w.0.run();
+}
+";
+    let r = resolve(&[("a.rs", src)]);
+    assert!(
+        r.has("a.rs::Wrapper.forward", "a.rs::Inner.run"),
+        "self.0.run() must resolve to Inner.run, got edges {:?} unresolved {:?}",
+        r.edges,
+        r.reasons
+    );
+    assert!(
+        r.has("a.rs::Wrapper.forward", "a.rs::Other.ping"),
+        "self.1.ping() through Arc must resolve to Other.ping, got edges {:?} unresolved {:?}",
+        r.edges,
+        r.reasons
+    );
+    assert!(
+        r.has("a.rs::call_via_param", "a.rs::Inner.run"),
+        "w.0.run() must resolve to Inner.run, got edges {:?} unresolved {:?}",
+        r.edges,
+        r.reasons
+    );
+}
+

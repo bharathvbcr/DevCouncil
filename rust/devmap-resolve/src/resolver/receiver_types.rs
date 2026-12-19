@@ -1997,14 +1997,17 @@ impl Resolver {
 
         // Dotted chain `prefix.member`.
         if let Some((prefix, member)) = expr.rsplit_once('.') {
-            if !Self::is_plain_ident(member) || prefix.is_empty() {
+            let is_tuple_index = Self::is_rust_tuple_index(member);
+            if (!Self::is_plain_ident(member) && !is_tuple_index) || prefix.is_empty() {
                 return None;
             }
             // Explicit Result/Option unwrapping methods peel one layer.
-            if matches!(
-                member,
-                "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default"
-            ) {
+            if !is_tuple_index
+                && matches!(
+                    member,
+                    "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default"
+                )
+            {
                 if let Some(prefix_raw) = self.rust_eval_expr_raw_type_at(
                     file,
                     scope,
@@ -2033,7 +2036,14 @@ impl Resolver {
                 {
                     return Some(field_raw);
                 }
+                if is_tuple_index {
+                    return None;
+                }
                 return self.rust_method_raw_return_type(file, scope, &base_type, member);
+            }
+
+            if is_tuple_index {
+                return None;
             }
 
             // Static associated function (`Type::f`, `crate::Type::f`, `Self::f`)
@@ -2507,7 +2517,8 @@ impl Resolver {
         } else {
             (raw_member, false)
         };
-        if !Self::is_plain_ident(member) {
+        let is_tuple_index = family == LangFamily::Rust && Self::is_rust_tuple_index(member);
+        if !Self::is_plain_ident(member) && !is_tuple_index {
             return None;
         }
         let root = Self::path_root(prefix);
@@ -2521,9 +2532,15 @@ impl Resolver {
                     return Some(field_type);
                 }
             }
+            if is_tuple_index {
+                return None;
+            }
 
             // 2. Check if member is a method on base_type
             return self.method_return_nominal_type(family, file, scope, &base_type, member);
+        }
+        if is_tuple_index {
+            return None;
         }
 
         // Namespace-rooted TypeScript factory chain: `z.string().regex(...)` or
@@ -2690,6 +2707,11 @@ impl Resolver {
 
     pub(super) fn is_plain_ident(name: &str) -> bool {
         !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+
+    /// Whether `name` is a Rust tuple-struct positional field index (`"0"`, `"1"`, ...).
+    pub(super) fn is_rust_tuple_index(name: &str) -> bool {
+        !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit())
     }
 
     /// Nominal type from a binding's written annotation or simple initializer.
