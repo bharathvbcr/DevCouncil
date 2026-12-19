@@ -105,6 +105,8 @@ mod graph_intel_is_emitted;
 mod guide_write_security;
 #[cfg(feature = "parse")]
 mod honesty_envelope_clones_and_trace;
+#[cfg(feature = "parse")]
+mod honesty_envelope_cypher_and_routes;
 mod host_artifact_provider;
 #[cfg(feature = "parse")]
 mod impact_layers_come_from_the_kernel;

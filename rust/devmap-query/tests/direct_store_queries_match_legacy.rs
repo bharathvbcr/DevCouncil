@@ -175,6 +175,13 @@ fn build_fixture(tag: &str) -> Fixture {
     }
 }
 
+fn strip_store_freshness(mut v: serde_json::Value) -> serde_json::Value {
+    if let Some(m) = v.as_object_mut() {
+        m.remove("source_freshness");
+    }
+    v
+}
+
 #[test]
 fn direct_cypher_matches_legacy_on_nodes_edges_routes_and_refusals() {
     let f = build_fixture("cypher");
@@ -211,8 +218,28 @@ fn direct_cypher_matches_legacy_on_nodes_edges_routes_and_refusals() {
     ];
 
     for (q, limit) in queries {
-        let legacy = cypher::run(&f.core_graph, q, limit);
-        let direct = cypher::run_from_store(&f.store, q, limit, &cancel).unwrap();
+        let mut legacy = cypher::run(&f.core_graph, q, limit);
+        let mut direct = cypher::run_from_store(&f.store, q, limit, &cancel).unwrap();
+        if direct["ok"] == serde_json::json!(true) {
+            assert!(
+                direct.get("source_freshness").is_some(),
+                "store cypher must emit source_freshness for query: {q}"
+            );
+            assert!(
+                legacy.get("source_freshness").is_some(),
+                "legacy cypher must emit source_freshness for query: {q}"
+            );
+            if let Some(m) = direct.as_object_mut() {
+                m.remove("source_freshness");
+                m.remove("honesty");
+                m.remove("walk_incomplete");
+            }
+            if let Some(m) = legacy.as_object_mut() {
+                m.remove("source_freshness");
+                m.remove("honesty");
+                m.remove("walk_incomplete");
+            }
+        }
         assert_eq!(direct, legacy, "cypher mismatch for query: {q}");
     }
 }
@@ -225,7 +252,13 @@ fn direct_routes_shape_check_and_api_impact_match_legacy() {
     // 1. Unfiltered routes
     let legacy_routes = route_map(&f.root, &f.core_graph, &budget);
     let direct_routes = route_map_from_store(&f.root, &f.store, &budget, None).unwrap();
-    assert_eq!(direct_routes, legacy_routes, "unfiltered routes mismatch");
+    assert!(direct_routes.get("source_freshness").is_some());
+    assert!(legacy_routes.get("source_freshness").is_some());
+    assert_eq!(
+        strip_store_freshness(direct_routes.clone()),
+        strip_store_freshness(legacy_routes),
+        "unfiltered routes mismatch"
+    );
 
     // Verify fixture actually exercised unhandled, edge-only, and middleware routes.
     let routes_arr = direct_routes["routes"].as_array().unwrap();
@@ -247,13 +280,18 @@ fn direct_routes_shape_check_and_api_impact_match_legacy() {
     retain_matching_routes(&mut legacy_filtered, "/api/items");
     let direct_filtered =
         route_map_from_store(&f.root, &f.store, &budget, Some("/api/items")).unwrap();
-    assert_eq!(direct_filtered, legacy_filtered, "filtered routes mismatch");
+    assert_eq!(
+        strip_store_freshness(direct_filtered),
+        strip_store_freshness(legacy_filtered),
+        "filtered routes mismatch"
+    );
 
     // 3. Shape check (unfiltered and filtered)
     let legacy_shape = shape_check(&f.root, &f.core_graph, &budget, None);
     let direct_shape = shape_check_from_store(&f.root, &f.store, &budget, None).unwrap();
     assert_eq!(
-        direct_shape, legacy_shape,
+        strip_store_freshness(direct_shape),
+        strip_store_freshness(legacy_shape),
         "unfiltered shape_check mismatch"
     );
 
@@ -261,7 +299,8 @@ fn direct_routes_shape_check_and_api_impact_match_legacy() {
     let direct_shape_f =
         shape_check_from_store(&f.root, &f.store, &budget, Some("/api/items")).unwrap();
     assert_eq!(
-        direct_shape_f, legacy_shape_f,
+        strip_store_freshness(direct_shape_f),
+        strip_store_freshness(legacy_shape_f),
         "filtered shape_check mismatch"
     );
 
@@ -274,8 +313,11 @@ fn direct_routes_shape_check_and_api_impact_match_legacy() {
     ] {
         let legacy_impact = api_impact(&f.root, &f.core_graph, &budget, target);
         let direct_impact = api_impact_from_store(&f.root, &f.store, &budget, target).unwrap();
+        assert!(direct_impact.get("source_freshness").is_some());
+        assert!(legacy_impact.get("source_freshness").is_some());
         assert_eq!(
-            direct_impact, legacy_impact,
+            strip_store_freshness(direct_impact),
+            strip_store_freshness(legacy_impact),
             "api_impact mismatch for {target}"
         );
     }
@@ -434,12 +476,17 @@ fn indexed_route_sites_serve_template_urls_without_disk_scan_and_fallback_on_v39
 
     let legacy_routes = route_map(&root, &core_graph, &budget);
     let direct_routes = route_map_from_store(&root, &store, &budget, None).unwrap();
-    assert_eq!(direct_routes, legacy_routes, "v40 routes must match legacy");
+    assert_eq!(
+        strip_store_freshness(direct_routes.clone()),
+        strip_store_freshness(legacy_routes.clone()),
+        "v40 routes must match legacy"
+    );
 
     let legacy_shape = shape_check(&root, &core_graph, &budget, None);
     let direct_shape = shape_check_from_store(&root, &store, &budget, None).unwrap();
     assert_eq!(
-        direct_shape, legacy_shape,
+        strip_store_freshness(direct_shape),
+        strip_store_freshness(legacy_shape.clone()),
         "v40 shape-check must match legacy"
     );
 
@@ -462,12 +509,14 @@ fn indexed_route_sites_serve_template_urls_without_disk_scan_and_fallback_on_v39
 
     let no_disk_routes = route_map_from_store(&root, &store, &budget, None).unwrap();
     assert_eq!(
-        no_disk_routes, legacy_routes,
+        strip_store_freshness(no_disk_routes),
+        strip_store_freshness(legacy_routes.clone()),
         "v40 routes must serve indexed sites without reading non-handler files from disk"
     );
     let no_disk_shape = shape_check_from_store(&root, &store, &budget, None).unwrap();
     assert_eq!(
-        no_disk_shape, legacy_shape,
+        strip_store_freshness(no_disk_shape),
+        strip_store_freshness(legacy_shape.clone()),
         "v40 shape-check must serve indexed sites without reading non-handler files from disk"
     );
 
@@ -488,7 +537,8 @@ fn indexed_route_sites_serve_template_urls_without_disk_scan_and_fallback_on_v39
     let migrated_store = Store::open_read_only(&db_path).unwrap();
     let migrated_routes = route_map_from_store(&root, &migrated_store, &budget, None).unwrap();
     assert_eq!(
-        migrated_routes, legacy_routes,
+        strip_store_freshness(migrated_routes),
+        strip_store_freshness(legacy_routes.clone()),
         "migrated v39->v40 store must fall back cleanly to scan_sites_for_files"
     );
     drop(migrated_store);
@@ -508,12 +558,14 @@ fn indexed_route_sites_serve_template_urls_without_disk_scan_and_fallback_on_v39
     let v39_migrated_store = Store::open(&db_path).unwrap();
     let v39_routes = route_map_from_store(&root, &v39_migrated_store, &budget, None).unwrap();
     assert_eq!(
-        v39_routes, legacy_routes,
+        strip_store_freshness(v39_routes),
+        strip_store_freshness(legacy_routes),
         "legacy v39 store migrated to v40 must fall back cleanly to scan_sites_for_files"
     );
     let v39_shape = shape_check_from_store(&root, &v39_migrated_store, &budget, None).unwrap();
     assert_eq!(
-        v39_shape, legacy_shape,
+        strip_store_freshness(v39_shape),
+        strip_store_freshness(legacy_shape),
         "legacy v39 store migrated to v40 shape-check must match legacy"
     );
 
