@@ -125,3 +125,52 @@ exit 2
 		t.Fatalf("expected remediation message, got: %v", err)
 	}
 }
+
+func TestDeadWithOptionsPassesPathsAndDecodesExcluded(t *testing.T) {
+	bin, logFile := writeArgvRecordingDevmap(t, `
+if [ "$2" = "dead" ]; then
+  printf '%s\n' '{"items":[{"file_path":"src/auth/unused.go","kind":"Function","symbol_name":"orphan","confidence":0.9,"is_exempt":false}],"hidden":0,"excluded":{"not_examined":14,"exempt":3,"languages":[]}}'
+  exit 0
+fi
+if [ "$2" = "status" ]; then
+  printf '%s\n' '{"generation_id":1,"node_count":10,"is_fresh":true}'
+  exit 0
+fi
+exit 2
+`)
+	client := New(bin, t.TempDir())
+	res, err := client.DeadWithOptions(context.Background(), DeadOptions{
+		Paths: []string{"src/auth", "", "pkg/core"},
+	})
+	if err != nil {
+		t.Fatalf("DeadWithOptions error: %v", err)
+	}
+	if len(res.Items) != 1 || res.Items[0].Name != "orphan" {
+		t.Fatalf("unexpected items: %+v", res.Items)
+	}
+	if res.Excluded == nil || res.Excluded.NotExamined != 14 || res.Excluded.Exempt != 3 {
+		t.Fatalf("unexpected excluded: %+v", res.Excluded)
+	}
+	invocations := readLoggedArgv(t, logFile)
+	want := []string{"--json", "dead", "--budget", "2000", "--path", "src/auth", "--path", "pkg/core"}
+	if len(invocations) < 1 || !reflect.DeepEqual(invocations[0], want) {
+		t.Fatalf("argv = %v, want %v", invocations, want)
+	}
+}
+
+func TestDeadWithOptionsWrapsUnsupportedPathFlagError(t *testing.T) {
+	bin, _ := writeArgvRecordingDevmap(t, `
+printf "error: unexpected argument '--path' found\n" >&2
+exit 2
+`)
+	client := New(bin, t.TempDir())
+	_, err := client.DeadWithOptions(context.Background(), DeadOptions{
+		Paths: []string{"src/auth"},
+	})
+	if err == nil {
+		t.Fatal("expected error for unsupported --path flag")
+	}
+	if !strings.Contains(err.Error(), "does not support `--path` on `devmap dead`") {
+		t.Fatalf("expected remediation message, got: %v", err)
+	}
+}

@@ -178,6 +178,284 @@ class AccuracyMetricsTest(unittest.TestCase):
         self.assertEqual(res["unavailable"], ["symptom_ambiguous"])
         self.assertFalse(res["refused"])
 
+    def test_wall_spread_stats_edge_cases(self) -> None:
+        single = ra.compute_wall_stats([0.25])
+        self.assertAlmostEqual(single["wall_min_s"], 0.25)
+        self.assertAlmostEqual(single["wall_median_s"], 0.25)
+        self.assertAlmostEqual(single["wall_max_s"], 0.25)
+        self.assertAlmostEqual(single["wall_iqr_s"], 0.0)
+
+        triple = ra.compute_wall_stats([0.4, 0.1, 0.2])
+        self.assertAlmostEqual(triple["wall_min_s"], 0.1)
+        self.assertAlmostEqual(triple["wall_median_s"], 0.2)
+        self.assertAlmostEqual(triple["wall_max_s"], 0.4)
+        self.assertAlmostEqual(triple["wall_iqr_s"], 0.15)
+        self.assertEqual(triple["wall_samples_s"], [0.4, 0.1, 0.2])
+
+        arm_spread = ra.summarize_wall_spread([0.1, 0.2, 0.4, 0.5, 0.9])
+        self.assertAlmostEqual(arm_spread["min_wall_s"], 0.1)
+        self.assertAlmostEqual(arm_spread["median_wall_s"], 0.4)
+        self.assertAlmostEqual(arm_spread["max_wall_s"], 0.9)
+        self.assertAlmostEqual(arm_spread["iqr_wall_s"], 0.3)
+
+    def test_repeats_cli_and_summary_spread_stats(self) -> None:
+        import subprocess
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repos_dir = root / "repos"
+            repo_dir = repos_dir / "sample-repo"
+            repo_dir.mkdir(parents=True)
+
+            # Initialize a tiny valid git repo with two commits.
+            def git(*args: str) -> str:
+                proc = subprocess.run(
+                    ["git", "-C", str(repo_dir), *args],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                return proc.stdout.strip()
+
+            git("init")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "Test")
+            (repo_dir / "lib.rs").write_text("pub fn target() {}\n")
+            (repo_dir / "caller.rs").write_text("fn use_it() { target(); }\n")
+            git("add", ".")
+            git("commit", "-m", "parent")
+            parent_sha = git("rev-parse", "HEAD")
+
+            (repo_dir / "lib.rs").write_text("pub fn target(_x: i32) {}\n")
+            git("add", ".")
+            git("commit", "-m", "breaking")
+            commit_sha = git("rev-parse", "HEAD")
+
+            fake_bin = root / "fake-devmap"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n")
+            fake_bin.chmod(0o755)
+            fake_rg_bin = root / "fake-rg"
+            fake_rg_bin.write_text("#!/bin/sh\nexit 0\n")
+            fake_rg_bin.chmod(0o755)
+            fake_lsp_bin = root / "fake-lsp"
+            fake_lsp_bin.write_text("#!/bin/sh\nexit 0\n")
+            fake_lsp_bin.chmod(0o755)
+
+            corpus_path = root / "corpus.json"
+            corpus_path.write_text(
+                json.dumps(
+                    {
+                        "repositories": [
+                            {
+                                "name": "sample-repo",
+                                "repo": "ext/sample-repo",
+                                "language": "rust",
+                                "pinned_commit": commit_sha,
+                                "extensions": [".rs"],
+                                "lsp_server": "rust-analyzer",
+                            }
+                        ]
+                    }
+                )
+            )
+            cases_dir = root / "cases"
+            cases_dir.mkdir()
+            (cases_dir / "blast_cases.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "case_id": "sample-1",
+                            "repo": "sample-repo",
+                            "commit": commit_sha,
+                            "parent_commit": parent_sha,
+                            "symbol": "target",
+                            "def_file": "lib.rs",
+                            "def_line": 1,
+                            "def_col": 8,
+                            "ground_truth_caller_files": ["caller.rs"],
+                        }
+                    ]
+                )
+            )
+            (cases_dir / "suspects_cases.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "case_id": "susp-1",
+                            "repo": "sample-repo",
+                            "until_commit": commit_sha,
+                            "since_commit": parent_sha,
+                            "culprit_commit": commit_sha,
+                            "symptom_symbol": "target",
+                            "symptom_file": "lib.rs",
+                        }
+                    ]
+                )
+            )
+            out_dir = root / "out"
+
+            impact_walls = iter([0.10, 0.20, 0.40, 0.11, 0.21, 0.41])
+            blast_at_walls = iter([0.05, 0.15, 0.25])
+            blast_walls = iter([0.08, 0.18, 0.38])
+            rg_walls = iter([0.01, 0.02, 0.04])
+            lsp_walls = iter([0.30, 0.50, 0.90])
+            susp_walls = iter([0.12, 0.22, 0.52])
+            blame_walls = iter([0.03, 0.06, 0.09])
+
+            def fake_impact(*_args, **_kwargs):
+                return {
+                    "query": "lib.rs::target",
+                    "files": ["caller.rs"],
+                    "namesake_files": [],
+                    "files_with_namesakes": ["caller.rs"],
+                    "namesake_sites_count": 0,
+                    "namesake_classifications": {},
+                    "namesake_sample_sites": [],
+                    "items": 1,
+                    "walk_incomplete": False,
+                    "walk_incomplete_reason": None,
+                    "unavailable": False,
+                    "truncated": False,
+                    "wall_s": next(impact_walls),
+                }
+
+            def fake_blast_at(*_args, **_kwargs):
+                return {
+                    "files": ["caller.rs"],
+                    "seeded_caller_files": [],
+                    "complete": True,
+                    "walk_incomplete": False,
+                    "seeds_capped": False,
+                    "change_unattributed": False,
+                    "unavailable": [],
+                    "walk_caveats": [],
+                    "seeds": 1,
+                    "wall_s": next(blast_at_walls),
+                }
+
+            def fake_blast(*_args, **_kwargs):
+                return {
+                    "files": ["caller.rs"],
+                    "seeded_caller_files": [],
+                    "complete": True,
+                    "walk_incomplete": False,
+                    "seeds_capped": False,
+                    "change_unattributed": False,
+                    "unavailable": [],
+                    "walk_caveats": [],
+                    "seeds": 1,
+                    "wall_s": next(blast_walls),
+                }
+
+            def fake_rg(*_args, **_kwargs):
+                return {"files": ["caller.rs"], "wall_s": next(rg_walls)}
+
+            def fake_lsp(*_args, **_kwargs):
+                return {"ok": True, "error": None, "files": ["caller.rs"], "wall_s": next(lsp_walls)}
+
+            def fake_susp(*_args, **_kwargs):
+                return {
+                    "query": "lib.rs::target",
+                    "ranked_commits": [commit_sha],
+                    "complete": True,
+                    "refused": False,
+                    "waylode_available": True,
+                    "waylode_walk_incomplete": False,
+                    "unavailable": [],
+                    "cone_size": 1,
+                    "blamed_symbols": 1,
+                    "wall_s": next(susp_walls),
+                }
+
+            def fake_blame(*_args, **_kwargs):
+                return {
+                    "ranked_commits": [commit_sha],
+                    "refused": False,
+                    "complete": True,
+                    "wall_s": next(blame_walls),
+                }
+
+            with (
+                mock.patch.object(ra.shutil, "which", return_value=str(fake_rg_bin)),
+                mock.patch.object(ra, "resolve_lsp_binary", return_value=str(fake_lsp_bin)),
+                mock.patch.object(ra, "run_devmap_impact", side_effect=fake_impact),
+                mock.patch.object(ra, "run_devmap_blast_at", side_effect=fake_blast_at),
+                mock.patch.object(ra, "run_devmap_blast", side_effect=fake_blast),
+                mock.patch.object(ra, "run_rg_baseline", side_effect=fake_rg),
+                mock.patch.object(ra, "query_lsp_references", side_effect=fake_lsp),
+                mock.patch.object(ra, "run_devmap_suspects", side_effect=fake_susp),
+                mock.patch.object(ra, "run_git_blame_recency", side_effect=fake_blame),
+            ):
+                rc = ra.main(
+                    [
+                        "--corpus",
+                        str(corpus_path),
+                        "--repos-dir",
+                        str(repos_dir),
+                        "--devmap",
+                        str(fake_bin),
+                        "--cases-dir",
+                        str(cases_dir),
+                        "--out",
+                        str(out_dir),
+                        "--repeats",
+                        "3",
+                    ]
+                )
+
+            self.assertEqual(rc, 0)
+            summary = json.loads((out_dir / "summary.json").read_text())
+            self.assertEqual(summary["provenance"]["repeats"], 3)
+
+            imp_arm = summary["blast_radius"]["overall"]["devmap_impact"]
+            self.assertAlmostEqual(imp_arm["min_wall_s"], 0.1)
+            self.assertAlmostEqual(imp_arm["median_wall_s"], 0.2)
+            self.assertAlmostEqual(imp_arm["max_wall_s"], 0.4)
+            self.assertAlmostEqual(imp_arm["iqr_wall_s"], 0.15)
+
+            susp_arm = summary["regression_suspects"]["overall"]["devmap_suspects"]
+            self.assertAlmostEqual(susp_arm["min_wall_s"], 0.12)
+            self.assertAlmostEqual(susp_arm["median_wall_s"], 0.22)
+            self.assertAlmostEqual(susp_arm["max_wall_s"], 0.52)
+            self.assertAlmostEqual(susp_arm["iqr_wall_s"], 0.2)
+
+            rows = [
+                json.loads(line)
+                for line in (out_dir / "measurements.jsonl").read_text().splitlines()
+                if line.strip()
+            ]
+            blast_row = next(r for r in rows if r["suite"] == "blast_radius")
+            self.assertEqual(len(blast_row["devmap_impact"]["wall_samples_s"]), 3)
+            self.assertAlmostEqual(blast_row["devmap_impact"]["wall_min_s"], 0.1)
+            self.assertAlmostEqual(blast_row["devmap_impact"]["wall_median_s"], 0.2)
+            self.assertAlmostEqual(blast_row["devmap_impact"]["wall_max_s"], 0.4)
+            self.assertAlmostEqual(blast_row["devmap_impact"]["wall_iqr_s"], 0.15)
+
+            report = (out_dir / "REPORT.md").read_text()
+            self.assertIn("--repeats 3", report)
+            self.assertIn("Wall Spread (min / IQR / max)", report)
+
+    def test_invalid_repeats_rejected(self) -> None:
+        with self.assertRaises(SystemExit):
+            ra.main(
+                [
+                    "--corpus",
+                    "c.json",
+                    "--repos-dir",
+                    ".",
+                    "--devmap",
+                    "devmap",
+                    "--cases-dir",
+                    ".",
+                    "--out",
+                    "out",
+                    "--repeats",
+                    "0",
+                ]
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

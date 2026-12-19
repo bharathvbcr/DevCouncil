@@ -4051,6 +4051,7 @@ path, or `file::symbol` for both `from` and `to`"
                 resp.excluded = Some(devmap_analyze::ExcludedPopulation::default());
                 resp.dead_clusters = Some(Vec::new());
                 resp.unreachable_files = Some(Vec::new());
+                resp.unreachable_files_detailed = Some(Vec::new());
                 resp.unwired_candidates = Some(Vec::new());
                 resp.unwired_candidates_detailed = Some(Vec::new());
                 resp.delta_basis = delta_basis;
@@ -4126,10 +4127,19 @@ path, or `file::symbol` for both `from` and `to`"
                             std::mem::take(&mut head_scan.clusters),
                             &base_scan.clusters,
                         );
-                        head_scan.unreachable_files = crate::delta::diff_string_paths(
-                            std::mem::take(&mut head_scan.unreachable_files),
-                            &base_scan.unreachable_files,
-                        );
+                        let base_unreach_set: std::collections::HashSet<&str> = base_scan
+                            .unreachable_files
+                            .iter()
+                            .map(String::as_str)
+                            .collect();
+                        let mut head_unreach_detailed = head_scan.resolved_unreachable_files();
+                        head_unreach_detailed
+                            .retain(|entry| !base_unreach_set.contains(entry.path.as_str()));
+                        head_scan.unreachable_files = head_unreach_detailed
+                            .iter()
+                            .map(|entry| entry.path.clone())
+                            .collect();
+                        head_scan.unreachable_files_detailed = head_unreach_detailed;
                     }
                 }
                 if let (Some(ref mut head_unwired), Some(base_unwired)) =
@@ -4163,8 +4173,10 @@ path, or `file::symbol` for both `from` and `to`"
                     ));
                 } else {
                     response.dead_clusters_truncated = scan.truncated_clusters;
+                    let unreachable_detailed = scan.resolved_unreachable_files();
                     response.dead_clusters = Some(scan.clusters);
                     response.unreachable_files = Some(scan.unreachable_files);
+                    response.unreachable_files_detailed = Some(unreachable_detailed);
                 }
             } else {
                 response.dead_clusters_incomplete = Some(
@@ -5233,21 +5245,11 @@ path, or `file::symbol` for both `from` and `to`"
                 precomputed_unwired_and_meta
             {
                 let persisted = view.persisted_store();
-                let unwired_total = unwired_scan.paths.len();
-                let unwired_paths: Vec<String> = unwired_scan
-                    .paths
-                    .into_iter()
-                    .filter(|path| in_scope(path))
-                    .collect();
-                let unwired = UnwiredReport {
-                    paths: unwired_paths,
-                    total: unwired_total,
-                    excluded_coverage_loss: unwired_scan.excluded_coverage_loss,
-                    excluded_import_blind: unwired_scan.excluded_import_blind,
-                    excluded_not_code: unwired_scan.excluded_not_code,
-                    excluded_exempt: unwired_scan.excluded_exempt,
-                    incomplete_reason: None,
-                };
+                let unwired = build_unwired_report(
+                    unwired_scan,
+                    in_scope,
+                    crate::manifest::UNWIRED_CANDIDATE_CAP,
+                );
 
                 self.cancel.check()?;
                 let (top_gods, god_nodes_total) = persisted.precomputed_god_nodes(
@@ -5331,21 +5333,11 @@ path, or `file::symbol` for both `from` and `to`"
                 self.cancel.check()?;
 
                 let unwired_scan = devmap_analyze::unwired_candidates(&extractions, &edges);
-                let unwired_total = unwired_scan.paths.len();
-                let unwired_paths: Vec<String> = unwired_scan
-                    .paths
-                    .into_iter()
-                    .filter(|path| in_scope(path))
-                    .collect();
-                let unwired = UnwiredReport {
-                    paths: unwired_paths,
-                    total: unwired_total,
-                    excluded_coverage_loss: unwired_scan.excluded_coverage_loss,
-                    excluded_import_blind: unwired_scan.excluded_import_blind,
-                    excluded_not_code: unwired_scan.excluded_not_code,
-                    excluded_exempt: unwired_scan.excluded_exempt,
-                    incomplete_reason: None,
-                };
+                let unwired = build_unwired_report(
+                    unwired_scan,
+                    in_scope,
+                    crate::manifest::UNWIRED_CANDIDATE_CAP,
+                );
 
                 let known_files: std::collections::BTreeSet<&str> = extractions
                     .iter()
@@ -7160,6 +7152,7 @@ path, or `file::symbol` for both `from` and `to`"
                 dead_clusters_truncated: 0,
                 dead_clusters_incomplete: None,
                 unreachable_files: None,
+                unreachable_files_detailed: None,
                 unwired_candidates: None,
                 unwired_candidates_detailed: None,
                 unwired_excluded: None,
@@ -7635,6 +7628,41 @@ pub fn parse_graph_intel_kind(name: &str) -> Option<GraphIntelKind> {
 /// and an absolute path, unless `repo_root` is given and it lies under it, in
 /// which case it is the relative path it denotes — the convention
 /// `contained_repo_path` follows for the other path-taking commands.
+/// Build an [`UnwiredReport`] from an [`devmap_analyze::UnwiredScan`], preserving
+/// per-candidate confidence and provenance, enforcing `in_scope` and `cap`, and
+/// reporting accurate `shown` / `total` / `truncated` metadata.
+fn build_unwired_report(
+    unwired_scan: devmap_analyze::UnwiredScan,
+    in_scope: impl Fn(&str) -> bool,
+    cap: usize,
+) -> UnwiredReport {
+    let resolved = unwired_scan.resolved_candidates();
+    let total = resolved.len();
+    let candidates: Vec<devmap_analyze::UnwiredCandidate> = resolved
+        .into_iter()
+        .filter(|candidate| in_scope(&candidate.path))
+        .take(cap)
+        .collect();
+    let shown = candidates.len();
+    let paths: Vec<String> = candidates
+        .iter()
+        .map(|candidate| candidate.path.clone())
+        .collect();
+    let truncated = total > shown;
+    UnwiredReport {
+        paths,
+        candidates,
+        shown,
+        total,
+        truncated,
+        excluded_coverage_loss: unwired_scan.excluded_coverage_loss,
+        excluded_import_blind: unwired_scan.excluded_import_blind,
+        excluded_not_code: unwired_scan.excluded_not_code,
+        excluded_exempt: unwired_scan.excluded_exempt,
+        incomplete_reason: None,
+    }
+}
+
 /// Normalize a list of repository-relative (or repo-contained absolute) scope
 /// paths for `diagnostics`. Rejects path traversal (`..`) and out-of-repo
 /// absolute paths, deduplicates and sorts the result, and allows paths that are
@@ -8369,6 +8397,69 @@ mod conflict_and_merge_queue_verdict_tests {
         assert!(mq_degraded.recovery_action.is_some());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn build_unwired_report_preserves_candidates_and_sets_truncation() {
+        let scan = devmap_analyze::UnwiredScan {
+            paths: vec![
+                "src/a.py".to_string(),
+                "src/b.py".to_string(),
+                "src/c.py".to_string(),
+            ],
+            candidates: vec![
+                devmap_analyze::UnwiredCandidate {
+                    path: "src/a.py".to_string(),
+                    confidence: 0.90,
+                    reason: devmap_analyze::UnwiredReason::DirectZeroInbound,
+                },
+                devmap_analyze::UnwiredCandidate {
+                    path: "src/b.py".to_string(),
+                    confidence: 0.75,
+                    reason: devmap_analyze::UnwiredReason::PeeledDeadChain,
+                },
+                devmap_analyze::UnwiredCandidate {
+                    path: "src/c.py".to_string(),
+                    confidence: 0.60,
+                    reason: devmap_analyze::UnwiredReason::IsolatedImportCycle,
+                },
+            ],
+            ..Default::default()
+        };
+
+        // Capped report sets truncated = true and preserves per-row confidence & reason.
+        let capped = super::build_unwired_report(scan.clone(), |_| true, 2);
+        assert_eq!(capped.total, 3);
+        assert_eq!(capped.shown, 2);
+        assert!(capped.truncated);
+        assert_eq!(capped.paths, vec!["src/a.py", "src/b.py"]);
+        assert_eq!(capped.candidates.len(), 2);
+        assert_eq!(capped.candidates[0].confidence, 0.90);
+        assert_eq!(
+            capped.candidates[0].reason,
+            devmap_analyze::UnwiredReason::DirectZeroInbound
+        );
+        assert_eq!(capped.candidates[1].confidence, 0.75);
+        assert_eq!(
+            capped.candidates[1].reason,
+            devmap_analyze::UnwiredReason::PeeledDeadChain
+        );
+
+        // Uncapped full report sets truncated = false.
+        let full = super::build_unwired_report(scan, |_| true, 10);
+        assert_eq!(full.total, 3);
+        assert_eq!(full.shown, 3);
+        assert!(!full.truncated);
+        assert_eq!(full.candidates.len(), 3);
+
+        // Empty scan emits empty candidates and truncated = false.
+        let empty =
+            super::build_unwired_report(devmap_analyze::UnwiredScan::default(), |_| true, 10);
+        assert_eq!(empty.total, 0);
+        assert_eq!(empty.shown, 0);
+        assert!(!empty.truncated);
+        assert!(empty.candidates.is_empty());
+        assert!(empty.paths.is_empty());
     }
 }
 

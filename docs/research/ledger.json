@@ -47,10 +47,20 @@
       "repository": "DevCouncil",
       "flag_name": "DEVMAP_EXP_CHANGE_RISK",
       "flag_kind": "env",
-      "status": "iterate",
+      "status": "drop",
       "hypothesis_summary": "A lightweight per-repository shallow gradient-boosted tree ensemble trained on historical commit graph and churn features predicts bug-introducing or reverted commits better than diff-size and hardcoded merge_queue.rs/graph_intel.rs weights across Rust, Go, and TypeScript repositories.",
       "owning_loop": "devmap-query",
       "study_path": "docs/research/change-risk-scoring.md"
+    },
+    {
+      "study_id": "semantic-conflict-prediction",
+      "repository": "DevCouncil",
+      "flag_name": "DEVMAP_EXP_SEMANTIC_CONFLICT",
+      "flag_kind": "env",
+      "status": "active",
+      "hypothesis_summary": "Extending merge_queue.rs behind DEVMAP_EXP_SEMANTIC_CONFLICT with static left-right interference checks (arXiv:2310.04269) and scoped alias filtering (arXiv:2507.20081) improves semantic conflict F1 over the git merge-tree plus CSR dirty-bitmap baseline by at least 0.10 on a labeled multi-language merge corpus without exceeding the 15 s merge-queue budget.",
+      "owning_loop": "devmap-query",
+      "study_path": "docs/research/semantic-conflict-prediction.md"
     }
   ]
 }

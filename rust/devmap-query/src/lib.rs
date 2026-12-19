@@ -16,7 +16,6 @@ pub mod block_layout;
 pub mod bounded;
 pub mod cancel;
 pub mod cas;
-pub mod change_risk;
 pub mod code_graph;
 pub mod contract;
 pub mod cypher;
@@ -58,6 +57,7 @@ pub mod stat_memo;
 
 pub mod ask;
 pub mod semantic;
+pub mod semantic_conflict;
 pub mod viz;
 pub mod workspace;
 pub mod workspace_answer;
@@ -96,14 +96,6 @@ pub use bounded::{
     bounded_reason, bounded_text, is_agent_unsafe, is_bidi_control, MAX_REASON_COMPONENT_BYTES,
 };
 pub use cancel::{cancelled_queries, Cancel, QueryCancelled};
-pub use change_risk::{
-    candidate_sidecar_paths, is_change_risk_enabled, load_change_risk_sidecar,
-    load_change_risk_sidecar_from_path, parse_exp_flag, ChangeRiskError, ChangeRiskEvaluation,
-    ChangeRiskFeatures, ChangeRiskModel, DecisionTree, FeatureContribution, SidecarLoadOutcome,
-    TreeNode, CANONICAL_FEATURE_NAMES, CHANGE_RISK_SCHEMA_VERSION, CHANGE_RISK_SIDECAR_FILENAME,
-    DEFAULT_MIN_LABELED_FIXES, EXP_CHANGE_RISK_ENV, MAX_NODES_PER_TREE, MAX_SIDECAR_BYTES,
-    MAX_TREE_COUNT, MAX_TREE_DEPTH,
-};
 pub use code_graph::{
     build_code_graph_value, build_graph_core_value, decode_compact, encode_compact,
     generate_code_graph_encodings, generate_code_graph_json, write_code_graph_atomically,
@@ -171,12 +163,20 @@ pub use map_preview::{
 };
 pub use merge_queue::{
     plan_merge_queue, plan_merge_queue_from_targets,
-    plan_merge_queue_from_targets_with_change_risk, CompatibleBatch, ExternalConflictPair,
+    plan_merge_queue_from_targets_with_experiments, CompatibleBatch, ExternalConflictPair,
     MergeQueueConflictEdge, MergeQueuePlanOptions, MergeQueuePlanReport, MergeQueueTargetRisk,
     PrecollectedMergeTarget, DEFAULT_MERGE_QUEUE_BUDGET_MS, DEFAULT_MERGE_QUEUE_DIAGNOSTICS_LIMIT,
     DEFAULT_MERGE_QUEUE_MAX_TARGETS, MAX_MERGE_QUEUE_TARGETS,
 };
 pub use model::*;
+pub use semantic_conflict::{
+    analyze_pair_semantic_interference, collect_target_semantic_summary, parse_exp_flag,
+    parse_semantic_conflict_mode, semantic_conflict_mode, ExtractedCallSite,
+    PairInterferenceResult, SemanticConflictMode, SemanticInterferenceFinding,
+    SemanticInterferenceKind, SignatureDriftRecord, StateWriteRecord, TargetSemanticSummary,
+    EXP_SEMANTIC_CONFLICT_ENV, MAX_SEMANTIC_FILES_PER_TARGET, MAX_SEMANTIC_FILE_BYTES,
+    MAX_TWO_HOP_EXPANSIONS_PER_PAIR,
+};
 pub use snapshots::{semantic_snapshot_for_file, semantic_snapshots, SemanticSnapshot};
 pub use stacked::{
     base_generation_dir, bases_root_dir, gc_bases_best_effort, gc_bases_with_policy,

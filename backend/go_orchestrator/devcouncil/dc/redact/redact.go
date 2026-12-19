@@ -23,6 +23,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -356,4 +358,320 @@ func (s *Scrubber) Scrub(ctx context.Context, text string) (string, error) {
 		return "", fmt.Errorf("egress fallback redaction failed: %w", err)
 	}
 	return scrubbed, nil
+}
+
+// StrictOptions configures ResolveStrict policy for discovering `dcredact`.
+type StrictOptions struct {
+	// Root is the repository directory under analysis. Any resolved binary
+	// inside Root (following symlinks) is refused with proc.ErrRepositoryLocal.
+	Root string
+	// ExplicitPath is an optional explicit binary path (e.g. from --dcredact).
+	// When non-empty, AllowLocalFallback is ignored and missing or invalid
+	// paths always fail closed.
+	ExplicitPath string
+	// ExtraUntrustedRoots lists additional directories (such as
+	// GITHUB_WORKSPACE) that must not contain the resolved binary.
+	ExtraUntrustedRoots []string
+	// AllowLocalFallback permits falling back to the pure-Go Scrubber when
+	// `dcredact` is absent (exec.ErrNotFound) and neither ExplicitPath nor
+	// DCREDACT_BIN is configured. Must only be enabled for explicit local-only
+	// overrides; default is false (fail closed).
+	AllowLocalFallback bool
+}
+
+// ResolveStrict resolves a fail-closed Scrubber according to opts.
+//
+// By default (AllowLocalFallback == false), a missing `dcredact` binary fails
+// closed with an error wrapping exec.ErrNotFound. Repository-local binaries
+// and broken explicit paths always fail closed regardless of AllowLocalFallback.
+// When a binary is resolved, the returned Scrubber always sets RequireBinary: true.
+func ResolveStrict(opts StrictOptions) (*Scrubber, error) {
+	explicit := strings.TrimSpace(opts.ExplicitPath)
+	client, err := ResolveOutside(opts.Root, explicit)
+	if err != nil {
+		if opts.AllowLocalFallback &&
+			explicit == "" &&
+			proc.EnvOverride(BinaryEnv).Path == "" &&
+			errors.Is(err, exec.ErrNotFound) {
+			return &Scrubber{}, nil
+		}
+		return nil, err
+	}
+	for _, extraRoot := range opts.ExtraUntrustedRoots {
+		if strings.TrimSpace(extraRoot) == "" {
+			continue
+		}
+		if err := ensureOutsideRepo(extraRoot, client.Binary); err != nil {
+			return nil, err
+		}
+	}
+	return &Scrubber{
+		Client:        client,
+		RequireBinary: true,
+	}, nil
+}
+
+// StructuredOptions configures ScrubStructured.
+type StructuredOptions struct {
+	// AllowFields specifies exact JSON object field names whose string values
+	// are preserved untouched (for example cryptographic signatures, commit
+	// SHAs, and schema version identifiers). When nil, DefaultAllowFields() is
+	// used.
+	AllowFields map[string]struct{}
+	// ExtraAllowFields adds additional JSON field names on top of AllowFields
+	// (or DefaultAllowFields() when AllowFields is nil).
+	ExtraAllowFields []string
+}
+
+// DefaultAllowFields returns a fresh copy of the structural and cryptographic
+// JSON field names preserved by ScrubStructured so signatures, hashes, commit
+// SHAs, and schema identifiers are not corrupted during egress scrubbing.
+func DefaultAllowFields() map[string]struct{} {
+	return map[string]struct{}{
+		"schema":               {},
+		"schema_version":       {},
+		"version":              {},
+		"base_sha":             {},
+		"head_sha":             {},
+		"merge_base_sha":       {},
+		"reviewed_head_sha":    {},
+		"incremental_from_sha": {},
+		"commit_sha":           {},
+		"commit":               {},
+		"subject_hash":         {},
+		"criterion_sha256":     {},
+		"pr_gate_sha256":       {},
+		"learnings_sha256":     {},
+		"rubric_sha256":        {},
+		"sha256":               {},
+		"signature":            {},
+		"record_signature":     {},
+		"signing_public_key":   {},
+		"public_key":           {},
+		"key_id":               {},
+	}
+}
+
+type structuredLeaf struct {
+	value string
+	set   func(string)
+}
+
+// ScrubStructured recursively scrubs all non-allowlisted string fields inside
+// target (a non-nil pointer to a JSON-serializable value) using s.Scrub.
+//
+// Strings are batched into bounded chunks (<= MaxTextBytes) separated by a
+// collision-free multi-line boundary sentinel so dcredact subprocess overhead
+// stays bounded (typically one invocation per payload). Any scrubbing error,
+// missing required binary, or boundary mismatch fails closed without mutating
+// target.
+func (s *Scrubber) ScrubStructured(ctx context.Context, target any, opts StructuredOptions) error {
+	if target == nil {
+		return errors.New("structured egress redaction: target is nil")
+	}
+	rv := reflect.ValueOf(target)
+	if rv.Kind() != reflect.Pointer || rv.IsNil() {
+		return errors.New("structured egress redaction: target must be a non-nil pointer")
+	}
+	if s != nil && s.RequireBinary && s.Client == nil {
+		return fmt.Errorf("structured egress redaction failed: %w", ErrNoBinary)
+	}
+
+	raw, err := json.Marshal(target)
+	if err != nil {
+		return fmt.Errorf("structured egress redaction: marshal target: %w", err)
+	}
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber()
+	var tree any
+	if err := dec.Decode(&tree); err != nil {
+		return fmt.Errorf("structured egress redaction: decode json tree: %w", err)
+	}
+
+	allow := opts.AllowFields
+	if allow == nil {
+		allow = DefaultAllowFields()
+	}
+	if len(opts.ExtraAllowFields) > 0 {
+		merged := make(map[string]struct{}, len(allow)+len(opts.ExtraAllowFields))
+		for k := range allow {
+			merged[k] = struct{}{}
+		}
+		for _, k := range opts.ExtraAllowFields {
+			if k != "" {
+				merged[k] = struct{}{}
+			}
+		}
+		allow = merged
+	}
+
+	var leaves []structuredLeaf
+	collectStructuredLeaves(&tree, "", allow, &leaves)
+	if len(leaves) == 0 {
+		return nil
+	}
+
+	sentinel := pickStructuredSentinel(leaves)
+	for start := 0; start < len(leaves); {
+		end := start + 1
+		batchBytes := len(leaves[start].value)
+		for end < len(leaves) {
+			nextBytes := batchBytes + len(sentinel) + len(leaves[end].value)
+			if nextBytes > MaxTextBytes {
+				break
+			}
+			batchBytes = nextBytes
+			end++
+		}
+
+		batch := leaves[start:end]
+		if len(batch) == 1 {
+			scrubbed, err := s.Scrub(ctx, batch[0].value)
+			if err != nil {
+				return fmt.Errorf("structured egress redaction: %w", err)
+			}
+			batch[0].set(scrubbed)
+		} else {
+			var b strings.Builder
+			b.Grow(batchBytes)
+			for i, leaf := range batch {
+				if i > 0 {
+					b.WriteString(sentinel)
+				}
+				b.WriteString(leaf.value)
+			}
+			scrubbedBatch, err := s.Scrub(ctx, b.String())
+			if err != nil {
+				return fmt.Errorf("structured egress redaction: %w", err)
+			}
+			parts := strings.Split(scrubbedBatch, sentinel)
+			if len(parts) != len(batch) {
+				return fmt.Errorf("structured egress redaction: boundary mismatch (got %d segments, want %d)", len(parts), len(batch))
+			}
+			for i, part := range parts {
+				batch[i].set(part)
+			}
+		}
+		start = end
+	}
+
+	scrubbedJSON, err := json.Marshal(tree)
+	if err != nil {
+		return fmt.Errorf("structured egress redaction: marshal scrubbed tree: %w", err)
+	}
+	fresh := reflect.New(rv.Elem().Type())
+	if err := json.Unmarshal(scrubbedJSON, fresh.Interface()); err != nil {
+		return fmt.Errorf("structured egress redaction: unmarshal scrubbed target: %w", err)
+	}
+	rv.Elem().Set(fresh.Elem())
+	return nil
+}
+
+// ScrubStructured is a convenience wrapper around s.ScrubStructured.
+func ScrubStructured(ctx context.Context, s *Scrubber, target any, opts StructuredOptions) error {
+	return s.ScrubStructured(ctx, target, opts)
+}
+
+func collectStructuredLeaves(node *any, fieldName string, allow map[string]struct{}, leaves *[]structuredLeaf) {
+	if node == nil {
+		return
+	}
+	switch v := (*node).(type) {
+	case string:
+		if v == "" {
+			return
+		}
+		if fieldName != "" {
+			if _, ok := allow[fieldName]; ok {
+				return
+			}
+		}
+		ptr := node
+		*leaves = append(*leaves, structuredLeaf{
+			value: v,
+			set: func(s string) {
+				*ptr = s
+			},
+		})
+	case map[string]any:
+		// Iterate in deterministic sorted key order so batching is deterministic.
+		keys := make([]string, 0, len(v))
+		for k := range v {
+			keys = append(keys, k)
+		}
+		sortStrings(keys)
+		for _, k := range keys {
+			if _, ok := allow[k]; ok {
+				if _, isStr := v[k].(string); isStr {
+					continue
+				}
+			}
+			child := v[k]
+			key := k
+			parent := v
+			collectStructuredChild(&child, key, allow, leaves, func(updated any) {
+				parent[key] = updated
+			})
+		}
+	case []any:
+		if fieldName != "" {
+			if _, ok := allow[fieldName]; ok {
+				return
+			}
+		}
+		for i := range v {
+			child := v[i]
+			idx := i
+			slice := v
+			collectStructuredChild(&child, fieldName, allow, leaves, func(updated any) {
+				slice[idx] = updated
+			})
+		}
+	}
+}
+
+func collectStructuredChild(child *any, fieldName string, allow map[string]struct{}, leaves *[]structuredLeaf, commit func(any)) {
+	switch val := (*child).(type) {
+	case string:
+		if val == "" {
+			return
+		}
+		if fieldName != "" {
+			if _, ok := allow[fieldName]; ok {
+				return
+			}
+		}
+		*leaves = append(*leaves, structuredLeaf{
+			value: val,
+			set: func(s string) {
+				commit(s)
+			},
+		})
+	case map[string]any, []any:
+		collectStructuredLeaves(child, fieldName, allow, leaves)
+	}
+}
+
+func pickStructuredSentinel(leaves []structuredLeaf) string {
+	for i := 0; ; i++ {
+		candidate := "\n\x1e__DCREDACT_SEP_" + strconv.Itoa(i) + "__\x1e\n"
+		collision := false
+		for _, leaf := range leaves {
+			if strings.Contains(leaf.value, candidate) {
+				collision = true
+				break
+			}
+		}
+		if !collision {
+			return candidate
+		}
+	}
+}
+
+func sortStrings(ss []string) {
+	for i := 1; i < len(ss); i++ {
+		for j := i; j > 0 && ss[j] < ss[j-1]; j-- {
+			ss[j], ss[j-1] = ss[j-1], ss[j]
+		}
+	}
 }

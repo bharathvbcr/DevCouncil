@@ -549,6 +549,8 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 	assertItemsCarryFilePath(t, "preview_result.symbols", previewDoc["symbols"], "pkga/a.go")
 	check("access_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "access", "--depth", "2", "--budget", "2000", "--limit", "50", "Alpha"))
 	check("writers_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "writers", "--depth", "2", "--budget", "2000", "--limit", "50", "Alpha"))
+	check("merge_queue_plan_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "merge-queue-plan", "--allow-degraded", "HEAD"))
+	check("semantic_conflicts_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "semantic-conflicts", "--allow-degraded", "HEAD~1", "HEAD"))
 
 	// Error envelope: a refusal writes the envelope, and the envelope is not a report.
 	jsonc := filepath.Join(home, ".cursor", "mcp.json")
