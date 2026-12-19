@@ -985,8 +985,10 @@ impl BlastWalk {
         summary
     }
 
-    /// Why the walk is a lower bound, or `None` when it ran to completion.
-    #[allow(dead_code)]
+    /// Why the walk is a lower bound, or `None` when it ran to completion:
+    /// the legacy string form of [`Self::honesty_summary`]. Production code
+    /// reads the typed summary; tests keep this view.
+    #[cfg(test)]
     pub(super) fn incomplete_reason(&self) -> Option<String> {
         self.honesty_summary().legacy_walk_incomplete()
     }
