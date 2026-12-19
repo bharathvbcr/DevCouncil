@@ -20,6 +20,7 @@ pub struct OwnerSchemas {
     pub resolution_reuse_epoch: i64,
     pub lease: i64,
     pub host_contract: i64,
+    pub csr_graph: i64,
     // dc-store constants
     pub dc_store: i64,
     pub workbench: i64,
@@ -50,6 +51,7 @@ impl OwnerSchemas {
             resolution_reuse_epoch,
             lease: i64::from(devmap_query::stacked::STACK_FORMAT_VERSION),
             host_contract: i64::from(devmap_query::contract::HOST_CONTRACT_VERSION),
+            csr_graph: i64::from(devmap_store::csr::DC_GRAPH_VERSION),
             dc_store: i64::from(dc_store::SCHEMA_VERSION),
             workbench: dc_store::workbench::WORKBENCH_SCHEMA,
             dc_verify: i64::from(dc_verify::SCHEMA_VERSION),
@@ -179,6 +181,12 @@ pub fn verify_manifest(devcouncil_root: Option<&Path>, owner: &OwnerSchemas) -> 
             "host_contract_version",
             "host contract",
             owner.host_contract,
+        ),
+        (
+            "devmap_formats",
+            "csr_graph_version",
+            "csr graph",
+            owner.csr_graph,
         ),
         ("dc_store", "schema_version", "dc-store", owner.dc_store),
         ("dc_store", "workbench_schema", "workbench", owner.workbench),
