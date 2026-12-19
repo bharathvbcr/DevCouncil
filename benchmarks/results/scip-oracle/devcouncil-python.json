@@ -1,0 +1,881 @@
+{
+  "schema": "scip-caller-oracle/v1",
+  "language": "python",
+  "repository": {
+    "name": "devcouncil",
+    "language": "python",
+    "commit": "358514d789faedd13f6ea7d72ad0cf983a9bea1c"
+  },
+  "indexer": {
+    "name": "scip-python",
+    "version": "0.6.48",
+    "sha256": null
+  },
+  "counts": {
+    "definitions": 31,
+    "edges": 31,
+    "by_stratum": {
+      "direct": 31,
+      "namesake": 0,
+      "interface": 0
+    }
+  },
+  "definitions": [
+    [
+      "benchmarks/ground_truth.py",
+      "caller",
+      42
+    ],
+    [
+      "benchmarks/ground_truth.py",
+      "generate",
+      112
+    ],
+    [
+      "benchmarks/ground_truth.py",
+      "leaf",
+      38
+    ],
+    [
+      "benchmarks/ground_truth.py",
+      "module_path",
+      46
+    ],
+    [
+      "benchmarks/ground_truth.py",
+      "score",
+      127
+    ],
+    [
+      "benchmarks/ground_truth.py",
+      "sources",
+      78
+    ],
+    [
+      "benchmarks/ground_truth.py",
+      "truth",
+      91
+    ],
+    [
+      "benchmarks/map_bench.py",
+      "binary_identity",
+      198
+    ],
+    [
+      "benchmarks/map_bench.py",
+      "compare",
+      985
+    ],
+    [
+      "benchmarks/map_bench.py",
+      "describe_corpus",
+      240
+    ],
+    [
+      "benchmarks/map_bench.py",
+      "find_devmap",
+      133
+    ],
+    [
+      "benchmarks/map_bench.py",
+      "generate_synthetic",
+      279
+    ],
+    [
+      "benchmarks/map_bench.py",
+      "main",
+      1007
+    ],
+    [
+      "benchmarks/map_bench.py",
+      "peak_rss_bytes",
+      160
+    ],
+    [
+      "benchmarks/map_bench.py",
+      "render_markdown",
+      836
+    ],
+    [
+      "benchmarks/map_bench.py",
+      "run",
+      110
+    ],
+    [
+      "benchmarks/map_bench.py",
+      "summarize",
+      344
+    ],
+    [
+      "benchmarks/map_bench.py",
+      "time_stage",
+      323
+    ],
+    [
+      "benchmarks/scip_oracle.py",
+      "build_indexer_argv",
+      699
+    ],
+    [
+      "benchmarks/scip_oracle.py",
+      "clone_pinned_repo",
+      141
+    ],
+    [
+      "benchmarks/scip_oracle.py",
+      "decode_scip_binary",
+      325
+    ],
+    [
+      "benchmarks/scip_oracle.py",
+      "extract_caller_truth",
+      428
+    ],
+    [
+      "benchmarks/scip_oracle.py",
+      "generate_repo_oracle",
+      709
+    ],
+    [
+      "benchmarks/scip_oracle.py",
+      "load_scip_index",
+      338
+    ],
+    [
+      "benchmarks/scip_oracle.py",
+      "main",
+      757
+    ],
+    [
+      "benchmarks/scip_oracle.py",
+      "merge_manifests",
+      637
+    ],
+    [
+      "benchmarks/scip_oracle.py",
+      "normalize_path",
+      356
+    ],
+    [
+      "benchmarks/scip_oracle.py",
+      "normalize_symbol_name",
+      368
+    ],
+    [
+      "benchmarks/scip_oracle.py",
+      "sha256_file",
+      117
+    ],
+    [
+      "benchmarks/scip_oracle.py",
+      "verify_binary_sha256",
+      125
+    ],
+    [
+      "benchmarks/scip_oracle.py",
+      "write_truth_manifest",
+      680
+    ]
+  ],
+  "edges": [
+    {
+      "caller": {
+        "file": "benchmarks/ground_truth.py",
+        "symbol": "truth",
+        "line": 91,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/ground_truth.py`/truth()."
+      },
+      "callee": {
+        "file": "benchmarks/ground_truth.py",
+        "symbol": "caller",
+        "line": 42,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/ground_truth.py`/caller()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/ground_truth.py",
+        "symbol": "truth",
+        "line": 91,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/ground_truth.py`/truth()."
+      },
+      "callee": {
+        "file": "benchmarks/ground_truth.py",
+        "symbol": "leaf",
+        "line": 38,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/ground_truth.py`/leaf()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/ground_truth.py",
+        "symbol": "sources",
+        "line": 78,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/ground_truth.py`/sources()."
+      },
+      "callee": {
+        "file": "benchmarks/ground_truth.py",
+        "symbol": "module_path",
+        "line": 46,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/ground_truth.py`/module_path()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/ground_truth.py",
+        "symbol": "truth",
+        "line": 91,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/ground_truth.py`/truth()."
+      },
+      "callee": {
+        "file": "benchmarks/ground_truth.py",
+        "symbol": "module_path",
+        "line": 46,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/ground_truth.py`/module_path()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/ground_truth.py",
+        "symbol": "generate",
+        "line": 112,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/ground_truth.py`/generate()."
+      },
+      "callee": {
+        "file": "benchmarks/ground_truth.py",
+        "symbol": "sources",
+        "line": 78,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/ground_truth.py`/sources()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/ground_truth.py",
+        "symbol": "generate",
+        "line": 112,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/ground_truth.py`/generate()."
+      },
+      "callee": {
+        "file": "benchmarks/ground_truth.py",
+        "symbol": "truth",
+        "line": 91,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/ground_truth.py`/truth()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/map_bench.py",
+        "symbol": "main",
+        "line": 1007,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/map_bench.py`/main()."
+      },
+      "callee": {
+        "file": "benchmarks/map_bench.py",
+        "symbol": "binary_identity",
+        "line": 198,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/map_bench.py`/binary_identity()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/map_bench.py",
+        "symbol": "main",
+        "line": 1007,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/map_bench.py`/main()."
+      },
+      "callee": {
+        "file": "benchmarks/map_bench.py",
+        "symbol": "compare",
+        "line": 985,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/map_bench.py`/compare()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/map_bench.py",
+        "symbol": "main",
+        "line": 1007,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/map_bench.py`/main()."
+      },
+      "callee": {
+        "file": "benchmarks/map_bench.py",
+        "symbol": "describe_corpus",
+        "line": 240,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/map_bench.py`/describe_corpus()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/map_bench.py",
+        "symbol": "main",
+        "line": 1007,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/map_bench.py`/main()."
+      },
+      "callee": {
+        "file": "benchmarks/map_bench.py",
+        "symbol": "find_devmap",
+        "line": 133,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/map_bench.py`/find_devmap()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/map_bench.py",
+        "symbol": "main",
+        "line": 1007,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/map_bench.py`/main()."
+      },
+      "callee": {
+        "file": "benchmarks/map_bench.py",
+        "symbol": "generate_synthetic",
+        "line": 279,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/map_bench.py`/generate_synthetic()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/map_bench.py",
+        "symbol": "main",
+        "line": 1007,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/map_bench.py`/main()."
+      },
+      "callee": {
+        "file": "benchmarks/map_bench.py",
+        "symbol": "render_markdown",
+        "line": 836,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/map_bench.py`/render_markdown()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/map_bench.py",
+        "symbol": "binary_identity",
+        "line": 198,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/map_bench.py`/binary_identity()."
+      },
+      "callee": {
+        "file": "benchmarks/map_bench.py",
+        "symbol": "run",
+        "line": 110,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/map_bench.py`/run()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/map_bench.py",
+        "symbol": "describe_corpus",
+        "line": 240,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/map_bench.py`/describe_corpus()."
+      },
+      "callee": {
+        "file": "benchmarks/map_bench.py",
+        "symbol": "run",
+        "line": 110,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/map_bench.py`/run()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/map_bench.py",
+        "symbol": "peak_rss_bytes",
+        "line": 160,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/map_bench.py`/peak_rss_bytes()."
+      },
+      "callee": {
+        "file": "benchmarks/map_bench.py",
+        "symbol": "run",
+        "line": 110,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/map_bench.py`/run()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "clone_pinned_repo",
+        "line": 141,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/clone_pinned_repo()."
+      },
+      "callee": {
+        "file": "benchmarks/map_bench.py",
+        "symbol": "run",
+        "line": 110,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/map_bench.py`/run()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "generate_repo_oracle",
+        "line": 709,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/generate_repo_oracle()."
+      },
+      "callee": {
+        "file": "benchmarks/map_bench.py",
+        "symbol": "run",
+        "line": 110,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/map_bench.py`/run()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "generate_repo_oracle",
+        "line": 709,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/generate_repo_oracle()."
+      },
+      "callee": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "build_indexer_argv",
+        "line": 699,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/build_indexer_argv()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "generate_repo_oracle",
+        "line": 709,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/generate_repo_oracle()."
+      },
+      "callee": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "clone_pinned_repo",
+        "line": 141,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/clone_pinned_repo()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "generate_repo_oracle",
+        "line": 709,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/generate_repo_oracle()."
+      },
+      "callee": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "extract_caller_truth",
+        "line": 428,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/extract_caller_truth()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "main",
+        "line": 757,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/main()."
+      },
+      "callee": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "extract_caller_truth",
+        "line": 428,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/extract_caller_truth()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "main",
+        "line": 757,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/main()."
+      },
+      "callee": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "generate_repo_oracle",
+        "line": 709,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/generate_repo_oracle()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "generate_repo_oracle",
+        "line": 709,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/generate_repo_oracle()."
+      },
+      "callee": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "load_scip_index",
+        "line": 338,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/load_scip_index()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "main",
+        "line": 757,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/main()."
+      },
+      "callee": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "load_scip_index",
+        "line": 338,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/load_scip_index()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "main",
+        "line": 757,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/main()."
+      },
+      "callee": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "merge_manifests",
+        "line": 637,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/merge_manifests()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "extract_caller_truth",
+        "line": 428,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/extract_caller_truth()."
+      },
+      "callee": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "normalize_path",
+        "line": 356,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/normalize_path()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "extract_caller_truth",
+        "line": 428,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/extract_caller_truth()."
+      },
+      "callee": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "normalize_symbol_name",
+        "line": 368,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/normalize_symbol_name()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "verify_binary_sha256",
+        "line": 125,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/verify_binary_sha256()."
+      },
+      "callee": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "sha256_file",
+        "line": 117,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/sha256_file()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "generate_repo_oracle",
+        "line": 709,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/generate_repo_oracle()."
+      },
+      "callee": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "verify_binary_sha256",
+        "line": 125,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/verify_binary_sha256()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "generate_repo_oracle",
+        "line": 709,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/generate_repo_oracle()."
+      },
+      "callee": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "write_truth_manifest",
+        "line": 680,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/write_truth_manifest()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    },
+    {
+      "caller": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "main",
+        "line": 757,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/main()."
+      },
+      "callee": {
+        "file": "benchmarks/scip_oracle.py",
+        "symbol": "write_truth_manifest",
+        "line": 680,
+        "scip_symbol": "scip-python local devcouncil 0.2.5 `benchmarks/scip_oracle.py`/write_truth_manifest()."
+      },
+      "stratum": "direct",
+      "language": "python"
+    }
+  ],
+  "callers": {
+    "binary_identity": [
+      [
+        "benchmarks/map_bench.py",
+        "main",
+        1007
+      ]
+    ],
+    "build_indexer_argv": [
+      [
+        "benchmarks/scip_oracle.py",
+        "generate_repo_oracle",
+        709
+      ]
+    ],
+    "caller": [
+      [
+        "benchmarks/ground_truth.py",
+        "truth",
+        91
+      ]
+    ],
+    "clone_pinned_repo": [
+      [
+        "benchmarks/scip_oracle.py",
+        "generate_repo_oracle",
+        709
+      ]
+    ],
+    "compare": [
+      [
+        "benchmarks/map_bench.py",
+        "main",
+        1007
+      ]
+    ],
+    "describe_corpus": [
+      [
+        "benchmarks/map_bench.py",
+        "main",
+        1007
+      ]
+    ],
+    "extract_caller_truth": [
+      [
+        "benchmarks/scip_oracle.py",
+        "generate_repo_oracle",
+        709
+      ],
+      [
+        "benchmarks/scip_oracle.py",
+        "main",
+        757
+      ]
+    ],
+    "find_devmap": [
+      [
+        "benchmarks/map_bench.py",
+        "main",
+        1007
+      ]
+    ],
+    "generate_repo_oracle": [
+      [
+        "benchmarks/scip_oracle.py",
+        "main",
+        757
+      ]
+    ],
+    "generate_synthetic": [
+      [
+        "benchmarks/map_bench.py",
+        "main",
+        1007
+      ]
+    ],
+    "leaf": [
+      [
+        "benchmarks/ground_truth.py",
+        "truth",
+        91
+      ]
+    ],
+    "load_scip_index": [
+      [
+        "benchmarks/scip_oracle.py",
+        "generate_repo_oracle",
+        709
+      ],
+      [
+        "benchmarks/scip_oracle.py",
+        "main",
+        757
+      ]
+    ],
+    "merge_manifests": [
+      [
+        "benchmarks/scip_oracle.py",
+        "main",
+        757
+      ]
+    ],
+    "module_path": [
+      [
+        "benchmarks/ground_truth.py",
+        "sources",
+        78
+      ],
+      [
+        "benchmarks/ground_truth.py",
+        "truth",
+        91
+      ]
+    ],
+    "normalize_path": [
+      [
+        "benchmarks/scip_oracle.py",
+        "extract_caller_truth",
+        428
+      ]
+    ],
+    "normalize_symbol_name": [
+      [
+        "benchmarks/scip_oracle.py",
+        "extract_caller_truth",
+        428
+      ]
+    ],
+    "render_markdown": [
+      [
+        "benchmarks/map_bench.py",
+        "main",
+        1007
+      ]
+    ],
+    "run": [
+      [
+        "benchmarks/map_bench.py",
+        "binary_identity",
+        198
+      ],
+      [
+        "benchmarks/map_bench.py",
+        "describe_corpus",
+        240
+      ],
+      [
+        "benchmarks/map_bench.py",
+        "peak_rss_bytes",
+        160
+      ],
+      [
+        "benchmarks/scip_oracle.py",
+        "clone_pinned_repo",
+        141
+      ],
+      [
+        "benchmarks/scip_oracle.py",
+        "generate_repo_oracle",
+        709
+      ]
+    ],
+    "sha256_file": [
+      [
+        "benchmarks/scip_oracle.py",
+        "verify_binary_sha256",
+        125
+      ]
+    ],
+    "sources": [
+      [
+        "benchmarks/ground_truth.py",
+        "generate",
+        112
+      ]
+    ],
+    "truth": [
+      [
+        "benchmarks/ground_truth.py",
+        "generate",
+        112
+      ]
+    ],
+    "verify_binary_sha256": [
+      [
+        "benchmarks/scip_oracle.py",
+        "generate_repo_oracle",
+        709
+      ]
+    ],
+    "write_truth_manifest": [
+      [
+        "benchmarks/scip_oracle.py",
+        "generate_repo_oracle",
+        709
+      ],
+      [
+        "benchmarks/scip_oracle.py",
+        "main",
+        757
+      ]
+    ]
+  }
+}

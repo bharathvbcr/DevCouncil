@@ -165,7 +165,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                     report.repos_queried,
                     report.repos_total,
                     report.repos_degraded.len(),
-                    report.walk_incomplete
+                    report.walk_incomplete.is_some()
                 );
                 outln!(
                     "roots {}: {}",
@@ -244,7 +244,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                     report.truncated,
                     report.complete,
                     report.all_repos_examined,
-                    report.walk_incomplete
+                    report.walk_incomplete.is_some()
                 );
                 for def in &report.defining_repos {
                     outln!(
@@ -324,7 +324,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                     report.shown,
                     report.total,
                     report.truncated,
-                    report.walk_incomplete
+                    report.walk_incomplete.is_some()
                 );
                 for group in &report.groups {
                     let scope = if group.is_block { " [block]" } else { "" };
@@ -415,7 +415,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                     report.active_count,
                     report.internal_dead_symbols.len(),
                     report.coverage_complete,
-                    report.walk_incomplete
+                    report.walk_incomplete.is_some()
                 );
                 for item in &report.unused_exports {
                     outln!(

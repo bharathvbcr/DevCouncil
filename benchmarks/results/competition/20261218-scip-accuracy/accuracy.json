@@ -1,0 +1,943 @@
+{
+  "mode": "accuracy",
+  "tools": [
+    "devmap"
+  ],
+  "skipped_tools": [
+    "codegraph",
+    "cbm",
+    "gitnexus",
+    "graphify",
+    "gortex",
+    "serena",
+    "aider",
+    "scip",
+    "codeql",
+    "semgrep"
+  ],
+  "repositories": [
+    {
+      "name": "devcouncil",
+      "manifest": "/app/DevCouncil/benchmarks/results/scip-oracle/devcouncil-combined.json",
+      "manifest_counts": {
+        "definitions": 44,
+        "edges": 38,
+        "by_stratum": {
+          "direct": 35,
+          "namesake": 1,
+          "interface": 2
+        }
+      },
+      "results": {
+        "devmap": {
+          "cli": {
+            "status": "partially_unverified",
+            "symbols": 27,
+            "expected": 23,
+            "returned": 49,
+            "true_positives": 23,
+            "unverified_cells": 9,
+            "capped_answers": 0,
+            "precision": 0.46938775510204084,
+            "recall": 1.0,
+            "f1": 0.6388888888888888,
+            "by_stratum": {
+              "direct": {
+                "symbols": 26,
+                "expected": 21,
+                "returned": 46,
+                "true_positives": 21,
+                "precision": 0.45652173913043476,
+                "recall": 1.0,
+                "f1": 0.626865671641791,
+                "unverified_cells": 9,
+                "capped_answers": 0
+              },
+              "namesake": {
+                "symbols": 1,
+                "expected": 0,
+                "returned": 0,
+                "true_positives": 0,
+                "precision": null,
+                "recall": null,
+                "f1": null,
+                "unverified_cells": 1,
+                "capped_answers": 0
+              },
+              "interface": {
+                "symbols": 1,
+                "expected": 2,
+                "returned": 3,
+                "true_positives": 2,
+                "precision": 0.6666666666666666,
+                "recall": 1.0,
+                "f1": 0.8,
+                "unverified_cells": 0,
+                "capped_answers": 0
+              }
+            },
+            "per_symbol": [
+              {
+                "symbol": "assertSameSession",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 0.19999999999999998,
+                "expected": 1,
+                "returned": 9,
+                "true_positives": 1,
+                "precision": 0.1111111111111111,
+                "recall": 1.0,
+                "missed": [],
+                "extra": [
+                  [
+                    "scripts/gen-benchmark-docs.mjs",
+                    "renderOrbit20261105Block"
+                  ],
+                  [
+                    "scripts/gen-benchmark-docs.mjs",
+                    "renderOrbit20261119Block"
+                  ],
+                  [
+                    "scripts/gen-benchmark-docs.mjs",
+                    "renderV022DevCouncilMatrixBlock"
+                  ],
+                  [
+                    "scripts/gen-benchmark-docs.mjs",
+                    "renderV022IndexingBlock"
+                  ],
+                  [
+                    "scripts/gen-benchmark-docs.mjs",
+                    "summarize1119InstructionRatios"
+                  ],
+                  [
+                    "scripts/gen-benchmark-docs.mjs",
+                    "summarizeOrbitFootprint"
+                  ],
+                  [
+                    "scripts/gen-benchmark-docs.mjs",
+                    "summarizeOrbitQueries"
+                  ],
+                  [
+                    "scripts/gen-benchmark-docs.test.mjs",
+                    "mjs"
+                  ]
+                ]
+              },
+              {
+                "symbol": "binary_identity",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 0.25,
+                "expected": 1,
+                "returned": 7,
+                "true_positives": 1,
+                "precision": 0.14285714285714285,
+                "recall": 1.0,
+                "missed": [],
+                "extra": [
+                  [
+                    "benchmarks/competition_bench.py",
+                    "accuracy_mode"
+                  ],
+                  [
+                    "benchmarks/competition_bench.py",
+                    "edit_latency"
+                  ],
+                  [
+                    "benchmarks/competition_bench.py",
+                    "latency_mode"
+                  ],
+                  [
+                    "benchmarks/competition_bench.py",
+                    "main"
+                  ],
+                  [
+                    "benchmarks/test_map_bench.py",
+                    "test_failed_version_probe_cannot_be_valid_provenance"
+                  ],
+                  [
+                    "benchmarks/test_map_bench.py",
+                    "test_identity_binds_exact_binary_bytes"
+                  ]
+                ]
+              },
+              {
+                "symbol": "build_indexer_argv",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 1.0,
+                "expected": 1,
+                "returned": 1,
+                "true_positives": 1,
+                "precision": 1.0,
+                "recall": 1.0,
+                "missed": [],
+                "extra": []
+              },
+              {
+                "symbol": "caller",
+                "status": "unverified",
+                "expected": 1,
+                "error": "failed cell: devcouncil-devmap-cli-callers-caller; see 00005-devcouncil-devmap-cli-callers-caller.stderr"
+              },
+              {
+                "symbol": "clone_pinned_repo",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 1.0,
+                "expected": 1,
+                "returned": 1,
+                "true_positives": 1,
+                "precision": 1.0,
+                "recall": 1.0,
+                "missed": [],
+                "extra": []
+              },
+              {
+                "symbol": "compare",
+                "status": "unverified",
+                "expected": 1,
+                "error": "failed cell: devcouncil-devmap-cli-callers-compare; see 00007-devcouncil-devmap-cli-callers-compare.stderr"
+              },
+              {
+                "symbol": "db_size_gate_bytes",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 0.8,
+                "expected": 2,
+                "returned": 3,
+                "true_positives": 2,
+                "precision": 0.6666666666666666,
+                "recall": 1.0,
+                "missed": [],
+                "extra": [
+                  [
+                    "rust/devmap-extract/src/model.rs",
+                    "size_gates_pass_the_compressed_store_and_fail_the_text_one"
+                  ]
+                ]
+              },
+              {
+                "symbol": "describe_corpus",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 1.0,
+                "expected": 1,
+                "returned": 1,
+                "true_positives": 1,
+                "precision": 1.0,
+                "recall": 1.0,
+                "missed": [],
+                "extra": []
+              },
+              {
+                "symbol": "extract_caller_truth",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 0.5714285714285715,
+                "expected": 2,
+                "returned": 5,
+                "true_positives": 2,
+                "precision": 0.4,
+                "recall": 1.0,
+                "missed": [],
+                "extra": [
+                  [
+                    "benchmarks/test_competition_bench.py",
+                    "test_binary_protobuf_and_json_scip_produce_identical_stratified_manifest"
+                  ],
+                  [
+                    "benchmarks/test_competition_bench.py",
+                    "test_multi_language_merge_scales_past_200_edges"
+                  ],
+                  [
+                    "benchmarks/test_competition_bench.py",
+                    "test_truth_manifest_refuses_path_inside_indexed_repo"
+                  ]
+                ]
+              },
+              {
+                "symbol": "find_devmap",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 0.6666666666666666,
+                "expected": 1,
+                "returned": 2,
+                "true_positives": 1,
+                "precision": 0.5,
+                "recall": 1.0,
+                "missed": [],
+                "extra": [
+                  [
+                    "benchmarks/test_map_bench.py",
+                    "test_current_release_precedes_an_unrelated_path_binary"
+                  ]
+                ]
+              },
+              {
+                "symbol": "generate_repo_oracle",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 1.0,
+                "expected": 1,
+                "returned": 1,
+                "true_positives": 1,
+                "precision": 1.0,
+                "recall": 1.0,
+                "missed": [],
+                "extra": []
+              },
+              {
+                "symbol": "generate_synthetic",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 1.0,
+                "expected": 1,
+                "returned": 1,
+                "true_positives": 1,
+                "precision": 1.0,
+                "recall": 1.0,
+                "missed": [],
+                "extra": []
+              },
+              {
+                "symbol": "leaf",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 0.6666666666666666,
+                "expected": 1,
+                "returned": 2,
+                "true_positives": 1,
+                "precision": 0.5,
+                "recall": 1.0,
+                "missed": [],
+                "extra": [
+                  [
+                    "benchmarks/ground_truth.py",
+                    "_source"
+                  ]
+                ]
+              },
+              {
+                "symbol": "loadBounded",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 0.6666666666666666,
+                "expected": 1,
+                "returned": 2,
+                "true_positives": 1,
+                "precision": 0.5,
+                "recall": 1.0,
+                "missed": [],
+                "extra": [
+                  [
+                    "backend/go_orchestrator/repomap/compact_test.go",
+                    "TestAnInternedGraphIsHeldToTheSameBound"
+                  ]
+                ]
+              },
+              {
+                "symbol": "load_scip_index",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 0.8,
+                "expected": 2,
+                "returned": 3,
+                "true_positives": 2,
+                "precision": 0.6666666666666666,
+                "recall": 1.0,
+                "missed": [],
+                "extra": [
+                  [
+                    "benchmarks/test_competition_bench.py",
+                    "test_binary_protobuf_and_json_scip_produce_identical_stratified_manifest"
+                  ]
+                ]
+              },
+              {
+                "symbol": "merge_manifests",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 0.6666666666666666,
+                "expected": 1,
+                "returned": 2,
+                "true_positives": 1,
+                "precision": 0.5,
+                "recall": 1.0,
+                "missed": [],
+                "extra": [
+                  [
+                    "benchmarks/test_competition_bench.py",
+                    "test_multi_language_merge_scales_past_200_edges"
+                  ]
+                ]
+              },
+              {
+                "symbol": "module_path",
+                "status": "unverified",
+                "expected": 2,
+                "error": "failed cell: devcouncil-devmap-cli-callers-module_path; see 00018-devcouncil-devmap-cli-callers-module_path.stderr"
+              },
+              {
+                "symbol": "normalize_path",
+                "status": "unverified",
+                "expected": 1,
+                "error": "failed cell: devcouncil-devmap-cli-callers-normalize_path; see 00019-devcouncil-devmap-cli-callers-normalize_path.stderr"
+              },
+              {
+                "symbol": "normalize_symbol_name",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 1.0,
+                "expected": 1,
+                "returned": 1,
+                "true_positives": 1,
+                "precision": 1.0,
+                "recall": 1.0,
+                "missed": [],
+                "extra": []
+              },
+              {
+                "symbol": "render_markdown",
+                "status": "unverified",
+                "expected": 1,
+                "error": "failed cell: devcouncil-devmap-cli-callers-render_markdown; see 00021-devcouncil-devmap-cli-callers-render_markdown.stderr"
+              },
+              {
+                "symbol": "run",
+                "status": "unverified",
+                "expected": 6,
+                "error": "failed cell: devcouncil-devmap-cli-callers-run; see 00022-devcouncil-devmap-cli-callers-run.stderr"
+              },
+              {
+                "symbol": "sha256_file",
+                "status": "unverified",
+                "expected": 1,
+                "error": "failed cell: devcouncil-devmap-cli-callers-sha256_file; see 00023-devcouncil-devmap-cli-callers-sha256_file.stderr"
+              },
+              {
+                "symbol": "sources",
+                "status": "unverified",
+                "expected": 1,
+                "error": "failed cell: devcouncil-devmap-cli-callers-sources; see 00024-devcouncil-devmap-cli-callers-sources.stderr"
+              },
+              {
+                "symbol": "truth",
+                "status": "unverified",
+                "expected": 1,
+                "error": "failed cell: devcouncil-devmap-cli-callers-truth; see 00025-devcouncil-devmap-cli-callers-truth.stderr"
+              },
+              {
+                "symbol": "validateManifest",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 0.8,
+                "expected": 2,
+                "returned": 3,
+                "true_positives": 2,
+                "precision": 0.6666666666666666,
+                "recall": 1.0,
+                "missed": [],
+                "extra": [
+                  [
+                    "scripts/gen-benchmark-docs.test.mjs",
+                    "mjs"
+                  ]
+                ]
+              },
+              {
+                "symbol": "verify_binary_sha256",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 0.6666666666666666,
+                "expected": 1,
+                "returned": 2,
+                "true_positives": 1,
+                "precision": 0.5,
+                "recall": 1.0,
+                "missed": [],
+                "extra": [
+                  [
+                    "benchmarks/test_competition_bench.py",
+                    "test_verify_binary_sha256_enforces_exact_digest"
+                  ]
+                ]
+              },
+              {
+                "symbol": "write_truth_manifest",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 0.8,
+                "expected": 2,
+                "returned": 3,
+                "true_positives": 2,
+                "precision": 0.6666666666666666,
+                "recall": 1.0,
+                "missed": [],
+                "extra": [
+                  [
+                    "benchmarks/test_competition_bench.py",
+                    "test_truth_manifest_refuses_path_inside_indexed_repo"
+                  ]
+                ]
+              }
+            ]
+          },
+          "mcp": {
+            "status": "partially_unverified",
+            "symbols": 27,
+            "expected": 23,
+            "returned": 49,
+            "true_positives": 23,
+            "unverified_cells": 9,
+            "capped_answers": 0,
+            "precision": 0.46938775510204084,
+            "recall": 1.0,
+            "f1": 0.6388888888888888,
+            "by_stratum": {
+              "direct": {
+                "symbols": 26,
+                "expected": 21,
+                "returned": 46,
+                "true_positives": 21,
+                "precision": 0.45652173913043476,
+                "recall": 1.0,
+                "f1": 0.626865671641791,
+                "unverified_cells": 9,
+                "capped_answers": 0
+              },
+              "namesake": {
+                "symbols": 1,
+                "expected": 0,
+                "returned": 0,
+                "true_positives": 0,
+                "precision": null,
+                "recall": null,
+                "f1": null,
+                "unverified_cells": 1,
+                "capped_answers": 0
+              },
+              "interface": {
+                "symbols": 1,
+                "expected": 2,
+                "returned": 3,
+                "true_positives": 2,
+                "precision": 0.6666666666666666,
+                "recall": 1.0,
+                "f1": 0.8,
+                "unverified_cells": 0,
+                "capped_answers": 0
+              }
+            },
+            "per_symbol": [
+              {
+                "symbol": "assertSameSession",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 0.19999999999999998,
+                "expected": 1,
+                "returned": 9,
+                "true_positives": 1,
+                "precision": 0.1111111111111111,
+                "recall": 1.0,
+                "missed": [],
+                "extra": [
+                  [
+                    "scripts/gen-benchmark-docs.mjs",
+                    "renderOrbit20261105Block"
+                  ],
+                  [
+                    "scripts/gen-benchmark-docs.mjs",
+                    "renderOrbit20261119Block"
+                  ],
+                  [
+                    "scripts/gen-benchmark-docs.mjs",
+                    "renderV022DevCouncilMatrixBlock"
+                  ],
+                  [
+                    "scripts/gen-benchmark-docs.mjs",
+                    "renderV022IndexingBlock"
+                  ],
+                  [
+                    "scripts/gen-benchmark-docs.mjs",
+                    "summarize1119InstructionRatios"
+                  ],
+                  [
+                    "scripts/gen-benchmark-docs.mjs",
+                    "summarizeOrbitFootprint"
+                  ],
+                  [
+                    "scripts/gen-benchmark-docs.mjs",
+                    "summarizeOrbitQueries"
+                  ],
+                  [
+                    "scripts/gen-benchmark-docs.test.mjs",
+                    "mjs"
+                  ]
+                ]
+              },
+              {
+                "symbol": "binary_identity",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 0.25,
+                "expected": 1,
+                "returned": 7,
+                "true_positives": 1,
+                "precision": 0.14285714285714285,
+                "recall": 1.0,
+                "missed": [],
+                "extra": [
+                  [
+                    "benchmarks/competition_bench.py",
+                    "accuracy_mode"
+                  ],
+                  [
+                    "benchmarks/competition_bench.py",
+                    "edit_latency"
+                  ],
+                  [
+                    "benchmarks/competition_bench.py",
+                    "latency_mode"
+                  ],
+                  [
+                    "benchmarks/competition_bench.py",
+                    "main"
+                  ],
+                  [
+                    "benchmarks/test_map_bench.py",
+                    "test_failed_version_probe_cannot_be_valid_provenance"
+                  ],
+                  [
+                    "benchmarks/test_map_bench.py",
+                    "test_identity_binds_exact_binary_bytes"
+                  ]
+                ]
+              },
+              {
+                "symbol": "build_indexer_argv",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 1.0,
+                "expected": 1,
+                "returned": 1,
+                "true_positives": 1,
+                "precision": 1.0,
+                "recall": 1.0,
+                "missed": [],
+                "extra": []
+              },
+              {
+                "symbol": "caller",
+                "status": "unverified",
+                "expected": 1,
+                "error": "tool error: {'_meta': {'io.modelcontextprotocol/serverInfo': {'buildId': '358514d789fa', 'name': 'devmap', 'title': 'Dev Map code intelligence', 'version': '0.2.5'}}, 'content': [{'text': \"ambiguous symbol 'caller'; use an exact ID or file::symbol; candidates: benchmarks/ground_truth.py::caller, rust/devmap-analyze/tests/accuracy_fixtures.rs::Row.caller, rust/devmap-analyze/tests/accuracy_language_stress.rs::Namesake.caller, rust/devmap-analyze/tests/real_corpus_accuracy.rs::EdgeLabel.caller, rust/devmap-analyze/tests/real_corpus_accuracy.rs::RecallLabel.caller, rust/devmap-extract/tests/langcalls_swift_scala.rs::Extracted.caller, rust/devmap-resolve/tests/real_corpus_resolution.rs::Site.caller, rust/tools/rustlabel/src/labels.rs::RecallLabel.caller, rust/tools/rustlabel/src/labels.rs::Use.caller, rust/tools/tslabel/src/run.rs::Run.caller, rust/tools/tslabel/src/run.rs::SiteCaller.caller, tools/accuracy/cmd/golabel/label.go::useKey.caller\", 'type': 'text'}], 'isError': True, 'resultType': 'complete'}"
+              },
+              {
+                "symbol": "clone_pinned_repo",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 1.0,
+                "expected": 1,
+                "returned": 1,
+                "true_positives": 1,
+                "precision": 1.0,
+                "recall": 1.0,
+                "missed": [],
+                "extra": []
+              },
+              {
+                "symbol": "compare",
+                "status": "unverified",
+                "expected": 1,
+                "error": "tool error: {'_meta': {'io.modelcontextprotocol/serverInfo': {'buildId': '358514d789fa', 'name': 'devmap', 'title': 'Dev Map code intelligence', 'version': '0.2.5'}}, 'content': [{'text': \"ambiguous symbol 'compare'; use an exact ID or file::symbol; candidates: benchmarks/globe-layout-bench.ts::compare, benchmarks/map_bench.py::compare, rust/dc-evidence/tests/evidence.rs::compare, rust/devmap-query/assets/code-map/src/areaTree.ts::compare, rust/devmap-query/assets/code-map/src/globeLayout.ts::compare, rust/devmap-query/src/guides.rs::Decision.compare\", 'type': 'text'}], 'isError': True, 'resultType': 'complete'}"
+              },
+              {
+                "symbol": "db_size_gate_bytes",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 0.8,
+                "expected": 2,
+                "returned": 3,
+                "true_positives": 2,
+                "precision": 0.6666666666666666,
+                "recall": 1.0,
+                "missed": [],
+                "extra": [
+                  [
+                    "rust/devmap-extract/src/model.rs",
+                    "size_gates_pass_the_compressed_store_and_fail_the_text_one"
+                  ]
+                ]
+              },
+              {
+                "symbol": "describe_corpus",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 1.0,
+                "expected": 1,
+                "returned": 1,
+                "true_positives": 1,
+                "precision": 1.0,
+                "recall": 1.0,
+                "missed": [],
+                "extra": []
+              },
+              {
+                "symbol": "extract_caller_truth",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 0.5714285714285715,
+                "expected": 2,
+                "returned": 5,
+                "true_positives": 2,
+                "precision": 0.4,
+                "recall": 1.0,
+                "missed": [],
+                "extra": [
+                  [
+                    "benchmarks/test_competition_bench.py",
+                    "test_binary_protobuf_and_json_scip_produce_identical_stratified_manifest"
+                  ],
+                  [
+                    "benchmarks/test_competition_bench.py",
+                    "test_multi_language_merge_scales_past_200_edges"
+                  ],
+                  [
+                    "benchmarks/test_competition_bench.py",
+                    "test_truth_manifest_refuses_path_inside_indexed_repo"
+                  ]
+                ]
+              },
+              {
+                "symbol": "find_devmap",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 0.6666666666666666,
+                "expected": 1,
+                "returned": 2,
+                "true_positives": 1,
+                "precision": 0.5,
+                "recall": 1.0,
+                "missed": [],
+                "extra": [
+                  [
+                    "benchmarks/test_map_bench.py",
+                    "test_current_release_precedes_an_unrelated_path_binary"
+                  ]
+                ]
+              },
+              {
+                "symbol": "generate_repo_oracle",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 1.0,
+                "expected": 1,
+                "returned": 1,
+                "true_positives": 1,
+                "precision": 1.0,
+                "recall": 1.0,
+                "missed": [],
+                "extra": []
+              },
+              {
+                "symbol": "generate_synthetic",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 1.0,
+                "expected": 1,
+                "returned": 1,
+                "true_positives": 1,
+                "precision": 1.0,
+                "recall": 1.0,
+                "missed": [],
+                "extra": []
+              },
+              {
+                "symbol": "leaf",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 0.6666666666666666,
+                "expected": 1,
+                "returned": 2,
+                "true_positives": 1,
+                "precision": 0.5,
+                "recall": 1.0,
+                "missed": [],
+                "extra": [
+                  [
+                    "benchmarks/ground_truth.py",
+                    "_source"
+                  ]
+                ]
+              },
+              {
+                "symbol": "loadBounded",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 0.6666666666666666,
+                "expected": 1,
+                "returned": 2,
+                "true_positives": 1,
+                "precision": 0.5,
+                "recall": 1.0,
+                "missed": [],
+                "extra": [
+                  [
+                    "backend/go_orchestrator/repomap/compact_test.go",
+                    "TestAnInternedGraphIsHeldToTheSameBound"
+                  ]
+                ]
+              },
+              {
+                "symbol": "load_scip_index",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 0.8,
+                "expected": 2,
+                "returned": 3,
+                "true_positives": 2,
+                "precision": 0.6666666666666666,
+                "recall": 1.0,
+                "missed": [],
+                "extra": [
+                  [
+                    "benchmarks/test_competition_bench.py",
+                    "test_binary_protobuf_and_json_scip_produce_identical_stratified_manifest"
+                  ]
+                ]
+              },
+              {
+                "symbol": "merge_manifests",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 0.6666666666666666,
+                "expected": 1,
+                "returned": 2,
+                "true_positives": 1,
+                "precision": 0.5,
+                "recall": 1.0,
+                "missed": [],
+                "extra": [
+                  [
+                    "benchmarks/test_competition_bench.py",
+                    "test_multi_language_merge_scales_past_200_edges"
+                  ]
+                ]
+              },
+              {
+                "symbol": "module_path",
+                "status": "unverified",
+                "expected": 2,
+                "error": "tool error: {'_meta': {'io.modelcontextprotocol/serverInfo': {'buildId': '358514d789fa', 'name': 'devmap', 'title': 'Dev Map code intelligence', 'version': '0.2.5'}}, 'content': [{'text': \"ambiguous symbol 'module_path'; use an exact ID or file::symbol; candidates: benchmarks/ground_truth.py::module_path, rust/devmap-analyze/src/resolution_rate.rs::UnresolvedTaxonomy.module_path, rust/devmap-analyze/src/scoping.rs::RustModuleInstance.module_path\", 'type': 'text'}], 'isError': True, 'resultType': 'complete'}"
+              },
+              {
+                "symbol": "normalize_path",
+                "status": "unverified",
+                "expected": 1,
+                "error": "tool error: {'_meta': {'io.modelcontextprotocol/serverInfo': {'buildId': '358514d789fa', 'name': 'devmap', 'title': 'Dev Map code intelligence', 'version': '0.2.5'}}, 'content': [{'text': \"ambiguous symbol 'normalize_path'; use an exact ID or file::symbol; candidates: benchmarks/scip_oracle.py::normalize_path, rust/dc-breaking-check/src/git.rs::normalize_path, rust/devmap-analyze/src/arch.rs::normalize_path, rust/devmap-extract/src/wiring.rs::normalize_path\", 'type': 'text'}], 'isError': True, 'resultType': 'complete'}"
+              },
+              {
+                "symbol": "normalize_symbol_name",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 1.0,
+                "expected": 1,
+                "returned": 1,
+                "true_positives": 1,
+                "precision": 1.0,
+                "recall": 1.0,
+                "missed": [],
+                "extra": []
+              },
+              {
+                "symbol": "render_markdown",
+                "status": "unverified",
+                "expected": 1,
+                "error": "tool error: {'_meta': {'io.modelcontextprotocol/serverInfo': {'buildId': '358514d789fa', 'name': 'devmap', 'title': 'Dev Map code intelligence', 'version': '0.2.5'}}, 'content': [{'text': \"ambiguous symbol 'render_markdown'; use an exact ID or file::symbol; candidates: benchmarks/map_bench.py::render_markdown, rust/devmap-cli/src/session.rs::render_markdown\", 'type': 'text'}], 'isError': True, 'resultType': 'complete'}"
+              },
+              {
+                "symbol": "run",
+                "status": "unverified",
+                "expected": 6,
+                "error": "tool error: {'_meta': {'io.modelcontextprotocol/serverInfo': {'buildId': '358514d789fa', 'name': 'devmap', 'title': 'Dev Map code intelligence', 'version': '0.2.5'}}, 'content': [{'text': \"ambiguous symbol 'run'; use an exact ID or file::symbol; candidates: backend/go_orchestrator/cmd/dcinstall/main.go::run, backend/go_orchestrator/cmd/dcrelease/main.go::run, backend/go_orchestrator/cmd/dctestselect/main.go::run, backend/go_orchestrator/cmd/devcouncil-app/main.go::run, backend/go_orchestrator/cmd/devcouncil-golden-replay/main.go::run, backend/go_orchestrator/dc/dcgrep/dcgrep.go::Client.run, backend/go_orchestrator/dc/dcverify/dcverify.go::Client.run, backend/go_orchestrator/dc/store/store.go::Client.run, backend/go_orchestrator/devcouncil/components/consumers.go::consumerCheck.run, backend/go_orchestrator/devcouncil/dc/redact/redact.go::Client.run, backend/go_orchestrator/devcouncil/verify/review_criteria_test.go::run, backend/go_orchestrator/devcouncil/verify/subject_test.go::subjectRepo.run, backend/go_orchestrator/durablelog/logger.go::Logger.run, benchmarks/agenttokens/config.go::run, benchmarks/map_bench.py::run, benchmarks/plots/main.go::run, benchmarks/results/competition/20260912-expanded/run_expanded.py::run, benchmarks/results/competition/20260912-expanded/run_gortex.py::run, benchmarks/results/competition/20260913-48cd3c7/prepare_rerun.py::run, benchmarks/results/competition/20260913-48cd3c7/run_expanded.py::run, … and 173 more\", 'type': 'text'}], 'isError': True, 'resultType': 'complete'}"
+              },
+              {
+                "symbol": "sha256_file",
+                "status": "unverified",
+                "expected": 1,
+                "error": "tool error: {'_meta': {'io.modelcontextprotocol/serverInfo': {'buildId': '358514d789fa', 'name': 'devmap', 'title': 'Dev Map code intelligence', 'version': '0.2.5'}}, 'content': [{'text': \"ambiguous symbol 'sha256_file'; use an exact ID or file::symbol; candidates: benchmarks/accuracy/run_accuracy.py::sha256_file, benchmarks/scip_oracle.py::sha256_file, benchmarks/slice_pr_bench.py::sha256_file, rust/devmap-cli/examples/worktree_stress/main.rs::sha256_file, rust/devmap-store/src/reuse_cache.rs::sha256_file\", 'type': 'text'}], 'isError': True, 'resultType': 'complete'}"
+              },
+              {
+                "symbol": "sources",
+                "status": "unverified",
+                "expected": 1,
+                "error": "tool error: {'_meta': {'io.modelcontextprotocol/serverInfo': {'buildId': '358514d789fa', 'name': 'devmap', 'title': 'Dev Map code intelligence', 'version': '0.2.5'}}, 'content': [{'text': \"ambiguous symbol 'sources'; use an exact ID or file::symbol; candidates: benchmarks/ground_truth.py::sources, rust/devmap-extract/src/lib.rs::ScannedTree.sources, rust/devmap-resolve/src/resolver/jvm_names_tests.rs::Corpus.sources, rust/devmap-store/src/db/tests/payload_serialization_tests.rs::sources, rust/devmap-store/tests/v29_compressed_extractions.rs::sources, rust/tools/tslabel/src/run.rs::Run.sources\", 'type': 'text'}], 'isError': True, 'resultType': 'complete'}"
+              },
+              {
+                "symbol": "truth",
+                "status": "unverified",
+                "expected": 1,
+                "error": "tool error: {'_meta': {'io.modelcontextprotocol/serverInfo': {'buildId': '358514d789fa', 'name': 'devmap', 'title': 'Dev Map code intelligence', 'version': '0.2.5'}}, 'content': [{'text': \"ambiguous symbol 'truth'; use an exact ID or file::symbol; candidates: benchmarks/ground_truth.py::truth, rust/devmap-analyze/tests/real_corpus_accuracy.rs::RecallLabel.truth, rust/devmap-resolve/tests/real_corpus_resolution.rs::Site.truth, rust/tools/rustlabel/src/labels.rs::RecallLabel.truth\", 'type': 'text'}], 'isError': True, 'resultType': 'complete'}"
+              },
+              {
+                "symbol": "validateManifest",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 0.8,
+                "expected": 2,
+                "returned": 3,
+                "true_positives": 2,
+                "precision": 0.6666666666666666,
+                "recall": 1.0,
+                "missed": [],
+                "extra": [
+                  [
+                    "scripts/gen-benchmark-docs.test.mjs",
+                    "mjs"
+                  ]
+                ]
+              },
+              {
+                "symbol": "verify_binary_sha256",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 0.6666666666666666,
+                "expected": 1,
+                "returned": 2,
+                "true_positives": 1,
+                "precision": 0.5,
+                "recall": 1.0,
+                "missed": [],
+                "extra": [
+                  [
+                    "benchmarks/test_competition_bench.py",
+                    "test_verify_binary_sha256_enforces_exact_digest"
+                  ]
+                ]
+              },
+              {
+                "symbol": "write_truth_manifest",
+                "status": "measured",
+                "incomplete": false,
+                "f1": 0.8,
+                "expected": 2,
+                "returned": 3,
+                "true_positives": 2,
+                "precision": 0.6666666666666666,
+                "recall": 1.0,
+                "missed": [],
+                "extra": [
+                  [
+                    "benchmarks/test_competition_bench.py",
+                    "test_truth_manifest_refuses_path_inside_indexed_repo"
+                  ]
+                ]
+              }
+            ]
+          }
+        }
+      }
+    }
+  ]
+}
