@@ -37,6 +37,15 @@ fn confident_and_unexempt(report: &DeadSymbolReport) -> bool {
     report.exemption_reason.is_none() && report.confidence >= 0.9
 }
 
+/// The confident branch of a language off the eligible list: published at the
+/// unproven 0.4 tier and carrying `confident_tier_unproven`.
+fn in_rust_confident_branch(report: &DeadSymbolReport) -> bool {
+    report
+        .exemption_reason
+        .as_deref()
+        .is_some_and(|r| r.starts_with(CONFIDENT_TIER_UNPROVEN))
+}
+
 const PATH: &str = "internal/mcp/server.go";
 
 /// The `toolsCallParams` shape: a type used by `var params T`, in a file where
@@ -96,8 +105,15 @@ fn a_struct_constructed_only_by_a_literal_is_still_live() {
 
     let rust = "struct Wrap(i32);\nstruct Orphan(i32);\npub fn make() -> i32 { Wrap(1).0 }\n";
     let rows = reports(&[("src/lib.rs", rust)]);
-    assert!(row(&rows, "Wrap").is_none_or(|r| !confident_and_unexempt(r)));
-    assert!(row(&rows, "Orphan").is_some_and(confident_and_unexempt));
+    // Rust is off CONFIDENT_TIER_ELIGIBLE, so its confident branch publishes at
+    // 0.4 with `confident_tier_unproven`: Wrap must stay out of that branch,
+    // Orphan must be in it.
+    assert!(row(&rows, "Wrap").is_none_or(|r| r.is_exempt || !in_rust_confident_branch(r)));
+    assert!(
+        row(&rows, "Orphan").is_some_and(|r| !r.is_exempt && in_rust_confident_branch(r)),
+        "control: a tuple struct nothing constructs is still in the confident branch: {:?}",
+        row(&rows, "Orphan")
+    );
 }
 
 #[test]
@@ -108,30 +124,31 @@ fn a_truly_unreferenced_go_function_stays_confident() {
     assert!(confident_and_unexempt(orphan), "{orphan:?}");
 }
 
-/// Rust files read cleanly, one Python file failed to parse: the corpus is
-/// incomplete, Python is capped, Rust is not.
-fn rust_clean_python_blind() -> ExtractionCoverage {
+/// Go files read cleanly, one Python file failed to parse: the corpus is
+/// incomplete, Python is capped, Go is not. (Go, because the sentence names
+/// eligible languages and Rust is off CONFIDENT_TIER_ELIGIBLE.)
+fn go_clean_python_blind() -> ExtractionCoverage {
     ExtractionCoverage {
         parse_failed_files: 1,
         files_with_call_extraction: 5,
         blind_by_language: BTreeMap::from([("python".to_string(), 1)]),
-        covered_by_language: BTreeMap::from([("rust".to_string(), 3), ("python".to_string(), 2)]),
+        covered_by_language: BTreeMap::from([("go".to_string(), 3), ("python".to_string(), 2)]),
         ..ExtractionCoverage::default()
     }
 }
 
 #[test]
 fn the_degraded_sentence_does_not_say_the_confident_tier_is_shut_while_a_language_is_eligible() {
-    let coverage = rust_clean_python_blind();
+    let coverage = go_clean_python_blind();
     assert!(!coverage.is_complete());
-    assert!(coverage.is_complete_for("rust"));
-    assert!((coverage.cap_for("rust", 0.9) - 0.9).abs() < 1e-6);
+    assert!(coverage.is_complete_for("go"));
+    assert!((coverage.cap_for("go", 0.9) - 0.9).abs() < 1e-6);
     assert!(coverage.cap_for("python", 0.9) < 0.9);
 
     let reason = coverage.degraded_reason().expect("incomplete corpus");
     assert!(
         reason.contains("capped below the confident tier only for python")
-            && reason.contains("rust remain eligible"),
+            && reason.contains("go remain eligible"),
         "the sentence must name which languages the cap reaches: {reason}"
     );
     assert!(
