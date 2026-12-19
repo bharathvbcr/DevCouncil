@@ -54,8 +54,8 @@ pub use db::{
     StoredGraphNode, StoredGraphRoute, StoredLiteral, StoredRouteSite, StoredRouteSiteScan,
     StoredSymbol, StoredSymbolDefinition, UnresolvedSiteRow, UnresolvedSitesByName,
     UnsupportedSchema, VacuumAction, VacuumOutcome, WalCheckpointMode, WalCheckpointResult,
-    WriteBreakdown, WriterLock, WriterLockWait, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON,
-    UNAVAILABLE_HEAD,
+    WriteBreakdown, WriterLock, WriterLockHeld, WriterLockWait, MAX_PENDING_ATTEMPTS,
+    RESOLVER_NEWER_REASON, UNAVAILABLE_HEAD,
 };
 pub use devmap_analyze::ResolutionRate;
 pub use edge_index::{

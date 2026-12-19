@@ -84,3 +84,9 @@ rayon.workspace = true
 [[example]]
 name = "worktree_stress"
 path = "examples/worktree_stress/main.rs"
+
+# Not `[lints] workspace = true`: it calls platform APIs (signals, terminal, process inspection) through FFI, and the workspace's
+# `unsafe_code = "forbid"` would refuse that. Clippy is held at the workspace's
+# level.
+[lints.clippy]
+all = "warn"

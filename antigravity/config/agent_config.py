@@ -119,7 +119,7 @@ DEVCOUNCIL_TOOLS = [
     "devcouncil_policy_check_command",
 ]
 
-# Full 38-tool surface published by `devmap mcp` (rust/devmap-serve/src/mcp.rs).
+# Full 39-tool surface published by `devmap mcp` (rust/devmap-serve/src/mcp.rs).
 DEVMAP_TOOLS = [
     "devmap_status",
     "devmap_search",
@@ -159,6 +159,7 @@ DEVMAP_TOOLS = [
     "devmap_diff_check",
     "devmap_breaking_check",
     "devmap_shape_check",
+    "devmap_repo_map",
 ]
 
 # Waylode is the new name of GitPulse. The server lists ``waylode_<x>`` and keeps

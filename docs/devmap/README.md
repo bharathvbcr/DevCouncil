@@ -77,9 +77,9 @@ flowchart TD
 
     subgraph Serving["5. Query & Consumer Interfaces"]
         QueryEngine["devmap-query (Composed Graph Queries)"]
-        CLI["devmap CLI (66 subcommands: explore, impact, affected, dead, blast, suspects, ...)"]
+        CLI["devmap CLI (67 subcommands: explore, impact, affected, dead, blast, suspects, ...)"]
         Daemon["devmap serve (Warm Background Watcher)"]
-        MCP["devmap mcp (38-Tool Repository-Aware Stdio MCP)"]
+        MCP["devmap mcp (39-Tool Repository-Aware Stdio MCP)"]
     end
 
     Files --> Scanner
@@ -375,8 +375,16 @@ needs a second kill. A build cancelled during extraction commits no generation.
 
 State lives in `.devmap/` by default. See **Where state lives** below.
 Linked worktrees can also use stacked delta indexing (`devmap seed --stacked`,
-writing `stack_lease.json` + `delta.sqlite` over a shared immutable `base.sqlite`;
-`devmap paths --json` reports `stack_lease_path` and `stacked_exists`). Remote
+writing `stack_lease.json` + `delta.sqlite` over the lane's own clone of a base
+published under `<common_git_dir>/devmap/bases/`;
+`devmap paths --json` reports `stack_lease_path` and `stacked_exists`). Each
+stacked seed then runs a bounded collection of that cache (at most 16 removals
+or 2 s, reported as `bases_gc`; `--no-gc-bases` skips it): superseded
+generations, every entry of a donor checkout that is gone, entries past 7 days
+or a 1 GiB total, and `.stage-*` directories whose publisher is gone (or that
+are older than 15 minutes). It runs under the bases lock every publisher holds,
+so it never meets a publish in flight, and no lease names a shared entry.
+`devmap seed --gc-bases` runs the same rules with a larger bound. Remote
 store/CSR bundles can be packed, verified, or pushed/pulled via Waylode Relay
 with `devmap cache pack|unpack|status|push|pull`.
 

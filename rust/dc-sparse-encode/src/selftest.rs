@@ -50,7 +50,7 @@ pub fn self_test() -> Result<(), String> {
     );
 
     let specials = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[MASK]"];
-    let drop = crate::post::special_drop(&specials.map(str::to_string).to_vec());
+    let drop = crate::post::special_drop(&specials.map(str::to_string));
     let drop_ok = drop
         .as_ref()
         .ok()
@@ -155,7 +155,6 @@ fn end_to_end() -> Result<(), String> {
         tokens: &ordered,
         weights: &weights,
         vocab: &vocab,
-        max_positions: 512,
     };
     // The real header uses the full parity list. This self-test, like the
     // script, substitutes a list the fake vocabulary can actually split, or

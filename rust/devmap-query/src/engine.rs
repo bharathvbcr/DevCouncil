@@ -44,11 +44,11 @@ use self::gaps::{
     file_edge_coverage_gap, qualify_response, query_file, rank_symbol_rows, ranking_coverage_gap,
     search_coverage_gap, CallBlindStarts, RadiusSide, MAX_CALL_BLIND_FILES_CHECKED,
 };
-pub(crate) use self::hits::search_hit_tokens;
 use self::hits::{
     cap_source_span, hit_from_stored, literal_site_tokens, resolve_skeleton_path,
-    scope_report_from_narrowing, skeleton_symbol_tokens, LITERAL_PAGE_CAP,
+    scope_report_from_narrowing, LITERAL_PAGE_CAP,
 };
+pub(crate) use self::hits::{search_hit_tokens, skeleton_symbol, skeleton_symbol_tokens};
 pub use self::hits::{EVIDENCE_TEST_BUDGET_SHARE, EVIDENCE_TEST_DEPTH};
 #[cfg(all(test, feature = "parse"))]
 use self::trace::shortest_path;
@@ -1274,7 +1274,7 @@ impl<'a> StoreQueryEngine<'a> {
             let seeds = walk.seeds.clone();
             let mut blast_radius = walk.into_radius_paginated(layer_budget, cursor, Some(generation));
             let mut edges = budget_take(Vec::<ResolvedEdge>::new(), edge_budget, |_| EDGE_TOKENS);
-            edges.walk_incomplete = blast_radius.layers.walk_incomplete.clone();
+            edges.merge_honesty(blast_radius.layers.honesty.clone());
             let added = self.attach_unresolved_namesakes_for_starts(
                 generation,
                 targets,
@@ -1282,11 +1282,27 @@ impl<'a> StoreQueryEngine<'a> {
                 edge_budget,
                 &mut edges,
             )?;
-            blast_radius.layers.walk_incomplete =
-                devmap_analyze::combine_reasons(blast_radius.layers.walk_incomplete.take(), added);
-            let failed = self.note_failed_parses(&mut edges)?;
-            blast_radius.layers.walk_incomplete =
-                devmap_analyze::combine_reasons(blast_radius.layers.walk_incomplete.take(), failed);
+            if let Some(note) = added {
+                let (category, count) = match edges.unresolved_namesakes.as_ref() {
+                    Some(n) => (
+                        crate::honesty::HonestyCategory::UnresolvedAttribution,
+                        Some(n.sites.len().saturating_add(n.sites_omitted)),
+                    ),
+                    None => (crate::honesty::HonestyCategory::CoverageGap, None),
+                };
+                blast_radius.layers.add_honesty_caveat(
+                    crate::honesty::HonestyCaveat::coverage_gap(category, count, note),
+                );
+            }
+            if let Some(note) = self.note_failed_parses(&mut edges)? {
+                blast_radius.layers.add_honesty_caveat(
+                    crate::honesty::HonestyCaveat::coverage_gap(
+                        crate::honesty::HonestyCategory::ParseFailure,
+                        None,
+                        note,
+                    ),
+                );
+            }
             Ok(LayeredImpact {
                 edges,
                 blast_radius,
@@ -1316,6 +1332,7 @@ impl<'a> StoreQueryEngine<'a> {
             total_impacted: 0,
             resolution: ResolutionAvailability::Unavailable { reason },
             walk_incomplete: None,
+            honesty: crate::honesty::HonestySummary::default(),
         };
         if targets.is_empty() {
             return Ok(empty_walk(
@@ -1335,18 +1352,34 @@ impl<'a> StoreQueryEngine<'a> {
         } else {
             ResolutionAvailability::Available
         };
-        let mut walk_incomplete = walk.incomplete_reason();
+        let mut honesty = walk.honesty_summary();
         let mut notes_sink = budget_take(Vec::<ResolvedEdge>::new(), 0, |_| EDGE_TOKENS);
-        let added = self.attach_unresolved_namesakes_for_starts(
+        if let Some(note) = self.attach_unresolved_namesakes_for_starts(
             generation,
             targets,
             &walk.seeds,
             0,
             &mut notes_sink,
-        )?;
-        walk_incomplete = devmap_analyze::combine_reasons(walk_incomplete, added);
-        let failed = self.note_failed_parses(&mut notes_sink)?;
-        walk_incomplete = devmap_analyze::combine_reasons(walk_incomplete, failed);
+        )? {
+            let (category, count) = match notes_sink.unresolved_namesakes.as_ref() {
+                Some(n) => (
+                    crate::honesty::HonestyCategory::UnresolvedAttribution,
+                    Some(n.sites.len().saturating_add(n.sites_omitted)),
+                ),
+                None => (crate::honesty::HonestyCategory::CoverageGap, None),
+            };
+            honesty.push(crate::honesty::HonestyCaveat::coverage_gap(
+                category, count, note,
+            ));
+        }
+        if let Some(note) = self.note_failed_parses(&mut notes_sink)? {
+            honesty.push(crate::honesty::HonestyCaveat::coverage_gap(
+                crate::honesty::HonestyCategory::ParseFailure,
+                None,
+                note,
+            ));
+        }
+        let walk_incomplete = honesty.legacy_walk_incomplete();
         let bands = walk
             .bands
             .into_iter()
@@ -1365,6 +1398,7 @@ impl<'a> StoreQueryEngine<'a> {
             total_impacted: walk.total_impacted,
             resolution,
             walk_incomplete,
+            honesty,
         })
     }
 
@@ -2127,7 +2161,7 @@ path, or `file::symbol` for both `from` and `to`"
                      not bind are not listed — ask again"
                 );
                 response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
-                    crate::honesty::HonestyCategory::UnresolvedAttribution,
+                    crate::honesty::HonestyCategory::CoverageGap,
                     None,
                     note.clone(),
                 ));
@@ -2186,7 +2220,7 @@ path, or `file::symbol` for both `from` and `to`"
         if let Some(reason) = &added {
             response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
                 crate::honesty::HonestyCategory::UnresolvedAttribution,
-                Some(namesakes.sites.len()),
+                Some(full_len),
                 reason.clone(),
             ));
         }
@@ -3641,7 +3675,7 @@ path, or `file::symbol` for both `from` and `to`"
         }
         // A test list derived from a walk that stopped early is a lower bound,
         // and the counters above cannot say so — they describe the budget.
-        response.walk_incomplete = walk.incomplete_reason();
+        response.merge_honesty(walk.honesty_summary());
         Ok(AffectedTestsReport {
             targets: targets.to_vec(),
             tests: response,
@@ -3733,6 +3767,7 @@ path, or `file::symbol` for both `from` and `to`"
             unresolved_seeds: false,
             // The corpus half; the reached radius adds its own below.
             coverage_gap: analysis_status_gap(index.analysis()),
+            attribution_gap: None,
         };
         if walk.seeds.is_empty() {
             walk.unresolved_seeds = true;
@@ -3866,7 +3901,8 @@ path, or `file::symbol` for both `from` and `to`"
             RadiusSide::Callers,
             walk.coverage_gap.take(),
         )?;
-        walk.coverage_gap = devmap_analyze::combine_reasons(corpus, radius);
+        walk.coverage_gap = corpus;
+        walk.attribution_gap = radius;
         Ok(walk)
     }
 
@@ -5477,7 +5513,6 @@ path, or `file::symbol` for both `from` and `to`"
             )
             .ok();
             let line_index = on_disk.as_deref().map(LineIndex::new);
-            let lines_from_bytes = line_index.is_none();
             // A secret file's declarations are its own text, so a skeleton of one
             // gives the spans and withholds the signatures.
             let withheld = devmap_extract::secret::is_secret_path(&path)
@@ -5486,39 +5521,7 @@ path, or `file::symbol` for both `from` and `to`"
             let mut items: Vec<SkeletonSymbol> = extraction
                 .symbols
                 .iter()
-                .map(|sym| {
-                    let (start_line, end_line) = match &line_index {
-                        Some(index) => byte_span_to_line_range_in(index, &sym.span),
-                        None => (
-                            (sym.span.start_byte as u32).saturating_add(1),
-                            (sym.span.end_byte as u32).saturating_add(1).max(1),
-                        ),
-                    };
-                    let (signature, signature_note) = match &sym.signature {
-                        _ if withheld.is_some() => (
-                            None,
-                            Some(format!(
-                                "withheld: {}",
-                                devmap_extract::secret::WITHHELD_SECRET_PATH
-                            )),
-                        ),
-                        Some(text) if !text.is_empty() => (Some(text.clone()), None),
-                        _ => (None, Some("not extracted".to_string())),
-                    };
-                    SkeletonSymbol {
-                        file_path: path.clone(),
-                        qualified_name: sym.qualified_name.clone(),
-                        kind: sym.kind.as_str().to_string(),
-                        start_line,
-                        end_line,
-                        start_byte: sym.span.start_byte,
-                        end_byte: sym.span.end_byte,
-                        lines_from_bytes,
-                        signature,
-                        signature_note,
-                        withheld: withheld.clone(),
-                    }
-                })
+                .map(|sym| skeleton_symbol(&path, sym, withheld.as_deref(), line_index.as_ref()))
                 .collect();
             // Stable order: declaration order in the file (by start byte), then name.
             items.sort_by(|a, b| {
@@ -5548,6 +5551,63 @@ path, or `file::symbol` for both `from` and `to`"
                 resolution: ResolutionAvailability::Available,
                 recovery: None,
             })
+        })
+    }
+
+    /// Whole-repository token-budgeted PageRank symbol map.
+    ///
+    /// Ranks symbols across the repository via [`crate::ask::personalized_pagerank`]
+    /// (optionally boosted by `query.focus_paths`) and formats signatures using
+    /// [`Self::skeleton`]-style metadata strictly fitted to `query.budget`.
+    pub fn repo_map(
+        &self,
+        query: &crate::repo_map::RepoMapQuery,
+    ) -> anyhow::Result<crate::repo_map::RepoMapReport> {
+        self.exit(|| {
+            self.cancel.check()?;
+            let source_root = self.latest_repo_root()?;
+            let freshness = if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
+                stacked.delta_source_freshness()
+            } else {
+                SourceFreshness::from_store(self.store.query_source_freshness())
+            };
+            let budget = query.budget.min(MAX_TOKEN_BUDGET);
+            let unbuilt = || {
+                crate::repo_map::RepoMapReport::unbuilt(
+                    budget,
+                    freshness.clone(),
+                    self.index_recovery_action(),
+                )
+            };
+            if self.require_built_generation()?.is_none() {
+                return Ok(unbuilt());
+            }
+            let Some((_, scope_root, files)) = self.latest_scope_inputs()? else {
+                return Ok(unbuilt());
+            };
+            // Focus prefixes and the language filter are validated by the one
+            // scope owner: a prefix or language the index lacks is refused,
+            // never answered as an empty (or unboosted) map.
+            let focus = match crate::scope::SymbolScope::new(&query.focus_paths, &[])? {
+                Some(scope) => scope.resolve(&files, scope_root.as_deref())?.report.paths,
+                None => Vec::new(),
+            };
+            let language_scope = match crate::scope::SymbolScope::new(&[], &query.languages)? {
+                Some(scope) => Some(scope.resolve(&files, scope_root.as_deref())?),
+                None => None,
+            };
+            let extractions = latest_extractions_cancellable(self.store, &self.cancel)?;
+            let edges = self.generation_edges()?;
+            crate::repo_map::build_repo_map(
+                &extractions,
+                edges.as_deref(),
+                source_root.as_deref(),
+                query,
+                focus,
+                language_scope.as_ref(),
+                freshness,
+                &self.cancel,
+            )
         })
     }
 
@@ -8019,7 +8079,7 @@ fn stored_edge_to_resolved(edge: StoredEdge) -> anyhow::Result<ResolvedEdge> {
 /// true (`Partial` with named nonzero-width error regions, `Failed`,
 /// `Fallback`, or `Skipped`) or `decl_gaps` is non-empty, and `None`
 /// otherwise so cleanly parsed files omit `walk_incomplete` from JSON.
-fn skeleton_walk_incomplete(extraction: &Extraction) -> Option<String> {
+pub(crate) fn skeleton_walk_incomplete(extraction: &Extraction) -> Option<String> {
     let parse_reason = if extraction.parse_outcome.may_have_lost_declarations() {
         match &extraction.parse_outcome {
             ParseOutcome::Clean => None,
