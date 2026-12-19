@@ -16,12 +16,9 @@ import (
 // Git-safety patterns, ported from DevCouncil. Compiled lazily on first
 // command check so processes that never evaluate shell commands pay no init cost.
 var (
-	hardResetProtectedRe   = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgit\s+reset\s+--hard\s+(origin/)?(main|master)\b`) })
-	forcePushFlagRe        = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgit\s+push\b.*(\s--force(-with-lease)?\b|\s-f\b)`) })
-	forcePushPlusRefspecRe = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgit\s+push\s+\S+\s+\+\S`) })
-	remotePushRe           = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgit\s+push\b`) })
-	pushDryRunFlagRe       = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`(?:^|\s)(?:--dry-run|-n)(?:\s|$)`) })
-	protectedBranchPushRe  = sync.OnceValue(func() *regexp.Regexp {
+	remotePushRe          = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgit\s+push\b`) })
+	pushDryRunFlagRe      = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`(?:^|\s)(?:--dry-run|-n)(?:\s|$)`) })
+	protectedBranchPushRe = sync.OnceValue(func() *regexp.Regexp {
 		return regexp.MustCompile(`\bgit\s+push\s+\S+\s+((head:)?(main|master)|(main|master):\S+)\b`)
 	})
 
@@ -1010,15 +1007,16 @@ func gitSafety(normalized, taskID string) (Decision, bool) {
 	// line as written: a dequoted reading would hand `"-n"` the exemption the
 	// written line does not earn.
 	pushIsDryRun := everyGitPushIsDryRun(normalized)
-	// A refusal from any reading outranks a warning from an earlier one.
-	var warned *Decision
+	// A stronger verdict from any reading outranks a weaker one (Hard Deny > Soft Deny > Warn).
+	var best *Decision
 	for _, variant := range variants {
-		if d, fired := gitSafetyVariant(strings.ToLower(variant), taskID, pushIsDryRun); fired {
-			if d.Action == Deny {
+		if d, fired := gitSafetyVariant(variant, taskID, pushIsDryRun); fired {
+			if d.Action == Deny && d.Severity == Hard {
 				return d, true
 			}
-			if warned == nil {
-				warned = &d
+			if best == nil || BlockStrength(d) > BlockStrength(*best) {
+				cp := d
+				best = &cp
 			}
 		}
 	}
@@ -1040,8 +1038,8 @@ func gitSafety(normalized, taskID string) (Decision, bool) {
 			return deny(RuleCommandBypassFlag, fmt.Sprintf("Raw git plumbing (`git %s`) bypasses verification hooks and is not allowed.", sub), normalized, taskID), true
 		}
 	}
-	if warned != nil {
-		return *warned, true
+	if best != nil {
+		return *best, true
 	}
 	return Decision{}, false
 }
@@ -1137,7 +1135,8 @@ func hasLongOptionPrefix(lowered, full string, minLen int) bool {
 	return false
 }
 
-func gitSafetyVariant(lowered, taskID string, pushIsDryRun bool) (Decision, bool) {
+func gitSafetyVariant(variant, taskID string, pushIsDryRun bool) (Decision, bool) {
+	lowered := strings.ToLower(variant)
 	if strings.Contains(lowered, "--no-gpg-sign") || hasLongOptionPrefix(lowered, "--no-gpg-sign", len("--no-")+1) {
 		return deny(RuleCommandBypassFlag, "Skipping commit signing (--no-gpg-sign) is not allowed.", lowered, taskID), true
 	}
@@ -1152,12 +1151,12 @@ func gitSafetyVariant(lowered, taskID string, pushIsDryRun bool) (Decision, bool
 		strings.Contains(lowered, "git_config_key_") {
 		return deny(RuleCommandBypassFlag, "Modifying or unsetting git config environment overrides (GIT_CONFIG_PARAMETERS) is not allowed.", lowered, taskID), true
 	}
-	if hardResetProtectedRe().MatchString(lowered) {
+	if gitResetIsProtectedHard(variant) {
 		return deny(RuleCommandProtectedReset, "Protected branch hard resets are not allowed.", lowered, taskID), true
 	}
 	// The refspec form (`git push origin +HEAD:master`) forces a
 	// non-fast-forward update without carrying --force.
-	if forcePushFlagRe().MatchString(lowered) || forcePushPlusRefspecRe().MatchString(lowered) {
+	if gitPushIsForce(variant) {
 		return deny(RuleCommandForcePush, "Force pushes are not allowed.", lowered, taskID), true
 	}
 	// Non-dry-run remote pushes are soft-denied so autonomous agents cannot
