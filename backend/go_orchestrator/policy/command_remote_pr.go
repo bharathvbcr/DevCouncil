@@ -354,6 +354,7 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 	hasExtraPositional := false
 	var headOID string
 	var prMutationGraphQL bool
+	hasStateField := false
 	// opaqueBody records a request body the gate cannot read from the line:
 	// one gh reads from a file or stdin (--input, a -F/--field value starting
 	// with @), or one the shell computes.
@@ -413,6 +414,9 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 				if containsPrGraphQLMutation(val) {
 					prMutationGraphQL = true
 				}
+				if tok != "--input" && isStateField(val) {
+					hasStateField = true
+				}
 				i++
 			}
 		case strings.HasPrefix(tok, "--field=") || strings.HasPrefix(tok, "--raw-field=") ||
@@ -428,6 +432,9 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 			}
 			if containsPrGraphQLMutation(tok) {
 				prMutationGraphQL = true
+			}
+			if !strings.HasPrefix(tok, "--input=") && isStateField(tok) {
+				hasStateField = true
 			}
 		case strings.HasPrefix(tok, "-"):
 			if !strings.Contains(tok, "=") && valuedFlags[tok] && i+1 < len(args) {
@@ -481,6 +488,20 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 			Number:  prNum,
 			HeadOID: headOID,
 			Reason:  "Mutating GitHub pull-request API call (`gh api " + endpoint + "`) requires a valid, single-use signed approval ticket.",
+		}, true
+	}
+
+	// GitHub pull requests share numeric IDs with issues and can be closed or
+	// reopened via REST /issues/{number}. Gate mutating calls to issues/{number}
+	// when a `state` field is set or the request body is opaque/shell-computed,
+	// while keeping non-state issue updates (e.g. title edits) and sub-resource
+	// calls (e.g. /issues/{number}/comments) allowed.
+	if issueNum, isIssueEndpoint := parseApiIssueEndpoint(endpoint); isIssueEndpoint && mutating && (hasStateField || opaqueBody) {
+		return RemotePrMutation{
+			Action:  "api_mutation",
+			Number:  issueNum,
+			HeadOID: headOID,
+			Reason:  "Mutating GitHub issue/pull-request state via API (`gh api " + endpoint + "`) requires a valid, single-use signed approval ticket.",
 		}, true
 	}
 
@@ -559,6 +580,47 @@ func parseApiPrEndpoint(endpoint string) (uint64, bool) {
 	return 0, false
 }
 
+// parseApiIssueEndpoint reports whether endpoint targets a REST issue resource
+// (`.../issues/{number}`), returning the numeric ID when present. Sub-resources
+// like `.../issues/{number}/comments` and collection endpoints like `.../issues`
+// are not matched because they cannot mutate pull-request state.
+func parseApiIssueEndpoint(endpoint string) (uint64, bool) {
+	ep := normalizeGhApiEndpointPath(endpoint)
+	if ep == "" {
+		return 0, false
+	}
+	parts := strings.Split(ep, "/")
+	if len(parts) < 2 || !strings.EqualFold(parts[len(parts)-2], "issues") {
+		return 0, false
+	}
+	n, err := strconv.ParseUint(parts[len(parts)-1], 10, 64)
+	if err != nil || n == 0 {
+		return 0, false
+	}
+	return n, true
+}
+
+// isStateField reports whether a `gh api` field argument sets the `state` key
+// (e.g. `state=closed`, `-fstate=closed`, `--field=state=open`).
+func isStateField(field string) bool {
+	f := field
+	switch {
+	case strings.HasPrefix(f, "--raw-field="):
+		f = strings.TrimPrefix(f, "--raw-field=")
+	case strings.HasPrefix(f, "--field="):
+		f = strings.TrimPrefix(f, "--field=")
+	case strings.HasPrefix(f, "-f"):
+		f = strings.TrimPrefix(strings.TrimPrefix(f, "-f"), "=")
+	case strings.HasPrefix(f, "-F"):
+		f = strings.TrimPrefix(strings.TrimPrefix(f, "-F"), "=")
+	}
+	key, _, ok := strings.Cut(f, "=")
+	if !ok {
+		return false
+	}
+	return strings.EqualFold(strings.TrimSpace(key), "state")
+}
+
 func extractShaField(field string) string {
 	// Matches sha=<oid> or expectedHeadOid=<oid> or -fsha=<oid>
 	idx := strings.IndexByte(field, '=')
@@ -577,6 +639,9 @@ func extractShaField(field string) string {
 	return ""
 }
 
+// containsPrGraphQLMutation reports whether a GraphQL field value invokes a
+// pull-request mutation. Note the denylist tradeoff: future GitHub GraphQL
+// mutations whose names do not contain "pullrequest" must be added explicitly.
 func containsPrGraphQLMutation(s string) bool {
 	lower := strings.ToLower(s)
 	for _, kw := range []string{
@@ -585,10 +650,24 @@ func containsPrGraphQLMutation(s string) bool {
 		"reopenpullrequest",
 		"enablepullrequestautomerge",
 		"disablepullrequestautomerge",
+		"enqueuepullrequest",
+		"dequeuepullrequest",
+		"addpullrequestreview",
+		"submitpullrequestreview",
+		"dismisspullrequestreview",
+		"updatepullrequest",
+		"updatepullrequestbranch",
+		"markpullrequestreadyforreview",
+		"convertpullrequesttodraft",
+		"createpullrequest",
+		"revertpullrequest",
 	} {
 		if strings.Contains(lower, kw) {
 			return true
 		}
+	}
+	if strings.Contains(lower, "mutation") && strings.Contains(lower, "pullrequest") {
+		return true
 	}
 	return false
 }

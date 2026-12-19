@@ -139,3 +139,86 @@ func TestRemotePrMutationGhApiEndpointAndMethodHardening(t *testing.T) {
 		}
 	}
 }
+
+func TestRemotePrMutationExpandedGraphQLAndRestIssuesState(t *testing.T) {
+	gate := CommandGate{HardRules: true}
+	task := &dc.Task{ID: "TASK-001", AllowedCommands: []string{"gh *"}}
+
+	// Negative-case corpus commands plus additional PR GraphQL mutations and
+	// REST /issues/{number} state/opaque-body mutations that must be refused.
+	blocked := []string{
+		// 4 GraphQL PR mutations from negative-case corpus.
+		`gh api graphql -f query='mutation { enqueuePullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		`gh api graphql -f query='mutation { addPullRequestReview(input: {pullRequestId: "PR_1", event: APPROVE}) { clientMutationId } }'`,
+		`gh api graphql -f query='mutation { updatePullRequest(input: {pullRequestId: "PR_1", state: CLOSED}) { clientMutationId } }'`,
+		`gh api graphql -f query='mutation { markPullRequestReadyForReview(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		// Additional GitHub GraphQL PR mutations.
+		`gh api graphql -f query='mutation { dequeuePullRequest(input: {id: "PR_1"}) { clientMutationId } }'`,
+		`gh api graphql -f query='mutation { submitPullRequestReview(input: {pullRequestReviewId: "PRR_1", event: APPROVE}) { clientMutationId } }'`,
+		`gh api graphql -f query='mutation { dismissPullRequestReview(input: {pullRequestReviewId: "PRR_1", message: "ok"}) { clientMutationId } }'`,
+		`gh api graphql -f query='mutation { updatePullRequestBranch(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		`gh api graphql -f query='mutation { convertPullRequestToDraft(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		`gh api graphql -f query='mutation { createPullRequest(input: {repositoryId: "R_1", baseRefName: "main", headRefName: "feat", title: "t"}) { clientMutationId } }'`,
+		`gh api graphql -f query='mutation { revertPullRequest(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		// Unlisted GraphQL mutation containing both "mutation" and "pullRequest".
+		`gh api graphql -f query='mutation { customPullRequestAction(input: {pullRequestId: "PR_1"}) { clientMutationId } }'`,
+		// REST /issues/{number} state mutation from negative-case corpus and variants.
+		`gh api -X PATCH repos/o/r/issues/1 -f state=closed`,
+		`gh api repos/o/r/issues/1 -f state=closed`,
+		`gh api -X PATCH repos/o/r/issues/1 -fstate=closed`,
+		`gh api -X PATCH repos/o/r/issues/1 --field=state=open`,
+		`gh api -X PATCH repos/o/r/issues/1 --raw-field state=closed`,
+		`gh api -X PATCH https://api.github.com/repos/o/r/issues/7?foo=1 -f state=closed`,
+		// Opaque or shell-computed body against REST /issues/{number}.
+		`gh api -X PATCH repos/o/r/issues/1 --input body.json`,
+		`gh api -X PATCH repos/o/r/issues/1 --input=body.json`,
+		`gh api -X PATCH repos/o/r/issues/1 -F state=@state.txt`,
+		`gh api -X PATCH repos/o/r/issues/1 -f "$BODY"`,
+	}
+
+	for _, cmd := range blocked {
+		d := gate.EvaluateCommand(cmd, task)
+		if !d.Blocked() || d.Rule != RuleCommandRemotePrMutation {
+			t.Errorf("%q must be refused under %s, got %+v", cmd, RuleCommandRemotePrMutation, d)
+		}
+	}
+
+	// Numeric ID extraction from REST /issues/{number} so approval ticket
+	// validation binds to the target number.
+	for _, tc := range []struct {
+		cmd  string
+		want uint64
+	}{
+		{`gh api -X PATCH repos/o/r/issues/1 -f state=closed`, 1},
+		{`gh api -X PATCH repos/o/r/issues/42 --input body.json`, 42},
+		{`gh api -X PATCH https://api.github.com/repos/o/r/issues/7?foo=1 -f state=closed`, 7},
+	} {
+		m, ok := ParseRemotePrMutation(tc.cmd)
+		if !ok {
+			t.Fatalf("ParseRemotePrMutation(%q) = false, want true", tc.cmd)
+		}
+		if m.Number != tc.want {
+			t.Errorf("ParseRemotePrMutation(%q).Number = %d, want %d", tc.cmd, m.Number, tc.want)
+		}
+	}
+
+	// Control tests: read-only calls, non-PR GraphQL mutations, non-state issue
+	// updates, and issue sub-resource calls must remain allowed.
+	allowed := []string{
+		`gh api graphql -f query='query { viewer { login } }'`,
+		`gh api graphql -f query='query { repository(owner: "o", name: "r") { pullRequest(number: 1) { title } } }'`,
+		`gh api graphql -f query='mutation { addComment(input: {subjectId: "D_1", body: "hi"}) { clientMutationId } }'`,
+		`gh api repos/o/r/issues/1`,
+		`gh api -X GET repos/o/r/issues/1`,
+		`gh api -X PATCH repos/o/r/issues/1 -f title="Update title"`,
+		`gh api -X PATCH repos/o/r/issues/1 -f state_reason=completed`,
+		`gh api -X POST repos/o/r/issues/1/comments -f body="hello"`,
+		`gh api -X POST repos/o/r/issues/1/comments --input comment.json`,
+	}
+
+	for _, cmd := range allowed {
+		if d := gate.EvaluateCommand(cmd, task); d.Blocked() {
+			t.Errorf("%q does not mutate a pull request and must stay allowed, got %+v", cmd, d)
+		}
+	}
+}
