@@ -1,3 +1,8 @@
+// Shared by tests/postprocess.rs (every target) and tests/parity.rs (Apple
+// silicon only). Each test binary compiles its own copy and reads a subset,
+// so an item one of them leaves unread is not dead.
+#![allow(dead_code)]
+
 use std::path::Path;
 
 pub struct NpyF32 {
@@ -19,8 +24,10 @@ pub fn f32(path: &Path) -> NpyF32 {
     );
     assert!(bytes.len() % 4 == 0, "{}", path.display());
     let data = bytes
-        .chunks_exact(4)
-        .map(|chunk| f32::from_le_bytes(chunk.try_into().unwrap()))
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .map(|chunk| f32::from_le_bytes(*chunk))
         .collect::<Vec<_>>();
     assert_eq!(
         data.len(),
@@ -36,8 +43,10 @@ pub fn i64(path: &Path) -> NpyI64 {
     assert_eq!(descr, "<i8", "{}", path.display());
     assert!(bytes.len() % 8 == 0, "{}", path.display());
     let data = bytes
-        .chunks_exact(8)
-        .map(|chunk| i64::from_le_bytes(chunk.try_into().unwrap()))
+        .as_chunks::<8>()
+        .0
+        .iter()
+        .map(|chunk| i64::from_le_bytes(*chunk))
         .collect::<Vec<_>>();
     assert_eq!(
         data.len(),

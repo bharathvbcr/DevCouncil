@@ -4,8 +4,6 @@
 //! a build machine is a different program from the one the operator ran.
 
 use std::collections::HashMap;
-use std::fs::File;
-use std::io::BufReader;
 use std::path::{Path, PathBuf};
 
 /// The model the script encoded with when `--model` was left alone.
@@ -196,6 +194,7 @@ pub fn lookup(tokens: &[String]) -> HashMap<String, u32> {
 /// `idf.json` aligned to `tokens`. A missing file is the script's flat
 /// fallback: every in-vocabulary token weighs 1.0, and the caller is told,
 /// because a flat query side is a weaker ranking and must not be silent.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub fn query_weights(idf: Option<&Path>, tokens: &[String]) -> Result<Vec<f64>, String> {
     let Some(path) = idf else {
         eprintln!(
@@ -210,9 +209,9 @@ pub fn query_weights(idf: Option<&Path>, tokens: &[String]) -> Result<Vec<f64>, 
         );
         return Ok(vec![1.0; tokens.len()]);
     }
-    let file = File::open(path).map_err(|err| format!("idf {}: {err}", path.display()))?;
-    let table: HashMap<String, f64> =
-        serde_json::from_reader(BufReader::new(file)).map_err(|err| {
+    let file = std::fs::File::open(path).map_err(|err| format!("idf {}: {err}", path.display()))?;
+    let table: HashMap<String, f64> = serde_json::from_reader(std::io::BufReader::new(file))
+        .map_err(|err| {
             format!(
                 "idf {} is not a token-to-weight object: {err}",
                 path.display()
