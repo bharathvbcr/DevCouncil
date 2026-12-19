@@ -462,6 +462,30 @@ fn doctor_report(
         .map(|d| d.to_json())
         .collect();
     if let Some(fields) = report.as_object_mut() {
+        fields.insert(
+            "extraction_schema_version".into(),
+            serde_json::json!(devmap_extract::cache::EXTRACTION_SCHEMA_VERSION),
+        );
+        fields.insert(
+            "resolution_reuse_epoch".into(),
+            serde_json::json!(devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH),
+        );
+        fields.insert(
+            "stack_lease_format".into(),
+            serde_json::json!(devmap_query::stacked::STACK_FORMAT_VERSION),
+        );
+        fields.insert(
+            "csr_graph_version".into(),
+            serde_json::json!(devmap_store::csr::DC_GRAPH_VERSION),
+        );
+        fields.insert(
+            "dc_store".into(),
+            serde_json::json!(dc_store::SCHEMA_VERSION),
+        );
+        fields.insert(
+            "workbench_schema".into(),
+            serde_json::json!(dc_store::workbench::WORKBENCH_SCHEMA),
+        );
         fields.insert("diagnostics".into(), serde_json::Value::Array(diagnostics));
     }
     Ok(report)
