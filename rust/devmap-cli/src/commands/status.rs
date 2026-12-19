@@ -479,11 +479,71 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn with_status_index_health(payload: &serde_json::Value) -> serde_json::Value {
+    let mut cloned = payload.clone();
+    if let Some(obj) = cloned.as_object_mut() {
+        let schema_relation = obj
+            .get("schema_relation")
+            .and_then(serde_json::Value::as_str);
+        let has_store = schema_relation != Some("missing");
+        let schema_outdated = obj
+            .get("schema_outdated")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false)
+            || matches!(
+                schema_relation,
+                Some("foreign" | "newer" | "upgradeable" | "unsupported")
+            );
+        let generation_id = obj
+            .get("generation_id")
+            .and_then(serde_json::Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok());
+        let is_fresh = obj
+            .get("is_fresh")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let search_index_damaged = obj
+            .get("search_index_damaged")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let rebuild_required = obj
+            .get("rebuild_required")
+            .and_then(serde_json::Value::as_bool)
+            .unwrap_or(false);
+        let degraded_reason = obj
+            .get("degraded_reason")
+            .and_then(serde_json::Value::as_str);
+        let (index_state, recovery_action) = devmap_query::contract::status_index_health(
+            has_store,
+            schema_outdated,
+            generation_id,
+            is_fresh,
+            search_index_damaged,
+            rebuild_required,
+            degraded_reason,
+            None,
+        );
+        obj.insert(
+            "index_state".into(),
+            serde_json::to_value(index_state).unwrap_or_else(|_| serde_json::json!("degraded")),
+        );
+        if let Some(action) = recovery_action {
+            if let Ok(val) = serde_json::to_value(action) {
+                obj.insert("recovery_action".into(), val);
+            }
+        } else {
+            obj.remove("recovery_action");
+        }
+    }
+    cloned
+}
+
 fn emit_status(cli: &Cli, payload: &serde_json::Value) -> anyhow::Result<()> {
+    let payload = with_status_index_health(payload);
     if cli.json {
-        emit_json(cli, payload)
+        emit_json(cli, &payload)
     } else {
-        for line in render_status_text(payload).lines() {
+        for line in render_status_text(&payload).lines() {
             outln!("{line}");
         }
         Ok(())

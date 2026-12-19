@@ -36,14 +36,13 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) print_config: bool,
 
-    /// Which tools to serve: `all` (the default) or `core`, the navigation
-    /// tools the agent guide names plus `devmap_status`.
+    /// Which tools to serve: `core` (the default, matching
+    /// `protocols/devmap/tools.v1.json`) or `all` for the full tool catalog.
     ///
     /// A host that defers tool schemas still puts every tool's name in each
-    /// session's prompt, so a smaller set is a smaller prompt. The Dev Map
-    /// plugin sets `DEVMAP_MCP_TOOLS=core` in its server entry; the `devmap`
+    /// session's prompt, so a smaller set is a smaller prompt. The `devmap`
     /// CLI answers every question either way.
-    #[arg(long, value_enum, env = "DEVMAP_MCP_TOOLS", default_value_t = Tools::All)]
+    #[arg(long, value_enum, env = "DEVMAP_MCP_TOOLS", default_value_t = Tools::Core)]
     pub(crate) tools: Tools,
 
     /// Let a server pinned with `--root` answer the three workspace tools
@@ -107,7 +106,19 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         // Global registration: no `--db`. The server resolves the store
         // from MCP roots/list, then cwd. Passing `--db` only when the
         // flag was explicit keeps legacy per-project configs working.
-        let entry = claude::mcp_entry(&executable, cli.db.as_deref(), http.as_deref())?;
+        let mut entry = claude::mcp_entry(&executable, cli.db.as_deref(), http.as_deref())?;
+        if http.is_none() {
+            if let Some(object) = entry.as_object_mut() {
+                let tools_env = match tools {
+                    Tools::Core => "core",
+                    Tools::All => "all",
+                };
+                object.insert(
+                    "env".to_string(),
+                    serde_json::json!({"DEVMAP_MCP_TOOLS": tools_env}),
+                );
+            }
+        }
         emit_json(
             cli,
             &serde_json::json!({"mcpServers": {claude::MCP_SERVER_NAME: entry}}),
@@ -141,4 +152,25 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         None => devmap_serve::serve_stdio(slot).await?,
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use clap::Parser;
+
+    #[test]
+    fn mcp_command_defaults_to_core_toolset() {
+        let parsed = crate::cli::Cli::try_parse_from(["devmap", "mcp"]).expect("parse devmap mcp");
+        match parsed.command {
+            crate::cli::Commands::Mcp(args) => {
+                assert_eq!(args.tools, Tools::Core);
+                assert_eq!(
+                    devmap_serve::mcp::ToolSet::from(args.tools),
+                    devmap_serve::mcp::ToolSet::Core
+                );
+            }
+            _ => panic!("expected Mcp subcommand"),
+        }
+    }
 }

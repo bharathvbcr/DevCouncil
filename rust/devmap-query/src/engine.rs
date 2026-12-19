@@ -3270,6 +3270,8 @@ path, or `file::symbol` for both `from` and `to`"
         devmap_store::checked_min_confidence(min_confidence)?;
         let budget = explore_budget(token_budget);
         let empty = |reason: String| ExploreReport {
+            index_state: IndexState::Ready,
+            recovery_action: None,
             query: query.to_string(),
             definitions: unavailable_response(ResolutionAvailability::Unavailable {
                 reason: reason.clone(),
@@ -3516,6 +3518,8 @@ path, or `file::symbol` for both `from` and `to`"
             ));
         }
         Ok(ExploreReport {
+            index_state: IndexState::Ready,
+            recovery_action: None,
             query: query.to_string(),
             definitions,
             limit: u32::try_from(limit).unwrap_or(u32::MAX),
@@ -3585,6 +3589,8 @@ path, or `file::symbol` for both `from` and `to`"
         let layer_budget = token_budget / 2;
         let list_budget = token_budget.saturating_sub(layer_budget);
         let empty_report = |reason: String| AffectedTestsReport {
+            index_state: IndexState::Ready,
+            recovery_action: None,
             targets: targets.to_vec(),
             tests: unavailable_response(ResolutionAvailability::Unavailable {
                 reason: reason.clone(),
@@ -3677,6 +3683,8 @@ path, or `file::symbol` for both `from` and `to`"
         // and the counters above cannot say so — they describe the budget.
         response.merge_honesty(walk.honesty_summary());
         Ok(AffectedTestsReport {
+            index_state: IndexState::Ready,
+            recovery_action: None,
             targets: targets.to_vec(),
             tests: response,
             blast_radius: walk.into_radius(layer_budget),
@@ -4349,6 +4357,8 @@ path, or `file::symbol` for both `from` and `to`"
             }
             let Some(head_gen) = self.store.latest_generation_id()? else {
                 return Ok(CloneReport {
+                    index_state: IndexState::Ready,
+                    recovery_action: None,
                     groups: unavailable_response(ResolutionAvailability::Unavailable {
                         reason: "no persisted generation is available".to_string(),
                     }),
@@ -4446,6 +4456,8 @@ path, or `file::symbol` for both `from` and `to`"
                     groups.delta_basis = Some(basis.clone());
                     let signed_symbols = candidates.iter().filter(|c| !c.is_block).count();
                     return Ok(CloneReport {
+                        index_state: IndexState::Ready,
+                        recovery_action: None,
                         groups,
                         signed_symbols,
                         unsigned_symbols: unsigned,
@@ -4478,6 +4490,8 @@ path, or `file::symbol` for both `from` and `to`"
                                 let signed_symbols =
                                     candidates.iter().filter(|c| !c.is_block).count();
                                 return Ok(CloneReport {
+                                    index_state: IndexState::Ready,
+                                    recovery_action: None,
                                     groups,
                                     signed_symbols,
                                     unsigned_symbols: unsigned,
@@ -4509,6 +4523,8 @@ path, or `file::symbol` for both `from` and `to`"
                 groups.delta_basis = delta_basis.clone();
                 let signed_symbols = candidates.iter().filter(|c| !c.is_block).count();
                 return Ok(CloneReport {
+                    index_state: IndexState::Ready,
+                    recovery_action: None,
                     groups,
                     signed_symbols,
                     unsigned_symbols: unsigned,
@@ -4574,6 +4590,8 @@ path, or `file::symbol` for both `from` and `to`"
                     groups.walk_incomplete = Some(reason);
                     groups.delta_basis = delta_basis.clone();
                     return Ok(CloneReport {
+                        index_state: IndexState::Ready,
+                        recovery_action: None,
                         groups,
                         signed_symbols: summary.signed_symbols,
                         unsigned_symbols: summary.unsigned_symbols,
@@ -4618,6 +4636,8 @@ path, or `file::symbol` for both `from` and `to`"
             let mut groups = budget_take(matching, token_budget, clone_group_tokens);
             groups.delta_basis = delta_basis.clone();
             Ok(CloneReport {
+                index_state: IndexState::Ready,
+                recovery_action: None,
                 groups,
                 signed_symbols: summary.signed_symbols,
                 unsigned_symbols: summary.unsigned_symbols,
@@ -4660,6 +4680,8 @@ path, or `file::symbol` for both `from` and `to`"
             if view.latest_generation_id()?.is_none() {
                 let reason = "no persisted generation is available";
                 return Ok(BloatReport {
+                    index_state: IndexState::Ready,
+                    recovery_action: None,
                     oversized_symbols: unavailable_response(ResolutionAvailability::Unavailable {
                         reason: reason.to_string(),
                     }),
@@ -4762,6 +4784,8 @@ path, or `file::symbol` for both `from` and `to`"
             };
 
             Ok(BloatReport {
+                index_state: IndexState::Ready,
+                recovery_action: None,
                 oversized_symbols: budget_take(
                     summary.oversized_symbols,
                     symbol_budget,
@@ -4797,6 +4821,8 @@ path, or `file::symbol` for both `from` and `to`"
             let Some((gen_id, repo_root, files)) = self.latest_scope_inputs()? else {
                 let reason = "no persisted generation is available";
                 return Ok(GraphIntelReport {
+                    index_state: IndexState::Ready,
+                    recovery_action: None,
                     god_nodes: unavailable_response(ResolutionAvailability::Unavailable {
                         reason: reason.to_string(),
                     }),
@@ -4944,6 +4970,8 @@ path, or `file::symbol` for both `from` and `to`"
                 };
 
                 return Ok(GraphIntelReport {
+                    index_state: IndexState::Ready,
+                    recovery_action: None,
                     god_nodes: budget_take_with_total(
                         god_nodes,
                         u32::try_from(god_nodes_total).unwrap_or(u32::MAX),
@@ -5057,6 +5085,8 @@ path, or `file::symbol` for both `from` and `to`"
             };
 
             Ok(GraphIntelReport {
+                index_state: IndexState::Ready,
+                recovery_action: None,
                 god_nodes: budget_take(god_nodes, god_budget, god_node_tokens),
                 circular_imports: budget_take(circular_imports, cycle_budget, import_cycle_tokens),
                 hotspots: budget_take(hotspots, hotspot_budget, hotspot_tokens),
@@ -5111,6 +5141,8 @@ path, or `file::symbol` for both `from` and `to`"
             let Some(gen_before) = view.latest_generation_id()? else {
                 let reason = "no persisted generation is available".to_string();
                 return Ok(DiagnosticsReport {
+                    index_state: IndexState::Ready,
+                    recovery_action: None,
                     schema_version: DIAGNOSTICS_SCHEMA_VERSION,
                     generation_id: None,
                     source_freshness: freshness,
@@ -5126,6 +5158,8 @@ path, or `file::symbol` for both `from` and `to`"
                         ..UnwiredReport::default()
                     },
                     clones: CloneReport {
+                        index_state: IndexState::Ready,
+                        recovery_action: None,
                         groups: unavailable_response(ResolutionAvailability::Unavailable {
                             reason: reason.clone(),
                         }),
@@ -5395,6 +5429,8 @@ path, or `file::symbol` for both `from` and `to`"
             }
 
             Ok(DiagnosticsReport {
+                index_state: IndexState::Ready,
+                recovery_action: None,
                 schema_version: DIAGNOSTICS_SCHEMA_VERSION,
                 generation_id: Some(gen_before),
                 source_freshness: freshness,
@@ -7176,6 +7212,8 @@ path, or `file::symbol` for both `from` and `to`"
                 &candidate.parse_outcome
             {
                 return Ok(PreviewReport {
+                    index_state: IndexState::Ready,
+                    recovery_action: None,
                     file_path: canonical_path.to_string(),
                     parse_status,
                     delta_available: false,
@@ -7449,6 +7487,8 @@ against nothing and no symbol can be reported as removed; this is not a clean de
             }
 
             Ok(PreviewReport {
+                index_state: IndexState::Ready,
+                recovery_action: None,
                 file_path: canonical_path.to_string(),
                 parse_status,
                 delta_available,
