@@ -14,6 +14,7 @@ import {
   SCHEMA_VERSION,
   escapeCell,
   isValidIsoDate,
+  isValidPinnedVersion,
   renderParityMatrixMarkdown,
   runParityMatrix,
   validateParityMatrix,
@@ -25,16 +26,33 @@ function cloneCheckedIn() {
   return structuredClone(checkedInData);
 }
 
-test("checked-in docs/parity/devmap.json passes schema v2 and 40-competitor-cell validation", () => {
+test("checked-in docs/parity/devmap.json passes schema v2 and 80-competitor-cell (88 total) validation", () => {
   assert.equal(checkedInData.schema_version, SCHEMA_VERSION);
   const errors = validateParityMatrix(checkedInData, { repoRoot: REPO_ROOT });
   assert.deepEqual(errors, []);
+
+  assert.equal(REQUIRED_COMPETITORS.length, 10);
+  const expectedPeers = [
+    "sourcegraph-scip",
+    "github-codeql",
+    "semgrep",
+    "aider-repo-map",
+    "serena",
+    "codegraph",
+    "codebase-memory-mcp",
+    "graphify",
+    "gitnexus",
+    "gortex",
+  ];
+  for (const id of expectedPeers) {
+    assert.ok(REQUIRED_COMPETITORS.includes(id), `expected REQUIRED_COMPETITORS to include "${id}"`);
+  }
 
   const toolIds = new Set(checkedInData.tools.map((t) => t.id));
   for (const id of [...REQUIRED_INTERNAL_TOOLS, ...REQUIRED_COMPETITORS]) {
     assert.ok(toolIds.has(id), `expected tool "${id}" to be present`);
   }
-  assert.equal(toolIds.size, REQUIRED_INTERNAL_TOOLS.length + REQUIRED_COMPETITORS.length);
+  assert.equal(toolIds.size, 11);
 
   const dimIds = new Set(checkedInData.dimensions.map((d) => d.id));
   for (const id of REQUIRED_DIMENSIONS) {
@@ -50,7 +68,8 @@ test("checked-in docs/parity/devmap.json passes schema v2 and 40-competitor-cell
   const competitorCells = checkedInData.cells.filter(
     (c) => REQUIRED_COMPETITORS.includes(c.tool_id) && REQUIRED_DIMENSIONS.includes(c.dimension_id)
   );
-  assert.equal(competitorCells.length, 40);
+  assert.equal(competitorCells.length, 80);
+  assert.equal(checkedInData.cells.length, 88);
 });
 
 test("checked-in docs/parity/devmap.md matches rendered output with zero drift", () => {
@@ -245,4 +264,108 @@ test("CLI --check exits 0 on checked-in files", () => {
 test("escapeCell escapes a backslash before the pipe it would otherwise cancel", () => {
   assert.equal(escapeCell("a\\|b"), "a\\\\\\|b");
   assert.equal(escapeCell(" x\ny "), "x y");
+});
+
+test("isValidPinnedVersion accepts semver, release tags, and 7-40 char hex hashes and rejects generic doc labels", () => {
+  assert.equal(isValidPinnedVersion("0.2.2"), true);
+  assert.equal(isValidPinnedVersion("v1.190.0"), true);
+  assert.equal(isValidPinnedVersion("0.2.5 (schema 29)"), true);
+  assert.equal(isValidPinnedVersion("20261214-multirepo"), true);
+  assert.equal(isValidPinnedVersion("codeql-cli/v2.27.7"), true);
+  assert.equal(isValidPinnedVersion("d3679f8"), true);
+  assert.equal(isValidPinnedVersion("d3679f8813972e5127453abb5036815e71b9fc17"), true);
+
+  assert.equal(isValidPinnedVersion("semgrep docs"), false);
+  assert.equal(isValidPinnedVersion("sourcegraph/scip docs"), false);
+  assert.equal(isValidPinnedVersion("github/codeql-cli docs"), false);
+  assert.equal(isValidPinnedVersion("aider docs"), false);
+  assert.equal(isValidPinnedVersion("oraios/serena docs"), false);
+  assert.equal(isValidPinnedVersion("v1.0.0 docs"), false);
+  assert.equal(isValidPinnedVersion("latest"), false);
+  assert.equal(isValidPinnedVersion("main"), false);
+  assert.equal(isValidPinnedVersion("abc123"), false);
+  assert.equal(isValidPinnedVersion(""), false);
+  assert.equal(isValidPinnedVersion(null), false);
+});
+
+test("validation rejects generic docs label in pinned_version and names tool, dimension, and version format", () => {
+  const data = cloneCheckedIn();
+  const cell = data.cells.find(
+    (c) => c.tool_id === "semgrep" && c.dimension_id === "languages_covered"
+  );
+  Object.assign(cell, {
+    status: "verified",
+    summary: "30+ languages",
+    pinned_version: "semgrep docs",
+    verified_date: "2026-12-18",
+    source_type: "public_doc",
+    source_ref: "https://semgrep.dev/docs/supported-languages",
+  });
+
+  const errors = validateParityMatrix(data, { repoRoot: REPO_ROOT });
+  assert.ok(
+    errors.some(
+      (e) =>
+        e.includes("Semgrep") &&
+        e.includes("Languages covered") &&
+        e.includes("pinned_version") &&
+        e.includes("semgrep docs")
+    ),
+    `unexpected errors: ${errors.join("; ")}`
+  );
+});
+
+test("validation accepts semver and commit-hash pins and frozen 20260914-v0.2.2 benchmark citations for local graph peers", () => {
+  const data = cloneCheckedIn();
+  const expectedLocalPeers = new Map([
+    ["codegraph", "1.6.0"],
+    ["codebase-memory-mcp", "0.10.8"],
+    ["graphify", "0.9.59"],
+    ["gitnexus", "1.6.9"],
+    ["gortex", "0.64.3"],
+  ]);
+
+  for (const [peerId, expectedVersion] of expectedLocalPeers.entries()) {
+    const verifiedCells = data.cells.filter(
+      (c) => c.tool_id === peerId && c.status === "verified"
+    );
+    assert.ok(
+      verifiedCells.length >= 3,
+      `expected at least 3 verified quantitative cells for ${peerId}, found ${verifiedCells.length}`
+    );
+    for (const cell of verifiedCells) {
+      assert.equal(cell.pinned_version, expectedVersion);
+      assert.equal(cell.source_type, "reproduced_run");
+      assert.equal(cell.source_ref, "benchmarks/results/competition/20260914-v0.2.2/REPORT.md");
+    }
+  }
+
+  // Also confirm a 7-char hex commit hash pin is accepted by the validator
+  const commitCell = data.cells.find(
+    (c) => c.tool_id === "serena" && c.dimension_id === "languages_covered"
+  );
+  commitCell.pinned_version = "d3679f8";
+  const errors = validateParityMatrix(data, { repoRoot: REPO_ROOT });
+  assert.deepEqual(errors, []);
+});
+
+test("rendered Markdown header reflects 10 peers and keeps table column counts consistent", () => {
+  const md = renderParityMatrixMarkdown(checkedInData);
+  assert.ok(md.includes("10"), "expected rendered header to mention 10 peers");
+  assert.ok(!md.includes("against 5 leading"), "expected stale 5-competitor wording to be removed");
+  assert.ok(md.includes("/88 total cells verified"), "expected 88 total cells in coverage line");
+  assert.ok(md.includes("/80 competitor cells verified"), "expected 80 competitor cells in coverage line");
+
+  const matrixSection = md.split("## Parity Matrix")[1].split("## Verified Citations")[0];
+  const tableLines = matrixSection
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.startsWith("|"));
+  assert.equal(tableLines.length, 2 + REQUIRED_DIMENSIONS.length);
+
+  const countColumns = (row) => row.replace(/\\\|/g, "").split("|").length - 2;
+  const expectedCols = 1 + 1 + REQUIRED_COMPETITORS.length; // Dimension + DevMap + 10 peers = 12
+  for (const row of tableLines) {
+    assert.equal(countColumns(row), expectedCols, `broken Markdown table row: ${row}`);
+  }
 });

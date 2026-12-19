@@ -19,7 +19,7 @@ CodeGraph shipped smaller stores. Read the
 [full historical benchmark report](../../benchmarks/results/competition/20260914-v0.2.2/REPORT.md)
 for the method, the failures, and the limits before quoting any historical
 figure. For the broader, versioned, source-cited capability comparison of
-DevMap against 5 leading code-intelligence competitors across 8 dimensions,
+DevMap against all 10 code-intelligence peers across 8 dimensions,
 see the [DevMap parity matrix](../parity/devmap.md).
 
 <!-- BEGIN GENERATED: devmap-comparison-summary -->
