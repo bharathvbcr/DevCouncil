@@ -196,8 +196,16 @@ func runDiffRigorGates(ctx context.Context, in Input, taskID string, planned []s
 		coverageReason = "disabled by verification.diff_coverage.measure: false"
 	} else if profRel := in.VerificationConfig.DiffCoverage.ProfilePath; profRel != "" && in.Root != "" {
 		if coveragePath == "" {
-			if _, skipWhy, ok := ResolveConfiguredCoveragePath(in.Root, profRel); !ok && skipWhy != "" {
-				coverageReason = skipWhy
+			if resolved, skipWhy, ok := ResolveConfiguredCoveragePath(in.Root, profRel); !ok {
+				if skipWhy != "" {
+					coverageReason = skipWhy
+				}
+			} else if staleWhy, fresh := checkConfiguredCoverageFreshness(in.Root, profRel, resolved, in.ChangedFiles); !fresh {
+				if staleWhy != "" {
+					coverageReason = staleWhy
+				}
+			} else {
+				coveragePath = resolved
 			}
 		} else {
 			configuredAbs := filepath.Join(in.Root, filepath.FromSlash(profRel))
