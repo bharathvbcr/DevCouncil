@@ -24,11 +24,11 @@ inputs:
     required: false
     default: "bharathvbcr/DevCouncil"
   binary-dir:
-    description: "Optional directory outside $GITHUB_WORKSPACE containing pre-built devcouncil, devmap, and dcverify (and optional dcredact) binaries"
+    description: "Optional directory outside $GITHUB_WORKSPACE containing pre-built devcouncil, devmap, dcverify, and dcredact binaries"
     required: false
     default: ""
   dcredact:
-    description: "Optional path outside $GITHUB_WORKSPACE to dcredact binary for egress scrubbing (uses pure-Go fallback scrubber when omitted)"
+    description: "Path outside $GITHUB_WORKSPACE to dcredact binary for fail-closed egress scrubbing (required unless bundled in binary-dir or the release archive)"
     required: false
     default: ""
   coverage:
@@ -119,6 +119,7 @@ runs:
         GATE_MODE: ${{ inputs.mode }}
         REPO_DIR_IN: ${{ inputs.repo }}
         BIN_DIR_IN: ${{ inputs.binary-dir }}
+        DCREDACT_IN: ${{ inputs.dcredact }}
         VERSION: ${{ inputs.version }}
         EXPECTED_SHA256: ${{ inputs.sha256 }}
         RELEASE_REPO: ${{ inputs.release-repo }}
@@ -229,6 +230,22 @@ runs:
           exit 2
         fi
         ensure_outside_untrusted "$BIN_DIR/devcouncil" >/dev/null
+
+        if [ "$GATE_MODE" != "off" ]; then
+          if [ -n "$DCREDACT_IN" ]; then
+            if [ ! -x "$DCREDACT_IN" ]; then
+              echo "::error::devcouncil pr-gate: configured dcredact binary is not executable"
+              exit 2
+            fi
+            ensure_outside_untrusted "$DCREDACT_IN" >/dev/null
+          else
+            if [ ! -x "$BIN_DIR/dcredact" ]; then
+              echo "::error::devcouncil pr-gate: required executable dcredact not found in binary directory (provide dcredact via binary-dir or the dcredact input)"
+              exit 2
+            fi
+            ensure_outside_untrusted "$BIN_DIR/dcredact" >/dev/null
+          fi
+        fi
 
         echo "bin_dir=$BIN_DIR" >> "$GITHUB_OUTPUT"
 

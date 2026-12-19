@@ -370,17 +370,18 @@ func TestPRGateWarmMCPSharesOneSessionWith32Seeds(t *testing.T) {
 	defer cancel()
 
 	rep, exitCode := evaluateAndEmitPRGate(ctx, prGateEvalOptions{
-		Root:             root,
-		BaseSHA:          baseSHA,
-		HeadSHA:          headSHA,
-		Mode:             "advisory",
-		Format:           "json",
-		JSONOut:          filepath.Join(t.TempDir(), "report.json"),
-		DevmapFlag:       bin,
-		DCVerifyFlag:     dcverifyBin,
-		BuildIndex:       false,
-		AccessProvenance: true,
-		Timeout:          15 * time.Second,
+		Root:                  root,
+		BaseSHA:               baseSHA,
+		HeadSHA:               headSHA,
+		Mode:                  "advisory",
+		Format:                "json",
+		JSONOut:               filepath.Join(t.TempDir(), "report.json"),
+		DevmapFlag:            bin,
+		DCVerifyFlag:          dcverifyBin,
+		AllowBuiltinRedaction: true,
+		BuildIndex:            false,
+		AccessProvenance:      true,
+		Timeout:               15 * time.Second,
 	})
 	if exitCode != prgate.ExitPass {
 		t.Fatalf("exitCode = %d, want %d (rep=%+v)", exitCode, prgate.ExitPass, rep)

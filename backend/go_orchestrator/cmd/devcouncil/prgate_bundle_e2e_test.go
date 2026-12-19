@@ -57,17 +57,18 @@ exit 1
 
 	jsonOut := filepath.Join(t.TempDir(), "report.json")
 	rep, exitCode := evaluateAndEmitPRGate(context.Background(), prGateEvalOptions{
-		Root:             dir,
-		BaseSHA:          baseSHA,
-		HeadSHA:          headSHA,
-		Mode:             "enforce",
-		DevmapFlag:       fakeBin,
-		DCVerifyFlag:     makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify),
-		Format:           "json",
-		JSONOut:          jsonOut,
-		BuildIndex:       false,
-		Timeout:          30 * time.Second,
-		AccessProvenance: true,
+		Root:                  dir,
+		BaseSHA:               baseSHA,
+		HeadSHA:               headSHA,
+		Mode:                  "enforce",
+		DevmapFlag:            fakeBin,
+		DCVerifyFlag:          makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify),
+		AllowBuiltinRedaction: true,
+		Format:                "json",
+		JSONOut:               jsonOut,
+		BuildIndex:            false,
+		Timeout:               30 * time.Second,
+		AccessProvenance:      true,
 	})
 	if exitCode != prgate.ExitPass {
 		t.Fatalf("exitCode = %d, want %d (outcome=%s, degraded=%+v)", exitCode, prgate.ExitPass, rep.Outcome, rep.Degraded)
@@ -138,17 +139,18 @@ esac
 
 	jsonOut := filepath.Join(t.TempDir(), "report.json")
 	rep, exitCode := evaluateAndEmitPRGate(context.Background(), prGateEvalOptions{
-		Root:             dir,
-		BaseSHA:          baseSHA,
-		HeadSHA:          headSHA,
-		Mode:             "enforce",
-		DevmapFlag:       oldBin,
-		DCVerifyFlag:     makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify),
-		Format:           "json",
-		JSONOut:          jsonOut,
-		BuildIndex:       false,
-		Timeout:          30 * time.Second,
-		AccessProvenance: false,
+		Root:                  dir,
+		BaseSHA:               baseSHA,
+		HeadSHA:               headSHA,
+		Mode:                  "enforce",
+		DevmapFlag:            oldBin,
+		DCVerifyFlag:          makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify),
+		AllowBuiltinRedaction: true,
+		Format:                "json",
+		JSONOut:               jsonOut,
+		BuildIndex:            false,
+		Timeout:               30 * time.Second,
+		AccessProvenance:      false,
 	})
 	if exitCode != prgate.ExitPass {
 		t.Fatalf("fallback exitCode = %d, want %d (outcome=%s, degraded=%+v)", exitCode, prgate.ExitPass, rep.Outcome, rep.Degraded)
@@ -188,17 +190,18 @@ exit 0
 
 	jsonOut := filepath.Join(t.TempDir(), "report.json")
 	rep, _ := evaluateAndEmitPRGate(context.Background(), prGateEvalOptions{
-		Root:             dir,
-		BaseSHA:          baseSHA,
-		HeadSHA:          headSHA,
-		Mode:             "enforce",
-		DevmapFlag:       fakeBin,
-		DCVerifyFlag:     makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify),
-		Format:           "json",
-		JSONOut:          jsonOut,
-		BuildIndex:       false,
-		Timeout:          30 * time.Second,
-		AccessProvenance: true,
+		Root:                  dir,
+		BaseSHA:               baseSHA,
+		HeadSHA:               headSHA,
+		Mode:                  "enforce",
+		DevmapFlag:            fakeBin,
+		DCVerifyFlag:          makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify),
+		AllowBuiltinRedaction: true,
+		Format:                "json",
+		JSONOut:               jsonOut,
+		BuildIndex:            false,
+		Timeout:               30 * time.Second,
+		AccessProvenance:      true,
 	})
 
 	// Core blast/diff-check/breaking-check/diagnostics must NOT be lost.
@@ -303,36 +306,38 @@ exec env DEVMAP_AUTOSPAWN=0 "` + realDevmap + `" "$@"
 
 	outDirA := t.TempDir()
 	repA, exitA := evaluateAndEmitPRGate(context.Background(), prGateEvalOptions{
-		Root:             dir,
-		BaseSHA:          baseSHA,
-		HeadSHA:          headSHA,
-		Mode:             "enforce",
-		DevmapFlag:       wrapperBundle,
-		DCVerifyFlag:     dcverifyBin,
-		Format:           "json",
-		JSONOut:          filepath.Join(outDirA, "report.json"),
-		MarkdownOut:      filepath.Join(outDirA, "report.md"),
-		SARIFOut:         filepath.Join(outDirA, "report.sarif"),
-		BuildIndex:       false,
-		Timeout:          60 * time.Second,
-		AccessProvenance: true,
+		Root:                  dir,
+		BaseSHA:               baseSHA,
+		HeadSHA:               headSHA,
+		Mode:                  "enforce",
+		DevmapFlag:            wrapperBundle,
+		DCVerifyFlag:          dcverifyBin,
+		AllowBuiltinRedaction: true,
+		Format:                "json",
+		JSONOut:               filepath.Join(outDirA, "report.json"),
+		MarkdownOut:           filepath.Join(outDirA, "report.md"),
+		SARIFOut:              filepath.Join(outDirA, "report.sarif"),
+		BuildIndex:            false,
+		Timeout:               60 * time.Second,
+		AccessProvenance:      true,
 	})
 
 	outDirB := t.TempDir()
 	repB, exitB := evaluateAndEmitPRGate(context.Background(), prGateEvalOptions{
-		Root:             dir,
-		BaseSHA:          baseSHA,
-		HeadSHA:          headSHA,
-		Mode:             "enforce",
-		DevmapFlag:       wrapperLegacy,
-		DCVerifyFlag:     dcverifyBin,
-		Format:           "json",
-		JSONOut:          filepath.Join(outDirB, "report.json"),
-		MarkdownOut:      filepath.Join(outDirB, "report.md"),
-		SARIFOut:         filepath.Join(outDirB, "report.sarif"),
-		BuildIndex:       false,
-		Timeout:          60 * time.Second,
-		AccessProvenance: true,
+		Root:                  dir,
+		BaseSHA:               baseSHA,
+		HeadSHA:               headSHA,
+		Mode:                  "enforce",
+		DevmapFlag:            wrapperLegacy,
+		DCVerifyFlag:          dcverifyBin,
+		AllowBuiltinRedaction: true,
+		Format:                "json",
+		JSONOut:               filepath.Join(outDirB, "report.json"),
+		MarkdownOut:           filepath.Join(outDirB, "report.md"),
+		SARIFOut:              filepath.Join(outDirB, "report.sarif"),
+		BuildIndex:            false,
+		Timeout:               60 * time.Second,
+		AccessProvenance:      true,
 	})
 
 	// 1. Verify single-process execution for bundle path vs multi-process for legacy path.

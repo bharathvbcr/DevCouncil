@@ -160,6 +160,7 @@ func TestPRGateE2EPassAndOutputs(t *testing.T) {
 	stderr, restoreErr := swapStderr(t)
 	code := dispatch([]string{
 		"pr-gate",
+		"--allow-builtin-redaction",
 		"--repo", repo,
 		"--base", base,
 		"--head", head,
@@ -278,6 +279,7 @@ esac
 	stderr, restoreErr := swapStderr(t)
 	code := dispatch([]string{
 		"pr-gate",
+		"--allow-builtin-redaction",
 		"--repo", repo,
 		"--base", base,
 		"--head", head,
@@ -350,6 +352,7 @@ func TestPRGateE2EBlockingSecretAndStubFail(t *testing.T) {
 	_, restoreErr := swapStderr(t)
 	code := dispatch([]string{
 		"pr-gate",
+		"--allow-builtin-redaction",
 		"--repo", repo,
 		"--base", base,
 		"--head", head,
@@ -392,6 +395,7 @@ func TestPRGateE2EDegradedGitattributesDiffSuppression(t *testing.T) {
 	_, restoreErr := swapStderr(t)
 	code := dispatch([]string{
 		"pr-gate",
+		"--allow-builtin-redaction",
 		"--repo", repo,
 		"--base", base,
 		"--head", head,
@@ -432,6 +436,7 @@ func TestPRGateE2EHeadMismatchError(t *testing.T) {
 	_, restoreErr := swapStderr(t)
 	code := dispatch([]string{
 		"pr-gate",
+		"--allow-builtin-redaction",
 		"--repo", repo,
 		"--base", base,
 		"--head", wrongHead,
@@ -457,6 +462,7 @@ func TestPRGateE2EHeadMismatchError(t *testing.T) {
 	_, restoreErr2 := swapStderr(t)
 	code2 := dispatch([]string{
 		"pr-gate",
+		"--allow-builtin-redaction",
 		"--repo", repo,
 		"--base", base,
 		"--head", head,
@@ -575,6 +581,7 @@ fi
 	_, restoreErr := swapStderr(t)
 	code := dispatch([]string{
 		"pr-gate",
+		"--allow-builtin-redaction",
 		"--repo", repo,
 		"--base", base,
 		"--head", head,
@@ -602,6 +609,7 @@ fi
 	_, restoreErr2 := swapStderr(t)
 	code2 := dispatch([]string{
 		"pr-gate",
+		"--allow-builtin-redaction",
 		"--repo", repo,
 		"--base", base,
 		"--head", head,
@@ -680,7 +688,30 @@ esac
 	dcverifyReply := `{"ok":true,"schema_version":2,"files":1,"in_scope":[],"orphans":["` + plantedPath + `"],"untouched_planned":[],"findings":[{"gate":"stub_detection","severity":"blocking","strength":"derived","path":"` + plantedPath + `","line":2,"evidence":"panic(\"todo\")","message":"stub detected"}],"coverage_unmeasured":["` + plantedPath + `"],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"binary_scan_degraded":[],"substance":{"added_lines":2,"substantive_lines":2,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"` + plantedPath + `","added_lines":2,"substantive_lines":2}]}}`
 	dcverifyBin := makeFakeDCVerifyForPRGate(t, dcverifyReply)
 
-	// 1. Pure-Go fallback scrubber (no --dcredact, unset DCREDACT_BIN).
+	// 0. Without --dcredact, DCREDACT_BIN, or --allow-builtin-redaction, pr-gate MUST fail closed (exit 2).
+	t.Run("missing_dcredact_fails_closed", func(t *testing.T) {
+		t.Setenv("DCREDACT_BIN", "")
+		t.Setenv("HOME", t.TempDir())
+		t.Setenv("PATH", t.TempDir())
+		_, restoreOut0 := swapStdout(t)
+		stderr0, restoreErr0 := swapStderr(t)
+		code0 := dispatch([]string{
+			"pr-gate",
+			"--repo", repo,
+			"--base", base,
+			"--head", head,
+			"--devmap", devmapBin,
+			"--dcverify", dcverifyBin,
+			"--format", "json",
+		})
+		restoreErr0()
+		restoreOut0()
+		if code0 != prgate.ExitError {
+			t.Fatalf("missing dcredact without --allow-builtin-redaction exit=%d want 2\nstderr=%s", code0, stderr0.String())
+		}
+	})
+
+	// 1. Pure-Go fallback scrubber when --allow-builtin-redaction is explicitly set.
 	t.Setenv("DCREDACT_BIN", "")
 	outDir := t.TempDir()
 	jsonPath := filepath.Join(outDir, "pr-gate.json")
@@ -696,6 +727,7 @@ esac
 		"--head", head,
 		"--devmap", devmapBin,
 		"--dcverify", dcverifyBin,
+		"--allow-builtin-redaction",
 		"--format", "annotations",
 		"--json-out", jsonPath,
 		"--markdown-out", mdPath,
@@ -838,6 +870,7 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 	_, restoreErr0 := swapStderr(t)
 	code0 := dispatch([]string{
 		"pr-gate",
+		"--allow-builtin-redaction",
 		"--repo", repo,
 		"--base", base,
 		"--head", head,
@@ -872,6 +905,7 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 	stderrCov, restoreErr1 := swapStderr(t)
 	code1 := dispatch([]string{
 		"pr-gate",
+		"--allow-builtin-redaction",
 		"--repo", repo,
 		"--base", base,
 		"--head", head,
@@ -913,6 +947,7 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 	stderrUncov, restoreErr2 := swapStderr(t)
 	code2 := dispatch([]string{
 		"pr-gate",
+		"--allow-builtin-redaction",
 		"--repo", repo,
 		"--base", base,
 		"--head", head,
@@ -952,6 +987,7 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 	_, restoreErr3 := swapStderr(t)
 	code3 := dispatch([]string{
 		"pr-gate",
+		"--allow-builtin-redaction",
 		"--repo", repo,
 		"--base", base,
 		"--head", head,
@@ -990,6 +1026,7 @@ func TestPRGateE2EAccessProvenanceAndOlderBinaryFallback(t *testing.T) {
 	stderrOld, restoreErrOld := swapStderr(t)
 	codeOld := dispatch([]string{
 		"pr-gate",
+		"--allow-builtin-redaction",
 		"--repo", repo,
 		"--base", base,
 		"--head", head,
@@ -1044,6 +1081,7 @@ esac
 	stderrNew, restoreErrNew := swapStderr(t)
 	codeNew := dispatch([]string{
 		"pr-gate",
+		"--allow-builtin-redaction",
 		"--repo", repo,
 		"--base", base,
 		"--head", head,
@@ -1157,6 +1195,7 @@ exit 0`,
 	stderr, restoreErr := swapStderr(t)
 	code := dispatch([]string{
 		"pr-gate",
+		"--allow-builtin-redaction",
 		"--repo", repo,
 		"--base", base,
 		"--head", head,
@@ -1199,6 +1238,7 @@ exit 0`,
 	_, restoreErr2 := swapStderr(t)
 	code2 := dispatch([]string{
 		"pr-gate",
+		"--allow-builtin-redaction",
 		"--repo", repo,
 		"--base", base,
 		"--head", head,
@@ -1222,6 +1262,7 @@ exit 0`,
 	_, restoreErr3 := swapStderr(t)
 	code3 := dispatch([]string{
 		"pr-gate",
+		"--allow-builtin-redaction",
 		"--repo", repo,
 		"--base", base,
 		"--head", head,
@@ -1237,14 +1278,54 @@ exit 0`,
 	}
 }
 
+func makeFakeDCRedactForPRGate(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	binDir := t.TempDir()
+	bin := filepath.Join(binDir, "dcredact")
+	script := `#!/bin/sh
+if [ "$1" = "health" ]; then
+  printf '{"ok":true,"id":"dcredact","component":"dc-redact","version":"0.1.0","schema_version":1}\n'
+  exit 0
+fi
+python3 -c '
+import json, sys
+req = json.loads(sys.stdin.read())
+t = req["text"]
+out = {
+  "ok": True,
+  "id": "dcredact",
+  "component": "dc-redact",
+  "schema_version": 1,
+  "redaction_ran": True,
+  "text": t,
+  "redacted_lines": 0,
+  "redacted_spans": 0,
+  "kinds": [],
+  "input_bytes": len(t.encode("utf-8")),
+  "output_bytes": len(t.encode("utf-8")),
+}
+print(json.dumps(out))
+'
+`
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
 func makeFakeBinDirForPRGateAction(t *testing.T, baseSHA, headSHA, dcverifyReply string) string {
 	t.Helper()
 	binDir := t.TempDir()
 	dmSrc := makeFakeDevmapForPRGate(t, baseSHA, headSHA)
 	dcvSrc := makeFakeDCVerifyForPRGate(t, dcverifyReply)
+	dcrSrc := makeFakeDCRedactForPRGate(t)
 	for _, pair := range [][2]string{
 		{dmSrc, filepath.Join(binDir, "devmap")},
 		{dcvSrc, filepath.Join(binDir, "dcverify")},
+		{dcrSrc, filepath.Join(binDir, "dcredact")},
 	} {
 		data, err := os.ReadFile(pair[0])
 		if err != nil {
@@ -1634,6 +1715,7 @@ esac
 	_, restoreErr1 := swapStderr(t)
 	code1 := dispatch([]string{
 		"pr-gate", "--repo", repo, "--base", base, "--head", head,
+		"--allow-builtin-redaction",
 		"--devmap", truncDevmap, "--dcverify", dcverifyBin, "--format", "json",
 	})
 	restoreErr1()
@@ -1647,6 +1729,7 @@ esac
 	_, restoreErr2 := swapStderr(t)
 	code2 := dispatch([]string{
 		"pr-gate", "--repo", repo, "--base", base, "--head", head,
+		"--allow-builtin-redaction",
 		"--devmap", truncDevmap, "--dcverify", dcverifyBin,
 		"--full-suite-verified", head, "--format", "json",
 	})
@@ -1669,6 +1752,7 @@ esac
 	_, restoreErr3 := swapStderr(t)
 	code3 := dispatch([]string{
 		"pr-gate", "--repo", repo, "--base", base, "--head", head,
+		"--allow-builtin-redaction",
 		"--devmap", truncDevmap, "--dcverify", dcverifyBin,
 		"--full-suite-verified", wrongSHA, "--format", "json",
 	})
@@ -1697,6 +1781,7 @@ esac
 	_, restoreErr5 := swapStderr(t)
 	code5 := dispatch([]string{
 		"pr-gate", "--repo", repo, "--base", base, "--head", head,
+		"--allow-builtin-redaction",
 		"--devmap", outsideDevmap, "--dcverify", dcverifyBin, "--format", "json",
 	})
 	restoreErr5()
@@ -1709,6 +1794,7 @@ esac
 	_, restoreErr6 := swapStderr(t)
 	code6 := dispatch([]string{
 		"pr-gate", "--repo", repo, "--base", base, "--head", head,
+		"--allow-builtin-redaction",
 		"--devmap", outsideDevmap, "--dcverify", dcverifyBin,
 		"--strict-unattributed", "--format", "json",
 	})
@@ -1897,6 +1983,14 @@ esac
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(binDir, "dcverify"), dcvBytes, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		dcrSrc := makeFakeDCRedactForPRGate(t)
+		dcrBytes, err := os.ReadFile(dcrSrc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "dcredact"), dcrBytes, 0o755); err != nil {
 			t.Fatal(err)
 		}
 		return binDir

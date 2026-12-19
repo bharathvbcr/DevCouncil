@@ -24,21 +24,22 @@ import (
 )
 
 type prGateEvalOptions struct {
-	Root            string
-	BaseSHA         string
-	HeadSHA         string
-	Mode            string
-	DevmapFlag      string
-	DCVerifyFlag    string
-	DCRedactFlag    string
-	Format          string
-	JSONOut         string
-	MarkdownOut     string
-	SARIFOut        string
-	EmitAnnotations bool
-	BuildIndex      bool
-	CoveragePath    string
-	Timeout         time.Duration
+	Root                  string
+	BaseSHA               string
+	HeadSHA               string
+	Mode                  string
+	DevmapFlag            string
+	DCVerifyFlag          string
+	DCRedactFlag          string
+	AllowBuiltinRedaction bool
+	Format                string
+	JSONOut               string
+	MarkdownOut           string
+	SARIFOut              string
+	EmitAnnotations       bool
+	BuildIndex            bool
+	CoveragePath          string
+	Timeout               time.Duration
 
 	// AccessProvenance runs the advisory DevMap access-provenance adapter for
 	// blast seeds.
@@ -71,10 +72,10 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		return rep, rep.ExitCode
 	}
 
-	// Resolve optional dcredact egress scrubber outside repository.
-	// If --dcredact (or DCREDACT_BIN) is explicitly passed and missing, inside
-	// the repo, or fails during scrubbing, fail closed with ExitError.
-	scrubber, dcredactErr := resolvePRGateDCRedact(opts.Root, opts.DCRedactFlag)
+	// Resolve required dcredact egress scrubber outside repository.
+	// Fails closed with ExitError when dcredact is missing unless
+	// --allow-builtin-redaction is explicitly set for local development.
+	scrubber, dcredactErr := resolvePRGateDCRedact(opts.Root, opts.DCRedactFlag, opts.AllowBuiltinRedaction)
 	if dcredactErr != nil {
 		console.Errorf("pr-gate: %v\n", dcredactErr)
 		return prgate.Report{Outcome: prgate.OutcomeError, ExitCode: prgate.ExitError}, prgate.ExitError
@@ -393,8 +394,8 @@ func runPRGateAction(args []string) int {
 	fs.StringVar(&modeFlag, "mode", "enforce", "gate mode: enforce, advisory, or off")
 	fs.StringVar(&repoFlag, "repo", os.Getenv("GITHUB_WORKSPACE"), "repository directory to analyze")
 	fs.StringVar(&workspaceFlag, "workspace", os.Getenv("GITHUB_WORKSPACE"), "GITHUB_WORKSPACE directory for untrusted-path checks")
-	fs.StringVar(&binDirFlag, "bin-dir", "", "directory outside workspace/repo containing devmap, dcverify, and optional dcredact")
-	fs.StringVar(&dcredactFlag, "dcredact", "", "optional dcredact binary path outside workspace/repo")
+	fs.StringVar(&binDirFlag, "bin-dir", "", "directory outside workspace/repo containing devmap, dcverify, and dcredact")
+	fs.StringVar(&dcredactFlag, "dcredact", "", "dcredact binary path outside workspace/repo (required unless bundled in --bin-dir)")
 	fs.StringVar(&coverageFlag, "coverage", "", "optional coverage profile path")
 	fs.StringVar(&enforceCoverageFlag, "enforce-coverage", "auto", "diff coverage enforcement mode: auto, true, or false (never read from PR tree)")
 	fs.StringVar(&minCoverageRatioFlag, "min-coverage-ratio", "0.0", "minimum added-line coverage ratio in [0.0, 1.0] when diff coverage enforcement is enabled")
@@ -531,7 +532,7 @@ func runPRGateAction(args []string) int {
 		}
 	}
 
-	// 2. Validate binary directory, required tools, optional dcredact, and coverage path.
+	// 2. Validate binary directory, required tools (devmap, dcverify, dcredact), and coverage path.
 	var devmapBin, dcverifyBin, dcredactBin, coverageReal string
 	if mode != "off" {
 		if strings.TrimSpace(binDirFlag) == "" {
@@ -582,14 +583,16 @@ func runPRGateAction(args []string) int {
 			dcredactBin = resolved
 		} else {
 			bundled := filepath.Join(binDirReal, "dcredact")
-			if isExecutableFile(bundled) {
-				resolved, err := ensureOutsideDirs(bundled, untrustedRoots)
-				if err != nil {
-					emitWorkflowError("devcouncil pr-gate: " + err.Error())
-					return prgate.ExitError
-				}
-				dcredactBin = resolved
+			if !isExecutableFile(bundled) {
+				emitWorkflowError("devcouncil pr-gate: required executable dcredact not found in binary directory (provide dcredact via binary-dir or the dcredact input)")
+				return prgate.ExitError
 			}
+			resolved, err := ensureOutsideDirs(bundled, untrustedRoots)
+			if err != nil {
+				emitWorkflowError("devcouncil pr-gate: " + err.Error())
+				return prgate.ExitError
+			}
+			dcredactBin = resolved
 		}
 
 		if strings.TrimSpace(coverageFlag) != "" {

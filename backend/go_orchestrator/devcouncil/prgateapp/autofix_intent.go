@@ -12,6 +12,8 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 )
 
@@ -181,6 +183,87 @@ func ParseAutoFixIntentBlock(summary string) (AutoFixIntent, bool, error) {
 	return intent, true, nil
 }
 
+// ScrubbingRelayNotifier wraps a RelayNotifier and enforces fail-closed
+// egress redaction on every AutoFixIntent before delegating to Inner.
+type ScrubbingRelayNotifier struct {
+	Inner    RelayNotifier
+	Scrubber *redact.Scrubber
+}
+
+// NotifyAutoFixIntent scrubs intent fail-closed before delegating to Inner.
+// If scrubbing fails, Inner is never called.
+func (n *ScrubbingRelayNotifier) NotifyAutoFixIntent(ctx context.Context, intent AutoFixIntent) error {
+	if n == nil || n.Inner == nil {
+		return errors.New("relay notifier is nil")
+	}
+	scrubbed, err := scrubAutoFixIntent(ctx, n.Scrubber, intent)
+	if err != nil {
+		return err
+	}
+	return n.Inner.NotifyAutoFixIntent(ctx, scrubbed)
+}
+
+func scrubAutoFixIntentField(ctx context.Context, scrubber *redact.Scrubber, field, value string) (string, error) {
+	if value == "" {
+		return "", nil
+	}
+	scrubbed, err := scrubber.Scrub(ctx, value)
+	if err != nil {
+		return "", fmt.Errorf("scrub autofix intent %s: %w", field, err)
+	}
+	return scrubbed, nil
+}
+
+// scrubAutoFixIntent scrubs all untrusted text and path fields of intent
+// fail-closed before JSON marshaling and HMAC signing. Finding paths mutated
+// by scrubbing or containing redaction markers are withheld (cleared to "").
+func scrubAutoFixIntent(ctx context.Context, scrubber *redact.Scrubber, intent AutoFixIntent) (AutoFixIntent, error) {
+	var err error
+	if intent.Owner, err = scrubAutoFixIntentField(ctx, scrubber, "owner", intent.Owner); err != nil {
+		return AutoFixIntent{}, err
+	}
+	if intent.Repo, err = scrubAutoFixIntentField(ctx, scrubber, "repo", intent.Repo); err != nil {
+		return AutoFixIntent{}, err
+	}
+	if intent.HeadRef, err = scrubAutoFixIntentField(ctx, scrubber, "head_ref", intent.HeadRef); err != nil {
+		return AutoFixIntent{}, err
+	}
+	if intent.CheckRunName, err = scrubAutoFixIntentField(ctx, scrubber, "check_run_name", intent.CheckRunName); err != nil {
+		return AutoFixIntent{}, err
+	}
+	if intent.Conclusion, err = scrubAutoFixIntentField(ctx, scrubber, "conclusion", intent.Conclusion); err != nil {
+		return AutoFixIntent{}, err
+	}
+	if len(intent.Findings) > 0 {
+		scrubbedFindings := make([]AutoFixFindingSummary, len(intent.Findings))
+		for i, f := range intent.Findings {
+			if f.Path != "" {
+				sp, err := scrubAutoFixIntentField(ctx, scrubber, "finding path", f.Path)
+				if err != nil {
+					return AutoFixIntent{}, err
+				}
+				if sp != f.Path || containsRedactionMarker(sp) || gitrev.CheckRepoPath(sp) != nil {
+					f.Path = ""
+				} else {
+					f.Path = sp
+				}
+			}
+			if f.GapType, err = scrubAutoFixIntentField(ctx, scrubber, "finding gap_type", f.GapType); err != nil {
+				return AutoFixIntent{}, err
+			}
+			if f.Severity, err = scrubAutoFixIntentField(ctx, scrubber, "finding severity", f.Severity); err != nil {
+				return AutoFixIntent{}, err
+			}
+			if f.Message, err = scrubAutoFixIntentField(ctx, scrubber, "finding message", f.Message); err != nil {
+				return AutoFixIntent{}, err
+			}
+			scrubbedFindings[i] = f
+		}
+		intent.Findings = scrubbedFindings
+	}
+	return intent, nil
+}
+
 // HTTPRelayNotifier posts HMAC-SHA256 authenticated AutoFixIntent events to
 // `gitpulse-relay` over HTTPS (or loopback HTTP in tests).
 type HTTPRelayNotifier struct {
@@ -188,6 +271,7 @@ type HTTPRelayNotifier struct {
 	EndpointPath string
 	ServiceToken string
 	HTTPClient   *http.Client
+	Scrubber     *redact.Scrubber
 	Now          func() time.Time
 }
 
@@ -212,14 +296,18 @@ func (n *HTTPRelayNotifier) endpoint() (string, string, error) {
 	return base + p, p, nil
 }
 
-// NotifyAutoFixIntent sends an HMAC-signed POST containing the AutoFixIntent to
-// `gitpulse-relay`.
+// NotifyAutoFixIntent scrubs intent fail-closed, then sends an HMAC-signed
+// POST containing the redacted AutoFixIntent to `gitpulse-relay`.
 func (n *HTTPRelayNotifier) NotifyAutoFixIntent(ctx context.Context, intent AutoFixIntent) error {
 	endpoint, path, err := n.endpoint()
 	if err != nil {
 		return err
 	}
-	payload, err := json.Marshal(intent)
+	scrubbed, err := scrubAutoFixIntent(ctx, n.Scrubber, intent)
+	if err != nil {
+		return err
+	}
+	payload, err := json.Marshal(scrubbed)
 	if err != nil {
 		return fmt.Errorf("marshal autofix intent notification: %w", err)
 	}

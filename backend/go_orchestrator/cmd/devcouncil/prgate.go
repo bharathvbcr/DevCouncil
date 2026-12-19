@@ -45,6 +45,7 @@ func runPRGate(args []string) int {
   devcouncil pr-gate --base SHA [--head SHA] [--repo DIR | --project-root DIR]
                      [--mode enforce|advisory|off]
                      [--devmap BIN] [--dcverify BIN] [--dcredact BIN]
+                     [--allow-builtin-redaction]
                      [--format json|markdown|sarif|annotations]
                      [--json-out PATH] [--markdown-out PATH] [--sarif-out PATH]
                      [--annotations] [--build-index=true|false]
@@ -74,6 +75,7 @@ Exit codes:
 		devmapFlag            string
 		dcverifyFlag          string
 		dcredactFlag          string
+		allowBuiltinRedaction bool
 		formatFlag            string
 		jsonOut               string
 		markdownOut           string
@@ -96,7 +98,8 @@ Exit codes:
 	fs.StringVar(&modeFlag, "mode", "enforce", "gate mode: enforce, advisory, or off (never read from PR tree)")
 	fs.StringVar(&devmapFlag, "devmap", "", "devmap binary path (must be outside repository)")
 	fs.StringVar(&dcverifyFlag, "dcverify", "", "dcverify binary path (must be outside repository)")
-	fs.StringVar(&dcredactFlag, "dcredact", "", "optional dcredact binary path for egress scrubbing (must be outside repository)")
+	fs.StringVar(&dcredactFlag, "dcredact", "", "dcredact binary path for fail-closed egress scrubbing (must be outside repository)")
+	fs.BoolVar(&allowBuiltinRedaction, "allow-builtin-redaction", false, "allow pure-Go builtin fallback scrubber when dcredact binary is unavailable (local development only)")
 	fs.StringVar(&formatFlag, "format", "json", "stdout format: json, markdown, sarif, or annotations")
 	fs.StringVar(&jsonOut, "json-out", "", "write devcouncil.pr_gate/v1 JSON report to PATH")
 	fs.StringVar(&markdownOut, "markdown-out", "", "write privacy-safe Markdown summary to PATH")
@@ -192,27 +195,28 @@ Exit codes:
 	}
 
 	_, exitCode := evaluateAndEmitPRGate(ctx, prGateEvalOptions{
-		Root:                 root,
-		BaseSHA:              baseFlag,
-		HeadSHA:              headFlag,
-		Mode:                 mode,
-		DevmapFlag:           devmapFlag,
-		DCVerifyFlag:         dcverifyFlag,
-		DCRedactFlag:         dcredactFlag,
-		Format:               format,
-		JSONOut:              jsonOut,
-		MarkdownOut:          markdownOut,
-		SARIFOut:             sarifOut,
-		EmitAnnotations:      emitAnnotations,
-		BuildIndex:           buildIndex,
-		CoveragePath:         coveragePath,
-		Timeout:              timeout,
-		AccessProvenance:     accessProvenance,
-		StrictUnattributed:   strictUnattributed,
-		FullSuiteVerifiedSHA: fullSuiteVerifiedFlag,
-		CheckCollisions:      checkCollisions,
-		EnforceCoverage:      enforceCoverage,
-		MinCoverageRatio:     minCoverageRatio,
+		Root:                  root,
+		BaseSHA:               baseFlag,
+		HeadSHA:               headFlag,
+		Mode:                  mode,
+		DevmapFlag:            devmapFlag,
+		DCVerifyFlag:          dcverifyFlag,
+		DCRedactFlag:          dcredactFlag,
+		AllowBuiltinRedaction: allowBuiltinRedaction,
+		Format:                format,
+		JSONOut:               jsonOut,
+		MarkdownOut:           markdownOut,
+		SARIFOut:              sarifOut,
+		EmitAnnotations:       emitAnnotations,
+		BuildIndex:            buildIndex,
+		CoveragePath:          coveragePath,
+		Timeout:               timeout,
+		AccessProvenance:      accessProvenance,
+		StrictUnattributed:    strictUnattributed,
+		FullSuiteVerifiedSHA:  fullSuiteVerifiedFlag,
+		CheckCollisions:       checkCollisions,
+		EnforceCoverage:       enforceCoverage,
+		MinCoverageRatio:      minCoverageRatio,
 	})
 	return exitCode
 }
@@ -388,7 +392,7 @@ func isPRGatePreviewSourcePath(p string) bool {
 	}
 }
 
-func resolvePRGateDCRedact(root, flagPath string) (*redact.Scrubber, error) {
+func resolvePRGateDCRedact(root, flagPath string, allowBuiltin bool) (*redact.Scrubber, error) {
 	if flagPath != "" {
 		client, err := redact.ResolveOutside(root, flagPath)
 		if err != nil {
@@ -408,7 +412,10 @@ func resolvePRGateDCRedact(root, flagPath string) (*redact.Scrubber, error) {
 		return &redact.Scrubber{Client: client, RequireBinary: true}, nil
 	}
 	if errors.Is(err, exec.ErrNotFound) {
-		return &redact.Scrubber{}, nil
+		if allowBuiltin {
+			return &redact.Scrubber{}, nil
+		}
+		return nil, fmt.Errorf("dcredact binary not found outside repository (install dcredact, pass --dcredact / set %s, or pass --allow-builtin-redaction for local-only fallback): %w", redact.BinaryEnv, err)
 	}
 	return nil, err
 }
