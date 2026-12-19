@@ -27,6 +27,9 @@ type Gate struct {
 	Subsystems policy.SubsystemMap
 	// GlobalAllowedCommands supplement every task's own command allowlist.
 	GlobalAllowedCommands []string
+	// OrgForbiddenChanges lists enterprise/org-level forbidden path patterns
+	// enforced as Hard rules before any task scope (including when task == nil).
+	OrgForbiddenChanges []string
 	// Matcher answers every policy decision's pattern questions; nil is
 	// fnmatch, which every host uses (docs/gusset-candidates.md). A matcher
 	// that can fail turns its error into a hard denial under the engine
@@ -155,9 +158,10 @@ func New(reg *flags.Registry, root string, subsystems policy.SubsystemMap) (*Gat
 
 // NewChild creates a child gate rooted at wtRoot with the given agent label.
 // The child shares the parent's Flags, Ledger, Subsystems, Matcher, and ledger
-// callbacks (with its own copy of GlobalAllowedCommands) and forwards every
-// recorded decision to the parent so parent.Report() aggregates all child
-// decisions with per-child attribution and reflects them in Report.Strict().
+// callbacks (with its own copy of GlobalAllowedCommands and
+// OrgForbiddenChanges) and forwards every recorded decision to the parent so
+// parent.Report() aggregates all child decisions with per-child attribution and
+// reflects them in Report.Strict().
 func (g *Gate) NewChild(wtRoot, label string) *Gate {
 	if g == nil {
 		return nil
@@ -168,6 +172,7 @@ func (g *Gate) NewChild(wtRoot, label string) *Gate {
 		Root:                  wtRoot,
 		Subsystems:            g.Subsystems,
 		GlobalAllowedCommands: append([]string(nil), g.GlobalAllowedCommands...),
+		OrgForbiddenChanges:   append([]string(nil), g.OrgForbiddenChanges...),
 		Matcher:               g.Matcher,
 		OnIssue:               g.OnIssue,
 		OnChange:              g.OnChange,
@@ -223,12 +228,13 @@ func (g *Gate) EvaluateWrite(path string, task *dc.Task, op dc.Operation) (polic
 	}
 
 	fg := policy.FileGate{
-		Root:           g.Root,
-		Subsystems:     g.Subsystems,
-		AllowNeighbors: neighbors,
-		AllowSameDir:   sameDir,
-		HardRules:      hardRules,
-		Matcher:        g.Matcher,
+		Root:                g.Root,
+		Subsystems:          g.Subsystems,
+		AllowNeighbors:      neighbors,
+		AllowSameDir:        sameDir,
+		HardRules:           hardRules,
+		OrgForbiddenChanges: g.OrgForbiddenChanges,
+		Matcher:             g.Matcher,
 	}
 	decision := fg.EvaluateFileChange(path, task, op, false)
 	return g.settle(decision, mode, modeOrigin, flags.PolicyFileMode), nil
@@ -337,26 +343,36 @@ func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, 
 		return settleCmd(decision), nil
 	}
 
-	refusal, err := EvaluateRedirectsOpsInRoot(command, g.Root, taskIDOf(task), task != nil, func(target string, op dc.Operation) (policy.Decision, error) {
-		// Through EvaluateWrite, not the bare ladder: a redirect target must be
-		// judged by exactly what a direct write to the same path faces, ledger
-		// and file-mode posture included, or the two surfaces contradict each
-		// other. It also records the target decision, which is why the
-		// FromTarget branch below does not record it again.
-		return g.EvaluateWrite(target, task, op)
-	}, func(siblingRoot, target string, op dc.Operation) (policy.Decision, error) {
-		// Registered sibling `git -C <sibling>` writes face hard rules against
-		// the sibling worktree (never caller planned_files or RuleNoTask).
-		fileMode, fileOrigin, err := flags.EffectiveGateMode(g.Flags, flags.PolicyFileMode)
-		if err != nil {
-			return policy.Decision{}, err
-		}
-		d := EvaluateSiblingHardRules(siblingRoot, target, op, hardRules, g.Subsystems, g.Matcher)
-		if d.Blocked() && d.Severity == policy.Hard {
-			return g.settle(d, fileMode, fileOrigin, flags.PolicyFileMode), nil
-		}
-		return d, nil
-	})
+	refusal, err := EvaluateRedirectsOpsInRootWithOptions(
+		command,
+		g.Root,
+		taskIDOf(task),
+		RedirectOptions{
+			ScopeBound:     task != nil,
+			OrgPolicyBound: len(g.OrgForbiddenChanges) > 0,
+		},
+		func(target string, op dc.Operation) (policy.Decision, error) {
+			// Through EvaluateWrite, not the bare ladder: a redirect target must be
+			// judged by exactly what a direct write to the same path faces, ledger
+			// and file-mode posture included, or the two surfaces contradict each
+			// other. It also records the target decision, which is why the
+			// FromTarget branch below does not record it again.
+			return g.EvaluateWrite(target, task, op)
+		},
+		func(siblingRoot, target string, op dc.Operation) (policy.Decision, error) {
+			// Registered sibling `git -C <sibling>` writes face hard rules against
+			// the sibling worktree (never caller planned_files or RuleNoTask).
+			fileMode, fileOrigin, err := flags.EffectiveGateMode(g.Flags, flags.PolicyFileMode)
+			if err != nil {
+				return policy.Decision{}, err
+			}
+			d := EvaluateSiblingHardRulesWithOrg(siblingRoot, target, op, hardRules, g.Subsystems, g.Matcher, g.OrgForbiddenChanges)
+			if d.Blocked() && d.Severity == policy.Hard {
+				return g.settle(d, fileMode, fileOrigin, flags.PolicyFileMode), nil
+			}
+			return d, nil
+		},
+	)
 	if err != nil {
 		return policy.Decision{}, err
 	}
@@ -494,11 +510,25 @@ func EvaluateSiblingHardRules(
 	subsystems policy.SubsystemMap,
 	matcher policy.Matcher,
 ) policy.Decision {
+	return EvaluateSiblingHardRulesWithOrg(siblingRoot, target, op, hardRules, subsystems, matcher, nil)
+}
+
+// EvaluateSiblingHardRulesWithOrg is EvaluateSiblingHardRules with
+// enterprise/org-level forbidden_changes patterns enforced as hard rules.
+func EvaluateSiblingHardRulesWithOrg(
+	siblingRoot, target string,
+	op dc.Operation,
+	hardRules bool,
+	subsystems policy.SubsystemMap,
+	matcher policy.Matcher,
+	orgForbiddenChanges []string,
+) policy.Decision {
 	d := policy.FileGate{
-		Root:       siblingRoot,
-		Subsystems: subsystems,
-		HardRules:  hardRules,
-		Matcher:    matcher,
+		Root:                siblingRoot,
+		Subsystems:          subsystems,
+		HardRules:           hardRules,
+		OrgForbiddenChanges: orgForbiddenChanges,
+		Matcher:             matcher,
 	}.EvaluateFileChange(target, nil, op, false)
 	if d.Blocked() && d.Severity == policy.Hard {
 		return d
