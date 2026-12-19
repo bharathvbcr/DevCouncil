@@ -22,11 +22,12 @@ pub(crate) struct Args {
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let Args {
-        path,
+        path: _,
         input,
         output,
         force,
     } = args;
+    let path = &cli.root_hint();
     let resolve = |p: &PathBuf| -> PathBuf {
         if p.is_absolute() {
             p.clone()
