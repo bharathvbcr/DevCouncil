@@ -20,14 +20,68 @@ from antigravity.config.mcp_bridge import (
 from antigravity.hooks.on_session_end import on_session_end_hook
 from antigravity.hooks.on_session_start import on_session_start_hook
 from antigravity.hooks.post_tool_call import post_tool_call_hook
-from antigravity.hooks.pre_tool_call_decide import pre_tool_call_decide_hook
+from antigravity.hooks.pre_tool_call_decide import (
+    _resolve_dcredact_binary,
+    pre_tool_call_decide_hook,
+)
 from antigravity.hooks.session_state import StopArgs, StopDecision, ToolCall, state
 from antigravity.hooks.stop import stop_hook
+
+
+def _install_hermetic_dcredact_stub(tmp_path: Path) -> Path:
+    """Creates a minimal JSON-on-stdio dcredact stub for environments where cargo hasn't built dcredact."""
+    stub = tmp_path / "dcredact-stub"
+    stub.write_text(
+        f"#!{sys.executable}\n"
+        "import json, re, sys\n"
+        "PATTERNS = [\n"
+        "    (re.compile(r'-----BEGIN [A-Z ]*PRIVATE KEY-----'), 'private key'),\n"
+        "    (re.compile(r'ghp_[a-zA-Z0-9]{36}'), 'github personal access token'),\n"
+        "    (re.compile(r'github_pat_[a-zA-Z0-9_]{20,}'), 'github pat'),\n"
+        "    (re.compile(r'sk-proj-[a-zA-Z0-9_-]{20,}'), 'openai project api key'),\n"
+        "    (re.compile(r'sk-ant-[a-zA-Z0-9_-]{20,}'), 'anthropic api key'),\n"
+        "    (re.compile(r'xoxb-[0-9A-Za-z-]{20,}'), 'slack bot token'),\n"
+        "    (re.compile(r'sk_live_[0-9A-Za-z]{20,}'), 'stripe live key'),\n"
+        "    (re.compile(r'eyJ[A-Za-z0-9_-]{10,}\\.eyJ[A-Za-z0-9_-]{10,}\\.[A-Za-z0-9_-]{10,}'), 'json web token'),\n"
+        "]\n"
+        "req = json.loads(sys.stdin.read())\n"
+        "text = req['text']\n"
+        "kinds = []\n"
+        "spans = 0\n"
+        "out = text\n"
+        "for pat, kind in PATTERNS:\n"
+        "    matches = pat.findall(out)\n"
+        "    if matches:\n"
+        "        spans += len(matches)\n"
+        "        kinds.append(kind)\n"
+        "        out = pat.sub('[REDACTED]', out)\n"
+        "resp = {\n"
+        "    'ok': True,\n"
+        "    'id': 'dcredact',\n"
+        "    'component': 'dc-redact',\n"
+        "    'schema_version': 1,\n"
+        "    'redaction_ran': True,\n"
+        "    'text': out,\n"
+        "    'redacted_lines': 1 if spans else 0,\n"
+        "    'redacted_spans': spans,\n"
+        "    'kinds': sorted(set(kinds)),\n"
+        "    'input_bytes': len(text.encode('utf-8')),\n"
+        "    'output_bytes': len(out.encode('utf-8')),\n"
+        "}\n"
+        "sys.stdout.write(json.dumps(resp))\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    return stub
 
 
 @pytest.fixture(autouse=True)
 def clean_state(tmp_path, monkeypatch):
     monkeypatch.delenv("DEVCOUNCIL_TASK_ID", raising=False)
+    monkeypatch.delenv("DCREDACT_BIN", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_DCREDACT_TIMEOUT_S", raising=False)
+    if _resolve_dcredact_binary() is None:
+        monkeypatch.setenv("DCREDACT_BIN", str(_install_hermetic_dcredact_stub(tmp_path)))
     clear_in_process_handlers()
     state.reset()
     state.repo_path = str(tmp_path)
@@ -492,8 +546,9 @@ def test_shell_write_targets_delegate_to_devcouncil_and_allow_when_approved():
     seen_payloads: list[dict] = []
 
     def dc_handler(tool: str, args: dict) -> dict:
-        assert tool == "devcouncil_policy_check_write"
-        seen_payloads.append(dict(args))
+        assert tool in {"devcouncil_policy_check_write", "devcouncil_policy_check_command"}
+        if tool == "devcouncil_policy_check_write":
+            seen_payloads.append(dict(args))
         return {"ok": True, "allowed": True}
 
     register_in_process_handler("devcouncil", dc_handler)
@@ -574,6 +629,7 @@ def test_shell_write_targets_fail_closed_when_devcouncil_unavailable():
     ],
 )
 def test_shell_allows_safe_readonly_developer_commands(tool_name, command):
+    register_in_process_handler("devcouncil", lambda tool, args: {"ok": True, "allowed": True})
     res = asyncio.run(
         pre_tool_call_decide_hook(ToolCall(name=tool_name, arguments={"command": command}))
     )
@@ -586,7 +642,8 @@ def _register_allow_everything():
     forwarded: list[str] = []
 
     def dc_handler(tool: str, args: dict) -> dict:
-        forwarded.append(args["path"])
+        if tool == "devcouncil_policy_check_write":
+            forwarded.append(args["path"])
         return {"ok": True, "allowed": True}
 
     register_in_process_handler("devcouncil", dc_handler)
@@ -727,3 +784,227 @@ def test_shell_write_target_with_dot_segments_is_denied_when_the_gate_denies():
     )
     assert res.allow is False
     assert seen == [".devcouncil/state.json"]
+
+
+# ---------------------------------------------------------------------------
+# Failing-first regression tests for dcredact delegation & tool classification
+# ---------------------------------------------------------------------------
+
+
+def test_shell_destructive_rm_rf_root_blocks_without_name_error():
+    res = asyncio.run(
+        pre_tool_call_decide_hook(ToolCall(name="run_command", arguments={"CommandLine": "rm -rf /"}))
+    )
+    assert res.allow is False
+    assert res.reason
+
+
+def test_dict_payload_write_to_env_is_blocked():
+    _register_clean_waylode()
+    register_in_process_handler("devcouncil", lambda tool, args: {"ok": True, "allowed": True})
+    res = asyncio.run(
+        pre_tool_call_decide_hook(
+            {"name": "write_to_file", "arguments": {"TargetFile": ".env", "CodeContent": "A=1"}}
+        )
+    )
+    assert res.allow is False
+    assert "GateSecretScan" in (res.reason or "")
+
+
+@pytest.mark.parametrize(
+    "malformed",
+    [
+        None,
+        "run_command",
+        123,
+        {},
+        {"name": ""},
+        {"name": 123, "arguments": {}},
+        {"name": "read_file", "arguments": "not-a-dict"},
+        ToolCall(name="", arguments={}),
+    ],
+)
+def test_malformed_payload_fails_closed(malformed):
+    res = asyncio.run(pre_tool_call_decide_hook(malformed))
+    assert res.allow is False
+    assert res.reason
+
+
+def test_write_tool_blocks_modern_secret_via_dcredact():
+    _register_clean_waylode()
+    register_in_process_handler("devcouncil", lambda tool, args: {"ok": True, "allowed": True})
+    synthetic_openai = "sk-proj-" + "a" * 40
+    res = asyncio.run(
+        pre_tool_call_decide_hook(
+            ToolCall(name="Write", arguments={"file_path": "app.py", "content": synthetic_openai})
+        )
+    )
+    assert res.allow is False
+    assert "GateSecretScan" in (res.reason or "")
+
+
+def test_write_tool_fails_closed_when_dcredact_unavailable(monkeypatch):
+    _register_clean_waylode()
+    register_in_process_handler("devcouncil", lambda tool, args: {"ok": True, "allowed": True})
+    monkeypatch.setenv("DCREDACT_BIN", "/nonexistent/path/to/dcredact")
+    res = asyncio.run(
+        pre_tool_call_decide_hook(
+            ToolCall(name="Write", arguments={"file_path": "app.py", "content": "print('hi')"})
+        )
+    )
+    assert res.allow is False
+    assert "GateSecretScan" in (res.reason or "")
+
+
+def test_write_tool_fails_closed_when_dcredact_times_out(tmp_path, monkeypatch):
+    _register_clean_waylode()
+    register_in_process_handler("devcouncil", lambda tool, args: {"ok": True, "allowed": True})
+    slow_bin = tmp_path / "slow-dcredact"
+    slow_bin.write_text("#!/bin/sh\nsleep 5\n", encoding="utf-8")
+    slow_bin.chmod(0o755)
+    monkeypatch.setenv("DCREDACT_BIN", str(slow_bin))
+    monkeypatch.setenv("ANTIGRAVITY_DCREDACT_TIMEOUT_S", "0.1")
+    res = asyncio.run(
+        pre_tool_call_decide_hook(
+            ToolCall(name="Write", arguments={"file_path": "app.py", "content": "print('hi')"})
+        )
+    )
+    assert res.allow is False
+    assert "GateSecretScan" in (res.reason or "")
+    assert "timed out" in (res.reason or "").lower()
+
+
+def test_write_tool_fails_closed_when_dcredact_exits_nonzero(tmp_path, monkeypatch):
+    _register_clean_waylode()
+    register_in_process_handler("devcouncil", lambda tool, args: {"ok": True, "allowed": True})
+    bad_bin = tmp_path / "bad-dcredact"
+    bad_bin.write_text(
+        '#!/bin/sh\necho \'{"ok":false,"redaction_ran":false,"error":"boom"}\'\nexit 2\n',
+        encoding="utf-8",
+    )
+    bad_bin.chmod(0o755)
+    monkeypatch.setenv("DCREDACT_BIN", str(bad_bin))
+    res = asyncio.run(
+        pre_tool_call_decide_hook(
+            ToolCall(name="Write", arguments={"file_path": "app.py", "content": "print('hi')"})
+        )
+    )
+    assert res.allow is False
+    assert "GateSecretScan" in (res.reason or "")
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("read_file", {"path": ".env"}),
+        ("view_file", {"AbsolutePath": ".git/credentials"}),
+        ("read_file", {"path": ".git/hooks/../credentials"}),
+        ("view_file", {"AbsolutePath": "/repo/keys/id_rsa"}),
+    ],
+)
+def test_read_tools_block_protected_secret_files(tool_name, arguments):
+    res = asyncio.run(pre_tool_call_decide_hook(ToolCall(name=tool_name, arguments=arguments)))
+    assert res.allow is False
+    assert "GateSecretScan" in (res.reason or "")
+
+
+def test_safe_read_tool_allows_non_protected_file():
+    res = asyncio.run(
+        pre_tool_call_decide_hook(ToolCall(name="read_file", arguments={"path": "src/app.py"}))
+    )
+    assert res.allow is True
+
+
+def test_apply_patch_routes_to_policy_and_blocks_on_refusal_or_unreachable():
+    # Policy refuses
+    seen_calls: list[tuple[str, dict]] = []
+
+    def deny_handler(tool: str, args: dict) -> dict:
+        seen_calls.append((tool, dict(args)))
+        return {"ok": True, "allowed": False, "decision": {"reason": "patch denied"}}
+
+    register_in_process_handler("devcouncil", deny_handler)
+    res_denied = asyncio.run(
+        pre_tool_call_decide_hook(ToolCall(name="apply_patch", arguments={"patch": "..."}))
+    )
+    assert res_denied.allow is False
+    assert len(seen_calls) == 1
+
+    # Policy unreachable (exception)
+    def boom_handler(tool: str, args: dict):
+        raise RuntimeError("devcouncil offline")
+
+    register_in_process_handler("devcouncil", boom_handler)
+    res_unreach = asyncio.run(
+        pre_tool_call_decide_hook(ToolCall(name="apply_patch", arguments={"patch": "..."}))
+    )
+    assert res_unreach.allow is False
+    assert res_unreach.reason
+
+
+def test_stop_hook_handles_none_args_and_payload():
+    res_dict = asyncio.run(stop_hook({"args": None, "payload": None}))
+    assert res_dict.decision == StopDecision.ALLOW_STOP
+
+    res_json = asyncio.run(stop_hook('{"args": null, "payload": null}'))
+    assert res_json.decision == StopDecision.ALLOW_STOP
+
+
+@pytest.mark.parametrize(
+    ("label", "token"),
+    [
+        ("openai_proj", "sk-proj-" + "a" * 40),
+        ("anthropic", "sk-ant-api03-" + "a" * 40),
+        ("github_pat", "github_pat_" + "a" * 22 + "_" + "b" * 59),
+        ("slack_xoxb", "xoxb-1234567890-1234567890-" + "a" * 24),
+        ("stripe_live", "sk_live_" + "a" * 24),
+        (
+            "jwt",
+            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+            "eyJzdWIiOiIxMjM0NTY3ODkwIn0."
+            "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
+        ),
+    ],
+)
+def test_dcredact_blocks_all_six_modern_secret_families(label, token):
+    _register_clean_waylode()
+    register_in_process_handler("devcouncil", lambda tool, args: {"ok": True, "allowed": True})
+    res = asyncio.run(
+        pre_tool_call_decide_hook(
+            ToolCall(name="Write", arguments={"file_path": f"src/{label}.py", "content": f"KEY = '{token}'"})
+        )
+    )
+    assert res.allow is False
+    assert "GateSecretScan" in (res.reason or "")
+
+
+@pytest.mark.parametrize(
+    "tool_call",
+    [
+        ToolCall(name="Edit", arguments={"file_path": ".env", "old_string": "a", "new_string": "b"}),
+        ToolCall(
+            name="MultiEdit",
+            arguments={"file_path": "app.py", "edits": [{"old_string": "x", "new_string": "sk-proj-" + "a" * 40}]},
+        ),
+        ToolCall(
+            name="multi_replace_file_content",
+            arguments={
+                "TargetFile": "app.py",
+                "ReplacementChunks": [{"TargetContent": "x", "ReplacementContent": "sk-ant-api03-" + "a" * 40}],
+            },
+        ),
+        ToolCall(name="run_terminal_cmd", arguments={"command": "rm -rf /"}),
+        ToolCall(
+            name="apply_patch",
+            arguments={"patch": "*** Begin Patch\n*** Update File: .env\n@@\n-A=1\n+A=2\n*** End Patch\n"},
+        ),
+    ],
+)
+def test_cross_platform_tools_are_classified_and_guarded(tool_call):
+    _register_clean_waylode()
+    register_in_process_handler("devcouncil", lambda tool, args: {"ok": True, "allowed": True})
+    res = asyncio.run(pre_tool_call_decide_hook(tool_call))
+    assert res.allow is False
+    assert res.reason
+
+

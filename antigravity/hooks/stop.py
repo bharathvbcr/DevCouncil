@@ -39,6 +39,19 @@ def _format_location(item: Dict[str, Any]) -> str:
     return str(file_path)
 
 
+def _extract_continuation_count(mapping: Dict[str, Any]) -> Any:
+    """Safely extracts continuation_count from a dict payload, guarding None/non-dict nested fields."""
+    if mapping.get("continuation_count") is not None:
+        return mapping.get("continuation_count")
+    args_val = mapping.get("args")
+    if isinstance(args_val, dict) and args_val.get("continuation_count") is not None:
+        return args_val.get("continuation_count")
+    payload_val = mapping.get("payload")
+    if isinstance(payload_val, dict) and payload_val.get("continuation_count") is not None:
+        return payload_val.get("continuation_count")
+    return None
+
+
 @ag_hooks.stop
 async def stop_hook(data: Union[StopArgs, Any] = None) -> StopHookResult:
     """
@@ -62,19 +75,11 @@ async def stop_hook(data: Union[StopArgs, Any] = None) -> StopHookResult:
             try:
                 parsed = json.loads(data)
                 if isinstance(parsed, dict):
-                    raw_val = (
-                        parsed.get("continuation_count")
-                        or parsed.get("args", {}).get("continuation_count")
-                        or parsed.get("payload", {}).get("continuation_count")
-                    )
+                    raw_val = _extract_continuation_count(parsed)
             except Exception:
                 pass
         elif isinstance(data, dict):
-            raw_val = (
-                data.get("continuation_count")
-                or data.get("args", {}).get("continuation_count")
-                or data.get("payload", {}).get("continuation_count")
-            )
+            raw_val = _extract_continuation_count(data)
         else:
             raw_val = getattr(data, "continuation_count", None)
 
