@@ -115,6 +115,13 @@ enum SlotMode {
     },
 }
 
+/// Which kind of repository pin governs a [`StoreSlot`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PinSource {
+    Root,
+    Db,
+}
+
 /// The store, opened on first successful use rather than at startup.
 ///
 /// An agent host launches this server when the session begins, which on a fresh
@@ -177,19 +184,29 @@ impl StoreSlot {
     }
 
     /// Why this server refuses the workspace tools, when it does: it is pinned
-    /// with `--root` and was not started with `--workspace-tools`.
+    /// (with `--root`, `--db`, or `StoreSlot::new`/`ready`) and was not started
+    /// with `--workspace-tools`.
     pub(crate) fn workspace_tools_refusal(&self) -> Option<String> {
-        let pin = self.explicit_root()?;
+        let (pin, source) = self.pinned_root()?;
         if self.workspace_tools_on_pin {
             return None;
         }
+        let (flag, example) = match source {
+            PinSource::Root => (
+                "--root",
+                format!("`devmap mcp --root {} --workspace-tools`", pin.display()),
+            ),
+            PinSource::Db => (
+                "--db",
+                "`devmap mcp --db <path> --workspace-tools`".to_string(),
+            ),
+        };
         Some(format!(
-            "refused_by_pin: this server is pinned to {} with --root, and a pinned server does not \
+            "refused_by_pin: this server is pinned to {} with {flag}, and a pinned server does not \
 read other repositories unless it was started with --workspace-tools. Re-register it as \
-`devmap mcp --root {} --workspace-tools` to let it read the repositories that repository's own \
+{example} to let it read the repositories that repository's own \
 untracked registry lists, or call through an unpinned server.",
             pin.display(),
-            pin.display()
         ))
     }
 
@@ -422,10 +439,23 @@ untracked registry lists, or call through an unpinned server.",
         }
     }
 
-    fn explicit_root(&self) -> Option<PathBuf> {
+    fn pinned_root(&self) -> Option<(PathBuf, PinSource)> {
         match &self.mode {
-            SlotMode::Resolving { explicit_root, .. } => explicit_root.clone(),
-            SlotMode::Pinned { .. } => None,
+            SlotMode::Resolving {
+                explicit_root: Some(root),
+                ..
+            } => Some((root.clone(), PinSource::Root)),
+            SlotMode::Resolving {
+                explicit_root: None,
+                explicit_db: Some(db_path),
+                ..
+            } => Some((infer_root_from_store(db_path), PinSource::Db)),
+            SlotMode::Resolving {
+                explicit_root: None,
+                explicit_db: None,
+                ..
+            } => None,
+            SlotMode::Pinned { db_path } => Some((infer_root_from_store(db_path), PinSource::Db)),
         }
     }
 
@@ -1002,7 +1032,7 @@ with an absolute repository path."
     }
 
     fn check_pin_matches(&self, requested_root: &Path, kind: TargetKind) -> Result<(), String> {
-        let Some(pin) = self.explicit_root() else {
+        let Some((pin, source)) = self.pinned_root() else {
             return Ok(());
         };
         let resolved_requested =
@@ -1011,8 +1041,12 @@ with an absolute repository path."
         if resolved_requested != resolved_pin
             && !devmap_extract::same_registered_repo(&resolved_requested, &resolved_pin)
         {
+            let pin_label = match source {
+                PinSource::Root => "--root pin",
+                PinSource::Db => "--db pin",
+            };
             return Err(format!(
-                "repo_path {} does not match this server's --root pin {}. \
+                "repo_path {} does not match this server's {pin_label} {}. \
 A pinned MCP registration only answers for that repository (and its registered git worktrees) — \
 started with --workspace-tools, it also reads the repositories that repository's own untracked \
 registry lists, through the three workspace tools only; \
@@ -3381,7 +3415,7 @@ package:* import targets, and checks high-confidence Imports, Calls, Implements,
 
 fn repo_scope_arg_schema() -> Value {
     json!({
-        "type": "string",
+        "type": ["string", "null"],
         "description": "Absolute path to the git repository this call is about. \
     Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call \
     and check `repository.root` in the answer.",
@@ -3397,19 +3431,6 @@ fn with_repo_scope_args(mut schema: Value) -> Value {
     let properties = object.entry("properties").or_insert_with(|| json!({}));
     if let Some(properties) = properties.as_object_mut() {
         properties.insert("repo_path".into(), repo_scope_arg_schema());
-    }
-    match object.get_mut("required") {
-        Some(Value::Array(required)) => {
-            if !required
-                .iter()
-                .any(|entry| entry.as_str() == Some("repo_path"))
-            {
-                required.push(json!("repo_path"));
-            }
-        }
-        _ => {
-            object.insert("required".into(), json!(["repo_path"]));
-        }
     }
     schema
 }
@@ -4286,7 +4307,7 @@ Candidate list to verify, not a delete list.",
                 "hidden": {"type": "integer"},
                 "total": {"type": "integer"},
                 "truncated": {"type": "boolean"},
-                "walk_incomplete": {"type": "string"},
+                "walk_incomplete": {"type": ["string", "null"]},
                 "source_freshness": {"type": "object"},
                 "resolution": {"type": ["string", "object"]}
             },

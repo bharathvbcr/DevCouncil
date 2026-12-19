@@ -573,6 +573,10 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
     // The workspace tools read a registry on disk, selected by `repo_path`.
     let workspace = workspace_fixture::Fixture::new("conformance")
         .expect("git is required for the workspace tools' fixture");
+    let workspace_store = Arc::new(
+        StoreSlot::resolving(None, workspace.app.clone(), None)
+            .with_tool_set(devmap_serve::mcp::ToolSet::All),
+    );
     let app = workspace.app.display().to_string();
     let arguments: &[(&str, Value)] = &[
         ("devmap_status", json!({})),
@@ -662,24 +666,35 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
     let git_store = git.as_ref().map(|(store, _, _)| store);
     let mut checked = 0usize;
     for (tool, args) in arguments.iter().chain(git_arguments.iter()) {
-        let target = match git_store {
-            Some(git_store)
-                if matches!(
-                    *tool,
-                    "devmap_suspects"
-                        | "devmap_blast"
-                        | "devmap_routes"
-                        | "devmap_api_impact"
-                        | "devmap_semantic_conflicts"
-                        | "devmap_merge_queue_plan"
-                        | "devmap_diff_check"
-                        | "devmap_breaking_check"
-                        | "devmap_shape_check"
-                ) =>
-            {
-                git_store
+        let target = if matches!(
+            *tool,
+            "devmap_workspace_search"
+                | "devmap_workspace_links"
+                | "devmap_federate_impact"
+                | "devmap_workspace_clones"
+                | "devmap_workspace_dead"
+        ) {
+            &workspace_store
+        } else {
+            match git_store {
+                Some(git_store)
+                    if matches!(
+                        *tool,
+                        "devmap_suspects"
+                            | "devmap_blast"
+                            | "devmap_routes"
+                            | "devmap_api_impact"
+                            | "devmap_semantic_conflicts"
+                            | "devmap_merge_queue_plan"
+                            | "devmap_diff_check"
+                            | "devmap_breaking_check"
+                            | "devmap_shape_check"
+                    ) =>
+                {
+                    git_store
+                }
+                _ => &store,
             }
-            _ => &store,
         };
         let frame = json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
