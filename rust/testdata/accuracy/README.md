@@ -798,9 +798,11 @@ Measured at that date: Go 0/17 (one corpus of six), TypeScript 0/29, TSX 0/14,
 Rust 0/3 (two corpora of twelve), Kotlin 0/9 — all nine coverage-capped at 0.66,
 and its two rows published at 0.9 are `unsure` — Python 17/58 (off the list),
 Swift no row on ten corpora (off the list). Kotlin was delisted on 2026-10-16
-(`88902fe4`) when its nine rows lost their dead labels; the list today is Go,
-Rust, TypeScript and TSX (`CONFIDENT_TIER_ELIGIBLE`), and `corpora` holds 21
-corpora, not 20. The coverage-capped rows count because
+(`88902fe4`) when its nine rows lost their dead labels, and Rust on 2026-12-19
+when GitPulse put 37 of its 38 0.9-tier rows false (see "Known Rust dead-row
+gaps" below); the list today is Go and TypeScript/TSX for every unexported
+symbol, and Java, JavaScript, Python and Swift for file-private functions
+(`CONFIDENT_TIER_ELIGIBLE`). The coverage-capped rows count because
 their evidence is the confident branch's; the fixtures have no coverage loss,
 so the two definitions agree there.
 
@@ -844,11 +846,40 @@ corpus/language missing these fields fails the test rather than passing it:
 A listed language must have `false_positive * 20 <= rows` (at most 5%) on
 every corpus that measured it, and `rows` summing to at least one across them.
 
-Some listings still rest on few rows — Rust has 3 corpus rows (DevCouncil's
-own Rust has 58 dead rows, every one 0.4: 19 vetoed by an unresolved namesake,
-39 `exported_unreferenced`), Kotlin 9, all coverage-capped (see
-`CONFIDENT_TIER_ELIGIBLE`'s documentation). The record is re-measured by hand:
+Some listings rested on few rows: Rust was listed on 3 corpus rows until its
+first large labelled corpus disproved it (below), and Kotlin on 9, all
+coverage-capped (see `CONFIDENT_TIER_ELIGIBLE`'s documentation). The record is re-measured by hand:
 re-label any new confident-branch row when a change moves the corpora.
+
+## Known Rust dead-row gaps
+
+GitPulse (pinned `f1854185`, rust, measured 2026-12-19 against `rustlabel` edge
+labels and 38 hand dead labels) put 37 of 38 0.9-tier rust dead rows false, so
+Rust left `CONFIDENT_TIER_ELIGIBLE`; its confident branch publishes at 0.4 with
+`confident_tier_unproven`. The false rows, by cause, each a resolver or
+extractor gap that stays open until a change fixes it with a fixture row that
+fails first:
+
+* **Field reads (26 rows).** A struct or enum-variant field read as `x.field`,
+  or bound by a destructuring pattern (`let S { a, .. } = s`,
+  `match e { E::V { a, .. } => .. }`), gets no inbound reference, so the field
+  is reported dead. Seven of the 26 are `#[repr(C)]` FFI layout fields that the
+  OS writes through a pointer; removing one changes the ABI, so they are live
+  whether or not Rust code reads them.
+* **Inline format arguments (6 rows).** A constant read only as an implicit
+  format capture (`format!("{NAME}")`, `format!("SELECT {COLS} FROM t")`) gets no
+  reference; the macro probe recovers calls in macro bodies, not names inside
+  string literals.
+* **`#[cfg(test)]` helpers (5 rows).** Helpers inside a `#[cfg(test)]` module
+  called by that module's tests (including `#[ignore]`d timing tests) are
+  reported dead. One is a non-test function only tests call; it was labelled
+  live.
+* **One missed method call (1 row).** A method called through a `&T`
+  parameter of a crate-private struct (`param.method(arg)`) did not bind.
+
+The one true row is a field that is written and never read. Rust returns to
+the list when a re-measured record shows its confident branch clean on every
+corpus (`promotion_readiness_gate_tracks_all_call_capable_languages`).
 
 ## Swift member properties: build cost
 
