@@ -354,6 +354,116 @@ func TestResolveWorkbenchDBSymlinkContainment(t *testing.T) {
 	})
 }
 
+func TestResolveWorkbenchDBStateDirEnvOverride(t *testing.T) {
+	t.Run("isolates per-repo database deterministically under DEVCOUNCIL_STATE_DIR", func(t *testing.T) {
+		stateDir := t.TempDir()
+		repoA := t.TempDir()
+		repoB := t.TempDir()
+		t.Setenv(WorkbenchStateDirEnv, stateDir)
+
+		locA1, err := ResolveWorkbenchDB(repoA)
+		if err != nil {
+			t.Fatalf("ResolveWorkbenchDB(repoA) errored: %v", err)
+		}
+		locA2, err := ResolveWorkbenchDB(repoA)
+		if err != nil {
+			t.Fatalf("second ResolveWorkbenchDB(repoA) errored: %v", err)
+		}
+		locB, err := ResolveWorkbenchDB(repoB)
+		if err != nil {
+			t.Fatalf("ResolveWorkbenchDB(repoB) errored: %v", err)
+		}
+		if locA1.Origin != OriginEnv || locB.Origin != OriginEnv {
+			t.Fatalf("origins = (%q, %q), want %q", locA1.Origin, locB.Origin, OriginEnv)
+		}
+		if locA1.Path != locA2.Path {
+			t.Fatalf("non-deterministic path for repoA: %q vs %q", locA1.Path, locA2.Path)
+		}
+		if locA1.Path == locB.Path {
+			t.Fatalf("distinct repos collided on %q", locA1.Path)
+		}
+		if filepath.Base(locA1.Path) != "state.sqlite" {
+			t.Fatalf("expected state.sqlite basename, got %q", locA1.Path)
+		}
+		if err := lexicallyInside(stateDir, locA1.Path); err != nil {
+			t.Fatalf("expected path inside %q, got %q: %v", stateDir, locA1.Path, err)
+		}
+	})
+
+	t.Run("rejects relative DEVCOUNCIL_STATE_DIR", func(t *testing.T) {
+		root := t.TempDir()
+		t.Setenv(WorkbenchStateDirEnv, "relative/state-dir")
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected relative DEVCOUNCIL_STATE_DIR to be rejected")
+		}
+	})
+
+	t.Run("rejects symlinked DEVCOUNCIL_STATE_DIR", func(t *testing.T) {
+		root := t.TempDir()
+		realDir := t.TempDir()
+		linkDir := filepath.Join(t.TempDir(), "state-link")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(WorkbenchStateDirEnv, linkDir)
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected symlinked DEVCOUNCIL_STATE_DIR to be rejected")
+		}
+	})
+
+	t.Run("rejects symlinked per-repo parent directory inside DEVCOUNCIL_STATE_DIR", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := t.TempDir()
+		outside := t.TempDir()
+		t.Setenv(WorkbenchStateDirEnv, stateDir)
+
+		loc, err := ResolveWorkbenchDB(root)
+		if err != nil {
+			t.Fatalf("initial resolve failed: %v", err)
+		}
+		repoSubDir := filepath.Dir(loc.Path)
+		if err := os.Symlink(outside, repoSubDir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected symlinked per-repo parent dir to be rejected")
+		}
+	})
+
+	t.Run("rejects symlinked target database file inside DEVCOUNCIL_STATE_DIR", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := t.TempDir()
+		outsideFile := filepath.Join(t.TempDir(), "evil.sqlite")
+		if err := os.WriteFile(outsideFile, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(WorkbenchStateDirEnv, stateDir)
+
+		loc, err := ResolveWorkbenchDB(root)
+		if err != nil {
+			t.Fatalf("initial resolve failed: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(loc.Path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideFile, loc.Path); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected symlinked state.sqlite to be rejected")
+		}
+	})
+
+	t.Run("hostile config.yaml still rejected when DEVCOUNCIL_STATE_DIR is unset", func(t *testing.T) {
+		root := t.TempDir()
+		t.Setenv(WorkbenchStateDirEnv, "")
+		writeCfg(t, root, "workbench:\n  db: ../escape.sqlite\n")
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected hostile config.yaml outside .devcouncil/ to be rejected")
+		}
+	})
+}
+
 func TestLoadRejectsInvalidVerificationExecutionAndVerifySections(t *testing.T) {
 	cases := []struct {
 		name    string
