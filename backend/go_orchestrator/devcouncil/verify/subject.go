@@ -15,11 +15,20 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
 // SubjectPrefix marks a subject hash computed by WorkingTreeSubject.
 const SubjectPrefix = "tree-sha256:"
+
+// BlastASTSubjectPrefix marks a rebase-resilient, comment-immune subject hash
+// computed by BlastASTSubject over changed symbols, their 1-hop blast callers,
+// non-AST changed files, and excludeRulesDigest.
+const BlastASTSubjectPrefix = "blast-ast-sha256:"
+
+// blastMinSignatureNodes mirrors devmap-extract's MIN_SIGNATURE_NODES floor.
+const blastMinSignatureNodes = 32
 
 // subjectBound bounds the whole computation. Naming a working tree reads
 // every file, so it is given longer than one git read.
@@ -135,6 +144,301 @@ func WorkingTreeSubject(ctx context.Context, root string) (string, error) {
 		return SubjectPrefix + content + "-x" + rules, nil
 	}
 	return SubjectPrefix + content, nil
+}
+
+// BlastASTSubject computes a rebase-resilient, comment-immune subject hash
+// ("blast-ast-sha256:<digest>") over the branch's changed symbols'
+// declaration_hash and BodySignature.exact, their 1-hop `devmap blast` callers,
+// raw file digests for non-AST changed files, and excludeRulesDigest.
+//
+// Fails closed to WorkingTreeSubject ("tree-sha256:") whenever devmap is
+// unavailable, the index is stale, `devmap blast` reports Unavailable entries
+// or uncovered Unattributed edits, the working tree has uncommitted edits, or
+// any AST file in the blast cone has an unsupported language or parse errors.
+func BlastASTSubject(ctx context.Context, root string, sinceRev string) (string, error) {
+	dm := DevMapClient(root)
+	if dm != nil {
+		defer dm.Close()
+	}
+	return BlastASTSubjectWithClient(ctx, root, sinceRev, dm)
+}
+
+// BlastASTSubjectWithClient is the dependency-injected core of BlastASTSubject.
+func BlastASTSubjectWithClient(ctx context.Context, root string, sinceRev string, dm *devmap.Client) (string, error) {
+	fallback := func() (string, error) {
+		return WorkingTreeSubject(ctx, root)
+	}
+	if dm == nil {
+		return fallback()
+	}
+
+	bctx, cancel := context.WithTimeout(ctx, subjectBound)
+	defer cancel()
+
+	git, err := proc.NewGitSession(root)
+	if err != nil {
+		return fallback()
+	}
+	headBytes, err := runGit(bctx, git, 1<<12, "rev-parse", "--verify", "HEAD")
+	if err != nil {
+		return fallback()
+	}
+	headSHA := strings.TrimSpace(string(headBytes))
+	if len(headSHA) != 40 {
+		return fallback()
+	}
+
+	// `devmap blast` inspects committed since..HEAD; fail closed to whole-tree
+	// hashing whenever tracked or untracked non-tool files are dirty on disk.
+	dirty, err := workingTreeHasNonToolChanges(bctx, git)
+	if err != nil || dirty {
+		return fallback()
+	}
+
+	baseRev, ok := resolveBlastBaseRev(bctx, git, sinceRev, headSHA)
+	if !ok {
+		return fallback()
+	}
+
+	status, err := dm.Status(bctx)
+	if err != nil || status == nil || !status.IsFresh || !status.QueryReady ||
+		status.PendingCount > 0 || status.Quarantined > 0 {
+		return fallback()
+	}
+
+	blast, err := dm.Blast(bctx, baseRev)
+	if err != nil || blast == nil {
+		return fallback()
+	}
+	if blast.Head() != headSHA || len(blast.ChangedFiles) == 0 || len(blast.Unavailable) > 0 {
+		return fallback()
+	}
+
+	nonASTSet := make(map[string]struct{})
+	for _, u := range blast.Unattributed {
+		switch {
+		case u.Reason == "outside_every_symbol" && (u.NonSymbolKind == "comment" || u.NonSymbolKind == "whitespace"):
+			continue
+		case u.Reason == "file_not_indexed" && isNonASTDigestFile(u.Path):
+			nonASTSet[u.Path] = struct{}{}
+		default:
+			return fallback()
+		}
+	}
+
+	for _, cf := range blast.ChangedFiles {
+		if cf.Status != "modified" && cf.Status != "added" {
+			return fallback()
+		}
+		if isNonASTDigestFile(cf.Path) {
+			nonASTSet[cf.Path] = struct{}{}
+		}
+	}
+
+	type coneSymbolKey struct {
+		file  string
+		qname string
+	}
+	seedSet := make(map[coneSymbolKey]struct{}, len(blast.Seeds))
+	seeds := make([]coneSymbolKey, 0, len(blast.Seeds))
+	for _, s := range blast.Seeds {
+		k := coneSymbolKey{file: s.FilePath, qname: s.QualifiedName}
+		if _, dup := seedSet[k]; !dup {
+			seedSet[k] = struct{}{}
+			seeds = append(seeds, k)
+		}
+	}
+	sort.Slice(seeds, func(i, j int) bool {
+		if seeds[i].file != seeds[j].file {
+			return seeds[i].file < seeds[j].file
+		}
+		return seeds[i].qname < seeds[j].qname
+	})
+
+	impactSet := make(map[coneSymbolKey]struct{})
+	var impacted []coneSymbolKey
+	for _, imp := range blast.Impacted {
+		if imp.Distance != 1 {
+			continue
+		}
+		k := coneSymbolKey{file: imp.FilePath, qname: imp.QualifiedName}
+		if _, dup := impactSet[k]; !dup {
+			impactSet[k] = struct{}{}
+			impacted = append(impacted, k)
+		}
+	}
+	sort.Slice(impacted, func(i, j int) bool {
+		if impacted[i].file != impacted[j].file {
+			return impacted[i].file < impacted[j].file
+		}
+		return impacted[i].qname < impacted[j].qname
+	})
+
+	nonASTPaths := make([]string, 0, len(nonASTSet))
+	for p := range nonASTSet {
+		nonASTPaths = append(nonASTPaths, p)
+	}
+	sort.Strings(nonASTPaths)
+
+	if len(seeds) == 0 && len(nonASTPaths) == 0 {
+		return fallback()
+	}
+
+	astPathSet := make(map[string]struct{}, len(seeds)+len(impacted))
+	for _, s := range seeds {
+		astPathSet[s.file] = struct{}{}
+	}
+	for _, imp := range impacted {
+		astPathSet[imp.file] = struct{}{}
+	}
+	astPaths := make([]string, 0, len(astPathSet))
+	for p := range astPathSet {
+		astPaths = append(astPaths, p)
+	}
+	sort.Strings(astPaths)
+
+	fileSigs := make(map[string]devmap.FileSignatures, len(astPaths))
+	if len(astPaths) > 0 {
+		sigRes, err := dm.SymbolSignatures(bctx, "", astPaths)
+		if err != nil || sigRes == nil {
+			return fallback()
+		}
+		for _, f := range sigRes.Files {
+			fileSigs[f.Path] = f
+		}
+		for _, p := range astPaths {
+			f, ok := fileSigs[p]
+			if !ok || f.ParseOutcome != "clean" || f.Language == "" {
+				return fallback()
+			}
+		}
+	}
+
+	lookupSig := func(k coneSymbolKey) (declHash, bodyExact string, ok bool) {
+		f, exists := fileSigs[k.file]
+		if !exists {
+			return "", "", false
+		}
+		var matched *devmap.SymbolSignatureRow
+		for i := range f.Symbols {
+			sym := &f.Symbols[i]
+			if sym.QualifiedName == k.qname || (sym.QualifiedName == "" && sym.Name == k.qname) {
+				if matched != nil {
+					// Ambiguous duplicate qualified name in one file: fail closed.
+					return "", "", false
+				}
+				matched = sym
+			}
+		}
+		if matched == nil || matched.DeclarationHash == "" || matched.BodyExact == "" || matched.BodyNodes < blastMinSignatureNodes {
+			return "", "", false
+		}
+		return matched.DeclarationHash, matched.BodyExact, true
+	}
+
+	h := sha256.New()
+	h.Write([]byte("blast-ast-v1\n"))
+	for _, s := range seeds {
+		dh, be, ok := lookupSig(s)
+		if !ok {
+			return fallback()
+		}
+		fmt.Fprintf(h, "S\x00%s\x00%s\x00%s\x00%s\n", s.file, s.qname, dh, be)
+	}
+	for _, imp := range impacted {
+		dh, be, ok := lookupSig(imp)
+		if !ok {
+			return fallback()
+		}
+		fmt.Fprintf(h, "I\x00%s\x00%s\x00%s\x00%s\n", imp.file, imp.qname, dh, be)
+	}
+	for _, p := range nonASTPaths {
+		full := filepath.Join(root, filepath.FromSlash(p))
+		info, err := os.Lstat(full)
+		if err != nil || !info.Mode().IsRegular() {
+			return fallback()
+		}
+		sum, err := fileSHA256(full)
+		if err != nil {
+			return fallback()
+		}
+		execBit := "-"
+		if info.Mode().Perm()&0o111 != 0 {
+			execBit = "x"
+		}
+		fmt.Fprintf(h, "F\x00%s\x00%s\x00%s\n", p, execBit, sum)
+	}
+
+	rules, err := excludeRulesDigest(bctx, git, root)
+	if err != nil {
+		return fallback()
+	}
+	digest := hex.EncodeToString(h.Sum(nil))
+	if rules != "" {
+		return BlastASTSubjectPrefix + digest + "-x" + rules, nil
+	}
+	return BlastASTSubjectPrefix + digest, nil
+}
+
+func workingTreeHasNonToolChanges(ctx context.Context, git *proc.GitSession) (bool, error) {
+	out, err := runGit(ctx, git, gitListingLimit, "status", "--porcelain=v1", "-z", "--untracked-files=all")
+	if err != nil {
+		return true, err
+	}
+	entries := bytes.Split(out, []byte{0})
+	for i := 0; i < len(entries); i++ {
+		entry := entries[i]
+		if len(entry) < 4 {
+			continue
+		}
+		statusCode := string(entry[:2])
+		rel := string(entry[3:])
+		// Rename/copy entries carry the source path in the following NUL record.
+		if strings.ContainsAny(statusCode, "RC") && i+1 < len(entries) {
+			i++
+		}
+		if !ToolOwned(rel) {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func resolveBlastBaseRev(ctx context.Context, git *proc.GitSession, sinceRev, headSHA string) (string, bool) {
+	candidates := []string{sinceRev}
+	if strings.TrimSpace(sinceRev) == "" {
+		candidates = []string{"origin/main", "main", "origin/master", "master"}
+	}
+	for _, ref := range candidates {
+		ref = strings.TrimSpace(ref)
+		if ref == "" || strings.HasPrefix(ref, "-") || strings.ContainsAny(ref, "\x00\r\n") {
+			continue
+		}
+		mbBytes, err := runGit(ctx, git, 1<<12, "merge-base", ref, headSHA)
+		if err != nil {
+			continue
+		}
+		mb := strings.TrimSpace(string(mbBytes))
+		if len(mb) == 40 && mb != headSHA {
+			return mb, true
+		}
+	}
+	return "", false
+}
+
+func isNonASTDigestFile(p string) bool {
+	base := strings.ToLower(path.Base(p))
+	switch base {
+	case "license", "notice", "readme", "changelog", "authors", "codeowners", ".gitignore", ".gitattributes":
+		return true
+	}
+	switch strings.ToLower(path.Ext(base)) {
+	case ".md", ".markdown", ".txt", ".json", ".jsonc", ".yaml", ".yml", ".toml",
+		".csv", ".ini", ".cfg", ".conf", ".xml", ".svg", ".lock", ".sum", ".mod":
+		return true
+	default:
+		return false
+	}
 }
 
 type indexEntry struct {

@@ -467,7 +467,7 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 	if inspectedCount < len(req.Siblings) {
 		inspectedCount = len(req.Siblings)
 	}
-	dedupReport := runLocalDedup(
+	dedupReport := runLocalDedupWithDevMap(
 		runCtx,
 		checkout.repoDir,
 		checkout.noAuthGitEnv,
@@ -477,6 +477,7 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 		checkout.fetchedSiblings,
 		inspectedCount,
 		checkout.dedupDegraded,
+		r.DevMapBin,
 	)
 
 	// Stage 2: Deterministic Manvi verification (`dcverify` + range/policy gates).

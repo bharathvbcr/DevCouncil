@@ -127,6 +127,7 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
         Commands::Pdg(_) => ("Data flow", "Following the data"),
         Commands::Cypher(_) => ("Graph query", "Asking the graph"),
         Commands::Ast(_) => ("Syntax", "Reading the structure"),
+        Commands::Signatures(_) => ("Signatures", "Hashing symbol declarations and bodies"),
         Commands::Export(_) => ("Graph export", "Packing the graph"),
         Commands::Routes(_) => ("Routes", "Following the routes"),
         Commands::ShapeCheck(_) => ("Shape check", "Checking the fit"),

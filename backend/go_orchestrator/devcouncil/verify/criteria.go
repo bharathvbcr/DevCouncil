@@ -73,6 +73,9 @@ type ReviewEvidence struct {
 	// Subject is WorkingTreeSubject for the content under verification.
 	Subject    string
 	SubjectErr error
+	// BlastSubject is BlastASTSubject ("blast-ast-sha256:...") when blast
+	// coverage is complete and current, or "" when falling back to tree-sha256:.
+	BlastSubject string
 	// Recheck names the content again after the verification commands have
 	// run. Nil skips the recheck (a caller that runs none). A command that
 	// changes the tree — a generator, a formatter — would otherwise have its
@@ -120,6 +123,11 @@ func ReviewsNeeded(claimed []string, linked store.LinkedRequirements) []string {
 func LoadReviewEvidence(ctx context.Context, root string, client *store.Client, taskID string, criteria []string) ReviewEvidence {
 	ev := ReviewEvidence{Root: root, ByCriterion: make(map[string][]store.StoredReview, len(criteria))}
 	ev.Subject, ev.SubjectErr = WorkingTreeSubject(ctx, root)
+	if ev.SubjectErr == nil {
+		if blastSubj, err := BlastASTSubject(ctx, root, ""); err == nil && strings.HasPrefix(blastSubj, BlastASTSubjectPrefix) {
+			ev.BlastSubject = blastSubj
+		}
+	}
 	ev.Signers, ev.SignersErr = dc.LoadReviewSigners(root)
 	if client == nil {
 		ev.ReadErr = fmt.Errorf("store unavailable")
@@ -158,6 +166,38 @@ const maxRubricBytes = 1 << 20
 // state after a fix — but never consulted. A newest-matching row that could
 // not be read blocks rather than falling through to an older one: an
 // unreadable record is not a missing one.
+// matchStoredReview selects the newest review matching ev.BlastSubject
+// ("blast-ast-sha256:") first, falling back to ev.Subject ("tree-sha256:") for
+// legacy review records.
+func matchStoredReview(reviews []store.StoredReview, blastSubject, treeSubject string) *store.StoredReview {
+	if strings.HasPrefix(blastSubject, BlastASTSubjectPrefix) {
+		for i := range reviews {
+			if reviews[i].SubjectHash == blastSubject {
+				return &reviews[i]
+			}
+		}
+	}
+	if treeSubject != "" {
+		for i := range reviews {
+			if reviews[i].SubjectHash == treeSubject {
+				return &reviews[i]
+			}
+		}
+	}
+	return nil
+}
+
+func formatExpectedSubjects(blastSubject, treeSubject string) string {
+	switch {
+	case strings.HasPrefix(blastSubject, BlastASTSubjectPrefix) && treeSubject != "":
+		return blastSubject + " / " + treeSubject
+	case strings.HasPrefix(blastSubject, BlastASTSubjectPrefix):
+		return blastSubject
+	default:
+		return treeSubject
+	}
+}
+
 func judgeReview(taskID string, criterion dc.AcceptanceCriterion, ev ReviewEvidence) (reasons []string, record *dc.ReviewRecord) {
 	acID := criterion.ID
 	if ev.ReadErr != nil {
@@ -167,19 +207,13 @@ func judgeReview(taskID string, criterion dc.AcceptanceCriterion, ev ReviewEvide
 		return []string{"the content under verification could not be named, so no review can be " +
 			"matched to it: " + ev.SubjectErr.Error()}, nil
 	}
-	if ev.Subject == "" {
+	if ev.Subject == "" && ev.BlastSubject == "" {
 		return []string{"the content under verification was not named, so no review can be matched to it"}, nil
 	}
 	reviews := ev.ByCriterion[acID]
-	var match *store.StoredReview
-	for i := range reviews {
-		if reviews[i].SubjectHash == ev.Subject {
-			match = &reviews[i]
-			break
-		}
-	}
+	match := matchStoredReview(reviews, ev.BlastSubject, ev.Subject)
 	if match == nil {
-		why := "no review of this content (" + ev.Subject + ") is recorded"
+		why := "no review of this content (" + formatExpectedSubjects(ev.BlastSubject, ev.Subject) + ") is recorded"
 		if len(reviews) > 0 {
 			why += fmt.Sprintf("; the newest, review %d recorded %s, reviewed %s",
 				reviews[0].ID, reviews[0].RecordedAt, reviews[0].SubjectHash)
@@ -256,7 +290,7 @@ func judgeTaskReview(taskID string, ev ReviewEvidence) (reasons []string, record
 		return []string{"the content under verification could not be named, so no review can be " +
 			"matched to it: " + ev.SubjectErr.Error()}, nil
 	}
-	if ev.Subject == "" {
+	if ev.Subject == "" && ev.BlastSubject == "" {
 		return []string{"the content under verification was not named, so no review can be matched to it"}, nil
 	}
 	var candidates []store.StoredReview
@@ -283,15 +317,9 @@ func judgeTaskReview(taskID string, ev ReviewEvidence) (reasons []string, record
 			appendUnique(ev.ByCriterion[k])
 		}
 	}
-	var match *store.StoredReview
-	for i := range candidates {
-		if candidates[i].SubjectHash == ev.Subject {
-			match = &candidates[i]
-			break
-		}
-	}
+	match := matchStoredReview(candidates, ev.BlastSubject, ev.Subject)
 	if match == nil {
-		why := "no review of this content (" + ev.Subject + ") is recorded"
+		why := "no review of this content (" + formatExpectedSubjects(ev.BlastSubject, ev.Subject) + ") is recorded"
 		if len(candidates) > 0 {
 			why += fmt.Sprintf("; the newest, review %d recorded %s, reviewed %s",
 				candidates[0].ID, candidates[0].RecordedAt, candidates[0].SubjectHash)
