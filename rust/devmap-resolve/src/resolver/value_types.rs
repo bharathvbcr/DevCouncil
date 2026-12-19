@@ -618,6 +618,8 @@ impl Resolver {
         let effective_written = instantiated_cpp.as_deref().unwrap_or(written.as_str());
         let mut nominal = if awaited {
             Self::admissible_awaited_nominal_type_for(Some(family), effective_written)?
+        } else if family == LangFamily::JsTs {
+            self.ts_admissible_nominal_return_type(effective_written, None)?
         } else {
             Self::admissible_nominal_type_for(Some(family), effective_written)?
         };

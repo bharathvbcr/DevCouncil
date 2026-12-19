@@ -744,3 +744,190 @@ fn export_graph_refuses_cyclic_ambiguous_and_shadowed_namespace_paths() {
         calls(&result, "use.ts::shadowed")
     );
 }
+
+#[test]
+fn fluent_evaluator_resolves_multi_step_zod_builder_chains() {
+    let zod_pkg = devmap_extract::workspaces::parse_package_json(
+        r#"{
+            "name": "zod",
+            "exports": {
+                "./v4": { "import": "./v4/index.js" }
+            }
+        }"#,
+    )
+    .unwrap();
+    let root_pkg =
+        devmap_extract::workspaces::parse_package_json(r#"{"workspaces": ["packages/*"]}"#)
+            .unwrap();
+    let linked = devmap_extract::workspaces::link_workspaces(&[
+        ("package.json".into(), root_pkg),
+        ("packages/zod/package.json".into(), zod_pkg),
+    ]);
+    let manifests = ProjectManifests {
+        ts_workspaces: linked.packages,
+        ..ProjectManifests::default()
+    };
+
+    let result = resolve_with(
+        &[
+            (
+                "packages/zod/src/v4/classic/schemas.ts",
+                "export interface ZodType {\n\
+                   nullable(): ZodNullable<this>;\n\
+                   refine(fn: unknown): this;\n\
+                   superRefine(fn: unknown): this;\n\
+                 }\n\
+                 export interface ZodNullable<T> extends ZodType {}\n\
+                 export interface ZodString extends ZodType {\n\
+                   min(n: number): this;\n\
+                   max(n: number): this;\n\
+                   regex(re: RegExp): this;\n\
+                 }\n\
+                 export interface ZodObject<T> extends ZodType {}\n\
+                 export interface ZodFunction<Args, Out> {\n\
+                   input(args: unknown): ZodFunction<Args, Out>;\n\
+                   output(out: unknown): ZodFunction<Args, Out>;\n\
+                 }\n\
+                 export function string(): ZodString { return {} as ZodString; }\n\
+                 export function object<T>(shape: T): ZodObject<T> { return {} as ZodObject<T>; }\n\
+                 export function _function(): ZodFunction<unknown, unknown> { return {} as ZodFunction<unknown, unknown>; }\n\
+                 export { _function as function };\n",
+            ),
+            (
+                "packages/zod/src/v4/core/index.ts",
+                "export { string } from '../classic/schemas.js';\n",
+            ),
+            (
+                "packages/zod/src/v4/classic/external.ts",
+                "export * as core from '../core/index.js';\nexport * from './schemas.js';\n",
+            ),
+            (
+                "packages/zod/src/v4/classic/index.ts",
+                "export * from './external.js';\n",
+            ),
+            (
+                "packages/zod/src/v4/index.ts",
+                "export * as z from './classic/index.js';\n",
+            ),
+            (
+                "packages/bench/fluent_chains.ts",
+                "import { z } from 'zod/v4';\n\
+                 export function runString() {\n\
+                   return z.string().min(1).max(5).regex(/^[a-z]+$/);\n\
+                 }\n\
+                 export function runObject() {\n\
+                   return z.object({}).nullable().refine(() => true).superRefine(() => {});\n\
+                 }\n\
+                 export function runFunction() {\n\
+                   return z.function().input([]).output(1);\n\
+                 }\n\
+                 export function runFunctionLocal() {\n\
+                   const t2 = z.function().input([]);\n\
+                   return t2.output(2);\n\
+                 }\n\
+                 export function runCoreString() {\n\
+                   return z.core.string().min(1).max(5).regex(/^[0-9]+$/);\n\
+                 }\n",
+            ),
+        ],
+        Some(manifests),
+    );
+
+    let check = |fn_name: &str, expected: &[&str]| {
+        let from = format!("packages/bench/fluent_chains.ts::{fn_name}");
+        let found = targets(&result, &from);
+        for sym in expected {
+            assert!(
+                found.contains(&sym.to_string()),
+                "{from}: {sym} not bound: {found:?}\nunresolved: {:?}",
+                result.unresolved
+            );
+        }
+        assert!(
+            result
+                .unresolved
+                .iter()
+                .filter(|row| {
+                    row.source_symbol == from && row.kind == devmap_resolve::UnresolvedKind::Call
+                })
+                .count()
+                == 0,
+            "{from}: expected zero unresolved calls: {:?}",
+            result.unresolved
+        );
+    };
+
+    check(
+        "runString",
+        &[
+            "packages/zod/src/v4/classic/schemas.ts::string",
+            "packages/zod/src/v4/classic/schemas.ts::ZodString.min",
+            "packages/zod/src/v4/classic/schemas.ts::ZodString.max",
+            "packages/zod/src/v4/classic/schemas.ts::ZodString.regex",
+        ],
+    );
+    check(
+        "runObject",
+        &[
+            "packages/zod/src/v4/classic/schemas.ts::object",
+            "packages/zod/src/v4/classic/schemas.ts::ZodType.nullable",
+            "packages/zod/src/v4/classic/schemas.ts::ZodType.refine",
+            "packages/zod/src/v4/classic/schemas.ts::ZodType.superRefine",
+        ],
+    );
+    check(
+        "runFunction",
+        &[
+            "packages/zod/src/v4/classic/schemas.ts::_function",
+            "packages/zod/src/v4/classic/schemas.ts::ZodFunction.input",
+            "packages/zod/src/v4/classic/schemas.ts::ZodFunction.output",
+        ],
+    );
+    check(
+        "runFunctionLocal",
+        &[
+            "packages/zod/src/v4/classic/schemas.ts::_function",
+            "packages/zod/src/v4/classic/schemas.ts::ZodFunction.input",
+            "packages/zod/src/v4/classic/schemas.ts::ZodFunction.output",
+        ],
+    );
+    check(
+        "runCoreString",
+        &[
+            "packages/zod/src/v4/classic/schemas.ts::string",
+            "packages/zod/src/v4/classic/schemas.ts::ZodString.min",
+            "packages/zod/src/v4/classic/schemas.ts::ZodString.max",
+            "packages/zod/src/v4/classic/schemas.ts::ZodString.regex",
+        ],
+    );
+}
+
+#[test]
+fn fluent_evaluator_abstains_on_untyped_step_and_container_generics() {
+    let result = resolve(&[
+        (
+            "schemas.ts",
+            "export interface ZodString {\n\
+               min(n: number): this;\n\
+               regex(re: RegExp): this;\n\
+             }\n\
+             export function string(): ZodString { return {} as ZodString; }\n\
+             export function makePromise(): Promise<ZodString> { return Promise.resolve({} as ZodString); }\n\
+             export function makeArray(): Array<ZodString> { return []; }\n",
+        ),
+        (
+            "use.ts",
+            "import * as z from './schemas.js';\n\
+             export function bad() {\n\
+               (z.string() as any).missingStep().regex(/a/);\n\
+               z.makePromise().regex(/b/);\n\
+               z.makeArray().regex(/c/);\n\
+             }\n",
+        ),
+    ]);
+    let found = targets(&result, "use.ts::bad");
+    assert!(
+        !found.contains(&"schemas.ts::ZodString.regex".to_string()),
+        "untyped step and container generics must not bind regex: {found:?}"
+    );
+}
