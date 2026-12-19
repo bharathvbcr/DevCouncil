@@ -92,6 +92,48 @@ def compute_prf(predicted: set[str], ground_truth: set[str]) -> dict[str, float 
     }
 
 
+def _percentile(sorted_vals: list[float], pct: float) -> float:
+    if len(sorted_vals) == 1:
+        return sorted_vals[0]
+    idx = (len(sorted_vals) - 1) * (pct / 100.0)
+    lo = int(idx)
+    hi = min(lo + 1, len(sorted_vals) - 1)
+    frac = idx - lo
+    return sorted_vals[lo] + (sorted_vals[hi] - sorted_vals[lo]) * frac
+
+
+def compute_spread(values: list[float]) -> dict[str, float | None]:
+    if not values:
+        return {"min": None, "median": None, "max": None, "p90": None}
+    s = sorted(float(v) for v in values)
+    return {
+        "min": round(s[0], 4),
+        "median": round(statistics.median(s), 4),
+        "max": round(s[-1], 4),
+        "p90": round(_percentile(s, 90.0), 4),
+    }
+
+
+def resolve_output_dir(out_arg: Path | None, results_root: Path | None = None) -> Path:
+    root = (
+        results_root.resolve()
+        if results_root is not None
+        else (Path(__file__).resolve().parent.parent / "results" / "accuracy").resolve()
+    )
+    if out_arg is None:
+        ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        cand = root / f"{ts}-multirepo"
+        suffix = 1
+        while cand.exists():
+            cand = root / f"{ts}-multirepo-{suffix}"
+            suffix += 1
+        return cand
+    out_dir = out_arg.resolve()
+    if (out_dir == root or root in out_dir.parents) and (out_dir / "summary.json").exists():
+        raise SystemExit(f"refusing to overwrite frozen accuracy result directory: {out_dir}")
+    return out_dir
+
+
 def aggregate_blast_arm(rows: list[dict], arm: str) -> dict:
     n = len(rows)
     if n == 0:
@@ -151,6 +193,42 @@ def aggregate_blast_arm(rows: list[dict], arm: str) -> dict:
     return out
 
 
+def aggregate_blast_repeats(per_repeat_rows: list[list[dict]], arm: str) -> dict:
+    non_empty = [rows for rows in per_repeat_rows if rows]
+    if not non_empty:
+        return {"cases": 0}
+    rep_aggs = [aggregate_blast_arm(rows, arm) for rows in non_empty]
+    ordered = sorted(rep_aggs, key=lambda a: (a["micro_recall"], a.get("median_wall_s") or 0.0))
+    out = dict(ordered[len(ordered) // 2])
+    for metric in (
+        "micro_precision",
+        "micro_recall",
+        "micro_f1",
+        "macro_precision",
+        "macro_recall",
+        "macro_f1",
+    ):
+        out[metric] = round(statistics.median(a[metric] for a in rep_aggs), 4)
+    rep_med_walls = [a["median_wall_s"] for a in rep_aggs if a.get("median_wall_s") is not None]
+    out["median_wall_s"] = round(statistics.median(rep_med_walls), 4) if rep_med_walls else None
+    all_walls = [
+        r[arm]["wall_s"]
+        for rows in non_empty
+        for r in rows
+        if r[arm].get("wall_s") is not None
+    ]
+    out["repeats"] = len(rep_aggs)
+    out["spread"] = {
+        "micro_precision": compute_spread([a["micro_precision"] for a in rep_aggs]),
+        "micro_recall": compute_spread([a["micro_recall"] for a in rep_aggs]),
+        "micro_f1": compute_spread([a["micro_f1"] for a in rep_aggs]),
+        "macro_recall": compute_spread([a["macro_recall"] for a in rep_aggs]),
+        "median_wall_s": compute_spread(rep_med_walls),
+        "wall_s": compute_spread(all_walls),
+    }
+    return out
+
+
 def compute_rank_metrics(ranked_commits: list[str], culprit: str) -> dict:
     rank: int | None = None
     for idx, sha in enumerate(ranked_commits, start=1):
@@ -189,6 +267,37 @@ def aggregate_suspects_arm(rows: list[dict], arm: str) -> dict:
         "incomplete_rate": round(incomplete / n, 4),
         "median_wall_s": round(statistics.median(walls), 4) if walls else None,
     }
+
+
+def aggregate_suspects_repeats(per_repeat_rows: list[list[dict]], arm: str) -> dict:
+    non_empty = [rows for rows in per_repeat_rows if rows]
+    if not non_empty:
+        return {"cases": 0}
+    rep_aggs = [aggregate_suspects_arm(rows, arm) for rows in non_empty]
+    ordered = sorted(
+        rep_aggs,
+        key=lambda a: (a["hit_at_5"], a["mrr"], a.get("median_wall_s") or 0.0),
+    )
+    out = dict(ordered[len(ordered) // 2])
+    for metric in ("hit_at_1", "hit_at_5", "mrr"):
+        out[metric] = round(statistics.median(a[metric] for a in rep_aggs), 4)
+    rep_med_walls = [a["median_wall_s"] for a in rep_aggs if a.get("median_wall_s") is not None]
+    out["median_wall_s"] = round(statistics.median(rep_med_walls), 4) if rep_med_walls else None
+    all_walls = [
+        r[arm]["wall_s"]
+        for rows in non_empty
+        for r in rows
+        if r[arm].get("wall_s") is not None
+    ]
+    out["repeats"] = len(rep_aggs)
+    out["spread"] = {
+        "hit_at_1": compute_spread([a["hit_at_1"] for a in rep_aggs]),
+        "hit_at_5": compute_spread([a["hit_at_5"] for a in rep_aggs]),
+        "mrr": compute_spread([a["mrr"] for a in rep_aggs]),
+        "median_wall_s": compute_spread(rep_med_walls),
+        "wall_s": compute_spread(all_walls),
+    }
+    return out
 
 
 def evaluate_verdicts(blast_summary: dict, suspects_summary: dict) -> dict:
@@ -604,12 +713,15 @@ def render_report(summary: dict) -> str:
         ("`devmap suspects` / `waylode_codeintel_suspects`", "devmap_suspects"),
         ("`git blame` recency (symptom file)", "git_blame_recency"),
     ]:
-        m = susp["overall"][key]
+        m = susp["overall"].get(key)
+        if not m or m.get("cases", 0) == 0:
+            continue
+        med_wall = f"{m['median_wall_s']:.3f}" if m.get("median_wall_s") is not None else "—"
         lines.append(
             f"| {label} | {m['cases']} | {m['hit_at_1']:.1%} ({m['hit_at_1_count']}/{m['cases']}) | "
             f"{m['hit_at_5']:.1%} ({m['hit_at_5_count']}/{m['cases']}) | {m['mrr']:.3f} | "
             f"{m['refusal_rate']:.1%} ({m['refusal_count']}) | {m['incomplete_rate']:.1%} ({m['incomplete_count']}) | "
-            f"{m['median_wall_s']:.3f} |"
+            f"{med_wall} |"
         )
 
     lines.extend([
@@ -640,6 +752,33 @@ def render_report(summary: dict) -> str:
         f"- **Repeats:** `{prov['repeats']}` (deterministic evaluation on clean frozen worktrees; offline env enforced)",
         f"- **Host 1m load range:** `[{prov['load_1m_range'][0]:.2f}, {prov['load_1m_range'][1]:.2f}]`",
         f"- **Owner repositories excluded:** `{', '.join(prov['excluded_owner_repos'])}`",
+    ])
+
+    impact_spread = blast["overall"].get("devmap_impact", {}).get("spread")
+    susp_spread = susp["overall"].get("devmap_suspects", {}).get("spread")
+    if impact_spread or susp_spread:
+        lines.extend([
+            "",
+            "### Repeat Spread (min / median / max / p90)",
+            "",
+            "| Suite / Metric | Min | Median | Max | p90 |",
+            "|---|---:|---:|---:|---:|",
+        ])
+        def _fmt_spread(sp: dict | None, pct: bool = False) -> str:
+            if not sp or sp.get("min") is None:
+                return "— | — | — | —"
+            if pct:
+                return f"{sp['min']:.1%} | {sp['median']:.1%} | {sp['max']:.1%} | {sp['p90']:.1%}"
+            return f"{sp['min']:.4f} | {sp['median']:.4f} | {sp['max']:.4f} | {sp['p90']:.4f}"
+
+        if impact_spread:
+            lines.append(f"| `devmap impact` Micro Recall | {_fmt_spread(impact_spread.get('micro_recall'), pct=True)} |")
+            lines.append(f"| `devmap impact` Wall (s) | {_fmt_spread(impact_spread.get('wall_s'))} |")
+        if susp_spread:
+            lines.append(f"| `devmap suspects` Hit@5 | {_fmt_spread(susp_spread.get('hit_at_5'), pct=True)} |")
+            lines.append(f"| `devmap suspects` Wall (s) | {_fmt_spread(susp_spread.get('wall_s'))} |")
+
+    lines.extend([
         "",
         "### Pinned External Corpus",
         "",
@@ -657,7 +796,9 @@ def render_report(summary: dict) -> str:
         "|---|---|---|",
     ])
     for tool, info in sorted(prov["binaries"].items()):
-        lines.append(f"| `{tool}` | `{info['path']}` | `{info['sha256']}` |")
+        path_disp = info.get("path") or "not installed"
+        sha_disp = info.get("sha256") or "—"
+        lines.append(f"| `{tool}` | `{path_disp}` | `{sha_disp}` |")
 
     lines.extend([
         "",
@@ -669,6 +810,7 @@ def render_report(summary: dict) -> str:
         "  --repos-dir /tmp/accuracy-corpus \\",
         "  --devmap rust/target/release/devmap \\",
         f"  --cases-dir benchmarks/results/accuracy/{summary['run_id']} \\",
+        f"  --repeats {prov['repeats']} \\",
         "  --out /tmp/accuracy-repro",
         "```",
         "",
@@ -676,18 +818,22 @@ def render_report(summary: dict) -> str:
     return "\n".join(lines)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--corpus", type=Path, required=True)
     parser.add_argument("--repos-dir", type=Path, required=True)
     parser.add_argument("--devmap", type=Path, required=True)
     parser.add_argument("--cases-dir", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--run-id", default=None)
+    parser.add_argument("--repeats", type=int, default=3)
     parser.add_argument("--lsp-timeout", type=float, default=12.0)
     parser.add_argument("--limit-blast", type=int, default=0)
     parser.add_argument("--limit-suspects", type=int, default=0)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+
+    if args.repeats < 1:
+        raise SystemExit("--repeats must be >= 1")
 
     corpus = json.loads(args.corpus.read_text())
     for repo_meta in corpus["repositories"]:
@@ -701,20 +847,20 @@ def main() -> int:
     if not rg_bin:
         raise SystemExit("rg binary not found on PATH")
 
-    lsp_bins: dict[str, str] = {}
+    lsp_bins: dict[str, str | None] = {}
     for r in corpus["repositories"]:
         srv = r["lsp_server"]
-        b = resolve_lsp_binary(srv)
-        if not b:
-            raise SystemExit(f"LSP binary not found: {srv}")
-        lsp_bins[srv] = b
+        lsp_bins[srv] = resolve_lsp_binary(srv)
 
-    binaries_prov = {
+    binaries_prov: dict[str, dict] = {
         "devmap": {"path": str(devmap_bin), "sha256": sha256_file(devmap_bin)},
         "rg": {"path": rg_bin, "sha256": sha256_file(Path(rg_bin))},
     }
     for srv, bpath in lsp_bins.items():
-        binaries_prov[srv] = {"path": bpath, "sha256": sha256_file(Path(bpath))}
+        if bpath:
+            binaries_prov[srv] = {"path": bpath, "sha256": sha256_file(Path(bpath))}
+        else:
+            binaries_prov[srv] = {"path": None, "sha256": None, "status": "not_installed"}
 
     blast_cases = json.loads((args.cases_dir / "blast_cases.json").read_text())
     suspects_cases = json.loads((args.cases_dir / "suspects_cases.json").read_text())
@@ -724,13 +870,13 @@ def main() -> int:
         suspects_cases = suspects_cases[: args.limit_suspects]
 
     repo_by_name = {r["name"]: r for r in corpus["repositories"]}
-    out_dir = args.out.resolve()
+    out_dir = resolve_output_dir(args.out)
     out_dir.mkdir(parents=True, exist_ok=True)
     run_id = args.run_id or out_dir.name
 
     loads: list[float] = [os.getloadavg()[0]]
-    blast_rows: list[dict] = []
-    suspects_rows: list[dict] = []
+    blast_by_repeat: list[list[dict]] = []
+    suspects_by_repeat: list[list[dict]] = []
 
     scratch_root = Path(tempfile.mkdtemp(prefix="devmap-accuracy-"))
     try:
@@ -742,7 +888,7 @@ def main() -> int:
             run_cmd(["git", "-C", str(repo_dir), "worktree", "add", "--detach", str(wt), rmeta["pinned_commit"]])
             worktrees[rname] = wt
 
-        def eval_repo(rname: str) -> tuple[list[dict], list[dict], list[float]]:
+        def eval_repo(rname: str, repeat_idx: int) -> tuple[list[dict], list[dict], list[float]]:
             rmeta = repo_by_name[rname]
             wt = worktrees[rname]
             r_blast = [c for c in blast_cases if c["repo"] == rname]
@@ -774,16 +920,26 @@ def main() -> int:
                     devmap_bin, db_parent, wt, case["def_file"], int(case["def_line"])
                 )
                 rg_res = run_rg_baseline(wt, case["symbol"], case["def_file"], rmeta["extensions"], rg_bin)
-                lsp_res = query_lsp_references(
-                    wt,
-                    case["def_file"],
-                    case["def_line"],
-                    case["def_col"],
-                    rmeta["language"],
-                    rmeta["lsp_server"],
-                    lsp_bins[rmeta["lsp_server"]],
-                    timeout_s=args.lsp_timeout,
-                )
+                lsp_bin = lsp_bins.get(rmeta["lsp_server"])
+                if lsp_bin:
+                    lsp_res = query_lsp_references(
+                        wt,
+                        case["def_file"],
+                        case["def_line"],
+                        case["def_col"],
+                        rmeta["language"],
+                        rmeta["lsp_server"],
+                        lsp_bin,
+                        timeout_s=args.lsp_timeout,
+                    )
+                else:
+                    lsp_res = {
+                        "ok": False,
+                        "files": [],
+                        "locations": 0,
+                        "error": "lsp_binary_not_found",
+                        "wall_s": 0.0,
+                    }
                 lsp_files = {f for f in lsp_res["files"] if f != case["def_file"]}
 
                 ensure_clean_checkout(wt, case["commit"])
@@ -796,6 +952,7 @@ def main() -> int:
 
                 local_blast.append({
                     "suite": "blast_radius",
+                    "repeat": repeat_idx,
                     "case_id": case["case_id"],
                     "repo": rname,
                     "language": rmeta["language"],
@@ -822,7 +979,7 @@ def main() -> int:
                             "files": sorted(lsp_files), "wall_s": lsp_res["wall_s"]},
                 })
                 if idx % 10 == 0 or idx == len(r_blast):
-                    print(f"[{rname} blast] {idx}/{len(r_blast)} completed", file=sys.stderr, flush=True)
+                    print(f"[r{repeat_idx}/{args.repeats} {rname} blast] {idx}/{len(r_blast)} completed", file=sys.stderr, flush=True)
 
             for idx, case in enumerate(r_susp, start=1):
                 local_loads.append(os.getloadavg()[0])
@@ -841,6 +998,7 @@ def main() -> int:
 
                 local_susp.append({
                     "suite": "regression_suspects",
+                    "repeat": repeat_idx,
                     "case_id": case["case_id"],
                     "repo": rname,
                     "language": rmeta["language"],
@@ -869,19 +1027,24 @@ def main() -> int:
                     },
                 })
                 if idx % 10 == 0 or idx == len(r_susp):
-                    print(f"[{rname} suspects] {idx}/{len(r_susp)} completed", file=sys.stderr, flush=True)
+                    print(f"[r{repeat_idx}/{args.repeats} {rname} suspects] {idx}/{len(r_susp)} completed", file=sys.stderr, flush=True)
 
             return local_blast, local_susp, local_loads
 
-        with ThreadPoolExecutor(max_workers=max(1, len(repo_by_name))) as pool:
-            futures = [pool.submit(eval_repo, rname) for rname in sorted(repo_by_name)]
-            for fut in futures:
-                lb, ls, ll = fut.result()
-                blast_rows.extend(lb)
-                suspects_rows.extend(ls)
-                loads.extend(ll)
-        blast_rows.sort(key=lambda r: r["case_id"])
-        suspects_rows.sort(key=lambda r: r["case_id"])
+        for repeat_idx in range(1, args.repeats + 1):
+            rep_blast: list[dict] = []
+            rep_susp: list[dict] = []
+            with ThreadPoolExecutor(max_workers=max(1, len(repo_by_name))) as pool:
+                futures = [pool.submit(eval_repo, rname, repeat_idx) for rname in sorted(repo_by_name)]
+                for fut in futures:
+                    lb, ls, ll = fut.result()
+                    rep_blast.extend(lb)
+                    rep_susp.extend(ls)
+                    loads.extend(ll)
+            rep_blast.sort(key=lambda r: r["case_id"])
+            rep_susp.sort(key=lambda r: r["case_id"])
+            blast_by_repeat.append(rep_blast)
+            suspects_by_repeat.append(rep_susp)
 
         # Clean up worktrees cleanly
         for rname, wt in worktrees.items():
@@ -904,23 +1067,29 @@ def main() -> int:
         "lsp",
     )
     blast_overall = {
-        arm: aggregate_blast_arm(blast_rows, arm)
+        arm: aggregate_blast_repeats(blast_by_repeat, arm)
         for arm in blast_arms
     }
     blast_by_repo = {
         rname: {
-            arm: aggregate_blast_arm([r for r in blast_rows if r["repo"] == rname], arm)
+            arm: aggregate_blast_repeats(
+                [[r for r in rep if r["repo"] == rname] for rep in blast_by_repeat],
+                arm,
+            )
             for arm in blast_arms
         }
         for rname in repo_by_name
     }
     suspects_overall = {
-        arm: aggregate_suspects_arm(suspects_rows, arm)
+        arm: aggregate_suspects_repeats(suspects_by_repeat, arm)
         for arm in ("devmap_suspects", "git_blame_recency")
     }
     suspects_by_repo = {
         rname: {
-            arm: aggregate_suspects_arm([r for r in suspects_rows if r["repo"] == rname], arm)
+            arm: aggregate_suspects_repeats(
+                [[r for r in rep if r["repo"] == rname] for rep in suspects_by_repeat],
+                arm,
+            )
             for arm in ("devmap_suspects", "git_blame_recency")
         }
         for rname in repo_by_name
@@ -928,23 +1097,29 @@ def main() -> int:
 
     verdicts = evaluate_verdicts(blast_overall, suspects_overall)
 
+    first_blast = blast_by_repeat[0] if blast_by_repeat else []
+    first_susp = suspects_by_repeat[0] if suspects_by_repeat else []
+    all_blast_rows = [row for rep in blast_by_repeat for row in rep]
+    all_suspects_rows = [row for rep in suspects_by_repeat for row in rep]
+
     summary = {
         "schema_version": 1,
         "run_id": run_id,
         "provenance": {
             "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "repeats": 1,
+            "repeats": args.repeats,
             "offline_measurement": True,
             "excluded_owner_repos": sorted(EXCLUDED_OWNER_REPOS),
             "binaries": binaries_prov,
             "repositories": corpus["repositories"],
             "corpus_scale": {
-                "blast_cases": len(blast_rows),
-                "suspects_cases": len(suspects_rows),
+                "blast_cases": len(first_blast),
+                "suspects_cases": len(first_susp),
+                "total_measurements": len(all_blast_rows) + len(all_suspects_rows),
                 "by_repo": {
                     rname: {
-                        "blast_cases": sum(1 for r in blast_rows if r["repo"] == rname),
-                        "suspects_cases": sum(1 for r in suspects_rows if r["repo"] == rname),
+                        "blast_cases": sum(1 for r in first_blast if r["repo"] == rname),
+                        "suspects_cases": sum(1 for r in first_susp if r["repo"] == rname),
                     }
                     for rname in repo_by_name
                 },
@@ -952,12 +1127,12 @@ def main() -> int:
             "load_1m_range": [round(min(loads), 3), round(max(loads), 3)],
         },
         "blast_radius": {
-            "cases": len(blast_rows),
+            "cases": len(first_blast),
             "overall": blast_overall,
             "by_repo": blast_by_repo,
         },
         "regression_suspects": {
-            "cases": len(suspects_rows),
+            "cases": len(first_susp),
             "overall": suspects_overall,
             "by_repo": suspects_by_repo,
         },
@@ -967,7 +1142,7 @@ def main() -> int:
     # Write outputs
     (out_dir / "summary.json").write_text(json.dumps(summary, indent=2) + "\n")
     with (out_dir / "measurements.jsonl").open("w", encoding="utf-8") as fh:
-        for row in blast_rows + suspects_rows:
+        for row in all_blast_rows + all_suspects_rows:
             fh.write(json.dumps(row, sort_keys=True) + "\n")
     (out_dir / "REPORT.md").write_text(render_report(summary))
     # Pin corpus & case manifests inside run folder
