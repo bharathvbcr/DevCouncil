@@ -365,6 +365,7 @@ func TestPRGateWarmMCPSharesOneSessionWith32Seeds(t *testing.T) {
 	logFile := filepath.Join(t.TempDir(), "gate.log")
 	bin := makePRGateWarmHelperBin(t, root, logFile, headSHA)
 	dcverifyBin := makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify)
+	dcredactBin := makeFakeDCRedactForPRGate(t)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -378,6 +379,7 @@ func TestPRGateWarmMCPSharesOneSessionWith32Seeds(t *testing.T) {
 		JSONOut:          filepath.Join(t.TempDir(), "report.json"),
 		DevmapFlag:       bin,
 		DCVerifyFlag:     dcverifyBin,
+		DCRedactFlag:     dcredactBin,
 		BuildIndex:       false,
 		AccessProvenance: true,
 		Timeout:          15 * time.Second,

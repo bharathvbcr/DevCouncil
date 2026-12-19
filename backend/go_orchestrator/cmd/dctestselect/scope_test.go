@@ -356,3 +356,141 @@ func TestScopeRoundTripsBuildPlanForBenignAndFailureBlasts(t *testing.T) {
 		})
 	}
 }
+
+func TestScopeHandlesBenignNonSymbolKindUnattributed(t *testing.T) {
+	dir := t.TempDir()
+	sel := Selected{Command: helper("ok"), Units: []Unit{{Kind: "go", Pkg: "p"}}}
+	makePlan := func(b *BlastSummary) Plan {
+		return Plan{Schema: planSchema, Blast: b, Selected: []Selected{sel}, Full: []Command{helper("ok")}}
+	}
+
+	cases := []struct {
+		name     string
+		plan     Plan
+		wantCode int
+		wantSays string
+	}{
+		{
+			name: "benign-whitespace",
+			plan: makePlan(&BlastSummary{
+				Complete:     true,
+				Unavailable:  []json.RawMessage{},
+				Unattributed: []BlastUnattributedSummary{{Path: "rust/ca/src/lib.rs", Reason: "outside_every_symbol", NonSymbolKind: "whitespace"}},
+			}),
+			wantCode: 0,
+			wantSays: "stands in for the full suite",
+		},
+		{
+			name: "benign-comment",
+			plan: makePlan(&BlastSummary{
+				Complete:     true,
+				Unavailable:  []json.RawMessage{},
+				Unattributed: []BlastUnattributedSummary{{Path: "rust/ca/src/lib.rs", Reason: "outside_every_symbol", NonSymbolKind: "comment"}},
+			}),
+			wantCode: 0,
+			wantSays: "stands in for the full suite",
+		},
+		{
+			name: "benign-seeded-import",
+			plan: makePlan(&BlastSummary{
+				Complete:     true,
+				SeedsTotal:   1,
+				Seeds:        []string{"rust/ca/src/lib.rs::run"},
+				Unavailable:  []json.RawMessage{},
+				Unattributed: []BlastUnattributedSummary{{Path: "rust/ca/src/lib.rs", Reason: "outside_every_symbol", NonSymbolKind: "import"}},
+			}),
+			wantCode: 0,
+			wantSays: "stands in for the full suite",
+		},
+		{
+			name: "unseeded-import-fails-closed",
+			plan: makePlan(&BlastSummary{
+				Complete:     true,
+				SeedsTotal:   0,
+				Unavailable:  []json.RawMessage{},
+				Unattributed: []BlastUnattributedSummary{{Path: "rust/ca/src/lib.rs", Reason: "outside_every_symbol", NonSymbolKind: "import"}},
+			}),
+			wantCode: 1,
+			wantSays: "change_unattributed and unattributed entries disagree",
+		},
+		{
+			name: "unknown-non-symbol-kind-fails-closed",
+			plan: makePlan(&BlastSummary{
+				Complete:     true,
+				SeedsTotal:   1,
+				Unavailable:  []json.RawMessage{},
+				Unattributed: []BlastUnattributedSummary{{Path: "rust/ca/src/lib.rs", Reason: "outside_every_symbol", NonSymbolKind: "future_kind"}},
+			}),
+			wantCode: 1,
+			wantSays: "change_unattributed and unattributed entries disagree",
+		},
+		{
+			name: "mixed-benign-and-non-benign-outside-passes",
+			plan: makePlan(&BlastSummary{
+				Complete:    false,
+				SeedsTotal:  1,
+				Unavailable: []json.RawMessage{json.RawMessage(`{"kind":"change_unattributed"}`)},
+				Unattributed: []BlastUnattributedSummary{
+					{Path: "rust/ca/src/lib.rs", Reason: "outside_every_symbol", NonSymbolKind: "comment"},
+					{Path: "rust/ca/src/lib.rs", Reason: "outside_every_symbol"},
+				},
+			}),
+			wantCode: 0,
+			wantSays: "stands in for the full suite",
+		},
+		{
+			name: "benign-only-with-complete-false-fails-closed",
+			plan: makePlan(&BlastSummary{
+				Complete:     false,
+				SeedsTotal:   1,
+				Unavailable:  []json.RawMessage{},
+				Unattributed: []BlastUnattributedSummary{{Path: "rust/ca/src/lib.rs", Reason: "outside_every_symbol", NonSymbolKind: "whitespace"}},
+			}),
+			wantCode: 1,
+			wantSays: "complete=false without an explained cause",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			planPath := filepath.Join(dir, tc.name+".json")
+			if err := writeAtomic(planPath, tc.plan); err != nil {
+				t.Fatal(err)
+			}
+			var out, errs bytes.Buffer
+			code := run(context.Background(), []string{"scope", "--plan", planPath}, &out, &errs)
+			if code != tc.wantCode {
+				t.Fatalf("scope exit %d, want %d (stdout %q, stderr %q)", code, tc.wantCode, out.String(), errs.String())
+			}
+			if !strings.Contains(out.String(), tc.wantSays) {
+				t.Errorf("scope stdout %q does not contain %q", out.String(), tc.wantSays)
+			}
+		})
+	}
+
+	// End-to-end BuildPlan -> plan.json -> scope preserves non_symbol_kind for seeded import.
+	in := inputs(
+		withChanged("rust/ca/src/engine.rs"),
+		withSeed("rust/ca/src/engine.rs", "run"),
+		withTests("rust/ca/src/engine.rs"),
+	)
+	in.Blast.Complete = true
+	in.Blast.Unattributed = []devmap.BlastUnattributed{
+		{Path: "rust/ca/src/engine.rs", Reason: "outside_every_symbol", NonSymbolKind: "import"},
+	}
+	p := BuildPlan(in)
+	if p.Everything {
+		t.Fatalf("BuildPlan escalated benign seeded import to Everything=true (widened=%v)", p.Widened)
+	}
+	if len(p.Blast.Unattributed) != 1 || p.Blast.Unattributed[0].NonSymbolKind != "import" {
+		t.Fatalf("Blast.Unattributed = %+v, want NonSymbolKind=import preserved", p.Blast.Unattributed)
+	}
+	planPath := filepath.Join(dir, "roundtrip-seeded-import.json")
+	if err := writeAtomic(planPath, p); err != nil {
+		t.Fatal(err)
+	}
+	var out, errs bytes.Buffer
+	if code := run(context.Background(), []string{"scope", "--plan", planPath}, &out, &errs); code != 0 {
+		t.Fatalf("roundtrip scope exit %d, want 0 (stdout %q, stderr %q)", code, out.String(), errs.String())
+	}
+}

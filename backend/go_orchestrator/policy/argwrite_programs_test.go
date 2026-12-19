@@ -101,7 +101,7 @@ func TestArgumentWriteTargetsNameWhatEachProgramWrites(t *testing.T) {
 		{line: "git restore --staged .env"},
 		{line: "git rm -f -- .env", targets: []string{".env"}, deletes: []string{".env"}},
 		{line: "git rm --cached .env"},
-		{line: "git mv a .env", targets: []string{".env", "a"}},
+		{line: "git mv a .env", targets: []string{".env", "a"}, deletes: []string{"a"}},
 		{line: "git clean -fd .env", targets: []string{".env"}, deletes: []string{".env"}},
 		{line: "git clean -n"},
 		{line: "git clean -fd", unjudged: true},

@@ -254,6 +254,8 @@ Session: `20261119-orbit` (2026-11-19, Apple M5 Pro 18 cores 64 GB macOS 27.2 (s
 
 ### Six-tool session: DevMap 0.2.2 on DevCouncil corpus (2026-09-14)
 
+> **Pre-gate historical baseline:** Recorded before A/A noise-floor calibration and SCIP-verified caller accuracy gates; treat as descriptive historical context rather than a noise-gated verdict.
+
 Session: `20260914-v0.2.2` (2026-09-14, DevCouncil corpus, min of 3 interleaved repeats; spread shows median and max). Raw data: [REPORT.md](../../benchmarks/results/competition/20260914-v0.2.2/REPORT.md) · [summary.json](../../benchmarks/results/competition/20260914-v0.2.2/summary.json) · [comparison.json](../../benchmarks/results/competition/20260914-v0.2.2/comparison.json).
 
 | Tool | Version | Cold index (min; spread) | Unchanged refresh (min; spread) | Single-file edit (min; spread) | Peak RSS | Index size | Caller pairs |
@@ -266,12 +268,11 @@ Session: `20260914-v0.2.2` (2026-09-14, DevCouncil corpus, min of 3 interleaved 
 | Gortex | 0.64.3 | 16.5 s to query-ready (daemon, n=1) | — | — | — | 398 MiB | 4/5 |
 <!-- END GENERATED: devmap-readme-benchmarks -->
 
-**What v0.2.2 changed**, from the controlled A/B: cold indexing 1.14–1.40×
-faster and the store 16–19% smaller on all four corpora, the largest corpus's
-one-file edit 1.37× faster — for a graph identical to v0.2.1's, with **query
-latency and caller accuracy unchanged**. Read across reports the raw query
-numbers appear to show a 3× speedup; the controlled measurement shows none, and
-attributes the difference to campaign conditions.
+<!-- BEGIN GENERATED: devmap-readme-v022-ab -->
+> **Pre-gate historical baseline:** Recorded before A/A noise-floor calibration and SCIP-verified caller accuracy gates; treat as descriptive historical context rather than a noise-gated verdict.
+
+**Historical v0.2.2 headlines (`20260914-v0.2.2`, 2026-09-14):** In the controlled same-session v0.2.1 → v0.2.2 A/B, cold indexing was **1.14–1.40× faster**, `scholarlm`'s one-file edit **1.37× faster**, and the store was **16–19% smaller** for an **identical** extracted graph on all 4 corpora — while **query latency and caller accuracy were unchanged** (every query A/B cell fell within measurement spread, showing that apparent cross-report query speedups came from campaign conditions). Against those gains sit one measured regression (`DevPrism`'s unchanged refresh (+12.5%, ~5 ms)) and two areas where DevMap did not lead: Graphify used less cold peak RSS on `scholarlm` (1458 MiB vs 1725 MiB), and CodeGraph won one-file edits on **4/4 corpora**. Sources: [REPORT.md](../../benchmarks/results/competition/20260914-v0.2.2/REPORT.md) · [summary.json](../../benchmarks/results/competition/20260914-v0.2.2/summary.json) · [comparison.json](../../benchmarks/results/competition/20260914-v0.2.2/comparison.json) · [ab-measurements.jsonl](../../benchmarks/results/competition/20260914-v0.2.2/ab-measurements.jsonl) · [query-ab.jsonl](../../benchmarks/results/competition/20260914-v0.2.2/query-ab.jsonl).
+<!-- END GENERATED: devmap-readme-v022-ab -->
 
 **Competitors:** CBM also returned all five inspected caller pairs. Graphify
 had the smallest measured store. Gortex returned four pairs by default and
@@ -280,24 +281,27 @@ deletion after capped fuzzy searches were inconclusive. GitNexus again kept
 a deleted probe across two ordinary refreshes; a forced rebuild cleared it.
 Graphify, GitNexus, and CodeGraph missed both inspected Rust test callers.
 
-**Build comparison:** the separate alternating control measured `48cd3c7` at
-1.918 s cold (**1.05× faster**, -5.0%), 78.8 ms unchanged (**1.05× faster**,
--4.8%), and 784.3 ms edited (**1.002× faster**, -0.2%) against the preserved
-`506a617` executable. All three ranges overlap; these small samples do not
-establish a general regression or improvement. Both builds passed the selected
-definitions, caller pairs, and edit/removal controls, and produced an
-**identical** cold graph on this corpus — 857 files, 10,193 symbols, 33,789
-edges, and the same per-language resolution breakdown — so the 49 intervening
-commits did not change what was extracted from this workload. That is a
-statement about this corpus, not about the changed extractors in general.
-Keep these control samples separate from the competitor medians above.
+**Build comparison:** the separate alternating control in
+[20260913-48cd3c7/REPORT.md](../../benchmarks/results/competition/20260913-48cd3c7/REPORT.md)
+compared `48cd3c7` against the preserved `506a617` executable across cold,
+unchanged-refresh, and edited runs. All three timing ranges overlapped; those
+small pre-gate samples do not establish a general regression or improvement.
+Both builds passed the selected definitions, caller pairs, and edit/removal
+controls, and produced an **identical** cold graph on that corpus — 857 files,
+10,193 symbols, 33,789 edges, and the same per-language resolution breakdown —
+so the 49 intervening commits did not change what was extracted from this
+workload. That is a statement about this corpus, not about the changed
+extractors in general. Keep those control samples separate from the competitor
+medians above.
 
 Graphify used AST-only extraction with clustering disabled. Gortex's cold
-figure is its query-ready log gate (16.51 s on this corpus, n=1; enrichment
-completed at 36.88 s), and its queries use a resident daemon; the other measured
-interfaces were standalone CLIs. CBM's
-roughly four-second CLI queries do not measure its persistent MCP engine.
-Native filters, output scope, index formats, and sampled RSS differ.
+figure is its resident daemon's query-ready log gate (n=1; query-ready and
+enrichment timestamps are recorded in
+[20260914-v0.2.2/REPORT.md](../../benchmarks/results/competition/20260914-v0.2.2/REPORT.md)),
+and its queries use a resident daemon; the other measured interfaces were
+standalone CLIs. CBM's standalone CLI query timings do not measure its
+persistent MCP engine. Native filters, output scope, index formats, and sampled
+RSS differ.
 
 The report retains per-tool positives and negatives, complete timing ranges,
 raw outputs, memory/storage, coverage warnings, and inferred follow-up work.
@@ -375,8 +379,16 @@ needs a second kill. A build cancelled during extraction commits no generation.
 
 State lives in `.devmap/` by default. See **Where state lives** below.
 Linked worktrees can also use stacked delta indexing (`devmap seed --stacked`,
-writing `stack_lease.json` + `delta.sqlite` over a shared immutable `base.sqlite`;
-`devmap paths --json` reports `stack_lease_path` and `stacked_exists`). Remote
+writing `stack_lease.json` + `delta.sqlite` over the lane's own clone of a base
+published under `<common_git_dir>/devmap/bases/`;
+`devmap paths --json` reports `stack_lease_path` and `stacked_exists`). Each
+stacked seed then runs a bounded collection of that cache (at most 16 removals
+or 2 s, reported as `bases_gc`; `--no-gc-bases` skips it): superseded
+generations, every entry of a donor checkout that is gone, entries past 7 days
+or a 1 GiB total, and `.stage-*` directories whose publisher is gone (or that
+are older than 15 minutes). It runs under the bases lock every publisher holds,
+so it never meets a publish in flight, and no lease names a shared entry.
+`devmap seed --gc-bases` runs the same rules with a larger bound. Remote
 store/CSR bundles can be packed, verified, or pushed/pulled via Waylode Relay
 with `devmap cache pack|unpack|status|push|pull`.
 

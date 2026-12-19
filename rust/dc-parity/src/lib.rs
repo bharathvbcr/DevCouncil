@@ -298,6 +298,12 @@ const VENDORED_SPECS: &[CrateConstSpec] = &[
         allow_pub_crate: false,
     },
     CrateConstSpec {
+        label: "csr graph",
+        constant: "DC_GRAPH_VERSION",
+        rel_path: "devmap-store/src/csr/graph.rs",
+        allow_pub_crate: false,
+    },
+    CrateConstSpec {
         label: "dc-evidence",
         constant: "SCHEMA_VERSION",
         rel_path: "dc-evidence/src/lib.rs",
@@ -316,6 +322,7 @@ fn expected_for_label(owner: &OwnerSchemas, label: &str) -> i64 {
         "resolution_reuse_epoch" => owner.resolution_reuse_epoch,
         "stack lease" => owner.lease,
         "host contract" => owner.host_contract,
+        "csr graph" => owner.csr_graph,
         "dc-verify" => owner.dc_verify,
         "dc-evidence" => owner.dc_evidence,
         "dc-grep" => owner.dc_grep,
@@ -431,6 +438,12 @@ const PIN_SPECS: &[CrateConstSpec] = &[
         label: "host contract",
         constant: "HOST_CONTRACT_VERSION",
         rel_path: "devmap-query/src/contract.rs",
+        allow_pub_crate: false,
+    },
+    CrateConstSpec {
+        label: "csr graph",
+        constant: "DC_GRAPH_VERSION",
+        rel_path: "devmap-store/src/csr/graph.rs",
         allow_pub_crate: false,
     },
     CrateConstSpec {
