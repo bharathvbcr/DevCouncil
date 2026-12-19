@@ -120,7 +120,7 @@
     {
       "name": "devmap_preview",
       "ipc_cmd": "preview",
-      "cli": "devmap preview <file>",
+      "cli": "devmap preview --file <file> --content <path|->",
       "profiles": ["all", "waylode"],
       "key_params": ["file", "content", "budget"]
     },
@@ -225,14 +225,14 @@
     {
       "name": "devmap_semantic_conflicts",
       "ipc_cmd": "semantic_conflicts",
-      "cli": "devmap semantic-conflicts",
+      "cli": "devmap semantic-conflicts <target_a> <target_b>",
       "profiles": ["all"],
       "key_params": ["target_a", "target_b", "base_ref", "limit"]
     },
     {
       "name": "devmap_merge_queue_plan",
       "ipc_cmd": "merge_queue_plan",
-      "cli": "devmap merge-queue-plan",
+      "cli": "devmap merge-queue-plan <targets...>",
       "profiles": ["all"],
       "key_params": ["targets", "base_ref", "limit", "max_targets"]
     },
