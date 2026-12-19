@@ -35,6 +35,10 @@ const HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_millis(12);
 /// Matches `devmap-serve`'s `QUERY_TIMEOUT`.
 const QUERY_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Bound on reading an IPC-routed build response after a live handshake
+/// succeeded. Matches `devmap-serve`'s `BUILD_TIMEOUT`.
+const BUILD_IO_TIMEOUT: Duration = Duration::from_secs(300);
+
 /// Result of attempting to answer a CLI read command via the resident daemon.
 pub(crate) enum DaemonQueryOutcome {
     /// The daemon answered the query; the payload is the unwrapped `result`.
@@ -91,6 +95,38 @@ pub(crate) fn try_query(cli: &Cli, request: Value) -> DaemonQueryOutcome {
     }
 }
 
+/// Probe and route an eligible `devmap build` invocation through the
+/// repository's resident `devmap serve` daemon after verifying protocol,
+/// binary identity, `client_schema_version == CURRENT_SCHEMA_VERSION`, and
+/// store ownership.
+pub(crate) fn try_build(cli: &Cli, full: bool) -> DaemonQueryOutcome {
+    let Some((_root, db_path, ipc_path)) = resolve_eligible_endpoint(cli) else {
+        return DaemonQueryOutcome::Fallback;
+    };
+
+    #[cfg(unix)]
+    if !ipc_path.exists() {
+        return DaemonQueryOutcome::Fallback;
+    }
+
+    if !verify_handshake(&ipc_path, &db_path) {
+        return DaemonQueryOutcome::Fallback;
+    }
+
+    let request = json!({
+        "version": PROTOCOL_VERSION,
+        "cmd": "build",
+        "full": full,
+    });
+    match send_ipc_request(&ipc_path, &request, BUILD_IO_TIMEOUT) {
+        Some(IpcEnvelope::Ok(result)) => DaemonQueryOutcome::Answered(result),
+        Some(IpcEnvelope::Err { code, message }) if code == "invalid_parameters" => {
+            DaemonQueryOutcome::Rejected(anyhow::anyhow!(message))
+        }
+        Some(IpcEnvelope::Err { .. }) | None => DaemonQueryOutcome::Fallback,
+    }
+}
+
 /// Check whether this invocation is eligible for daemon routing without
 /// opening SQLite.
 ///
@@ -109,6 +145,12 @@ fn resolve_eligible_endpoint(cli: &Cli) -> Option<(PathBuf, PathBuf, PathBuf)> {
         return None;
     }
     let root = cli.root_hint();
+    if let Ok(explicit_ipc) = std::env::var("DEVMAP_IPC_PATH") {
+        let trimmed = explicit_ipc.trim();
+        if !trimmed.is_empty() {
+            return Some((root, db_path, PathBuf::from(trimmed)));
+        }
+    }
     if cli.db.is_some() {
         let default_db = devmap_extract::paths::store_path(&root);
         let same = canonical_or_self(&db_path) == canonical_or_self(&default_db);
