@@ -7,7 +7,7 @@
       "repository": "DevCouncil",
       "flag_name": "devmap build --lsp",
       "flag_kind": "cli_flag",
-      "status": "grandfathered",
+      "status": "iterate",
       "hypothesis_summary": "Running an opt-in language-server pass on sites left unresolved by tree-sitter syntax resolution increases call-graph edge recall without unacceptable latency or memory overhead.",
       "owning_loop": "devmap-resolve",
       "study_path": "docs/research/devmap-build-lsp.md",
@@ -15,14 +15,14 @@
       "aliases": [
         "DEVMAP_EXP_LSP"
       ],
-      "migration_notes": "Public CLI flags (--lsp, --lsp-timeout, --lsp-memory-mb, --lsp-max-files) remain backward-compatible while grandfathered. Do not promote to default-on until a committed precision/recall/cost evaluation justifies adoption."
+      "migration_notes": "Offline accuracy benchmark committed in benchmarks/results/lsp-accuracy/. Remains strictly opt-in (iterate) because rust-analyzer reduced judged precision on macro/cfg-gated probe sites (99.36% -> 94.01%) despite resolving 1/1 baseline-missed expected Rust edge."
     },
     {
       "study_id": "lappi-verify-advisory",
       "repository": "DevCouncil",
       "flag_name": "DEVCOUNCIL_LAPPI_ASK",
       "flag_kind": "env",
-      "status": "grandfathered",
+      "status": "drop",
       "hypothesis_summary": "An advisory, non-blocking Lappi defect-class model check over redacted diffs surfaces actionable defect hints during verification without altering blocking gate verdicts.",
       "owning_loop": "devcouncil-verify",
       "study_path": "docs/research/lappi-verify-advisory.md",
@@ -30,7 +30,7 @@
       "aliases": [
         "DEVCOUNCIL_LAPPI_COLLECT"
       ],
-      "migration_notes": "DEVCOUNCIL_LAPPI_ASK and DEVCOUNCIL_LAPPI_COLLECT remain backward-compatible and off by default while grandfathered. Future Lappi-backed verification experiments should use DEVMAP_EXP_* or migrate once calibration and evaluation records are committed."
+      "migration_notes": "Retired under the refutation criterion (persistent calibration_entry_missing refusals with zero local calibration entries). Removed DEVCOUNCIL_LAPPI_ASK, DEVCOUNCIL_LAPPI_COLLECT, verify/lappi.go, and devcouncil/lappi/ while preserving policy.WithholdSecretDiff."
     },
     {
       "study_id": "context-pack",

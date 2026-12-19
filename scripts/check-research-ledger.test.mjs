@@ -180,5 +180,54 @@ describe("DevCouncil check-research-ledger", () => {
     assert.ok(errs.some((e) => e.includes("Decision")));
     assert.ok(errs.some((e) => e.includes("Owning-loop handover spec")));
     assert.equal(expectedStudyPathForFlag("DEVMAP_EXP_MY_TOPIC"), "docs/research/my-topic.md");
+    assert.equal(expectedStudyPathForFlag("research_task_router"), "docs/research/task-router.md");
+    assert.equal(expectedStudyPathForFlag("DEVCOUNCIL_RESEARCH_FOO"), "docs/research/foo.md");
+  });
+
+  it("fails when an unregistered //go:build research_* tag or *_RESEARCH_* env var is added", () => {
+    const dir = makeFixture([]);
+    try {
+      mkdirSync(path.join(dir, "backend", "go_orchestrator", "pkg"), { recursive: true });
+      writeFileSync(
+        path.join(dir, "backend", "go_orchestrator", "pkg", "exp.go"),
+        '//go:build research_graph_walk\n\npackage pkg\nimport "os"\nfunc f() bool { return os.Getenv("DEVCOUNCIL_RESEARCH_GRAPH_WALK") == "1" }\n',
+      );
+      const res = checkResearchLedger(dir);
+      const joined = res.errors.join("\n");
+      assert.match(joined, /research_graph_walk/);
+      assert.match(joined, /DEVCOUNCIL_RESEARCH_GRAPH_WALK/);
+      assert.match(joined, /docs\/research\/graph-walk\.md/);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("fails when a dropped legacy env var remains in code", () => {
+    const entries = [
+      {
+        study_id: "lappi-verify-advisory",
+        repository: "DevCouncil",
+        flag_name: "DEVCOUNCIL_LAPPI_ASK",
+        flag_kind: "env",
+        status: "drop",
+        hypothesis_summary: "Advisory defect check.",
+        owning_loop: "devcouncil-verify",
+        study_path: "docs/research/lappi-verify-advisory.md",
+        aliases: ["DEVCOUNCIL_LAPPI_COLLECT"],
+      },
+    ];
+    const dir = makeFixture(entries);
+    try {
+      writeFileSync(path.join(dir, "docs", "research", "lappi-verify-advisory.md"), validStudyMarkdown());
+      mkdirSync(path.join(dir, "backend", "go_orchestrator", "pkg"), { recursive: true });
+      writeFileSync(
+        path.join(dir, "backend", "go_orchestrator", "pkg", "legacy.go"),
+        'package pkg\nconst AskEnv = "DEVCOUNCIL_LAPPI_ASK"\n',
+      );
+      const res = checkResearchLedger(dir);
+      assert.ok(res.errors.some((e) => e.includes("dangling experimental env") && e.includes("DEVCOUNCIL_LAPPI_ASK")));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });
