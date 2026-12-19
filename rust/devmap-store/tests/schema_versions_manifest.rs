@@ -1,6 +1,7 @@
 //! `protocols/schema-versions/v1.json` is the machine-readable copy of the schema numbers
 //! this crate owns; consumers read it. It must equal the crate's own constants.
 
+use devmap_store::csr::DC_GRAPH_VERSION;
 use devmap_store::schema::{CURRENT_SCHEMA_VERSION, MIN_READER_SCHEMA_VERSION};
 
 fn manifest() -> serde_json::Value {
@@ -30,5 +31,15 @@ fn manifest_matches_devmap_store_constants() {
         number(&m, "devmap_store", "min_reader_schema_version"),
         i64::from(MIN_READER_SCHEMA_VERSION),
         "protocols/schema-versions/v1.json devmap_store.min_reader_schema_version disagrees with MIN_READER_SCHEMA_VERSION"
+    );
+}
+
+#[test]
+fn manifest_matches_the_csr_graph_format_version() {
+    let m = manifest();
+    assert_eq!(
+        number(&m, "devmap_formats", "csr_graph_version"),
+        i64::from(DC_GRAPH_VERSION),
+        "protocols/schema-versions/v1.json devmap_formats.csr_graph_version disagrees with DC_GRAPH_VERSION"
     );
 }

@@ -104,7 +104,7 @@ func siblingGitUnjudged(args []shellWord) string {
 		}
 		return ""
 	case "worktree":
-		if first := firstOperand(rest); first == "list" {
+		if gitReadOnlyForm(sub, rest) {
 			return ""
 		}
 		return siblingGitRefusal("worktree", "adds, moves or removes a worktree")
