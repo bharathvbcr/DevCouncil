@@ -102,3 +102,91 @@ fn an_untyped_receiver_is_not_relabelled_unresolved_member() {
         "no indexed type was named: {classes:?}"
     );
 }
+
+#[test]
+fn a_rust_derived_clone_call_is_not_unresolved_member() {
+    let result = resolve(&[(
+        "use.rs",
+        "\
+#[derive(Clone)]
+pub struct Config;
+
+pub struct Manual;
+impl Manual {
+    pub fn clone(&self) -> Self { Manual }
+}
+
+pub fn dup(c: &Config, m: &Manual) {
+    let _ = c.clone();
+    let _ = m.clone();
+}
+",
+    )]);
+    let classes = classes_for(&result, "clone");
+    assert!(
+        !classes.iter().any(|class| class == "unresolved_member"),
+        "derived Clone::clone must not classify as unresolved_member: {classes:?}"
+    );
+    assert!(
+        result
+            .edges
+            .iter()
+            .any(|e| e.source_symbol == "use.rs::dup" && e.target_symbol == "use.rs::Manual.clone"),
+        "explicit Manual::clone must still resolve"
+    );
+}
+
+#[test]
+fn imported_tree_sitter_node_and_tree_via_super_glob_are_not_unresolved_member() {
+    let result = resolve(&[
+        ("src/lib.rs", "mod local;\nmod parser;\n"),
+        (
+            "src/local.rs",
+            "\
+pub struct Node;
+pub struct Tree;
+
+pub struct Helper;
+impl Helper {
+    pub fn child_by_field_name(&self, _k: &str) {}
+    pub fn root_node(&self) {}
+    pub fn missing_local(&self) {}
+}
+
+pub fn call_local(n: &Node) {
+    n.missing_local();
+}
+",
+        ),
+        (
+            "src/parser.rs",
+            "\
+mod child;
+use tree_sitter::{Node, Tree};
+",
+        ),
+        (
+            "src/parser/child.rs",
+            "\
+use super::*;
+
+pub fn inspect(node: Node, tree: &Tree) {
+    let _ = node.child_by_field_name(\"name\");
+    let _ = tree.root_node();
+}
+",
+        ),
+    ]);
+    for callee in ["child_by_field_name", "root_node"] {
+        let classes = classes_for(&result, callee);
+        assert!(
+            !classes.iter().any(|class| class == "unresolved_member"),
+            "external tree_sitter::{callee} via use super::* must not classify as unresolved_member: {classes:?}"
+        );
+    }
+    assert_eq!(
+        classes_for(&result, "missing_local"),
+        vec!["unresolved_member".to_string()],
+        "local struct Node missing member must still classify as unresolved_member"
+    );
+}
