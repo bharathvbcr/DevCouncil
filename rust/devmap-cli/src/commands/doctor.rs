@@ -420,10 +420,13 @@ fn doctor_report(
         "search_index_warning": search_index_warning,
         "schema_version": schema_version,
         "expected_schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
+        "min_reader_schema_version": devmap_store::schema::MIN_READER_SCHEMA_VERSION,
         "code_graph_schema_version": CODE_GRAPH_SCHEMA_VERSION,
+        "csr_graph_version": devmap_store::csr::DC_GRAPH_VERSION,
+        "extraction_schema_version": devmap_extract::cache::EXTRACTION_SCHEMA_VERSION,
+        "resolution_reuse_epoch": devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH,
+        "stack_lease_format": devmap_query::stacked::STACK_FORMAT_VERSION,
         "host_contract_version": devmap_query::contract::HOST_CONTRACT_VERSION,
-        "contract_package_version": env!("DEVMAP_CONTRACT_PACKAGE_VERSION"),
-        "contract_manifest_digest": env!("DEVMAP_CONTRACT_MANIFEST_DIGEST"),
         "linked_grammar_count": devmap_extract::linked_grammar_count(),
         "store_path": db.display().to_string(),
         "version": env!("CARGO_PKG_VERSION"),
@@ -464,6 +467,22 @@ fn doctor_report(
         .map(|d| d.to_json())
         .collect();
     if let Some(fields) = report.as_object_mut() {
+        fields.insert(
+            "contract_package_version".into(),
+            serde_json::json!(env!("DEVMAP_CONTRACT_PACKAGE_VERSION")),
+        );
+        fields.insert(
+            "contract_manifest_digest".into(),
+            serde_json::json!(env!("DEVMAP_CONTRACT_MANIFEST_DIGEST")),
+        );
+        fields.insert(
+            "dc_store".into(),
+            serde_json::json!(dc_store::SCHEMA_VERSION),
+        );
+        fields.insert(
+            "workbench_schema".into(),
+            serde_json::json!(dc_store::workbench::WORKBENCH_SCHEMA),
+        );
         fields.insert("diagnostics".into(), serde_json::Value::Array(diagnostics));
     }
     Ok(report)
@@ -1412,6 +1431,53 @@ mod tests {
             report["contract_manifest_digest"].as_str(),
             manifest["digest"].as_str(),
             "doctor contract_manifest_digest must match shared contracts manifest"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_report_emits_full_format_and_reuse_schema_fields() {
+        let dir =
+            std::env::temp_dir().join(format!("devmap-doctor-schemas-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join(".devcouncil/codeintel/devmap.sqlite");
+
+        let report = doctor_report(&db, &dir, true, std::time::Duration::from_millis(50))
+            .expect("doctor_report must succeed without an on-disk store");
+
+        assert_eq!(
+            report["expected_schema_version"],
+            serde_json::json!(devmap_store::CURRENT_SCHEMA_VERSION)
+        );
+        assert_eq!(
+            report["min_reader_schema_version"],
+            serde_json::json!(devmap_store::schema::MIN_READER_SCHEMA_VERSION)
+        );
+        assert_eq!(
+            report["code_graph_schema_version"],
+            serde_json::json!(CODE_GRAPH_SCHEMA_VERSION)
+        );
+        assert_eq!(
+            report["csr_graph_version"],
+            serde_json::json!(devmap_store::csr::DC_GRAPH_VERSION)
+        );
+        assert_eq!(
+            report["extraction_schema_version"],
+            serde_json::json!(devmap_extract::cache::EXTRACTION_SCHEMA_VERSION)
+        );
+        assert_eq!(
+            report["resolution_reuse_epoch"],
+            serde_json::json!(devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH)
+        );
+        assert_eq!(
+            report["stack_lease_format"],
+            serde_json::json!(devmap_query::stacked::STACK_FORMAT_VERSION)
+        );
+        assert_eq!(
+            report["host_contract_version"],
+            serde_json::json!(devmap_query::contract::HOST_CONTRACT_VERSION)
         );
 
         let _ = std::fs::remove_dir_all(&dir);

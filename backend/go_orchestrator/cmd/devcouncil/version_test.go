@@ -42,15 +42,16 @@ func TestVersionCommandJSONOutput(t *testing.T) {
 			t.Fatalf("%v exit %d, want 0", args, code)
 		}
 		var payload struct {
-			OK        bool   `json:"ok"`
-			ID        string `json:"id"`
-			Component string `json:"component"`
-			Version   string `json:"version"`
+			OK              bool   `json:"ok"`
+			ID              string `json:"id"`
+			Component       string `json:"component"`
+			Version         string `json:"version"`
+			ProtocolVersion int    `json:"protocol_version"`
 		}
 		if err := json.Unmarshal([]byte(strings.TrimSpace(stdout.String())), &payload); err != nil {
 			t.Fatalf("%v returned non-JSON: %v (%s)", args, err, stdout.String())
 		}
-		if !payload.OK || payload.ID != "host" || payload.Component != "devcouncil" || payload.Version != Version {
+		if !payload.OK || payload.ID != "host" || payload.Component != "devcouncil" || payload.Version != Version || payload.ProtocolVersion != ProtocolVersion {
 			t.Fatalf("%v returned unexpected payload: %+v", args, payload)
 		}
 	}

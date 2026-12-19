@@ -115,6 +115,7 @@ pub struct Options {
     pub dcverify_bin: Option<PathBuf>,
     pub dcgrep_bin: Option<PathBuf>,
     pub waylode_mcp_bin: Option<PathBuf>,
+    pub source_only: bool,
 }
 
 impl Default for Options {
@@ -131,6 +132,7 @@ impl Default for Options {
             dcverify_bin: None,
             dcgrep_bin: None,
             waylode_mcp_bin: None,
+            source_only: false,
         }
     }
 }
@@ -593,6 +595,64 @@ fn same_real_path(a: Option<&Path>, b: Option<&Path>) -> bool {
     }
 }
 
+/// Compares Waylode's copy of `contracts/serve.ops.schema.json` against Manvi's
+/// authoritative file byte for byte when both checkouts are available.
+pub fn serve_contract_row(waylode_root: Option<&Path>, manvi_root: Option<&Path>) -> Row {
+    let reader = "Waylode copy of Manvi's serve contract".to_string();
+    let (Some(waylode), Some(manvi)) = (waylode_root, manvi_root) else {
+        return Row {
+            reader,
+            verdict: Verdict::Absent,
+            detail: "no checkout found".to_string(),
+        };
+    };
+    if !waylode.exists() || !manvi.exists() {
+        return Row {
+            reader,
+            verdict: Verdict::Absent,
+            detail: "no checkout found".to_string(),
+        };
+    }
+    let copy_path = waylode.join("contracts").join("serve.ops.schema.json");
+    let owned_path = manvi.join("contracts").join("serve.ops.schema.json");
+    let owned = match std::fs::read(&owned_path) {
+        Ok(b) => b,
+        Err(_) => {
+            return Row {
+                reader,
+                verdict: Verdict::Unverifiable,
+                detail: format!("{} is missing", owned_path.display()),
+            };
+        }
+    };
+    let copy = match std::fs::read(&copy_path) {
+        Ok(b) => b,
+        Err(_) => {
+            return Row {
+                reader,
+                verdict: Verdict::Unverifiable,
+                detail: format!("{} is missing", copy_path.display()),
+            };
+        }
+    };
+    if copy == owned {
+        Row {
+            reader,
+            verdict: Verdict::Match,
+            detail: format!("identical to {}", owned_path.display()),
+        }
+    } else {
+        Row {
+            reader,
+            verdict: Verdict::Stale,
+            detail: format!(
+                "differs from {}; copy Manvi's file over Waylode's and update the Rust side to it",
+                owned_path.display()
+            ),
+        }
+    }
+}
+
 /// Runs the full cross-repository parity check and returns a structured report.
 pub fn run_parity(opts: &Options) -> ParityReport {
     let owner = OwnerSchemas::compiled();
@@ -630,71 +690,73 @@ pub fn run_parity(opts: &Options) -> ParityReport {
     rows.push(verify_manifest(devcouncil.as_deref(), &owner));
     rows.push(vendored_crates_row(waylode.as_deref(), &owner));
 
-    let devmap_bin = opts
-        .devmap_bin
-        .clone()
-        .or_else(|| resolve_on_path("devmap"));
-    rows.push(devmap_row(
-        devmap_bin.as_deref(),
-        waylode.as_deref().or(devcouncil.as_deref()),
-        &owner,
-    ));
+    if !opts.source_only {
+        let devmap_bin = opts
+            .devmap_bin
+            .clone()
+            .or_else(|| resolve_on_path("devmap"));
+        rows.push(devmap_row(
+            devmap_bin.as_deref(),
+            waylode.as_deref().or(devcouncil.as_deref()),
+            &owner,
+        ));
 
-    let dcstore_bin = opts
-        .dcstore_bin
-        .clone()
-        .or_else(|| resolve_on_path("dcstore"));
-    rows.push(dcstore_row(dcstore_bin.as_deref(), &owner));
+        let dcstore_bin = opts
+            .dcstore_bin
+            .clone()
+            .or_else(|| resolve_on_path("dcstore"));
+        rows.push(dcstore_row(dcstore_bin.as_deref(), &owner));
 
-    let dcverify_bin = opts
-        .dcverify_bin
-        .clone()
-        .or_else(|| resolve_on_path("dcverify"));
-    rows.push(dcverify_row(dcverify_bin.as_deref(), &owner));
+        let dcverify_bin = opts
+            .dcverify_bin
+            .clone()
+            .or_else(|| resolve_on_path("dcverify"));
+        rows.push(dcverify_row(dcverify_bin.as_deref(), &owner));
 
-    let dcgrep_bin = opts
-        .dcgrep_bin
-        .clone()
-        .or_else(|| resolve_on_path("dcgrep"));
-    rows.push(dcgrep_row(dcgrep_bin.as_deref(), &owner));
+        let dcgrep_bin = opts
+            .dcgrep_bin
+            .clone()
+            .or_else(|| resolve_on_path("dcgrep"));
+        rows.push(dcgrep_row(dcgrep_bin.as_deref(), &owner));
 
-    let waylode_mcp_bin = opts
-        .waylode_mcp_bin
-        .clone()
-        .or_else(|| resolve_on_path(SERVER_BIN));
-    rows.push(mcp_server_row(
-        format!("{SERVER_BIN} (PATH)"),
-        waylode_mcp_bin.as_deref(),
-        "not on PATH",
-        opts.timeout,
-        false,
-        &owner,
-    ));
-
-    let legacy_mcp_bin = resolve_on_path(LEGACY_SERVER_BIN);
-    if legacy_mcp_bin.is_some()
-        && !same_real_path(legacy_mcp_bin.as_deref(), waylode_mcp_bin.as_deref())
-    {
+        let waylode_mcp_bin = opts
+            .waylode_mcp_bin
+            .clone()
+            .or_else(|| resolve_on_path(SERVER_BIN));
         rows.push(mcp_server_row(
-            format!("{LEGACY_SERVER_BIN} (PATH, distinct legacy binary)"),
-            legacy_mcp_bin.as_deref(),
+            format!("{SERVER_BIN} (PATH)"),
+            waylode_mcp_bin.as_deref(),
             "not on PATH",
             opts.timeout,
-            true,
+            false,
+            &owner,
+        ));
+
+        let legacy_mcp_bin = resolve_on_path(LEGACY_SERVER_BIN);
+        if legacy_mcp_bin.is_some()
+            && !same_real_path(legacy_mcp_bin.as_deref(), waylode_mcp_bin.as_deref())
+        {
+            rows.push(mcp_server_row(
+                format!("{LEGACY_SERVER_BIN} (PATH, distinct legacy binary)"),
+                legacy_mcp_bin.as_deref(),
+                "not on PATH",
+                opts.timeout,
+                true,
+                &owner,
+            ));
+        }
+
+        let app_bin = opts.app.join("Contents").join("MacOS").join(SERVER_BIN);
+        let absent_app = format!("no {}", opts.app.display());
+        rows.push(mcp_server_row(
+            format!("Waylode.app (its bundled {SERVER_BIN})"),
+            Some(app_bin.as_path()),
+            &absent_app,
+            opts.timeout,
+            false,
             &owner,
         ));
     }
-
-    let app_bin = opts.app.join("Contents").join("MacOS").join(SERVER_BIN);
-    let absent_app = format!("no {}", opts.app.display());
-    rows.push(mcp_server_row(
-        format!("Waylode.app (its bundled {SERVER_BIN})"),
-        Some(app_bin.as_path()),
-        &absent_app,
-        opts.timeout,
-        false,
-        &owner,
-    ));
 
     rows.push(pin_row(
         "Manvi pin (scripts/module-pins.txt)".to_string(),
@@ -714,6 +776,31 @@ pub fn run_parity(opts: &Options) -> ParityReport {
         parse_jarvis_pin,
         &owner,
     ));
+    rows.push(serve_contract_row(waylode.as_deref(), manvi.as_deref()));
+
+    let expected_digest = dc_compat::manifest_digest();
+    rows.push(compat_manifest_row(devcouncil.as_deref(), &expected_digest));
+    rows.push(compat_consumer_pin_row(
+        "GitPulse dc-compat pin (src-tauri/src/tool_install/compat.rs)",
+        waylode.as_deref(),
+        "src-tauri/src/tool_install/compat.rs",
+        "COMPAT_MANIFEST_DIGEST",
+        &expected_digest,
+    ));
+    rows.push(compat_consumer_pin_row(
+        "Manvi dc-compat pin (manvi/cmd/manvi/compat.go)",
+        manvi.as_deref(),
+        "manvi/cmd/manvi/compat.go",
+        "compatManifestDigest",
+        &expected_digest,
+    ));
+    rows.push(compat_consumer_pin_row(
+        "Jarvis dc-compat pin (internal/app/compat.go)",
+        jarvis.as_deref(),
+        "internal/app/compat.go",
+        "compatManifestDigest",
+        &expected_digest,
+    ));
 
     let (ok, summary) = summarize(&rows);
     ParityReport {
@@ -722,6 +809,147 @@ pub fn run_parity(opts: &Options) -> ParityReport {
         devcouncil: devcouncil.map(|p| p.display().to_string()),
         rows,
         summary,
+    }
+}
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut hasher = Sha256::new();
+    hasher.update(bytes);
+    let digest = hasher.finalize();
+    let mut out = String::with_capacity(digest.len() * 2);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(out, "{b:02x}");
+    }
+    out
+}
+
+/// Verifies that `dc-compat`'s embedded manifest digest matches
+/// `DevCouncil/protocols/schema-versions/v1.json` on disk.
+pub fn compat_manifest_row(devcouncil: Option<&Path>, expected_digest: &str) -> Row {
+    let reader = "dc-compat embedded manifest digest".to_string();
+    let Some(root) = devcouncil else {
+        return Row {
+            reader,
+            verdict: Verdict::Absent,
+            detail: "no DevCouncil checkout found".to_string(),
+        };
+    };
+    let path = root
+        .join("protocols")
+        .join("schema-versions")
+        .join("v1.json");
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Row {
+            reader,
+            verdict: Verdict::Absent,
+            detail: format!("{} not present", path.display()),
+        };
+    };
+    let disk_digest = sha256_hex(&bytes);
+    if disk_digest == expected_digest {
+        Row {
+            reader,
+            verdict: Verdict::Match,
+            detail: format!("embedded digest matches v1.json ({expected_digest})"),
+        }
+    } else {
+        Row {
+            reader,
+            verdict: Verdict::Stale,
+            detail: format!(
+                "dc-compat embedded digest {expected_digest} != v1.json digest {disk_digest}"
+            ),
+        }
+    }
+}
+
+fn extract_quoted_string_constant(source: &str, name: &str) -> Option<String> {
+    let lines: Vec<&str> = source.lines().collect();
+    for (idx, line) in lines.iter().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("//") || !trimmed.contains(name) {
+            continue;
+        }
+        let Some(pos) = trimmed.find(name) else {
+            continue;
+        };
+        let after = &trimmed[pos + name.len()..];
+        let Some(eq_idx) = after.find('=') else {
+            continue;
+        };
+        let mut rhs = after[eq_idx + 1..].trim();
+        if rhs.is_empty()
+            && let Some(next_line) = lines.get(idx + 1)
+        {
+            rhs = next_line.trim();
+        }
+        let Some(start) = rhs.find('"') else {
+            continue;
+        };
+        let rest = &rhs[start + 1..];
+        let Some(end) = rest.find('"') else {
+            continue;
+        };
+        let val = rest[..end].trim();
+        if !val.is_empty() {
+            return Some(val.to_string());
+        }
+    }
+    None
+}
+
+/// Verifies that a consumer pins the matching `dc-compat` manifest SHA-256 digest.
+pub fn compat_consumer_pin_row(
+    reader: &str,
+    checkout: Option<&Path>,
+    rel_path: &str,
+    const_name: &str,
+    expected_digest: &str,
+) -> Row {
+    let reader = reader.to_string();
+    let Some(root) = checkout else {
+        return Row {
+            reader,
+            verdict: Verdict::Absent,
+            detail: "checkout not present".to_string(),
+        };
+    };
+    let full = root.join(rel_path);
+    if !full.exists() {
+        return Row {
+            reader,
+            verdict: Verdict::Absent,
+            detail: format!("{} not present", full.display()),
+        };
+    }
+    let text = match std::fs::read_to_string(&full) {
+        Ok(t) => t,
+        Err(err) => {
+            return Row {
+                reader,
+                verdict: Verdict::Unverifiable,
+                detail: format!("unreadable {}: {err}", full.display()),
+            };
+        }
+    };
+    match extract_quoted_string_constant(&text, const_name) {
+        Some(pinned) if pinned == expected_digest => Row {
+            reader,
+            verdict: Verdict::Match,
+            detail: format!("{const_name} matches ({pinned})"),
+        },
+        Some(pinned) => Row {
+            reader,
+            verdict: Verdict::Stale,
+            detail: format!("{const_name} pins {pinned}, expected {expected_digest}"),
+        },
+        None => Row {
+            reader,
+            verdict: Verdict::Unverifiable,
+            detail: format!("{const_name} not found in {}", full.display()),
+        },
     }
 }
 
@@ -928,4 +1156,78 @@ pub fn run_vendor_check(opts: &Options, allow_missing_cli: bool) -> (VendorCheck
         error: None,
     };
     (report, if ok { 0 } else { 1 })
+}
+
+#[cfg(test)]
+mod source_only_tests {
+    use super::*;
+
+    #[test]
+    fn serve_contract_row_detects_match_stale_and_absent() {
+        assert_eq!(serve_contract_row(None, None).verdict, Verdict::Absent);
+
+        let dir = std::env::temp_dir().join(format!("dc-parity-contract-{}", std::process::id()));
+        let waylode = dir.join("waylode");
+        let manvi = dir.join("manvi");
+        std::fs::create_dir_all(waylode.join("contracts")).unwrap();
+        std::fs::create_dir_all(manvi.join("contracts")).unwrap();
+
+        std::fs::write(
+            manvi.join("contracts/serve.ops.schema.json"),
+            b"{\"v\":1}\n",
+        )
+        .unwrap();
+        std::fs::write(
+            waylode.join("contracts/serve.ops.schema.json"),
+            b"{\"v\":1}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            serve_contract_row(Some(&waylode), Some(&manvi)).verdict,
+            Verdict::Match
+        );
+
+        std::fs::write(
+            waylode.join("contracts/serve.ops.schema.json"),
+            b"{\"v\":0}\n",
+        )
+        .unwrap();
+        assert_eq!(
+            serve_contract_row(Some(&waylode), Some(&manvi)).verdict,
+            Verdict::Stale
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn source_only_skips_binary_probes() {
+        let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
+        let devcouncil = manifest_dir.join("../..");
+        let opts = Options {
+            devcouncil: Some(devcouncil),
+            waylode: Some(PathBuf::from("/nonexistent/waylode")),
+            manvi: Some(PathBuf::from("/nonexistent/manvi")),
+            jarvis: Some(PathBuf::from("/nonexistent/jarvis")),
+            source_only: true,
+            ..Options::default()
+        };
+        let report = run_parity(&opts);
+        assert!(
+            !report
+                .rows
+                .iter()
+                .any(|r| r.reader.contains("(PATH)") || r.reader.contains("Waylode.app")),
+            "source_only should skip binary probes: {:?}",
+            report.rows
+        );
+        assert!(
+            report.rows.iter().any(
+                |r| r.reader == "DevCouncil protocols/schema-versions/v1.json"
+                    && r.verdict == Verdict::Match
+            ),
+            "v1.json manifest row should match: {:?}",
+            report.rows
+        );
+    }
 }
