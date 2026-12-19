@@ -33,6 +33,23 @@ def sigmoid(x: float) -> float:
     return 1.0 / (1.0 + math.exp(-x))
 
 
+def compute_effort_normalized_targets(y: list[int], diff_loc: list[float]) -> list[float]:
+    """Compute effort-normalized defect density targets: `label / log1p(diff_loc)`."""
+    if len(y) != len(diff_loc):
+        raise ValueError(f"y ({len(y)}) and diff_loc ({len(diff_loc)}) must have equal length")
+    return [float(yi) / math.log1p(max(1.0, float(loc))) for yi, loc in zip(y, diff_loc)]
+
+
+def _scale_tree_leaves(nodes: list[dict[str, Any]], factor: float) -> list[dict[str, Any]]:
+    scaled: list[dict[str, Any]] = []
+    for node in nodes:
+        if node["kind"] == "leaf":
+            scaled.append({"kind": "leaf", "value": round(float(node["value"]) * factor, 6)})
+        else:
+            scaled.append(dict(node))
+    return scaled
+
+
 def extract_matrix(rows: list[dict[str, Any]], feature_names: list[str] = CANONICAL_FEATURES) -> list[list[float]]:
     return [[float(r["features"].get(name, 0.0)) for name in feature_names] for r in rows]
 
@@ -239,7 +256,10 @@ class ShallowGBDT:
         reg_lambda: float = 5.0,
         min_gain: float = 0.05,
         min_labeled_fixes: int = DEFAULT_MIN_LABELED_FIXES,
+        objective: str = "binary_logloss",
     ) -> None:
+        if objective not in ("binary_logloss", "effort_normalized"):
+            raise ValueError(f"unsupported objective: {objective!r}")
         self.n_trees = min(n_trees, MAX_TREE_COUNT)
         self.max_depth = min(max_depth, MAX_TREE_DEPTH)
         self.learning_rate = learning_rate
@@ -247,20 +267,34 @@ class ShallowGBDT:
         self.reg_lambda = reg_lambda
         self.min_gain = min_gain
         self.min_labeled_fixes = min_labeled_fixes
+        self.objective = objective
         self.feature_names: list[str] = list(CANONICAL_FEATURES)
         self.base_score: float = 0.0
         self.trees: list[dict[str, Any]] = []
         self.labeled_fix_commits: int = 0
         self.total_training_commits: int = 0
+        self.used_cross_repo_prior: bool = False
 
     def is_cold_start(self) -> bool:
+        if self.used_cross_repo_prior and len(self.trees) > 0:
+            return False
         return self.labeled_fix_commits < self.min_labeled_fixes or len(self.trees) == 0
+
+    def _resolve_diff_loc(self, X: list[list[float]], diff_loc: list[float] | None) -> list[float]:
+        if diff_loc is not None:
+            return [max(1.0, float(v)) for v in diff_loc]
+        if "diff_loc" in self.feature_names:
+            loc_idx = self.feature_names.index("diff_loc")
+            return [max(1.0, float(row[loc_idx])) for row in X]
+        return [1.0] * len(X)
 
     def fit(
         self,
         X: list[list[float]],
         y: list[int],
         feature_names: list[str] = CANONICAL_FEATURES,
+        diff_loc: list[float] | None = None,
+        prior_model: "ShallowGBDT | None" = None,
     ) -> "ShallowGBDT":
         self.feature_names = list(feature_names)
         n = len(X)
@@ -268,21 +302,66 @@ class ShallowGBDT:
         pos = sum(y)
         self.labeled_fix_commits = int(pos)
         self.trees = []
+        self.used_cross_repo_prior = False
 
-        if n == 0 or pos < self.min_labeled_fixes or pos == n:
-            p0 = max(1e-4, min(1.0 - 1e-4, pos / max(1, n)))
-            self.base_score = round(math.log(p0 / (1.0 - p0)), 6)
+        has_prior = (
+            prior_model is not None
+            and not prior_model.is_cold_start()
+            and prior_model.feature_names == self.feature_names
+        )
+
+        if has_prior and prior_model is not None:
+            self.used_cross_repo_prior = True
+            self.base_score = prior_model.base_score
+            scale = prior_model.learning_rate / self.learning_rate if self.learning_rate > 0 else 1.0
+            for tree in prior_model.trees[:MAX_TREE_COUNT]:
+                self.trees.append({"nodes": _scale_tree_leaves(tree["nodes"], scale)})
+            if n == 0:
+                return self
+            margins = self.predict_margin(X)
+            # Include prior labeled fixes in sidecar metadata so downstream cold-start
+            # checks reflect the pooled cross-repo training support.
+            self.labeled_fix_commits = int(pos) + int(prior_model.labeled_fix_commits)
+            self.total_training_commits = n + int(prior_model.total_training_commits)
+        else:
+            if n == 0 or pos < self.min_labeled_fixes or pos == n:
+                if self.objective == "effort_normalized":
+                    loc_vals = self._resolve_diff_loc(X, diff_loc) if n > 0 else []
+                    targets = compute_effort_normalized_targets(y, loc_vals) if n > 0 else [0.0]
+                    self.base_score = round(sum(targets) / max(1, len(targets)), 6)
+                else:
+                    p0 = max(1e-4, min(1.0 - 1e-4, pos / max(1, n)))
+                    self.base_score = round(math.log(p0 / (1.0 - p0)), 6)
+                return self
+            if self.objective == "effort_normalized":
+                loc_vals = self._resolve_diff_loc(X, diff_loc)
+                targets = compute_effort_normalized_targets(y, loc_vals)
+                self.base_score = round(sum(targets) / n, 6)
+            else:
+                p0 = max(1e-4, min(1.0 - 1e-4, pos / n))
+                self.base_score = round(math.log(p0 / (1.0 - p0)), 6)
+            margins = [self.base_score] * n
+
+        # If target-repo fold has too few positives and we already have a cross-repo prior,
+        # keep the pure LORO prior without fitting noisy target-repo residual trees.
+        if has_prior and pos < self.min_labeled_fixes:
             return self
 
-        p0 = max(1e-4, min(1.0 - 1e-4, pos / n))
-        self.base_score = round(math.log(p0 / (1.0 - p0)), 6)
-        margins = [self.base_score] * n
-        all_indices = list(range(n))
+        effort_targets: list[float] = []
+        if self.objective == "effort_normalized":
+            loc_vals = self._resolve_diff_loc(X, diff_loc)
+            effort_targets = compute_effort_normalized_targets(y, loc_vals)
 
-        for _ in range(self.n_trees):
-            probs = [sigmoid(m) for m in margins]
-            grads = [probs[i] - y[i] for i in range(n)]
-            hess = [max(1e-6, probs[i] * (1.0 - probs[i])) for i in range(n)]
+        all_indices = list(range(n))
+        budget = max(0, min(self.n_trees, MAX_TREE_COUNT - len(self.trees)))
+        for _ in range(budget):
+            if self.objective == "effort_normalized":
+                grads = [margins[i] - effort_targets[i] for i in range(n)]
+                hess = [1.0] * n
+            else:
+                probs = [sigmoid(m) for m in margins]
+                grads = [probs[i] - y[i] for i in range(n)]
+                hess = [max(1e-6, probs[i] * (1.0 - probs[i])) for i in range(n)]
             nodes = _fit_regression_tree(
                 X=X,
                 grads=grads,
@@ -314,14 +393,17 @@ class ShallowGBDT:
                 idx = node["right"]
         return 0.0
 
-    def predict_proba(self, X: list[list[float]]) -> list[float]:
+    def predict_margin(self, X: list[list[float]]) -> list[float]:
         out: list[float] = []
         for row in X:
             margin = self.base_score
             for tree in self.trees:
                 margin += self.learning_rate * self._eval_tree(tree["nodes"], row)
-            out.append(sigmoid(margin))
+            out.append(margin)
         return out
+
+    def predict_proba(self, X: list[list[float]]) -> list[float]:
+        return [sigmoid(m) for m in self.predict_margin(X)]
 
     def to_sidecar_dict(self, model_id: str, repo_id: str, trained_at_commit: str | None = None) -> dict[str, Any]:
         """Export to `change-risk-model.v1.json` compatible with Rust `ChangeRiskModel`."""

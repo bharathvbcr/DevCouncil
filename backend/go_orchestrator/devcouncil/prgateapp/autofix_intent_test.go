@@ -8,11 +8,15 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 )
 
@@ -273,4 +277,144 @@ func TestForkPRMarksCrossRepositoryInIntent(t *testing.T) {
 	if !strings.Contains(summary, AutoFixIntentSchema) {
 		t.Fatalf("summary missing schema marker: %q", summary)
 	}
+}
+
+func TestHTTPRelayNotifierScrubsBeforeHMACSigningAndFailsClosed(t *testing.T) {
+	awsKey, ghpTok, antKey, _ := seededTestSecrets()
+
+	t.Run("scrubs_seeded_secrets_before_hmac_signing_and_preserves_shas", func(t *testing.T) {
+		var receivedRaw string
+		var receivedIntent AutoFixIntent
+		var sigValid bool
+		relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			raw, _ := io.ReadAll(r.Body)
+			receivedRaw = string(raw)
+			ts := r.Header.Get(HeaderAppTimestamp)
+			sig := r.Header.Get(HeaderAppSignature)
+			sigValid = VerifyAppServiceSignature(testAppSecret, r.Method, r.URL.Path, ts, raw, sig)
+			if err := json.Unmarshal(raw, &receivedIntent); err != nil {
+				t.Errorf("decode intent: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.WriteHeader(http.StatusAccepted)
+		}))
+		defer relaySrv.Close()
+
+		notifier := &HTTPRelayNotifier{
+			BaseURL:      relaySrv.URL,
+			ServiceToken: testAppSecret,
+			Scrubber:     &redact.Scrubber{},
+		}
+		intent := AutoFixIntent{
+			Schema:       AutoFixIntentSchema,
+			Owner:        "acme",
+			Repo:         "widget",
+			PullNumber:   42,
+			BaseSHA:      testBaseSHA,
+			HeadSHA:      testHeadSHA,
+			HeadRef:      "feat/" + antKey,
+			CheckRunName: CheckRunName,
+			Conclusion:   "failure",
+			Findings: []AutoFixFindingSummary{
+				{
+					Path:     "pkg/" + awsKey + "/auth.go",
+					Line:     12,
+					GapType:  "stub_or_placeholder",
+					Severity: "high",
+					Blocking: true,
+					Message:  "leaked token " + ghpTok,
+				},
+			},
+			GeneratedAt: "2026-12-18T00:00:00Z",
+		}
+		if err := notifier.NotifyAutoFixIntent(context.Background(), intent); err != nil {
+			t.Fatalf("NotifyAutoFixIntent error: %v", err)
+		}
+		if !sigValid {
+			t.Fatal("HMAC signature must be computed over the scrubbed payload")
+		}
+		for _, secret := range []string{awsKey, ghpTok, antKey} {
+			if strings.Contains(receivedRaw, secret) {
+				t.Fatalf("relay payload leaked secret %q: %s", secret, receivedRaw)
+			}
+		}
+		if receivedIntent.Schema != AutoFixIntentSchema || receivedIntent.BaseSHA != testBaseSHA || receivedIntent.HeadSHA != testHeadSHA {
+			t.Fatalf("allowlisted fields corrupted: %+v", receivedIntent)
+		}
+	})
+
+	t.Run("aborts_without_http_request_on_scrubber_error", func(t *testing.T) {
+		called := false
+		relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusAccepted)
+		}))
+		defer relaySrv.Close()
+
+		badScrubber := &redact.Scrubber{RequireBinary: true}
+		if runtime.GOOS != "windows" {
+			crashBin := filepath.Join(t.TempDir(), "dcredact-crash")
+			if err := os.WriteFile(crashBin, []byte("#!/bin/sh\necho boom >&2\nexit 1\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			badScrubber = &redact.Scrubber{Client: redact.New(crashBin), RequireBinary: true}
+		}
+
+		notifier := &HTTPRelayNotifier{
+			BaseURL:      relaySrv.URL,
+			ServiceToken: testAppSecret,
+			Scrubber:     badScrubber,
+		}
+		err := notifier.NotifyAutoFixIntent(context.Background(), AutoFixIntent{
+			Schema:  AutoFixIntentSchema,
+			BaseSHA: testBaseSHA,
+			HeadSHA: testHeadSHA,
+			HeadRef: "feat/" + ghpTok,
+		})
+		if err == nil {
+			t.Fatal("expected fail-closed error when scrubber fails")
+		}
+		if called {
+			t.Fatal("HTTPRelayNotifier must not send HTTP request when scrubber fails")
+		}
+	})
+
+	t.Run("new_server_wraps_notifier_with_server_scrubber", func(t *testing.T) {
+		called := false
+		relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusAccepted)
+		}))
+		defer relaySrv.Close()
+
+		// Pass HTTPRelayNotifier with nil Scrubber, but ServerConfig with failing Scrubber.
+		// NewServer must wrap Notifier with ScrubbingRelayNotifier using cfg.Scrubber.
+		srv := NewServer(ServerConfig{
+			WebhookSecret: testSecret,
+			GitHub:        &fakeGitHub{},
+			Runner:        &fakeRunner{report: passingReport()},
+			Scrubber:      &redact.Scrubber{RequireBinary: true},
+			Notifier: &HTTPRelayNotifier{
+				BaseURL:      relaySrv.URL,
+				ServiceToken: testAppSecret,
+			},
+		})
+		defer srv.Shutdown(context.Background())
+
+		if _, ok := srv.cfg.Notifier.(*ScrubbingRelayNotifier); !ok {
+			t.Fatalf("expected NewServer to wrap Notifier in *ScrubbingRelayNotifier, got %T", srv.cfg.Notifier)
+		}
+		if err := srv.cfg.Notifier.NotifyAutoFixIntent(context.Background(), AutoFixIntent{
+			Schema:  AutoFixIntentSchema,
+			BaseSHA: testBaseSHA,
+			HeadSHA: testHeadSHA,
+			HeadRef: "feat/" + awsKey,
+		}); err == nil {
+			t.Fatal("expected wrapped notifier to fail closed when server scrubber requires missing binary")
+		}
+		if called {
+			t.Fatal("relay server must not be called when wrapped scrubber fails")
+		}
+	})
 }

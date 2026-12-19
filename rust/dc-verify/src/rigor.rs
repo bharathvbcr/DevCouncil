@@ -859,11 +859,13 @@ fn substring_findings(file: &FileDiff, include_bodies: bool) -> Vec<Finding> {
     let mut findings = Vec::new();
     {
         for (index, (line_no, content)) in file.added_lines.iter().enumerate() {
-            let lowered = content.to_ascii_lowercase();
+            let code = code_without_allow_stub_comment(content);
+            let lowered = code.to_ascii_lowercase();
             let trimmed = lowered.trim();
-            if trimmed.contains(ALLOW_STUB_MARKER) {
-                // The declaration itself, not a stub. Its reason is recorded
-                // on the finding it covers.
+            if trimmed.is_empty() {
+                // Blank line or standalone allow-stub declaration comment.
+                // Its reason is recorded on the finding it covers by
+                // `apply_allow_stub`.
                 continue;
             }
 
@@ -1257,7 +1259,8 @@ fn c_family_statement(added: &[(u32, String)], index: usize) -> String {
         if offset > 0 && (depth <= 0 || *n != added[index].0 + offset as u32) {
             break;
         }
-        let lowered = line.to_ascii_lowercase();
+        let code = code_without_allow_stub_comment(line);
+        let lowered = code.to_ascii_lowercase();
         depth += paren_balance(&lowered);
         if offset > 0 {
             statement.push(' ');
@@ -1454,7 +1457,7 @@ fn apply_allow_stub(
             if !first && !is_annotation_line(trimmed, c_family) {
                 return None;
             }
-            if let Some(r) = allow_stub_reason(trimmed) {
+            if let Some(r) = declared_allow_stub(trimmed) {
                 return Some((n, r));
             }
             first = false;
@@ -1541,13 +1544,172 @@ fn apply_allow_stub(
 /// line where the marker is not in a comment — the constant that spells it, a
 /// test string quoting it.
 fn declared_allow_stub(line: &str) -> Option<String> {
-    let at = line.to_ascii_lowercase().find(ALLOW_STUB_MARKER)?;
-    let before = line[..at].trim_end();
-    ["//", "#", "/*", "*", "--", "<!--"]
-        .iter()
-        .any(|opener| before.ends_with(opener))
-        .then(|| allow_stub_reason(line.trim()))
-        .flatten()
+    find_allow_stub_comment(line).map(|(_, _, reason)| reason)
+}
+
+/// Returns `line` with any comment-prefixed `allow-stub` declaration removed,
+/// preserving executable code before (or after a closed block comment) it.
+///
+/// For a standalone `allow-stub` comment line, the returned slice is empty or
+/// whitespace-only. String literals are skipped so `//` or `#` inside quoted
+/// strings are never misparsed as comment openers.
+fn code_without_allow_stub_comment(line: &str) -> std::borrow::Cow<'_, str> {
+    let Some((opener_start, comment_end, _)) = find_allow_stub_comment(line) else {
+        return std::borrow::Cow::Borrowed(line);
+    };
+    let before = &line[..opener_start];
+    let after = &line[comment_end..];
+    if after.trim().is_empty() {
+        std::borrow::Cow::Borrowed(before)
+    } else if before.trim().is_empty() {
+        std::borrow::Cow::Borrowed(after)
+    } else {
+        std::borrow::Cow::Owned(format!("{before} {after}"))
+    }
+}
+
+/// Locates a comment-prefixed `allow-stub` declaration outside string literals.
+///
+/// Returns `(opener_start, comment_end, reason)` where `opener_start..comment_end`
+/// spans the comment carrying the declaration. Recognises `//`, `#`, `/*`, `--`,
+/// `<!--`, and a leading `*` on a block-comment continuation line.
+fn find_allow_stub_comment(line: &str) -> Option<(usize, usize, String)> {
+    let bytes = line.as_bytes();
+    let mut i = 0usize;
+    let mut seen_non_ws = false;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'"' => {
+                seen_non_ws = true;
+                i += 1;
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            b'\'' | b'`' => {
+                seen_non_ws = true;
+                if let Some(end) = find_closing_quote(bytes, i, bytes[i]) {
+                    i = end;
+                } else {
+                    i += 1;
+                }
+                continue;
+            }
+            _ => {}
+        }
+
+        if bytes[i..].starts_with(b"/*") {
+            let (body_end, comment_end) = match line[i + 2..].find("*/") {
+                Some(rel) => (i + 2 + rel, i + 2 + rel + 2),
+                None => (bytes.len(), bytes.len()),
+            };
+            if let Some(rest) = match_allow_stub_prefix(&line[i + 2..body_end]) {
+                return Some((i, comment_end, allow_stub_reason_from_rest(rest)));
+            }
+            i = comment_end;
+            seen_non_ws = true;
+            continue;
+        }
+        if bytes[i..].starts_with(b"<!--") {
+            let (body_end, comment_end) = match line[i + 4..].find("-->") {
+                Some(rel) => (i + 4 + rel, i + 4 + rel + 3),
+                None => (bytes.len(), bytes.len()),
+            };
+            if let Some(rest) = match_allow_stub_prefix(&line[i + 4..body_end]) {
+                return Some((i, comment_end, allow_stub_reason_from_rest(rest)));
+            }
+            i = comment_end;
+            seen_non_ws = true;
+            continue;
+        }
+        if bytes[i..].starts_with(b"//") {
+            if let Some(rest) = match_allow_stub_prefix(&line[i + 2..]) {
+                return Some((i, bytes.len(), allow_stub_reason_from_rest(rest)));
+            }
+            seen_non_ws = true;
+            i += 2;
+            continue;
+        }
+        if bytes[i] == b'#' {
+            if let Some(rest) = match_allow_stub_prefix(&line[i + 1..]) {
+                return Some((i, bytes.len(), allow_stub_reason_from_rest(rest)));
+            }
+            seen_non_ws = true;
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(b"--") {
+            if let Some(rest) = match_allow_stub_prefix(&line[i + 2..]) {
+                return Some((i, bytes.len(), allow_stub_reason_from_rest(rest)));
+            }
+            seen_non_ws = true;
+            i += 2;
+            continue;
+        }
+        if !seen_non_ws && bytes[i] == b'*' {
+            if let Some(rest) = match_allow_stub_prefix(&line[i + 1..]) {
+                return Some((i, bytes.len(), allow_stub_reason_from_rest(rest)));
+            }
+            seen_non_ws = true;
+            i += 1;
+            continue;
+        }
+
+        if !bytes[i].is_ascii_whitespace() {
+            seen_non_ws = true;
+        }
+        i += 1;
+    }
+    None
+}
+
+/// Finds the byte offset immediately after the matching unescaped `quote`
+/// starting from `open + 1`, or `None` if no closing quote exists on the line
+/// (for example, a Rust lifetime `'a`).
+fn find_closing_quote(bytes: &[u8], open: usize, quote: u8) -> Option<usize> {
+    let mut j = open + 1;
+    while j < bytes.len() {
+        if bytes[j] == b'\\' && j + 1 < bytes.len() {
+            j += 2;
+            continue;
+        }
+        if bytes[j] == quote {
+            return Some(j + 1);
+        }
+        j += 1;
+    }
+    None
+}
+
+/// If `s` (after leading whitespace) starts with `allow-stub` at a word
+/// boundary, returns the trailing slice after `allow-stub`.
+fn match_allow_stub_prefix(s: &str) -> Option<&str> {
+    let trimmed = s.trim_start();
+    if trimmed.len() < ALLOW_STUB_MARKER.len() || !trimmed.is_char_boundary(ALLOW_STUB_MARKER.len())
+    {
+        return None;
+    }
+    let (head, rest) = trimmed.split_at(ALLOW_STUB_MARKER.len());
+    if !head.eq_ignore_ascii_case(ALLOW_STUB_MARKER) {
+        return None;
+    }
+    if rest
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_alphanumeric() || c == '_')
+    {
+        return None;
+    }
+    Some(rest)
 }
 
 /// Where a finding's enclosing function is, for [`apply_allow_stub`].
@@ -1714,18 +1876,16 @@ fn is_annotation_line(trimmed: &str, c_family: bool) -> bool {
         || trimmed.starts_with('*')
         || trimmed.starts_with('@')
         || trimmed.starts_with("--")
+        || trimmed.starts_with("<!--")
 }
 
-/// The reason an allow-stub marker on this line gives, `Some("")` for a
-/// marker with none, or `None` when there is no marker.
-fn allow_stub_reason(line: &str) -> Option<String> {
-    let at = line.to_ascii_lowercase().find(ALLOW_STUB_MARKER)?;
-    let rest = &line[at + ALLOW_STUB_MARKER.len()..];
-    let reason = rest
-        .trim_start_matches([':', '(', ' ', '\t', '='])
+/// Extracts the trimmed reason from the slice immediately following
+/// `ALLOW_STUB_MARKER` inside a comment.
+fn allow_stub_reason_from_rest(rest: &str) -> String {
+    rest.trim_start_matches([':', '(', ' ', '\t', '='])
         .trim_end_matches(['*', '/', ')', '>', '-', ' ', '\t'])
-        .trim();
-    Some(reason.to_string())
+        .trim()
+        .to_string()
 }
 
 /// Reports whether a line looks like a comment or a string literal, which is
@@ -2104,5 +2264,193 @@ mod test_path_conformance {
             }
         }
         assert!(wrong.is_empty(), "{wrong:?}");
+    }
+}
+
+#[cfg(test)]
+mod same_line_allow_stub_tests {
+    use super::{GATE_STUB_ALLOWED, Severity, detect_stubs_with};
+    use crate::{ChangeStatus, FileDiff};
+
+    fn diff_of(path: &str, lines: &[(u32, &str)]) -> FileDiff {
+        FileDiff {
+            path: path.to_string(),
+            old_path: None,
+            status: ChangeStatus::Added,
+            added_lines: lines.iter().map(|(n, s)| (*n, (*s).to_string())).collect(),
+            removed_lines: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn kotlin_todo_with_allow_stub_string_is_blocking_stub() {
+        let cases = [
+            "fun work(): Unit = TODO(\"allow-stub\")",
+            "fun work(): Unit = TODO(\"allow-stub: fake reason\")",
+            "fun work(): Unit = TODO(\"// allow-stub: fake reason\")",
+        ];
+        for line in cases {
+            let findings = detect_stubs_with(&[diff_of("src/Worker.kt", &[(1, line)])], &|_| None);
+            assert_eq!(
+                findings.len(),
+                1,
+                "expected 1 blocking finding for {line:?}, got {findings:?}"
+            );
+            assert_eq!(findings[0].gate, "stub_detection", "{line:?}: {findings:?}");
+            assert_eq!(
+                findings[0].severity,
+                Severity::Blocking,
+                "{line:?}: {findings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn ruby_same_line_placeholder_with_allow_stub_is_not_skipped() {
+        // Unreasoned trailing comment, non-prefix comment, and string literal must all block.
+        for line in [
+            "def work; raise NotImplementedError; end # allow-stub",
+            "def work; raise NotImplementedError; end # note: allow-stub",
+            "def work; raise NotImplementedError, 'allow-stub'; end",
+            "def work; raise NotImplementedError, '# allow-stub: fake'; end",
+        ] {
+            let findings = detect_stubs_with(&[diff_of("lib/worker.rb", &[(1, line)])], &|_| None);
+            assert_eq!(
+                findings.len(),
+                1,
+                "expected 1 blocking finding for {line:?}, got {findings:?}"
+            );
+            assert_eq!(findings[0].gate, "stub_detection", "{line:?}: {findings:?}");
+            assert_eq!(
+                findings[0].severity,
+                Severity::Blocking,
+                "{line:?}: {findings:?}"
+            );
+        }
+
+        // Valid trailing comment with a non-empty reason converts to stub_allowed.
+        let allowed = detect_stubs_with(
+            &[diff_of(
+                "lib/worker.rb",
+                &[(
+                    1,
+                    "def work; raise NotImplementedError; end # allow-stub: waiting on v2 API",
+                )],
+            )],
+            &|_| None,
+        );
+        assert_eq!(allowed.len(), 1, "{allowed:?}");
+        assert_eq!(allowed[0].gate, GATE_STUB_ALLOWED);
+        assert_eq!(allowed[0].severity, Severity::Advisory);
+        assert!(
+            allowed[0].message.contains("waiting on v2 API"),
+            "{}",
+            allowed[0].message
+        );
+    }
+
+    #[test]
+    fn php_same_line_placeholder_with_allow_stub_is_not_skipped() {
+        // Unreasoned trailing comment, non-prefix comment, and string literal must all block.
+        for line in [
+            "function work() { throw new \\RuntimeException('not implemented'); } // allow-stub",
+            "function work() { throw new \\RuntimeException('not implemented'); } // note: allow-stub",
+            "function work() { throw new \\RuntimeException('not implemented allow-stub'); }",
+            "function work() { throw new \\RuntimeException('not implemented // allow-stub: fake'); }",
+        ] {
+            let findings = detect_stubs_with(&[diff_of("src/Worker.php", &[(1, line)])], &|_| None);
+            assert_eq!(
+                findings.len(),
+                1,
+                "expected 1 blocking finding for {line:?}, got {findings:?}"
+            );
+            assert_eq!(findings[0].gate, "stub_detection", "{line:?}: {findings:?}");
+            assert_eq!(
+                findings[0].severity,
+                Severity::Blocking,
+                "{line:?}: {findings:?}"
+            );
+        }
+
+        // Valid trailing comment with a non-empty reason converts to stub_allowed.
+        for line in [
+            "function work() { throw new \\RuntimeException('not implemented'); } // allow-stub: tracked in TASK-12",
+            "function work() { throw new \\RuntimeException('not implemented'); } /* allow-stub: tracked in TASK-12 */",
+        ] {
+            let allowed = detect_stubs_with(&[diff_of("src/Worker.php", &[(1, line)])], &|_| None);
+            assert_eq!(allowed.len(), 1, "{line:?}: {allowed:?}");
+            assert_eq!(allowed[0].gate, GATE_STUB_ALLOWED, "{line:?}: {allowed:?}");
+            assert_eq!(
+                allowed[0].severity,
+                Severity::Advisory,
+                "{line:?}: {allowed:?}"
+            );
+            assert!(
+                allowed[0].message.contains("tracked in TASK-12"),
+                "{}",
+                allowed[0].message
+            );
+        }
+    }
+
+    #[test]
+    fn quoted_comment_openers_do_not_split_code_before_real_trailing_allow_stub() {
+        let findings = detect_stubs_with(
+            &[diff_of(
+                "src/Worker.kt",
+                &[(
+                    1,
+                    "fun work(): Unit { val u = \"https://example.com/#frag\"; TODO(\"later\") } // allow-stub: waiting on endpoint",
+                )],
+            )],
+            &|_| None,
+        );
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].gate, GATE_STUB_ALLOWED);
+        assert_eq!(findings[0].severity, Severity::Advisory);
+        assert!(
+            findings[0].message.contains("waiting on endpoint"),
+            "{}",
+            findings[0].message
+        );
+
+        let string_only = detect_stubs_with(
+            &[diff_of(
+                "src/Worker.kt",
+                &[(
+                    1,
+                    "fun work(): Unit { val s = \"// allow-stub: fake\"; TODO(\"later\") }",
+                )],
+            )],
+            &|_| None,
+        );
+        assert_eq!(string_only.len(), 1, "{string_only:?}");
+        assert_eq!(string_only[0].gate, "stub_detection");
+        assert_eq!(string_only[0].severity, Severity::Blocking);
+    }
+
+    #[test]
+    fn standalone_allow_stub_comment_above_stub_function_still_works() {
+        let findings = detect_stubs_with(
+            &[diff_of(
+                "src/Worker.php",
+                &[
+                    (1, "// allow-stub: deferred to next sprint"),
+                    (2, "function work() {"),
+                    (3, "    throw new \\RuntimeException('not implemented');"),
+                    (4, "}"),
+                ],
+            )],
+            &|_| None,
+        );
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].gate, GATE_STUB_ALLOWED);
+        assert_eq!(findings[0].severity, Severity::Advisory);
+        assert_eq!(findings[0].line, 3);
+        assert!(
+            findings[0].message.contains("deferred to next sprint"),
+            "{}",
+            findings[0].message
+        );
     }
 }

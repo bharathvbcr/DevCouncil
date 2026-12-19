@@ -23,8 +23,11 @@ from typing import Any
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from extract_dataset import (
     COMMIT_CAP,
+    apply_graph_snapshot_to_rows,
+    build_devmap_csr_snapshot_metrics,
     extract_repo_dataset,
     label_for_split,
+    resolve_devmap_binary,
     validate_non_owner_repo,
 )
 from metrics import (
@@ -48,6 +51,8 @@ from model import (
 DEFAULT_BOOTSTRAP_RESAMPLES = 2_000
 DEFAULT_BOOTSTRAP_SEED = 20261217
 DEFAULT_SPLIT_FRACTIONS = (0.40, 0.50, 0.60, 0.70, 0.80)
+OVERFITTING_GAP_CEILING = 0.05
+REQUIRED_BASELINES = ("diff_size", "merge_queue_heuristic", "linear_ablation")
 
 
 def build_temporal_splits(
@@ -75,14 +80,98 @@ def build_temporal_splits(
     return splits
 
 
+def materialize_fold_aligned_splits(
+    dataset: dict[str, Any],
+    repo_path: Path | None = None,
+    extensions: tuple[str, ...] = (),
+    devmap_bin: Path | str | None = None,
+    use_fold_snapshots: bool = True,
+) -> list[dict[str, Any]]:
+    """Build temporal splits with optional fold-aligned DevMap CSR graph snapshots."""
+    splits = build_temporal_splits(dataset["commits"])
+    materialized: list[dict[str, Any]] = []
+    for fold_idx, (train_rows, test_rows, split_ts) in enumerate(splits):
+        snapshot_sha = train_rows[-1]["sha"]
+        graph_source = "pinned_head_static"
+        if use_fold_snapshots and repo_path is not None:
+            graph_metrics, graph_source = build_devmap_csr_snapshot_metrics(
+                repo_path=repo_path,
+                snapshot_sha=snapshot_sha,
+                extensions=extensions,
+                devmap_bin=devmap_bin,
+            )
+            train_fold = apply_graph_snapshot_to_rows(train_rows, graph_metrics)
+            test_fold = apply_graph_snapshot_to_rows(test_rows, graph_metrics)
+        else:
+            train_fold = train_rows
+            test_fold = test_rows
+        materialized.append(
+            {
+                "fold": fold_idx,
+                "snapshot_sha": snapshot_sha,
+                "graph_source": graph_source,
+                "split_ts": split_ts,
+                "train_rows": train_fold,
+                "test_rows": test_fold,
+            }
+        )
+    return materialized
+
+
+def fit_cross_repo_prior(
+    donor_folds: list[dict[str, Any]],
+    objective: str = "effort_normalized",
+    max_depth: int = 1,
+    n_trees: int = 16,
+    learning_rate: float = 0.05,
+    min_leaf: int = 20,
+    reg_lambda: float = 25.0,
+    min_gain: float = 1e-4,
+    min_labeled_fixes: int = DEFAULT_MIN_LABELED_FIXES,
+) -> ShallowGBDT | None:
+    """Train a leave-one-repo-out cross-repo prior from donor repositories' masked training folds."""
+    X_pool: list[list[float]] = []
+    y_pool: list[int] = []
+    loc_pool: list[float] = []
+    for fold in donor_folds:
+        train_rows = fold["train_rows"]
+        split_ts = fold["split_ts"]
+        X_pool.extend(extract_matrix(train_rows, CANONICAL_FEATURES))
+        y_pool.extend(label_for_split(r, split_ts, is_train=True) for r in train_rows)
+        loc_pool.extend(max(1.0, float(r["features"]["diff_loc"])) for r in train_rows)
+    if not X_pool or sum(y_pool) < min_labeled_fixes:
+        return None
+    prior = ShallowGBDT(
+        n_trees=n_trees,
+        max_depth=max_depth,
+        learning_rate=learning_rate,
+        min_leaf=min_leaf,
+        reg_lambda=reg_lambda,
+        min_gain=min_gain,
+        min_labeled_fixes=min_labeled_fixes,
+        objective=objective,
+    ).fit(X_pool, y_pool, CANONICAL_FEATURES, diff_loc=loc_pool)
+    return None if prior.is_cold_start() else prior
+
+
 def evaluate_repo_dataset(
     dataset: dict[str, Any],
     n_resamples: int = DEFAULT_BOOTSTRAP_RESAMPLES,
     seed: int = DEFAULT_BOOTSTRAP_SEED,
     min_labeled_fixes: int = DEFAULT_MIN_LABELED_FIXES,
+    fold_splits: list[dict[str, Any]] | None = None,
+    donor_folds_by_idx: dict[int, list[dict[str, Any]]] | None = None,
+    objective: str = "effort_normalized",
+    max_depth: int = 1,
+    prior_trees: int = 16,
+    residual_trees: int = 8,
+    learning_rate: float = 0.05,
+    min_leaf: int = 20,
+    reg_lambda: float = 25.0,
+    min_gain: float = 1e-4,
 ) -> dict[str, Any]:
-    commits = dataset["commits"]
-    splits = build_temporal_splits(commits)
+    if fold_splits is None:
+        fold_splits = materialize_fold_aligned_splits(dataset, use_fold_snapshots=False)
 
     pooled_y: list[int] = []
     pooled_loc: list[float] = []
@@ -99,32 +188,60 @@ def evaluate_repo_dataset(
     fit_times_ms: list[float] = []
     cold_start_folds = 0
     latest_sidecar: dict[str, Any] | None = None
+    graph_sources: set[str] = set()
 
-    for fold_idx, (train_rows, test_rows, split_ts) in enumerate(splits):
+    for fold_info in fold_splits:
+        fold_idx = fold_info["fold"]
+        train_rows = fold_info["train_rows"]
+        test_rows = fold_info["test_rows"]
+        split_ts = fold_info["split_ts"]
+        graph_sources.add(fold_info["graph_source"])
+
         # Strictly mask training labels so future fixes after `split_ts` never leak.
         y_train = [label_for_split(r, split_ts, is_train=True) for r in train_rows]
         y_test = [label_for_split(r, split_ts, is_train=False) for r in test_rows]
         X_train = extract_matrix(train_rows, CANONICAL_FEATURES)
         X_test = extract_matrix(test_rows, CANONICAL_FEATURES)
+        train_loc = [max(1.0, float(r["features"]["diff_loc"])) for r in train_rows]
         test_loc = [max(1.0, float(r["features"]["diff_loc"])) for r in test_rows]
 
         t0 = time.perf_counter()
+        prior_model: ShallowGBDT | None = None
+        if donor_folds_by_idx and fold_idx in donor_folds_by_idx:
+            prior_model = fit_cross_repo_prior(
+                donor_folds=donor_folds_by_idx[fold_idx],
+                objective=objective,
+                max_depth=max_depth,
+                n_trees=prior_trees,
+                learning_rate=learning_rate,
+                min_leaf=min_leaf,
+                reg_lambda=reg_lambda,
+                min_gain=min_gain,
+                min_labeled_fixes=min_labeled_fixes,
+            )
+
         gbdt = ShallowGBDT(
-            n_trees=32,
-            max_depth=3,
-            learning_rate=0.08,
-            min_leaf=8,
-            reg_lambda=5.0,
-            min_gain=0.05,
+            n_trees=residual_trees if prior_model is not None else max(prior_trees, residual_trees),
+            max_depth=max_depth,
+            learning_rate=learning_rate,
+            min_leaf=min_leaf,
+            reg_lambda=reg_lambda,
+            min_gain=min_gain,
             min_labeled_fixes=min_labeled_fixes,
-        ).fit(X_train, y_train, CANONICAL_FEATURES)
+            objective=objective,
+        ).fit(
+            X_train,
+            y_train,
+            CANONICAL_FEATURES,
+            diff_loc=train_loc,
+            prior_model=prior_model,
+        )
         fit_ms = (time.perf_counter() - t0) * 1000.0
         fit_times_ms.append(fit_ms)
 
         is_cold = gbdt.is_cold_start()
         if is_cold:
             cold_start_folds += 1
-            # Cold-start safe fallback: mirror heuristic/diff-size ranking.
             gbdt_test_scores = score_merge_queue_heuristic(test_rows)
             gbdt_train_scores = score_merge_queue_heuristic(train_rows)
         else:
@@ -146,6 +263,9 @@ def evaluate_repo_dataset(
         fold_reports.append(
             {
                 "fold": fold_idx,
+                "snapshot_sha": fold_info["snapshot_sha"],
+                "graph_source": fold_info["graph_source"],
+                "used_cross_repo_prior": gbdt.used_cross_repo_prior,
                 "train_commits": len(train_rows),
                 "train_labeled_fixes": sum(y_train),
                 "test_commits": len(test_rows),
@@ -172,7 +292,7 @@ def evaluate_repo_dataset(
         pooled_scores["graph_intel_hotspot"].extend(gi_scores)
 
         latest_sidecar = gbdt.to_sidecar_dict(
-            model_id=f"{dataset['repo_name']}-fold-{fold_idx}",
+            model_id=f"{dataset['repo_name']}-trial2-fold-{fold_idx}",
             repo_id=dataset["repo_slug"],
             trained_at_commit=train_rows[-1]["sha"],
         )
@@ -214,6 +334,7 @@ def evaluate_repo_dataset(
         "repo_name": dataset["repo_name"],
         "repo_slug": dataset["repo_slug"],
         "pinned_commit": dataset["pinned_commit"],
+        "graph_sources": sorted(graph_sources),
         "total_commits": dataset["total_commits"],
         "labeled_defective_commits": dataset["labeled_defective_commits"],
         "defect_rate": round(dataset["labeled_defective_commits"] / max(1, dataset["total_commits"]), 4),
@@ -241,30 +362,60 @@ def evaluate_repo_dataset(
     }
 
 
+def compute_binary_verdict(
+    repo_reports: list[dict[str, Any]],
+    pooled_bootstrap: dict[str, dict[str, dict[str, Any]]],
+) -> dict[str, Any]:
+    """Enforce binary Trial 2 graduation-or-drop gate."""
+    failed_gates: list[str] = []
+    for baseline in REQUIRED_BASELINES:
+        comp = pooled_bootstrap.get(f"gbdt_vs_{baseline}", {})
+        if not comp.get("pr_auc", {}).get("clears_zero", False):
+            failed_gates.append(f"pooled_pr_auc_vs_{baseline}")
+        if not comp.get("recall_20pct_loc", {}).get("clears_zero", False):
+            failed_gates.append(f"pooled_recall_20pct_loc_vs_{baseline}")
+    for rep in repo_reports:
+        gap = rep["overfitting_diagnostics"]["train_minus_test_gap"]
+        if gap >= OVERFITTING_GAP_CEILING:
+            failed_gates.append(f"overfitting_gap_{rep['repo_name']}({gap:+.4f}>={OVERFITTING_GAP_CEILING})")
+    return {
+        "decision": "adopt" if not failed_gates else "drop",
+        "passed": len(failed_gates) == 0,
+        "failed_gates": failed_gates,
+    }
+
+
 def main() -> int:
-    parser = argparse.ArgumentParser(description="Offline per-repo change-risk benchmark runner")
+    parser = argparse.ArgumentParser(description="Offline change-risk benchmark runner (Trial 2)")
     parser.add_argument("--corpus", required=True, type=Path, help="Path to corpus.json")
     parser.add_argument("--repos-dir", required=True, type=Path, help="Directory containing cloned repos")
     parser.add_argument("--out", required=True, type=Path, help="Output directory for results & sidecars")
+    parser.add_argument("--devmap-bin", type=Path, default=None, help="Path to compiled devmap binary")
     parser.add_argument("--commit-cap", type=int, default=COMMIT_CAP, help="Max commits per repo (<= 2000)")
     parser.add_argument("--resamples", type=int, default=DEFAULT_BOOTSTRAP_RESAMPLES)
     parser.add_argument("--seed", type=int, default=DEFAULT_BOOTSTRAP_SEED)
+    parser.add_argument(
+        "--objective",
+        choices=("effort_normalized", "binary_logloss"),
+        default="effort_normalized",
+    )
+    parser.add_argument("--max-depth", type=int, default=1, choices=(1, 2, 3))
+    parser.add_argument("--prior-trees", type=int, default=16)
+    parser.add_argument("--residual-trees", type=int, default=8)
+    parser.add_argument("--learning-rate", type=float, default=0.05)
+    parser.add_argument("--min-leaf", type=int, default=20)
+    parser.add_argument("--reg-lambda", type=float, default=25.0)
+    parser.add_argument("--min-gain", type=float, default=1e-4)
+    parser.add_argument("--no-cross-repo-prior", action="store_true")
+    parser.add_argument("--no-fold-snapshots", action="store_true")
     args = parser.parse_args()
 
     corpus = json.loads(args.corpus.read_text(encoding="utf-8"))
     args.out.mkdir(parents=True, exist_ok=True)
+    devmap_bin = resolve_devmap_binary(args.devmap_bin)
 
-    repo_reports: list[dict[str, Any]] = []
-    all_y: list[int] = []
-    all_loc: list[float] = []
-    all_scores: dict[str, list[float]] = {
-        "gbdt": [],
-        "linear_ablation": [],
-        "diff_size": [],
-        "merge_queue_heuristic": [],
-        "graph_intel_hotspot": [],
-    }
-
+    # Pass 1: Extract datasets and materialize fold-aligned DevMap CSR graph snapshots.
+    extracted: list[dict[str, Any]] = []
     for spec in corpus["repositories"]:
         repo_name = spec["name"]
         repo_slug = spec["repo"]
@@ -286,14 +437,70 @@ def main() -> int:
             commit_cap=min(args.commit_cap, COMMIT_CAP),
             checkout_pinned=True,
         )
+        fold_splits = materialize_fold_aligned_splits(
+            dataset=dataset,
+            repo_path=repo_dir,
+            extensions=extensions,
+            devmap_bin=devmap_bin,
+            use_fold_snapshots=not args.no_fold_snapshots,
+        )
         extract_s = time.perf_counter() - t_ext
+        extracted.append(
+            {
+                "repo_name": repo_name,
+                "repo_slug": repo_slug,
+                "dataset": dataset,
+                "fold_splits": fold_splits,
+                "extract_s": extract_s,
+            }
+        )
+
+    # Pass 2: Evaluate each repository with leave-one-repo-out cross-repo prior + shrink-to-prior.
+    repo_reports: list[dict[str, Any]] = []
+    all_y: list[int] = []
+    all_loc: list[float] = []
+    all_scores: dict[str, list[float]] = {
+        "gbdt": [],
+        "linear_ablation": [],
+        "diff_size": [],
+        "merge_queue_heuristic": [],
+        "graph_intel_hotspot": [],
+    }
+
+    for item in extracted:
+        repo_name = item["repo_name"]
+        repo_slug = item["repo_slug"]
+        donor_folds_by_idx: dict[int, list[dict[str, Any]]] | None = None
+        if not args.no_cross_repo_prior and len(extracted) > 1:
+            donor_folds_by_idx = {}
+            for fold_info in item["fold_splits"]:
+                fidx = fold_info["fold"]
+                donors: list[dict[str, Any]] = []
+                for other in extracted:
+                    if other["repo_name"] == repo_name:
+                        continue
+                    for other_fold in other["fold_splits"]:
+                        if other_fold["fold"] == fidx:
+                            donors.append(other_fold)
+                            break
+                donor_folds_by_idx[fidx] = donors
 
         eval_report = evaluate_repo_dataset(
-            dataset=dataset,
+            dataset=item["dataset"],
             n_resamples=args.resamples,
             seed=args.seed,
+            fold_splits=item["fold_splits"],
+            donor_folds_by_idx=donor_folds_by_idx,
+            objective=args.objective,
+            max_depth=args.max_depth,
+            prior_trees=args.prior_trees,
+            residual_trees=args.residual_trees,
+            learning_rate=args.learning_rate,
+            min_leaf=args.min_leaf,
+            reg_lambda=args.reg_lambda,
+            min_gain=args.min_gain,
         )
-        eval_report["extract_wall_s"] = round(extract_s, 2)
+        eval_report["extract_wall_s"] = round(item["extract_s"], 2)
 
         raw = eval_report.pop("_pooled_raw")
         sidecar = eval_report.pop("_latest_sidecar")
@@ -311,8 +518,11 @@ def main() -> int:
         print(
             f"[{repo_slug}] commits={eval_report['total_commits']} "
             f"defective={eval_report['labeled_defective_commits']} "
-            f"extract={extract_s:.1f}s fit_mean={eval_report['mean_fit_wall_ms']:.1f}ms "
+            f"graph={','.join(eval_report['graph_sources'])} "
+            f"extract={item['extract_s']:.1f}s fit_mean={eval_report['mean_fit_wall_ms']:.1f}ms "
+            f"gap={eval_report['overfitting_diagnostics']['train_minus_test_gap']:+.4f} "
             f"GBDT PR-AUC={eval_report['arms']['gbdt']['pr_auc']:.4f} "
+            f"(R@20={eval_report['arms']['gbdt']['recall_20pct_loc']:.4f}) "
             f"vs diff={eval_report['arms']['diff_size']['pr_auc']:.4f} "
             f"vs mq={eval_report['arms']['merge_queue_heuristic']['pr_auc']:.4f}"
         )
@@ -347,12 +557,27 @@ def main() -> int:
             ),
         }
 
+    verdict = compute_binary_verdict(repo_reports, pooled_bootstrap)
+
     summary = {
-        "schema_version": 1,
+        "schema_version": 2,
         "corpus": str(args.corpus),
         "commit_cap": min(args.commit_cap, COMMIT_CAP),
         "bootstrap_resamples": args.resamples,
         "bootstrap_seed": args.seed,
+        "config": {
+            "objective": args.objective,
+            "max_depth": args.max_depth,
+            "prior_trees": args.prior_trees,
+            "residual_trees": args.residual_trees,
+            "learning_rate": args.learning_rate,
+            "min_leaf": args.min_leaf,
+            "reg_lambda": args.reg_lambda,
+            "min_gain": args.min_gain,
+            "cross_repo_prior": not args.no_cross_repo_prior,
+            "fold_snapshots": not args.no_fold_snapshots,
+            "devmap_bin": str(devmap_bin) if devmap_bin else None,
+        },
         "repositories": repo_reports,
         "pooled": {
             "total_test_instances": len(all_y),
@@ -360,10 +585,12 @@ def main() -> int:
             "arms": pooled_arms,
             "paired_bootstrap": pooled_bootstrap,
         },
+        "verdict": verdict,
     }
 
     summary_path = args.out / "summary.json"
     summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+    print(f"VERDICT: {verdict['decision'].upper()} (failed_gates={verdict['failed_gates']})")
     print(f"Wrote benchmark summary to {summary_path}")
     return 0
 
