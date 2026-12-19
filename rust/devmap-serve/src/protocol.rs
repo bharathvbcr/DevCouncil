@@ -3026,13 +3026,12 @@ pub(crate) fn dispatch_with_stacked(
                 crate::rebuild_required_reason(degraded_reason.as_deref(), schema_outdated);
             let rebuild_required = rebuild_reason.is_some();
             let query_ready = status.latest_generation.is_some() && !search_index_damaged;
-            let reader_ready = !schema_outdated;
             let source_freshness = devmap_query::contract::status_source_freshness(
                 status.source_freshness,
                 status.latest_generation,
                 degraded_reason.clone(),
             );
-            let mut payload = json!({
+            Ok(json!({
                 "generation_id": status.latest_generation,
                 "pending_count": status.pending_count,
                 "node_count": status.node_count,
@@ -3042,8 +3041,6 @@ pub(crate) fn dispatch_with_stacked(
                 // a daemon that reported `index_is_fresh` alone reported an
                 // empty queue as a current index. See `UnappliedEdits`.
                 "is_fresh": daemon_index_is_fresh(&status, unapplied),
-                "schema_relation": "current",
-                "reader_ready": reader_ready,
                 "query_ready": query_ready,
                 "rebuild_required": rebuild_required,
                 "rebuild_reason": rebuild_reason,
@@ -3096,11 +3093,7 @@ pub(crate) fn dispatch_with_stacked(
                         .as_ref(),
                     status.latest_generation,
                 ),
-            });
-            if let (Some(obj), Some(path)) = (payload.as_object_mut(), store.path()) {
-                obj.insert("db_path".into(), json!(path.to_string_lossy()));
-            }
-            Ok(payload)
+            }))
         }
         IpcCommand::Search {
             query,

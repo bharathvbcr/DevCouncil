@@ -31,47 +31,6 @@ func isCLIStatusOnly(ctx context.Context) bool {
 	return v
 }
 
-type warmStatusPreferredKey struct{}
-
-func withWarmStatus(ctx context.Context) context.Context {
-	return context.WithValue(ctx, warmStatusPreferredKey{}, true)
-}
-
-func isWarmStatusPreferred(ctx context.Context) bool {
-	v, _ := ctx.Value(warmStatusPreferredKey{}).(bool)
-	return v
-}
-
-func (c *Client) hasLiveWarmSession() bool {
-	if c == nil {
-		return false
-	}
-	if c.warmShared && c.probeParent != nil {
-		return c.probeParent.hasLiveWarmSession()
-	}
-	c.warmMu.Lock()
-	defer c.warmMu.Unlock()
-	return c.warm != nil && c.warm.isAlive()
-}
-
-// WarmEnabled reports whether warm MCP mode is enabled (and not disabled due
-// to an unsupported binary or cancelled owner) on this client or its shared
-// warm parent.
-func (c *Client) WarmEnabled() bool {
-	if c == nil {
-		return false
-	}
-	if c.warmShared && c.probeParent != nil {
-		return c.probeParent.WarmEnabled()
-	}
-	c.warmMu.Lock()
-	defer c.warmMu.Unlock()
-	if !c.warmEnabled || c.warmDisabled {
-		return false
-	}
-	return c.ownerCtx == nil || c.ownerCtx.Err() == nil
-}
-
 var (
 	errWarmUnsupported     = errors.New("devmap binary does not speak MCP over stdio")
 	errWarmToolUnsupported = errors.New("warm MCP server does not support requested tool or parameters")
@@ -760,16 +719,8 @@ func (c *Client) dropWarmSession(target *mcpSession) {
 	}
 }
 
-func (c *Client) mapWarmToolArgs(ctx context.Context, stdin []byte, args []string) (string, map[string]any, bool) {
+func (c *Client) mapWarmToolArgs(_ context.Context, stdin []byte, args []string) (string, map[string]any, bool) {
 	switch args[0] {
-	case "status":
-		if len(args) != 1 || isCLIStatusOnly(ctx) || (!c.hasLiveWarmSession() && !isWarmStatusPreferred(ctx)) {
-			return "", nil, false
-		}
-		return "devmap_status", map[string]any{
-			"repo_path": c.Root,
-		}, true
-
 	case "search":
 		// Expected CLI shape: ["search", "--budget", "<N>", "--", "<query>"]
 		if len(args) != 5 || args[1] != "--budget" || args[3] != "--" {
@@ -1402,53 +1353,11 @@ func (c *Client) mapWarmToolArgs(ctx context.Context, stdin []byte, args []strin
 		return "devmap_shape_check", toolArgs, true
 
 	case "access":
-		// Expected CLI shapes:
-		//   ["access", "--", "<t1>", ("<t2>", ...)?]
-		//   ["access", ("--depth", "<D>")?, ("--budget", "<N>")?, ("--limit", "<L>")?, "--", "<t1>", ...]
-		toolArgs := map[string]any{
-			"repo_path": c.Root,
-		}
-		idx := 1
-		for idx < len(args) && args[idx] != "--" {
-			switch args[idx] {
-			case "--depth":
-				if idx+1 >= len(args) {
-					return "", nil, false
-				}
-				depth, err := strconv.Atoi(args[idx+1])
-				if err != nil || depth < 1 || depth > mcpMaxTraversalDepth {
-					return "", nil, false
-				}
-				toolArgs["depth"] = depth
-				idx += 2
-			case "--budget":
-				if idx+1 >= len(args) {
-					return "", nil, false
-				}
-				budget, err := strconv.Atoi(args[idx+1])
-				if err != nil || budget < 1 || budget > mcpMaxBudget {
-					return "", nil, false
-				}
-				toolArgs["budget"] = budget
-				idx += 2
-			case "--limit":
-				if idx+1 >= len(args) {
-					return "", nil, false
-				}
-				limit, err := strconv.Atoi(args[idx+1])
-				if err != nil || limit < 1 || limit > maxCypherLimit {
-					return "", nil, false
-				}
-				toolArgs["limit"] = limit
-				idx += 2
-			default:
-				return "", nil, false
-			}
-		}
-		if idx >= len(args) || args[idx] != "--" {
+		// Expected CLI shape: ["access", "--", "<t1>", ("<t2>", ...)?]
+		if len(args) < 3 || args[1] != "--" {
 			return "", nil, false
 		}
-		targets := args[idx+1:]
+		targets := args[2:]
 		if len(targets) < 1 || len(targets) > mcpMaxAccessTargets {
 			return "", nil, false
 		}
@@ -1457,148 +1366,15 @@ func (c *Client) mapWarmToolArgs(ctx context.Context, stdin []byte, args []strin
 				return "", nil, false
 			}
 		}
+		toolArgs := map[string]any{
+			"repo_path": c.Root,
+		}
 		if len(targets) == 1 {
 			toolArgs["target"] = targets[0]
 		} else {
 			toolArgs["targets"] = targets
 		}
 		return "devmap_access", toolArgs, true
-
-	case "writers":
-		// Expected CLI shape:
-		//   ["writers", ("--depth", "<D>")?, ("--budget", "<N>")?, ("--limit", "<L>")?, "--", "<target>"]
-		toolArgs := map[string]any{
-			"repo_path": c.Root,
-		}
-		idx := 1
-		for idx < len(args) && args[idx] != "--" {
-			switch args[idx] {
-			case "--depth":
-				if idx+1 >= len(args) {
-					return "", nil, false
-				}
-				depth, err := strconv.Atoi(args[idx+1])
-				if err != nil || depth < 1 || depth > mcpMaxTraversalDepth {
-					return "", nil, false
-				}
-				toolArgs["depth"] = depth
-				idx += 2
-			case "--budget":
-				if idx+1 >= len(args) {
-					return "", nil, false
-				}
-				budget, err := strconv.Atoi(args[idx+1])
-				if err != nil || budget < 1 || budget > mcpMaxBudget {
-					return "", nil, false
-				}
-				toolArgs["budget"] = budget
-				idx += 2
-			case "--limit":
-				if idx+1 >= len(args) {
-					return "", nil, false
-				}
-				limit, err := strconv.Atoi(args[idx+1])
-				if err != nil || limit < 1 || limit > maxCypherLimit {
-					return "", nil, false
-				}
-				toolArgs["limit"] = limit
-				idx += 2
-			default:
-				return "", nil, false
-			}
-		}
-		if idx+2 != len(args) || args[idx] != "--" {
-			return "", nil, false
-		}
-		target := args[idx+1]
-		if target == "" || strings.HasPrefix(target, "-") || strings.ContainsAny(target, "\x00\r\n") || len(target) > mcpMaxTargetBytes {
-			return "", nil, false
-		}
-		toolArgs["target"] = target
-		return "devmap_writers", toolArgs, true
-
-	case "clones":
-		// Expected CLI shape: ["clones", ("--budget", "<N>")?, ("--path", "<file>")?]
-		toolArgs := map[string]any{
-			"repo_path": c.Root,
-		}
-		for i := 1; i < len(args); i++ {
-			switch args[i] {
-			case "--budget":
-				if i+1 >= len(args) {
-					return "", nil, false
-				}
-				i++
-				budget, err := strconv.Atoi(args[i])
-				if err != nil || budget < 1 || budget > mcpMaxBudget {
-					return "", nil, false
-				}
-				toolArgs["budget"] = budget
-			case "--path":
-				if i+1 >= len(args) {
-					return "", nil, false
-				}
-				i++
-				p := args[i]
-				if p == "" || strings.HasPrefix(p, "-") || strings.ContainsAny(p, "\x00\r\n") || len(p) > mcpMaxTargetBytes {
-					return "", nil, false
-				}
-				toolArgs["path"] = p
-			default:
-				return "", nil, false
-			}
-		}
-		return "devmap_clones", toolArgs, true
-
-	case "repo-map":
-		// Expected CLI shape: ["repo-map", ("--budget", "<N>")?, ("--focus-path", "<p>")*, ("--min-confidence", "<F>")?]
-		toolArgs := map[string]any{
-			"repo_path": c.Root,
-		}
-		var focusPaths []string
-		for i := 1; i < len(args); i++ {
-			switch args[i] {
-			case "--budget":
-				if i+1 >= len(args) {
-					return "", nil, false
-				}
-				i++
-				budget, err := strconv.Atoi(args[i])
-				if err != nil || budget < 1 || budget > mcpMaxBudget {
-					return "", nil, false
-				}
-				toolArgs["budget"] = budget
-			case "--focus-path":
-				if i+1 >= len(args) {
-					return "", nil, false
-				}
-				i++
-				p := args[i]
-				if p == "" || strings.HasPrefix(p, "-") || strings.ContainsAny(p, "\x00\r\n") || len(p) > mcpMaxTargetBytes {
-					return "", nil, false
-				}
-				focusPaths = append(focusPaths, p)
-			case "--min-confidence":
-				if i+1 >= len(args) {
-					return "", nil, false
-				}
-				i++
-				mc, ok := parseWarmConfidence(args[i])
-				if !ok {
-					return "", nil, false
-				}
-				toolArgs["min_confidence"] = mc
-			default:
-				return "", nil, false
-			}
-		}
-		if len(focusPaths) > maxDocDriftTargets {
-			return "", nil, false
-		}
-		if len(focusPaths) > 0 {
-			toolArgs["focus_paths"] = focusPaths
-		}
-		return "devmap_repo_map", toolArgs, true
 
 	default:
 		return "", nil, false
