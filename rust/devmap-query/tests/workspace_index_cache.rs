@@ -559,7 +559,7 @@ fn synced_v3_cache_matches_live_transitive_reexport_closure_and_upgrades_v2() {
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .unwrap();
         assert_eq!(ver, WORKSPACE_INDEX_SCHEMA_VERSION);
-        assert_eq!(ver, 3);
+        assert_eq!(ver, 4);
 
         let reexp_count: i64 = conn
             .query_row(
@@ -605,11 +605,11 @@ fn synced_v3_cache_matches_live_transitive_reexport_closure_and_upgrades_v2() {
         "cached discount report diverged from live report"
     );
 
-    // 4. Downgrade cache to schema v2: query falls back cleanly to live reads without error,
-    //    and `sync_workspace_index` upgrades cleanly back to v3.
+    // 4. Downgrade cache to schema v3: query falls back cleanly to live reads without error,
+    //    and `sync_workspace_index` upgrades cleanly back to v4.
     {
         let conn = rusqlite::Connection::open(&cache_path).unwrap();
-        conn.execute_batch("PRAGMA user_version = 2;").unwrap();
+        conn.execute_batch("PRAGMA user_version = 3;").unwrap();
     }
     let fallback_tax = federate_impact_in(&ws, "calculateTax", Some("core-lib"), 200).unwrap();
     assert!(fallback_tax.complete);
@@ -625,7 +625,7 @@ fn synced_v3_cache_matches_live_transitive_reexport_closure_and_upgrades_v2() {
         let ver: i32 = conn
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(ver, 3);
+        assert_eq!(ver, 4);
     }
 
     let _ = std::fs::remove_dir_all(&base);
@@ -1436,6 +1436,297 @@ fn workspace_answer_reports_lane_metadata_for_fast_and_heavy_questions() {
     .expect("clones answer");
     assert_eq!(clones_ans["queue_lane"], "heavy");
     assert!(clones_ans["queued_ms"].is_u64());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn filtered_symbol_refs_preserve_exact_parity_and_exclude_non_candidate_locals() {
+    let base = scratch("filtered-symbol-refs-parity");
+    let core_ts = base.join("core-ts");
+    let barrel_ts = base.join("barrel-ts");
+    let app_ts = base.join("app-ts");
+    let py_lib = base.join("py-lib");
+    let py_app = base.join("py-app");
+    let multi_a = base.join("multi-a");
+    let multi_b = base.join("multi-b");
+
+    // 1. Direct export + transitive renamed re-export + aliased import
+    build_repo(
+        &core_ts,
+        &[
+            ("package.json", r#"{"name": "@parity/core"}"#),
+            (
+                "src/math.ts",
+                "export function directExportFn(x: number): number { return x + 1; }\n\
+                 export function originalTaxFn(x: number): number { return x * 2; }\n\
+                 export function sharedAliasTarget(x: number): number { return x * 3; }\n",
+            ),
+        ],
+    );
+    build_repo(
+        &barrel_ts,
+        &[
+            ("package.json", r#"{"name": "@parity/barrel"}"#),
+            (
+                "src/index.ts",
+                "export { originalTaxFn as renamedTaxFn } from '@parity/core';\n\
+                 export { directExportFn } from '@parity/core';\n",
+            ),
+        ],
+    );
+
+    // Generate many unexported local-only helper functions and call sites in app-ts
+    // so unfiltered `symbol_refs` would bloat with non-candidate local symbols.
+    let mut local_noise_src = String::from(
+        "import { directExportFn, renamedTaxFn } from '@parity/barrel';\n\
+         import { sharedAliasTarget as aliasedCoreFn } from '@parity/core';\n\
+         export function runApp(v: number): number {\n\
+           let acc = directExportFn(v) + renamedTaxFn(v) + aliasedCoreFn(v);\n\
+           acc += ghostUndefinedSymbol(v);\n",
+    );
+    for i in 0..120 {
+        local_noise_src.push_str(&format!("  acc += privateLocalNoiseHelper_{i}(acc);\n"));
+    }
+    local_noise_src.push_str("  return acc;\n}\n");
+    for i in 0..120 {
+        local_noise_src.push_str(&format!(
+            "function privateLocalNoiseHelper_{i}(n: number): number {{ return n + {i}; }}\n"
+        ));
+    }
+
+    build_repo(
+        &app_ts,
+        &[
+            ("package.json", r#"{"name": "@parity/app"}"#),
+            ("src/main.ts", &local_noise_src),
+            (
+                "src/namesake.ts",
+                "export function localCaller(): number { return directExportFn(1) + ghostUndefinedSymbol(2); }\n",
+            ),
+        ],
+    );
+
+    // 2. Python aliased import + undefined-symbol namesake + future incremental export target
+    build_repo(
+        &py_lib,
+        &[
+            ("pyparity/__init__.py", ""),
+            (
+                "pyparity/ops.py",
+                "def py_exported_op(x):\n    return x + 1\n",
+            ),
+        ],
+    );
+    build_repo(
+        &py_app,
+        &[(
+            "consumer.py",
+            "from pyparity.ops import py_exported_op as local_py_op\n\n\
+             def _private_py_helper(v):\n\
+                 return v + 1\n\n\
+             def run_py(v):\n\
+                 return local_py_op(v) + _private_py_helper(v) + ghostUndefinedSymbol(v) + futureIncrementalExport(v)\n",
+        )],
+    );
+
+    // 3. Multi-definer suppression: both `multi-a` and `multi-b` define `SharedMultiSym`.
+    //    `multi-a` calls `SharedMultiSym` locally without importing `multi-b` (must be suppressed),
+    //    while `multi-b` explicitly imports `multi-a` and calls `SharedMultiSym` (must emit a hit).
+    build_repo(
+        &multi_a,
+        &[
+            ("go.mod", "module parity.dev/multia\n\ngo 1.22\n"),
+            (
+                "a.go",
+                "package multia\n\nfunc SharedMultiSym() int { return 1 }\n\nfunc localUseA() int { return SharedMultiSym() }\n",
+            ),
+        ],
+    );
+    build_repo(
+        &multi_b,
+        &[
+            ("go.mod", "module parity.dev/multib\n\ngo 1.22\n"),
+            (
+                "b.go",
+                "package multib\n\nimport \"parity.dev/multia\"\n\nfunc SharedMultiSym() int { return multia.SharedMultiSym() }\n",
+            ),
+        ],
+    );
+
+    let manifest = base.join("workspace.json");
+    write_manifest(
+        &manifest,
+        &[
+            ("core-ts", &core_ts),
+            ("barrel-ts", &barrel_ts),
+            ("app-ts", &app_ts),
+            ("py-lib", &py_lib),
+            ("py-app", &py_app),
+            ("multi-a", &multi_a),
+            ("multi-b", &multi_b),
+        ],
+    );
+
+    let ws = open_ws(&manifest, false);
+
+    // Collect unsynced (live) baseline reports for all 6 scenarios.
+    let queries: &[(&str, Option<&str>)] = &[
+        ("directExportFn", Some("core-ts")),
+        ("originalTaxFn", Some("core-ts")),
+        ("sharedAliasTarget", Some("core-ts")),
+        ("py_exported_op", Some("py-lib")),
+        ("SharedMultiSym", None),
+        ("ghostUndefinedSymbol", None),
+    ];
+    let live_reports: Vec<serde_json::Value> = queries
+        .iter()
+        .map(|(sym, src)| {
+            let report = federate_impact_in(&ws, sym, *src, 200).unwrap();
+            serde_json::to_value(&report).unwrap()
+        })
+        .collect();
+
+    // Sanity-check key scenario behaviors in live baseline.
+    assert!(
+        live_reports[1]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["repo"] == "app-ts" && h["matched_name"] == "renamedTaxFn"),
+        "expected transitive renamed re-export hit: {}",
+        live_reports[1]
+    );
+    assert!(
+        live_reports[2]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["repo"] == "app-ts" && h["matched_name"] == "aliasedCoreFn"),
+        "expected TS aliased import hit: {}",
+        live_reports[2]
+    );
+    assert!(
+        live_reports[3]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["repo"] == "py-app" && h["matched_name"] == "local_py_op"),
+        "expected Python aliased import hit: {}",
+        live_reports[3]
+    );
+    assert!(
+        live_reports[4]["defining_repos"].as_array().unwrap().len() >= 2,
+        "expected multi-definer definitions for SharedMultiSym: {}",
+        live_reports[4]
+    );
+    assert!(
+        live_reports[5]["defining_repos"]
+            .as_array()
+            .unwrap()
+            .is_empty(),
+        "expected zero defining_repos for ghostUndefinedSymbol: {}",
+        live_reports[5]
+    );
+    assert!(
+        live_reports[5]["hits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|h| h["repo"] == "app-ts")
+            && live_reports[5]["hits"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h["repo"] == "py-app"),
+        "expected undefined-symbol namesake hits in app-ts and py-app: {}",
+        live_reports[5]
+    );
+
+    // Sync workspace index cache.
+    let sync = sync_workspace_index(&ws).unwrap();
+    assert_eq!(sync.repos_synced, 7);
+    assert!(sync.repos_degraded.is_empty(), "{:?}", sync.repos_degraded);
+
+    // Verify schema version == 4, non-candidate local symbols are excluded from `symbol_refs`,
+    // and the cache stays compact.
+    let cache_path = workspace_index_path(&manifest);
+    {
+        let conn = rusqlite::Connection::open(&cache_path).unwrap();
+        let ver: i32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, WORKSPACE_INDEX_SCHEMA_VERSION);
+        assert_eq!(ver, 4);
+
+        let noise_count: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM symbol_refs s
+                 JOIN symbol_ref_names n ON n.id = s.bare_id
+                 WHERE n.bare_name LIKE 'privateLocalNoiseHelper_%' OR n.bare_name = '_private_py_helper'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            noise_count, 0,
+            "non-candidate local symbols must be excluded from symbol_refs"
+        );
+
+        let total_symbol_refs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM symbol_refs", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            total_symbol_refs < 60,
+            "expected compact filtered symbol_refs (<60 rows), got {total_symbol_refs}"
+        );
+    }
+
+    // Every synced query must match its unsynced baseline byte-for-byte.
+    for ((sym, src), expected_live) in queries.iter().zip(live_reports.iter()) {
+        let synced = federate_impact_in(&ws, sym, *src, 200).unwrap();
+        let synced_val = serde_json::to_value(&synced).unwrap();
+        assert_eq!(
+            expected_live, &synced_val,
+            "synced federate_impact_in diverged from unsynced for symbol `{sym}` (source_repo={src:?})"
+        );
+    }
+
+    // Incremental sync parity: add a brand-new export `futureIncrementalExport` to `core-ts`
+    // that matches a pre-existing unimported namesake call in unchanged `py-app`.
+    build_repo(
+        &core_ts,
+        &[
+            ("package.json", r#"{"name": "@parity/core"}"#),
+            (
+                "src/math.ts",
+                "export function directExportFn(x: number): number { return x + 1; }\n\
+                 export function originalTaxFn(x: number): number { return x * 2; }\n\
+                 export function sharedAliasTarget(x: number): number { return x * 3; }\n\
+                 export function futureIncrementalExport(x: number): number { return x * 4; }\n",
+            ),
+        ],
+    );
+
+    let inc_sync = sync_workspace_index(&ws).unwrap();
+    assert_eq!(inc_sync.repos_synced, 1);
+    assert_eq!(inc_sync.repos_unchanged, 6);
+    assert_eq!(inc_sync.synced_repos, vec!["core-ts"]);
+
+    let synced_new = federate_impact_in(&ws, "futureIncrementalExport", None, 200).unwrap();
+    // Remove the cache file and compare against a live scan of the exact same workspace manifest.
+    std::fs::remove_file(&cache_path).unwrap();
+    let live_new = federate_impact_in(&ws, "futureIncrementalExport", None, 200).unwrap();
+    assert_eq!(
+        serde_json::to_value(&live_new).unwrap(),
+        serde_json::to_value(&synced_new).unwrap(),
+        "incremental sync must refresh symbol_refs in unchanged repos when workspace candidates grow"
+    );
+    assert!(
+        synced_new.hits.iter().any(|h| h.repo == "py-app"),
+        "expected pre-existing namesake call in unchanged py-app to appear after incremental sync: {:?}",
+        synced_new.hits
+    );
 
     let _ = std::fs::remove_dir_all(&base);
 }
