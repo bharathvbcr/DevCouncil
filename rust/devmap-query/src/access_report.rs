@@ -371,7 +371,13 @@ pub fn build_access_report(
     let mut seen_writers: HashSet<(String, String)> = HashSet::new();
     let mut all_writers = Vec::new();
 
+    let mut unrecorded_sites = 0usize;
     for edge in &resp.items {
+        if edge.edge_kind != EdgeKind::TaintFlow
+            && matches!(edge.access_mode, None | Some(ResolveAccessMode::Unrecorded))
+        {
+            unrecorded_sites += 1;
+        }
         let is_write = is_write_edge(repo_root, edge);
         let site = AccessSite {
             file_path: edge.source_file.clone(),
@@ -432,7 +438,7 @@ pub fn build_access_report(
         walk_incomplete,
         honesty,
         unresolved_namesakes: resp.unresolved_namesakes.clone(),
-        unrecorded_sites: 0,
+        unrecorded_sites,
         tokens_used: resp.tokens_used,
     }
 }
@@ -553,7 +559,13 @@ pub fn build_writers_report(
     let mut seen_writers: HashSet<(String, String)> = HashSet::new();
     let mut all_writers = Vec::new();
 
+    let mut unrecorded_sites = 0usize;
     for edge in &resp.items {
+        if edge.edge_kind != EdgeKind::TaintFlow
+            && matches!(edge.access_mode, None | Some(ResolveAccessMode::Unrecorded))
+        {
+            unrecorded_sites += 1;
+        }
         if !is_write_edge(repo_root, edge) {
             continue;
         }
@@ -612,7 +624,7 @@ pub fn build_writers_report(
         walk_incomplete,
         honesty,
         unresolved_namesakes: resp.unresolved_namesakes.clone(),
-        unrecorded_sites: 0,
+        unrecorded_sites,
         tokens_used: resp.tokens_used,
     }
 }
@@ -1386,5 +1398,44 @@ mod tests {
                 "{label} must not conflate unresolved_namesakes with unrecorded_sites"
             );
         }
+    }
+
+    #[test]
+    fn legacy_builders_count_unrecorded_edges_instead_of_hardcoding_zero() {
+        use devmap_resolve::model::AccessMode as ResolveAccessMode;
+
+        let edges = vec![
+            sample_edge_with_mode(
+                "src/r.rs",
+                "src/r.rs::read_one",
+                EdgeKind::References,
+                Some(ResolveAccessMode::Read),
+            ),
+            sample_edge_with_mode(
+                "src/u1.rs",
+                "src/u1.rs::inspect",
+                EdgeKind::References,
+                None,
+            ),
+            sample_edge_with_mode(
+                "src/u2.rs",
+                "src/u2.rs::set_counter",
+                EdgeKind::References,
+                Some(ResolveAccessMode::Unrecorded),
+            ),
+        ];
+        let resp = sample_response(edges, false, 0);
+
+        let access = build_access_report(&resp, None, None, "Counter", 50);
+        assert_eq!(
+            access.unrecorded_sites, 2,
+            "legacy build_access_report must count edges without concrete access_mode"
+        );
+
+        let writers = build_writers_report(&resp, None, None, "Counter", 50);
+        assert_eq!(
+            writers.unrecorded_sites, 2,
+            "legacy build_writers_report must count edges without concrete access_mode"
+        );
     }
 }
