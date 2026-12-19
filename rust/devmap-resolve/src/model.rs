@@ -1055,7 +1055,7 @@ impl SiteBytes {
 /// gave before globs were expanded at all — but absent from a *complete* walk
 /// and absent from a *truncated* one are different statements, and the caller
 /// must be able to tell them apart. Read with `Resolver::reexport_glob_cutoff`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ReexportGlobCutoff {
     /// The most hops the expansion may hold.
     pub limit: usize,

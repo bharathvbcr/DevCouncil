@@ -1,11 +1,18 @@
 use std::path::PathBuf;
 
 use devmap_extract::collect_project_manifests;
+use devmap_resolve::resolver::DeltaIndexOutcome;
 use devmap_resolve::{ResolutionLimits, Resolver, UnresolvedClass};
 use devmap_store::reuse_cache::{
-    apply_reused_lsp_blobs, changed_file_state, load_resolution_reuse, persist_lsp_reuse,
-    persist_resolution_reuse, previous_resolution_disabled_rung, reuse_must_fall_back,
-    unbind_reuse_cache, LoadedReuse,
+    apply_reused_lsp_blobs, changed_file_state, changed_file_state_from_scanned,
+    check_delta_sidecars_eligible, finalize_delta_sidecars, load_analysis_extractions_snapshot,
+    load_resolution_edges_snapshot, load_resolution_meta_snapshot, load_resolution_reuse,
+    load_resolver_snapshot, persist_analysis_extractions_snapshot,
+    persist_analysis_extractions_snapshot_streaming, persist_lsp_reuse,
+    persist_resolution_edges_snapshot, persist_resolution_edges_snapshot_borrowed,
+    persist_resolution_meta_snapshot, persist_resolution_meta_snapshot_borrowed,
+    persist_resolution_reuse, persist_resolver_snapshot, previous_resolution_disabled_rung,
+    reuse_must_fall_back, unbind_reuse_cache, LoadedReuse,
 };
 use devmap_store::{current_git_head, GenerationWriteOpts, Store, GENERATION_RETENTION};
 
@@ -817,277 +824,585 @@ fn run_build(
         }
     }
 
-    // Only now, with the tree known to have moved, is extraction worth
-    // its cost.
-    //
-    // K4: `--full` re-parses rather than consulting the extraction
-    // cache. Reading the cache would defeat the point — a cache hit
-    // returns the payload this build is trying to reproduce from
-    // source, so a "full" rebuild that used it would recommit exactly
-    // the rows the operator is asking to replace.
-    progress.display.detail(&format!(
-        "extracting {}",
-        progress::count(scanned.sources.len(), "file")
-    ));
-    let extraction_progress =
-        std::sync::Arc::new(devmap_extract::progress::FileProgress::default());
-    progress
-        .display
-        .files("extracting", std::sync::Arc::clone(&extraction_progress));
-    // One token for the whole build: Ctrl-C trips it, and the extraction and
-    // its serial budget retry read it. Extraction is the only stage that can
-    // run for minutes uninterrupted; past it `settle` hands SIGINT back to
-    // exiting the process.
-    let interrupt = crate::interrupt::InterruptWatch::install();
-    let extractions = progress.timed("extract:files", || {
-        if *full {
-            let refs: Vec<devmap_extract::FileRef<'_>> = scanned
-                .sources
-                .iter()
-                .map(|(file, source)| devmap_extract::FileRef {
-                    path: file.as_str(),
-                    source: source.as_str(),
-                })
-                .collect();
-            let (extractions, report) = devmap_extract::extract_all_with_budgets(
-                &refs,
-                Some(&extraction_progress),
-                devmap_extract::ParseBudgets::default(),
-                Some(interrupt.cancel().flag()),
-            );
-            if report.was_cancelled() {
-                return Err(anyhow::Error::new(devmap_extract::BuildCancelled));
-            }
-            Ok(extractions)
-        } else {
-            devmap_store::extract_scanned_for_generation(
-                &store,
-                &scanned,
-                Some(&extraction_progress),
-                Some(interrupt.cancel().flag()),
-            )
-        }
-    })?;
-    // A cancel that landed after the last file is still a cancel: nothing has
-    // been persisted yet, so stop here rather than write a generation the
-    // operator asked not to wait for. `settle` decides that atomically: a
-    // SIGINT either got in first (it returns false and we stop) or arrives
-    // after and exits the process, so none is acknowledged and then ignored.
-    if !interrupt.settle() {
-        return Err(anyhow::Error::new(devmap_extract::BuildCancelled));
-    }
-    let extraction_snapshot = extraction_progress.snapshot();
-    // Files the parse budget refused and the serial retry did not recover are
-    // committed as parse failures in a generation that is otherwise ordinary,
-    // so the graph is smaller than the corpus warrants. Say it here, in the
-    // same place `resolution capped:` is said, as well as in the JSON result:
-    // the counts are the ones `file_progress.extraction.budget_retry` already
-    // carries, so there is no second source of truth to drift from `devmap
-    // status`.
-    let parse_budget = extraction_snapshot.budget_retry;
-    if let Some(line) = parse_budget_diagnostic(&parse_budget) {
-        progress.display.diagnostic(format_args!("{line}"));
-    }
-    // The named list is the failed set, not a sample. It is derived from the
-    // same extractions the counter just finished, and a mismatch means the
-    // build would publish two answers. Refuse before anything is persisted.
-    let parse_failed_files = parse_failed_files_json(&extractions);
-    let named_failures = parse_failed_files
-        .as_array()
-        .map(|rows| rows.len())
-        .unwrap_or(0);
-    if named_failures != extraction_snapshot.failed {
-        anyhow::bail!(
-            "extraction.failed is {} but {named_failures} extraction(s) are parse failures; \
-             refusing to persist a build whose named failures would not match the count",
-            extraction_snapshot.failed
-        );
-    }
-    // The corpus text is dead the moment extraction has consumed it,
-    // but it is bound in this scope and would otherwise stay resident
-    // through resolve, analyze and persist — the stages that set the
-    // peak. It is the one cost the scan-before-extract split would
-    // otherwise have added, and it is not hypothetical: measured A/B on
-    // scholarlm (4,278 files), holding it cost 23 MiB of peak RSS.
-    //
-    // `--lsp` is the exception: converting an unresolved call span into
-    // an LSP position needs the source bytes, so they are held through
-    // the opt-in pass and dropped immediately after. The report has
-    // already been turned into `discovery_inventory` beside the scan.
-    let devmap_extract::ScannedTree { sources, .. } = scanned;
-    let lsp_sources = if *lsp {
-        Some(sources)
-    } else {
-        drop(sources);
-        None
-    };
-
-    // Index every file before validating the per-file reuse cache so each
-    // cached blob's recorded `(bucket_id, fingerprint)` index dependencies can
-    // be checked against the current build's resolver indexes.
-    //
-    // A cached file is reused only when its `content_hash` AND every recorded
-    // index-bucket fingerprint match the current build, and only while the
-    // cache's `generation.json` binding names the store's latest generation row
-    // (a drain, or a replaced store, unbinds it; no binding resolves every
-    // file). The post-pass (package membership, inert values) runs again on
-    // the union, so analysis always receives every edge. A miss, a corrupt
-    // blob, an invalidated index dependency, a budget that the reused files
-    // were not charged against, or a previous generation that was itself
-    // capped, resolves the file. The unchanged tick returned above and does
-    // not read or write this cache.
-    let mut resolver = Resolver::new();
-    progress.timed("resolver:index", || {
-        resolver.index_project_manifests(&manifests);
-        resolver.index_extractions(&extractions);
-        // After `index_extractions`, which resets the set this extends.
-        resolver.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
-            path,
-            extractions.iter().map(|ext| ext.file_path.as_str()),
-        ));
-        Ok::<(), !>(())
-    })?;
-    let change_state = if *full {
-        None
-    } else {
-        Some(progress.timed("affected:changes", || {
-            changed_file_state(&store, &extractions)
-        })?)
-    };
-    drop(manifests);
-    progress.stage(
-        2,
-        format_args!("resolving {}", progress::count(extractions.len(), "file")),
-    );
     let limits: ResolutionLimits = (*resolve_limits).into();
-    let resolver_degraded_reason = resolver.degraded_reason();
-    let disabled_rung = resolver_degraded_reason
-        .as_deref()
-        .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
-    let loaded = load_resolution_reuse(
-        path,
-        &store,
-        &resolver,
-        &extractions,
-        change_state.as_ref(),
-        *full,
-        *lsp,
+    let env_disabled_rung = std::env::var_os("DEVMAP_DISABLE_RUNG").is_some_and(|v| !v.is_empty());
+
+    // Attempt the delta fast path: selective extraction + persisted Resolver
+    // index + file-scoped delta invalidation + incremental resolution merge.
+    // Any incompatibility (manifest drift, global-surface mutation, added/
+    // deleted file, missing/corrupt sidecar, budget limit, `--full`, `--lsp`,
+    // `DEVMAP_DISABLE_RUNG`) falls back cleanly to the full path below.
+    struct DeltaFastPathOutput {
+        extractions: Vec<devmap_extract::Extraction>,
+        extraction_snapshot: devmap_extract::progress::FileSnapshot,
+        parse_failed_files: serde_json::Value,
+        resolution: devmap_resolve::ResolutionResult,
+        files_resolved: usize,
+        usage: devmap_resolve::resolver::ResolutionBudgetUsage,
+        change_state: devmap_store::reuse_cache::ChangedFileState,
+        resolver_degraded_reason: Option<String>,
+        narrowed_paths: Vec<String>,
+    }
+
+    let mut delta_output: Option<DeltaFastPathOutput> = None;
+
+    if !*full && !*lsp && !env_disabled_rung {
+        if check_delta_sidecars_eligible(path, &store, &limits).is_ok() {
+            let (scanned_change, current_hashes, deleted_paths) = progress
+                .timed("affected:changes", || {
+                    changed_file_state_from_scanned(&store, &scanned)
+                })?;
+            if scanned_change.can_reuse
+                && scanned_change.can_narrow_write
+                && deleted_paths.is_empty()
+                && !scanned_change.changed.is_empty()
+            {
+                match load_resolver_snapshot(path, &manifests) {
+                    Ok(mut delta_resolver) => {
+                        progress.display.detail(&format!(
+                            "extracting {} (delta)",
+                            progress::count(scanned_change.changed.len(), "changed file")
+                        ));
+                        let delta_extract_progress =
+                            std::sync::Arc::new(devmap_extract::progress::FileProgress::default());
+                        progress
+                            .display
+                            .files("extracting", std::sync::Arc::clone(&delta_extract_progress));
+                        let delta_interrupt = crate::interrupt::InterruptWatch::install();
+                        let changed_extractions = progress.timed("extract:files", || {
+                            devmap_store::extract_selective_for_generation(
+                                &store,
+                                &scanned,
+                                &scanned_change.changed,
+                                Some(&delta_extract_progress),
+                                Some(delta_interrupt.cancel().flag()),
+                            )
+                        })?;
+                        if !delta_interrupt.settle() {
+                            return Err(anyhow::Error::new(devmap_extract::BuildCancelled));
+                        }
+                        let delta_outcome = progress.timed("resolver:index", || {
+                            Ok::<_, !>(
+                                delta_resolver
+                                    .update_extractions_delta(&changed_extractions, &deleted_paths),
+                            )
+                        })?;
+                        match delta_outcome {
+                            DeltaIndexOutcome::Applied {
+                                mutated_buckets, ..
+                            } => {
+                                match load_resolution_meta_snapshot(path) {
+                                    Ok(mut res_meta) => {
+                                        let invalidated_paths = res_meta.invalidated_files(
+                                            &mutated_buckets,
+                                            &scanned_change.changed,
+                                        );
+                                        match devmap_store::load_cached_extractions_by_hash(
+                                            &store,
+                                            &invalidated_paths,
+                                            &current_hashes,
+                                        )? {
+                                            Some(invalidated_extractions) => {
+                                                let target_count = changed_extractions.len()
+                                                    + invalidated_extractions.len();
+                                                progress.stage(
+                                                    2,
+                                                    format_args!(
+                                                        "resolving {} (delta)",
+                                                        progress::count(target_count, "file")
+                                                    ),
+                                                );
+                                                match delta_resolver.compute_delta_resolution_patch(
+                                                    &changed_extractions,
+                                                    &invalidated_extractions,
+                                                    &deleted_paths,
+                                                    &mut res_meta,
+                                                    limits,
+                                                ) {
+                                                    Ok(patch) => {
+                                                        drop(invalidated_extractions);
+                                                        let delta_usage = patch.usage;
+                                                        let resolver_degraded_reason =
+                                                            delta_resolver.degraded_reason();
+                                                        let _ = unbind_reuse_cache(path);
+                                                        let _ = persist_resolver_snapshot(
+                                                            path,
+                                                            &delta_resolver,
+                                                        );
+                                                        let _ = persist_resolution_meta_snapshot(
+                                                            path, &res_meta,
+                                                        );
+                                                        // Drop Resolver & metadata BEFORE loading
+                                                        // heavy edges + analysis extractions to
+                                                        // keep peak RSS minimal.
+                                                        drop(res_meta);
+                                                        drop(delta_resolver);
+
+                                                        match load_resolution_edges_snapshot(path) {
+                                                            Ok(mut res_edges) => {
+                                                                let partial_res =
+                                                                    res_edges.apply_delta(patch);
+                                                                let _ = persist_resolution_edges_snapshot(
+                                                                    path,
+                                                                    &res_edges,
+                                                                );
+                                                                let resolution = res_edges
+                                                                    .finish_into(partial_res);
+
+                                                                match load_analysis_extractions_snapshot(
+                                                                    path,
+                                                                ) {
+                                                                    Ok(mut analysis_extractions) => {
+                                                                        let mut changed_by_path: std::collections::HashMap<
+                                                                            String,
+                                                                            devmap_extract::Extraction,
+                                                                        > = changed_extractions
+                                                                            .into_iter()
+                                                                            .map(|e| {
+                                                                                (
+                                                                                    e.file_path
+                                                                                        .clone(),
+                                                                                    e,
+                                                                                )
+                                                                            })
+                                                                            .collect();
+                                                                        for slot in
+                                                                            &mut analysis_extractions
+                                                                        {
+                                                                            if let Some(updated) =
+                                                                                changed_by_path
+                                                                                    .remove(
+                                                                                        &slot.file_path,
+                                                                                    )
+                                                                            {
+                                                                                *slot = updated;
+                                                                            }
+                                                                        }
+                                                                        if !changed_by_path
+                                                                            .is_empty()
+                                                                        {
+                                                                            analysis_extractions
+                                                                                .extend(
+                                                                                    changed_by_path
+                                                                                        .into_values(),
+                                                                                );
+                                                                        }
+                                                                        let _ = persist_analysis_extractions_snapshot_streaming(
+                                                                            path,
+                                                                            &analysis_extractions,
+                                                                            Some(&scanned_change.changed),
+                                                                        );
+                                                                        let extraction_snapshot =
+                                                                            delta_extract_progress
+                                                                                .snapshot();
+                                                                        let parse_failed_files =
+                                                                            parse_failed_files_json(
+                                                                                &analysis_extractions,
+                                                                            );
+                                                                        let narrowed_paths: Vec<
+                                                                            String,
+                                                                        > = scanned_change
+                                                                            .changed
+                                                                            .iter()
+                                                                            .cloned()
+                                                                            .collect();
+                                                                        delta_output = Some(
+                                                                            DeltaFastPathOutput {
+                                                                                extractions:
+                                                                                    analysis_extractions,
+                                                                                extraction_snapshot,
+                                                                                parse_failed_files,
+                                                                                resolution,
+                                                                                files_resolved:
+                                                                                    target_count,
+                                                                                usage: delta_usage,
+                                                                                change_state:
+                                                                                    scanned_change,
+                                                                                resolver_degraded_reason,
+                                                                                narrowed_paths,
+                                                                            },
+                                                                        );
+                                                                    }
+                                                                    Err(err) => {
+                                                                        progress.display.diagnostic(
+                                                                            format_args!(
+                                                                                "resolver delta: could not load analysis extractions sidecar ({err}), falling back to full build"
+                                                                            ),
+                                                                        );
+                                                                    }
+                                                                }
+                                                            }
+                                                            Err(err) => {
+                                                                progress.display.diagnostic(
+                                                                    format_args!(
+                                                                        "resolver delta: could not load resolution edges sidecar ({err}), falling back to full build"
+                                                                    ),
+                                                                );
+                                                            }
+                                                        }
+                                                    }
+                                                    Err(err) => {
+                                                        progress.display.diagnostic(format_args!(
+                                                            "resolver delta: delta resolution budget fallback ({err}), falling back to full build"
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            None => {
+                                                progress.display.diagnostic(format_args!(
+                                                    "resolver delta: invalidated file missing from extraction cache, falling back to full build"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    Err(err) => {
+                                        progress.display.diagnostic(format_args!(
+                                            "resolver delta: could not load resolution meta sidecar ({err}), falling back to full build"
+                                        ));
+                                    }
+                                }
+                            }
+                            DeltaIndexOutcome::FallbackRequired(reason) => {
+                                progress.display.diagnostic(format_args!(
+                                    "resolver delta: {reason}, falling back to full index"
+                                ));
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        progress.display.diagnostic(format_args!(
+                            "resolver delta: could not load resolver snapshot ({err}), falling back to full index"
+                        ));
+                    }
+                }
+            }
+        }
+    }
+
+    let delta_index_used = delta_output.is_some();
+    let (
+        extractions,
+        extraction_snapshot,
+        parse_budget,
+        parse_failed_files,
+        resolution,
+        files_resolved,
+        produced,
+        full_resolve,
+        usage,
+        change_state,
+        resolver_degraded_reason,
         disabled_rung,
-        &limits,
-    )?;
-    let LoadedReuse {
-        files: reused_files,
-        lsp_files: mut reused_lsp_files,
-        usage: saved_usage,
-        diagnostics: reuse_diagnostics,
-    } = loaded;
-    for line in &reuse_diagnostics {
-        progress.display.diagnostic(format_args!("{line}"));
-    }
-    drop(reuse_diagnostics);
-    let mut reused_any = !reused_files.is_empty();
-    let mut outcome =
-        resolver.resolve_all_with_limits_reusing(&extractions, limits, reused_files)?;
-    if reuse_must_fall_back(reused_any, saved_usage.as_ref(), &outcome, &limits) {
-        let why = if outcome.result.budget_gaps().is_empty() {
-            "reused files were not charged against the budget, and the last full \
-             resolve plus this edit can exceed it"
-        } else {
-            "a budget gap appeared while some files were reused"
-        };
-        progress.display.diagnostic(format_args!(
-            "resolution reuse: {why}, so every file is resolved again"
-        ));
-        drop(outcome);
-        reused_any = false;
-        reused_lsp_files.clear();
-        outcome = resolver.resolve_all_with_limits_reusing(
-            &extractions,
-            limits,
-            std::collections::BTreeMap::new(),
-        )?;
-    }
-    // `reused_files` was consumed by `resolve_all_with_limits_reusing`, and
-    // `resolver` is dead once resolution completes (its `degraded_reason` was
-    // captured above). Dropping `resolver` before analysis and persistence
-    // releases its 60+ BTreeMap symbol/type indexes ahead of the peak stages.
-    drop(resolver);
-    let files_resolved = outcome.produced.len();
-    let produced = outcome.produced;
-    let full_resolve = !reused_any;
-    let usage = outcome.budget;
-    let mut resolution = outcome.result;
-    // A budget that degraded candidate lists is said out loud, here and in the
-    // JSON result, as well as stored as a coverage gap: a capped graph must not
-    // read as a complete one to whoever ran the build.
-    let budget_gaps = resolution.budget_gaps();
-    for gap in &budget_gaps {
-        progress
-            .display
-            .diagnostic(format_args!("resolution capped: {}", gap.describe()));
-    }
-    let resolution_budget_json: Vec<serde_json::Value> = budget_gaps
-        .iter()
-        .map(|gap| {
-            serde_json::json!({
-                "limit": gap.limit,
-                "names_truncated": gap.names_truncated,
-                "candidates_dropped": gap.candidates_dropped,
-                "names_skipped": gap.names_skipped,
-                "sites": gap.sites,
-                "sample_names": gap.sample_names,
-                "names_total": gap.names_total,
-            })
-        })
-        .collect();
-    let mut lsp_report = None;
-    let mut lsp_file_enrichments = std::collections::BTreeMap::new();
-    if *lsp {
-        progress.display.detail("language-server pass (opt-in)");
-        let applied = apply_reused_lsp_blobs(&mut resolution, &reused_lsp_files);
-        let skip_files: std::collections::BTreeSet<String> =
-            reused_lsp_files.keys().cloned().collect();
-        drop(reused_lsp_files);
-        let cancel = std::sync::atomic::AtomicBool::new(false);
-        let sources_vec = lsp_sources.expect("--lsp retained the scanned sources");
-        let sources: std::collections::BTreeMap<String, String> = sources_vec.into_iter().collect();
-        let mut lsp_config = devmap_resolve::lsp::LspEnrichmentConfig::default();
-        if let Some(secs) = lsp_timeout {
-            let budget = std::time::Duration::from_secs(*secs);
-            lsp_config.pass_budget = budget;
-            lsp_config.load_budget = lsp_config.load_budget.min(budget);
-        }
-        if let Some(mb) = lsp_memory_mb {
-            lsp_config.memory_cap_bytes = (*mb > 0).then(|| mb.saturating_mul(1024 * 1024));
-        }
-        if let Some(max_files) = lsp_max_files {
-            lsp_config.file_budget = *max_files;
-        }
-        let lsp_outcome = progress.timed("resolve:lsp", || {
-            Ok::<_, anyhow::Error>(
-                devmap_resolve::lsp::enrich_with_language_servers_with_reuse(
-                    path,
-                    &extractions,
-                    &sources,
-                    &mut resolution,
-                    &lsp_config,
-                    &skip_files,
-                    &cancel,
-                ),
-            )
-        })?;
-        let mut report = lsp_outcome.report;
-        report.edges_added += applied.edges_reused;
-        report.sites_resolved += applied.sites_reused;
-        lsp_file_enrichments = lsp_outcome.file_enrichments;
-        for line in report.status_lines() {
+        budget_gaps,
+        resolution_budget_json,
+        lsp_report,
+        lsp_file_enrichments,
+        delta_narrowed_paths,
+    ) = if let Some(delta) = delta_output {
+        drop(scanned);
+        drop(manifests);
+        let parse_budget = delta.extraction_snapshot.budget_retry;
+        if let Some(line) = parse_budget_diagnostic(&parse_budget) {
             progress.display.diagnostic(format_args!("{line}"));
         }
-        lsp_report = Some(report);
-        drop(sources);
+        let budget_gaps = delta.resolution.budget_gaps();
+        let resolution_budget_json: Vec<serde_json::Value> = budget_gaps
+            .iter()
+            .map(|gap| {
+                serde_json::json!({
+                    "limit": gap.limit,
+                    "names_truncated": gap.names_truncated,
+                    "candidates_dropped": gap.candidates_dropped,
+                    "names_skipped": gap.names_skipped,
+                    "sites": gap.sites,
+                    "sample_names": gap.sample_names,
+                    "names_total": gap.names_total,
+                })
+            })
+            .collect();
+        (
+            delta.extractions,
+            delta.extraction_snapshot,
+            parse_budget,
+            delta.parse_failed_files,
+            delta.resolution,
+            delta.files_resolved,
+            std::collections::BTreeMap::new(),
+            false,
+            delta.usage,
+            Some(delta.change_state),
+            delta.resolver_degraded_reason,
+            false,
+            budget_gaps,
+            resolution_budget_json,
+            None,
+            std::collections::BTreeMap::new(),
+            delta.narrowed_paths,
+        )
     } else {
-        drop(reused_lsp_files);
-    }
+        // Only now, with the tree known to have moved, is extraction worth
+        // its cost.
+        //
+        // K4: `--full` re-parses rather than consulting the extraction
+        // cache. Reading the cache would defeat the point — a cache hit
+        // returns the payload this build is trying to reproduce from
+        // source, so a "full" rebuild that used it would recommit exactly
+        // the rows the operator is asking to replace.
+        progress.display.detail(&format!(
+            "extracting {}",
+            progress::count(scanned.sources.len(), "file")
+        ));
+        let extraction_progress =
+            std::sync::Arc::new(devmap_extract::progress::FileProgress::default());
+        progress
+            .display
+            .files("extracting", std::sync::Arc::clone(&extraction_progress));
+        let interrupt = crate::interrupt::InterruptWatch::install();
+        let extractions = progress.timed("extract:files", || {
+            if *full {
+                let refs: Vec<devmap_extract::FileRef<'_>> = scanned
+                    .sources
+                    .iter()
+                    .map(|(file, source)| devmap_extract::FileRef {
+                        path: file.as_str(),
+                        source: source.as_str(),
+                    })
+                    .collect();
+                let (extractions, report) = devmap_extract::extract_all_with_budgets(
+                    &refs,
+                    Some(&extraction_progress),
+                    devmap_extract::ParseBudgets::default(),
+                    Some(interrupt.cancel().flag()),
+                );
+                if report.was_cancelled() {
+                    return Err(anyhow::Error::new(devmap_extract::BuildCancelled));
+                }
+                Ok(extractions)
+            } else {
+                devmap_store::extract_scanned_for_generation(
+                    &store,
+                    &scanned,
+                    Some(&extraction_progress),
+                    Some(interrupt.cancel().flag()),
+                )
+            }
+        })?;
+        if !interrupt.settle() {
+            return Err(anyhow::Error::new(devmap_extract::BuildCancelled));
+        }
+        let extraction_snapshot = extraction_progress.snapshot();
+        let parse_budget = extraction_snapshot.budget_retry;
+        if let Some(line) = parse_budget_diagnostic(&parse_budget) {
+            progress.display.diagnostic(format_args!("{line}"));
+        }
+        let parse_failed_files = parse_failed_files_json(&extractions);
+        let named_failures = parse_failed_files
+            .as_array()
+            .map(|rows| rows.len())
+            .unwrap_or(0);
+        if named_failures != extraction_snapshot.failed {
+            anyhow::bail!(
+                "extraction.failed is {} but {named_failures} extraction(s) are parse failures; \
+                 refusing to persist a build whose named failures would not match the count",
+                extraction_snapshot.failed
+            );
+        }
+        let devmap_extract::ScannedTree { sources, .. } = scanned;
+        let lsp_sources = if *lsp {
+            Some(sources)
+        } else {
+            drop(sources);
+            None
+        };
+
+        let mut resolver = Resolver::new();
+        progress.timed("resolver:index", || {
+            resolver.index_project_manifests(&manifests);
+            resolver.index_extractions(&extractions);
+            // After `index_extractions`, which resets the set this extends.
+            resolver.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
+                path,
+                extractions.iter().map(|ext| ext.file_path.as_str()),
+            ));
+            Ok::<(), !>(())
+        })?;
+        let change_state = if *full {
+            None
+        } else {
+            Some(progress.timed("affected:changes", || {
+                changed_file_state(&store, &extractions)
+            })?)
+        };
+        drop(manifests);
+        progress.stage(
+            2,
+            format_args!("resolving {}", progress::count(extractions.len(), "file")),
+        );
+        let resolver_degraded_reason = resolver.degraded_reason();
+        let disabled_rung = resolver_degraded_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
+        let loaded = load_resolution_reuse(
+            path,
+            &store,
+            &resolver,
+            &extractions,
+            change_state.as_ref(),
+            *full,
+            *lsp,
+            disabled_rung,
+            &limits,
+        )?;
+        let LoadedReuse {
+            files: reused_files,
+            lsp_files: mut reused_lsp_files,
+            usage: saved_usage,
+            diagnostics: reuse_diagnostics,
+        } = loaded;
+        for line in &reuse_diagnostics {
+            progress.display.diagnostic(format_args!("{line}"));
+        }
+        drop(reuse_diagnostics);
+        let mut reused_any = !reused_files.is_empty();
+        let mut outcome =
+            resolver.resolve_all_with_limits_reusing(&extractions, limits, reused_files)?;
+        if reuse_must_fall_back(reused_any, saved_usage.as_ref(), &outcome, &limits) {
+            let why = if outcome.result.budget_gaps().is_empty() {
+                "reused files were not charged against the budget, and the last full \
+                 resolve plus this edit can exceed it"
+            } else {
+                "a budget gap appeared while some files were reused"
+            };
+            progress.display.diagnostic(format_args!(
+                "resolution reuse: {why}, so every file is resolved again"
+            ));
+            drop(outcome);
+            reused_any = false;
+            reused_lsp_files.clear();
+            outcome = resolver.resolve_all_with_limits_reusing(
+                &extractions,
+                limits,
+                std::collections::BTreeMap::new(),
+            )?;
+        }
+        let files_resolved = outcome.produced.len();
+        let produced = outcome.produced;
+        let file_index_deps = outcome.file_index_deps;
+        let full_resolve = !reused_any;
+        let usage = outcome.budget;
+        let mut resolution = outcome.result;
+        let budget_gaps = resolution.budget_gaps();
+
+        // Persist resolver + resolution-meta + resolution-state sidecars BEFORE
+        // dropping `resolver` so the next incremental build activates the delta
+        // fast path while keeping `resolver` out of memory during analysis and
+        // SQLite persist.
+        if !disabled_rung && !*lsp && resolver.can_snapshot() && budget_gaps.is_empty() {
+            let _ = unbind_reuse_cache(path);
+            let _ = persist_resolver_snapshot(path, &resolver);
+            let _ = persist_resolution_meta_snapshot_borrowed(
+                path,
+                &extractions,
+                &file_index_deps,
+                usage,
+            );
+            let _ = persist_resolution_edges_snapshot_borrowed(
+                path,
+                &resolution.edges,
+                &resolution.unresolved,
+            );
+        }
+        drop(file_index_deps);
+        drop(resolver);
+
+        for gap in &budget_gaps {
+            progress
+                .display
+                .diagnostic(format_args!("resolution capped: {}", gap.describe()));
+        }
+        let resolution_budget_json: Vec<serde_json::Value> = budget_gaps
+            .iter()
+            .map(|gap| {
+                serde_json::json!({
+                    "limit": gap.limit,
+                    "names_truncated": gap.names_truncated,
+                    "candidates_dropped": gap.candidates_dropped,
+                    "names_skipped": gap.names_skipped,
+                    "sites": gap.sites,
+                    "sample_names": gap.sample_names,
+                    "names_total": gap.names_total,
+                })
+            })
+            .collect();
+        let mut lsp_report = None;
+        let mut lsp_file_enrichments = std::collections::BTreeMap::new();
+        if *lsp {
+            progress.display.detail("language-server pass (opt-in)");
+            let applied = apply_reused_lsp_blobs(&mut resolution, &reused_lsp_files);
+            let skip_files: std::collections::BTreeSet<String> =
+                reused_lsp_files.keys().cloned().collect();
+            drop(reused_lsp_files);
+            let cancel = std::sync::atomic::AtomicBool::new(false);
+            let sources_vec = lsp_sources.expect("--lsp retained the scanned sources");
+            let sources: std::collections::BTreeMap<String, String> =
+                sources_vec.into_iter().collect();
+            let mut lsp_config = devmap_resolve::lsp::LspEnrichmentConfig::default();
+            if let Some(secs) = lsp_timeout {
+                let budget = std::time::Duration::from_secs(*secs);
+                lsp_config.pass_budget = budget;
+                lsp_config.load_budget = lsp_config.load_budget.min(budget);
+            }
+            if let Some(mb) = lsp_memory_mb {
+                lsp_config.memory_cap_bytes = (*mb > 0).then(|| mb.saturating_mul(1024 * 1024));
+            }
+            if let Some(max_files) = lsp_max_files {
+                lsp_config.file_budget = *max_files;
+            }
+            let lsp_outcome = progress.timed("resolve:lsp", || {
+                Ok::<_, anyhow::Error>(
+                    devmap_resolve::lsp::enrich_with_language_servers_with_reuse(
+                        path,
+                        &extractions,
+                        &sources,
+                        &mut resolution,
+                        &lsp_config,
+                        &skip_files,
+                        &cancel,
+                    ),
+                )
+            })?;
+            let mut report = lsp_outcome.report;
+            report.edges_added += applied.edges_reused;
+            report.sites_resolved += applied.sites_reused;
+            lsp_file_enrichments = lsp_outcome.file_enrichments;
+            for line in report.status_lines() {
+                progress.display.diagnostic(format_args!("{line}"));
+            }
+            lsp_report = Some(report);
+            drop(sources);
+        } else {
+            drop(reused_lsp_files);
+        }
+        (
+            extractions,
+            extraction_snapshot,
+            parse_budget,
+            parse_failed_files,
+            resolution,
+            files_resolved,
+            produced,
+            full_resolve,
+            usage,
+            change_state,
+            resolver_degraded_reason,
+            disabled_rung,
+            budget_gaps,
+            resolution_budget_json,
+            lsp_report,
+            lsp_file_enrichments,
+            Vec::new(),
+        )
+    };
     progress.stage(
         3,
         format_args!(
@@ -1119,7 +1434,9 @@ fn run_build(
         analysis.qualify(&reason);
     }
 
-    let narrowed_affected: Vec<String> = if !*full
+    let narrowed_affected: Vec<String> = if delta_index_used {
+        delta_narrowed_paths
+    } else if !*full
         && !full_resolve
         && change_state
             .as_ref()
@@ -1230,7 +1547,18 @@ fn run_build(
                 "resolution reuse: could not unbind reuse cache during degraded build: {error}"
             ));
         }
+    } else if delta_index_used {
+        if let Err(error) = progress.timed("persist:reuse_cache", || {
+            finalize_delta_sidecars(path, &store, gen_id)
+        }) {
+            progress.display.diagnostic(format_args!(
+                "resolution reuse: the generation was committed but the delta reuse binding was not updated: {error}"
+            ));
+        }
     } else if let Err(error) = progress.timed("persist:reuse_cache", || {
+        if !*lsp && budget_gaps.is_empty() {
+            let _ = persist_analysis_extractions_snapshot(path, &extractions);
+        }
         persist_resolution_reuse(
             path,
             &store,
@@ -1241,6 +1569,9 @@ fn run_build(
             &limits,
             usage,
         )?;
+        if !*lsp && budget_gaps.is_empty() {
+            let _ = finalize_delta_sidecars(path, &store, gen_id);
+        }
         if *lsp {
             persist_lsp_reuse(path, &extractions, &produced, &lsp_file_enrichments)?;
         }
@@ -1385,6 +1716,7 @@ fn run_build(
                 "file_progress": { "scan": scan_snapshot, "extraction": extraction_snapshot, "delta": file_delta },
                 "files_indexed": analysis.total_files,
                 "files_resolved": files_resolved,
+                "delta_index_used": delta_index_used,
                 // Its own number, never folded into the parse-failure
                 // count: a refused file is fixed by making it smaller or
                 // readable, a parse failure by a grammar, and an operator
