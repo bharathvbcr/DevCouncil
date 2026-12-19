@@ -71,9 +71,10 @@ type Dropped struct {
 // BlastUnattributedSummary is the part of a BlastUnattributed entry kept in
 // BlastSummary so scopeCmd can independently verify change_unattributed.
 type BlastUnattributedSummary struct {
-	Path   string `json:"path"`
-	Reason string `json:"reason"`
-	Status string `json:"status,omitempty"`
+	Path          string `json:"path"`
+	Reason        string `json:"reason"`
+	Status        string `json:"status,omitempty"`
+	NonSymbolKind string `json:"non_symbol_kind,omitempty"`
 }
 
 // BlastSummary is the part of the blast worth keeping in an artifact.
@@ -544,9 +545,10 @@ func summarize(b *devmap.Blast) *BlastSummary {
 	}
 	for _, u := range b.Unattributed {
 		s.Unattributed = append(s.Unattributed, BlastUnattributedSummary{
-			Path:   u.Path,
-			Reason: u.Reason,
-			Status: u.Status,
+			Path:          u.Path,
+			Reason:        u.Reason,
+			Status:        u.Status,
+			NonSymbolKind: u.NonSymbolKind,
 		})
 	}
 	for i, seed := range b.Seeds {

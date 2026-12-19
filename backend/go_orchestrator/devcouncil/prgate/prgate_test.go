@@ -1162,3 +1162,60 @@ func TestEvaluateChecksListMergesRangeAndPRGatePrivacySafely(t *testing.T) {
 		t.Fatalf("expected legacy GatesRun to remain populated")
 	}
 }
+
+func TestQualifyBlastBenignNonSymbolKindEdits(t *testing.T) {
+	t.Run("whitespace_comment_and_seeded_import_are_clean_and_complete", func(t *testing.T) {
+		for _, kind := range []string{"whitespace", "comment", "import"} {
+			b := cleanBlast()
+			b.Complete = true
+			b.Unattributed = []devmap.BlastUnattributed{
+				{Path: "pkg/a.go", Reason: "outside_every_symbol", NonSymbolKind: kind},
+			}
+			q := QualifyBlast(b, nil, testHead)
+			if q.Error || !q.Complete || len(q.Degraded) != 0 || len(q.Notices) != 0 {
+				t.Fatalf("kind=%q: got err=%t code=%q complete=%t degraded=%+v notices=%+v", kind, q.Error, q.ErrorCode, q.Complete, q.Degraded, q.Notices)
+			}
+		}
+	})
+
+	t.Run("unseeded_import_fails_closed_without_change_unattributed", func(t *testing.T) {
+		b := cleanBlast()
+		b.Seeds = nil
+		b.Complete = true
+		b.Unattributed = []devmap.BlastUnattributed{
+			{Path: "pkg/a.go", Reason: "outside_every_symbol", NonSymbolKind: "import"},
+		}
+		q := QualifyBlast(b, nil, testHead)
+		if !q.Error || q.ErrorCode != BlastErrUnattributedMismatch {
+			t.Fatalf("unseeded import: got err=%t code=%q, want BlastErrUnattributedMismatch", q.Error, q.ErrorCode)
+		}
+	})
+
+	t.Run("unknown_non_symbol_kind_fails_closed_without_change_unattributed", func(t *testing.T) {
+		b := cleanBlast()
+		b.Complete = true
+		b.Unattributed = []devmap.BlastUnattributed{
+			{Path: "pkg/a.go", Reason: "outside_every_symbol", NonSymbolKind: "future_kind"},
+		}
+		q := QualifyBlast(b, nil, testHead)
+		if !q.Error || q.ErrorCode != BlastErrUnattributedMismatch {
+			t.Fatalf("unknown non_symbol_kind: got err=%t code=%q, want BlastErrUnattributedMismatch", q.Error, q.ErrorCode)
+		}
+	})
+
+	t.Run("mixed_benign_and_non_benign_emits_only_non_benign_notice", func(t *testing.T) {
+		b := cleanBlast()
+		b.Complete = false
+		b.Unavailable = []devmap.BlastUnavailable{{Kind: "change_unattributed"}}
+		b.Unattributed = []devmap.BlastUnattributed{
+			{Path: "pkg/a.go", Reason: "outside_every_symbol", NonSymbolKind: "whitespace"},
+			{Path: "pkg/a.go", Reason: "outside_every_symbol", NonSymbolKind: "comment"},
+			{Path: "pkg/a.go", Reason: "outside_every_symbol", NonSymbolKind: "import"},
+			{Path: "pkg/b.go", Reason: "outside_every_symbol"},
+		}
+		q := QualifyBlast(b, nil, testHead)
+		if q.Error || len(q.Degraded) != 0 || len(q.Notices) != 1 {
+			t.Fatalf("mixed: got err=%t degraded=%+v notices=%+v, want 1 notice", q.Error, q.Degraded, q.Notices)
+		}
+	})
+}
