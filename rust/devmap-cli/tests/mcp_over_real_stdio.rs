@@ -85,7 +85,13 @@ impl Server {
         for (key, value) in env {
             command.env(key, value);
         }
+        // The server resolves its store from the client's cwd before a `--db`
+        // that is not a file yet (root_resolve.rs, resolve_with_db_override_for).
+        // Inheriting the test runner's cwd inside a checkout that has been indexed
+        // (CI's selected-tests job runs `devmap build` first) answers for that
+        // index instead of the unbuilt store this test asks about. Run beside it.
         let mut child = command
+            .current_dir(db.parent().expect("the store has a parent directory"))
             .arg("--db")
             .arg(db)
             .arg("mcp")

@@ -1274,7 +1274,7 @@ impl<'a> StoreQueryEngine<'a> {
             let seeds = walk.seeds.clone();
             let mut blast_radius = walk.into_radius_paginated(layer_budget, cursor, Some(generation));
             let mut edges = budget_take(Vec::<ResolvedEdge>::new(), edge_budget, |_| EDGE_TOKENS);
-            edges.walk_incomplete = blast_radius.layers.walk_incomplete.clone();
+            edges.merge_honesty(blast_radius.layers.honesty.clone());
             let added = self.attach_unresolved_namesakes_for_starts(
                 generation,
                 targets,
@@ -1282,11 +1282,27 @@ impl<'a> StoreQueryEngine<'a> {
                 edge_budget,
                 &mut edges,
             )?;
-            blast_radius.layers.walk_incomplete =
-                devmap_analyze::combine_reasons(blast_radius.layers.walk_incomplete.take(), added);
-            let failed = self.note_failed_parses(&mut edges)?;
-            blast_radius.layers.walk_incomplete =
-                devmap_analyze::combine_reasons(blast_radius.layers.walk_incomplete.take(), failed);
+            if let Some(note) = added {
+                let (category, count) = match edges.unresolved_namesakes.as_ref() {
+                    Some(n) => (
+                        crate::honesty::HonestyCategory::UnresolvedAttribution,
+                        Some(n.sites.len().saturating_add(n.sites_omitted)),
+                    ),
+                    None => (crate::honesty::HonestyCategory::CoverageGap, None),
+                };
+                blast_radius.layers.add_honesty_caveat(
+                    crate::honesty::HonestyCaveat::coverage_gap(category, count, note),
+                );
+            }
+            if let Some(note) = self.note_failed_parses(&mut edges)? {
+                blast_radius.layers.add_honesty_caveat(
+                    crate::honesty::HonestyCaveat::coverage_gap(
+                        crate::honesty::HonestyCategory::ParseFailure,
+                        None,
+                        note,
+                    ),
+                );
+            }
             Ok(LayeredImpact {
                 edges,
                 blast_radius,
@@ -1316,6 +1332,7 @@ impl<'a> StoreQueryEngine<'a> {
             total_impacted: 0,
             resolution: ResolutionAvailability::Unavailable { reason },
             walk_incomplete: None,
+            honesty: crate::honesty::HonestySummary::default(),
         };
         if targets.is_empty() {
             return Ok(empty_walk(
@@ -1335,18 +1352,34 @@ impl<'a> StoreQueryEngine<'a> {
         } else {
             ResolutionAvailability::Available
         };
-        let mut walk_incomplete = walk.incomplete_reason();
+        let mut honesty = walk.honesty_summary();
         let mut notes_sink = budget_take(Vec::<ResolvedEdge>::new(), 0, |_| EDGE_TOKENS);
-        let added = self.attach_unresolved_namesakes_for_starts(
+        if let Some(note) = self.attach_unresolved_namesakes_for_starts(
             generation,
             targets,
             &walk.seeds,
             0,
             &mut notes_sink,
-        )?;
-        walk_incomplete = devmap_analyze::combine_reasons(walk_incomplete, added);
-        let failed = self.note_failed_parses(&mut notes_sink)?;
-        walk_incomplete = devmap_analyze::combine_reasons(walk_incomplete, failed);
+        )? {
+            let (category, count) = match notes_sink.unresolved_namesakes.as_ref() {
+                Some(n) => (
+                    crate::honesty::HonestyCategory::UnresolvedAttribution,
+                    Some(n.sites.len().saturating_add(n.sites_omitted)),
+                ),
+                None => (crate::honesty::HonestyCategory::CoverageGap, None),
+            };
+            honesty.push(crate::honesty::HonestyCaveat::coverage_gap(
+                category, count, note,
+            ));
+        }
+        if let Some(note) = self.note_failed_parses(&mut notes_sink)? {
+            honesty.push(crate::honesty::HonestyCaveat::coverage_gap(
+                crate::honesty::HonestyCategory::ParseFailure,
+                None,
+                note,
+            ));
+        }
+        let walk_incomplete = honesty.legacy_walk_incomplete();
         let bands = walk
             .bands
             .into_iter()
@@ -1365,6 +1398,7 @@ impl<'a> StoreQueryEngine<'a> {
             total_impacted: walk.total_impacted,
             resolution,
             walk_incomplete,
+            honesty,
         })
     }
 
@@ -2127,7 +2161,7 @@ path, or `file::symbol` for both `from` and `to`"
                      not bind are not listed — ask again"
                 );
                 response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
-                    crate::honesty::HonestyCategory::UnresolvedAttribution,
+                    crate::honesty::HonestyCategory::CoverageGap,
                     None,
                     note.clone(),
                 ));
@@ -2186,7 +2220,7 @@ path, or `file::symbol` for both `from` and `to`"
         if let Some(reason) = &added {
             response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
                 crate::honesty::HonestyCategory::UnresolvedAttribution,
-                Some(namesakes.sites.len()),
+                Some(full_len),
                 reason.clone(),
             ));
         }
@@ -3641,7 +3675,7 @@ path, or `file::symbol` for both `from` and `to`"
         }
         // A test list derived from a walk that stopped early is a lower bound,
         // and the counters above cannot say so — they describe the budget.
-        response.walk_incomplete = walk.incomplete_reason();
+        response.merge_honesty(walk.honesty_summary());
         Ok(AffectedTestsReport {
             targets: targets.to_vec(),
             tests: response,
@@ -3733,6 +3767,7 @@ path, or `file::symbol` for both `from` and `to`"
             unresolved_seeds: false,
             // The corpus half; the reached radius adds its own below.
             coverage_gap: analysis_status_gap(index.analysis()),
+            attribution_gap: None,
         };
         if walk.seeds.is_empty() {
             walk.unresolved_seeds = true;
@@ -3866,7 +3901,8 @@ path, or `file::symbol` for both `from` and `to`"
             RadiusSide::Callers,
             walk.coverage_gap.take(),
         )?;
-        walk.coverage_gap = devmap_analyze::combine_reasons(corpus, radius);
+        walk.coverage_gap = corpus;
+        walk.attribution_gap = radius;
         Ok(walk)
     }
 

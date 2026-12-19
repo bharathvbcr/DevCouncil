@@ -52,6 +52,7 @@ pub struct Selection {
     pub via_walk: bool,
 }
 
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 pub fn select(root: &Path, max_files: usize, force_walk: bool) -> Result<Selection, String> {
     if max_files == 0 {
         return Err("--max-files must be at least 1".into());
@@ -77,6 +78,7 @@ pub fn select(root: &Path, max_files: usize, force_walk: bool) -> Result<Selecti
     })
 }
 
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 fn list(root: &Path, max_files: usize) -> Result<Selection, String> {
     let response = dc_grep::list_files(&dc_grep::ListRequest {
         root: root.to_path_buf(),
