@@ -38,6 +38,10 @@ const (
 	QueryAPIImpact QueryKind = "api_impact"
 	QueryCypher    QueryKind = "cypher"
 	QueryPreview   QueryKind = "preview"
+	QueryAccess    QueryKind = "access"
+	QueryWriters   QueryKind = "writers"
+	QueryClones    QueryKind = "clones"
+	QueryRepoMap   QueryKind = "repo_map"
 
 	maxPreviewContentBytes = 512 << 10
 	maxCypherLimit         = 500
@@ -73,7 +77,8 @@ type AdvancedQuery struct {
 func isExtendedQueryKind(kind QueryKind) bool {
 	switch kind {
 	case QueryBlast, QuerySuspects, QuerySkeleton, QueryLiterals,
-		QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview:
+		QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview,
+		QueryAccess, QueryWriters, QueryClones, QueryRepoMap:
 		return true
 	default:
 		return false
@@ -254,6 +259,33 @@ func ValidateAdvancedQuery(q AdvancedQuery) error {
 		if q.Content == "" {
 			return fmt.Errorf("preview requires content")
 		}
+	case QueryAccess:
+		target := strings.TrimSpace(q.Query)
+		if target == "" {
+			target = strings.TrimSpace(q.File)
+		}
+		if target == "" {
+			return fmt.Errorf("access requires query (symbol or file)")
+		}
+	case QueryWriters:
+		target := strings.TrimSpace(q.Query)
+		if target == "" {
+			target = strings.TrimSpace(q.File)
+		}
+		if target == "" {
+			return fmt.Errorf("writers requires query (symbol or field)")
+		}
+	case QueryClones:
+		// Optional file (or query) path filter and budget.
+	case QueryRepoMap:
+		if len(q.Targets) > maxDocDriftTargets {
+			return fmt.Errorf("repo_map accepts at most %d targets, got %d", maxDocDriftTargets, len(q.Targets))
+		}
+		for _, target := range q.Targets {
+			if err := validateSafeToken("targets", target, false); err != nil {
+				return err
+			}
+		}
 	case QueryDiagnostics:
 		if len(q.Targets) > 256 {
 			return fmt.Errorf("diagnostics accepts at most 256 path targets, got %d", len(q.Targets))
@@ -375,6 +407,65 @@ func advancedCLIArgs(q AdvancedQuery, budget int) (args []string, stdin []byte) 
 			args = append(args, "--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64))
 		}
 		return args, []byte(q.Content)
+	case QueryAccess:
+		target := strings.TrimSpace(q.Query)
+		if target == "" {
+			target = strings.TrimSpace(q.File)
+		}
+		args = []string{"access"}
+		if q.Depth > 0 {
+			args = append(args, "--depth", strconv.Itoa(q.Depth))
+		}
+		if q.Budget > 0 {
+			args = append(args, "--budget", strconv.Itoa(q.Budget))
+		}
+		if q.Limit > 0 {
+			args = append(args, "--limit", strconv.Itoa(q.Limit))
+		}
+		return append(args, "--", target), nil
+	case QueryWriters:
+		target := strings.TrimSpace(q.Query)
+		if target == "" {
+			target = strings.TrimSpace(q.File)
+		}
+		args = []string{"writers"}
+		if q.Depth > 0 {
+			args = append(args, "--depth", strconv.Itoa(q.Depth))
+		}
+		if q.Budget > 0 {
+			args = append(args, "--budget", strconv.Itoa(q.Budget))
+		}
+		if q.Limit > 0 {
+			args = append(args, "--limit", strconv.Itoa(q.Limit))
+		}
+		return append(args, "--", target), nil
+	case QueryClones:
+		args = []string{"clones"}
+		if q.Budget > 0 {
+			args = append(args, "--budget", strconv.Itoa(q.Budget))
+		}
+		file := strings.TrimSpace(q.File)
+		if file == "" {
+			file = strings.TrimSpace(q.Query)
+		}
+		if file != "" {
+			args = append(args, "--path", file)
+		}
+		return args, nil
+	case QueryRepoMap:
+		args = []string{"repo-map"}
+		if q.Budget > 0 {
+			args = append(args, "--budget", strconv.Itoa(q.Budget))
+		}
+		for _, focus := range q.Targets {
+			if tok := strings.TrimSpace(focus); tok != "" {
+				args = append(args, "--focus-path", tok)
+			}
+		}
+		if q.MinConfidence > 0 {
+			args = append(args, "--min-confidence", strconv.FormatFloat(q.MinConfidence, 'g', -1, 64))
+		}
+		return args, nil
 	default:
 		return nil, nil
 	}
@@ -400,10 +491,19 @@ func (c *Client) Advanced(ctx context.Context, q AdvancedQuery) (AdvancedResult,
 
 	args, stdin := advancedCLIArgs(q, budget)
 
-	statusCtx := withCLIStatus(ctx)
+	statusCtx := withWarmStatus(ctx)
 	before, err := c.Status(statusCtx)
 	if err != nil {
 		return AdvancedResult{}, fmt.Errorf("check %s readiness: %w", q.Kind, err)
+	}
+	if !isExtendedQueryKind(q.Kind) && before != nil && before.Capabilities == nil {
+		// Core kinds require explicit capability advertisement in status; fall
+		// back to CLI status if warm MCP status omitted capabilities.
+		statusCtx = withCLIStatus(ctx)
+		before, err = c.Status(statusCtx)
+		if err != nil {
+			return AdvancedResult{}, fmt.Errorf("check %s readiness: %w", q.Kind, err)
+		}
 	}
 	if err := validateAdvancedStatus(before, q.Kind); err != nil {
 		return AdvancedResult{}, err
@@ -419,6 +519,12 @@ func (c *Client) Advanced(ctx context.Context, q AdvancedQuery) (AdvancedResult,
 	status, err := c.Status(statusCtx)
 	if err != nil {
 		return AdvancedResult{}, fmt.Errorf("qualify %s result with index status: %w", q.Kind, err)
+	}
+	if !isExtendedQueryKind(q.Kind) && status != nil && status.Capabilities == nil {
+		status, err = c.Status(withCLIStatus(ctx))
+		if err != nil {
+			return AdvancedResult{}, fmt.Errorf("qualify %s result with index status: %w", q.Kind, err)
+		}
 	}
 	if err := validateAdvancedStatus(status, q.Kind); err != nil {
 		return AdvancedResult{}, err
@@ -489,7 +595,8 @@ func validateAdvancedEnvelope(kind QueryKind, data json.RawMessage) error {
 			return err
 		}
 	case QueryBlast, QuerySuspects, QuerySkeleton, QueryLiterals,
-		QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview:
+		QueryDocDrift, QueryRoutes, QueryAPIImpact, QueryCypher, QueryPreview,
+		QueryAccess, QueryWriters, QueryClones, QueryRepoMap:
 		// Extended kinds return structured JSON objects whose per-kind shapes
 		// vary (e.g. routes, findings, rows, symbols, found). Top-level object
 		// decoding above already verified a valid JSON object.
@@ -603,18 +710,23 @@ func rawResolution(raw json.RawMessage) bool {
 // HostContractVersion is the devmap status contract this build reads. It
 // mirrors devmap_query::contract::HOST_CONTRACT_VERSION, which moved from 1 to
 // 2 when status `source_freshness` became the 4-field object (fresh,
-// generation_id, reason, verified_age_ms), and from 2 to 3 when `access_result`
+// generation_id, reason, verified_age_ms), from 2 to 3 when `access_result`
 // and `writers_result` retyped `walk_incomplete` from boolean to nullable
 // string (`["string", "null"]`) and removed `items` and
-// `walk_incomplete_reason`.
-const HostContractVersion = 3
+// `walk_incomplete_reason`, and from 3 to 4 when `protocols/devmap/stdio.v4.json`
+// added `repo_map_result` and `lean_tcb_result` and unified `walk_incomplete`
+// across all `devmap --json` reports and `DevMapCompletenessEnvelope` v2.
+const (
+	HostContractVersion             = 4
+	MinSupportedHostContractVersion = 3
+)
 
 func validateAdvancedStatus(status *Status, kind QueryKind) error {
 	if status == nil {
 		return fmt.Errorf("devmap status is missing")
 	}
-	if status.HostContractVersion != HostContractVersion {
-		return fmt.Errorf("devmap host contract %d is unsupported; this build requires %d", status.HostContractVersion, HostContractVersion)
+	if status.HostContractVersion < MinSupportedHostContractVersion || status.HostContractVersion > HostContractVersion {
+		return fmt.Errorf("devmap host contract %d is unsupported; this build requires %d..=%d", status.HostContractVersion, MinSupportedHostContractVersion, HostContractVersion)
 	}
 	// The versioned host contract owns compatibility. Schema numbers and the
 	// relation string are diagnostics; treating exact equality as the contract

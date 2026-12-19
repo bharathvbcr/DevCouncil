@@ -15,6 +15,7 @@ members = [
     "dc-verify",
     "dc-parse-repair",
     "dc-evidence",
+    "dc-compat",
     "dc-parity",
     "dc-regress",
     "dc-regress-store",

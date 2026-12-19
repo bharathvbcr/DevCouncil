@@ -1245,12 +1245,16 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// local initializers, TypeScript structural object type aliases, `createContext<T>`,
 /// and JSX `<Context.Provider value={...}>`) and populates `LocalBinding::initializer`
 /// for JS/TS destructured call locals (`makeStore().store`).
-/// v144 extracts Rust tuple-struct positional fields (`"0"`, `"1"`, ...) from
+/// v144 populates `Extraction::dynamic_dispatch` in `pyfacts.rs` for Python
+/// `getattr(receiver, name)(...)` sites (string literals, `"prefix" + expr`,
+/// `f"prefix{expr}"`, and unbounded dynamic names). A v143 Python payload
+/// leaves `dynamic_dispatch` empty.
+/// v145 extracts Rust tuple-struct positional fields (`"0"`, `"1"`, ...) from
 /// `ordered_field_declaration_list` on `struct_item` nodes (skipping `enum_variant`
 /// tuple fields) into `FieldType` references, `RUST_ELEMENT_SLOT`, `TypeQualifier`,
-/// `RUST_HELD_BY`, and `RUST_UPGRADE_SLOT`. A v143 Rust payload omits tuple-struct
+/// `RUST_HELD_BY`, and `RUST_UPGRADE_SLOT`. A v144 Rust payload omits tuple-struct
 /// positional field types, leaving `self.0.method()` and `x.0.method()` unresolved.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "144";
+pub const EXTRACTION_SCHEMA_VERSION: &str = "145";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

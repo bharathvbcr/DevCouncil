@@ -122,7 +122,7 @@ func CollectDevMapConeWithGrep(
 			env := devmap.DevMapCompletenessEnvelope{
 				SchemaVersion:   devmap.CompletenessEnvelopeSchemaVersion,
 				Complete:        false,
-				WalkIncomplete:  true,
+				WalkIncomplete:  devmap.WalkIncompleteReason("devmap_binary_unavailable"),
 				DegradedReasons: []string{"devmap_binary_unavailable"},
 			}
 			env.Normalize()
@@ -145,7 +145,7 @@ func CollectDevMapConeWithGrep(
 	} else {
 		statusEnv := devmap.CompletenessEnvelopeFromStatus(status)
 		envelopes = append(envelopes, statusEnv)
-		if statusEnv.WalkIncomplete || statusEnv.Stale {
+		if statusEnv.IsWalkIncomplete() || statusEnv.Stale {
 			ev.WalkIncomplete = true
 		}
 	}
@@ -196,7 +196,7 @@ func CollectDevMapConeWithGrep(
 		if advErr == nil {
 			advEnv := devmap.CompletenessEnvelopeFromAdvancedResult(advRes)
 			envelopes = append(envelopes, advEnv)
-			if advEnv.WalkIncomplete || advEnv.Stale {
+			if advEnv.IsWalkIncomplete() || advEnv.Stale {
 				ev.WalkIncomplete = true
 			}
 			if advEnv.Truncated {
@@ -227,7 +227,7 @@ func CollectDevMapConeWithGrep(
 		} else {
 			blastEnv := devmap.CompletenessEnvelopeFromBlast(blast)
 			envelopes = append(envelopes, blastEnv)
-			if blastEnv.WalkIncomplete {
+			if blastEnv.IsWalkIncomplete() {
 				ev.WalkIncomplete = true
 			}
 			if blastEnv.Truncated {
@@ -299,18 +299,20 @@ func CollectDevMapConeWithGrep(
 	// Merge any flags observed by neighbors/parseConeEnvelope into the shared envelope.
 	if ev.WalkIncomplete || ev.Truncated || len(ev.PartialParseFiles) > 0 {
 		localEnv := devmap.DevMapCompletenessEnvelope{
-			SchemaVersion:  devmap.CompletenessEnvelopeSchemaVersion,
-			WalkIncomplete: ev.WalkIncomplete,
-			Truncated:      ev.Truncated,
+			SchemaVersion: devmap.CompletenessEnvelopeSchemaVersion,
+			Truncated:     ev.Truncated,
 		}
 		if ev.WalkIncomplete {
+			localEnv.WalkIncomplete = devmap.WalkIncompleteReason("cone_walk_incomplete")
 			localEnv.DegradedReasons = append(localEnv.DegradedReasons, "cone_walk_incomplete")
 		}
 		if ev.Truncated {
 			localEnv.DegradedReasons = append(localEnv.DegradedReasons, "cone_truncated")
 		}
 		if len(ev.PartialParseFiles) > 0 {
-			localEnv.WalkIncomplete = true
+			if !localEnv.IsWalkIncomplete() {
+				localEnv.WalkIncomplete = devmap.WalkIncompleteReason("cone_partial_parse")
+			}
 			localEnv.DegradedReasons = append(localEnv.DegradedReasons, "cone_partial_parse")
 		}
 		localEnv.Normalize()
@@ -319,7 +321,7 @@ func CollectDevMapConeWithGrep(
 
 	merged := devmap.MergeCompletenessEnvelopes(envelopes...)
 	ev.CompletenessEnvelope = merged
-	if merged.WalkIncomplete || merged.Stale {
+	if merged.IsWalkIncomplete() || merged.Stale {
 		ev.WalkIncomplete = true
 	}
 	if merged.Truncated {
@@ -329,7 +331,7 @@ func CollectDevMapConeWithGrep(
 	// Optional bounded dcgrep lexical fallback when the static walk is
 	// incomplete. Tagged strictly at StrengthDerived and never mutates
 	// WalkIncomplete or Complete.
-	if ev.CompletenessEnvelope.WalkIncomplete && grepSearcher != nil && len(fallbackQueries) > 0 {
+	if ev.CompletenessEnvelope.IsWalkIncomplete() && grepSearcher != nil && len(fallbackQueries) > 0 {
 		ev.LexicalFallback = devmap.AnnotateLexicalFallback(
 			ctx,
 			grepSearcher,

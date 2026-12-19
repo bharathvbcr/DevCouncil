@@ -155,6 +155,14 @@ jobs:
             --dcverify-bin "target/debug/dcverify$suffix" \
             --dcgrep-bin "target/debug/dcgrep$suffix"
 
+      - name: Source parity gate (dc-parity --source-only)
+        shell: bash
+        run: |
+          set -euo pipefail
+          suffix=""
+          if [[ "$RUNNER_OS" == "Windows" ]]; then suffix=".exe"; fi
+          "target/debug/dc-parity$suffix" --source-only --json --devcouncil ..
+
   go:
     name: clients (${{ matrix.os }})
     timeout-minutes: 120

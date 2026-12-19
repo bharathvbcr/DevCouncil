@@ -88,6 +88,7 @@ fn test_deletion_reconciliation_and_incremental_write() -> anyhow::Result<()> {
                 &ana2,
             )),
             verify_every_row: false,
+            precomputed_intel: None,
         },
     )?;
     assert_eq!(gen2, 2);
