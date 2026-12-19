@@ -66,8 +66,8 @@ fn entitled_confidence(resolution: &Resolution) -> Confidence {
         // The same rung with less evidence kept: a budget cut its list short.
         Resolution::CappedGlobal { .. } => Confidence::SPECULATIVE,
         Resolution::LanguageServerDispatch { .. } => Confidence::SPECULATIVE,
-        // Interface dispatch: a type-system candidate, below every binding.
-        Resolution::Dispatch { .. } => Confidence::LOW,
+        // Interface or dynamic dispatch: a bounded candidate set, below every binding.
+        Resolution::Dispatch { .. } | Resolution::DynamicDispatch { .. } => Confidence::LOW,
         Resolution::Unresolved { .. } => Confidence::SPECULATIVE,
     }
 }
@@ -196,6 +196,7 @@ fn every_edge_confidence_matches_the_evidence_it_names() {
             Resolution::CappedGlobal { .. } => "CappedGlobal",
             Resolution::LanguageServerDispatch { .. } => "LanguageServerDispatch",
             Resolution::Dispatch { .. } => "Dispatch",
+            Resolution::DynamicDispatch { .. } => "DynamicDispatch",
             Resolution::Unresolved { .. } => "Unresolved",
             Resolution::Structural { .. } => "Structural",
         };

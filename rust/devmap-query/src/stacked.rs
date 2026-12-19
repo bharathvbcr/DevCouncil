@@ -5687,7 +5687,8 @@ fn resolve_delta_stored_edges_with_affected(
         let resolution_eligible = match u.resolution.as_ref() {
             Resolution::AmbiguousGlobal { .. }
             | Resolution::CappedGlobal { .. }
-            | Resolution::Dispatch { .. } => false,
+            | Resolution::Dispatch { .. }
+            | Resolution::DynamicDispatch { .. } => false,
             Resolution::Unresolved { reason } if reason.contains("overloads share one id") => false,
             _ => true,
         };

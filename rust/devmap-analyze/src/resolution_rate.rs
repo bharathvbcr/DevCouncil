@@ -305,6 +305,7 @@ fn resolved_sites_by_language<'a>(
                 Resolution::AmbiguousGlobal { .. }
                     | Resolution::LanguageServerDispatch { .. }
                     | Resolution::Dispatch { .. }
+                    | Resolution::DynamicDispatch { .. }
             ) && !seen_fanouts.insert(std::sync::Arc::as_ptr(resolution))
             {
                 continue;

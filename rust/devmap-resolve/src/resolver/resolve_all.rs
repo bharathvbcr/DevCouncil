@@ -3606,6 +3606,9 @@ impl Resolver {
                         Some(route.framework.clone()),
                     ));
                 }
+                if !ext.dynamic_dispatch.is_empty() {
+                    self.resolve_dynamic_dispatches(ext, &mut edges, &mut unresolved);
+                }
                 // Record inert-value post-pass dependencies for every `Calls`
                 // edge so a target flipping inert <-> callable invalidates this
                 // file's cached resolution.

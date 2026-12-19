@@ -2356,7 +2356,7 @@ fn dispatch_only_symbols(resolution: &ResolutionResult) -> HashSet<(String, Stri
     {
         let bucket = if matches!(
             edge.resolution.as_deref(),
-            Some(Resolution::Dispatch { .. })
+            Some(Resolution::Dispatch { .. } | Resolution::DynamicDispatch { .. })
         ) {
             &mut dispatched
         } else {
