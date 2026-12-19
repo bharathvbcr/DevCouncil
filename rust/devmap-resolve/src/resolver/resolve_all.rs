@@ -188,7 +188,12 @@ use super::*;
 /// factory locals, and single-provider structural `type` aliases (including
 /// React `createContext<T>` + `<Context.Provider value={...}>`), so stored
 /// JS/TS/TSX/Svelte edges and unresolved classes are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "32";
+/// 33: Unified TypeScript module export graph (`ts_export_graph`), multi-hop
+/// namespace path-walking, multi-step TypeScript fluent expression evaluator
+/// (`evaluate_ts_fluent_chain`), and callable `$constructor(...)` factory
+/// bindings (extraction v144), so stored JS/TS edges and unresolved classes
+/// are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "33";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -1926,8 +1931,8 @@ impl Resolver {
                                         !self.rust_same_file_rung_declines(family, &ext.file_path, &call.callee_name, Site::of(call.span.start_byte))
                                     })
                                     .filter(|identity| {
-                                        !self.file_declares_as(&ext.file_path, identity, |kind| {
-                                            Self::never_a_call_target(family, kind)
+                                        self.file_declares_as(&ext.file_path, identity, |kind| {
+                                            !Self::never_a_call_target(family, kind)
                                         })
                                     })
                                 {

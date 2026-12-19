@@ -931,3 +931,152 @@ fn fluent_evaluator_abstains_on_untyped_step_and_container_generics() {
         "untyped step and container generics must not bind regex: {found:?}"
     );
 }
+
+#[test]
+fn callable_constructor_factory_exports_resolve_same_file_and_cross_file_without_local_binding_miss(
+) {
+    let zod_pkg = devmap_extract::workspaces::parse_package_json(
+        r#"{
+            "name": "zod",
+            "exports": {
+                "./v4": { "import": "./v4/index.js" }
+            }
+        }"#,
+    )
+    .unwrap();
+    let root_pkg =
+        devmap_extract::workspaces::parse_package_json(r#"{"workspaces": ["packages/*"]}"#)
+            .unwrap();
+    let linked = devmap_extract::workspaces::link_workspaces(&[
+        ("package.json".into(), root_pkg),
+        ("packages/zod/package.json".into(), zod_pkg),
+    ]);
+    let manifests = ProjectManifests {
+        ts_workspaces: linked.packages,
+        ..ProjectManifests::default()
+    };
+
+    let result = resolve_with(
+        &[
+            (
+                "packages/zod/src/v4/core/core.ts",
+                "export function $constructor<T>(name: string, init: (inst: T, def: unknown) => void): any { return init; }\n",
+            ),
+            (
+                "packages/zod/src/v4/classic/schemas.ts",
+                "import * as core from '../core/core.js';\n\
+                 import { $constructor } from '../core/core.js';\n\
+                 export interface ZodPreprocess { _def: unknown; }\n\
+                 export const ZodPreprocess: any = /*@__PURE__*/ core.$constructor('ZodPreprocess', (inst: ZodPreprocess, def: unknown) => { inst._def = def; });\n\
+                 export interface ZodLiteral { value: unknown; }\n\
+                 export const ZodLiteral = $constructor('ZodLiteral', (inst: ZodLiteral, def: unknown) => { inst.value = def; });\n\
+                 export function preprocess(fn: unknown, schema: unknown) {\n\
+                   return new ZodPreprocess({ fn, schema });\n\
+                 }\n\
+                 export function literal(val: unknown) {\n\
+                   return ZodLiteral({ val });\n\
+                 }\n",
+            ),
+            (
+                "packages/zod/src/v4/classic/index.ts",
+                "export * from './schemas.js';\n",
+            ),
+            (
+                "packages/zod/src/v4/index.ts",
+                "export * as z from './classic/index.js';\n",
+            ),
+            (
+                "packages/zod/src/v4/classic/tests/preprocess.test.ts",
+                "import { z } from 'zod/v4';\n\
+                 export function run() {\n\
+                   return new z.ZodPreprocess({});\n\
+                 }\n",
+            ),
+        ],
+        Some(manifests),
+    );
+
+    assert!(
+        targets(
+            &result,
+            "packages/zod/src/v4/classic/schemas.ts::preprocess"
+        )
+        .contains(&"packages/zod/src/v4/classic/schemas.ts::ZodPreprocess".to_string()),
+        "same-file new ZodPreprocess() should bind: {:?}\nunresolved: {:?}",
+        calls(
+            &result,
+            "packages/zod/src/v4/classic/schemas.ts::preprocess"
+        ),
+        result.unresolved
+    );
+    assert!(
+        unresolved_class(
+            &result,
+            "packages/zod/src/v4/classic/schemas.ts::preprocess",
+            "ZodPreprocess"
+        )
+        .is_empty(),
+        "ZodPreprocess must not hit local_binding_miss: {:?}",
+        result.unresolved
+    );
+    assert!(
+        targets(&result, "packages/zod/src/v4/classic/schemas.ts::literal")
+            .contains(&"packages/zod/src/v4/classic/schemas.ts::ZodLiteral".to_string()),
+        "same-file ZodLiteral() should bind: {:?}\nunresolved: {:?}",
+        calls(&result, "packages/zod/src/v4/classic/schemas.ts::literal"),
+        result.unresolved
+    );
+    assert!(
+        unresolved_class(
+            &result,
+            "packages/zod/src/v4/classic/schemas.ts::literal",
+            "ZodLiteral"
+        )
+        .is_empty(),
+        "ZodLiteral must not hit local_binding_miss: {:?}",
+        result.unresolved
+    );
+    assert!(
+        calls(
+            &result,
+            "packages/zod/src/v4/classic/tests/preprocess.test.ts::run"
+        )
+        .contains(&(
+            "packages/zod/src/v4/classic/schemas.ts::ZodPreprocess".to_string(),
+            "ImportScoped".to_string()
+        )),
+        "cross-file new z.ZodPreprocess() should bind as ImportScoped: {:?}\nunresolved: {:?}",
+        calls(
+            &result,
+            "packages/zod/src/v4/classic/tests/preprocess.test.ts::run"
+        ),
+        result.unresolved
+    );
+}
+
+#[test]
+fn plain_non_factory_const_binding_still_triggers_local_binding_miss() {
+    let source = "function makeThing(name: string): any { return name; }\n\
+         export const NotAFactory = makeThing('x');\n\
+         export function use() {\n\
+           const localFn = makeThing('y');\n\
+           return localFn();\n\
+         }\n";
+    let ext = extract_file("s.ts", source);
+    let sym = ext
+        .symbols
+        .iter()
+        .find(|s| s.name == "NotAFactory")
+        .expect("NotAFactory symbol");
+    assert_eq!(
+        sym.kind,
+        devmap_extract::model::SymbolKind::Variable,
+        "non-$constructor module const must remain a Variable, not a Function"
+    );
+    let result = resolve(&[("s.ts", source)]);
+    assert_eq!(
+        unresolved_class(&result, "s.ts::use", "localFn"),
+        ["local_binding"],
+        "non-$constructor local const binding must still report local_binding"
+    );
+}

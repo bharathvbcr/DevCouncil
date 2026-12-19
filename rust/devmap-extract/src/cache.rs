@@ -1245,7 +1245,11 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// local initializers, TypeScript structural object type aliases, `createContext<T>`,
 /// and JSX `<Context.Provider value={...}>`) and populates `LocalBinding::initializer`
 /// for JS/TS destructured call locals (`makeStore().store`).
-pub const EXTRACTION_SCHEMA_VERSION: &str = "143";
+/// v144 classifies JS/TS `$constructor(...)` / `*.$constructor(...)` factory
+/// bindings as callable `SymbolKind::Function` declarations rather than unknown
+/// local variable bindings. A v143 payload emits them as `Variable` / local
+/// bindings, causing same-file calls to hit `local_binding_miss`.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "144";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
