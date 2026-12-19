@@ -1672,41 +1672,17 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             target_b,
             limit,
             ..
-        }) => {
-            if target_a.trim().is_empty() || target_b.trim().is_empty() {
-                return Err("semantic-conflicts requires non-empty target_a and target_b".to_string());
-            }
-            if *limit == 0 || *limit > devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT {
-                return Err(format!(
-                    "--limit must be between 1 and {}, got {limit}",
-                    devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT
-                ));
-            }
-            Ok(())
-        }
+        }) => devmap_query::contract::validate_semantic_conflicts_inputs(target_a, target_b, *limit),
         Commands::MergeQueuePlan(commands::merge_queue_plan::Args {
             targets,
             limit,
             max_targets,
             ..
-        }) => {
-            if targets.is_empty() || targets.iter().any(|t| t.trim().is_empty()) {
-                return Err("merge-queue-plan requires non-empty targets".to_string());
-            }
-            if *limit == 0 || *limit > devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT {
-                return Err(format!(
-                    "--limit must be between 1 and {}, got {limit}",
-                    devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT
-                ));
-            }
-            if *max_targets == 0 || *max_targets > devmap_query::MAX_MERGE_QUEUE_TARGETS {
-                return Err(format!(
-                    "--max-targets must be between 1 and {}, got {max_targets}",
-                    devmap_query::MAX_MERGE_QUEUE_TARGETS
-                ));
-            }
-            Ok(())
-        }
+        }) => devmap_query::contract::validate_merge_queue_plan_inputs(
+            targets,
+            *max_targets,
+            *limit,
+        ),
     }
 }
 
@@ -2196,5 +2172,54 @@ mod tests {
             count >= 62,
             "expected at least 62 devmap subcommands, got {count}"
         );
+    }
+
+    #[test]
+    fn cli_validates_merge_queue_plan_and_semantic_conflicts_limits() {
+        // merge-queue-plan rejects > 32 targets, out-of-range max-targets, and out-of-range limit.
+        let mut argv_33 = vec!["devmap".to_string(), "merge-queue-plan".to_string()];
+        for i in 0..=devmap_query::MAX_MERGE_QUEUE_TARGETS {
+            argv_33.push(format!("branch-{i}"));
+        }
+        let parsed_33 = Cli::try_parse_from(&argv_33).unwrap();
+        assert!(
+            validate_limits(&parsed_33.command).is_err(),
+            "merge-queue-plan must reject > 32 targets"
+        );
+
+        let parsed_32 = Cli::try_parse_from(&argv_33[..argv_33.len() - 1]).unwrap();
+        assert!(
+            validate_limits(&parsed_32.command).is_ok(),
+            "merge-queue-plan must accept 32 targets"
+        );
+
+        for bad_args in [
+            vec!["devmap", "merge-queue-plan", "--max-targets", "0", "HEAD"],
+            vec!["devmap", "merge-queue-plan", "--max-targets", "33", "HEAD"],
+            vec!["devmap", "merge-queue-plan", "--limit", "0", "HEAD"],
+            vec!["devmap", "merge-queue-plan", "--limit", "129", "HEAD"],
+            vec![
+                "devmap",
+                "semantic-conflicts",
+                "--limit",
+                "0",
+                "main",
+                "HEAD",
+            ],
+            vec![
+                "devmap",
+                "semantic-conflicts",
+                "--limit",
+                "129",
+                "main",
+                "HEAD",
+            ],
+        ] {
+            let parsed = Cli::try_parse_from(&bad_args).unwrap();
+            assert!(
+                validate_limits(&parsed.command).is_err(),
+                "expected validation failure for {bad_args:?}"
+            );
+        }
     }
 }

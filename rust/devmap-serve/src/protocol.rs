@@ -2405,11 +2405,7 @@ trace or pass a symbol name, file path, or `file::symbol`"
             base_ref,
             limit,
         } => {
-            if target_a.trim().is_empty() || target_b.trim().is_empty() {
-                return Err(
-                    "semantic_conflicts requires non-empty target_a and target_b".to_string(),
-                );
-            }
+            devmap_query::contract::validate_semantic_conflicts_inputs(target_a, target_b, *limit)?;
             if target_a.len() > MAX_QUERY_BYTES || target_b.len() > MAX_QUERY_BYTES {
                 return Err(format!(
                     "semantic_conflicts target exceeds {MAX_QUERY_BYTES} bytes"
@@ -2422,12 +2418,6 @@ trace or pass a symbol name, file path, or `file::symbol`"
                     ));
                 }
             }
-            if *limit == 0 {
-                return Err("semantic_conflicts limit must be at least 1".to_string());
-            }
-            if *limit > 1024 {
-                return Err("semantic_conflicts limit exceeds 1024".to_string());
-            }
             ("", default_budget(), 1, None)
         }
         IpcCommand::MergeQueuePlan {
@@ -2436,19 +2426,12 @@ trace or pass a symbol name, file path, or `file::symbol`"
             limit,
             max_targets,
         } => {
-            if targets.is_empty() {
-                return Err("merge_queue_plan requires at least one target".to_string());
-            }
-            if targets.len() > devmap_query::MAX_MERGE_QUEUE_TARGETS {
-                return Err(format!(
-                    "merge_queue_plan accepts at most {} targets",
-                    devmap_query::MAX_MERGE_QUEUE_TARGETS
-                ));
-            }
+            devmap_query::contract::validate_merge_queue_plan_inputs(
+                targets,
+                *max_targets,
+                *limit,
+            )?;
             for target in targets {
-                if target.trim().is_empty() {
-                    return Err("merge_queue_plan targets must be non-empty".to_string());
-                }
                 if target.len() > MAX_QUERY_BYTES {
                     return Err(format!(
                         "merge_queue_plan target exceeds {MAX_QUERY_BYTES} bytes"
@@ -2461,21 +2444,6 @@ trace or pass a symbol name, file path, or `file::symbol`"
                         "merge_queue_plan base_ref exceeds {MAX_QUERY_BYTES} bytes"
                     ));
                 }
-            }
-            if *limit == 0 {
-                return Err("merge_queue_plan limit must be at least 1".to_string());
-            }
-            if *limit > devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT {
-                return Err(format!(
-                    "merge_queue_plan limit exceeds {}",
-                    devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT
-                ));
-            }
-            if *max_targets == 0 || *max_targets > devmap_query::MAX_MERGE_QUEUE_TARGETS {
-                return Err(format!(
-                    "merge_queue_plan max_targets must be between 1 and {}",
-                    devmap_query::MAX_MERGE_QUEUE_TARGETS
-                ));
             }
             ("", default_budget(), 1, None)
         }
@@ -8649,5 +8617,59 @@ mod workspace_socket_tests {
 
         drop(stacked);
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ipc_validates_semantic_conflicts_and_merge_queue_plan_limits() {
+        let mk_req = |command: IpcCommand| IpcRequest {
+            version: PROTOCOL_VERSION,
+            command,
+        };
+
+        // SemanticConflicts: 1..=128 accepted, 0 and 129 rejected (no 1024 cap).
+        assert!(validate_request(&mk_req(IpcCommand::SemanticConflicts {
+            target_a: "main".into(),
+            target_b: "HEAD".into(),
+            base_ref: None,
+            limit: devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT,
+        }))
+        .is_ok());
+        for bad_limit in [0, devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT + 1] {
+            assert!(
+                validate_request(&mk_req(IpcCommand::SemanticConflicts {
+                    target_a: "main".into(),
+                    target_b: "HEAD".into(),
+                    base_ref: None,
+                    limit: bad_limit,
+                }))
+                .is_err(),
+                "expected IPC semantic_conflicts to reject limit={bad_limit}"
+            );
+        }
+
+        // MergeQueuePlan: targets > 32, max_targets outside 1..=32, limit outside 1..=128 rejected.
+        let targets_33: Vec<String> = (0..=devmap_query::MAX_MERGE_QUEUE_TARGETS)
+            .map(|i| format!("branch-{i}"))
+            .collect();
+        assert!(validate_request(&mk_req(IpcCommand::MergeQueuePlan {
+            targets: targets_33,
+            base_ref: None,
+            limit: 16,
+            max_targets: 32,
+        }))
+        .is_err());
+
+        for (max_targets, limit) in [(0, 16), (33, 16), (1, 0), (1, 129)] {
+            assert!(
+                validate_request(&mk_req(IpcCommand::MergeQueuePlan {
+                    targets: vec!["HEAD".into()],
+                    base_ref: None,
+                    limit,
+                    max_targets,
+                }))
+                .is_err(),
+                "expected IPC merge_queue_plan to reject max_targets={max_targets}, limit={limit}"
+            );
+        }
     }
 }

@@ -11229,4 +11229,58 @@ def handle_request(token):
         assert!(all_desc("devmap_explore").contains("devmap_neighbors"));
         assert!(all_desc("devmap_explore").contains("devmap_blast"));
     }
+
+    #[test]
+    fn mcp_rejects_out_of_range_merge_queue_and_semantic_conflicts_limits() {
+        let validate_tool_call = |tool: &str, args: serde_json::Value| -> Result<(), String> {
+            let cmd = super::to_ipc_command(tool, Some(&args)).map_err(|e| e.message)?;
+            crate::protocol::validate_request(&crate::protocol::IpcRequest {
+                version: crate::protocol::PROTOCOL_VERSION,
+                command: cmd,
+            })
+        };
+
+        let targets_33: Vec<String> = (0..=devmap_query::MAX_MERGE_QUEUE_TARGETS)
+            .map(|i| format!("branch-{i}"))
+            .collect();
+        assert!(
+            validate_tool_call("devmap_merge_queue_plan", json!({"targets": targets_33})).is_err()
+        );
+        assert!(validate_tool_call(
+            "devmap_merge_queue_plan",
+            json!({"targets": ["HEAD"], "max_targets": 0})
+        )
+        .is_err());
+        assert!(validate_tool_call(
+            "devmap_merge_queue_plan",
+            json!({"targets": ["HEAD"], "max_targets": 33})
+        )
+        .is_err());
+        assert!(validate_tool_call(
+            "devmap_merge_queue_plan",
+            json!({"targets": ["HEAD"], "limit": 0})
+        )
+        .is_err());
+        assert!(validate_tool_call(
+            "devmap_merge_queue_plan",
+            json!({"targets": ["HEAD"], "limit": 129})
+        )
+        .is_err());
+
+        assert!(validate_tool_call(
+            "devmap_semantic_conflicts",
+            json!({"target_a": "main", "target_b": "HEAD", "limit": 0})
+        )
+        .is_err());
+        assert!(validate_tool_call(
+            "devmap_semantic_conflicts",
+            json!({"target_a": "main", "target_b": "HEAD", "limit": 129})
+        )
+        .is_err());
+        assert!(validate_tool_call(
+            "devmap_semantic_conflicts",
+            json!({"target_a": "main", "target_b": "HEAD", "limit": 128})
+        )
+        .is_ok());
+    }
 }
