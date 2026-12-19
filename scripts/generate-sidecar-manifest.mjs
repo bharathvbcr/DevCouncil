@@ -130,8 +130,10 @@ export function readSchemaVersions(schemaFile = path.join(REPO_ROOT, "protocols"
  */
 export function buildSignedDevmapManifest(opts) {
   const { tag, artifactsDir, signingKeyRaw, repoUrl = DEFAULT_REPO_URL, schemaFile } = opts;
-  if (!/^v\d+\.\d+\.\d+$/.test(tag)) {
-    throw new Error(`release tag must be vMAJOR.MINOR.PATCH, got ${JSON.stringify(tag)}`);
+  if (!/^v\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(tag)) {
+    throw new Error(
+      `release tag must be vMAJOR.MINOR.PATCH (with optional prerelease), got ${JSON.stringify(tag)}`,
+    );
   }
   const schemas = readSchemaVersions(schemaFile);
   const baseUrl = repoUrl.replace(/\/+$/, "");
