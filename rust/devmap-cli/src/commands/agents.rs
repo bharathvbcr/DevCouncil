@@ -46,11 +46,12 @@ pub(crate) enum AgentsAction {
 fn run_agents(cli: &Cli, action: &AgentsAction) -> anyhow::Result<()> {
     match action {
         AgentsAction::Install {
-            project_root,
+            project_root: _,
             dry_run,
             check,
             agents_stdin,
         } => {
+            let project_root = &cli.root_hint();
             if !agents_stdin {
                 anyhow::bail!("agents install needs --agents-stdin");
             }
