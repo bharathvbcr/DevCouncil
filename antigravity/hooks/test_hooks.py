@@ -1,6 +1,7 @@
 """Unit tests for Antigravity lifecycle hooks (fail-closed pre-tool policy, stop Hero Loop schema, session hooks)."""
 
 import asyncio
+import base64
 import sys
 from pathlib import Path
 
@@ -839,18 +840,20 @@ def test_hardening_read_tools_allow_benign_non_secret_files(tool_name, arguments
     assert res.allow is True
 
 
+def _synthetic_jwt() -> str:
+    header = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').rstrip(b"=").decode("ascii")
+    payload = base64.urlsafe_b64encode(b'{"sub":"1234567890"}').rstrip(b"=").decode("ascii")
+    sig = base64.urlsafe_b64encode(b"synthetic-test-signature-0123456").rstrip(b"=").decode("ascii")
+    return f"{header}.{payload}.{sig}"
+
+
 @pytest.mark.parametrize(
     ("family", "token_factory"),
     [
         ("openai_proj", lambda: "sk-proj-" + "A" * 40),
         ("anthropic", lambda: "sk-ant-" + "api03-" + "B" * 36),
         ("github_pat", lambda: "github_pat_" + "C" * 22 + "_" + "D" * 40),
-        (
-            "jwt",
-            lambda: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
-            + "eyJzdWIiOiIxMjM0NTY3ODkwIn0."
-            + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
-        ),
+        ("jwt", _synthetic_jwt),
         ("slack_xoxb", lambda: "xoxb-" + "1" * 10 + "-" + "2" * 10 + "-" + "E" * 20),
         ("stripe_live", lambda: "sk_live_" + "51" + "F" * 24),
     ],
