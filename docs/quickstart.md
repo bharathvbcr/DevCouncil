@@ -18,15 +18,19 @@ No toolchain is needed. Each release publishes a self-contained `devmap`
 binary for macOS (arm64, x86_64), Linux (x86_64) and Windows (x64), each with a
 `.sha256` beside it, plus installers that fetch the right one:
 
+<!-- BEGIN GENERATED: devcouncil-quickstart-install -->
+> **Release status:** Published release `v0.2.3` does not include `devmap-cli-installer.sh` or `devmap-cli-installer.ps1` (they ship with `v0.2.5`). Install with Cargo or `scripts/install.sh` until `v0.2.5` is published:
+
 ```bash
 # macOS / Linux
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/bharathvbcr/DevCouncil/releases/latest/download/devmap-cli-installer.sh | sh
+cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked devmap-cli
 ```
 
 ```powershell
 # Windows
-powershell -ExecutionPolicy Bypass -c "irm https://github.com/bharathvbcr/DevCouncil/releases/latest/download/devmap-cli-installer.ps1 | iex"
+cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked devmap-cli
 ```
+<!-- END GENERATED: devcouncil-quickstart-install -->
 
 The shell and PowerShell installers write `devmap` to `~/.local/bin`, the same
 directory `scripts/install.sh` uses, and add it to `PATH`.

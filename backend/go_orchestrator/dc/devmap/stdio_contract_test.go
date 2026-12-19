@@ -14,9 +14,13 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
-// contractPath is protocols/devmap/stdio.v3.json, the document that says what
-// devmap's stdout promises this package.
-var contractPath = filepath.Join("..", "..", "..", "..", "protocols", "devmap", "stdio.v3.json")
+// contractPath is protocols/devmap/stdio.v4.json, the current host contract v4
+// document that says what devmap's stdout promises this package.
+var contractPath = filepath.Join("..", "..", "..", "..", "protocols", "devmap", "stdio.v4.json")
+
+// legacyContractV3Path is protocols/devmap/stdio.v3.json, kept intact for
+// legacy replay while consumers migrate to host_contract_version 4.
+var legacyContractV3Path = filepath.Join("..", "..", "..", "..", "protocols", "devmap", "stdio.v3.json")
 
 // typeSpec represents either a single JSON type name (e.g. "string") or a
 // union array of JSON type names (e.g. ["string", "null"]).
@@ -61,9 +65,9 @@ type contractDoc struct {
 	Absent   []string                       `json:"absent"`
 }
 
-func loadContract(t *testing.T) (int, map[string]contractDoc) {
+func loadContractFrom(t *testing.T, path string) (int, map[string]contractDoc) {
 	t.Helper()
-	raw, err := os.ReadFile(contractPath)
+	raw, err := os.ReadFile(path)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -75,9 +79,14 @@ func loadContract(t *testing.T) (int, map[string]contractDoc) {
 		t.Fatal(err)
 	}
 	if len(contract.Documents) == 0 {
-		t.Fatal("protocols/devmap/stdio.v3.json names no documents")
+		t.Fatalf("%s names no documents", path)
 	}
 	return contract.HostContractVersion, contract.Documents
+}
+
+func loadContract(t *testing.T) (int, map[string]contractDoc) {
+	t.Helper()
+	return loadContractFrom(t, contractPath)
 }
 
 func jsonType(v any) string {
@@ -427,16 +436,20 @@ func TestStdioContractConformsDetectsDrift(t *testing.T) {
 	}
 }
 
-// TestTheLiveStdioContractReplay replays protocols/devmap/stdio.v3.json against
-// the real binary: every document the contract names is produced by a real
-// command and checked against it, and the error envelope is shown to be
-// distinguishable from a report.
+// TestTheLiveStdioContractReplay replays protocols/devmap/stdio.v4.json AND
+// legacy protocols/devmap/stdio.v3.json against the real binary: every document
+// both contracts name is produced by a real command and checked against them,
+// and the error envelope is shown to be distinguishable from a report.
 func TestTheLiveStdioContractReplay(t *testing.T) {
 	bin := devmapBinary(t)
 	wantHostContractVersion, contract := loadContract(t)
 	if wantHostContractVersion != HostContractVersion {
-		t.Fatalf("protocols/devmap/stdio.v3.json declares host_contract_version=%d, want HostContractVersion=%d",
+		t.Fatalf("protocols/devmap/stdio.v4.json declares host_contract_version=%d, want HostContractVersion=%d",
 			wantHostContractVersion, HostContractVersion)
+	}
+	v3Version, legacyV3 := loadContractFrom(t, legacyContractV3Path)
+	if v3Version != 3 {
+		t.Fatalf("protocols/devmap/stdio.v3.json declares host_contract_version=%d, want 3", v3Version)
 	}
 	home := t.TempDir()
 	root := gitFixtureRepo(t)
@@ -446,15 +459,22 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 		testsupport.AbsoluteFixturePath("/opt/probe/bin/probe") + `","args":["mcp"]}]}`)
 
 	replayed := map[string]bool{}
+	replayedV3 := map[string]bool{}
 	check := func(name string, doc map[string]any) {
 		t.Helper()
 		want, ok := contract[name]
 		if !ok {
-			t.Fatalf("protocols/devmap/stdio.v3.json has no %q document", name)
+			t.Fatalf("protocols/devmap/stdio.v4.json has no %q document", name)
 		}
 		replayed[name] = true
 		if problems := conforms(doc, want); len(problems) > 0 {
-			t.Errorf("%s departs from protocols/devmap/stdio.v3.json: %v\n%v", name, problems, doc)
+			t.Errorf("%s departs from protocols/devmap/stdio.v4.json: %v\n%v", name, problems, doc)
+		}
+		if wantV3, ok := legacyV3[name]; ok {
+			replayedV3[name] = true
+			if problems := conforms(doc, wantV3); len(problems) > 0 {
+				t.Errorf("%s departs from legacy protocols/devmap/stdio.v3.json: %v\n%v", name, problems, doc)
+			}
 		}
 	}
 
@@ -538,6 +558,8 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 	skeletonDoc := devmapStdout(t, bin, home, nil, "--root", root, "--json", "skeleton", "pkga/a.go")
 	check("skeleton_result", skeletonDoc)
 	assertItemsCarryFilePath(t, "skeleton_result.items", skeletonDoc["items"], "pkga/a.go")
+	check("repo_map_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "repo-map", "--budget", "500"))
+	check("lean_tcb_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "lean-tcb"))
 	check("literals_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "literals", "--", "zero"))
 	check("doc_drift_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "doc-drift"))
 	check("routes_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "routes"))
@@ -563,9 +585,14 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 	refusal := devmapStdout(t, bin, home, nil, "--json", "integrate", "cursor", "--project-root", root, "--check")
 	check("error_envelope", refusal)
 
-	// Guard against unexercised contract documents.
+	// Guard against unexercised contract documents in both v4 and legacy v3.
 	for name := range contract {
 		if !replayed[name] {
+			t.Errorf("protocols/devmap/stdio.v4.json defines %q, but TestTheLiveStdioContractReplay did not replay it", name)
+		}
+	}
+	for name := range legacyV3 {
+		if !replayedV3[name] {
 			t.Errorf("protocols/devmap/stdio.v3.json defines %q, but TestTheLiveStdioContractReplay did not replay it", name)
 		}
 	}

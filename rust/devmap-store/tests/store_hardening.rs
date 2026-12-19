@@ -72,6 +72,7 @@ fn deletion_reconciliation_removes_live_nodes() {
                     &analysis2,
                 )),
                 verify_every_row: false,
+                precomputed_intel: None,
             },
         )
         .unwrap();
@@ -1527,6 +1528,7 @@ fn body_signatures_survive_an_incremental_carry_forward() {
                     &analysis2,
                 )),
                 verify_every_row: false,
+                precomputed_intel: None,
             },
         )
         .unwrap();
@@ -1760,6 +1762,7 @@ fn s2_build_history_counts_the_whole_generation_not_the_written_slice() {
                     &analysis2,
                 )),
                 verify_every_row: false,
+                precomputed_intel: None,
             },
             "warm-head",
         )
@@ -2095,6 +2098,7 @@ fn the_stored_parse_failure_rule_matches_the_canonical_classifier() {
                     &analysis2,
                 )),
                 verify_every_row: false,
+                precomputed_intel: None,
             },
         )
         .unwrap();

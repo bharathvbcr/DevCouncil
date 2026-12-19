@@ -1,0 +1,16 @@
+{
+  "devmap": {
+    "path": "/app/DevCouncil/rust/target/release/devmap",
+    "version": "devmap 0.2.5 (store schema 45, code graph schema 2, extract schema 143, stack lease format 2, resolution reuse epoch 32, build 358514d789fa)",
+    "sha256": "4eccc551cdaf13e3078ed571a79e3415a3bec8eb0d4f058ac1a7511f47406e7e",
+    "size_bytes": 101063960,
+    "mtime": "2026-12-19T06:36:11.261776+00:00"
+  },
+  "devmap_b": {
+    "path": "/app/DevCouncil/rust/target/release/devmap",
+    "version": "devmap 0.2.5 (store schema 45, code graph schema 2, extract schema 143, stack lease format 2, resolution reuse epoch 32, build 358514d789fa)",
+    "sha256": "4eccc551cdaf13e3078ed571a79e3415a3bec8eb0d4f058ac1a7511f47406e7e",
+    "size_bytes": 101063960,
+    "mtime": "2026-12-19T06:36:11.261776+00:00"
+  }
+}

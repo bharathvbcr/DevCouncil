@@ -1,0 +1,127 @@
+name: Dispatch Stack Release Train
+
+# Fail closed: top-level permissions are read-only. Cross-repository dispatch
+# uses the scoped CONSUMER_DISPATCH_TOKEN secret (never widens GITHUB_TOKEN).
+permissions:
+  contents: read
+
+on:
+  release:
+    types:
+      - published
+  workflow_dispatch:
+    inputs:
+      repo:
+        description: "Released repository in release_order (DevCouncil, Manvi, GitPulse, Jarvis)"
+        required: true
+        type: choice
+        options:
+          - DevCouncil
+          - Manvi
+          - GitPulse
+          - Jarvis
+      tag:
+        description: "Published GitHub Release tag (e.g. v0.2.5)"
+        required: true
+        type: string
+      all_downstream:
+        description: "Dispatch to all subsequent repositories instead of only the next stage"
+        required: false
+        type: boolean
+        default: false
+      dry_run:
+        description: "Verify assets and print planned dispatches without mutating or calling dispatch API"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  dispatch-release-train:
+    name: Verify release assets and dispatch downstream release train
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      pull-requests: write
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "22"
+
+      - name: Verify upstream release assets and dispatch next release-train stage
+        shell: bash
+        env:
+          CONSUMER_DISPATCH_TOKEN: ${{ secrets.CONSUMER_DISPATCH_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_REPO: ${{ inputs.repo }}
+          INPUT_TAG: ${{ inputs.tag }}
+          INPUT_ALL_DOWNSTREAM: ${{ inputs.all_downstream }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          repo="DevCouncil"
+          tag="${RELEASE_TAG}"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            repo="$INPUT_REPO"
+            tag="$INPUT_TAG"
+          fi
+          args=(--repo "$repo" --tag "$tag" --update-manifest)
+          if [[ "$INPUT_ALL_DOWNSTREAM" == "true" ]]; then
+            args+=(--all-downstream)
+          fi
+          if [[ "$INPUT_DRY_RUN" == "true" ]]; then
+            args+=(--dry-run)
+          fi
+          node scripts/dispatch-release-train.mjs "${args[@]}"
+          if [[ "$INPUT_DRY_RUN" != "true" ]]; then
+            node scripts/gen-docs.mjs
+            node scripts/gen-docs.mjs --check
+          fi
+
+      - name: Open or update release-train manifest PR
+        if: ${{ inputs.dry_run != true }}
+        shell: bash
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          EVENT_NAME: ${{ github.event_name }}
+          RELEASE_TAG: ${{ github.event.release.tag_name }}
+          INPUT_REPO: ${{ inputs.repo }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          repo="DevCouncil"
+          tag="${RELEASE_TAG}"
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            repo="$INPUT_REPO"
+            tag="$INPUT_TAG"
+          fi
+          if git diff --quiet -- protocols/release-train/v1.json README.md docs/ backend/contracts/; then
+            echo "Manifest and generated docs already match ${repo}@${tag}."
+            exit 0
+          fi
+          branch="chore/release-train-${repo,,}-${tag}"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git checkout -B "$branch"
+          git add protocols/release-train/v1.json README.md docs/ backend/contracts/
+          git commit -s -m "chore(release-train): promote verified ${repo} ${tag}"
+          auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
+          git -c "http.https://github.com/.extraheader=${auth_header}" push --force-with-lease origin "HEAD:refs/heads/${branch}"
+          body="Automated stack release-train update after verifying all required release assets for **${repo}@${tag}**."
+          if gh pr view "$branch" >/dev/null 2>&1; then
+            gh pr edit "$branch" --title "chore(release-train): promote ${repo} ${tag}" --body "$body"
+          else
+            gh pr create --base main --head "$branch" --title "chore(release-train): promote ${repo} ${tag}" --body "$body"
+          fi

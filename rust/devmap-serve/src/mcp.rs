@@ -1603,10 +1603,16 @@ pub fn tool_budget_spec(name: &str) -> Option<devmap_wire_budget::ToolBudgetSpec
     if let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) {
         return Some(tool.budget_spec());
     }
+    if name == EXP_CONTEXT_PACK_TOOL.0 {
+        return Some(EXP_CONTEXT_PACK_BUDGET_SPEC);
+    }
     if let Some(rest) = name.strip_prefix("waylode_codeintel_") {
         let canonical = format!("devmap_{rest}");
         if let Some(tool) = TOOLS.iter().find(|tool| tool.name == canonical) {
             return Some(tool.budget_spec());
+        }
+        if canonical == EXP_CONTEXT_PACK_TOOL.0 {
+            return Some(EXP_CONTEXT_PACK_BUDGET_SPEC);
         }
     }
     None
@@ -2062,6 +2068,20 @@ fn tool_manifest() -> &'static ToolManifest {
 }
 
 const EXP_CONTEXT_PACK_TOOL: (&str, &str) = ("devmap_context_pack", "context_pack");
+const EXP_CONTEXT_PACK_BUDGET_SPEC: devmap_wire_budget::ToolBudgetSpec =
+    devmap_wire_budget::ToolBudgetSpec {
+        name: EXP_CONTEXT_PACK_TOOL.0,
+        narrowing_params: &[
+            "budget",
+            "paths",
+            "languages",
+            "max_hops",
+            "max_nodes",
+            "focal_count",
+            "min_confidence",
+        ],
+        note: None,
+    };
 
 fn resolve_tool_cmd(name: &str, include_experimental: bool) -> Option<&'static str> {
     if let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) {
@@ -3698,6 +3718,8 @@ Candidate list to verify, not a delete list.",
                 "edges_hidden": {"type": "integer"},
                 "edges_total": {"type": "integer"},
                 "edges_truncated": {"type": "boolean"},
+                "walk_incomplete": {"type": "string"},
+                "honesty": {"type": "object"},
                 "resolution": {"type": ["string", "object"]},
                 "source_freshness": {"type": "object"}
             },
@@ -4364,7 +4386,7 @@ Candidate list to verify, not a delete list.",
                 "unsigned_symbols": {"type": "integer"},
                 "repos_queried": {"type": "integer"},
                 "repos_degraded": {"type": "array"},
-                "walk_incomplete": {"type": "boolean"},
+                "walk_incomplete": {"type": ["string", "null"]},
                 "walk_incomplete_reasons": {"type": "array"},
                 "shown": {"type": "integer"},
                 "total": {"type": "integer"},
@@ -4419,7 +4441,7 @@ Candidate list to verify, not a delete list.",
                 "coverage_complete": {"type": "boolean"},
                 "repos_queried": {"type": "integer"},
                 "repos_degraded": {"type": "array"},
-                "walk_incomplete": {"type": "boolean"},
+                "walk_incomplete": {"type": ["string", "null"]},
                 "walk_incomplete_reasons": {"type": "array"},
                 "shown": {"type": "integer"},
                 "total": {"type": "integer"},
@@ -4637,7 +4659,7 @@ pub fn tool_specs() -> Vec<Value> {
 /// The canonical DevMap MCP wire contract published to
 /// `backend/contracts/devmap.mcp.schema.json`.
 ///
-/// Generated directly from [`TOOLS`], [`describe`], and the 28-field
+/// Generated directly from [`TOOLS`], [`describe`], and the 32-field
 /// [`IpcCommand::Status`] response shape so consumers (such as Waylode) verify
 /// their advertised schemas and status payloads against the owner's live code.
 pub fn mcp_contract_json() -> Value {
@@ -4651,6 +4673,74 @@ pub fn mcp_contract_json() -> Value {
             })
         })
         .collect();
+    let status_required = json!([
+        "generation_id",
+        "pending_count",
+        "node_count",
+        "edge_count",
+        "is_fresh",
+        "schema_relation",
+        "reader_ready",
+        "query_ready",
+        "rebuild_required",
+        "rebuild_reason",
+        "schema_outdated",
+        "schema_version",
+        "expected_schema_version",
+        "host_contract_version",
+        "source_freshness",
+        "source_freshness_verified",
+        "analyzer_freshness",
+        "degraded_reason",
+        "head_sha",
+        "search_index_damaged",
+        "delta",
+        "quarantined_count",
+        "quarantined_paths",
+        "coverage_gaps",
+        "policy_rule_set",
+        "policy_stamp_current",
+        "budget_refused",
+        "edge_resolution_source",
+        "edge_confidence_mismatches",
+        "resolution_rate",
+        "artifacts",
+        "db_path"
+    ]);
+    let status_properties = json!({
+        "generation_id": {"type": ["integer", "null"]},
+        "pending_count": {"type": "integer"},
+        "node_count": {"type": "integer"},
+        "edge_count": {"type": "integer"},
+        "is_fresh": {"type": "boolean"},
+        "schema_relation": {"type": "string"},
+        "reader_ready": {"type": "boolean"},
+        "query_ready": {"type": "boolean"},
+        "rebuild_required": {"type": "boolean"},
+        "rebuild_reason": {"type": ["string", "null"]},
+        "schema_outdated": {"type": "boolean"},
+        "schema_version": {"type": "integer"},
+        "expected_schema_version": {"type": "integer"},
+        "host_contract_version": {"type": "integer"},
+        "source_freshness": {"type": "object"},
+        "source_freshness_verified": {"type": ["boolean", "null"]},
+        "analyzer_freshness": {"type": ["boolean", "null"]},
+        "degraded_reason": {"type": ["string", "null"]},
+        "head_sha": {"type": ["string", "null"]},
+        "search_index_damaged": {"type": "boolean"},
+        "delta": {"type": ["object", "null"]},
+        "quarantined_count": {"type": "integer"},
+        "quarantined_paths": {"type": "array"},
+        "coverage_gaps": {"type": "object"},
+        "policy_rule_set": {"type": ["string", "null"]},
+        "policy_stamp_current": {"type": ["boolean", "null"]},
+        "budget_refused": {"type": ["object", "null"]},
+        "edge_resolution_source": {"type": ["string", "null"]},
+        "edge_confidence_mismatches": {"type": ["integer", "null"]},
+        "resolution_rate": {"type": ["object", "null"]},
+        "artifacts": {"type": "object"},
+        "db_path": {"type": "string"}
+    });
     json!({
         "schema_version": 1,
         "owner": "rust/devmap-serve/src/mcp.rs",
@@ -4658,68 +4748,8 @@ pub fn mcp_contract_json() -> Value {
         "tools": tools,
         "status_output": {
             "type": "object",
-            "required": [
-                "generation_id",
-                "pending_count",
-                "node_count",
-                "edge_count",
-                "is_fresh",
-                "query_ready",
-                "rebuild_required",
-                "rebuild_reason",
-                "schema_outdated",
-                "schema_version",
-                "expected_schema_version",
-                "host_contract_version",
-                "source_freshness",
-                "source_freshness_verified",
-                "analyzer_freshness",
-                "degraded_reason",
-                "head_sha",
-                "search_index_damaged",
-                "delta",
-                "quarantined_count",
-                "quarantined_paths",
-                "coverage_gaps",
-                "policy_rule_set",
-                "policy_stamp_current",
-                "budget_refused",
-                "edge_resolution_source",
-                "edge_confidence_mismatches",
-                "resolution_rate",
-                "artifacts"
-            ],
-            "properties": {
-                "generation_id": {"type": ["integer", "null"]},
-                "pending_count": {"type": "integer"},
-                "node_count": {"type": "integer"},
-                "edge_count": {"type": "integer"},
-                "is_fresh": {"type": "boolean"},
-                "query_ready": {"type": "boolean"},
-                "rebuild_required": {"type": "boolean"},
-                "rebuild_reason": {"type": ["string", "null"]},
-                "schema_outdated": {"type": "boolean"},
-                "schema_version": {"type": "integer"},
-                "expected_schema_version": {"type": "integer"},
-                "host_contract_version": {"type": "integer"},
-                "source_freshness": {"type": "object"},
-                "source_freshness_verified": {"type": ["boolean", "null"]},
-                "analyzer_freshness": {"type": ["boolean", "null"]},
-                "degraded_reason": {"type": ["string", "null"]},
-                "head_sha": {"type": ["string", "null"]},
-                "search_index_damaged": {"type": "boolean"},
-                "delta": {"type": ["object", "null"]},
-                "quarantined_count": {"type": "integer"},
-                "quarantined_paths": {"type": "array"},
-                "coverage_gaps": {"type": "object"},
-                "policy_rule_set": {"type": ["string", "null"]},
-                "policy_stamp_current": {"type": ["boolean", "null"]},
-                "budget_refused": {"type": ["object", "null"]},
-                "edge_resolution_source": {"type": ["string", "null"]},
-                "edge_confidence_mismatches": {"type": ["integer", "null"]},
-                "resolution_rate": {"type": ["object", "null"]},
-                "artifacts": {"type": "object"}
-            }
+            "required": status_required,
+            "properties": status_properties
         }
     })
 }
@@ -5022,7 +5052,7 @@ pub fn to_ipc_command_with_experimental(
         if let Err(reason) = fold_name_query_aliases(&mut object) {
             return Err(RpcError::tool_input(codes::INVALID_PARAMS, reason));
         }
-    } else if matches!(cmd, "ask" | "ask_evidence") {
+    } else if matches!(cmd, "ask" | "ask_evidence" | "context_pack") {
         if let Err(reason) = fold_one_alias(&mut object, "path", "paths")
             .and_then(|()| fold_one_alias(&mut object, "language", "languages"))
         {
@@ -9622,6 +9652,45 @@ mod cache_open_stat_and_poison_tests {
             arch_alias_refusal.contains("`limit`"),
             "{arch_alias_refusal}"
         );
+
+        let (_ctx_desc, ctx_schema) = super::describe("context_pack");
+        let ctx_props = ctx_schema["properties"]
+            .as_object()
+            .expect("context_pack schema missing properties");
+        for name in ["devmap_context_pack", "waylode_codeintel_context_pack"] {
+            let spec = super::tool_budget_spec(name)
+                .unwrap_or_else(|| panic!("missing ToolBudgetSpec for {name}"));
+            assert_eq!(spec.name, "devmap_context_pack");
+            assert!(
+                !spec.narrowing_params.is_empty(),
+                "{name} must declare at least one narrowing parameter"
+            );
+            for param in spec.narrowing_params {
+                assert!(
+                    ctx_props.contains_key(*param),
+                    "tool {name} cites narrowing param `{param}` not present in context_pack inputSchema properties: {:?}",
+                    ctx_props.keys().collect::<Vec<_>>()
+                );
+            }
+            let guidance = devmap_wire_budget::retry_guidance(Some(&spec));
+            assert!(
+                !guidance.contains("Ask for less"),
+                "tool {name} fell back to generic retry_guidance: {guidance}"
+            );
+        }
+
+        let ctx_alias_refusal =
+            super::oversized_result_refusal("waylode_codeintel_context_pack", &oversized_payload)
+                .expect("oversized context_pack alias refusal");
+        assert!(
+            ctx_alias_refusal.starts_with("waylode_codeintel_context_pack produced"),
+            "{ctx_alias_refusal}"
+        );
+        assert!(
+            ctx_alias_refusal.contains("`budget`"),
+            "{ctx_alias_refusal}"
+        );
+        assert!(ctx_alias_refusal.contains("`paths`"), "{ctx_alias_refusal}");
     }
 
     #[test]
@@ -10322,7 +10391,7 @@ mod cache_open_stat_and_poison_tests {
             contract_path.display()
         );
 
-        // Verify the 28-field status_output contract matches live IpcCommand::Status output.
+        // Verify the 32-field status_output contract matches live IpcCommand::Status output.
         let scratch_dir = scratch("mcp-contract-status");
         let root = scratch_dir.0.canonicalize().unwrap();
         let db = build_generations(&root, 1);
@@ -10361,7 +10430,7 @@ mod cache_open_stat_and_poison_tests {
             live_keys, contract_keys,
             "IpcCommand::Status keys must match devmap.mcp.schema.json status_output.required 1-to-1"
         );
-        assert_eq!(contract_keys.len(), 29);
+        assert_eq!(contract_keys.len(), 32);
     }
 
     #[test]
@@ -10902,6 +10971,98 @@ pub fn entry() -> i32 {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn context_pack_folds_singular_aliases_and_rejects_non_string_aliases() {
+        let singular = super::to_ipc_command_with_experimental(
+            "devmap_context_pack",
+            Some(&json!({
+                "query": "how does lease work",
+                "path": "rust/devmap-serve",
+                "language": "rust"
+            })),
+            true,
+        )
+        .unwrap();
+        match singular {
+            crate::protocol::IpcCommand::ContextPack {
+                paths, languages, ..
+            } => {
+                assert_eq!(paths, vec!["rust/devmap-serve".to_string()]);
+                assert_eq!(languages, vec!["rust".to_string()]);
+            }
+            other => panic!("expected ContextPack, got {other:?}"),
+        }
+
+        let merged = super::to_ipc_command_with_experimental(
+            "devmap_context_pack",
+            Some(&json!({
+                "query": "how does lease work",
+                "path": "rust/devmap-serve",
+                "paths": ["rust/devmap-serve", "rust/devmap-query"],
+                "language": "go",
+                "languages": ["rust", "go"]
+            })),
+            true,
+        )
+        .unwrap();
+        match merged {
+            crate::protocol::IpcCommand::ContextPack {
+                paths, languages, ..
+            } => {
+                assert_eq!(
+                    paths,
+                    vec![
+                        "rust/devmap-serve".to_string(),
+                        "rust/devmap-query".to_string()
+                    ]
+                );
+                assert_eq!(languages, vec!["rust".to_string(), "go".to_string()]);
+            }
+            other => panic!("expected ContextPack, got {other:?}"),
+        }
+
+        let merged_new = super::to_ipc_command_with_experimental(
+            "devmap_context_pack",
+            Some(&json!({
+                "query": "how does lease work",
+                "path": "rust/devmap-cli",
+                "paths": ["rust/devmap-serve"],
+                "language": "python",
+                "languages": ["rust"]
+            })),
+            true,
+        )
+        .unwrap();
+        match merged_new {
+            crate::protocol::IpcCommand::ContextPack {
+                paths, languages, ..
+            } => {
+                assert_eq!(
+                    paths,
+                    vec![
+                        "rust/devmap-serve".to_string(),
+                        "rust/devmap-cli".to_string()
+                    ]
+                );
+                assert_eq!(languages, vec!["rust".to_string(), "python".to_string()]);
+            }
+            other => panic!("expected ContextPack, got {other:?}"),
+        }
+
+        for bad_args in [
+            json!({"query": "how does lease work", "path": 42}),
+            json!({"query": "how does lease work", "language": ["rust"]}),
+        ] {
+            let err = super::to_ipc_command_with_experimental(
+                "devmap_context_pack",
+                Some(&bad_args),
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, super::codes::INVALID_PARAMS, "{bad_args}");
+        }
     }
 
     #[tokio::test]

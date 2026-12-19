@@ -16,6 +16,7 @@ import hashlib
 import json
 import os
 from pathlib import Path, PurePosixPath
+import platform
 import re
 import subprocess
 import tempfile
@@ -56,34 +57,73 @@ CALLABLE_KIND_NAMES = {
     "Constructor", "Function", "Macro", "Method", "AbstractMethod", "Accessor", "StaticMethod"
 }
 
-# Pinned SCIP indexer specifications. Callers supply local binary paths and exact
-# expected SHA-256 digests in the oracle config so every build is reproducible.
+# Pinned SCIP indexer specifications. `sha256` defaults to `None` so oracle
+# generation fails closed unless callers supply an exact expected SHA-256 digest
+# in the oracle config (or populate `sha256_by_platform` with verified digests
+# for their target platform).
 PINNED_INDEXERS: dict[str, dict[str, Any]] = {
     "python": {
         "name": "scip-python",
         "version": "0.6.48",
+        "lockfile": "npm:@sourcegraph/scip-python@0.6.48",
         "sha256": None,
+        "sha256_by_platform": {},
         "argv_template": ["{binary}", "index", ".", "--output", "{output}"],
     },
     "go": {
         "name": "scip-go",
         "version": "0.1.26",
+        "lockfile": "go:github.com/sourcegraph/scip-go/cmd/scip-go@v0.1.26",
         "sha256": None,
+        "sha256_by_platform": {},
         "argv_template": ["{binary}", "--output", "{output}"],
     },
     "rust": {
         "name": "rust-analyzer",
         "version": "2026-03-01",
+        "lockfile": "github:rust-lang/rust-analyzer@2026-03-01",
         "sha256": None,
+        "sha256_by_platform": {},
         "argv_template": ["{binary}", "scip", ".", "--output", "{output}"],
     },
     "typescript": {
         "name": "scip-typescript",
         "version": "0.3.20",
+        "lockfile": "npm:@sourcegraph/scip-typescript@0.3.20",
         "sha256": None,
+        "sha256_by_platform": {},
         "argv_template": ["{binary}", "index", "--output", "{output}"],
     },
 }
+
+
+def current_platform_key() -> str:
+    """Return normalized `<os>-<arch>` key used in PINNED_INDEXERS."""
+    sys_name = platform.system().lower()
+    machine = platform.machine().lower()
+    arch_map = {"amd64": "x86_64", "x86_64": "x86_64", "aarch64": "arm64", "arm64": "arm64"}
+    return f"{sys_name}-{arch_map.get(machine, machine)}"
+
+
+def resolve_pinned_sha256(
+    language: str,
+    indexer_spec: dict[str, Any] | None = None,
+    platform_key: str | None = None,
+) -> str:
+    """Resolve and validate the pinned SHA-256 digest for `language` and platform."""
+    spec = PINNED_INDEXERS.get(language)
+    if spec is None:
+        raise BenchError(f"unsupported SCIP language: {language!r}")
+    candidate: str | None = None
+    if indexer_spec and indexer_spec.get("sha256"):
+        candidate = str(indexer_spec["sha256"])
+    else:
+        plat = platform_key or current_platform_key()
+        by_plat = spec.get("sha256_by_platform") or {}
+        candidate = by_plat.get(plat) or spec.get("sha256")
+    if not candidate or not re.fullmatch(r"[0-9a-fA-F]{64}", candidate):
+        raise BenchError(f"missing or invalid pinned SHA-256 digest for {language} ({platform_key or current_platform_key()})")
+    return candidate.lower()
 
 # Default pinned third-party repositories (one per supported language).
 PINNED_REPOSITORIES: tuple[dict[str, str], ...] = (
@@ -718,7 +758,7 @@ def generate_repo_oracle(
         raise BenchError(f"unsupported SCIP language: {language!r}")
 
     binary_path = Path(indexer_spec["binary"])
-    expected_sha = indexer_spec.get("sha256") or PINNED_INDEXERS[language]["sha256"]
+    expected_sha = resolve_pinned_sha256(language, indexer_spec)
     verified_sha = verify_binary_sha256(binary_path, expected_sha)
 
     repo_dir = work_dir / f"{repo_spec['name']}-repo"

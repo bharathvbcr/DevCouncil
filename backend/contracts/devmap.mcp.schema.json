@@ -21,6 +21,9 @@
       "coverage_gaps": {
         "type": "object"
       },
+      "db_path": {
+        "type": "string"
+      },
       "degraded_reason": {
         "type": [
           "string",
@@ -96,6 +99,9 @@
       "query_ready": {
         "type": "boolean"
       },
+      "reader_ready": {
+        "type": "boolean"
+      },
       "rebuild_reason": {
         "type": [
           "string",
@@ -113,6 +119,9 @@
       },
       "schema_outdated": {
         "type": "boolean"
+      },
+      "schema_relation": {
+        "type": "string"
       },
       "schema_version": {
         "type": "integer"
@@ -136,6 +145,8 @@
       "node_count",
       "edge_count",
       "is_fresh",
+      "schema_relation",
+      "reader_ready",
       "query_ready",
       "rebuild_required",
       "rebuild_reason",
@@ -159,7 +170,8 @@
       "edge_resolution_source",
       "edge_confidence_mismatches",
       "resolution_rate",
-      "artifacts"
+      "artifacts",
+      "db_path"
     ],
     "type": "object"
   },

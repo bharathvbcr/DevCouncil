@@ -168,6 +168,8 @@ mod py_relative_imports_attack;
 #[cfg(feature = "parse")]
 mod python_class_identity;
 #[cfg(feature = "parse")]
+mod python_dynamic_dispatch;
+#[cfg(feature = "parse")]
 mod python_edge_dump_attack4;
 #[cfg(feature = "parse")]
 mod python_edge_dump_attack5;
@@ -318,6 +320,8 @@ mod typescript_interface_dispatch;
 mod typescript_object_spread;
 #[cfg(feature = "parse")]
 mod typescript_object_spread_attack;
+#[cfg(feature = "parse")]
+mod unique_global_scope_guards;
 #[cfg(feature = "parse")]
 mod unresolved_member;
 
