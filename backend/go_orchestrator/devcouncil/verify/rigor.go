@@ -591,7 +591,6 @@ func gapsFromFindingsWithWaivers(
 	signers dc.ReviewSigners,
 	signersErr error,
 ) []Gap {
-	enforcing := modeEnforces(gateMode)
 	gaps := make([]Gap, 0, len(findings))
 	for _, f := range findings {
 		gapType := dc.GapTypeForRigorGate(f.Gate)
@@ -617,25 +616,23 @@ func gapsFromFindingsWithWaivers(
 			}
 		case dcverify.GateStubAllowed:
 			// A stub an `allow-stub: <reason>` marker declared intentional.
-			// In enforce mode, self-authored inline comments cannot waive a
-			// stub without an out-of-band signed waiver from ReviewSigners.
-			if enforcing {
-				authorized := waiversErr == nil && signersErr == nil &&
-					waivers.Authorizes(taskID, f.Path, f.Message, signers)
-				if authorized {
-					severity = "low"
-					blocking = false
-					fix = "Review the declared stub and its signed waiver; replace it before the work is called done."
-				} else {
-					severity = "high"
-					blocking = true
-					fix = "Remove the stub or add an out-of-band signed stub waiver in " +
-						dc.StubWaiversRel + " signed by a trusted key in " + dc.ReviewSignersRel + "."
-				}
-			} else {
+			// Self-authored inline comments cannot waive a stub in any active
+			// gate mode without an out-of-band signed waiver from ReviewSigners.
+			// Unwaived stubs are reclassified as hard-safety stub_detected gaps
+			// so advisory and warn modes cannot demote them; stub_declared is
+			// reserved strictly for validly waived stubs.
+			authorized := waiversErr == nil && signersErr == nil &&
+				waivers.Authorizes(taskID, f.Path, f.Message, signers)
+			if authorized {
 				severity = "low"
 				blocking = false
-				fix = "Review the declared stub and its reason; replace it before the work is called done."
+				fix = "Review the declared stub and its signed waiver; replace it before the work is called done."
+			} else {
+				gapType = "stub_detected"
+				severity = "high"
+				blocking = true
+				fix = "Remove the stub or add an out-of-band signed stub waiver in " +
+					dc.StubWaiversRel + " signed by a trusted key in " + dc.ReviewSignersRel + "."
 			}
 		case dcverify.GateAssertFreeTest, dcverify.GateSkippedTest:
 			severity = "medium"
