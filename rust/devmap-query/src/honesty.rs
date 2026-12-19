@@ -447,27 +447,39 @@ impl HonestyEnvelope {
         self.with_analysis_coverage(analysis.as_ref())
     }
 
-    /// Record any pattern-recovered files (`ParseOutcome::Fallback`) in the
-    /// latest generation that were not already disclosed by `AnalysisStatus`.
+    /// Record any pattern-recovered (`ParseOutcome::Fallback`) or parse-failed
+    /// (`ParseOutcome::Failed`) files in the latest generation that were not
+    /// already disclosed by `AnalysisStatus`.
     ///
     /// Call-graph `AnalysisStatus::Partial` is language-scoped (a COBOL
-    /// pattern-recovered file beside Python does not demote Python call-graph
-    /// liveness), whereas AST-based scans like `clones` skip pattern-recovered
-    /// files of every language.
+    /// pattern-recovered or parse-failed file beside Python does not demote
+    /// Python call-graph liveness), whereas AST-based scans like `clones` skip
+    /// non-AST files of every language.
     pub fn with_store_pattern_recovered(mut self, store: &devmap_store::Store) -> Self {
-        let already_reported = self.honesty.caveats.iter().any(|c| {
-            c.category() == HonestyCategory::ParseFailure
-                && c.message().contains("pattern-recovered")
-        });
+        let already_reported = self
+            .honesty
+            .caveats
+            .iter()
+            .any(|c| c.category() == HonestyCategory::ParseFailure);
         if !already_reported {
-            if let Ok(count) = store.latest_pattern_recovered_count() {
-                if count > 0 {
+            if let Ok((pattern_recovered, parse_failed)) = store.latest_ast_gap_counts() {
+                if pattern_recovered > 0 {
                     self.honesty.push_coverage_gap(
                         HonestyCategory::ParseFailure,
-                        Some(count),
+                        Some(pattern_recovered),
                         format!(
-                            "{count} file(s) were pattern-recovered without a full AST, so \
-                             their symbols are absent from structural clone detection"
+                            "{pattern_recovered} file(s) were pattern-recovered without a full \
+                             AST, so their symbols are absent from structural clone detection"
+                        ),
+                    );
+                }
+                if parse_failed > 0 {
+                    self.honesty.push_coverage_gap(
+                        HonestyCategory::ParseFailure,
+                        Some(parse_failed),
+                        format!(
+                            "{parse_failed} file(s) failed to parse without an AST, so their \
+                             symbols are absent from structural clone detection"
                         ),
                     );
                 }

@@ -2495,21 +2495,34 @@ impl Store {
         Self::analysis_disclosure_in(&snapshot, generation)
     }
 
-    /// Count of pattern-recovered files (`gap = 'pattern_recovered'`) in the
-    /// latest generation. Reads only `generation_coverage_gaps`, never
-    /// touching `file_payloads`.
-    pub fn latest_pattern_recovered_count(&self) -> Result<usize> {
+    /// Count of `(pattern_recovered, parse_failed)` files in the latest
+    /// generation. Reads only `generation_coverage_gaps`, never touching
+    /// `file_payloads`.
+    pub fn latest_ast_gap_counts(&self) -> Result<(usize, usize)> {
         let conn = lock_conn(&self.conn)?;
         let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
-            return Ok(0);
+            return Ok((0, 0));
         };
-        let count: i64 = snapshot.query_row(
-            "SELECT COUNT(*) FROM generation_coverage_gaps
-             WHERE generation_id = ?1 AND gap = 'pattern_recovered'",
-            params![generation],
-            |row| row.get(0),
+        let mut stmt = snapshot.prepare(
+            "SELECT gap, COUNT(*) FROM generation_coverage_gaps
+             WHERE generation_id = ?1 AND gap IN ('pattern_recovered', 'parse_failed')
+             GROUP BY gap",
         )?;
-        Ok(usize::try_from(count).unwrap_or(0))
+        let mut pattern_recovered = 0usize;
+        let mut parse_failed = 0usize;
+        let rows = stmt.query_map(params![generation], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+        for row in rows {
+            let (gap, count) = row?;
+            let n = usize::try_from(count).unwrap_or(0);
+            match gap.as_str() {
+                "pattern_recovered" => pattern_recovered = n,
+                "parse_failed" => parse_failed = n,
+                _ => {}
+            }
+        }
+        Ok((pattern_recovered, parse_failed))
     }
 
     fn analysis_disclosure_in(
