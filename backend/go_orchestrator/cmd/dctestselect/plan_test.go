@@ -1094,4 +1094,37 @@ func TestMultiLanguageManifestsAndUnmappedChangesWidenToEverything(t *testing.T)
 		in.RepoRoot = root
 		wantEverything(t, BuildPlan(in), "no reached test")
 	})
+
+	t.Run("unreached_python_project_widens_even_when_other_python_project_has_tests", func(t *testing.T) {
+		root := t.TempDir()
+		writeTestFixture(t, root, "py/pyproject.toml", "[tool.pytest.ini_options]\n")
+		writeTestFixture(t, root, "py/app.py", "def app():\n    return 1\n")
+		writeTestFixture(t, root, "py/tests/test_app.py", "def test_app():\n    assert True\n")
+		writeTestFixture(t, root, "scripts/pyproject.toml", "[tool.pytest.ini_options]\n")
+		writeTestFixture(t, root, "scripts/helper.py", "def helper():\n    return 1\n")
+		in := inputs(
+			withChanged("py/app.py", "scripts/helper.py"),
+			withTests("py/tests/test_app.py"),
+		)
+		in.RepoRoot = root
+		wantEverything(t, BuildPlan(in), "scripts/helper.py changed with no reached test")
+	})
+
+	t.Run("unreached_ts_source_widens", func(t *testing.T) {
+		root := t.TempDir()
+		writeTestFixture(t, root, "web/package.json", `{"devDependencies":{"vitest":"^2.0.0"}}`)
+		writeTestFixture(t, root, "web/src/helper.ts", "export const x = 1;\n")
+		in := inputs(withChanged("web/src/helper.ts"))
+		in.RepoRoot = root
+		wantEverything(t, BuildPlan(in), "no reached test")
+	})
+
+	t.Run("unreached_swift_source_widens", func(t *testing.T) {
+		root := t.TempDir()
+		writeTestFixture(t, root, "ios/Package.swift", "// swift-tools-version: 5.9\nimport PackageDescription\nlet package = Package(name: \"App\", targets: [.testTarget(name: \"AppTests\")])\n")
+		writeTestFixture(t, root, "ios/Sources/App/Helper.swift", "func f() -> Int { 1 }\n")
+		in := inputs(withChanged("ios/Sources/App/Helper.swift"))
+		in.RepoRoot = root
+		wantEverything(t, BuildPlan(in), "no reached test")
+	})
 }

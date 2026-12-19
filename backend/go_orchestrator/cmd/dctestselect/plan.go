@@ -358,7 +358,7 @@ func BuildPlan(in Inputs) Plan {
 	// Every changed Rust or Go file is placed or refused. A refusal is a path
 	// the mapping has no rule for, and the answer is everything.
 	for _, file := range changedPaths(in) {
-		if reason, ok := sel.place(file); !ok {
+		if reason, ok := sel.place(file, true); !ok {
 			return everything(reason)
 		}
 	}
@@ -396,7 +396,7 @@ func BuildPlan(in Inputs) Plan {
 	}
 
 	for _, t := range blast.Tests {
-		if reason, ok := sel.place(t.Path); !ok {
+		if reason, ok := sel.place(t.Path, false); !ok {
 			// A test the graph reached that no rule places is not a reason to
 			// run it: it is outside what the full suite runs. It is logged.
 			sel.drop(t.Path, reason)
