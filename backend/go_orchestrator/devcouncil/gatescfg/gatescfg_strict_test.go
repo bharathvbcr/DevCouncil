@@ -6,8 +6,6 @@ import (
 	"runtime"
 	"strings"
 	"testing"
-
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 )
 
 func TestLoadRejectsUnknownNestedAndEmptyGateConfig(t *testing.T) {
@@ -465,44 +463,5 @@ verification:
 	snap := Load(root)
 	if snap.VerificationMode != ModeOff || snap.VerificationOrigin != OriginConfig || snap.Error != "" {
 		t.Fatalf("valid full config = %+v, want off/config with no error", snap)
-	}
-}
-
-func TestRetiredHookGateModeIsRefusedWithPathKeyAndLine(t *testing.T) {
-	body := "gates:\n  mode: off\nexecution:\n  hook_gate:\n    mode: enforce\n"
-
-	layer, err := flags.ParseConfigLayer(strings.NewReader(body))
-	if err != nil {
-		t.Fatalf("ParseConfigLayer: %v", err)
-	}
-	cfgPath := "/tmp/repo/.devcouncil/config.yaml"
-	_, err = ParseVerificationLayer(cfgPath, layer)
-	if err == nil {
-		t.Fatal("ParseVerificationLayer accepted retired execution.hook_gate.mode: enforce")
-	}
-	for _, want := range []string{cfgPath, "execution.hook_gate.mode", "line 5", "retired", "remove"} {
-		if !strings.Contains(err.Error(), want) {
-			t.Errorf("ParseVerificationLayer error %q does not contain %q", err.Error(), want)
-		}
-	}
-
-	root := t.TempDir()
-	writeCfg(t, root, body)
-	expectedPath := filepath.Join(root, ".devcouncil", "config.yaml")
-	for _, snap := range []Snapshot{Load(root), Resolve(root)} {
-		if snap.VerificationMode != ModeEnforce {
-			t.Errorf("VerificationMode = %q, want %q (snap=%+v)", snap.VerificationMode, ModeEnforce, snap)
-		}
-		if snap.VerificationOrigin != OriginInvalid {
-			t.Errorf("VerificationOrigin = %q, want %q (snap=%+v)", snap.VerificationOrigin, OriginInvalid, snap)
-		}
-		if snap.Error == "" {
-			t.Fatalf("Load/Resolve accepted retired execution.hook_gate.mode: enforce (snap=%+v)", snap)
-		}
-		for _, want := range []string{expectedPath, "execution.hook_gate.mode", "line 5", "retired", "remove"} {
-			if !strings.Contains(snap.Error, want) {
-				t.Errorf("snap.Error %q does not contain %q", snap.Error, want)
-			}
-		}
 	}
 }

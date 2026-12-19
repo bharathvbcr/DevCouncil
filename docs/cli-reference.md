@@ -251,7 +251,7 @@ for the separate Go/Rust surfaces, hooks and user-level changes. Legacy
 - `--apply`: Write configuration files to the target repository.
 - `--check`: Read-only verification that integration files match expected content.
 - `--dry-run`: Print planned actions without modifying files.
-- `--write-gate`: **Removed.** It named a pre-tool-use gate that only DevCouncil's retired lifecycle hooks installed; nothing enforced it. Passing it exits 2 with that explanation rather than "unknown flag". `execution.hook_gate.mode` and its `contain` mode are gone for the same reason, along with `gate set --hook`. A copy left in an existing `config.yaml` is rejected at load time with a removal hint. Use `gates.mode` for verification and the `devcouncil_*` MCP policy tools for write scope.
+- `--write-gate`: **Removed.** It named a pre-tool-use gate that only DevCouncil's retired lifecycle hooks installed; nothing enforced it. Passing it exits 2 with that explanation rather than "unknown flag". `execution.hook_gate.mode` and its `contain` mode are gone for the same reason, along with `gate set --hook`. A copy left in an existing `config.yaml` is inert. Use `gates.mode` for verification and the `devcouncil_*` MCP policy tools for write scope.
 - `--project-root DIR`: Specify target project directory (defaults to `$DEVCOUNCIL_PROJECT_ROOT` or `pwd`).
 
 ```bash

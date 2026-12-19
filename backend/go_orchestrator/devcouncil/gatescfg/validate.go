@@ -41,10 +41,15 @@ var allowedExecutionKeys = map[string]struct{}{
 	"execution.command_timeout": {},
 }
 
+// inertExecutionKeys are legacy keys left in existing config.yaml files that
+// are documented as inert and require no migration.
+var inertExecutionKeys = map[string]struct{}{
+	"execution.hook_gate.mode": {},
+}
+
 var retiredExecutionKeys = map[string]string{
 	"execution.default_executor":              "unsupported in the Go host; remove this key from .devcouncil/config.yaml",
 	"execution.enforce_file_scope_pre_verify": "retired; file scope is enforced by the Go write gate and verifier, remove this key from .devcouncil/config.yaml",
-	"execution.hook_gate.mode":                "retired; lifecycle hooks were removed and nothing enforces hook_gate, remove this key from .devcouncil/config.yaml",
 }
 
 // ParsedVerificationLayer holds validated values parsed from the
@@ -181,6 +186,9 @@ func ParseVerificationLayer(path string, layer flags.ConfigLayer) (ParsedVerific
 				recordErr(k, fmt.Sprintf("%s must be a mapping, not a scalar or empty section", formatKey(k, line)))
 			}
 		case strings.HasPrefix(k, "execution."):
+			if _, inert := inertExecutionKeys[k]; inert {
+				return
+			}
 			if why, retired := retiredExecutionKeys[k]; retired {
 				recordErr(k, fmt.Sprintf("retired execution config key %s: %s", formatKey(k, line), why))
 			} else if _, ok := allowedExecutionKeys[k]; !ok {

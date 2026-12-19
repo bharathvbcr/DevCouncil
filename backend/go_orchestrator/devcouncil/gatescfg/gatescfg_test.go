@@ -52,7 +52,7 @@ func TestLoadReadsNestedGatesMode(t *testing.T) {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	body := "gates:\n  mode: false\n"
+	body := "gates:\n  mode: false\nexecution:\n  hook_gate:\n    mode: off\n"
 	if err := os.WriteFile(filepath.Join(dir, "config.yaml"), []byte(body), 0o644); err != nil {
 		t.Fatal(err)
 	}
