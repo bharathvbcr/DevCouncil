@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
@@ -385,6 +386,264 @@ func TestRealDCRedactBinaryInterop(t *testing.T) {
 		}
 		if sarif["version"] != "2.1.0" {
 			t.Fatalf("SARIF version altered: %+v", sarif)
+		}
+	})
+}
+
+func TestResolveStrict(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	repo := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	emptyHome := t.TempDir()
+	emptyPath := t.TempDir()
+
+	t.Run("fails_closed_when_missing_by_default", func(t *testing.T) {
+		t.Setenv("PATH", emptyPath)
+		t.Setenv("HOME", emptyHome)
+		t.Setenv("USERPROFILE", emptyHome)
+		t.Setenv(BinaryEnv, "")
+
+		scrubber, err := ResolveStrict(StrictOptions{Root: repo})
+		if !errors.Is(err, exec.ErrNotFound) || scrubber != nil {
+			t.Fatalf("expected ErrNotFound and nil scrubber, got scrubber=%+v err=%v", scrubber, err)
+		}
+	})
+
+	t.Run("allows_local_fallback_only_when_explicitly_enabled", func(t *testing.T) {
+		t.Setenv("PATH", emptyPath)
+		t.Setenv("HOME", emptyHome)
+		t.Setenv("USERPROFILE", emptyHome)
+		t.Setenv(BinaryEnv, "")
+
+		scrubber, err := ResolveStrict(StrictOptions{
+			Root:               repo,
+			AllowLocalFallback: true,
+		})
+		if err != nil {
+			t.Fatalf("expected fallback scrubber, got err=%v", err)
+		}
+		if scrubber == nil || scrubber.Client != nil || scrubber.RequireBinary {
+			t.Fatalf("unexpected fallback scrubber: %+v", scrubber)
+		}
+	})
+
+	t.Run("fails_closed_on_explicit_missing_even_with_local_fallback", func(t *testing.T) {
+		t.Setenv("PATH", emptyPath)
+		t.Setenv("HOME", emptyHome)
+		t.Setenv(BinaryEnv, "")
+
+		_, err := ResolveStrict(StrictOptions{
+			Root:               repo,
+			ExplicitPath:       filepath.Join(t.TempDir(), "missing-dcredact"),
+			AllowLocalFallback: true,
+		})
+		if err == nil {
+			t.Fatal("expected error for missing ExplicitPath even with AllowLocalFallback=true")
+		}
+	})
+
+	t.Run("fails_closed_on_repo_local_even_with_local_fallback", func(t *testing.T) {
+		insideBin := filepath.Join(repo, "dcredact")
+		if err := os.WriteFile(insideBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("PATH", repo)
+		t.Setenv("HOME", emptyHome)
+		t.Setenv(BinaryEnv, "")
+
+		_, err := ResolveStrict(StrictOptions{
+			Root:               repo,
+			AllowLocalFallback: true,
+		})
+		if !errors.Is(err, proc.ErrRepositoryLocal) {
+			t.Fatalf("expected ErrRepositoryLocal, got %v", err)
+		}
+	})
+
+	t.Run("enforces_extra_untrusted_roots", func(t *testing.T) {
+		workspace := t.TempDir()
+		wsBin := filepath.Join(workspace, "dcredact")
+		if err := os.WriteFile(wsBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		_, err := ResolveStrict(StrictOptions{
+			Root:                repo,
+			ExplicitPath:        wsBin,
+			ExtraUntrustedRoots: []string{workspace},
+		})
+		if !errors.Is(err, proc.ErrRepositoryLocal) {
+			t.Fatalf("expected ErrRepositoryLocal for binary inside ExtraUntrustedRoots, got %v", err)
+		}
+	})
+
+	t.Run("resolves_external_binary_with_require_binary", func(t *testing.T) {
+		extDir := t.TempDir()
+		extBin := filepath.Join(extDir, "dcredact")
+		if err := os.WriteFile(extBin, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		scrubber, err := ResolveStrict(StrictOptions{
+			Root:         repo,
+			ExplicitPath: extBin,
+		})
+		if err != nil {
+			t.Fatalf("ResolveStrict failed: %v", err)
+		}
+		if scrubber == nil || scrubber.Client == nil || !scrubber.RequireBinary {
+			t.Fatalf("expected strict scrubber with Client and RequireBinary=true, got %+v", scrubber)
+		}
+	})
+}
+
+func TestScrubStructured(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	pyPath, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 required for fake dcredact script")
+	}
+
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+	ghpTok := "ghp_" + "1234567890abcdefghij1234567890abcdef"
+	customSecret := "CUSTOM_SECRET_TOKEN_987654321"
+	headSHA := "0123456789abcdef0123456789abcdef01234567"
+	sigVal := "ed25519:" + customSecret // allowlisted field must NOT be touched even if it matches a rule
+
+	type nestedItem struct {
+		Message string `json:"message"`
+		Quote   string `json:"quote,omitempty"`
+	}
+	type payload struct {
+		Schema          string            `json:"schema"`
+		HeadSHA         string            `json:"head_sha"`
+		Signature       string            `json:"signature"`
+		Summary         string            `json:"summary"`
+		MaxSpendNanoUSD int64             `json:"max_spend_nano_usd"`
+		Items           []nestedItem      `json:"items"`
+		Tags            []string          `json:"tags"`
+		Meta            map[string]string `json:"meta"`
+	}
+
+	// Fake dcredact that replaces customSecret, counts invocations, and obeys the JSON wire contract.
+	countFile := filepath.Join(t.TempDir(), "invocations.log")
+	fakeBin := makeFakeDCRedact(t, "#!/bin/sh\necho 1 >> "+countFile+"\nexec "+pyPath+` -c '
+import json, sys
+req = json.loads(sys.stdin.read())
+t = req["text"]
+out = t.replace("`+customSecret+`", "[REDACTED:custom]")
+print(json.dumps({
+    "ok": True,
+    "id": "dcredact",
+    "component": "dc-redact",
+    "schema_version": 1,
+    "redaction_ran": True,
+    "text": out,
+    "redacted_lines": 1,
+    "redacted_spans": 1,
+    "kinds": ["custom"],
+    "input_bytes": len(t.encode("utf-8")),
+    "output_bytes": len(out.encode("utf-8")),
+}))
+'`)
+
+	ctx := context.Background()
+	scrubber := &Scrubber{Client: New(fakeBin), RequireBinary: true}
+
+	t.Run("redacts_nested_fields_preserves_allowlist_and_batches_subprocess", func(t *testing.T) {
+		p := payload{
+			Schema:          "devcouncil.test/v1",
+			HeadSHA:         headSHA,
+			Signature:       sigVal,
+			Summary:         "Found " + awsKey + " and " + customSecret,
+			MaxSpendNanoUSD: 5_000_000_000_123,
+			Items: []nestedItem{
+				{Message: "token=" + ghpTok, Quote: "nested " + customSecret},
+				{Message: "clean text"},
+			},
+			Tags: []string{"tag-" + customSecret, "safe"},
+			Meta: map[string]string{
+				"note":     "secret=" + customSecret,
+				"base_sha": headSHA,
+			},
+		}
+
+		if err := scrubber.ScrubStructured(ctx, &p, StructuredOptions{}); err != nil {
+			t.Fatalf("ScrubStructured failed: %v", err)
+		}
+
+		// Allowlisted fields and int64 precision must be preserved verbatim.
+		if p.Schema != "devcouncil.test/v1" {
+			t.Fatalf("schema altered: %q", p.Schema)
+		}
+		if p.HeadSHA != headSHA {
+			t.Fatalf("head_sha altered: %q", p.HeadSHA)
+		}
+		if p.Signature != sigVal {
+			t.Fatalf("allowlisted signature was scrubbed: %q", p.Signature)
+		}
+		if p.Meta["base_sha"] != headSHA {
+			t.Fatalf("nested allowlisted base_sha altered: %q", p.Meta["base_sha"])
+		}
+		if p.MaxSpendNanoUSD != 5_000_000_000_123 {
+			t.Fatalf("int64 precision lost: got %d", p.MaxSpendNanoUSD)
+		}
+
+		// Non-allowlisted nested strings must be scrubbed by both dcredact and fallback.
+		for _, field := range []string{p.Summary, p.Items[0].Message, p.Items[0].Quote, p.Tags[0], p.Meta["note"]} {
+			for _, secret := range []string{awsKey, ghpTok, customSecret} {
+				if strings.Contains(field, secret) {
+					t.Fatalf("leaked %q in scrubbed field %q", secret, field)
+				}
+			}
+		}
+		if p.Items[1].Message != "clean text" || p.Tags[1] != "safe" {
+			t.Fatalf("benign fields altered: items=%+v tags=%+v", p.Items, p.Tags)
+		}
+
+		// Verify all strings were batched into a single dcredact invocation.
+		rawCount, err := os.ReadFile(countFile)
+		if err != nil {
+			t.Fatalf("read count file: %v", err)
+		}
+		lines := strings.Split(strings.TrimSpace(string(rawCount)), "\n")
+		if len(lines) != 1 {
+			t.Fatalf("expected 1 batched dcredact invocation, got %d", len(lines))
+		}
+	})
+
+	t.Run("fails_closed_on_subprocess_error_without_mutating_target", func(t *testing.T) {
+		crashBin := makeFakeDCRedact(t, "#!/bin/sh\necho boom >&2\nexit 1\n")
+		badScrubber := &Scrubber{Client: New(crashBin), RequireBinary: true}
+		p := payload{
+			Schema:  "devcouncil.test/v1",
+			Summary: "raw " + awsKey,
+		}
+		err := badScrubber.ScrubStructured(ctx, &p, StructuredOptions{})
+		if err == nil {
+			t.Fatal("expected fail-closed error on crashing dcredact")
+		}
+		if p.Summary != "raw "+awsKey {
+			t.Fatalf("target mutated on error: %q", p.Summary)
+		}
+	})
+
+	t.Run("fails_closed_when_require_binary_and_nil_client", func(t *testing.T) {
+		strictNil := &Scrubber{RequireBinary: true}
+		p := payload{HeadSHA: headSHA} // only allowlisted fields, still must fail closed
+		err := strictNil.ScrubStructured(ctx, &p, StructuredOptions{})
+		if !errors.Is(err, ErrNoBinary) {
+			t.Fatalf("expected ErrNoBinary, got %v", err)
+		}
+	})
+
+	t.Run("rejects_non_pointer_target", func(t *testing.T) {
+		if err := scrubber.ScrubStructured(ctx, payload{Summary: "x"}, StructuredOptions{}); err == nil {
+			t.Fatal("expected error for non-pointer target")
 		}
 	})
 }
