@@ -16,6 +16,15 @@ import {
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const GOLDEN_PATH = path.join(REPO_ROOT, "protocols", "sidecar-manifest", "golden.v1.json");
 
+test("parseSigningKey rejects non-Ed25519 PEM keys", () => {
+  const { privateKey } = crypto.generateKeyPairSync("ed448");
+  const ed448Pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  assert.throws(
+    () => parseSigningKey(ed448Pem),
+    /must be an Ed25519 key \(got ed448\)/,
+  );
+});
+
 test("buildSignedDevmapManifest covers all 5 targets, embeds schemas, and verifies Ed25519 signature", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "dc-manifest-test-"));
   try {

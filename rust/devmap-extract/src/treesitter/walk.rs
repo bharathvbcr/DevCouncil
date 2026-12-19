@@ -69,6 +69,7 @@ pub(super) fn unparsed_extraction(
         source_code: Some(source.to_string()),
         literals: Vec::new(),
         js_objects: Vec::new(),
+        structural_shapes: Vec::new(),
         jvm_decls: Vec::new(),
         package_scopes: Vec::new(),
         local_extents: Vec::new(),
@@ -362,6 +363,7 @@ pub(super) fn unavailable_extraction(
         source_code: Some(source.to_string()),
         literals: Vec::new(),
         js_objects: Vec::new(),
+        structural_shapes: Vec::new(),
         jvm_decls: Vec::new(),
         package_scopes: Vec::new(),
         local_extents: Vec::new(),
@@ -387,7 +389,7 @@ pub(super) fn unavailable_extraction(
         http_client_calls: Vec::new(),
     };
     if lang == "html" {
-        crate::embedded::merge_embedded_scripts_text(&mut extraction, source, lang, deadline);
+        crate::embedded::merge_embedded_scripts_from_text(&mut extraction, source, lang, deadline);
         super::lang_helpers::drop_duplicate_callee_names(&mut extraction.references);
     }
     extraction

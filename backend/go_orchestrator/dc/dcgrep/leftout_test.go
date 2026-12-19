@@ -3,6 +3,8 @@ package dcgrep
 import (
 	"context"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -12,8 +14,9 @@ import (
 // searcher keeps: the causes add up to the total, come from a closed set, are
 // bounded, and name repository-relative paths.
 
-// The searcher's own reply, from the real binary: a text file over the read
-// bound and a file over the term cap, beside one ordinary file.
+// The searcher's own reply, from the real binary: a text file over 2 MiB and a
+// file over 20k terms are windowed and indexed, while an unreadable file is
+// reported in the left-out breakdown.
 func TestTheRealSearchersLeftOutBreakdownIsAccepted(t *testing.T) {
 	var terms strings.Builder
 	for n := 0; n < 21000; n++ {
@@ -29,15 +32,25 @@ func TestTheRealSearchersLeftOutBreakdownIsAccepted(t *testing.T) {
 		"ok.go":        "package ok\nfunc Fine() {}\n",
 		"big.txt":      strings.Repeat("word ", 500000),
 		"nested/m.txt": terms.String(),
+		"locked.txt":   "secret\n",
 	})
+	lockedPath := filepath.Join(root, "locked.txt")
+	if err := os.Chmod(lockedPath, 0o000); err != nil {
+		t.Fatalf("chmod locked.txt: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(lockedPath, 0o644) })
+
 	built, err := realClient(t, root).Index(context.Background(), IndexRequest{})
 	if err != nil {
 		t.Fatalf("the real searcher's own report must be accepted: %v", err)
 	}
-	if built.LexicalUnindexed != 2 {
-		t.Fatalf("expected two files left out: %+v", built)
+	if built.LexicalWindowedFiles != 2 {
+		t.Fatalf("expected two windowed files: %+v", built)
 	}
-	want := map[string]string{"oversized_text": "big.txt", "term_cap": "nested/m.txt"}
+	if built.LexicalUnindexed != 1 {
+		t.Fatalf("expected one file left out: %+v", built)
+	}
+	want := map[string]string{"unopenable": "locked.txt"}
 	if len(built.LexicalUnindexedByClass) != len(want) {
 		t.Fatalf("the breakdown was not carried through: %+v", built.LexicalUnindexedByClass)
 	}

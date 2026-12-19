@@ -295,13 +295,14 @@ fn age_payloads(conn: &rusqlite::Connection, analyzer: Option<&str>) -> usize {
         .unwrap();
 
     // What nothing points at goes, with the rows derived from it: since v28 a
-    // payload owns its symbols, literals and full-text entries — both indexes
-    // since v32 (`nodes_fts` and the BM25 `ask_fts`), keyed by the same rowid.
+    // payload owns its symbols, literals and full-text entries — every index
+    // keyed by the same rowid: `nodes_fts`, the BM25 `ask_fts` (v32) and the
+    // body-token `ask_body_fts` (v45).
     // Leaving an `ask_fts` row behind for a retired payload is a state the
     // store's own retention never produces, and the next payload to reuse
     // that id would collide with it.
     const ORPHAN: &str = "payload_id NOT IN (SELECT payload_id FROM file_rows)";
-    for fts in ["nodes_fts", "ask_fts"] {
+    for fts in ["nodes_fts", "ask_fts", "ask_body_fts"] {
         conn.execute(
             &format!("DELETE FROM {fts} WHERE (rowid >> 24) IN (SELECT payload_id FROM file_payloads WHERE {ORPHAN})"),
             [],

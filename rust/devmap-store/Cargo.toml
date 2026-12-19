@@ -238,5 +238,14 @@ name = "v35_generation_summary_snapshot"
 required-features = ["parse"]
 
 [[test]]
+name = "v43_precomputed_intel"
+required-features = ["parse"]
+
+[[test]]
 name = "symbol_sizes_excluding"
+required-features = ["parse"]
+
+# v43: precomputed visibility- and package-scoped unattributed call-site buckets.
+[[test]]
+name = "v43_scoped_attribution_buckets"
 required-features = ["parse"]

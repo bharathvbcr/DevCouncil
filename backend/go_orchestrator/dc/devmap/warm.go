@@ -32,7 +32,8 @@ func isCLIStatusOnly(ctx context.Context) bool {
 }
 
 var (
-	errWarmUnsupported = errors.New("devmap binary does not speak MCP over stdio")
+	errWarmUnsupported     = errors.New("devmap binary does not speak MCP over stdio")
+	errWarmToolUnsupported = errors.New("warm MCP server does not support requested tool or parameters")
 )
 
 const (
@@ -42,6 +43,7 @@ const (
 	mcpMaxTargetBytes     = 4096
 	mcpMaxTraversalDepth  = 64
 	mcpMaxNeighborTargets = 16
+	mcpMaxAccessTargets   = 32
 )
 
 // EnableWarmMCP switches this client onto a persistent `devmap mcp` stdio
@@ -132,6 +134,10 @@ type rpcErrorObj struct {
 	Message string `json:"message"`
 }
 
+func (e *rpcErrorObj) Error() string {
+	return fmt.Sprintf("mcp error %d: %s", e.Code, e.Message)
+}
+
 type rpcResponse struct {
 	result json.RawMessage
 	rpcErr *rpcErrorObj
@@ -148,6 +154,10 @@ type mcpSession struct {
 
 	writeMu sync.Mutex
 	nextID  int64
+
+	toolsMu     sync.Mutex
+	toolsLoaded bool
+	toolProps   map[string]map[string]bool
 
 	mu       sync.Mutex
 	pending  map[int64]chan rpcResponse
@@ -339,7 +349,7 @@ func (s *mcpSession) roundTrip(ctx context.Context, method string, params any) (
 			return nil, resp.err
 		}
 		if resp.rpcErr != nil {
-			return nil, fmt.Errorf("mcp error %d: %s", resp.rpcErr.Code, resp.rpcErr.Message)
+			return nil, resp.rpcErr
 		}
 		return resp.result, nil
 	case <-s.done:
@@ -638,6 +648,9 @@ func (c *Client) decodeWarmMCPWithStdin(ctx context.Context, into any, timeout t
 		if callErr == nil {
 			return true, nil
 		}
+		if errors.Is(callErr, errWarmToolUnsupported) {
+			return false, nil
+		}
 		if retry && attempt == 0 {
 			c.dropWarmSession(sess)
 			continue
@@ -921,30 +934,49 @@ func (c *Client) mapWarmToolArgs(_ context.Context, stdin []byte, args []string)
 		return "devmap_ask_evidence", toolArgs, true
 
 	case "blast":
-		// Expected CLI shape: ["blast", ("--since"|"--at", "<val>"), ("--depth", "<D>")?]
-		if len(args) != 3 && len(args) != 5 {
+		// Expected CLI shapes:
+		//   ["blast", ("--since"|"--at", "<val>"), ("--depth", "<D>")?]
+		//   ["blast", ("--since=<val>"|"--at=<val>"), ("--depth", "<D>")?]
+		toolArgs := map[string]any{"repo_path": c.Root}
+		idx := 1
+		if idx >= len(args) {
 			return "", nil, false
 		}
-		toolArgs := map[string]any{"repo_path": c.Root}
-		switch args[1] {
-		case "--since":
-			if args[2] == "" || len(args[2]) > mcpMaxTargetBytes {
+		switch {
+		case strings.HasPrefix(args[idx], "--since="):
+			val := strings.TrimPrefix(args[idx], "--since=")
+			if val == "" || len(val) > mcpMaxTargetBytes {
 				return "", nil, false
 			}
-			toolArgs["since"] = args[2]
-		case "--at":
-			if args[2] == "" || len(args[2]) > mcpMaxTargetBytes {
+			toolArgs["since"] = val
+			idx++
+		case args[idx] == "--since" && idx+1 < len(args):
+			if args[idx+1] == "" || len(args[idx+1]) > mcpMaxTargetBytes {
 				return "", nil, false
 			}
-			toolArgs["at"] = args[2]
+			toolArgs["since"] = args[idx+1]
+			idx += 2
+		case strings.HasPrefix(args[idx], "--at="):
+			val := strings.TrimPrefix(args[idx], "--at=")
+			if val == "" || len(val) > mcpMaxTargetBytes {
+				return "", nil, false
+			}
+			toolArgs["at"] = val
+			idx++
+		case args[idx] == "--at" && idx+1 < len(args):
+			if args[idx+1] == "" || len(args[idx+1]) > mcpMaxTargetBytes {
+				return "", nil, false
+			}
+			toolArgs["at"] = args[idx+1]
+			idx += 2
 		default:
 			return "", nil, false
 		}
-		if len(args) == 5 {
-			if args[3] != "--depth" {
+		if idx < len(args) {
+			if idx+2 != len(args) || args[idx] != "--depth" {
 				return "", nil, false
 			}
-			depth, err := strconv.Atoi(args[4])
+			depth, err := strconv.Atoi(args[idx+1])
 			if err != nil || depth < 1 || depth > mcpMaxTraversalDepth {
 				return "", nil, false
 			}
@@ -1103,42 +1135,254 @@ func (c *Client) mapWarmToolArgs(_ context.Context, stdin []byte, args []string)
 		return "devmap_cypher", toolArgs, true
 
 	case "preview":
-		// Expected CLI shape: ["preview", "--file", "<file>", "--content", "-", "--budget", "<N>", ("--min-confidence", "<F>")?]
-		if len(args) != 7 && len(args) != 9 {
+		// Expected CLI shapes:
+		//   ["preview", "--file=<file>", "--content=-"]
+		//   ["preview", "--file", "<file>", "--content", "-", ("--budget", "<N>")?, ("--min-confidence", "<F>")?]
+		if len(stdin) > maxPreviewContentBytes {
 			return "", nil, false
 		}
-		if args[1] != "--file" || args[2] == "" || len(args[2]) > mcpMaxTargetBytes ||
-			args[3] != "--content" || args[4] != "-" || args[5] != "--budget" {
-			return "", nil, false
+		var file, contentSrc string
+		hasBudget := false
+		budget := 0
+		hasMinConf := false
+		minConf := 0.0
+		for i := 1; i < len(args); i++ {
+			a := args[i]
+			switch {
+			case strings.HasPrefix(a, "--file="):
+				file = strings.TrimPrefix(a, "--file=")
+			case a == "--file" && i+1 < len(args):
+				i++
+				file = args[i]
+			case strings.HasPrefix(a, "--content="):
+				contentSrc = strings.TrimPrefix(a, "--content=")
+			case a == "--content" && i+1 < len(args):
+				i++
+				contentSrc = args[i]
+			case strings.HasPrefix(a, "--budget="):
+				b, err := strconv.Atoi(strings.TrimPrefix(a, "--budget="))
+				if err != nil || b < 1 || b > mcpMaxBudget {
+					return "", nil, false
+				}
+				budget = b
+				hasBudget = true
+			case a == "--budget" && i+1 < len(args):
+				i++
+				b, err := strconv.Atoi(args[i])
+				if err != nil || b < 1 || b > mcpMaxBudget {
+					return "", nil, false
+				}
+				budget = b
+				hasBudget = true
+			case strings.HasPrefix(a, "--min-confidence="):
+				mc, ok := parseWarmConfidence(strings.TrimPrefix(a, "--min-confidence="))
+				if !ok {
+					return "", nil, false
+				}
+				minConf = mc
+				hasMinConf = true
+			case a == "--min-confidence" && i+1 < len(args):
+				i++
+				mc, ok := parseWarmConfidence(args[i])
+				if !ok {
+					return "", nil, false
+				}
+				minConf = mc
+				hasMinConf = true
+			default:
+				return "", nil, false
+			}
 		}
-		if len(stdin) == 0 || len(stdin) > maxPreviewContentBytes {
-			return "", nil, false
-		}
-		budget, err := strconv.Atoi(args[6])
-		if err != nil || budget < 1 || budget > mcpMaxBudget {
+		if file == "" || len(file) > mcpMaxTargetBytes || contentSrc != "-" {
 			return "", nil, false
 		}
 		toolArgs := map[string]any{
 			"repo_path": c.Root,
-			"file":      args[2],
+			"file":      file,
 			"content":   string(stdin),
-			"budget":    budget,
 		}
-		if len(args) == 9 {
-			if args[7] != "--min-confidence" {
-				return "", nil, false
-			}
-			minConf, ok := parseWarmConfidence(args[8])
-			if !ok {
-				return "", nil, false
-			}
+		if hasBudget {
+			toolArgs["budget"] = budget
+		}
+		if hasMinConf {
 			toolArgs["min_confidence"] = minConf
 		}
 		return "devmap_preview", toolArgs, true
 
+	case "diff-check":
+		// Expected CLI shapes:
+		//   ["diff-check", "--since=<rev>", ("--head=<rev>")?]
+		//   ["diff-check", "--since", "<rev>", ("--head", "<rev>")?]
+		var since, head string
+		for i := 1; i < len(args); i++ {
+			a := args[i]
+			switch {
+			case strings.HasPrefix(a, "--since="):
+				since = strings.TrimPrefix(a, "--since=")
+			case a == "--since" && i+1 < len(args):
+				i++
+				since = args[i]
+			case strings.HasPrefix(a, "--head="):
+				head = strings.TrimPrefix(a, "--head=")
+			case a == "--head" && i+1 < len(args):
+				i++
+				head = args[i]
+			default:
+				return "", nil, false
+			}
+		}
+		if !validWarmRev(since) {
+			return "", nil, false
+		}
+		toolArgs := map[string]any{
+			"repo_path": c.Root,
+			"since":     since,
+		}
+		if head != "" {
+			if !validWarmRev(head) {
+				return "", nil, false
+			}
+			toolArgs["head"] = head
+		}
+		return "devmap_diff_check", toolArgs, true
+
+	case "breaking-check":
+		// Expected CLI shapes:
+		//   ["breaking-check", "--base=<rev>", "--head=<rev>"]
+		//   ["breaking-check", "--base", "<rev>", "--head", "<rev>"]
+		var base, head string
+		for i := 1; i < len(args); i++ {
+			a := args[i]
+			switch {
+			case strings.HasPrefix(a, "--base="):
+				base = strings.TrimPrefix(a, "--base=")
+			case a == "--base" && i+1 < len(args):
+				i++
+				base = args[i]
+			case strings.HasPrefix(a, "--head="):
+				head = strings.TrimPrefix(a, "--head=")
+			case a == "--head" && i+1 < len(args):
+				i++
+				head = args[i]
+			default:
+				return "", nil, false
+			}
+		}
+		if !validWarmRev(base) || !validWarmRev(head) {
+			return "", nil, false
+		}
+		return "devmap_breaking_check", map[string]any{
+			"repo_path": c.Root,
+			"base":      base,
+			"head":      head,
+		}, true
+
+	case "diagnostics":
+		// Expected CLI shape: ["diagnostics", "--budget", "<N>", ("--path", "<p>")*, ("--no-churn")?]
+		if len(args) < 3 || args[1] != "--budget" {
+			return "", nil, false
+		}
+		budget, err := strconv.Atoi(args[2])
+		if err != nil || budget < 1 || budget > mcpMaxBudget {
+			return "", nil, false
+		}
+		var paths []string
+		noChurn := false
+		for i := 3; i < len(args); i++ {
+			switch args[i] {
+			case "--path":
+				if i+1 >= len(args) {
+					return "", nil, false
+				}
+				i++
+				p := args[i]
+				if p == "" || len(p) > mcpMaxTargetBytes || strings.ContainsAny(p, "\x00\r\n") {
+					return "", nil, false
+				}
+				paths = append(paths, p)
+			case "--no-churn":
+				noChurn = true
+			default:
+				return "", nil, false
+			}
+		}
+		toolArgs := map[string]any{
+			"repo_path": c.Root,
+			"check":     "snapshot",
+			"budget":    budget,
+		}
+		if len(paths) > 0 {
+			toolArgs["paths"] = paths
+		}
+		if noChurn {
+			toolArgs["no_churn"] = true
+		}
+		return "devmap_diagnostics", toolArgs, true
+
+	case "shape-check":
+		// Expected CLI shapes:
+		//   ["shape-check", "."]
+		//   ["shape-check", ".", "--filter=<F>"]
+		//   ["shape-check", ".", "--filter", "<F>"]
+		idx := 1
+		if idx < len(args) && args[idx] == "." {
+			idx++
+		}
+		var filter string
+		for i := idx; i < len(args); i++ {
+			a := args[i]
+			switch {
+			case strings.HasPrefix(a, "--filter="):
+				filter = strings.TrimPrefix(a, "--filter=")
+			case a == "--filter" && i+1 < len(args):
+				i++
+				filter = args[i]
+			default:
+				return "", nil, false
+			}
+		}
+		toolArgs := map[string]any{
+			"repo_path": c.Root,
+		}
+		if filter != "" {
+			if strings.HasPrefix(filter, "-") || strings.ContainsAny(filter, "\x00\r\n") || len(filter) > mcpMaxTargetBytes {
+				return "", nil, false
+			}
+			toolArgs["filter"] = filter
+		}
+		return "devmap_shape_check", toolArgs, true
+
+	case "access":
+		// Expected CLI shape: ["access", "--", "<t1>", ("<t2>", ...)?]
+		if len(args) < 3 || args[1] != "--" {
+			return "", nil, false
+		}
+		targets := args[2:]
+		if len(targets) < 1 || len(targets) > mcpMaxAccessTargets {
+			return "", nil, false
+		}
+		for _, t := range targets {
+			if t == "" || strings.HasPrefix(t, "-") || strings.ContainsAny(t, "\x00\r\n") || len(t) > mcpMaxTargetBytes {
+				return "", nil, false
+			}
+		}
+		toolArgs := map[string]any{
+			"repo_path": c.Root,
+		}
+		if len(targets) == 1 {
+			toolArgs["target"] = targets[0]
+		} else {
+			toolArgs["targets"] = targets
+		}
+		return "devmap_access", toolArgs, true
+
 	default:
 		return "", nil, false
 	}
+}
+
+func validWarmRev(rev string) bool {
+	return rev != "" && !strings.HasPrefix(rev, "-") && !strings.ContainsAny(rev, "\x00\r\n") && len(rev) <= mcpMaxTargetBytes
 }
 
 func parseWarmBudgetDepth(rawBudget, rawDepth string) (int, int, bool) {
@@ -1193,6 +1437,10 @@ func (c *Client) callWarmTool(
 		if errors.Is(err, errCapped) {
 			return false, fmt.Errorf("devmap %s failed: %w", cliCmd, errCapped)
 		}
+		var rpcErr *rpcErrorObj
+		if errors.As(err, &rpcErr) && isUnsupportedWarmToolError(cliCmd, rpcErr.Code, rpcErr.Message) {
+			return false, errWarmToolUnsupported
+		}
 		if ctx.Err() != nil {
 			if tail := sess.stderrTail(); tail != "" {
 				return false, fmt.Errorf("devmap %s timed out or cancelled: %w (stderr: %s)", cliCmd, ctx.Err(), tail)
@@ -1237,6 +1485,9 @@ func (c *Client) callWarmTool(
 		if strings.Contains(msg, "binary_replaced:") {
 			return true, fmt.Errorf("devmap %s detected binary replacement: %s", cliCmd, msg)
 		}
+		if isUnsupportedWarmToolResult(cliCmd, msg) {
+			return false, errWarmToolUnsupported
+		}
 		return false, fmt.Errorf("devmap %s failed: %s", cliCmd, msg)
 	}
 
@@ -1271,4 +1522,176 @@ func (c *Client) callWarmTool(
 		return false, fmt.Errorf("devmap %s returned unparseable output: %w", cliCmd, err)
 	}
 	return false, nil
+}
+
+func isUnsupportedWarmToolError(cliCmd string, code int, msg string) bool {
+	if code != -32602 {
+		return false
+	}
+	lower := strings.ToLower(msg)
+	if strings.Contains(lower, "unknown tool") {
+		return true
+	}
+	if cliCmd == "diagnostics" && strings.Contains(lower, "dead_symbols") && strings.Contains(lower, "graph_health") && !strings.Contains(lower, "snapshot") {
+		return true
+	}
+	if cliCmd == "access" && (strings.Contains(lower, "unknown field `targets`") || strings.Contains(lower, "unknown argument") && strings.Contains(lower, "targets") || strings.Contains(lower, "missing field `target`")) {
+		return true
+	}
+	return false
+}
+
+func isUnsupportedWarmToolResult(cliCmd, msg string) bool {
+	lower := strings.ToLower(msg)
+	if cliCmd == "diagnostics" && strings.Contains(lower, "dead_symbols") && strings.Contains(lower, "graph_health") && !strings.Contains(lower, "snapshot") {
+		return true
+	}
+	if cliCmd == "access" && (strings.Contains(lower, "unknown field `targets`") || strings.Contains(lower, "unknown argument") && strings.Contains(lower, "targets") || strings.Contains(lower, "missing field `target`")) {
+		return true
+	}
+	return false
+}
+
+func (s *mcpSession) listTools(ctx context.Context) (map[string]map[string]bool, error) {
+	s.toolsMu.Lock()
+	if s.toolsLoaded {
+		props := s.toolProps
+		s.toolsMu.Unlock()
+		return props, nil
+	}
+	s.toolsMu.Unlock()
+
+	raw, err := s.roundTrip(ctx, "tools/list", map[string]any{})
+	if err != nil {
+		return nil, err
+	}
+	var parsed struct {
+		Tools []struct {
+			Name        string `json:"name"`
+			InputSchema struct {
+				Properties map[string]json.RawMessage `json:"properties"`
+			} `json:"inputSchema"`
+		} `json:"tools"`
+	}
+	if err := json.Unmarshal(raw, &parsed); err != nil {
+		return nil, err
+	}
+	props := make(map[string]map[string]bool, len(parsed.Tools))
+	for _, t := range parsed.Tools {
+		if t.Name == "" {
+			continue
+		}
+		p := make(map[string]bool, len(t.InputSchema.Properties))
+		for k := range t.InputSchema.Properties {
+			p[k] = true
+		}
+		props[t.Name] = p
+	}
+	s.toolsMu.Lock()
+	s.toolProps = props
+	s.toolsLoaded = true
+	s.toolsMu.Unlock()
+	return props, nil
+}
+
+// HasWarmTool reports whether this client has an active warm MCP session that
+// advertises toolName in `tools/list`. Returns false if warm MCP is disabled,
+// unsupported, or the tool is not advertised.
+func (c *Client) HasWarmTool(ctx context.Context, toolName string) bool {
+	return c.warmToolProps(ctx, toolName) != nil
+}
+
+// HasWarmToolParam reports whether this client's warm MCP session advertises
+// toolName with an inputSchema property named param.
+func (c *Client) HasWarmToolParam(ctx context.Context, toolName, param string) bool {
+	props := c.warmToolProps(ctx, toolName)
+	if props == nil {
+		return false
+	}
+	return props[param]
+}
+
+func (c *Client) warmToolProps(ctx context.Context, toolName string) map[string]bool {
+	if c == nil || toolName == "" {
+		return nil
+	}
+	if c.warmShared && c.probeParent != nil {
+		return c.probeParent.warmToolProps(ctx, toolName)
+	}
+	c.warmMu.Lock()
+	enabled := c.warmEnabled && !c.warmDisabled
+	ownerGone := c.ownerCtx != nil && c.ownerCtx.Err() != nil
+	c.warmMu.Unlock()
+	if !enabled || ownerGone {
+		return nil
+	}
+	sess, err := c.getOrStartWarmSession(ctx)
+	if err != nil {
+		if errors.Is(err, errWarmUnsupported) {
+			c.warmMu.Lock()
+			c.warmDisabled = true
+			c.warmMu.Unlock()
+		}
+		return nil
+	}
+	tools, err := sess.listTools(ctx)
+	if err != nil {
+		return nil
+	}
+	return tools[toolName]
+}
+
+// AccessRaw queries read/write access provenance for 1..32 targets, routing
+// through the warm MCP session when enabled and supported, and falling back to
+// `devmap --json access -- <targets...>` otherwise.
+func (c *Client) AccessRaw(ctx context.Context, timeout time.Duration, maxOutputBytes int, targets ...string) ([]byte, error) {
+	if c == nil {
+		return nil, errors.New("no devmap client configured")
+	}
+	if len(targets) == 0 || len(targets) > mcpMaxAccessTargets {
+		return nil, fmt.Errorf("access requires 1..%d targets, got %d", mcpMaxAccessTargets, len(targets))
+	}
+	for _, t := range targets {
+		if t == "" || strings.HasPrefix(t, "-") || strings.ContainsAny(t, "\x00\r\n") || len(t) > mcpMaxTargetBytes {
+			return nil, fmt.Errorf("access target rejected: %q", t)
+		}
+	}
+	if timeout <= 0 {
+		timeout = c.Timeout
+	}
+	args := append([]string{"access", "--"}, targets...)
+
+	// Try warm MCP first if enabled on this client (or its shared parent).
+	var raw json.RawMessage
+	if handled, err := c.decodeWarmMCPWithStdin(ctx, &raw, timeout, nil, args...); handled {
+		if err != nil {
+			return nil, err
+		}
+		if maxOutputBytes > 0 && len(raw) > maxOutputBytes {
+			return nil, fmt.Errorf("devmap access failed: %w", errCapped)
+		}
+		return bytes.TrimSpace(raw), nil
+	}
+
+	// CLI fallback with optional custom output cap.
+	cliClient := c
+	if maxOutputBytes > 0 && maxOutputBytes != c.maxOutput {
+		cliClient = &Client{
+			Binary:    c.Binary,
+			Root:      c.Root,
+			Timeout:   timeout,
+			Budget:    c.Budget,
+			Env:       c.Env,
+			maxOutput: maxOutputBytes,
+			maxStderr: c.maxStderr,
+		}
+	}
+	out, err := cliClient.invoke(ctx, timeout, nil, args...)
+	if err != nil {
+		return nil, err
+	}
+	if out.runErr != nil {
+		return nil, out.failure("access")
+	}
+	return bytes.TrimSpace(out.stdout), nil
 }

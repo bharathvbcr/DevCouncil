@@ -145,12 +145,9 @@ func (c *Client) Preview(ctx context.Context, file string, content []byte) (*Pre
 	if content == nil {
 		content = []byte{}
 	}
-	out, err := c.invoke(ctx, c.Timeout, content, "preview", "--file="+file, "--content=-")
-	if err != nil {
+	var raw json.RawMessage
+	if _, err := c.decodeWithStdin(ctx, &raw, c.Timeout, content, "preview", "--file="+file, "--content=-"); err != nil {
 		return nil, err
 	}
-	if out.runErr != nil {
-		return nil, out.failure("preview")
-	}
-	return DecodePreview(out.stdout)
+	return DecodePreview(raw)
 }

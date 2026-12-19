@@ -2200,8 +2200,21 @@ mod tests {
         let report = sync_workspace_index(&ws).unwrap();
         assert_eq!(report.repos_synced, 2);
 
-        // Verify schema version is 2 and `repo_providers` is populated.
+        // Verify schema version is 3 and `repo_providers` + `repo_files` are populated.
+        let cache_path = workspace_index_path(&manifest);
+        {
+            let conn = Connection::open(&cache_path).unwrap();
+            let user_ver: i32 = conn
+                .query_row("PRAGMA user_version;", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(user_ver, WORKSPACE_INDEX_SCHEMA_VERSION);
+            assert_eq!(user_ver, 3);
+        }
         let reader = WorkspaceIndexReader::open_read_only(&manifest).expect("open cache");
+        let cached_files = reader
+            .repo_files_for_repo("provider")
+            .expect("provider repo_files");
+        assert!(cached_files.iter().any(|f| f == "api.go"));
         let cached_provider = reader
             .repo_provided("provider")
             .expect("provider cached in repo_providers");
@@ -2246,12 +2259,11 @@ mod tests {
             impact.hits
         );
 
-        // Downgrading `PRAGMA user_version` to 1 (schema mismatch) must
+        // Downgrading `PRAGMA user_version` to 2 (schema v2 mismatch) must
         // transparently fall back to live `provided_modules` without failing.
-        let cache_path = workspace_index_path(&manifest);
         {
             let conn = Connection::open(&cache_path).unwrap();
-            conn.execute_batch("PRAGMA user_version = 1;").unwrap();
+            conn.execute_batch("PRAGMA user_version = 2;").unwrap();
         }
         assert!(WorkspaceIndexReader::open_read_only(&manifest).is_none());
 
@@ -2264,10 +2276,17 @@ mod tests {
         );
         assert_eq!(fallback_links.links.len(), links.links.len());
 
-        // Re-syncing cleanly rebuilds the v1 cache to v3.
+        // Re-syncing cleanly rebuilds the v2 cache to v3.
         let rebuilt = sync_workspace_index(&ws).unwrap();
         assert_eq!(rebuilt.repos_synced, 2);
         assert!(WorkspaceIndexReader::open_read_only(&manifest).is_some());
+        {
+            let conn = Connection::open(&cache_path).unwrap();
+            let user_ver: i32 = conn
+                .query_row("PRAGMA user_version;", [], |row| row.get(0))
+                .unwrap();
+            assert_eq!(user_ver, 3);
+        }
 
         let _ = std::fs::remove_dir_all(&base);
     }

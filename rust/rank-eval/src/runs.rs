@@ -181,7 +181,11 @@ pub fn parse_devmap_ask_paths(v: &Value, evidence: bool) -> Vec<String> {
     let mut out = Vec::new();
     let mut seen = std::collections::HashSet::new();
     if evidence {
-        if let Some(files) = v["files"].as_array() {
+        let ranked = v["ranked_files"]
+            .as_array()
+            .filter(|arr| !arr.is_empty())
+            .or_else(|| v["files"].as_array());
+        if let Some(files) = ranked {
             for f in files {
                 if let Some(p) = f["file_path"].as_str() {
                     push_unique(&mut out, &mut seen, p);
@@ -325,8 +329,10 @@ pub fn devmap_context_pack_rank(
 pub fn parse_devmap_ask_evidence(stdout: &[u8]) -> Result<Vec<String>, String> {
     let v: Value = serde_json::from_slice(stdout)
         .map_err(|e| format!("invalid devmap ask --evidence --json output: {e}"))?;
-    let files = v["files"]
+    let files = v["ranked_files"]
         .as_array()
+        .filter(|arr| !arr.is_empty())
+        .or_else(|| v["files"].as_array())
         .ok_or_else(|| "devmap ask --evidence --json output missing \"files\" array".to_string())?;
     let mut out = Vec::with_capacity(files.len());
     let mut seen = std::collections::HashSet::new();
@@ -457,5 +463,31 @@ mod tests {
     fn parse_devmap_ask_evidence_rejects_missing_files_field() {
         let err = parse_devmap_ask_evidence(br#"{"ok": true}"#).unwrap_err();
         assert!(err.contains("missing \"files\" array"));
+    }
+
+    #[test]
+    fn parse_devmap_ask_prefers_untruncated_ranked_files_when_present() {
+        let payload = br#"{
+            "files": [
+                {"file_path": "a.rs", "role": "implementation", "score": 1.0, "units": []}
+            ],
+            "ranked_files": [
+                {"file_path": "a.rs", "role": "implementation", "score": 1.0, "top_symbols": ["foo"]},
+                {"file_path": "b.rs", "role": "implementation", "score": 0.8, "top_symbols": ["bar"]},
+                {"file_path": "c.rs", "role": "test", "score": 0.5, "top_symbols": ["test_bar"]}
+            ],
+            "shown": 1,
+            "hidden": 2,
+            "total": 3,
+            "truncated": true
+        }"#;
+        let ranked = parse_devmap_ask_evidence(payload).expect("valid payload");
+        assert_eq!(ranked, vec!["a.rs", "b.rs", "c.rs"]);
+
+        let v: Value = serde_json::from_slice(payload).unwrap();
+        assert_eq!(
+            parse_devmap_ask_paths(&v, true),
+            vec!["a.rs", "b.rs", "c.rs"]
+        );
     }
 }

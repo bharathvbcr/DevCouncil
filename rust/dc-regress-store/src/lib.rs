@@ -45,7 +45,9 @@ use dc_regress::{
     WalkCompleteness, WalkReasonCollector,
 };
 use devmap_query::model::{Request, ResolutionAvailability};
-use devmap_query::{StackedStore, StoreQueryEngine};
+use devmap_query::{
+    HonestyCategory, HonestyCaveat, HonestySummary, StackedStore, StoreQueryEngine,
+};
 use devmap_store::Store;
 
 /// Token budget for the cone walk.
@@ -541,11 +543,10 @@ impl CodeGraph for StoreGraph<'_> {
 
     fn impacted(&self, seeds: &[String], depth: u32) -> (Vec<ConeEntry>, WalkCompleteness) {
         // **Inbound**, the opposite of `cone` above. A change breaks what
-        // calls it; what it calls is unaffected by it. `impact_layered` is the
-        // inbound walk and — unlike `trace` — it already bands by distance, so
-        // no BFS is re-derived here. Re-deriving it would be a second place
-        // for the banding to drift from the one `explore` and `affected`
-        // publish.
+        // calls it; what it calls is unaffected by it. `blast_walk_unsampled_many`
+        // runs the same inbound walk as `impact_layered_many` and returns every
+        // distance band without `BLAST_LAYER_NODE_SAMPLE` slicing or token-budget
+        // trimming, so no caller past #50 per band is silently dropped.
         if seeds.is_empty() {
             return (Vec::new(), WalkCompleteness::Complete);
         }
@@ -557,76 +558,48 @@ impl CodeGraph for StoreGraph<'_> {
         let mut seen_caveat_messages: BTreeSet<String> = BTreeSet::new();
         let mut unknown_unmatched: BTreeSet<String> = BTreeSet::new();
         let mut known_zero_inbound: BTreeSet<String> = BTreeSet::new();
-        let mut omitted_nodes: usize = 0;
         let all_seeds_known = seeds.iter().all(|s| self.is_known_call_indexed_symbol(s));
 
-        // One multi-seed walk. A seed set of hundreds is the normal case for a
-        // change, so `impact_layered_many` walks every seed at once and bands
-        // each symbol by its shortest distance from any seed, rather than one
-        // request per seed unioned here. Note the budget is shared across the
-        // whole seed set, so a large change reports a truncated walk sooner.
-        match engine.impact_layered_many(seeds, CONE_BUDGET, 0.0, depth as usize) {
+        // One multi-seed walk over all seeds, banding each symbol by its
+        // shortest distance from any seed without presentation sampling.
+        match engine.blast_walk_unsampled_many(seeds, 0.0, depth as usize) {
             Err(err) => {
                 collector.push_reason(format!("inbound impact query failed: {err}"));
             }
-            Ok(layered) => {
-                if let ResolutionAvailability::Unavailable { reason } = &layered.edges.resolution {
+            Ok(walk) => {
+                if let ResolutionAvailability::Unavailable { reason } = &walk.resolution {
                     if !(all_seeds_known && is_no_target_matched_reason(reason)) {
                         collector.push_reason(reason);
                     }
                 }
-                if let ResolutionAvailability::Unavailable { reason } =
-                    &layered.blast_radius.layers.resolution
-                {
-                    if !(all_seeds_known && is_no_target_matched_reason(reason)) {
-                        collector.push_reason(reason);
-                    }
-                }
-                if let Some(reason) = &layered.edges.walk_incomplete {
-                    classify_walk_reason_clauses(
-                        reason,
-                        &mut collector,
-                        &mut caveat_collector,
-                        &mut caveats,
-                        &mut seen_caveat_messages,
-                    );
-                }
-                if let Some(reason) = &layered.blast_radius.layers.walk_incomplete {
-                    classify_walk_reason_clauses(
-                        reason,
-                        &mut collector,
-                        &mut caveat_collector,
-                        &mut caveats,
-                        &mut seen_caveat_messages,
-                    );
-                }
+                collect_honesty_caveats(
+                    &walk.honesty,
+                    &mut collector,
+                    &mut caveat_collector,
+                    &mut caveats,
+                    &mut seen_caveat_messages,
+                );
                 // Separate genuinely unknown, not-indexed, or call-blind
                 // targets (which remain hard incompleteness) from cleanly
                 // call-indexed symbols that simply have zero inbound edges.
-                for target in &layered.blast_radius.unmatched_targets {
+                for target in &walk.unmatched_targets {
                     if self.is_known_call_indexed_symbol(target) {
                         known_zero_inbound.insert(target.clone());
                     } else {
                         unknown_unmatched.insert(target.clone());
                     }
                 }
-                if layered.blast_radius.layers.truncated {
-                    collector.push_reason("inbound impact layers truncated by token budget");
-                }
-                if layered.edges.truncated {
-                    collector.push_reason("inbound impact edges truncated by token budget");
-                }
-                for layer in &layered.blast_radius.layers.items {
-                    // A band that was trimmed by the per-layer cap is a band
-                    // missing symbols, and nothing downstream could tell. The
-                    // count is right there, so read it rather than trusting the
-                    // list's length.
-                    omitted_nodes = omitted_nodes.saturating_add(layer.nodes_omitted as usize);
+                for band in &walk.bands {
+                    let nodes: Vec<String> = band
+                        .members
+                        .iter()
+                        .map(|(symbol, _)| symbol.clone())
+                        .collect();
                     fold_band(
-                        &layer.nodes,
-                        layer.depth as u32,
-                        &layer.node_confidences,
-                        layer.lowest_confidence.unwrap_or(1.0),
+                        &nodes,
+                        band.depth as u32,
+                        &band.node_confidences,
+                        band.lowest_confidence.unwrap_or(1.0),
                         &mut nearest,
                     );
                 }
@@ -652,11 +625,6 @@ impl CodeGraph for StoreGraph<'_> {
                     seed_count: Some(known_zero_inbound.len()),
                 });
             }
-        }
-        if omitted_nodes > 0 {
-            collector.push_reason(format!(
-                "{omitted_nodes} impacted symbol(s) omitted by per-layer sample cap"
-            ));
         }
 
         let mut entries: Vec<ConeEntry> = nearest
@@ -744,24 +712,20 @@ impl CodeGraph for StoreGraph<'_> {
                     collector.push_reason(reason);
                 }
             }
-            if let Some(reason) = &report.tests.walk_incomplete {
-                classify_walk_reason_clauses(
-                    reason,
-                    &mut collector,
-                    &mut caveat_collector,
-                    &mut caveats,
-                    &mut seen_caveat_messages,
-                );
-            }
-            if let Some(reason) = &report.blast_radius.layers.walk_incomplete {
-                classify_walk_reason_clauses(
-                    reason,
-                    &mut collector,
-                    &mut caveat_collector,
-                    &mut caveats,
-                    &mut seen_caveat_messages,
-                );
-            }
+            collect_honesty_caveats(
+                &report.tests.honesty,
+                &mut collector,
+                &mut caveat_collector,
+                &mut caveats,
+                &mut seen_caveat_messages,
+            );
+            collect_honesty_caveats(
+                &report.blast_radius.layers.honesty,
+                &mut collector,
+                &mut caveat_collector,
+                &mut caveats,
+                &mut seen_caveat_messages,
+            );
             for target in &report.blast_radius.unmatched_targets {
                 if self.is_known_call_indexed_symbol(target) {
                     known_zero_inbound.insert(target.clone());
@@ -854,6 +818,72 @@ impl CodeGraph for StoreGraph<'_> {
     }
 }
 
+/// Classify typed [`HonestyCaveat`] items into hard walk incompleteness
+/// reasons versus structured non-fatal [`WalkCaveat`] entries, preserving
+/// fail-closed completeness semantics for depth stops, walk caps, call-blind
+/// inputs, parse/coverage gaps, and non-incidental attribution gaps.
+fn collect_honesty_caveats(
+    honesty: &HonestySummary,
+    hard_collector: &mut WalkReasonCollector,
+    caveat_collector: &mut WalkReasonCollector,
+    caveats: &mut Vec<WalkCaveat>,
+    seen_caveat_messages: &mut BTreeSet<String>,
+) {
+    for caveat in &honesty.caveats {
+        match caveat {
+            HonestyCaveat::Note { .. } => {
+                // Non-warning operational notes are not coverage gaps.
+            }
+            HonestyCaveat::DepthStop { message, .. }
+            | HonestyCaveat::WalkCap { message, .. }
+            | HonestyCaveat::CallBlind { message, .. } => {
+                hard_collector.push_reason(message);
+            }
+            HonestyCaveat::CoverageGap {
+                category, message, ..
+            } => match category {
+                HonestyCategory::UnresolvedAttribution => {
+                    for raw_clause in message.split(';') {
+                        let clause = raw_clause.trim();
+                        if clause.is_empty() {
+                            continue;
+                        }
+                        if clause.contains("unresolved_namesakes.names_not_checked")
+                            || clause.starts_with("the unresolved ledger was checked for ")
+                        {
+                            caveat_collector.push_reason(clause);
+                            if seen_caveat_messages.insert(clause.to_string()) {
+                                caveats.push(WalkCaveat {
+                                    kind: "namesake_check_capped".to_string(),
+                                    message: clause.to_string(),
+                                    seed_count: None,
+                                });
+                            }
+                        } else if clause.contains("unresolved call site(s) name ")
+                            || clause.contains("call site(s) the resolver could not bind name ")
+                            || clause.contains("listed in `unresolved_namesakes`")
+                        {
+                            caveat_collector.push_reason(clause);
+                            if seen_caveat_messages.insert(clause.to_string()) {
+                                caveats.push(WalkCaveat {
+                                    kind: "unresolved_namesakes".to_string(),
+                                    message: clause.to_string(),
+                                    seed_count: None,
+                                });
+                            }
+                        } else {
+                            hard_collector.push_reason(clause);
+                        }
+                    }
+                }
+                _ => {
+                    hard_collector.push_reason(message);
+                }
+            },
+        }
+    }
+}
+
 fn is_no_target_matched_reason(reason: &str) -> bool {
     reason.to_ascii_lowercase().contains("no target matched")
 }
@@ -878,50 +908,6 @@ fn format_non_call_indexed_files(files: &BTreeSet<String>) -> Option<String> {
     }
 }
 
-/// Partition semicolon-delimited `walk_incomplete` clauses from `devmap-query`
-/// into hard walk/coverage gaps vs non-fatal per-seed caveats (such as
-/// unresolved-namesake diagnostics or namesake-check caps).
-fn classify_walk_reason_clauses(
-    reason: &str,
-    hard_collector: &mut WalkReasonCollector,
-    caveat_collector: &mut WalkReasonCollector,
-    caveats: &mut Vec<WalkCaveat>,
-    seen_caveat_messages: &mut BTreeSet<String>,
-) {
-    for raw_clause in reason.split(';') {
-        let clause = raw_clause.trim();
-        if clause.is_empty() {
-            continue;
-        }
-        if clause.contains("unresolved_namesakes.names_not_checked")
-            || clause.starts_with("the unresolved ledger was checked for ")
-        {
-            caveat_collector.push_reason(clause);
-            if seen_caveat_messages.insert(clause.to_string()) {
-                caveats.push(WalkCaveat {
-                    kind: "namesake_check_capped".to_string(),
-                    message: clause.to_string(),
-                    seed_count: None,
-                });
-            }
-        } else if clause.contains("unresolved call site(s) name ")
-            || clause.contains("call site(s) the resolver could not bind name ")
-            || clause.contains("listed in `unresolved_namesakes`")
-        {
-            caveat_collector.push_reason(clause);
-            if seen_caveat_messages.insert(clause.to_string()) {
-                caveats.push(WalkCaveat {
-                    kind: "unresolved_namesakes".to_string(),
-                    message: clause.to_string(),
-                    seed_count: None,
-                });
-            }
-        } else {
-            hard_collector.push_reason(clause);
-        }
-    }
-}
-
 fn finalize_walk_completeness(
     hard_collector: WalkReasonCollector,
     caveat_collector: WalkReasonCollector,
@@ -937,7 +923,6 @@ fn finalize_walk_completeness(
         WalkCompleteness::complete_with_caveats(caveat_collector.finish().into_reason(), caveats)
     }
 }
-
 #[cfg(test)]
 mod tests {
     use super::{file_of, fold_band};
@@ -1016,6 +1001,198 @@ mod tests {
     #[test]
     fn a_path_containing_a_colon_still_splits_at_the_separator() {
         assert_eq!(file_of("src/od:d/name.rs::f"), Some("src/od:d/name.rs"));
+    }
+
+    fn call_edge(
+        source: &str,
+        target: &str,
+        confidence: f32,
+    ) -> devmap_resolve::model::ResolvedEdge {
+        let source_file = source.split_once("::").map_or(source, |(f, _)| f);
+        let target_file = target.split_once("::").map_or(target, |(f, _)| f);
+        devmap_resolve::model::ResolvedEdge {
+            source_file: source_file.to_string(),
+            source_symbol: source.to_string(),
+            target_file: target_file.to_string(),
+            target_symbol: target.to_string(),
+            edge_kind: devmap_extract::model::EdgeKind::Calls,
+            confidence: devmap_extract::model::Confidence(confidence),
+            evidence: None,
+            access_mode: None,
+            resolution: None,
+            details: None,
+        }
+    }
+
+    /// Regression test: `StoreGraph::impacted` must consume unsampled blast bands
+    /// so every caller past `BLAST_LAYER_NODE_SAMPLE = 50` (including paths
+    /// starting with `src/` and `zapcore/`) is returned with
+    /// `WalkCompleteness::Complete`.
+    #[test]
+    fn impacted_returns_all_callers_past_50_per_band_with_complete_walk() {
+        let seed = "core/hub.rs::hub";
+        let mut edges = Vec::new();
+        let mut expected_callers = Vec::new();
+
+        for i in 0..45 {
+            let caller = format!("aaa/caller_{i:02}.rs::call_{i:02}");
+            edges.push(call_edge(&caller, seed, 0.95));
+            expected_callers.push(caller);
+        }
+        for i in 0..10 {
+            let caller = format!("src/caller_{i:02}.rs::call_{i:02}");
+            edges.push(call_edge(&caller, seed, 0.95));
+            expected_callers.push(caller);
+        }
+        for i in 0..5 {
+            let caller = format!("zapcore/caller_{i:02}.rs::call_{i:02}");
+            edges.push(call_edge(&caller, seed, 0.95));
+            expected_callers.push(caller);
+        }
+
+        let resolution = devmap_resolve::ResolutionResult {
+            edges,
+            receiver_types: std::collections::BTreeMap::new(),
+            reexport_chains: std::collections::BTreeMap::new(),
+            unresolved: Vec::new(),
+        };
+        let analysis = devmap_analyze::analyze(&[], &resolution);
+        let store = devmap_store::Store::open_in_memory().unwrap();
+        store.save_generation(&[], &resolution, &analysis).unwrap();
+
+        let graph = super::StoreGraph::new(&store, std::path::Path::new(".")).unwrap();
+        let seeds = vec![seed.to_string()];
+        let (impacted, completeness) = dc_regress::CodeGraph::impacted(&graph, &seeds, 3);
+
+        assert_eq!(
+            completeness,
+            dc_regress::WalkCompleteness::Complete,
+            "60 callers within TRAVERSAL_MAX_NODES and max_depth must not be incomplete: {completeness:?}"
+        );
+        assert_eq!(
+            impacted.len(),
+            60,
+            "all 60 depth-1 callers must be returned without 50-symbol sample loss"
+        );
+        let returned_names: Vec<String> = impacted
+            .iter()
+            .map(|entry| entry.qualified_name.clone())
+            .collect();
+        expected_callers.sort();
+        assert_eq!(returned_names, expected_callers);
+        assert!(
+            returned_names.iter().any(|n| n.starts_with("src/")),
+            "src/ callers past #50 must be present"
+        );
+        assert!(
+            returned_names.iter().any(|n| n.starts_with("zapcore/")),
+            "zapcore/ callers past #50 must be present"
+        );
+
+        // Repeated runs over the same generation produce identical ordering.
+        let (impacted_again, completeness_again) =
+            dc_regress::CodeGraph::impacted(&graph, &seeds, 3);
+        assert_eq!(completeness_again, dc_regress::WalkCompleteness::Complete);
+        assert_eq!(
+            impacted_again
+                .iter()
+                .map(|e| (&e.qualified_name, e.distance))
+                .collect::<Vec<_>>(),
+            impacted
+                .iter()
+                .map(|e| (&e.qualified_name, e.distance))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// Regression test: `StoreGraph::impacted` must stay fail-closed and report
+    /// `WalkCompleteness::Incomplete` when a target is unmatched, when the walk
+    /// stops at `max_depth`, or when it hits `TRAVERSAL_MAX_NODES`.
+    #[test]
+    fn impacted_reports_incomplete_on_unmatched_max_depth_and_node_cap() {
+        // 1. Unmatched target and max_depth cap on a 3-hop chain.
+        let chain_resolution = devmap_resolve::ResolutionResult {
+            edges: vec![
+                call_edge("a.rs::hop1", "core/hub.rs::hub", 1.0),
+                call_edge("b.rs::hop2", "a.rs::hop1", 1.0),
+                call_edge("c.rs::hop3", "b.rs::hop2", 1.0),
+            ],
+            receiver_types: std::collections::BTreeMap::new(),
+            reexport_chains: std::collections::BTreeMap::new(),
+            unresolved: Vec::new(),
+        };
+        let chain_analysis = devmap_analyze::analyze(&[], &chain_resolution);
+        let chain_store = devmap_store::Store::open_in_memory().unwrap();
+        chain_store
+            .save_generation(&[], &chain_resolution, &chain_analysis)
+            .unwrap();
+        let chain_graph = super::StoreGraph::new(&chain_store, std::path::Path::new(".")).unwrap();
+
+        let (_, unmatched_status) = dc_regress::CodeGraph::impacted(
+            &chain_graph,
+            &[
+                "core/hub.rs::hub".to_string(),
+                "core/hub.rs::missing_symbol".to_string(),
+            ],
+            3,
+        );
+        assert!(
+            matches!(
+                unmatched_status,
+                dc_regress::WalkCompleteness::Incomplete { .. }
+            ),
+            "unmatched target must report Incomplete: {unmatched_status:?}"
+        );
+
+        let (depth_limited, depth_status) =
+            dc_regress::CodeGraph::impacted(&chain_graph, &["core/hub.rs::hub".to_string()], 1);
+        assert_eq!(depth_limited.len(), 1);
+        assert!(
+            matches!(
+                depth_status,
+                dc_regress::WalkCompleteness::Incomplete { ref reason }
+                    if reason.as_deref().is_some_and(|r| r.contains("depth 1"))
+            ),
+            "depth-capped walk must report Incomplete with depth reason: {depth_status:?}"
+        );
+
+        // 2. TRAVERSAL_MAX_NODES (5,000) cap.
+        let mut wide_edges = Vec::with_capacity(5_005);
+        for i in 0..5_005 {
+            wide_edges.push(call_edge(
+                &format!("wide/f_{i:04}.rs::caller_{i:04}"),
+                "core/hub.rs::hub",
+                1.0,
+            ));
+        }
+        let wide_resolution = devmap_resolve::ResolutionResult {
+            edges: wide_edges,
+            receiver_types: std::collections::BTreeMap::new(),
+            reexport_chains: std::collections::BTreeMap::new(),
+            unresolved: Vec::new(),
+        };
+        let wide_analysis = devmap_analyze::analyze(&[], &wide_resolution);
+        let wide_store = devmap_store::Store::open_in_memory().unwrap();
+        wide_store
+            .save_generation(&[], &wide_resolution, &wide_analysis)
+            .unwrap();
+        let wide_graph = super::StoreGraph::new(&wide_store, std::path::Path::new(".")).unwrap();
+
+        let (capped_impacted, capped_status) =
+            dc_regress::CodeGraph::impacted(&wide_graph, &["core/hub.rs::hub".to_string()], 2);
+        assert!(
+            capped_impacted.len() >= 4_999,
+            "walk should reach up to TRAVERSAL_MAX_NODES - 1 callers, got {}",
+            capped_impacted.len()
+        );
+        assert!(
+            matches!(
+                capped_status,
+                dc_regress::WalkCompleteness::Incomplete { ref reason }
+                    if reason.as_deref().is_some_and(|r| r.contains("5000 nodes"))
+            ),
+            "node-capped walk must report Incomplete with 5000-node reason: {capped_status:?}"
+        );
     }
 
     mod stacked_tests {
@@ -1587,36 +1764,21 @@ mod tests {
             // `walk_incomplete` into `WalkCompleteness`. At depth 3 the walk
             // runs out of graph, so a depth-cap reason here would be a defect.
             //
-            // What remains is the namesake cap: more than
-            // `MAX_NEIGHBOR_TARGETS` seeds is necessarily more than
-            // `MAX_NAMESAKE_NAMES` names, and devmap-query reports the names it
-            // did not look up rather than letting a capped ledger check read
-            // as a clean one. That reason is expected; any other (unmatched
-            // target, truncation, omitted band members, depth cap, a failed
-            // query) would mean the multi-seed walk lost something.
-            // `affected_tests` reads no namesake ledger, so it must be fully
-            // complete.
+            // With `MAX_NAMESAKE_NAMES` (512) covering all
+            // `MAX_NEIGHBOR_TARGETS + 4` seeds (68 <= 512), both `impacted`
+            // and `affected_tests` must come back fully complete; any
+            // incompleteness reason (unmatched target, truncation, omitted
+            // band members, depth cap, namesake cap, or a failed query) would
+            // mean the multi-seed walk lost something.
             let depth = 3;
-            let only_namesake_cap = |completeness: &dc_regress::WalkCompleteness, what: &str| {
-                let reason = completeness.reason().unwrap_or_else(|| {
-                    panic!("{what}: expected the namesake-cap reason, got {completeness:?}")
-                });
-                assert!(
-                    reason.contains("unresolved_namesakes.names_not_checked"),
-                    "{what}: expected the namesake-cap reason: {reason}"
-                );
-                for clause in reason.split(';').map(str::trim).filter(|c| !c.is_empty()) {
-                    assert!(
-                        clause.starts_with("the unresolved ledger was checked for")
-                            || clause.contains("unresolved_namesakes.names_not_checked"),
-                        "{what}: unexpected incompleteness clause {clause:?} in {reason}"
-                    );
-                }
-            };
 
             let graph = StoreGraph::new(&store, &root).unwrap();
             let (impacted, impact_completeness) = graph.impacted(&seeds, depth);
-            only_namesake_cap(&impact_completeness, "multi-seed impacted");
+            assert!(
+                !impact_completeness.is_incomplete(),
+                "multi-seed impacted with {seed_count} seeds (<= MAX_NAMESAKE_NAMES={}) must be complete: {impact_completeness:?}",
+                devmap_query::MAX_NAMESAKE_NAMES
+            );
             for i in 0..seed_count {
                 let expected = format!("src/callers.rs::caller_{i}");
                 assert!(
@@ -1819,6 +1981,164 @@ mod tests {
             drop(graph);
             drop(stacked);
             let _ = remove_readonly_tree(&root);
+        }
+
+        #[test]
+        fn collect_honesty_caveats_classifies_every_variant_strictly_by_type() {
+            use super::super::{collect_honesty_caveats, finalize_walk_completeness};
+            use dc_regress::{WalkCaveat, WalkReasonCollector};
+            use devmap_query::{HonestyCategory, HonestyCaveat, HonestySummary};
+            use std::collections::BTreeSet;
+
+            let classify = |summary: &HonestySummary| {
+                let mut hard = WalkReasonCollector::default();
+                let mut caveat_collector = WalkReasonCollector::default();
+                let mut caveats: Vec<WalkCaveat> = Vec::new();
+                let mut seen = BTreeSet::new();
+                collect_honesty_caveats(
+                    summary,
+                    &mut hard,
+                    &mut caveat_collector,
+                    &mut caveats,
+                    &mut seen,
+                );
+                finalize_walk_completeness(hard, caveat_collector, caveats)
+            };
+
+            // DepthStop remains fail-closed (Incomplete).
+            let mut depth_only = HonestySummary::default();
+            depth_only.push(HonestyCaveat::DepthStop {
+                depth: 3,
+                message: "stopped at depth 3 (max_depth)".to_string(),
+            });
+            assert!(classify(&depth_only).is_incomplete());
+
+            // Non-warning operational Note stays complete.
+            let mut note_only = HonestySummary::default();
+            note_only.push(HonestyCaveat::note(
+                HonestyCategory::SearchScope,
+                "lexical.bin not built",
+            ));
+            assert!(classify(&note_only).is_complete());
+            assert!(classify(&note_only).caveats().is_empty());
+
+            // WalkCap is always blocking.
+            let mut walk_cap = HonestySummary::default();
+            walk_cap.push(HonestyCaveat::WalkCap {
+                category: HonestyCategory::NodeLimit,
+                count: Some(5_000),
+                message: "node cap hit".to_string(),
+            });
+            assert!(classify(&walk_cap).is_incomplete());
+
+            // CallBlind is always blocking.
+            let mut call_blind = HonestySummary::default();
+            call_blind.push(HonestyCaveat::CallBlind {
+                count: Some(1),
+                unchecked: 0,
+                message: "call-blind start".to_string(),
+            });
+            assert!(classify(&call_blind).is_incomplete());
+
+            // ParseFailure and CoverageGap are always blocking.
+            let mut parse_failure = HonestySummary::default();
+            parse_failure.push_coverage_gap(
+                HonestyCategory::ParseFailure,
+                Some(1),
+                "1 file failed to parse",
+            );
+            assert!(classify(&parse_failure).is_incomplete());
+
+            let mut coverage_gap = HonestySummary::default();
+            coverage_gap.push_coverage_gap(
+                HonestyCategory::CoverageGap,
+                None,
+                "analysis was partial",
+            );
+            assert!(classify(&coverage_gap).is_incomplete());
+
+            // Incidental UnresolvedAttribution records a non-fatal WalkCaveat while staying complete.
+            let mut unresolved_attr = HonestySummary::default();
+            unresolved_attr.push_coverage_gap(
+                HonestyCategory::UnresolvedAttribution,
+                Some(4),
+                "4 unresolved call site(s) name foo and are not edges; they are listed in `unresolved_namesakes`",
+            );
+            let result = classify(&unresolved_attr);
+            assert!(result.is_complete());
+            assert!(result
+                .caveats()
+                .iter()
+                .any(|c| c.kind == "unresolved_namesakes"));
+
+            // Material attribution gaps (e.g. failed ledger read or unchecked radius keys)
+            // remain blocking even under UnresolvedAttribution.
+            let mut failed_ledger = HonestySummary::default();
+            failed_ledger.push_coverage_gap(
+                HonestyCategory::UnresolvedAttribution,
+                None,
+                "the unresolved ledger could not be read at generation 7",
+            );
+            assert!(classify(&failed_ledger).is_incomplete());
+
+            let mut unchecked_keys = HonestySummary::default();
+            unchecked_keys.push_coverage_gap(
+                HonestyCategory::UnresolvedAttribution,
+                None,
+                "only 50 of 100 reached key(s) were checked against the unresolved ledger",
+            );
+            assert!(classify(&unchecked_keys).is_incomplete());
+        }
+
+        #[test]
+        fn impacted_returns_100_caller_band_complete() {
+            let root = temp_dir("impacted-100-callers-pagination");
+            fs::create_dir_all(root.join("src")).unwrap();
+
+            fs::write(
+                root.join("src/lib.rs"),
+                "pub fn hub(x: i32) -> i32 {\n    x + 1\n}\n",
+            )
+            .unwrap();
+
+            let mut callers_src = String::from("use crate::lib::hub;\n\n");
+            for i in 0..100 {
+                callers_src.push_str(&format!(
+                    "pub fn caller_{i:03}(x: i32) -> i32 {{\n    hub(x + {i})\n}}\n"
+                ));
+            }
+            fs::write(root.join("src/callers.rs"), &callers_src).unwrap();
+
+            git(&root, &["init"]);
+            git(&root, &["config", "user.email", "test@example.com"]);
+            git(&root, &["config", "user.name", "Test"]);
+            git(&root, &["add", "."]);
+            git(&root, &["commit", "-m", "init"]);
+
+            let store = index_repo(&root, &["src/lib.rs", "src/callers.rs"]);
+            let graph = StoreGraph::new(&store, &root).unwrap();
+            let seeds = vec!["src/lib.rs::hub".to_string()];
+
+            // Every one of the 100 callers in one band comes back, and the walk is Complete.
+            let (impacted, completeness) = graph.impacted(&seeds, 3);
+            assert!(
+                !completeness.is_incomplete(),
+                "expected WalkCompleteness::Complete for 100-caller band, got {completeness:?}"
+            );
+            let names: std::collections::BTreeSet<String> = impacted
+                .iter()
+                .map(|entry| entry.qualified_name.clone())
+                .collect();
+            for i in 0..100 {
+                let expected = format!("src/callers.rs::caller_{i:03}");
+                assert!(
+                    names.contains(&expected),
+                    "missing {expected} from impacted set (len={})",
+                    names.len()
+                );
+            }
+
+            let _ = fs::remove_dir_all(&root);
         }
 
         #[test]

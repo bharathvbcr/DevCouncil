@@ -21,6 +21,49 @@ func TestPRGateRejectsInvalidMinCoverageRatio(t *testing.T) {
 	}
 }
 
+func TestParseEnforceCoverageTriState(t *testing.T) {
+	cases := []struct {
+		name         string
+		raw          string
+		mode         string
+		coveragePath string
+		want         bool
+		wantErr      bool
+	}{
+		{name: "auto enforce with coverage", raw: "auto", mode: "enforce", coveragePath: "coverage.out", want: true},
+		{name: "auto enforce without coverage", raw: "auto", mode: "enforce", coveragePath: "", want: false},
+		{name: "auto enforce whitespace coverage", raw: "auto", mode: "enforce", coveragePath: "   ", want: false},
+		{name: "auto advisory with coverage", raw: "auto", mode: "advisory", coveragePath: "coverage.out", want: false},
+		{name: "auto off with coverage", raw: "auto", mode: "off", coveragePath: "coverage.out", want: false},
+		{name: "true enforce without coverage", raw: "true", mode: "enforce", coveragePath: "", want: true},
+		{name: "true advisory without coverage", raw: "true", mode: "advisory", coveragePath: "", want: true},
+		{name: "false enforce with coverage", raw: "false", mode: "enforce", coveragePath: "coverage.out", want: false},
+		{name: "false advisory with coverage", raw: "false", mode: "advisory", coveragePath: "coverage.out", want: false},
+		{name: "invalid empty", raw: "", mode: "enforce", coveragePath: "coverage.out", wantErr: true},
+		{name: "invalid yes", raw: "yes", mode: "enforce", coveragePath: "coverage.out", wantErr: true},
+		{name: "invalid uppercase AUTO", raw: "AUTO", mode: "enforce", coveragePath: "coverage.out", wantErr: true},
+		{name: "invalid numeric 1", raw: "1", mode: "enforce", coveragePath: "coverage.out", wantErr: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := parseEnforceCoverage(tc.raw, tc.mode, tc.coveragePath)
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected error for raw=%q, got %v", tc.raw, got)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected error for raw=%q: %v", tc.raw, err)
+			}
+			if got != tc.want {
+				t.Fatalf("parseEnforceCoverage(%q, %q, %q) = %v, want %v", tc.raw, tc.mode, tc.coveragePath, got, tc.want)
+			}
+		})
+	}
+}
+
 func TestPRGateActionRejectsInvalidEnforcementFlags(t *testing.T) {
 	validBase := strings.Repeat("1", 40)
 	validHead := strings.Repeat("2", 40)
@@ -44,10 +87,15 @@ func TestPRGateActionRejectsInvalidEnforcementFlags(t *testing.T) {
 		{name: "enforce-coverage yes", args: baseArgs("--enforce-coverage", "yes"), want: "enforce-coverage"},
 		{name: "enforce-coverage 1", args: baseArgs("--enforce-coverage", "1"), want: "enforce-coverage"},
 		{name: "enforce-coverage TRUE", args: baseArgs("--enforce-coverage", "TRUE"), want: "enforce-coverage"},
+		{name: "enforce-coverage True", args: baseArgs("--enforce-coverage", "True"), want: "enforce-coverage"},
+		{name: "enforce-coverage AUTO", args: baseArgs("--enforce-coverage", "AUTO"), want: "enforce-coverage"},
 		{name: "enforce-coverage empty", args: baseArgs("--enforce-coverage", ""), want: "enforce-coverage"},
+		{name: "advisory enforce-coverage bogus", args: []string{"--mode", "advisory", "--repo", repoDir, "--base", validBase, "--head", validHead, "--enforce-coverage", "bogus"}, want: "enforce-coverage"},
 		{name: "strict-unattributed yes", args: baseArgs("--strict-unattributed", "yes"), want: "strict-unattributed"},
 		{name: "strict-unattributed 0", args: baseArgs("--strict-unattributed", "0"), want: "strict-unattributed"},
+		{name: "strict-unattributed 1", args: baseArgs("--strict-unattributed", "1"), want: "strict-unattributed"},
 		{name: "strict-unattributed FALSE", args: baseArgs("--strict-unattributed", "FALSE"), want: "strict-unattributed"},
+		{name: "strict-unattributed TRUE", args: baseArgs("--strict-unattributed", "TRUE"), want: "strict-unattributed"},
 		{name: "strict-unattributed empty", args: baseArgs("--strict-unattributed", ""), want: "strict-unattributed"},
 		{name: "min-coverage-ratio negative", args: baseArgs("--min-coverage-ratio", "-0.1"), want: "min-coverage-ratio"},
 		{name: "min-coverage-ratio above 1", args: baseArgs("--min-coverage-ratio", "1.5"), want: "min-coverage-ratio"},
