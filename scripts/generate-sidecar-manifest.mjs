@@ -39,6 +39,18 @@ export const DEVMAP_TARGETS = Object.freeze([
 ]);
 
 /**
+ * Full standalone DevCouncil suite bundles (`devcouncil`, `devmap`, `dcstore`,
+ * `dcverify`, `dcgrep`, `dcredact`) built by `build-standalone-bundles`.
+ */
+export const STANDALONE_BUNDLE_TARGETS = Object.freeze([
+  { target: "aarch64-apple-darwin", suffix: "darwin_arm64", format: "tar.gz" },
+  { target: "x86_64-apple-darwin", suffix: "darwin_amd64", format: "tar.gz" },
+  { target: "x86_64-unknown-linux-gnu", suffix: "linux_amd64", format: "tar.gz" },
+  { target: "aarch64-unknown-linux-gnu", suffix: "linux_arm64", format: "tar.gz" },
+  { target: "x86_64-pc-windows-msvc", suffix: "windows_amd64", format: "zip" },
+]);
+
+/**
  * Parse an Ed25519 private key from PKCS8 PEM, base64 32-byte seed, or 64-hex seed.
  * @param {string} raw
  * @returns {crypto.KeyObject}
@@ -150,6 +162,22 @@ export function buildSignedDevmapManifest(opts) {
       format,
     };
   });
+
+  for (const { target, suffix, format } of STANDALONE_BUNDLE_TARGETS) {
+    const assetName = `devcouncil_${tag}_${suffix}.${format}`;
+    const filePath = path.join(artifactsDir, assetName);
+    if (!existsSync(filePath)) {
+      throw new Error(`missing required devcouncil standalone bundle artifact: ${filePath}`);
+    }
+    const sha256 = crypto.createHash("sha256").update(readFileSync(filePath)).digest("hex");
+    assets.push({
+      target,
+      asset_name: assetName,
+      asset_url: `${baseUrl}/releases/download/${tag}/${assetName}`,
+      sha256,
+      format,
+    });
+  }
 
   const manifest = {
     schema_version: 1,

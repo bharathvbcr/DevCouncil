@@ -56,21 +56,27 @@ var RequiredInstallers = []string{
 }
 
 // StandaloneTargets is every os_arch pair built by build-standalone-bundles in
-// release.yml. Each target ships a tarball and a matching .sha256 file.
+// release.yml. Each target ships an archive (.tar.gz on Unix, .zip on Windows)
+// and a matching .sha256 file.
 var StandaloneTargets = []string{
 	"linux_amd64",
 	"linux_arm64",
 	"darwin_arm64",
 	"darwin_amd64",
+	"windows_amd64",
 }
 
-// RequiredStandaloneBundles returns every standalone tarball and .sha256 file
+// RequiredStandaloneBundles returns every standalone archive and .sha256 file
 // a release for tag must carry.
 func RequiredStandaloneBundles(tag string) []string {
 	assets := make([]string, 0, len(StandaloneTargets)*2)
 	for _, target := range StandaloneTargets {
-		tarball := fmt.Sprintf("devcouncil_%s_%s.tar.gz", tag, target)
-		assets = append(assets, tarball, tarball+".sha256")
+		ext := "tar.gz"
+		if strings.HasPrefix(target, "windows_") {
+			ext = "zip"
+		}
+		archive := fmt.Sprintf("devcouncil_%s_%s.%s", tag, target, ext)
+		assets = append(assets, archive, archive+".sha256")
 	}
 	return assets
 }

@@ -542,9 +542,10 @@ jobs:
           path: |
             ${{ steps.cargo-dist.outputs.paths }}
             ${{ env.BUILD_MANIFEST_NAME }}
-  # Build standalone macOS + Linux bundles (`devcouncil_${TAG}_${OS}_${ARCH}.tar.gz`
-  # + `.sha256`) containing `devmap`, `dcverify`, `dcredact`, and `devcouncil`
-  # for action.yml and standalone consumers. Never restores Actions caches.
+  # Build standalone macOS + Linux + Windows bundles (`devcouncil_${TAG}_${OS}_${ARCH}.tar.gz`
+  # / `.zip` + `.sha256`) containing `devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact`,
+  # and `devcouncil` for action.yml, Waylode suite meta-installer, and standalone consumers.
+  # Never restores Actions caches.
   build-standalone-bundles:
     name: build-standalone-bundles (${{ matrix.os }}/${{ matrix.arch }})
     permissions:
@@ -569,6 +570,9 @@ jobs:
           - runner: macos-15-intel
             os: darwin
             arch: amd64
+          - runner: windows-latest
+            os: windows
+            arch: amd64
     runs-on: ${{ matrix.runner }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -581,10 +585,11 @@ jobs:
           cache: false
       - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-gusset
-      - name: Build release devmap, dcverify, dcredact, and dc-parity
+        if: matrix.os != 'windows'
+      - name: Build release devmap, dcstore, dcverify, dcgrep, dcredact, and dc-parity
         working-directory: rust
-        run: cargo build --locked --release -p devmap-cli --bin devmap -p dc-verify --bin dcverify -p dc-redact-cli --bin dcredact -p dc-parity --bin dc-parity
-      - name: Build devcouncil and package verified standalone tarball + sha256
+        run: cargo build --locked --release -p devmap-cli --bin devmap -p dc-store --bin dcstore -p dc-verify --bin dcverify -p dc-grep --bin dcgrep -p dc-redact-cli --bin dcredact -p dc-parity --bin dc-parity
+      - name: Build devcouncil and package verified standalone bundle + sha256
         shell: bash
         env:
           RELEASE_TAG: ${{ needs.plan.outputs.tag }}
@@ -599,6 +604,10 @@ jobs:
               exit 1
               ;;
           esac
+          EXE=""
+          if [[ "$BUNDLE_OS" == "windows" ]]; then
+            EXE=".exe"
+          fi
           EXPECTED_SCHEMA="$(jq -er '.devmap_store.current_schema_version' protocols/schema-versions/v1.json)"
           case "$EXPECTED_SCHEMA" in
             ''|*[!0-9]*)
@@ -606,7 +615,7 @@ jobs:
               exit 1
               ;;
           esac
-          DEVMAP_VER="$(./rust/target/release/devmap --version)"
+          DEVMAP_VER="$("./rust/target/release/devmap${EXE}" --version)"
           printf 'Built %s\n' "$DEVMAP_VER"
           case "$DEVMAP_VER" in
             *"store schema ${EXPECTED_SCHEMA}"*) ;;
@@ -621,14 +630,25 @@ jobs:
           rm -rf "$OUT_DIR" "$STAGE_DIR"
           mkdir -p "$OUT_DIR" "$STAGE_DIR"
 
-          (cd backend/go_orchestrator && go build -o "${STAGE_DIR}/devcouncil" ./cmd/devcouncil)
-          cp rust/target/release/devmap "${STAGE_DIR}/devmap"
-          cp rust/target/release/dcverify "${STAGE_DIR}/dcverify"
-          cp rust/target/release/dcredact "${STAGE_DIR}/dcredact"
-          chmod +x "${STAGE_DIR}/devcouncil" "${STAGE_DIR}/devmap" "${STAGE_DIR}/dcverify" "${STAGE_DIR}/dcredact"
+          if [[ "$BUNDLE_OS" == "windows" ]]; then
+            (cd backend/go_orchestrator && CGO_ENABLED=0 go build -o "${STAGE_DIR}/devcouncil.exe" ./cmd/devcouncil)
+          else
+            (cd backend/go_orchestrator && go build -o "${STAGE_DIR}/devcouncil" ./cmd/devcouncil)
+          fi
+          for bin in devmap dcstore dcverify dcgrep dcredact; do
+            cp "rust/target/release/${bin}${EXE}" "${STAGE_DIR}/${bin}${EXE}"
+          done
+          if [[ "$BUNDLE_OS" != "windows" ]]; then
+            chmod +x "${STAGE_DIR}/devcouncil" "${STAGE_DIR}/devmap" "${STAGE_DIR}/dcstore" "${STAGE_DIR}/dcverify" "${STAGE_DIR}/dcgrep" "${STAGE_DIR}/dcredact"
+          fi
 
-          ASSET="devcouncil_${RELEASE_TAG}_${BUNDLE_OS}_${BUNDLE_ARCH}.tar.gz"
-          tar -czf "${OUT_DIR}/${ASSET}" -C "${STAGE_DIR}" devcouncil devmap dcverify dcredact
+          if [[ "$BUNDLE_OS" == "windows" ]]; then
+            ASSET="devcouncil_${RELEASE_TAG}_${BUNDLE_OS}_${BUNDLE_ARCH}.zip"
+            powershell -NoProfile -Command "Compress-Archive -Path '${STAGE_DIR}\*' -DestinationPath '${OUT_DIR}\${ASSET}' -Force"
+          else
+            ASSET="devcouncil_${RELEASE_TAG}_${BUNDLE_OS}_${BUNDLE_ARCH}.tar.gz"
+            tar -czf "${OUT_DIR}/${ASSET}" -C "${STAGE_DIR}" devcouncil devmap dcstore dcverify dcgrep dcredact
+          fi
           (
             cd "$OUT_DIR"
             if command -v sha256sum >/dev/null 2>&1; then
@@ -648,10 +668,10 @@ jobs:
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: verify-tool-dc-parity-${{ matrix.os }}-${{ matrix.arch }}
-          path: rust/target/release/dc-parity
+          path: rust/target/release/dc-parity*
 
   # Download, checksum-verify, unpack into a clean directory, smoke-test all
-  # four binaries, and run dc-parity on each target OS before publishing.
+  # six binaries, and run dc-parity on each target OS before publishing.
   verify-standalone-bundles:
     name: verify-standalone-bundles (${{ matrix.os }}/${{ matrix.arch }})
     permissions:
@@ -675,6 +695,9 @@ jobs:
             arch: arm64
           - runner: macos-15-intel
             os: darwin
+            arch: amd64
+          - runner: windows-latest
+            os: windows
             arch: amd64
     runs-on: ${{ matrix.runner }}
     steps:
@@ -705,6 +728,13 @@ jobs:
               exit 1
               ;;
           esac
+          EXE=""
+          if [[ "$BUNDLE_OS" == "windows" ]]; then
+            EXE=".exe"
+            ASSET="devcouncil_${RELEASE_TAG}_${BUNDLE_OS}_${BUNDLE_ARCH}.zip"
+          else
+            ASSET="devcouncil_${RELEASE_TAG}_${BUNDLE_OS}_${BUNDLE_ARCH}.tar.gz"
+          fi
           EXPECTED_SCHEMA="$(jq -er '.devmap_store.current_schema_version' protocols/schema-versions/v1.json)"
           case "$EXPECTED_SCHEMA" in
             ''|*[!0-9]*)
@@ -714,7 +744,6 @@ jobs:
           esac
 
           BUNDLE_DIR="${RUNNER_TEMP}/standalone-verify"
-          ASSET="devcouncil_${RELEASE_TAG}_${BUNDLE_OS}_${BUNDLE_ARCH}.tar.gz"
           (
             cd "$BUNDLE_DIR"
             if command -v sha256sum >/dev/null 2>&1; then
@@ -725,16 +754,20 @@ jobs:
           )
 
           UNPACK_DIR="$(mktemp -d "${RUNNER_TEMP}/standalone-unpack.XXXXXX")"
-          tar -xzf "${BUNDLE_DIR}/${ASSET}" -C "$UNPACK_DIR"
+          if [[ "$BUNDLE_OS" == "windows" ]]; then
+            powershell -NoProfile -Command "Expand-Archive -Path '${BUNDLE_DIR}\${ASSET}' -DestinationPath '${UNPACK_DIR}' -Force"
+          else
+            tar -xzf "${BUNDLE_DIR}/${ASSET}" -C "$UNPACK_DIR"
+          fi
 
-          for bin in devmap dcverify dcredact devcouncil; do
-            if [ ! -x "${UNPACK_DIR}/${bin}" ]; then
-              printf 'ERROR: unpacked archive is missing executable %s\n' "$bin" >&2
+          for bin in devmap dcstore dcverify dcgrep dcredact devcouncil; do
+            if [ ! -f "${UNPACK_DIR}/${bin}${EXE}" ] || ([ "$BUNDLE_OS" != "windows" ] && [ ! -x "${UNPACK_DIR}/${bin}${EXE}" ]); then
+              printf 'ERROR: unpacked archive is missing executable %s%s\n' "$bin" "$EXE" >&2
               exit 1
             fi
           done
 
-          DEVMAP_VER="$("${UNPACK_DIR}/devmap" --version)"
+          DEVMAP_VER="$("${UNPACK_DIR}/devmap${EXE}" --version)"
           printf 'Unpacked devmap: %s\n' "$DEVMAP_VER"
           case "$DEVMAP_VER" in
             *"store schema ${EXPECTED_SCHEMA}"*) ;;
@@ -744,16 +777,21 @@ jobs:
               ;;
           esac
 
-          printf 'Unpacked dcverify: %s\n' "$("${UNPACK_DIR}/dcverify" --version)"
-          printf 'Unpacked dcredact: %s\n' "$("${UNPACK_DIR}/dcredact" --version)"
-          printf 'Unpacked devcouncil: %s\n' "$("${UNPACK_DIR}/devcouncil" --version)"
+          printf 'Unpacked dcstore: %s\n' "$("${UNPACK_DIR}/dcstore${EXE}" --version)"
+          printf 'Unpacked dcverify: %s\n' "$("${UNPACK_DIR}/dcverify${EXE}" --version)"
+          "${UNPACK_DIR}/dcgrep${EXE}" --help >/dev/null
+          printf 'Unpacked dcgrep: --help ok\n'
+          printf 'Unpacked dcredact: %s\n' "$("${UNPACK_DIR}/dcredact${EXE}" --version)"
+          printf 'Unpacked devcouncil: %s\n' "$("${UNPACK_DIR}/devcouncil${EXE}" --version)"
 
-          DC_PARITY="${RUNNER_TEMP}/verify-tools/dc-parity"
-          chmod +x "$DC_PARITY"
+          DC_PARITY="${RUNNER_TEMP}/verify-tools/dc-parity${EXE}"
+          if [[ "$BUNDLE_OS" != "windows" ]]; then
+            chmod +x "$DC_PARITY"
+          fi
           "$DC_PARITY" \
             --devcouncil "$PWD" \
-            --devmap-bin "${UNPACK_DIR}/devmap" \
-            --dcverify-bin "${UNPACK_DIR}/dcverify"
+            --devmap-bin "${UNPACK_DIR}/devmap${EXE}" \
+            --dcverify-bin "${UNPACK_DIR}/dcverify${EXE}"
 
   # Determines if we should publish/announce
   host:

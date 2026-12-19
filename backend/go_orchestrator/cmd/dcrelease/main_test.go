@@ -453,9 +453,14 @@ func TestTagWithArtifactsRequiresStandaloneBundlesAndChecksums(t *testing.T) {
 		t.Fatalf("expected missing standalone bundles failure, got exit %d, stderr %q", code, stderr)
 	}
 
-	// Planting all 4 tarballs and all 4 .sha256 files must pass.
-	for _, target := range []string{"linux_amd64", "linux_arm64", "darwin_arm64", "darwin_amd64"} {
-		base := "devcouncil_" + tag + "_" + target + ".tar.gz"
+	// Planting all 5 standalone bundles (4 Unix tarballs + Windows zip) and their .sha256 files must pass.
+	for _, base := range []string{
+		"devcouncil_" + tag + "_linux_amd64.tar.gz",
+		"devcouncil_" + tag + "_linux_arm64.tar.gz",
+		"devcouncil_" + tag + "_darwin_arm64.tar.gz",
+		"devcouncil_" + tag + "_darwin_amd64.tar.gz",
+		"devcouncil_" + tag + "_windows_amd64.zip",
+	} {
 		for _, name := range []string{base, base + ".sha256"} {
 			if err := os.WriteFile(filepath.Join(art, name), []byte("x"), 0o644); err != nil {
 				t.Fatal(err)
