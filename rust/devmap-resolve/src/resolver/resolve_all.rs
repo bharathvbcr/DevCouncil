@@ -204,7 +204,10 @@ use super::*;
 /// Python `Extraction::dynamic_dispatch` (`getattr`) facts from extraction v144
 /// into `Resolution::Dispatch` edges (or explicit `dynamic_dispatch:` unresolved
 /// rows), so stored Swift and Python edges and unresolved rows are stale.
-/// 36: Rust numeric tuple-struct field projections (`self.0`, `x.1`, against
+/// 36: JS/TS value-position string-literal receivers (`"..."`, `'...'`,
+/// `` `...` ``) classify as `UnresolvedClass::Builtin` strictly by receiver
+/// literal syntax, so stored JS/TS unresolved classes are stale.
+/// 37: Rust numeric tuple-struct field projections (`self.0`, `x.1`, against
 /// extraction v145), crate-scoped split-file `impl` lookup in `type_elsewhere`
 /// (parent module then same-crate before corpus-wide uniqueness, abstaining on
 /// intra-crate ambiguity), `UnresolvedClass::Builtin` classification for Rust
@@ -212,7 +215,7 @@ use super::*;
 /// exclusion for derived `Clone::clone`/`clone_from` and external crate types
 /// inherited via `use super::*` or Cargo external roots; stored Rust edges and
 /// unresolved classes are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "36";
+pub const RESOLUTION_REUSE_EPOCH: &str = "37";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

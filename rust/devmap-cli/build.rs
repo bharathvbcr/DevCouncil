@@ -40,6 +40,49 @@ fn main() {
     println!("cargo:rustc-env=DEVMAP_GIT_DIRTY={}", dirty_env(dirty));
     println!("cargo:rustc-env=DEVMAP_BUILD_TIME={build_time}");
     println!("cargo:rustc-env=DEVMAP_BUILD_ID={build_id}");
+
+    emit_contract_metadata(&repo);
+}
+
+fn emit_contract_metadata(repo: &Path) {
+    let manifest_path = repo.join("packages/shared-contracts/manifest.json");
+    println!("cargo:rerun-if-changed={}", manifest_path.display());
+    let raw = std::fs::read_to_string(&manifest_path).unwrap_or_else(|err| {
+        panic!(
+            "cannot read shared contracts manifest at {}: {err}",
+            manifest_path.display()
+        )
+    });
+    let version = extract_json_string(&raw, "version").unwrap_or_else(|| {
+        panic!(
+            "shared contracts manifest {} missing non-empty \"version\"",
+            manifest_path.display()
+        )
+    });
+    let digest = extract_json_string(&raw, "digest").unwrap_or_else(|| {
+        panic!(
+            "shared contracts manifest {} missing non-empty \"digest\"",
+            manifest_path.display()
+        )
+    });
+    if digest.len() != 64 || !digest.bytes().all(|b| b.is_ascii_hexdigit()) {
+        panic!(
+            "shared contracts manifest {} has invalid sha256 digest {digest:?}",
+            manifest_path.display()
+        );
+    }
+    println!("cargo:rustc-env=DEVMAP_CONTRACT_PACKAGE_VERSION={version}");
+    println!("cargo:rustc-env=DEVMAP_CONTRACT_MANIFEST_DIGEST={digest}");
+}
+
+fn extract_json_string<'a>(raw: &'a str, key: &str) -> Option<&'a str> {
+    let needle = format!("\"{key}\"");
+    let (_, after_key) = raw.split_once(&needle)?;
+    let (_, after_colon) = after_key.split_once(':')?;
+    let trimmed = after_colon.trim_start();
+    let rest = trimmed.strip_prefix('"')?;
+    let (value, _) = rest.split_once('"')?;
+    (!value.trim().is_empty()).then_some(value)
 }
 
 fn unix_utc() -> String {

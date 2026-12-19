@@ -34,7 +34,20 @@ test("committed DevCouncil stack docs match release-train and schema-versions ma
   const manifest = loadStackManifest(REPO_ROOT);
   assert.equal(manifest.schemas.workbench_schema, 19);
   assert.equal(manifest.schemas.min_reader_schema_version, 30);
-  assert.equal(manifest.schemas.host_contract_version, 4);
+  // The release-train summary must follow the schema-versions manifest, which
+  // dc-parity pins to devmap_query::contract::HOST_CONTRACT_VERSION. A
+  // hard-coded number here once let the two files disagree (3 vs 4).
+  const schemaVersions = JSON.parse(
+    fs.readFileSync(path.join(REPO_ROOT, "protocols", "schema-versions", "v1.json"), "utf8"),
+  );
+  assert.equal(
+    manifest.schemas.host_contract_version,
+    schemaVersions.devmap_formats.host_contract_version,
+  );
+  assert.equal(
+    manifest.repos.DevCouncil.required_schemas.host_contract_version,
+    schemaVersions.devmap_formats.host_contract_version,
+  );
   assert.equal(manifest.repos.Manvi.go_mod.has_replace_directives, false);
   assert.equal(manifest.repos.DevCouncil.go_mod.has_replace_directives, true);
 
