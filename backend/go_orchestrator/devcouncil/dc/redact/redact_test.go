@@ -111,6 +111,115 @@ func TestScrubFallbackPatternsAndNoFalsePositives(t *testing.T) {
 	}
 }
 
+func TestScrubFallbackParityNegativeCasesAndSyntaxPreservation(t *testing.T) {
+	// Construct all synthetic test secrets dynamically so the test file carries
+	// no literal credential tokens.
+	googleOAuth := "ya29." + "a0AfH6SMC_" + strings.Repeat("AbCd1234", 4)
+	sendgridKey := "SG." + strings.Repeat("aB12cD34eF56gH78iJ90kL", 1) + "." + strings.Repeat("mN12oP34qR56sT78uV90wX12yZ34aB56cD78eF90gH1", 1)
+	pypiTok := "pypi-" + "AgEIcHlwaS5vcmc" + strings.Repeat("CjAxMjM0NTY3ODk", 5)
+	doTok := "dop_v1_" + strings.Repeat("0123456789abcdef", 4)
+	linearTok := "lin_api_" + strings.Repeat("AbCdEf0123456789", 2) + "abcdefgh"
+	groqKey := "gsk_" + strings.Repeat("AbCdEf0123456789", 3) + "abcd"
+	vaultTok := "hvs." + "CAESIJ" + strings.Repeat("AbCdEf0123456789", 2)
+	azureKey := strings.Repeat("AbCdEf0123456789+/aB", 4) + "abcdef=="
+	dbPass := "S3cr3tDbP4ss99!"
+	assignPass := "SuperSecretPass42!"
+	bearerTok := "opaque_bearer_secret_token_987654"
+	cookieVal := "session_id=s3cr3tCookieVal99; csrftoken=csrf98765"
+	cliPass := "CliSecretPass77!"
+	// Leading-whitespace JSON JWT (base64url of ` {"alg":"HS256"}` starts with IHs, not ey/ew).
+	jwtLeadWs := "IHsiYWxnIjoiSFMyNTYifQ." + "IHsic3ViIjoiMTIzNDU2Nzg5MCJ9." + "SynthSig0123456789ab"
+	// Empty-signature alg:none JWT (`{"alg":"none"}.{"sub":"1234567890"}.`).
+	jwtAlgNone := "eyJhbGciOiJub25lIn0." + "eyJzdWIiOiIxMjM0NTY3ODkwIn0."
+
+	// Control cases (already covered, must keep working).
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+	ghpTok := "ghp_" + strings.Repeat("A1b2C3d4", 4) + "abcd"
+	pemHdr := "-----BEGIN " + "RSA PRIVATE KEY-----"
+
+	cases := []struct {
+		name   string
+		input  string
+		secret string
+		marker string
+	}{
+		// 8 missing vendor token families
+		{"google_oauth_ya29", "token=" + googleOAuth, googleOAuth, "[REDACTED:google-oauth-token]"},
+		{"sendgrid_sg", "key=" + sendgridKey, sendgridKey, "[REDACTED:sendgrid-key]"},
+		{"pypi_token", "token=" + pypiTok, pypiTok, "[REDACTED:pypi-token]"},
+		{"digitalocean_dop_v1", "do=" + doTok, doTok, "[REDACTED:digitalocean-token]"},
+		{"linear_lin_api", "linear=" + linearTok, linearTok, "[REDACTED:linear-token]"},
+		{"groq_gsk", "groq=" + groqKey, groqKey, "[REDACTED:groq-key]"},
+		{"vault_hvs", "vault=" + vaultTok, vaultTok, "[REDACTED:vault-token]"},
+		{"azure_account_key", "DefaultEndpointsProtocol=https;AccountName=demo;AccountKey=" + azureKey + ";EndpointSuffix=core.windows.net", azureKey, "[REDACTED:azure-account-key]"},
+		// 5 contextual secret classes
+		{"password_assignment_unquoted", "db_password=" + assignPass + " host=localhost", assignPass, "[REDACTED:credential]"},
+		{"password_assignment_json", `{"user":"admin","password":"` + assignPass + `"}`, assignPass, "[REDACTED:credential]"},
+		{"postgres_url_password", "postgres://appuser:" + dbPass + "@db.internal:5432/prod?sslmode=require", dbPass, "[REDACTED:url-password]"},
+		{"authorization_bearer_header", "Authorization: Bearer " + bearerTok + "\nAccept: application/json", bearerTok, "[REDACTED:auth-header]"},
+		{"cookie_header", "Cookie: " + cookieVal + "\nHost: example.com", "s3cr3tCookieVal99", "[REDACTED:cookie]"},
+		{"cli_password_flag", "psql --host=db.local --password=" + cliPass + " --dbname=app", cliPass, "[REDACTED:cli-secret]"},
+		// 2 non-standard JWT cases
+		{"jwt_leading_whitespace", "auth=" + jwtLeadWs, jwtLeadWs, "[REDACTED:jwt]"},
+		{"jwt_alg_none_empty_sig", "auth=" + jwtAlgNone, "eyJhbGciOiJub25lIn0", "[REDACTED:jwt]"},
+		// 3 control cases
+		{"control_aws_key", "aws=" + awsKey, awsKey, "[REDACTED:aws-key]"},
+		{"control_github_token", "gh=" + ghpTok, ghpTok, "[REDACTED:github-token]"},
+		{"control_pem_header", "pem=" + pemHdr, pemHdr, "[REDACTED:private-key]"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !ContainsFallbackSecret(tc.input) {
+				t.Fatalf("ContainsFallbackSecret(%q) = false, want true", tc.input)
+			}
+			got, err := ScrubFallback(tc.input)
+			if err != nil {
+				t.Fatalf("ScrubFallback error: %v", err)
+			}
+			if strings.Contains(got, tc.secret) {
+				t.Fatalf("ScrubFallback leaked secret %q in %q", tc.secret, got)
+			}
+			if !strings.Contains(got, tc.marker) {
+				t.Fatalf("ScrubFallback = %q, want marker %q", got, tc.marker)
+			}
+			if ContainsFallbackSecret(got) {
+				t.Fatalf("scrubbed output still triggers ContainsFallbackSecret (non-convergent): %q", got)
+			}
+		})
+	}
+
+	// Verify JSON syntax preservation when contextual secrets appear inside JSON strings.
+	t.Run("json_syntax_preserved", func(t *testing.T) {
+		payload := `{"password":"` + assignPass + `","dsn":"postgres://u:` + dbPass + `@host:5432/db","Authorization":"Bearer ` + bearerTok + `","Cookie":"` + cookieVal + `","cmd":"tool --password=` + cliPass + `","jwt":"` + jwtAlgNone + `"}`
+		got, err := ScrubFallback(payload)
+		if err != nil {
+			t.Fatalf("ScrubFallback JSON error: %v", err)
+		}
+		var doc map[string]string
+		if err := json.Unmarshal([]byte(got), &doc); err != nil {
+			t.Fatalf("scrubbed JSON invalid (%v): %s", err, got)
+		}
+		for _, leaked := range []string{assignPass, dbPass, bearerTok, "s3cr3tCookieVal99", cliPass, "eyJhbGciOiJub25lIn0"} {
+			if strings.Contains(got, leaked) {
+				t.Fatalf("JSON scrubbed output leaked %q: %s", leaked, got)
+			}
+		}
+	})
+
+	// Verify already-redacted dcredact markers and benign placeholders are not altered.
+	t.Run("inert_markers_and_placeholders_unchanged", func(t *testing.T) {
+		inert := "password=<redacted>\nAuthorization: Bearer <redacted>\nCookie: <redacted>\npostgres://u:<redacted>@host/db\npassword=$DB_PASSWORD\npassword=null\npassword=true\n"
+		got, err := ScrubFallback(inert)
+		if err != nil {
+			t.Fatalf("ScrubFallback inert error: %v", err)
+		}
+		if got != inert {
+			t.Fatalf("inert text altered:\ngot:  %q\nwant: %q", got, inert)
+		}
+	})
+}
+
 func TestClientHealthAndRedactSuccess(t *testing.T) {
 	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
 	bin := makeFakeDCRedact(t, `#!/bin/sh

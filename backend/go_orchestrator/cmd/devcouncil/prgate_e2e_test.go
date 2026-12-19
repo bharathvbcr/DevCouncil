@@ -2,6 +2,8 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -11,9 +13,109 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
+
+func TestMain(m *testing.M) {
+	if os.Getenv("GO_WANT_DCREDACT_HELPER") == "1" {
+		os.Exit(runFakeDCRedactHelper())
+	}
+	var cleanupDir string
+	if runtime.GOOS != "windows" {
+		if _, err := exec.LookPath("dcredact"); err != nil {
+			if self, err := os.Executable(); err == nil {
+				if dir, err := os.MkdirTemp("", "devcouncil-fake-dcredact-*"); err == nil {
+					wrapper := filepath.Join(dir, "dcredact")
+					script := fmt.Sprintf("#!/bin/sh\nexport GO_WANT_DCREDACT_HELPER=1\nexec %q -- \"$@\"\n", self)
+					if err := os.WriteFile(wrapper, []byte(script), 0o700); err == nil { // #nosec G306 -- test executable
+						cleanupDir = dir
+						origPath := os.Getenv("PATH")
+						if origPath != "" {
+							_ = os.Setenv("PATH", dir+string(os.PathListSeparator)+origPath)
+						} else {
+							_ = os.Setenv("PATH", dir)
+						}
+					} else {
+						_ = os.RemoveAll(dir)
+					}
+				}
+			}
+		}
+	}
+	code := m.Run()
+	if cleanupDir != "" {
+		_ = os.RemoveAll(cleanupDir)
+	}
+	os.Exit(code)
+}
+
+func runFakeDCRedactHelper() int {
+	subcmd := ""
+	for i := 1; i < len(os.Args); i++ {
+		if os.Args[i] == "--" {
+			if i+1 < len(os.Args) {
+				subcmd = os.Args[i+1]
+			}
+			break
+		}
+	}
+	schemaVersion := redact.SchemaVersion
+	switch subcmd {
+	case "health":
+		reply := redact.HealthReply{
+			OK:            true,
+			ID:            redact.ComponentID,
+			Component:     redact.Identity,
+			Version:       "0.0.0-test",
+			SchemaVersion: &schemaVersion,
+		}
+		reply.Limits.MaxRequestBytes = 8 * 1024 * 1024
+		reply.Limits.MaxTextBytes = redact.MaxTextBytes
+		if err := json.NewEncoder(os.Stdout).Encode(reply); err != nil {
+			return 1
+		}
+		return 0
+	case "redact":
+		raw, err := io.ReadAll(os.Stdin)
+		if err != nil {
+			return 1
+		}
+		var req struct {
+			Text string `json:"text"`
+		}
+		if err := json.Unmarshal(raw, &req); err != nil {
+			return 1
+		}
+		scrubbed, err := redact.ScrubFallback(req.Text)
+		if err != nil {
+			_ = json.NewEncoder(os.Stdout).Encode(redact.Result{
+				OK:           false,
+				Error:        err.Error(),
+				RedactionRan: false,
+			})
+			return 2
+		}
+		reply := redact.Result{
+			OK:            true,
+			ID:            redact.ComponentID,
+			Component:     redact.Identity,
+			SchemaVersion: &schemaVersion,
+			RedactionRan:  true,
+			Text:          scrubbed,
+			Kinds:         []string{},
+			InputBytes:    len(req.Text),
+			OutputBytes:   len(scrubbed),
+		}
+		if err := json.NewEncoder(os.Stdout).Encode(reply); err != nil {
+			return 1
+		}
+		return 0
+	default:
+		return 2
+	}
+}
 
 func setupPRGateRepo(t *testing.T) (string, func(args ...string) string) {
 	t.Helper()
@@ -680,7 +782,7 @@ esac
 	dcverifyReply := `{"ok":true,"schema_version":2,"files":1,"in_scope":[],"orphans":["` + plantedPath + `"],"untouched_planned":[],"findings":[{"gate":"stub_detection","severity":"blocking","strength":"derived","path":"` + plantedPath + `","line":2,"evidence":"panic(\"todo\")","message":"stub detected"}],"coverage_unmeasured":["` + plantedPath + `"],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"binary_scan_degraded":[],"substance":{"added_lines":2,"substantive_lines":2,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"` + plantedPath + `","added_lines":2,"substantive_lines":2}]}}`
 	dcverifyBin := makeFakeDCVerifyForPRGate(t, dcverifyReply)
 
-	// 1. Pure-Go fallback scrubber (no --dcredact, unset DCREDACT_BIN).
+	// 1. Default dcredact on PATH scrubs all egress surfaces cleanly.
 	t.Setenv("DCREDACT_BIN", "")
 	outDir := t.TempDir()
 	jsonPath := filepath.Join(outDir, "pr-gate.json")
@@ -705,7 +807,7 @@ esac
 	restoreOut()
 
 	if code != prgate.ExitFail {
-		t.Fatalf("fallback scrub exit=%d want 1\nstderr=%s\nstdout=%s", code, stderr.String(), stdout.String())
+		t.Fatalf("dcredact scrub exit=%d want 1\nstderr=%s\nstdout=%s", code, stderr.String(), stdout.String())
 	}
 	for _, pair := range []struct {
 		name string
@@ -722,6 +824,36 @@ esac
 			}
 		}
 	}
+
+	// 1b. Missing dcredact (empty PATH, unset DCREDACT_BIN, clean HOME) MUST fail
+	// closed with ExitError (exit 2) and must not write output files.
+	t.Run("missing_dcredact_fails_closed", func(t *testing.T) {
+		t.Setenv("DCREDACT_BIN", "")
+		t.Setenv("PATH", "")
+		t.Setenv("HOME", t.TempDir())
+		missingOutDir := t.TempDir()
+		missingMD := filepath.Join(missingOutDir, "pr-gate.md")
+		stdoutMissing, restoreOutMissing := swapStdout(t)
+		_, restoreErrMissing := swapStderr(t)
+		codeMissing := dispatch([]string{
+			"pr-gate",
+			"--repo", repo,
+			"--base", base,
+			"--head", head,
+			"--devmap", devmapBin,
+			"--dcverify", dcverifyBin,
+			"--format", "json",
+			"--markdown-out", missingMD,
+		})
+		restoreErrMissing()
+		restoreOutMissing()
+		if codeMissing != prgate.ExitError {
+			t.Fatalf("missing dcredact exit=%d want %d\nstdout=%s", codeMissing, prgate.ExitError, stdoutMissing.String())
+		}
+		if _, err := os.Stat(missingMD); !os.IsNotExist(err) {
+			t.Fatalf("missing dcredact must not write markdown output file")
+		}
+	})
 
 	// 2. Real dcredact binary (if built) must also scrub all surfaces cleanly.
 	if realDCRedact := findRealBinForE2E(t, "dcredact"); realDCRedact != "" {
@@ -805,6 +937,21 @@ esac
 	restoreOut4()
 	if code4 != prgate.ExitError {
 		t.Fatalf("repo-local --dcredact exit=%d want 2", code4)
+	}
+}
+
+func TestResolvePRGateDCRedactFailsClosedWhenMissing(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv("DCREDACT_BIN", "")
+	t.Setenv("PATH", "")
+	t.Setenv("HOME", t.TempDir())
+
+	scrubber, err := resolvePRGateDCRedact(root, "")
+	if err == nil {
+		t.Fatalf("resolvePRGateDCRedact(root, \"\") with empty PATH returned scrubber=%+v, nil error; want fail-closed error", scrubber)
+	}
+	if scrubber != nil {
+		t.Fatalf("resolvePRGateDCRedact(root, \"\") returned non-nil scrubber=%+v alongside err=%v", scrubber, err)
 	}
 }
 
