@@ -1894,7 +1894,7 @@ const TOOLS: &[ToolDef] = &[
         name: "devmap_architecture",
         cmd: "architecture",
         category: ToolCategory::Navigation,
-        blurb: "layers, subsystems",
+        blurb: "layers",
         narrowing_params: &["budget", "subsystem", "layer", "depth"],
         budget_note: None,
     },
@@ -1968,6 +1968,14 @@ const TOOLS: &[ToolDef] = &[
         category: ToolCategory::Routes,
         blurb: "",
         narrowing_params: &["filter", "max_files", "max_file_bytes"],
+        budget_note: None,
+    },
+    ToolDef {
+        name: "devmap_repo_map",
+        cmd: "repo_map",
+        category: ToolCategory::Navigation,
+        blurb: "",
+        narrowing_params: &["budget", "focus_paths", "languages", "min_confidence"],
         budget_note: None,
     },
 ];
@@ -3053,6 +3061,27 @@ as a change that affects nothing.",
                         "description": "Maximum files scanned for route consumer patterns."},
                     "max_file_bytes": {"type": "integer", "minimum": 1, "maximum": 16_777_216, "default": 1_048_576,
                         "description": "Maximum per-file bytes scanned."}
+                },
+                "additionalProperties": false
+            }),
+        ),
+        "repo_map" => (
+            "Whole-repository token-budgeted PageRank symbol map. Ranks every indexed symbol by \
+personalized PageRank over cross-file references and calls (boosted toward `focus_paths`) and \
+returns the highest-ranked signature rows that fit `budget`, which is a hard cap: \
+`estimated_tokens` never exceeds it. Order is deterministic. `truncated` means the budget hid \
+ranked symbols (`hidden`); `walk_incomplete` means some file did not extract completely, so the \
+map may omit symbols the budget did not hide. A `focus_paths` prefix or `languages` label the \
+index lacks is refused, and an unbuilt index answers `index_state: unbuilt` with no rows.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "focus_paths": scope_paths_prop("the repository map personalization boost"),
+                    "languages": scope_languages_prop("the repository map"),
+                    "include_tests": {"type": "boolean", "default": false,
+                        "description": "Include test files in the ranked symbol map (excluded by default)."},
+                    "min_confidence": confidence_prop(),
+                    "budget": budget_prop(devmap_query::DEFAULT_REPO_MAP_BUDGET)
                 },
                 "additionalProperties": false
             }),
@@ -4203,6 +4232,32 @@ Candidate list to verify, not a delete list.",
                 "scan": {"type": "object"}
             },
             "required": ["checks", "mismatch_count", "mismatches", "scan"],
+            "additionalProperties": true
+        }),
+        "repo_map" => json!({
+            "type": "object",
+            "properties": {
+                "index_state": {"type": "string",
+                    "description": "Machine-readable index health state; `unbuilt` answers carry no rows."},
+                "recovery_action": {"type": "object",
+                    "description": "Structured recovery command when `index_state` is not `ready`."},
+                "focus_paths": {"type": "array", "items": {"type": "string"}},
+                "budget": {"type": "integer"},
+                "estimated_tokens": {"type": "integer"},
+                "items": {"type": "array",
+                    "description": "Ranked rows (`file_path`, `qualified_name`, `kind`, `start_line`, `end_line`, `start_byte`, `end_byte`, `signature` or `signature_note`, `rank`)."},
+                "shown": {"type": "integer"},
+                "hidden": {"type": "integer"},
+                "total": {"type": "integer"},
+                "truncated": {"type": "boolean"},
+                "walk_incomplete": {"type": "string"},
+                "source_freshness": {"type": "object"},
+                "resolution": {"type": ["string", "object"]}
+            },
+            "required": [
+                "index_state", "focus_paths", "budget", "estimated_tokens", "items",
+                "shown", "hidden", "total", "truncated", "source_freshness", "resolution"
+            ],
             "additionalProperties": true
         }),
         "writers" => json!({
@@ -9577,7 +9632,7 @@ mod cache_open_stat_and_poison_tests {
             .copied()
             .filter(|name| !super::CORE_TOOL_NAMES.contains(name))
             .collect();
-        assert_eq!(non_core.len(), 27, "expected 27 non-core tools");
+        assert_eq!(non_core.len(), 28, "expected 28 non-core tools");
 
         for tool_name in non_core {
             let expected_cli = super::cli_command_for_tool(tool_name)

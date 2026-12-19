@@ -406,7 +406,8 @@ High-performance multi-language code graph and symbol analysis engine (extract �
 ```bash
 # Build & Lifecycle
 devmap build --manifest     # Generate repo_map.json and code_graph.json
-devmap seed [--stacked] [--sync-delta]   # Seed or stack a linked worktree's index (`stack_lease.json` + `delta.sqlite`)
+devmap seed [--stacked [--no-gc-bases]] [--sync-delta]   # Seed or stack a linked worktree's index (`stack_lease.json` + `delta.sqlite`); `--stacked` then runs a bounded collection of `<common_git_dir>/devmap/bases/`
+devmap seed --gc-bases   # Collect base snapshots: superseded generations, a removed donor's entries, entries past 7 days or 1 GiB, abandoned `.stage-*` dirs
 devmap cache pack|unpack|status|push|pull  # Deterministic store/CSR archive & relay transport (`GITPULSE_RELAY_URL` / `GITPULSE_RELAY_TOKEN`)
 devmap build --full         # Cold rebuild: re-parse every source, ignore the extraction cache
 devmap build --verify-rows  # Incremental extraction, but re-derive every stored edge's validity
@@ -484,7 +485,7 @@ devmap logs [--tail N] [--path] [--hook]   # Durable log of mcp/serve/hook, kept
 ### Complete `devmap` Subcommand Reference
 
 <!-- BEGIN GENERATED: devmap-commands -->
-Live `devmap` CLI subcommands (66 commands from `Cli::command()` in `rust/devmap-cli/src/cli.rs`):
+Live `devmap` CLI subcommands (67 commands from `Cli::command()` in `rust/devmap-cli/src/cli.rs`):
 
 | Subcommand | Aliases | Summary |
 |---|---|---|
@@ -501,6 +502,7 @@ Live `devmap` CLI subcommands (66 commands from `Cli::command()` in `rust/devmap
 | `devmap trace` | — | Call graph reachable from a symbol, or a path between two symbols. |
 | `devmap dead` | `dead-symbols` | Dead-symbol candidates with per-row confidence — not one flat delete list. |
 | `devmap skeleton` | — | Definitions in one file as signature plus span — never the body. |
+| `devmap repo-map` | — | Token-budgeted, PageRank-ranked whole-repository symbol map. |
 | `devmap suspects` | — | Which commits since `--since` could have caused a symptom. |
 | `devmap blast` | — | What a change affects: the symbols, files, modules and tests downstream of the lines it touched. |
 | `devmap diff-check` | — | Range-level breaking-change check over `<since>..HEAD` in one store session. |
@@ -559,7 +561,7 @@ Live `devmap` CLI subcommands (66 commands from `Cli::command()` in `rust/devmap
 ### Complete DevMap MCP Tool Reference
 
 <!-- BEGIN GENERATED: devmap-mcp-tools -->
-Live `devmap mcp` read-only tool catalog (**38** tools total; **11** in `DEVMAP_MCP_TOOLS=core`, from `TOOLS` in `rust/devmap-serve/src/mcp.rs`):
+Live `devmap mcp` read-only tool catalog (**39** tools total; **11** in `DEVMAP_MCP_TOOLS=core`, from `TOOLS` in `rust/devmap-serve/src/mcp.rs`):
 
 | MCP Tool | IPC Tag | Category | Profile | Summary |
 |---|---|---|---|---|
@@ -591,7 +593,7 @@ Live `devmap mcp` read-only tool catalog (**38** tools total; **11** in `DEVMAP_
 | `devmap_workspace_search` | `workspace_search` | Workspace | `all` | — |
 | `devmap_workspace_links` | `workspace_links` | Workspace | `all` | — |
 | `devmap_federate_impact` | `federate_impact` | Workspace | `all` | — |
-| `devmap_architecture` | `architecture` | Navigation | `all`, `core` | layers, subsystems |
+| `devmap_architecture` | `architecture` | Navigation | `all`, `core` | layers |
 | `devmap_semantic_conflicts` | `semantic_conflicts` | Diff/audit | `all` | branch/worktree overlap |
 | `devmap_merge_queue_plan` | `merge_queue_plan` | Diff/audit | `all` | — |
 | `devmap_workspace_clones` | `workspace_clones` | Workspace | `all` | — |
@@ -601,6 +603,7 @@ Live `devmap mcp` read-only tool catalog (**38** tools total; **11** in `DEVMAP_
 | `devmap_diff_check` | `diff_check` | Diff/audit | `all` | — |
 | `devmap_breaking_check` | `breaking_check` | Diff/audit | `all` | — |
 | `devmap_shape_check` | `shape_check` | Routes | `all` | — |
+| `devmap_repo_map` | `repo_map` | Navigation | `all` | — |
 <!-- END GENERATED: devmap-mcp-tools -->
 
 Unknown: `query`, `view`, `demo`, `graph-html`, `doctor --fix`, `build --watch`, `build --if-stale`.
