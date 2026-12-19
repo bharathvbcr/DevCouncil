@@ -57,6 +57,25 @@ fn exercise_reader(reader: &CsrGraphReader) {
     assert!(reader.outgoing_edges(u32::MAX).is_empty());
     assert!(reader.edge_attributes(u32::MAX).is_empty());
 
+    // The hash tables were validated against the records at open: every
+    // scanned node with a hash is found by it, and every node a lookup names
+    // carries that hash.
+    for idx in 0..scan_limit {
+        let record = *reader.node(idx as u32).expect("in range");
+        for (hash, found) in [
+            (record.name_hash, reader.nodes_by_name_hash(record.name_hash)),
+            (
+                record.file_path_hash,
+                reader.nodes_by_file_path_hash(record.file_path_hash),
+            ),
+        ] {
+            let found: Vec<u32> = found.collect();
+            assert_eq!(found.contains(&(idx as u32)), hash != 0);
+            assert!(found.windows(2).all(|pair| pair[0] < pair[1]));
+        }
+    }
+    assert_eq!(reader.nodes_by_name_hash(0).len(), 0);
+
     // Bounded traversal exercises multi-hop pointer chasing safely.
     if node_count > 0 {
         let _ = reader.bfs_reachability(0, 4);
@@ -102,7 +121,9 @@ fn fuzz_structured_then_mutated(data: &[u8]) {
         }
     }
 
-    let valid_bytes = writer.build();
+    let valid_bytes = writer
+        .build()
+        .expect("a small structured graph always serialises");
     let reader = CsrGraphReader::from_bytes(valid_bytes.clone())
         .expect("CsrGraphWriter::build output must always parse cleanly");
     assert_eq!(reader.generation(), generation);
@@ -125,8 +146,8 @@ fn fuzz_structured_then_mutated(data: &[u8]) {
                 mutated[pos] = arg;
             }
             1 => {
-                // Targeted header-field corruption (bytes 0..80).
-                let pos = usize::from(op >> 2) % mutated.len().min(80);
+                // Targeted header-field corruption (bytes 0..104, the whole header).
+                let pos = usize::from(op >> 2) % mutated.len().min(104);
                 mutated[pos] ^= arg.max(1);
             }
             2 => {
