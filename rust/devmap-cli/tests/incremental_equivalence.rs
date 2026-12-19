@@ -2737,7 +2737,6 @@ fn incremental_carry_forward_matches_cold_across_all_query_operations() {
 
     let root = scratch("carry-forward-17-ops");
     let cold1_root = scratch("carry-forward-17-ops-cold1");
-    let cold2_root = scratch("carry-forward-17-ops-cold2");
     let src = root.join("src");
     let tests = root.join("tests");
     std::fs::create_dir_all(&src).unwrap();
@@ -2761,7 +2760,9 @@ fn incremental_carry_forward_matches_cold_across_all_query_operations() {
     std::fs::write(
         src.join("hub.py"),
         "from mod_0 import caller_0\nfrom mod_1 import caller_1\n\n\
-         def hub(x):\n    return caller_0(x) + caller_1(x)\n",
+         def hub(x):\n    return caller_0(x) + caller_1(x)\n\n\
+         def main():\n    return hub(1)\n\n\
+         if __name__ == \"__main__\":\n    main()\n",
     )
     .unwrap();
     std::fs::write(
@@ -2853,6 +2854,40 @@ fn incremental_carry_forward_matches_cold_across_all_query_operations() {
         );
     }
 
+    // Helper to compare all 17 devmap-query operations against an isolated cold `--full` build.
+    let assert_all_17_match_cold = |label: &str| {
+        let cold_root = scratch(&format!("carry-forward-17-ops-{label}"));
+        copy_sources(&root, &cold_root);
+        let cold_db = cold_root.join(format!(".{label}.sqlite"));
+        let _ = build_json(&cold_root, &cold_db, &["--full"]);
+        let cold_canon = cold_root
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let inc_q = query_all_17(&inc_db, None, None);
+        let cold_q = query_all_17(&cold_db, Some(&cold_canon), Some(&root_canon));
+        for (op, inc_val) in &inc_q {
+            assert_eq!(
+                inc_val, &cold_q[op],
+                "{label} disagreed with cold --full on query operation `{op}`"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&cold_root);
+        inc_q
+    };
+
+    // Helper to check whether a symbol name appears in the `dead_symbols` JSON output.
+    let dead_contains = |q: &std::collections::BTreeMap<&'static str, serde_json::Value>,
+                         file: &str,
+                         sym: &str|
+     -> bool {
+        q["dead_symbols"]["items"].as_array().is_some_and(|arr| {
+            arr.iter()
+                .any(|entry| entry["file_path"] == file && entry["symbol_name"] == sym)
+        })
+    };
+
     // 3. inc2: edge-modifying edit on mod_11.py (adds a cross-file call -> delta edge snapshot patch).
     std::fs::write(
         src.join("mod_11.py"),
@@ -2881,24 +2916,246 @@ fn incremental_carry_forward_matches_cold_across_all_query_operations() {
     );
 
     // Verify all 17 devmap-query operations match a clean cold build on the inc2 tree.
-    copy_sources(&root, &cold2_root);
-    let cold_db_2 = cold2_root.join(".cold2.sqlite");
-    let _ = build_json(&cold2_root, &cold_db_2, &["--full"]);
-    let cold2_canon = cold2_root
-        .canonicalize()
-        .unwrap()
-        .to_string_lossy()
-        .into_owned();
-    let inc2_q = query_all_17(&inc_db, None, None);
-    let cold2_q = query_all_17(&cold_db_2, Some(&cold2_canon), Some(&root_canon));
-    for (op, inc_val) in &inc2_q {
-        assert_eq!(
-            inc_val, &cold2_q[op],
-            "inc2 (delta edge patch) disagreed with cold --full on query operation `{op}`"
-        );
-    }
+    let inc2_q = assert_all_17_match_cold("inc2");
+    assert!(
+        dead_contains(&inc2_q, "src/mod_2.py", "unused_2"),
+        "precondition: src/mod_2.py::unused_2 must start dead before inc3"
+    );
 
-    // 4. --verify-rows must force fallback to full-generation write.
+    // 4. inc3: symbol in an UNCHANGED file (`src/mod_2.py::unused_2`) transitions dead -> alive
+    //    when live caller `src/mod_1.py::caller_1` (called by `hub.py`) starts calling it.
+    std::fs::write(
+        src.join("mod_1.py"),
+        "from mod_2 import unused_2\n\n\
+         def leaf_1(x):\n    y = x + 1\n    return y * 2\n\n\
+         def caller_1(x):\n    return leaf_1(x) + unused_2()\n\n\
+         def unused_1():\n    return 1\n",
+    )
+    .unwrap();
+    let inc3 = build_json(&root, &inc_db, &[]);
+    let fp3 = &inc3["persist_fast_path"];
+    assert_eq!(
+        fp3["scoped_digests"],
+        serde_json::json!(true),
+        "inc3 (dead->alive in unchanged file) must take scoped digest fast path: {fp3}"
+    );
+    assert_eq!(
+        fp3["edge_snapshot_patched"],
+        serde_json::json!(true),
+        "inc3 (dead->alive in unchanged file) must patch edge snapshot: {fp3}"
+    );
+    assert_eq!(
+        fp3["dead_symbols_carried"],
+        serde_json::json!(false),
+        "inc3 must NOT carry dead symbols when edges changed: {fp3}"
+    );
+    let inc3_q = assert_all_17_match_cold("inc3-dead-to-alive");
+    assert!(
+        !dead_contains(&inc3_q, "src/mod_2.py", "unused_2"),
+        "src/mod_2.py::unused_2 (unchanged file) must become alive in inc3"
+    );
+
+    // 5. inc4: symbol in the same UNCHANGED file (`src/mod_2.py::unused_2`) transitions alive -> dead
+    //    when `src/mod_1.py::caller_1` removes the call.
+    std::fs::write(
+        src.join("mod_1.py"),
+        "def leaf_1(x):\n    y = x + 1\n    return y * 2\n\n\
+         def caller_1(x):\n    return leaf_1(x)\n\n\
+         def unused_1():\n    return 1\n",
+    )
+    .unwrap();
+    let inc4 = build_json(&root, &inc_db, &[]);
+    let fp4 = &inc4["persist_fast_path"];
+    assert_eq!(
+        fp4["scoped_digests"],
+        serde_json::json!(true),
+        "inc4 (alive->dead in unchanged file) must take scoped digest fast path: {fp4}"
+    );
+    assert_eq!(
+        fp4["edge_snapshot_patched"],
+        serde_json::json!(true),
+        "inc4 (alive->dead in unchanged file) must patch edge snapshot: {fp4}"
+    );
+    assert_eq!(
+        fp4["dead_symbols_carried"],
+        serde_json::json!(false),
+        "inc4 must NOT carry dead symbols when edges changed: {fp4}"
+    );
+    let inc4_q = assert_all_17_match_cold("inc4-alive-to-dead");
+    assert!(
+        dead_contains(&inc4_q, "src/mod_2.py", "unused_2"),
+        "src/mod_2.py::unused_2 (unchanged file) must return to dead in inc4"
+    );
+
+    // 6. inc5: file added (`src/added_mod.py`) with cross-file call + new dead symbol.
+    std::fs::write(
+        src.join("added_mod.py"),
+        "from mod_0 import leaf_0\n\n\
+         def added_leaf(x):\n    return leaf_0(x) + 100\n\n\
+         def added_unused():\n    return 999\n",
+    )
+    .unwrap();
+    let inc5 = build_json(&root, &inc_db, &[]);
+    let fp5 = &inc5["persist_fast_path"];
+    assert_eq!(
+        fp5["dead_symbols_carried"],
+        serde_json::json!(false),
+        "inc5 (file added) must not carry dead symbols: {fp5}"
+    );
+    assert_eq!(
+        fp5["architecture_carried"],
+        serde_json::json!(false),
+        "inc5 (file added) must not carry architecture: {fp5}"
+    );
+    assert_eq!(
+        fp5["summary_snapshot_carried"],
+        serde_json::json!(false),
+        "inc5 (file added) must not carry summary snapshot: {fp5}"
+    );
+    assert_eq!(
+        fp5["intel_carried"],
+        serde_json::json!(false),
+        "inc5 (file added) must not carry graph intel: {fp5}"
+    );
+    assert_eq!(
+        fp5["packages_carried"],
+        serde_json::json!(false),
+        "inc5 (file added -> full_rewrite) must not carry packages: {fp5}"
+    );
+    let inc5_q = assert_all_17_match_cold("inc5-file-added");
+    assert!(
+        dead_contains(&inc5_q, "src/added_mod.py", "added_unused"),
+        "newly added file's dead symbol must appear in dead_symbols"
+    );
+
+    // 7. inc6: follow-up comment edit on the newly added file must resume full carry-forward.
+    std::fs::write(
+        src.join("added_mod.py"),
+        "from mod_0 import leaf_0\n\n\
+         def added_leaf(x):\n    return leaf_0(x) + 100\n\n\
+         def added_unused():\n    return 999\n\n\
+         # comment edit on added file\n",
+    )
+    .unwrap();
+    let inc6 = build_json(&root, &inc_db, &[]);
+    let fp6 = &inc6["persist_fast_path"];
+    assert_eq!(
+        fp6["scoped_digests"],
+        serde_json::json!(true),
+        "inc6 (follow-up after add) must resume scoped digests: {fp6}"
+    );
+    assert_eq!(
+        fp6["edge_snapshot_patched"],
+        serde_json::json!(true),
+        "inc6 (follow-up after add) must resume edge snapshot patching: {fp6}"
+    );
+    assert_eq!(
+        fp6["dead_symbols_carried"],
+        serde_json::json!(true),
+        "inc6 (follow-up after add) must resume dead symbol carry-forward: {fp6}"
+    );
+    assert_all_17_match_cold("inc6-after-add");
+
+    // 8. inc7: file deleted (`src/added_mod.py` and `src/mod_8.py`).
+    std::fs::remove_file(src.join("added_mod.py")).unwrap();
+    std::fs::remove_file(src.join("mod_8.py")).unwrap();
+    let inc7 = build_json(&root, &inc_db, &[]);
+    let fp7 = &inc7["persist_fast_path"];
+    assert_eq!(
+        fp7["dead_symbols_carried"],
+        serde_json::json!(false),
+        "inc7 (file deleted) must not carry dead symbols: {fp7}"
+    );
+    assert_eq!(
+        fp7["architecture_carried"],
+        serde_json::json!(false),
+        "inc7 (file deleted) must not carry architecture: {fp7}"
+    );
+    assert_eq!(
+        fp7["summary_snapshot_carried"],
+        serde_json::json!(false),
+        "inc7 (file deleted) must not carry summary snapshot: {fp7}"
+    );
+    assert_eq!(
+        fp7["intel_carried"],
+        serde_json::json!(false),
+        "inc7 (file deleted) must not carry graph intel: {fp7}"
+    );
+    assert_eq!(
+        fp7["packages_carried"],
+        serde_json::json!(false),
+        "inc7 (file deleted -> full_rewrite) must not carry packages: {fp7}"
+    );
+    let inc7_q = assert_all_17_match_cold("inc7-file-deleted");
+    assert!(
+        !dead_contains(&inc7_q, "src/added_mod.py", "added_unused"),
+        "deleted file src/added_mod.py must be absent from dead_symbols"
+    );
+    assert!(
+        !dead_contains(&inc7_q, "src/mod_8.py", "unused_8"),
+        "deleted file src/mod_8.py must be absent from dead_symbols"
+    );
+
+    // 8b. inc7b: explicit `--deleted` removal of `src/mod_6.py` (exercises non-empty `deleted_paths`
+    //     with `scope_by_digest = true` and `patch_files` `deleted_refs`).
+    std::fs::remove_file(src.join("mod_6.py")).unwrap();
+    let inc7b = build_json(&root, &inc_db, &["--deleted", "src/mod_6.py"]);
+    let fp7b = &inc7b["persist_fast_path"];
+    assert_eq!(
+        fp7b["dead_symbols_carried"],
+        serde_json::json!(false),
+        "inc7b (--deleted) must not carry dead symbols: {fp7b}"
+    );
+    assert_eq!(
+        fp7b["architecture_carried"],
+        serde_json::json!(false),
+        "inc7b (--deleted) must not carry architecture: {fp7b}"
+    );
+    assert_eq!(
+        fp7b["summary_snapshot_carried"],
+        serde_json::json!(false),
+        "inc7b (--deleted) must not carry summary snapshot: {fp7b}"
+    );
+    assert_eq!(
+        fp7b["intel_carried"],
+        serde_json::json!(false),
+        "inc7b (--deleted) must not carry graph intel: {fp7b}"
+    );
+    let inc7b_q = assert_all_17_match_cold("inc7b-explicit-deleted");
+    assert!(
+        !dead_contains(&inc7b_q, "src/mod_6.py", "unused_6"),
+        "explicitly deleted file src/mod_6.py must be absent from dead_symbols"
+    );
+
+    // 9. inc8: follow-up comment edit after deletion must resume full carry-forward cleanly.
+    std::fs::write(
+        src.join("mod_7.py"),
+        "def leaf_7(x):\n    y = x + 7\n    return y * 2\n\n\
+         def caller_7(x):\n    return leaf_7(x)\n\n\
+         def unused_7():\n    return 7\n\n\
+         # comment edit after deletion\n",
+    )
+    .unwrap();
+    let inc8 = build_json(&root, &inc_db, &[]);
+    let fp8 = &inc8["persist_fast_path"];
+    assert_eq!(
+        fp8["scoped_digests"],
+        serde_json::json!(true),
+        "inc8 (follow-up after delete) must resume scoped digests: {fp8}"
+    );
+    assert_eq!(
+        fp8["edge_snapshot_patched"],
+        serde_json::json!(true),
+        "inc8 (follow-up after delete) must resume edge snapshot patching: {fp8}"
+    );
+    assert_eq!(
+        fp8["dead_symbols_carried"],
+        serde_json::json!(true),
+        "inc8 (follow-up after delete) must resume dead symbol carry-forward: {fp8}"
+    );
+    assert_all_17_match_cold("inc8-after-delete");
+
+    // 10. --verify-rows must force fallback to full-generation write.
     std::fs::write(
         src.join("mod_9.py"),
         "def leaf_9(x):\n    # verify fallback\n    y = x + 9\n    return y * 2\n\n\
@@ -2921,5 +3178,52 @@ fn incremental_carry_forward_matches_cold_across_all_query_operations() {
 
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&cold1_root);
-    let _ = std::fs::remove_dir_all(&cold2_root);
+}
+
+#[test]
+fn tampered_reuse_blob_disables_scoped_digests_even_when_mtime_predates_binding() {
+    let root = scratch("tampered-blob-sha256-mtime-backdated");
+    write_independent_tree(&root);
+    build_text(&root);
+
+    // Record the original mtime of the blob before tampering.
+    let blob = blob_for(&root, "src/mod_2.py");
+    let orig_mtime = std::fs::metadata(&blob)
+        .unwrap()
+        .modified()
+        .expect("blob mtime");
+
+    // Tamper with an unchanged file's reuse blob (keeping edge count identical)
+    // and backdate its mtime to predating/matching the binding mtime.
+    let mut value = read_blob(&blob);
+    let edge = value["edges"]
+        .as_array_mut()
+        .and_then(|edges| edges.iter_mut().find(|edge| edge["edge_kind"] == "Calls"))
+        .expect("mod_2 holds a call edge");
+    edge["target_symbol"] = serde_json::json!("src/mod_2.py::tampered_with_backdated_mtime");
+    write_blob(&blob, &value);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&blob)
+        .unwrap()
+        .set_modified(orig_mtime)
+        .unwrap();
+
+    // Edit an unrelated module and run an incremental build.
+    edit_last_module(&root);
+    let json = build_json(&root);
+    assert_eq!(
+        json["persist_fast_path"]["scoped_digests"],
+        serde_json::json!(false),
+        "SHA-256 mismatch against generation.json must disable scoped_digests even when mtime <= binding mtime: {}",
+        json["persist_fast_path"]
+    );
+    assert!(
+        graph(&root)
+            .iter()
+            .any(|row| row.contains("tampered_with_backdated_mtime")),
+        "fallback to full digest comparison must pick up the modified edge from the reuse blob"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
 }

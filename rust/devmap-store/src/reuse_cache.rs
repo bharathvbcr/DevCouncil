@@ -70,10 +70,10 @@ pub struct LoadedReuse {
     pub lsp_files: BTreeMap<String, LspFileReuseBlob>,
     pub usage: Option<ResolutionBudgetUsage>,
     pub diagnostics: Vec<String>,
-    /// True when every reused syntax blob's filesystem mtime is `<=` the reuse
-    /// binding file's mtime (i.e. no blob on disk was overwritten after the
-    /// previous generation committed its binding).
-    pub all_blobs_predate_binding: bool,
+    /// True when `generation.json` carries a `blob_sha256` manifest and every
+    /// reused syntax blob's compressed `.json.zst` bytes match its recorded
+    /// SHA-256 digest in `generation.json` (no reliance on filesystem mtime).
+    pub all_blobs_match_binding: bool,
 }
 
 pub fn reuse_dir(repo: &Path) -> PathBuf {
@@ -216,7 +216,7 @@ pub fn load_resolution_reuse_with_path(
         lsp_files: BTreeMap::new(),
         usage: None,
         diagnostics: Vec::new(),
-        all_blobs_predate_binding: true,
+        all_blobs_match_binding: true,
     };
     // `--full`, a cold build, and an extractor-upgrade build resolve every
     // file. `--lsp` reuses unchanged files whose syntax blob is valid and
@@ -242,12 +242,15 @@ pub fn load_resolution_reuse_with_path(
         return Ok(loaded);
     }
     let dir = reuse_dir(repo);
-    if let Err(why) = check_reuse_binding(&dir, store) {
-        loaded.diagnostics.push(format!(
-            "resolution reuse: the cache is not bound to the store's latest generation ({why}), so every file is resolved"
-        ));
-        return Ok(loaded);
-    }
+    let expected_blob_sha256 = match check_reuse_binding_and_digests(&dir, store) {
+        Ok(digests) => digests,
+        Err(why) => {
+            loaded.diagnostics.push(format!(
+                "resolution reuse: the cache is not bound to the store's latest generation ({why}), so every file is resolved"
+            ));
+            return Ok(loaded);
+        }
+    };
     let receipt_path = dir.join("budget.json");
     let receipt_bytes = match std::fs::read(&receipt_path) {
         Ok(bytes) => bytes,
@@ -287,21 +290,15 @@ pub fn load_resolution_reuse_with_path(
     }
     loaded.usage = Some(receipt.usage);
 
-    let binding_mtime = std::fs::metadata(reuse_binding_path(&dir))
-        .ok()
-        .and_then(|meta| meta.modified().ok());
-    if binding_mtime.is_none() {
-        loaded.all_blobs_predate_binding = false;
+    if expected_blob_sha256.is_none() {
+        loaded.all_blobs_match_binding = false;
     }
 
     // Parallel read + zstd inflate + JSON parse across all unchanged files.
     // `par_iter().map().collect::<Vec<_>>()` on a slice is an
     // `IndexedParallelIterator`, so `outcomes` preserves the exact input order
     // of `extractions` and yields deterministic diagnostic ordering.
-    type BlobReadOutcome<'a> = (
-        &'a str,
-        Result<(ReusedFileResolution, Option<std::time::SystemTime>), String>,
-    );
+    type BlobReadOutcome<'a> = (&'a str, Result<(ReusedFileResolution, String), String>);
     let outcomes: Vec<Option<BlobReadOutcome<'_>>> = extractions
         .par_iter()
         .map(|extraction| {
@@ -331,12 +328,16 @@ pub fn load_resolution_reuse_with_path(
 
     for (file_path, result) in outcomes.into_iter().flatten() {
         match result {
-            Ok((file, blob_mtime)) => {
+            Ok((file, blob_sha256)) => {
                 if !resolver.dependencies_match(&file.index_deps) {
                     continue;
                 }
-                if !matches!((blob_mtime, binding_mtime), (Some(bm), Some(bind)) if bm <= bind) {
-                    loaded.all_blobs_predate_binding = false;
+                if expected_blob_sha256
+                    .as_ref()
+                    .and_then(|digests| digests.get(file_path))
+                    != Some(&blob_sha256)
+                {
+                    loaded.all_blobs_match_binding = false;
                 }
                 if !lsp {
                     loaded.files.insert(file_path.to_string(), file);
@@ -405,6 +406,13 @@ pub fn load_resolution_reuse_with_path(
 /// latest generation row. Every other state is an `Err` carrying the reason:
 /// the cache is then not read at all.
 pub fn check_reuse_binding(dir: &Path, store: &Store) -> Result<(), String> {
+    check_reuse_binding_and_digests(dir, store).map(|_| ())
+}
+
+fn check_reuse_binding_and_digests(
+    dir: &Path,
+    store: &Store,
+) -> Result<Option<BTreeMap<String, String>>, String> {
     let path = reuse_binding_path(dir);
     let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
     if bytes.len() as u64 > REUSE_BLOB_MAX_BYTES {
@@ -430,7 +438,7 @@ pub fn check_reuse_binding(dir: &Path, store: &Store) -> Result<(), String> {
         Some((id, created))
             if u64::from(id) == bound_generation && created.to_bits() == bound_bits =>
         {
-            Ok(())
+            Ok(parse_binding_blob_digests(&value))
         }
         Some((id, created)) => Err(format!(
             "written for generation {bound_generation} created at {} (bits {bound_bits:#x}), the store is at generation {id} created at {created} (bits {:#x})",
@@ -443,25 +451,62 @@ pub fn check_reuse_binding(dir: &Path, store: &Store) -> Result<(), String> {
     }
 }
 
+fn parse_binding_blob_digests(value: &serde_json::Value) -> Option<BTreeMap<String, String>> {
+    let map = value.get("blob_sha256")?.as_object()?;
+    let mut out = BTreeMap::new();
+    for (k, v) in map {
+        let hex = v.as_str()?;
+        out.insert(k.clone(), hex.to_string());
+    }
+    Some(out)
+}
+
+fn read_binding_blob_digests(dir: &Path) -> BTreeMap<String, String> {
+    let path = reuse_binding_path(dir);
+    let Ok(bytes) = std::fs::read(&path) else {
+        return BTreeMap::new();
+    };
+    if bytes.len() as u64 > REUSE_BLOB_MAX_BYTES {
+        return BTreeMap::new();
+    }
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) else {
+        return BTreeMap::new();
+    };
+    parse_binding_blob_digests(&value).unwrap_or_default()
+}
+
 /// Bind the directory to `generation_id`, but only while that is still the
 /// store's latest generation. A writer that committed after this build's own
 /// commit leaves the blobs describing a generation that is no longer latest, so
 /// the binding is removed rather than written and the reason is returned: a
 /// missing binding is a refusal to reuse, never a pass.
 pub fn bind_reuse_cache(dir: &Path, store: &Store, generation_id: u32) -> Result<(), String> {
+    bind_reuse_cache_with_digests(dir, store, generation_id, None)
+}
+
+fn bind_reuse_cache_with_digests(
+    dir: &Path,
+    store: &Store,
+    generation_id: u32,
+    blob_sha256: Option<&BTreeMap<String, String>>,
+) -> Result<(), String> {
     let path = reuse_binding_path(dir);
     let latest = store
         .latest_generation_identity()
         .map_err(|error| format!("could not read the latest generation: {error}"));
     let withdrawn = match latest {
         Ok(Some((id, created_at))) if id == generation_id => {
-            let bytes = serde_json::to_vec(&serde_json::json!({
+            let mut obj = serde_json::json!({
                 "generation_id": id,
                 "created_at_bits": created_at.to_bits(),
                 // Human-readable only; never compared.
                 "created_at": created_at,
-            }))
-            .map_err(|error| format!("could not encode the binding: {error}"))?;
+            });
+            if let Some(digests) = blob_sha256 {
+                obj["blob_sha256"] = serde_json::json!(digests);
+            }
+            let bytes = serde_json::to_vec(&obj)
+                .map_err(|error| format!("could not encode the binding: {error}"))?;
             return write_atomic(&path, &bytes)
                 .map_err(|error| format!("could not write the binding: {error}"));
         }
@@ -487,10 +532,9 @@ fn read_reuse_blob(
     dir: &Path,
     file_path: &str,
     content_hash: u64,
-) -> Result<(ReusedFileResolution, Option<std::time::SystemTime>), String> {
+) -> Result<(ReusedFileResolution, String), String> {
     let path = reuse_blob_path(dir, file_path);
     let meta = std::fs::metadata(&path).map_err(|error| format!("{}: {error}", path.display()))?;
-    let mtime = meta.modified().ok();
     if !meta.is_file() {
         return Err(format!("{} is not a file", path.display()));
     }
@@ -511,6 +555,7 @@ fn read_reuse_blob(
             REUSE_BLOB_MAX_BYTES
         ));
     }
+    let blob_sha256 = sha256_hex(&bytes);
     // The frame declares its size and the codec refuses one over its own cap
     // before allocating; the reuse cap is the tighter bound, checked on what
     // the frame actually held.
@@ -533,7 +578,7 @@ fn read_reuse_blob(
             content_hash
         ));
     }
-    Ok((parsed, mtime))
+    Ok((parsed, blob_sha256))
 }
 
 fn read_lsp_reuse_blob(
@@ -783,6 +828,9 @@ pub fn persist_resolution_reuse(
     let dir = reuse_dir(repo);
     std::fs::create_dir_all(&dir)
         .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
+    // Read any prior blob digests before unbinding so unchanged files carry
+    // forward their authenticated SHA-256 without re-reading disk.
+    let prior_digests = read_binding_blob_digests(&dir);
     // The blobs below are about to describe `generation_id`; until the binding
     // says so again they describe nothing the next build may trust.
     match std::fs::remove_file(reuse_binding_path(&dir)) {
@@ -794,10 +842,20 @@ pub fn persist_resolution_reuse(
     // Vec of references preserves `BTreeMap` key order for deterministic error
     // reporting.
     let entries: Vec<(&String, &ReusedFileResolution)> = produced.iter().collect();
-    let failures: Vec<String> = entries
+    let write_outcomes: Vec<(&str, Result<String, String>)> = entries
         .par_iter()
-        .filter_map(|(file_path, file)| write_reuse_blob(&dir, file_path, file).err())
+        .map(|(file_path, file)| (file_path.as_str(), write_reuse_blob(&dir, file_path, file)))
         .collect();
+    let mut failures: Vec<String> = Vec::new();
+    let mut written_digests: BTreeMap<String, String> = BTreeMap::new();
+    for (file_path, outcome) in write_outcomes {
+        match outcome {
+            Ok(hex) => {
+                written_digests.insert(file_path.to_string(), hex);
+            }
+            Err(err) => failures.push(err),
+        }
+    }
     if !failures.is_empty() {
         return Err(failures.join("; "));
     }
@@ -817,7 +875,19 @@ pub fn persist_resolution_reuse(
     }
     prune_reuse_blobs(&dir, extractions)
         .map_err(|error| format!("could not prune stale reuse blobs: {error}"))?;
-    bind_reuse_cache(&dir, store, generation_id)?;
+    // Assemble the authenticated blob_sha256 manifest for the surviving files:
+    // freshly written blobs use their in-memory SHA-256; unchanged files carry
+    // forward their prior binding digest (avoiding disk reads on steady-state
+    // incremental builds).
+    let mut blob_sha256: BTreeMap<String, String> = BTreeMap::new();
+    for ext in extractions {
+        if let Some(hex) = written_digests.get(&ext.file_path) {
+            blob_sha256.insert(ext.file_path.clone(), hex.clone());
+        } else if let Some(hex) = prior_digests.get(&ext.file_path) {
+            blob_sha256.insert(ext.file_path.clone(), hex.clone());
+        }
+    }
+    bind_reuse_cache_with_digests(&dir, store, generation_id, Some(&blob_sha256))?;
     remove_old_reuse_epochs(repo).map_err(|error| {
         format!(
             "the current reuse cache was written, but an older epoch could not be removed: {error}"
@@ -830,7 +900,7 @@ fn write_reuse_blob(
     dir: &Path,
     file_path: &str,
     file: &ReusedFileResolution,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let json = serde_json::to_string(file)
         .map_err(|error| format!("{file_path}: could not encode the resolution: {error}"))?;
     // The cap is on the JSON, the size a reader will allocate, not the frame.
@@ -843,8 +913,10 @@ fn write_reuse_blob(
     }
     let frame = crate::compress_json_frame(&json)
         .map_err(|error| format!("{file_path}: could not compress the resolution: {error}"))?;
+    let hex = sha256_hex(&frame);
     write_atomic(&reuse_blob_path(dir, file_path), &frame)
-        .map_err(|error| format!("{file_path}: {error}"))
+        .map_err(|error| format!("{file_path}: {error}"))?;
+    Ok(hex)
 }
 
 /// Write `bytes` to `dest` by renaming a sibling temp file over it.

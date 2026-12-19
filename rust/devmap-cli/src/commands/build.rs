@@ -980,7 +980,7 @@ fn run_build(
         lsp_files: mut reused_lsp_files,
         usage: saved_usage,
         diagnostics: reuse_diagnostics,
-        all_blobs_predate_binding,
+        all_blobs_match_binding,
     } = loaded;
     for line in &reuse_diagnostics {
         progress.display.diagnostic(format_args!("{line}"));
@@ -1144,7 +1144,7 @@ fn run_build(
         && !*lsp
         && explicit_affected.is_empty()
         && !narrowed_affected.is_empty()
-        && all_blobs_predate_binding;
+        && all_blobs_match_binding;
     let opts = GenerationWriteOpts {
         affected_paths: if *full {
             // `--full` overrides both: an empty list is the
