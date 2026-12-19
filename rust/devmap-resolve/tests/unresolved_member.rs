@@ -190,4 +190,3 @@ pub fn inspect(node: Node, tree: &Tree) {
         "local struct Node missing member must still classify as unresolved_member"
     );
 }
-

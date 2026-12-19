@@ -907,4 +907,3 @@ enum Event {
         "enum tuple variant must not emit fields on the enum, got {fields:?}"
     );
 }
-

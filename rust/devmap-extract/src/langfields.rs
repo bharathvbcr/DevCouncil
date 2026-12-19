@@ -302,8 +302,8 @@ fn extract_rust_tuple_struct_fields(
         else {
             continue;
         };
-        let qualifier = crate::treesitter::rust_type_qualifier(child, source, 0)
-            .filter(|q| !q.is_empty());
+        let qualifier =
+            crate::treesitter::rust_type_qualifier(child, source, 0).filter(|q| !q.is_empty());
         let has_qualifier = qualifier.is_some();
         if let Some(qualifier) = qualifier {
             references.push(ExtractedReference {

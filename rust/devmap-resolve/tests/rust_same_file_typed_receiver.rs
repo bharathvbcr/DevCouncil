@@ -385,7 +385,10 @@ impl State {
 #[test]
 fn two_colliding_structs_in_same_crate_without_parent_or_import_abstain() {
     let result = resolve(&[
-        ("crate_a/src/lib.rs", "mod left;\nmod right;\nmod consumer;\n"),
+        (
+            "crate_a/src/lib.rs",
+            "mod left;\nmod right;\nmod consumer;\n",
+        ),
         (
             "crate_a/src/left.rs",
             "\
@@ -435,4 +438,3 @@ impl State {
         "ambiguous same-crate State declarations must abstain, got {tick_edges:?}"
     );
 }
-

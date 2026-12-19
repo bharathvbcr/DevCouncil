@@ -835,5 +835,3 @@ pub fn check_literals(s: String) {
         r.reasons
     );
 }
-
-

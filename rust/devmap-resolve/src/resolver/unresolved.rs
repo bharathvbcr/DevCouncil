@@ -1349,8 +1349,8 @@ impl Resolver {
             return false;
         }
         const SUFFIXES: &[&str] = &[
-            "isize", "usize", "i128", "u128", "i64", "u64", "i32", "u32", "i16", "u16", "i8",
-            "u8", "f64", "f32",
+            "isize", "usize", "i128", "u128", "i64", "u64", "i32", "u32", "i16", "u16", "i8", "u8",
+            "f64", "f32",
         ];
         let core = SUFFIXES
             .iter()
