@@ -53,8 +53,8 @@ pub use db::{
     StoredGraphNode, StoredGraphRoute, StoredLiteral, StoredRouteSite, StoredRouteSiteScan,
     StoredSnapshotFile, StoredSnapshotSymbol, StoredSymbol, StoredSymbolDefinition,
     UnresolvedSiteRow, UnresolvedSitesByName, UnsupportedSchema, VacuumAction, VacuumOutcome,
-    WalCheckpointMode, WalCheckpointResult, WriteBreakdown, WriterLock, WriterLockWait,
-    MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON, UNAVAILABLE_HEAD,
+    WalCheckpointMode, WalCheckpointResult, WriteBreakdown, WriterLock, WriterLockHeld,
+    WriterLockWait, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON, UNAVAILABLE_HEAD,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use db::{count_query_reads, QueryReadCounts};
