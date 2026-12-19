@@ -287,7 +287,7 @@ func TestGateOnlyLetsGitReadAndRecordInARegisteredSiblingWorktree(t *testing.T) 
 	refusedByGitAllowlist := []string{
 		"stash", "stash drop", "stash pop", "stash push -m x", "stash list", "stash show",
 		"am fix.patch", "read-tree HEAD",
-		"worktree remove ../x", "worktree list", "gc",
+		"worktree remove ../x", "worktree prune", "gc",
 	}
 	// Raw ref plumbing is refused one rung earlier, as command.bypass_flag
 	// (hook-bypass blocks, #238).
@@ -297,6 +297,7 @@ func TestGateOnlyLetsGitReadAndRecordInARegisteredSiblingWorktree(t *testing.T) 
 		"rev-parse HEAD", "ls-files", "blame README.md", "branch", "branch --list", "branch -a",
 		"apply --check fix.patch", "fetch",
 		"add docs/notes.md", "commit -m msg", "describe --tags",
+		"worktree list", "worktree list --porcelain", "worktree prune --dry-run",
 	}
 	for name, task := range map[string]*dc.Task{"scoped": scoped, "unscoped": unscoped} {
 		for _, sub := range refusedBySibling {

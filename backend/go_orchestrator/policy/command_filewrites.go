@@ -18,9 +18,9 @@ type argWrites struct {
 	// a caller that does not tell the two apart still judges it as a write.
 	targets []string
 	// deletes are the targets the command removes rather than writes (rm,
-	// rmdir, unlink, shred -u, git rm, git clean). A subset of targets: the
-	// write evaluator judges them as dc.OpDelete, so a file planned for
-	// modification is not also a file the command may remove.
+	// rmdir, unlink, shred -u, mv, git rm, git mv, git clean). A subset of
+	// targets: the write evaluator judges them as dc.OpDelete, so a file
+	// planned for modification is not also a file the command may remove.
 	deletes []string
 	// opaque reports a file that is written but whose name only the shell can
 	// compute ($VAR, ~, a substitution): refused wherever it appears.
@@ -109,9 +109,10 @@ func commandWrites(words []shellWord, at int, args []shellWord, depth int) argWr
 	case name == "tee":
 		w.targets, w.opaque = teeWrites(args)
 	case name == "cp":
-		w.targets, w.opaque = copyWrites(args, false)
+		cw := copyWrites(args, false)
+		w.targets, w.opaque = cw.targets, cw.opaque
 	case name == "mv":
-		w.targets, w.opaque = copyWrites(args, true)
+		w = copyWrites(args, true)
 	case name == "rm":
 		w = rmWrites(args)
 	case name == "sort":

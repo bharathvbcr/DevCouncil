@@ -56,8 +56,8 @@ use devmap_store::seed::{
     set_file_writable, sidecar, stage_seed_healing_wal, DonorCsr, SQLITE_SIDECARS, STORE_SIDECARS,
 };
 use devmap_store::{
-    CallersPage, DeadPage, FileEdges, GenerationEdges, SearchNarrowing, SearchPage, Store,
-    StoredEdge, StoredFile, StoredSymbol,
+    CallersPage, CsrUnsupportedVersion, DeadPage, FileEdges, GenerationEdges, SearchNarrowing,
+    SearchPage, Store, StoredEdge, StoredFile, StoredSymbol,
 };
 use serde::{Deserialize, Serialize};
 
@@ -3166,6 +3166,8 @@ impl StackedStore {
         )?;
         let lease_path = stack_lease_path(&self.worktree_root);
         check_identity(base_file, &self.lease.base, "base snapshot", &lease_path)?;
+        // Whether the base's CSR is copied beside the placed store.
+        let mut place_csr = self.csr_file.is_some();
         if let (Some(file), Some(record)) = (&self.csr_file, &self.lease.csr) {
             check_identity(file, record, "CSR sidecar", &lease_path)?;
             verify_csr_content(file, record)?;
@@ -3173,8 +3175,19 @@ impl StackedStore {
             // keeps this base's generation: a CSR stamped for another one would
             // be served as the store's graph. The base is sealed, so refuse
             // rather than repair.
-            let stamped = csr_generation_of_open_file(file)?;
-            if stamped != u64::from(self.lease.generation_id) {
+            let stamped = match csr_generation_of_open_file(file) {
+                Ok(stamped) => Some(stamped),
+                // A base sealed by an earlier release holds a CSR in a format
+                // this build does not read. It is the base's own (identity and
+                // content checked above), only old: the store is placed without
+                // it, and its first reader rebuilds the sidecar from the store.
+                Err(err) if err.downcast_ref::<CsrUnsupportedVersion>().is_some() => {
+                    place_csr = false;
+                    None
+                }
+                Err(err) => return Err(err),
+            };
+            if let Some(stamped) = stamped.filter(|&s| s != u64::from(self.lease.generation_id)) {
                 bail!(
                     "the lane's CSR sidecar is stamped for generation {stamped} but its base store is generation {}; \
                      refusing to place a store beside it. {}",
@@ -3193,7 +3206,7 @@ impl StackedStore {
                 remove_file_if_present(&sidecar(&target_db, suffix))?;
             }
             promote_immutable_base_to_store(base_file, &target_db, &self.worktree_root)?;
-            if let Some(csr_file) = &self.csr_file {
+            if let Some(csr_file) = self.csr_file.as_ref().filter(|_| place_csr) {
                 clone_or_copy_file(csr_file, &dst_csr)?;
                 set_file_writable(&dst_csr)?;
             }
@@ -9064,6 +9077,70 @@ mod tests {
             "the orphan CSR was copied into the lane's base"
         );
         StackedStore::open(&lane).expect("a base without a CSR is served from its store");
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// A lane base sealed by an earlier release carries a version 1 CSR, which
+    /// this build no longer reads. The base is sealed and not rewritten:
+    /// materialize places the store without that CSR (the identity and
+    /// content checks still run), and the placed store's first reader rebuilds
+    /// the sidecar from the store in the current format.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn materialize_leaves_a_version_1_base_csr_behind_and_the_store_rebuilds_it() {
+        let root = temp_repo_dir("csr-v1-materialize");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+        let lane = add_lane(&anchor, &root, "lane");
+        let mut lease = provision_stacked_worktree(&anchor, &lane).unwrap();
+        let canon = lane.canonicalize().unwrap();
+        let base_dir = lease.base_dir();
+        let csr = csr_path_for_store(base_dir.join("base.sqlite"));
+        set_dir_mode(&base_dir, 0o755).unwrap();
+        set_file_writable(&csr).unwrap();
+        // The version 1 layout of the same graph: version 1, no flags, the
+        // header past its first 72 bytes zeroed, nothing after the attribute array.
+        let mut bytes = fs::read(&csr).unwrap();
+        let word = |b: &[u8], at: usize| u64::from_le_bytes(b[at..at + 8].try_into().unwrap());
+        let end = (word(&bytes, 64) as usize + word(&bytes, 32) as usize * 2 + 7) & !7;
+        bytes[8..12].copy_from_slice(&1u32.to_le_bytes());
+        bytes[12..16].copy_from_slice(&0u32.to_le_bytes());
+        bytes[72..128].fill(0);
+        bytes.truncate(end);
+        fs::remove_file(&csr).unwrap();
+        fs::write(&csr, &bytes).unwrap();
+        set_file_readonly(&csr).unwrap();
+        set_dir_mode(&base_dir, 0o555).unwrap();
+        lease.csr =
+            Some(file_record(&File::open(&csr).unwrap(), sha256_file_hex(&csr).unwrap()).unwrap());
+        fs::write(
+            stack_lease_path(&canon),
+            serde_json::to_vec_pretty(&lease).unwrap(),
+        )
+        .unwrap();
+
+        let mut stacked = StackedStore::open(&lane).expect("the version 1 CSR is the lease's");
+        let placed = stacked
+            .materialize_seeded_store()
+            .expect("a version 1 base CSR must not fail materialize");
+        drop(stacked);
+        let placed_csr = csr_path_for_store(&placed);
+        assert!(
+            !placed_csr.exists() || fs::read(&placed_csr).unwrap()[8..12] != 1u32.to_le_bytes(),
+            "the version 1 CSR was placed beside the store"
+        );
+        let store = Store::open(&placed).unwrap();
+        let reader = store
+            .open_latest_csr_sidecar()
+            .unwrap()
+            .expect("the placed store has a graph");
+        assert_eq!(reader.generation(), u64::from(lease.generation_id));
+        assert_eq!(
+            fs::read(&placed_csr).unwrap()[8..12],
+            devmap_store::csr::DC_GRAPH_VERSION.to_le_bytes(),
+            "the first reader rebuilds the sidecar in the current format"
+        );
+        drop(store);
         let _ = remove_readonly_tree(&root);
     }
 

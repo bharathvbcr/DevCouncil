@@ -7,6 +7,7 @@ package verify
 
 import (
 	"errors"
+	"sort"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
@@ -56,6 +57,42 @@ type NextAction struct {
 	StderrPath                 *string  `json:"stderr_path"`
 }
 
+// Per-check execution statuses for deterministic verification check lists.
+const (
+	CheckStatusPassed        = "passed"
+	CheckStatusFailed        = "failed"
+	CheckStatusNotRun        = "not_run"
+	CheckStatusNotApplicable = "not_applicable"
+)
+
+// CheckStatus reports the deterministic execution outcome of one verification
+// check using fixed privacy-safe vocabulary codes (never raw stderr, symbol
+// names, or unredacted paths).
+type CheckStatus struct {
+	Name   string `json:"name"`
+	Status string `json:"status"`
+	Reason string `json:"reason,omitempty"`
+}
+
+// SortCheckStatuses returns a deterministically sorted copy of checks ordered
+// by check name (with status and reason as tiebreakers).
+func SortCheckStatuses(in []CheckStatus) []CheckStatus {
+	if len(in) == 0 {
+		return []CheckStatus{}
+	}
+	out := append([]CheckStatus(nil), in...)
+	sort.Slice(out, func(i, j int) bool {
+		if out[i].Name != out[j].Name {
+			return out[i].Name < out[j].Name
+		}
+		if out[i].Status != out[j].Status {
+			return out[i].Status < out[j].Status
+		}
+		return out[i].Reason < out[j].Reason
+	})
+	return out
+}
+
 // MCPResult is the leased verify_task success payload (golden mcp/verify).
 type MCPResult struct {
 	OK                    bool     `json:"ok"`
@@ -78,6 +115,7 @@ type MCPResult struct {
 	// DegradedReasons names the checks that could not run or failed without
 	// blocking when Status is "degraded". Degraded is never passed.
 	DegradedReasons      []string                           `json:"degraded_reasons,omitempty"`
+	Checks               []CheckStatus                      `json:"checks,omitempty"`
 	Structural           *StructuralReport                  `json:"structural,omitempty"`
 	CompletenessEnvelope *devmap.DevMapCompletenessEnvelope `json:"devmap_completeness,omitempty"`
 	BlockingGaps         []Gap                              `json:"blocking_gaps"`
@@ -103,6 +141,7 @@ type TaskCLIResult struct {
 	RigorApplied          []string                           `json:"rigor_applied"`
 	RigorSkippedReason    string                             `json:"rigor_skipped_reason,omitempty"`
 	DegradedReasons       []string                           `json:"degraded_reasons,omitempty"`
+	Checks                []CheckStatus                      `json:"checks,omitempty"`
 	Structural            *StructuralReport                  `json:"structural,omitempty"`
 	CompletenessEnvelope  *devmap.DevMapCompletenessEnvelope `json:"devmap_completeness,omitempty"`
 	GapCount              int                                `json:"gap_count"`

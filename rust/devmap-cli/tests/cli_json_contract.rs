@@ -1100,11 +1100,33 @@ fn devmap_json_satisfies_stdio_v3_contract() {
     };
 
     let root = fixture("stdio-contract-v3");
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .env("GIT_AUTHOR_NAME", "Contract Test")
+            .env("GIT_AUTHOR_EMAIL", "contract@example.com")
+            .env("GIT_COMMITTER_NAME", "Contract Test")
+            .env("GIT_COMMITTER_EMAIL", "contract@example.com")
+            .output()
+            .unwrap_or_else(|e| panic!("git {args:?} failed to spawn: {e}"));
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init"]);
     std::fs::write(
         root.join("app.py"),
         "COUNTER = 0\n\ndef run():\n    global COUNTER\n    COUNTER += 1\n    return COUNTER\n",
     )
     .unwrap();
+    run_git(&["add", "app.py"]);
+    run_git(&["commit", "-m", "initial"]);
+    std::fs::write(root.join("helper.py"), "def helper():\n    return 42\n").unwrap();
+    run_git(&["add", "helper.py"]);
+    run_git(&["commit", "-m", "add helper"]);
 
     let build_out = run(&root, &["--json", "build", "."]);
     assert!(
@@ -1156,6 +1178,38 @@ fn devmap_json_satisfies_stdio_v3_contract() {
     );
     let writers_doc = one_json_line(&writers_out, "stdio contract writers_result");
     assert_conforms("writers_result", &writers_doc);
+
+    let mq_out = run(
+        &root,
+        &["--json", "merge-queue-plan", "--allow-degraded", "HEAD"],
+    );
+    assert!(
+        matches!(mq_out.status.code(), Some(0) | Some(1)),
+        "merge-queue-plan failed with {:?}: {}",
+        mq_out.status.code(),
+        String::from_utf8_lossy(&mq_out.stderr)
+    );
+    let mq_doc = one_json_line(&mq_out, "stdio contract merge_queue_plan_result");
+    assert_conforms("merge_queue_plan_result", &mq_doc);
+
+    let sc_out = run(
+        &root,
+        &[
+            "--json",
+            "semantic-conflicts",
+            "--allow-degraded",
+            "HEAD~1",
+            "HEAD",
+        ],
+    );
+    assert!(
+        matches!(sc_out.status.code(), Some(0) | Some(1)),
+        "semantic-conflicts failed with {:?}: {}",
+        sc_out.status.code(),
+        String::from_utf8_lossy(&sc_out.stderr)
+    );
+    let sc_doc = one_json_line(&sc_out, "stdio contract semantic_conflicts_result");
+    assert_conforms("semantic_conflicts_result", &sc_doc);
 
     // Verify union-type validation catches boolean or missing `walk_incomplete`.
     for (name, sample) in [
