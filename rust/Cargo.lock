@@ -472,6 +472,7 @@ dependencies = [
  "dc-redact",
  "dc-regress",
  "dc-regress-store",
+ "dc-store",
  "devmap-analyze",
  "devmap-extract",
  "devmap-query",

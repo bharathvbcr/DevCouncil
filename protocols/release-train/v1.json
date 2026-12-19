@@ -14,7 +14,7 @@
     "extraction_schema_version": "145",
     "dc_store_schema": 11,
     "workbench_schema": 19,
-    "host_contract_version": 3,
+    "host_contract_version": 4,
     "dc_verify_schema": 2
   },
   "repositories": {
@@ -42,7 +42,7 @@
         "extraction_schema_version": "145",
         "dc_store_schema": 11,
         "workbench_schema": 19,
-        "host_contract_version": 3,
+        "host_contract_version": 4,
         "dc_verify_schema": 2
       },
       "go_mod": {

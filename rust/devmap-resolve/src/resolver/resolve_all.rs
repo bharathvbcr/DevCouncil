@@ -204,12 +204,15 @@ use super::*;
 /// Python `Extraction::dynamic_dispatch` (`getattr`) facts from extraction v144
 /// into `Resolution::Dispatch` edges (or explicit `dynamic_dispatch:` unresolved
 /// rows), so stored Swift and Python edges and unresolved rows are stale.
-/// 36: Unified TypeScript module export graph (`ts_export_graph`), multi-hop
+/// 36: JS/TS value-position string-literal receivers (`"..."`, `'...'`,
+/// `` `...` ``) classify as `UnresolvedClass::Builtin` strictly by receiver
+/// literal syntax, so stored JS/TS unresolved classes are stale.
+/// 37: Unified TypeScript module export graph (`ts_export_graph`), multi-hop
 /// namespace path-walking, multi-step TypeScript fluent expression evaluator
 /// (`evaluate_ts_fluent_chain`), and callable `$constructor(...)` factory
 /// bindings (extraction v145), so stored JS/TS edges and unresolved classes
 /// are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "36";
+pub const RESOLUTION_REUSE_EPOCH: &str = "37";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
