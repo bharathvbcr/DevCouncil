@@ -37,7 +37,16 @@ mkdir -p "$CORPUS"
 
 cat > "$WORK/stub-ok" <<'STUB'
 #!/bin/bash
-echo '{"timings":{"total_seconds":0.5,"stages":[]},"symbols":3,"edges":2,"unresolved_calls":1}'
+db=""
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--db" ]; then db=$2; shift 2; continue; fi
+  shift
+done
+if [ -n "$db" ]; then
+  printf 'maindb' > "$db"
+  printf 'waldata' > "${db}-wal"
+fi
+echo '{"timings":{"total_seconds":0.5,"stages":[{"stage":"resolving","seconds":0.2,"sub":[{"stage":"resolver:index","seconds":0.05,"sub":[]}]}]},"symbols":3,"edges":2,"unresolved_calls":1}'
 STUB
 cat > "$WORK/stub-bad" <<'STUB'
 #!/bin/bash
@@ -74,6 +83,22 @@ rc=$?
 if grep -q 'failed' "$WORK/stdout2" "$WORK/stderr2"; then
   fail "a failure was reported with no failed build"
 fi
+
+# Verify resolver_index, peak_rss_kib, db_main_bytes, and db_wal_bytes are recorded.
+python3 -I - "$WORK/out-ok/runs.tsv" "$WORK/out-ok/summary.txt" <<'PY' || fail "new benchmark columns missing or malformed"
+import csv, sys
+rows = list(csv.DictReader(open(sys.argv[1]), delimiter="\t"))
+assert len(rows) == 6, f"expected 6 rows, got {len(rows)}"
+for r in rows:
+    assert r["resolver_index"] == "0.0500", f"bad resolver_index: {r['resolver_index']}"
+    assert int(r["peak_rss_kib"]) > 0, f"bad peak_rss_kib: {r['peak_rss_kib']}"
+    assert int(r["db_main_bytes"]) == 6, f"bad db_main_bytes: {r['db_main_bytes']}"
+    assert int(r["db_wal_bytes"]) == 7, f"bad db_wal_bytes: {r['db_wal_bytes']}"
+    assert int(r["db_bytes"]) == 13, f"bad db_bytes: {r['db_bytes']}"
+summary = open(sys.argv[2]).read()
+for col in ("resolver_index(min/med/max)", "peak_rss_kib(min/med/max)", "db_main_bytes(min/med/max)", "db_wal_bytes(min/med/max)"):
+    assert col in summary, f"missing {col} in summary.txt"
+PY
 
 # Warm-daemon arm: starts `serve --socket <path>`, passes DEVMAP_IPC_PATH to
 # builds, records daemon_peak_rss_mib, and stops the daemon after inc2.
@@ -117,4 +142,4 @@ grep -q 'daemon_peak_rss_mib' "$WORK/out-warm/runs.tsv" || fail "daemon_peak_rss
 grep -q 'total_spread' "$WORK/out-warm/summary.txt" || fail "total_spread column missing from summary.txt"
 grep -q 'A/B delta' "$WORK/out-warm/summary.txt" || fail "A/B delta summary missing from summary.txt"
 
-echo "PASS: devmap_build_ab.sh accounts for failed builds and warm-daemon arms"
+echo "PASS: devmap_build_ab.sh accounts for failed builds, resolver_index/RSS/WAL metrics, and warm-daemon arms"

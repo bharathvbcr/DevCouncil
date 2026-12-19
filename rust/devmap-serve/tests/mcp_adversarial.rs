@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use devmap_serve::mcp::{handle_line, serve_streams, tool_specs, StoreSlot};
+use devmap_serve::mcp::{handle_line, serve_streams, tool_specs, StoreSlot, ToolSet};
 use devmap_store::Store;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -45,7 +45,7 @@ fn corpus_store() -> Arc<Store> {
 }
 
 fn corpus() -> Arc<StoreSlot> {
-    Arc::new(StoreSlot::ready("in-memory", corpus_store()))
+    Arc::new(StoreSlot::ready("in-memory", corpus_store()).with_tool_set(ToolSet::All))
 }
 
 /// Removes every `verified_age_ms`: the moment a verdict was read differs
@@ -351,6 +351,9 @@ async fn every_published_default_is_the_default_that_is_applied() {
     // `repo_path`, so each default is compared over real repositories.
     let workspace = workspace_fixture::Fixture::new("defaults")
         .expect("git is required for the workspace tools' fixture");
+    let workspace_store = Arc::new(
+        StoreSlot::resolving(None, workspace.app.clone(), None).with_tool_set(ToolSet::All),
+    );
     let app = workspace.app.display().to_string();
     let mut checked = 0usize;
 
@@ -437,8 +440,20 @@ async fn every_published_default_is_the_default_that_is_applied() {
                 .expect("object")
                 .insert(field.clone(), declared.clone());
 
-            let mut omitted = call(&store, &tool, base.clone()).await;
-            let mut explicit = call(&store, &tool, explicit).await;
+            let target = if matches!(
+                tool.as_str(),
+                "devmap_workspace_search"
+                    | "devmap_workspace_links"
+                    | "devmap_federate_impact"
+                    | "devmap_workspace_clones"
+                    | "devmap_workspace_dead"
+            ) {
+                &workspace_store
+            } else {
+                &store
+            };
+            let mut omitted = call(target, &tool, base.clone()).await;
+            let mut explicit = call(target, &tool, explicit).await;
             // `devmap_status` declares a default (`summary`), so this gate
             // runs `status`, which remembers a source-freshness verdict; every
             // later answer then reports that verdict's age. The age is when
@@ -511,7 +526,8 @@ async fn defect_a_directory_at_the_db_path_is_reported_as_an_unbuilt_index() {
 #[tokio::test]
 async fn the_two_transports_answer_the_same_question_identically() {
     let raw = corpus_store();
-    let slot = Arc::new(StoreSlot::ready("in-memory", Arc::clone(&raw)));
+    let slot =
+        Arc::new(StoreSlot::ready("in-memory", Arc::clone(&raw)).with_tool_set(ToolSet::All));
 
     let cases: Vec<(&str, Value, Value)> = vec![
         ("devmap_status", json!({}), json!({"cmd": "status"})),

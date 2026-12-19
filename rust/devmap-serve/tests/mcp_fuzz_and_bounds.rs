@@ -21,7 +21,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use devmap_serve::mcp::{handle_line, serve_streams, structured_content_violation, StoreSlot};
+use devmap_serve::mcp::{
+    handle_line, serve_streams, structured_content_violation, StoreSlot, ToolSet,
+};
 use devmap_store::Store;
 use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
@@ -51,7 +53,7 @@ fn corpus() -> Arc<StoreSlot> {
     store
         .save_generation(&extractions, &resolution, &analysis)
         .expect("generation");
-    Arc::new(StoreSlot::ready("in-memory", Arc::new(store)))
+    Arc::new(StoreSlot::ready("in-memory", Arc::new(store)).with_tool_set(ToolSet::All))
 }
 
 /// xorshift64*, so the corpus is random but the run is reproducible. A fuzz
@@ -1069,7 +1071,8 @@ fn save_repo_generation(store: &Store, repo: &stateful_fuzz::MicroRepo) -> u64 {
 fn build_repo_store(repo: &stateful_fuzz::MicroRepo) -> (Arc<Store>, Arc<StoreSlot>, u64) {
     let store = Arc::new(Store::open_in_memory().expect("in-memory store"));
     let generation_id = save_repo_generation(&store, repo);
-    let slot = Arc::new(StoreSlot::ready("in-memory", Arc::clone(&store)));
+    let slot =
+        Arc::new(StoreSlot::ready("in-memory", Arc::clone(&store)).with_tool_set(ToolSet::All));
     (store, slot, generation_id)
 }
 
