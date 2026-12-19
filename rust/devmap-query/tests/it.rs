@@ -177,6 +177,8 @@ mod skeleton_envelopes;
 mod snapshot_budget;
 #[cfg(feature = "parse")]
 mod source_read_security;
+#[cfg(feature = "parse")]
+mod stacked_bases_gc;
 mod stat_memo_spawns_are_test_only;
 #[cfg(feature = "parse")]
 mod stateful_stacked_store;

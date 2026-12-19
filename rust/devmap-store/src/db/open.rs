@@ -1309,11 +1309,11 @@ impl Store {
                         );
                     }
                     if std::time::Instant::now() >= deadline {
-                        let owner = Self::writer_lock_holder(lock_path);
-                        anyhow::bail!(
-                            "another devmap writer holds {lock_path:?} (pid {owner}); \
-                             waited {wait:?}. Wait for it to finish, or stop that process."
-                        );
+                        return Err(anyhow::Error::new(super::WriterLockHeld {
+                            lock_path: lock_path.to_path_buf(),
+                            holder_pid: Self::writer_lock_holder(lock_path),
+                            waited: wait,
+                        }));
                     }
                     std::thread::sleep(poll);
                 }
