@@ -50,6 +50,11 @@ const FEATURE_OFF_SAFE: &[(&str, &[&str])] = &[
             // Reads `docs/devmap/DIVERGENCES.md` and nothing else.
             "divergences_x42_names_swift",
             "global_excludes_are_one_rule",
+            // The build script's lockfile lookup, compiled into the test by
+            // `#[path]`; its one stamped-version check is gated on `parse`
+            // inside the module. Verified with `cargo check -p devmap-extract
+            // --no-default-features --all-targets`.
+            "grammar_lockfile",
             "ignore_rule_tolerance",
             "one_ignore_owner",
             "path_policy_and_excludes",

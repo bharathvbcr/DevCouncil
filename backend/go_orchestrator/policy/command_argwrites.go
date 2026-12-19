@@ -607,10 +607,11 @@ func teeWrites(args []shellWord) ([]string, bool) {
 	return targets, opaque
 }
 
-// copyWrites returns the paths cp (or, with move, mv) writes. Options that take
-// a separate argument are -t/--target-directory and -S/--suffix; the rest are
-// flags or carry their value after =.
-func copyWrites(args []shellWord, move bool) ([]string, bool) {
+// copyWrites returns the paths cp (or, with move, mv) writes, and for mv
+// records moved-away source operands in deletes as well as targets. Options
+// that take a separate argument are -t/--target-directory and -S/--suffix; the
+// rest are flags or carry their value after =.
+func copyWrites(args []shellWord, move bool) argWrites {
 	targetDir, haveTargetDir := "", false
 	noTargetDir, endOfOptions := false, false
 	backup, backupOpaque := false, false
@@ -632,7 +633,7 @@ func copyWrites(args []shellWord, move bool) ([]string, bool) {
 			case "target-directory":
 				if !hasValue {
 					if k+1 >= len(args) {
-						return nil, false // cp/mv refuse a missing argument and write nothing
+						return argWrites{} // cp/mv refuse a missing argument and write nothing
 					}
 					k++
 					value = args[k].text
@@ -661,7 +662,7 @@ func copyWrites(args []shellWord, move bool) ([]string, bool) {
 			case "suffix":
 				if !hasValue {
 					if k+1 >= len(args) {
-						return nil, false // cp/mv refuse a missing argument and write nothing
+						return argWrites{} // cp/mv refuse a missing argument and write nothing
 					}
 					k++
 					value = args[k].text
@@ -683,7 +684,7 @@ func copyWrites(args []shellWord, move bool) ([]string, bool) {
 				value := cluster[c+1:]
 				if value == "" {
 					if k+1 >= len(args) {
-						return nil, false // cp/mv refuse a missing argument and write nothing
+						return argWrites{} // cp/mv refuse a missing argument and write nothing
 					}
 					k++
 					value = args[k].text
@@ -713,6 +714,7 @@ func copyWrites(args []shellWord, move bool) ([]string, bool) {
 			}
 		}
 	}
+	var deletes []string
 	if move {
 		var sources []string
 		switch {
@@ -722,10 +724,11 @@ func copyWrites(args []shellWord, move bool) ([]string, bool) {
 			sources = operands[:len(operands)-1]
 		}
 		var moveOpaque bool
-		targets, moveOpaque = appendResolvable(targets, sources)
+		deletes, moveOpaque = appendResolvable(nil, sources)
+		targets = append(targets, deletes...)
 		opaque = opaque || moveOpaque
 	}
-	return targets, opaque
+	return argWrites{targets: targets, deletes: deletes, opaque: opaque}
 }
 
 // copyTargets names what cp (or, with move, mv) writes once the options are

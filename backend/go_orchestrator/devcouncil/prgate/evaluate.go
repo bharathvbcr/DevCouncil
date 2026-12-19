@@ -146,6 +146,7 @@ func Evaluate(in EvalInput) Report {
 			HeadSHA:         in.HeadSHA,
 			MergeBaseSHA:    in.MergeBaseSHA,
 			GatesRun:        []string{},
+			Checks:          []CheckStatus{},
 			Coverage:        CoverageSummary{Measured: false, Status: "not measured"},
 			Blast:           BlastQualification{AffectedTests: []string{}, Degraded: []DegradedItem{}, Notices: []NoticeItem{}},
 			Findings:        []FindingItem{},
@@ -396,6 +397,7 @@ func Evaluate(in EvalInput) Report {
 	// Evaluate DevMap preview breaking-change findings and degradation signals.
 	blockingBreaking := mode == "enforce"
 	previewSkippedRecorded := false
+	previewDegradedReason := ""
 	previewsSorted := append([]PreviewCheckResult(nil), in.Previews...)
 	sort.Slice(previewsSorted, func(i, j int) bool {
 		pi := previewsSorted[i].Path
@@ -417,6 +419,9 @@ func Evaluate(in EvalInput) Report {
 		redactedPath := redactSecretPath(path)
 		if p.Skipped {
 			previewSkippedRecorded = true
+			if previewDegradedReason == "" {
+				previewDegradedReason = "preview_skipped_files"
+			}
 			degraded = append(degraded, DegradedItem{
 				Code:    "preview_skipped_files",
 				Path:    redactedPath,
@@ -425,6 +430,9 @@ func Evaluate(in EvalInput) Report {
 			continue
 		}
 		if p.Err != nil || p.Report == nil {
+			if previewDegradedReason == "" {
+				previewDegradedReason = "preview_unavailable"
+			}
 			degraded = append(degraded, DegradedItem{
 				Code:    "preview_unavailable",
 				Path:    redactedPath,
@@ -433,6 +441,9 @@ func Evaluate(in EvalInput) Report {
 			continue
 		}
 		if !p.Report.DeltaAvailable || p.Report.ParseStatus == "Failed" || p.Report.ComparedAgainst == "unreadable" {
+			if previewDegradedReason == "" {
+				previewDegradedReason = "preview_parse_failed"
+			}
 			degraded = append(degraded, DegradedItem{
 				Code:    "preview_parse_failed",
 				Path:    redactedPath,
@@ -476,6 +487,9 @@ func Evaluate(in EvalInput) Report {
 		}
 	}
 	if in.PreviewSkippedCount > 0 && !previewSkippedRecorded {
+		if previewDegradedReason == "" {
+			previewDegradedReason = "preview_skipped_files"
+		}
 		degraded = append(degraded, DegradedItem{
 			Code:    "preview_skipped_files",
 			Message: FixedDegradedMessage("preview_skipped_files"),
@@ -483,6 +497,7 @@ func Evaluate(in EvalInput) Report {
 	}
 
 	// Evaluate DevMap API shape-check mismatches and scan completeness.
+	shapeMismatchCount := 0
 	if in.ShapeCheckErr != nil {
 		degraded = append(degraded, DegradedItem{
 			Code:    "shape_check_unavailable",
@@ -517,6 +532,7 @@ func Evaluate(in EvalInput) Report {
 			collectMismatch(c)
 		}
 		sort.Strings(mismatchKeys)
+		shapeMismatchCount = len(mismatchKeys)
 		for i := range mismatchKeys {
 			item := FindingItem{
 				ID:       fmt.Sprintf("api_shape_mismatch_%d", i+1),
@@ -721,6 +737,18 @@ func Evaluate(in EvalInput) Report {
 	}
 	blastChangedMismatch := blastQ.Available && !in.Range.RigorError && !blastQ.Error &&
 		!changedFilesConsistent(in.Range.ChangedFiles, in.Blast.ChangedFiles, blastPartial)
+	rep.Checks = buildPRGateChecks(
+		in,
+		blastQ,
+		blastChangedMismatch,
+		previewDegradedReason,
+		previewFindingSeq,
+		shapeMismatchCount,
+		diffCheckQ,
+		breakingQ,
+		hasStructuralDiagnostics,
+		structEval,
+	)
 
 	// Strict fail-closed outcome & exit-code mapping.
 	// Degraded NEVER maps to neutral or success.
@@ -863,6 +891,7 @@ func errorReport(in EvalInput, code, desc string) Report {
 		MergeBaseSHA:      in.MergeBaseSHA,
 		ErrorCode:         code,
 		GatesRun:          []string{},
+		Checks:            []CheckStatus{},
 		Coverage:          CoverageSummary{Measured: false, Status: "not measured"},
 		Blast:             BlastQualification{AffectedTests: []string{}, Degraded: []DegradedItem{}, Notices: []NoticeItem{}},
 		Findings:          []FindingItem{},
@@ -961,4 +990,165 @@ func sortNoticeItems(in []NoticeItem) []NoticeItem {
 		return out[i].Message < out[j].Message
 	})
 	return out
+}
+
+func buildPRGateChecks(
+	in EvalInput,
+	blastQ BlastQualification,
+	blastChangedMismatch bool,
+	previewDegradedReason string,
+	previewFindingCount int,
+	shapeMismatchCount int,
+	diffCheckQ *DiffCheckQualification,
+	breakingQ *BreakingQualification,
+	hasStructuralDiagnostics bool,
+	structEval verify.StructuralEvalResult,
+) []CheckStatus {
+	byName := make(map[string]CheckStatus, len(in.Range.Checks)+7)
+	add := func(name, status, reason string) {
+		safeName := safeWord(name)
+		safeReason := ""
+		if reason != "" {
+			safeReason = safeWord(reason)
+		}
+		byName[safeName] = CheckStatus{
+			Name:   safeName,
+			Status: sanitizeCheckStatus(status),
+			Reason: safeReason,
+		}
+	}
+
+	for _, c := range in.Range.Checks {
+		add(c.Name, c.Status, c.Reason)
+	}
+
+	// 1. devmap_blast
+	switch {
+	case blastQ.Error:
+		add("devmap_blast", verify.CheckStatusNotRun, blastQ.ErrorCode)
+	case blastChangedMismatch:
+		add("devmap_blast", verify.CheckStatusNotRun, "blast_changed_files_mismatch")
+	case len(blastQ.Degraded) > 0:
+		add("devmap_blast", verify.CheckStatusNotRun, blastQ.Degraded[0].Code)
+	case blastQ.Available && !blastQ.Complete && len(blastQ.Notices) == 0:
+		add("devmap_blast", verify.CheckStatusNotRun, BlastDegIncompleteUnexplained)
+	case blastQ.Available:
+		add("devmap_blast", verify.CheckStatusPassed, "")
+	default:
+		add("devmap_blast", verify.CheckStatusNotRun, BlastErrUnavailable)
+	}
+
+	// 2. devmap_preview
+	switch {
+	case len(in.Previews) == 0 && in.PreviewSkippedCount == 0:
+		add("devmap_preview", verify.CheckStatusNotApplicable, "not_configured")
+	case previewDegradedReason != "":
+		add("devmap_preview", verify.CheckStatusNotRun, previewDegradedReason)
+	case previewFindingCount > 0:
+		add("devmap_preview", verify.CheckStatusFailed, "breaking_change_detected")
+	default:
+		add("devmap_preview", verify.CheckStatusPassed, "")
+	}
+
+	// 3. devmap_shape_check
+	switch {
+	case in.ShapeCheck == nil && in.ShapeCheckErr == nil:
+		add("devmap_shape_check", verify.CheckStatusNotApplicable, "not_configured")
+	case in.ShapeCheckErr != nil:
+		add("devmap_shape_check", verify.CheckStatusNotRun, "shape_check_unavailable")
+	case !in.ShapeCheck.Scan.Complete:
+		add("devmap_shape_check", verify.CheckStatusNotRun, "shape_check_incomplete")
+	case shapeMismatchCount > 0:
+		add("devmap_shape_check", verify.CheckStatusFailed, "api_shape_mismatch")
+	default:
+		add("devmap_shape_check", verify.CheckStatusPassed, "")
+	}
+
+	// 4. devmap_diff_check
+	switch {
+	case diffCheckQ == nil:
+		add("devmap_diff_check", verify.CheckStatusNotApplicable, "not_configured")
+	case diffCheckQ.Error:
+		add("devmap_diff_check", verify.CheckStatusNotRun, diffCheckQ.ErrorCode)
+	case !diffCheckQ.Complete:
+		add("devmap_diff_check", verify.CheckStatusNotRun, "diff_check_incomplete")
+	case diffCheckQ.FindingsCount > 0:
+		add("devmap_diff_check", verify.CheckStatusFailed, "breaking_change_detected")
+	default:
+		add("devmap_diff_check", verify.CheckStatusPassed, "")
+	}
+
+	// 5. breaking_check
+	switch {
+	case breakingQ == nil:
+		add("breaking_check", verify.CheckStatusNotApplicable, "not_configured")
+	case breakingQ.Error:
+		add("breaking_check", verify.CheckStatusNotRun, breakingQ.ErrorCode)
+	case in.Breaking != nil && len(in.Breaking.Degraded) > 0:
+		code := safeWord(in.Breaking.Degraded[0].Code)
+		if code == "unknown" {
+			code = "breaking_check_unavailable"
+		}
+		add("breaking_check", verify.CheckStatusNotRun, code)
+	case in.Breaking != nil && in.Breaking.Verdict == "degraded":
+		add("breaking_check", verify.CheckStatusNotRun, "breaking_check_unavailable")
+	case breakingQ.BlockingCount > 0 || (in.Breaking != nil && len(in.Breaking.Findings) > 0):
+		add("breaking_check", verify.CheckStatusFailed, "breaking_change_detected")
+	default:
+		add("breaking_check", verify.CheckStatusPassed, "")
+	}
+
+	// 6. structural_diagnostics
+	switch {
+	case !hasStructuralDiagnostics && in.Structural == nil:
+		add("structural_diagnostics", verify.CheckStatusNotApplicable, "not_configured")
+	case hasStructuralDiagnostics && in.DiagnosticsErr != nil:
+		add("structural_diagnostics", verify.CheckStatusNotRun, verify.DegradedDiagnosticsUnavailable)
+	case hasStructuralDiagnostics && len(structEval.Degraded) > 0:
+		add("structural_diagnostics", verify.CheckStatusNotRun, structEval.Degraded[0].Code)
+	case hasStructuralDiagnostics && len(structEval.Gaps) > 0:
+		add("structural_diagnostics", verify.CheckStatusFailed, "structural_findings")
+	case hasStructuralDiagnostics:
+		add("structural_diagnostics", verify.CheckStatusPassed, "")
+	case in.Structural.GenerationDrift:
+		add("structural_diagnostics", verify.CheckStatusNotRun, "structural_generation_drift")
+	case in.Structural.Degraded || !in.Structural.Available:
+		add("structural_diagnostics", verify.CheckStatusNotRun, "structural_diagnostics_degraded")
+	case len(in.StructuralGaps) > 0:
+		add("structural_diagnostics", verify.CheckStatusFailed, "structural_findings")
+	default:
+		add("structural_diagnostics", verify.CheckStatusPassed, "")
+	}
+
+	// 7. symbol_collisions
+	switch {
+	case in.Collisions == nil:
+		add("symbol_collisions", verify.CheckStatusNotApplicable, "not_configured")
+	case in.Collisions.Incomplete:
+		add("symbol_collisions", verify.CheckStatusNotRun, DegradedCollisionCheckIncomplete)
+	case !in.Collisions.Checked:
+		add("symbol_collisions", verify.CheckStatusNotRun, "collision_check_not_run")
+	case !in.Collisions.NotesRefFound:
+		add("symbol_collisions", verify.CheckStatusNotApplicable, "notes_ref_absent")
+	case len(in.Collisions.Collisions) > 0:
+		add("symbol_collisions", verify.CheckStatusFailed, GapTypeSymbolCollision)
+	default:
+		add("symbol_collisions", verify.CheckStatusPassed, "")
+	}
+
+	out := make([]CheckStatus, 0, len(byName))
+	for _, c := range byName {
+		out = append(out, c)
+	}
+	return verify.SortCheckStatuses(out)
+}
+
+func sanitizeCheckStatus(status string) string {
+	switch status {
+	case verify.CheckStatusPassed, verify.CheckStatusFailed,
+		verify.CheckStatusNotRun, verify.CheckStatusNotApplicable:
+		return status
+	default:
+		return verify.CheckStatusNotRun
+	}
 }
