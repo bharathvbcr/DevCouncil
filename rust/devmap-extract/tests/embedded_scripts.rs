@@ -1197,7 +1197,7 @@ fn the_cache_identity_covers_the_embedded_grammars() {
         // v142 populates LocalBinding.element_of and RUST_ELEMENT_SLOT for Rust collection fields/loops/closures and adds Rayon par_iter* support (pull request #672, stamped 138 on its branch).
         // v143 adds Extraction::structural_shapes (factory return shapes, local initializers, structural type aliases, JSX context providers) and destructured call local initializers.
         EXTRACTION_SCHEMA_VERSION,
-        "143",
+        "144",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );
