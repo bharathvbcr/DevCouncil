@@ -790,3 +790,50 @@ pub fn call_via_param(w: &Wrapper) {
     );
 }
 
+#[test]
+fn rust_string_and_numeric_literal_receivers_classify_as_builtin_while_keeping_extension_traits() {
+    let src = "\
+pub struct Fake;
+impl Fake {
+    pub fn to_string(&self) {}
+    pub fn trim(&self) {}
+    pub fn len(&self) -> usize { 0 }
+    pub fn checked_add(&self, _n: u32) -> Option<u32> { None }
+    pub fn abs(&self) -> f64 { 0.0 }
+}
+
+pub trait StrExt {
+    fn custom_ext(&self);
+}
+impl StrExt for str {
+    fn custom_ext(&self) {}
+}
+
+pub fn check_literals(s: String) {
+    let _ = \"hello\".to_string();
+    let _ = r#\"raw\"#.trim();
+    let _ = b\"bytes\".len();
+    let _ = 42u32.checked_add(1);
+    let _ = 3.14f64.abs();
+    \"hello\".custom_ext();
+    s.as_str().custom_ext();
+}
+";
+    let r = resolve(&[("a.rs", src)]);
+    for callee in ["to_string", "trim", "len", "checked_add", "abs"] {
+        assert_eq!(
+            r.class_of("a.rs::check_literals", callee),
+            vec!["builtin"],
+            "literal receiver call `{callee}` must classify as builtin, got {:?}",
+            r.rows_of("a.rs::check_literals", callee)
+        );
+    }
+    assert!(
+        r.has("a.rs::check_literals", "a.rs::str.custom_ext"),
+        "extension-trait call on string literal must still resolve, got edges {:?} unresolved {:?}",
+        r.edges,
+        r.reasons
+    );
+}
+
+
