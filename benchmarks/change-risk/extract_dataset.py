@@ -19,7 +19,9 @@ import math
 import os
 from pathlib import Path
 import re
+import sqlite3
 import subprocess
+import tempfile
 from typing import Any
 
 # Mirrors `benchmarks/accuracy/corpus.json`
@@ -216,6 +218,185 @@ def build_static_graph_metrics(repo: Path, extensions: tuple[str, ...]) -> dict[
             "blast_radius": float(len(blast)),
         }
     return metrics
+
+
+def resolve_devmap_binary(devmap_bin: Path | str | None = None) -> Path | None:
+    """Locate a compiled `devmap` binary for offline fold-aligned CSR snapshots."""
+    if devmap_bin is not None:
+        cand = Path(devmap_bin)
+        return cand if cand.is_file() else None
+    repo_root = Path(__file__).resolve().parents[2]
+    for rel in (
+        "rust/target/release/devmap",
+        "rust/target/debug/devmap",
+    ):
+        cand = repo_root / rel
+        if cand.is_file():
+            return cand
+    return None
+
+
+def extract_graph_metrics_from_devmap_db(
+    db_path: Path,
+    extensions: tuple[str, ...],
+) -> dict[str, dict[str, float]]:
+    """Read per-file structural graph metrics from a DevMap SQLite/CSR snapshot.
+
+    Uses the latest generation's `paths`, `generation_nodes`, and `edge_rows`
+    (cross-file non-`Contains` resolved edges) to compute `symbol_count`,
+    `total_body_nodes`, `call_fan_in`, and 2-hop `blast_radius`.
+    """
+    con = sqlite3.connect(str(db_path))
+    try:
+        cur = con.cursor()
+        gen_row = cur.execute("SELECT MAX(id) FROM generations").fetchone()
+        if not gen_row or gen_row[0] is None:
+            return {}
+        gen_id = int(gen_row[0])
+
+        id_to_path: dict[int, str] = {}
+        for fid, fpath in cur.execute("SELECT id, path FROM paths").fetchall():
+            norm = str(fpath).lstrip("./")
+            if is_source_file(norm, extensions):
+                id_to_path[int(fid)] = norm
+
+        symbol_counts: Counter[str] = Counter()
+        body_nodes_by_file: Counter[str] = Counter()
+        for fid, kind, bnodes in cur.execute(
+            "SELECT file_id, kind, COALESCE(body_nodes, 0) FROM generation_nodes WHERE generation_id = ?",
+            (gen_id,),
+        ).fetchall():
+            rel = id_to_path.get(int(fid))
+            if rel is None:
+                continue
+            if kind != "File":
+                symbol_counts[rel] += 1
+            body_nodes_by_file[rel] += int(bnodes or 0)
+
+        inbound: dict[str, set[str]] = defaultdict(set)
+        for src_id, dst_id, edge_kind in cur.execute(
+            """
+            SELECT source_file_id, target_file_id, edge_kind
+            FROM edge_rows
+            WHERE valid_from <= ? AND (valid_to IS NULL OR valid_to > ?)
+              AND source_file_id != target_file_id
+              AND edge_kind != 'Contains'
+            """,
+            (gen_id, gen_id),
+        ).fetchall():
+            src = id_to_path.get(int(src_id))
+            dst = id_to_path.get(int(dst_id))
+            if src is not None and dst is not None and src != dst:
+                inbound[dst].add(src)
+    finally:
+        con.close()
+
+    metrics: dict[str, dict[str, float]] = {}
+    for rel in id_to_path.values():
+        callers_1hop = inbound.get(rel, set())
+        blast = set(callers_1hop)
+        for c1 in callers_1hop:
+            blast.update(inbound.get(c1, set()))
+        blast.discard(rel)
+        metrics[rel] = {
+            "symbol_count": float(max(1, symbol_counts.get(rel, 0))),
+            "total_body_nodes": float(body_nodes_by_file.get(rel, 0)),
+            "call_fan_in": float(len(callers_1hop)),
+            "blast_radius": float(len(blast)),
+        }
+    return metrics
+
+
+def build_devmap_csr_snapshot_metrics(
+    repo_path: Path,
+    snapshot_sha: str,
+    extensions: tuple[str, ...],
+    devmap_bin: Path | str | None = None,
+    build_timeout_s: float = 120.0,
+) -> tuple[dict[str, dict[str, float]], str]:
+    """Build a fold-aligned DevMap CSR graph snapshot at `snapshot_sha`.
+
+    Creates a clean detached git worktree at `snapshot_sha` (offline) so no
+    future commits after the temporal split boundary can leak into graph
+    features. Runs `devmap build --no-daemon --progress never` when a compiled
+    `devmap` binary is available, falling back to snapshot-aligned static graph
+    extraction otherwise.
+    """
+    resolved_bin = resolve_devmap_binary(devmap_bin)
+    with tempfile.TemporaryDirectory(prefix="devmap-fold-snap-") as tmp_str:
+        tmp_dir = Path(tmp_str)
+        wt_dir = tmp_dir / "wt"
+        db_path = tmp_dir / "devmap.sqlite"
+        run_git_bounded(
+            repo_path,
+            ["worktree", "add", "--detach", "--force", str(wt_dir), snapshot_sha],
+            timeout=30.0,
+        )
+        try:
+            if resolved_bin is not None:
+                proc = subprocess.run(
+                    [
+                        str(resolved_bin),
+                        "build",
+                        "--no-daemon",
+                        "--progress",
+                        "never",
+                        "--db",
+                        str(db_path),
+                        str(wt_dir),
+                    ],
+                    capture_output=True,
+                    text=True,
+                    encoding="utf-8",
+                    errors="replace",
+                    env=offline_env(),
+                    timeout=build_timeout_s,
+                )
+                if proc.returncode != 0:
+                    raise RuntimeError(
+                        f"devmap build failed at {snapshot_sha} ({proc.returncode}): {proc.stderr.strip()[:300]}"
+                    )
+                metrics = extract_graph_metrics_from_devmap_db(db_path, extensions)
+                return metrics, "devmap_csr_snapshot"
+            metrics = build_static_graph_metrics(wt_dir, extensions)
+            return metrics, "static_snapshot_fallback"
+        finally:
+            try:
+                run_git_bounded(repo_path, ["worktree", "remove", "--force", str(wt_dir)], timeout=30.0)
+            except (RuntimeError, subprocess.TimeoutExpired):
+                pass
+            try:
+                run_git_bounded(repo_path, ["worktree", "prune"], timeout=15.0)
+            except (RuntimeError, subprocess.TimeoutExpired):
+                pass
+
+
+def apply_graph_snapshot_to_rows(
+    rows: list[dict[str, Any]],
+    graph_metrics: dict[str, dict[str, float]],
+) -> list[dict[str, Any]]:
+    """Return shallow-copied commit rows with graph features recomputed from `graph_metrics`."""
+    updated: list[dict[str, Any]] = []
+    for row in rows:
+        files = row.get("files") or []
+        feats = dict(row["features"])
+        if files:
+            feats["blast_radius"] = round(
+                sum(graph_metrics.get(f, {}).get("blast_radius", 0.0) for f in files), 4
+            )
+            feats["call_fan_in"] = round(
+                sum(graph_metrics.get(f, {}).get("call_fan_in", 0.0) for f in files), 4
+            )
+            feats["touched_symbols"] = round(
+                sum(graph_metrics.get(f, {}).get("symbol_count", 1.0) for f in files), 4
+            )
+            feats["total_body_nodes"] = round(
+                sum(graph_metrics.get(f, {}).get("total_body_nodes", 0.0) for f in files), 4
+            )
+        copied = dict(row)
+        copied["features"] = feats
+        updated.append(copied)
+    return updated
 
 
 def parse_deleted_preimage_hunks(diff_text: str, extensions: tuple[str, ...]) -> list[tuple[str, int, int]]:
@@ -489,6 +670,7 @@ def extract_repo_dataset(
             {
                 "sha": entry["sha"],
                 "timestamp": ts,
+                "files": files,
                 "is_fix_commit": entry["is_fix"],
                 "is_revert_commit": entry["is_revert"],
                 "first_fix_timestamp": first_fix_ts_by_sha.get(entry["sha"]),

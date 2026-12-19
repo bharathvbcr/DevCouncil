@@ -106,3 +106,25 @@ func TestFileGateWithoutOrgForbiddenChanges_Unchanged(t *testing.T) {
 		t.Errorf("without OrgForbiddenChanges, got %+v; want soft %s", d, RuleNoTask)
 	}
 }
+
+func TestOrgPolicyHasForbiddenChangesAndClone(t *testing.T) {
+	if (OrgPolicy{}).HasForbiddenChanges() {
+		t.Error("zero-value OrgPolicy should report HasForbiddenChanges() == false")
+	}
+	if (OrgPolicy{ForbiddenChanges: []string{"", "   "}}).HasForbiddenChanges() {
+		t.Error("blank-only OrgPolicy should report HasForbiddenChanges() == false")
+	}
+	if !(OrgPolicy{ForbiddenChanges: []string{"./"}}).HasForbiddenChanges() {
+		t.Error("root './' pattern should report HasForbiddenChanges() == true")
+	}
+
+	orig := OrgPolicy{ForbiddenChanges: []string{"org_secret/**"}}
+	if !orig.HasForbiddenChanges() {
+		t.Error("non-empty OrgPolicy should report HasForbiddenChanges() == true")
+	}
+	cp := orig.Clone()
+	orig.ForbiddenChanges[0] = "mutated/**"
+	if len(cp.ForbiddenChanges) != 1 || cp.ForbiddenChanges[0] != "org_secret/**" {
+		t.Errorf("Clone did not isolate backing slice: got %v", cp.ForbiddenChanges)
+	}
+}

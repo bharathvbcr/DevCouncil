@@ -27,6 +27,14 @@ type Gate struct {
 	Subsystems policy.SubsystemMap
 	// GlobalAllowedCommands supplement every task's own command allowlist.
 	GlobalAllowedCommands []string
+	// OrgPolicy is the active enterprise/organization-level policy snapshot
+	// enforced across all write, command redirect, sibling worktree, and child
+	// gate evaluations. Zero value means no enterprise restrictions.
+	OrgPolicy policy.OrgPolicy
+	// OrgPolicyLoader optionally loads the latest enterprise policy snapshot
+	// when ReloadPolicy is called. If it returns an error, ReloadPolicy fails
+	// closed and retains the previously active OrgPolicy.
+	OrgPolicyLoader func() (policy.OrgPolicy, error)
 	// Matcher answers every policy decision's pattern questions; nil is
 	// fnmatch, which every host uses (docs/gusset-candidates.md). A matcher
 	// that can fail turns its error into a hard denial under the engine
@@ -62,9 +70,11 @@ type Gate struct {
 
 	// Hierarchy fields for child gates created via NewChild.
 	// parent and label are immutable after NewChild returns.
-	parent   *Gate
-	label    string
-	children map[childKey]*childRecorder
+	parent             *Gate
+	label              string
+	children           map[childKey]*childRecorder
+	orgPolicyGen       uint64
+	parentOrgPolicyGen uint64
 }
 
 // maxRecordedDecisions is how many decisions the gate keeps for Decisions and
@@ -155,28 +165,82 @@ func New(reg *flags.Registry, root string, subsystems policy.SubsystemMap) (*Gat
 
 // NewChild creates a child gate rooted at wtRoot with the given agent label.
 // The child shares the parent's Flags, Ledger, Subsystems, Matcher, and ledger
-// callbacks (with its own copy of GlobalAllowedCommands) and forwards every
-// recorded decision to the parent so parent.Report() aggregates all child
-// decisions with per-child attribution and reflects them in Report.Strict().
+// callbacks (with its own copy of GlobalAllowedCommands and OrgPolicy snapshot)
+// and forwards every recorded decision to the parent so parent.Report()
+// aggregates all child decisions with per-child attribution and reflects them
+// in Report.Strict().
 func (g *Gate) NewChild(wtRoot, label string) *Gate {
 	if g == nil {
 		return nil
 	}
+	orgPolicy, orgGen := g.orgPolicySnapshot()
+	g.mu.Lock()
+	loader := g.OrgPolicyLoader
+	g.mu.Unlock()
 	return &Gate{
 		Flags:                 g.Flags,
 		Ledger:                g.Ledger,
 		Root:                  wtRoot,
 		Subsystems:            g.Subsystems,
 		GlobalAllowedCommands: append([]string(nil), g.GlobalAllowedCommands...),
+		OrgPolicy:             orgPolicy,
+		OrgPolicyLoader:       loader,
 		Matcher:               g.Matcher,
 		OnIssue:               g.OnIssue,
 		OnChange:              g.OnChange,
 		parent:                g,
 		label:                 label,
+		parentOrgPolicyGen:    orgGen,
 	}
 }
 
-// ReloadPolicy recomputes the grant policy from the registry and installs it.
+// SetOrgPolicy atomically installs a defensive copy of p as this gate's active
+// enterprise policy snapshot. Existing child gates created via NewChild observe
+// the updated snapshot immediately on their next evaluation.
+func (g *Gate) SetOrgPolicy(p policy.OrgPolicy) {
+	g.mu.Lock()
+	g.OrgPolicy = p.Clone()
+	g.orgPolicyGen++
+	g.mu.Unlock()
+}
+
+// ActiveOrgPolicy returns an immutable copy of the active enterprise policy
+// snapshot for this gate.
+func (g *Gate) ActiveOrgPolicy() policy.OrgPolicy {
+	p, _ := g.orgPolicySnapshot()
+	return p
+}
+
+func (g *Gate) orgPolicySnapshot() (policy.OrgPolicy, uint64) {
+	g.mu.Lock()
+	own := g.OrgPolicy.Clone()
+	gen := g.orgPolicyGen
+	parent := g.parent
+	parentGen := g.parentOrgPolicyGen
+	g.mu.Unlock()
+	if parent != nil {
+		pPolicy, pGen := parent.orgPolicySnapshot()
+		if pGen != parentGen {
+			return pPolicy, pGen
+		}
+	}
+	return own, gen
+}
+
+func (g *Gate) fileGate(root string, allowNeighbors, allowSameDir, hardRules bool, orgPolicy policy.OrgPolicy) policy.FileGate {
+	return policy.FileGate{
+		Root:                root,
+		Subsystems:          g.Subsystems,
+		AllowNeighbors:      allowNeighbors,
+		AllowSameDir:        allowSameDir,
+		HardRules:           hardRules,
+		OrgForbiddenChanges: orgPolicy.Clone().ForbiddenChanges,
+		Matcher:             g.Matcher,
+	}
+}
+
+// ReloadPolicy recomputes the grant policy from the registry and installs it,
+// and refreshes OrgPolicy when OrgPolicyLoader is configured.
 //
 // Every other flag this gate consults is read at the point of use, so a change
 // lands on the next decision without anyone doing anything. The six grants.*
@@ -187,11 +251,34 @@ func (g *Gate) NewChild(wtRoot, label string) *Gate {
 // not the one deciding.
 //
 // Callers run this after a successful move. The grants already in the ledger
-// are kept; see Ledger.SetPolicy.
+// are kept; see Ledger.SetPolicy. If OrgPolicyLoader returns an error,
+// ReloadPolicy fails closed and retains the previously active OrgPolicy and
+// grant policy rather than dropping enterprise restrictions.
 func (g *Gate) ReloadPolicy() error {
 	p, err := grantPolicyFrom(g.Flags)
 	if err != nil {
 		return err
+	}
+
+	g.mu.Lock()
+	loader := g.OrgPolicyLoader
+	g.mu.Unlock()
+
+	var loadedOrg policy.OrgPolicy
+	var hasLoadedOrg bool
+	if loader != nil {
+		loadedOrg, err = loader()
+		if err != nil {
+			return err
+		}
+		hasLoadedOrg = true
+	}
+
+	if hasLoadedOrg {
+		g.mu.Lock()
+		g.OrgPolicy = loadedOrg.Clone()
+		g.orgPolicyGen++
+		g.mu.Unlock()
 	}
 	g.Ledger.SetPolicy(p)
 	return nil
@@ -205,6 +292,10 @@ func (g *Gate) ReloadPolicy() error {
 // was allowed because enforcement is off still carries the rule that would
 // have fired — which is what makes an advisory run useful rather than blank.
 func (g *Gate) EvaluateWrite(path string, task *dc.Task, op dc.Operation) (policy.Decision, error) {
+	return g.evaluateWriteWithOrgPolicy(path, task, op, g.ActiveOrgPolicy())
+}
+
+func (g *Gate) evaluateWriteWithOrgPolicy(path string, task *dc.Task, op dc.Operation, orgPolicy policy.OrgPolicy) (policy.Decision, error) {
 	mode, modeOrigin, err := flags.EffectiveGateMode(g.Flags, flags.PolicyFileMode)
 	if err != nil {
 		return policy.Decision{}, err
@@ -222,14 +313,7 @@ func (g *Gate) EvaluateWrite(path string, task *dc.Task, op dc.Operation) (polic
 		return policy.Decision{}, err
 	}
 
-	fg := policy.FileGate{
-		Root:           g.Root,
-		Subsystems:     g.Subsystems,
-		AllowNeighbors: neighbors,
-		AllowSameDir:   sameDir,
-		HardRules:      hardRules,
-		Matcher:        g.Matcher,
-	}
+	fg := g.fileGate(g.Root, neighbors, sameDir, hardRules, orgPolicy)
 	decision := fg.EvaluateFileChange(path, task, op, false)
 	return g.settle(decision, mode, modeOrigin, flags.PolicyFileMode), nil
 }
@@ -249,12 +333,7 @@ func (g *Gate) EvaluateRead(path string, task *dc.Task) (policy.Decision, error)
 	if err != nil {
 		return policy.Decision{}, err
 	}
-	fg := policy.FileGate{
-		Root:       g.Root,
-		Subsystems: g.Subsystems,
-		HardRules:  hardRules,
-		Matcher:    g.Matcher,
-	}
+	fg := g.fileGate(g.Root, false, false, hardRules, g.ActiveOrgPolicy())
 	return g.settle(fg.EvaluateRead(path, task), mode, modeOrigin, flags.PolicyFileMode), nil
 }
 
@@ -337,26 +416,35 @@ func (g *Gate) EvaluateCommand(command string, task *dc.Task) (policy.Decision, 
 		return settleCmd(decision), nil
 	}
 
-	refusal, err := EvaluateRedirectsOpsInRoot(command, g.Root, taskIDOf(task), task != nil, func(target string, op dc.Operation) (policy.Decision, error) {
-		// Through EvaluateWrite, not the bare ladder: a redirect target must be
-		// judged by exactly what a direct write to the same path faces, ledger
-		// and file-mode posture included, or the two surfaces contradict each
-		// other. It also records the target decision, which is why the
-		// FromTarget branch below does not record it again.
-		return g.EvaluateWrite(target, task, op)
-	}, func(siblingRoot, target string, op dc.Operation) (policy.Decision, error) {
-		// Registered sibling `git -C <sibling>` writes face hard rules against
-		// the sibling worktree (never caller planned_files or RuleNoTask).
-		fileMode, fileOrigin, err := flags.EffectiveGateMode(g.Flags, flags.PolicyFileMode)
-		if err != nil {
-			return policy.Decision{}, err
-		}
-		d := EvaluateSiblingHardRules(siblingRoot, target, op, hardRules, g.Subsystems, g.Matcher)
-		if d.Blocked() && d.Severity == policy.Hard {
-			return g.settle(d, fileMode, fileOrigin, flags.PolicyFileMode), nil
-		}
-		return d, nil
-	})
+	orgPolicy := g.ActiveOrgPolicy()
+	refusal, err := EvaluateRedirectsOpsInRootWithOptions(
+		command, g.Root, taskIDOf(task),
+		RedirectOptions{
+			ScopeBound:     task != nil,
+			OrgPolicyBound: orgPolicy.HasForbiddenChanges(),
+		},
+		func(target string, op dc.Operation) (policy.Decision, error) {
+			// Through EvaluateWrite, not the bare ladder: a redirect target must be
+			// judged by exactly what a direct write to the same path faces, ledger
+			// and file-mode posture included, or the two surfaces contradict each
+			// other. It also records the target decision, which is why the
+			// FromTarget branch below does not record it again.
+			return g.evaluateWriteWithOrgPolicy(target, task, op, orgPolicy)
+		},
+		func(siblingRoot, target string, op dc.Operation) (policy.Decision, error) {
+			// Registered sibling `git -C <sibling>` writes face hard rules against
+			// the sibling worktree (never caller planned_files or RuleNoTask).
+			fileMode, fileOrigin, err := flags.EffectiveGateMode(g.Flags, flags.PolicyFileMode)
+			if err != nil {
+				return policy.Decision{}, err
+			}
+			d := g.evaluateSiblingHardRules(siblingRoot, target, op, hardRules, orgPolicy)
+			if d.Blocked() && d.Severity == policy.Hard {
+				return g.settle(d, fileMode, fileOrigin, flags.PolicyFileMode), nil
+			}
+			return d, nil
+		},
+	)
 	if err != nil {
 		return policy.Decision{}, err
 	}
@@ -482,6 +570,23 @@ type OperationEvaluator func(target string, op dc.Operation) (policy.Decision, e
 // sibling Git worktree (`git -C <sibling>`) in that sibling's canonical root.
 type SiblingOperationEvaluator func(siblingRoot, target string, op dc.Operation) (policy.Decision, error)
 
+func (g *Gate) evaluateSiblingHardRules(
+	siblingRoot, target string,
+	op dc.Operation,
+	hardRules bool,
+	orgPolicy policy.OrgPolicy,
+) policy.Decision {
+	d := g.fileGate(siblingRoot, false, false, hardRules, orgPolicy).EvaluateFileChange(target, nil, op, false)
+	if d.Blocked() && d.Severity == policy.Hard {
+		return d
+	}
+	return policy.Decision{
+		Action: policy.Allow,
+		Reason: "Sibling worktree write passed hard rules.",
+		Target: target,
+	}
+}
+
 // EvaluateSiblingHardRules judges one write performed against a registered
 // sibling Git worktree (`git -C <sibling>`) using only hard rules in
 // siblingRoot (never caller planned_files or RuleNoTask). Shared by
@@ -494,11 +599,25 @@ func EvaluateSiblingHardRules(
 	subsystems policy.SubsystemMap,
 	matcher policy.Matcher,
 ) policy.Decision {
+	return EvaluateSiblingHardRulesWithOrgPolicy(siblingRoot, target, op, hardRules, subsystems, matcher, policy.OrgPolicy{})
+}
+
+// EvaluateSiblingHardRulesWithOrgPolicy is EvaluateSiblingHardRules with
+// enterprise OrgPolicy enforcement applied to the sibling worktree root.
+func EvaluateSiblingHardRulesWithOrgPolicy(
+	siblingRoot, target string,
+	op dc.Operation,
+	hardRules bool,
+	subsystems policy.SubsystemMap,
+	matcher policy.Matcher,
+	orgPolicy policy.OrgPolicy,
+) policy.Decision {
 	d := policy.FileGate{
-		Root:       siblingRoot,
-		Subsystems: subsystems,
-		HardRules:  hardRules,
-		Matcher:    matcher,
+		Root:                siblingRoot,
+		Subsystems:          subsystems,
+		HardRules:           hardRules,
+		OrgForbiddenChanges: orgPolicy.Clone().ForbiddenChanges,
+		Matcher:             matcher,
 	}.EvaluateFileChange(target, nil, op, false)
 	if d.Blocked() && d.Severity == policy.Hard {
 		return d

@@ -30,9 +30,17 @@ fn powershell_pattern_recovery_does_not_cap_rust_findings() {
         .iter()
         .find(|r| r.file_path == "src/util.rs" && r.symbol_name == "orphan")
         .expect("orphan must be reported");
+    // Rust is off CONFIDENT_TIER_ELIGIBLE, so its confident branch publishes at
+    // the unproven 0.4 with `confident_tier_unproven`. A coverage cap would
+    // carry the coverage-loss reason instead; that is what this guards.
     assert!(
-        (orphan.confidence - 0.9).abs() < 0.001,
-        "a .vb beside Rust must not demote Rust findings below the confident tier; \
+        (orphan.confidence - UNPROVEN_TIER_CONFIDENCE).abs() < 0.001
+            && !orphan.is_exempt
+            && orphan
+                .exemption_reason
+                .as_deref()
+                .is_some_and(|r| r.starts_with(CONFIDENT_TIER_UNPROVEN)),
+        "a .vb beside Rust must not coverage-cap Rust findings; \
          got confidence={} reason={:?}",
         orphan.confidence,
         orphan.exemption_reason
