@@ -24,11 +24,15 @@ use serde_json::{json, Map, Value};
 /// `id` is measured separately.
 pub const ENVELOPE_RESERVE_BYTES: usize = 512;
 
-/// Largest the compact text block of a modern MCP result may be. A modern
-/// client reads `structuredContent`; the text exists for clients that read
-/// nothing else, and carrying both full-size doubled every large result on the
-/// wire.
-pub const TEXT_MIRROR_BYTES: usize = 256 * 1024;
+/// Default maximum compact JSON byte size for a modern MCP tool result
+/// (~16k tokens at 4 bytes/token). Both `content[0].text` and
+/// `structuredContent` serialize the exact same fitted payload so text-only
+/// and structured MCP hosts see identical data within context budgets.
+pub const DEFAULT_MCP_RESULT_BYTES: usize = 64 * 1024;
+
+/// Alias for [`DEFAULT_MCP_RESULT_BYTES`], retained for callers referencing the
+/// historical text-mirror cap.
+pub const TEXT_MIRROR_BYTES: usize = DEFAULT_MCP_RESULT_BYTES;
 
 /// Default maximum byte size for `devmap --json` CLI output when the caller
 /// does not pass `--max-json-bytes`.
@@ -160,8 +164,7 @@ pub fn escaped_prefix(text: &str, budget: usize) -> &str {
 /// What an MCP tool result is sent as.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fitted {
-    /// The text block: compact JSON (bounded by [`TEXT_MIRROR_BYTES`] in modern
-    /// mode).
+    /// The text block: compact JSON identical to `structured` in modern mode.
     pub text: String,
     /// `structuredContent`, present in modern mode only.
     pub structured: Option<Value>,
@@ -174,15 +177,16 @@ pub fn fit(modern: bool, payload: Value, budget: usize) -> Result<Fitted, String
     fit_for_tool(None, modern, payload, budget)
 }
 
-/// Fit `payload` into `budget` wire bytes for `tool`.
+/// Fit `payload` into `budget` wire bytes for `tool`, using
+/// [`DEFAULT_MCP_RESULT_BYTES`] as the default single-copy payload limit in
+/// modern mode.
 ///
 /// * **Legacy** (`modern` false): the text is the only copy and gets the whole
 ///   budget; it is shortened only as far as cutting the payload requires.
-/// * **Modern** (`modern` true): `structuredContent` is the payload, cut to
-///   what the budget leaves after the text. The text is the same compact JSON
-///   up to [`TEXT_MIRROR_BYTES`] (never more than half the budget); past that
-///   it is the compact form of the payload cut to that size, still JSON of the
-///   same shape.
+/// * **Modern** (`modern` true): a single canonical `Value` is fitted to
+///   [`DEFAULT_MCP_RESULT_BYTES`] (and to `budget` across both wire copies),
+///   and both `text` and `structuredContent` are rendered from that same fitted
+///   value.
 ///
 /// `Err` is the message of a tool execution error: the payload is too large and
 /// holds no list left to cut, or what is left is a page (a list beside a
@@ -193,10 +197,28 @@ pub fn fit_for_tool(
     payload: Value,
     budget: usize,
 ) -> Result<Fitted, String> {
+    fit_for_tool_with_limit(spec, modern, payload, budget, DEFAULT_MCP_RESULT_BYTES)
+}
+
+/// Fit `payload` for `tool` under both a total `wire_budget` (counting both
+/// wire copies in modern mode) and a single-copy `payload_limit` (compact JSON
+/// bytes in modern mode).
+///
+/// Both `content[0].text` and `structuredContent` are always rendered from the
+/// exact same fitted `Value`. If the payload cannot be shortened to the active
+/// limit, returns `Err` with a tool-accurate refusal message rather than an
+/// empty text stub.
+pub fn fit_for_tool_with_limit(
+    spec: Option<&ToolBudgetSpec>,
+    modern: bool,
+    payload: Value,
+    wire_budget: usize,
+    payload_limit: usize,
+) -> Result<Fitted, String> {
     let compact = serde_json::to_string(&payload)
         .map_err(|error| format!("result could not be serialized: {error}"))?;
     if !modern {
-        if escaped_len(&compact) <= budget {
+        if escaped_len(&compact) <= wire_budget {
             return Ok(Fitted {
                 text: compact,
                 structured: None,
@@ -204,8 +226,8 @@ pub fn fit_for_tool(
         }
         let original = compact.len();
         drop(compact);
-        let cut = truncate(spec, payload, original, budget, escaped_compact_len)
-            .map_err(|refusal| refusal_message(spec, &refusal, original, budget))?;
+        let cut = truncate(spec, payload, original, wire_budget, escaped_compact_len)
+            .map_err(|refusal| refusal_message(spec, &refusal, original, wire_budget))?;
         return Ok(Fitted {
             text: to_compact(&cut)?,
             structured: None,
@@ -213,44 +235,41 @@ pub fn fit_for_tool(
     }
 
     let original = compact.len();
-    // The mirror never takes more than half the budget, so the copy a modern
-    // client reads always has at least the other half to itself.
-    let mirror = TEXT_MIRROR_BYTES.min(budget / 2);
-    let text = if escaped_len(&compact) <= mirror {
-        compact
-    } else {
-        drop(compact);
-        match truncate(spec, payload.clone(), original, mirror, escaped_compact_len) {
-            Ok(cut) => to_compact(&cut)?,
-            // Whatever stops the mirror (a page that cannot be cut honestly, or
-            // a payload of long text with no list to cut) is the mirror's
-            // problem, not the call's: the text says so and points at
-            // `structuredContent`, which carries the result whole when the
-            // budget allows. The call fails only if that copy cannot fit,
-            // below.
-            Err(_) => to_compact(&json!({
-                TRUNCATION_KEY: {
-                    "budget_bytes": mirror,
-                    "original_bytes": original,
-                    "arrays": [],
-                    "arrays_total": 0,
-                    "retry_guidance": retry_guidance(spec),
-                    "note": "this result is too large to mirror as text; read structuredContent",
-                }
-            }))?,
-        }
-    };
-    let room = budget.saturating_sub(escaped_len(&text));
-    let structured = if original <= room {
-        payload
-    } else {
-        truncate(spec, payload, original, room, compact_len)
-            .map_err(|refusal| refusal_message(spec, &refusal, original, budget))?
-    };
+    let initial_wire = escaped_len(&compact) + original;
+    if original <= payload_limit && initial_wire <= wire_budget {
+        return Ok(Fitted {
+            text: compact,
+            structured: Some(payload),
+        });
+    }
+    drop(compact);
+
+    // When `wire_budget / 2 <= payload_limit`, fitting `modern_wire_len <=
+    // wire_budget` automatically implies `compact_len < wire_budget / 2 <=
+    // payload_limit` (since `escaped_compact_len(v) > compact_len(v)`), and
+    // keeps any refusal message citing `wire_budget`. Otherwise fit the single
+    // canonical payload to `payload_limit` first, then enforce `wire_budget`
+    // in case JSON escaping pushes the combined wire size over the frame cap.
+    let mut fitted = payload;
+    if payload_limit < wire_budget / 2 && compact_len(&fitted) > payload_limit {
+        fitted = truncate(spec, fitted, original, payload_limit, compact_len)
+            .map_err(|refusal| refusal_message(spec, &refusal, original, payload_limit))?;
+    }
+    if modern_wire_len(&fitted) > wire_budget {
+        fitted = truncate(spec, fitted, original, wire_budget, modern_wire_len)
+            .map_err(|refusal| refusal_message(spec, &refusal, original, wire_budget))?;
+    }
+
     Ok(Fitted {
-        text,
-        structured: Some(structured),
+        text: to_compact(&fitted)?,
+        structured: Some(fitted),
     })
+}
+
+/// Combined wire size of a single canonical `Value` sent in both
+/// `content[0].text` (as a JSON-escaped string) and `structuredContent`.
+fn modern_wire_len(value: &Value) -> usize {
+    escaped_compact_len(value) + compact_len(value)
 }
 
 /// Fit a single compact JSON value (such as `devmap --json` CLI output) into
@@ -732,20 +751,92 @@ mod tests {
     }
 
     #[test]
-    fn modern_text_mirror_is_capped_at_text_mirror_bytes() {
-        let payload = json!({ "ok": true, "events": rows(300, 4000) });
-        let fitted = fit(true, payload, 4 * 1024 * 1024 - 1000).unwrap();
+    fn modern_mode_unifies_text_and_structured_within_64kib_default() {
+        // 400+ KiB payload with a cuttable `items` array.
+        let payload = json!({
+            "ok": true,
+            "items": rows(110, 4_000),
+            "shown": 110,
+            "hidden": 0,
+            "total": 110,
+            "truncated": false,
+        });
+        assert!(compact_len(&payload) > 400 * 1024);
+        let fitted =
+            fit_for_tool(Some(&SEARCH_SPEC), true, payload, 4 * 1024 * 1024 - 1000).unwrap();
         assert!(
-            fitted.text.len() <= TEXT_MIRROR_BYTES,
-            "mirror was {} bytes",
+            fitted.text.len() <= DEFAULT_MCP_RESULT_BYTES,
+            "text was {} bytes (limit {DEFAULT_MCP_RESULT_BYTES})",
             fitted.text.len()
         );
-        let mirror: Value = serde_json::from_str(&fitted.text).unwrap();
-        assert!(mirror["events"].is_array());
-        assert!(mirror[TRUNCATION_KEY].is_object());
+        let parsed_text: Value = serde_json::from_str(&fitted.text).unwrap();
         let structured = fitted.structured.unwrap();
-        assert_eq!(structured["events"].as_array().unwrap().len(), 300);
-        assert!(structured.get(TRUNCATION_KEY).is_none());
+        assert_eq!(
+            parsed_text, structured,
+            "content[0].text and structuredContent must serialize the exact same fitted payload"
+        );
+        assert!(compact_len(&structured) <= DEFAULT_MCP_RESULT_BYTES);
+        assert!(structured["items"].as_array().unwrap().len() < 110);
+        assert_eq!(structured["truncated"], true);
+        assert!(structured[TRUNCATION_KEY].is_object());
+    }
+
+    #[test]
+    fn modern_mode_refuses_uncuttable_or_opaque_cursor_payloads_without_stub() {
+        // 300+ KiB payload with an opaque string `next_cursor`.
+        let paged = json!({
+            "has_more": true,
+            "next_cursor": "opaque-cursor-token",
+            "returned": 80,
+            "items": rows(80, 4_000),
+        });
+        assert!(compact_len(&paged) > 300 * 1024);
+        let paged_err = fit_for_tool(Some(&SEARCH_SPEC), true, paged, 4 * 1024 * 1024)
+            .expect_err("opaque cursor payload over 64 KiB must return Err, not a text stub");
+        assert!(paged_err.contains("smaller `limit`"), "{paged_err}");
+        assert!(!paged_err.contains("read structuredContent"), "{paged_err}");
+
+        // 300 KiB payload with no cuttable arrays.
+        let uncuttable = json!({
+            "verdict": "fail",
+            "giant": "z".repeat(310 * 1024),
+        });
+        let uncuttable_err = fit_for_tool(Some(&SEARCH_SPEC), true, uncuttable, 4 * 1024 * 1024)
+            .expect_err("uncuttable payload over 64 KiB must return Err, not a text stub");
+        assert!(uncuttable_err.contains("`budget`"), "{uncuttable_err}");
+        assert!(uncuttable_err.contains("`paths`"), "{uncuttable_err}");
+        assert!(
+            !uncuttable_err.contains("read structuredContent"),
+            "{uncuttable_err}"
+        );
+    }
+
+    #[test]
+    fn explicit_payload_limit_allows_larger_unified_responses_within_wire_budget() {
+        let payload = json!({
+            "items": rows(60, 4_000),
+            "shown": 60,
+            "hidden": 0,
+            "total": 60,
+            "truncated": false,
+        });
+        // Explicit 160 KiB payload limit inside an 8 MiB wire budget.
+        let explicit_limit = 160 * 1024;
+        let wire_budget = 8 * 1024 * 1024 - ENVELOPE_RESERVE_BYTES;
+        let fitted = fit_for_tool_with_limit(
+            Some(&SEARCH_SPEC),
+            true,
+            payload,
+            wire_budget,
+            explicit_limit,
+        )
+        .unwrap();
+        assert!(wire(&fitted) <= wire_budget);
+        let parsed_text: Value = serde_json::from_str(&fitted.text).unwrap();
+        let structured = fitted.structured.unwrap();
+        assert_eq!(parsed_text, structured);
+        assert!(fitted.text.len() > DEFAULT_MCP_RESULT_BYTES);
+        assert!(fitted.text.len() <= explicit_limit);
     }
 
     #[test]
