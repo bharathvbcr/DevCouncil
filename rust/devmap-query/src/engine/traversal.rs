@@ -943,6 +943,7 @@ pub(super) struct BlastWalk {
     pub(super) unresolved_seeds: bool,
     pub(super) coverage_gap: Option<String>,
     pub(super) attribution_gap: Option<String>,
+    pub(super) call_blind: super::gaps::CallBlindStarts,
 }
 
 /// Reason attached to `ResolutionAvailability::Unavailable` when no target
@@ -982,6 +983,9 @@ impl BlastWalk {
                 gap.clone(),
             );
         }
+        if let Some(caveat) = self.call_blind.honesty_caveat() {
+            summary.push(caveat);
+        }
         summary
     }
 
@@ -993,12 +997,29 @@ impl BlastWalk {
         self.honesty_summary().legacy_walk_incomplete()
     }
 
+    /// True when the walk reached no callers beyond the call-blind start
+    /// files' own containment nodes (`file -> symbol`).
+    fn only_call_blind_containers(&self) -> bool {
+        self.call_blind.every_start_is_blind()
+            && self.bands.iter().all(|band| {
+                band.members.iter().all(|(sym, file)| {
+                    sym == file
+                        && self
+                            .call_blind
+                            .blind
+                            .iter()
+                            .any(|(blind_path, _)| blind_path == file)
+                })
+            })
+    }
+
     /// Sample each band and pack the bands into `token_budget`.
     ///
     /// The two trims are reported separately and neither touches a count:
     /// `nodes_omitted` per band, `hidden`/`truncated` for the band list.
     pub(super) fn into_radius(self, token_budget: u32) -> BlastRadius {
         let honesty = self.honesty_summary();
+        let no_measured_callers = self.only_call_blind_containers();
         let layers: Vec<BlastLayer> = self
             .bands
             .into_iter()
@@ -1041,9 +1062,17 @@ impl BlastWalk {
             token_budget,
         );
         if self.unresolved_seeds {
-            radius.layers.resolution = ResolutionAvailability::Unavailable {
-                reason: NO_TARGET_MATCHED_REASON.to_string(),
+            let reason = match self.call_blind.reason() {
+                Some(blind) => format!("target(s) have no indexed call edges: {blind}"),
+                None => NO_TARGET_MATCHED_REASON.to_string(),
             };
+            radius.layers.resolution = ResolutionAvailability::Unavailable { reason };
+        } else if no_measured_callers {
+            let reason = format!(
+                "target(s) have no measured callers: {}",
+                self.call_blind.reason().unwrap_or_default()
+            );
+            radius.layers.resolution = ResolutionAvailability::Unavailable { reason };
         }
         radius.layers.merge_honesty(honesty);
         radius
@@ -1063,6 +1092,7 @@ impl BlastWalk {
         generation_id: Option<u32>,
     ) -> BlastRadius {
         let honesty = self.honesty_summary();
+        let no_measured_callers = self.only_call_blind_containers();
         let effective_page_limit = cursor
             .and_then(|c| c.page_limit)
             .unwrap_or(BLAST_LAYER_NODE_SAMPLE);
@@ -1211,9 +1241,17 @@ impl BlastWalk {
             next_cursor,
         };
         if self.unresolved_seeds {
-            radius.layers.resolution = ResolutionAvailability::Unavailable {
-                reason: NO_TARGET_MATCHED_REASON.to_string(),
+            let reason = match self.call_blind.reason() {
+                Some(blind) => format!("target(s) have no indexed call edges: {blind}"),
+                None => NO_TARGET_MATCHED_REASON.to_string(),
             };
+            radius.layers.resolution = ResolutionAvailability::Unavailable { reason };
+        } else if no_measured_callers {
+            let reason = format!(
+                "target(s) have no measured callers: {}",
+                self.call_blind.reason().unwrap_or_default()
+            );
+            radius.layers.resolution = ResolutionAvailability::Unavailable { reason };
         }
         radius.layers.merge_honesty(honesty);
         radius
@@ -1730,6 +1768,7 @@ mod tests {
             unresolved_seeds: false,
             coverage_gap: None,
             attribution_gap: None,
+            call_blind: crate::engine::CallBlindStarts::default(),
         };
         let depth_radius = depth_walk.into_radius(10_000);
         assert_eq!(depth_radius.layers.honesty.depth_only(), Some(2));
@@ -1755,6 +1794,7 @@ mod tests {
             unresolved_seeds: false,
             coverage_gap: Some("corpus had a partial file".to_string()),
             attribution_gap: Some("3 unresolved call site(s)".to_string()),
+            call_blind: crate::engine::CallBlindStarts::default(),
         };
         let capped_radius = capped_walk.into_radius(10_000);
         assert!(

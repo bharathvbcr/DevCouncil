@@ -15,7 +15,7 @@ use crate::model::*;
 mod budget;
 pub mod context_pack;
 mod dependencies;
-mod gaps;
+pub(crate) mod gaps;
 mod hits;
 mod in_memory;
 mod trace;
@@ -1849,15 +1849,25 @@ path, or `file::symbol` for both `from` and `to`"
                 radius_side,
                 analysis_status_gap(index.analysis()),
             )?;
-            let coverage_gap = devmap_analyze::combine_reasons(
-                devmap_analyze::combine_reasons(corpus, attribution),
-                call_blind.reason(),
-            );
+            let mut honesty = crate::honesty::HonestySummary::default();
+            if let Some(gap) = corpus {
+                honesty.push_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, gap);
+            }
+            if let Some(gap) = attribution {
+                honesty.push_coverage_gap(
+                    crate::honesty::HonestyCategory::UnresolvedAttribution,
+                    None,
+                    gap,
+                );
+            }
+            if let Some(caveat) = call_blind.honesty_caveat() {
+                honesty.push(caveat);
+            }
             let unavailable_with_recovery =
                 |reason: String, recovery: Option<crate::model::RecoveryHint>| {
                     let mut response =
                         unavailable_response(ResolutionAvailability::Unavailable { reason });
-                    response.walk_incomplete = coverage_gap.clone();
+                    response.merge_honesty(honesty.clone());
                     response.recovery = recovery;
                     response
                 };
@@ -1968,11 +1978,28 @@ path, or `file::symbol` for both `from` and `to`"
                     };
                     let (reason, hint) =
                         crate::recovery::path_exhausted_hint(from, to, &limits, visited);
-                    return Ok(unavailable_with_recovery(reason, Some(hint)));
+                    let mut response = unavailable_with_recovery(reason.clone(), Some(hint));
+                    let stop = TraversalStop {
+                        depth_capped,
+                        node_capped,
+                        ..TraversalStop::default()
+                    };
+                    let mut exhausted_honesty = crate::honesty::HonestySummary::from_traversal_stop(
+                        &stop, max_depth, max_nodes,
+                    );
+                    if exhausted_honesty.is_empty() {
+                        exhausted_honesty.push(crate::honesty::HonestyCaveat::WalkCap {
+                            category: crate::honesty::HonestyCategory::Other,
+                            count: Some(visited),
+                            message: reason,
+                        });
+                    }
+                    response.merge_honesty(exhausted_honesty);
+                    return Ok(response);
                 }
             };
             let mut response = atomic_budget_take(path, req.token_budget, |_| 25);
-            response.walk_incomplete = coverage_gap;
+            response.merge_honesty(honesty);
             Ok(response)
         })
     }
@@ -3669,9 +3696,17 @@ path, or `file::symbol` for both `from` and `to`"
         tests.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.path.cmp(&b.path)));
         let mut response = budget_take(tests, list_budget, affected_test_tokens);
         if walk.unresolved_seeds {
-            response.resolution = ResolutionAvailability::Unavailable {
-                reason: NO_TARGET_MATCHED_REASON.to_string(),
+            let reason = match walk.call_blind.reason() {
+                Some(blind) => format!("target(s) have no indexed call edges: {blind}"),
+                None => NO_TARGET_MATCHED_REASON.to_string(),
             };
+            response.resolution = ResolutionAvailability::Unavailable { reason };
+        } else if response.items.is_empty() && walk.call_blind.every_start_is_blind() {
+            let reason = format!(
+                "target(s) have no measured affected tests: {}",
+                walk.call_blind.reason().unwrap_or_default()
+            );
+            response.resolution = ResolutionAvailability::Unavailable { reason };
         }
         // A test list derived from a walk that stopped early is a lower bound,
         // and the counters above cannot say so — they describe the budget.
@@ -3727,14 +3762,15 @@ path, or `file::symbol` for both `from` and `to`"
         let depth_cap = max_depth.min(MAX_TRAVERSAL_DEPTH);
         let mut seed_set: BTreeSet<(String, String)> = BTreeSet::new();
         let mut unmatched: Vec<String> = Vec::new();
+        let mut unmatched_normalized: Vec<String> = Vec::new();
+        let repo_root = self.latest_repo_root()?;
+        let normalized: Vec<String> = targets
+            .iter()
+            .map(|t| crate::path_norm::normalize_query_target(t, repo_root.as_deref()))
+            .collect();
         let resolved_starts = match precomputed_starts {
             Some(starts) => starts,
             None => {
-                let repo_root = self.latest_repo_root()?;
-                let normalized: Vec<String> = targets
-                    .iter()
-                    .map(|t| crate::path_norm::normalize_query_target(t, repo_root.as_deref()))
-                    .collect();
                 let target_refs: Vec<&str> = normalized.iter().map(|t| t.trim()).collect();
                 indexed_traversal_starts_batch(
                     index,
@@ -3745,15 +3781,24 @@ path, or `file::symbol` for both `from` and `to`"
                 )?
             }
         };
-        for (target, matched) in targets.iter().zip(resolved_starts) {
+        for ((target, norm), matched) in targets.iter().zip(normalized.iter()).zip(resolved_starts)
+        {
             if matched.is_empty() {
                 unmatched.push(target.clone());
+                unmatched_normalized.push(norm.trim().to_string());
                 continue;
             }
             seed_set.extend(matched);
         }
         let starts_dropped = seed_set.len().saturating_sub(TRAVERSAL_MAX_NODES);
         let seeds: Vec<(String, String)> = seed_set.into_iter().take(TRAVERSAL_MAX_NODES).collect();
+        let call_blind = self.call_blind_starts_with_summary(
+            seeds
+                .iter()
+                .map(|(_, file)| file.as_str())
+                .chain(unmatched_normalized.iter().filter_map(|t| query_file(t))),
+            summary,
+        )?;
         let mut walk = BlastWalk {
             seeds,
             unmatched,
@@ -3768,6 +3813,7 @@ path, or `file::symbol` for both `from` and `to`"
             // The corpus half; the reached radius adds its own below.
             coverage_gap: analysis_status_gap(index.analysis()),
             attribution_gap: None,
+            call_blind,
         };
         if walk.seeds.is_empty() {
             walk.unresolved_seeds = true;
@@ -4430,7 +4476,11 @@ path, or `file::symbol` for both `from` and `to`"
                 )?;
                 if let Some(reason) = basis.delta_incomplete.clone() {
                     let mut groups = budget_take(Vec::new(), token_budget, clone_group_tokens);
-                    groups.walk_incomplete = Some(reason);
+                    groups.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                        crate::honesty::HonestyCategory::CoverageGap,
+                        None,
+                        reason,
+                    ));
                     groups.delta_basis = Some(basis.clone());
                     let signed_symbols = candidates.iter().filter(|c| !c.is_block).count();
                     return Ok(CloneReport {
@@ -4461,7 +4511,13 @@ path, or `file::symbol` for both `from` and `to`"
                                 basis.delta_incomplete = Some(reason.clone());
                                 let mut groups =
                                     budget_take(Vec::new(), token_budget, clone_group_tokens);
-                                groups.walk_incomplete = Some(reason);
+                                groups.add_honesty_caveat(
+                                    crate::honesty::HonestyCaveat::coverage_gap(
+                                        crate::honesty::HonestyCategory::CoverageGap,
+                                        None,
+                                        reason,
+                                    ),
+                                );
                                 groups.delta_basis = Some(basis.clone());
                                 let signed_symbols =
                                     candidates.iter().filter(|c| !c.is_block).count();
@@ -4559,7 +4615,11 @@ path, or `file::symbol` for both `from` and `to`"
                         basis.delta_incomplete = Some(reason.clone());
                     }
                     let mut groups = budget_take(Vec::new(), token_budget, clone_group_tokens);
-                    groups.walk_incomplete = Some(reason);
+                    groups.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                        crate::honesty::HonestyCategory::CoverageGap,
+                        None,
+                        reason,
+                    ));
                     groups.delta_basis = delta_basis.clone();
                     return Ok(CloneReport {
                         groups,
@@ -4605,6 +4665,27 @@ path, or `file::symbol` for both `from` and `to`"
 
             let mut groups = budget_take(matching, token_budget, clone_group_tokens);
             groups.delta_basis = delta_basis.clone();
+            if summary.lsh_incomplete {
+                groups.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                    crate::honesty::HonestyCategory::CoverageGap,
+                    Some(summary.lsh_buckets_skipped),
+                    format!(
+                        "LSH near-clone scan skipped {} bucket(s) over {} items ({} candidate(s) affected); \
+                         near-clone groups are a lower bound",
+                        summary.lsh_buckets_skipped,
+                        devmap_analyze::MAX_LSH_BUCKET,
+                        summary.lsh_candidates_affected,
+                    ),
+                ));
+            }
+            let analysis = self.store.latest_analysis_disclosure()?;
+            if let Some(gap) = analysis_status_gap(analysis.as_ref()) {
+                groups.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                    crate::honesty::HonestyCategory::CoverageGap,
+                    None,
+                    gap,
+                ));
+            }
             Ok(CloneReport {
                 groups,
                 signed_symbols: summary.signed_symbols,
@@ -8232,6 +8313,11 @@ fn synthetic_file_symbol(path: &str, repo_root: Option<&str>) -> Option<StoredSy
 #[cfg(test)]
 #[path = "engine/tests/attribution_disclosure_tests.rs"]
 mod attribution_disclosure_tests;
+
+#[cfg(test)]
+#[cfg(feature = "parse")]
+#[path = "engine/tests/honesty_gaps_tests.rs"]
+mod honesty_gaps_tests;
 
 #[cfg(test)]
 #[cfg(feature = "parse")]

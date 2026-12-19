@@ -2483,6 +2483,16 @@ impl Store {
     /// One owner because two readers of the same column would eventually
     /// disagree about which arrays to strip, and the caller that strips less
     /// pulls 10 MB per query without anything saying so.
+    /// Read the latest committed generation's [`AnalysisDisclosure`] without
+    /// deserializing the full `dead_symbols` or `communities` arrays.
+    pub fn latest_analysis_disclosure(&self) -> Result<Option<AnalysisDisclosure>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+            return Ok(None);
+        };
+        Self::analysis_disclosure_in(&snapshot, generation)
+    }
+
     fn analysis_disclosure_in(
         snapshot: &Connection,
         generation: u32,

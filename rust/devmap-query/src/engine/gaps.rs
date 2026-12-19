@@ -258,7 +258,7 @@ pub(super) fn failed_parse_note(total: usize, paths: &[String]) -> Option<String
 /// Use the persisted rate's existing classification, with conservative fallback
 /// for older or inconsistent summaries. These are repository-wide measurements;
 /// no attribution data establishes how many missing links affect this target.
-pub(super) fn attribution_coverage_gap(
+pub(crate) fn attribution_coverage_gap(
     total: Option<usize>,
     coverage: Option<&devmap_analyze::AttributionCoverage>,
 ) -> Option<String> {
@@ -1981,7 +1981,7 @@ impl<'a> QueryEngine<'a> {
 /// `ExtractionCoverage::degraded_reason` lands, so the counts it carries —
 /// files that failed to parse, were recovered by pattern, or were refused by
 /// discovery — come through verbatim from their one owner.
-pub(super) fn analysis_status_gap(
+pub(crate) fn analysis_status_gap(
     analysis: Option<&devmap_analyze::model::AnalysisDisclosure>,
 ) -> Option<String> {
     use devmap_analyze::model::AnalysisStatus;
