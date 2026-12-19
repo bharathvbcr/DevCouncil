@@ -77,8 +77,8 @@ const ASK_BODY_FTS_50_SQL: &str = concat!(
 );
 
 #[cfg(feature = "parse")]
-const LITERAL_INSERT_SQL: &str = "INSERT OR IGNORE INTO payload_literals
-    (payload_id, line, span_start, value, qualified_name, symbol_name)
+const LITERAL_INSERT_SQL: &str = "INSERT INTO payload_literals_v2
+    (payload_id, line, span_start, value, qualified_name_id, symbol_name_id)
  VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
 
 /// How many extractions may be handed to the serializer threads, per thread,
@@ -617,17 +617,22 @@ impl Store {
         // payload is the only place a literal lives, so there is no per-
         // generation copy to reach separately.
         let mut withhold = tx.prepare(
-            "INSERT OR IGNORE INTO payload_literals
-                (payload_id, line, span_start, value, qualified_name, symbol_name)
-             SELECT payload_id, line, span_start, ?2, qualified_name, symbol_name
-               FROM payload_literals
+            "UPDATE payload_literals_v2
+                SET value = ?2
               WHERE payload_id IN (SELECT payload_id FROM file_payloads WHERE file_id = ?1)
                 AND value <> ?2",
         )?;
-        let mut drop_values = tx.prepare(
-            "DELETE FROM payload_literals
+        let mut dedup_withheld = tx.prepare(
+            "DELETE FROM payload_literals_v2
               WHERE payload_id IN (SELECT payload_id FROM file_payloads WHERE file_id = ?1)
-                AND value <> ?2",
+                AND value = ?2
+                AND literal_id NOT IN (
+                    SELECT MIN(literal_id)
+                      FROM payload_literals_v2
+                     WHERE payload_id IN (SELECT payload_id FROM file_payloads WHERE file_id = ?1)
+                       AND value = ?2
+                     GROUP BY payload_id, span_start, value, qualified_name_id
+                )",
         )?;
         let mut payloads =
             tx.prepare("SELECT payload_id, extraction_json FROM file_payloads WHERE file_id = ?1")?;
@@ -643,7 +648,7 @@ impl Store {
         };
         for (id, path) in secret_ids {
             withhold.execute(params![id, WITHHELD_LITERAL_VALUE])?;
-            drop_values.execute(params![id, WITHHELD_LITERAL_VALUE])?;
+            dedup_withheld.execute(params![id, WITHHELD_LITERAL_VALUE])?;
             let rows = payloads
                 .query_map(params![id], |row| {
                     let payload_id: i64 = row.get(0)?;
@@ -725,12 +730,42 @@ impl Store {
     }
 
     #[cfg(feature = "parse")]
+    fn ensure_symbol_id_cached(
+        tx: &Connection,
+        cache: &mut std::collections::HashMap<String, i64>,
+        symbols_initially_empty: bool,
+        name: &str,
+    ) -> Result<i64> {
+        if let Some(&id) = cache.get(name) {
+            return Ok(id);
+        }
+        if !symbols_initially_empty {
+            if let Some(id) = tx
+                .prepare_cached("SELECT id FROM symbols WHERE name = ?1")?
+                .query_row(params![name], |row| row.get::<_, i64>(0))
+                .optional()?
+            {
+                cache.insert(name.to_string(), id);
+                return Ok(id);
+            }
+        }
+        tx.prepare_cached("INSERT INTO symbols (name) VALUES (?1)")?
+            .execute(params![name])?;
+        let id = tx.last_insert_rowid();
+        cache.insert(name.to_string(), id);
+        Ok(id)
+    }
+
+    #[cfg(feature = "parse")]
+    #[allow(clippy::too_many_arguments)]
     fn write_payload_rows(
         tx: &Connection,
         payload_id: i64,
         state: PayloadState,
         extraction: &Extraction,
         route_sites: Option<&devmap_extract::route_sites::ScannedRouteSites>,
+        symbol_ids: &mut std::collections::HashMap<String, i64>,
+        symbols_initially_empty: bool,
         spent: &mut WriteBreakdown,
     ) -> Result<()> {
         if state == PayloadState::Reused {
@@ -960,17 +995,35 @@ impl Store {
             }
         }
         let _charge = charge(&mut spent.literals);
+        let mut seen_literals: std::collections::HashSet<(i64, &str, i64)> =
+            std::collections::HashSet::with_capacity(extraction.literals.len());
         for lit in &extraction.literals {
             if lit.value.is_empty() || lit.value.as_bytes().contains(&0) {
                 continue;
             }
+            let span_start = i64::try_from(lit.start_byte).unwrap_or(i64::MAX);
+            let qualified_name_id = Self::ensure_symbol_id_cached(
+                tx,
+                symbol_ids,
+                symbols_initially_empty,
+                &lit.enclosing_qualified_name,
+            )?;
+            if !seen_literals.insert((span_start, lit.value.as_str(), qualified_name_id)) {
+                continue;
+            }
+            let symbol_name_id = Self::ensure_symbol_id_cached(
+                tx,
+                symbol_ids,
+                symbols_initially_empty,
+                &lit.enclosing_name,
+            )?;
             tx.prepare_cached(LITERAL_INSERT_SQL)?.execute(params![
                 payload_id,
                 i64::from(lit.line),
-                i64::try_from(lit.start_byte).unwrap_or(i64::MAX),
+                span_start,
                 lit.value,
-                lit.enclosing_qualified_name,
-                lit.enclosing_name,
+                qualified_name_id,
+                symbol_name_id,
             ])?;
         }
         for (ord_in_file, route) in extraction.routes.iter().enumerate() {
@@ -1385,10 +1438,14 @@ impl Store {
             [],
             |row| row.get(0),
         )?;
-        // One path-id memo for the whole generation write. See
-        // `ensure_path_id_cached`: the edge loop alone asks for two ids per
-        // edge drawn from a file set two orders of magnitude smaller.
+        // One path-id memo and one symbol-id memo for the whole generation write.
         let mut path_ids: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        let mut symbol_ids: std::collections::HashMap<String, i64> =
+            std::collections::HashMap::new();
+        let symbols_initially_empty: bool =
+            tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM symbols)", [], |row| {
+                row.get(0)
+            })?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1681,7 +1738,7 @@ impl Store {
                     });
                     if inserting_literals {
                         let literals_table_empty: bool = tx.query_row(
-                            "SELECT NOT EXISTS(SELECT 1 FROM payload_literals)",
+                            "SELECT NOT EXISTS(SELECT 1 FROM payload_literals_v2)",
                             [],
                             |row| row.get(0),
                         )?;
@@ -1755,6 +1812,8 @@ impl Store {
                             payload_state,
                             extraction,
                             route_sites.as_ref(),
+                            &mut symbol_ids,
+                            symbols_initially_empty,
                             spent,
                         )?;
                         // This file's membership as a delta: nothing when its open
@@ -1792,7 +1851,7 @@ impl Store {
                     if loop_result.is_ok() {
                         tx.execute_batch(
                             "CREATE INDEX IF NOT EXISTS idx_payload_literals_value
-                                ON payload_literals (value)",
+                                ON payload_literals_v2 (value)",
                         )?;
                     }
                 }
@@ -1992,6 +2051,17 @@ impl Store {
         // each. Computed on every build and not only on scoped ones: it is what
         // the *next* build compares against, so a build that skipped it would
         // cost the following one the whole saving.
+        #[derive(Hash)]
+        struct EdgeDigestKey<'a> {
+            source_file_id: u32,
+            target_file_id: u32,
+            source_symbol: &'a str,
+            target_symbol: &'a str,
+            edge_kind: &'a str,
+            confidence: u64,
+            resolution: Option<&'a str>,
+            candidate_total: Option<i64>,
+        }
         let mut fresh_edge_digests: std::collections::HashMap<u32, RowSetDigest> =
             std::collections::HashMap::new();
         for (index, edge) in resolution.edges.iter().enumerate() {
@@ -2001,7 +2071,21 @@ impl Store {
             fresh_edge_digests
                 .entry(src_f_id)
                 .or_default()
-                .absorb(&edge_tuple(edge, &kind_labels, src_f_id, tgt_f_id));
+                .absorb(&EdgeDigestKey {
+                    source_file_id: src_f_id,
+                    target_file_id: tgt_f_id,
+                    source_symbol: edge.source_symbol.as_str(),
+                    target_symbol: edge.target_symbol.as_str(),
+                    edge_kind: kind_labels[&edge.edge_kind].as_str(),
+                    confidence: edge.confidence.persist_real().to_bits(),
+                    resolution: edge
+                        .resolution
+                        .as_ref()
+                        .map(|r| crate::edge_index::resolution_kind_label(r)),
+                    candidate_total: crate::edge_index::ambiguous_candidate_total(
+                        edge.resolution.as_deref(),
+                    ),
+                });
         }
         // How many rows each of those files *actually* has live, asked of the
         // rows rather than of the record.
@@ -2041,9 +2125,9 @@ impl Store {
             // Compute live edge count via covering indexes (`idx_edge_rows_source`
             // and `idx_edge_rows_closed`) to avoid a full table scan of `edge_rows`.
             let total_edges: i64 =
-                tx.query_row("SELECT COUNT(*) FROM edge_rows", [], |row| row.get(0))?;
+                tx.query_row("SELECT COUNT(*) FROM edge_rows_v2", [], |row| row.get(0))?;
             let closed_edges: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM edge_rows WHERE valid_to IS NOT NULL",
+                "SELECT COUNT(*) FROM edge_rows_v2 WHERE valid_to IS NOT NULL",
                 [],
                 |row| row.get(0),
             )?;
@@ -2056,7 +2140,7 @@ impl Store {
                     .map(|file_id| (*file_id, 0))
                     .collect();
                 let mut stmt =
-                    tx.prepare("SELECT source_file_id FROM edge_rows WHERE valid_to IS NULL")?;
+                    tx.prepare("SELECT source_file_id FROM edge_rows_v2 WHERE valid_to IS NULL")?;
                 let mut rows = stmt.query([])?;
                 while let Some(row) = rows.next()? {
                     // A file this build resolved nothing for is not a candidate to
@@ -2103,6 +2187,31 @@ impl Store {
         // that doc describes — a structure built under one rule and searched
         // under another, whose symptom is not a crash but a build that keeps
         // rows it should have closed.
+        // Intern symbol IDs only for edges in changed files so unchanged files
+        // on incremental builds never touch `symbols`.
+        let mut edge_symbol_ids: Vec<Option<(i64, i64)>> = vec![None; resolution.edges.len()];
+        for (index, edge) in resolution.edges.iter().enumerate() {
+            let Some((src_f_id, _)) = edge_ids[index] else {
+                continue;
+            };
+            if unchanged_edge_files.contains(&src_f_id) {
+                continue;
+            }
+            let src_sym_id = Self::ensure_symbol_id_cached(
+                &tx,
+                &mut symbol_ids,
+                symbols_initially_empty,
+                &edge.source_symbol,
+            )?;
+            let tgt_sym_id = Self::ensure_symbol_id_cached(
+                &tx,
+                &mut symbol_ids,
+                symbols_initially_empty,
+                &edge.target_symbol,
+            )?;
+            edge_symbol_ids[index] = Some((src_sym_id, tgt_sym_id));
+        }
+
         let edge_identity = |index: usize| -> Option<EdgeTuple<'_>> {
             let (src_f_id, tgt_f_id) = edge_ids[index]?;
             // Not a candidate for anything: this file's live rows are not read
@@ -2111,11 +2220,14 @@ impl Store {
             if unchanged_edge_files.contains(&src_f_id) {
                 return None;
             }
+            let (src_sym_id, tgt_sym_id) = edge_symbol_ids[index]?;
             Some(edge_tuple(
                 &resolution.edges[index],
                 &kind_labels,
                 src_f_id,
                 tgt_f_id,
+                src_sym_id,
+                tgt_sym_id,
             ))
         };
         let (edge_buckets, edge_chain) = bucket_identities(resolution.edges.len(), edge_identity);
@@ -2143,8 +2255,8 @@ impl Store {
                 let live = EdgeTuple {
                     source_file_id,
                     target_file_id: row.get(2)?,
-                    source_symbol: std::borrow::Cow::Owned(row.get(3)?),
-                    target_symbol: std::borrow::Cow::Owned(row.get(4)?),
+                    source_symbol_id: row.get(3)?,
+                    target_symbol_id: row.get(4)?,
                     edge_kind: std::borrow::Cow::Owned(row.get(5)?),
                     confidence: row.get::<_, f64>(6)?.to_bits(),
                     // The stored label verbatim, never round-tripped through
@@ -2177,9 +2289,9 @@ impl Store {
                     // Every previously-live edge file is unchanged.
                 } else if should_use_full_scan(changed_live_files.len(), total_stored_live_files) {
                     let mut stmt = tx.prepare(
-                        "SELECT edge_id, source_file_id, target_file_id, source_symbol,
-                                target_symbol, edge_kind, confidence, resolution, candidate_total
-                         FROM edge_rows WHERE valid_to IS NULL",
+                        "SELECT edge_id, source_file_id, target_file_id, source_symbol_id,
+                                target_symbol_id, edge_kind, confidence, resolution, candidate_total
+                         FROM edge_rows_v2 WHERE valid_to IS NULL",
                     )?;
                     let mut rows = stmt.query([])?;
                     while let Some(row) = rows.next()? {
@@ -2188,9 +2300,9 @@ impl Store {
                 } else {
                     for chunk in changed_live_files.chunks(SCOPED_IN_CHUNK_SIZE) {
                         let sql = format!(
-                            "SELECT edge_id, source_file_id, target_file_id, source_symbol,
-                                    target_symbol, edge_kind, confidence, resolution, candidate_total
-                             FROM edge_rows
+                            "SELECT edge_id, source_file_id, target_file_id, source_symbol_id,
+                                    target_symbol_id, edge_kind, confidence, resolution, candidate_total
+                             FROM edge_rows_v2
                              WHERE source_file_id IN ({}) AND valid_to IS NULL",
                             placeholders(chunk.len()),
                         );
@@ -2203,9 +2315,9 @@ impl Store {
                 }
             } else {
                 let mut stmt = tx.prepare(
-                    "SELECT edge_id, source_file_id, target_file_id, source_symbol,
-                            target_symbol, edge_kind, confidence, resolution, candidate_total
-                     FROM edge_rows WHERE valid_to IS NULL",
+                    "SELECT edge_id, source_file_id, target_file_id, source_symbol_id,
+                            target_symbol_id, edge_kind, confidence, resolution, candidate_total
+                     FROM edge_rows_v2 WHERE valid_to IS NULL",
                 )?;
                 let mut rows = stmt.query([])?;
                 while let Some(row) = rows.next()? {
@@ -2215,7 +2327,7 @@ impl Store {
         }
         {
             let mut close = tx.prepare_cached(
-                "UPDATE edge_rows SET valid_to = ?2 WHERE edge_id = ?1 AND valid_to IS NULL",
+                "UPDATE edge_rows_v2 SET valid_to = ?2 WHERE edge_id = ?1 AND valid_to IS NULL",
             )?;
             for edge_id in &close_edges {
                 close.execute(params![edge_id, gen_id])?;
@@ -2226,9 +2338,9 @@ impl Store {
             // resolved edge, 102,083 of them here — and on an incremental build
             // it now runs for the delta alone.
             let mut insert = tx.prepare_cached(
-                "INSERT INTO edge_rows (source_file_id, target_file_id, source_symbol,
-                                        target_symbol, edge_kind, confidence, resolution,
-                                        candidate_total, valid_from, valid_to)
+                "INSERT INTO edge_rows_v2 (source_file_id, target_file_id, source_symbol_id,
+                                           target_symbol_id, edge_kind, confidence, resolution,
+                                           candidate_total, valid_from, valid_to)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
             )?;
             // In emission order, and only the copies the live set did not
@@ -2241,12 +2353,21 @@ impl Store {
                 if edge_matched[index] {
                     continue;
                 }
-                let tuple = edge_tuple(edge, &kind_labels, src_f_id, tgt_f_id);
+                let (src_sym_id, tgt_sym_id) =
+                    edge_symbol_ids[index].expect("changed edge must have interned symbol ids");
+                let tuple = edge_tuple(
+                    edge,
+                    &kind_labels,
+                    src_f_id,
+                    tgt_f_id,
+                    src_sym_id,
+                    tgt_sym_id,
+                );
                 insert.execute(params![
                     tuple.source_file_id,
                     tuple.target_file_id,
-                    tuple.source_symbol.as_ref(),
-                    tuple.target_symbol.as_ref(),
+                    tuple.source_symbol_id,
+                    tuple.target_symbol_id,
                     tuple.edge_kind.as_ref(),
                     f64::from_bits(tuple.confidence),
                     tuple.resolution.as_deref(),
@@ -2757,9 +2878,11 @@ impl Store {
                     .map(|digest| digest.rows)
                     .fold(0u64, u64::saturating_add);
                 let total_unresolved: i64 =
-                    tx.query_row("SELECT COUNT(*) FROM unresolved_rows", [], |row| row.get(0))?;
+                    tx.query_row("SELECT COUNT(*) FROM unresolved_rows_v2", [], |row| {
+                        row.get(0)
+                    })?;
                 let closed_unresolved: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM unresolved_rows WHERE valid_to IS NOT NULL",
+                    "SELECT COUNT(*) FROM unresolved_rows_v2 WHERE valid_to IS NOT NULL",
                     [],
                     |row| row.get(0),
                 )?;
@@ -2773,7 +2896,7 @@ impl Store {
                         .map(|file_id| (*file_id, 0))
                         .collect();
                     let mut stmt = tx.prepare(
-                        "SELECT source_file_id FROM unresolved_rows WHERE valid_to IS NULL",
+                        "SELECT source_file_id FROM unresolved_rows_v2 WHERE valid_to IS NULL",
                     )?;
                     let mut rows = stmt.query([])?;
                     while let Some(row) = rows.next()? {
@@ -2936,8 +3059,28 @@ impl Store {
                 })
                 .collect();
 
+            let mut source_symbol_ids: Vec<i64> = vec![UNASSIGNED; resolution.unresolved.len()];
+            for (index, unresolved) in resolution.unresolved.iter().enumerate() {
+                if unchanged_unresolved_files.contains(&source_ids[index]) {
+                    continue;
+                }
+                source_symbol_ids[index] = Self::ensure_symbol_id_cached(
+                    &tx,
+                    &mut symbol_ids,
+                    symbols_initially_empty,
+                    &unresolved.source_symbol,
+                )?;
+            }
+
             let unresolved_tuple = |index: usize| -> UnresolvedTuple<'_> {
-                unresolved_tuple_at(index, &source_ids, &reason_ids, &class_ids, resolution)
+                unresolved_tuple_at(
+                    index,
+                    &source_ids,
+                    &source_symbol_ids,
+                    &reason_ids,
+                    &class_ids,
+                    resolution,
+                )
             };
 
             // One closure for the bucketing and the search, for the reason the
@@ -2967,7 +3110,7 @@ impl Store {
                     let unresolved_id: i64 = row.get(0)?;
                     let live = UnresolvedTuple {
                         source_file_id,
-                        source_symbol: std::borrow::Cow::Owned(row.get(2)?),
+                        source_symbol_id: row.get(2)?,
                         callee_name: std::borrow::Cow::Owned(row.get(3)?),
                         reason_id: row.get(4)?,
                         classification_id: row.get(5)?,
@@ -3002,9 +3145,9 @@ impl Store {
                         total_stored_live_files,
                     ) {
                         let mut stmt = tx.prepare(
-                            "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
+                            "SELECT unresolved_id, source_file_id, source_symbol_id, callee_name,
                                     reason_id, classification_id, receiver
-                             FROM unresolved_rows WHERE valid_to IS NULL",
+                             FROM unresolved_rows_v2 WHERE valid_to IS NULL",
                         )?;
                         let mut rows = stmt.query([])?;
                         while let Some(row) = rows.next()? {
@@ -3013,9 +3156,9 @@ impl Store {
                     } else {
                         for chunk in changed_live_files.chunks(SCOPED_IN_CHUNK_SIZE) {
                             let sql = format!(
-                                "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
+                                "SELECT unresolved_id, source_file_id, source_symbol_id, callee_name,
                                         reason_id, classification_id, receiver
-                                 FROM unresolved_rows
+                                 FROM unresolved_rows_v2
                                  WHERE source_file_id IN ({}) AND valid_to IS NULL",
                                 placeholders(chunk.len()),
                             );
@@ -3028,9 +3171,9 @@ impl Store {
                     }
                 } else {
                     let mut stmt = tx.prepare(
-                        "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
+                        "SELECT unresolved_id, source_file_id, source_symbol_id, callee_name,
                                 reason_id, classification_id, receiver
-                         FROM unresolved_rows WHERE valid_to IS NULL",
+                         FROM unresolved_rows_v2 WHERE valid_to IS NULL",
                     )?;
                     let mut rows = stmt.query([])?;
                     while let Some(row) = rows.next()? {
@@ -3039,7 +3182,7 @@ impl Store {
                 }
             }
             let mut close = tx.prepare_cached(
-                "UPDATE unresolved_rows SET valid_to = ?2
+                "UPDATE unresolved_rows_v2 SET valid_to = ?2
                   WHERE unresolved_id = ?1 AND valid_to IS NULL",
             )?;
             for unresolved_id in &close_rows {
@@ -3126,7 +3269,7 @@ impl Store {
             drop(close);
             let inserting = ledger_matched.iter().any(|kept| !*kept);
             let ledger_table_empty: bool = tx.query_row(
-                "SELECT NOT EXISTS(SELECT 1 FROM unresolved_rows)",
+                "SELECT NOT EXISTS(SELECT 1 FROM unresolved_rows_v2)",
                 [],
                 |row| row.get(0),
             )?;
@@ -3147,14 +3290,14 @@ impl Store {
                     tx,
                     &ledger_matched,
                     &source_ids,
+                    &source_symbol_ids,
                     &reason_ids,
                     &class_ids,
                     resolution,
                     gen_id,
                 )?;
                 if rebuild_ledger_indexes {
-                    tx.execute_batch(crate::schema::MIGRATION_V23_TO_V24)?;
-                    tx.execute_batch(crate::schema::MIGRATION_V30_TO_V31)?;
+                    tx.execute_batch(crate::schema::V46_UNRESOLVED_COLD_INDEXES)?;
                 }
                 Ok(())
             };
@@ -4019,8 +4162,8 @@ fn should_use_full_scan(changed_len: usize, total_stored_live_files: usize) -> b
 }
 
 #[cfg(feature = "parse")]
-const UNRESOLVED_INSERT_SQL: &str = "INSERT INTO unresolved_rows
-                 (source_file_id, source_symbol, callee_name, reason_id, classification_id,
+const UNRESOLVED_INSERT_SQL: &str = "INSERT INTO unresolved_rows_v2
+                 (source_file_id, source_symbol_id, callee_name, reason_id, classification_id,
                   receiver, valid_from, valid_to)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)";
 
@@ -4028,16 +4171,18 @@ const UNRESOLVED_INSERT_SQL: &str = "INSERT INTO unresolved_rows
 fn unresolved_tuple_at<'a>(
     index: usize,
     source_ids: &[u32],
+    source_symbol_ids: &[i64],
     reason_ids: &[i64],
     class_ids: &[i64],
     resolution: &'a devmap_resolve::model::ResolutionResult,
 ) -> UnresolvedTuple<'a> {
     let unresolved = &resolution.unresolved[index];
+    debug_assert_ne!(source_symbol_ids[index], i64::MIN);
     debug_assert_ne!(reason_ids[index], i64::MIN);
     debug_assert_ne!(class_ids[index], i64::MIN);
     UnresolvedTuple {
         source_file_id: source_ids[index],
-        source_symbol: std::borrow::Cow::Borrowed(unresolved.source_symbol.as_str()),
+        source_symbol_id: source_symbol_ids[index],
         callee_name: std::borrow::Cow::Borrowed(unresolved.callee_name.as_str()),
         reason_id: reason_ids[index],
         classification_id: class_ids[index],
@@ -4239,10 +4384,12 @@ fn insert_fresh_texts(
 }
 
 #[cfg(feature = "parse")]
+#[allow(clippy::too_many_arguments)]
 fn write_unresolved_rows(
     tx: &rusqlite::Transaction<'_>,
     ledger_matched: &[bool],
     source_ids: &[u32],
+    source_symbol_ids: &[i64],
     reason_ids: &[i64],
     class_ids: &[i64],
     resolution: &devmap_resolve::model::ResolutionResult,
@@ -4254,9 +4401,16 @@ fn write_unresolved_rows(
         if *still_valid {
             continue;
         }
-        let tuple = unresolved_tuple_at(index, source_ids, reason_ids, class_ids, resolution);
+        let tuple = unresolved_tuple_at(
+            index,
+            source_ids,
+            source_symbol_ids,
+            reason_ids,
+            class_ids,
+            resolution,
+        );
         stmt.bind_i64(1, i64::from(tuple.source_file_id))?;
-        stmt.bind_text(2, tuple.source_symbol.as_ref())?;
+        stmt.bind_i64(2, tuple.source_symbol_id)?;
         stmt.bind_text(3, tuple.callee_name.as_ref())?;
         stmt.bind_i64(4, tuple.reason_id)?;
         stmt.bind_i64(5, tuple.classification_id)?;

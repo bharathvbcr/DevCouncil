@@ -2227,7 +2227,186 @@ CREATE VIRTUAL TABLE IF NOT EXISTS ask_body_fts USING fts5(
 );
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 45;
+/// Indexes on `unresolved_rows_v2` dropped during cold bulk insert and rebuilt
+/// once afterwards (see `db/write.rs`).
+pub const V46_UNRESOLVED_COLD_INDEXES: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_callee
+    ON unresolved_rows_v2(callee_name);
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_live_source
+    ON unresolved_rows_v2(source_file_id);
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_source_symbol
+    ON unresolved_rows_v2(source_symbol_id) WHERE valid_to IS NULL;
+"#;
+
+/// v46: intern symbol strings across `edge_rows`, `unresolved_rows`, and
+/// `payload_literals` into a shared `symbols` dictionary and switch
+/// `payload_literals` from `WITHOUT ROWID` to an integer rowid primary key.
+///
+/// The backing tables are named `edge_rows_v2`, `unresolved_rows_v2`, and
+/// `payload_literals_v2`. The legacy names `edge_rows`, `unresolved_rows`, and
+/// `payload_literals` become read-compatible SQLite views over the `_v2` tables
+/// joined to `symbols` with identical column names, while `generation_edges`,
+/// `generation_unresolved`, and `generation_literals` keep their exact view SQL
+/// unchanged so v30..v45 readers continue opening migrated stores read-only
+/// (`MIN_READER_SCHEMA_VERSION = 30`).
+pub const MIGRATION_V45_TO_V46: &str = r#"
+CREATE TABLE IF NOT EXISTS symbols (
+    id   INTEGER PRIMARY KEY,
+    name TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS edge_rows_v2 (
+    edge_id          INTEGER PRIMARY KEY,
+    source_file_id   INTEGER NOT NULL REFERENCES paths(id),
+    target_file_id   INTEGER NOT NULL REFERENCES paths(id),
+    source_symbol_id INTEGER NOT NULL REFERENCES symbols(id),
+    target_symbol_id INTEGER NOT NULL REFERENCES symbols(id),
+    edge_kind        TEXT NOT NULL,
+    confidence       REAL NOT NULL,
+    resolution       TEXT,
+    candidate_total  INTEGER,
+    valid_from       INTEGER NOT NULL,
+    valid_to         INTEGER,
+    CHECK (valid_to IS NULL OR valid_to > valid_from)
+);
+
+CREATE TABLE IF NOT EXISTS unresolved_rows_v2 (
+    unresolved_id     INTEGER PRIMARY KEY,
+    source_file_id    INTEGER NOT NULL REFERENCES paths(id),
+    source_symbol_id  INTEGER NOT NULL REFERENCES symbols(id),
+    callee_name       TEXT NOT NULL,
+    reason_id         INTEGER NOT NULL REFERENCES unresolved_texts(id),
+    classification_id INTEGER NOT NULL REFERENCES unresolved_texts(id),
+    receiver          TEXT,
+    valid_from        INTEGER NOT NULL,
+    valid_to          INTEGER,
+    CHECK (valid_to IS NULL OR valid_to > valid_from)
+);
+
+CREATE TABLE IF NOT EXISTS payload_literals_v2 (
+    literal_id        INTEGER PRIMARY KEY,
+    payload_id        INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    line              INTEGER NOT NULL,
+    span_start        INTEGER NOT NULL,
+    value             TEXT NOT NULL,
+    qualified_name_id INTEGER NOT NULL REFERENCES symbols(id),
+    symbol_name_id    INTEGER NOT NULL REFERENCES symbols(id)
+);
+
+INSERT OR IGNORE INTO symbols (name) SELECT DISTINCT source_symbol FROM edge_rows;
+INSERT OR IGNORE INTO symbols (name) SELECT DISTINCT target_symbol FROM edge_rows;
+INSERT OR IGNORE INTO symbols (name) SELECT DISTINCT source_symbol FROM unresolved_rows;
+INSERT OR IGNORE INTO symbols (name) SELECT DISTINCT qualified_name FROM payload_literals;
+INSERT OR IGNORE INTO symbols (name) SELECT DISTINCT symbol_name FROM payload_literals;
+
+INSERT INTO edge_rows_v2
+    (edge_id, source_file_id, target_file_id, source_symbol_id, target_symbol_id,
+     edge_kind, confidence, resolution, candidate_total, valid_from, valid_to)
+SELECT e.edge_id, e.source_file_id, e.target_file_id, ss.id, ts.id,
+       e.edge_kind, e.confidence, e.resolution, e.candidate_total, e.valid_from, e.valid_to
+  FROM edge_rows e
+  JOIN symbols ss ON ss.name = e.source_symbol
+  JOIN symbols ts ON ts.name = e.target_symbol;
+
+INSERT INTO unresolved_rows_v2
+    (unresolved_id, source_file_id, source_symbol_id, callee_name,
+     reason_id, classification_id, receiver, valid_from, valid_to)
+SELECT u.unresolved_id, u.source_file_id, ss.id, u.callee_name,
+       u.reason_id, u.classification_id, u.receiver, u.valid_from, u.valid_to
+  FROM unresolved_rows u
+  JOIN symbols ss ON ss.name = u.source_symbol;
+
+INSERT INTO payload_literals_v2
+    (payload_id, line, span_start, value, qualified_name_id, symbol_name_id)
+SELECT l.payload_id, l.line, l.span_start, l.value, qn.id, sn.id
+  FROM payload_literals l
+  JOIN symbols qn ON qn.name = l.qualified_name
+  JOIN symbols sn ON sn.name = l.symbol_name;
+
+DROP TABLE edge_rows;
+DROP TABLE unresolved_rows;
+DROP TABLE payload_literals;
+
+CREATE VIEW edge_rows AS
+SELECT e.edge_id         AS edge_id,
+       e.source_file_id  AS source_file_id,
+       e.target_file_id  AS target_file_id,
+       ss.name           AS source_symbol,
+       ts.name           AS target_symbol,
+       e.edge_kind       AS edge_kind,
+       e.confidence      AS confidence,
+       e.resolution      AS resolution,
+       e.candidate_total AS candidate_total,
+       e.valid_from      AS valid_from,
+       e.valid_to        AS valid_to
+  FROM edge_rows_v2 e
+  JOIN symbols ss ON ss.id = e.source_symbol_id
+  JOIN symbols ts ON ts.id = e.target_symbol_id;
+
+CREATE VIEW unresolved_rows AS
+SELECT u.unresolved_id     AS unresolved_id,
+       u.source_file_id    AS source_file_id,
+       ss.name             AS source_symbol,
+       u.callee_name       AS callee_name,
+       u.reason_id         AS reason_id,
+       u.classification_id AS classification_id,
+       u.receiver          AS receiver,
+       u.valid_from        AS valid_from,
+       u.valid_to          AS valid_to
+  FROM unresolved_rows_v2 u
+  JOIN symbols ss ON ss.id = u.source_symbol_id;
+
+CREATE VIEW payload_literals AS
+SELECT l.payload_id AS payload_id,
+       l.line       AS line,
+       l.span_start AS span_start,
+       l.value      AS value,
+       qn.name      AS qualified_name,
+       sn.name      AS symbol_name
+  FROM payload_literals_v2 l
+  JOIN symbols qn ON qn.id = l.qualified_name_id
+  JOIN symbols sn ON sn.id = l.symbol_name_id;
+
+CREATE INDEX IF NOT EXISTS idx_edge_rows_source ON edge_rows_v2(source_file_id);
+CREATE INDEX IF NOT EXISTS idx_edge_rows_target ON edge_rows_v2(target_file_id);
+CREATE INDEX IF NOT EXISTS idx_edge_rows_closed
+    ON edge_rows_v2(valid_to) WHERE valid_to IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_edge_rows_confidence_mismatch
+    ON edge_rows_v2(valid_from)
+ WHERE valid_to IS NULL AND resolution IS NOT NULL
+   AND CAST(ROUND(confidence * 1000) AS INTEGER) != CASE resolution
+       WHEN 'SameFile' THEN 1000
+       WHEN 'SamePackage' THEN 1000
+       WHEN 'ImportScoped' THEN 1000
+       WHEN 'ReceiverType' THEN 1000
+       WHEN 'LanguageServer' THEN 900
+       WHEN 'UniqueGlobal' THEN 900
+       WHEN 'AmbiguousGlobal' THEN 200
+       WHEN 'LanguageServerDispatch' THEN 200
+       WHEN 'Dispatch' THEN 400
+       WHEN 'Unresolved' THEN 200
+       WHEN 'Structural' THEN 1000
+       ELSE -1 END;
+CREATE INDEX IF NOT EXISTS idx_edge_rows_missing_resolution
+    ON edge_rows_v2(valid_from)
+ WHERE valid_to IS NULL AND resolution IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_closed
+    ON unresolved_rows_v2(valid_to) WHERE valid_to IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_callee
+    ON unresolved_rows_v2(callee_name);
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_live_source
+    ON unresolved_rows_v2(source_file_id);
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_source_symbol
+    ON unresolved_rows_v2(source_symbol_id) WHERE valid_to IS NULL;
+
+CREATE INDEX IF NOT EXISTS idx_payload_literals_payload
+    ON payload_literals_v2(payload_id, span_start);
+CREATE INDEX IF NOT EXISTS idx_payload_literals_value
+    ON payload_literals_v2(value);
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 46;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2286,6 +2465,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (43, 30),
     (44, 30),
     (45, 30),
+    (46, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2398,6 +2578,9 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V43_TO_V44,
     // v45 adds `ask_body_fts` for bounded symbol body-token BM25 seeding.
     MIGRATION_V44_TO_V45,
+    // v46 interns symbol names into `symbols` and converts `payload_literals`
+    // to a rowid primary key behind `_v2` backing tables and compatibility views.
+    MIGRATION_V45_TO_V46,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
@@ -2477,8 +2660,8 @@ fn without_sql_comments(sql: &str) -> String {
 /// Insertion order is kept rather than sorted: these are replayed as DDL, and
 /// DDL that reads in schema order is easier to follow when one of them fails.
 pub fn declared_index_statements() -> Vec<String> {
-    let mut statements = Vec::new();
-    let mut seen = std::collections::BTreeSet::new();
+    let mut statements: Vec<String> = Vec::new();
+    let mut by_name: std::collections::BTreeMap<String, usize> = std::collections::BTreeMap::new();
     for batch in FRESH_SCHEMA_BATCHES {
         let sql = without_sql_comments(batch);
         for chunk in sql.split("CREATE ").skip(1) {
@@ -2489,14 +2672,15 @@ pub fn declared_index_statements() -> Vec<String> {
             let Some(end) = chunk.find(';') else {
                 continue;
             };
-            let statement = format!("CREATE {};", chunk[..end].trim());
-            if INDEXES_REMOVED_BY_V28
-                .iter()
-                .any(|removed| index_name_of(body) == *removed)
-            {
+            let name = index_name_of(body);
+            if INDEXES_REMOVED_BY_V28.contains(&name) {
                 continue;
             }
-            if seen.insert(statement.clone()) {
+            let statement = format!("CREATE {};", chunk[..end].trim());
+            if let Some(&pos) = by_name.get(name) {
+                statements[pos] = statement;
+            } else {
+                by_name.insert(name.to_string(), statements.len());
                 statements.push(statement);
             }
         }

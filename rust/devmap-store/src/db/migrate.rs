@@ -15,9 +15,9 @@ use crate::schema::{
     MIGRATION_V36_TO_V37_TABLE, MIGRATION_V37_TO_V38, MIGRATION_V38_TO_V39, MIGRATION_V39_TO_V40,
     MIGRATION_V39_TO_V40_BYTES_COLUMN, MIGRATION_V3_TO_V4, MIGRATION_V40_TO_V41,
     MIGRATION_V41_TO_V42, MIGRATION_V42_TO_V43, MIGRATION_V43_TO_V44, MIGRATION_V44_TO_V45,
-    MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7,
-    MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION,
-    READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
+    MIGRATION_V45_TO_V46, MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6,
+    MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10,
+    MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -302,7 +302,10 @@ impl Store {
     /// The v31 rung: add the live-source index and the partial
     /// `source_symbol` index on `unresolved_rows` ([`MIGRATION_V30_TO_V31`]).
     fn migrate_to_v31(conn: &Connection) -> Result<()> {
-        conn.execute_batch(MIGRATION_V30_TO_V31)
+        if Self::relation_is_table(conn, "unresolved_rows")? {
+            conn.execute_batch(MIGRATION_V30_TO_V31)?;
+        }
+        Ok(())
     }
 
     /// The v32 rung: create `ask_fts` and backfill pre-tokenized symbol names,
@@ -412,7 +415,12 @@ impl Store {
     /// The v33 rung: create the precomputed edge-snapshot and generation status
     /// summary tables ([`MIGRATION_V32_TO_V33`]).
     fn migrate_to_v33(conn: &Connection) -> Result<()> {
-        conn.execute_batch(MIGRATION_V32_TO_V33)?;
+        if Self::relation_is_table(conn, "edge_rows")? {
+            conn.execute_batch(MIGRATION_V32_TO_V33)?;
+        } else {
+            let v2_sql = MIGRATION_V32_TO_V33.replace("ON edge_rows(", "ON edge_rows_v2(");
+            conn.execute_batch(&v2_sql)?;
+        }
         Ok(())
     }
 
@@ -574,6 +582,53 @@ impl Store {
         Ok(())
     }
 
+    /// The v46 rung: intern symbol strings into `symbols`, switch
+    /// `payload_literals` to a rowid primary key, and replace the legacy
+    /// `edge_rows`, `unresolved_rows`, and `payload_literals` tables with
+    /// read-compatible views over the `_v2` backing tables
+    /// ([`MIGRATION_V45_TO_V46`]).
+    fn migrate_to_v46(conn: &Connection) -> Result<()> {
+        let legacy_edges = Self::relation_is_table(conn, "edge_rows")?;
+        let legacy_unresolved = Self::relation_is_table(conn, "unresolved_rows")?;
+        let legacy_literals = Self::relation_is_table(conn, "payload_literals")?;
+        if !legacy_edges && !legacy_unresolved && !legacy_literals {
+            return Ok(());
+        }
+        let edges_before: i64 =
+            conn.query_row("SELECT COUNT(*) FROM edge_rows", [], |row| row.get(0))?;
+        let unresolved_before: i64 =
+            conn.query_row("SELECT COUNT(*) FROM unresolved_rows", [], |row| row.get(0))?;
+        let literals_before: i64 =
+            conn.query_row("SELECT COUNT(*) FROM payload_literals", [], |row| {
+                row.get(0)
+            })?;
+
+        conn.execute_batch(MIGRATION_V45_TO_V46)?;
+
+        let edges_after: i64 =
+            conn.query_row("SELECT COUNT(*) FROM edge_rows_v2", [], |row| row.get(0))?;
+        let unresolved_after: i64 =
+            conn.query_row("SELECT COUNT(*) FROM unresolved_rows_v2", [], |row| {
+                row.get(0)
+            })?;
+        let literals_after: i64 =
+            conn.query_row("SELECT COUNT(*) FROM payload_literals_v2", [], |row| {
+                row.get(0)
+            })?;
+
+        if edges_before != edges_after
+            || unresolved_before != unresolved_after
+            || literals_before != literals_after
+        {
+            return Err(refusal(format!(
+                "v46 symbol interning migration lost rows: edges {edges_before}->{edges_after}, \
+                 unresolved {unresolved_before}->{unresolved_after}, \
+                 literals {literals_before}->{literals_after}; the store has been left unmigrated"
+            )));
+        }
+        Ok(())
+    }
+
     /// Populate `ask_body_fts` for every stored payload, reading one file at a
     /// time so migration and `repair_fts` keep memory bounded.
     ///
@@ -646,12 +701,17 @@ impl Store {
               WHERE payload_id = ?1
               ORDER BY ord_in_file",
         )?;
-        let mut literals_stmt = conn.prepare(
+        let literals_table = if Self::relation_is_table(conn, "payload_literals_v2")? {
+            "payload_literals_v2"
+        } else {
+            "payload_literals"
+        };
+        let mut literals_stmt = conn.prepare(&format!(
             "SELECT span_start, value
-               FROM payload_literals
+               FROM {literals_table}
               WHERE payload_id = ?1
-              ORDER BY span_start, line",
-        )?;
+              ORDER BY span_start, line"
+        ))?;
         let mut insert_stmt = conn.prepare(
             "INSERT INTO ask_body_fts (rowid, body)
              VALUES (?1, ?2)",
@@ -1290,6 +1350,7 @@ impl Store {
             Self::migrate_to_v43(tx)?;
             Self::migrate_to_v44(tx)?;
             Self::migrate_to_v45(tx)?;
+            Self::migrate_to_v46(tx)?;
             // That rung drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1673,7 +1734,9 @@ impl Store {
         if version == 23 {
             // `CREATE INDEX IF NOT EXISTS`, so a racing opener that already
             // built it makes this a no-op rather than a failure.
-            conn.execute_batch(MIGRATION_V23_TO_V24)?;
+            if Self::relation_is_table(conn, "unresolved_rows")? {
+                conn.execute_batch(MIGRATION_V23_TO_V24)?;
+            }
             conn.execute("PRAGMA user_version = 24", [])?;
             version = 24;
         }
@@ -1792,6 +1855,11 @@ impl Store {
             Self::migrate_to_v45(conn)?;
             conn.execute("PRAGMA user_version = 45", [])?;
             version = 45;
+        }
+        if version == 45 {
+            Self::migrate_to_v46(conn)?;
+            conn.execute("PRAGMA user_version = 46", [])?;
+            version = 46;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

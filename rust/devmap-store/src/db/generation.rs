@@ -140,8 +140,10 @@ pub(super) fn keyed_ledger_sql(
             format!("u.callee_name IN ({placeholders})"),
         ),
         LedgerKey::SourceSymbol => (
-            "u.source_symbol",
-            format!("u.source_symbol IN ({placeholders})"),
+            "ss.name",
+            format!(
+                "u.source_symbol_id IN (SELECT id FROM symbols WHERE name IN ({placeholders}))"
+            ),
         ),
         LedgerKey::SourceFile => (
             "p.path",
@@ -172,13 +174,14 @@ pub(super) fn keyed_ledger_sql(
         format!(
             "SELECT key, path, source_symbol, receiver, class, rn, callee_name FROM (
                  SELECT {column} AS key, p.path AS path,
-                        u.source_symbol AS source_symbol, u.receiver AS receiver,
+                        ss.name AS source_symbol, u.receiver AS receiver,
                         c.text AS class, u.callee_name AS callee_name,
                         ROW_NUMBER() OVER (
                             PARTITION BY {column}
-                            ORDER BY p.path, u.source_symbol, u.unresolved_id
+                            ORDER BY p.path, ss.name, u.unresolved_id
                         ) AS rn
-                 FROM unresolved_rows u
+                 FROM unresolved_rows_v2 u
+                 JOIN symbols ss         ON ss.id = u.source_symbol_id
                  JOIN paths p            ON p.id = u.source_file_id
                  JOIN unresolved_texts c ON c.id = u.classification_id
                  WHERE {key_filter}
@@ -191,15 +194,16 @@ pub(super) fn keyed_ledger_sql(
     } else {
         format!(
             "SELECT {column} AS key, p.path AS path,
-                    u.source_symbol AS source_symbol, u.receiver AS receiver,
+                    ss.name AS source_symbol, u.receiver AS receiver,
                     c.text AS class, u.callee_name AS callee_name
-             FROM unresolved_rows u
+             FROM unresolved_rows_v2 u
+             JOIN symbols ss         ON ss.id = u.source_symbol_id
              JOIN paths p            ON p.id = u.source_file_id
              JOIN unresolved_texts c ON c.id = u.classification_id
              WHERE {key_filter}
                {validity_filter}
                {class_filter}
-             ORDER BY key, p.path, u.source_symbol, u.unresolved_id"
+             ORDER BY key, p.path, ss.name, u.unresolved_id"
         )
     }
 }
@@ -529,15 +533,17 @@ impl Store {
             return Ok(None);
         }
         let mut stmt = conn.prepare(
-            "SELECT sp.path, tp.path, e.source_symbol, e.target_symbol,
+            "SELECT sp.path, tp.path, ss.name, ts.name,
                     e.edge_kind, e.confidence, e.resolution
-               FROM edge_rows e
+               FROM edge_rows_v2 e
                JOIN paths sp ON sp.id = e.source_file_id
                JOIN paths tp ON tp.id = e.target_file_id
+               JOIN symbols ss ON ss.id = e.source_symbol_id
+               JOIN symbols ts ON ts.id = e.target_symbol_id
               WHERE e.valid_from <= ?1
                 AND (e.valid_to IS NULL OR ?1 < e.valid_to)
                 AND CAST(ROUND(e.confidence * 1000.0) AS INTEGER) >= ?2
-              ORDER BY sp.path, tp.path, e.source_symbol, e.target_symbol,
+              ORDER BY sp.path, tp.path, ss.name, ts.name,
                        e.edge_kind, e.confidence, e.resolution",
         )?;
         let rows = stmt.query_map(params![generation_id, floor_millis], |row| {
@@ -3782,7 +3788,7 @@ generation {latest}; run `devmap status` to re-verify",
             return Ok(None);
         };
         let mut stmt = snapshot.prepare(&format!(
-            "SELECT l.value FROM {} WHERE l.qualified_name = ?2",
+            "SELECT l.value FROM {} WHERE l.qualified_name_id IN (SELECT id FROM symbols WHERE name = ?2)",
             crate::db::LITERAL_SITES
         ))?;
         for name in qualified_names {
@@ -3840,7 +3846,7 @@ generation {latest}; run `devmap status` to re-verify",
             if persisted == Some(0) {
                 let has_mismatch: bool = snapshot.query_row(
                     &format!(
-                        "SELECT EXISTS(SELECT 1 FROM edge_rows WHERE {})",
+                        "SELECT EXISTS(SELECT 1 FROM edge_rows_v2 WHERE {})",
                         crate::schema::EDGE_CONFIDENCE_MISMATCH_PREDICATE_SQL
                     ),
                     [],
@@ -5355,7 +5361,7 @@ mod generation_checks_staleness {
         let changed = write(
             &f,
             writer,
-            "UPDATE edge_rows SET confidence = 0.2
+            "UPDATE edge_rows_v2 SET confidence = 0.2
               WHERE valid_to IS NULL AND resolution IS NOT NULL",
         );
         assert!(changed > 0, "the fixture must hold a resolved edge");

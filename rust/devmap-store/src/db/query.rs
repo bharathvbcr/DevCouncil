@@ -554,9 +554,11 @@ impl Store {
         let total =
             u32::try_from(count).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))?;
         let page_sql = format!(
-            "SELECT p.path, l.line, l.span_start, l.value, l.qualified_name, l.symbol_name
+            "SELECT p.path, l.line, l.span_start, l.value, qn.name, sn.name
              FROM {LITERAL_SITES}
              JOIN paths p ON p.id = r.file_id
+             JOIN symbols qn ON qn.id = l.qualified_name_id
+             JOIN symbols sn ON sn.id = l.symbol_name_id
              WHERE {predicate}
              ORDER BY p.path, l.line, l.span_start
              LIMIT ?"
@@ -2157,7 +2159,7 @@ impl Store {
             let placeholders = vec!["?"; chunk.len()].join(", ");
             let sql = format!(
                 "SELECT DISTINCT tp.path, sp.path
-                   FROM edge_rows e
+                   FROM edge_rows_v2 e
                    JOIN paths sp ON sp.id = e.source_file_id
                    JOIN paths tp ON tp.id = e.target_file_id
                   WHERE {validity}
@@ -2564,8 +2566,8 @@ impl Store {
     fn has_live_edge_anomaly(snapshot: &Connection) -> Result<bool> {
         snapshot.query_row(
             &format!(
-                "SELECT EXISTS(SELECT 1 FROM edge_rows WHERE {})
-                     OR EXISTS(SELECT 1 FROM edge_rows WHERE {})",
+                "SELECT EXISTS(SELECT 1 FROM edge_rows_v2 WHERE {})
+                     OR EXISTS(SELECT 1 FROM edge_rows_v2 WHERE {})",
                 crate::schema::EDGE_MISSING_RESOLUTION_PREDICATE_SQL,
                 crate::schema::EDGE_CONFIDENCE_MISMATCH_PREDICATE_SQL,
             ),
@@ -5866,7 +5868,7 @@ impl Store {
         // directly into SQLite so Rust allocates zero per-row Strings.
         let mut bind_params: Vec<Box<dyn ToSql>> = Vec::new();
         let mut sql = String::from(
-            "SELECT e.source_symbol, e.target_symbol, MIN(e.edge_kind),
+            "SELECT ss.name, ts.name, MIN(e.edge_kind),
                     CASE WHEN CAST(ROUND(e.confidence * 1000.0) AS INTEGER) >= 800 THEN 'extracted'
                          WHEN CAST(ROUND(e.confidence * 1000.0) AS INTEGER) >= 400 THEN 'inferred'
                          ELSE 'ambiguous' END AS conf,
@@ -5881,7 +5883,11 @@ impl Store {
             }
             sql.push_str(" ELSE e.edge_kind END AS kind_grp");
         }
-        sql.push_str(" FROM edge_rows e");
+        sql.push_str(
+            " FROM edge_rows_v2 e
+              JOIN symbols ss ON ss.id = e.source_symbol_id
+              JOIN symbols ts ON ts.id = e.target_symbol_id",
+        );
         if path_prefix.is_some() {
             sql.push_str(" JOIN paths tp ON tp.id = e.target_file_id");
         }
@@ -5909,9 +5915,9 @@ impl Store {
             }
         }
         if edge_kinds.len() > 1 {
-            sql.push_str(" GROUP BY e.source_symbol, e.target_symbol, kind_grp, conf");
+            sql.push_str(" GROUP BY e.source_symbol_id, e.target_symbol_id, kind_grp, conf");
         } else {
-            sql.push_str(" GROUP BY e.source_symbol, e.target_symbol, conf");
+            sql.push_str(" GROUP BY e.source_symbol_id, e.target_symbol_id, conf");
         }
 
         // Bounded max-heap of size `<= limit` keyed by

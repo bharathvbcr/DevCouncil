@@ -113,10 +113,17 @@ fn seed_current_store(db_path: &Path) {
         VALUES ((1 << 24) | 0, 'helper', 'a.py::helper', 'a.py'),
                ((3 << 24) | 0, 'main', 'b.py::main', 'b.py');
 
-        INSERT INTO payload_literals
-            (payload_id, line, span_start, value, qualified_name, symbol_name)
-        VALUES (1, 2, 20, 'event:open', 'a.py::helper', 'helper'),
-               (3, 4, 40, 'event:open', 'b.py::main', 'main');
+        INSERT OR IGNORE INTO symbols (name)
+        VALUES ('a.py::helper'), ('helper'), ('b.py::main'), ('main');
+
+        INSERT INTO payload_literals_v2
+            (payload_id, line, span_start, value, qualified_name_id, symbol_name_id)
+        VALUES (1, 2, 20, 'event:open',
+                (SELECT id FROM symbols WHERE name = 'a.py::helper'),
+                (SELECT id FROM symbols WHERE name = 'helper')),
+               (3, 4, 40, 'event:open',
+                (SELECT id FROM symbols WHERE name = 'b.py::main'),
+                (SELECT id FROM symbols WHERE name = 'main'));
 
         INSERT INTO digest_rows
             (file_id, edge_rows, edge_lo, edge_hi, unresolved_rows, unresolved_lo,
@@ -124,23 +131,23 @@ fn seed_current_store(db_path: &Path) {
         VALUES (3, 1, 5, 6, 1, 7, 8, 1, NULL);
 
         -- `generation_edges` and `generation_unresolved` are views over
-        -- validity ranges since v18 and are not insertable; the rows live in
-        -- `edge_rows` and `unresolved_rows`. `valid_to` NULL means "still
-        -- valid", which for a store with one generation is every row.
-        INSERT INTO edge_rows
-            (source_file_id, target_file_id, source_symbol, target_symbol,
+        -- validity ranges since v18 and are not insertable; since v46 the
+        -- backing tables are `edge_rows_v2` and `unresolved_rows_v2` with
+        -- interned symbol ids. `valid_to` NULL means "still valid".
+        INSERT INTO edge_rows_v2
+            (source_file_id, target_file_id, source_symbol_id, target_symbol_id,
              edge_kind, confidence, resolution, candidate_total, valid_from, valid_to)
-        VALUES (3, 1, 'b.py::main', 'a.py::helper', 'Calls', 0.9, 'Exact', NULL, 1, NULL);
+        VALUES (3, 1,
+                (SELECT id FROM symbols WHERE name = 'b.py::main'),
+                (SELECT id FROM symbols WHERE name = 'a.py::helper'),
+                'Calls', 0.9, 'Exact', NULL, 1, NULL);
 
-        -- The ledger's three interned columns, seeded as v22 stores them. The
-        -- reason and the classification go into the pool the same statement
-        -- reads them back out of, so the reduction down to v21 has real text to
-        -- materialise rather than a dangling id.
+        -- The ledger's interned columns, seeded as v46 stores them.
         INSERT INTO unresolved_texts (text) VALUES ('no candidate'), ('unresolved');
-        INSERT INTO unresolved_rows
-            (source_file_id, source_symbol, callee_name, reason_id, classification_id, receiver,
+        INSERT INTO unresolved_rows_v2
+            (source_file_id, source_symbol_id, callee_name, reason_id, classification_id, receiver,
              valid_from, valid_to)
-        VALUES (3, 'b.py::main', 'mystery',
+        VALUES (3, (SELECT id FROM symbols WHERE name = 'b.py::main'), 'mystery',
                 (SELECT id FROM unresolved_texts WHERE text = 'no candidate'),
                 (SELECT id FROM unresolved_texts WHERE text = 'unresolved'),
                 'obj', 1, NULL);
@@ -189,6 +196,113 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
+        // MIGRATION_V45_TO_V46: symbol interning (`symbols` + `_v2` backing
+        // tables + compatibility views) and rowid `payload_literals_v2`.
+        46 => {
+            "CREATE TABLE edge_rows_v45 (
+                 edge_id         INTEGER PRIMARY KEY,
+                 source_file_id  INTEGER NOT NULL REFERENCES paths(id),
+                 target_file_id  INTEGER NOT NULL REFERENCES paths(id),
+                 source_symbol   TEXT NOT NULL,
+                 target_symbol   TEXT NOT NULL,
+                 edge_kind       TEXT NOT NULL,
+                 confidence      REAL NOT NULL,
+                 resolution      TEXT,
+                 candidate_total INTEGER,
+                 valid_from      INTEGER NOT NULL,
+                 valid_to        INTEGER,
+                 CHECK (valid_to IS NULL OR valid_to > valid_from)
+             );
+             INSERT INTO edge_rows_v45
+                 (edge_id, source_file_id, target_file_id, source_symbol, target_symbol,
+                  edge_kind, confidence, resolution, candidate_total, valid_from, valid_to)
+             SELECT e.edge_id, e.source_file_id, e.target_file_id,
+                    ss.name, ts.name, e.edge_kind, e.confidence, e.resolution,
+                    e.candidate_total, e.valid_from, e.valid_to
+               FROM edge_rows_v2 e
+               JOIN symbols ss ON ss.id = e.source_symbol_id
+               JOIN symbols ts ON ts.id = e.target_symbol_id;
+
+             CREATE TABLE unresolved_rows_v45 (
+                 unresolved_id     INTEGER PRIMARY KEY,
+                 source_file_id    INTEGER NOT NULL REFERENCES paths(id),
+                 source_symbol     TEXT NOT NULL,
+                 callee_name       TEXT NOT NULL,
+                 reason_id         INTEGER NOT NULL REFERENCES unresolved_texts(id),
+                 classification_id INTEGER NOT NULL REFERENCES unresolved_texts(id),
+                 receiver          TEXT,
+                 valid_from        INTEGER NOT NULL,
+                 valid_to          INTEGER,
+                 CHECK (valid_to IS NULL OR valid_to > valid_from)
+             );
+             INSERT INTO unresolved_rows_v45
+                 (unresolved_id, source_file_id, source_symbol, callee_name,
+                  reason_id, classification_id, receiver, valid_from, valid_to)
+             SELECT u.unresolved_id, u.source_file_id, ss.name, u.callee_name,
+                    u.reason_id, u.classification_id, u.receiver, u.valid_from, u.valid_to
+               FROM unresolved_rows_v2 u
+               JOIN symbols ss ON ss.id = u.source_symbol_id;
+
+             CREATE TABLE payload_literals_v45 (
+                 payload_id     INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+                 line           INTEGER NOT NULL,
+                 span_start     INTEGER NOT NULL,
+                 value          TEXT NOT NULL,
+                 qualified_name TEXT NOT NULL,
+                 symbol_name    TEXT NOT NULL,
+                 PRIMARY KEY (payload_id, span_start, value, qualified_name)
+             ) WITHOUT ROWID;
+             INSERT INTO payload_literals_v45
+                 (payload_id, line, span_start, value, qualified_name, symbol_name)
+             SELECT l.payload_id, l.line, l.span_start, l.value, qn.name, sn.name
+               FROM payload_literals_v2 l
+               JOIN symbols qn ON qn.id = l.qualified_name_id
+               JOIN symbols sn ON sn.id = l.symbol_name_id;
+
+             PRAGMA legacy_alter_table = ON;
+             DROP VIEW edge_rows;
+             DROP VIEW unresolved_rows;
+             DROP VIEW payload_literals;
+             DROP TABLE edge_rows_v2;
+             DROP TABLE unresolved_rows_v2;
+             DROP TABLE payload_literals_v2;
+             DROP TABLE symbols;
+
+             ALTER TABLE edge_rows_v45 RENAME TO edge_rows;
+             ALTER TABLE unresolved_rows_v45 RENAME TO unresolved_rows;
+             ALTER TABLE payload_literals_v45 RENAME TO payload_literals;
+             PRAGMA legacy_alter_table = OFF;
+
+             CREATE INDEX idx_edge_rows_source ON edge_rows(source_file_id);
+             CREATE INDEX idx_edge_rows_target ON edge_rows(target_file_id);
+             CREATE INDEX idx_edge_rows_closed ON edge_rows(valid_to) WHERE valid_to IS NOT NULL;
+             CREATE INDEX idx_edge_rows_confidence_mismatch
+                 ON edge_rows(valid_from)
+              WHERE valid_to IS NULL AND resolution IS NOT NULL
+                AND CAST(ROUND(confidence * 1000) AS INTEGER) != CASE resolution
+                    WHEN 'SameFile' THEN 1000
+                    WHEN 'SamePackage' THEN 1000
+                    WHEN 'ImportScoped' THEN 1000
+                    WHEN 'ReceiverType' THEN 1000
+                    WHEN 'LanguageServer' THEN 900
+                    WHEN 'UniqueGlobal' THEN 900
+                    WHEN 'AmbiguousGlobal' THEN 200
+                    WHEN 'LanguageServerDispatch' THEN 200
+                    WHEN 'Dispatch' THEN 400
+                    WHEN 'Unresolved' THEN 200
+                    WHEN 'Structural' THEN 1000
+                    ELSE -1 END;
+             CREATE INDEX idx_edge_rows_missing_resolution
+                 ON edge_rows(valid_from)
+              WHERE valid_to IS NULL AND resolution IS NULL;
+             CREATE INDEX idx_unresolved_rows_closed
+                 ON unresolved_rows(valid_to) WHERE valid_to IS NOT NULL;
+             CREATE INDEX idx_unresolved_rows_callee ON unresolved_rows(callee_name);
+             CREATE INDEX idx_unresolved_rows_live_source ON unresolved_rows(source_file_id);
+             CREATE INDEX idx_unresolved_rows_source_symbol
+                 ON unresolved_rows(source_symbol) WHERE valid_to IS NULL;
+             CREATE INDEX idx_payload_literals_value ON payload_literals(value);"
+        }
         // MIGRATION_V44_TO_V45: `ask_body_fts` virtual table.
         45 => "DROP TABLE IF EXISTS ask_body_fts;",
         // MIGRATION_V43_TO_V44: precomputed graph-intelligence summary tables.
@@ -1509,18 +1623,27 @@ fn migrating_the_ledger_preserves_every_column_and_not_only_the_count() {
             .unwrap()
         };
 
+        let intern_symbol = |name: &str| -> i64 {
+            conn.execute("INSERT OR IGNORE INTO symbols (name) VALUES (?1)", [name])
+                .unwrap();
+            conn.query_row("SELECT id FROM symbols WHERE name = ?1", [name], |row| {
+                row.get(0)
+            })
+            .unwrap()
+        };
+
         for (ordinal, (file, symbol, callee, reason, class, receiver, from, to)) in
             seeded.iter().enumerate()
         {
             conn.execute(
-                "INSERT INTO unresolved_rows
-                     (unresolved_id, source_file_id, source_symbol, callee_name,
+                "INSERT INTO unresolved_rows_v2
+                     (unresolved_id, source_file_id, source_symbol_id, callee_name,
                       reason_id, classification_id, receiver, valid_from, valid_to)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
                 rusqlite::params![
                     ordinal as i64 + 1,
                     file,
-                    symbol,
+                    intern_symbol(symbol),
                     callee,
                     intern(reason),
                     intern(class),

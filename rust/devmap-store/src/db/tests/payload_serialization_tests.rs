@@ -344,8 +344,9 @@ fn the_table_dump_covers_the_relations_the_write_fills() {
         "file_payloads",
         "file_rows",
         "payload_nodes",
-        "payload_literals",
-        "edge_rows",
+        "payload_literals_v2",
+        "edge_rows_v2",
+        "symbols",
         "digest_rows",
     ] {
         assert!(

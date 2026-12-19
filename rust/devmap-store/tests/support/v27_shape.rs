@@ -117,3 +117,109 @@ pub const REDUCE_V28_TO_V27: &str = "DROP INDEX idx_file_payloads_digest_identit
      INSERT INTO nodes_fts (rowid, name, qualified_name, path)
          SELECT (n.generation_id << 32) | n.ordinal, n.name, n.qualified_name, p.path
            FROM generation_nodes n JOIN paths p ON p.id = n.file_id;";
+
+#[allow(dead_code)]
+pub const REDUCE_V46_TO_V45: &str = "
+     CREATE TABLE edge_rows_v45 (
+         edge_id         INTEGER PRIMARY KEY,
+         source_file_id  INTEGER NOT NULL REFERENCES paths(id),
+         target_file_id  INTEGER NOT NULL REFERENCES paths(id),
+         source_symbol   TEXT NOT NULL,
+         target_symbol   TEXT NOT NULL,
+         edge_kind       TEXT NOT NULL,
+         confidence      REAL NOT NULL,
+         resolution      TEXT,
+         candidate_total INTEGER,
+         valid_from      INTEGER NOT NULL,
+         valid_to        INTEGER,
+         CHECK (valid_to IS NULL OR valid_to > valid_from)
+     );
+     INSERT INTO edge_rows_v45
+         (edge_id, source_file_id, target_file_id, source_symbol, target_symbol,
+          edge_kind, confidence, resolution, candidate_total, valid_from, valid_to)
+     SELECT e.edge_id, e.source_file_id, e.target_file_id,
+            ss.name, ts.name, e.edge_kind, e.confidence, e.resolution,
+            e.candidate_total, e.valid_from, e.valid_to
+       FROM edge_rows_v2 e
+       JOIN symbols ss ON ss.id = e.source_symbol_id
+       JOIN symbols ts ON ts.id = e.target_symbol_id;
+
+     CREATE TABLE unresolved_rows_v45 (
+         unresolved_id     INTEGER PRIMARY KEY,
+         source_file_id    INTEGER NOT NULL REFERENCES paths(id),
+         source_symbol     TEXT NOT NULL,
+         callee_name       TEXT NOT NULL,
+         reason_id         INTEGER NOT NULL REFERENCES unresolved_texts(id),
+         classification_id INTEGER NOT NULL REFERENCES unresolved_texts(id),
+         receiver          TEXT,
+         valid_from        INTEGER NOT NULL,
+         valid_to          INTEGER,
+         CHECK (valid_to IS NULL OR valid_to > valid_from)
+     );
+     INSERT INTO unresolved_rows_v45
+         (unresolved_id, source_file_id, source_symbol, callee_name,
+          reason_id, classification_id, receiver, valid_from, valid_to)
+     SELECT u.unresolved_id, u.source_file_id, ss.name, u.callee_name,
+            u.reason_id, u.classification_id, u.receiver, u.valid_from, u.valid_to
+       FROM unresolved_rows_v2 u
+       JOIN symbols ss ON ss.id = u.source_symbol_id;
+
+     CREATE TABLE payload_literals_v45 (
+         payload_id     INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+         line           INTEGER NOT NULL,
+         span_start     INTEGER NOT NULL,
+         value          TEXT NOT NULL,
+         qualified_name TEXT NOT NULL,
+         symbol_name    TEXT NOT NULL,
+         PRIMARY KEY (payload_id, span_start, value, qualified_name)
+     ) WITHOUT ROWID;
+     INSERT INTO payload_literals_v45
+         (payload_id, line, span_start, value, qualified_name, symbol_name)
+     SELECT l.payload_id, l.line, l.span_start, l.value, qn.name, sn.name
+       FROM payload_literals_v2 l
+       JOIN symbols qn ON qn.id = l.qualified_name_id
+       JOIN symbols sn ON sn.id = l.symbol_name_id;
+
+     PRAGMA legacy_alter_table = ON;
+     DROP VIEW edge_rows;
+     DROP VIEW unresolved_rows;
+     DROP VIEW payload_literals;
+     DROP TABLE edge_rows_v2;
+     DROP TABLE unresolved_rows_v2;
+     DROP TABLE payload_literals_v2;
+     DROP TABLE symbols;
+
+     ALTER TABLE edge_rows_v45 RENAME TO edge_rows;
+     ALTER TABLE unresolved_rows_v45 RENAME TO unresolved_rows;
+     ALTER TABLE payload_literals_v45 RENAME TO payload_literals;
+     PRAGMA legacy_alter_table = OFF;
+
+     CREATE INDEX idx_edge_rows_source ON edge_rows(source_file_id);
+     CREATE INDEX idx_edge_rows_target ON edge_rows(target_file_id);
+     CREATE INDEX idx_edge_rows_closed ON edge_rows(valid_to) WHERE valid_to IS NOT NULL;
+     CREATE INDEX idx_edge_rows_confidence_mismatch
+         ON edge_rows(valid_from)
+      WHERE valid_to IS NULL AND resolution IS NOT NULL
+        AND CAST(ROUND(confidence * 1000) AS INTEGER) != CASE resolution
+            WHEN 'SameFile' THEN 1000
+            WHEN 'SamePackage' THEN 1000
+            WHEN 'ImportScoped' THEN 1000
+            WHEN 'ReceiverType' THEN 1000
+            WHEN 'LanguageServer' THEN 900
+            WHEN 'UniqueGlobal' THEN 900
+            WHEN 'AmbiguousGlobal' THEN 200
+            WHEN 'LanguageServerDispatch' THEN 200
+            WHEN 'Dispatch' THEN 400
+            WHEN 'Unresolved' THEN 200
+            WHEN 'Structural' THEN 1000
+            ELSE -1 END;
+     CREATE INDEX idx_edge_rows_missing_resolution
+         ON edge_rows(valid_from)
+      WHERE valid_to IS NULL AND resolution IS NULL;
+     CREATE INDEX idx_unresolved_rows_closed
+         ON unresolved_rows(valid_to) WHERE valid_to IS NOT NULL;
+     CREATE INDEX idx_unresolved_rows_callee ON unresolved_rows(callee_name);
+     CREATE INDEX idx_unresolved_rows_live_source ON unresolved_rows(source_file_id);
+     CREATE INDEX idx_unresolved_rows_source_symbol
+         ON unresolved_rows(source_symbol) WHERE valid_to IS NULL;
+     CREATE INDEX idx_payload_literals_value ON payload_literals(value);";

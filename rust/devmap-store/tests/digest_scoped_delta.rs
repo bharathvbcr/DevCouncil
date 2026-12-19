@@ -1048,8 +1048,8 @@ fn rows_deleted_behind_the_write_path_are_written_again() {
         let conn = Connection::open(&db).unwrap();
         let edges = conn
             .execute(
-                "DELETE FROM edge_rows WHERE edge_id IN (
-                   SELECT e.edge_id FROM edge_rows e
+                "DELETE FROM edge_rows_v2 WHERE edge_id IN (
+                   SELECT e.edge_id FROM edge_rows_v2 e
                     JOIN paths p ON p.id = e.source_file_id
                    WHERE e.valid_to IS NULL AND p.path <> 'mod_1.py' LIMIT 5)",
                 [],
@@ -1057,8 +1057,8 @@ fn rows_deleted_behind_the_write_path_are_written_again() {
             .unwrap();
         let ledger = conn
             .execute(
-                "DELETE FROM unresolved_rows WHERE unresolved_id IN (
-                   SELECT u.unresolved_id FROM unresolved_rows u
+                "DELETE FROM unresolved_rows_v2 WHERE unresolved_id IN (
+                   SELECT u.unresolved_id FROM unresolved_rows_v2 u
                      JOIN paths p ON p.id = u.source_file_id
                     WHERE u.valid_to IS NULL AND p.path <> 'mod_1.py' LIMIT 2)",
                 [],
@@ -1217,9 +1217,9 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
 
     let unresolved_diff_plan = explain_plan(
         &conn,
-        "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
+        "SELECT unresolved_id, source_file_id, source_symbol_id, callee_name,
                 reason_id, classification_id, receiver
-         FROM unresolved_rows
+         FROM unresolved_rows_v2
          WHERE source_file_id IN (?1) AND valid_to IS NULL",
         &[&1i64],
     );
@@ -1228,36 +1228,36 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
         "expected unresolved diff query to use idx_unresolved_rows_live_source, got: {unresolved_diff_plan}"
     );
 
-    let edge_total_plan = explain_plan(&conn, "SELECT COUNT(*) FROM edge_rows", &[]);
+    let edge_total_plan = explain_plan(&conn, "SELECT COUNT(*) FROM edge_rows_v2", &[]);
     assert!(
         edge_total_plan.contains("USING COVERING INDEX"),
-        "expected edge_rows total count to use a covering index, got: {edge_total_plan}"
+        "expected edge_rows_v2 total count to use a covering index, got: {edge_total_plan}"
     );
 
     let edge_closed_plan = explain_plan(
         &conn,
-        "SELECT COUNT(*) FROM edge_rows WHERE valid_to IS NOT NULL",
+        "SELECT COUNT(*) FROM edge_rows_v2 WHERE valid_to IS NOT NULL",
         &[],
     );
     assert!(
         edge_closed_plan.contains("USING COVERING INDEX idx_edge_rows_closed"),
-        "expected edge_rows closed count to use idx_edge_rows_closed, got: {edge_closed_plan}"
+        "expected edge_rows_v2 closed count to use idx_edge_rows_closed, got: {edge_closed_plan}"
     );
 
-    let unresolved_total_plan = explain_plan(&conn, "SELECT COUNT(*) FROM unresolved_rows", &[]);
+    let unresolved_total_plan = explain_plan(&conn, "SELECT COUNT(*) FROM unresolved_rows_v2", &[]);
     assert!(
         unresolved_total_plan.contains("USING COVERING INDEX"),
-        "expected unresolved_rows total count to use a covering index, got: {unresolved_total_plan}"
+        "expected unresolved_rows_v2 total count to use a covering index, got: {unresolved_total_plan}"
     );
 
     let unresolved_closed_plan = explain_plan(
         &conn,
-        "SELECT COUNT(*) FROM unresolved_rows WHERE valid_to IS NOT NULL",
+        "SELECT COUNT(*) FROM unresolved_rows_v2 WHERE valid_to IS NOT NULL",
         &[],
     );
     assert!(
         unresolved_closed_plan.contains("USING COVERING INDEX idx_unresolved_rows_closed"),
-        "expected unresolved_rows closed count to use idx_unresolved_rows_closed, got: {unresolved_closed_plan}"
+        "expected unresolved_rows_v2 closed count to use idx_unresolved_rows_closed, got: {unresolved_closed_plan}"
     );
 
     let text_lookup_plan = explain_plan(
@@ -1326,7 +1326,7 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
     // dead-symbol test reachability), v43 (scoped attribution buckets), v44
     // (precomputed graph-intelligence summary tables), and v45 (body-token
     // FTS) each raised the store schema; the reader floor stays at v30.
-    assert_eq!(version, 45);
+    assert_eq!(version, 46);
     assert_eq!(floor, 30);
 
     let _ = fs::remove_dir_all(&dir);
@@ -1358,8 +1358,8 @@ fn isolated_edge_or_unresolved_deletions_trigger_mismatch_fallback() {
             let conn = Connection::open(&db).unwrap();
             let deleted = if delete_edges_only {
                 conn.execute(
-                    "DELETE FROM edge_rows WHERE edge_id IN (
-                       SELECT e.edge_id FROM edge_rows e
+                    "DELETE FROM edge_rows_v2 WHERE edge_id IN (
+                       SELECT e.edge_id FROM edge_rows_v2 e
                         JOIN paths p ON p.id = e.source_file_id
                        WHERE e.valid_to IS NULL AND p.path <> 'mod_0.py' LIMIT 2)",
                     [],
@@ -1367,8 +1367,8 @@ fn isolated_edge_or_unresolved_deletions_trigger_mismatch_fallback() {
                 .unwrap()
             } else {
                 conn.execute(
-                    "DELETE FROM unresolved_rows WHERE unresolved_id IN (
-                       SELECT u.unresolved_id FROM unresolved_rows u
+                    "DELETE FROM unresolved_rows_v2 WHERE unresolved_id IN (
+                       SELECT u.unresolved_id FROM unresolved_rows_v2 u
                          JOIN paths p ON p.id = u.source_file_id
                         WHERE u.valid_to IS NULL AND p.path <> 'mod_0.py' LIMIT 2)",
                     [],

@@ -978,7 +978,7 @@ impl Store {
             .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM payload_clone_blocks WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
-        tx.prepare_cached("DELETE FROM payload_literals WHERE payload_id = ?1")?
+        tx.prepare_cached("DELETE FROM payload_literals_v2 WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM payload_routes WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
@@ -1227,11 +1227,11 @@ impl Store {
         // lookups and cost a cold `impact` 40 ms — see `VALIDITY_RANGE_TABLES`.
         let cutoff = *retained.iter().min().expect("retained is non-empty");
         tx.execute(
-            "DELETE FROM edge_rows WHERE valid_to IS NOT NULL AND valid_to <= ?1",
+            "DELETE FROM edge_rows_v2 WHERE valid_to IS NOT NULL AND valid_to <= ?1",
             params![cutoff],
         )?;
         let ledger_rows_deleted = tx.execute(
-            "DELETE FROM unresolved_rows WHERE valid_to IS NOT NULL AND valid_to <= ?1",
+            "DELETE FROM unresolved_rows_v2 WHERE valid_to IS NOT NULL AND valid_to <= ?1",
             params![cutoff],
         )?;
 
@@ -1283,9 +1283,9 @@ impl Store {
             "DELETE FROM paths WHERE id NOT IN (SELECT file_id FROM file_payloads)
                 AND id NOT IN (SELECT file_id FROM file_rows)
                 AND id NOT IN (SELECT file_id FROM digest_rows)
-                AND id NOT IN (SELECT source_file_id FROM edge_rows)
-                AND id NOT IN (SELECT target_file_id FROM edge_rows)
-                AND id NOT IN (SELECT source_file_id FROM unresolved_rows)",
+                AND id NOT IN (SELECT source_file_id FROM edge_rows_v2)
+                AND id NOT IN (SELECT target_file_id FROM edge_rows_v2)
+                AND id NOT IN (SELECT source_file_id FROM unresolved_rows_v2)",
             [],
         )?;
 
@@ -1317,13 +1317,27 @@ impl Store {
         // contract.
         let texts_retired = if ledger_rows_deleted > 0 {
             tx.execute(
-                "DELETE FROM unresolved_texts WHERE id NOT IN (SELECT reason_id FROM unresolved_rows)
-                    AND id NOT IN (SELECT classification_id FROM unresolved_rows)",
+                "DELETE FROM unresolved_texts WHERE id NOT IN (SELECT reason_id FROM unresolved_rows_v2)
+                    AND id NOT IN (SELECT classification_id FROM unresolved_rows_v2)",
                 [],
             )?
         } else {
             0
         };
+
+        // Shared symbol interning dictionary (`symbols`), retired once every
+        // referencing row across `edge_rows_v2`, `unresolved_rows_v2`, and
+        // `payload_literals_v2` has gone. All five columns are `NOT NULL`, so
+        // `NOT IN` has no NULL trap.
+        let symbols_retired = tx.execute(
+            "DELETE FROM symbols
+              WHERE id NOT IN (SELECT source_symbol_id FROM edge_rows_v2)
+                AND id NOT IN (SELECT target_symbol_id FROM edge_rows_v2)
+                AND id NOT IN (SELECT source_symbol_id FROM unresolved_rows_v2)
+                AND id NOT IN (SELECT qualified_name_id FROM payload_literals_v2)
+                AND id NOT IN (SELECT symbol_name_id FROM payload_literals_v2)",
+            [],
+        )?;
 
         // Foreign keys are off, so nothing has refused a retirement that left a
         // row pointing at what it deleted: ask, once, before committing. Only
@@ -1336,6 +1350,9 @@ impl Store {
         }
         if texts_retired > 0 {
             refuse_dangling_references(&tx, "unresolved_texts")?;
+        }
+        if symbols_retired > 0 {
+            refuse_dangling_references(&tx, "symbols")?;
         }
 
         // FTS5 deletes only tombstone their postings; without a merge the freed

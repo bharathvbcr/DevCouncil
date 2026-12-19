@@ -1892,8 +1892,8 @@ impl PathRanks {
 struct EdgeTuple<'a> {
     source_file_id: u32,
     target_file_id: u32,
-    source_symbol: std::borrow::Cow<'a, str>,
-    target_symbol: std::borrow::Cow<'a, str>,
+    source_symbol_id: i64,
+    target_symbol_id: i64,
     edge_kind: std::borrow::Cow<'a, str>,
     confidence: u64,
     resolution: Option<std::borrow::Cow<'a, str>>,
@@ -2145,12 +2145,14 @@ fn edge_tuple<'a>(
     kind_labels: &'a std::collections::HashMap<EdgeKind, String>,
     source_file_id: u32,
     target_file_id: u32,
+    source_symbol_id: i64,
+    target_symbol_id: i64,
 ) -> EdgeTuple<'a> {
     EdgeTuple {
         source_file_id,
         target_file_id,
-        source_symbol: std::borrow::Cow::Borrowed(edge.source_symbol.as_str()),
-        target_symbol: std::borrow::Cow::Borrowed(edge.target_symbol.as_str()),
+        source_symbol_id,
+        target_symbol_id,
         edge_kind: std::borrow::Cow::Borrowed(kind_labels[&edge.edge_kind].as_str()),
         // Compared by bit pattern, which is what SQLite stores and what the read
         // path compares. `f64` has no `Eq`, and rounding the key would let two
@@ -2188,7 +2190,7 @@ fn edge_tuple<'a>(
 #[derive(PartialEq, Eq, Hash)]
 struct UnresolvedTuple<'a> {
     source_file_id: u32,
-    source_symbol: std::borrow::Cow<'a, str>,
+    source_symbol_id: i64,
     callee_name: std::borrow::Cow<'a, str>,
     reason_id: i64,
     classification_id: i64,
@@ -2776,7 +2778,7 @@ fn append_kinds(sql: &mut String, params: &mut Vec<Box<dyn ToSql>>, kinds: &[Str
 /// The literal sites of one generation, as `l`, under the file row `r` that
 /// brings each payload into it. Binds the generation with the first `?`; a
 /// caller adds `JOIN paths p ON p.id = r.file_id` for the path.
-pub(crate) const LITERAL_SITES: &str = "payload_literals l
+pub(crate) const LITERAL_SITES: &str = "payload_literals_v2 l
      JOIN file_rows r ON r.payload_id = l.payload_id
      JOIN generations g
        ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)";
@@ -3335,6 +3337,50 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     // built the pool with the wrong columns would pass the gate and fail at the
     // first write.
     ("unresolved_texts", &["id", "text"]),
+    // v46's shared symbol interning pool and compact backing tables.
+    ("symbols", &["id", "name"]),
+    (
+        "edge_rows_v2",
+        &[
+            "edge_id",
+            "source_file_id",
+            "target_file_id",
+            "source_symbol_id",
+            "target_symbol_id",
+            "edge_kind",
+            "confidence",
+            "resolution",
+            "candidate_total",
+            "valid_from",
+            "valid_to",
+        ],
+    ),
+    (
+        "unresolved_rows_v2",
+        &[
+            "unresolved_id",
+            "source_file_id",
+            "source_symbol_id",
+            "callee_name",
+            "reason_id",
+            "classification_id",
+            "receiver",
+            "valid_from",
+            "valid_to",
+        ],
+    ),
+    (
+        "payload_literals_v2",
+        &[
+            "literal_id",
+            "payload_id",
+            "line",
+            "span_start",
+            "value",
+            "qualified_name_id",
+            "symbol_name_id",
+        ],
+    ),
     (
         "generation_coverage_gaps",
         &["generation_id", "gap", "path", "reason"],
