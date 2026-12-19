@@ -184,6 +184,17 @@ fn merge_architecture_structure(
             .push(file);
     }
 
+    // Materialize intermediate ancestor directories so every non-root `parent_id`
+    // references an existing subsystem row, matching `derive_generation_architecture`.
+    let leaf_ids: Vec<String> = files_by_sub.keys().cloned().collect();
+    for leaf_id in leaf_ids {
+        let mut cursor = parent_subsystem_of(&leaf_id);
+        while let Some(parent_id) = cursor {
+            files_by_sub.entry(parent_id.clone()).or_default();
+            cursor = parent_subsystem_of(&parent_id);
+        }
+    }
+
     let mut subsystems = Vec::with_capacity(files_by_sub.len());
     let mut layer_acc: BTreeMap<String, (i32, u32, u32)> = BTreeMap::new();
 
@@ -535,6 +546,149 @@ fn estimate_edge_tokens(edge: &ArchitectureEdge) -> u32 {
     ((bytes as u32).div_ceil(BYTES_PER_TOKEN)).max(1)
 }
 
+/// Map a subsystem identifier up to its ancestor at `max_depth`.
+fn rollup_subsystem_id(subsystem_id: &str, max_depth: u32) -> String {
+    let mut id = subsystem_id.to_string();
+    while subsystem_depth(&id) > max_depth {
+        match parent_subsystem_of(&id) {
+            Some(parent) => id = parent,
+            None => break,
+        }
+    }
+    id
+}
+
+/// Hierarchically roll up subsystems deeper than `max_depth` into their
+/// ancestor nodes at `max_depth`, aggregating `file_count`, `symbol_count`,
+/// `entry_points`, cohesion, and cross-subsystem edges.
+///
+/// Returns `(rolled_subsystems, rolled_edges, did_rollup)`.
+fn rollup_architecture_to_depth(
+    subsystems: &[StoredSubsystem],
+    edges: &[StoredSubsystemEdge],
+    max_depth: u32,
+) -> (Vec<StoredSubsystem>, Vec<StoredSubsystemEdge>, bool) {
+    struct RollupAcc {
+        layer_name: Option<String>,
+        parent_id: Option<String>,
+        depth: u32,
+        file_count: u32,
+        symbol_count: u32,
+        entry_points: BTreeSet<String>,
+        weighted_cohesion: f64,
+        cohesion_weight: u64,
+        fallback_cohesion: f32,
+    }
+
+    let mut did_rollup = false;
+    let mut acc: BTreeMap<String, RollupAcc> = BTreeMap::new();
+
+    for sub in subsystems {
+        let is_deeper = sub.depth > max_depth;
+        if is_deeper {
+            did_rollup = true;
+        }
+        let target_id = if is_deeper {
+            rollup_subsystem_id(&sub.subsystem_id, max_depth)
+        } else {
+            sub.subsystem_id.clone()
+        };
+
+        let entry = acc.entry(target_id.clone()).or_insert_with(|| RollupAcc {
+            layer_name: None,
+            parent_id: parent_subsystem_of(&target_id),
+            depth: subsystem_depth(&target_id),
+            file_count: 0,
+            symbol_count: 0,
+            entry_points: BTreeSet::new(),
+            weighted_cohesion: 0.0,
+            cohesion_weight: 0,
+            fallback_cohesion: 0.0,
+        });
+
+        // Preserve the ancestor's own layer_name when the ancestor node itself is present.
+        if !is_deeper {
+            entry.layer_name = Some(sub.layer_name.clone());
+            entry.fallback_cohesion = sub.cohesion_score;
+        }
+
+        entry.file_count = entry.file_count.saturating_add(sub.file_count);
+        entry.symbol_count = entry.symbol_count.saturating_add(sub.symbol_count);
+        for ep in &sub.entry_points {
+            entry.entry_points.insert(ep.clone());
+        }
+        if sub.file_count > 0 {
+            let weight = u64::from(sub.file_count);
+            entry.weighted_cohesion += f64::from(sub.cohesion_score) * (weight as f64);
+            entry.cohesion_weight = entry.cohesion_weight.saturating_add(weight);
+        }
+    }
+
+    let rolled_subsystems: Vec<StoredSubsystem> = acc
+        .into_iter()
+        .map(|(sub_id, state)| {
+            let layer_name = state
+                .layer_name
+                .unwrap_or_else(|| infer_layer(&sub_id, &[]).0.to_string());
+            let entry_points: Vec<String> = state.entry_points.into_iter().collect();
+            let cohesion_score = if state.cohesion_weight > 0 {
+                (state.weighted_cohesion / (state.cohesion_weight as f64)) as f32
+            } else {
+                state.fallback_cohesion
+            };
+            let summary = build_subsystem_summary(
+                &sub_id,
+                &layer_name,
+                state.file_count,
+                state.symbol_count,
+                &entry_points,
+            );
+            StoredSubsystem {
+                subsystem_id: sub_id.clone(),
+                name: sub_id,
+                layer_name,
+                parent_id: state.parent_id,
+                depth: state.depth,
+                summary,
+                cohesion_score,
+                file_count: state.file_count,
+                symbol_count: state.symbol_count,
+                entry_points,
+            }
+        })
+        .collect();
+
+    let mut edge_acc: BTreeMap<(String, String), (u32, BTreeSet<String>)> = BTreeMap::new();
+    for edge in edges {
+        let src = rollup_subsystem_id(&edge.source_subsystem, max_depth);
+        let dst = rollup_subsystem_id(&edge.target_subsystem, max_depth);
+        if src == dst {
+            continue;
+        }
+        let entry = edge_acc
+            .entry((src, dst))
+            .or_insert_with(|| (0, BTreeSet::new()));
+        entry.0 = entry.0.saturating_add(edge.edge_count);
+        for sample in &edge.sample_edges {
+            entry.1.insert(sample.clone());
+        }
+    }
+
+    let rolled_edges: Vec<StoredSubsystemEdge> = edge_acc
+        .into_iter()
+        .map(
+            |((source_subsystem, target_subsystem), (edge_count, samples))| StoredSubsystemEdge {
+                source_subsystem,
+                target_subsystem,
+                edge_count,
+                sample_edges: samples.into_iter().collect(),
+            },
+        )
+        .collect();
+
+    (rolled_subsystems, rolled_edges, did_rollup)
+}
+
 /// Filter and budget a [`StoredArchitecture`] snapshot into an
 /// [`ArchitectureReport`].
 pub fn build_architecture_report(
@@ -558,10 +712,19 @@ pub fn build_architecture_report(
         .map(|raw| raw.trim().to_ascii_lowercase())
         .filter(|s| !s.is_empty());
 
-    // Precompute inbound/outbound edge counts per subsystem across the full snapshot.
+    // When `depth` is specified, hierarchically roll up deeper subsystems and
+    // their edges into ancestor nodes at `max_depth` rather than dropping them.
+    let (working_subsystems, working_edges, _did_depth_rollup) =
+        if let Some(max_depth) = query.depth {
+            rollup_architecture_to_depth(&arch.subsystems, &arch.edges, max_depth)
+        } else {
+            (arch.subsystems, arch.edges, false)
+        };
+
+    // Precompute inbound/outbound edge counts per subsystem across the working snapshot.
     let mut outbound_counts: BTreeMap<&str, u32> = BTreeMap::new();
     let mut inbound_counts: BTreeMap<&str, u32> = BTreeMap::new();
-    for edge in &arch.edges {
+    for edge in &working_edges {
         *outbound_counts
             .entry(edge.source_subsystem.as_str())
             .or_default() += edge.edge_count;
@@ -571,8 +734,7 @@ pub fn build_architecture_report(
     }
 
     // Filter subsystems.
-    let mut matched_subsystems: Vec<ArchitectureSubsystem> = arch
-        .subsystems
+    let mut matched_subsystems: Vec<ArchitectureSubsystem> = working_subsystems
         .iter()
         .filter(|sub| {
             if let Some(ref f) = sub_filter {
@@ -582,11 +744,6 @@ pub fn build_architecture_report(
             }
             if let Some(ref lf) = layer_filter {
                 if sub.layer_name.to_ascii_lowercase() != *lf {
-                    return false;
-                }
-            }
-            if let Some(max_depth) = query.depth {
-                if sub.depth > max_depth {
                     return false;
                 }
             }
@@ -628,8 +785,7 @@ pub fn build_architecture_report(
         .collect();
     let has_filter = sub_filter.is_some() || layer_filter.is_some() || query.depth.is_some();
 
-    let mut matched_edges: Vec<ArchitectureEdge> = arch
-        .edges
+    let mut matched_edges: Vec<ArchitectureEdge> = working_edges
         .iter()
         .filter(|edge| {
             if !has_filter {
@@ -850,8 +1006,15 @@ mod tests {
                 ..Default::default()
             },
         );
-        assert_eq!(by_depth.total, 2);
+        // Hierarchical rollup collapses `core/domain` into `core`, retaining 100% of files.
+        assert_eq!(by_depth.total, 3);
         assert!(by_depth.subsystems.iter().all(|s| s.depth == 0));
+        let total_files: u32 = by_depth.subsystems.iter().map(|s| s.file_count).sum();
+        assert_eq!(total_files, 3);
+        assert!(by_depth
+            .edges
+            .iter()
+            .any(|e| e.source_subsystem == "api" && e.target_subsystem == "core"));
 
         let by_sub = build_architecture_report(
             base.clone(),
@@ -920,5 +1083,153 @@ mod tests {
             .edges
             .iter()
             .any(|e| e.target_subsystem == "core/domain"));
+    }
+
+    #[test]
+    fn depth_zero_rollup_retains_100_percent_of_files_symbols_and_aggregates_edges() {
+        let arch = StoredArchitecture {
+            generation_id: 1,
+            layers: vec![],
+            subsystems: vec![
+                StoredSubsystem {
+                    subsystem_id: "rust".to_string(),
+                    name: "rust".to_string(),
+                    layer_name: "core".to_string(),
+                    parent_id: None,
+                    depth: 0,
+                    summary: "core subsystem `rust` (0 files, 0 symbols)".to_string(),
+                    cohesion_score: 0.0,
+                    file_count: 0,
+                    symbol_count: 0,
+                    entry_points: vec![],
+                },
+                StoredSubsystem {
+                    subsystem_id: "rust/store".to_string(),
+                    name: "rust/store".to_string(),
+                    layer_name: "data".to_string(),
+                    parent_id: Some("rust".to_string()),
+                    depth: 1,
+                    summary: "data subsystem `rust/store` (0 files, 0 symbols)".to_string(),
+                    cohesion_score: 0.0,
+                    file_count: 0,
+                    symbol_count: 0,
+                    entry_points: vec![],
+                },
+                StoredSubsystem {
+                    subsystem_id: "rust/store/db".to_string(),
+                    name: "rust/store/db".to_string(),
+                    layer_name: "data".to_string(),
+                    parent_id: Some("rust/store".to_string()),
+                    depth: 2,
+                    summary: "data subsystem `rust/store/db` (4 files, 20 symbols)".to_string(),
+                    cohesion_score: 0.9,
+                    file_count: 4,
+                    symbol_count: 20,
+                    entry_points: vec!["rust/store/db/mod.rs".to_string()],
+                },
+                StoredSubsystem {
+                    subsystem_id: "rust/query/engine".to_string(),
+                    name: "rust/query/engine".to_string(),
+                    layer_name: "service".to_string(),
+                    parent_id: Some("rust/query".to_string()),
+                    depth: 2,
+                    summary: "service subsystem `rust/query/engine` (6 files, 30 symbols)"
+                        .to_string(),
+                    cohesion_score: 0.8,
+                    file_count: 6,
+                    symbol_count: 30,
+                    entry_points: vec![],
+                },
+                StoredSubsystem {
+                    subsystem_id: "web/app/pages".to_string(),
+                    name: "web/app/pages".to_string(),
+                    layer_name: "ui".to_string(),
+                    parent_id: Some("web/app".to_string()),
+                    depth: 2,
+                    summary: "ui subsystem `web/app/pages` (5 files, 15 symbols)".to_string(),
+                    cohesion_score: 0.7,
+                    file_count: 5,
+                    symbol_count: 15,
+                    entry_points: vec!["web/app/pages/index.tsx".to_string()],
+                },
+            ],
+            files: vec![],
+            edges: vec![
+                // Internal to `rust` at depth 0, must collapse away at depth 0.
+                StoredSubsystemEdge {
+                    source_subsystem: "rust/query/engine".to_string(),
+                    target_subsystem: "rust/store/db".to_string(),
+                    edge_count: 7,
+                    sample_edges: vec!["rust/query/engine/run.rs -> rust/store/db/mod.rs".into()],
+                },
+                // Cross top-level `web -> rust` edges that must aggregate at depth 0.
+                StoredSubsystemEdge {
+                    source_subsystem: "web/app/pages".to_string(),
+                    target_subsystem: "rust/query/engine".to_string(),
+                    edge_count: 3,
+                    sample_edges: vec!["web/app/pages/index.tsx -> rust/query/engine/run.rs".into()],
+                },
+                StoredSubsystemEdge {
+                    source_subsystem: "web/app/pages".to_string(),
+                    target_subsystem: "rust/store/db".to_string(),
+                    edge_count: 2,
+                    sample_edges: vec!["web/app/pages/index.tsx -> rust/store/db/mod.rs".into()],
+                },
+            ],
+        };
+
+        let depth0 = build_architecture_report(
+            arch.clone(),
+            &ArchitectureQuery {
+                depth: Some(0),
+                budget: 5_000,
+                ..Default::default()
+            },
+        );
+        assert_eq!(depth0.total, 2, "expected `rust` and `web` top-level nodes");
+        assert!(depth0.subsystems.iter().all(|s| s.depth == 0));
+
+        let total_files: u32 = depth0.subsystems.iter().map(|s| s.file_count).sum();
+        let total_symbols: u32 = depth0.subsystems.iter().map(|s| s.symbol_count).sum();
+        assert_eq!(total_files, 15, "depth 0 must retain 100% of indexed files");
+        assert_eq!(
+            total_symbols, 65,
+            "depth 0 must retain 100% of indexed symbols"
+        );
+
+        let rust_node = depth0
+            .subsystems
+            .iter()
+            .find(|s| s.subsystem_id == "rust")
+            .expect("rust node");
+        assert_eq!(rust_node.file_count, 10);
+        assert_eq!(rust_node.symbol_count, 50);
+        assert_eq!(rust_node.inbound_edges, 5);
+        assert_eq!(rust_node.outbound_edges, 0);
+
+        // Internal `rust -> rust` edge collapsed; `web -> rust` aggregated to 3 + 2 = 5.
+        assert_eq!(depth0.edges.len(), 1);
+        assert_eq!(depth0.edges[0].source_subsystem, "web");
+        assert_eq!(depth0.edges[0].target_subsystem, "rust");
+        assert_eq!(depth0.edges[0].edge_count, 5);
+
+        // Depth 1 preserves `rust/query -> rust/store` as a cross-subsystem edge.
+        let depth1 = build_architecture_report(
+            arch,
+            &ArchitectureQuery {
+                depth: Some(1),
+                budget: 5_000,
+                ..Default::default()
+            },
+        );
+        assert!(depth1.subsystems.iter().all(|s| s.depth <= 1));
+        let d1_files: u32 = depth1.subsystems.iter().map(|s| s.file_count).sum();
+        assert_eq!(d1_files, 15);
+        assert!(depth1
+            .edges
+            .iter()
+            .any(|e| e.source_subsystem == "rust/query"
+                && e.target_subsystem == "rust/store"
+                && e.edge_count == 7));
     }
 }
