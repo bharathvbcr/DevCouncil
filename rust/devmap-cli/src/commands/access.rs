@@ -2,8 +2,8 @@ use std::path::Path;
 
 use anyhow::bail;
 use devmap_query::access_report::{
-    build_access_report, build_writers_report, AccessReport, WritersReport, DEFAULT_ACCESS_BUDGET,
-    DEFAULT_ACCESS_DEPTH, DEFAULT_ACCESS_LIMIT, MAX_ACCESS_BATCH_TARGETS,
+    build_access_report_hydrated, build_writers_report_hydrated, AccessReport, WritersReport,
+    DEFAULT_ACCESS_BUDGET, DEFAULT_ACCESS_DEPTH, DEFAULT_ACCESS_LIMIT, MAX_ACCESS_BATCH_TARGETS,
 };
 use devmap_query::Request;
 
@@ -108,7 +108,7 @@ pub(crate) fn compute_access(
         max_depth: depth,
     };
     let resp = engine.impact(req)?;
-    build_access_report(&resp, None, target, limit, |path| {
+    build_access_report_hydrated(&resp, None, target, limit, |path| {
         engine.latest_extraction_for_path(path)
     })
 }
@@ -129,7 +129,7 @@ pub(crate) fn compute_writers(
         max_depth: depth,
     };
     let resp = engine.impact(req)?;
-    build_writers_report(&resp, None, target, limit, |path| {
+    build_writers_report_hydrated(&resp, None, target, limit, |path| {
         engine.latest_extraction_for_path(path)
     })
 }
