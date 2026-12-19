@@ -195,7 +195,13 @@ use super::*;
 /// a dispatch candidate only for test callers in its own package directory.
 /// Stored Go edges and unresolved classes are stale. (Neither pull request
 /// bumped; their merges take 33.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "33";
+/// 34 adds the crate-scoped Rust type and derive resolution table
+/// (`RustTypeTable`), tuple-struct positional field projections (`self.0`),
+/// Rust literal receiver builtin classification, and `#[derive(...)]` /
+/// external-type `rust_member_miss` gating (including `use super::*` parent
+/// external-import inheritance), so stored Rust edges and unresolved classes
+/// from epoch 33 are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "34";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

@@ -554,3 +554,61 @@ impl State {
         "intra-crate ambiguity on `State` must abstain instead of binding to EngineA::tick_a, got: {targets:?}"
     );
 }
+
+#[test]
+fn super_glob_inherits_parent_external_imports_without_unresolved_member() {
+    let res = resolve_files(&[
+        ("src/lib.rs", "mod local;\nmod parser;\n"),
+        (
+            "src/local.rs",
+            r#"
+pub struct Node;
+pub struct Tree;
+
+pub struct Helper;
+impl Helper {
+    pub fn child_by_field_name(&self, _k: &str) {}
+    pub fn root_node(&self) {}
+    pub fn missing_local(&self) {}
+}
+
+pub fn call_local(n: &Node) {
+    n.missing_local();
+}
+"#,
+        ),
+        (
+            "src/parser.rs",
+            r#"
+mod child;
+use tree_sitter::{Node, Tree};
+"#,
+        ),
+        (
+            "src/parser/child.rs",
+            r#"
+use super::*;
+
+pub fn inspect(node: Node, tree: &Tree) {
+    let _ = node.child_by_field_name("name");
+    let _ = tree.root_node();
+}
+"#,
+        ),
+    ]);
+
+    for callee in ["child_by_field_name", "root_node"] {
+        let classes = unresolved_call_classes(&res, "src/parser/child.rs", callee);
+        assert!(
+            !classes
+                .iter()
+                .any(|c| matches!(c, UnresolvedClass::UnresolvedMember)),
+            "external tree_sitter::{callee} inherited via use super::* must not classify as unresolved_member, got: {classes:?}"
+        );
+    }
+    assert_eq!(
+        unresolved_call_classes(&res, "src/local.rs", "missing_local"),
+        vec![&UnresolvedClass::UnresolvedMember],
+        "local struct Node missing member must still classify as unresolved_member"
+    );
+}
