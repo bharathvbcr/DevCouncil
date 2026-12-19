@@ -12,9 +12,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-use dc_breaking_check::{
-    check_range, BreakingCheckOptions, DEFAULT_MIN_CONFIDENCE, DEFAULT_TRANSITIVE_DEPTH,
-};
+use dc_breaking_check::{BreakingCheckOptions, DEFAULT_MIN_CONFIDENCE, DEFAULT_TRANSITIVE_DEPTH};
 use devmap_query::access_report::{
     DEFAULT_ACCESS_BUDGET, DEFAULT_ACCESS_DEPTH, DEFAULT_ACCESS_LIMIT,
 };
@@ -306,25 +304,42 @@ fn run_diff_check_stage(
     root: &Path,
     since: &str,
 ) -> (Option<serde_json::Value>, Option<String>) {
-    let store = match read_store {
-        ReadStore::Plain(store) => store,
+    let options = devmap_query::DiffCheckOptions::default();
+    let result = match read_store {
+        ReadStore::Plain(store) => devmap_query::diff_check_store(store, root, since, &options),
         ReadStore::Stacked(stacked) => {
-            return (
-                None,
-                Some(format!(
-                    "worktree at {} uses a stacked delta store; diff-check requires a standalone devmap.sqlite",
-                    stacked.worktree_root().display()
-                )),
-            );
+            devmap_query::diff_check_stacked(stacked, root, since, &options)
         }
     };
-    let options = devmap_query::DiffCheckOptions::default();
-    match devmap_query::diff_check_store(store, root, since, &options) {
+    match result {
         Ok(report) => match serde_json::to_value(&report) {
             Ok(val) => (Some(val), None),
             Err(err) => (None, Some(err.to_string())),
         },
         Err(err) => (None, Some(err.to_string())),
+    }
+}
+
+/// Open a durable writable breaking-check cache store for `read_store`.
+///
+/// - For `ReadStore::Stacked`, opens `<common_git_dir>/devmap/breaking-cache.sqlite`
+///   so consecutive ephemeral worktrees attached to the same repository mirror
+///   share `breaking_file_decl_cache` and `breaking_range_verdict_cache` without
+///   mutating immutable `0444` base snapshots or contending on donor writer locks.
+/// - For `ReadStore::Plain`, opens `store.path()` read-write when writable.
+///
+/// Fails open to `None` (read-only cache lookup) if the directory or SQLite
+/// file is unwritable or schema-incompatible.
+pub(crate) fn open_breaking_cache_store(read_store: &ReadStore) -> Option<devmap_store::Store> {
+    match read_store {
+        ReadStore::Plain(store) => store.path().and_then(|p| devmap_store::Store::open(p).ok()),
+        ReadStore::Stacked(stacked) => {
+            let common = devmap_extract::paths::registered_common_git_dir(stacked.worktree_root())?;
+            let cache_dir = common.join("devmap");
+            std::fs::create_dir_all(&cache_dir).ok()?;
+            let cache_path = cache_dir.join("breaking-cache.sqlite");
+            devmap_store::Store::open(&cache_path).ok()
+        }
     }
 }
 
@@ -334,18 +349,6 @@ fn run_breaking_check_stage(
     base: &str,
     head: &str,
 ) -> (Option<serde_json::Value>, Option<String>) {
-    let store = match read_store {
-        ReadStore::Plain(store) => store,
-        ReadStore::Stacked(stacked) => {
-            return (
-                None,
-                Some(format!(
-                    "worktree at {} uses a stacked delta store; breaking-check requires a standalone devmap.sqlite",
-                    stacked.worktree_root().display()
-                )),
-            );
-        }
-    };
     let opts = BreakingCheckOptions {
         min_confidence: DEFAULT_MIN_CONFIDENCE,
         max_transitive_depth: DEFAULT_TRANSITIVE_DEPTH,
@@ -353,7 +356,25 @@ fn run_breaking_check_stage(
         include_routes: true,
         expected_schema_version: devmap_store::CURRENT_SCHEMA_VERSION,
     };
-    let report = check_range(root, store, base, head, &opts);
+    let cache_store = open_breaking_cache_store(read_store);
+    let report = match read_store {
+        ReadStore::Plain(store) => dc_breaking_check::check_range_with_cache(
+            root,
+            store,
+            cache_store.as_ref(),
+            base,
+            head,
+            &opts,
+        ),
+        ReadStore::Stacked(stacked) => dc_breaking_check::check_range_stacked_with_cache(
+            root,
+            stacked,
+            cache_store.as_ref(),
+            base,
+            head,
+            &opts,
+        ),
+    };
     match serde_json::to_value(&report) {
         Ok(val) => (Some(val), None),
         Err(err) => (None, Some(err.to_string())),

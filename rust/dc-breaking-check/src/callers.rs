@@ -7,7 +7,8 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashSet, VecDeque};
 
-use devmap_store::Store;
+use devmap_query::{Cancel, StackedStore};
+use devmap_store::{CallersPage, Store};
 
 use crate::git::ChangedLineMap;
 use crate::model::{CallerImpact, MAX_TRANSITIVE_DEPTH};
@@ -64,9 +65,53 @@ pub struct ResolvedCallers {
     pub ambiguous_callers: usize,
 }
 
+/// Backing graph store for caller resolution: either a standalone [`Store`] or
+/// a [`StackedStore`] worktree (base snapshot + delta lane).
+#[derive(Clone, Copy)]
+pub enum CallerSource<'a> {
+    Plain(&'a Store),
+    Stacked(&'a StackedStore),
+}
+
+impl<'a> CallerSource<'a> {
+    fn callers_page(
+        self,
+        targets: &[String],
+        exclude_file: &str,
+        min_confidence: f32,
+    ) -> anyhow::Result<Option<CallersPage>> {
+        match self {
+            Self::Plain(store) => Ok(store.callers_page(targets, exclude_file, min_confidence)?),
+            Self::Stacked(stacked) => {
+                stacked.callers_page(targets, exclude_file, min_confidence, &Cancel::new())
+            }
+        }
+    }
+}
+
 /// Walk direct and transitive callers of `at_risk_symbols` declared in `source_file`.
 pub fn resolve_callers_transitive(
     store: &Store,
+    at_risk_symbols: &[String],
+    source_file: &str,
+    min_confidence: f32,
+    max_depth: usize,
+    ctx: &DiffUpdateContext,
+) -> anyhow::Result<ResolvedCallers> {
+    resolve_callers_transitive_from(
+        CallerSource::Plain(store),
+        at_risk_symbols,
+        source_file,
+        min_confidence,
+        max_depth,
+        ctx,
+    )
+}
+
+/// Walk direct and transitive callers of `at_risk_symbols` declared in `source_file`
+/// over either a standalone [`Store`] or a [`StackedStore`].
+pub fn resolve_callers_transitive_from(
+    source: CallerSource<'_>,
     at_risk_symbols: &[String],
     source_file: &str,
     min_confidence: f32,
@@ -78,7 +123,7 @@ pub fn resolve_callers_transitive(
     }
 
     let capped_depth = max_depth.clamp(1, MAX_TRANSITIVE_DEPTH);
-    let page = store.callers_page(at_risk_symbols, source_file, min_confidence)?;
+    let page = source.callers_page(at_risk_symbols, source_file, min_confidence)?;
     let Some(page) = page else {
         return Ok(ResolvedCallers::default());
     };
@@ -135,7 +180,7 @@ pub fn resolve_callers_transitive(
             .collect();
         let frontier: Vec<String> = batch.into_iter().map(|(_, sym)| sym).collect();
 
-        let next_page = store.callers_page(&frontier, "", min_confidence)?;
+        let next_page = source.callers_page(&frontier, "", min_confidence)?;
         let Some(next_page) = next_page else {
             continue;
         };

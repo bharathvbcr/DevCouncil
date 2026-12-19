@@ -37,6 +37,8 @@ type ServerConfig struct {
 	Notifier           RelayNotifier
 	Scrubber           *redact.Scrubber
 	Deliveries         *DeliveryCache
+	Verdicts           *VerdictCache
+	ToolVersion        string
 	RateLimiter        *KeyedRateLimiter
 	WorkerCount        int
 	QueueCapacity      int
@@ -66,6 +68,7 @@ type prGateJob struct {
 type Server struct {
 	cfg        ServerConfig
 	deliveries *DeliveryCache
+	verdicts   *VerdictCache
 	limiter    *KeyedRateLimiter
 	jobTimeout time.Duration
 
@@ -84,6 +87,13 @@ func NewServer(cfg ServerConfig) *Server {
 	deliveries := cfg.Deliveries
 	if deliveries == nil {
 		deliveries = NewDeliveryCache(DefaultDeliveryTTL, DefaultDeliveryMaxEntries)
+	}
+	verdicts := cfg.Verdicts
+	if verdicts == nil {
+		verdicts = NewVerdictCache(DefaultVerdictCacheTTL, DefaultVerdictCacheMaxEntries)
+	}
+	if cliRunner, ok := cfg.Runner.(*CLIRunner); ok && cliRunner.Verdicts == nil {
+		cliRunner.Verdicts = verdicts
 	}
 	limiter := cfg.RateLimiter
 	if limiter == nil {
@@ -127,6 +137,7 @@ func NewServer(cfg ServerConfig) *Server {
 	s := &Server{
 		cfg:        cfg,
 		deliveries: deliveries,
+		verdicts:   verdicts,
 		limiter:    limiter,
 		jobTimeout: jobTimeout,
 		jobs:       make(chan prGateJob, queueCap),
@@ -470,6 +481,7 @@ func (s *Server) processJob(job prGateJob) {
 			cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
 		}
 		runReq := RunRequest{
+			InstallationID:    job.installation.ID,
 			Owner:             job.owner,
 			Repo:              job.repoName,
 			CloneURL:          cloneURL,
@@ -485,7 +497,15 @@ func (s *Server) processJob(job prGateJob) {
 			DedupDegraded:     dedupDegraded,
 		}
 
-		if suiteRunner, ok := s.cfg.Runner.(SuiteRunner); ok {
+		toolVersion := s.resolveToolVersion(ctx)
+		if cached, hit := s.verdicts.LookupBySHA(job.installation.ID, job.owner, job.repoName, job.baseSHA, job.headSHA, toolVersion); hit {
+			cachedReport := cached.PRGate
+			runReport = &cachedReport
+			prGateReq = s.buildReportCheckRun(ctx, job.headSHA, cachedReport)
+			verifyReq = s.buildVerifyCheckRun(ctx, job.headSHA, cached.Verify)
+			dedupReport := s.refreshDedupForCachedVerdict(ctx, runReq, cached.TargetPatchID)
+			dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, dedupReport)
+		} else if suiteRunner, ok := s.cfg.Runner.(SuiteRunner); ok {
 			suite, runErr := suiteRunner.RunSuite(ctx, runReq)
 			if runErr != nil {
 				prGateReq = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
@@ -498,6 +518,19 @@ func (s *Server) processJob(job prGateJob) {
 					suiteReport := suite.PRGate
 					runReport = &suiteReport
 					prGateReq = s.buildReportCheckRun(ctx, job.headSHA, suite.PRGate)
+					s.verdicts.Store(VerdictCacheEntry{
+						InstallationID: job.installation.ID,
+						Owner:          job.owner,
+						Repo:           job.repoName,
+						BaseRef:        job.baseRef,
+						BaseSHA:        job.baseSHA,
+						HeadSHA:        job.headSHA,
+						TargetPatchID:  suite.Dedup.TargetPatchID,
+						ToolVersion:    toolVersion,
+						PRGate:         suiteReport,
+						Verify:         suite.Verify,
+						TouchedFiles:   collectReportTouchedFiles(suiteReport, nil),
+					})
 				}
 				verifyReq = s.buildVerifyCheckRun(ctx, job.headSHA, suite.Verify)
 				dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, suite.Dedup)
@@ -510,26 +543,24 @@ func (s *Server) processJob(job prGateJob) {
 			} else {
 				reportCopy := report
 				runReport = &reportCopy
+				verifyReport := deriveVerifyReportFromPRGate(job.baseSHA, job.headSHA, report)
 				prGateReq = s.buildReportCheckRun(ctx, job.headSHA, report)
-				verifyReq = s.buildVerifyCheckRun(ctx, job.headSHA, deriveVerifyReportFromPRGate(job.baseSHA, job.headSHA, report))
+				verifyReq = s.buildVerifyCheckRun(ctx, job.headSHA, verifyReport)
+				s.verdicts.Store(VerdictCacheEntry{
+					InstallationID: job.installation.ID,
+					Owner:          job.owner,
+					Repo:           job.repoName,
+					BaseRef:        job.baseRef,
+					BaseSHA:        job.baseSHA,
+					HeadSHA:        job.headSHA,
+					ToolVersion:    toolVersion,
+					PRGate:         reportCopy,
+					Verify:         verifyReport,
+					TouchedFiles:   collectReportTouchedFiles(reportCopy, nil),
+				})
 			}
 			// Fallback API-level dedup report when legacy Runner is injected.
-			fallbackDedup := DedupReport{
-				BaseRef:           job.baseRef,
-				BaseSHA:           job.baseSHA,
-				HeadSHA:           job.headSHA,
-				InspectedSiblings: inspectedCount,
-				Degraded:          dedupDegraded,
-			}
-			for _, sib := range siblings {
-				if len(sib.OverlappingPaths) > 0 {
-					fallbackDedup.Overlaps = append(fallbackDedup.Overlaps, SiblingOverlap{
-						Number:           sib.Number,
-						HeadSHA:          sib.HeadSHA,
-						OverlappingPaths: sib.OverlappingPaths,
-					})
-				}
-			}
+			fallbackDedup := buildFallbackDedupReport(runReq, "")
 			dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, fallbackDedup)
 		}
 	}
@@ -553,6 +584,48 @@ func (s *Server) processJob(job prGateJob) {
 		notifyCtx, notifyCancel := context.WithTimeout(ctx, 10*time.Second)
 		_ = s.cfg.Notifier.NotifyAutoFixIntent(notifyCtx, *intent)
 		notifyCancel()
+	}
+}
+
+func (s *Server) resolveToolVersion(ctx context.Context) string {
+	if v := strings.TrimSpace(s.cfg.ToolVersion); v != "" {
+		return v
+	}
+	if cliRunner, ok := s.cfg.Runner.(*CLIRunner); ok {
+		return cliRunner.resolveToolVersion(ctx, nil)
+	}
+	return "default"
+}
+
+func (s *Server) refreshDedupForCachedVerdict(ctx context.Context, req RunRequest, cachedPatchID string) DedupReport {
+	// If there are no overlapping siblings to compare against, we can return
+	// immediately without touching git or spawning any subprocesses.
+	if len(req.Siblings) == 0 {
+		return buildFallbackDedupReport(req, cachedPatchID)
+	}
+	if dedupRunner, ok := s.cfg.Runner.(DedupRunner); ok {
+		if report, err := dedupRunner.RunDedupOnly(ctx, req); err == nil {
+			if report.TargetPatchID == "" {
+				report.TargetPatchID = cachedPatchID
+			}
+			return report
+		}
+	}
+	return buildFallbackDedupReport(req, cachedPatchID)
+}
+
+func buildFallbackDedupReport(req RunRequest, cachedPatchID string) DedupReport {
+	inspected := req.InspectedSiblings
+	if inspected < len(req.Siblings) {
+		inspected = len(req.Siblings)
+	}
+	return DedupReport{
+		BaseRef:           req.BaseRef,
+		BaseSHA:           req.BaseSHA,
+		HeadSHA:           req.HeadSHA,
+		TargetPatchID:     cachedPatchID,
+		InspectedSiblings: inspected,
+		Degraded:          append([]string(nil), req.DedupDegraded...),
 	}
 }
 

@@ -3,10 +3,13 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 
+use devmap_query::StackedStore;
 use devmap_store::Store;
 
-use crate::callers::{resolve_callers_transitive, DiffUpdateContext};
-use crate::extract::{active_extractor_mode, extract_file_decls};
+use crate::callers::{
+    resolve_callers_transitive, resolve_callers_transitive_from, CallerSource, DiffUpdateContext,
+};
+use crate::extract::{active_extractor_mode, extract_file_decls, extract_file_decls_with_cache};
 use crate::git::{
     changed_file_set, diff_changed_files, diff_changed_lines, normalize_path, resolve_commit_oid,
     show_file_at_rev, FileStatus,
@@ -16,7 +19,42 @@ use crate::model::{
     BreakingSeverity, BreakingVerdict, CacheStats, CachedSymbolDecl, DegradedReason,
     FileBreakingDelta, RouteContractFinding, SymbolDelta, SymbolDeltaKind, SCHEMA_VERSION,
 };
-use crate::routes::evaluate_route_contracts;
+use crate::routes::{evaluate_route_contracts, evaluate_route_contracts_stacked};
+
+#[derive(Clone, Copy)]
+enum BreakingCheckSource<'a> {
+    Plain(&'a Store),
+    Stacked(&'a StackedStore),
+}
+
+impl<'a> BreakingCheckSource<'a> {
+    fn primary_store(self) -> &'a Store {
+        match self {
+            Self::Plain(store) => store,
+            Self::Stacked(stacked) => stacked.base_store(),
+        }
+    }
+
+    fn caller_source(self) -> CallerSource<'a> {
+        match self {
+            Self::Plain(store) => CallerSource::Plain(store),
+            Self::Stacked(stacked) => CallerSource::Stacked(stacked),
+        }
+    }
+
+    fn evaluate_routes(
+        self,
+        repo_root: &Path,
+        changed_files: &BTreeSet<String>,
+    ) -> anyhow::Result<Vec<RouteContractFinding>> {
+        match self {
+            Self::Plain(store) => evaluate_route_contracts(repo_root, store, changed_files),
+            Self::Stacked(stacked) => {
+                evaluate_route_contracts_stacked(repo_root, stacked, changed_files)
+            }
+        }
+    }
+}
 
 /// Evaluate breaking changes across an arbitrary git commit range `base_rev..head_rev`.
 ///
@@ -30,7 +68,73 @@ pub fn check_range(
     head_rev: &str,
     opts: &BreakingCheckOptions,
 ) -> BreakingCheckReport {
+    check_range_with_cache(repo_root, store, None, base_rev, head_rev, opts)
+}
+
+/// Evaluate breaking changes over a standalone [`Store`], reading and persisting
+/// `breaking_file_decl_cache` and `breaking_range_verdict_cache` entries in an
+/// optional writable `cache_store`.
+pub fn check_range_with_cache(
+    repo_root: &Path,
+    store: &Store,
+    cache_store: Option<&Store>,
+    base_rev: &str,
+    head_rev: &str,
+    opts: &BreakingCheckOptions,
+) -> BreakingCheckReport {
+    check_range_source(
+        repo_root,
+        BreakingCheckSource::Plain(store),
+        cache_store,
+        base_rev,
+        head_rev,
+        opts,
+    )
+}
+
+/// Evaluate breaking changes over a [`StackedStore`] worktree (immutable base
+/// snapshot + per-worktree delta store).
+pub fn check_range_stacked(
+    repo_root: &Path,
+    stacked: &StackedStore,
+    base_rev: &str,
+    head_rev: &str,
+    opts: &BreakingCheckOptions,
+) -> BreakingCheckReport {
+    check_range_stacked_with_cache(repo_root, stacked, None, base_rev, head_rev, opts)
+}
+
+/// Evaluate breaking changes over a [`StackedStore`] worktree, persisting
+/// `breaking_file_decl_cache` and `breaking_range_verdict_cache` entries in an
+/// optional durable writable `cache_store`.
+pub fn check_range_stacked_with_cache(
+    repo_root: &Path,
+    stacked: &StackedStore,
+    cache_store: Option<&Store>,
+    base_rev: &str,
+    head_rev: &str,
+    opts: &BreakingCheckOptions,
+) -> BreakingCheckReport {
+    check_range_source(
+        repo_root,
+        BreakingCheckSource::Stacked(stacked),
+        cache_store,
+        base_rev,
+        head_rev,
+        opts,
+    )
+}
+
+fn check_range_source(
+    repo_root: &Path,
+    source: BreakingCheckSource<'_>,
+    cache_store: Option<&Store>,
+    base_rev: &str,
+    head_rev: &str,
+    opts: &BreakingCheckOptions,
+) -> BreakingCheckReport {
     let mode = active_extractor_mode();
+    let store = source.primary_store();
 
     // 1. Fail closed on store schema drift.
     if let Err(reason) = verify_store_schema(store, opts.expected_schema_version) {
@@ -92,9 +196,19 @@ pub fn check_range(
     // 4. Range-level cache lookup keyed by (base_sha, head_sha, generation_id, extractor_mode).
     if opts.use_cache {
         if let Some(gen_id) = generation_id {
-            if let Ok(Some(cached_json)) =
-                store.get_breaking_range_verdict(&base_sha, &head_sha, gen_id, mode)
-            {
+            let cached_raw = cache_store
+                .and_then(|cs| {
+                    cs.get_breaking_range_verdict(&base_sha, &head_sha, gen_id, mode)
+                        .ok()
+                        .flatten()
+                })
+                .or_else(|| {
+                    store
+                        .get_breaking_range_verdict(&base_sha, &head_sha, gen_id, mode)
+                        .ok()
+                        .flatten()
+                });
+            if let Some(cached_json) = cached_raw {
                 if let Ok(mut cached_report) =
                     serde_json::from_str::<BreakingCheckReport>(&cached_json)
                 {
@@ -189,7 +303,13 @@ pub fn check_range(
         let mut file_all_cached = true;
         let base_decls = match base_src.as_deref() {
             Some(src) => {
-                let (decls, hit) = extract_file_decls(store, base_path, src, opts.use_cache);
+                let (decls, hit) = extract_file_decls_with_cache(
+                    store,
+                    cache_store,
+                    base_path,
+                    src,
+                    opts.use_cache,
+                );
                 if hit {
                     cache_stats.file_cache_hits += 1;
                 } else {
@@ -202,7 +322,13 @@ pub fn check_range(
         };
         let head_decls = match head_src.as_deref() {
             Some(src) => {
-                let (decls, hit) = extract_file_decls(store, &cf.path, src, opts.use_cache);
+                let (decls, hit) = extract_file_decls_with_cache(
+                    store,
+                    cache_store,
+                    &cf.path,
+                    src,
+                    opts.use_cache,
+                );
                 if hit {
                     cache_stats.file_cache_hits += 1;
                 } else {
@@ -246,8 +372,8 @@ pub fn check_range(
             .map(|s| s.qualified_name.clone())
             .collect();
 
-        let (callers, ambiguous_callers) = match resolve_callers_transitive(
-            store,
+        let (callers, ambiguous_callers) = match resolve_callers_transitive_from(
+            source.caller_source(),
             &at_risk,
             &item.path,
             opts.min_confidence,
@@ -278,7 +404,7 @@ pub fn check_range(
 
     // Third pass: unified route contract & API impact checks.
     let route_contracts = if opts.include_routes && generation_id.is_some() {
-        match evaluate_route_contracts(repo_root, store, &diff_ctx.changed_files) {
+        match source.evaluate_routes(repo_root, &diff_ctx.changed_files) {
             Ok(rc) => rc,
             Err(err) => {
                 degraded.push(DegradedReason {
@@ -307,7 +433,8 @@ pub fn check_range(
     if opts.use_cache && report.verdict != BreakingVerdict::Degraded {
         if let Some(gen_id) = generation_id {
             if let Ok(serialized) = serde_json::to_string(&report) {
-                let _ = store.put_breaking_range_verdict(
+                let target = cache_store.unwrap_or(store);
+                let _ = target.put_breaking_range_verdict(
                     &base_sha,
                     &head_sha,
                     gen_id,

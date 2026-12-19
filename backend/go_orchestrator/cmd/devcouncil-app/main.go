@@ -25,20 +25,25 @@ import (
 )
 
 type appConfig struct {
-	listenAddr         string
-	appID              string
-	privateKeyFile     string
-	githubAPIBase      string
-	relayURL           string
-	devcouncilBin      string
-	devmapBin          string
-	dcverifyBin        string
-	dcredactBin        string
-	buildIndex         bool
-	gateTimeout        time.Duration
-	workers            int
-	queueCapacity      int
-	rateLimitPerMinute int
+	listenAddr             string
+	appID                  string
+	privateKeyFile         string
+	githubAPIBase          string
+	relayURL               string
+	devcouncilBin          string
+	devmapBin              string
+	dcverifyBin            string
+	dcredactBin            string
+	buildIndex             bool
+	gateTimeout            time.Duration
+	workers                int
+	queueCapacity          int
+	rateLimitPerMinute     int
+	cacheDir               string
+	maxCachedRepos         int
+	maxBaseSnapshots       int
+	verdictCacheTTL        time.Duration
+	verdictCacheMaxEntries int
 }
 
 func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
@@ -89,6 +94,21 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		scrubber = &redact.Scrubber{Client: redact.New(bin), RequireBinary: true}
 	}
 
+	var repoCache *prgateapp.RepoCacheManager
+	if dir := strings.TrimSpace(cfg.cacheDir); dir != "" {
+		var cacheErr error
+		repoCache, cacheErr = prgateapp.NewRepoCacheManager(prgateapp.RepoCacheConfig{
+			CacheRoot:        dir,
+			MaxMirrors:       cfg.maxCachedRepos,
+			MaxBaseSnapshots: cfg.maxBaseSnapshots,
+		})
+		if cacheErr != nil {
+			return nil, fmt.Errorf("configure --cache-dir %q: %w", dir, cacheErr)
+		}
+	}
+
+	verdictCache := prgateapp.NewVerdictCache(cfg.verdictCacheTTL, cfg.verdictCacheMaxEntries)
+
 	runner := &prgateapp.CLIRunner{
 		DevCouncilBin: cfg.devcouncilBin,
 		DevMapBin:     cfg.devmapBin,
@@ -96,6 +116,8 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		DCRedactBin:   cfg.dcredactBin,
 		BuildIndex:    cfg.buildIndex,
 		Timeout:       cfg.gateTimeout,
+		Cache:         repoCache,
+		Verdicts:      verdictCache,
 	}
 
 	return prgateapp.NewServer(prgateapp.ServerConfig{
@@ -104,6 +126,7 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		Entitlements:       entChecker,
 		Runner:             runner,
 		Scrubber:           scrubber,
+		Verdicts:           verdictCache,
 		WorkerCount:        cfg.workers,
 		QueueCapacity:      cfg.queueCapacity,
 		JobTimeout:         cfg.gateTimeout,
@@ -128,6 +151,11 @@ func run(args []string) int {
 	fs.IntVar(&cfg.workers, "workers", prgateapp.DefaultWorkerCount, "Bounded concurrent PR Gate worker count")
 	fs.IntVar(&cfg.queueCapacity, "queue-capacity", prgateapp.DefaultQueueCapacity, "Bounded pending webhook queue capacity")
 	fs.IntVar(&cfg.rateLimitPerMinute, "rate-limit-per-minute", prgateapp.DefaultRateLimitPerMinute, "Per-installation/repo webhook rate limit per minute")
+	fs.StringVar(&cfg.cacheDir, "cache-dir", os.Getenv("DEVCOUNCIL_APP_CACHE_DIR"), "Persistent cache root directory for warm per-repo git mirrors and BaseSHA DevMap stores")
+	fs.IntVar(&cfg.maxCachedRepos, "max-cached-repos", prgateapp.DefaultMaxCachedMirrors, "Maximum warm per-repository git mirrors retained under --cache-dir (LRU)")
+	fs.IntVar(&cfg.maxBaseSnapshots, "max-base-snapshots", prgateapp.DefaultMaxBaseSnapshots, "Maximum warm BaseSHA DevMap snapshots retained under --cache-dir (LRU)")
+	fs.DurationVar(&cfg.verdictCacheTTL, "verdict-cache-ttl", prgateapp.DefaultVerdictCacheTTL, "TTL for deterministic PR Gate and Verify verdict cache entries")
+	fs.IntVar(&cfg.verdictCacheMaxEntries, "verdict-cache-max-entries", prgateapp.DefaultVerdictCacheMaxEntries, "Maximum entries retained in the deterministic verdict cache (LRU)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

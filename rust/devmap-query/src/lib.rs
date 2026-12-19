@@ -113,8 +113,8 @@ pub use context_pack::{
 };
 pub use devmap_analyze::SubsystemGranularity;
 pub use diff_check::{
-    diff_check_store, is_diff_check_eligible, DiffCheckDegraded, DiffCheckFinding,
-    DiffCheckFindingKind, DiffCheckOptions, DiffCheckReport,
+    diff_check_stacked, diff_check_store, is_diff_check_eligible, DiffCheckDegraded,
+    DiffCheckFinding, DiffCheckFindingKind, DiffCheckOptions, DiffCheckReport,
 };
 pub use doc_drift::{DocDriftFinding, DocDriftReport, DriftKind};
 pub use engine::{

@@ -147,11 +147,6 @@ func runLocalDedup(
 		report.Degraded = append(report.Degraded, initialDegraded...)
 	}
 
-	if len(fetchedSiblings) == 0 {
-		report.Degraded = dedupAndSortStrings(report.Degraded)
-		return report
-	}
-
 	targetBase := baseSHA
 	if mb, err := gitMergeBase(ctx, repoDir, noAuthGitEnv, baseSHA, headSHA); err == nil {
 		targetBase = mb
@@ -159,9 +154,16 @@ func runLocalDedup(
 
 	targetPatchID, err := computeGitPatchID(ctx, repoDir, noAuthGitEnv, targetBase, headSHA)
 	if err != nil {
-		report.Degraded = append(report.Degraded, "target_patch_id_failed")
+		if len(fetchedSiblings) > 0 {
+			report.Degraded = append(report.Degraded, "target_patch_id_failed")
+		}
 	} else {
 		report.TargetPatchID = targetPatchID
+	}
+
+	if len(fetchedSiblings) == 0 {
+		report.Degraded = dedupAndSortStrings(report.Degraded)
+		return report
 	}
 
 	targetFiles, err := gitDiffChangedPaths(ctx, repoDir, noAuthGitEnv, targetBase, headSHA)
