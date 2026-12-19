@@ -21,6 +21,9 @@
       "coverage_gaps": {
         "type": "object"
       },
+      "db_path": {
+        "type": "string"
+      },
       "degraded_reason": {
         "type": [
           "string",
@@ -96,6 +99,9 @@
       "query_ready": {
         "type": "boolean"
       },
+      "reader_ready": {
+        "type": "boolean"
+      },
       "rebuild_reason": {
         "type": [
           "string",
@@ -113,6 +119,9 @@
       },
       "schema_outdated": {
         "type": "boolean"
+      },
+      "schema_relation": {
+        "type": "string"
       },
       "schema_version": {
         "type": "integer"
@@ -136,6 +145,8 @@
       "node_count",
       "edge_count",
       "is_fresh",
+      "schema_relation",
+      "reader_ready",
       "query_ready",
       "rebuild_required",
       "rebuild_reason",
@@ -159,7 +170,8 @@
       "edge_resolution_source",
       "edge_confidence_mismatches",
       "resolution_rate",
-      "artifacts"
+      "artifacts",
+      "db_path"
     ],
     "type": "object"
   },
@@ -1538,6 +1550,13 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "budget": {
+            "default": 16384,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
           "config": {
             "description": "Optional path to a boundaries TOML config file (defaults to .devcouncil/boundaries.toml if present).",
             "maxLength": 4096,
@@ -1647,6 +1666,13 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "budget": {
+            "default": 16384,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
           "depth": {
             "default": 3,
             "description": "Maximum traversal depth. A walk stopped by this cap sets walk_incomplete in the response — an empty result from a capped walk means 'we stopped looking', not 'nothing is there'.",
@@ -1688,6 +1714,13 @@
             "description": "An explicit location instead of a diff: `path:start-end`, `path:line`, or a bare `path` for the whole file, read at the indexed head. For \"what depends on the line I am looking at\". Give this or `since`, never both.",
             "maxLength": 4096,
             "type": "string"
+          },
+          "budget": {
+            "default": 16384,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
           },
           "depth": {
             "default": 3,
@@ -1749,6 +1782,13 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "budget": {
+            "default": 16384,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
           "repo_path": {
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
@@ -2315,6 +2355,13 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "budget": {
+            "default": 16384,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
           "head": {
             "description": "Optional post-image git revision (defaults to the store's indexed HEAD).",
             "maxLength": 4096,
@@ -2373,6 +2420,13 @@
             "minLength": 1,
             "type": "string"
           },
+          "budget": {
+            "default": 16384,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
           "head": {
             "default": "HEAD",
             "description": "Head git revision (defaults to HEAD).",
@@ -2423,6 +2477,13 @@
       "inputSchema": {
         "additionalProperties": false,
         "properties": {
+          "budget": {
+            "default": 16384,
+            "description": "Token budget for the answer. The response reports shown/hidden/total and whether it was truncated, so a small budget yields a short answer that still says how much it withheld.",
+            "maximum": 100000,
+            "minimum": 1,
+            "type": "integer"
+          },
           "filter": {
             "description": "Only check routes matching this path or id.",
             "maxLength": 4096,

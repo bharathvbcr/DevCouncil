@@ -13,14 +13,24 @@ use devmap_resolve::lsp::{
 use devmap_resolve::{ResolutionLimits, Resolver};
 use devmap_store::reuse_cache::{
     apply_reused_lsp_blobs, changed_file_state, load_resolution_reuse_with_path, persist_lsp_reuse,
-    persist_resolution_reuse, reuse_must_fall_back, unbind_reuse_cache, LoadedReuse,
+    persist_resolution_reuse, reuse_must_fall_back, unbind_reuse_cache,
 };
 use devmap_store::{current_git_head, GenerationWriteOpts, Store, GENERATION_RETENTION};
 
 use crate::binary_identity::{executable_identity, should_retire_for_new_binary};
 #[cfg(unix)]
 use crate::repo_scope::StoreFileIdentity;
+use crate::warm_state::{
+    build_symbol_sizes, extraction_index_inputs_unchanged, update_symbol_sizes, WarmWorkspaceCache,
+    WarmWorkspaceEntry, WarmWorkspaceKey,
+};
 use crate::watcher::{start_file_watcher_observed_excluding, WatchBacklog};
+
+/// Parameters for an IPC-routed build handled by [`Daemon::run_incremental_build`].
+#[derive(Debug, Clone, Copy, Default)]
+pub struct DaemonBuildRequest {
+    pub full: bool,
+}
 
 const STABLE_READ_ATTEMPTS: usize = 3;
 
@@ -340,6 +350,15 @@ pub struct Daemon {
     /// Opt-in language-server enrichment config for live drains. `None` (the
     /// default) keeps drains strictly syntax-only.
     lsp_config: Option<LspEnrichmentConfig>,
+    /// Bounded, idle-evicting warm workspace state retained across consecutive
+    /// watcher drains and IPC-routed `devmap build` calls.
+    warm_cache: Arc<WarmWorkspaceCache>,
+    /// Whether this daemon accepts `IpcCommand::Build` requests over the local
+    /// IPC socket. Defaults to `false` so the socket remains read-only for
+    /// queries and only the daemon's own watcher/drain loop writes to the
+    /// store; callers must opt in explicitly via [`Self::with_ipc_build_enabled`]
+    /// (`devmap serve --allow-ipc-build`).
+    ipc_build_enabled: bool,
     /// Runs at the top of every walk, on the walk's thread.
     #[cfg(test)]
     freshness_probe: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -581,6 +600,8 @@ impl Daemon {
             artifact_token: Arc::new(std::sync::Mutex::new(None)),
             artifact_refreshes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             lsp_config: None,
+            warm_cache: Arc::new(WarmWorkspaceCache::default()),
+            ipc_build_enabled: false,
             #[cfg(test)]
             freshness_probe: None,
             #[cfg(test)]
@@ -606,6 +627,27 @@ impl Daemon {
     pub fn with_freshness_settle(mut self, settle: Duration) -> Self {
         self.freshness_settle = settle;
         self
+    }
+
+    /// Override the warm workspace state memory cap in bytes (0 disables caching).
+    pub fn with_warm_state_memory_cap(mut self, memory_cap_bytes: usize) -> Self {
+        let mut cfg = self.warm_cache.config();
+        cfg.memory_cap_bytes = memory_cap_bytes;
+        self.warm_cache = Arc::new(WarmWorkspaceCache::new(cfg));
+        self
+    }
+
+    /// Override the warm workspace state idle eviction timeout.
+    pub fn with_warm_state_idle_timeout(mut self, idle_timeout: Duration) -> Self {
+        let mut cfg = self.warm_cache.config();
+        cfg.idle_timeout = idle_timeout;
+        self.warm_cache = Arc::new(WarmWorkspaceCache::new(cfg));
+        self
+    }
+
+    /// Inspect the daemon's warm workspace state cache (for telemetry and tests).
+    pub fn warm_cache(&self) -> &Arc<WarmWorkspaceCache> {
+        &self.warm_cache
     }
 
     /// Override the debounce window before pushing a settled generation to the
@@ -684,6 +726,13 @@ impl Daemon {
                 .map(|metadata| StoreFileIdentity::of(&metadata, &store_path));
         }
         self.store_path = Some(store_path);
+        self
+    }
+
+    /// Explicitly enable or disable `IpcCommand::Build` handling on the
+    /// daemon's local IPC socket (disabled by default).
+    pub fn with_ipc_build_enabled(mut self, enabled: bool) -> Self {
+        self.ipc_build_enabled = enabled;
         self
     }
 
@@ -1666,7 +1715,12 @@ impl Daemon {
         // such failures quarantined the entire batch, which is precisely the
         // count of permanently stuck rows measured on this repository's store.
 
-        let previous = self.store.latest_extractions()?;
+        let prev_gen_id = self.store.latest_generation_id()?;
+        let mut warm_entry = prev_gen_id.and_then(|gid| self.warm_cache.take_matching(&root, gid));
+        let previous = match warm_entry.as_ref() {
+            Some(entry) => entry.extractions.clone(),
+            None => self.store.latest_extractions()?,
+        };
         let mut affected = std::collections::BTreeSet::new();
         let mut deleted = std::collections::BTreeSet::new();
         // Paths this batch met and discovery refused, with their verdicts. A
@@ -1965,6 +2019,9 @@ impl Daemon {
                     Some(excluded),
                 )
             };
+        let project_manifests_changed = warm_entry
+            .as_ref()
+            .is_some_and(|w| w.project_manifests != manifests);
         // Prefer the CLI's identical-tree restamp before resolve/analyze: a
         // batch whose bytes still match the latest generation (touch,
         // rewrite-same-content, empty HEAD move already handled above) must not
@@ -1973,6 +2030,7 @@ impl Daemon {
         // that case.
         if payload_is_current
             && policy_stamp_matches
+            && !project_manifests_changed
             && self.store.latest_generation_id()?.is_some()
             && Resolver::new().degraded_reason().is_none()
             && self.store.latest_analysis_status()?.is_none_or(|status| {
@@ -1999,6 +2057,9 @@ impl Daemon {
                     == package_manifests.fingerprint
             {
                 self.store.restamp_latest_head(&head.sha)?;
+                if let Some(entry) = warm_entry.take() {
+                    self.warm_cache.put(entry);
+                }
                 self.store.clear_claimed_pending_paths(&succeeded)?;
                 return Ok(succeeded.len());
             }
@@ -2006,52 +2067,139 @@ impl Daemon {
         let discovery = inventory.coverage();
         extractions.sort_by(|left, right| left.file_path.cmp(&right.file_path));
         let full_resolve_scope = matches!(write_scope, DrainWriteScope::Full);
-        let reuse_change_state = if full_resolve_scope {
-            None
-        } else {
-            Some(changed_file_state(&self.store, &extractions)?)
-        };
-        let mut resolver = Resolver::new();
-        resolver.index_project_manifests(&manifests);
-        resolver.index_extractions(&extractions);
-        // After `index_extractions`, which resets the set this extends.
-        resolver.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
-            &self.root,
-            extractions.iter().map(|ext| ext.file_path.as_str()),
-        ));
-        drop(manifests);
         let limits = ResolutionLimits::default();
-        let resolver_degraded_reason = resolver.degraded_reason();
-        let disabled_rung = resolver_degraded_reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
         let lsp_enabled = self.lsp_config.is_some();
         let lsp_path_override = self
             .lsp_config
             .as_ref()
             .and_then(|config| config.path_override.as_deref());
-        let loaded = load_resolution_reuse_with_path(
-            &self.root,
-            &self.store,
-            &resolver,
-            &extractions,
-            reuse_change_state.as_ref(),
-            full_resolve_scope,
-            lsp_enabled,
-            lsp_path_override,
-            disabled_rung,
-            &limits,
-        )?;
-        let LoadedReuse {
-            files: reused_files,
-            lsp_files: mut reused_lsp_files,
-            usage: saved_usage,
-            diagnostics: reuse_diagnostics,
-        } = loaded;
-        for line in &reuse_diagnostics {
-            debug!("{line}");
-        }
-        drop(reuse_diagnostics);
+
+        let (scope_affected, scope_deleted): (
+            std::collections::BTreeSet<String>,
+            std::collections::BTreeSet<String>,
+        ) = match &write_scope {
+            DrainWriteScope::Batch => (affected.clone(), deleted.clone()),
+            DrainWriteScope::Scanned {
+                affected: sa,
+                deleted: sd,
+            } => (sa.clone(), sd.clone()),
+            DrainWriteScope::Full => (
+                std::collections::BTreeSet::new(),
+                std::collections::BTreeSet::new(),
+            ),
+        };
+
+        let manifest_changed = project_manifests_changed
+            || warm_entry.as_ref().is_some_and(|w| {
+                w.key.package_manifest_fingerprint != package_manifests.fingerprint
+            });
+
+        // Determine if warm resolver index inputs are completely unchanged so we
+        // can skip `resolver.index_extractions` and reuse in-memory per-file
+        // resolution blobs without touching disk.
+        let warm_index_unchanged = warm_entry.as_ref().is_some_and(|w| {
+            !full_resolve_scope
+                && !manifest_changed
+                && scope_deleted.is_empty()
+                && w.extractions.len() == extractions.len()
+                && {
+                    let prev_by_path: std::collections::HashMap<&str, &devmap_extract::Extraction> =
+                        w.extractions
+                            .iter()
+                            .map(|e| (e.file_path.as_str(), e))
+                            .collect();
+                    let new_by_path: std::collections::HashMap<&str, &devmap_extract::Extraction> =
+                        extractions
+                            .iter()
+                            .map(|e| (e.file_path.as_str(), e))
+                            .collect();
+                    scope_affected.iter().all(|path| {
+                        matches!(
+                            (prev_by_path.get(path.as_str()), new_by_path.get(path.as_str())),
+                            (Some(old), Some(new)) if extraction_index_inputs_unchanged(old, new)
+                        )
+                    })
+                }
+        });
+
+        let resolver = if warm_index_unchanged {
+            if let Some(entry) = warm_entry.as_mut() {
+                std::mem::replace(&mut entry.resolver, Resolver::new())
+            } else {
+                let mut r = Resolver::new();
+                r.index_project_manifests(&manifests);
+                r.index_extractions(&extractions);
+                r.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
+                    &self.root,
+                    extractions.iter().map(|ext| ext.file_path.as_str()),
+                ));
+                r
+            }
+        } else {
+            let mut r = Resolver::new();
+            r.index_project_manifests(&manifests);
+            r.index_extractions(&extractions);
+            // After `index_extractions`, which resets the set this extends.
+            r.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
+                &self.root,
+                extractions.iter().map(|ext| ext.file_path.as_str()),
+            ));
+            r
+        };
+        let resolver_degraded_reason = resolver.degraded_reason();
+        let disabled_rung = resolver_degraded_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
+
+        let (reused_files, mut reused_lsp_files, saved_usage) =
+            if warm_index_unchanged && !lsp_enabled && !disabled_rung {
+                if let Some(entry) = warm_entry.as_mut() {
+                    let mut in_mem = std::mem::take(&mut entry.reused_files);
+                    for path in &scope_affected {
+                        in_mem.remove(path);
+                    }
+                    let usage = entry.reuse_usage;
+                    (in_mem, std::collections::BTreeMap::new(), usage)
+                } else {
+                    (
+                        std::collections::BTreeMap::new(),
+                        std::collections::BTreeMap::new(),
+                        None,
+                    )
+                }
+            } else {
+                let force_full_resolve = full_resolve_scope || manifest_changed;
+                let reuse_change_state = if force_full_resolve {
+                    None
+                } else {
+                    Some(changed_file_state(&self.store, &extractions)?)
+                };
+                let loaded = load_resolution_reuse_with_path(
+                    &self.root,
+                    &self.store,
+                    &resolver,
+                    &extractions,
+                    reuse_change_state.as_ref(),
+                    force_full_resolve,
+                    lsp_enabled,
+                    lsp_path_override,
+                    disabled_rung,
+                    &limits,
+                )?;
+                for line in &loaded.diagnostics {
+                    debug!("{line}");
+                }
+                (loaded.files, loaded.lsp_files, loaded.usage)
+            };
+
+        let mut retained_reused_files: std::collections::BTreeMap<
+            String,
+            devmap_resolve::resolver::ReusedFileResolution,
+        > = if !disabled_rung {
+            reused_files.clone()
+        } else {
+            std::collections::BTreeMap::new()
+        };
         let mut reused_any = !reused_files.is_empty();
         let mut outcome =
             resolver.resolve_all_with_limits_reusing(&extractions, limits, reused_files)?;
@@ -2060,13 +2208,13 @@ impl Daemon {
             drop(outcome);
             reused_any = false;
             reused_lsp_files.clear();
+            retained_reused_files.clear();
             outcome = resolver.resolve_all_with_limits_reusing(
                 &extractions,
                 limits,
                 std::collections::BTreeMap::new(),
             )?;
         }
-        drop(resolver);
         let produced = outcome.produced;
         let full_resolve = !reused_any;
         let usage = outcome.budget;
@@ -2115,12 +2263,96 @@ impl Daemon {
         } else {
             drop(reused_lsp_files);
         }
-        let mut analysis = devmap_analyze::analyze_with_packages(
-            &extractions,
-            &resolution,
-            discovery,
-            Some(&package_manifests),
-        );
+
+        let (mut analysis, architecture, precomputed_intel, symbol_sizes) =
+            if let Some(prev) = warm_entry.take() {
+                let inc =
+                    devmap_analyze::analyze_incremental(devmap_analyze::IncrementalAnalysisInput {
+                        prev_extractions: &prev.extractions,
+                        prev_resolution: &prev.resolution,
+                        prev_analysis: &prev.analysis,
+                        new_extractions: &extractions,
+                        new_resolution: &resolution,
+                        discovery,
+                        packages: Some(&package_manifests),
+                        affected_files: &scope_affected,
+                        deleted_files: &scope_deleted,
+                        full: full_resolve_scope,
+                        manifest_changed,
+                    });
+                if inc.incremental {
+                    self.warm_cache.record_incremental_analysis();
+                } else {
+                    self.warm_cache.record_full_fallback();
+                }
+                let architecture =
+                    devmap_store::architecture::derive_generation_architecture_incremental(
+                        0,
+                        &prev.architecture,
+                        &prev.extractions,
+                        &extractions,
+                        &prev.resolution,
+                        &resolution,
+                        &inc.summary,
+                        &scope_affected,
+                        &scope_deleted,
+                        inc.communities_changed || full_resolve_scope || manifest_changed,
+                    );
+                let live_files: std::collections::BTreeSet<&str> =
+                    extractions.iter().map(|e| e.file_path.as_str()).collect();
+                let symbol_sizes = if full_resolve_scope {
+                    build_symbol_sizes(&extractions)
+                } else {
+                    update_symbol_sizes(
+                        &prev.symbol_sizes,
+                        &extractions,
+                        &scope_affected,
+                        &scope_deleted,
+                    )
+                };
+                let precomputed_intel = if full_resolve_scope {
+                    devmap_analyze::compute_precomputed_intel(
+                        &resolution.edges,
+                        &live_files,
+                        &symbol_sizes,
+                    )
+                } else {
+                    devmap_analyze::update_precomputed_intel_incremental(
+                        &prev.precomputed_intel,
+                        &prev.resolution.edges,
+                        &resolution.edges,
+                        &prev.symbol_sizes,
+                        &symbol_sizes,
+                        &live_files,
+                        &scope_affected,
+                        &scope_deleted,
+                    )
+                };
+                (inc.summary, architecture, precomputed_intel, symbol_sizes)
+            } else {
+                let analysis = devmap_analyze::analyze_with_packages(
+                    &extractions,
+                    &resolution,
+                    discovery,
+                    Some(&package_manifests),
+                );
+                let architecture = devmap_store::architecture::derive_generation_architecture(
+                    0,
+                    &extractions,
+                    &resolution,
+                    &analysis,
+                );
+                let live_files: std::collections::BTreeSet<&str> =
+                    extractions.iter().map(|e| e.file_path.as_str()).collect();
+                let symbol_sizes = build_symbol_sizes(&extractions);
+                let precomputed_intel = devmap_analyze::compute_precomputed_intel(
+                    &resolution.edges,
+                    &live_files,
+                    &symbol_sizes,
+                );
+                (analysis, architecture, precomputed_intel, symbol_sizes)
+            };
+
         // What `devmap build` records about its own resolver run, recorded the
         // same way: this resolver read `DEVMAP_DISABLE_RUNG` too, and meets the
         // same old payloads.
@@ -2157,16 +2389,7 @@ impl Daemon {
                 ),
                 DrainWriteScope::Full => (&extractions, Vec::new(), Vec::new()),
             };
-        // Derive the complete v36 architectural snapshot in memory from the full
-        // merged `extractions` before acquiring the SQLite write transaction so
-        // `DrainWriteScope::Batch` never wipes untouched subsystems/edges and
-        // architecture CPU work stays outside the write lock.
-        let architecture = devmap_store::architecture::derive_generation_architecture(
-            0,
-            &extractions,
-            &resolution,
-            &analysis,
-        );
+        let manifest_fingerprint = package_manifests.fingerprint.clone();
         // Writer ownership has been held since before the base snapshot was read.
         let (generation_id, _) = self.store.save_generation_timed_with_policy(
             write_input,
@@ -2183,7 +2406,8 @@ impl Daemon {
                 discovery_refusals: Some(inventory.refusals),
                 over_limit: Some(inventory.over_limit),
                 package_manifests: Some(package_manifests),
-                architecture: Some(architecture),
+                architecture: Some(architecture.clone()),
+                precomputed_intel: Some(precomputed_intel.clone()),
                 // The daemon is the most frequent writer there is, and the
                 // scoping exists for exactly its shape: an edit batch that
                 // changes a handful of files — or a moved HEAD whose scan found
@@ -2224,7 +2448,41 @@ impl Daemon {
                 warn!("lsp reuse: generation {generation_id} committed but LSP reuse cache update failed: {error}");
             }
         }
-        drop(produced);
+        if !disabled_rung {
+            for (path, blob) in produced {
+                retained_reused_files.insert(path, blob);
+            }
+            let estimated_bytes = WarmWorkspaceEntry::estimate_bytes(
+                &extractions,
+                &resolution,
+                &retained_reused_files,
+                &analysis,
+                &symbol_sizes,
+            );
+            let mut stamped_arch = architecture;
+            stamped_arch.generation_id = generation_id;
+            self.warm_cache.put(WarmWorkspaceEntry {
+                key: WarmWorkspaceKey {
+                    repo_root: root.clone(),
+                    generation_id,
+                    package_manifest_fingerprint: manifest_fingerprint,
+                },
+                extractions,
+                project_manifests: manifests,
+                resolver,
+                resolution,
+                reused_files: retained_reused_files,
+                reuse_usage: Some(usage),
+                analysis,
+                architecture: stamped_arch,
+                precomputed_intel,
+                symbol_sizes,
+                estimated_bytes,
+                last_accessed: std::time::Instant::now(),
+            });
+        } else {
+            self.warm_cache.invalidate(&root);
+        }
 
         // Bound retention on the write path that runs most often. An always-on
         // watcher commits a generation per edit batch, and each one carries a
@@ -2256,6 +2514,577 @@ impl Daemon {
         // timestamp, and that row survives the acknowledgement.
         self.store.clear_claimed_pending_paths(&succeeded)?;
         Ok(succeeded.len())
+    }
+
+    /// Execute an incremental (or full) build inside the warm daemon, reusing
+    /// retained extractions, resolver index, resolution reuse blobs, and
+    /// incremental graph analysis whenever safe.
+    ///
+    /// Returns a JSON object matching `devmap build --json` so CLI callers
+    /// routed over IPC produce identical machine-readable output.
+    pub fn run_incremental_build(
+        &self,
+        req: DaemonBuildRequest,
+    ) -> anyhow::Result<serde_json::Value> {
+        let build_started = std::time::Instant::now();
+        let root = self.root.canonicalize().map_err(|error| {
+            anyhow::anyhow!("cannot canonicalize daemon root {:?}: {error}", self.root)
+        })?;
+        let _writer = self.store.lock_writer(Store::WRITER_LOCK_WAIT)?;
+        if let Some(previous) = self.store.bind_repo_root(&self.root)? {
+            info!(
+                "store rebound from {previous:?}, which no longer exists, to {}",
+                self.root.display()
+            );
+        }
+
+        let policy = PathPolicy::for_root(&root);
+        let policy_rule_set = policy.rule_set_stamp();
+        let head_sha =
+            current_git_head(&root).unwrap_or_else(|_| devmap_store::UNAVAILABLE_HEAD.to_string());
+        let prev_gen_id = self.store.latest_generation_id()?;
+        let payload_is_current = self.store.latest_generation_payload_is_current()?;
+        let policy_stamp_matches = self
+            .store
+            .latest_policy_rule_set()?
+            .as_deref()
+            .is_none_or(|stamp| stamp == policy_rule_set.as_str());
+
+        let mut warm_entry = prev_gen_id.and_then(|gid| self.warm_cache.take_matching(&root, gid));
+        let warm_cache_hit = warm_entry.is_some();
+
+        let extract_started = std::time::Instant::now();
+        let scanned_hm = devmap_extract::scan_tree_hashes_and_manifests(&self.root)?;
+        let manifests = scanned_hm.manifests;
+        let package_manifests =
+            devmap_extract::PackageManifestSet::from_project_manifests(&manifests);
+        let manifest_fingerprint = package_manifests.fingerprint.clone();
+        let inventory = devmap_store::DiscoveryInventory::of(&scanned_hm.hashes.report, &manifests);
+        let excluded_by_policy =
+            devmap_store::excluded_by_policy_inventory(&scanned_hm.hashes.report);
+
+        let previous_hashes: std::collections::BTreeMap<String, u64> = match warm_entry.as_ref() {
+            Some(entry) => entry
+                .extractions
+                .iter()
+                .map(|e| (e.file_path.clone(), e.content_hash))
+                .collect(),
+            None if prev_gen_id.is_some() => self.store.latest_file_hashes()?,
+            None => std::collections::BTreeMap::new(),
+        };
+
+        let mut affected_set = std::collections::BTreeSet::new();
+        let mut present_paths =
+            std::collections::HashSet::with_capacity(scanned_hm.hashes.hashes.len());
+        for (path, hash) in &scanned_hm.hashes.hashes {
+            present_paths.insert(path.as_str());
+            if previous_hashes.get(path) != Some(hash) {
+                affected_set.insert(path.clone());
+            }
+        }
+        let deleted_set: std::collections::BTreeSet<String> = previous_hashes
+            .keys()
+            .filter(|path| !present_paths.contains(path.as_str()))
+            .cloned()
+            .collect();
+
+        let project_manifests_changed = warm_entry
+            .as_ref()
+            .is_some_and(|w| w.project_manifests != manifests);
+        let can_reuse_unchanged = !req.full
+            && !project_manifests_changed
+            && payload_is_current
+            && policy_stamp_matches
+            && prev_gen_id.is_some();
+
+        // Fast-path unchanged tree: restamp HEAD and return without writing a new generation.
+        if can_reuse_unchanged
+            && affected_set.is_empty()
+            && deleted_set.is_empty()
+            && inventory == self.store.latest_discovery_inventory()?
+            && excluded_by_policy == self.store.latest_excluded_by_policy()?
+            && self.store.latest_package_manifests()?.fingerprint == manifest_fingerprint
+            && Resolver::new().degraded_reason().is_none()
+        {
+            self.store.restamp_latest_head(&head_sha)?;
+            let gen_id = prev_gen_id.unwrap();
+            let (
+                files_indexed,
+                symbols,
+                edges,
+                dead_candidates,
+                communities,
+                unresolved_calls,
+                resolution_rate,
+            ) = if let Some(entry) = warm_entry.take() {
+                let out = (
+                    entry.analysis.total_files,
+                    entry.analysis.total_symbols,
+                    entry.analysis.total_edges,
+                    entry
+                        .analysis
+                        .dead_symbols
+                        .iter()
+                        .filter(|d| !d.is_exempt)
+                        .count(),
+                    entry.analysis.communities.len(),
+                    entry.analysis.unresolved_calls,
+                    entry.analysis.resolution_rate.clone(),
+                );
+                self.warm_cache.put(entry);
+                out
+            } else {
+                let analysis = self.store.latest_analysis()?.unwrap_or_else(|| {
+                    devmap_analyze::analyze_with_packages(
+                        &[],
+                        &devmap_resolve::ResolutionResult {
+                            edges: Vec::new(),
+                            receiver_types: std::collections::BTreeMap::new(),
+                            reexport_chains: std::collections::BTreeMap::new(),
+                            unresolved: Vec::new(),
+                        },
+                        devmap_analyze::DiscoveryCoverage::none(),
+                        None,
+                    )
+                });
+                (
+                    analysis.total_files,
+                    analysis.total_symbols,
+                    analysis.total_edges,
+                    analysis
+                        .dead_symbols
+                        .iter()
+                        .filter(|d| !d.is_exempt)
+                        .count(),
+                    analysis.communities.len(),
+                    analysis.unresolved_calls,
+                    analysis.resolution_rate,
+                )
+            };
+            let total_seconds = build_started.elapsed().as_secs_f64();
+            let extract_seconds = extract_started.elapsed().as_secs_f64();
+            return Ok(serde_json::json!({
+                "generation_id": gen_id,
+                "unchanged": true,
+                "warm_daemon": true,
+                "warm_cache_hit": warm_cache_hit,
+                "incremental_analysis": false,
+                "files_indexed": files_indexed,
+                "files_resolved": 0,
+                "symbols": symbols,
+                "edges": edges,
+                "dead_candidates": dead_candidates,
+                "communities": communities,
+                "unresolved_calls": unresolved_calls,
+                "resolution_rate": resolution_rate,
+                "timings": {
+                    "total_seconds": total_seconds,
+                    "stages": [
+                        { "stage": "extract:files", "seconds": extract_seconds, "sub": [] }
+                    ]
+                }
+            }));
+        }
+
+        let full_scope =
+            req.full || !payload_is_current || !policy_stamp_matches || prev_gen_id.is_none();
+        let (mut extractions, fresh_only): (
+            Vec<devmap_extract::Extraction>,
+            Vec<devmap_extract::Extraction>,
+        ) = if !full_scope {
+            let previous_extractions = match warm_entry.as_ref() {
+                Some(entry) => entry.extractions.clone(),
+                None => self.store.latest_extractions()?,
+            };
+            let mut fresh = Vec::with_capacity(affected_set.len());
+            for rel in &affected_set {
+                let abs = root.join(rel);
+                let source = read_stable_source(&abs, rel)?;
+                fresh.push(extract_file(rel, &source));
+            }
+            let mut merged: Vec<devmap_extract::Extraction> = previous_extractions
+                .into_iter()
+                .filter(|e| {
+                    !affected_set.contains(&e.file_path) && !deleted_set.contains(&e.file_path)
+                })
+                .collect();
+            merged.extend(fresh.iter().cloned());
+            (merged, fresh)
+        } else {
+            let scanned = devmap_extract::scan_tree(&self.root)?;
+            let whole = devmap_store::extract_scanned_for_generation(
+                &self.store,
+                &scanned,
+                None,
+                Some(self.build_cancel.flag()),
+            )?;
+            (whole, Vec::new())
+        };
+        extractions.sort_by(|left, right| left.file_path.cmp(&right.file_path));
+        let extract_seconds = extract_started.elapsed().as_secs_f64();
+
+        let resolve_started = std::time::Instant::now();
+        let discovery = inventory.coverage();
+        let limits = ResolutionLimits::default();
+        let manifest_changed = project_manifests_changed
+            || warm_entry
+                .as_ref()
+                .is_some_and(|w| w.key.package_manifest_fingerprint != manifest_fingerprint);
+
+        let warm_index_unchanged = warm_entry.as_ref().is_some_and(|w| {
+            !full_scope
+                && !manifest_changed
+                && deleted_set.is_empty()
+                && w.extractions.len() == extractions.len()
+                && {
+                    let prev_by_path: std::collections::HashMap<&str, &devmap_extract::Extraction> =
+                        w.extractions
+                            .iter()
+                            .map(|e| (e.file_path.as_str(), e))
+                            .collect();
+                    let new_by_path: std::collections::HashMap<&str, &devmap_extract::Extraction> =
+                        extractions
+                            .iter()
+                            .map(|e| (e.file_path.as_str(), e))
+                            .collect();
+                    affected_set.iter().all(|path| {
+                        matches!(
+                            (prev_by_path.get(path.as_str()), new_by_path.get(path.as_str())),
+                            (Some(old), Some(new)) if extraction_index_inputs_unchanged(old, new)
+                        )
+                    })
+                }
+        });
+
+        let resolver = if warm_index_unchanged {
+            if let Some(entry) = warm_entry.as_mut() {
+                std::mem::replace(&mut entry.resolver, Resolver::new())
+            } else {
+                let mut r = Resolver::new();
+                r.index_project_manifests(&manifests);
+                r.index_extractions(&extractions);
+                r.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
+                    &self.root,
+                    extractions.iter().map(|ext| ext.file_path.as_str()),
+                ));
+                r
+            }
+        } else {
+            let mut r = Resolver::new();
+            r.index_project_manifests(&manifests);
+            r.index_extractions(&extractions);
+            r.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
+                &self.root,
+                extractions.iter().map(|ext| ext.file_path.as_str()),
+            ));
+            r
+        };
+
+        let resolver_degraded_reason = resolver.degraded_reason();
+        let disabled_rung = resolver_degraded_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
+
+        let force_full_resolve = full_scope || manifest_changed;
+        let reuse_change_state = if force_full_resolve {
+            None
+        } else {
+            Some(changed_file_state(&self.store, &extractions)?)
+        };
+        let loaded = load_resolution_reuse_with_path(
+            &self.root,
+            &self.store,
+            &resolver,
+            &extractions,
+            reuse_change_state.as_ref(),
+            force_full_resolve,
+            false,
+            None,
+            disabled_rung,
+            &limits,
+        )?;
+        let (reused_files, saved_usage) = (loaded.files, loaded.usage);
+
+        let mut reused_any = !reused_files.is_empty();
+        let mut outcome =
+            resolver.resolve_all_with_limits_reusing(&extractions, limits, reused_files)?;
+        if reuse_must_fall_back(reused_any, saved_usage.as_ref(), &outcome, &limits) {
+            drop(outcome);
+            reused_any = false;
+            outcome = resolver.resolve_all_with_limits_reusing(
+                &extractions,
+                limits,
+                std::collections::BTreeMap::new(),
+            )?;
+        }
+        let retained_reused_files = std::collections::BTreeMap::new();
+        let produced = outcome.produced;
+        let files_resolved = produced.len();
+        let full_resolve = !reused_any;
+        let usage = outcome.budget;
+        let resolution = outcome.result;
+        let resolve_seconds = resolve_started.elapsed().as_secs_f64();
+
+        let analyze_started = std::time::Instant::now();
+        let (mut analysis, architecture, precomputed_intel, symbol_sizes, incremental_analysis) =
+            if let Some(prev) = warm_entry.take() {
+                let inc =
+                    devmap_analyze::analyze_incremental(devmap_analyze::IncrementalAnalysisInput {
+                        prev_extractions: &prev.extractions,
+                        prev_resolution: &prev.resolution,
+                        prev_analysis: &prev.analysis,
+                        new_extractions: &extractions,
+                        new_resolution: &resolution,
+                        discovery,
+                        packages: Some(&package_manifests),
+                        affected_files: &affected_set,
+                        deleted_files: &deleted_set,
+                        full: full_scope,
+                        manifest_changed,
+                    });
+                if inc.incremental {
+                    self.warm_cache.record_incremental_analysis();
+                } else {
+                    self.warm_cache.record_full_fallback();
+                }
+                let architecture =
+                    devmap_store::architecture::derive_generation_architecture_incremental(
+                        0,
+                        &prev.architecture,
+                        &prev.extractions,
+                        &extractions,
+                        &prev.resolution,
+                        &resolution,
+                        &inc.summary,
+                        &affected_set,
+                        &deleted_set,
+                        inc.communities_changed || full_scope || manifest_changed,
+                    );
+                let live_files: std::collections::BTreeSet<&str> =
+                    extractions.iter().map(|e| e.file_path.as_str()).collect();
+                let symbol_sizes = if full_scope {
+                    build_symbol_sizes(&extractions)
+                } else {
+                    update_symbol_sizes(
+                        &prev.symbol_sizes,
+                        &extractions,
+                        &affected_set,
+                        &deleted_set,
+                    )
+                };
+                let precomputed_intel = if full_scope {
+                    devmap_analyze::compute_precomputed_intel(
+                        &resolution.edges,
+                        &live_files,
+                        &symbol_sizes,
+                    )
+                } else {
+                    devmap_analyze::update_precomputed_intel_incremental(
+                        &prev.precomputed_intel,
+                        &prev.resolution.edges,
+                        &resolution.edges,
+                        &prev.symbol_sizes,
+                        &symbol_sizes,
+                        &live_files,
+                        &affected_set,
+                        &deleted_set,
+                    )
+                };
+                (
+                    inc.summary,
+                    architecture,
+                    precomputed_intel,
+                    symbol_sizes,
+                    inc.incremental,
+                )
+            } else {
+                let analysis = devmap_analyze::analyze_with_packages(
+                    &extractions,
+                    &resolution,
+                    discovery,
+                    Some(&package_manifests),
+                );
+                let architecture = devmap_store::architecture::derive_generation_architecture(
+                    0,
+                    &extractions,
+                    &resolution,
+                    &analysis,
+                );
+                let live_files: std::collections::BTreeSet<&str> =
+                    extractions.iter().map(|e| e.file_path.as_str()).collect();
+                let symbol_sizes = build_symbol_sizes(&extractions);
+                let precomputed_intel = devmap_analyze::compute_precomputed_intel(
+                    &resolution.edges,
+                    &live_files,
+                    &symbol_sizes,
+                );
+                (
+                    analysis,
+                    architecture,
+                    precomputed_intel,
+                    symbol_sizes,
+                    false,
+                )
+            };
+        if let Some(reason) = resolver_degraded_reason {
+            analysis.qualify(&reason);
+        }
+        let analyze_seconds = analyze_started.elapsed().as_secs_f64();
+
+        let persist_started = std::time::Instant::now();
+        let write_started = std::time::Instant::now();
+        let (write_input, affected_paths, deleted_paths): (&[devmap_extract::Extraction], _, _) =
+            if !full_scope {
+                (
+                    &fresh_only,
+                    affected_set.iter().cloned().collect(),
+                    deleted_set.iter().cloned().collect(),
+                )
+            } else {
+                (&extractions, Vec::new(), Vec::new())
+            };
+        let (generation_id, _) = self.store.save_generation_timed_with_policy(
+            write_input,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts {
+                affected_paths: affected_paths.clone(),
+                deleted_paths: deleted_paths.clone(),
+                repo_root: Some(root.to_string_lossy().into_owned()),
+                build_started: Some(build_started),
+                discovery_refusals: Some(inventory.refusals),
+                over_limit: Some(inventory.over_limit),
+                package_manifests: Some(package_manifests),
+                architecture: Some(architecture.clone()),
+                precomputed_intel: Some(precomputed_intel.clone()),
+                verify_every_row: false,
+            },
+            &head_sha,
+            Some(&excluded_by_policy),
+            Some(&policy_rule_set),
+        )?;
+        let write_seconds = write_started.elapsed().as_secs_f64();
+
+        let prune_gen_started = std::time::Instant::now();
+        let pinned_owned = devmap_store::resolve_base_branch_head_shas(&self.root);
+        let pinned_refs: Vec<&str> = pinned_owned.iter().map(String::as_str).collect();
+        self.store
+            .prune_generations_keeping(GENERATION_RETENTION, &pinned_refs)?;
+        let prune_gen_seconds = prune_gen_started.elapsed().as_secs_f64();
+
+        let prune_ext_started = std::time::Instant::now();
+        self.store.prune_extraction_cache()?;
+        let prune_ext_seconds = prune_ext_started.elapsed().as_secs_f64();
+
+        let vacuum_started = std::time::Instant::now();
+        let _ = self.store.vacuum_if_needed();
+        let vacuum_seconds = vacuum_started.elapsed().as_secs_f64();
+
+        if disabled_rung {
+            let _ = unbind_reuse_cache(&self.root);
+        } else {
+            let _ = persist_resolution_reuse(
+                &self.root,
+                &self.store,
+                generation_id,
+                &extractions,
+                &produced,
+                full_resolve,
+                &limits,
+                usage,
+            );
+        }
+
+        // Clear any watcher-queued paths we just committed so the background
+        // drain does not redundantly re-process them.
+        if !affected_paths.is_empty() || !deleted_paths.is_empty() {
+            let mut cleared = affected_paths;
+            cleared.extend(deleted_paths);
+            let _ = self.store.clear_pending_paths(&cleared);
+        }
+
+        let _ = self.store.finalize_build_ms(generation_id, build_started);
+        let persist_seconds = persist_started.elapsed().as_secs_f64();
+
+        let dead_candidates = analysis
+            .dead_symbols
+            .iter()
+            .filter(|d| !d.is_exempt)
+            .count();
+        let files_indexed = analysis.total_files;
+        let symbols = analysis.total_symbols;
+        let edges = analysis.total_edges;
+        let communities = analysis.communities.len();
+        let unresolved_calls = analysis.unresolved_calls;
+        let resolution_rate = analysis.resolution_rate.clone();
+
+        if !disabled_rung {
+            drop(produced);
+            let estimated_bytes = WarmWorkspaceEntry::estimate_bytes(
+                &extractions,
+                &resolution,
+                &retained_reused_files,
+                &analysis,
+                &symbol_sizes,
+            );
+            let mut stamped_arch = architecture;
+            stamped_arch.generation_id = generation_id;
+            self.warm_cache.put(WarmWorkspaceEntry {
+                key: WarmWorkspaceKey {
+                    repo_root: root,
+                    generation_id,
+                    package_manifest_fingerprint: manifest_fingerprint,
+                },
+                extractions,
+                project_manifests: manifests,
+                resolver,
+                resolution,
+                reused_files: retained_reused_files,
+                reuse_usage: Some(usage),
+                analysis,
+                architecture: stamped_arch,
+                precomputed_intel,
+                symbol_sizes,
+                estimated_bytes,
+                last_accessed: std::time::Instant::now(),
+            });
+        } else {
+            self.warm_cache.invalidate(&root);
+        }
+
+        let total_seconds = build_started.elapsed().as_secs_f64();
+        Ok(serde_json::json!({
+            "generation_id": generation_id,
+            "warm_daemon": true,
+            "warm_cache_hit": warm_cache_hit,
+            "incremental_analysis": incremental_analysis,
+            "files_indexed": files_indexed,
+            "files_resolved": files_resolved,
+            "symbols": symbols,
+            "edges": edges,
+            "dead_candidates": dead_candidates,
+            "communities": communities,
+            "unresolved_calls": unresolved_calls,
+            "resolution_rate": resolution_rate,
+            "timings": {
+                "total_seconds": total_seconds,
+                "stages": [
+                    { "stage": "extract:files", "seconds": extract_seconds, "sub": [] },
+                    { "stage": "resolving", "seconds": resolve_seconds, "sub": [] },
+                    { "stage": "analyzing", "seconds": analyze_seconds, "sub": [] },
+                    {
+                        "stage": "persisting",
+                        "seconds": persist_seconds,
+                        "sub": [
+                            { "stage": "persist:write", "seconds": write_seconds, "sub": [] },
+                            { "stage": "persist:prune_generations", "seconds": prune_gen_seconds, "sub": [] },
+                            { "stage": "persist:prune_extractions", "seconds": prune_ext_seconds, "sub": [] },
+                            { "stage": "persist:vacuum", "seconds": vacuum_seconds, "sub": [] }
+                        ]
+                    }
+                ]
+            }
+        }))
     }
 
     /// Establish a verified whole-tree freshness verdict for the generation a
@@ -2423,6 +3252,11 @@ impl Daemon {
             Arc::clone(&self.shutdown),
         );
         state_val.owner_root = Some(self.root.clone());
+        if self.ipc_build_enabled {
+            let build_daemon = self.clone();
+            state_val.build_handler =
+                Some(Arc::new(move |req| build_daemon.run_incremental_build(req)));
+        }
         state_val.cache_sync.seed_from_env();
         let state = Arc::new(state_val);
         state.unapplied.begin_initial_sweep();
@@ -2810,6 +3644,12 @@ impl Daemon {
                     }
                 }
                 _ = ticker.tick() => {
+                    // Evict warm workspace state that has been idle past the
+                    // configured idle timeout so long-lived daemons bound RSS.
+                    let evicted = self.warm_cache.evict_idle();
+                    if evicted > 0 {
+                        debug!("warm_state: evicted {evicted} idle workspace snapshot(s)");
+                    }
                     // Exit when there is nothing left to serve. Checked before
                     // every other rule on this tick, because a daemon whose
                     // tree or store is gone has no correct answer to give and

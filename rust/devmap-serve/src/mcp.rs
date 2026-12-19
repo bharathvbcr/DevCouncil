@@ -1603,10 +1603,16 @@ pub fn tool_budget_spec(name: &str) -> Option<devmap_wire_budget::ToolBudgetSpec
     if let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) {
         return Some(tool.budget_spec());
     }
+    if name == EXP_CONTEXT_PACK_TOOL.0 {
+        return Some(EXP_CONTEXT_PACK_BUDGET_SPEC);
+    }
     if let Some(rest) = name.strip_prefix("waylode_codeintel_") {
         let canonical = format!("devmap_{rest}");
         if let Some(tool) = TOOLS.iter().find(|tool| tool.name == canonical) {
             return Some(tool.budget_spec());
+        }
+        if canonical == EXP_CONTEXT_PACK_TOOL.0 {
+            return Some(EXP_CONTEXT_PACK_BUDGET_SPEC);
         }
     }
     None
@@ -1815,7 +1821,7 @@ const TOOLS: &[ToolDef] = &[
         cmd: "arch_check",
         category: ToolCategory::DiffAudit,
         blurb: "arch rules",
-        narrowing_params: &["limit", "min_confidence"],
+        narrowing_params: &["budget", "limit", "min_confidence"],
         budget_note: None,
     },
     ToolDef {
@@ -1831,7 +1837,7 @@ const TOOLS: &[ToolDef] = &[
         cmd: "suspects",
         category: ToolCategory::DiffAudit,
         blurb: "regression commits",
-        narrowing_params: &["depth"],
+        narrowing_params: &["budget", "depth"],
         budget_note: None,
     },
     ToolDef {
@@ -1839,7 +1845,7 @@ const TOOLS: &[ToolDef] = &[
         cmd: "blast",
         category: ToolCategory::DiffAudit,
         blurb: "diff/line impact",
-        narrowing_params: &["depth"],
+        narrowing_params: &["budget", "depth"],
         budget_note: None,
     },
     ToolDef {
@@ -1855,7 +1861,7 @@ const TOOLS: &[ToolDef] = &[
         cmd: "api_impact",
         category: ToolCategory::Routes,
         blurb: "",
-        narrowing_params: &["route"],
+        narrowing_params: &["budget", "route"],
         budget_note: None,
     },
     ToolDef {
@@ -1951,7 +1957,7 @@ const TOOLS: &[ToolDef] = &[
         cmd: "diff_check",
         category: ToolCategory::DiffAudit,
         blurb: "",
-        narrowing_params: &["min_confidence", "max_files", "max_file_bytes"],
+        narrowing_params: &["budget", "min_confidence", "max_files", "max_file_bytes"],
         budget_note: None,
     },
     ToolDef {
@@ -1959,7 +1965,7 @@ const TOOLS: &[ToolDef] = &[
         cmd: "breaking_check",
         category: ToolCategory::DiffAudit,
         blurb: "",
-        narrowing_params: &["min_confidence", "max_depth", "no_routes"],
+        narrowing_params: &["budget", "min_confidence", "max_depth", "no_routes"],
         budget_note: None,
     },
     ToolDef {
@@ -1967,7 +1973,7 @@ const TOOLS: &[ToolDef] = &[
         cmd: "shape_check",
         category: ToolCategory::Routes,
         blurb: "",
-        narrowing_params: &["filter", "max_files", "max_file_bytes"],
+        narrowing_params: &["budget", "filter", "max_files", "max_file_bytes"],
         budget_note: None,
     },
     ToolDef {
@@ -2062,6 +2068,20 @@ fn tool_manifest() -> &'static ToolManifest {
 }
 
 const EXP_CONTEXT_PACK_TOOL: (&str, &str) = ("devmap_context_pack", "context_pack");
+const EXP_CONTEXT_PACK_BUDGET_SPEC: devmap_wire_budget::ToolBudgetSpec =
+    devmap_wire_budget::ToolBudgetSpec {
+        name: EXP_CONTEXT_PACK_TOOL.0,
+        narrowing_params: &[
+            "budget",
+            "paths",
+            "languages",
+            "max_hops",
+            "max_nodes",
+            "focal_count",
+            "min_confidence",
+        ],
+        note: None,
+    };
 
 fn resolve_tool_cmd(name: &str, include_experimental: bool) -> Option<&'static str> {
     if let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) {
@@ -2089,6 +2109,11 @@ impl ToolSet {
         }
     }
 }
+
+/// Default token budget corresponding to [`devmap_wire_budget::DEFAULT_MCP_RESULT_BYTES`]
+/// (64 KiB / 4 bytes per token = 16,384 tokens) for audit and impact tools.
+const DEFAULT_MCP_RESULT_BUDGET_TOKENS: u32 =
+    (devmap_wire_budget::DEFAULT_MCP_RESULT_BYTES / devmap_query::BYTES_PER_TOKEN as usize) as u32;
 
 fn budget_prop(default: u32) -> Value {
     json!({
@@ -2904,7 +2929,8 @@ or line range.",
                     "since": {"type": "string", "maxLength": 4096,
                         "description": "The last known-good revision. Commits after it are the \
             candidates. An empty value is refused rather than read as all of history."},
-                    "depth": depth_prop(dc_regress::DEFAULT_CONE_DEPTH)
+                    "depth": depth_prop(dc_regress::DEFAULT_CONE_DEPTH),
+                    "budget": budget_prop(DEFAULT_MCP_RESULT_BUDGET_TOKENS)
                 },
                 "required": ["symptom", "since"],
                 "additionalProperties": false
@@ -2931,7 +2957,8 @@ as a change that affects nothing.",
                         "description": "An explicit location instead of a diff: `path:start-end`, \
             `path:line`, or a bare `path` for the whole file, read at the indexed head. For \"what depends on \
             the line I am looking at\". Give this or `since`, never both."},
-                    "depth": depth_prop(dc_regress::DEFAULT_BLAST_DEPTH)
+                    "depth": depth_prop(dc_regress::DEFAULT_BLAST_DEPTH),
+                    "budget": budget_prop(DEFAULT_MCP_RESULT_BUDGET_TOKENS)
                 },
                 // Neither is required by the schema because exactly one is:
                 // JSON Schema can express that with `oneOf`, but a client that
@@ -2960,7 +2987,8 @@ as a change that affects nothing.",
                 "type": "object",
                 "properties": {
                     "route": {"type": "string", "minLength": 1, "maxLength": 4096,
-                        "description": "The route path (`/api/users/:id`) or its `VERB /path` id."}
+                        "description": "The route path (`/api/users/:id`) or its `VERB /path` id."},
+                    "budget": budget_prop(DEFAULT_MCP_RESULT_BUDGET_TOKENS)
                 },
                 "required": ["route"],
                 "additionalProperties": false
@@ -3019,7 +3047,8 @@ as a change that affects nothing.",
                     "max_files": {"type": "integer", "minimum": 1, "maximum": 100_000, "default": 5_000,
                         "description": "Maximum files scanned for API route shape checks."},
                     "max_file_bytes": {"type": "integer", "minimum": 1, "maximum": 16_777_216, "default": 1_048_576,
-                        "description": "Maximum per-file bytes scanned for API route shape checks."}
+                        "description": "Maximum per-file bytes scanned for API route shape checks."},
+                    "budget": budget_prop(DEFAULT_MCP_RESULT_BUDGET_TOKENS)
                 },
                 "required": ["since"],
                 "additionalProperties": false
@@ -3044,7 +3073,8 @@ as a change that affects nothing.",
                     "no_cache": {"type": "boolean", "default": false,
                         "description": "Disable reading the generation-keyed SQLite cache."},
                     "no_routes": {"type": "boolean", "default": false,
-                        "description": "Skip API route impact and response-shape checks."}
+                        "description": "Skip API route impact and response-shape checks."},
+                    "budget": budget_prop(DEFAULT_MCP_RESULT_BUDGET_TOKENS)
                 },
                 "required": ["base"],
                 "additionalProperties": false
@@ -3060,7 +3090,8 @@ as a change that affects nothing.",
                     "max_files": {"type": "integer", "minimum": 1, "maximum": 100_000, "default": 5_000,
                         "description": "Maximum files scanned for route consumer patterns."},
                     "max_file_bytes": {"type": "integer", "minimum": 1, "maximum": 16_777_216, "default": 1_048_576,
-                        "description": "Maximum per-file bytes scanned."}
+                        "description": "Maximum per-file bytes scanned."},
+                    "budget": budget_prop(DEFAULT_MCP_RESULT_BUDGET_TOKENS)
                 },
                 "additionalProperties": false
             }),
@@ -3335,7 +3366,8 @@ package:* import targets, and checks high-confidence Imports, Calls, Implements,
                         "type": "integer",
                         "minimum": 1,
                         "description": "Maximum number of subsystem cycles and boundary violations to return in each list; exact totals and `passed` verdicts are preserved."
-                    }
+                    },
+                    "budget": budget_prop(DEFAULT_MCP_RESULT_BUDGET_TOKENS)
                 },
                 "additionalProperties": false
             }),
@@ -3684,6 +3716,8 @@ Candidate list to verify, not a delete list.",
                 "edges_hidden": {"type": "integer"},
                 "edges_total": {"type": "integer"},
                 "edges_truncated": {"type": "boolean"},
+                "walk_incomplete": {"type": "string"},
+                "honesty": {"type": "object"},
                 "resolution": {"type": ["string", "object"]},
                 "source_freshness": {"type": "object"}
             },
@@ -4350,7 +4384,7 @@ Candidate list to verify, not a delete list.",
                 "unsigned_symbols": {"type": "integer"},
                 "repos_queried": {"type": "integer"},
                 "repos_degraded": {"type": "array"},
-                "walk_incomplete": {"type": "boolean"},
+                "walk_incomplete": {"type": ["string", "null"]},
                 "walk_incomplete_reasons": {"type": "array"},
                 "shown": {"type": "integer"},
                 "total": {"type": "integer"},
@@ -4405,7 +4439,7 @@ Candidate list to verify, not a delete list.",
                 "coverage_complete": {"type": "boolean"},
                 "repos_queried": {"type": "integer"},
                 "repos_degraded": {"type": "array"},
-                "walk_incomplete": {"type": "boolean"},
+                "walk_incomplete": {"type": ["string", "null"]},
                 "walk_incomplete_reasons": {"type": "array"},
                 "shown": {"type": "integer"},
                 "total": {"type": "integer"},
@@ -4588,7 +4622,7 @@ pub fn tool_specs() -> Vec<Value> {
 /// The canonical DevMap MCP wire contract published to
 /// `backend/contracts/devmap.mcp.schema.json`.
 ///
-/// Generated directly from [`TOOLS`], [`describe`], and the 28-field
+/// Generated directly from [`TOOLS`], [`describe`], and the 32-field
 /// [`IpcCommand::Status`] response shape so consumers (such as Waylode) verify
 /// their advertised schemas and status payloads against the owner's live code.
 pub fn mcp_contract_json() -> Value {
@@ -4602,6 +4636,74 @@ pub fn mcp_contract_json() -> Value {
             })
         })
         .collect();
+    let status_required = json!([
+        "generation_id",
+        "pending_count",
+        "node_count",
+        "edge_count",
+        "is_fresh",
+        "schema_relation",
+        "reader_ready",
+        "query_ready",
+        "rebuild_required",
+        "rebuild_reason",
+        "schema_outdated",
+        "schema_version",
+        "expected_schema_version",
+        "host_contract_version",
+        "source_freshness",
+        "source_freshness_verified",
+        "analyzer_freshness",
+        "degraded_reason",
+        "head_sha",
+        "search_index_damaged",
+        "delta",
+        "quarantined_count",
+        "quarantined_paths",
+        "coverage_gaps",
+        "policy_rule_set",
+        "policy_stamp_current",
+        "budget_refused",
+        "edge_resolution_source",
+        "edge_confidence_mismatches",
+        "resolution_rate",
+        "artifacts",
+        "db_path"
+    ]);
+    let status_properties = json!({
+        "generation_id": {"type": ["integer", "null"]},
+        "pending_count": {"type": "integer"},
+        "node_count": {"type": "integer"},
+        "edge_count": {"type": "integer"},
+        "is_fresh": {"type": "boolean"},
+        "schema_relation": {"type": "string"},
+        "reader_ready": {"type": "boolean"},
+        "query_ready": {"type": "boolean"},
+        "rebuild_required": {"type": "boolean"},
+        "rebuild_reason": {"type": ["string", "null"]},
+        "schema_outdated": {"type": "boolean"},
+        "schema_version": {"type": "integer"},
+        "expected_schema_version": {"type": "integer"},
+        "host_contract_version": {"type": "integer"},
+        "source_freshness": {"type": "object"},
+        "source_freshness_verified": {"type": ["boolean", "null"]},
+        "analyzer_freshness": {"type": ["boolean", "null"]},
+        "degraded_reason": {"type": ["string", "null"]},
+        "head_sha": {"type": ["string", "null"]},
+        "search_index_damaged": {"type": "boolean"},
+        "delta": {"type": ["object", "null"]},
+        "quarantined_count": {"type": "integer"},
+        "quarantined_paths": {"type": "array"},
+        "coverage_gaps": {"type": "object"},
+        "policy_rule_set": {"type": ["string", "null"]},
+        "policy_stamp_current": {"type": ["boolean", "null"]},
+        "budget_refused": {"type": ["object", "null"]},
+        "edge_resolution_source": {"type": ["string", "null"]},
+        "edge_confidence_mismatches": {"type": ["integer", "null"]},
+        "resolution_rate": {"type": ["object", "null"]},
+        "artifacts": {"type": "object"},
+        "db_path": {"type": "string"}
+    });
     json!({
         "schema_version": 1,
         "owner": "rust/devmap-serve/src/mcp.rs",
@@ -4609,68 +4711,8 @@ pub fn mcp_contract_json() -> Value {
         "tools": tools,
         "status_output": {
             "type": "object",
-            "required": [
-                "generation_id",
-                "pending_count",
-                "node_count",
-                "edge_count",
-                "is_fresh",
-                "query_ready",
-                "rebuild_required",
-                "rebuild_reason",
-                "schema_outdated",
-                "schema_version",
-                "expected_schema_version",
-                "host_contract_version",
-                "source_freshness",
-                "source_freshness_verified",
-                "analyzer_freshness",
-                "degraded_reason",
-                "head_sha",
-                "search_index_damaged",
-                "delta",
-                "quarantined_count",
-                "quarantined_paths",
-                "coverage_gaps",
-                "policy_rule_set",
-                "policy_stamp_current",
-                "budget_refused",
-                "edge_resolution_source",
-                "edge_confidence_mismatches",
-                "resolution_rate",
-                "artifacts"
-            ],
-            "properties": {
-                "generation_id": {"type": ["integer", "null"]},
-                "pending_count": {"type": "integer"},
-                "node_count": {"type": "integer"},
-                "edge_count": {"type": "integer"},
-                "is_fresh": {"type": "boolean"},
-                "query_ready": {"type": "boolean"},
-                "rebuild_required": {"type": "boolean"},
-                "rebuild_reason": {"type": ["string", "null"]},
-                "schema_outdated": {"type": "boolean"},
-                "schema_version": {"type": "integer"},
-                "expected_schema_version": {"type": "integer"},
-                "host_contract_version": {"type": "integer"},
-                "source_freshness": {"type": "object"},
-                "source_freshness_verified": {"type": ["boolean", "null"]},
-                "analyzer_freshness": {"type": ["boolean", "null"]},
-                "degraded_reason": {"type": ["string", "null"]},
-                "head_sha": {"type": ["string", "null"]},
-                "search_index_damaged": {"type": "boolean"},
-                "delta": {"type": ["object", "null"]},
-                "quarantined_count": {"type": "integer"},
-                "quarantined_paths": {"type": "array"},
-                "coverage_gaps": {"type": "object"},
-                "policy_rule_set": {"type": ["string", "null"]},
-                "policy_stamp_current": {"type": ["boolean", "null"]},
-                "budget_refused": {"type": ["object", "null"]},
-                "edge_resolution_source": {"type": ["string", "null"]},
-                "edge_confidence_mismatches": {"type": ["integer", "null"]},
-                "resolution_rate": {"type": ["object", "null"]},
-                "artifacts": {"type": "object"}
-            }
+            "required": status_required,
+            "properties": status_properties
         }
     })
 }
@@ -4949,7 +4991,7 @@ pub fn to_ipc_command_with_experimental(
         if let Err(reason) = fold_name_query_aliases(&mut object) {
             return Err(RpcError::tool_input(codes::INVALID_PARAMS, reason));
         }
-    } else if matches!(cmd, "ask" | "ask_evidence") {
+    } else if matches!(cmd, "ask" | "ask_evidence" | "context_pack") {
         if let Err(reason) = fold_one_alias(&mut object, "path", "paths")
             .and_then(|()| fold_one_alias(&mut object, "language", "languages"))
         {
@@ -5568,6 +5610,11 @@ async fn call_tool(
                 None,
                 latency_ms(),
             );
+            let explicit_budget_tokens = args
+                .as_ref()
+                .and_then(|v| v.get("budget"))
+                .and_then(Value::as_u64)
+                .and_then(|n| u32::try_from(n).ok());
             Ok(tool_success_with_workspaces(
                 &name,
                 value,
@@ -5576,6 +5623,7 @@ async fn call_tool(
                 &workspace_candidates,
                 repo_path.is_some(),
                 store.tool_set(),
+                explicit_budget_tokens,
             ))
         }
         Ok(Ok(Err(err))) => {
@@ -6297,9 +6345,11 @@ fn tool_success(
         &[],
         repo_path_provided,
         tool_set,
+        None,
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn tool_success_with_workspaces(
     name: &str,
     mut value: Value,
@@ -6308,6 +6358,7 @@ fn tool_success_with_workspaces(
     workspace_candidates: &[PathBuf],
     repo_path_provided: bool,
     tool_set: ToolSet,
+    explicit_budget_tokens: Option<u32>,
 ) -> Value {
     if let Some(object) = value.as_object_mut() {
         object.insert("repository".into(), attribution.to_json());
@@ -6338,20 +6389,37 @@ fn tool_success_with_workspaces(
     // budgeting and outputSchema validation so `content[0].text` and
     // `structuredContent` stay identical and schema-valid.
     normalize_recovery_hints(&mut value, tool_set);
-    // Fit the payload through the shared wire budgeter: cap `content[0].text`
-    // at `TEXT_MIRROR_BYTES` (256 KiB), trim eligible arrays in
-    // `structuredContent` when the frame exceeds the wire budget, and fall
-    // back to a tool-accurate refusal when no cuttable list remains.
+    // Fit a single canonical payload through the shared wire budgeter so
+    // `content[0].text` and `structuredContent` are always identical. Default
+    // MCP responses are capped at `DEFAULT_MCP_RESULT_BYTES` (64 KiB, ~16k
+    // tokens), while explicit `budget` arguments may raise the single-copy cap
+    // up to `MAX_RESULT_BYTES / 2 - ENVELOPE_RESERVE_BYTES` so both wire copies
+    // always stay inside the 8 MiB frame ceiling.
     // Decided before the budgeter takes ownership of `value`: trimming arrays
     // never removes `index_state`, so the verdict is the same either way.
     let is_error = value_has_error_index_state(&value);
     let wire_budget = MAX_RESULT_BYTES.saturating_sub(devmap_wire_budget::ENVELOPE_RESERVE_BYTES);
+    let max_single_copy =
+        (MAX_RESULT_BYTES / 2).saturating_sub(devmap_wire_budget::ENVELOPE_RESERVE_BYTES);
+    let payload_limit = explicit_budget_tokens
+        .map(|tokens| {
+            (tokens as usize)
+                .saturating_mul(devmap_query::BYTES_PER_TOKEN as usize)
+                .max(devmap_wire_budget::DEFAULT_MCP_RESULT_BYTES)
+                .min(max_single_copy)
+        })
+        .unwrap_or(devmap_wire_budget::DEFAULT_MCP_RESULT_BYTES);
     let budget_spec = tool_budget_spec(name);
-    let fitted =
-        match devmap_wire_budget::fit_for_tool(budget_spec.as_ref(), true, value, wire_budget) {
-            Ok(fitted) => fitted,
-            Err(refusal) => return tool_error(refusal),
-        };
+    let fitted = match devmap_wire_budget::fit_for_tool_with_limit(
+        budget_spec.as_ref(),
+        true,
+        value,
+        wire_budget,
+        payload_limit,
+    ) {
+        Ok(fitted) => fitted,
+        Err(refusal) => return tool_error(refusal),
+    };
     let structured = fitted.structured.unwrap_or(Value::Null);
     // Checked here, against the tool's own published `outputSchema`, because
     // declaring one makes conformance a MUST and a client is entitled to
@@ -9019,8 +9087,9 @@ mod cache_open_stat_and_poison_tests {
             store: Some("/tmp/repo/.devmap/devmap.sqlite".into()),
             resolved_from: "explicit",
         };
-        // 1. Medium payload (> 256 KiB, < 8 MiB): text mirror is capped,
-        //    structuredContent stays whole and passes schema validation.
+        // 1. Medium payload (> 64 KiB): unified default budget trims once so
+        //    `content[0].text` and `structuredContent` are identical, stay
+        //    under 64 KiB, and pass schema validation.
         let medium_items: Vec<Value> = (0..100)
             .map(|i| json!({"name": format!("sym_{i}"), "source_span": "a".repeat(4000)}))
             .collect();
@@ -9037,7 +9106,7 @@ mod cache_open_stat_and_poison_tests {
         });
         let medium_res = tool_success(
             "devmap_search",
-            medium,
+            medium.clone(),
             &attribution,
             &[],
             true,
@@ -9046,20 +9115,55 @@ mod cache_open_stat_and_poison_tests {
         assert_eq!(medium_res["isError"], json!(false), "{medium_res}");
         let text = medium_res["content"][0]["text"].as_str().unwrap();
         assert!(
-            text.len() <= devmap_wire_budget::TEXT_MIRROR_BYTES,
-            "text mirror was {} bytes",
-            text.len()
+            text.len() <= devmap_wire_budget::DEFAULT_MCP_RESULT_BYTES,
+            "default text payload was {} bytes (limit {})",
+            text.len(),
+            devmap_wire_budget::DEFAULT_MCP_RESULT_BYTES
+        );
+        let parsed_text: Value = serde_json::from_str(text).unwrap();
+        let medium_sc = &medium_res["structuredContent"];
+        assert_eq!(
+            &parsed_text, medium_sc,
+            "content[0].text and structuredContent must serialize the exact same fitted payload"
+        );
+        let medium_kept = medium_sc["items"].as_array().unwrap().len() as u64;
+        assert!(
+            medium_kept < 100,
+            "medium payload over 64 KiB must be trimmed"
+        );
+        assert_eq!(medium_sc["shown"].as_u64().unwrap(), medium_kept);
+        assert_eq!(medium_sc["hidden"].as_u64().unwrap(), 100 - medium_kept);
+        assert_eq!(medium_sc["truncated"], json!(true));
+        assert!(medium_sc[devmap_wire_budget::TRUNCATION_KEY].is_object());
+        assert!(
+            structured_content_violation("devmap_search", medium_sc).is_none(),
+            "trimmed medium structuredContent must pass outputSchema validation"
+        );
+
+        // 1b. Explicit larger budget raises the unified single-copy cap while
+        //     keeping `content[0].text` and `structuredContent` identical.
+        let explicit_res = super::tool_success_with_workspaces(
+            "devmap_search",
+            medium,
+            &attribution,
+            &[],
+            &[],
+            true,
+            super::ToolSet::All,
+            Some(50_000),
+        );
+        assert_eq!(explicit_res["isError"], json!(false), "{explicit_res}");
+        let explicit_text = explicit_res["content"][0]["text"].as_str().unwrap();
+        assert!(
+            explicit_text.len() > devmap_wire_budget::DEFAULT_MCP_RESULT_BYTES
+                && explicit_text.len() <= 50_000 * devmap_query::BYTES_PER_TOKEN as usize,
+            "explicit budget text was {} bytes",
+            explicit_text.len()
         );
         assert_eq!(
-            medium_res["structuredContent"]["items"]
-                .as_array()
-                .unwrap()
-                .len(),
-            100
+            serde_json::from_str::<Value>(explicit_text).unwrap(),
+            explicit_res["structuredContent"]
         );
-        assert!(medium_res["structuredContent"]
-            .get(devmap_wire_budget::TRUNCATION_KEY)
-            .is_none());
 
         // 2. Oversized payload (> 8 MiB) with cuttable array: trimmed to fit,
         //    shown + hidden == total, passes structured_content_violation, and
@@ -9204,6 +9308,235 @@ mod cache_open_stat_and_poison_tests {
             arch_alias_refusal.contains("`limit`"),
             "{arch_alias_refusal}"
         );
+
+        let (_ctx_desc, ctx_schema) = super::describe("context_pack");
+        let ctx_props = ctx_schema["properties"]
+            .as_object()
+            .expect("context_pack schema missing properties");
+        for name in ["devmap_context_pack", "waylode_codeintel_context_pack"] {
+            let spec = super::tool_budget_spec(name)
+                .unwrap_or_else(|| panic!("missing ToolBudgetSpec for {name}"));
+            assert_eq!(spec.name, "devmap_context_pack");
+            assert!(
+                !spec.narrowing_params.is_empty(),
+                "{name} must declare at least one narrowing parameter"
+            );
+            for param in spec.narrowing_params {
+                assert!(
+                    ctx_props.contains_key(*param),
+                    "tool {name} cites narrowing param `{param}` not present in context_pack inputSchema properties: {:?}",
+                    ctx_props.keys().collect::<Vec<_>>()
+                );
+            }
+            let guidance = devmap_wire_budget::retry_guidance(Some(&spec));
+            assert!(
+                !guidance.contains("Ask for less"),
+                "tool {name} fell back to generic retry_guidance: {guidance}"
+            );
+        }
+
+        let ctx_alias_refusal =
+            super::oversized_result_refusal("waylode_codeintel_context_pack", &oversized_payload)
+                .expect("oversized context_pack alias refusal");
+        assert!(
+            ctx_alias_refusal.starts_with("waylode_codeintel_context_pack produced"),
+            "{ctx_alias_refusal}"
+        );
+        assert!(
+            ctx_alias_refusal.contains("`budget`"),
+            "{ctx_alias_refusal}"
+        );
+        assert!(ctx_alias_refusal.contains("`paths`"), "{ctx_alias_refusal}");
+    }
+
+    #[test]
+    fn seven_audit_and_impact_tools_declare_and_honor_budget_parameter() {
+        use crate::protocol::{
+            apply_optional_budget, validate_request, IpcRequest, PROTOCOL_VERSION,
+        };
+        use crate::repo_scope::RepositoryRef;
+
+        let attribution = RepositoryRef {
+            root: "/tmp/repo".into(),
+            store: Some("/tmp/repo/.devmap/devmap.sqlite".into()),
+            resolved_from: "explicit",
+        };
+        let specs = super::tool_specs();
+        let big_rows: Vec<Value> = (0..40)
+            .map(|i| json!({"id": i, "path": format!("src/mod_{i}.rs"), "detail": "x".repeat(200)}))
+            .collect();
+
+        let tools: [(&str, Value, Value); 7] = [
+            (
+                "devmap_arch_check",
+                json!({"budget": 500}),
+                json!({
+                    "index_state": "ready",
+                    "available": true,
+                    "granularity": "package",
+                    "min_confidence": 0.9,
+                    "subsystems_analyzed": 10,
+                    "cross_subsystem_edges_total": 40,
+                    "cross_subsystem_pairs": 12,
+                    "subsystem_cycles": big_rows,
+                    "subsystem_cycles_total": 40,
+                    "boundary_violations": [],
+                    "boundary_violations_total": 0,
+                    "budget_exceeded": false,
+                    "passed": false,
+                }),
+            ),
+            (
+                "devmap_suspects",
+                json!({"symptom": "foo", "since": "HEAD~1", "budget": 500}),
+                json!({
+                    "symptom": "foo",
+                    "resolved_targets": ["src/lib.rs::foo"],
+                    "suspects": big_rows,
+                    "cone_size": 40,
+                    "blamed_symbols": 40,
+                    "unavailable": [],
+                    "complete": true,
+                }),
+            ),
+            (
+                "devmap_blast",
+                json!({"since": "HEAD~1", "budget": 500}),
+                json!({
+                    "change": "HEAD~1..HEAD",
+                    "changed_files": [],
+                    "seeds": [],
+                    "unattributed": [],
+                    "impacted": big_rows,
+                    "files": [],
+                    "modules": [],
+                    "tests": [],
+                    "unavailable": [],
+                    "complete": true,
+                }),
+            ),
+            (
+                "devmap_api_impact",
+                json!({"route": "/api/users", "budget": 500}),
+                json!({
+                    "route": "/api/users",
+                    "found": true,
+                    "consumers": big_rows,
+                    "shape_mismatches": [],
+                    "risk": "high",
+                    "risk_reason": "multiple consumers",
+                    "scan": {"complete": true, "files_scanned": 10},
+                }),
+            ),
+            (
+                "devmap_diff_check",
+                json!({"since": "HEAD~1", "budget": 500}),
+                json!({
+                    "change": "HEAD~1..HEAD",
+                    "base_sha": "abc123",
+                    "head_sha": "def456",
+                    "complete": true,
+                    "findings": big_rows,
+                    "degraded": [],
+                }),
+            ),
+            (
+                "devmap_breaking_check",
+                json!({"base": "HEAD~1", "budget": 500}),
+                json!({
+                    "schema": "breaking_check.v1",
+                    "base_sha": "abc123",
+                    "head_sha": "def456",
+                    "verdict": "breaking",
+                    "findings": big_rows,
+                    "degraded": [],
+                    "cache_stats": {"hits": 0, "misses": 1},
+                }),
+            ),
+            (
+                "devmap_shape_check",
+                json!({"budget": 500}),
+                json!({
+                    "checks": [],
+                    "mismatch_count": 40,
+                    "mismatches": big_rows,
+                    "scan": {"complete": true, "files_scanned": 10},
+                }),
+            ),
+        ];
+
+        for (tool_name, args, sample_payload) in tools {
+            // 1. Declared in tools/list inputSchema.
+            let tool_spec = specs
+                .iter()
+                .find(|s| s["name"] == tool_name)
+                .unwrap_or_else(|| panic!("{tool_name} missing from tool_specs()"));
+            let budget_schema = &tool_spec["inputSchema"]["properties"]["budget"];
+            assert_eq!(
+                budget_schema["type"],
+                json!("integer"),
+                "{tool_name} must declare integer `budget` in inputSchema"
+            );
+            assert_eq!(budget_schema["minimum"], json!(1), "{tool_name}");
+            assert_eq!(
+                budget_schema["maximum"],
+                json!(devmap_query::params::MAX_TOKEN_BUDGET),
+                "{tool_name}"
+            );
+
+            // 2. Declared in TOOLS.narrowing_params.
+            let budget_spec = super::tool_budget_spec(tool_name)
+                .unwrap_or_else(|| panic!("missing ToolBudgetSpec for {tool_name}"));
+            assert!(
+                budget_spec.narrowing_params.contains(&"budget"),
+                "{tool_name} narrowing_params must include `budget`: {:?}",
+                budget_spec.narrowing_params
+            );
+
+            // 3. Deserializes and validates via to_ipc_command + validate_request.
+            let cmd = super::to_ipc_command(tool_name, Some(&args))
+                .unwrap_or_else(|e| panic!("{tool_name} failed to_ipc_command with budget: {e:?}"));
+            validate_request(&IpcRequest {
+                version: PROTOCOL_VERSION,
+                command: cmd,
+            })
+            .unwrap_or_else(|e| panic!("{tool_name} failed validate_request with budget: {e}"));
+
+            // 4. Budget=500 caps payload to ~2,000 bytes with result_truncation,
+            //    renders identical text and structuredContent, and passes outputSchema.
+            let budgeted = apply_optional_budget(tool_name, sample_payload, Some(500))
+                .unwrap_or_else(|e| panic!("{tool_name} apply_optional_budget failed: {e}"));
+            assert!(
+                devmap_wire_budget::compact_len(&budgeted) <= 2_000,
+                "{tool_name} budgeted payload exceeded 2000 bytes: {}",
+                devmap_wire_budget::compact_len(&budgeted)
+            );
+            assert!(
+                budgeted[devmap_wire_budget::TRUNCATION_KEY].is_object(),
+                "{tool_name} must include result_truncation when trimmed"
+            );
+            let res = super::tool_success_with_workspaces(
+                tool_name,
+                budgeted,
+                &attribution,
+                &[],
+                &[],
+                true,
+                super::ToolSet::All,
+                Some(500),
+            );
+            assert_eq!(
+                res["isError"],
+                json!(false),
+                "{tool_name} budgeted response must succeed and pass outputSchema: {res}"
+            );
+            let text = res["content"][0]["text"].as_str().unwrap();
+            assert_eq!(
+                serde_json::from_str::<Value>(text).unwrap(),
+                res["structuredContent"],
+                "{tool_name} text and structuredContent must match"
+            );
+        }
     }
 
     #[test]
@@ -9713,7 +10046,7 @@ mod cache_open_stat_and_poison_tests {
             contract_path.display()
         );
 
-        // Verify the 28-field status_output contract matches live IpcCommand::Status output.
+        // Verify the 32-field status_output contract matches live IpcCommand::Status output.
         let scratch_dir = scratch("mcp-contract-status");
         let root = scratch_dir.0.canonicalize().unwrap();
         let db = build_generations(&root, 1);
@@ -9752,7 +10085,7 @@ mod cache_open_stat_and_poison_tests {
             live_keys, contract_keys,
             "IpcCommand::Status keys must match devmap.mcp.schema.json status_output.required 1-to-1"
         );
-        assert_eq!(contract_keys.len(), 29);
+        assert_eq!(contract_keys.len(), 32);
     }
 
     #[test]
@@ -10293,6 +10626,98 @@ pub fn entry() -> i32 {
                 ..
             }
         ));
+    }
+
+    #[test]
+    fn context_pack_folds_singular_aliases_and_rejects_non_string_aliases() {
+        let singular = super::to_ipc_command_with_experimental(
+            "devmap_context_pack",
+            Some(&json!({
+                "query": "how does lease work",
+                "path": "rust/devmap-serve",
+                "language": "rust"
+            })),
+            true,
+        )
+        .unwrap();
+        match singular {
+            crate::protocol::IpcCommand::ContextPack {
+                paths, languages, ..
+            } => {
+                assert_eq!(paths, vec!["rust/devmap-serve".to_string()]);
+                assert_eq!(languages, vec!["rust".to_string()]);
+            }
+            other => panic!("expected ContextPack, got {other:?}"),
+        }
+
+        let merged = super::to_ipc_command_with_experimental(
+            "devmap_context_pack",
+            Some(&json!({
+                "query": "how does lease work",
+                "path": "rust/devmap-serve",
+                "paths": ["rust/devmap-serve", "rust/devmap-query"],
+                "language": "go",
+                "languages": ["rust", "go"]
+            })),
+            true,
+        )
+        .unwrap();
+        match merged {
+            crate::protocol::IpcCommand::ContextPack {
+                paths, languages, ..
+            } => {
+                assert_eq!(
+                    paths,
+                    vec![
+                        "rust/devmap-serve".to_string(),
+                        "rust/devmap-query".to_string()
+                    ]
+                );
+                assert_eq!(languages, vec!["rust".to_string(), "go".to_string()]);
+            }
+            other => panic!("expected ContextPack, got {other:?}"),
+        }
+
+        let merged_new = super::to_ipc_command_with_experimental(
+            "devmap_context_pack",
+            Some(&json!({
+                "query": "how does lease work",
+                "path": "rust/devmap-cli",
+                "paths": ["rust/devmap-serve"],
+                "language": "python",
+                "languages": ["rust"]
+            })),
+            true,
+        )
+        .unwrap();
+        match merged_new {
+            crate::protocol::IpcCommand::ContextPack {
+                paths, languages, ..
+            } => {
+                assert_eq!(
+                    paths,
+                    vec![
+                        "rust/devmap-serve".to_string(),
+                        "rust/devmap-cli".to_string()
+                    ]
+                );
+                assert_eq!(languages, vec!["rust".to_string(), "python".to_string()]);
+            }
+            other => panic!("expected ContextPack, got {other:?}"),
+        }
+
+        for bad_args in [
+            json!({"query": "how does lease work", "path": 42}),
+            json!({"query": "how does lease work", "language": ["rust"]}),
+        ] {
+            let err = super::to_ipc_command_with_experimental(
+                "devmap_context_pack",
+                Some(&bad_args),
+                true,
+            )
+            .unwrap_err();
+            assert_eq!(err.code, super::codes::INVALID_PARAMS, "{bad_args}");
+        }
     }
 
     #[tokio::test]

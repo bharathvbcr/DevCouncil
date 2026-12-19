@@ -291,6 +291,24 @@ dependencies = [
 ]
 
 [[package]]
+name = "dc-compat"
+version = "0.2.5"
+dependencies = [
+ "dc-evidence",
+ "dc-grep",
+ "dc-proc",
+ "dc-store",
+ "dc-verify",
+ "devmap-extract",
+ "devmap-query",
+ "devmap-resolve",
+ "devmap-store",
+ "serde",
+ "serde_json",
+ "sha2",
+]
+
+[[package]]
 name = "dc-evidence"
 version = "0.2.5"
 dependencies = [
@@ -324,6 +342,7 @@ dependencies = [
 name = "dc-parity"
 version = "0.2.5"
 dependencies = [
+ "dc-compat",
  "dc-evidence",
  "dc-grep",
  "dc-proc",
@@ -335,6 +354,7 @@ dependencies = [
  "devmap-store",
  "serde",
  "serde_json",
+ "sha2",
 ]
 
 [[package]]
