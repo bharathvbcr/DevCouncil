@@ -2564,7 +2564,7 @@ fn warm_daemon_incremental_build_matches_cold_full_across_all_query_methods() {
     let cold_db = base.join("cold.sqlite");
     let sock = base.join("warm.sock");
 
-    // Start live `devmap serve` bound to `warm_db` and `sock`.
+    // Start live `devmap serve --allow-ipc-build` bound to `warm_db` and `sock`.
     let mut daemon = Command::new(devmap())
         .args([
             "serve",
@@ -2573,6 +2573,7 @@ fn warm_daemon_incremental_build_matches_cold_full_across_all_query_methods() {
             warm_db.to_str().unwrap(),
             "--socket",
             sock.to_str().unwrap(),
+            "--allow-ipc-build",
         ])
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -2812,5 +2813,126 @@ fn warm_daemon_incremental_build_matches_cold_full_across_all_query_methods() {
         serde_json::to_value(cold_q.symbol_accesses("run_service", acc_opts).unwrap()).unwrap(),
     );
 
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Security regression test: a default `devmap serve` (without `--allow-ipc-build`)
+/// must reject `IpcCommand::Build` on the socket with `build_disabled`, report
+/// `ipc_build_enabled: false` in `handshake`, and cause `devmap build` to fall
+/// back cleanly to local execution instead of triggering a daemon-side write.
+#[cfg(unix)]
+#[test]
+fn default_daemon_rejects_ipc_build_and_cli_falls_back_locally() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    let base = scratch("default-daemon-ipc-build-disabled");
+    let root = base.join("repo");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("mod.py"), "def hello():\n    return 1\n").unwrap();
+
+    let db = base.join("store.sqlite");
+    let sock = base.join("default.sock");
+
+    // Start default `devmap serve` (no `--allow-ipc-build`).
+    let mut daemon = Command::new(devmap())
+        .args([
+            "serve",
+            root.to_str().unwrap(),
+            "--db",
+            db.to_str().unwrap(),
+            "--socket",
+            sock.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn default devmap serve");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sock.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(sock.exists(), "daemon socket did not appear at {sock:?}");
+
+    let send_raw = |payload: serde_json::Value| -> serde_json::Value {
+        let mut stream = UnixStream::connect(&sock).expect("connect to daemon socket");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut bytes = serde_json::to_vec(&payload).unwrap();
+        bytes.push(b'\n');
+        stream.write_all(&bytes).unwrap();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("parse daemon json reply")
+    };
+
+    // 1. Handshake reports `ipc_build_enabled: false` and a non-null `store_path`.
+    let hs = send_raw(serde_json::json!({
+        "version": 1,
+        "cmd": "handshake",
+    }));
+    assert_eq!(hs["ok"], serde_json::json!(true), "handshake reply: {hs}");
+    assert_eq!(
+        hs["result"]["ipc_build_enabled"],
+        serde_json::json!(false),
+        "default daemon must report ipc_build_enabled=false: {hs}"
+    );
+    assert!(
+        hs["result"]["store_path"].is_string(),
+        "default daemon must report non-null store_path: {hs}"
+    );
+
+    // 2. Direct `IpcCommand::Build` on the socket is rejected with `build_disabled`.
+    let build_reply = send_raw(serde_json::json!({
+        "version": 1,
+        "cmd": "build",
+        "full": false,
+    }));
+    assert_eq!(
+        build_reply["ok"],
+        serde_json::json!(false),
+        "default daemon must reject IpcCommand::Build: {build_reply}"
+    );
+    assert_eq!(
+        build_reply["error"]["code"],
+        serde_json::json!("build_disabled"),
+        "expected build_disabled error code: {build_reply}"
+    );
+
+    // 3. `devmap build` with `DEVMAP_IPC_PATH` pointing to the default daemon
+    //    falls back locally instead of executing inside the daemon.
+    let out = Command::new(devmap())
+        .args([
+            "build",
+            root.to_str().unwrap(),
+            "--db",
+            db.to_str().unwrap(),
+            "--json",
+            "--progress",
+            "never",
+        ])
+        .env("DEVMAP_IPC_PATH", &sock)
+        .output()
+        .expect("run devmap build");
+    assert!(
+        out.status.success(),
+        "local fallback build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse fallback build json");
+    assert_ne!(
+        parsed.get("warm_daemon"),
+        Some(&serde_json::json!(true)),
+        "build must not route through a default daemon without --allow-ipc-build: {parsed}"
+    );
+
+    let _ = daemon.kill();
+    let _ = daemon.wait();
     let _ = std::fs::remove_dir_all(&base);
 }

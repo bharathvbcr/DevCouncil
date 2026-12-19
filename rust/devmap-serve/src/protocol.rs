@@ -4811,6 +4811,7 @@ where
                                 .store_path
                                 .as_ref()
                                 .map(|p| p.display().to_string()),
+                            "ipc_build_enabled": state.build_handler.is_some(),
                             "retiring": retiring,
                         }))
                     }
@@ -4844,8 +4845,8 @@ where
                                 }
                             } else {
                                 failure(
-                                    "build_unsupported",
-                                    "daemon instance does not expose a warm build handler",
+                                    "build_disabled",
+                                    "IPC build is disabled on this daemon (start with `devmap serve --allow-ipc-build` to opt in)",
                                 )
                             }
                         }

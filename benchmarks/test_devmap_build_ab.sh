@@ -81,15 +81,23 @@ cat > "$WORK/stub-warm" <<'STUB'
 #!/bin/bash
 if [ "$1" = "serve" ]; then
   sock=""
+  allow_ipc_build=0
   shift
   while [ $# -gt 0 ]; do
     if [ "$1" = "--socket" ]; then
       sock="$2"
       shift 2
+    elif [ "$1" = "--allow-ipc-build" ]; then
+      allow_ipc_build=1
+      shift
     else
       shift
     fi
   done
+  if [ "$allow_ipc_build" -ne 1 ]; then
+    echo "stub-warm: missing --allow-ipc-build on serve" >&2
+    exit 1
+  fi
   touch "$sock"
   trap 'rm -f "$sock"; exit 0' TERM INT
   while true; do sleep 0.1; done

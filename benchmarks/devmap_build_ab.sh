@@ -159,7 +159,7 @@ for ((rep = 1; rep <= REPS; rep++)); do
       sock="$OUT/$arm-$rep.sock"
       dlog="$OUT/$arm-$rep-daemon.err"
       rm -f "$sock"
-      "$bin" serve "$CORPUS" --db "$db" --socket "$sock" > /dev/null 2> "$dlog" &
+      "$bin" serve "$CORPUS" --db "$db" --socket "$sock" --allow-ipc-build > /dev/null 2> "$dlog" &
       dpid=$!
       waited=0
       while [ ! -S "$sock" ] && [ ! -e "$sock" ] && ((waited < 300)); do

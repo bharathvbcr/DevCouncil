@@ -353,6 +353,12 @@ pub struct Daemon {
     /// Bounded, idle-evicting warm workspace state retained across consecutive
     /// watcher drains and IPC-routed `devmap build` calls.
     warm_cache: Arc<WarmWorkspaceCache>,
+    /// Whether this daemon accepts `IpcCommand::Build` requests over the local
+    /// IPC socket. Defaults to `false` so the socket remains read-only for
+    /// queries and only the daemon's own watcher/drain loop writes to the
+    /// store; callers must opt in explicitly via [`Self::with_ipc_build_enabled`]
+    /// (`devmap serve --allow-ipc-build`).
+    ipc_build_enabled: bool,
     /// Runs at the top of every walk, on the walk's thread.
     #[cfg(test)]
     freshness_probe: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -595,6 +601,7 @@ impl Daemon {
             artifact_refreshes: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             lsp_config: None,
             warm_cache: Arc::new(WarmWorkspaceCache::default()),
+            ipc_build_enabled: false,
             #[cfg(test)]
             freshness_probe: None,
             #[cfg(test)]
@@ -719,6 +726,13 @@ impl Daemon {
                 .map(|metadata| StoreFileIdentity::of(&metadata, &store_path));
         }
         self.store_path = Some(store_path);
+        self
+    }
+
+    /// Explicitly enable or disable `IpcCommand::Build` handling on the
+    /// daemon's local IPC socket (disabled by default).
+    pub fn with_ipc_build_enabled(mut self, enabled: bool) -> Self {
+        self.ipc_build_enabled = enabled;
         self
     }
 
@@ -3238,9 +3252,11 @@ impl Daemon {
             Arc::clone(&self.shutdown),
         );
         state_val.owner_root = Some(self.root.clone());
-        let build_daemon = self.clone();
-        state_val.build_handler =
-            Some(Arc::new(move |req| build_daemon.run_incremental_build(req)));
+        if self.ipc_build_enabled {
+            let build_daemon = self.clone();
+            state_val.build_handler =
+                Some(Arc::new(move |req| build_daemon.run_incremental_build(req)));
+        }
         state_val.cache_sync.seed_from_env();
         let state = Arc::new(state_val);
         state.unapplied.begin_initial_sweep();
