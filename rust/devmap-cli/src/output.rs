@@ -24,6 +24,14 @@ impl ReadStore {
         }
     }
 
+    /// Disk path of the opened SQLite store (or the base store for a stacked lane).
+    pub(crate) fn path(&self) -> Option<&std::path::Path> {
+        match self {
+            Self::Plain(store) => store.path(),
+            Self::Stacked(stacked) => stacked.base_store().path(),
+        }
+    }
+
     /// Print a JSON answer. A lane's answer also carries what it may be missing
     /// (see [`devmap_query::StackedStore::attach_incompleteness`]), the same
     /// statement the MCP server makes, so the two transports cannot disagree.

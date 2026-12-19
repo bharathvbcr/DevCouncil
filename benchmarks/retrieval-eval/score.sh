@@ -12,10 +12,15 @@
 #
 #   RE=path/to/rank-eval RUNS=dir OUT=dir benchmarks/retrieval-eval/score.sh
 #
+# Opt-in experimental context-pack scoring (uses context-pack runs in $CP_RUNS):
+#
+#   WITH_CONTEXT_PACK=1 CP_RUNS=dir RE=path/to/rank-eval benchmarks/retrieval-eval/score.sh
+#
 # Arms:
 #   A     = dcgrep rank, code-v1 (BM25, no model)
 #   ask   = devmap ask --evidence --json (TF-IDF + personalized PageRank)
 #   A+ask = RRF(A, ask), k = 60
+#   (Optional: context-pack = devmap context-pack --json when WITH_CONTEXT_PACK=1)
 #   (Optional historical DevCouncil arms when B and C runs are present in $RUNS:
 #    B = learned sparse doc-v2-mini, C = dense MiniLM, D = RRF(A, C),
 #    AB = RRF(A, B), ABC = RRF(A, B, C), all k = 60.)
@@ -24,6 +29,8 @@ HERE="$(cd "$(dirname "$0")" && pwd)"
 : "${RE:?path to rank-eval}"
 RUNS="${RUNS:-$HERE/runs}"
 OUT="${OUT:-$HERE/results}"
+WITH_CONTEXT_PACK="${WITH_CONTEXT_PACK:-0}"
+CP_RUNS="${CP_RUNS:-}"
 mkdir -p "$OUT"
 EXCL=(--exclude-prefix docs/ --exclude-suffix .md)
 
@@ -37,6 +44,32 @@ view_ask() { # name a_run ask_run queries corpus [exclusions...]
     --baseline A --arm "A=$a" --arm "ask=$ask" --arm "A+ask=$dir/A+ask.jsonl" \
     --resamples 5000 --json "$dir/scores.json" | tee "$dir/scores.md"
   rm -f "$dir/A+ask.jsonl"
+}
+
+view_context_pack() { # name cp_run a_run ask_run plain_ask_or_empty queries corpus [exclusions...]
+  local name=$1 cp=$2 a=$3 ask=$4 plain_ask=$5 queries=$6 corpus=$7
+  shift 7
+  if [[ "$WITH_CONTEXT_PACK" != "1" || ! -f "$cp" ]]; then
+    return 0
+  fi
+  local dir="$OUT/${name}-context-pack"
+  mkdir -p "$dir"
+  local arms=(--arm "A=$a" --arm "ask=$ask" --arm "context-pack=$cp")
+  if [[ -n "$plain_ask" && -f "$plain_ask" ]]; then
+    arms=(--arm "devmap-ask=$plain_ask" "${arms[@]}")
+    "$RE" score --queries "$queries" --corpus "$corpus" "$@" \
+      --label "$name (baseline devmap-ask)" \
+      --baseline devmap-ask "${arms[@]}" \
+      --seed 20261029 --resamples 5000 --json "$dir/scores-vs-devmap-ask.json" | tee "$dir/scores-vs-devmap-ask.md"
+  fi
+  "$RE" score --queries "$queries" --corpus "$corpus" "$@" \
+    --label "$name (baseline ask)" \
+    --baseline ask "${arms[@]}" \
+    --seed 20261029 --resamples 5000 --json "$dir/scores-vs-ask.json" | tee "$dir/scores-vs-ask.md"
+  "$RE" score --queries "$queries" --corpus "$corpus" "$@" \
+    --label "$name (baseline A)" \
+    --baseline A "${arms[@]}" \
+    --seed 20261029 --resamples 5000 --json "$dir/scores-vs-A.json" | tee "$dir/scores-vs-A.md"
 }
 
 view_historical() { # name set condition queries corpus [exclusions...]
@@ -77,6 +110,14 @@ view_ask devcouncil-stranger-all "$RUNS/stranger.A.W.jsonl" "$RUNS/stranger.ask.
 if [[ -f "$D" && -f "$RUNS/doc-comments.A.W.jsonl" && -f "$RUNS/doc-comments.ask.W.jsonl" ]]; then
   view_ask devcouncil-doc-comments "$RUNS/doc-comments.A.W.jsonl" "$RUNS/doc-comments.ask.W.jsonl" "$D" "$HERE/corpus-W.txt"
 fi
+if [[ "$WITH_CONTEXT_PACK" == "1" && -n "$CP_RUNS" ]]; then
+  view_context_pack devcouncil-commit "$CP_RUNS/devcouncil.commit.context-pack.jsonl" "$RUNS/commit.A.W.jsonl" "$RUNS/commit.ask.W.jsonl" "$CP_RUNS/devcouncil.commit.devmap-ask.jsonl" "$C" "$HERE/corpus-W.txt"
+  view_context_pack devcouncil-stranger-nodocs "$CP_RUNS/devcouncil.stranger.context-pack.jsonl" "$RUNS/stranger.A.W.jsonl" "$RUNS/stranger.ask.W.jsonl" "$CP_RUNS/devcouncil.stranger.devmap-ask.jsonl" "$S" "$HERE/corpus-W.txt" "${EXCL[@]}"
+  view_context_pack devcouncil-stranger-all "$CP_RUNS/devcouncil.stranger.context-pack.jsonl" "$RUNS/stranger.A.W.jsonl" "$RUNS/stranger.ask.W.jsonl" "$CP_RUNS/devcouncil.stranger.devmap-ask.jsonl" "$S" "$HERE/corpus-W.txt"
+  if [[ -f "$D" && -f "$RUNS/doc-comments.A.W.jsonl" && -f "$RUNS/doc-comments.ask.W.jsonl" ]]; then
+    view_context_pack devcouncil-doc-comments "$CP_RUNS/devcouncil.doc-comments.context-pack.jsonl" "$RUNS/doc-comments.A.W.jsonl" "$RUNS/doc-comments.ask.W.jsonl" "$CP_RUNS/devcouncil.doc-comments.devmap-ask.jsonl" "$D" "$HERE/corpus-W.txt"
+  fi
+fi
 
 # Historical DevCouncil views (only re-scored if B and C runs are provided in $RUNS)
 view_historical W-commit commit W "$C" "$HERE/corpus-W.txt"
@@ -94,4 +135,9 @@ for repo in goreleaser starship hono pdm; do
   view_ask "${repo}-commit" "$rruns/commit.A.jsonl" "$rruns/commit.ask.jsonl" "$rdir/commit-subjects.jsonl" "$rcorp"
   view_ask "${repo}-stranger-nodocs" "$rruns/stranger.A.jsonl" "$rruns/stranger.ask.jsonl" "$rdir/stranger-labeled.jsonl" "$rcorp" "${EXCL[@]}"
   view_ask "${repo}-stranger-all" "$rruns/stranger.A.jsonl" "$rruns/stranger.ask.jsonl" "$rdir/stranger-labeled.jsonl" "$rcorp"
+  if [[ "$WITH_CONTEXT_PACK" == "1" && -n "$CP_RUNS" ]]; then
+    view_context_pack "${repo}-commit" "$CP_RUNS/${repo}.commit.context-pack.jsonl" "$rruns/commit.A.jsonl" "$rruns/commit.ask.jsonl" "$CP_RUNS/${repo}.commit.devmap-ask.jsonl" "$rdir/commit-subjects.jsonl" "$rcorp"
+    view_context_pack "${repo}-stranger-nodocs" "$CP_RUNS/${repo}.stranger.context-pack.jsonl" "$rruns/stranger.A.jsonl" "$rruns/stranger.ask.jsonl" "$CP_RUNS/${repo}.stranger.devmap-ask.jsonl" "$rdir/stranger-labeled.jsonl" "$rcorp" "${EXCL[@]}"
+    view_context_pack "${repo}-stranger-all" "$CP_RUNS/${repo}.stranger.context-pack.jsonl" "$rruns/stranger.A.jsonl" "$rruns/stranger.ask.jsonl" "$CP_RUNS/${repo}.stranger.devmap-ask.jsonl" "$rdir/stranger-labeled.jsonl" "$rcorp"
+  fi
 done

@@ -224,6 +224,26 @@ pub fn parse_context_pack_paths(v: &Value) -> Vec<String> {
     out
 }
 
+/// Target store selector for `devmap` invocations (`--db` or `--root`).
+#[derive(Clone, Copy)]
+pub enum DevmapTarget<'a> {
+    Db(&'a Path),
+    Root(&'a Path),
+}
+
+impl DevmapTarget<'_> {
+    fn apply_to(self, cmd: &mut Command) {
+        match self {
+            Self::Db(db) => {
+                cmd.arg("--db").arg(db);
+            }
+            Self::Root(root) => {
+                cmd.arg("--root").arg(root);
+            }
+        }
+    }
+}
+
 /// Run `devmap ask` (or `devmap ask --evidence`) for one query and return ranked file paths.
 pub fn devmap_ask_rank(
     bin: &Path,
@@ -235,14 +255,21 @@ pub fn devmap_ask_rank(
 ) -> Result<Vec<String>, String> {
     let started = std::time::Instant::now();
     let mut cmd = Command::new(bin);
-    cmd.args(["--no-daemon", "--no-freshness-walk", "--json", "--db"])
-        .arg(db)
-        .arg("ask")
-        .arg(query)
-        .args(["--budget", &budget.to_string()]);
+    cmd.args([
+        "--no-daemon",
+        "--no-freshness-walk",
+        "--progress",
+        "never",
+        "--json",
+        "--db",
+    ])
+    .arg(db)
+    .arg("ask")
+    .args(["--budget", &budget.to_string()]);
     if evidence {
         cmd.arg("--evidence");
     }
+    cmd.arg("--").arg(query);
     let out = cmd
         .output()
         .map_err(|e| format!("{}: {e}", bin.display()))?;
@@ -265,7 +292,7 @@ pub fn devmap_ask_rank(
 #[allow(clippy::too_many_arguments)]
 pub fn devmap_context_pack_rank(
     bin: &Path,
-    db: &Path,
+    target: DevmapTarget<'_>,
     query: &str,
     budget: u32,
     max_hops: u32,
@@ -275,12 +302,17 @@ pub fn devmap_context_pack_rank(
     telemetry: &mut RunTelemetry,
 ) -> Result<Vec<String>, String> {
     let started = std::time::Instant::now();
-    let out = Command::new(bin)
-        .env("DEVMAP_EXP_CONTEXT_PACK", "1")
-        .args(["--no-daemon", "--no-freshness-walk", "--json", "--db"])
-        .arg(db)
+    let mut cmd = Command::new(bin);
+    cmd.env("DEVMAP_EXP_CONTEXT_PACK", "1").args([
+        "--no-daemon",
+        "--no-freshness-walk",
+        "--progress",
+        "never",
+        "--json",
+    ]);
+    target.apply_to(&mut cmd);
+    let out = cmd
         .arg("context-pack")
-        .arg(query)
         .args([
             "--budget",
             &budget.to_string(),
@@ -293,6 +325,8 @@ pub fn devmap_context_pack_rank(
             "--min-confidence",
             &format!("{min_confidence}"),
         ])
+        .arg("--")
+        .arg(query)
         .output()
         .map_err(|e| format!("{}: {e}", bin.display()))?;
     telemetry

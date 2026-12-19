@@ -6,7 +6,7 @@
 //!     rank-eval doc-comments --root DIR --corpus corpus.txt --out-queries q.jsonl --out-stripped DIR
 //!     rank-eval dcgrep       --bin dcgrep --root DIR --queries q.jsonl --out run.jsonl [--top-k 100]
 //!     rank-eval devmap-ask   --bin devmap (--root DIR | --db DB) --queries q.jsonl --out run.jsonl [--budget 2000] [--evidence 1] [--top-k 100]
-//!     rank-eval context-pack --bin devmap --db DB --queries q.jsonl --out run.jsonl [--budget 4000] [--max-hops 2] [--max-nodes 64] [--focal-count 5] [--min-confidence 1.0]
+//!     rank-eval context-pack --bin devmap (--root DIR | --db DB) --queries q.jsonl --out run.jsonl [--budget 4000] [--max-hops 2] [--max-nodes 64] [--focal-count 5] [--min-confidence 1.0] [--top-k 100]
 //!     rank-eval fuse         --corpus corpus.txt --out run.jsonl [--k 60] a.jsonl b.jsonl
 //!     rank-eval score        --queries q.jsonl --corpus corpus.txt --baseline A --arm A=a.jsonl ...
 
@@ -344,30 +344,48 @@ fn cmd_devmap_ask(args: &Args) -> Result<(), String> {
 
 fn cmd_context_pack(args: &Args) -> Result<(), String> {
     let bin = PathBuf::from(args.one("bin")?);
-    let db = PathBuf::from(args.one("db")?);
+    let target_buf = match (args.opt("db"), args.opt("root")) {
+        (Some(db), None) => (true, PathBuf::from(db)),
+        (None, Some(root)) => (false, PathBuf::from(root)),
+        (Some(_), Some(_)) => return Err("specify either --db or --root, not both".into()),
+        (None, None) => return Err("either --db or --root is required".into()),
+    };
+    let target = if target_buf.0 {
+        runs::DevmapTarget::Db(&target_buf.1)
+    } else {
+        runs::DevmapTarget::Root(&target_buf.1)
+    };
     let budget = args.num("budget", 4000u32)?;
     let max_hops = args.num("max-hops", 2u32)?;
     let max_nodes = args.num("max-nodes", 64usize)?;
     let focal_count = args.num("focal-count", 5usize)?;
     let min_confidence = args.num("min-confidence", 1.0f32)?;
+    let top_k: Option<usize> = match args.opt("top-k") {
+        None => None,
+        Some(v) => Some(
+            v.parse()
+                .map_err(|_| format!("--top-k: {v:?} is not a number"))?,
+        ),
+    };
     let queries = runs::read_queries(Path::new(args.one("queries")?))?;
     let mut telemetry = runs::RunTelemetry::default();
     let mut rows = Vec::new();
     for q in &queries {
-        rows.push((
-            q.id.clone(),
-            runs::devmap_context_pack_rank(
-                &bin,
-                &db,
-                &q.query,
-                budget,
-                max_hops,
-                max_nodes,
-                focal_count,
-                min_confidence,
-                &mut telemetry,
-            )?,
-        ));
+        let mut ranked = runs::devmap_context_pack_rank(
+            &bin,
+            target,
+            &q.query,
+            budget,
+            max_hops,
+            max_nodes,
+            focal_count,
+            min_confidence,
+            &mut telemetry,
+        )?;
+        if let Some(k) = top_k {
+            ranked.truncate(k);
+        }
+        rows.push((q.id.clone(), ranked));
     }
     telemetry.print_summary("context-pack");
     runs::write_run(Path::new(args.one("out")?), &rows)

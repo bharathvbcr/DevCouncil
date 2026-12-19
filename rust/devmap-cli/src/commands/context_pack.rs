@@ -1,7 +1,8 @@
 use devmap_query::{
-    is_context_pack_enabled, ContextPackOptions, ContextPackReport, ResolutionAvailability,
-    CONTEXT_PACK_DEFAULT_BUDGET, CONTEXT_PACK_DEFAULT_FOCAL_COUNT, CONTEXT_PACK_DEFAULT_HOPS,
-    CONTEXT_PACK_DEFAULT_MAX_NODES, CONTEXT_PACK_DEFAULT_MIN_CONFIDENCE, EXP_CONTEXT_PACK_ENV,
+    body_fts_path_for_store, is_context_pack_enabled, ContextPackOptions, ContextPackReport,
+    ResolutionAvailability, CONTEXT_PACK_DEFAULT_BUDGET, CONTEXT_PACK_DEFAULT_FOCAL_COUNT,
+    CONTEXT_PACK_DEFAULT_HOPS, CONTEXT_PACK_DEFAULT_MAX_NODES, CONTEXT_PACK_DEFAULT_MIN_CONFIDENCE,
+    EXP_CONTEXT_PACK_ENV,
 };
 
 use crate::cli::Cli;
@@ -45,6 +46,12 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let scope = devmap_query::SymbolScope::new(&args.paths, &args.languages)?;
     let store = open_for_read(cli)?;
     let engine = store.engine();
+    if let Some(db_path) = store.path() {
+        let fts_path = body_fts_path_for_store(db_path);
+        if !fts_path.is_file() {
+            let _ = engine.build_body_fts_index();
+        }
+    }
     let options = ContextPackOptions {
         token_budget: args.budget,
         max_hops: args.max_hops,

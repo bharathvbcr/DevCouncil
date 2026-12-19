@@ -79,6 +79,7 @@ mod cli_session_attribution;
 mod closed_pipe_is_not_a_panic;
 mod common;
 mod content_bearing_keys_are_published;
+mod context_pack_body_fts;
 mod coverage_invariants;
 mod crash_consistency;
 mod cstyle_reuse_epoch;

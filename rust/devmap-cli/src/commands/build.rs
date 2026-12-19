@@ -172,6 +172,26 @@ fn refuse_if_damaged(db: &std::path::Path, error: impl Into<anyhow::Error>) -> a
     }
 }
 
+/// When `DEVMAP_EXP_CONTEXT_PACK=1`, build or incrementally refresh
+/// `<store>.body_fts.sqlite` for the latest persisted generation. No-op when
+/// the experimental flag is unset so default `devmap build` behavior is unchanged.
+fn maybe_refresh_body_fts_sidecar(
+    store: &Store,
+    progress: &ProgressReporter,
+) -> anyhow::Result<()> {
+    if !devmap_query::is_context_pack_enabled() {
+        return Ok(());
+    }
+    let stats = progress.timed("body_fts", || {
+        devmap_query::StoreQueryEngine::new(store).build_body_fts_index()
+    })?;
+    progress.note(format_args!(
+        "body_fts: {} indexed ({} updated, {} unchanged, {} removed)",
+        stats.indexed_files, stats.updated_files, stats.skipped_unchanged, stats.removed_files
+    ));
+    Ok(())
+}
+
 pub(crate) fn run(
     cli: &Cli,
     progress: Option<&ProgressReporter>,
@@ -706,6 +726,7 @@ fn run_build(
             } else {
                 store
             };
+            maybe_refresh_body_fts_sidecar(&store, progress)?;
             // The artifacts, from the generation this build just
             // proved current. On this path the stamp almost always
             // holds, so nothing is read out of the store and nothing is
@@ -1357,6 +1378,7 @@ fn run_build(
     } else {
         store
     };
+    maybe_refresh_body_fts_sidecar(&store, progress)?;
     if emit_artifacts {
         progress.stage(5, "writing consumer artifacts");
     }
