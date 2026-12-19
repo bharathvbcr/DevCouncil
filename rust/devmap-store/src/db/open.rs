@@ -386,6 +386,7 @@ impl Store {
             full_text_damage,
             repo_root_override: None,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
+            edge_snapshot_decode_calls: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -608,6 +609,7 @@ impl Store {
             full_text_damage,
             repo_root_override: None,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
+            edge_snapshot_decode_calls: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1518,6 +1520,7 @@ impl Store {
             full_text_damage: None,
             repo_root_override,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
+            edge_snapshot_decode_calls: std::sync::atomic::AtomicU64::new(0),
         })
     }
 
@@ -1547,6 +1550,7 @@ impl Store {
             full_text_damage: None,
             repo_root_override: None,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
+            edge_snapshot_decode_calls: std::sync::atomic::AtomicU64::new(0),
         })
     }
 }

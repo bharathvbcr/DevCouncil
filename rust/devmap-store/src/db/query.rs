@@ -1754,6 +1754,88 @@ impl Store {
         Ok(self.generation_edges_with_id()?.map(|(_, index)| index))
     }
 
+    /// Number of full `generation_edge_snapshots` blob decodes performed on
+    /// this [`Store`] handle.
+    pub fn edge_snapshot_decode_count(&self) -> u64 {
+        self.edge_snapshot_decode_calls
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// Whether the full-generation `edge_index` cache is currently populated in
+    /// memory on this [`Store`] handle.
+    pub fn has_cached_edge_index(&self) -> bool {
+        self.edge_index
+            .lock()
+            .map(|cache| cache.is_some())
+            .unwrap_or(false)
+    }
+
+    /// Return the already-warm full [`GenerationEdges`] index for the latest
+    /// generation if present in memory, without decoding
+    /// `generation_edge_snapshots` or scanning `edge_rows`.
+    pub fn cached_generation_edges_with_id(
+        &self,
+    ) -> Result<Option<(u32, std::sync::Arc<GenerationEdges>)>> {
+        let current = {
+            let conn = lock_conn(&self.conn)?;
+            Self::latest_generation_id_locked(&conn)?
+        };
+        let Some(current) = current else {
+            return Ok(None);
+        };
+        if let Ok(cache) = self.edge_index.lock() {
+            if let Some((generation, index)) = cache.as_ref() {
+                if *generation == current {
+                    return Ok(Some((current, std::sync::Arc::clone(index))));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    /// Open a read snapshot at the latest generation and run `f` against a
+    /// [`LiveEdgeFrontierReader`] backed by schema v46's symbol-keyed indexes
+    /// on `edge_rows`.
+    ///
+    /// Returns `Ok(None)` when no persisted generation exists or when the store
+    /// does not have `idx_edge_rows_source_symbol` and
+    /// `idx_edge_rows_target_symbol` (e.g. an unmigrated pre-v46 store opened
+    /// read-only), signaling the caller to fall back cleanly to
+    /// [`Self::generation_edges_with_id`].
+    pub fn with_live_edge_frontier<T, E>(
+        &self,
+        f: impl FnOnce(&LiveEdgeFrontierReader<'_>) -> std::result::Result<T, E>,
+    ) -> std::result::Result<Option<T>, E>
+    where
+        E: From<rusqlite::Error>,
+    {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+            return Ok(None);
+        };
+        if !Self::has_symbol_edge_indexes(&snapshot)? {
+            return Ok(None);
+        }
+        let has_anomaly = Self::has_live_edge_anomaly(&snapshot)?;
+        let reader = LiveEdgeFrontierReader {
+            snapshot: &snapshot,
+            generation,
+            has_anomaly,
+        };
+        Ok(Some(f(&reader)?))
+    }
+
+    fn has_symbol_edge_indexes(conn: &Connection) -> Result<bool> {
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master
+              WHERE type = 'index'
+                AND name IN ('idx_edge_rows_source_symbol', 'idx_edge_rows_target_symbol')",
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(count == 2)
+    }
+
     /// [`Self::generation_edges`], with the generation the index was built from.
     ///
     /// For a caller that pairs the walk with a second read — the unresolved
@@ -1806,13 +1888,14 @@ impl Store {
         let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
             return Ok(None);
         };
-        let Some(index) = Self::latest_edge_snapshot_in_tx(&snapshot, gen)? else {
+        let Some(index) = self.latest_edge_snapshot_in_tx(&snapshot, gen)? else {
             return Ok(None);
         };
         Ok(Some((gen, index)))
     }
 
     fn latest_edge_snapshot_in_tx(
+        &self,
         snapshot: &Connection,
         gen: u32,
     ) -> Result<Option<GenerationEdges>> {
@@ -1844,6 +1927,8 @@ impl Store {
             return Ok(None);
         }
         let analysis = Self::analysis_disclosure_in(snapshot, gen)?;
+        self.edge_snapshot_decode_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let index = match GenerationEdges::decode_snapshot(&blob, gen, analysis) {
             Ok(index) if index.len() as i64 == stored_edge_count => index,
             _ => return Ok(None),
@@ -5593,7 +5678,7 @@ impl Store {
         // allocations), and only the `<= limit` winning endpoints are hydrated via
         // indexed point lookups.
         if path_prefix.is_none() && name_needle_ascii_lower.is_none() {
-            if let Some(edges) = Self::latest_edge_snapshot_in_tx(&snapshot, gen)? {
+            if let Some(edges) = self.latest_edge_snapshot_in_tx(&snapshot, gen)? {
                 if stop() {
                     return Ok(None);
                 }
@@ -6610,4 +6695,345 @@ fn ascii_prefix_upper_bound(prefix: &str) -> Option<String> {
     }
     *last += 1;
     String::from_utf8(bytes).ok()
+}
+
+/// Chunk size for SQLite `IN (...)` parameter lists in bounded k-hop frontier
+/// queries, kept well below SQLite's bind-parameter ceiling.
+const FRONTIER_SQL_CHUNK: usize = 400;
+
+/// Smaller chunk size for `depth_capped` probes so a match on an early node
+/// stops immediately without scanning the entire frontier.
+const FRONTIER_PROBE_CHUNK: usize = 64;
+
+/// One live edge row read directly from `edge_rows` during a bounded k-hop
+/// SQLite frontier traversal, with its referenced `paths` rows validated and
+/// its `edge_kind` and optional `resolution` spellings checked.
+#[derive(Debug, Clone)]
+pub struct LiveEdgeRow {
+    pub edge_id: i64,
+    pub source_file: String,
+    pub target_file: String,
+    pub source_symbol: String,
+    pub target_symbol: String,
+    pub edge_kind_label: String,
+    pub edge_kind: devmap_extract::model::EdgeKind,
+    pub confidence: f64,
+    pub resolution: Option<String>,
+}
+
+impl LiveEdgeRow {
+    /// Deterministic read order matching [`crate::edge_index::EdgeOrder::ReadOrder`]:
+    /// `confidence DESC, source_file, target_file, source_symbol, target_symbol,
+    /// edge_kind, resolution`.
+    pub fn cmp_read_order(&self, other: &Self) -> std::cmp::Ordering {
+        other
+            .confidence
+            .total_cmp(&self.confidence)
+            .then_with(|| self.source_file.cmp(&other.source_file))
+            .then_with(|| self.target_file.cmp(&other.target_file))
+            .then_with(|| self.source_symbol.cmp(&other.source_symbol))
+            .then_with(|| self.target_symbol.cmp(&other.target_symbol))
+            .then_with(|| self.edge_kind_label.cmp(&other.edge_kind_label))
+            .then_with(|| self.resolution.cmp(&other.resolution))
+    }
+}
+
+/// Snapshot-bound reader for bounded k-hop SQLite edge queries over `edge_rows`.
+///
+/// Created by [`Store::with_live_edge_frontier`] inside a single read snapshot
+/// at the latest generation after verifying schema v46's symbol-keyed indexes
+/// (`idx_edge_rows_source_symbol` and `idx_edge_rows_target_symbol`) and
+/// checking [`Store::has_live_edge_anomaly`].
+pub struct LiveEdgeFrontierReader<'conn> {
+    pub(super) snapshot: &'conn Connection,
+    pub(super) generation: u32,
+    pub(super) has_anomaly: bool,
+}
+
+impl<'conn> LiveEdgeFrontierReader<'conn> {
+    /// The generation id pinned by this snapshot transaction.
+    pub fn generation(&self) -> u32 {
+        self.generation
+    }
+
+    /// Whether [`Store::has_live_edge_anomaly`] detected any live edge anomaly
+    /// (confidence mismatch or missing resolution) in `edge_rows`.
+    pub fn has_live_edge_anomaly(&self) -> bool {
+        self.has_anomaly
+    }
+
+    /// Read the generation's [`AnalysisDisclosure`] inside the same snapshot.
+    pub fn analysis_disclosure(&self) -> Result<Option<AnalysisDisclosure>> {
+        Store::analysis_disclosure_in(self.snapshot, self.generation)
+    }
+
+    /// Fetch all live edges whose `source_symbol` is in `symbols`, optionally
+    /// restricted to a single `edge_kind`. Uses `idx_edge_rows_source_symbol`.
+    pub fn fetch_edges_by_sources(
+        &self,
+        symbols: &[&str],
+        edge_kind: Option<devmap_extract::model::EdgeKind>,
+    ) -> Result<Vec<LiveEdgeRow>> {
+        self.fetch_edges_by_symbol_column("source_symbol", symbols, edge_kind)
+    }
+
+    /// Fetch all live edges whose `target_symbol` is in `symbols`, optionally
+    /// restricted to a single `edge_kind`. Uses `idx_edge_rows_target_symbol`.
+    pub fn fetch_edges_by_targets(
+        &self,
+        symbols: &[&str],
+        edge_kind: Option<devmap_extract::model::EdgeKind>,
+    ) -> Result<Vec<LiveEdgeRow>> {
+        self.fetch_edges_by_symbol_column("target_symbol", symbols, edge_kind)
+    }
+
+    /// Fetch all live edges touching any file in `file_ids` on the requested
+    /// side (`target_file_id` when `reverse` is true, `source_file_id` when
+    /// false). Uses `idx_edge_rows_target` / `idx_edge_rows_source`.
+    pub fn fetch_edges_by_files(
+        &self,
+        file_ids: &[i64],
+        reverse: bool,
+    ) -> Result<Vec<LiveEdgeRow>> {
+        if file_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let col = if reverse {
+            "target_file_id"
+        } else {
+            "source_file_id"
+        };
+        let mut out = Vec::new();
+        for chunk in file_ids.chunks(FRONTIER_SQL_CHUNK) {
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT e.edge_id, sp.path, tp.path, e.source_symbol, e.target_symbol,
+                        e.edge_kind, e.confidence, e.resolution,
+                        e.source_file_id, e.target_file_id
+                   FROM edge_rows e
+                   LEFT JOIN paths sp ON sp.id = e.source_file_id
+                   LEFT JOIN paths tp ON tp.id = e.target_file_id
+                  WHERE e.{col} IN ({placeholders})
+                    AND e.valid_from <= ?1
+                    AND (e.valid_to IS NULL OR ?1 < e.valid_to)"
+            );
+            let mut stmt = self.snapshot.prepare(&sql)?;
+            let mut params_vec: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+            params_vec.push(rusqlite::types::Value::Integer(i64::from(self.generation)));
+            for &fid in chunk {
+                params_vec.push(rusqlite::types::Value::Integer(fid));
+            }
+            let mut rows = stmt.query(rusqlite::params_from_iter(params_vec))?;
+            while let Some(row) = rows.next()? {
+                out.push(Self::decode_live_edge_row(row, self.generation)?);
+            }
+        }
+        Ok(out)
+    }
+
+    /// Probe live outbound edges (`source_symbol IN symbols`) and return the
+    /// first row accepted by `accept`. Used for O(1) `depth_capped` checks at
+    /// `max_depth` without materializing the depth-K frontier's full edge set.
+    pub fn probe_edges_by_sources(
+        &self,
+        symbols: &[&str],
+        accept: impl FnMut(&LiveEdgeRow) -> bool,
+    ) -> Result<Option<LiveEdgeRow>> {
+        self.probe_edges_by_symbol_column("source_symbol", symbols, accept)
+    }
+
+    /// Probe live inbound edges (`target_symbol IN symbols`) and return the
+    /// first row accepted by `accept`. Used for O(1) `depth_capped` checks at
+    /// `max_depth` without materializing the depth-K frontier's full edge set.
+    pub fn probe_edges_by_targets(
+        &self,
+        symbols: &[&str],
+        accept: impl FnMut(&LiveEdgeRow) -> bool,
+    ) -> Result<Option<LiveEdgeRow>> {
+        self.probe_edges_by_symbol_column("target_symbol", symbols, accept)
+    }
+
+    /// Look up live `(qualified_name, file_path)` pairs whose `payload_nodes.name`
+    /// matches any entry in `names`, using `idx_payload_nodes_name`.
+    pub fn candidate_symbols_for_names(&self, names: &[&str]) -> Result<Vec<(String, String)>> {
+        if names.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        for chunk in names.chunks(FRONTIER_SQL_CHUNK) {
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT n.qualified_name, p.path
+                   FROM payload_nodes n
+                   JOIN file_rows fr ON fr.payload_id = n.payload_id
+                   JOIN paths p ON p.id = fr.file_id
+                  WHERE n.name IN ({placeholders})
+                    AND fr.valid_from <= ?1
+                    AND (fr.valid_to IS NULL OR ?1 < fr.valid_to)"
+            );
+            let mut stmt = self.snapshot.prepare(&sql)?;
+            let mut params_vec: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+            params_vec.push(rusqlite::types::Value::Integer(i64::from(self.generation)));
+            for &name in chunk {
+                params_vec.push(rusqlite::types::Value::Text(name.to_string()));
+            }
+            let mut rows = stmt.query(rusqlite::params_from_iter(params_vec))?;
+            while let Some(row) = rows.next()? {
+                out.push((row.get(0)?, row.get(1)?));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Return all `(id, path)` entries from `paths` for path/module matching
+    /// and template-component stem checks.
+    pub fn all_paths(&self) -> Result<Vec<(i64, String)>> {
+        let mut stmt = self.snapshot.prepare("SELECT id, path FROM paths")?;
+        let rows = stmt.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect()
+    }
+
+    fn fetch_edges_by_symbol_column(
+        &self,
+        column: &str,
+        symbols: &[&str],
+        edge_kind: Option<devmap_extract::model::EdgeKind>,
+    ) -> Result<Vec<LiveEdgeRow>> {
+        if symbols.is_empty() {
+            return Ok(Vec::new());
+        }
+        let kind_label = edge_kind.map(|k| format!("{k:?}"));
+        let mut out = Vec::new();
+        for chunk in symbols.chunks(FRONTIER_SQL_CHUNK) {
+            let first_sym_param = if kind_label.is_some() { 3 } else { 2 };
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + first_sym_param))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let kind_clause = if kind_label.is_some() {
+                " AND e.edge_kind = ?2"
+            } else {
+                ""
+            };
+            let sql = format!(
+                "SELECT e.edge_id, sp.path, tp.path, e.source_symbol, e.target_symbol,
+                        e.edge_kind, e.confidence, e.resolution,
+                        e.source_file_id, e.target_file_id
+                   FROM edge_rows e
+                   LEFT JOIN paths sp ON sp.id = e.source_file_id
+                   LEFT JOIN paths tp ON tp.id = e.target_file_id
+                  WHERE e.{column} IN ({placeholders}){kind_clause}
+                    AND e.valid_from <= ?1
+                    AND (e.valid_to IS NULL OR ?1 < e.valid_to)"
+            );
+            let mut stmt = self.snapshot.prepare(&sql)?;
+            let mut params_vec: Vec<rusqlite::types::Value> =
+                Vec::with_capacity(chunk.len() + first_sym_param - 1);
+            params_vec.push(rusqlite::types::Value::Integer(i64::from(self.generation)));
+            if let Some(ref label) = kind_label {
+                params_vec.push(rusqlite::types::Value::Text(label.clone()));
+            }
+            for &sym in chunk {
+                params_vec.push(rusqlite::types::Value::Text(sym.to_string()));
+            }
+            let mut rows = stmt.query(rusqlite::params_from_iter(params_vec))?;
+            while let Some(row) = rows.next()? {
+                out.push(Self::decode_live_edge_row(row, self.generation)?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn probe_edges_by_symbol_column(
+        &self,
+        column: &str,
+        symbols: &[&str],
+        mut accept: impl FnMut(&LiveEdgeRow) -> bool,
+    ) -> Result<Option<LiveEdgeRow>> {
+        if symbols.is_empty() {
+            return Ok(None);
+        }
+        for chunk in symbols.chunks(FRONTIER_PROBE_CHUNK) {
+            let placeholders = (0..chunk.len())
+                .map(|i| format!("?{}", i + 2))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let sql = format!(
+                "SELECT e.edge_id, sp.path, tp.path, e.source_symbol, e.target_symbol,
+                        e.edge_kind, e.confidence, e.resolution,
+                        e.source_file_id, e.target_file_id
+                   FROM edge_rows e
+                   LEFT JOIN paths sp ON sp.id = e.source_file_id
+                   LEFT JOIN paths tp ON tp.id = e.target_file_id
+                  WHERE e.{column} IN ({placeholders})
+                    AND e.valid_from <= ?1
+                    AND (e.valid_to IS NULL OR ?1 < e.valid_to)"
+            );
+            let mut stmt = self.snapshot.prepare(&sql)?;
+            let mut params_vec: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+            params_vec.push(rusqlite::types::Value::Integer(i64::from(self.generation)));
+            for &sym in chunk {
+                params_vec.push(rusqlite::types::Value::Text(sym.to_string()));
+            }
+            let mut rows = stmt.query(rusqlite::params_from_iter(params_vec))?;
+            while let Some(row) = rows.next()? {
+                let decoded = Self::decode_live_edge_row(row, self.generation)?;
+                if accept(&decoded) {
+                    return Ok(Some(decoded));
+                }
+            }
+        }
+        Ok(None)
+    }
+
+    fn decode_live_edge_row(row: &rusqlite::Row<'_>, generation: u32) -> Result<LiveEdgeRow> {
+        let edge_id: i64 = row.get(0)?;
+        let source_file: Option<String> = row.get(1)?;
+        let target_file: Option<String> = row.get(2)?;
+        let source_symbol: String = row.get(3)?;
+        let target_symbol: String = row.get(4)?;
+        let edge_kind_label: String = row.get(5)?;
+        let confidence: f64 = row.get(6)?;
+        let resolution: Option<String> = row.get(7)?;
+        let source_file_id: i64 = row.get(8)?;
+        let target_file_id: i64 = row.get(9)?;
+
+        let Some(source_file) = source_file else {
+            return Err(refusal(format!(
+                "generation {generation} has an edge on source_file_id {source_file_id}, \
+                 which is not in `paths`; the store is inconsistent and answering over the \
+                 edges that remain would be a wrong answer rather than a partial one"
+            )));
+        };
+        let Some(target_file) = target_file else {
+            return Err(refusal(format!(
+                "generation {generation} has an edge on target_file_id {target_file_id}, \
+                 which is not in `paths`; the store is inconsistent and answering over the \
+                 edges that remain would be a wrong answer rather than a partial one"
+            )));
+        };
+        let edge_kind = crate::edge_index::edge_kind_from_stored(&edge_kind_label)
+            .map_err(|e| refusal(e.to_string()))?;
+        if let Some(ref label) = resolution {
+            let _ = crate::edge_index::resolution_kind_from_stored(label)
+                .map_err(|e| refusal(e.to_string()))?;
+        }
+        Ok(LiveEdgeRow {
+            edge_id,
+            source_file,
+            target_file,
+            source_symbol,
+            target_symbol,
+            edge_kind_label,
+            edge_kind,
+            confidence,
+            resolution,
+        })
+    }
 }

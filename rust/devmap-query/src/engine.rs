@@ -13,6 +13,7 @@ use crate::model::*;
 // defined in this file: public ones are re-exported below, and private ones are
 // `pub(super)` there and imported here, so `engine::` names are unchanged.
 mod budget;
+mod cold_edges;
 pub mod context_pack;
 mod dependencies;
 mod gaps;
@@ -1121,7 +1122,14 @@ impl<'a> StoreQueryEngine<'a> {
             devmap_store::checked_min_confidence(req.min_confidence)?;
             let layer_budget = req.token_budget / 2;
             let edge_budget = req.token_budget.saturating_sub(layer_budget);
-            let Some((generation, index)) = self.generation_edges_with_id()? else {
+            let repo_root = self.latest_repo_root()?;
+            let target = crate::path_norm::normalize_query_target(&req.query, repo_root.as_deref());
+            let cold =
+                self.cold_k_hop_edges_for_target(&target, true, req.min_confidence, req.max_depth)?;
+            let Some((generation, index)) = (match cold {
+                Some(pair) => Some(pair),
+                None => self.generation_edges_with_id()?,
+            }) else {
                 let reason = "no persisted generation is available".to_string();
                 return Ok(LayeredImpact {
                     edges: unavailable_response(ResolutionAvailability::Unavailable {
@@ -1142,8 +1150,6 @@ impl<'a> StoreQueryEngine<'a> {
                 });
             };
             let direction = index.directed(true, req.min_confidence);
-            let repo_root = self.latest_repo_root()?;
-            let target = crate::path_norm::normalize_query_target(&req.query, repo_root.as_deref());
             let min_confidence = req.min_confidence;
             let (mut edges, bands) = self.traverse_walked(
                 &index,
@@ -2036,15 +2042,24 @@ path, or `file::symbol` for both `from` and `to`"
         // locks, reads and drops — so nothing below this line holds it. An
         // abandoned traversal therefore cannot block the drain loop's writes
         // while it unwinds.
-        let Some((generation, index)) = self.generation_edges_with_id()? else {
+        let repo_root = self.latest_repo_root()?;
+        let normalized_query =
+            crate::path_norm::normalize_query_target(&req.query, repo_root.as_deref());
+        let cold = self.cold_k_hop_edges_for_target(
+            &normalized_query,
+            reverse,
+            req.min_confidence,
+            req.max_depth,
+        )?;
+        let Some((generation, index)) = (match cold {
+            Some(pair) => Some(pair),
+            None => self.generation_edges_with_id()?,
+        }) else {
             return Ok(unavailable_response(ResolutionAvailability::Unavailable {
                 reason: "no persisted generation is available".to_string(),
             }));
         };
         let direction = index.directed(reverse, req.min_confidence);
-        let repo_root = self.latest_repo_root()?;
-        let normalized_query =
-            crate::path_norm::normalize_query_target(&req.query, repo_root.as_deref());
         let component = component_note(&index, &normalized_query, reverse, &self.cancel)?;
         let normalized_req = Request {
             query: normalized_query.clone(),
@@ -3385,8 +3400,20 @@ path, or `file::symbol` for both `from` and `to`"
         definitions.truncated = definitions.hidden > 0;
         definitions.walk_incomplete = coverage_gap;
         self.cancel.check()?;
-        let Some(index) = self.generation_edges()? else {
-            return Ok(empty("no persisted generation is available".to_string()));
+        let def_id_strings: Vec<String> = definitions
+            .items
+            .iter()
+            .map(|definition| definition.id.clone())
+            .collect();
+        let def_ids_for_cold: Vec<&str> = def_id_strings.iter().map(String::as_str).collect();
+        let index = match self.cold_explore_edges(&def_ids_for_cold, min_confidence, max_depth)? {
+            Some(index) => index,
+            None => {
+                let Some(index) = self.generation_edges()? else {
+                    return Ok(empty("no persisted generation is available".to_string()));
+                };
+                index
+            }
         };
         let summary = self.generation_summary(index.generation())?;
         // Looked up only for the definitions that survived the budget, and left
@@ -6684,18 +6711,43 @@ path, or `file::symbol` for both `from` and `to`"
             .map(|&position| symbols[position].qualified_name.clone())
             .collect();
 
-        let Some(edges) = self.generation_edges()? else {
-            return Ok((symbols, scored, total_matches, coverage_note));
-        };
-
         let (nodes, weighted_adj, any_call_touched_seed, admitted_call_touched_seed) =
-            crate::ask::call_neighborhood_weighted_adjacency(
-                &edges,
-                &seed_names,
-                scope,
-                min_confidence,
-                &self.cancel,
-            )?;
+            if self.stacked.is_none() && self.store.cached_generation_edges_with_id()?.is_none() {
+                match self.store.with_live_edge_frontier(|reader| {
+                    crate::ask::call_neighborhood_weighted_adjacency_from_frontier(
+                        reader,
+                        &seed_names,
+                        scope,
+                        min_confidence,
+                        &self.cancel,
+                    )
+                })? {
+                    Some(neighborhood) => neighborhood,
+                    None => {
+                        let Some(edges) = self.generation_edges()? else {
+                            return Ok((symbols, scored, total_matches, coverage_note));
+                        };
+                        crate::ask::call_neighborhood_weighted_adjacency(
+                            &edges,
+                            &seed_names,
+                            scope,
+                            min_confidence,
+                            &self.cancel,
+                        )?
+                    }
+                }
+            } else {
+                let Some(edges) = self.generation_edges()? else {
+                    return Ok((symbols, scored, total_matches, coverage_note));
+                };
+                crate::ask::call_neighborhood_weighted_adjacency(
+                    &edges,
+                    &seed_names,
+                    scope,
+                    min_confidence,
+                    &self.cancel,
+                )?
+            };
 
         // Preserve deterministic edge provenance by excluding sub-floor edges
         // from PPR, while returning lexical seed hits with an explicit honesty

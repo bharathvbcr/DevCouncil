@@ -212,7 +212,7 @@ impl std::error::Error for UnknownEdgeKind {}
 /// applies, so an indexed walk and a filtered read cannot disagree about which
 /// edges exist. NaN is refused before it reaches here — see
 /// `checked_min_confidence`.
-pub(crate) fn admits(confidence: f32, min_confidence: f32) -> bool {
+pub fn admits(confidence: f32, min_confidence: f32) -> bool {
     (confidence * 1000.0).round() as i64 >= (min_confidence * 1000.0).round() as i64
 }
 

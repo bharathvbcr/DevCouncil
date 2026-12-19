@@ -46,21 +46,22 @@ pub use db::{
     checked_min_confidence, current_git_head, resolve_base_branch_head_shas, AskFtsCandidate,
     AskFtsOptions, AskFtsPage, BuildHistoryRow, CallersPage, CypherEdgeRow, CypherNodeRow,
     DeadFilter, DeadPage, FileEdges, FileSymbolsPage, GenerationKindStats, GenerationWriteOpts,
-    KeywordNarrowing, LiteralPage, MissingDeclaredIndexes, MultiFileSymbolsPage,
-    PageSizeConversion, PendingClaim, PendingEnqueueReport, PendingReconcile, PendingSupersede,
-    PendingWatermark, PrecomputedIntelMeta, QuerySourceFreshness, ReaderMemory, ResolverStamp,
-    SearchNarrowing, SearchPage, SourceTreeDelta, Store, StoreStatus, StoredEdge, StoredFile,
-    StoredGraphNode, StoredGraphRoute, StoredLiteral, StoredRouteSite, StoredRouteSiteScan,
-    StoredSymbol, StoredSymbolDefinition, UnresolvedSiteRow, UnresolvedSitesByName,
-    UnsupportedSchema, VacuumAction, VacuumOutcome, WalCheckpointMode, WalCheckpointResult,
-    WriteBreakdown, WriterLock, WriterLockWait, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON,
-    UNAVAILABLE_HEAD,
+    KeywordNarrowing, LiteralPage, LiveEdgeFrontierReader, LiveEdgeRow, MissingDeclaredIndexes,
+    MultiFileSymbolsPage, PageSizeConversion, PendingClaim, PendingEnqueueReport, PendingReconcile,
+    PendingSupersede, PendingWatermark, PrecomputedIntelMeta, QuerySourceFreshness, ReaderMemory,
+    ResolverStamp, SearchNarrowing, SearchPage, SourceTreeDelta, Store, StoreStatus, StoredEdge,
+    StoredFile, StoredGraphNode, StoredGraphRoute, StoredLiteral, StoredRouteSite,
+    StoredRouteSiteScan, StoredSymbol, StoredSymbolDefinition, UnresolvedSiteRow,
+    UnresolvedSitesByName, UnsupportedSchema, VacuumAction, VacuumOutcome, WalCheckpointMode,
+    WalCheckpointResult, WriteBreakdown, WriterLock, WriterLockWait, MAX_PENDING_ATTEMPTS,
+    RESOLVER_NEWER_REASON, UNAVAILABLE_HEAD,
 };
 pub use devmap_analyze::ResolutionRate;
 pub use edge_index::{
-    edge_kind_from_stored, edge_resolution, resolution_kind_from_stored, resolution_kind_label,
-    DirectedEdges, EdgeResolution, GenerationEdges, ResolutionSource, StoredResolutionKind,
-    UnknownEdgeKind, UnknownResolutionKind,
+    admits as edge_admits, edge_kind_from_stored, edge_resolution, resolution_kind_from_stored,
+    resolution_kind_label, DirectedEdges, EdgeOrder, EdgeResolution, GenerationEdges,
+    GenerationEdgesBuilder, ResolutionSource, StoredResolutionKind, UnknownEdgeKind,
+    UnknownResolutionKind,
 };
 #[cfg(feature = "parse")]
 pub use extract_cache::{

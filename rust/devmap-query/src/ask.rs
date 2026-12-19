@@ -449,6 +449,180 @@ pub fn call_neighborhood_weighted_adjacency(
     ))
 }
 
+/// Build the exact same weighted bidirectional call-graph neighborhood as
+/// [`call_neighborhood_weighted_adjacency`], but via bounded k-hop indexed
+/// SQLite frontier queries (`idx_edge_rows_source_symbol` and
+/// `idx_edge_rows_target_symbol`) instead of decoding the full
+/// `generation_edge_snapshots` blob into memory.
+#[allow(clippy::type_complexity)]
+pub fn call_neighborhood_weighted_adjacency_from_frontier(
+    reader: &devmap_store::LiveEdgeFrontierReader<'_>,
+    seed_names: &[String],
+    scope: Option<&crate::scope::ResolvedScope>,
+    min_confidence: f32,
+    cancel: &Cancel,
+) -> anyhow::Result<(Vec<String>, Vec<Vec<(usize, f32)>>, bool, bool)> {
+    let mut nodes: Vec<String> = Vec::with_capacity(seed_names.len());
+    let mut node_rank: HashMap<String, usize> = HashMap::with_capacity(seed_names.len());
+    let mut frontier: Vec<usize> = Vec::with_capacity(seed_names.len());
+
+    for (i, seed) in seed_names.iter().enumerate() {
+        cancel.check_every(i)?;
+        if !node_rank.contains_key(seed) {
+            let idx = nodes.len();
+            nodes.push(seed.clone());
+            node_rank.insert(seed.clone(), idx);
+            frontier.push(idx);
+        }
+    }
+
+    if frontier.is_empty() {
+        return Ok((Vec::new(), Vec::new(), false, false));
+    }
+
+    let seed_refs: Vec<&str> = frontier.iter().map(|&idx| nodes[idx].as_str()).collect();
+    let depth0_outbound = reader.fetch_edges_by_sources(&seed_refs, Some(EdgeKind::Calls))?;
+    cancel.check()?;
+    let depth0_inbound = reader.fetch_edges_by_targets(&seed_refs, Some(EdgeKind::Calls))?;
+    cancel.check()?;
+
+    let mut any_call_touched_seed = false;
+    let mut admitted_call_touched_seed = false;
+    for row in depth0_outbound.iter().chain(depth0_inbound.iter()) {
+        any_call_touched_seed = true;
+        if devmap_store::edge_admits(row.confidence as f32, min_confidence) {
+            admitted_call_touched_seed = true;
+            break;
+        }
+    }
+
+    if any_call_touched_seed && !admitted_call_touched_seed {
+        return Ok((Vec::new(), Vec::new(), true, false));
+    }
+
+    let edge_in_scope = |row: &devmap_store::LiveEdgeRow| -> bool {
+        scope.is_none_or(|s| s.contains(&row.source_file) && s.contains(&row.target_file))
+    };
+
+    let mut weighted: Vec<Vec<(usize, f32)>> = vec![Vec::new(); nodes.len()];
+    let mut depth0_cached = Some((depth0_outbound, depth0_inbound));
+    let mut steps = 0usize;
+
+    for depth in 0..ASK_NEIGHBORHOOD_MAX_DEPTH {
+        if frontier.is_empty() {
+            break;
+        }
+        cancel.check()?;
+        let (outbound_rows, inbound_rows) = if depth == 0 {
+            depth0_cached.take().unwrap_or_default()
+        } else {
+            let refs: Vec<&str> = frontier.iter().map(|&idx| nodes[idx].as_str()).collect();
+            let out = reader.fetch_edges_by_sources(&refs, Some(EdgeKind::Calls))?;
+            cancel.check()?;
+            let inn = reader.fetch_edges_by_targets(&refs, Some(EdgeKind::Calls))?;
+            cancel.check()?;
+            (out, inn)
+        };
+
+        let mut outbound_by_src: HashMap<&str, Vec<&devmap_store::LiveEdgeRow>> = HashMap::new();
+        for row in &outbound_rows {
+            outbound_by_src
+                .entry(row.source_symbol.as_str())
+                .or_default()
+                .push(row);
+        }
+        for group in outbound_by_src.values_mut() {
+            group.sort_unstable_by(|a, b| a.cmp_read_order(b));
+        }
+
+        let mut inbound_by_tgt: HashMap<&str, Vec<&devmap_store::LiveEdgeRow>> = HashMap::new();
+        for row in &inbound_rows {
+            inbound_by_tgt
+                .entry(row.target_symbol.as_str())
+                .or_default()
+                .push(row);
+        }
+        for group in inbound_by_tgt.values_mut() {
+            group.sort_unstable_by(|a, b| a.cmp_read_order(b));
+        }
+
+        let mut next_frontier: Vec<usize> = Vec::new();
+        for cur_idx in frontier {
+            steps += 1;
+            cancel.check_every(steps)?;
+            let cur_name = nodes[cur_idx].clone();
+
+            if let Some(out_group) = outbound_by_src.get(cur_name.as_str()) {
+                for row in out_group {
+                    if !devmap_store::edge_admits(row.confidence as f32, min_confidence)
+                        || !edge_in_scope(row)
+                    {
+                        continue;
+                    }
+                    let target = row.target_symbol.as_str();
+                    let to_idx = if let Some(&existing) = node_rank.get(target) {
+                        existing
+                    } else if nodes.len() < ASK_NEIGHBORHOOD_MAX_NODES {
+                        let idx = nodes.len();
+                        nodes.push(target.to_string());
+                        node_rank.insert(target.to_string(), idx);
+                        weighted.push(Vec::new());
+                        next_frontier.push(idx);
+                        idx
+                    } else {
+                        continue;
+                    };
+                    if cur_idx != to_idx {
+                        weighted[cur_idx].push((to_idx, 1.0));
+                        weighted[to_idx].push((cur_idx, ASK_INBOUND_EDGE_WEIGHT));
+                    }
+                }
+            }
+
+            if let Some(in_group) = inbound_by_tgt.get(cur_name.as_str()) {
+                for row in in_group {
+                    if !devmap_store::edge_admits(row.confidence as f32, min_confidence)
+                        || !edge_in_scope(row)
+                    {
+                        continue;
+                    }
+                    let source = row.source_symbol.as_str();
+                    let from_idx = if let Some(&existing) = node_rank.get(source) {
+                        existing
+                    } else if nodes.len() < ASK_NEIGHBORHOOD_MAX_NODES {
+                        let idx = nodes.len();
+                        nodes.push(source.to_string());
+                        node_rank.insert(source.to_string(), idx);
+                        weighted.push(Vec::new());
+                        next_frontier.push(idx);
+                        idx
+                    } else {
+                        continue;
+                    };
+                    if cur_idx != from_idx {
+                        weighted[from_idx].push((cur_idx, 1.0));
+                        weighted[cur_idx].push((from_idx, ASK_INBOUND_EDGE_WEIGHT));
+                    }
+                }
+            }
+        }
+        frontier = next_frontier;
+    }
+
+    // Deduplicate per node, keeping the maximum weight for any parallel edge.
+    for neighbours in &mut weighted {
+        neighbours.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.total_cmp(&a.1)));
+        neighbours.dedup_by_key(|(dst, _)| *dst);
+    }
+
+    Ok((
+        nodes,
+        weighted,
+        any_call_touched_seed,
+        admitted_call_touched_seed,
+    ))
+}
+
 /// Personalized PageRank over weighted adjacency lists with restart probability
 /// [`ASK_RESTART`].
 pub fn personalized_pagerank_weighted(

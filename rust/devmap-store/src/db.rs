@@ -21,6 +21,7 @@ mod migrate;
 mod open;
 mod pending;
 mod query;
+pub use query::{LiveEdgeFrontierReader, LiveEdgeRow};
 mod write;
 
 /// A refusal this store raises itself — a future schema, a read-only file, a
@@ -928,6 +929,7 @@ pub struct Store {
     /// Number of [`Store::latest_extraction_for_path`] decodes performed on
     /// this handle.
     latest_extraction_for_path_calls: std::sync::atomic::AtomicU64,
+    edge_snapshot_decode_calls: std::sync::atomic::AtomicU64,
     /// The latest generation's full edge set, kept for the life of that
     /// generation.
     ///

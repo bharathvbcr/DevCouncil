@@ -189,6 +189,11 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
+        // MIGRATION_V45_TO_V46: symbol-keyed composite indexes on `edge_rows`.
+        46 => {
+            "DROP INDEX IF EXISTS idx_edge_rows_source_symbol;
+             DROP INDEX IF EXISTS idx_edge_rows_target_symbol;"
+        }
         // MIGRATION_V44_TO_V45: `ask_body_fts` virtual table.
         45 => "DROP TABLE IF EXISTS ask_body_fts;",
         // MIGRATION_V43_TO_V44: precomputed graph-intelligence summary tables.

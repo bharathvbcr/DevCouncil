@@ -2227,7 +2227,23 @@ CREATE VIRTUAL TABLE IF NOT EXISTS ask_body_fts USING fts5(
 );
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 45;
+/// v46: add symbol-keyed composite indexes on `edge_rows` so cold CLI queries
+/// (`ask`, `explore`, `impact`) can execute bounded k-hop frontier lookups
+/// directly in SQLite without decoding the entire `generation_edge_snapshots`
+/// blob into RAM.
+///
+/// Deliberately plain (non-partial) indexes without `valid_to IS NULL` so
+/// SQLite does not revert to the MULTI-INDEX OR regression documented on
+/// `idx_edge_rows_closed` above. Additive-only: v30..v45 readers continue
+/// opening migrated stores read-only (`MIN_READER_SCHEMA_VERSION = 30`).
+pub const MIGRATION_V45_TO_V46: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_edge_rows_source_symbol
+    ON edge_rows(source_symbol, edge_kind);
+CREATE INDEX IF NOT EXISTS idx_edge_rows_target_symbol
+    ON edge_rows(target_symbol, edge_kind);
+"#;
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 46;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2286,6 +2302,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (43, 30),
     (44, 30),
     (45, 30),
+    (46, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2398,6 +2415,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V43_TO_V44,
     // v45 adds `ask_body_fts` for bounded symbol body-token BM25 seeding.
     MIGRATION_V44_TO_V45,
+    // v46 adds symbol-keyed composite indexes on `edge_rows` for cold k-hop queries.
+    MIGRATION_V45_TO_V46,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

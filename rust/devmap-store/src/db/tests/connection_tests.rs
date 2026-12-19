@@ -1119,7 +1119,7 @@ fn incremental_generation_commit_keeps_wal_unchanged() {
 fn v42_generation_dead_symbols_persists_test_reachability_with_min_reader_unchanged() {
     use devmap_analyze::{AnalysisSummary, DeadSymbolReport, TestReachability};
 
-    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 45);
+    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 46);
     assert_eq!(crate::schema::MIN_READER_SCHEMA_VERSION, 30);
 
     let store = Store::open_in_memory().expect("store");
@@ -1199,7 +1199,7 @@ fn v42_generation_dead_symbols_persists_test_reachability_with_min_reader_unchan
 #[cfg(feature = "parse")]
 #[test]
 fn v44_migrates_to_v45_backfills_ask_body_fts_and_preserves_min_reader_30() {
-    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 45);
+    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 46);
     assert_eq!(crate::schema::MIN_READER_SCHEMA_VERSION, 30);
 
     let dir = std::env::temp_dir().join(format!(
@@ -1239,21 +1239,26 @@ fn v44_migrates_to_v45_backfills_ask_body_fts_and_preserves_min_reader_30() {
             .expect("save generation");
     }
 
-    // Simulate a schema v44 store by dropping `ask_body_fts` and downgrading `user_version`.
+    // Simulate a schema v44 store by dropping v46 symbol edge indexes, `ask_body_fts`, and downgrading `user_version`.
     {
         let raw = rusqlite::Connection::open(&db_path).expect("raw conn");
-        raw.execute_batch("DROP TABLE ask_body_fts; PRAGMA user_version = 44;")
-            .expect("downgrade to v44");
+        raw.execute_batch(
+            "DROP INDEX IF EXISTS idx_edge_rows_source_symbol;
+             DROP INDEX IF EXISTS idx_edge_rows_target_symbol;
+             DROP TABLE ask_body_fts;
+             PRAGMA user_version = 44;",
+        )
+        .expect("downgrade to v44");
     }
 
-    // Reopening migrates v44 -> v45 and backfills `ask_body_fts` from disk.
-    let migrated = Store::open(&db_path).expect("migrate v44 -> v45");
+    // Reopening migrates v44 -> v45 -> v46 and backfills `ask_body_fts` from disk.
+    let migrated = Store::open(&db_path).expect("migrate v44 -> v46");
     {
         let conn = lock_conn(&migrated.conn).expect("conn");
         let uv: i32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("user_version");
-        assert_eq!(uv, 45);
+        assert_eq!(uv, 46);
         let floor: i32 = conn
             .query_row(
                 "SELECT min_reader_schema FROM reader_compat WHERE singleton = 1",
@@ -1580,6 +1585,100 @@ fn secret_path_file_contributes_no_ask_body_fts_rows_across_write_backfill_and_s
         after_scrub_rows, 0,
         "scrub_secret_values must clear ask_body_fts rows for secret-path payloads"
     );
+
+    drop(migrated);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn v45_migrates_to_v46_creates_symbol_edge_indexes_and_avoids_multi_index_or() {
+    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 46);
+    assert_eq!(crate::schema::MIN_READER_SCHEMA_VERSION, 30);
+
+    let dir = std::env::temp_dir().join(format!(
+        "devmap-v45-to-v46-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let db_path = dir.join("devmap.sqlite");
+
+    {
+        let _store = Store::open(&db_path).expect("open fresh v46 store");
+    }
+
+    // Simulate a schema v45 store by dropping the two v46 indexes and stamping user_version = 45.
+    {
+        let raw = rusqlite::Connection::open(&db_path).expect("raw conn");
+        raw.execute_batch(
+            "DROP INDEX idx_edge_rows_source_symbol;
+             DROP INDEX idx_edge_rows_target_symbol;
+             PRAGMA user_version = 45;",
+        )
+        .expect("downgrade to v45");
+    }
+
+    // Reopening migrates v45 -> v46 cleanly while preserving MIN_READER_SCHEMA_VERSION = 30.
+    let migrated = Store::open(&db_path).expect("migrate v45 -> v46");
+    {
+        let conn = lock_conn(&migrated.conn).expect("conn");
+        let uv: i32 = conn
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .expect("user_version");
+        assert_eq!(uv, 46);
+        let floor: i32 = conn
+            .query_row(
+                "SELECT min_reader_schema FROM reader_compat WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .expect("reader_compat");
+        assert_eq!(floor, 30);
+
+        let explain = |sql: &str| -> String {
+            let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+            let rows: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(3))
+                .unwrap()
+                .map(|r| r.unwrap())
+                .collect();
+            rows.join(" | ")
+        };
+
+        // Symbol-keyed frontier queries use the new v46 indexes.
+        let src_plan = explain(
+            "SELECT edge_id FROM edge_rows
+              WHERE source_symbol IN ('a.rs::f', 'b.rs::g')
+                AND edge_kind = 'Calls'
+                AND valid_from <= 1 AND (valid_to IS NULL OR 1 < valid_to)",
+        );
+        assert!(
+            src_plan.contains("idx_edge_rows_source_symbol"),
+            "expected idx_edge_rows_source_symbol in plan, got: {src_plan}"
+        );
+
+        let tgt_plan = explain(
+            "SELECT edge_id FROM edge_rows
+              WHERE target_symbol IN ('a.rs::f', 'b.rs::g')
+                AND valid_from <= 1 AND (valid_to IS NULL OR 1 < valid_to)",
+        );
+        assert!(
+            tgt_plan.contains("idx_edge_rows_target_symbol"),
+            "expected idx_edge_rows_target_symbol in plan, got: {tgt_plan}"
+        );
+
+        // Full generation_edges scan must NOT regress to MULTI-INDEX OR.
+        let scan_plan = explain(
+            "SELECT source_symbol, target_symbol FROM generation_edges WHERE generation_id = 1",
+        );
+        assert!(
+            !scan_plan.contains("MULTI-INDEX OR"),
+            "generation_edges scan regressed to MULTI-INDEX OR: {scan_plan}"
+        );
+    }
 
     drop(migrated);
     let _ = std::fs::remove_dir_all(&dir);
