@@ -2568,10 +2568,10 @@ async fn stacked_worktree_mcp_access_and_writers_handle_clean_writes_and_dirty_i
     let stacked_wt = base.join("wt-stacked");
     std::fs::create_dir_all(&anchor).unwrap();
 
-    // Anchor defines `class Counter` and a read-only `inspect_counter` in `state.py`.
-    // Python emits `EdgeKind::References` for `Counter`, and `inspect_counter`
-    // has no mutator prefix, so write classification MUST inspect the source file.
-    let state_py = "class Counter:\n    pass\n\ndef inspect_counter(c: Counter):\n    if Counter == 1:\n        return c\n    return None\n";
+    // Anchor defines `class Counter` with field `count` and a read-only `inspect_counter`
+    // in `state.py`. `inspect_counter` has no mutator prefix, so write classification
+    // relies on AST hydration from the store / stacked delta extraction.
+    let state_py = "class Counter:\n    count: int = 0\n\ndef inspect_counter(c: Counter):\n    if c.count == 1:\n        return c\n    return None\n";
     std::fs::write(anchor.join("state.py"), state_py).unwrap();
 
     let git = |dir: &Path, args: &[&str]| {
@@ -2639,7 +2639,7 @@ async fn stacked_worktree_mcp_access_and_writers_handle_clean_writes_and_dirty_i
         let reply = call(
             &anchor_slot,
             tool,
-            json!({"repo_path": anchor_repo, "target": "Counter"}),
+            json!({"repo_path": anchor_repo, "target": "Counter.count"}),
         )
         .await;
         assert_eq!(
@@ -2677,7 +2677,12 @@ async fn stacked_worktree_mcp_access_and_writers_handle_clean_writes_and_dirty_i
     // 1) Stacked worktree before any delta edits: `state.py` is read-only and
     //    `walk_incomplete` is a valid string (no delta.sqlite yet) passing schema validation.
     for tool in ["devmap_access", "devmap_writers"] {
-        let reply = call(&slot, tool, json!({"repo_path": repo, "target": "Counter"})).await;
+        let reply = call(
+            &slot,
+            tool,
+            json!({"repo_path": repo, "target": "Counter.count"}),
+        )
+        .await;
         assert_eq!(
             reply["result"]["isError"],
             json!(false),
@@ -2704,10 +2709,10 @@ async fn stacked_worktree_mcp_access_and_writers_handle_clean_writes_and_dirty_i
     }
 
     // 2) Stacked worktree edits synced into the delta: edit `state.py` to mutate
-    //    `Counter` without a mutator function prefix, then sync it into the delta.
-    //    Base checkout still has the read-only `state.py`, so reading from the base
-    //    root would misclassify this as a read.
-    let edited_state_py = "class Counter:\n    pass\n\ndef inspect_counter(c: Counter):\n    Counter = 2\n    return c\n";
+    //    `Counter.count` without a mutator function prefix, then sync it into the delta.
+    //    Base checkout still has the read-only `state.py`, so hydrating from the base
+    //    store would classify this as a read.
+    let edited_state_py = "class Counter:\n    count: int = 0\n\ndef inspect_counter(c: Counter):\n    c.count = 2\n    return c\n";
     std::fs::write(stacked_wt.join("state.py"), edited_state_py).unwrap();
     {
         let mut s = devmap_query::stacked::StackedStore::open(&stacked_wt).unwrap();
@@ -2715,7 +2720,12 @@ async fn stacked_worktree_mcp_access_and_writers_handle_clean_writes_and_dirty_i
     }
 
     for tool in ["devmap_access", "devmap_writers"] {
-        let reply = call(&slot, tool, json!({"repo_path": repo, "target": "Counter"})).await;
+        let reply = call(
+            &slot,
+            tool,
+            json!({"repo_path": repo, "target": "Counter.count"}),
+        )
+        .await;
         assert_eq!(
             reply["result"]["isError"],
             json!(false),
@@ -2755,7 +2765,12 @@ async fn stacked_worktree_mcp_access_and_writers_handle_clean_writes_and_dirty_i
     .unwrap();
 
     for tool in ["devmap_access", "devmap_writers"] {
-        let reply = call(&slot, tool, json!({"repo_path": repo, "target": "Counter"})).await;
+        let reply = call(
+            &slot,
+            tool,
+            json!({"repo_path": repo, "target": "Counter.count"}),
+        )
+        .await;
         assert_eq!(
             reply["result"]["isError"],
             json!(false),

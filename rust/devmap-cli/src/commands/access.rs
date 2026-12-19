@@ -1,11 +1,8 @@
-use std::path::Path;
-
 use anyhow::bail;
 use devmap_query::access_report::{
-    build_access_report, build_writers_report, AccessReport, WritersReport, DEFAULT_ACCESS_BUDGET,
-    DEFAULT_ACCESS_DEPTH, DEFAULT_ACCESS_LIMIT, MAX_ACCESS_BATCH_TARGETS,
+    AccessReport, WritersReport, DEFAULT_ACCESS_BUDGET, DEFAULT_ACCESS_DEPTH, DEFAULT_ACCESS_LIMIT,
+    MAX_ACCESS_BATCH_TARGETS,
 };
-use devmap_query::Request;
 
 use crate::cli::Cli;
 use crate::output::{open_for_read, ReadStore};
@@ -36,11 +33,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         );
     }
     let store = open_for_read(cli)?;
-    let root = cli.root_hint();
     if args.targets.len() == 1 {
         let report = compute_access(
             &store,
-            &root,
             &args.targets[0],
             args.depth,
             args.budget,
@@ -59,7 +54,6 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     for target in &args.targets {
         reports.push(compute_access(
             &store,
-            &root,
             target,
             args.depth,
             args.budget,
@@ -94,60 +88,22 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
 
 pub(crate) fn compute_access(
     store: &ReadStore,
-    repo_root: &Path,
     target: &str,
     depth: usize,
     budget: u32,
     limit: usize,
 ) -> anyhow::Result<AccessReport> {
-    let engine = store.engine();
-    let req = Request {
-        query: target.to_string(),
-        token_budget: budget,
-        min_confidence: 0.0,
-        max_depth: depth,
-    };
-    let resp = engine.impact(req)?;
-    let scan_root = match store {
-        ReadStore::Plain(_) => repo_root,
-        ReadStore::Stacked(stacked) => stacked.worktree_root(),
-    };
-    Ok(build_access_report(
-        &resp,
-        Some(scan_root),
-        None,
-        target,
-        limit,
-    ))
+    store.engine().access_report(target, depth, budget, limit)
 }
 
 pub(crate) fn compute_writers(
     store: &ReadStore,
-    repo_root: &Path,
     target: &str,
     depth: usize,
     budget: u32,
     limit: usize,
 ) -> anyhow::Result<WritersReport> {
-    let engine = store.engine();
-    let req = Request {
-        query: target.to_string(),
-        token_budget: budget,
-        min_confidence: 0.0,
-        max_depth: depth,
-    };
-    let resp = engine.impact(req)?;
-    let scan_root = match store {
-        ReadStore::Plain(_) => repo_root,
-        ReadStore::Stacked(stacked) => stacked.worktree_root(),
-    };
-    Ok(build_writers_report(
-        &resp,
-        Some(scan_root),
-        None,
-        target,
-        limit,
-    ))
+    store.engine().writers_report(target, depth, budget, limit)
 }
 
 fn emit_access_text(report: &AccessReport) {
@@ -159,10 +115,28 @@ fn emit_access_text(report: &AccessReport) {
         report.writer_count
     );
     for site in &report.writes {
-        outln!("  write  {}  {}", site.file_path, site.symbol);
+        outln!(
+            "  {:<10}  {}  {}",
+            site.access_kind,
+            site.file_path,
+            site.symbol
+        );
     }
     for site in &report.reads {
-        outln!("  read   {}  {}", site.file_path, site.symbol);
+        outln!(
+            "  {:<10}  {}  {}",
+            site.access_kind,
+            site.file_path,
+            site.symbol
+        );
+    }
+    for site in &report.unrecorded {
+        outln!(
+            "  {:<10}  {}  {}",
+            site.access_kind,
+            site.file_path,
+            site.symbol
+        );
     }
     if report.truncated {
         outln!(

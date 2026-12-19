@@ -670,7 +670,7 @@ fn run_git_bounded(root: &Path, args: &[&str], deadline: Instant, max_bytes: u64
 
 fn run_access_stage(
     read_store: &ReadStore,
-    root: &Path,
+    _root: &Path,
     seeds: &[dc_regress::SeedSymbol],
     max_seeds: usize,
     timeout_ms: u64,
@@ -720,7 +720,6 @@ fn run_access_stage(
 
         let report = match compute_access(
             read_store,
-            root,
             sym,
             DEFAULT_ACCESS_DEPTH,
             DEFAULT_ACCESS_BUDGET,

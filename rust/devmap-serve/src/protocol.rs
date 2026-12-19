@@ -3310,45 +3310,17 @@ pub(crate) fn dispatch_with_stacked(
             budget,
             limit,
         } => {
-            let repo_root: Option<std::path::PathBuf> = match stacked {
-                Some(s) => Some(s.worktree_root().to_path_buf()),
-                None => store.latest_repo_root()?.map(std::path::PathBuf::from),
-            };
             if targets.is_empty() {
                 let single = target.unwrap_or_default();
-                let resp = engine.impact(Request {
-                    query: single.clone(),
-                    token_budget: budget,
-                    min_confidence: 0.0,
-                    max_depth: depth,
-                })?;
                 // Stacked lane incompleteness is attached once by `lane_answer` via
                 // `StackedStore::attach_incompleteness`, matching every other lane tool.
-                let report = devmap_query::access_report::build_access_report(
-                    &resp,
-                    repo_root.as_deref(),
-                    None,
-                    &single,
-                    limit,
-                );
+                let report = engine.access_report(&single, depth, budget, limit)?;
                 Ok(report.to_json())
             } else {
                 let mut reports = Vec::with_capacity(targets.len());
                 for sym in &targets {
                     cancel.check()?;
-                    let resp = engine.impact(Request {
-                        query: sym.clone(),
-                        token_budget: budget,
-                        min_confidence: 0.0,
-                        max_depth: depth,
-                    })?;
-                    reports.push(devmap_query::access_report::build_access_report(
-                        &resp,
-                        repo_root.as_deref(),
-                        None,
-                        sym,
-                        limit,
-                    ));
+                    reports.push(engine.access_report(sym, depth, budget, limit)?);
                 }
                 let index_state = reports[0].index_state;
                 let recovery_action = reports
@@ -3376,23 +3348,7 @@ pub(crate) fn dispatch_with_stacked(
             budget,
             limit,
         } => {
-            let resp = engine.impact(Request {
-                query: target.clone(),
-                token_budget: budget,
-                min_confidence: 0.0,
-                max_depth: depth,
-            })?;
-            let repo_root: Option<std::path::PathBuf> = match stacked {
-                Some(s) => Some(s.worktree_root().to_path_buf()),
-                None => store.latest_repo_root()?.map(std::path::PathBuf::from),
-            };
-            let report = devmap_query::access_report::build_writers_report(
-                &resp,
-                repo_root.as_deref(),
-                None,
-                &target,
-                limit,
-            );
+            let report = engine.writers_report(&target, depth, budget, limit)?;
             Ok(report.to_json())
         }
         IpcCommand::Trace {
