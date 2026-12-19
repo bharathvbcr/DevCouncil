@@ -557,7 +557,12 @@ impl Cli {
             }
             // Hook templates retain project-relative paths for the host that
             // will execute them; they are not a query against this checkout.
-            Commands::Claude(_) | Commands::Skills(_) | Commands::Hook(_) => PathBuf::from("."),
+            Commands::Claude(_) | Commands::Hook(_) => PathBuf::from("."),
+            Commands::Skills(commands::skills::Args { action }) => match action {
+                commands::skills::SkillsAction::Install { project_root, .. } => {
+                    project_root.clone()
+                }
+            },
             Commands::Integrate(commands::integrate::Args { project_root, .. }) => {
                 project_root.clone()
             }

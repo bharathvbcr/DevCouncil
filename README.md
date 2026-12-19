@@ -33,17 +33,21 @@ flags).
 
 ### Prebuilt DevMap (fastest, no Rust or Go toolchain required)
 
-macOS and Linux:
+<!-- BEGIN GENERATED: devcouncil-prebuilt-install -->
+> **Release status:** The latest published GitHub Release (`v0.2.3`) omits `devmap-cli-installer.sh` and `devmap-cli-installer.ps1`. Prebuilt installer URLs will be promoted here automatically once `v0.2.5` publishes verified installer assets. Until then, install from source or Cargo:
+
+macOS and Linux (from a clone or Cargo):
 
 ```bash
-curl --proto '=https' --tlsv1.2 -LsSf https://github.com/bharathvbcr/DevCouncil/releases/latest/download/devmap-cli-installer.sh | sh
+cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked devmap-cli
 ```
 
 Windows (PowerShell):
 
 ```powershell
-powershell -ExecutionPolicy Bypass -c "irm https://github.com/bharathvbcr/DevCouncil/releases/latest/download/devmap-cli-installer.ps1 | iex"
+cargo install --git https://github.com/bharathvbcr/DevCouncil.git --locked devmap-cli
 ```
+<!-- END GENERATED: devcouncil-prebuilt-install -->
 
 The installers put one self-contained `devmap` binary in `~/.local/bin` and add it to `PATH`. You can also download the archive for your platform (macOS arm64 and x86_64, Linux x86_64, Windows x64) from [Releases](https://github.com/bharathvbcr/DevCouncil/releases) and check it against its `.sha256`.
 

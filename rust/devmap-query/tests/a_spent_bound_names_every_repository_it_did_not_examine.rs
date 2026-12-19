@@ -134,7 +134,7 @@ fn an_expired_deadline_reports_every_repository_as_not_examined() {
         federate_impact_in(&opened(&registry, expired()), "shared_name", None, 200).unwrap();
     assert_eq!(impact.repos_queried, 0);
     assert_eq!(impact.repos_unexamined, ["alpha", "beta"]);
-    assert!(impact.walk_incomplete);
+    assert!(impact.walk_incomplete.is_some());
     assert!(
         impact.repos_degraded.len() == 2
             && impact

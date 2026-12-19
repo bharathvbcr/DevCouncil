@@ -85,7 +85,7 @@ func AnnotateLexicalFallback(
 	queries []string,
 	opts LexicalFallbackOptions,
 ) []LexicalFallbackHit {
-	if !env.WalkIncomplete || searcher == nil || len(queries) == 0 {
+	if !env.IsWalkIncomplete() || searcher == nil || len(queries) == 0 {
 		return nil
 	}
 	timeout := opts.Timeout

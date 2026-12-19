@@ -287,7 +287,7 @@ fn federate_impact_proves_a_rust_caller_through_its_path_dependency() {
         "{:?}",
         report.walk_incomplete_reasons
     );
-    assert!(report.walk_incomplete);
+    assert!(report.walk_incomplete.is_some());
     assert!(!report.complete, "manifest gap must set complete=false");
     assert!(
         report.all_repos_examined,
