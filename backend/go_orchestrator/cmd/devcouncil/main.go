@@ -46,7 +46,7 @@ func dispatch(args []string) int {
 		return 2
 	}
 	if args[0] == "--json" && len(args) > 1 && isVersionArg(args[1]) {
-		if _, err := console.Println(`{"ok":true,"id":"host","component":"devcouncil","version":"` + Version + `"}`); err != nil {
+		if _, err := console.Println(`{"ok":true,"id":"host","component":"devcouncil","version":"` + Version + `","protocol_version":1}`); err != nil {
 			console.Errorf("version: %v\n", err)
 			return 1
 		}
@@ -109,7 +109,7 @@ var commands = map[string]func(args []string) int{
 func runVersion(args []string) int {
 	for _, arg := range args {
 		if arg == "--json" {
-			console.Println(`{"ok":true,"id":"host","component":"devcouncil","version":"` + Version + `"}`)
+			console.Println(`{"ok":true,"id":"host","component":"devcouncil","version":"` + Version + `","protocol_version":1}`)
 			return 0
 		}
 	}

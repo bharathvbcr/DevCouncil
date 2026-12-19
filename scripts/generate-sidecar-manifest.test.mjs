@@ -98,3 +98,37 @@ test("canonical golden fixture matches 6-line payload bytes, Ed25519 signatures,
   assert.ok(golden.manvi.manifest.assets.every((a) => !a.target.includes("windows") && a.format === "raw"));
 });
 
+test("buildSignedDevmapManifest accepts semver prerelease tags and rejects malformed tags", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "dc-manifest-pre-test-"));
+  try {
+    for (const { assetName } of DEVMAP_TARGETS) {
+      writeFileSync(path.join(dir, assetName), `fixture-${assetName}\n`);
+    }
+    const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+    const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+
+    for (const tag of ["v0.2.5-rc.1", "v0.3.0-beta.2", "v1.0.0-alpha-1.0"]) {
+      const manifest = buildSignedDevmapManifest({
+        tag,
+        artifactsDir: dir,
+        signingKeyRaw: pem,
+      });
+      assert.equal(manifest.version, tag);
+      assert.ok(manifest.assets.every((a) => a.asset_url.includes(`/releases/download/${tag}/`)));
+      const payload = canonicalSidecarManifestPayload(manifest);
+      const sig = Buffer.from(manifest.signature, "base64");
+      assert.equal(crypto.verify(null, payload, publicKey, sig), true);
+    }
+
+    for (const badTag of ["0.2.5", "v0.2", "v0.2.5-", "v0.2.5-.1", "v0.2.5-rc..1", "v0.2.5+build", "latest"]) {
+      assert.throws(
+        () => buildSignedDevmapManifest({ tag: badTag, artifactsDir: dir, signingKeyRaw: pem }),
+        /release tag must be vMAJOR\.MINOR\.PATCH/,
+        `expected ${badTag} to be rejected`,
+      );
+    }
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
