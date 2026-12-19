@@ -195,7 +195,21 @@ use super::*;
 /// a dispatch candidate only for test callers in its own package directory.
 /// Stored Go edges and unresolved classes are stale. (Neither pull request
 /// bumped; their merges take 33.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "33";
+/// 34: two changes merged in integration wave 27, neither of which knew of
+/// the other. Pull request #789: with no `go.mod` supplied, the resolver
+/// infers a synthetic root `GoModule` from shared intra-repository import prefixes (using only
+/// persisted extraction data, never `source_code`), so Go imports of local
+/// packages bind to them identically on cold and warm builds and stored Go
+/// edges and unresolved classes are stale.
+/// Pull request #774: Rust numeric tuple-struct field projections (`self.0`,
+/// `x.1`, against extraction v144), crate-scoped split-file `impl` lookup in `type_elsewhere`
+/// (parent module then same-crate before corpus-wide uniqueness, abstaining on
+/// intra-crate ambiguity), `UnresolvedClass::Builtin` classification for Rust
+/// string and numeric literal receivers, and `unresolved_member` noise
+/// exclusion for derived `Clone::clone`/`clone_from` and external crate types
+/// inherited via `use super::*` or Cargo external roots; stored Rust edges and
+/// unresolved classes are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "34";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -810,6 +824,7 @@ impl Resolver {
                     // declares, derefs to, inherits and is blanket-supplied no
                     // member of this name (set by the typed-receiver rung).
                     let mut rust_member_miss = false;
+                    let mut rust_derived_clone = false;
                     let mut typed_member_absent = false;
                     // A Rust call the receiver's wrapper answers itself
                     // (`Arc::clone`): the module declaring that wrapper.
@@ -1080,7 +1095,17 @@ impl Resolver {
                                     receiver_mod_qualifier,
                                 )
                             {
-                                rust_member_miss = true;
+                                if matches!(call.callee_name.as_str(), "clone" | "clone_from") {
+                                    rust_derived_clone = true;
+                                    resolution = Some(Arc::new(Resolution::Unresolved {
+                                        reason: format!(
+                                            "the receiver is a {class_type}, whose Clone::{} has no explicit indexed impl",
+                                            call.callee_name
+                                        ),
+                                    }));
+                                } else {
+                                    rust_member_miss = true;
+                                }
                             }
                             if let Some((target_f, target_symbol)) = blanket {
                                 resolution = Some(Arc::new(Resolution::UniqueGlobal {
@@ -2882,6 +2907,8 @@ impl Resolver {
                             UnresolvedClass::External {
                                 module: module.to_string(),
                             }
+                        } else if rust_derived_clone {
+                            UnresolvedClass::Builtin
                         } else if typed_member_absent {
                             UnresolvedClass::UnresolvedMember
                         } else if local_binding_miss {

@@ -4588,7 +4588,7 @@ pub fn tool_specs() -> Vec<Value> {
 /// The canonical DevMap MCP wire contract published to
 /// `backend/contracts/devmap.mcp.schema.json`.
 ///
-/// Generated directly from [`TOOLS`], [`describe`], and the 28-field
+/// Generated directly from [`TOOLS`], [`describe`], and the 32-field
 /// [`IpcCommand::Status`] response shape so consumers (such as Waylode) verify
 /// their advertised schemas and status payloads against the owner's live code.
 pub fn mcp_contract_json() -> Value {
@@ -4602,6 +4602,74 @@ pub fn mcp_contract_json() -> Value {
             })
         })
         .collect();
+    let status_required = json!([
+        "generation_id",
+        "pending_count",
+        "node_count",
+        "edge_count",
+        "is_fresh",
+        "schema_relation",
+        "reader_ready",
+        "query_ready",
+        "rebuild_required",
+        "rebuild_reason",
+        "schema_outdated",
+        "schema_version",
+        "expected_schema_version",
+        "host_contract_version",
+        "source_freshness",
+        "source_freshness_verified",
+        "analyzer_freshness",
+        "degraded_reason",
+        "head_sha",
+        "search_index_damaged",
+        "delta",
+        "quarantined_count",
+        "quarantined_paths",
+        "coverage_gaps",
+        "policy_rule_set",
+        "policy_stamp_current",
+        "budget_refused",
+        "edge_resolution_source",
+        "edge_confidence_mismatches",
+        "resolution_rate",
+        "artifacts",
+        "db_path"
+    ]);
+    let status_properties = json!({
+        "generation_id": {"type": ["integer", "null"]},
+        "pending_count": {"type": "integer"},
+        "node_count": {"type": "integer"},
+        "edge_count": {"type": "integer"},
+        "is_fresh": {"type": "boolean"},
+        "schema_relation": {"type": "string"},
+        "reader_ready": {"type": "boolean"},
+        "query_ready": {"type": "boolean"},
+        "rebuild_required": {"type": "boolean"},
+        "rebuild_reason": {"type": ["string", "null"]},
+        "schema_outdated": {"type": "boolean"},
+        "schema_version": {"type": "integer"},
+        "expected_schema_version": {"type": "integer"},
+        "host_contract_version": {"type": "integer"},
+        "source_freshness": {"type": "object"},
+        "source_freshness_verified": {"type": ["boolean", "null"]},
+        "analyzer_freshness": {"type": ["boolean", "null"]},
+        "degraded_reason": {"type": ["string", "null"]},
+        "head_sha": {"type": ["string", "null"]},
+        "search_index_damaged": {"type": "boolean"},
+        "delta": {"type": ["object", "null"]},
+        "quarantined_count": {"type": "integer"},
+        "quarantined_paths": {"type": "array"},
+        "coverage_gaps": {"type": "object"},
+        "policy_rule_set": {"type": ["string", "null"]},
+        "policy_stamp_current": {"type": ["boolean", "null"]},
+        "budget_refused": {"type": ["object", "null"]},
+        "edge_resolution_source": {"type": ["string", "null"]},
+        "edge_confidence_mismatches": {"type": ["integer", "null"]},
+        "resolution_rate": {"type": ["object", "null"]},
+        "artifacts": {"type": "object"},
+        "db_path": {"type": "string"}
+    });
     json!({
         "schema_version": 1,
         "owner": "rust/devmap-serve/src/mcp.rs",
@@ -4609,68 +4677,8 @@ pub fn mcp_contract_json() -> Value {
         "tools": tools,
         "status_output": {
             "type": "object",
-            "required": [
-                "generation_id",
-                "pending_count",
-                "node_count",
-                "edge_count",
-                "is_fresh",
-                "query_ready",
-                "rebuild_required",
-                "rebuild_reason",
-                "schema_outdated",
-                "schema_version",
-                "expected_schema_version",
-                "host_contract_version",
-                "source_freshness",
-                "source_freshness_verified",
-                "analyzer_freshness",
-                "degraded_reason",
-                "head_sha",
-                "search_index_damaged",
-                "delta",
-                "quarantined_count",
-                "quarantined_paths",
-                "coverage_gaps",
-                "policy_rule_set",
-                "policy_stamp_current",
-                "budget_refused",
-                "edge_resolution_source",
-                "edge_confidence_mismatches",
-                "resolution_rate",
-                "artifacts"
-            ],
-            "properties": {
-                "generation_id": {"type": ["integer", "null"]},
-                "pending_count": {"type": "integer"},
-                "node_count": {"type": "integer"},
-                "edge_count": {"type": "integer"},
-                "is_fresh": {"type": "boolean"},
-                "query_ready": {"type": "boolean"},
-                "rebuild_required": {"type": "boolean"},
-                "rebuild_reason": {"type": ["string", "null"]},
-                "schema_outdated": {"type": "boolean"},
-                "schema_version": {"type": "integer"},
-                "expected_schema_version": {"type": "integer"},
-                "host_contract_version": {"type": "integer"},
-                "source_freshness": {"type": "object"},
-                "source_freshness_verified": {"type": ["boolean", "null"]},
-                "analyzer_freshness": {"type": ["boolean", "null"]},
-                "degraded_reason": {"type": ["string", "null"]},
-                "head_sha": {"type": ["string", "null"]},
-                "search_index_damaged": {"type": "boolean"},
-                "delta": {"type": ["object", "null"]},
-                "quarantined_count": {"type": "integer"},
-                "quarantined_paths": {"type": "array"},
-                "coverage_gaps": {"type": "object"},
-                "policy_rule_set": {"type": ["string", "null"]},
-                "policy_stamp_current": {"type": ["boolean", "null"]},
-                "budget_refused": {"type": ["object", "null"]},
-                "edge_resolution_source": {"type": ["string", "null"]},
-                "edge_confidence_mismatches": {"type": ["integer", "null"]},
-                "resolution_rate": {"type": ["object", "null"]},
-                "artifacts": {"type": "object"}
-            }
+            "required": status_required,
+            "properties": status_properties
         }
     })
 }
@@ -9713,7 +9721,7 @@ mod cache_open_stat_and_poison_tests {
             contract_path.display()
         );
 
-        // Verify the 28-field status_output contract matches live IpcCommand::Status output.
+        // Verify the 32-field status_output contract matches live IpcCommand::Status output.
         let scratch_dir = scratch("mcp-contract-status");
         let root = scratch_dir.0.canonicalize().unwrap();
         let db = build_generations(&root, 1);
@@ -9752,7 +9760,7 @@ mod cache_open_stat_and_poison_tests {
             live_keys, contract_keys,
             "IpcCommand::Status keys must match devmap.mcp.schema.json status_output.required 1-to-1"
         );
-        assert_eq!(contract_keys.len(), 29);
+        assert_eq!(contract_keys.len(), 32);
     }
 
     #[test]
