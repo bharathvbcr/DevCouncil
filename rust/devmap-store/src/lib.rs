@@ -51,11 +51,13 @@ pub use db::{
     PendingWatermark, PrecomputedIntelMeta, QuerySourceFreshness, ReaderMemory, ResolverStamp,
     SearchNarrowing, SearchPage, SourceTreeDelta, Store, StoreStatus, StoredEdge, StoredFile,
     StoredGraphNode, StoredGraphRoute, StoredLiteral, StoredRouteSite, StoredRouteSiteScan,
-    StoredSymbol, StoredSymbolDefinition, UnresolvedSiteRow, UnresolvedSitesByName,
-    UnsupportedSchema, VacuumAction, VacuumOutcome, WalCheckpointMode, WalCheckpointResult,
-    WriteBreakdown, WriterLock, WriterLockWait, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON,
-    UNAVAILABLE_HEAD,
+    StoredSnapshotFile, StoredSnapshotSymbol, StoredSymbol, StoredSymbolDefinition,
+    UnresolvedSiteRow, UnresolvedSitesByName, UnsupportedSchema, VacuumAction, VacuumOutcome,
+    WalCheckpointMode, WalCheckpointResult, WriteBreakdown, WriterLock, WriterLockWait,
+    MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON, UNAVAILABLE_HEAD,
 };
+#[cfg(any(test, feature = "test-hooks"))]
+pub use db::{count_query_reads, QueryReadCounts};
 pub use devmap_analyze::ResolutionRate;
 pub use edge_index::{
     edge_kind_from_stored, edge_resolution, resolution_kind_from_stored, resolution_kind_label,

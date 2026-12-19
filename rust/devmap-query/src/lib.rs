@@ -186,7 +186,9 @@ pub use merge_queue::{
     DEFAULT_MERGE_QUEUE_MAX_TARGETS, MAX_MERGE_QUEUE_TARGETS,
 };
 pub use model::*;
-pub use snapshots::{semantic_snapshot_for_file, semantic_snapshots, SemanticSnapshot};
+pub use snapshots::{
+    semantic_snapshot_for_file, semantic_snapshots, semantic_snapshots_from_store, SemanticSnapshot,
+};
 pub use stacked::{
     base_generation_dir, bases_root_dir, gc_unused_bases, gc_unused_bases_waiting,
     legacy_base_store_anchor_root, provision_stacked_worktree, publish_base_snapshot,
