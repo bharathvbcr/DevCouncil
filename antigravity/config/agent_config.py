@@ -204,7 +204,7 @@ SERVER_KEY_ALIASES = {"gitpulse": "waylode"}
 def create_unified_antigravity_config(
     workspace_root: Optional[str] = None,
     devmap_daemon_port: int = 9095,
-    use_http_for_devmap: bool = True,
+    use_http_for_devmap: bool = False,
     model: str = "gemini-3.8-flash",
 ) -> LocalAgentConfig:
     """
@@ -273,7 +273,6 @@ def create_unified_antigravity_config(
 
     skills_paths = [
         os.path.join(ws, ".agents", "skills"),
-        os.path.expanduser("~/.gemini/antigravity/skills"),
     ]
 
     return LocalAgentConfig(
