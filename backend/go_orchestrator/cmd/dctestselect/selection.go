@@ -26,25 +26,34 @@ type unitSel struct {
 	skipped  bool
 }
 
+type multiProjectKey struct {
+	lang    string
+	workDir string
+}
+
 // selection maps changed and reached paths onto the commands the job's full
 // suite also runs. A path inside the mapping is placed; a path it cannot place
 // is refused with a reason, and the caller runs everything.
 type selection struct {
-	in         Inputs
-	excluded   map[string]bool
-	rust       map[string]*unitSel
-	gos        map[string]*unitSel
-	multiTests map[string]bool
-	dropped    []Dropped
+	in                   Inputs
+	excluded             map[string]bool
+	rust                 map[string]*unitSel
+	gos                  map[string]*unitSel
+	multiTests           map[string]bool
+	multiTestProjects    map[multiProjectKey]bool
+	multiSourceByProject map[multiProjectKey]string
+	dropped              []Dropped
 }
 
 func newSelection(in Inputs) *selection {
 	s := &selection{
-		in:         in,
-		excluded:   map[string]bool{},
-		rust:       map[string]*unitSel{},
-		gos:        map[string]*unitSel{},
-		multiTests: map[string]bool{},
+		in:                   in,
+		excluded:             map[string]bool{},
+		rust:                 map[string]*unitSel{},
+		gos:                  map[string]*unitSel{},
+		multiTests:           map[string]bool{},
+		multiTestProjects:    map[multiProjectKey]bool{},
+		multiSourceByProject: map[multiProjectKey]string{},
 	}
 	for _, ex := range in.Excludes {
 		s.excluded[ex] = true
@@ -147,7 +156,7 @@ func (s *selection) widenGoImporters(ws *GoWorkspace) {
 // Every other path (examples/, benches/, fixtures outside tests/, a crate of
 // another cargo workspace, a Go file outside every package of the module) is
 // not placed. commands widens each unit to the units that depend on it.
-func (s *selection) place(p string) (reason string, ok bool) {
+func (s *selection) place(p string, isChanged bool) (reason string, ok bool) {
 	switch {
 	case strings.HasSuffix(p, ".go"):
 		pkg, found := s.goOwner(p)
@@ -182,7 +191,9 @@ func (s *selection) place(p string) (reason string, ok bool) {
 	case testplan.DetectLanguage(p) == testplan.LangTypeScript,
 		testplan.DetectLanguage(p) == testplan.LangPython,
 		testplan.DetectLanguage(p) == testplan.LangSwift:
-		if _, reason, ok := testplan.ValidateProjectForSource(s.in.RepoRoot, p); !ok {
+		lang := testplan.DetectLanguage(p)
+		workDir, reason, ok := testplan.ValidateProjectForSource(s.in.RepoRoot, p)
+		if !ok {
 			return reason, false
 		}
 		if testplan.IsTestPath(p) {
@@ -191,10 +202,47 @@ func (s *selection) place(p string) (reason string, ok bool) {
 				return p + " has no supported test target or runner", false
 			}
 			s.multiTests[p] = true
+			for _, g := range tp.Groups {
+				s.multiTestProjects[multiProjectKey{lang: g.Kind, workDir: g.WorkDir}] = true
+			}
+			return "", true
+		}
+		if !isChanged {
+			return p + " is not a runnable " + lang + " test path", false
+		}
+		key := multiProjectKey{lang: lang, workDir: workDir}
+		if _, exists := s.multiSourceByProject[key]; !exists {
+			s.multiSourceByProject[key] = p
 		}
 		return "", true
 	}
 	return p + " is neither a Rust nor a Go file (nor a supported TypeScript, Python, or Swift file)", false
+}
+
+// unreachedMultiSource returns the first changed non-test TypeScript, Python,
+// or Swift source file whose (language, project workDir) had no test placed by
+// blast, so the caller can fail closed to everything rather than silently
+// running nothing (or letting another project's tests mask an unreached script).
+func (s *selection) unreachedMultiSource() (string, bool) {
+	if len(s.multiSourceByProject) == 0 {
+		return "", false
+	}
+	keys := make([]multiProjectKey, 0, len(s.multiSourceByProject))
+	for k := range s.multiSourceByProject {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].lang != keys[j].lang {
+			return keys[i].lang < keys[j].lang
+		}
+		return keys[i].workDir < keys[j].workDir
+	})
+	for _, k := range keys {
+		if !s.multiTestProjects[k] {
+			return s.multiSourceByProject[k], true
+		}
+	}
+	return "", false
 }
 
 func sortedKeys[V any](m map[string]V) []string {

@@ -364,7 +364,7 @@ func ValidateProjectForSource(root, rel string) (workDir string, reason string, 
 		}
 		return pkgDir, "", true
 	case LangPython:
-		projDir, errReason := resolvePythonManifest(root, p)
+		projDir, errReason := resolvePythonManifest(root, p, false)
 		if errReason != "" {
 			return "", errReason, false
 		}
@@ -651,7 +651,7 @@ func scriptMentionsNodeTest(script string) bool {
 // --- Python manifest resolution ---
 
 func findPythonTestProject(root, rel string) (projDir, target string, ok bool) {
-	projDir, errReason := resolvePythonManifest(root, rel)
+	projDir, errReason := resolvePythonManifest(root, rel, true)
 	if errReason != "" {
 		return "", "", false
 	}
@@ -667,7 +667,7 @@ func findPythonTestProject(root, rel string) (projDir, target string, ok bool) {
 	return projDir, relTarget, true
 }
 
-func resolvePythonManifest(root, rel string) (projDir, errReason string) {
+func resolvePythonManifest(root, rel string, allowRootFallback bool) (projDir, errReason string) {
 	info, statErr := os.Stat(root)
 	if statErr != nil || !info.IsDir() {
 		return "", rel + ": repository root is unavailable"
@@ -690,7 +690,10 @@ func resolvePythonManifest(root, rel string) (projDir, errReason string) {
 		}
 		cur = next
 	}
-	return ".", ""
+	if allowRootFallback {
+		return ".", ""
+	}
+	return "", rel + " has no enclosing pyproject.toml, pytest.ini, or setup.cfg"
 }
 
 // --- Swift manifest resolution ---
