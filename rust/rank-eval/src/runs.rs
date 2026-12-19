@@ -238,11 +238,11 @@ pub fn devmap_ask_rank(
     cmd.args(["--no-daemon", "--no-freshness-walk", "--json", "--db"])
         .arg(db)
         .arg("ask")
-        .arg(query)
         .args(["--budget", &budget.to_string()]);
     if evidence {
         cmd.arg("--evidence");
     }
+    cmd.arg("--").arg(query);
     let out = cmd
         .output()
         .map_err(|e| format!("{}: {e}", bin.display()))?;
@@ -280,7 +280,6 @@ pub fn devmap_context_pack_rank(
         .args(["--no-daemon", "--no-freshness-walk", "--json", "--db"])
         .arg(db)
         .arg("context-pack")
-        .arg(query)
         .args([
             "--budget",
             &budget.to_string(),
@@ -292,7 +291,9 @@ pub fn devmap_context_pack_rank(
             &focal_count.to_string(),
             "--min-confidence",
             &format!("{min_confidence}"),
+            "--",
         ])
+        .arg(query)
         .output()
         .map_err(|e| format!("{}: {e}", bin.display()))?;
     telemetry

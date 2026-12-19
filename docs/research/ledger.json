@@ -40,7 +40,8 @@
       "status": "iterate",
       "hypothesis_summary": "Two-channel seeding (FTS5 symbols plus BM25 over file bodies, fused by reciprocal rank) followed by a token-budgeted call-graph ego pack retrieves the files a natural-language question is about more often than devmap ask.",
       "owning_loop": "devmap-query",
-      "study_path": "docs/research/context-pack.md"
+      "study_path": "docs/research/context-pack.md",
+      "migration_notes": "Refuted on 2026-12-18 release eval after replacing .body_fts.sqlite with ask_body_fts: DevCouncil HEAD (3,295 files) release p95 is 732.8 ms (>250 ms gate), DevCouncil paired MRR 95% CIs vs v45 devmap-ask include zero on both W-stranger-nodocs (+0.034 [-0.095, +0.159]) and W-stranger-all (+0.011 [-0.115, +0.130]), and v45 devmap-ask --evidence outperforms context-pack on 11/14 slices across DevCouncil, goreleaser, starship, hono, and pdm. Recommended decision: drop; keep status=iterate only until a follow-up cleanup PR removes DEVMAP_EXP_CONTEXT_PACK and sets status=drop in the same change."
     },
     {
       "study_id": "change-risk-scoring",

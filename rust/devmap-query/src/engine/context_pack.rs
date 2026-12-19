@@ -9,11 +9,9 @@
 //! Gated behind `DEVMAP_EXP_CONTEXT_PACK=1` while under benchmark evaluation.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::{Path, PathBuf};
-use std::time::UNIX_EPOCH;
+use std::path::Path;
 
 use devmap_store::{CsrGraphReader, GenerationEdges, StoredSymbol};
-use rusqlite::{params, Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
 
 use crate::ask::{question_terms, ASK_DEFAULT_MIN_CONFIDENCE};
@@ -63,28 +61,8 @@ const BODY_FTS_PREFILTER_LIMIT: usize = 24;
 const CONTEXT_PACK_FTS_LIMIT: usize = 64;
 
 /// Repositories with at most this many indexed files can be scanned directly
-/// when no body FTS5 sidecar exists yet (e.g., small repos and unit fixtures).
+/// when `ask_body_fts` is unavailable or unpopulated (e.g., pre-v45 stores).
 const SMALL_CORPUS_DIRECT_SCAN_LIMIT: usize = 128;
-
-/// Schema version recorded in `<store>.body_fts.sqlite`.
-const BODY_FTS_SCHEMA_VERSION: &str = "1";
-
-/// Path to the `<store>.body_fts.sqlite` lexical body pre-filter sidecar
-/// accompanying `store`.
-pub fn body_fts_path_for_store(store: impl AsRef<Path>) -> PathBuf {
-    let mut name = store.as_ref().as_os_str().to_owned();
-    name.push(".body_fts.sqlite");
-    PathBuf::from(name)
-}
-
-/// Summary statistics from building or incrementally refreshing `<store>.body_fts.sqlite`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BodyFtsBuildStats {
-    pub indexed_files: usize,
-    pub updated_files: usize,
-    pub skipped_unchanged: usize,
-    pub removed_files: usize,
-}
 
 /// Reciprocal Rank Fusion constant (standard k = 60).
 const RRF_K: f64 = 60.0;
@@ -227,8 +205,8 @@ pub fn stem_token(tok: &str) -> String {
     t
 }
 
-/// Extract query terms and their stems for lexical + body matching.
-fn query_term_stems(query: &str) -> Vec<String> {
+/// Extract deduplicated `(raw_lower, stem)` pairs for `ask_body_fts` and BM25 matching.
+fn query_term_pairs(query: &str) -> Vec<(String, String)> {
     let raw = question_terms(query);
     let mut seen = BTreeSet::new();
     let mut out = Vec::new();
@@ -239,10 +217,19 @@ fn query_term_stems(query: &str) -> Vec<String> {
         }
         let stemmed = stem_token(&lower);
         if seen.insert(stemmed.clone()) {
-            out.push(stemmed);
+            out.push((lower, stemmed));
         }
     }
     out
+}
+
+/// Extract query terms and their stems for lexical + body matching.
+#[cfg(all(test, feature = "parse"))]
+fn query_term_stems(query: &str) -> Vec<String> {
+    query_term_pairs(query)
+        .into_iter()
+        .map(|(_, stem)| stem)
+        .collect()
 }
 
 /// Estimate tokens for a text payload using DevMap's canonical `BYTES_PER_TOKEN`.
@@ -490,228 +477,7 @@ fn path_role_multiplier(path: &str) -> f64 {
     1.0
 }
 
-/// Tokenize `text` into space-separated, lowercase, stemmed ASCII identifiers
-/// using the exact same splitting/stemming rules as [`count_query_stems_fast`].
-fn tokenize_stemmed_for_fts(text: &str) -> (String, usize) {
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut total_tokens = 0usize;
-    let mut buf = [0u8; 64];
-    let mut out = String::with_capacity(text.len().min(65_536));
-
-    while i < len {
-        while i < len && !bytes[i].is_ascii_alphanumeric() {
-            i += 1;
-        }
-        let start = i;
-        while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-            i += 1;
-        }
-        if start == i {
-            break;
-        }
-
-        let mut s = start;
-        while s < i {
-            while s < i && bytes[s] == b'_' {
-                s += 1;
-            }
-            if s >= i {
-                break;
-            }
-            let sub_start = s;
-            s += 1;
-            while s < i && bytes[s] != b'_' {
-                let prev_lower = bytes[s - 1].is_ascii_lowercase();
-                let cur_upper = bytes[s].is_ascii_uppercase();
-                if prev_lower && cur_upper {
-                    break;
-                }
-                s += 1;
-            }
-            let sub_len = s - sub_start;
-            if sub_len < 2 {
-                continue;
-            }
-            total_tokens += 1;
-            let copy_len = sub_len.min(buf.len());
-            for (dst, &src) in buf[..copy_len]
-                .iter_mut()
-                .zip(&bytes[sub_start..sub_start + copy_len])
-            {
-                *dst = src.to_ascii_lowercase();
-            }
-            let mut stem_len = copy_len;
-            if stem_len >= 5 {
-                if &buf[stem_len - 3..stem_len] == b"ies" {
-                    buf[stem_len - 3] = b'y';
-                    stem_len -= 2;
-                } else if stem_len >= 6 && &buf[stem_len - 3..stem_len] == b"ing" {
-                    stem_len -= 3;
-                } else if &buf[stem_len - 2..stem_len] == b"ed"
-                    || &buf[stem_len - 2..stem_len] == b"es"
-                {
-                    stem_len -= 2;
-                } else if buf[stem_len - 1] == b's' {
-                    stem_len -= 1;
-                }
-            }
-            if let Ok(tok) = std::str::from_utf8(&buf[..stem_len]) {
-                if !out.is_empty() {
-                    out.push(' ');
-                }
-                out.push_str(tok);
-            }
-        }
-    }
-    (out, total_tokens)
-}
-
-fn file_stat_fingerprint(source_root: Option<&Path>, rel_path: &str) -> Option<(i64, i64)> {
-    let full = match source_root {
-        Some(root) => root.join(rel_path),
-        None => PathBuf::from(rel_path),
-    };
-    let meta = std::fs::metadata(full).ok()?;
-    let len = i64::try_from(meta.len()).unwrap_or(i64::MAX);
-    let mtime_ns = meta
-        .modified()
-        .ok()
-        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-        .and_then(|d| i64::try_from(d.as_nanos()).ok())
-        .unwrap_or(0);
-    Some((len, mtime_ns))
-}
-
-/// Query `<store>.body_fts.sqlite` read-only for the top candidate files matching `term_stems`.
-/// Returns `(matching_paths, total_indexed_files)` when the sidecar is present and valid.
-///
-/// Uses per-term FTS5 doclist lookups (`SELECT rowid FROM body_fts WHERE body_fts MATCH ?1`)
-/// scored by IDF in memory rather than `ORDER BY bm25(body_fts)`, which avoids touching
-/// FTS5 `docsize`/content pages across thousands of OR-matched files (100x faster on large
-/// repos while preserving exact BM25 re-ranking in `rank_files_by_body_bm25`).
-fn query_body_fts_candidates(
-    fts_path: &Path,
-    term_stems: &[String],
-    allowed_set: Option<&HashSet<&str>>,
-    limit: usize,
-) -> Option<(Vec<String>, usize)> {
-    if !fts_path.is_file() || limit == 0 || term_stems.is_empty() {
-        return None;
-    }
-    let conn = Connection::open_with_flags(
-        fts_path,
-        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-    )
-    .ok()?;
-    let schema_ver: String = conn
-        .query_row(
-            "SELECT value FROM meta WHERE key = 'schema_version'",
-            [],
-            |row| row.get(0),
-        )
-        .ok()?;
-    if schema_ver != BODY_FTS_SCHEMA_VERSION {
-        return None;
-    }
-    let total_indexed: usize = conn
-        .query_row("SELECT COUNT(*) FROM indexed_files", [], |row| {
-            row.get::<_, i64>(0)
-        })
-        .ok()
-        .and_then(|n| usize::try_from(n).ok())
-        .unwrap_or(0);
-    if total_indexed == 0 {
-        return Some((Vec::new(), 0));
-    }
-
-    let n = total_indexed as f64;
-    let mut scores: HashMap<i64, f64> = HashMap::new();
-    let mut stmt = conn
-        .prepare("SELECT rowid FROM body_fts WHERE body_fts MATCH ?1")
-        .ok()?;
-    let mut path_stmt = conn
-        .prepare("SELECT rowid FROM body_fts WHERE body_fts MATCH ?1")
-        .ok()?;
-
-    let mut valid_terms = 0usize;
-    for stem in term_stems {
-        let clean: String = stem.chars().filter(|c| c.is_ascii_alphanumeric()).collect();
-        if clean.len() < 2 {
-            continue;
-        }
-        valid_terms += 1;
-
-        let doc_ids: Vec<i64> = stmt
-            .query_map(params![&clean], |row| row.get::<_, i64>(0))
-            .ok()?
-            .filter_map(Result::ok)
-            .collect();
-        if doc_ids.is_empty() {
-            continue;
-        }
-        let df = doc_ids.len() as f64;
-        let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.05);
-        for rid in doc_ids {
-            *scores.entry(rid).or_insert(0.0) += idf;
-        }
-
-        // Boost files whose path tokens directly match the stem.
-        let path_query = format!("path_tokens : {clean}");
-        if let Ok(rows) = path_stmt.query_map(params![path_query], |row| row.get::<_, i64>(0)) {
-            for rid in rows.filter_map(Result::ok) {
-                *scores.entry(rid).or_insert(0.0) += idf * 1.5;
-            }
-        }
-    }
-
-    if valid_terms == 0 {
-        return None;
-    }
-    if scores.is_empty() {
-        return Some((Vec::new(), total_indexed));
-    }
-
-    // Sort by IDF score DESC, file_id ASC for deterministic tie-breaking.
-    let mut ranked: Vec<(i64, f64)> = scores.into_iter().collect();
-    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-    // Resolve paths in batches only for top candidates.
-    let fetch_cap = if allowed_set.is_some() {
-        limit.saturating_mul(4).max(limit)
-    } else {
-        limit
-    };
-    let top_ids: Vec<i64> = ranked.iter().take(fetch_cap).map(|(id, _)| *id).collect();
-    let score_by_id: HashMap<i64, f64> = ranked.into_iter().take(fetch_cap).collect();
-
-    let placeholders = std::iter::repeat_n("?", top_ids.len())
-        .collect::<Vec<_>>()
-        .join(",");
-    let sql = format!("SELECT file_id, path FROM indexed_files WHERE file_id IN ({placeholders})");
-    let mut resolve_stmt = conn.prepare(&sql).ok()?;
-    let params_ref: Vec<&dyn rusqlite::ToSql> = top_ids
-        .iter()
-        .map(|id| id as &dyn rusqlite::ToSql)
-        .collect();
-    let mut resolved: Vec<(f64, String)> = resolve_stmt
-        .query_map(params_ref.as_slice(), |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })
-        .ok()?
-        .filter_map(Result::ok)
-        .filter(|(_, path)| allowed_set.is_none_or(|set| set.contains(path.as_str())))
-        .map(|(id, path)| (score_by_id.get(&id).copied().unwrap_or(0.0), path))
-        .collect();
-
-    // Deterministic final tie-break by (score DESC, path ASC).
-    resolved.sort_by(|a, b| b.0.total_cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-    let out: Vec<String> = resolved.into_iter().take(limit).map(|(_, p)| p).collect();
-    Some((out, total_indexed))
-}
-
-/// Zero-disk-I/O fallback pre-filter for large repositories lacking a body FTS5 sidecar:
+/// Zero-disk-I/O fallback pre-filter for large repositories lacking `ask_body_fts`:
 /// combines files surfaced by Channel A (`ask_fts`) with in-memory path-stem matches.
 fn prefilter_candidates_in_memory(
     candidate_files: &[String],
@@ -1055,146 +821,6 @@ fn expand_ego_graph(
 }
 
 impl StoreQueryEngine<'_> {
-    /// Build or incrementally refresh the `<store>.body_fts.sqlite` SQLite FTS5
-    /// lexical body pre-filter sidecar for this store's latest generation.
-    pub fn build_body_fts_index(&self) -> anyhow::Result<BodyFtsBuildStats> {
-        let Some(db_path) = self.store.path() else {
-            anyhow::bail!("cannot build body FTS sidecar for an in-memory DevMap store");
-        };
-        let Some((_, base_root, indexed_files)) = self.store.latest_generation_files()? else {
-            anyhow::bail!("no persisted generation is available in DevMap store");
-        };
-        let source_root = self.latest_repo_root()?.or(base_root);
-        let source_root_path = source_root.as_deref().map(Path::new);
-        let fts_path = body_fts_path_for_store(db_path);
-
-        let mut conn = Connection::open(&fts_path)?;
-        conn.execute_batch(
-            "PRAGMA journal_mode = WAL;
-             PRAGMA synchronous = NORMAL;
-             CREATE TABLE IF NOT EXISTS meta (
-                 key TEXT PRIMARY KEY,
-                 value TEXT NOT NULL
-             );
-             CREATE TABLE IF NOT EXISTS indexed_files (
-                 file_id INTEGER PRIMARY KEY AUTOINCREMENT,
-                 path TEXT NOT NULL UNIQUE,
-                 file_len INTEGER NOT NULL,
-                 mtime_ns INTEGER NOT NULL,
-                 token_count INTEGER NOT NULL
-             );
-             CREATE VIRTUAL TABLE IF NOT EXISTS body_fts USING fts5(
-                 path_tokens,
-                 body_tokens,
-                 tokenize='unicode61',
-                 detail=column
-             );",
-        )?;
-
-        let mut existing: HashMap<String, (i64, i64, i64)> = HashMap::new();
-        {
-            let mut stmt =
-                conn.prepare("SELECT file_id, path, file_len, mtime_ns FROM indexed_files")?;
-            let rows = stmt.query_map([], |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, i64>(3)?,
-                ))
-            })?;
-            for row in rows {
-                let (file_id, path, file_len, mtime_ns) = row?;
-                existing.insert(path, (file_id, file_len, mtime_ns));
-            }
-        }
-
-        let mut current_paths: Vec<String> = indexed_files.into_iter().map(|(p, _)| p).collect();
-        current_paths.sort();
-        current_paths.dedup();
-        let current_set: HashSet<&str> = current_paths.iter().map(String::as_str).collect();
-
-        let mut stats = BodyFtsBuildStats::default();
-        let tx = conn.transaction()?;
-
-        // Remove files no longer in the latest generation.
-        for (old_path, (file_id, _, _)) in &existing {
-            if !current_set.contains(old_path.as_str()) {
-                tx.execute("DELETE FROM body_fts WHERE rowid = ?1", params![file_id])?;
-                tx.execute(
-                    "DELETE FROM indexed_files WHERE file_id = ?1",
-                    params![file_id],
-                )?;
-                stats.removed_files += 1;
-            }
-        }
-
-        for path in &current_paths {
-            self.cancel.check()?;
-            let Some((file_len, mtime_ns)) = file_stat_fingerprint(source_root_path, path) else {
-                if let Some(&(file_id, _, _)) = existing.get(path) {
-                    tx.execute("DELETE FROM body_fts WHERE rowid = ?1", params![file_id])?;
-                    tx.execute(
-                        "DELETE FROM indexed_files WHERE file_id = ?1",
-                        params![file_id],
-                    )?;
-                    stats.removed_files += 1;
-                }
-                continue;
-            };
-            if let Some(&(_, prev_len, prev_mtime)) = existing.get(path) {
-                if prev_len == file_len && prev_mtime == mtime_ns {
-                    stats.skipped_unchanged += 1;
-                    stats.indexed_files += 1;
-                    continue;
-                }
-            }
-
-            let Ok(body) = devmap_extract::safe_fs::read_repo_source(
-                source_root_path,
-                path,
-                BODY_SCAN_MAX_BYTES,
-            ) else {
-                continue;
-            };
-            let (path_tokens, _) = tokenize_stemmed_for_fts(path);
-            let (body_tokens, token_count) = tokenize_stemmed_for_fts(&body);
-            let tok_count_i64 = i64::try_from(token_count).unwrap_or(i64::MAX);
-
-            if let Some(&(file_id, _, _)) = existing.get(path) {
-                tx.execute(
-                    "UPDATE indexed_files SET file_len = ?1, mtime_ns = ?2, token_count = ?3 WHERE file_id = ?4",
-                    params![file_len, mtime_ns, tok_count_i64, file_id],
-                )?;
-                tx.execute("DELETE FROM body_fts WHERE rowid = ?1", params![file_id])?;
-                tx.execute(
-                    "INSERT INTO body_fts(rowid, path_tokens, body_tokens) VALUES (?1, ?2, ?3)",
-                    params![file_id, path_tokens, body_tokens],
-                )?;
-            } else {
-                tx.execute(
-                    "INSERT INTO indexed_files(path, file_len, mtime_ns, token_count) VALUES (?1, ?2, ?3, ?4)",
-                    params![path, file_len, mtime_ns, tok_count_i64],
-                )?;
-                let file_id = tx.last_insert_rowid();
-                tx.execute(
-                    "INSERT INTO body_fts(rowid, path_tokens, body_tokens) VALUES (?1, ?2, ?3)",
-                    params![file_id, path_tokens, body_tokens],
-                )?;
-            }
-            stats.updated_files += 1;
-            stats.indexed_files += 1;
-        }
-
-        tx.execute(
-            "INSERT INTO meta(key, value) VALUES ('schema_version', ?1)
-             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-            params![BODY_FTS_SCHEMA_VERSION],
-        )?;
-        tx.commit()?;
-        Ok(stats)
-    }
-
     /// Build a bounded, deterministic graph-guided context pack for `query`.
     pub fn context_pack(
         &self,
@@ -1250,29 +876,17 @@ impl StoreQueryEngine<'_> {
             let source_root = self.latest_repo_root()?;
             let source_root_path = source_root.as_deref().map(Path::new);
 
-            let term_stems = query_term_stems(query);
+            let term_pairs = query_term_pairs(query);
+            let term_stems: Vec<String> = term_pairs.iter().map(|(_, s)| s.clone()).collect();
 
-            // Fast path: when unscoped and `<store>.body_fts.sqlite` exists, avoid
-            // scanning all `latest_generation_files` rows (up to 40+ ms on large repos).
+            // Fast path: when unscoped and `ask_body_fts` is populated in `devmap.sqlite`,
+            // pre-filter candidate files directly without scanning all `latest_generation_files`.
             let unscoped_fts_fast = if scope.is_none() && !query.trim().is_empty() {
-                self.store
-                    .path()
-                    .map(body_fts_path_for_store)
-                    .and_then(|p| {
-                        query_body_fts_candidates(&p, &term_stems, None, BODY_FTS_PREFILTER_LIMIT)
-                    })
-                    .or_else(|| {
-                        self.stacked
-                            .map(|s| body_fts_path_for_store(s.lease().base_sqlite_path()))
-                            .and_then(|p| {
-                                query_body_fts_candidates(
-                                    &p,
-                                    &term_stems,
-                                    None,
-                                    BODY_FTS_PREFILTER_LIMIT,
-                                )
-                            })
-                    })
+                self.store.ask_body_fts_file_candidates(
+                    &term_pairs,
+                    None,
+                    BODY_FTS_PREFILTER_LIMIT,
+                )?
             } else {
                 None
             };
@@ -1402,43 +1016,23 @@ impl StoreQueryEngine<'_> {
                 }
             }
 
-            // Channel B: indexed lexical pre-filter + deterministic BM25 over
-            // candidate file bodies & paths. Avoids scanning the full working tree
-            // (20.8 to 67.8 MiB) on every launch.
+            // Channel B: `ask_body_fts` + path-token pre-filter inside `devmap.sqlite`
+            // followed by exact deterministic BM25 over the top 24 candidate file bodies.
             self.cancel.check()?;
-            let allowed_set: HashSet<&str> = candidate_files.iter().map(String::as_str).collect();
-            let fts_sidecar_candidates: Option<Vec<String>> =
+            let body_fts_candidates: Option<Vec<String>> =
                 if let Some((hits, _)) = unscoped_fts_fast {
                     Some(hits)
                 } else {
                     self.store
-                        .path()
-                        .map(body_fts_path_for_store)
-                        .and_then(|p| {
-                            query_body_fts_candidates(
-                                &p,
-                                &term_stems,
-                                Some(&allowed_set),
-                                BODY_FTS_PREFILTER_LIMIT,
-                            )
-                            .map(|(h, _)| h)
-                        })
-                        .or_else(|| {
-                            self.stacked
-                                .map(|s| body_fts_path_for_store(s.lease().base_sqlite_path()))
-                                .and_then(|p| {
-                                    query_body_fts_candidates(
-                                        &p,
-                                        &term_stems,
-                                        Some(&allowed_set),
-                                        BODY_FTS_PREFILTER_LIMIT,
-                                    )
-                                    .map(|(h, _)| h)
-                                })
-                        })
+                        .ask_body_fts_file_candidates(
+                            &term_pairs,
+                            allowed_paths,
+                            BODY_FTS_PREFILTER_LIMIT,
+                        )?
+                        .map(|(hits, _)| hits)
                 };
 
-            let prefiltered_files: Vec<String> = if let Some(mut hits) = fts_sidecar_candidates {
+            let prefiltered_files: Vec<String> = if let Some(mut hits) = body_fts_candidates {
                 // Include any live modified files from a stacked worktree overlay so
                 // uncommitted edits in the lane are always eligible for body BM25.
                 if let Some(stacked) = self.stacked.filter(|s| s.has_delta_changes()) {
@@ -2080,27 +1674,12 @@ mod tests {
     }
 
     #[test]
-    fn body_fts_sidecar_builds_incrementally_and_powers_deterministic_context_pack() {
-        let (_dir, store) = build_fixture("body-fts");
+    fn ask_body_fts_powers_deterministic_context_pack_without_sidecar() {
+        let (_dir, store) = build_fixture("ask-body-fts");
         let engine = StoreQueryEngine::new(&store);
 
-        let first = engine.build_body_fts_index().unwrap();
-        assert_eq!(first.indexed_files, 4);
-        assert_eq!(first.updated_files, 4);
-        assert_eq!(first.skipped_unchanged, 0);
-        assert_eq!(first.removed_files, 0);
-
-        let fts_path = body_fts_path_for_store(store.path().unwrap());
-        assert!(fts_path.is_file(), "body FTS sidecar must exist on disk");
-
-        // Second build with unchanged files skips all disk reads/re-tokenization.
-        let second = engine.build_body_fts_index().unwrap();
-        assert_eq!(second.indexed_files, 4);
-        assert_eq!(second.updated_files, 0);
-        assert_eq!(second.skipped_unchanged, 4);
-        assert_eq!(second.removed_files, 0);
-
-        // Querying via the FTS5 pre-filter finds the focal body match deterministically.
+        // Querying via `ask_body_fts` inside `devmap.sqlite` finds the focal body match
+        // deterministically without creating any `.body_fts.sqlite` sidecar on disk.
         let opts = ContextPackOptions {
             token_budget: 2_000,
             max_hops: 2,
@@ -2119,6 +1698,67 @@ mod tests {
         assert_eq!(r1.focal[0].name, "verify_secret_token");
         assert!(r1.focal[0].seed_sources.contains(&"body_bm25".to_string()));
         assert!(r1.omissions.csr_used);
+
+        let mut sidecar = store.path().unwrap().as_os_str().to_owned();
+        sidecar.push(".body_fts.sqlite");
+        assert!(
+            !Path::new(&sidecar).exists(),
+            "no .body_fts.sqlite sidecar may be created on disk"
+        );
+    }
+
+    #[test]
+    fn context_pack_inherits_ask_body_fts_secret_path_exclusion() {
+        let dir = TempDirGuard::new("secret-exclusion");
+        let root = dir.path();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+
+        let secret_src = "pub fn load_env() { let s = \"ultra_unique_canary_token_xyz\"; }\n";
+        let normal_src = "pub fn handle_request() { let x = 42; }\n";
+        std::fs::write(root.join(".env"), secret_src).unwrap();
+        std::fs::write(root.join("src/handler.rs"), normal_src).unwrap();
+
+        let extractions = vec![
+            extract_file(".env", secret_src),
+            extract_file("src/handler.rs", normal_src),
+        ];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&extractions);
+        let resolution = resolver.resolve_all(&extractions).unwrap();
+        let analysis = analyze(&extractions, &resolution);
+
+        let db_path = root.join("devmap.sqlite");
+        let store = Store::open(&db_path).unwrap();
+        let opts = devmap_store::GenerationWriteOpts {
+            repo_root: Some(root.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        store
+            .save_generation_with_opts(&extractions, &resolution, &analysis, opts)
+            .unwrap();
+
+        // Confirm `ask_body_fts_file_candidates` never returns `.env`.
+        let pairs = query_term_pairs("ultra_unique_canary_token_xyz env");
+        let (hits, _) = store
+            .ask_body_fts_file_candidates(&pairs, None, 24)
+            .unwrap()
+            .expect("populated ask_body_fts");
+        assert!(
+            !hits.iter().any(|p| p == ".env"),
+            "secret path .env must be excluded from ask_body_fts_file_candidates: {hits:?}"
+        );
+
+        let engine = StoreQueryEngine::new(&store);
+        let report = engine
+            .context_pack(
+                "ultra_unique_canary_token_xyz",
+                &ContextPackOptions::default(),
+            )
+            .unwrap();
+        assert!(
+            report.focal.iter().all(|f| f.file_path != ".env"),
+            "secret path .env must never appear in context_pack focal symbols"
+        );
     }
 
     #[test]

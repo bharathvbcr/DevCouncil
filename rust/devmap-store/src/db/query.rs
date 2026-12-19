@@ -5049,6 +5049,176 @@ impl Store {
             .map(Some)
     }
 
+    /// Fast file-level lexical pre-filter backed by `ask_body_fts` and active
+    /// generation paths inside `devmap.sqlite`.
+    ///
+    /// Returns `Ok(Some((paths, total_indexed_files)))` when the store has a
+    /// populated `ask_body_fts` table (schema v45+), or `Ok(None)` when the
+    /// store is unbuilt or lacks `ask_body_fts` rows (allowing callers to fall
+    /// back cleanly).
+    ///
+    /// Secret-path files (`devmap_extract::secret::is_secret_path`) are excluded
+    /// both by `ask_body_fts` ingestion and during path-token matching.
+    pub fn ask_body_fts_file_candidates(
+        &self,
+        term_pairs: &[(String, String)],
+        allowed_paths: Option<&HashSet<String>>,
+        limit: usize,
+    ) -> Result<Option<(Vec<String>, usize)>> {
+        use std::collections::HashMap;
+
+        if limit == 0 || term_pairs.is_empty() {
+            return Ok(None);
+        }
+
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot_paused(&conn)? else {
+            return Ok(None);
+        };
+
+        if !Self::has_ask_body_fts(&snapshot)? {
+            return Ok(None);
+        }
+
+        let has_rows: bool = snapshot
+            .query_row("SELECT EXISTS(SELECT 1 FROM ask_body_fts)", [], |row| {
+                row.get::<_, i64>(0)
+            })
+            .unwrap_or(0)
+            != 0;
+        if !has_rows {
+            return Ok(None);
+        }
+
+        let mut active_files: Vec<String> = Vec::new();
+        let mut payload_to_file: HashMap<i64, usize> = HashMap::new();
+        {
+            let mut stmt = snapshot.prepare(
+                "SELECT r.payload_id, p.path
+                   FROM file_rows r
+                   JOIN paths p ON p.id = r.file_id
+                  WHERE ?1 >= r.valid_from
+                    AND (r.valid_to IS NULL OR ?1 < r.valid_to)",
+            )?;
+            let rows = stmt.query_map(params![i64::from(generation)], |row| {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+            })?;
+            for row in rows {
+                let (payload_id, path) = row?;
+                if devmap_extract::secret::is_secret_path(&path) {
+                    continue;
+                }
+                if let Some(allowed) = allowed_paths {
+                    if !allowed.contains(&path) {
+                        continue;
+                    }
+                }
+                let idx = active_files.len();
+                active_files.push(path);
+                payload_to_file.insert(payload_id, idx);
+            }
+        }
+
+        let total_indexed = active_files.len();
+        if total_indexed == 0 {
+            return Ok(Some((Vec::new(), 0)));
+        }
+
+        let n = total_indexed as f64;
+        let mut scores = vec![0.0_f64; total_indexed];
+        let mut body_stmt =
+            snapshot.prepare("SELECT rowid FROM ask_body_fts WHERE ask_body_fts MATCH ?1")?;
+        let mut valid_terms = 0usize;
+        let mut matched_files: HashSet<usize> = HashSet::new();
+
+        for (raw, stem) in term_pairs {
+            let clean_raw: String = raw
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            let clean_stem: String = stem
+                .chars()
+                .filter(|c| c.is_ascii_alphanumeric())
+                .collect::<String>()
+                .to_ascii_lowercase();
+            if clean_raw.len() < 2 && clean_stem.len() < 2 {
+                continue;
+            }
+            valid_terms += 1;
+
+            // `ask_body_fts` stores unstemmed lowercase tokens. Use FTS5 prefix
+            // matching on regular stems of length >= 4 so inflected forms match.
+            let fts_expr = if clean_stem.len() >= 4 && clean_raw.starts_with(&clean_stem) {
+                format!("\"{clean_stem}\"*")
+            } else if !clean_stem.is_empty() && clean_stem != clean_raw {
+                format!("\"{clean_raw}\" OR \"{clean_stem}\"")
+            } else {
+                format!("\"{clean_raw}\"")
+            };
+
+            matched_files.clear();
+            if let Ok(rows) = body_stmt.query_map(params![&fts_expr], |row| row.get::<_, i64>(0)) {
+                for rid in rows.filter_map(Result::ok) {
+                    let payload_id = rid >> crate::schema::NODE_ORD_BITS;
+                    if let Some(&file_idx) = payload_to_file.get(&payload_id) {
+                        matched_files.insert(file_idx);
+                    }
+                }
+            }
+
+            let body_df = matched_files.len();
+            let body_idf = if body_df > 0 {
+                let df = body_df as f64;
+                let idf = ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.05);
+                for &file_idx in &matched_files {
+                    scores[file_idx] += idf;
+                }
+                Some(idf)
+            } else {
+                None
+            };
+
+            // Boost files whose path tokens directly match the term or stem.
+            let mut path_hits: Vec<usize> = Vec::new();
+            for (file_idx, path) in active_files.iter().enumerate() {
+                if path_matches_term(path, &clean_raw, &clean_stem) {
+                    path_hits.push(file_idx);
+                }
+            }
+            if !path_hits.is_empty() {
+                let path_idf = body_idf.unwrap_or_else(|| {
+                    let df = path_hits.len() as f64;
+                    ((n - df + 0.5) / (df + 0.5) + 1.0).ln().max(0.05)
+                });
+                for file_idx in path_hits {
+                    scores[file_idx] += path_idf * 1.5;
+                }
+            }
+        }
+
+        if valid_terms == 0 {
+            return Ok(None);
+        }
+
+        let mut ranked: Vec<(f64, usize)> = scores
+            .into_iter()
+            .enumerate()
+            .filter(|(_, s)| *s > 0.0)
+            .map(|(idx, s)| (s, idx))
+            .collect();
+        ranked.sort_by(|a, b| {
+            b.0.total_cmp(&a.0)
+                .then_with(|| active_files[a.1].cmp(&active_files[b.1]))
+        });
+        let out: Vec<String> = ranked
+            .into_iter()
+            .take(limit)
+            .map(|(_, idx)| active_files[idx].clone())
+            .collect();
+        Ok(Some((out, total_indexed)))
+    }
+
     /// Look up `StoredSymbol` rows in a specific `generation` whose
     /// `qualified_name` is in `qualified_names`. Used to materialize promoted
     /// non-seed neighbors discovered by bidirectional PPR in `devmap ask`.
@@ -6610,4 +6780,66 @@ fn ascii_prefix_upper_bound(prefix: &str) -> Option<String> {
     }
     *last += 1;
     String::from_utf8(bytes).ok()
+}
+
+/// Zero-allocation ASCII identifier splitter that checks whether any lowercase
+/// subtoken of `path` matches `raw` or `stem` (or starts with `stem` when
+/// `stem.len() >= 4`).
+fn path_matches_term(path: &str, raw: &str, stem: &str) -> bool {
+    let bytes = path.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut buf = [0u8; 64];
+
+    while i < len {
+        while i < len && !bytes[i].is_ascii_alphanumeric() {
+            i += 1;
+        }
+        let start = i;
+        while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+            i += 1;
+        }
+        if start == i {
+            break;
+        }
+
+        let mut s = start;
+        while s < i {
+            while s < i && bytes[s] == b'_' {
+                s += 1;
+            }
+            if s >= i {
+                break;
+            }
+            let sub_start = s;
+            s += 1;
+            while s < i && bytes[s] != b'_' {
+                let prev_lower = bytes[s - 1].is_ascii_lowercase();
+                let cur_upper = bytes[s].is_ascii_uppercase();
+                if prev_lower && cur_upper {
+                    break;
+                }
+                s += 1;
+            }
+            let sub_len = s - sub_start;
+            if sub_len < 2 {
+                continue;
+            }
+            let copy_len = sub_len.min(buf.len());
+            for (dst, &src) in buf[..copy_len]
+                .iter_mut()
+                .zip(&bytes[sub_start..sub_start + copy_len])
+            {
+                *dst = src.to_ascii_lowercase();
+            }
+            let tok = &buf[..copy_len];
+            if (!raw.is_empty() && tok == raw.as_bytes())
+                || (!stem.is_empty() && tok == stem.as_bytes())
+                || (stem.len() >= 4 && tok.starts_with(stem.as_bytes()))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
