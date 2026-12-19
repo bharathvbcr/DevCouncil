@@ -173,7 +173,10 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "summary": {
             "default": false,
@@ -181,9 +184,6 @@
             "type": "boolean"
           }
         },
-        "required": [
-          "repo_path"
-        ],
         "type": "object"
       },
       "name": "devmap_status"
@@ -303,7 +303,10 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "semantic": {
             "default": false,
@@ -312,8 +315,7 @@
           }
         },
         "required": [
-          "query",
-          "repo_path"
+          "query"
         ],
         "type": "object"
       },
@@ -389,12 +391,14 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
-          "query",
-          "repo_path"
+          "query"
         ],
         "type": "object"
       },
@@ -470,12 +474,14 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
-          "query",
-          "repo_path"
+          "query"
         ],
         "type": "object"
       },
@@ -527,7 +533,10 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "target": {
             "description": "File path, symbol name, or `file::symbol` to disambiguate a common name.",
@@ -536,8 +545,7 @@
           }
         },
         "required": [
-          "target",
-          "repo_path"
+          "target"
         ],
         "type": "object"
       },
@@ -601,7 +609,10 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "target": {
             "description": "File path, symbol name, or `file::symbol` to disambiguate a common name.",
@@ -610,8 +621,7 @@
           }
         },
         "required": [
-          "target",
-          "repo_path"
+          "target"
         ],
         "type": "object"
       },
@@ -660,7 +670,10 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "to": {
             "description": "Optional destination symbol, file path, or `file::symbol`; when set, returns paths between the two.",
@@ -669,8 +682,7 @@
           }
         },
         "required": [
-          "from",
-          "repo_path"
+          "from"
         ],
         "type": "object"
       },
@@ -729,7 +741,10 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "targets": {
             "description": "Symbols, file paths, or `file::symbol` IDs to disambiguate common names. More than the maximum is refused, never silently trimmed.",
@@ -743,8 +758,7 @@
           }
         },
         "required": [
-          "targets",
-          "repo_path"
+          "targets"
         ],
         "type": "object"
       },
@@ -850,7 +864,10 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "since": {
             "description": "Git revision (e.g. `origin/main`, `HEAD~1`) to scope findings to touched files, or to diff against when `delta` is true.",
@@ -859,9 +876,6 @@
             "type": "string"
           }
         },
-        "required": [
-          "repo_path"
-        ],
         "type": "object"
       },
       "name": "devmap_dead_symbols"
@@ -886,12 +900,14 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
-          "file",
-          "repo_path"
+          "file"
         ],
         "type": "object"
       },
@@ -982,7 +998,10 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "since": {
             "description": "Git revision (e.g. `origin/main`, `HEAD~1`) to scope clone groups to touched files, or to diff against when `delta` is true.",
@@ -991,9 +1010,6 @@
             "type": "string"
           }
         },
-        "required": [
-          "repo_path"
-        ],
         "type": "object"
       },
       "name": "devmap_clones"
@@ -1033,12 +1049,12 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
-        "required": [
-          "repo_path"
-        ],
         "type": "object"
       },
       "name": "devmap_bloat"
@@ -1073,12 +1089,12 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
-        "required": [
-          "repo_path"
-        ],
         "type": "object"
       },
       "name": "devmap_intel"
@@ -1233,7 +1249,10 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "since": {
             "description": "Git revision (e.g. `origin/main`, `HEAD~1`) to scope `dead_symbols`, `clones`, or `snapshot` to touched files, or to diff against when `delta` is true.",
@@ -1243,8 +1262,7 @@
           }
         },
         "required": [
-          "check",
-          "repo_path"
+          "check"
         ],
         "type": "object"
       },
@@ -1281,13 +1299,15 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
           "file",
-          "content",
-          "repo_path"
+          "content"
         ],
         "type": "object"
       },
@@ -1438,12 +1458,14 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
-          "query",
-          "repo_path"
+          "query"
         ],
         "type": "object"
       },
@@ -1475,12 +1497,14 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
-          "query",
-          "repo_path"
+          "query"
         ],
         "type": "object"
       },
@@ -1524,12 +1548,12 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
-        "required": [
-          "repo_path"
-        ],
         "type": "object"
       },
       "name": "devmap_doc_drift"
@@ -1569,7 +1593,10 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "since": {
             "description": "Optional baseline generation ID to diff against using edge_rows validity ranges.",
@@ -1577,9 +1604,6 @@
             "type": "integer"
           }
         },
-        "required": [
-          "repo_path"
-        ],
         "type": "object"
       },
       "name": "devmap_arch_check"
@@ -1622,7 +1646,10 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "targets": {
             "description": "Symbols, file paths, or `file::symbol` IDs the change touches. More than the maximum is refused, never silently trimmed.",
@@ -1636,8 +1663,7 @@
           }
         },
         "required": [
-          "targets",
-          "repo_path"
+          "targets"
         ],
         "type": "object"
       },
@@ -1658,7 +1684,10 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "since": {
             "description": "The last known-good revision. Commits after it are the candidates. An empty value is refused rather than read as all of history.",
@@ -1673,8 +1702,7 @@
         },
         "required": [
           "symptom",
-          "since",
-          "repo_path"
+          "since"
         ],
         "type": "object"
       },
@@ -1700,7 +1728,10 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "since": {
             "description": "The revision the change is measured from; the change is everything between it and the indexed head. Give this or `at`, never both.",
@@ -1708,9 +1739,6 @@
             "type": "string"
           }
         },
-        "required": [
-          "repo_path"
-        ],
         "type": "object"
       },
       "name": "devmap_blast"
@@ -1735,12 +1763,12 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
-        "required": [
-          "repo_path"
-        ],
         "type": "object"
       },
       "name": "devmap_routes"
@@ -1753,7 +1781,10 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "route": {
             "description": "The route path (`/api/users/:id`) or its `VERB /path` id.",
@@ -1763,8 +1794,7 @@
           }
         },
         "required": [
-          "route",
-          "repo_path"
+          "route"
         ],
         "type": "object"
       },
@@ -1791,12 +1821,14 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
-          "query",
-          "repo_path"
+          "query"
         ],
         "type": "object"
       },
@@ -1823,12 +1855,14 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
-          "query",
-          "repo_path"
+          "query"
         ],
         "type": "object"
       },
@@ -1849,12 +1883,12 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
-        "required": [
-          "repo_path"
-        ],
         "type": "object"
       },
       "name": "devmap_workspace_links"
@@ -1874,7 +1908,10 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "source_repo": {
             "description": "The registered repository to treat as the symbol's origin. Absent, every registered repository is searched for definitions.",
@@ -1889,8 +1926,7 @@
           }
         },
         "required": [
-          "symbol",
-          "repo_path"
+          "symbol"
         ],
         "type": "object"
       },
@@ -1923,7 +1959,10 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "subsystem": {
             "description": "Restrict to one subsystem id or directory prefix (e.g. 'rust/devmap-store').",
@@ -1932,9 +1971,6 @@
             "type": "string"
           }
         },
-        "required": [
-          "repo_path"
-        ],
         "type": "object"
       },
       "name": "devmap_architecture"
@@ -1959,7 +1995,10 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "target_a": {
             "description": "First branch/revision name or worktree directory path.",
@@ -1976,8 +2015,7 @@
         },
         "required": [
           "target_a",
-          "target_b",
-          "repo_path"
+          "target_b"
         ],
         "type": "object"
       },
@@ -2010,7 +2048,10 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "targets": {
             "description": "List of 1 to 32 git branch/revision names or worktree directory paths to plan.",
@@ -2025,8 +2066,7 @@
           }
         },
         "required": [
-          "targets",
-          "repo_path"
+          "targets"
         ],
         "type": "object"
       },
@@ -2089,12 +2129,12 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
-        "required": [
-          "repo_path"
-        ],
         "type": "object"
       },
       "name": "devmap_workspace_clones"
@@ -2194,7 +2234,10 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "source_repo": {
             "description": "Optional registered repository to restrict candidate symbols and files to; every declared repository is still scanned as a consumer.",
@@ -2202,9 +2245,6 @@
             "type": "string"
           }
         },
-        "required": [
-          "repo_path"
-        ],
         "type": "object"
       },
       "name": "devmap_workspace_dead"
@@ -2238,7 +2278,10 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "target": {
             "description": "Single symbol, field, global, or repository-relative file path to analyze. Give `target` or `targets`, never both.",
@@ -2258,9 +2301,6 @@
             "type": "array"
           }
         },
-        "required": [
-          "repo_path"
-        ],
         "type": "object"
       },
       "name": "devmap_access"
@@ -2294,7 +2334,10 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "target": {
             "description": "Symbol, field, global, or repository-relative file path to find writers for.",
@@ -2304,8 +2347,7 @@
           }
         },
         "required": [
-          "target",
-          "repo_path"
+          "target"
         ],
         "type": "object"
       },
@@ -2346,7 +2388,10 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "since": {
             "description": "Base git revision to compare against.",
@@ -2356,8 +2401,7 @@
           }
         },
         "required": [
-          "since",
-          "repo_path"
+          "since"
         ],
         "type": "object"
       },
@@ -2408,12 +2452,14 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
         "required": [
-          "base",
-          "repo_path"
+          "base"
         ],
         "type": "object"
       },
@@ -2446,12 +2492,12 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
-        "required": [
-          "repo_path"
-        ],
         "type": "object"
       },
       "name": "devmap_shape_check"
@@ -2505,12 +2551,12 @@
             "description": "Absolute path to the git repository this call is about. Cursor shares one `devmap mcp` process across workspace tabs; pass this on every call and check `repository.root` in the answer.",
             "maxLength": 4096,
             "minLength": 1,
-            "type": "string"
+            "type": [
+              "string",
+              "null"
+            ]
           }
         },
-        "required": [
-          "repo_path"
-        ],
         "type": "object"
       },
       "name": "devmap_repo_map"
