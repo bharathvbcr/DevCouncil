@@ -79,7 +79,7 @@ fn every_declared_tool_maps_to_a_command() {
     let specs = tool_specs();
     assert_eq!(
         specs.len(),
-        39,
+        38,
         "the tool surface changed; update this count"
     );
     for spec in &specs {
@@ -117,7 +117,6 @@ fn every_declared_tool_maps_to_a_command() {
             "devmap_api_impact" => json!({"route": "/api/users"}),
             "devmap_cypher" => json!({"query": "MATCH (a)-[r:calls]->(b) RETURN a, b"}),
             "devmap_access" | "devmap_writers" => json!({"target": "helper"}),
-            "devmap_repo_map" => json!({}),
             "devmap_diff_check" => json!({"since": "HEAD~1"}),
             "devmap_breaking_check" => json!({"base": "HEAD~1"}),
             "devmap_shape_check" => json!({}),

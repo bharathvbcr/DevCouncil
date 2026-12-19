@@ -2,7 +2,7 @@
   "schema_version": 1,
   "description": "Canonical manifest of every devmap_* MCP tool, its IPC command tag, its CLI fallback command, its server profile tags (all, core, waylode), and its key input parameters. Owned by DevCouncil; vendored byte-for-byte into GitPulse (protocols/devmap/tools.v1.json) and validated by DevCouncil Rust tests and GitPulse scripts/check-schema-parity.mjs.",
   "profiles": {
-    "all": "Standalone `devmap mcp` server (default `DEVMAP_MCP_TOOLS=all`). Serves all 39 `devmap_*` tools.",
+    "all": "Standalone `devmap mcp` server (default `DEVMAP_MCP_TOOLS=all`). Serves all 33 `devmap_*` tools.",
     "core": "DevMap Claude/Agent plugin (`DEVMAP_MCP_TOOLS=core`). Serves the 11 core tools (7 navigation tools plus `devmap_architecture`, `devmap_dead_symbols`, `devmap_clones` and `devmap_diagnostics`); the `devmap` CLI answers the rest.",
     "waylode": "Embedded `waylode-mcp` server in Waylode/GitPulse. Serves the in-process codeintel parity subset; the `devmap` CLI or standalone `devmap mcp` answers the rest."
   },
@@ -284,13 +284,6 @@
       "cli": "devmap shape-check",
       "profiles": ["all"],
       "key_params": ["filter", "max_files", "max_file_bytes"]
-    },
-    {
-      "name": "devmap_repo_map",
-      "ipc_cmd": "repo_map",
-      "cli": "devmap repo-map",
-      "profiles": ["all"],
-      "key_params": ["budget", "focus_paths", "languages", "include_tests", "min_confidence"]
     }
   ]
 }

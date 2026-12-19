@@ -153,7 +153,6 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
         Commands::Skeleton(_) => ("Skeleton", "Listing signatures without bodies"),
         Commands::Seed(_) => ("Seed", "Cloning worktree index"),
         Commands::PrgateBundle(_) => ("PR gate bundle", "Running PR gate analyses"),
-        Commands::RepoMap(_) => ("Repo Map", "Building PageRank symbol map"),
     })
 }
 

@@ -765,19 +765,6 @@ pub enum IpcCommand {
         #[serde(default)]
         delta: bool,
     },
-    /// Whole-repository token-budgeted PageRank symbol map.
-    RepoMap {
-        #[serde(default)]
-        focus_paths: Vec<String>,
-        #[serde(default)]
-        languages: Vec<String>,
-        #[serde(default)]
-        include_tests: bool,
-        #[serde(default)]
-        min_confidence: f32,
-        #[serde(default = "default_budget")]
-        budget: u32,
-    },
     /// Definitions in one file as signature plus span — never the body.
     Skeleton {
         file: String,
@@ -1915,29 +1902,6 @@ trace or pass a symbol name, file path, or `file::symbol`"
             ("", *budget, 1, Some(*min_confidence))
         }
         IpcCommand::Skeleton { file, budget } => (file.as_str(), *budget, 1, None),
-        IpcCommand::RepoMap {
-            focus_paths,
-            languages,
-            min_confidence,
-            budget,
-            ..
-        } => {
-            if focus_paths.len() > devmap_query::MAX_SCOPE_PATHS {
-                return Err(format!(
-                    "repo_map accepts at most {} focus_paths, got {}",
-                    devmap_query::MAX_SCOPE_PATHS,
-                    focus_paths.len()
-                ));
-            }
-            if languages.len() > devmap_query::MAX_SCOPE_LANGUAGES {
-                return Err(format!(
-                    "repo_map accepts at most {} languages, got {}",
-                    devmap_query::MAX_SCOPE_LANGUAGES,
-                    languages.len()
-                ));
-            }
-            ("", *budget, 1, Some(*min_confidence))
-        }
         IpcCommand::Explore {
             query,
             limit,
@@ -3472,21 +3436,6 @@ pub(crate) fn dispatch_with_stacked(
         IpcCommand::Skeleton { file, budget } => {
             Ok(serde_json::to_value(engine.skeleton(&file, budget)?)?)
         }
-        IpcCommand::RepoMap {
-            focus_paths,
-            languages,
-            include_tests,
-            min_confidence,
-            budget,
-        } => Ok(serde_json::to_value(engine.repo_map(
-            &devmap_query::RepoMapQuery {
-                focus_paths,
-                languages,
-                include_tests,
-                min_confidence,
-                budget,
-            },
-        )?)?),
         IpcCommand::Explore {
             query,
             limit,

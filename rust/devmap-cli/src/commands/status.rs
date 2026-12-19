@@ -715,7 +715,6 @@ fn kernel_capabilities() -> serde_json::Value {
             "slice_pr": has_command("slice-pr"),
             "access": has_command("access"),
             "writers": has_command("writers"),
-            "repo_map": has_command("repo-map"),
             "html": has_command("html"),
             "seed": has_command("seed"),
             "manifest_graph_output": accepts("manifest", "graph-output"),
@@ -1149,7 +1148,6 @@ mod tests {
             "slice_pr",
             "access",
             "writers",
-            "repo_map",
         ] {
             assert_eq!(
                 caps[kind],

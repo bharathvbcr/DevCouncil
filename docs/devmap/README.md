@@ -77,9 +77,9 @@ flowchart TD
 
     subgraph Serving["5. Query & Consumer Interfaces"]
         QueryEngine["devmap-query (Composed Graph Queries)"]
-        CLI["devmap CLI (67 subcommands: explore, impact, affected, dead, blast, suspects, ...)"]
+        CLI["devmap CLI (66 subcommands: explore, impact, affected, dead, blast, suspects, ...)"]
         Daemon["devmap serve (Warm Background Watcher)"]
-        MCP["devmap mcp (39-Tool Repository-Aware Stdio MCP)"]
+        MCP["devmap mcp (38-Tool Repository-Aware Stdio MCP)"]
     end
 
     Files --> Scanner

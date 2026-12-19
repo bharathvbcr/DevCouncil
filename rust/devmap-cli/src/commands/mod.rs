@@ -51,7 +51,6 @@ pub(crate) mod pdg;
 pub(crate) mod preview;
 pub(crate) mod prgate_bundle;
 pub(crate) mod repair;
-pub(crate) mod repo_map;
 pub(crate) mod routes;
 pub(crate) mod savings;
 pub(crate) mod search;
@@ -125,7 +124,6 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::Trace(args) => trace::run(cli, args),
         Commands::Dead(args) => dead::run(cli, args),
         Commands::Skeleton(args) => skeleton::run(cli, args),
-        Commands::RepoMap(args) => repo_map::run(cli, args),
         Commands::Suspects(args) => suspects::run(cli, args),
         Commands::Blast(args) => blast::run(cli, args),
         Commands::DiffCheck(args) => diff_check::run(cli, args),

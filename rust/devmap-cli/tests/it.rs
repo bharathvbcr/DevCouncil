@@ -136,7 +136,6 @@ mod redirected_stdout_has_no_terminal_control_bytes;
 mod refusal_freshness_parity_attack;
 mod relative_db_anchor;
 mod relative_root_attack;
-mod repo_map_is_ranked_bounded_and_honest;
 mod repo_scope_hardening;
 mod resolution_rate_attack;
 mod schema_versions_manifest;

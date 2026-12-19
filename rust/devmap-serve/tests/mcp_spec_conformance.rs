@@ -610,7 +610,6 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
         ("devmap_workspace_dead", json!({"repo_path": app})),
         ("devmap_access", json!({"target": "helper"})),
         ("devmap_writers", json!({"target": "helper"})),
-        ("devmap_repo_map", json!({})),
     ];
 
     // The two git-joined tools need a checkout, and the two route views need
