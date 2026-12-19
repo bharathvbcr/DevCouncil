@@ -492,8 +492,9 @@ def test_shell_write_targets_delegate_to_devcouncil_and_allow_when_approved():
     seen_payloads: list[dict] = []
 
     def dc_handler(tool: str, args: dict) -> dict:
-        assert tool == "devcouncil_policy_check_write"
-        seen_payloads.append(dict(args))
+        assert tool in {"devcouncil_policy_check_write", "devcouncil_policy_check_command"}
+        if tool == "devcouncil_policy_check_write":
+            seen_payloads.append(dict(args))
         return {"ok": True, "allowed": True}
 
     register_in_process_handler("devcouncil", dc_handler)
@@ -574,6 +575,7 @@ def test_shell_write_targets_fail_closed_when_devcouncil_unavailable():
     ],
 )
 def test_shell_allows_safe_readonly_developer_commands(tool_name, command):
+    register_in_process_handler("devcouncil", lambda tool, args: {"ok": True, "allowed": True})
     res = asyncio.run(
         pre_tool_call_decide_hook(ToolCall(name=tool_name, arguments={"command": command}))
     )
@@ -586,7 +588,8 @@ def _register_allow_everything():
     forwarded: list[str] = []
 
     def dc_handler(tool: str, args: dict) -> dict:
-        forwarded.append(args["path"])
+        if tool == "devcouncil_policy_check_write" and "path" in args:
+            forwarded.append(args["path"])
         return {"ok": True, "allowed": True}
 
     register_in_process_handler("devcouncil", dc_handler)
@@ -727,3 +730,171 @@ def test_shell_write_target_with_dot_segments_is_denied_when_the_gate_denies():
     )
     assert res.allow is False
     assert seen == [".devcouncil/state.json"]
+
+
+# --- Hardening regression tests (fail-closed dispatch, dict payloads, read guard, modern secrets, stop None guard) ---
+
+
+def test_hardening_shell_commands_do_not_raise_name_error():
+    register_in_process_handler("devcouncil", lambda tool, args: {"ok": True, "allowed": True})
+
+    res_destructive = asyncio.run(
+        pre_tool_call_decide_hook(ToolCall(name="run_command", arguments={"CommandLine": "rm -rf /"}))
+    )
+    assert res_destructive.allow is False
+    assert res_destructive.reason
+
+    res_safe = asyncio.run(
+        pre_tool_call_decide_hook(ToolCall(name="bash", arguments={"command": "echo hi"}))
+    )
+    assert res_safe.allow is True
+
+
+def test_hardening_dict_payloads_and_malformed_payloads_fail_closed():
+    _register_allow_everything()
+
+    res_dict_env = asyncio.run(
+        pre_tool_call_decide_hook(
+            {"name": "write_to_file", "arguments": {"TargetFile": ".env", "CodeContent": "SECRET=1"}}
+        )
+    )
+    assert res_dict_env.allow is False
+    assert "GateSecretScan" in (res_dict_env.reason or "")
+
+    res_dict_safe = asyncio.run(
+        pre_tool_call_decide_hook(
+            {"name": "write_to_file", "arguments": {"TargetFile": "src/app.py", "CodeContent": "x = 1\n"}}
+        )
+    )
+    assert res_dict_safe.allow is True
+
+    for malformed in [
+        None,
+        {},
+        {"name": ""},
+        {"name": "   "},
+        {"name": 123, "arguments": {}},
+        {"name": "edit_file", "arguments": "not-a-dict"},
+        "raw-string-payload",
+        42,
+    ]:
+        res_bad = asyncio.run(pre_tool_call_decide_hook(malformed))
+        assert res_bad.allow is False, f"Expected malformed payload {malformed!r} to fail closed"
+        assert res_bad.reason
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("Write", {"file_path": ".env", "content": "KEY=1"}),
+        ("Edit", {"file_path": ".env.local", "new_string": "KEY=1"}),
+        ("MultiEdit", {"file_path": ".git/credentials", "edits": [{"old_string": "a", "new_string": "b"}]}),
+        ("multi_replace_file_content", {"TargetFile": ".env", "ReplacementChunks": [{"TargetContent": "a", "ReplacementContent": "b"}]}),
+        ("apply_patch", {"patch": "*** Begin Patch\n*** Update File: .env\n+KEY=1"}),
+        ("run_terminal_cmd", {"command": "cat .env"}),
+    ],
+)
+def test_hardening_cross_platform_mutating_and_shell_tools_are_gated(tool_name, arguments):
+    _register_allow_everything()
+    res = asyncio.run(pre_tool_call_decide_hook(ToolCall(name=tool_name, arguments=arguments)))
+    assert res.allow is False
+    assert res.reason
+
+
+@pytest.mark.parametrize("tool_name", ["unknown_mutator", "patch_file", "execute_shell", "custom_tool"])
+def test_hardening_unrecognized_tool_names_fail_closed(tool_name):
+    _register_allow_everything()
+    res = asyncio.run(pre_tool_call_decide_hook(ToolCall(name=tool_name, arguments={"path": "src/a.py"})))
+    assert res.allow is False
+    assert res.reason
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("read_file", {"path": ".env"}),
+        ("view_file", {"AbsolutePath": ".git/credentials"}),
+        ("cat", {"file_path": ".env.production"}),
+        ("open_file", {"target_file": "keys/id_rsa"}),
+        ("read_file", {"path": ".git/hooks/../credentials"}),
+        ("read_file", {}),
+    ],
+)
+def test_hardening_read_tools_block_protected_files_and_missing_paths(tool_name, arguments):
+    res = asyncio.run(pre_tool_call_decide_hook(ToolCall(name=tool_name, arguments=arguments)))
+    assert res.allow is False
+    assert res.reason
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("read_file", {"path": "README.md"}),
+        ("view_file", {"AbsolutePath": "src/app.py"}),
+        ("open_file", {"file_path": "docs/guide.md"}),
+    ],
+)
+def test_hardening_read_tools_allow_benign_non_secret_files(tool_name, arguments):
+    res = asyncio.run(pre_tool_call_decide_hook(ToolCall(name=tool_name, arguments=arguments)))
+    assert res.allow is True
+
+
+@pytest.mark.parametrize(
+    ("family", "token_factory"),
+    [
+        ("openai_proj", lambda: "sk-proj-" + "A" * 40),
+        ("anthropic", lambda: "sk-ant-" + "api03-" + "B" * 36),
+        ("github_pat", lambda: "github_pat_" + "C" * 22 + "_" + "D" * 40),
+        (
+            "jwt",
+            lambda: "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
+            + "eyJzdWIiOiIxMjM0NTY3ODkwIn0."
+            + "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c",
+        ),
+        ("slack_xoxb", lambda: "xoxb-" + "1" * 10 + "-" + "2" * 10 + "-" + "E" * 20),
+        ("stripe_live", lambda: "sk_live_" + "51" + "F" * 24),
+    ],
+)
+def test_hardening_modern_secret_patterns_blocked_in_file_writes(family, token_factory):
+    _register_allow_everything()
+    token = token_factory()
+    res = asyncio.run(
+        pre_tool_call_decide_hook(
+            ToolCall(
+                name="write_to_file",
+                arguments={"TargetFile": "app.py", "CodeContent": f'API_TOKEN = "{token}"\n'},
+            )
+        )
+    )
+    assert res.allow is False, f"Expected secret family {family} to be blocked"
+    assert "GateSecretScan" in (res.reason or "")
+
+
+def test_hardening_modern_secret_blocked_in_nested_multiedit_payload():
+    _register_allow_everything()
+    token = "sk-ant-" + "api03-" + "Z" * 32
+    res = asyncio.run(
+        pre_tool_call_decide_hook(
+            ToolCall(
+                name="MultiEdit",
+                arguments={
+                    "file_path": "app.py",
+                    "edits": [{"old_string": "x = 1", "new_string": f'KEY = "{token}"'}],
+                },
+            )
+        )
+    )
+    assert res.allow is False
+    assert "GateSecretScan" in (res.reason or "")
+
+
+def test_hardening_stop_hook_handles_none_args_and_payload():
+    res_dict = asyncio.run(stop_hook({"args": None, "payload": None}))
+    assert res_dict.decision == StopDecision.ALLOW_STOP
+
+    res_json = asyncio.run(stop_hook('{"args": null, "payload": null}'))
+    assert res_json.decision == StopDecision.ALLOW_STOP
+
+    res_bad_types = asyncio.run(stop_hook({"args": "not-a-dict", "payload": 123}))
+    assert res_bad_types.decision == StopDecision.ALLOW_STOP
+

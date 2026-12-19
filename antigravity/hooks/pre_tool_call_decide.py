@@ -16,6 +16,7 @@ import posixpath
 import re
 import shlex
 import sys
+from collections.abc import Mapping
 from typing import Any, Optional, Union
 
 from antigravity.config.mcp_bridge import call_mcp_tool
@@ -33,10 +34,16 @@ SECRET_PATTERNS = [
     (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), "Private Key PEM block"),
     (re.compile(r"ghp_[a-zA-Z0-9]{36}"), "GitHub Personal Access Token"),
     (re.compile(r"gho_[a-zA-Z0-9]{36}"), "GitHub OAuth Token"),
+    (re.compile(r"github_pat_[A-Za-z0-9_]{20,}"), "GitHub Fine-Grained Personal Access Token"),
     (re.compile(r"AIzaSy[a-zA-Z0-9_-]{33}"), "Google API Key"),
     (re.compile(r"AWS_SECRET_ACCESS_KEY\s*=\s*[A-Za-z0-9/\+=]{40}"), "AWS Secret Access Key"),
     (re.compile(r"AKIA[0-9A-Z]{16}"), "AWS Access Key ID"),
+    (re.compile(r"sk-proj-[A-Za-z0-9_-]{20,}"), "OpenAI Project API Key"),
+    (re.compile(r"sk-ant-[A-Za-z0-9_-]{20,}"), "Anthropic API Key"),
     (re.compile(r"sk-[a-zA-Z0-9]{48}"), "OpenAI Secret Key"),
+    (re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"), "Slack Token"),
+    (re.compile(r"sk_live_[A-Za-z0-9]{16,}"), "Stripe Live Secret Key"),
+    (re.compile(r"\beyJ[A-Za-z0-9_-]{5,}\.eyJ[A-Za-z0-9_-]{5,}\.[A-Za-z0-9_-]{8,}\b"), "JSON Web Token (JWT)"),
     (re.compile(r"bearer\s+[a-zA-Z0-9_\-\.]{25,}", re.IGNORECASE), "Bearer Token"),
 ]
 
@@ -48,14 +55,14 @@ PROTECTED_FILE_PATTERNS = [
     re.compile(r"(^|/)service[_-]?account.*\.json$", re.IGNORECASE),
 ]
 
-SHELL_COMMAND_TOOLS = {
-    "run_command",
-    "bash",
-    "powershell",
-    "exec",
-    "shell",
-    "cmd",
-}
+FORBIDDEN_COMMAND_PATTERNS = [
+    "rm -rf .",
+    "rm -rf /",
+    "git clean -fdx",
+    "git reset --hard",
+    "chmod -R 777",
+    ":(){ :|:& };:",
+]
 
 DESTRUCTIVE_COMMAND_PATTERNS = [
     (re.compile(r"(?i)(?:^|[\s;&|()])(?:rd|rmdir)(?:\.exe)?\b(?=[^\n;&|]*(?:\s|/[a-zA-Z0-9]+)/s(?:/|\s|$))"), "Windows recursive directory delete (rd/rmdir /s)"),
@@ -67,6 +74,7 @@ DESTRUCTIVE_COMMAND_PATTERNS = [
 
 SHELL_COMMAND_TOOLS = {
     "run_command",
+    "run_terminal_cmd",
     "bash",
     "powershell",
     "exec",
@@ -117,15 +125,32 @@ _UNIX_SHELL_WRAPPER_RE = re.compile(
 MUTATING_FILE_TOOLS = {
     "edit_file",
     "replace_file_content",
+    "multi_replace_file_content",
     "create_file",
     "write_to_file",
     "append_file",
     "delete_file",
+    "write",
+    "edit",
+    "multiedit",
+    "multi_edit",
+    "apply_patch",
+}
+
+READ_FILE_TOOLS = {
+    "read_file",
+    "view_file",
+    "cat",
+    "open_file",
+    "read",
+    "get_file",
 }
 
 
 def scan_for_secrets(content: str) -> Optional[str]:
     """Scans text content for known credentials or private keys."""
+    if not isinstance(content, str) or not content:
+        return None
     for pattern, desc in SECRET_PATTERNS:
         if pattern.search(content):
             return desc
@@ -166,9 +191,81 @@ def _policy_operation_for_tool(tool_name: str) -> str:
     """Maps a mutating tool name to DevCouncil's policy operation enum."""
     if "delete" in tool_name:
         return "delete"
-    if "edit" in tool_name or "replace" in tool_name or "append" in tool_name:
+    if (
+        "edit" in tool_name
+        or "replace" in tool_name
+        or "append" in tool_name
+        or "patch" in tool_name
+    ):
         return "modify"
     return "create"
+
+
+def _extract_tool_call(
+    data: Union[ToolCall, Any],
+) -> tuple[Optional[str], Optional[dict[str, Any]], Optional[str]]:
+    """
+    Normalizes either a ToolCall object or a dict/Mapping payload into
+    `(normalized_tool_name, arguments_dict, error_message)`.
+    """
+    if data is None:
+        return None, None, "Missing tool call payload."
+
+    if isinstance(data, Mapping):
+        raw_name = data.get("name")
+        raw_args = data.get("arguments")
+    else:
+        raw_name = getattr(data, "name", None)
+        raw_args = getattr(data, "arguments", None)
+
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        return None, None, "Malformed tool call payload: missing or invalid tool name."
+
+    if raw_args is None:
+        normalized_args: dict[str, Any] = {}
+    elif isinstance(raw_args, Mapping):
+        normalized_args = dict(raw_args)
+    else:
+        return None, None, "Malformed tool call payload: arguments must be a mapping."
+
+    return raw_name.strip().lower(), normalized_args, None
+
+
+def _extract_target_path(raw_args: Mapping[str, Any]) -> Any:
+    """Extracts a target file path from cross-platform argument keys."""
+    for key in (
+        "TargetFile",
+        "target_file",
+        "AbsolutePath",
+        "absolute_path",
+        "path",
+        "file_path",
+        "file",
+        "filename",
+    ):
+        val = raw_args.get(key)
+        if val is not None:
+            return val
+    return None
+
+
+def _collect_mutating_content(obj: Any) -> str:
+    """Recursively collects all string values from tool arguments for secret scanning."""
+    parts: list[str] = []
+
+    def _walk(value: Any) -> None:
+        if isinstance(value, str):
+            if value:
+                parts.append(value)
+        elif isinstance(value, Mapping):
+            for nested in value.values():
+                _walk(nested)
+        elif isinstance(value, (list, tuple)):
+            for item in value:
+                _walk(item)
+
+    _walk(obj)
+    return "\n".join(parts)
 
 
 def _strip_wrapping_quotes(text: str) -> str:
@@ -643,24 +740,34 @@ async def _check_devcouncil_command_policy(cmd: str) -> Optional[HookResult]:
 @ag_hooks.pre_tool_call_decide
 async def pre_tool_call_decide_hook(data: Union[ToolCall, Any]) -> HookResult:
     """
-    Intercepts mutating actions before execution.
-    Fails closed if another worktree holds the target file dirty, if the write
-    contains secrets, or if DevCouncil constitution gates forbid or cannot
-    verify the operation.
+    Intercepts mutating, shell, and file-read actions before execution.
+    Fails closed on malformed payloads, unrecognized tools, protected credential
+    access, leaked secrets, contention, or DevCouncil policy denials/errors.
     """
-    tool_name = getattr(data, "name", "").lower()
-    raw_args = getattr(data, "arguments", None) or {}
+    try:
+        return await _evaluate_pre_tool_call(data)
+    except Exception as exc:
+        logger.error("Pre-tool hook encountered unexpected exception: %s", exc, exc_info=True)
+        return HookResult(
+            allow=False,
+            reason=f"POLICY INTERCEPTION: Pre-tool hook encountered an unexpected error ({exc}). Fails closed.",
+        )
+
+
+async def _evaluate_pre_tool_call(data: Union[ToolCall, Any]) -> HookResult:
+    tool_name, raw_args, payload_err = _extract_tool_call(data)
+    if payload_err is not None or tool_name is None or raw_args is None:
+        logger.warning("Pre-tool hook rejected malformed payload: %s", payload_err)
+        return HookResult(
+            allow=False,
+            reason=f"POLICY INTERCEPTION: {payload_err or 'Malformed tool call payload.'} Fails closed.",
+        )
 
     # Case A: File Mutation Tool
     if tool_name in MUTATING_FILE_TOOLS:
-        target_path = (
-            raw_args.get("TargetFile")
-            or raw_args.get("target_file")
-            or raw_args.get("path")
-            or raw_args.get("file_path")
-        )
+        target_path = _extract_target_path(raw_args)
 
-        if not target_path:
+        if not isinstance(target_path, str) or not target_path.strip():
             return HookResult(
                 allow=False,
                 reason="MUTATION REJECTED: No target file path specified in arguments.",
@@ -676,7 +783,7 @@ async def pre_tool_call_decide_hook(data: Union[ToolCall, Any]) -> HookResult:
             repo_rel_path = target_path
 
         # 2. GateSecretScan: Check for protected credential file paths (.env*, etc.)
-        if is_protected_secret_file(repo_rel_path):
+        if is_protected_secret_file(target_path) or is_protected_secret_file(repo_rel_path):
             logger.warning("Secret Guard intercepted protected file path: %s", repo_rel_path)
             return HookResult(
                 allow=False,
@@ -687,13 +794,7 @@ async def pre_tool_call_decide_hook(data: Union[ToolCall, Any]) -> HookResult:
             )
 
         # 3. GateSecretScan: Scan payload content for leaked secrets
-        content_to_check = (
-            raw_args.get("CodeContent")
-            or raw_args.get("ReplacementContent")
-            or raw_args.get("content")
-            or raw_args.get("text")
-            or ""
-        )
+        content_to_check = _collect_mutating_content(raw_args)
         leaked_secret = scan_for_secrets(content_to_check)
         if leaked_secret:
             logger.warning("Secret Guard detected leaked credential (%s) in payload", leaked_secret)
@@ -795,7 +896,9 @@ async def pre_tool_call_decide_hook(data: Union[ToolCall, Any]) -> HookResult:
         if policy_block is not None:
             return policy_block
 
-    # Case B: Shell Commands (run_command, bash, powershell, exec, shell, cmd)
+        return HookResult(allow=True)
+
+    # Case B: Shell Commands (run_command, run_terminal_cmd, bash, powershell, exec, shell, cmd)
     elif tool_name in SHELL_COMMAND_TOOLS:
         raw_cmd = None
         for key in ("CommandLine", "command", "cmd", "script"):
@@ -931,7 +1034,46 @@ async def pre_tool_call_decide_hook(data: Union[ToolCall, Any]) -> HookResult:
         if command_block is not None:
             return command_block
 
-    return HookResult(allow=True)
+        return HookResult(allow=True)
+
+    # Case C: File Read Tools (block access to protected credential files)
+    elif tool_name in READ_FILE_TOOLS:
+        target_path = _extract_target_path(raw_args)
+        if not isinstance(target_path, str) or not target_path.strip():
+            return HookResult(
+                allow=False,
+                reason="SECURITY INTERCEPTION (GateSecretScan): No target file path specified for file read.",
+            )
+
+        if os.path.isabs(target_path):
+            try:
+                repo_rel_path = os.path.relpath(target_path, state.repo_path)
+            except ValueError:
+                repo_rel_path = target_path
+        else:
+            repo_rel_path = target_path
+
+        if is_protected_secret_file(target_path) or is_protected_secret_file(repo_rel_path):
+            logger.warning("Secret Guard intercepted protected file read: %s", repo_rel_path)
+            return HookResult(
+                allow=False,
+                reason=(
+                    f"SECURITY INTERCEPTION (GateSecretScan): Read access to protected "
+                    f"credential file '{repo_rel_path}' is strictly blocked by policy."
+                ),
+            )
+
+        return HookResult(allow=True)
+
+    # Case D: Unrecognized tools fail closed rather than falling through to allow=True
+    logger.warning("Pre-tool hook blocked unrecognized tool '%s' (fail-closed)", tool_name)
+    return HookResult(
+        allow=False,
+        reason=(
+            f"POLICY INTERCEPTION: Unrecognized tool '{tool_name}' is not in an allowlisted "
+            "tool category. Fails closed."
+        ),
+    )
 
 
 if __name__ == "__main__":
