@@ -21,6 +21,10 @@ use crate::overlay::{
     SemanticSymbolRef, TargetConflictDelta, DEFAULT_SEMANTIC_CONFLICTS_LIMIT,
     MAX_SEMANTIC_CONFLICTS_LIMIT,
 };
+use crate::semantic_conflict::{
+    analyze_pair_semantic_interference, collect_target_semantic_summary, semantic_conflict_mode,
+    SemanticConflictMode, SemanticInterferenceFinding, TargetSemanticSummary,
+};
 use crate::stacked::{collect_target_dirty_nodes, run_git_checked, verify_store_matches_base_sha};
 use anyhow::Result;
 use devmap_store::{CsrGraphReader, Store};
@@ -124,6 +128,10 @@ pub struct MergeQueueConflictEdge {
     /// Optional 1-hop dependency direction (`"a_calls_b"`, `"b_calls_a"`, or `"bidirectional"`).
     #[serde(default)]
     pub dependency_direction: Option<String>,
+    /// Experimental static interference findings when `DEVMAP_EXP_SEMANTIC_CONFLICT` is enabled.
+    /// Omitted when the flag is unset or no static interference findings were recorded.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub semantic_interference_findings: Vec<SemanticInterferenceFinding>,
 }
 
 /// Per-target merge risk breakdown and placement in the recommended queue.
@@ -199,6 +207,11 @@ pub struct MergeQueuePlanReport {
     /// `"degraded_invalid_sidecar"`). Omitted when the flag is unset.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub experimental_risk_status: Option<String>,
+    /// Experimental static semantic-conflict analyzer status when `DEVMAP_EXP_SEMANTIC_CONFLICT`
+    /// is enabled (`"active:hybrid"`, `"active:callgraph"`, `"active:alias"`, or
+    /// `"degraded_timeout"`). Omitted when the flag is unset.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub experimental_semantic_conflict_status: Option<String>,
 }
 
 impl MergeQueuePlanReport {
@@ -227,6 +240,7 @@ impl MergeQueuePlanReport {
             conflict_matrix: Vec::new(),
             compatible_batches: Vec::new(),
             experimental_risk_status: None,
+            experimental_semantic_conflict_status: None,
         }
     }
 }
@@ -482,16 +496,39 @@ pub(crate) fn plan_merge_queue_inner(
         None
     };
 
-    let mut report = plan_merge_queue_from_targets_with_change_risk(
+    let sem_mode = semantic_conflict_mode();
+    let mut sem_timed_out = false;
+    let semantic_summaries: Option<Vec<TargetSemanticSummary>> = if sem_mode.is_enabled() {
+        let mut sums = Vec::with_capacity(precollected.len());
+        for t in &precollected {
+            let sum = collect_target_semantic_summary(repo_root, t, deadline);
+            if sum.timed_out {
+                sem_timed_out = true;
+                truncated = true;
+            }
+            sums.push(sum);
+        }
+        Some(sums)
+    } else {
+        None
+    };
+
+    let mut report = plan_merge_queue_from_targets_with_experiments(
         &precollected,
         &csr_reader,
         Some(base_sha),
         opts,
         diagnostic_note,
         exp_outcome.as_ref(),
+        sem_mode,
+        semantic_summaries.as_deref(),
+        Some(deadline),
     );
     report.targets_requested = targets.len();
     report.truncated = report.truncated || truncated;
+    if sem_timed_out {
+        report.experimental_semantic_conflict_status = Some("degraded_timeout".to_string());
+    }
     if report.truncated {
         // Fail-closed: a truncated plan cannot claim full verification.
         report.status = "degraded".to_string();
@@ -558,8 +595,36 @@ pub fn plan_merge_queue_from_targets_with_change_risk(
     csr: &CsrGraphReader,
     base_head_sha: Option<String>,
     opts: &MergeQueuePlanOptions,
+    diagnostic_note: Option<String>,
+    change_risk_sidecar: Option<&SidecarLoadOutcome>,
+) -> MergeQueuePlanReport {
+    plan_merge_queue_from_targets_with_experiments(
+        targets,
+        csr,
+        base_head_sha,
+        opts,
+        diagnostic_note,
+        change_risk_sidecar,
+        SemanticConflictMode::Off,
+        None,
+        None,
+    )
+}
+
+/// Pure N-by-N merge-queue planner supporting both `DEVMAP_EXP_CHANGE_RISK` and
+/// `DEVMAP_EXP_SEMANTIC_CONFLICT`. When both experiments are disabled, output is
+/// byte-identical to [`plan_merge_queue_from_targets`].
+#[allow(clippy::too_many_arguments)]
+pub fn plan_merge_queue_from_targets_with_experiments(
+    targets: &[PrecollectedMergeTarget],
+    csr: &CsrGraphReader,
+    base_head_sha: Option<String>,
+    opts: &MergeQueuePlanOptions,
     mut diagnostic_note: Option<String>,
     change_risk_sidecar: Option<&SidecarLoadOutcome>,
+    semantic_mode: SemanticConflictMode,
+    semantic_summaries: Option<&[TargetSemanticSummary]>,
+    deadline: Option<Instant>,
 ) -> MergeQueuePlanReport {
     let n = targets.len();
     let cap = opts.limit.clamp(1, MAX_SEMANTIC_CONFLICTS_LIMIT);
@@ -613,6 +678,9 @@ pub fn plan_merge_queue_from_targets_with_change_risk(
     // Directed edges: `prereq -> dependent` (callee lands before caller).
     let mut topo_edges: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     let mut any_truncated = targets.iter().any(|t| t.truncated);
+    let mut sem_timed_out = false;
+    let effective_deadline = deadline
+        .unwrap_or_else(|| Instant::now() + Duration::from_millis(DEFAULT_MERGE_QUEUE_BUDGET_MS));
 
     for i in 0..n {
         for j in (i + 1)..n {
@@ -651,10 +719,40 @@ pub fn plan_merge_queue_from_targets_with_change_risk(
             let ext_paths = external_by_pair.get(&(i, j));
             let has_merge_tree_conflict = ext_paths.is_some();
 
+            let semantic_interference_findings = if semantic_mode.is_enabled() {
+                if let Some(sums) = semantic_summaries {
+                    if let (Some(sum_a), Some(sum_b)) = (sums.get(i), sums.get(j)) {
+                        let pair_sem = analyze_pair_semantic_interference(
+                            a,
+                            sum_a,
+                            b,
+                            sum_b,
+                            csr,
+                            semantic_mode,
+                            cap,
+                            effective_deadline,
+                        );
+                        if pair_sem.timed_out {
+                            sem_timed_out = true;
+                            any_truncated = true;
+                        }
+                        pair_sem.findings
+                    } else {
+                        Vec::new()
+                    }
+                } else {
+                    Vec::new()
+                }
+            } else {
+                Vec::new()
+            };
+            let has_semantic_interference = !semantic_interference_findings.is_empty();
+
             if direct_symbol_count == 0
                 && path_add_add_count == 0
                 && caller_callee_count == 0
                 && !has_merge_tree_conflict
+                && !has_semantic_interference
             {
                 continue;
             }
@@ -678,8 +776,10 @@ pub fn plan_merge_queue_from_targets_with_change_risk(
                 "path_add_add_collision"
             } else if caller_callee_count > 0 {
                 "caller_callee_1hop"
-            } else {
+            } else if has_merge_tree_conflict {
                 "git_merge_tree"
+            } else {
+                "semantic_interference"
             };
 
             conflict_adj[i].insert(j);
@@ -708,6 +808,7 @@ pub fn plan_merge_queue_from_targets_with_change_risk(
                 caller_callee_edges: pair_report.caller_callee_links,
                 merge_tree_paths,
                 dependency_direction: direction,
+                semantic_interference_findings,
             });
             if pair_report.truncated {
                 any_truncated = true;
@@ -954,6 +1055,13 @@ pub fn plan_merge_queue_from_targets_with_change_risk(
 
     let has_conflicts = !conflict_matrix.is_empty();
     let status = if has_conflicts { "conflicts" } else { "clean" };
+    let experimental_semantic_conflict_status = if !semantic_mode.is_enabled() {
+        None
+    } else if sem_timed_out {
+        Some("degraded_timeout".to_string())
+    } else {
+        Some(format!("active:{}", semantic_mode.as_str()))
+    };
 
     MergeQueuePlanReport {
         index_state: IndexState::Ready,
@@ -975,6 +1083,7 @@ pub fn plan_merge_queue_from_targets_with_change_risk(
         conflict_matrix,
         compatible_batches,
         experimental_risk_status,
+        experimental_semantic_conflict_status,
     }
 }
 
@@ -1803,6 +1912,94 @@ pub fn beta() -> i32 {
                 .any(|edge| edge.target_a == pr_c_sha || edge.target_b == pr_c_sha),
             "disjoint PR-C editing beta must not conflict: {:?}",
             report.conflict_matrix
+        );
+    }
+
+    #[test]
+    fn semantic_conflict_off_is_byte_identical_to_default_planner() {
+        let csr = build_csr(4, &[(0, 1), (1, 2)]);
+        let targets = vec![
+            make_target("left", &[0], &["src/a.rs"], &[], 1),
+            make_target("right", &[2], &["src/b.rs"], &[], 1),
+        ];
+        let opts = MergeQueuePlanOptions::default();
+        let baseline = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
+        let with_off = plan_merge_queue_from_targets_with_experiments(
+            &targets,
+            &csr,
+            None,
+            &opts,
+            None,
+            None,
+            SemanticConflictMode::Off,
+            None,
+            None,
+        );
+        assert_eq!(
+            serde_json::to_string(&baseline).unwrap(),
+            serde_json::to_string(&with_off).unwrap()
+        );
+        assert!(with_off.experimental_semantic_conflict_status.is_none());
+        assert_eq!(with_off.status, "clean");
+    }
+
+    #[test]
+    fn semantic_conflict_hybrid_detects_2hop_and_fails_closed_on_expired_deadline() {
+        let csr = build_csr(4, &[(0, 1), (1, 2)]);
+        let targets = vec![
+            make_target("left", &[0], &["src/a.rs"], &[], 1),
+            make_target("right", &[2], &["src/b.rs"], &[], 1),
+        ];
+        let sums = vec![
+            TargetSemanticSummary {
+                target: "left".to_string(),
+                ..Default::default()
+            },
+            TargetSemanticSummary {
+                target: "right".to_string(),
+                ..Default::default()
+            },
+        ];
+        let opts = MergeQueuePlanOptions::default();
+
+        let hybrid = plan_merge_queue_from_targets_with_experiments(
+            &targets,
+            &csr,
+            None,
+            &opts,
+            None,
+            None,
+            SemanticConflictMode::Hybrid,
+            Some(&sums),
+            Some(Instant::now() + Duration::from_secs(5)),
+        );
+        assert_eq!(hybrid.status, "conflicts");
+        assert_eq!(
+            hybrid.experimental_semantic_conflict_status.as_deref(),
+            Some("active:hybrid")
+        );
+        assert_eq!(hybrid.conflict_matrix.len(), 1);
+        assert_eq!(hybrid.conflict_matrix[0].relation, "semantic_interference");
+        assert!(!hybrid.conflict_matrix[0]
+            .semantic_interference_findings
+            .is_empty());
+
+        // Expired deadline marks truncated + degraded_timeout so caller fails closed.
+        let expired = plan_merge_queue_from_targets_with_experiments(
+            &targets,
+            &csr,
+            None,
+            &opts,
+            None,
+            None,
+            SemanticConflictMode::Hybrid,
+            Some(&sums),
+            Some(Instant::now() - Duration::from_millis(1)),
+        );
+        assert!(expired.truncated);
+        assert_eq!(
+            expired.experimental_semantic_conflict_status.as_deref(),
+            Some("degraded_timeout")
         );
     }
 }

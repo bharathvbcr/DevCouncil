@@ -37,3 +37,4 @@ Every `docs/research/<topic>.md` file must include these headings:
 | `lappi-verify-advisory` | `DEVCOUNCIL_LAPPI_ASK` | `env` | `grandfathered` | `devcouncil-verify` | [lappi-verify-advisory.md](lappi-verify-advisory.md) |
 | `context-pack` | `DEVMAP_EXP_CONTEXT_PACK` | `env` | `iterate` | `devmap-query` | [context-pack.md](context-pack.md) |
 | `change-risk-scoring` | `DEVMAP_EXP_CHANGE_RISK` | `env` | `iterate` | `devmap-query` | [change-risk-scoring.md](change-risk-scoring.md) |
+| `semantic-conflict-prediction` | `DEVMAP_EXP_SEMANTIC_CONFLICT` | `env` | `active` | `devmap-query` | [semantic-conflict-prediction.md](semantic-conflict-prediction.md) |
