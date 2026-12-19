@@ -195,7 +195,12 @@ use super::*;
 /// a dispatch candidate only for test callers in its own package directory.
 /// Stored Go edges and unresolved classes are stale. (Neither pull request
 /// bumped; their merges take 33.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "33";
+/// 34: JS/TS multi-hop namespace barrel traversal and `.d.cts`/`.cjs` subpath
+/// export fallback, multi-step fluent factory chain receiver typing with
+/// nominal generic base stripping, and callable `$constructor` merged-declaration
+/// `SameFile` resolution (extraction v144), so stored JS/TS edges and unresolved
+/// classes are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "34";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
