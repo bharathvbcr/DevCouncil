@@ -215,6 +215,24 @@
       "absent": ["items", "walk_incomplete_reason"],
       "exit": "0 on writers report"
     },
+    "merge_queue_plan_result": {
+      "command": "devmap --root ROOT --json merge-queue-plan [--base-ref REV] [--limit N] [--max-targets N] [--allow-degraded] TARGET...",
+      "required": {"index_state": "string", "source_freshness": "object", "repository": "object", "status": "string", "verified": "boolean", "csr_graph_available": "boolean", "has_conflicts": ["boolean", "null"], "targets_requested": "number", "targets_analyzed": "number", "truncated": "boolean", "targets": "array", "recommended_order": "array", "conflict_matrix": "array", "compatible_batches": "array"},
+      "nested": {
+        "source_freshness": {"fresh": ["boolean", "null"]},
+        "repository": {"root": "string", "store": "string"}
+      },
+      "exit": "0 when clean or degraded with --allow-degraded; 1 when conflicts are detected with JSON report on stdout; 2 when degraded without --allow-degraded; non-zero with error_envelope on invocation failure"
+    },
+    "semantic_conflicts_result": {
+      "command": "devmap --root ROOT --json semantic-conflicts [--base-ref REV] [--limit N] [--allow-degraded] TARGET_A TARGET_B",
+      "required": {"index_state": "string", "source_freshness": "object", "repository": "object", "target_a": "string", "target_b": "string", "status": "string", "verified": "boolean", "csr_graph_available": "boolean", "has_conflicts": ["boolean", "null"], "direct_dirty_node_overlap": "number", "caller_callee_linked_nodes": "number", "direct_symbols": "array", "caller_callee_links": "array", "diagnostics_truncated": "boolean", "truncated": "boolean"},
+      "nested": {
+        "source_freshness": {"fresh": ["boolean", "null"]},
+        "repository": {"root": "string", "store": "string"}
+      },
+      "exit": "0 when clean or degraded with --allow-degraded; 1 when conflicts are detected with JSON report on stdout; 2 when degraded without --allow-degraded; non-zero with error_envelope on invocation failure"
+    },
     "error_envelope": {
       "command": "any devmap --json command that fails before producing a report",
       "required": {"error": "string"},

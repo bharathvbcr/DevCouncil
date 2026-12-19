@@ -21,6 +21,9 @@
 # React context providers (`AuthContext.tsx::makeAuth.signOut`).
 # 2026-12-18: typescript rose from 84 rows (3 false positives) to 86 (3) when the html fixture
 # (pull request #664) added two exported, never-imported namesakes in src/decoy.ts.
+# 2026-12-19: rust rose from 5 rows (0 false positives) to 7 (0) when rust left
+# CONFIDENT_TIER_ELIGIBLE (GitPulse corpus: 37 of 38 0.9-tier rows false); the
+# fixture's two confident rust rows now land in the 0.4 tier with confident_tier_unproven.
 # language	rows	false_positive
 c	3	0
 cpp	2	0
@@ -32,7 +35,7 @@ kotlin	19	0
 php	2	0
 python	66	1
 ruby	2	0
-rust	5	0
+rust	7	0
 swift	9	0
 tsx	15	0
 typescript	86	3

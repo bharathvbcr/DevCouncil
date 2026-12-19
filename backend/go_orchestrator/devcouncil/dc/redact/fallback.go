@@ -1,8 +1,12 @@
 package redact
 
 import (
+	"bytes"
+	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"regexp"
+	"strings"
 	"sync"
 )
 
@@ -10,15 +14,28 @@ type fallbackRule struct {
 	name        string
 	re          *regexp.Regexp
 	replacement string
+	contains    func(string) bool
+	apply       func(string) string
 }
 
-// fallbackRules holds high-confidence secret token patterns for pure-Go
-// defense-in-depth egress scrubbing. Patterns are ordered longest/most-specific
-// prefix first and use non-alphanumeric leading boundaries (not `\b`, because
-// `_` is a word char in regex and must still separate tokens in filenames or
-// identifiers). Replacements are inert markers that never re-trigger any rule
-// or break JSON/Markdown/SARIF structure.
+// fallbackRules holds high-confidence secret token and contextual secret
+// patterns for pure-Go defense-in-depth egress scrubbing. Patterns are ordered
+// longest/most-specific prefix first, followed by JWT/JWE decoding and
+// contextual rules, and use non-alphanumeric leading boundaries (not `\b`,
+// because `_` is a word char in regex and must still separate tokens in
+// filenames or identifiers). Replacements are inert markers that never
+// re-trigger any rule or break JSON/Markdown/SARIF structure.
 var fallbackRules = sync.OnceValue(func() []fallbackRule {
+	urlCredsRe := regexp.MustCompile(`([a-zA-Z][a-zA-Z0-9+.-]{1,20}://[^/\s:@"'` + "`" + `]+:)([^/\s@"'` + "`" + `<>]+)(@)`)
+	authHeaderRe := regexp.MustCompile(`(?i)((?:["']?Authorization["']?\s*[:=]\s*["']?)(?:Bearer|Basic|Token|Digest|Negotiate|AWS4-HMAC-SHA256)\s+)([^\s"',;\r\n\\` + "`" + `]+)`)
+	cookieJSONRe := regexp.MustCompile(`(?i)(["'](?:Set-)?Cookie["']\s*:\s*")((?:[^"\\\r\n]|\\.)+)(")`)
+	cookieInlineRe := regexp.MustCompile(`(?i)((?:^|[^A-Za-z0-9_-])(?:Set-)?Cookie\s*:\s*)([^\r\n"'\\` + "`" + `]+)`)
+	cliFlagQuotedRe := regexp.MustCompile(`(?i)((?:^|[\s"'` + "`" + `])--(?:password|passwd|secret|client-secret|api-key|apikey|token|access-token|refresh-token|auth-token|oauth-token|oauth2-bearer)=["'])([^"'\r\n\\]+)(["'])`)
+	cliFlagUnquotedRe := regexp.MustCompile(`(?i)((?:^|[\s"'` + "`" + `])--(?:password|passwd|secret|client-secret|api-key|apikey|token|access-token|refresh-token|auth-token|oauth-token|oauth2-bearer)=)([^\s"'` + "`" + `\\;,)\r\n]+)`)
+	cliFlagSpacedRe := regexp.MustCompile(`(?i)((?:^|[\s"'` + "`" + `])--(?:password|passwd|client-secret|api-key|apikey|access-token|refresh-token|auth-token|oauth-token|oauth2-bearer)\s+)(["']?)([^\s"'` + "`" + `\\;,)\r\n-][^\s"'` + "`" + `\\;,)\r\n]*)`)
+	assignQuotedRe := regexp.MustCompile(`(?i)((?:^|[^A-Za-z0-9_])["']?(?:[A-Za-z0-9_.-]*[_-])?(?:password|passwd|passphrase|client_secret|api_key|apikey|access_token|refresh_token|auth_token|oauth_token|secret_key|signing_key|encryption_key|master_key|jwt_key|private_key)["']?\s*[:=]\s*["'])([^"'\r\n\\]+)(["'])`)
+	assignUnquotedRe := regexp.MustCompile(`(?i)((?:^|[^A-Za-z0-9_])(?:[A-Za-z0-9_.-]*[_-])?(?:password|passwd|passphrase|client_secret|api_key|apikey|access_token|refresh_token|auth_token|oauth_token|secret_key|signing_key|encryption_key|master_key|jwt_key|private_key)\s*[:=]\s*)([^\s"'` + "`" + `\\;,)\r\n}]+)`)
+
 	return []fallbackRule{
 		{
 			name:        "pem_private_key_block",
@@ -91,6 +108,11 @@ var fallbackRules = sync.OnceValue(func() []fallbackRule {
 			replacement: "${1}[REDACTED:google-api-key]",
 		},
 		{
+			name:        "google_oauth_access_token",
+			re:          regexp.MustCompile(`(^|[^A-Za-z0-9])ya29\.[A-Za-z0-9_-][A-Za-z0-9._-]{18,}[A-Za-z0-9_-]`),
+			replacement: "${1}[REDACTED:google-oauth-token]",
+		},
+		{
 			name:        "google_oauth_client_secret",
 			re:          regexp.MustCompile(`(^|[^A-Za-z0-9])GOCSPX-[A-Za-z0-9_-]{20,}`),
 			replacement: "${1}[REDACTED:google-oauth-secret]",
@@ -106,9 +128,39 @@ var fallbackRules = sync.OnceValue(func() []fallbackRule {
 			replacement: "${1}[REDACTED:slack-token]",
 		},
 		{
+			name:        "sendgrid_api_key",
+			re:          regexp.MustCompile(`(^|[^A-Za-z0-9])SG\.[A-Za-z0-9_-]{16,}\.[A-Za-z0-9_-]{16,}`),
+			replacement: "${1}[REDACTED:sendgrid-key]",
+		},
+		{
 			name:        "npm_token",
 			re:          regexp.MustCompile(`(^|[^A-Za-z0-9])npm_[A-Za-z0-9]{30,}`),
 			replacement: "${1}[REDACTED:npm-token]",
+		},
+		{
+			name:        "pypi_api_token",
+			re:          regexp.MustCompile(`(^|[^A-Za-z0-9])pypi-[A-Za-z0-9_-]{24,}`),
+			replacement: "${1}[REDACTED:pypi-token]",
+		},
+		{
+			name:        "digitalocean_token",
+			re:          regexp.MustCompile(`(^|[^A-Za-z0-9])do[por]_v1_[A-Za-z0-9]{20,}`),
+			replacement: "${1}[REDACTED:digitalocean-token]",
+		},
+		{
+			name:        "linear_token",
+			re:          regexp.MustCompile(`(^|[^A-Za-z0-9])lin_(?:api|oauth)_[A-Za-z0-9]{20,}`),
+			replacement: "${1}[REDACTED:linear-token]",
+		},
+		{
+			name:        "groq_api_key",
+			re:          regexp.MustCompile(`(^|[^A-Za-z0-9])gsk_[A-Za-z0-9]{24,}`),
+			replacement: "${1}[REDACTED:groq-key]",
+		},
+		{
+			name:        "vault_token",
+			re:          regexp.MustCompile(`(^|[^A-Za-z0-9])hv[sbr]\.[A-Za-z0-9_-]{20,}`),
+			replacement: "${1}[REDACTED:vault-token]",
 		},
 		{
 			name:        "huggingface_token",
@@ -116,17 +168,291 @@ var fallbackRules = sync.OnceValue(func() []fallbackRule {
 			replacement: "${1}[REDACTED:hf-token]",
 		},
 		{
-			name:        "jwe_token",
-			re:          regexp.MustCompile(`(^|[^A-Za-z0-9])e[yw][A-Za-z0-9_-]{8,}={0,2}\.[A-Za-z0-9_-]*={0,2}\.[A-Za-z0-9_-]{10,}={0,2}\.[A-Za-z0-9_-]+={0,2}\.[A-Za-z0-9_-]{10,}={0,2}`),
-			replacement: "${1}[REDACTED:jwt]",
+			name:        "azure_account_key",
+			re:          regexp.MustCompile(`(?i)(AccountKey\s*=\s*["']?)([A-Za-z0-9+/]{24,}={0,2})`),
+			replacement: "${1}[REDACTED:azure-account-key]",
 		},
 		{
-			name:        "jwt_token",
-			re:          regexp.MustCompile(`(^|[^A-Za-z0-9])e[yw][A-Za-z0-9_-]{8,}={0,2}\.e[yw][A-Za-z0-9_-]{8,}={0,2}\.[A-Za-z0-9_-]{10,}={0,2}`),
-			replacement: "${1}[REDACTED:jwt]",
+			name:     "jwt_and_jwe_token",
+			contains: containsJWTOrJWE,
+			apply:    scrubJWTAndJWE,
 		},
+		// Contextual secret rules (run after vendor token, PEM, and JWT rules
+		// so specific markers are preserved and already-redacted values are skipped).
+		makeSubmatchRule("url_credentials", urlCredsRe, 2, "[REDACTED:url-password]", isInertRedactedValue),
+		makeSubmatchRule("authorization_header", authHeaderRe, 2, "[REDACTED:auth-header]", isInertRedactedValue),
+		makeSubmatchRule("cookie_header_json", cookieJSONRe, 2, "[REDACTED:cookie]", isInertRedactedValue),
+		makeSubmatchRule("cookie_header_inline", cookieInlineRe, 2, "[REDACTED:cookie]", isInertRedactedValue),
+		makeSubmatchRule("cli_secret_flag_quoted", cliFlagQuotedRe, 2, "[REDACTED:cli-secret]", isInertAssignmentValue),
+		makeSubmatchRule("cli_secret_flag_unquoted", cliFlagUnquotedRe, 2, "[REDACTED:cli-secret]", isInertAssignmentValue),
+		makeSubmatchRule("cli_secret_flag_spaced", cliFlagSpacedRe, 3, "[REDACTED:cli-secret]", isInertAssignmentValue),
+		makeSubmatchRule("secret_assignment_quoted", assignQuotedRe, 2, "[REDACTED:credential]", isInertAssignmentValue),
+		makeSubmatchRule("secret_assignment_unquoted", assignUnquotedRe, 2, "[REDACTED:credential]", isInertAssignmentValue),
 	}
 })
+
+func makeSubmatchRule(name string, re *regexp.Regexp, valueGroup int, marker string, skip func(string) bool) fallbackRule {
+	return fallbackRule{
+		name: name,
+		contains: func(text string) bool {
+			for _, idx := range re.FindAllStringSubmatchIndex(text, -1) {
+				start, end := idx[2*valueGroup], idx[2*valueGroup+1]
+				if start < 0 || end < 0 {
+					continue
+				}
+				if !skip(text[start:end]) {
+					return true
+				}
+			}
+			return false
+		},
+		apply: func(text string) string {
+			matches := re.FindAllStringSubmatchIndex(text, -1)
+			if len(matches) == 0 {
+				return text
+			}
+			var b strings.Builder
+			last := 0
+			changed := false
+			for _, idx := range matches {
+				start, end := idx[2*valueGroup], idx[2*valueGroup+1]
+				if start < 0 || end < 0 || start < last {
+					continue
+				}
+				if skip(text[start:end]) {
+					continue
+				}
+				if !changed {
+					b.Grow(len(text))
+					changed = true
+				}
+				b.WriteString(text[last:start])
+				b.WriteString(marker)
+				last = end
+			}
+			if !changed {
+				return text
+			}
+			b.WriteString(text[last:])
+			return b.String()
+		},
+	}
+}
+
+func isInertRedactedValue(raw string) bool {
+	v := strings.TrimSpace(raw)
+	if len(v) >= 2 && ((v[0] == '"' && v[len(v)-1] == '"') || (v[0] == '\'' && v[len(v)-1] == '\'')) {
+		v = strings.TrimSpace(v[1 : len(v)-1])
+	}
+	if v == "" {
+		return true
+	}
+	if strings.HasPrefix(v, "[REDACTED") && strings.HasSuffix(v, "]") {
+		return true
+	}
+	if v == "<redacted>" || v == "<private key redacted>" ||
+		strings.HasPrefix(v, "<redacted>\\n") ||
+		strings.HasPrefix(v, "<redacted>\\r") ||
+		strings.HasPrefix(v, "<redacted>\\t") {
+		return true
+	}
+	if strings.Trim(v, "*") == "" {
+		return true
+	}
+	return false
+}
+
+func isInertAssignmentValue(raw string) bool {
+	if isInertRedactedValue(raw) {
+		return true
+	}
+	v := strings.TrimSpace(raw)
+	if len(v) < 3 {
+		return true
+	}
+	if strings.HasPrefix(v, "$") || strings.HasPrefix(v, "{{") {
+		return true
+	}
+	switch strings.ToLower(v) {
+	case "true", "false", "null", "nil", "none", "undefined":
+		return true
+	}
+	return false
+}
+
+func isB64URLByte(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-' || b == '_'
+}
+
+func isASCIIAlnum(b byte) bool {
+	return (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9')
+}
+
+func isValidB64URLSegment(seg string) bool {
+	if seg == "" {
+		return false
+	}
+	trimmed := strings.TrimRight(seg, "=")
+	if len(seg)-len(trimmed) > 2 || trimmed == "" {
+		return false
+	}
+	for i := 0; i < len(trimmed); i++ {
+		if !isB64URLByte(trimmed[i]) {
+			return false
+		}
+	}
+	return true
+}
+
+func decodeJSONObjectB64URL(seg string) ([]byte, bool) {
+	if len(seg) < 8 || !isValidB64URLSegment(seg) {
+		return nil, false
+	}
+	raw := strings.TrimRight(seg, "=")
+	if len(raw)%4 == 1 {
+		return nil, false
+	}
+	decoded, err := base64.RawURLEncoding.DecodeString(raw)
+	if err != nil {
+		return nil, false
+	}
+	trimmed := bytes.TrimSpace(decoded)
+	if len(trimmed) < 2 || trimmed[0] != '{' || trimmed[len(trimmed)-1] != '}' {
+		return nil, false
+	}
+	if !json.Valid(trimmed) {
+		return nil, false
+	}
+	return trimmed, true
+}
+
+func findJWTHeaderStart(text string, segStart, segEnd int) (int, bool, bool) {
+	seg := text[segStart:segEnd]
+	if len(seg) < 8 {
+		return 0, false, false
+	}
+	if segStart == 0 || !isASCIIAlnum(text[segStart-1]) {
+		if decoded, ok := decodeJSONObjectB64URL(seg); ok {
+			return segStart, bytes.Contains(decoded, []byte(`"enc"`)), true
+		}
+	}
+	for i := 0; i < len(seg); i++ {
+		if seg[i] == '_' && len(seg)-(i+1) >= 8 {
+			if decoded, ok := decodeJSONObjectB64URL(seg[i+1:]); ok {
+				return segStart + i + 1, bytes.Contains(decoded, []byte(`"enc"`)), true
+			}
+		}
+	}
+	return 0, false, false
+}
+
+func jwtRunEnd(text string, start int) int {
+	end := start
+	for end < len(text) {
+		b := text[end]
+		if isB64URLByte(b) || b == '.' {
+			end++
+		} else if b == '=' {
+			eqEnd := end
+			for eqEnd < len(text) && text[eqEnd] == '=' {
+				eqEnd++
+			}
+			if eqEnd-end <= 2 && (eqEnd >= len(text) || !isB64URLByte(text[eqEnd])) {
+				end = eqEnd
+			} else {
+				break
+			}
+		} else {
+			break
+		}
+	}
+	return end
+}
+
+func findJWTAndJWESpans(text string) [][2]int {
+	var spans [][2]int
+	at := 0
+	for at < len(text) {
+		if !isB64URLByte(text[at]) && text[at] != '.' {
+			at++
+			continue
+		}
+		end := jwtRunEnd(text, at)
+		run := text[at:end]
+		if strings.ContainsRune(run, '.') {
+			var segs [][2]int
+			segStart := at
+			for i := at; i < end; i++ {
+				if text[i] == '.' {
+					segs = append(segs, [2]int{segStart, i})
+					segStart = i + 1
+				}
+			}
+			segs = append(segs, [2]int{segStart, end})
+			for i := 0; i <= len(segs)-3; i++ {
+				s0, e0 := segs[i][0], segs[i][1]
+				if e0-s0 < 8 {
+					continue
+				}
+				seg1 := text[segs[i+1][0]:segs[i+1][1]]
+				seg2 := text[segs[i+2][0]:segs[i+2][1]]
+
+				_, seg1JSON := decodeJSONObjectB64URL(seg1)
+				jwtTail := seg1JSON && (seg2 == "" || (len(seg2) >= 10 && isValidB64URLSegment(seg2)))
+
+				jweTail := false
+				if i+4 < len(segs) {
+					seg3 := text[segs[i+3][0]:segs[i+3][1]]
+					seg4 := text[segs[i+4][0]:segs[i+4][1]]
+					jweTail = (seg1 == "" || isValidB64URLSegment(seg1)) &&
+						len(seg2) >= 10 && isValidB64URLSegment(seg2) &&
+						len(seg3) > 0 && isValidB64URLSegment(seg3) &&
+						len(seg4) >= 10 && isValidB64URLSegment(seg4)
+				}
+				if !jwtTail && !jweTail {
+					continue
+				}
+				headerStart, hasEnc, ok := findJWTHeaderStart(text, s0, e0)
+				if !ok {
+					continue
+				}
+				if jweTail && (!jwtTail || hasEnc) {
+					spans = append(spans, [2]int{headerStart, segs[i+4][1]})
+					i += 4
+				} else if jwtTail {
+					spans = append(spans, [2]int{headerStart, segs[i+2][1]})
+					i += 2
+				}
+			}
+		}
+		at = end
+	}
+	return spans
+}
+
+func containsJWTOrJWE(text string) bool {
+	return len(findJWTAndJWESpans(text)) > 0
+}
+
+func scrubJWTAndJWE(text string) string {
+	spans := findJWTAndJWESpans(text)
+	if len(spans) == 0 {
+		return text
+	}
+	var b strings.Builder
+	b.Grow(len(text))
+	last := 0
+	for _, sp := range spans {
+		if sp[0] < last {
+			continue
+		}
+		b.WriteString(text[last:sp[0]])
+		b.WriteString("[REDACTED:jwt]")
+		last = sp[1]
+	}
+	b.WriteString(text[last:])
+	return b.String()
+}
 
 const maxFallbackPasses = 8
 
@@ -134,6 +460,12 @@ const maxFallbackPasses = 8
 // fallback secret pattern.
 func ContainsFallbackSecret(text string) bool {
 	for _, rule := range fallbackRules() {
+		if rule.contains != nil {
+			if rule.contains(text) {
+				return true
+			}
+			continue
+		}
 		if rule.re.MatchString(text) {
 			return true
 		}
@@ -141,9 +473,9 @@ func ContainsFallbackSecret(text string) bool {
 	return false
 }
 
-// ScrubFallback redacts high-confidence secret token patterns in pure Go and
-// verifies convergence before returning. Fails closed if the output still
-// matches any secret pattern after maxFallbackPasses.
+// ScrubFallback redacts high-confidence secret token and contextual secret
+// patterns in pure Go and verifies convergence before returning. Fails closed
+// if the output still matches any secret pattern after maxFallbackPasses.
 func ScrubFallback(text string) (string, error) {
 	if text == "" {
 		return "", nil
@@ -152,7 +484,11 @@ func ScrubFallback(text string) (string, error) {
 	for pass := 0; pass < maxFallbackPasses; pass++ {
 		next := cur
 		for _, rule := range fallbackRules() {
-			next = rule.re.ReplaceAllString(next, rule.replacement)
+			if rule.apply != nil {
+				next = rule.apply(next)
+			} else {
+				next = rule.re.ReplaceAllString(next, rule.replacement)
+			}
 		}
 		if next == cur {
 			break
