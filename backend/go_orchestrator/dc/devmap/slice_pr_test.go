@@ -50,6 +50,22 @@ func TestDecodeSlicePRValid(t *testing.T) {
 	}
 }
 
+func TestDecodeSlicePRDecodesNonSymbolKind(t *testing.T) {
+	raw := strings.Replace(
+		sliceDoc(sliceTestHead, 8000, 40, 2, 2, 0, false),
+		`"unattributed": []`,
+		`"unattributed": [{"path": "src/lib.rs", "reason": {"kind": "outside_every_symbol", "nearest_symbol": "src/lib.rs::target", "non_symbol_kind": "comment"}}]`,
+		1,
+	)
+	res, err := DecodeSlicePR([]byte(raw))
+	if err != nil {
+		t.Fatalf("DecodeSlicePR failed: %v", err)
+	}
+	if len(res.Unattributed) != 1 || res.Unattributed[0].NonSymbolKind != "comment" {
+		t.Fatalf("unattributed = %+v, want NonSymbolKind=comment", res.Unattributed)
+	}
+}
+
 func TestDecodeSlicePRRejectsMissingCompletenessFields(t *testing.T) {
 	for _, field := range []string{
 		"change", "head_sha", "budget", "resolution", "shown", "total", "hidden",

@@ -92,6 +92,83 @@ def compute_prf(predicted: set[str], ground_truth: set[str]) -> dict[str, float 
     }
 
 
+def compute_wall_stats(samples: list[float]) -> dict[str, float | list[float] | None]:
+    """Return median wall_s plus per-case wall-time spread statistics."""
+    if not samples:
+        return {
+            "wall_s": None,
+            "wall_samples_s": [],
+            "wall_min_s": None,
+            "wall_median_s": None,
+            "wall_max_s": None,
+            "wall_iqr_s": None,
+        }
+    ordered = sorted(float(x) for x in samples)
+    med = statistics.median(ordered)
+    if len(ordered) == 1:
+        iqr = 0.0
+    else:
+        q1, _, q3 = statistics.quantiles(ordered, n=4, method="inclusive")
+        iqr = q3 - q1
+    return {
+        "wall_s": round(med, 6),
+        "wall_samples_s": [round(float(x), 6) for x in samples],
+        "wall_min_s": round(ordered[0], 6),
+        "wall_median_s": round(med, 6),
+        "wall_max_s": round(ordered[-1], 6),
+        "wall_iqr_s": round(iqr, 6),
+    }
+
+
+def summarize_wall_spread(walls: list[float]) -> dict[str, float | None]:
+    """Summarize wall-time spread (min, median, max, IQR) across an arm."""
+    if not walls:
+        return {
+            "min_wall_s": None,
+            "median_wall_s": None,
+            "max_wall_s": None,
+            "iqr_wall_s": None,
+        }
+    ordered = sorted(float(w) for w in walls)
+    med = statistics.median(ordered)
+    if len(ordered) == 1:
+        iqr = 0.0
+    else:
+        q1, _, q3 = statistics.quantiles(ordered, n=4, method="inclusive")
+        iqr = q3 - q1
+    return {
+        "min_wall_s": round(ordered[0], 4),
+        "median_wall_s": round(med, 4),
+        "max_wall_s": round(ordered[-1], 4),
+        "iqr_wall_s": round(iqr, 4),
+    }
+
+
+def _collect_arm_wall_samples(rows: list[dict], arm: str) -> list[float]:
+    samples: list[float] = []
+    for r in rows:
+        arm_data = r[arm]
+        raw_samples = arm_data.get("wall_samples_s")
+        if isinstance(raw_samples, list) and raw_samples:
+            samples.extend(float(x) for x in raw_samples if x is not None)
+        elif arm_data.get("wall_s") is not None:
+            samples.append(float(arm_data["wall_s"]))
+    return samples
+
+
+def run_repeated(fn, repeats: int) -> dict:
+    """Execute a benchmark arm `repeats` times and attach wall-time spread."""
+    result: dict | None = None
+    samples: list[float] = []
+    for _ in range(repeats):
+        res = fn()
+        result = res
+        if res.get("wall_s") is not None:
+            samples.append(float(res["wall_s"]))
+    assert result is not None
+    return {**result, **compute_wall_stats(samples)}
+
+
 def aggregate_blast_arm(rows: list[dict], arm: str) -> dict:
     n = len(rows)
     if n == 0:
@@ -105,7 +182,7 @@ def aggregate_blast_arm(rows: list[dict], arm: str) -> dict:
     macro_p = statistics.mean(r[arm]["precision"] for r in rows)
     macro_r = statistics.mean(r[arm]["recall"] for r in rows)
     macro_f1 = statistics.mean(r[arm]["f1"] for r in rows)
-    walls = [r[arm]["wall_s"] for r in rows if r[arm].get("wall_s") is not None]
+    walls = _collect_arm_wall_samples(rows, arm)
     out: dict = {
         "cases": n,
         "tp": tp,
@@ -117,7 +194,7 @@ def aggregate_blast_arm(rows: list[dict], arm: str) -> dict:
         "macro_precision": round(macro_p, 4),
         "macro_recall": round(macro_r, 4),
         "macro_f1": round(macro_f1, 4),
-        "median_wall_s": round(statistics.median(walls), 4) if walls else None,
+        **summarize_wall_spread(walls),
     }
     if arm in ("devmap_impact", "devmap_impact_legacy"):
         wi = sum(1 for r in rows if r[arm].get("walk_incomplete"))
@@ -175,7 +252,7 @@ def aggregate_suspects_arm(rows: list[dict], arm: str) -> dict:
     mrr = statistics.mean(r[arm]["rr"] for r in rows)
     refusals = sum(1 for r in rows if r[arm].get("refused"))
     incomplete = sum(1 for r in rows if r[arm].get("complete") is False)
-    walls = [r[arm]["wall_s"] for r in rows if r[arm].get("wall_s") is not None]
+    walls = _collect_arm_wall_samples(rows, arm)
     return {
         "cases": n,
         "hit_at_1": round(hit1 / n, 4),
@@ -187,7 +264,7 @@ def aggregate_suspects_arm(rows: list[dict], arm: str) -> dict:
         "refusal_rate": round(refusals / n, 4),
         "incomplete_count": incomplete,
         "incomplete_rate": round(incomplete / n, 4),
-        "median_wall_s": round(statistics.median(walls), 4) if walls else None,
+        **summarize_wall_spread(walls),
     }
 
 
@@ -538,8 +615,8 @@ def render_report(summary: dict) -> str:
         "",
         "## 2. Blast-Radius Accuracy (DevMap vs `rg` and LSP)",
         "",
-        "| Arm | Cases | Micro Precision | Micro Recall | Micro F1 | Macro Recall | `walk_incomplete` | `complete: false` | `seeds_capped` | `change_unattributed` | Median Wall (s) |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Arm | Cases | Micro Precision | Micro Recall | Micro F1 | Macro Recall | `walk_incomplete` | `complete: false` | `seeds_capped` | `change_unattributed` | Median Wall (s) | Wall Spread (min / IQR / max) |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for label, key in [
         ("`devmap impact` (qualified-first)", "devmap_impact"),
@@ -558,9 +635,13 @@ def render_report(summary: dict) -> str:
         sc = f"{m['seeds_capped_rate']:.1%} ({m['seeds_capped_count']})" if "seeds_capped_rate" in m else "—"
         cu = f"{m['change_unattributed_rate']:.1%} ({m['change_unattributed_count']})" if "change_unattributed_rate" in m else "—"
         med_wall = f"{m['median_wall_s']:.3f}" if m.get("median_wall_s") is not None else "—"
+        if m.get("min_wall_s") is not None and m.get("iqr_wall_s") is not None and m.get("max_wall_s") is not None:
+            spread_wall = f"{m['min_wall_s']:.3f} / {m['iqr_wall_s']:.3f} / {m['max_wall_s']:.3f}"
+        else:
+            spread_wall = "—"
         lines.append(
             f"| {label} | {m['cases']} | {m['micro_precision']:.1%} | {m['micro_recall']:.1%} | {m['micro_f1']:.1%} | "
-            f"{m['macro_recall']:.1%} | {wi} | {cf} | {sc} | {cu} | {med_wall} |"
+            f"{m['macro_recall']:.1%} | {wi} | {cf} | {sc} | {cu} | {med_wall} | {spread_wall} |"
         )
 
     lines.extend([
@@ -597,19 +678,24 @@ def render_report(summary: dict) -> str:
         "",
         "Note: `waylode_codeintel_suspects` (`GitPulse/src-tauri/src/codeintel/suspects.rs`) invokes `dc_regress::suspects` through `dc_regress_store::StoreGraph` — the exact same analysis engine and store adapter as `devmap suspects` — and maps `SymptomNotFound` / `GitUnavailable` / `GraphEmpty` to `available: false` (fatal refusal) while surfacing non-fatal `unavailable` entries via `walk_incomplete`.",
         "",
-        "| Arm | Cases | Hit@1 | Hit@5 | MRR | Refusal Rate | `complete: false` Rate | Median Wall (s) |",
-        "|---|---:|---:|---:|---:|---:|---:|---:|",
+        "| Arm | Cases | Hit@1 | Hit@5 | MRR | Refusal Rate | `complete: false` Rate | Median Wall (s) | Wall Spread (min / IQR / max) |",
+        "|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
     for label, key in [
         ("`devmap suspects` / `waylode_codeintel_suspects`", "devmap_suspects"),
         ("`git blame` recency (symptom file)", "git_blame_recency"),
     ]:
         m = susp["overall"][key]
+        med_wall = f"{m['median_wall_s']:.3f}" if m.get("median_wall_s") is not None else "—"
+        if m.get("min_wall_s") is not None and m.get("iqr_wall_s") is not None and m.get("max_wall_s") is not None:
+            spread_wall = f"{m['min_wall_s']:.3f} / {m['iqr_wall_s']:.3f} / {m['max_wall_s']:.3f}"
+        else:
+            spread_wall = "—"
         lines.append(
             f"| {label} | {m['cases']} | {m['hit_at_1']:.1%} ({m['hit_at_1_count']}/{m['cases']}) | "
             f"{m['hit_at_5']:.1%} ({m['hit_at_5_count']}/{m['cases']}) | {m['mrr']:.3f} | "
             f"{m['refusal_rate']:.1%} ({m['refusal_count']}) | {m['incomplete_rate']:.1%} ({m['incomplete_count']}) | "
-            f"{m['median_wall_s']:.3f} |"
+            f"{med_wall} | {spread_wall} |"
         )
 
     lines.extend([
@@ -669,6 +755,7 @@ def render_report(summary: dict) -> str:
         "  --repos-dir /tmp/accuracy-corpus \\",
         "  --devmap rust/target/release/devmap \\",
         f"  --cases-dir benchmarks/results/accuracy/{summary['run_id']} \\",
+        f"  --repeats {prov['repeats']} \\",
         "  --out /tmp/accuracy-repro",
         "```",
         "",
@@ -676,7 +763,7 @@ def render_report(summary: dict) -> str:
     return "\n".join(lines)
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("--corpus", type=Path, required=True)
     parser.add_argument("--repos-dir", type=Path, required=True)
@@ -687,7 +774,15 @@ def main() -> int:
     parser.add_argument("--lsp-timeout", type=float, default=12.0)
     parser.add_argument("--limit-blast", type=int, default=0)
     parser.add_argument("--limit-suspects", type=int, default=0)
-    args = parser.parse_args()
+    parser.add_argument(
+        "--repeats",
+        type=int,
+        default=3,
+        help="Number of timed repetitions per case arm (default: 3)",
+    )
+    args = parser.parse_args(argv)
+    if args.repeats < 1:
+        raise SystemExit("--repeats must be >= 1")
 
     corpus = json.loads(args.corpus.read_text())
     for repo_meta in corpus["repositories"]:
@@ -764,25 +859,40 @@ def main() -> int:
                 if build_p.returncode != 0:
                     raise RuntimeError(f"devmap build failed on {case['case_id']} parent: {build_p.stderr[-500:]}")
 
-                dm_imp = run_devmap_impact(
-                    devmap_bin, db_parent, wt, case["symbol"], case["def_file"], qualified_first=True
+                dm_imp = run_repeated(
+                    lambda: run_devmap_impact(
+                        devmap_bin, db_parent, wt, case["symbol"], case["def_file"], qualified_first=True
+                    ),
+                    args.repeats,
                 )
-                dm_imp_legacy = run_devmap_impact(
-                    devmap_bin, db_parent, wt, case["symbol"], case["def_file"], qualified_first=False
+                dm_imp_legacy = run_repeated(
+                    lambda: run_devmap_impact(
+                        devmap_bin, db_parent, wt, case["symbol"], case["def_file"], qualified_first=False
+                    ),
+                    args.repeats,
                 )
-                dm_blast_at = run_devmap_blast_at(
-                    devmap_bin, db_parent, wt, case["def_file"], int(case["def_line"])
+                dm_blast_at = run_repeated(
+                    lambda: run_devmap_blast_at(
+                        devmap_bin, db_parent, wt, case["def_file"], int(case["def_line"])
+                    ),
+                    args.repeats,
                 )
-                rg_res = run_rg_baseline(wt, case["symbol"], case["def_file"], rmeta["extensions"], rg_bin)
-                lsp_res = query_lsp_references(
-                    wt,
-                    case["def_file"],
-                    case["def_line"],
-                    case["def_col"],
-                    rmeta["language"],
-                    rmeta["lsp_server"],
-                    lsp_bins[rmeta["lsp_server"]],
-                    timeout_s=args.lsp_timeout,
+                rg_res = run_repeated(
+                    lambda: run_rg_baseline(wt, case["symbol"], case["def_file"], rmeta["extensions"], rg_bin),
+                    args.repeats,
+                )
+                lsp_res = run_repeated(
+                    lambda: query_lsp_references(
+                        wt,
+                        case["def_file"],
+                        case["def_line"],
+                        case["def_col"],
+                        rmeta["language"],
+                        rmeta["lsp_server"],
+                        lsp_bins[rmeta["lsp_server"]],
+                        timeout_s=args.lsp_timeout,
+                    ),
+                    args.repeats,
                 )
                 lsp_files = {f for f in lsp_res["files"] if f != case["def_file"]}
 
@@ -791,7 +901,10 @@ def main() -> int:
                 build_c = run_cmd([str(devmap_bin), "--db", str(db_commit), "--progress", "never", "build", "--full", str(wt)])
                 if build_c.returncode != 0:
                     raise RuntimeError(f"devmap build failed on {case['case_id']} commit: {build_c.stderr[-500:]}")
-                dm_blast = run_devmap_blast(devmap_bin, db_commit, wt, case["parent_commit"], case["def_file"])
+                dm_blast = run_repeated(
+                    lambda: run_devmap_blast(devmap_bin, db_commit, wt, case["parent_commit"], case["def_file"]),
+                    args.repeats,
+                )
                 seeded_gt_overlap = sorted(set(dm_blast["seeded_caller_files"]) & gt)
 
                 local_blast.append({
@@ -810,6 +923,11 @@ def main() -> int:
                         **compute_prf(set(dm_imp["files_with_namesakes"]), gt),
                         "files": dm_imp["files_with_namesakes"],
                         "wall_s": dm_imp["wall_s"],
+                        "wall_samples_s": dm_imp["wall_samples_s"],
+                        "wall_min_s": dm_imp["wall_min_s"],
+                        "wall_median_s": dm_imp["wall_median_s"],
+                        "wall_max_s": dm_imp["wall_max_s"],
+                        "wall_iqr_s": dm_imp["wall_iqr_s"],
                     },
                     "devmap_blast": {
                         **compute_prf(set(dm_blast["files"]), gt),
@@ -818,8 +936,18 @@ def main() -> int:
                     },
                     "devmap_blast_at": {**compute_prf(set(dm_blast_at["files"]), gt), **dm_blast_at},
                     "rg": {**compute_prf(set(rg_res["files"]), gt), **rg_res},
-                    "lsp": {**compute_prf(lsp_files, gt), "ok": lsp_res["ok"], "error": lsp_res["error"],
-                            "files": sorted(lsp_files), "wall_s": lsp_res["wall_s"]},
+                    "lsp": {
+                        **compute_prf(lsp_files, gt),
+                        "ok": lsp_res["ok"],
+                        "error": lsp_res["error"],
+                        "files": sorted(lsp_files),
+                        "wall_s": lsp_res["wall_s"],
+                        "wall_samples_s": lsp_res["wall_samples_s"],
+                        "wall_min_s": lsp_res["wall_min_s"],
+                        "wall_median_s": lsp_res["wall_median_s"],
+                        "wall_max_s": lsp_res["wall_max_s"],
+                        "wall_iqr_s": lsp_res["wall_iqr_s"],
+                    },
                 })
                 if idx % 10 == 0 or idx == len(r_blast):
                     print(f"[{rname} blast] {idx}/{len(r_blast)} completed", file=sys.stderr, flush=True)
@@ -832,10 +960,16 @@ def main() -> int:
                 if build_u.returncode != 0:
                     raise RuntimeError(f"devmap build failed on {case['case_id']}: {build_u.stderr[-500:]}")
 
-                dm_susp = run_devmap_suspects(
-                    devmap_bin, db_until, wt, case["symptom_symbol"], case["symptom_file"], case["since_commit"]
+                dm_susp = run_repeated(
+                    lambda: run_devmap_suspects(
+                        devmap_bin, db_until, wt, case["symptom_symbol"], case["symptom_file"], case["since_commit"]
+                    ),
+                    args.repeats,
                 )
-                blame_res = run_git_blame_recency(wt, case["symptom_file"], case["since_commit"], case["until_commit"])
+                blame_res = run_repeated(
+                    lambda: run_git_blame_recency(wt, case["symptom_file"], case["since_commit"], case["until_commit"]),
+                    args.repeats,
+                )
                 dm_rank = compute_rank_metrics(dm_susp["ranked_commits"], case["culprit_commit"])
                 bl_rank = compute_rank_metrics(blame_res["ranked_commits"], case["culprit_commit"])
 
@@ -860,12 +994,22 @@ def main() -> int:
                         "cone_size": dm_susp["cone_size"],
                         "blamed_symbols": dm_susp["blamed_symbols"],
                         "wall_s": dm_susp["wall_s"],
+                        "wall_samples_s": dm_susp["wall_samples_s"],
+                        "wall_min_s": dm_susp["wall_min_s"],
+                        "wall_median_s": dm_susp["wall_median_s"],
+                        "wall_max_s": dm_susp["wall_max_s"],
+                        "wall_iqr_s": dm_susp["wall_iqr_s"],
                     },
                     "git_blame_recency": {
                         **bl_rank,
                         "complete": blame_res["complete"],
                         "refused": blame_res["refused"],
                         "wall_s": blame_res["wall_s"],
+                        "wall_samples_s": blame_res["wall_samples_s"],
+                        "wall_min_s": blame_res["wall_min_s"],
+                        "wall_median_s": blame_res["wall_median_s"],
+                        "wall_max_s": blame_res["wall_max_s"],
+                        "wall_iqr_s": blame_res["wall_iqr_s"],
                     },
                 })
                 if idx % 10 == 0 or idx == len(r_susp):
@@ -933,7 +1077,7 @@ def main() -> int:
         "run_id": run_id,
         "provenance": {
             "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-            "repeats": 1,
+            "repeats": args.repeats,
             "offline_measurement": True,
             "excluded_owner_repos": sorted(EXCLUDED_OWNER_REPOS),
             "binaries": binaries_prov,

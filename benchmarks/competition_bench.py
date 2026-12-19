@@ -36,6 +36,8 @@ MAX_RESPONSE = 16 * 1024 * 1024
 MAX_SESSION_OUTPUT = 64 * 1024 * 1024
 EDIT_LATENCY_REPEAT = (2, 60)
 CALLERS_LIMIT = 1000
+CUSTOM_PEER_TEMPLATE_KEYS = frozenset({"binary", "root", "state", "project", "query", "symbol", "limit"})
+_TEMPLATE_FIELD_RE = re.compile(r"\{([^{}]+)\}")
 
 
 @dataclass(frozen=True)
@@ -122,19 +124,15 @@ def _build_peer_registry() -> dict[str, PeerSpec]:
             name="gitnexus",
             label="GitNexus",
             capabilities=PeerCapabilities(
-                cli_search=True, cli_callers=True, mcp_server=True,
+                cli_search=True, cli_callers=True, mcp_server=False,
                 incremental_edit=True, daemon_mode=False,
             ),
             build_cmd=lambda a, cold: [
                 a.binary, "analyze", str(a.root), "--index-only", "--name", a.project,
-                *(["--force"] if cold else []),
             ],
-            search_cmd=lambda a, q: [a.binary, "context", q, "-r", str(a.root), "-l", "100"],
-            callers_cmd=lambda a, sym: [a.binary, "context", sym, "-r", str(a.root), "-l", str(CALLERS_LIMIT)],
-            server_cmd=lambda a: [a.binary, "mcp", "--repo", str(a.root)],
-            search_mcp=lambda a, q: ("gitnexus_context", {"symbol": q, "repo_path": str(a.root), "limit": 100}),
-            callers_mcp=lambda a, sym: ("gitnexus_context", {"symbol": sym, "repo_path": str(a.root), "limit": CALLERS_LIMIT}),
-            env_overrides=lambda state: {"GITNEXUS_HOME": str(state / "gitnexus")},
+            search_cmd=lambda a, q: [a.binary, "context", q, "-r", str(a.root), "-l", "100", "--content"],
+            callers_cmd=lambda a, sym: [a.binary, "context", sym, "-r", str(a.root), "-l", str(CALLERS_LIMIT), "--content"],
+            env_overrides=lambda state: {"GITNEXUS_HOME": str(state / "gitnexus-home")},
         ),
         "graphify": PeerSpec(
             name="graphify",
@@ -155,14 +153,10 @@ def _build_peer_registry() -> dict[str, PeerSpec]:
             name="gortex",
             label="Gortex",
             capabilities=PeerCapabilities(
-                cli_search=True, cli_callers=True, mcp_server=True,
+                cli_search=True, cli_callers=True, mcp_server=False,
                 incremental_edit=True, daemon_mode=True,
             ),
-            build_cmd=lambda a, cold: (
-                [a.binary, "index", str(a.root), "--backend-path", str(a.state / "gortex.sqlite")]
-                if cold
-                else [a.binary, "call", "reindex_repository", "--arg", f"path={a.root}"]
-            ),
+            build_cmd=lambda a, cold: [a.binary, "call", "reindex_repository", "--arg", f"path={a.root}"],
             search_cmd=lambda a, q: [
                 a.binary, "query", "symbol", q, "--index", str(a.root), "--format", "json", "--limit", "100",
             ],
@@ -170,9 +164,6 @@ def _build_peer_registry() -> dict[str, PeerSpec]:
                 a.binary, "query", "callers", sym, "--index", str(a.root),
                 "--format", "json", "--depth", "1", "--limit", str(CALLERS_LIMIT),
             ],
-            server_cmd=lambda a: [a.binary, "mcp", "--index", str(a.root)],
-            search_mcp=lambda a, q: ("gortex_search", {"query": q, "index": str(a.root), "limit": 100}),
-            callers_mcp=lambda a, sym: ("gortex_callers", {"symbol": sym, "index": str(a.root), "depth": 1, "limit": CALLERS_LIMIT}),
             env_overrides=lambda state: {"GORTEX_HOME": str(state / "gortex")},
         ),
         "serena": PeerSpec(
@@ -426,6 +417,20 @@ class Recorder:
             raise BenchError(f"response exceeds {MAX_RESPONSE} bytes: {path}")
         return json.loads(path.read_bytes())
 
+    def read_output(self, record: dict, tool: str) -> object:
+        if not record["ok"]:
+            raise BenchError(f"failed cell: {record['label']}; see {record['stderr']}")
+        path = self.out / record["stdout"]
+        if path.stat().st_size > MAX_RESPONSE:
+            raise BenchError(f"response exceeds {MAX_RESPONSE} bytes: {path}")
+        raw = path.read_bytes()
+        try:
+            return json.loads(raw)
+        except json.JSONDecodeError:
+            if tool == "graphify":
+                return {"native_text": raw.decode("utf-8", errors="replace")}
+            raise
+
 
 class MCP:
     """One bounded stdio session. Records actual startup separately from queries."""
@@ -529,9 +534,119 @@ def unwrap(value: object) -> object:
     return value
 
 
-def search_projection(tool: str, value: object) -> tuple[set[tuple[str, str]], bool]:
+def _validate_argv_template(peer: str, field: str, value: object) -> list[str]:
+    if not isinstance(value, list) or not value or any(not isinstance(tok, str) or not tok for tok in value):
+        raise BenchError(f"custom_peers.{peer}.{field} must be a non-empty list of non-empty strings")
+    for tok in value:
+        for placeholder in _TEMPLATE_FIELD_RE.findall(tok):
+            if placeholder not in CUSTOM_PEER_TEMPLATE_KEYS:
+                raise BenchError(
+                    f"custom_peers.{peer}.{field} uses unsupported placeholder {{{placeholder}}}; "
+                    f"allowed: {sorted(CUSTOM_PEER_TEMPLATE_KEYS)}"
+                )
+    return list(value)
+
+
+def validate_custom_peers(config: dict, *, require_search: bool = False) -> dict[str, dict]:
+    """Validate optional config['custom_peers'] block for locally runnable CLI peers."""
+    raw = config.get("custom_peers")
+    if raw is None:
+        return {}
+    if not isinstance(raw, dict):
+        raise BenchError("config['custom_peers'] must be a JSON object mapping peer name to spec")
+    reserved = {key for key, _ in ARMS} | {tool for _, tool in ARMS}
+    validated: dict[str, dict] = {}
+    for name, spec in raw.items():
+        if not isinstance(name, str) or not re.fullmatch(r"[a-z0-9_-]{1,40}", name):
+            raise BenchError(f"invalid custom peer name: {name!r}")
+        if name in reserved:
+            raise BenchError(f"custom peer name {name!r} collides with built-in tool or arm")
+        if config.get(name):
+            raise BenchError(f"custom peer name {name!r} collides with top-level config entry")
+        if not isinstance(spec, dict):
+            raise BenchError(f"custom_peers.{name} must be a JSON object")
+        binary = spec.get("binary")
+        if not isinstance(binary, str) or not binary.strip():
+            raise BenchError(f"custom_peers.{name}.binary must be a non-empty string path")
+        build = _validate_argv_template(name, "build", spec.get("build"))
+        build_cold = _validate_argv_template(name, "build_cold", spec["build_cold"]) if "build_cold" in spec else build
+        search = _validate_argv_template(name, "search", spec["search"]) if spec.get("search") is not None else None
+        if require_search and search is None:
+            raise BenchError(f"custom_peers.{name}.search is required in latency mode")
+        callers = _validate_argv_template(name, "callers", spec["callers"]) if spec.get("callers") is not None else None
+        json_path = spec.get("json_path")
+        if json_path is not None:
+            if not isinstance(json_path, str) or not json_path.strip():
+                raise BenchError(f"custom_peers.{name}.json_path must be a non-empty dotted path string")
+            if any(not part for part in json_path.split(".")):
+                raise BenchError(f"custom_peers.{name}.json_path has empty segment: {json_path!r}")
+        validated[name] = {
+            "binary": binary,
+            "build": build,
+            "build_cold": build_cold,
+            "search": search,
+            "callers": callers,
+            "json_path": json_path,
+        }
+    return validated
+
+
+def _expand_custom_template(template: list[str], values: dict[str, str]) -> list[str]:
+    try:
+        return [tok.format(**values) for tok in template]
+    except KeyError as exc:
+        raise BenchError(f"missing custom_peers template parameter: {exc}") from exc
+
+
+def _custom_projection(tool: str, value: object, custom_spec: dict, *, cap_limit: int) -> tuple[set[tuple[str, str]], bool]:
+    """Strict JSON projection for config-defined custom_peers: requires {file, symbol} rows."""
+    root = value
+    json_path = custom_spec.get("json_path")
+    if json_path:
+        cur = value
+        for segment in json_path.split("."):
+            if not isinstance(cur, dict) or segment not in cur:
+                raise BenchError(f"custom peer {tool} response missing json_path segment {segment!r}")
+            cur = cur[segment]
+        items = cur
+    elif isinstance(value, list):
+        items = value
+    elif isinstance(value, dict) and isinstance(value.get("items"), list):
+        items = value["items"]
+    else:
+        raise BenchError(f"unrecognized {tool} custom peer response; expected list or {{'items': [...]}}")
+    if not isinstance(items, list):
+        raise BenchError(f"custom peer {tool} projected payload must be a list")
+    rows: set[tuple[str, str]] = set()
+    for row in items:
+        if not isinstance(row, dict):
+            raise BenchError(f"malformed {tool} custom peer row: expected object")
+        file_path = row.get("file")
+        symbol_name = row.get("symbol")
+        if not isinstance(file_path, str) or not file_path.strip() or not isinstance(symbol_name, str) or not symbol_name.strip():
+            raise BenchError(f"malformed {tool} custom peer row: requires non-empty string 'file' and 'symbol'")
+        rows.add((file_path, symbol_name.rsplit("::", 1)[-1].rsplit(".", 1)[-1]))
+    incomplete = bool(root.get("truncated") or root.get("has_more")) if isinstance(root, dict) else False
+    incomplete = incomplete or len(items) >= cap_limit
+    return rows, incomplete
+
+
+def _strip_repo_prefix(file_path: str, prefix: object) -> str:
+    if isinstance(prefix, str) and prefix and file_path.startswith(prefix + "/"):
+        return file_path[len(prefix) + 1:]
+    return file_path
+
+
+def search_projection(
+    tool: str,
+    value: object,
+    *,
+    custom_spec: dict | None = None,
+) -> tuple[set[tuple[str, str]], bool]:
     """Definition-only projection. Missing/unknown schemas fail, never imply absence."""
     value = unwrap(value)
+    if custom_spec is not None:
+        return _custom_projection(tool, value, custom_spec, cap_limit=100)
     if tool == "devmap" and isinstance(value, dict) and "items" in value:
         if value.get("resolution") != "Available":
             raise BenchError("DevMap search resolution is not Available")
@@ -559,29 +674,37 @@ def search_projection(tool: str, value: object) -> tuple[set[tuple[str, str]], b
         col = columns.index("name")
         return {(group["file"], row[col]) for group in value["groups"] for row in group["rows"]}, bool(value["has_more"])
     if tool == "gitnexus" and isinstance(value, dict):
+        if value.get("status") == "not_found" or (
+            isinstance(value.get("error"), str)
+            and re.fullmatch(r"Symbol '[^'\n]+' not found", value["error"])
+        ):
+            return set(), False
         if "error" in value:
             raise BenchError(f"GitNexus search returned error: {value['error']}")
-        status = value.get("status")
-        if status == "not_found":
-            return set(), False
-        if status == "found" and isinstance(value.get("symbol"), dict):
-            sym = value["symbol"]
-            if isinstance(sym.get("filePath"), str) and isinstance(sym.get("name"), str):
-                return {(sym["filePath"], sym["name"])}, bool(value.get("truncated"))
+        if value.get("status") == "found":
+            sym = value.get("symbol")
+            if not isinstance(sym, dict):
+                raise BenchError("GitNexus search response missing symbol object")
+            file_path, name = sym.get("filePath"), sym.get("name")
+            if not isinstance(file_path, str) or not file_path or not isinstance(name, str) or not name:
+                raise BenchError("GitNexus search symbol missing filePath or name")
+            return {(file_path, name)}, bool(value.get("truncated") or value.get("has_more"))
         if isinstance(value.get("results"), list):
             rows = set()
             for item in value["results"]:
-                if not isinstance(item, dict) or not isinstance(item.get("filePath"), str) or not isinstance(item.get("name"), str):
+                if not isinstance(item, dict) or not isinstance(item.get("filePath"), str) or not item["filePath"] or not isinstance(item.get("name"), str) or not item["name"]:
                     raise BenchError("malformed GitNexus search result row")
                 rows.add((item["filePath"], item["name"]))
-            return rows, bool(value.get("truncated") or len(rows) >= 100)
+            return rows, bool(value.get("truncated") or value.get("has_more") or len(rows) >= 100)
     if tool == "graphify" and isinstance(value, dict):
-        if "native_text" in value and isinstance(value["native_text"], str):
+        if isinstance(value.get("native_text"), str):
             text = value["native_text"]
-            if re.match(r"^Node not found:", text):
+            stripped = text.strip()
+            if re.fullmatch(r"(?:Node '[^'\n]+' not found\.?|No node found for [^\n]+|Node not found:[^\n]*)", stripped):
                 return set(), False
-            m_node = re.match(r"^Node:\s+([^\s()]+)\(\)\n", text)
-            m_src = re.search(r"^\s+Source:\s+([^\s]+)\s+L\d+", text, re.M)
+            first_line = text.splitlines()[0] if text.splitlines() else ""
+            m_node = re.match(r"^Node:\s+([^\s()]+)(?:\(\))?\s*$", first_line)
+            m_src = re.search(r"^\s+Source:\s+([^\s:]+)(?:\s+L\d+|:L?\d+)?\s*$", text, re.M)
             if m_node and m_src:
                 return {(m_src.group(1), m_node.group(1))}, False
         if isinstance(value.get("nodes"), list):
@@ -593,11 +716,22 @@ def search_projection(tool: str, value: object) -> tuple[set[tuple[str, str]], b
             return rows, bool(value.get("truncated"))
     if tool == "gortex" and isinstance(value, dict) and isinstance(value.get("results"), list):
         rows = set()
-        for item in value["results"]:
-            if not isinstance(item, dict) or not isinstance(item.get("file_path"), str) or not isinstance(item.get("name"), str):
+        for row in value["results"]:
+            if not isinstance(row, dict):
                 raise BenchError("malformed Gortex search row")
-            rows.add((item["file_path"], item["name"]))
-        return rows, bool(value.get("truncated") or value.get("has_more") or len(rows) >= 100)
+            file_path, name = row.get("file_path"), row.get("name")
+            if not isinstance(file_path, str) or not file_path or not isinstance(name, str) or not name:
+                raise BenchError("Gortex search row missing file_path or name")
+            prefix = row.get("repo_prefix") or row.get("project_id") or value.get("repo_prefix") or value.get("project_id")
+            rows.add((_strip_repo_prefix(file_path, prefix), name))
+        incomplete = bool(
+            value.get("_truncated_by_budget")
+            or value.get("truncated")
+            or value.get("next_cursor")
+            or value.get("has_more")
+            or len(rows) >= 100
+        )
+        return rows, incomplete
     if tool == "serena" and isinstance(value, dict) and isinstance(value.get("symbols"), list):
         rows = set()
         for item in value["symbols"]:
@@ -698,9 +832,16 @@ def fixture_sources() -> dict[str, str]:
     }
 
 
-def qualify_search(record: dict, tool: str, native: object, expected: set[tuple[str, str]]) -> dict:
+def qualify_search(
+    record: dict,
+    tool: str,
+    native: object,
+    expected: set[tuple[str, str]],
+    *,
+    custom_spec: dict | None = None,
+) -> dict:
     try:
-        rows, incomplete = search_projection(tool, native)
+        rows, incomplete = search_projection(tool, native, custom_spec=custom_spec)
         normalized = {(path, name.rsplit(".", 1)[-1]) for path, name in rows}
         status = "incomplete" if incomplete else "passed" if normalized == expected else "incorrect"
         record["semantic_status"] = status
@@ -712,42 +853,98 @@ def qualify_search(record: dict, tool: str, native: object, expected: set[tuple[
 
 
 class Adapter:
-    def __init__(self, tool: str, binary: str, root: Path, state: Path, project: str):
-        if tool not in PEER_REGISTRY:
-            raise BenchError(f"unregistered peer tool: {tool!r}")
+    def __init__(
+        self,
+        tool: str,
+        binary: str,
+        root: Path,
+        state: Path,
+        project: str,
+        *,
+        custom_spec: dict | None = None,
+    ):
         self.tool, self.binary, self.root, self.state, self.project = tool, binary, root, state, project
-        self.spec: PeerSpec = PEER_REGISTRY[tool]
-        self.capabilities: PeerCapabilities = self.spec.capabilities
         self.db = state / "devmap.sqlite"
+        self.custom_spec = custom_spec
+        if custom_spec is not None:
+            self.spec: PeerSpec | None = None
+            self.capabilities = PeerCapabilities(
+                cli_search=custom_spec.get("search") is not None,
+                cli_callers=custom_spec.get("callers") is not None,
+                mcp_server=False,
+                incremental_edit=custom_spec.get("search") is not None,
+                daemon_mode=False,
+            )
+        else:
+            if tool not in PEER_REGISTRY:
+                raise BenchError(f"unregistered peer tool: {tool!r}")
+            self.spec = PEER_REGISTRY[tool]
+            self.capabilities = self.spec.capabilities
+
+    def _template_vars(self, *, query: str = "", symbol: str = "", limit: int = 100) -> dict[str, str]:
+        return {
+            "binary": self.binary,
+            "root": str(self.root),
+            "state": str(self.state),
+            "project": self.project,
+            "query": query,
+            "symbol": symbol,
+            "limit": str(limit),
+        }
 
     def build(self, cold: bool = False) -> list[str] | None:
+        if self.custom_spec is not None:
+            template = self.custom_spec["build_cold"] if cold else self.custom_spec["build"]
+            return _expand_custom_template(template, self._template_vars())
+        assert self.spec is not None
         if self.spec.build_cmd is None:
             return None
         return self.spec.build_cmd(self, cold)
 
     def search(self, query: str) -> list[str] | None:
+        if self.custom_spec is not None:
+            template = self.custom_spec.get("search")
+            if template is None:
+                raise BenchError(f"custom peer {self.tool} does not define a 'search' argv template")
+            return _expand_custom_template(template, self._template_vars(query=query, limit=100))
+        assert self.spec is not None
         if not self.capabilities.cli_search or self.spec.search_cmd is None:
             return None
         return self.spec.search_cmd(self, query)
 
     def callers(self, symbol: str) -> list[str] | None:
         """Direct callers of `symbol` over CLI."""
+        if self.custom_spec is not None:
+            template = self.custom_spec.get("callers")
+            if template is None:
+                return None
+            return _expand_custom_template(template, self._template_vars(symbol=symbol, limit=CALLERS_LIMIT))
+        assert self.spec is not None
         if not self.capabilities.cli_callers or self.spec.callers_cmd is None:
             return None
         return self.spec.callers_cmd(self, symbol)
 
     def callers_call(self, symbol: str) -> tuple[str, dict] | None:
         """Direct callers of `symbol` over persistent MCP."""
+        if self.custom_spec is not None:
+            return None
+        assert self.spec is not None
         if not self.capabilities.mcp_server or self.spec.callers_mcp is None:
             return None
         return self.spec.callers_mcp(self, symbol)
 
     def server(self) -> list[str] | None:
+        if self.custom_spec is not None:
+            return None
+        assert self.spec is not None
         if not self.capabilities.mcp_server or self.spec.server_cmd is None:
             return None
         return self.spec.server_cmd(self)
 
     def search_call(self, query: str) -> tuple[str, dict] | None:
+        if self.custom_spec is not None:
+            return None
+        assert self.spec is not None
         if not self.capabilities.mcp_server or self.spec.search_mcp is None:
             return None
         return self.spec.search_mcp(self, query)
@@ -757,17 +954,32 @@ def measure_search(recorder: Recorder, adapter: Adapter, label: str, env: dict,
                    query: str, expected: set[tuple[str, str]]) -> tuple[dict, dict]:
     sample = recorder.command(label, adapter.search(query), adapter.root, env)
     try:
-        checked = qualify_search(sample, adapter.tool, recorder.read(sample), expected)
+        checked = qualify_search(
+            sample,
+            adapter.tool,
+            recorder.read_output(sample, adapter.tool),
+            expected,
+            custom_spec=adapter.custom_spec,
+        )
     except (BenchError, ValueError) as exc:
         sample["semantic_status"] = "unverified"
         checked = {"status": "unverified", "error": str(exc)}
     return sample, checked
 
 
-def callers_projection(tool: str, symbol: str, value: object) -> tuple[set[tuple[str, str]], bool, dict]:
+def callers_projection(
+    tool: str,
+    symbol: str,
+    value: object,
+    *,
+    custom_spec: dict | None = None,
+) -> tuple[set[tuple[str, str]], bool, dict]:
     """Function-level direct callers as (file, name), whether the answer was
     capped, and what was set aside. Unknown schemas fail, never imply absence."""
     value = unwrap(value)
+    if custom_spec is not None:
+        rows, incomplete = _custom_projection(tool, value, custom_spec, cap_limit=CALLERS_LIMIT)
+        return rows, incomplete, {}
     if tool == "devmap" and isinstance(value, dict) and "items" in value:
         if value.get("resolution") != "Available":
             raise BenchError("DevMap impact resolution is not Available")
@@ -806,26 +1018,47 @@ def callers_projection(tool: str, symbol: str, value: object) -> tuple[set[tuple
                     for group in value["groups"] for row in group["rows"]}
             return rows, bool(value.get("has_more")), {}
     if tool == "gitnexus" and isinstance(value, dict):
+        if value.get("status") == "not_found" or (
+            isinstance(value.get("error"), str)
+            and re.fullmatch(r"Symbol '[^'\n]+' not found", value["error"])
+        ):
+            return set(), False, {}
         if "error" in value:
             raise BenchError(f"GitNexus callers returned error: {value['error']}")
-        incoming = value.get("incoming")
-        if isinstance(incoming, dict) and isinstance(incoming.get("calls"), list):
+        if value.get("status") == "found" or ("status" not in value and isinstance(value.get("incoming"), dict)):
+            incoming = value.get("incoming")
+            if not isinstance(incoming, dict) or not isinstance(incoming.get("calls"), list):
+                raise BenchError("GitNexus callers response missing incoming.calls list")
             rows = set()
             for row in incoming["calls"]:
-                if not isinstance(row, dict) or not isinstance(row.get("filePath"), str) or not isinstance(row.get("name"), str):
+                if not isinstance(row, dict):
                     raise BenchError("malformed GitNexus caller row")
-                rows.add((row["filePath"], row["name"].rsplit("::", 1)[-1].rsplit(".", 1)[-1]))
+                file_path, name = row.get("filePath"), row.get("name")
+                if not isinstance(file_path, str) or not file_path or not isinstance(name, str) or not name:
+                    raise BenchError("GitNexus caller row missing filePath or name")
+                rows.add((file_path, name.rsplit("::", 1)[-1].rsplit(".", 1)[-1]))
             return rows, bool(value.get("truncated") or len(incoming["calls"]) >= CALLERS_LIMIT), {}
     if tool == "graphify" and isinstance(value, dict):
-        if "native_text" in value and isinstance(value["native_text"], str):
+        if isinstance(value.get("native_text"), str):
             text = value["native_text"]
-            if not text.startswith(f"Affected nodes for {symbol}()"):
-                raise BenchError("Graphify callers unexpected header")
-            rows = {
-                (m.group(2), m.group(1).rsplit("::", 1)[-1].rsplit(".", 1)[-1])
-                for m in re.finditer(r"^- (.+)\(\) \[calls\] (.+):L\d+\s*$", text, re.M)
-            }
-            return rows, False, {}
+            stripped = text.strip()
+            if re.fullmatch(r"(?:Node '[^'\n]+' not found\.?|No node found for [^\n]+|Node not found:[^\n]*)", stripped):
+                return set(), False, {}
+            lines = text.splitlines()
+            if not lines or not re.match(rf"^Affected nodes for {re.escape(symbol)}(?:\(\))?(?:\s|\:|$)", lines[0]):
+                raise BenchError("graphify callers response missing expected header")
+            rows, other = set(), 0
+            for line in lines[1:]:
+                if not line.startswith("- "):
+                    continue
+                m_call = re.match(r"^- ([^\s()]+)(?:\(\))? \[calls\] ([^\s:]+):L\d+\s*$", line)
+                if m_call:
+                    rows.add((m_call.group(2), m_call.group(1).rsplit("::", 1)[-1].rsplit(".", 1)[-1]))
+                elif re.match(r"^- [^\s()]+(?:\(\))? \[[^\]]+\] [^\s:]+:L\d+\s*$", line):
+                    other += 1
+                else:
+                    raise BenchError(f"malformed graphify affected line: {line!r}")
+            return rows, False, {"non_call_edges": other}
         if isinstance(value.get("affected"), list):
             rows, other = set(), 0
             for row in value["affected"]:
@@ -838,17 +1071,31 @@ def callers_projection(tool: str, symbol: str, value: object) -> tuple[set[tuple
             return rows, bool(value.get("truncated")), {"non_call_edges": other}
     if tool == "gortex" and isinstance(value, dict) and isinstance(value.get("edges"), list):
         rows, other = set(), 0
+        top_prefix = value.get("repo_prefix") or value.get("project_id")
         for edge in value["edges"]:
-            if not isinstance(edge, dict) or not isinstance(edge.get("kind"), str) or not isinstance(edge.get("from"), str):
-                raise BenchError("malformed Gortex edge row")
-            if edge["kind"] != "calls":
+            if not isinstance(edge, dict):
+                raise BenchError("malformed Gortex caller edge")
+            src, dst, kind = edge.get("from"), edge.get("to"), edge.get("kind")
+            if not isinstance(src, str) or not isinstance(dst, str) or not isinstance(kind, str):
+                raise BenchError("Gortex caller edge missing from/to/kind")
+            to_sym = dst.rsplit("::", 1)[-1].rsplit(".", 1)[-1]
+            if kind == "calls" and to_sym == symbol:
+                if "::" not in src:
+                    raise BenchError(f"malformed Gortex caller edge source: {src!r}")
+                raw_file, raw_sym = src.rsplit("::", 1)
+                prefix = edge.get("repo_prefix") or edge.get("project_id") or top_prefix
+                file_path = _strip_repo_prefix(raw_file, prefix)
+                rows.add((file_path, raw_sym.rsplit(".", 1)[-1]))
+            else:
                 other += 1
-                continue
-            if "::" not in edge["from"]:
-                raise BenchError("Gortex caller identifier missing '::' separator")
-            caller_file, caller_sym = edge["from"].rsplit("::", 1)
-            rows.add((caller_file, caller_sym.rsplit(".", 1)[-1]))
-        return rows, bool(value.get("truncated") or len(value["edges"]) >= CALLERS_LIMIT), {"non_call_edges": other}
+        incomplete = bool(
+            value.get("_truncated_by_budget")
+            or value.get("truncated")
+            or value.get("next_cursor")
+            or value.get("has_more")
+            or len(value["edges"]) >= CALLERS_LIMIT
+        )
+        return rows, incomplete, {"non_call_edges": other}
     if tool == "serena" and isinstance(value, dict) and isinstance(value.get("references"), list):
         rows = set()
         for ref in value["references"]:
@@ -1031,7 +1278,12 @@ def caller_check(recorder: Recorder, adapter: Adapter, arm: str, env: dict, trut
         expected = {tuple(row) for row in rows}
         sample = recorder.command(f"{arm}-callers-{symbol}", adapter.callers(symbol), adapter.root, env)
         try:
-            returned, incomplete, set_aside = callers_projection(adapter.tool, symbol, recorder.read(sample))
+            returned, incomplete, set_aside = callers_projection(
+                adapter.tool,
+                symbol,
+                recorder.read_output(sample, adapter.tool),
+                custom_spec=adapter.custom_spec,
+            )
         except (BenchError, ValueError, KeyError, TypeError) as exc:
             unverified += 1
             per_symbol.append({"symbol": symbol, "status": "unverified", "error": str(exc),
@@ -1286,7 +1538,7 @@ def bench_env(state: Path, tool: str | None = None) -> dict:
         "XDG_CACHE_HOME": str(state / "cache"),
         "XDG_DATA_HOME": str(state / "data"),
         "CBM_CACHE_DIR": str(state / "cbm"),
-        "GITNEXUS_HOME": str(state / "gitnexus"),
+        "GITNEXUS_HOME": str(state / "gitnexus-home"),
         "GRAPHIFY_HOME": str(state / "graphify"),
         "GORTEX_HOME": str(state / "gortex"),
         "SERENA_HOME": str(state / "serena"),
@@ -1321,14 +1573,17 @@ def edit_latency(args: argparse.Namespace, config: dict, out: Path, recorder: Re
     fixtures. Each round, in that round's counterbalanced order, every arm edits
     one file, rebuilds, and must find the new symbol; then restores, rebuilds,
     and must no longer find it. Only verified samples are timed."""
+    custom_peers = validate_custom_peers(config, require_search=True)
     arms = [(key, tool) for key, tool in ARMS if config.get(key)]
+    arms.extend((name, name) for name in custom_peers)
     skipped = [key for key, _ in ARMS if not config.get(key)]
     names = [key for key, _ in arms]
+    binary_paths = {key: (custom_peers[key]["binary"] if key in custom_peers else config[key]) for key in names}
     low, high = EDIT_LATENCY_REPEAT
     if not low <= args.repeat <= high:
         raise BenchError(f"edit-latency repeat must be between {low} and {high}")
     orders = counterbalanced_orders(names, args.repeat)
-    identities = {key: binary_identity(config[key]) for key in names}
+    identities = {key: binary_identity(binary_paths[key]) for key in names}
     save(out / "binaries.json", identities)
     planted = ground_truth.truth(args.seed)
     save(out / "ground_truth.json", planted)
@@ -1352,7 +1607,7 @@ def edit_latency(args: argparse.Namespace, config: dict, out: Path, recorder: Re
             baselines[key] = manifest(root)
             save(state / "source-manifest.json", baselines[key])
             env = bench_env(state)
-            adapter = Adapter(tool, config[key], root, state, prefix)
+            adapter = Adapter(tool, binary_paths[key], root, state, prefix, custom_spec=custom_peers.get(key))
             if tool == "devmap":
                 paths = recorder.command(prefix + "-paths", [adapter.binary, "--json", "paths", str(root)], root, env)
                 locations = recorder.read(paths)
@@ -1388,7 +1643,13 @@ def edit_latency(args: argparse.Namespace, config: dict, out: Path, recorder: Re
                     update = recorder.command(f"{name}-{arm}-{scenario}", adapter.build(), adapter.root, env)
                     check = recorder.command(f"{name}-{arm}-check-{scenario}", adapter.search(symbol), adapter.root, env)
                     try:
-                        checked = qualify_search(check, adapter.tool, recorder.read(check), expected)
+                        checked = qualify_search(
+                            check,
+                            adapter.tool,
+                            recorder.read_output(check, adapter.tool),
+                            expected,
+                            custom_spec=adapter.custom_spec,
+                        )
                     except (BenchError, ValueError) as exc:
                         checked = {"passed": False, "error": str(exc)}
                     verified = bool(update["ok"] and checked.get("passed") is True)
@@ -1422,7 +1683,7 @@ def edit_latency(args: argparse.Namespace, config: dict, out: Path, recorder: Re
     report["summary"] = summarize_latency(samples)
     save(out / "samples.json", samples)
     save(out / "edit-latency.json", report)
-    final = {key: binary_identity(config[key]) for key in names}
+    final = {key: binary_identity(binary_paths[key]) for key in names}
     save(out / "binaries-after.json", final)
     changed = [key for key in names if identities[key]["sha256"] != final[key]["sha256"]]
     if changed:
@@ -1458,12 +1719,14 @@ def _not_supported_accuracy_cell(tool: str, transport: str, reason: str) -> dict
 
 
 def accuracy_mode(args: argparse.Namespace, config: dict, out: Path, recorder: Recorder) -> int:
-    """SCIP-verified caller accuracy across configured PEER_REGISTRY peers over CLI and MCP."""
-    configured_tools = [tool for tool in PEER_REGISTRY if config.get(tool)]
-    skipped_tools = [tool for tool in PEER_REGISTRY if not config.get(tool)]
+    """SCIP-verified caller accuracy across configured PEER_REGISTRY peers and custom_peers over CLI and MCP."""
+    custom_peers = validate_custom_peers(config)
+    configured_tools = [tool for tool in PEER_REGISTRY if config.get(tool) and tool not in custom_peers] + list(custom_peers)
+    skipped_tools = [tool for tool in PEER_REGISTRY if not config.get(tool) and tool not in custom_peers]
     if not configured_tools:
-        raise BenchError(f"accuracy mode requires at least one configured peer from {list(PEER_REGISTRY)}")
-    identities = {tool: binary_identity(config[tool]) for tool in configured_tools}
+        raise BenchError(f"accuracy mode requires at least one configured peer from {list(PEER_REGISTRY)} or custom_peers")
+    binary_paths = {tool: (custom_peers[tool]["binary"] if tool in custom_peers else config[tool]) for tool in configured_tools}
+    identities = {tool: binary_identity(binary_paths[tool]) for tool in configured_tools}
     save(out / "binaries.json", identities)
 
     default_manifest_path = args.manifest or (Path(config["scip_manifest"]) if config.get("scip_manifest") else None)
@@ -1494,8 +1757,6 @@ def accuracy_mode(args: argparse.Namespace, config: dict, out: Path, recorder: R
         corpus_baseline: list[dict] | None = None
 
         for tool in configured_tools:
-            spec = PEER_REGISTRY[tool]
-            caps = spec.capabilities
             prefix = f"{name}-{tool}"
             state = out / prefix
             state.mkdir()
@@ -1507,7 +1768,8 @@ def accuracy_mode(args: argparse.Namespace, config: dict, out: Path, recorder: R
             corpus_baseline = baseline
             save(state / "source-manifest.json", baseline)
             env = bench_env(state, tool)
-            adapter = Adapter(tool, config[tool], root, state, prefix)
+            adapter = Adapter(tool, binary_paths[tool], root, state, prefix, custom_spec=custom_peers.get(tool))
+            caps = adapter.capabilities
 
             with source_guard(root, baseline, state):
                 if not caps.cli_callers and not caps.mcp_server:
@@ -1556,19 +1818,23 @@ def accuracy_mode(args: argparse.Namespace, config: dict, out: Path, recorder: R
                             continue
                         sample = recorder.command(f"{prefix}-cli-callers-{symbol}", argv, root, env)
                         try:
-                            returned, incomplete, _ = callers_projection(tool, symbol, recorder.read(sample))
+                            returned, incomplete, _ = callers_projection(
+                                tool,
+                                symbol,
+                                recorder.read_output(sample, tool),
+                                custom_spec=adapter.custom_spec,
+                            )
                             cli_obs[symbol] = {"status": "measured", "returned": returned, "incomplete": incomplete}
                         except (BenchError, ValueError, KeyError, TypeError) as exc:
                             cli_obs[symbol] = {"status": "unverified", "error": str(exc)}
                     cli_score = score_stratified_callers(scip_manifest, cli_obs)
 
                 # 2. Persistent MCP callers pass (gated by capability)
-                if not caps.mcp_server:
+                server_argv = adapter.server()
+                if not caps.mcp_server or server_argv is None:
                     mcp_score = _not_supported_accuracy_cell(tool, "mcp", f"{tool} does not expose a persistent MCP server")
                 else:
                     mcp_obs: dict[str, dict] = {}
-                    server_argv = adapter.server()
-                    assert server_argv is not None
                     session = MCP(server_argv, root, env, state / "mcp.stderr")
                     started = session.started
                     try:
@@ -1599,7 +1865,12 @@ def accuracy_mode(args: argparse.Namespace, config: dict, out: Path, recorder: R
                                 recorder.record({"label": f"{prefix}-mcp-callers-{symbol}", "ok": True,
                                                  "wall_ms": elapsed, "native": raw,
                                                  "output_bytes": (out / raw).stat().st_size})
-                                returned, incomplete, _ = callers_projection(tool, symbol, native)
+                                returned, incomplete, _ = callers_projection(
+                                    tool,
+                                    symbol,
+                                    native,
+                                    custom_spec=adapter.custom_spec,
+                                )
                                 mcp_obs[symbol] = {"status": "measured", "returned": returned, "incomplete": incomplete}
                             except (BenchError, ValueError, KeyError, TypeError, OSError) as exc:
                                 mcp_obs[symbol] = {"status": "unverified", "error": str(exc)}
@@ -1628,7 +1899,7 @@ def accuracy_mode(args: argparse.Namespace, config: dict, out: Path, recorder: R
         "repositories": [r["name"] for r in report["repositories"]],
         "cells": summary_rows,
     })
-    final = {tool: binary_identity(config[tool]) for tool in configured_tools}
+    final = {tool: binary_identity(binary_paths[tool]) for tool in configured_tools}
     save(out / "binaries-after.json", final)
     changed = [tool for tool in configured_tools if identities[tool]["sha256"] != final[tool]["sha256"]]
     if changed:
@@ -1646,13 +1917,16 @@ def latency_mode(
 ) -> int:
     """Decoupled latency harness with counterbalanced schedule, hard host-load gate,
     A/A noise-floor calibration, bootstrapped 95% CIs, and optional perf instructions."""
+    custom_peers = validate_custom_peers(config, require_search=True)
     arms = [(key, tool) for key, tool in ARMS if config.get(key)]
+    arms.extend((name, name) for name in custom_peers)
     skipped = [key for key, _ in ARMS if not config.get(key)]
     not_supported_arms = [
         tool for tool, spec in PEER_REGISTRY.items()
-        if config.get(tool) and not spec.capabilities.incremental_edit
+        if config.get(tool) and not spec.capabilities.incremental_edit and tool not in custom_peers
     ]
     names = [key for key, _ in arms]
+    binary_paths = {key: (custom_peers[key]["binary"] if key in custom_peers else config[key]) for key in names}
     low, high = EDIT_LATENCY_REPEAT
     if not low <= args.repeat <= high:
         raise BenchError(f"latency repeat must be between {low} and {high}")
@@ -1665,7 +1939,7 @@ def latency_mode(
     collect_instructions = bool(args.collect_instructions or config.get("collect_instructions", False))
 
     orders = counterbalanced_orders(names, args.repeat)
-    identities = {key: binary_identity(config[key]) for key in names}
+    identities = {key: binary_identity(binary_paths[key]) for key in names}
     save(out / "binaries.json", identities)
 
     samples: list[dict] = []
@@ -1701,7 +1975,7 @@ def latency_mode(
             baselines[key] = manifest(root)
             save(state / "source-manifest.json", baselines[key])
             env = bench_env(state, tool)
-            adapter = Adapter(tool, config[key], root, state, prefix)
+            adapter = Adapter(tool, binary_paths[key], root, state, prefix, custom_spec=custom_peers.get(key))
             if tool == "devmap":
                 paths = recorder.command(prefix + "-paths", [adapter.binary, "--json", "paths", str(root)], root, env)
                 locations = recorder.read(paths)
@@ -1755,7 +2029,13 @@ def latency_mode(
                         env,
                     )
                     try:
-                        checked = qualify_search(check, adapter.tool, recorder.read(check), expected)
+                        checked = qualify_search(
+                            check,
+                            adapter.tool,
+                            recorder.read_output(check, adapter.tool),
+                            expected,
+                            custom_spec=adapter.custom_spec,
+                        )
                     except (BenchError, ValueError) as exc:
                         checked = {"passed": False, "error": str(exc)}
                     verified = bool(update["ok"] and checked.get("passed") is True)
@@ -1880,7 +2160,7 @@ def latency_mode(
     save(out / "latency.json", report)
     save(out / "summary.json", summary_payload)
 
-    final = {key: binary_identity(config[key]) for key in names}
+    final = {key: binary_identity(binary_paths[key]) for key in names}
     save(out / "binaries-after.json", final)
     changed = [key for key in names if identities[key]["sha256"] != final[key]["sha256"]]
     if changed:
@@ -1935,6 +2215,8 @@ def main(argv: list[str] | None = None) -> int:
     if args.mode == "edit-latency":
         return edit_latency(args, config, out, recorder)
     configured_tools = [tool for tool in TOOLS if config.get(tool)]
+    if not configured_tools:
+        raise BenchError(f"campaign mode requires at least one configured tool ({', '.join(TOOLS)})")
     identities = {tool: binary_identity(config[tool]) for tool in configured_tools}
     save(out / "binaries.json", identities)
     checks: list[dict] = []
@@ -1992,38 +2274,43 @@ def main(argv: list[str] | None = None) -> int:
                     sample, checked = measure_search(recorder, adapter, prefix + "-cli-search-python-repeat", env,
                                                      "audit_python_leaf", {("audit_cases/python.py", "audit_python_leaf")})
                     checks.append({"cell": prefix + "-cli-repeat", **checked})
-                session = MCP(adapter.server(), root, env, state / "mcp.stderr")
-                started = session.started
-                try:
-                    startup = session.initialize()
-                    save(state / "mcp-schema.json", startup)
-                    recorder.record({"label": prefix + "-mcp-startup", "ok": True,
-                                     "wall_ms": (time.perf_counter() - started) * 1000})
-                    queries = ["audit_" + Path(f).stem + "_leaf" for f in fixture_sources()] + ["audit_python_leaf"] * args.repeat
-                    for query_index, query in enumerate(queries):
-                        before = time.perf_counter()
-                        native = session.call(*adapter.search_call(query))
-                        elapsed = (time.perf_counter() - before) * 1000
-                        raw = f"{len(recorder.records):05}-{prefix}-mcp-search.json"
-                        save(out / raw, native)
-                        label = prefix + "-mcp-search-" + query
-                        if query_index >= len(fixture_sources()):
-                            label += "-repeat"
-                        sample = {"label": label, "ok": True,
-                                         "wall_ms": elapsed, "native": raw,
-                                         "output_bytes": (out / raw).stat().st_size}
-                        expected_file = next("audit_cases/" + f for f in fixture_sources()
-                                             if query == "audit_" + Path(f).stem + "_leaf")
-                        checked = qualify_search(sample, tool, native, {(expected_file, query)})
-                        recorder.record(sample)
-                        checks.append({"cell": prefix + "-mcp-" + query, **checked})
-                except (BenchError, ValueError, OSError, KeyError) as exc:
-                    recorder.record({"label": prefix + "-mcp-failed", "ok": False,
-                                     "wall_ms": (time.perf_counter() - started) * 1000,
-                                     "error": str(exc), "semantic_status": "unverified"})
-                    checks.append({"cell": prefix + "-mcp", "status": "unverified", "error": str(exc)})
-                finally:
-                    session.close()
+                server_argv = adapter.server()
+                if server_argv is not None:
+                    session = MCP(server_argv, root, env, state / "mcp.stderr")
+                    started = session.started
+                    try:
+                        startup = session.initialize()
+                        save(state / "mcp-schema.json", startup)
+                        recorder.record({"label": prefix + "-mcp-startup", "ok": True,
+                                         "wall_ms": (time.perf_counter() - started) * 1000})
+                        queries = ["audit_" + Path(f).stem + "_leaf" for f in fixture_sources()] + ["audit_python_leaf"] * args.repeat
+                        for query_index, query in enumerate(queries):
+                            before = time.perf_counter()
+                            call_spec = adapter.search_call(query)
+                            if call_spec is None:
+                                raise BenchError(f"no MCP search interface for {tool}")
+                            native = session.call(*call_spec)
+                            elapsed = (time.perf_counter() - before) * 1000
+                            raw = f"{len(recorder.records):05}-{prefix}-mcp-search.json"
+                            save(out / raw, native)
+                            label = prefix + "-mcp-search-" + query
+                            if query_index >= len(fixture_sources()):
+                                label += "-repeat"
+                            sample = {"label": label, "ok": True,
+                                             "wall_ms": elapsed, "native": raw,
+                                             "output_bytes": (out / raw).stat().st_size}
+                            expected_file = next("audit_cases/" + f for f in fixture_sources()
+                                                 if query == "audit_" + Path(f).stem + "_leaf")
+                            checked = qualify_search(sample, tool, native, {(expected_file, query)})
+                            recorder.record(sample)
+                            checks.append({"cell": prefix + "-mcp-" + query, **checked})
+                    except (BenchError, ValueError, OSError, KeyError) as exc:
+                        recorder.record({"label": prefix + "-mcp-failed", "ok": False,
+                                         "wall_ms": (time.perf_counter() - started) * 1000,
+                                         "error": str(exc), "semantic_status": "unverified"})
+                        checks.append({"cell": prefix + "-mcp", "status": "unverified", "error": str(exc)})
+                    finally:
+                        session.close()
                 # Success requires observing changed content, moved definitions and
                 # removal through the normal refresh path, not merely zero exit codes.
                 probe = fixtures / "python.py"
@@ -2058,7 +2345,7 @@ def main(argv: list[str] | None = None) -> int:
                         sample = recorder.command(prefix + "-check-" + scenario, adapter.search(query), root, env)
                         try:
                             expected = set() if scenario == "delete" else {(expected_path, query)}
-                            checked = qualify_search(sample, tool, recorder.read(sample), expected)
+                            checked = qualify_search(sample, tool, recorder.read_output(sample, tool), expected)
                             update["semantic_status"] = sample["semantic_status"]
                             checked["setup_verified"] = setup_ok
                             if not setup_ok or not update["ok"]:

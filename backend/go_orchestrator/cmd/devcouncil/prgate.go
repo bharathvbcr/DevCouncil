@@ -8,7 +8,6 @@ import (
 	"io"
 	"math"
 	"os"
-	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strings"
@@ -66,28 +65,29 @@ Exit codes:
 	}
 
 	var (
-		baseFlag              string
-		headFlag              string
-		repoFlag              string
-		projectRootFlag       string
-		modeFlag              string
-		devmapFlag            string
-		dcverifyFlag          string
-		dcredactFlag          string
-		formatFlag            string
-		jsonOut               string
-		markdownOut           string
-		sarifOut              string
-		emitAnnotations       bool
-		buildIndex            bool
-		accessProvenance      bool
-		strictUnattributed    bool
-		fullSuiteVerifiedFlag string
-		checkCollisions       bool
-		coveragePath          string
-		enforceCoverage       bool
-		minCoverageRatio      float64
-		timeout               time.Duration
+		baseFlag                 string
+		headFlag                 string
+		repoFlag                 string
+		projectRootFlag          string
+		modeFlag                 string
+		devmapFlag               string
+		dcverifyFlag             string
+		dcredactFlag             string
+		allowLocalRedactFallback bool
+		formatFlag               string
+		jsonOut                  string
+		markdownOut              string
+		sarifOut                 string
+		emitAnnotations          bool
+		buildIndex               bool
+		accessProvenance         bool
+		strictUnattributed       bool
+		fullSuiteVerifiedFlag    string
+		checkCollisions          bool
+		coveragePath             string
+		enforceCoverage          bool
+		minCoverageRatio         float64
+		timeout                  time.Duration
 	)
 	fs.StringVar(&baseFlag, "base", "", "base commit SHA (40-hex)")
 	fs.StringVar(&headFlag, "head", "", "head commit SHA (40-hex; defaults to checked-out HEAD)")
@@ -96,7 +96,8 @@ Exit codes:
 	fs.StringVar(&modeFlag, "mode", "enforce", "gate mode: enforce, advisory, or off (never read from PR tree)")
 	fs.StringVar(&devmapFlag, "devmap", "", "devmap binary path (must be outside repository)")
 	fs.StringVar(&dcverifyFlag, "dcverify", "", "dcverify binary path (must be outside repository)")
-	fs.StringVar(&dcredactFlag, "dcredact", "", "optional dcredact binary path for egress scrubbing (must be outside repository)")
+	fs.StringVar(&dcredactFlag, "dcredact", "", "dcredact binary path for fail-closed egress scrubbing (must be outside repository)")
+	fs.BoolVar(&allowLocalRedactFallback, "allow-local-redact-fallback", false, "explicit local-only override allowing pure-Go fallback scrubber when dcredact is absent")
 	fs.StringVar(&formatFlag, "format", "json", "stdout format: json, markdown, sarif, or annotations")
 	fs.StringVar(&jsonOut, "json-out", "", "write devcouncil.pr_gate/v1 JSON report to PATH")
 	fs.StringVar(&markdownOut, "markdown-out", "", "write privacy-safe Markdown summary to PATH")
@@ -192,27 +193,28 @@ Exit codes:
 	}
 
 	_, exitCode := evaluateAndEmitPRGate(ctx, prGateEvalOptions{
-		Root:                 root,
-		BaseSHA:              baseFlag,
-		HeadSHA:              headFlag,
-		Mode:                 mode,
-		DevmapFlag:           devmapFlag,
-		DCVerifyFlag:         dcverifyFlag,
-		DCRedactFlag:         dcredactFlag,
-		Format:               format,
-		JSONOut:              jsonOut,
-		MarkdownOut:          markdownOut,
-		SARIFOut:             sarifOut,
-		EmitAnnotations:      emitAnnotations,
-		BuildIndex:           buildIndex,
-		CoveragePath:         coveragePath,
-		Timeout:              timeout,
-		AccessProvenance:     accessProvenance,
-		StrictUnattributed:   strictUnattributed,
-		FullSuiteVerifiedSHA: fullSuiteVerifiedFlag,
-		CheckCollisions:      checkCollisions,
-		EnforceCoverage:      enforceCoverage,
-		MinCoverageRatio:     minCoverageRatio,
+		Root:                     root,
+		BaseSHA:                  baseFlag,
+		HeadSHA:                  headFlag,
+		Mode:                     mode,
+		DevmapFlag:               devmapFlag,
+		DCVerifyFlag:             dcverifyFlag,
+		DCRedactFlag:             dcredactFlag,
+		AllowLocalRedactFallback: allowLocalRedactFallback,
+		Format:                   format,
+		JSONOut:                  jsonOut,
+		MarkdownOut:              markdownOut,
+		SARIFOut:                 sarifOut,
+		EmitAnnotations:          emitAnnotations,
+		BuildIndex:               buildIndex,
+		CoveragePath:             coveragePath,
+		Timeout:                  timeout,
+		AccessProvenance:         accessProvenance,
+		StrictUnattributed:       strictUnattributed,
+		FullSuiteVerifiedSHA:     fullSuiteVerifiedFlag,
+		CheckCollisions:          checkCollisions,
+		EnforceCoverage:          enforceCoverage,
+		MinCoverageRatio:         minCoverageRatio,
 	})
 	return exitCode
 }
@@ -388,29 +390,12 @@ func isPRGatePreviewSourcePath(p string) bool {
 	}
 }
 
-func resolvePRGateDCRedact(root, flagPath string) (*redact.Scrubber, error) {
-	if flagPath != "" {
-		client, err := redact.ResolveOutside(root, flagPath)
-		if err != nil {
-			return nil, err
-		}
-		return &redact.Scrubber{Client: client, RequireBinary: true}, nil
-	}
-	if env := proc.EnvOverride(redact.BinaryEnv); env.Path != "" {
-		client, err := redact.ResolveOutside(root, "")
-		if err != nil {
-			return nil, err
-		}
-		return &redact.Scrubber{Client: client, RequireBinary: true}, nil
-	}
-	client, err := redact.ResolveOutside(root, "")
-	if err == nil {
-		return &redact.Scrubber{Client: client, RequireBinary: true}, nil
-	}
-	if errors.Is(err, exec.ErrNotFound) {
-		return &redact.Scrubber{}, nil
-	}
-	return nil, err
+func resolvePRGateDCRedact(root, flagPath string, allowLocalFallback bool) (*redact.Scrubber, error) {
+	return redact.ResolveStrict(redact.StrictOptions{
+		Root:               root,
+		ExplicitPath:       flagPath,
+		AllowLocalFallback: allowLocalFallback,
+	})
 }
 
 func resolvePRGateDevmap(root, flagPath string) (string, error) {

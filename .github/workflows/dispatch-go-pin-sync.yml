@@ -1,0 +1,79 @@
+name: Dispatch Go Patch Pin Sync
+
+# Fail closed: top-level permissions are read-only. Cross-repository dispatch
+# uses the scoped CONSUMER_DISPATCH_TOKEN secret (never widens GITHUB_TOKEN).
+permissions:
+  contents: read
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - backend/go_orchestrator/go.mod
+  workflow_dispatch:
+    inputs:
+      go_version:
+        description: "Optional Go patch version override (defaults to backend/go_orchestrator/go.mod)"
+        required: false
+        type: string
+      dry_run:
+        description: "Print planned dispatches without calling the GitHub API"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  dispatch-go-pin-sync:
+    name: Dispatch Go patch bump to downstream repos
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - name: Checkout Repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "22"
+
+      - name: Dispatch Go patch pin bump
+        shell: bash
+        env:
+          CONSUMER_DISPATCH_TOKEN: ${{ secrets.CONSUMER_DISPATCH_TOKEN }}
+          GO_PIN_SYNC_REPOS: ${{ vars.GO_PIN_SYNC_REPOS }}
+          EVENT_NAME: ${{ github.event_name }}
+          BEFORE_SHA: ${{ github.event.before }}
+          INPUT_GO_VERSION: ${{ inputs.go_version }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+        run: |
+          set -euo pipefail
+          args=(--commit "$GITHUB_SHA")
+          if [[ "$EVENT_NAME" == "workflow_dispatch" ]]; then
+            args+=(--force)
+            if [[ -n "$INPUT_GO_VERSION" ]]; then
+              args+=(--go-version "$INPUT_GO_VERSION")
+            fi
+            if [[ "$INPUT_DRY_RUN" == "true" ]]; then
+              args+=(--dry-run)
+            fi
+          else
+            prev_ver=""
+            if [[ -n "$BEFORE_SHA" && "$BEFORE_SHA" != "0000000000000000000000000000000000000000" ]]; then
+              prev_ver="$(git show "${BEFORE_SHA}:backend/go_orchestrator/go.mod" 2>/dev/null | awk '/^go /{print $2; exit}' || true)"
+            fi
+            if [[ -z "$prev_ver" ]] && git rev-parse --verify HEAD~1 >/dev/null 2>&1; then
+              prev_ver="$(git show HEAD~1:backend/go_orchestrator/go.mod 2>/dev/null | awk '/^go /{print $2; exit}' || true)"
+            fi
+            if [[ -n "$prev_ver" ]]; then
+              args+=(--before-version "$prev_ver")
+            fi
+          fi
+          node scripts/dispatch-go-pin-sync.mjs "${args[@]}"

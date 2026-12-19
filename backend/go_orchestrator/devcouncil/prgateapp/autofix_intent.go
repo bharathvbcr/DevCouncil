@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 )
 
@@ -189,6 +190,29 @@ type HTTPRelayNotifier struct {
 	ServiceToken string
 	HTTPClient   *http.Client
 	Now          func() time.Time
+	// Scrubber scrubs AutoFixIntent fail-closed via redact.ScrubStructured
+	// before marshaling and HMAC-signing. When nil, the pure-Go fallback
+	// scrubber still runs.
+	Scrubber *redact.Scrubber
+}
+
+// ScrubbingRelayNotifier wraps a RelayNotifier at the relay egress boundary so
+// every AutoFixIntent is scrubbed fail-closed via redact.ScrubStructured before
+// delegation.
+type ScrubbingRelayNotifier struct {
+	Inner    RelayNotifier
+	Scrubber *redact.Scrubber
+}
+
+// NotifyAutoFixIntent scrubs intent fail-closed before delegating to Inner.
+func (n *ScrubbingRelayNotifier) NotifyAutoFixIntent(ctx context.Context, intent AutoFixIntent) error {
+	if n == nil || n.Inner == nil {
+		return errors.New("relay notifier is nil")
+	}
+	if err := n.Scrubber.ScrubStructured(ctx, &intent, redact.StructuredOptions{}); err != nil {
+		return fmt.Errorf("scrub autofix intent notification: %w", err)
+	}
+	return n.Inner.NotifyAutoFixIntent(ctx, intent)
 }
 
 func (n *HTTPRelayNotifier) endpoint() (string, string, error) {
@@ -212,12 +236,15 @@ func (n *HTTPRelayNotifier) endpoint() (string, string, error) {
 	return base + p, p, nil
 }
 
-// NotifyAutoFixIntent sends an HMAC-signed POST containing the AutoFixIntent to
-// `gitpulse-relay`.
+// NotifyAutoFixIntent scrubs intent fail-closed and sends an HMAC-signed POST
+// containing the scrubbed AutoFixIntent to `gitpulse-relay`.
 func (n *HTTPRelayNotifier) NotifyAutoFixIntent(ctx context.Context, intent AutoFixIntent) error {
 	endpoint, path, err := n.endpoint()
 	if err != nil {
 		return err
+	}
+	if err := n.Scrubber.ScrubStructured(ctx, &intent, redact.StructuredOptions{}); err != nil {
+		return fmt.Errorf("scrub autofix intent notification: %w", err)
 	}
 	payload, err := json.Marshal(intent)
 	if err != nil {

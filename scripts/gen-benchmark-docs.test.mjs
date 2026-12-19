@@ -6,6 +6,7 @@ import path from "node:path";
 
 import {
   COMPETITION_DIR,
+  PRE_GATE_V022_DISCLAIMER,
   REPO_ROOT,
   assertSameSession,
   discoverGatedRuns,
@@ -15,8 +16,11 @@ import {
   loadRunManifest,
   renderNoiseGatedLatencyBlock,
   renderScipAccuracyBlock,
+  renderV022AbSummaryBlock,
+  renderV022HeadlinesBlock,
   replaceGeneratedBlock,
   run,
+  validateComparisonClaims,
   validateManifest,
 } from "./gen-benchmark-docs.mjs";
 
@@ -155,8 +159,11 @@ describe("drift detection (--check)", () => {
         "docs/devmap/comparison.md",
         "docs/devmap/README.md",
         "benchmarks/results/competition/README.md",
+        "benchmarks/results/prgate/REPORT.md",
         "benchmarks/results/competition/20260914-v0.2.2/summary.json",
         "benchmarks/results/competition/20260914-v0.2.2/comparison.json",
+        "benchmarks/results/competition/20260914-v0.2.2/ab-measurements.jsonl",
+        "benchmarks/results/competition/20260914-v0.2.2/query-ab.jsonl",
         "benchmarks/results/competition/20261105-orbit/summary.json",
         "benchmarks/results/competition/20261119-orbit/summary.json",
       ]) {
@@ -260,5 +267,150 @@ describe("gated SCIP accuracy and noise-gated latency blocks", () => {
     assert.match(rendered, /devmap_b vs devmap \| `edit` \| -6\.1 \| \[-26\.4, 9\.4\] \| 21\.9 \| passed/);
     assert.match(rendered, /\*\*indistinguishable\*\* \(`ci_crosses_zero`\)/);
     assert.doesNotMatch(rendered, /pending/i);
+  });
+});
+
+describe("historical v0.2.2 generated block renderers", () => {
+  it("renders v0.2.2 A/B summary and headlines deterministically with pre-gate disclaimers", () => {
+    const v022 = loadRunManifest(path.join(COMPETITION_DIR, "20260914-v0.2.2"));
+
+    const abBlock = renderV022AbSummaryBlock(v022, "../../benchmarks/results/competition");
+    assert.ok(abBlock.includes(PRE_GATE_V022_DISCLAIMER), "expected pre-gate disclaimer in A/B block");
+    assert.match(abBlock, /1\.14–1\.40× faster/);
+    assert.match(abBlock, /1\.37× faster.*`scholarlm`/);
+    assert.match(abBlock, /16–19% smaller/);
+    assert.match(abBlock, /\+12\.5% slower.*`DevPrism`/);
+    assert.match(abBlock, /ab-measurements\.jsonl/);
+
+    const headlinesBlock = renderV022HeadlinesBlock(v022, ".");
+    assert.ok(headlinesBlock.includes(PRE_GATE_V022_DISCLAIMER), "expected pre-gate disclaimer in headlines block");
+    assert.match(headlinesBlock, /1\.14–1\.40× faster/);
+    assert.match(headlinesBlock, /1458 MiB vs 1725 MiB/);
+    assert.match(headlinesBlock, /CodeGraph won one-file edits on \*\*4\/4 corpora\*\*/);
+  });
+});
+
+describe("validateComparisonClaims", () => {
+  it("passes cleanly on all four committed benchmark documentation files", () => {
+    for (const rel of [
+      "README.md",
+      "docs/devmap/comparison.md",
+      "docs/devmap/README.md",
+      "benchmarks/results/competition/README.md",
+    ]) {
+      const content = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
+      const violations = validateComparisonClaims(content, rel, { repoRoot: REPO_ROOT });
+      assert.deepEqual(violations, [], `Expected zero violations in ${rel}, got: ${JSON.stringify(violations)}`);
+    }
+  });
+
+  it("flags unbacked speedup and latency claims outside generated blocks and fenced code blocks", () => {
+    const doc = [
+      "# Notes",
+      "DevMap indexed cold 1.64× faster than CodeGraph.",
+      "Cold start latency is 12 ms on macOS.",
+      "Our parser uses zero-allocation diff rendering.",
+      "<!-- BEGIN GENERATED: devmap-v022-ab-summary -->",
+      "Inside generated block: 16.7× faster and 12 ms latency.",
+      "<!-- END GENERATED: devmap-v022-ab-summary -->",
+      "```bash",
+      "# Inside fenced code block: 39x faster and 9.4 s cold",
+      "```",
+      "Backed claim: 1.40× faster cold index per [summary.json](../../benchmarks/results/competition/20260914-v0.2.2/summary.json).",
+      "Backed report claim: 45 ms latency per [REPORT.md](../../benchmarks/results/competition/20260914-v0.2.2/REPORT.md).",
+    ].join("\n");
+
+    const violations = validateComparisonClaims(doc, "docs/devmap/comparison.md", { repoRoot: REPO_ROOT });
+    assert.deepEqual(
+      violations.map((v) => ({ line: v.line, rule: v.rule })),
+      [
+        { line: 2, rule: "unbacked-performance-claim" },
+        { line: 3, rule: "unbacked-performance-claim" },
+        { line: 4, rule: "unbacked-performance-claim" },
+      ]
+    );
+  });
+
+  it("rejects numeric claims whose relative manifest or report link does not exist on disk", () => {
+    const doc = [
+      "Claim with missing summary: 2.5× faster per [summary.json](../../benchmarks/results/competition/20990101-missing/summary.json).",
+      "Claim with missing report: 15 ms latency per [REPORT.md](../../benchmarks/results/competition/20990101-missing/REPORT.md).",
+    ].join("\n");
+
+    const violations = validateComparisonClaims(doc, "docs/devmap/comparison.md", { repoRoot: REPO_ROOT });
+    assert.equal(violations.length, 2);
+    assert.equal(violations[0].line, 1);
+    assert.equal(violations[0].rule, "broken-manifest-link");
+    assert.match(violations[0].message, /20990101-missing\/summary\.json/);
+    assert.equal(violations[1].line, 2);
+    assert.equal(violations[1].rule, "broken-manifest-link");
+    assert.match(violations[1].message, /20990101-missing\/REPORT\.md/);
+  });
+
+  it("rejects unsourced competitor table rows outside generated blocks unless dated URL or unverified is present", () => {
+    const doc = [
+      "| Dimension | CodeGraph | GitNexus | **DevMap** |",
+      "|---|---|---|---|",
+      "| **Incremental** | Fast local sync. | Full re-index only. | **Content-hashed** |",
+      "| **Local** | Local mode unverified. | Docs ([repo](https://github.com/abhigyanpatwari/GitNexus), 2026-09-14). | **Local SQLite** |",
+      "| **Undated** | Behavior unverified. | See [repo](https://github.com/abhigyanpatwari/GitNexus) without date. | **Local SQLite** |",
+    ].join("\n");
+
+    const violations = validateComparisonClaims(doc, "docs/devmap/comparison.md", { repoRoot: REPO_ROOT });
+    assert.deepEqual(
+      violations.map((v) => ({ line: v.line, rule: v.rule })),
+      [
+        { line: 3, rule: "unsourced-competitor-claim" },
+        { line: 3, rule: "unsourced-competitor-claim" },
+        { line: 5, rule: "unsourced-competitor-claim" },
+      ]
+    );
+  });
+
+  it("fails run({ check: true }) when an unbacked claim or broken manifest link is introduced", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dc-claim-lint-"));
+    try {
+      for (const rel of [
+        "README.md",
+        "docs/devmap/comparison.md",
+        "docs/devmap/README.md",
+        "benchmarks/results/competition/README.md",
+        "benchmarks/results/prgate/REPORT.md",
+        "benchmarks/results/competition/20260914-v0.2.2/summary.json",
+        "benchmarks/results/competition/20260914-v0.2.2/comparison.json",
+        "benchmarks/results/competition/20260914-v0.2.2/ab-measurements.jsonl",
+        "benchmarks/results/competition/20260914-v0.2.2/query-ab.jsonl",
+        "benchmarks/results/competition/20261105-orbit/summary.json",
+        "benchmarks/results/competition/20261119-orbit/summary.json",
+      ]) {
+        const dst = path.join(tmp, rel);
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.copyFileSync(path.join(REPO_ROOT, rel), dst);
+      }
+
+      run({ check: false, repoRoot: tmp });
+      assert.equal(run({ check: true, repoRoot: tmp }).ok, true);
+
+      const compPath = path.join(tmp, "docs/devmap/comparison.md");
+      const origComp = fs.readFileSync(compPath, "utf8");
+
+      // 1. Unbacked speedup claim
+      fs.writeFileSync(compPath, `${origComp}\nDevMap is 5.0× faster than competitors.\n`, "utf8");
+      const unbackedRes = run({ check: true, repoRoot: tmp });
+      assert.equal(unbackedRes.ok, false);
+      assert.match(unbackedRes.message, /docs\/devmap\/comparison\.md:\d+: \[unbacked-performance-claim\]/);
+
+      // 2. Broken manifest link
+      fs.writeFileSync(
+        compPath,
+        `${origComp}\nDevMap is 5.0× faster per [summary.json](../../benchmarks/results/competition/does-not-exist/summary.json).\n`,
+        "utf8"
+      );
+      const brokenRes = run({ check: true, repoRoot: tmp });
+      assert.equal(brokenRes.ok, false);
+      assert.match(brokenRes.message, /docs\/devmap\/comparison\.md:\d+: \[broken-manifest-link\]/);
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
   });
 });

@@ -931,3 +931,48 @@ fn uncertain_peeling_edge_cases_and_positive_controls() {
         );
     }
 }
+
+#[test]
+fn unreachable_files_detailed_carries_parent_cluster_confidence_and_minimum_across_clusters() {
+    let (extractions, resolution) = resolve(&[(
+        "abandoned.py",
+        "def a1():\n    return a2()\n\n\
+         def a2():\n    return a1()\n\n\
+         def b1():\n    return b2()\n\n\
+         def b2():\n    return b1()\n",
+    )]);
+
+    // Two dead cycles in the same file:
+    // - Cycle A (a1 <-> a2): unqualified -> DEAD_CLUSTER_CONFIDENCE (0.5)
+    // - Cycle B (b1 <-> b2): qualified via unresolved namesake `b1` -> DEAD_CLUSTER_QUALIFIED_CONFIDENCE (0.4)
+    let mut unresolved = std::collections::BTreeSet::new();
+    unresolved.insert("b1".to_string());
+
+    let scan = devmap_analyze::dead_clusters::dead_clusters_with(
+        &extractions,
+        &resolution,
+        &std::collections::BTreeSet::new(),
+        &unresolved,
+    );
+    assert_eq!(
+        scan.clusters.len(),
+        2,
+        "expected 2 dead cycles: {:?}",
+        scan.clusters
+    );
+    assert_eq!(scan.unreachable_files, vec!["abandoned.py".to_string()]);
+    assert_eq!(scan.unreachable_files_detailed.len(), 1);
+    let entry = &scan.unreachable_files_detailed[0];
+    assert_eq!(entry.path, "abandoned.py");
+    assert_eq!(
+        entry.confidence, DEAD_CLUSTER_QUALIFIED_CONFIDENCE,
+        "file spanning multiple dead clusters must conservatively take minimum parent cluster confidence"
+    );
+    let qualified_cluster_id = scan
+        .clusters
+        .iter()
+        .find(|c| c.confidence == DEAD_CLUSTER_QUALIFIED_CONFIDENCE)
+        .expect("qualified cluster")
+        .cluster_id;
+    assert_eq!(entry.cluster_id, Some(qualified_cluster_id));
+}

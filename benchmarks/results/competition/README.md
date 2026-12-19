@@ -52,14 +52,11 @@ coverage inventories) that until now lived only in the single-corpus reports.
 It also adds what no earlier report has — **two interleaved A/Bs between v0.2.1
 and v0.2.2 on the same corpora in the same session**.
 
-Its headlines: cold indexing 1.14–1.40× faster, scholarlm's one-file edit 1.37×
-faster, the store 16–19% smaller, for a graph identical to v0.2.1's on all four
-corpora — while **query latency and caller accuracy did not change at all**.
-That last point is why the query A/B exists: read across reports, the same
-numbers appear to show a 3× query speedup, and the controlled measurement shows
-none. Against those gains sit one real regression (DevPrism's unchanged refresh,
-+12%, ~5 ms) and two places DevMap no longer leads: Graphify uses less memory on
-scholarlm, and CodeGraph still wins the one-file edit on every corpus.
+<!-- BEGIN GENERATED: competition-v022-summary -->
+> **Pre-gate historical baseline:** Recorded before A/A noise-floor calibration and SCIP-verified caller accuracy gates; treat as descriptive historical context rather than a noise-gated verdict.
+
+**Historical v0.2.2 headlines (`20260914-v0.2.2`, 2026-09-14):** In the controlled same-session v0.2.1 → v0.2.2 A/B, cold indexing was **1.14–1.40× faster**, `scholarlm`'s one-file edit **1.37× faster**, and the store was **16–19% smaller** for an **identical** extracted graph on all 4 corpora — while **query latency and caller accuracy were unchanged** (every query A/B cell fell within measurement spread, showing that apparent cross-report query speedups came from campaign conditions). Against those gains sit one measured regression (`DevPrism`'s unchanged refresh (+12.5%, ~5 ms)) and two areas where DevMap did not lead: Graphify used less cold peak RSS on `scholarlm` (1458 MiB vs 1725 MiB), and CodeGraph won one-file edits on **4/4 corpora**. Sources: [REPORT.md](20260914-v0.2.2/REPORT.md) · [summary.json](20260914-v0.2.2/summary.json) · [comparison.json](20260914-v0.2.2/comparison.json) · [ab-measurements.jsonl](20260914-v0.2.2/ab-measurements.jsonl) · [query-ab.jsonl](20260914-v0.2.2/query-ab.jsonl).
+<!-- END GENERATED: competition-v022-summary -->
 
 On correctness it reproduces build-48cd3c7 tool-for-tool — DevMap 5/5 caller
 pairs, CBM 5/5, Gortex 4/5 (5/5 opt-in), CodeGraph/GitNexus/Graphify 3/5 — and

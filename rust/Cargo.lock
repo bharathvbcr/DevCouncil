@@ -418,6 +418,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "devmap-accuracy-smoke"
+version = "0.2.5"
+dependencies = [
+ "devmap-analyze",
+ "devmap-extract",
+ "devmap-resolve",
+]
+
+[[package]]
 name = "devmap-analyze"
 version = "0.2.5"
 dependencies = [

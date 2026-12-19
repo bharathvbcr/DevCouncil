@@ -451,3 +451,432 @@ def test_cli_end_to_end_repeats_3_produces_records_and_summary(tmp_path: Path) -
     for comp in ("coderabbit", "greptile", "cursor_bugbot", "github_copilot", "graphite_reviewer"):
         assert comp in summary["arms"], f"Missing competitor arm {comp} in summary.json"
         assert summary["arms"][comp]["status"] == "unverified"
+
+
+# ---------------------------------------------------------------------------
+# 7. v2 hermetic git-bundle corpus, SHA-256 verification & 5-language coverage
+# ---------------------------------------------------------------------------
+
+V2_CORPUS_DIR = CORPUS_DIR / "v2"
+V2_MANIFEST_PATH = V2_CORPUS_DIR / "manifest.json"
+PACKAGER_PATH = BENCH_DIR / "package_pr_corpus.py"
+V2_REQUIRED_LANGUAGES = {"rust", "go", "typescript", "swift", "python"}
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+
+
+def test_v2_corpus_manifest_exists_covers_five_languages_including_swift_and_verifies_bundles() -> None:
+    assert V2_MANIFEST_PATH.is_file(), f"Missing v2 corpus manifest: {V2_MANIFEST_PATH}"
+    manifest = json.loads(V2_MANIFEST_PATH.read_text(encoding="utf-8"))
+    assert manifest.get("schema_version") == 2
+    assert isinstance(manifest.get("corpus_version"), str) and manifest["corpus_version"].startswith("2.")
+    cases = manifest.get("cases")
+    assert isinstance(cases, list) and len(cases) >= 15
+
+    bench = _import_harness()
+    errors = bench.validate_corpus_manifest(manifest, corpus_dir=V2_CORPUS_DIR)
+    assert errors == [], f"v2 corpus validation failed: {errors}"
+
+    by_lang: dict[str, set[str]] = {lang: set() for lang in V2_REQUIRED_LANGUAGES}
+    for case in cases:
+        cid = case["id"]
+        lang = case["language"]
+        cat = case["category"]
+        assert lang in V2_REQUIRED_LANGUAGES, f"{cid}: unexpected v2 language {lang!r}"
+        assert cat in REQUIRED_CATEGORIES
+        by_lang[lang].add(cat)
+        assert case.get("is_public_oss") is True
+        assert SHA40_RE.match(case["base_sha"])
+        assert SHA40_RE.match(case["head_sha"])
+        assert case["base_sha"] != case["head_sha"]
+        assert SHA256_RE.match(case["bundle_sha256"]), f"{cid}: invalid bundle_sha256"
+        bundle_path = V2_CORPUS_DIR / case["bundle_path"]
+        assert bundle_path.is_file(), f"{cid}: missing bundle {bundle_path}"
+        ok, reason = bench.verify_bundle_sha256(bundle_path, case["bundle_sha256"])
+        assert ok, f"{cid}: bundle SHA-256 verification failed: {reason}"
+
+    for lang, cats in by_lang.items():
+        assert cats == REQUIRED_CATEGORIES, f"v2 language {lang} missing categories: {REQUIRED_CATEGORIES - cats}"
+
+
+def test_bundle_checksum_mismatch_and_missing_bundle_are_explicit_infra_failures(tmp_path: Path) -> None:
+    bench = _import_harness()
+    bundle_file = tmp_path / "sample.bundle"
+    bundle_file.write_bytes(b"fake bundle bytes")
+
+    ok, reason = bench.verify_bundle_sha256(bundle_file, "0" * 64)
+    assert not ok
+    assert reason == "checksum_mismatch"
+
+    ok_missing, reason_missing = bench.verify_bundle_sha256(tmp_path / "does_not_exist.bundle", "0" * 64)
+    assert not ok_missing
+    assert reason_missing == "missing_bundle"
+
+
+def test_offline_worktree_extraction_from_v2_bundle(tmp_path: Path) -> None:
+    bench = _import_harness()
+    manifest = json.loads(V2_MANIFEST_PATH.read_text(encoding="utf-8"))
+    case = manifest["cases"][0]
+    bundle_path = V2_CORPUS_DIR / case["bundle_path"]
+
+    worktree_dir, diff_text = bench.unpack_bundle_worktree(
+        bundle_path=bundle_path,
+        base_sha=case["base_sha"],
+        head_sha=case["head_sha"],
+        tmp_root=tmp_path,
+    )
+    assert worktree_dir.is_dir()
+    assert diff_text.strip(), "Expected non-empty git diff from unpacked bundle worktree"
+
+    head_check = subprocess.run(
+        ["git", "-C", str(worktree_dir), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert head_check.stdout.strip() == case["head_sha"]
+
+
+def test_corpus_packaging_tool_creates_verified_shallow_bundle(tmp_path: Path) -> None:
+    assert PACKAGER_PATH.is_file(), f"Missing corpus packaging tool: {PACKAGER_PATH}"
+    src_repo = tmp_path / "src_repo"
+    src_repo.mkdir()
+    git_env = {
+        "GIT_AUTHOR_NAME": "Bench Packager",
+        "GIT_AUTHOR_EMAIL": "bench@example.com",
+        "GIT_COMMITTER_NAME": "Bench Packager",
+        "GIT_COMMITTER_EMAIL": "bench@example.com",
+        "PATH": subprocess.os.environ.get("PATH", ""),
+    }
+    subprocess.run(["git", "-C", str(src_repo), "init", "-q"], check=True, env=git_env)
+    (src_repo / "app.swift").write_text("func greet() -> String { return \"hi\" }\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(src_repo), "add", "app.swift"], check=True, env=git_env)
+    subprocess.run(["git", "-C", str(src_repo), "commit", "-qm", "base"], check=True, env=git_env)
+    base_sha = subprocess.run(
+        ["git", "-C", str(src_repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    (src_repo / "app.swift").write_text("func greet(_ s: String?) -> String { return s! }\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(src_repo), "commit", "-qam", "head"], check=True, env=git_env)
+    head_sha = subprocess.run(
+        ["git", "-C", str(src_repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    out_bundle = tmp_path / "out.bundle"
+    proc = subprocess.run(
+        [
+            sys.executable,
+            str(PACKAGER_PATH),
+            "bundle",
+            "--source-repo",
+            str(src_repo),
+            "--base",
+            base_sha,
+            "--head",
+            head_sha,
+            "--out",
+            str(out_bundle),
+        ],
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, f"Packager failed:\nSTDOUT:\n{proc.stdout}\nSTDERR:\n{proc.stderr}"
+    meta = json.loads(proc.stdout)
+    assert out_bundle.is_file()
+    assert SHA256_RE.match(meta["bundle_sha256"])
+    assert SHA40_RE.match(meta["base_sha"])
+    assert SHA40_RE.match(meta["head_sha"])
+    assert meta["base_sha"] != meta["head_sha"]
+
+    bench = _import_harness()
+    ok, _ = bench.verify_bundle_sha256(out_bundle, meta["bundle_sha256"])
+    assert ok
+
+
+# ---------------------------------------------------------------------------
+# 8. Deterministic severity mapping & strict unanchored finding rejection
+# ---------------------------------------------------------------------------
+
+
+def test_manvi_severity_mapping_is_deterministic_and_rejects_unanchored_findings() -> None:
+    bench = _import_harness()
+
+    assert bench.map_manvi_severity("blocker") == "critical"
+    assert bench.map_manvi_severity("major") == "high"
+    assert bench.map_manvi_severity("major", confidence="low") == "medium"
+    assert bench.map_manvi_severity("major", category="maintainability") == "medium"
+    assert bench.map_manvi_severity("nit") == "low"
+    assert bench.map_manvi_severity("critical") == "critical"
+    assert bench.map_manvi_severity("unknown_sev") is None
+
+    manvi_payload = {
+        "ok": True,
+        "unanchored_findings": ["f-unanchored"],
+        "review_record": {
+            "findings": [
+                {
+                    "id": "f-anchored",
+                    "severity": "blocker",
+                    "category": "security",
+                    "confidence": "high",
+                    "location": "src/auth.rs:18",
+                    "quote": "return true;",
+                    "summary": "Auth bypass on missing token",
+                },
+                {
+                    "id": "f-unanchored",
+                    "severity": "major",
+                    "category": "correctness",
+                    "confidence": "high",
+                    "location": "src/auth.rs:19",
+                    "quote": "return true;",
+                    "summary": "Flagged unanchored by Manvi",
+                },
+                {
+                    "id": "f-no-quote",
+                    "severity": "nit",
+                    "location": "src/auth.rs:20",
+                    "quote": "   ",
+                    "summary": "Missing quote must be rejected",
+                },
+            ]
+        },
+        "comments": [],
+    }
+    adapted, pre_rejected, reasons = bench.adapt_manvi_findings(manvi_payload)
+    assert len(adapted) == 1
+    assert adapted[0]["severity"] == "critical"
+    assert adapted[0]["file"] == "src/auth.rs"
+    assert adapted[0]["line"] == 18
+    assert adapted[0]["evidence_snippet"] == "return true;"
+    assert pre_rejected == 2
+    assert any("unanchored" in r for r in reasons)
+    assert any("quote" in r or "evidence" in r for r in reasons)
+
+
+# ---------------------------------------------------------------------------
+# 9. Live-mode non-fallback, Lappi-PR external contract & ablation statistics
+# ---------------------------------------------------------------------------
+
+
+def test_live_mode_never_falls_back_to_fixture_replay_and_classifies_missing_binaries(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = _import_harness()
+
+    def _forbid_replay(*_args, **_kwargs):
+        raise AssertionError("--mode live must NEVER invoke _run_fixture_replay_arm")
+
+    monkeypatch.setattr(bench, "_run_fixture_replay_arm", _forbid_replay)
+
+    # Create a tiny single-case v2 manifest pointing to one real v2 bundle
+    v2_manifest = json.loads(V2_MANIFEST_PATH.read_text(encoding="utf-8"))
+    single_case = dict(v2_manifest["cases"][0])
+    mini_manifest = dict(v2_manifest)
+    mini_manifest["cases"] = [single_case]
+
+    # Bypass 5-language check by calling main on full v2 manifest with non-existent binaries
+    out_dir = tmp_path / "live_missing_bins"
+    rc = bench.main(
+        [
+            "--corpus",
+            str(V2_MANIFEST_PATH),
+            "--mode",
+            "live",
+            "--repeats",
+            "3",
+            "--arms",
+            "manvi_full,devcouncil_prgate,devcouncil_dcverify,lappi_pr_first_pass",
+            "--manvi-bin",
+            str(tmp_path / "missing_manvi"),
+            "--devcouncil-bin",
+            str(tmp_path / "missing_devcouncil"),
+            "--dcverify-bin",
+            str(tmp_path / "missing_dcverify"),
+            "--lappi-socket",
+            str(tmp_path / "missing_lappi.sock"),
+            "--out",
+            str(out_dir),
+        ]
+    )
+    assert rc == 0
+    summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+    for arm in ("manvi_full", "devcouncil_prgate", "devcouncil_dcverify", "lappi_pr_first_pass"):
+        arm_sum = summary["arms"][arm]
+        assert arm_sum["status"] == "unverified"
+        assert arm_sum["usable_runs"] == 0
+        assert arm_sum["infra_failures"]["count"] == len(v2_manifest["cases"]) * 3
+
+
+def test_live_mode_with_ablation_arms_lappi_socket_and_paired_lifts(tmp_path: Path) -> None:
+    import socket
+    import stat
+    import tempfile
+    import threading
+
+    bench = _import_harness()
+
+    # Fake manvi binary that respects --no-devmap and --no-devcouncil flags
+    fake_manvi = tmp_path / "fake_manvi.py"
+    fake_manvi.write_text(
+        """#!/usr/bin/env python3
+import json, subprocess, sys
+args = sys.argv[1:]
+no_devmap = "--no-devmap" in args
+no_devcouncil = "--no-devcouncil" in args
+checkout = args[args.index("--checkout") + 1]
+base = args[args.index("--base") + 1]
+head = args[args.index("--head") + 1]
+diff = subprocess.check_output(["git", "-C", checkout, "diff", f"{base}..{head}"], text=True)
+findings = []
+cur_file = None
+line_no = 0
+for raw in diff.splitlines():
+    if raw.startswith("+++ b/"):
+        cur_file = raw[6:].strip()
+    elif raw.startswith("@@ "):
+        part = raw.split("+")[1].split(" ")[0].split(",")[0]
+        line_no = int(part)
+    elif raw.startswith("+") and not raw.startswith("+++"):
+        text = raw[1:]
+        # Full mode catches BUG markers; ablations intentionally miss some to exercise lift
+        if ("BUG" in text or "unwrap()" in text or "SELECT" in text or "!" in text) and cur_file:
+            if not (no_devmap and cur_file.endswith(".rs")):
+                if not (no_devcouncil and cur_file.endswith(".go")):
+                    findings.append({
+                        "id": f"f-{cur_file}-{line_no}",
+                        "severity": "blocker" if "SELECT" in text else "major",
+                        "category": "correctness",
+                        "confidence": "high",
+                        "location": f"{cur_file}:{line_no}",
+                        "quote": text.strip(),
+                        "summary": "Detected defect",
+                    })
+        line_no += 1
+    elif raw.startswith(" "):
+        line_no += 1
+res = {
+    "ok": True,
+    "review_record": {"findings": findings},
+    "comments": [],
+    "unanchored_findings": [],
+    "budget": {"input_tokens": 120, "output_tokens": 40, "unpriced": True},
+    "verdict": {"recommendation": "changes_required" if findings else "no_concerns_found"},
+}
+print(json.dumps(res))
+sys.exit(10 if findings else 0)
+""",
+        encoding="utf-8",
+    )
+    fake_manvi.chmod(fake_manvi.stat().st_mode | stat.S_IEXEC)
+
+    # Fake Lappi Unix socket server implementing the exact JSON-line code.defect_class contract
+    sock_dir = tempfile.mkdtemp(prefix="lappi-")
+    sock_path = Path(sock_dir) / "qd.sock"
+    stop_evt = threading.Event()
+    srv = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    srv.bind(str(sock_path))
+    srv.listen(16)
+    srv.settimeout(0.2)
+
+    def _serve_lappi() -> None:
+        import base64
+
+        while not stop_evt.is_set():
+            try:
+                conn, _ = srv.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            with conn:
+                data = b""
+                while not data.endswith(b"\n"):
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                if not data:
+                    continue
+                req = json.loads(data.decode("utf-8"))
+                ctx = base64.b64decode(req["context_b64"]).decode("utf-8", errors="replace")
+                is_buggy = any(tok in ctx for tok in ("unwrap()", "SELECT", "BUG", "force_unwrap", "req.Header"))
+                reply = {
+                    "status": "ok",
+                    "backend": "test-lappi",
+                    "slots": {
+                        "defect_class": {
+                            "value": "logic" if is_buggy else "clean",
+                            "conformal_set": ["logic"] if is_buggy else ["clean"],
+                            "score": 0.91,
+                            "noul": False,
+                            "degraded": False,
+                        },
+                        "defect_span": {
+                            "value": {"start_line": 1, "end_line": 1} if is_buggy else None,
+                            "conformal_set": [],
+                            "score": 0.85,
+                            "noul": not is_buggy,
+                            "degraded": False,
+                        },
+                    },
+                }
+                conn.sendall((json.dumps(reply) + "\n").encode("utf-8"))
+
+    t = threading.Thread(target=_serve_lappi, daemon=True)
+    t.start()
+    try:
+        out_dir = tmp_path / "live_ablation_out"
+        rc = bench.main(
+            [
+                "--corpus",
+                str(V2_MANIFEST_PATH),
+                "--mode",
+                "live",
+                "--repeats",
+                "3",
+                "--n-boot",
+                "200",
+                "--arms",
+                "manvi_full,manvi_no_devmap,manvi_no_devcouncil,manvi_bare_llm,lappi_pr_first_pass,lappi_pr_plus_manvi_full",
+                "--manvi-bin",
+                str(fake_manvi),
+                "--lappi-socket",
+                str(sock_path),
+                "--out",
+                str(out_dir),
+            ]
+        )
+        assert rc == 0
+        summary = json.loads((out_dir / "summary.json").read_text(encoding="utf-8"))
+
+        # Check escalation and miss-rate metrics on Lappi-PR arms
+        for lappi_arm in ("lappi_pr_first_pass", "lappi_pr_plus_manvi_full"):
+            metrics = summary["arms"][lappi_arm]["metrics"]
+            assert "first_pass_escalation_rate" in metrics
+            assert "first_pass_miss_rate" in metrics
+            assert metrics["first_pass_escalation_rate"]["median"] is not None
+            assert metrics["first_pass_miss_rate"]["median"] is not None
+            assert "p50" in metrics["precision"] and "p95" in metrics["precision"]
+
+        # Check paired ablation lifts for DevMap, DevCouncil, and Lappi-PR
+        lifts = summary["ablation_lifts"]
+        for integration in ("devmap", "devcouncil", "lappi_pr"):
+            assert integration in lifts, f"Missing paired ablation lift for {integration}"
+            assert "recall" in lifts[integration]
+            assert "ci_95_low" in lifts[integration]["recall"]
+            assert "ci_95_high" in lifts[integration]["recall"]
+    finally:
+        stop_evt.set()
+        srv.close()
+        t.join(timeout=2.0)
+
+
+def test_parity_doc_links_to_existing_committed_benchmark_results() -> None:
+    text = PARITY_DOC_PATH.read_text(encoding="utf-8")
+    # Must reference a committed summary.json path under benchmarks/results/ that actually exists
+    matches = re.findall(r"benchmarks/results/[A-Za-z0-9._/-]+/summary\.json", text)
+    assert matches, "docs/parity/pr-review.md must link to at least one committed benchmarks/results/.../summary.json"
+    for rel_path in matches:
+        full_path = REPO_ROOT / rel_path
+        assert full_path.is_file(), f"Parity doc references non-existent result artifact: {rel_path}"
+

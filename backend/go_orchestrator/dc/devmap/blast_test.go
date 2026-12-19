@@ -59,6 +59,27 @@ func TestBlastDecodesEveryFieldADecisionRestsOn(t *testing.T) {
 	}
 }
 
+func TestBlastDecodesNonSymbolKind(t *testing.T) {
+	doc := blastDoc("[]", `[
+		{"end_line": 3, "path": "rust/dc-grep/src/lib.rs", "start_line": 1, "reason": {"kind": "outside_every_symbol", "non_symbol_kind": "whitespace"}},
+		{"end_line": 6, "path": "rust/dc-grep/src/lib.rs", "start_line": 4, "reason": {"kind": "outside_every_symbol", "non_symbol_kind": "comment"}},
+		{"end_line": 9, "path": "rust/dc-grep/src/lib.rs", "start_line": 7, "reason": {"kind": "outside_every_symbol", "non_symbol_kind": "import"}}
+	]`)
+	b, err := DecodeBlast([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []string{"whitespace", "comment", "import"}
+	if len(b.Unattributed) != len(want) {
+		t.Fatalf("len(unattributed) = %d, want %d", len(b.Unattributed), len(want))
+	}
+	for i, w := range want {
+		if b.Unattributed[i].NonSymbolKind != w {
+			t.Errorf("unattributed[%d].NonSymbolKind = %q, want %q", i, b.Unattributed[i].NonSymbolKind, w)
+		}
+	}
+}
+
 // Go fills an absent field with its zero value and says nothing, so a blast
 // with no `unavailable` key would decode to "nothing is missing". Every key a
 // decision rests on is required, and null is absent.
@@ -253,5 +274,35 @@ func TestBlastImpactedConfidenceValidation(t *testing.T) {
 		if _, err := DecodeBlast([]byte(mutate(blastDoc(limitIncomplete, "[]")))); err == nil {
 			t.Errorf("%s decoded", name)
 		}
+	}
+}
+
+func TestBlastDecodesWalkCaveats(t *testing.T) {
+	base := blastDoc("[]", "[]")
+	withCaveats := strings.Replace(base, `"unavailable": []`, `"unavailable": [],
+  "walk_caveats": [
+    {"kind": "isolated_seeds", "message": "2 indexed seed(s) have no inbound callers", "seed_count": 2},
+    {"kind": "unresolved_namesakes", "message": "ambiguous helper name"}
+  ]`, 1)
+	b, err := DecodeBlast([]byte(withCaveats))
+	if err != nil {
+		t.Fatalf("DecodeBlast with walk_caveats failed: %v", err)
+	}
+	if len(b.WalkCaveats) != 2 {
+		t.Fatalf("walk_caveats = %+v, want 2 entries", b.WalkCaveats)
+	}
+	if b.WalkCaveats[0].Kind != "isolated_seeds" || b.WalkCaveats[0].SeedCount == nil || *b.WalkCaveats[0].SeedCount != 2 {
+		t.Errorf("walk_caveats[0] = %+v", b.WalkCaveats[0])
+	}
+	if b.WalkCaveats[1].Kind != "unresolved_namesakes" || b.WalkCaveats[1].SeedCount != nil || b.WalkCaveats[1].Message != "ambiguous helper name" {
+		t.Errorf("walk_caveats[1] = %+v", b.WalkCaveats[1])
+	}
+	// Omitting walk_caveats remains valid (Rust skips serializing empty vecs).
+	plain, err := DecodeBlast([]byte(base))
+	if err != nil {
+		t.Fatalf("DecodeBlast without walk_caveats failed: %v", err)
+	}
+	if len(plain.WalkCaveats) != 0 {
+		t.Errorf("expected empty walk_caveats, got %+v", plain.WalkCaveats)
 	}
 }
