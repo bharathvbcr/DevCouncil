@@ -16,12 +16,18 @@ import (
 // Git-safety patterns, ported from DevCouncil. Compiled lazily on first
 // command check so processes that never evaluate shell commands pay no init cost.
 var (
-	hardResetProtectedRe   = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgit\s+reset\s+--hard\s+(origin/)?(main|master)\b`) })
-	forcePushFlagRe        = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgit\s+push\b.*(\s--force(-with-lease)?\b|\s-f\b)`) })
-	forcePushPlusRefspecRe = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgit\s+push\s+\S+\s+\+\S`) })
-	remotePushRe           = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgit\s+push\b`) })
-	pushDryRunFlagRe       = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`(?:^|\s)(?:--dry-run|-n)(?:\s|$)`) })
-	protectedBranchPushRe  = sync.OnceValue(func() *regexp.Regexp {
+	hardResetProtectedRe = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`\bgit\s+reset(?:\s+-\S+)*\s+--hard(?:\s+-\S+)*(?:\s+--)?\s+(?:origin/|refs/heads/|refs/remotes/[^/\s]+/)?(?:main|master)\b`)
+	})
+	forcePushFlagRe = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`\bgit\s+push\b[^;&|\n]*(?:\s--force(?:-with-lease(?:=\S*)?|-if-includes)?(?:$|[\s;|&)])|\s-f\b)`)
+	})
+	forcePushPlusRefspecRe = sync.OnceValue(func() *regexp.Regexp {
+		return regexp.MustCompile(`\bgit\s+push\b[^;&|\n]*\s\+\S`)
+	})
+	remotePushRe          = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`\bgit\s+push\b`) })
+	pushDryRunFlagRe      = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`(?:^|\s)(?:--dry-run|-n)(?:\s|$)`) })
+	protectedBranchPushRe = sync.OnceValue(func() *regexp.Regexp {
 		return regexp.MustCompile(`\bgit\s+push\s+\S+\s+((head:)?(main|master)|(main|master):\S+)\b`)
 	})
 
@@ -1006,16 +1012,34 @@ func gitSafety(normalized, taskID string) (Decision, bool) {
 			add(stripped)
 		}
 	}
+	// Each variant is also read with clustered short flags after `git push`
+	// expanded into separate single-letter flags (e.g. `-uf` -> `-u -f`), so
+	// forcePushFlagRe catches `-f` inside any short-flag cluster without
+	// false-positiving on `-o` push-option values.
+	for _, v := range append([]string(nil), variants...) {
+		if expanded := expandGitPushShortFlags(v); expanded != v {
+			add(expanded)
+		}
+	}
 	// The dry-run exemption from command.remote_push is read once, from the
 	// line as written: a dequoted reading would hand `"-n"` the exemption the
 	// written line does not earn.
 	pushIsDryRun := everyGitPushIsDryRun(normalized)
-	// A refusal from any reading outranks a warning from an earlier one.
+	// A Hard denial from any reading outranks a Soft denial (such as
+	// command.remote_push firing on the raw text before a later variant
+	// exposes command.force_push), and any denial outranks a warning.
+	var softDenied *Decision
 	var warned *Decision
 	for _, variant := range variants {
 		if d, fired := gitSafetyVariant(strings.ToLower(variant), taskID, pushIsDryRun); fired {
 			if d.Action == Deny {
-				return d, true
+				if d.Severity == Hard {
+					return d, true
+				}
+				if softDenied == nil {
+					softDenied = &d
+				}
+				continue
 			}
 			if warned == nil {
 				warned = &d
@@ -1039,6 +1063,9 @@ func gitSafety(normalized, taskID string) (Decision, bool) {
 		if sub, blocked := gitPlumbingBypass(input); blocked {
 			return deny(RuleCommandBypassFlag, fmt.Sprintf("Raw git plumbing (`git %s`) bypasses verification hooks and is not allowed.", sub), normalized, taskID), true
 		}
+	}
+	if softDenied != nil {
+		return *softDenied, true
 	}
 	if warned != nil {
 		return *warned, true
@@ -1123,6 +1150,121 @@ func stripGitGlobalOptions(command string) string {
 		i = j
 	}
 	return strings.Join(out, " ")
+}
+
+// expandGitPushShortFlags rewrites clustered single-dash short flags after
+// `git push` into separate flags (for example, `-uf` -> `-u -f`) so
+// forcePushFlagRe catches `-f` inside short-option clusters. It stops at `--`
+// or a shell command separator and respects `-o` / valued long push options so
+// option values (such as `-ofoo`) are not expanded as flags.
+func expandGitPushShortFlags(command string) string {
+	spans := scanShellWords(command)
+	if len(spans) < 3 {
+		return command
+	}
+	out := make([]string, 0, len(spans))
+	changed := false
+	inPush := false
+	skipNext := false
+	for i := 0; i < len(spans); i++ {
+		sp := spans[i]
+		tok := sp.text
+		if !inPush {
+			out = append(out, sp.raw)
+			if isGitWord(strings.ToLower(tok)) && i+1 < len(spans) && strings.EqualFold(spans[i+1].text, "push") {
+				out = append(out, spans[i+1].raw)
+				i++
+				inPush = true
+				skipNext = false
+			}
+			continue
+		}
+		if !sp.quotedHead && (tok == ";" || tok == "&" || tok == "&&" || tok == "|" || tok == "||") {
+			inPush = false
+			skipNext = false
+			out = append(out, sp.raw)
+			continue
+		}
+		if skipNext {
+			skipNext = false
+			out = append(out, sp.raw)
+			if !sp.quotedHead && strings.HasSuffix(tok, ";") {
+				inPush = false
+			}
+			continue
+		}
+		if tok == "--" {
+			inPush = false
+			out = append(out, sp.raw)
+			continue
+		}
+		if strings.HasPrefix(tok, "--") {
+			if !strings.Contains(tok, "=") {
+				lower := strings.ToLower(tok)
+				for _, opt := range gitPushValuedOptions {
+					if strings.HasPrefix(opt, lower) {
+						skipNext = true
+						break
+					}
+				}
+			}
+			out = append(out, sp.raw)
+			continue
+		}
+		flagTok := tok
+		suffix := ""
+		if !sp.quotedHead {
+			trimmed := strings.TrimRight(tok, ";)&|")
+			if len(trimmed) < len(tok) {
+				flagTok = trimmed
+				suffix = tok[len(trimmed):]
+				inPush = false
+			}
+		}
+		if flagTok == "-o" {
+			skipNext = true
+			out = append(out, sp.raw)
+			continue
+		}
+		if expanded, ok := splitPushShortFlagCluster(flagTok); ok {
+			changed = true
+			if suffix != "" {
+				expanded[len(expanded)-1] += suffix
+			}
+			if expanded[len(expanded)-1] == "-o" {
+				skipNext = true
+			}
+			out = append(out, expanded...)
+			continue
+		}
+		out = append(out, sp.raw)
+	}
+	if !changed {
+		return command
+	}
+	return strings.Join(out, " ")
+}
+
+func splitPushShortFlagCluster(tok string) ([]string, bool) {
+	if len(tok) <= 2 || tok[0] != '-' || tok[1] == '-' {
+		return nil, false
+	}
+	if tok[1] == 'o' {
+		return nil, false
+	}
+	var parts []string
+	for k := 1; k < len(tok); k++ {
+		c := tok[k]
+		if c == 'o' {
+			parts = append(parts, "-o"+tok[k+1:])
+			return parts, len(parts) > 1
+		}
+		if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9')) {
+			return nil, false
+		}
+		parts = append(parts, "-"+string(c))
+	}
+	return parts, len(parts) > 1
 }
 
 func hasLongOptionPrefix(lowered, full string, minLen int) bool {

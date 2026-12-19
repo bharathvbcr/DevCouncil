@@ -564,3 +564,88 @@ func TestGitHookBypassGuardsHardening(t *testing.T) {
 		})
 	}
 }
+
+func TestGitSafetyForcePushAndProtectedResetHardening(t *testing.T) {
+	gate := CommandGate{
+		GlobalAllowedCommands: []string{"git *"},
+		HardRules:             true,
+	}
+	task := &dc.Task{ID: "TASK-001", AllowedCommands: []string{"git *"}}
+
+	denied := []struct {
+		name     string
+		cmd      string
+		wantRule RuleID
+	}{
+		// Clustered short flags on git push (with and without --dry-run).
+		{"push_clustered_uf", `git push -uf origin main`, RuleCommandForcePush},
+		{"push_dry_run_clustered_uf", `git push --dry-run -uf origin main`, RuleCommandForcePush},
+		{"push_clustered_fn", `git push -fn origin main`, RuleCommandForcePush},
+		{"push_global_opt_clustered_uf", `git --no-pager push -uf origin main`, RuleCommandForcePush},
+		{"push_quoted_clustered_uf", `git push "-uf" origin main`, RuleCommandForcePush},
+
+		// Force push long-option forms.
+		{"push_force_if_includes", `git push --force-if-includes origin main`, RuleCommandForcePush},
+		{"push_dry_run_force_if_includes", `git push --dry-run --force-if-includes origin main`, RuleCommandForcePush},
+		{"push_force_with_lease_eq", `git push --force-with-lease=main:deadbeef origin main`, RuleCommandForcePush},
+		{"push_dry_run_force_with_lease_eq", `git push --dry-run --force-with-lease=main: origin main`, RuleCommandForcePush},
+
+		// Plus-prefixed force refspecs with leading flags or omitted remote.
+		{"push_flag_before_remote_plus_refspec", `git push -u origin +HEAD:main`, RuleCommandForcePush},
+		{"push_omitted_remote_plus_refspec", `git push +HEAD:main`, RuleCommandForcePush},
+		{"push_dry_run_flag_before_remote_plus_refspec", `git push --dry-run -u origin +HEAD:main`, RuleCommandForcePush},
+
+		// Hard resets on protected branches with intervening flags, `--`, and full ref names.
+		{"reset_quiet_hard_main", `git reset -q --hard main`, RuleCommandProtectedReset},
+		{"reset_hard_double_dash_main", `git reset --hard -- main`, RuleCommandProtectedReset},
+		{"reset_hard_refs_heads_main", `git reset --hard refs/heads/main`, RuleCommandProtectedReset},
+		{"reset_hard_refs_heads_master", `git reset --hard refs/heads/master`, RuleCommandProtectedReset},
+		{"reset_hard_refs_remotes_origin_main", `git reset --hard refs/remotes/origin/main`, RuleCommandProtectedReset},
+		{"reset_hard_refs_remotes_upstream_master", `git reset --hard refs/remotes/upstream/master`, RuleCommandProtectedReset},
+		{"reset_quiet_hard_double_dash_refs_heads_main", `git reset -q --hard -- refs/heads/main`, RuleCommandProtectedReset},
+	}
+
+	for _, tc := range denied {
+		t.Run("deny/"+tc.name, func(t *testing.T) {
+			for _, check := range []struct {
+				label string
+				got   Decision
+			}{
+				{"GitSafety", GitSafety(tc.cmd)},
+				{"EvaluateCommand", gate.EvaluateCommand(tc.cmd, task)},
+			} {
+				d := check.got
+				if d.Action != Deny || d.Severity != Hard || d.Overridable() || d.Rule != tc.wantRule {
+					t.Errorf("%s(%q) = %v/%s/%s (overridable=%v, reason=%q), want Hard Deny/%s",
+						check.label, tc.cmd, d.Action, d.Severity, d.Rule, d.Overridable(), d.Reason, tc.wantRule)
+				}
+			}
+		})
+	}
+
+	// Non-force dry-run pushes and non-protected resets must remain allowed.
+	allowed := []struct {
+		name string
+		cmd  string
+	}{
+		{"push_dry_run_feat", `git push --dry-run origin feat`},
+		{"push_dry_run_clustered_uv_feat", `git push --dry-run -uv origin feat`},
+		{"push_dry_run_push_option_with_f", `git push --dry-run -ofoo origin feat`},
+		{"push_dry_run_branch_with_plus", `git push --dry-run origin feat+1`},
+		{"reset_hard_head_tilde", `git reset --hard HEAD~1`},
+		{"reset_quiet_hard_feature_branch", `git reset -q --hard feat/my-branch`},
+		{"reset_hard_double_dash_feature_branch", `git reset --hard -- feat/main`},
+		{"reset_soft_main", `git reset --soft main`},
+	}
+
+	for _, tc := range allowed {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			if d := GitSafety(tc.cmd); d.Action != Allow {
+				t.Errorf("GitSafety(%q) = %v/%s (%s), want Allow", tc.cmd, d.Action, d.Rule, d.Reason)
+			}
+			if d := gate.EvaluateCommand(tc.cmd, task); d.Action != Allow {
+				t.Errorf("EvaluateCommand(%q) = %v/%s (%s), want Allow", tc.cmd, d.Action, d.Rule, d.Reason)
+			}
+		})
+	}
+}
