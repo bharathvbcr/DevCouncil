@@ -251,3 +251,91 @@ def area(radius):
          {classes:?}"
     );
 }
+
+/// JS/TS string-literal receivers classify as `builtin` strictly by receiver
+/// literal syntax, never by `callee_name`. Local methods sharing DOM/stdlib
+/// names on untyped receivers must remain `uninferred_receiver`.
+#[test]
+fn jsts_string_literal_receivers_are_builtin_without_callee_name_heuristics() {
+    const NAMESAKES: &str = "\
+export class Custom {
+  repeat(n: number) { return n; }
+  split(sep: string) { return [sep]; }
+  trim() { return ''; }
+  replace(a: string, b: string) { return a + b; }
+  get(k: string) { return k; }
+  send(msg: string) { return msg; }
+  close() {}
+}
+";
+    const CALLER: &str = "\
+export function literals(name: string, obj: any) {
+  const a = \"x\".repeat(4);
+  const b = 'a,b'.split(',');
+  const c = `hello ${name}`.trim();
+  const d = \"say \\\"hi\\\"\".replace('hi', 'bye');
+  const e = \"0123456789012345678901234567890123456789012345678901234567890123456789\".trim();
+  const chained = \"x\".repeat(2).trim();
+  const cmp = (\"a\" === \"b\").toString();
+  obj.get('k');
+  obj.send('m');
+  obj.close();
+  obj.repeat(3);
+  return [a, b, c, d, e, chained, cmp];
+}
+";
+    let result = resolve(&[("custom.ts", NAMESAKES), ("literals.ts", CALLER)]);
+
+    let class_of = |receiver_prefix: &str, callee: &str| -> Vec<String> {
+        result
+            .unresolved
+            .iter()
+            .filter(|row| {
+                row.callee_name == callee
+                    && row
+                        .receiver
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with(receiver_prefix))
+            })
+            .map(|row| row.class.label().to_string())
+            .collect()
+    };
+
+    // Pure string-literal receivers (double-quoted, single-quoted, template,
+    // escaped quotes, and >64-char truncated literal) are `builtin`.
+    let repeat_classes = class_of("\"x\"", "repeat");
+    assert!(
+        !repeat_classes.is_empty() && repeat_classes.iter().all(|c| c == "builtin"),
+        "\"x\".repeat(...) must be builtin — got {repeat_classes:?}"
+    );
+    assert_eq!(class_of("'a,b'", "split"), vec!["builtin"]);
+    assert_eq!(class_of("`hello ${name}`", "trim"), vec!["builtin"]);
+    assert_eq!(class_of("\"say \\\"hi\\\"\"", "replace"), vec!["builtin"]);
+    assert_eq!(class_of("\"0123456789", "trim"), vec!["builtin"]);
+
+    // Chained call on a string literal (`"x".repeat(2).trim()`) and binary
+    // expression (`("a" === "b").toString()`) are NOT pure string literals.
+    let chained = class_of("\"x\".repeat", "trim");
+    assert!(
+        !chained.is_empty() && chained.iter().all(|c| c != "builtin"),
+        "chained call on string literal must not be classified as builtin — got {chained:?}"
+    );
+    let cmp = class_of("\"a\" === \"b\"", "toString");
+    assert!(
+        !cmp.is_empty() && cmp.iter().all(|c| c != "builtin"),
+        "comparison expression starting with string literal must not be builtin — got {cmp:?}"
+    );
+
+    // Local methods sharing DOM/stdlib `callee_name` values on untyped `obj`
+    // must NEVER be misclassified as `builtin` or `host_global`.
+    for name in ["get", "send", "close", "repeat"] {
+        let obj_classes = class_of("obj", name);
+        assert!(
+            !obj_classes.is_empty()
+                && obj_classes
+                    .iter()
+                    .all(|c| c == "uninferred_receiver"),
+            "untyped receiver `obj.{name}()` must remain `uninferred_receiver` — got {obj_classes:?}"
+        );
+    }
+}

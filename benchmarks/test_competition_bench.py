@@ -822,6 +822,355 @@ class NoiseFloorAndLoadGateTests(unittest.TestCase):
             self.assertIn("ci95_ms", summary_quiet["cells"]["devmap/edit"])
 
 
+class PeerRegistryAndCapabilitiesTests(unittest.TestCase):
+    EXPECTED_PEERS = (
+        "devmap", "codegraph", "cbm", "gitnexus", "graphify",
+        "gortex", "serena", "aider", "scip", "codeql", "semgrep",
+    )
+
+    def test_peer_registry_registers_devmap_and_all_ten_local_peers(self):
+        import competition_bench as cb
+        self.assertTrue(hasattr(cb, "PEER_REGISTRY"), "PEER_REGISTRY missing from competition_bench")
+        registry = cb.PEER_REGISTRY
+        self.assertEqual(set(registry.keys()), set(self.EXPECTED_PEERS))
+        for name, spec in registry.items():
+            caps = spec.capabilities
+            for flag in ("cli_search", "cli_callers", "mcp_server", "incremental_edit", "daemon_mode"):
+                self.assertIsInstance(getattr(caps, flag), bool, f"{name}.{flag} must be bool")
+
+    def test_capability_gating_on_adapter(self):
+        import competition_bench as cb
+        with tempfile.TemporaryDirectory() as tmp:
+            root, state = Path(tmp) / "repo", Path(tmp) / "state"
+            root.mkdir()
+            state.mkdir()
+            # CLI-only peers do not expose persistent MCP server
+            for cli_only in ("gitnexus", "graphify", "gortex", "aider", "scip", "codeql", "semgrep"):
+                adapter = cb.Adapter(cli_only, f"/usr/bin/{cli_only}", root, state, "proj")
+                self.assertFalse(cb.PEER_REGISTRY[cli_only].capabilities.mcp_server)
+                self.assertIsNone(adapter.server())
+                self.assertIsNone(adapter.callers_call("target"))
+            # Search-only peers do not expose CLI callers
+            for no_callers in ("aider", "semgrep"):
+                adapter = cb.Adapter(no_callers, f"/usr/bin/{no_callers}", root, state, "proj")
+                self.assertFalse(cb.PEER_REGISTRY[no_callers].capabilities.cli_callers)
+                self.assertIsNone(adapter.callers("target"))
+            # Serena is MCP-only
+            serena = cb.Adapter("serena", "/usr/bin/serena", root, state, "proj")
+            self.assertTrue(cb.PEER_REGISTRY["serena"].capabilities.mcp_server)
+            self.assertFalse(cb.PEER_REGISTRY["serena"].capabilities.cli_callers)
+            self.assertIsNotNone(serena.server())
+            self.assertIsNotNone(serena.callers_call("target"))
+            self.assertIsNone(serena.callers("target"))
+            # Gortex declares daemon mode
+            self.assertTrue(cb.PEER_REGISTRY["gortex"].capabilities.daemon_mode)
+
+    def test_bench_env_isolates_peer_state_directories(self):
+        import competition_bench as cb
+        with tempfile.TemporaryDirectory() as tmp:
+            state = Path(tmp) / "arm-state"
+            env = cb.bench_env(state)
+            self.assertEqual(env["GITNEXUS_HOME"], str(state / "gitnexus-home"))
+            self.assertEqual(env["SEMGREP_SEND_METRICS"], "off")
+            self.assertEqual(env["SEMGREP_VERSION_CACHE_PATH"], str(state / "semgrep" / "version"))
+            self.assertEqual(env["GORTEX_HOME"], str(state / "gortex"))
+            self.assertEqual(env["SERENA_HOME"], str(state / "serena"))
+            self.assertEqual(env["AIDER_CACHE_DIR"], str(state / "aider"))
+            self.assertEqual(env["CODEQL_HOME"], str(state / "codeql"))
+            self.assertEqual(env["SCIP_CACHE_DIR"], str(state / "scip"))
+            self.assertEqual(env["GRAPHIFY_HOME"], str(state / "graphify"))
+            self.assertEqual(env["CBM_CACHE_DIR"], str(state / "cbm"))
+            self.assertEqual(env["XDG_CACHE_HOME"], str(state / "cache"))
+
+
+class NewPeerProjectionTests(unittest.TestCase):
+    NEW_PEERS = ("gitnexus", "graphify", "gortex", "serena", "aider", "scip", "codeql", "semgrep")
+
+    def test_strict_schema_refusal_for_all_new_peers(self):
+        for tool in self.NEW_PEERS:
+            with self.subTest(tool=tool, kind="search"), self.assertRaises(BenchError):
+                search_projection(tool, {"error": "malformed"})
+            with self.subTest(tool=tool, kind="callers"), self.assertRaises(BenchError):
+                callers_projection(tool, "target", {"error": "malformed"})
+
+    def test_new_peer_valid_search_and_caller_projections(self):
+        # gitnexus
+        rows, inc = search_projection("gitnexus", {"status": "found", "symbol": {"filePath": "a.py", "name": "fn"}})
+        self.assertEqual((rows, inc), ({("a.py", "fn")}, False))
+        self.assertEqual(search_projection("gitnexus", {"status": "not_found"}), (set(), False))
+        crows, cinc, _ = callers_projection("gitnexus", "fn", {"incoming": {"calls": [{"filePath": "b.py", "name": "caller"}]}})
+        self.assertEqual((crows, cinc), ({("b.py", "caller")}, False))
+
+        # graphify (native text + JSON)
+        g_search = {"native_text": "Node: fn()\n  Source: a.py L10\n"}
+        self.assertEqual(search_projection("graphify", g_search), ({("a.py", "fn")}, False))
+        g_callers = {"native_text": "Affected nodes for fn()\n- caller() [calls] b.py:L20\n"}
+        self.assertEqual(callers_projection("graphify", "fn", g_callers)[:2], ({("b.py", "caller")}, False))
+
+        # gortex
+        self.assertEqual(
+            search_projection("gortex", {"results": [{"file_path": "a.py", "name": "fn"}], "truncated": False}),
+            ({("a.py", "fn")}, False),
+        )
+        self.assertEqual(
+            callers_projection("gortex", "fn", {"edges": [{"kind": "calls", "from": "b.py::caller", "to": "a.py::fn"}]})[:2],
+            ({("b.py", "caller")}, False),
+        )
+
+        # serena
+        self.assertEqual(
+            search_projection("serena", {"symbols": [{"relative_path": "a.py", "name": "fn"}], "truncated": False}),
+            ({("a.py", "fn")}, False),
+        )
+        self.assertEqual(
+            callers_projection("serena", "fn", {"references": [{"relative_path": "b.py", "caller_symbol": "caller"}], "truncated": False})[:2],
+            ({("b.py", "caller")}, False),
+        )
+
+        # aider
+        self.assertEqual(
+            search_projection("aider", {"tags": [{"rel_fname": "a.py", "name": "fn", "kind": "def"}], "truncated": False}),
+            ({("a.py", "fn")}, False),
+        )
+
+        # scip
+        self.assertEqual(
+            search_projection("scip", {"definitions": [["a.py", "fn", 1]], "truncated": False}),
+            ({("a.py", "fn")}, False),
+        )
+        self.assertEqual(
+            callers_projection("scip", "fn", {"callers": [{"file": "b.py", "symbol": "caller"}], "truncated": False})[:2],
+            ({("b.py", "caller")}, False),
+        )
+
+        # codeql
+        self.assertEqual(
+            search_projection("codeql", {"#select": {"tuples": [["a.py", "fn"]]}}),
+            ({("a.py", "fn")}, False),
+        )
+        self.assertEqual(
+            callers_projection("codeql", "fn", {"#select": {"tuples": [["b.py", "caller"]]}})[:2],
+            ({("b.py", "caller")}, False),
+        )
+
+        # semgrep
+        self.assertEqual(
+            search_projection("semgrep", {"results": [{"path": "a.py", "extra": {"metavars": {"$NAME": {"abstract_content": "fn"}}}}], "errors": []}),
+            ({("a.py", "fn")}, False),
+        )
+
+
+class ScipPinnedDigestTests(unittest.TestCase):
+    def test_pinned_indexers_fail_closed_by_default(self):
+        self.assertTrue(hasattr(scip_oracle, "resolve_pinned_sha256"))
+        for lang, spec in scip_oracle.PINNED_INDEXERS.items():
+            with self.subTest(language=lang):
+                self.assertIsNone(spec.get("sha256"))
+                self.assertEqual(spec.get("sha256_by_platform"), {})
+                with self.assertRaisesRegex(BenchError, "missing or invalid pinned SHA-256"):
+                    scip_oracle.resolve_pinned_sha256(lang)
+
+    def test_generate_repo_oracle_refuses_unset_sha256(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "fake_scip_python"
+            binary.write_bytes(b"#!/bin/sh\nexit 0\n")
+            binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
+            with self.assertRaisesRegex(BenchError, "missing or invalid pinned SHA-256"):
+                scip_oracle.generate_repo_oracle(
+                    {"name": "demo", "language": "python", "path": str(root), "commit": "a" * 40},
+                    {"binary": str(binary)},
+                    root / "work",
+                    root / "out.json",
+                )
+
+    def test_resolve_pinned_sha256_accepts_explicit_and_platform_digests(self):
+        explicit = hashlib.sha256(b"custom-indexer-binary").hexdigest()
+        self.assertEqual(
+            scip_oracle.resolve_pinned_sha256("python", {"sha256": explicit.upper()}),
+            explicit,
+        )
+        with self.assertRaisesRegex(BenchError, "missing or invalid pinned SHA-256"):
+            scip_oracle.resolve_pinned_sha256("python", {"sha256": "not-a-digest"})
+        plat_digest = hashlib.sha256(b"linux-indexer-binary").hexdigest()
+        with patch.dict(
+            scip_oracle.PINNED_INDEXERS["python"],
+            {"sha256_by_platform": {"linux-x86_64": plat_digest}},
+        ):
+            self.assertEqual(
+                scip_oracle.resolve_pinned_sha256("python", platform_key="linux-x86_64"),
+                plat_digest,
+            )
+
+
+class MultiPeerEndToEndTests(unittest.TestCase):
+    def _make_repo(self, root: Path) -> tuple[Path, str]:
+        repo = root / "repo"
+        repo.mkdir()
+        (repo / "a.py").write_text("def c1():\n    return direct_fn()\n")
+        (repo / "b.py").write_text("def direct_fn():\n    return 1\n")
+        subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.email", "test@example.com"], cwd=repo, check=True)
+        subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+        subprocess.run(["git", "add", "a.py", "b.py"], cwd=repo, check=True)
+        subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+        commit = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        return repo, commit
+
+    def test_accuracy_mode_handles_cli_only_mcp_only_and_search_only_peers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, commit = self._make_repo(root)
+            manifest_path = root / "truth.json"
+            manifest_path.write_text(json.dumps({
+                "schema": scip_oracle.SCHEMA_VERSION,
+                "edges": [
+                    {"caller": {"file": "a.py", "symbol": "c1", "line": 1},
+                     "callee": {"file": "b.py", "symbol": "direct_fn", "line": 1},
+                     "stratum": "direct", "language": "python"},
+                ],
+            }))
+
+            stub_scip = root / "stub_scip.py"
+            stub_scip.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if '--version' in args:\n"
+                "    print('stub-scip 0.1.0')\n"
+                "elif 'index' in args:\n"
+                "    print(json.dumps({'ok': True}))\n"
+                "elif 'callers' in args:\n"
+                "    print(json.dumps({'callers': [{'file': 'a.py', 'symbol': 'c1'}], 'truncated': False}))\n"
+            )
+            stub_scip.chmod(stub_scip.stat().st_mode | stat.S_IEXEC)
+
+            stub_serena = root / "stub_serena.py"
+            stub_serena.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if '--version' in args:\n"
+                "    print('stub-serena 0.1.0')\n"
+                "elif 'index' in args:\n"
+                "    print(json.dumps({'ok': True}))\n"
+                "else:\n"
+                "    for line in sys.stdin:\n"
+                "        req = json.loads(line)\n"
+                "        if 'id' not in req:\n"
+                "            continue\n"
+                "        m = req['method']\n"
+                "        if m == 'initialize':\n"
+                "            res = {'protocolVersion': '2025-11-25', 'capabilities': {}}\n"
+                "        elif m == 'tools/list':\n"
+                "            res = {'tools': [{'name': 'find_referencing_symbols'}]}\n"
+                "        elif m == 'tools/call':\n"
+                "            res = {'structuredContent': {'references': [{'relative_path': 'a.py', 'caller_symbol': 'c1'}], 'truncated': False}}\n"
+                "        else:\n"
+                "            res = {}\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)\n"
+            )
+            stub_serena.chmod(stub_serena.stat().st_mode | stat.S_IEXEC)
+
+            stub_aider = root / "stub_aider.py"
+            stub_aider.write_text("#!/usr/bin/env python3\nprint('stub-aider 0.1.0')\n")
+            stub_aider.chmod(stub_aider.stat().st_mode | stat.S_IEXEC)
+
+            out_dir = root / "out"
+            out_dir.mkdir()
+            cfg = {
+                "scip": str(stub_scip),
+                "serena": str(stub_serena),
+                "aider": str(stub_aider),
+                "repositories": [{"name": "demo", "path": str(repo), "revision": commit}],
+            }
+            args = parse_args(["accuracy", "--config", "c.json", "--out", str(out_dir), "--manifest", str(manifest_path)])
+            accuracy_mode(args, cfg, out_dir, Recorder(out_dir))
+            summary = json.loads((out_dir / "summary.json").read_text())
+            self.assertEqual(summary["mode"], "accuracy")
+            self.assertIn("devmap", summary["skipped_tools"])
+            # scip: CLI measured, MCP not_supported
+            self.assertEqual(summary["cells"]["demo/scip/cli"]["status"], "measured")
+            self.assertEqual(summary["cells"]["demo/scip/cli"]["by_stratum"]["direct"]["recall"], 1.0)
+            self.assertEqual(summary["cells"]["demo/scip/mcp"]["status"], "not_supported")
+            self.assertEqual(summary["cells"]["demo/scip/mcp"]["unverified_cells"], 0)
+            # serena: CLI not_supported, MCP measured
+            self.assertEqual(summary["cells"]["demo/serena/cli"]["status"], "not_supported")
+            self.assertEqual(summary["cells"]["demo/serena/mcp"]["status"], "measured")
+            self.assertEqual(summary["cells"]["demo/serena/mcp"]["by_stratum"]["direct"]["recall"], 1.0)
+            # aider: both not_supported, zero unverified_cells
+            self.assertEqual(summary["cells"]["demo/aider/cli"]["status"], "not_supported")
+            self.assertEqual(summary["cells"]["demo/aider/mcp"]["status"], "not_supported")
+            self.assertEqual(summary["cells"]["demo/aider/cli"]["unverified_cells"], 0)
+
+    def test_latency_mode_counterbalances_edit_capable_peers_and_skips_non_edit_peers(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo, commit = self._make_repo(root)
+
+            stub_devmap = root / "stub_devmap.py"
+            stub_devmap.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "if '--version' in args:\n"
+                "    print('stub-devmap 0.1.0')\n"
+                "elif 'paths' in args:\n"
+                "    r = args[-1]\n"
+                "    print(json.dumps({'root': r, 'db_path': str(pathlib.Path(r).parent / 'devmap.sqlite')}))\n"
+                "elif 'build' in args:\n"
+                "    print(json.dumps({'ok': True}))\n"
+                "elif 'search' in args:\n"
+                "    q = args[args.index('search') + 1]\n"
+                "    p = pathlib.Path('gt_python/m0.py')\n"
+                "    items = [{'file_path': 'gt_python/m0.py', 'symbol_name': q}] if p.exists() and q in p.read_text() else []\n"
+                "    print(json.dumps({'items': items, 'truncated': False, 'resolution': 'Available', 'total': len(items), 'shown': len(items), 'hidden': 0}))\n"
+            )
+            stub_devmap.chmod(stub_devmap.stat().st_mode | stat.S_IEXEC)
+
+            stub_gitnexus = root / "stub_gitnexus.py"
+            stub_gitnexus.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "if '--version' in args:\n"
+                "    print('stub-gitnexus 1.6.9')\n"
+                "elif 'analyze' in args:\n"
+                "    print(json.dumps({'ok': True}))\n"
+                "elif 'context' in args:\n"
+                "    q = args[args.index('context') + 1]\n"
+                "    p = pathlib.Path('gt_python/m0.py')\n"
+                "    if p.exists() and q in p.read_text():\n"
+                "        print(json.dumps({'status': 'found', 'symbol': {'filePath': 'gt_python/m0.py', 'name': q}}))\n"
+                "    else:\n"
+                "        print(json.dumps({'status': 'not_found'}))\n"
+            )
+            stub_gitnexus.chmod(stub_gitnexus.stat().st_mode | stat.S_IEXEC)
+
+            stub_aider = root / "stub_aider.py"
+            stub_aider.write_text("#!/usr/bin/env python3\nprint('stub-aider 0.1.0')\n")
+            stub_aider.chmod(stub_aider.stat().st_mode | stat.S_IEXEC)
+
+            out_dir = root / "out-lat"
+            out_dir.mkdir()
+            cfg = {
+                "devmap": str(stub_devmap),
+                "gitnexus": str(stub_gitnexus),
+                "aider": str(stub_aider),
+                "repositories": [{"name": "demo", "path": str(repo), "revision": commit}],
+            }
+            args = parse_args(["--mode", "latency", "--config", "c.json", "--out", str(out_dir),
+                               "--repeat", "2", "--aa-rounds", "2", "--max-load", "50.0"])
+            latency_mode(args, cfg, out_dir, Recorder(out_dir), load_fn=lambda: (0.4, 0.3, 0.2))
+            summary = json.loads((out_dir / "summary.json").read_text())
+            report = json.loads((out_dir / "latency.json").read_text())
+            self.assertTrue(summary["load_gate"]["passed"])
+            self.assertEqual(summary["noise_floor"]["status"], "calibrated")
+            self.assertEqual(report["arms"], ["devmap", "gitnexus"])
+            self.assertIn("aider", report["not_supported_arms"])
+            self.assertIn("gitnexus_vs_devmap/edit", summary["comparisons"])
+
+
 class LocalPeersAdapterAndProjectionTests(unittest.TestCase):
     def test_tools_and_arms_include_local_peers(self):
         for tool in ("devmap", "codegraph", "cbm", "gitnexus", "graphify", "gortex"):

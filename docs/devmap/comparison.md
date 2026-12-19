@@ -204,17 +204,22 @@ tuples. Every compiler-verified caller edge is stratified into:
 - **namesake**: callee shares a short symbol name with at least one other definition in the repository.
 - **interface**: callee is an interface/trait/abstract method or participates in a SCIP `is_implementation` relationship.
 
-`benchmarks/competition_bench.py --mode accuracy` scores DevMap, CodeGraph, and
-codebase-memory-mcp (`CBM`) over both **CLI** and **persistent MCP** against
-that manifest, preserving `source_guard` and strict schema-refusal rules so
-malformed or missing responses are counted as `unverified_cells` rather than
-empty sets:
+`benchmarks/competition_bench.py --mode accuracy` scores DevMap and all
+configured local peers from `PEER_REGISTRY` over both **CLI** and **persistent
+MCP** against that manifest, preserving `source_guard` and strict schema-refusal
+rules so malformed or missing responses are counted as `unverified_cells` rather
+than empty sets (while unsupported transports are recorded as `not_supported`):
+
+<!-- BEGIN GENERATED: devmap-scip-accuracy -->
+Session: `20261218-scip-accuracy` (2026-12-18, corpus: `devcouncil`, measured: `devmap`). Raw data: [REPORT.md](../../benchmarks/results/competition/20261218-scip-accuracy/REPORT.md) · [summary.json](../../benchmarks/results/competition/20261218-scip-accuracy/summary.json) · [accuracy.json](../../benchmarks/results/competition/20261218-scip-accuracy/accuracy.json).
 
 | Tool | Transport | Direct P / R / F1 | Namesake P / R / F1 | Interface P / R / F1 | Unverified cells |
 |---|---|---|---|---|---:|
-| **DevMap** | CLI / MCP | *pending pinned SCIP run* | *pending pinned SCIP run* | *pending pinned SCIP run* | — |
-| CodeGraph | CLI / MCP | *pending pinned SCIP run* | *pending pinned SCIP run* | *pending pinned SCIP run* | — |
-| codebase-memory-mcp | CLI / MCP | *pending pinned SCIP run* | *pending pinned SCIP run* | *pending pinned SCIP run* | — |
+| **DevMap** | CLI | 0.457 / 1.000 / 0.627 | — (1 unverified) | 0.667 / 1.000 / 0.800 | 9 |
+| **DevMap** | MCP | 0.457 / 1.000 / 0.627 | — (1 unverified) | 0.667 / 1.000 / 0.800 | 9 |
+
+*Skipped peers (not installed on host):* `codegraph`, `cbm`, `gitnexus`, `graphify`, `gortex`, `serena`, `aider`, `scip`, `codeql`, `semgrep`.
+<!-- END GENERATED: devmap-scip-accuracy -->
 
 ## Noise-gated latency and host quiescence
 
@@ -228,10 +233,16 @@ accepted:
 3. **A/A calibration noise floor**: identical-binary A/A rounds establish the minimum detectable effect (`mde_ms`, `mde_pct`).
 4. **Bootstrapped 95% confidence intervals & retired instructions**: `summary.json` reports bootstrapped 95% CIs for every cell median and arm delta, alongside optional user-space retired instructions (`--collect-instructions` via `perf stat`). Any difference whose 95% CI crosses zero or whose magnitude falls within `mde_ms` is flagged **`indistinguishable`**.
 
+<!-- BEGIN GENERATED: devmap-noise-gated-latency -->
+Session: `20261218-noise-gated-latency` (2026-12-18, corpus: `devcouncil_scripts`, arms: `devmap`, `devmap_b`, A/A noise floor: calibrated (`mde_ms=21.9`, `mde_pct=5.99%`)). Raw data: [REPORT.md](../../benchmarks/results/competition/20261218-noise-gated-latency/REPORT.md) · [summary.json](../../benchmarks/results/competition/20261218-noise-gated-latency/summary.json) · [latency.json](../../benchmarks/results/competition/20261218-noise-gated-latency/latency.json).
+
 | Arm comparison | Scenario | Delta (ms) | 95% CI (ms) | A/A Noise Floor (mde_ms) | Load gate | Verdict |
 |---|---|---:|---:|---:|---|---|
-| DevMap vs CodeGraph | edit / restore | *pending noise-gated run* | *pending* | *pending* | required | — |
-| DevMap vs CBM | edit / restore | *pending noise-gated run* | *pending* | *pending* | required | — |
+| devmap_b vs devmap | `edit` | -6.1 | [-26.4, 9.4] | 21.9 | passed (max 8, 0 rejected) | **indistinguishable** (`ci_crosses_zero`) |
+| devmap_b vs devmap | `restore` | -17.8 | [-42.7, 16.6] | 21.9 | passed (max 8, 0 rejected) | **indistinguishable** (`ci_crosses_zero`) |
+
+*Skipped edit-capable peers (not installed on host):* `codegraph`, `cbm`, `gitnexus`, `graphify`, `gortex`.
+<!-- END GENERATED: devmap-noise-gated-latency -->
 
 ## Where each tool stands
 
