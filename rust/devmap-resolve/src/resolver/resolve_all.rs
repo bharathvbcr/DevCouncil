@@ -1662,12 +1662,17 @@ impl Resolver {
                         };
                         if !recv.is_empty() && !method.is_empty()
                             && ext.local_binding_at(call.span.start_byte, &recv).is_none()
+                            && (!recv.contains('.')
+                                || ext
+                                    .local_binding_at(call.span.start_byte, Self::path_root(&recv))
+                                    .is_none())
                             && !self.rust_import_rung_declines(family, &ext.file_path, &recv, Site::of(call.span.start_byte)) {
                             {
+                                let scope_at_site = read_scope(call.caller_symbol.as_deref(), &call.span);
                                 if let Some((target_f, imported)) = self.import_binding_for_site(
                                     family,
                                     &ext.file_path,
-                                    read_scope(call.caller_symbol.as_deref(), &call.span).as_deref(),
+                                    scope_at_site.as_deref(),
                                     &recv,
                                     Site::of(call.span.start_byte),
                                 ) {
@@ -1769,6 +1774,33 @@ impl Resolver {
                                         resolution = Some(Arc::new(Resolution::Unresolved {
                                             reason: "the receiver is an imported value whose type is not known".to_string(),
                                         }));
+                                    }
+                                } else if family == LangFamily::JsTs && recv.contains('.') {
+                                    // Multi-hop JS/TS namespace barrel: `z.core.flattenError(...)`
+                                    // where `z` is a namespace import (or namespace re-export)
+                                    // and each subsequent segment follows a `file::*` entry in
+                                    // `reexport_chains`.
+                                    if let Some(target_f) = self.resolve_js_namespace_chain(
+                                        &ext.file_path,
+                                        scope_at_site.as_deref(),
+                                        Site::of(call.span.start_byte),
+                                        &recv,
+                                    ) {
+                                        if let Some((resolved_file, resolved_sym)) =
+                                            self.lookup_module_member_from(
+                                                family,
+                                                &ext.file_path,
+                                                Site::of(call.span.start_byte),
+                                                target_f,
+                                                &method,
+                                            )
+                                        {
+                                            resolution = Some(Arc::new(Resolution::ImportScoped {
+                                                target_symbol: resolved_sym,
+                                                target_file: resolved_file,
+                                                imported_from: recv.clone(),
+                                            }));
+                                        }
                                     }
                                 }
                             }

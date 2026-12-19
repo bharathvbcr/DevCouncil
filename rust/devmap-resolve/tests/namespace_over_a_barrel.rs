@@ -216,3 +216,130 @@ fn a_type_handle_does_not_follow_the_re_exports_of_its_file() {
         result.unresolved
     );
 }
+
+#[test]
+fn multi_hop_namespace_barrels_and_workspace_subpath_exports_resolve_to_declaring_file() {
+    let zod_pkg = devmap_extract::workspaces::parse_package_json(
+        r#"{
+            "name": "zod",
+            "exports": {
+                "./v4": {
+                    "types": "./v4/index.d.cts",
+                    "import": "./v4/index.js",
+                    "require": "./v4/index.cjs"
+                },
+                "./v4/core": {
+                    "types": "./v4/core/index.d.cts",
+                    "import": "./v4/core/index.js",
+                    "require": "./v4/core/index.cjs"
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let root_pkg =
+        devmap_extract::workspaces::parse_package_json(r#"{"workspaces": ["packages/*"]}"#)
+            .unwrap();
+    let linked = devmap_extract::workspaces::link_workspaces(&[
+        ("package.json".into(), root_pkg),
+        ("packages/zod/package.json".into(), zod_pkg),
+    ]);
+    let manifests = devmap_extract::ProjectManifests {
+        ts_workspaces: linked.packages,
+        ..devmap_extract::ProjectManifests::default()
+    };
+
+    let files = [
+        (
+            "packages/zod/src/v4/core/errors.ts",
+            "export function flattenError(err: unknown) { return err; }\n",
+        ),
+        (
+            "packages/zod/src/v4/core/util.ts",
+            "export function cached(fn: unknown) { return fn; }\n",
+        ),
+        (
+            "packages/zod/src/v4/core/index.ts",
+            "export * from './errors.js';\nexport * as util from './util.js';\n",
+        ),
+        (
+            "packages/zod/src/v4/classic/external.ts",
+            "export * as core from '../core/index.js';\n",
+        ),
+        (
+            "packages/zod/src/v4/index.ts",
+            "export * as z from './classic/external.js';\nexport * from './classic/external.js';\n",
+        ),
+        (
+            "packages/bench/consumer.ts",
+            "import * as zStar from 'zod/v4';\n\
+             import { z } from 'zod/v4';\n\
+             import * as coreDirect from 'zod/v4/core';\n\
+             export function run(err: unknown) {\n\
+               zStar.core.flattenError(err);\n\
+               z.core.flattenError(err);\n\
+               z.core.util.cached(() => err);\n\
+               coreDirect.flattenError(err);\n\
+               coreDirect.util.cached(() => err);\n\
+             }\n\
+             export function shadowed(z: any, err: unknown) {\n\
+               z.core.flattenError(err);\n\
+             }\n",
+        ),
+    ];
+
+    let extractions: Vec<Extraction> = files
+        .iter()
+        .map(|(path, body)| extract_file(path, body))
+        .collect();
+    let mut resolver = Resolver::new();
+    resolver.index_project_manifests(&manifests);
+    resolver.index_extractions(&extractions);
+    let result = resolver.resolve_all(&extractions).expect("resolution");
+
+    let run_calls: Vec<&str> = result
+        .edges
+        .iter()
+        .filter(|edge| {
+            edge.edge_kind == EdgeKind::Calls
+                && edge.source_symbol == "packages/bench/consumer.ts::run"
+        })
+        .map(|edge| edge.target_symbol.as_str())
+        .collect();
+    assert_eq!(
+        run_calls
+            .iter()
+            .filter(|&&t| t == "packages/zod/src/v4/core/errors.ts::flattenError")
+            .count(),
+        3,
+        "zStar.core.flattenError, z.core.flattenError, and coreDirect.flattenError must all resolve: {run_calls:?}\nunresolved: {:?}",
+        result.unresolved
+    );
+    assert_eq!(
+        run_calls
+            .iter()
+            .filter(|&&t| t == "packages/zod/src/v4/core/util.ts::cached")
+            .count(),
+        2,
+        "z.core.util.cached and coreDirect.util.cached must both resolve: {run_calls:?}\nunresolved: {:?}",
+        result.unresolved
+    );
+    assert!(
+        calls(&result, "packages/bench/consumer.ts::shadowed").is_empty(),
+        "local parameter `z` must shadow the namespace import"
+    );
+}
+
+#[test]
+fn cyclic_namespace_barrels_terminate_without_an_edge() {
+    let result = resolve(&[
+        ("c/a.ts", "export * as b from './b';\n"),
+        ("c/b.ts", "export * as a from './a';\n"),
+        (
+            "consumer.ts",
+            "import * as ns from './c/a';\nexport function run() { return ns.b.a.b.ghost(); }\n",
+        ),
+    ]);
+    assert!(calls(&result, "consumer.ts::run").is_empty());
+}
+

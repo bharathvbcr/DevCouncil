@@ -235,6 +235,54 @@ impl Resolver {
             })
     }
 
+    /// Resolve a JS/TS single- or multi-segment namespace receiver (`z`,
+    /// `z.core`, `z.core.util`) to the target module file it names, following
+    /// `export * as ns` / `import * as ns; export { ns }` entries recorded as
+    /// `file::*` in `reexport_chains`.
+    ///
+    /// Returns `Some(module_file)` only when the root is an imported module
+    /// handle (not a value or type import) and every subsequent dotted segment
+    /// resolves through `reexport_chains` to a `file::*` target without cycling
+    /// or exceeding `REEXPORT_CHAIN_MAX_DEPTH`.
+    pub(super) fn resolve_js_namespace_chain<'a>(
+        &'a self,
+        caller_file: &str,
+        scope: Option<&str>,
+        site: super::rust_site_scope::Site,
+        receiver: &str,
+    ) -> Option<&'a str> {
+        let mut segments = receiver.split('.');
+        let root = segments.next()?;
+        if !Self::is_plain_ident(root) {
+            return None;
+        }
+        let (target_f, _) =
+            self.import_binding_for_site(super::LangFamily::JsTs, caller_file, scope, root, site)?;
+        if self.is_value_import(caller_file, root) || self.imports_a_type(caller_file, root) {
+            return None;
+        }
+        let mut current: &'a str = target_f;
+        let mut visited: BTreeSet<&'a str> = BTreeSet::new();
+        visited.insert(current);
+        let mut hops = 0usize;
+        for seg in segments {
+            if !Self::is_plain_ident(seg) {
+                return None;
+            }
+            hops += 1;
+            if hops > Self::REEXPORT_CHAIN_MAX_DEPTH {
+                return None;
+            }
+            let terminal = self.reexport_chains.get(&format!("{current}::{seg}"))?;
+            let next_file = terminal.strip_suffix("::*")?;
+            if !visited.insert(next_file) {
+                return None;
+            }
+            current = next_file;
+        }
+        Some(current)
+    }
+
     pub(super) fn lookup_in_package(&self, file: &str, name: &str) -> Option<(String, String)> {
         let hits = self.symbol_index.get(name)?;
         let eligible = |path: &str, identity: &str| self.declared_at_file_level(path, identity);

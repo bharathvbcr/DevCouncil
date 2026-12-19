@@ -187,17 +187,17 @@ impl Resolver {
         let (stem, extensions): (&str, &[&str]) = if let Some(stem) = base.strip_suffix(".d.ts") {
             (stem, &[".ts", ".tsx"])
         } else if let Some(stem) = base.strip_suffix(".d.mts") {
-            (stem, &[".mts"])
+            (stem, &[".mts", ".ts"])
         } else if let Some(stem) = base.strip_suffix(".d.cts") {
-            (stem, &[".cts"])
+            (stem, &[".cts", ".ts"])
         } else if let Some(stem) = base.strip_suffix(".js") {
             (stem, &[".ts", ".tsx"])
         } else if let Some(stem) = base.strip_suffix(".jsx") {
             (stem, &[".tsx"])
         } else if let Some(stem) = base.strip_suffix(".mjs") {
-            (stem, &[".mts"])
+            (stem, &[".mts", ".ts"])
         } else if let Some(stem) = base.strip_suffix(".cjs") {
-            (stem, &[".cts"])
+            (stem, &[".cts", ".ts"])
         } else {
             return Vec::new();
         };
