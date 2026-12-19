@@ -692,7 +692,70 @@ pub fn run(graph: &Value, query: &str, default_limit: usize) -> Value {
     // `EXTENDS` can see the answer came from `inherits`.
     result.insert("relationships".into(), json!(pattern.relationships));
     result.insert("rows".into(), json!(rows));
+    attach_cypher_honesty(
+        &mut result,
+        crate::model::SourceFreshness::unverified(
+            "in-memory graph query; store freshness not checked",
+        ),
+        crate::honesty::HonestySummary::default(),
+    );
     Value::Object(result)
+}
+
+fn attach_cypher_honesty(
+    result: &mut Map<String, Value>,
+    source_freshness: crate::model::SourceFreshness,
+    honesty: crate::honesty::HonestySummary,
+) {
+    result.insert(
+        "source_freshness".into(),
+        serde_json::to_value(source_freshness).unwrap_or(Value::Null),
+    );
+    if !honesty.is_empty() {
+        if let Some(legacy) = honesty.legacy_walk_incomplete() {
+            result.insert("walk_incomplete".into(), json!(legacy));
+        }
+        result.insert(
+            "honesty".into(),
+            serde_json::to_value(honesty).unwrap_or(Value::Null),
+        );
+    }
+}
+
+fn attach_cypher_honesty_value(
+    value: &mut Value,
+    source_freshness: crate::model::SourceFreshness,
+    honesty: crate::honesty::HonestySummary,
+) {
+    if let Some(map) = value.as_object_mut() {
+        attach_cypher_honesty(map, source_freshness, honesty);
+    }
+}
+
+fn cypher_store_honesty(
+    store: &devmap_store::Store,
+    queries_relationships: bool,
+) -> anyhow::Result<crate::honesty::HonestySummary> {
+    let mut honesty = crate::honesty::HonestySummary::default();
+    let analysis = store.latest_analysis_disclosure()?;
+    if let Some(gap) = crate::engine::gaps::analysis_status_gap(analysis.as_ref()) {
+        honesty.push_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, gap);
+    }
+    if queries_relationships {
+        if let Some(a) = analysis.as_ref() {
+            if let Some(gap) = crate::engine::gaps::attribution_coverage_gap(
+                a.unresolved_calls,
+                a.resolution_rate.as_ref(),
+            ) {
+                honesty.push_coverage_gap(
+                    crate::honesty::HonestyCategory::UnresolvedAttribution,
+                    a.unresolved_calls,
+                    gap,
+                );
+            }
+        }
+    }
+    Ok(honesty)
 }
 
 struct CypherNode {
@@ -921,6 +984,9 @@ pub fn run_from_store(
         Ok(pattern) => pattern,
         Err(error) => return Ok(error),
     };
+    let source_freshness =
+        crate::model::SourceFreshness::from_store(store.query_source_freshness());
+    let honesty = cypher_store_honesty(store, !pattern.relationships.is_empty())?;
 
     let can_pushdown_ascii = pattern
         .where_clause
@@ -952,7 +1018,9 @@ pub fn run_from_store(
                     })
                 })
                 .collect();
-            return Ok(format_cypher_result(&pattern, limit, rows, total));
+            let mut out = format_cypher_result(&pattern, limit, rows, total);
+            attach_cypher_honesty_value(&mut out, source_freshness, honesty);
+            return Ok(out);
         }
 
         let mut edge_kinds: Vec<&'static str> = Vec::with_capacity(pattern.relationships.len());
@@ -990,7 +1058,9 @@ pub fn run_from_store(
                 })
             })
             .collect();
-        return Ok(format_cypher_result(&pattern, limit, rows, total));
+        let mut out = format_cypher_result(&pattern, limit, rows, total);
+        attach_cypher_honesty_value(&mut out, source_freshness, honesty);
+        return Ok(out);
     }
 
     let raw_nodes = store
@@ -1061,7 +1131,10 @@ pub fn run_from_store(
     drop(raw_nodes);
     drop(raw_routes);
 
-    execute_cypher_over_nodes(pattern, nodes, || Ok(store.generation_edges()?), cancel)
+    let mut out =
+        execute_cypher_over_nodes(pattern, nodes, || Ok(store.generation_edges()?), cancel)?;
+    attach_cypher_honesty_value(&mut out, source_freshness, honesty);
+    Ok(out)
 }
 
 /// Run a Cypher query against a stacked zero-copy worktree, merging the
@@ -1253,7 +1326,12 @@ pub fn run_from_stacked(
     drop(raw_nodes);
     drop(raw_routes);
 
-    execute_cypher_over_nodes(
+    let source_freshness = stacked.delta_source_freshness();
+    let mut honesty = cypher_store_honesty(base, !pattern.relationships.is_empty())?;
+    if let Some(reason) = stacked.incompleteness_reason()? {
+        honesty.push_coverage_gap(crate::honesty::HonestyCategory::Overlay, None, reason);
+    }
+    let mut out = execute_cypher_over_nodes(
         pattern,
         nodes,
         || {
@@ -1262,7 +1340,9 @@ pub fn run_from_stacked(
                 .map(|(_, idx)| idx))
         },
         cancel,
-    )
+    )?;
+    attach_cypher_honesty_value(&mut out, source_freshness, honesty);
+    Ok(out)
 }
 
 #[cfg(test)]
@@ -1755,5 +1835,59 @@ starts with(b.path, 'nowhere/') RETURN a, b",
                 "query {query:?} still returned generic unsupported prose: {error:?}"
             );
         }
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn cypher_run_from_store_reports_source_freshness_walk_incomplete_and_honesty_on_partial_store()
+    {
+        let store = devmap_store::Store::open_in_memory().unwrap();
+        let resolution = devmap_resolve::Resolver::new().resolve_all(&[]).unwrap();
+        let analysis = devmap_analyze::AnalysisSummary {
+            total_files: 1,
+            total_symbols: 0,
+            total_edges: 0,
+            status: devmap_analyze::AnalysisStatus::Partial {
+                reason: "1 file(s) failed to parse".to_string(),
+            },
+            unresolved_calls: 5,
+            ..Default::default()
+        };
+        store.save_generation(&[], &resolution, &analysis).unwrap();
+
+        let cancel = crate::cancel::Cancel::new();
+        let node_res = run_from_store(&store, "MATCH (a) RETURN a LIMIT 5", 50, &cancel).unwrap();
+        assert_eq!(node_res["ok"], json!(true));
+        assert!(
+            node_res["source_freshness"].is_object(),
+            "expected source_freshness object in Cypher JSON: {node_res}"
+        );
+        assert!(
+            node_res["walk_incomplete"]
+                .as_str()
+                .is_some_and(|w| w.contains("1 file(s) failed to parse")),
+            "expected walk_incomplete in Cypher JSON: {node_res}"
+        );
+        assert!(
+            node_res["honesty"]["caveats"]
+                .as_array()
+                .is_some_and(|c| !c.is_empty()),
+            "expected structured honesty caveats in Cypher JSON: {node_res}"
+        );
+
+        let edge_res = run_from_store(
+            &store,
+            "MATCH (a)-[:calls]->(b) RETURN a, b LIMIT 5",
+            50,
+            &cancel,
+        )
+        .unwrap();
+        assert_eq!(edge_res["ok"], json!(true));
+        assert!(
+            edge_res["honesty"]["caveats"]
+                .as_array()
+                .is_some_and(|c| c.len() >= 2),
+            "expected both corpus and unresolved attribution caveats on relationship Cypher query: {edge_res}"
+        );
     }
 }

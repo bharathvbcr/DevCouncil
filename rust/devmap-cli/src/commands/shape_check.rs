@@ -40,7 +40,18 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         ReadStore::Stacked(stacked) => {
             let root = stacked.worktree_root().to_path_buf();
             let graph = devmap_query::graph_core_for_stacked(stacked)?;
-            devmap_query::api_routes::shape_check(&root, &graph, &budget, filter.as_deref())
+            let mut checked =
+                devmap_query::api_routes::shape_check(&root, &graph, &budget, filter.as_deref());
+            let mut extra = devmap_query::HonestySummary::default();
+            if let Some(reason) = stacked.incompleteness_reason()? {
+                extra.push_coverage_gap(devmap_query::HonestyCategory::Overlay, None, reason);
+            }
+            devmap_query::api_routes::attach_route_honesty(
+                &mut checked,
+                read_store.source_freshness(),
+                extra,
+            );
+            checked
         }
     };
     if cli.json {

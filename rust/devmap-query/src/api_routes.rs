@@ -854,7 +854,7 @@ pub fn route_map(root: &Path, graph: &Value, budget: &ScanBudget) -> Value {
         }));
     }
 
-    json!({
+    let mut out = json!({
         "routes": routes,
         "count": rows.len(),
         "scan": report.to_json(),
@@ -880,7 +880,173 @@ pub fn route_map(root: &Path, graph: &Value, budget: &ScanBudget) -> Value {
     middleware, which means not examined, never none. A named entry binds through a \
     `registers` edge; `symbol.resolution` says when it did not",
         },
-    })
+    });
+    attach_route_honesty(
+        &mut out,
+        crate::model::SourceFreshness::unverified(
+            "in-memory graph query; store freshness not checked",
+        ),
+        crate::honesty::HonestySummary::default(),
+    );
+    out
+}
+
+/// Build structured honesty caveats from a route scan report JSON object.
+pub fn scan_honesty(scan: &Value) -> crate::honesty::HonestySummary {
+    let mut honesty = crate::honesty::HonestySummary::default();
+    if scan["complete"].as_bool() == Some(true) {
+        return honesty;
+    }
+    let unreadable_shape = scan["sites_unreadable_shape"].as_u64().unwrap_or(0) as usize;
+    if unreadable_shape > 0 {
+        honesty.push_coverage_gap(
+            crate::honesty::HonestyCategory::CoverageGap,
+            Some(unreadable_shape),
+            format!(
+                "{unreadable_shape} client call site(s) had unreadable dynamic URL shapes; \
+                 matched route consumers are a lower bound"
+            ),
+        );
+    }
+    let skipped_budget = scan["files_skipped_budget"].as_u64().unwrap_or(0) as usize;
+    if skipped_budget > 0 {
+        honesty.push_coverage_gap(
+            crate::honesty::HonestyCategory::CoverageGap,
+            Some(skipped_budget),
+            format!("{skipped_budget} file(s) skipped due to route scan file budget"),
+        );
+    }
+    let over_size = scan["files_over_size"].as_u64().unwrap_or(0) as usize;
+    if over_size > 0 {
+        honesty.push_coverage_gap(
+            crate::honesty::HonestyCategory::CoverageGap,
+            Some(over_size),
+            format!("{over_size} file(s) exceeded route scan size limit"),
+        );
+    }
+    let unreadable_files = scan["files_unreadable"].as_u64().unwrap_or(0) as usize;
+    if unreadable_files > 0 {
+        honesty.push_coverage_gap(
+            crate::honesty::HonestyCategory::CoverageGap,
+            Some(unreadable_files),
+            format!("{unreadable_files} file(s) could not be read during route scan"),
+        );
+    }
+    let dropped_sites = scan["sites_dropped_budget"].as_u64().unwrap_or(0) as usize;
+    if dropped_sites > 0 {
+        honesty.push_coverage_gap(
+            crate::honesty::HonestyCategory::CoverageGap,
+            Some(dropped_sites),
+            format!("{dropped_sites} client call site(s) dropped due to route scan site budget"),
+        );
+    }
+    let handler_unavailable = scan["handler_sources_unavailable"].as_u64().unwrap_or(0) as usize;
+    if handler_unavailable > 0 {
+        honesty.push_coverage_gap(
+            crate::honesty::HonestyCategory::CoverageGap,
+            Some(handler_unavailable),
+            format!("{handler_unavailable} handler source(s) unavailable for shape inspection"),
+        );
+    }
+    if scan["cancelled"].as_bool() == Some(true) {
+        honesty.push_coverage_gap(
+            crate::honesty::HonestyCategory::Other,
+            None,
+            "route client scan was cancelled before completion",
+        );
+    }
+    if honesty.is_empty() && scan["complete"].as_bool() != Some(true) {
+        honesty.push_coverage_gap(
+            crate::honesty::HonestyCategory::CoverageGap,
+            None,
+            "route client scan did not report completion; counts above are lower bounds",
+        );
+    }
+    honesty
+}
+
+/// Attach `source_freshness`, and when degraded/incomplete `walk_incomplete`
+/// and structured `honesty`, to a route/api-impact/shape-check JSON payload.
+pub fn attach_route_honesty(
+    out: &mut Value,
+    source_freshness: crate::model::SourceFreshness,
+    extra: crate::honesty::HonestySummary,
+) {
+    let mut honesty = scan_honesty(&out["scan"]);
+    honesty.extend(extra);
+    if let Some(map) = out.as_object_mut() {
+        map.insert(
+            "source_freshness".into(),
+            serde_json::to_value(source_freshness).unwrap_or(Value::Null),
+        );
+        if honesty.is_empty() {
+            map.remove("walk_incomplete");
+            map.remove("honesty");
+        } else {
+            if let Some(legacy) = honesty.legacy_walk_incomplete() {
+                map.insert("walk_incomplete".into(), json!(legacy));
+            }
+            map.insert(
+                "honesty".into(),
+                serde_json::to_value(honesty).unwrap_or(Value::Null),
+            );
+        }
+    }
+}
+
+fn inherit_route_honesty(from_mapped: &Value, out: &mut Value) {
+    let source_freshness = from_mapped
+        .get("source_freshness")
+        .cloned()
+        .and_then(|v| serde_json::from_value::<crate::model::SourceFreshness>(v).ok())
+        .unwrap_or_else(|| {
+            crate::model::SourceFreshness::unverified(
+                "in-memory graph query; store freshness not checked",
+            )
+        });
+    if let Some(existing_honesty) = from_mapped
+        .get("honesty")
+        .cloned()
+        .and_then(|v| serde_json::from_value::<crate::honesty::HonestySummary>(v).ok())
+    {
+        if !existing_honesty.is_empty() {
+            if let Some(map) = out.as_object_mut() {
+                map.insert(
+                    "source_freshness".into(),
+                    serde_json::to_value(source_freshness).unwrap_or(Value::Null),
+                );
+                if let Some(legacy) = existing_honesty.legacy_walk_incomplete() {
+                    map.insert("walk_incomplete".into(), json!(legacy));
+                }
+                map.insert(
+                    "honesty".into(),
+                    serde_json::to_value(existing_honesty).unwrap_or(Value::Null),
+                );
+            }
+            return;
+        }
+    }
+    attach_route_honesty(
+        out,
+        source_freshness,
+        crate::honesty::HonestySummary::default(),
+    );
+}
+
+fn store_route_honesty(
+    store: &devmap_store::Store,
+) -> anyhow::Result<(
+    crate::model::SourceFreshness,
+    crate::honesty::HonestySummary,
+)> {
+    let source_freshness =
+        crate::model::SourceFreshness::from_store(store.query_source_freshness());
+    let mut extra = crate::honesty::HonestySummary::default();
+    let analysis = store.latest_analysis_disclosure()?;
+    if let Some(gap) = crate::engine::gaps::analysis_status_gap(analysis.as_ref()) {
+        extra.push_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, gap);
+    }
+    Ok((source_freshness, extra))
 }
 
 /// Keep only routes matching `filter`, leaving the scan report intact.
@@ -962,12 +1128,20 @@ pub fn shape_check(
         None => !rows.is_empty(),
     };
     if !has_match {
-        return json!({
+        let mut out = json!({
             "checks": [],
             "mismatch_count": 0,
             "mismatches": [],
             "scan": ScanReport::default().to_json(),
         });
+        attach_route_honesty(
+            &mut out,
+            crate::model::SourceFreshness::unverified(
+                "in-memory graph query; store freshness not checked",
+            ),
+            crate::honesty::HonestySummary::default(),
+        );
+        return out;
     }
     let mapped = route_map(root, graph, budget);
     shape_check_over(&mapped, route_filter)
@@ -1051,12 +1225,14 @@ pub fn shape_check_over(mapped: &Value, route_filter: Option<&str>) -> Value {
         .filter(|c| c["mismatch"] == json!(true))
         .cloned()
         .collect();
-    json!({
+    let mut out = json!({
         "checks": checks,
         "mismatch_count": mismatches.len(),
         "mismatches": mismatches,
         "scan": mapped["scan"],
-    })
+    });
+    inherit_route_honesty(mapped, &mut out);
+    out
 }
 
 fn strip_http_verb(raw: &str) -> &str {
@@ -1219,7 +1395,7 @@ fn api_impact_over(mapped: &Value, target: &str) -> Value {
         risk_band(consumers.len(), mismatches.len(), scan_complete)
     };
 
-    json!({
+    let mut out = json!({
         "route": route["path"],
         "route_id": route["id"],
         "verb": route["verb"],
@@ -1233,7 +1409,9 @@ fn api_impact_over(mapped: &Value, target: &str) -> Value {
         "risk": risk,
         "risk_reason": reason,
         "scan": mapped["scan"],
-    })
+    });
+    inherit_route_honesty(mapped, &mut out);
+    out
 }
 
 /// The `api_impact` answer for a target no route matches, with the close
@@ -1251,7 +1429,7 @@ fn api_impact_miss(target: &str, all_routes: &[Value], scan: Value) -> Value {
     };
     let suggestions = crate::recovery::suggest_routes(all_routes, target);
     let recovery = crate::recovery::route_not_found_hint(target, suggestions);
-    json!({
+    let mut out = json!({
         "route": target,
         "found": false,
         "consumers": [],
@@ -1262,7 +1440,15 @@ fn api_impact_miss(target: &str, all_routes: &[Value], scan: Value) -> Value {
         "risk_reason": risk_reason,
         "scan": scan,
         "recovery": recovery,
-    })
+    });
+    attach_route_honesty(
+        &mut out,
+        crate::model::SourceFreshness::unverified(
+            "in-memory graph query; store freshness not checked",
+        ),
+        crate::honesty::HonestySummary::default(),
+    );
+    out
 }
 
 /// The fields of each route row the miss hints read, without a client scan.
@@ -1561,6 +1747,8 @@ pub fn route_map_from_store(
         if filter.is_some() {
             out["shown"] = json!(0);
         }
+        let (source_freshness, extra) = store_route_honesty(store)?;
+        attach_route_honesty(&mut out, source_freshness, extra);
         return Ok(out);
     }
 
@@ -1723,6 +1911,8 @@ pub fn route_map_from_store(
     if filter.is_some() {
         out["shown"] = json!(kept_rows.len());
     }
+    let (source_freshness, extra) = store_route_honesty(store)?;
+    attach_route_honesty(&mut out, source_freshness, extra);
     Ok(out)
 }
 
@@ -1749,11 +1939,14 @@ pub fn api_impact_from_store(
     if none_matched {
         // The filtered map is empty on a miss; the hints need every route.
         let (all_rows, _, _) = routes_from_store(root, store, &budget.cancel)?;
-        return Ok(api_impact_miss(
+        let mut out = api_impact_miss(
             target,
             &route_rows_for_hints(&all_rows),
             mapped["scan"].clone(),
-        ));
+        );
+        let (source_freshness, extra) = store_route_honesty(store)?;
+        attach_route_honesty(&mut out, source_freshness, extra);
+        return Ok(out);
     }
     Ok(api_impact_over(&mapped, target))
 }
@@ -2747,6 +2940,61 @@ async function load() {
         let mapped = route_map(&root, &g, &budget);
         assert_eq!(mapped["scan"]["files_over_size"], 1);
         assert_eq!(mapped["scan"]["files_read"], 0);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn routes_shape_check_and_api_impact_report_freshness_walk_incomplete_and_honesty() {
+        let root = tempdir("route_honesty");
+        write(
+            &root,
+            "server.ts",
+            "export function getUsers() { return { id: 1, name: 'a' }; }\n",
+        );
+        write(
+            &root,
+            "client.ts",
+            "export function callApi(url: string) { return fetch(url); }\n",
+        );
+        let g = graph(
+            json!([
+                {"id": "server.ts::getUsers", "name": "getUsers", "path": "server.ts", "line": 1, "end_line": 1, "kind": "function"},
+                {"id": "client.ts", "name": "client.ts", "path": "client.ts", "line": 0, "kind": "file"}
+            ]),
+            json!([
+                {"kind": "routes_to", "source": "GET /api/users", "target": "server.ts::getUsers"}
+            ]),
+        );
+
+        let mapped = route_map(&root, &g, &ScanBudget::default());
+        assert_eq!(mapped["scan"]["sites_unreadable_shape"], json!(1));
+        assert_eq!(mapped["scan"]["complete"], json!(false));
+
+        let checked = shape_check(&root, &g, &ScanBudget::default(), None);
+        let impact = api_impact(&root, &g, &ScanBudget::default(), "/api/users");
+
+        for (label, payload) in [
+            ("route_map", &mapped),
+            ("shape_check", &checked),
+            ("api_impact", &impact),
+        ] {
+            assert!(
+                payload["source_freshness"].is_object(),
+                "{label} missing source_freshness: {payload}"
+            );
+            assert!(
+                payload["walk_incomplete"]
+                    .as_str()
+                    .is_some_and(|w| w.contains("unreadable dynamic URL shapes")),
+                "{label} missing unreadable shape walk_incomplete: {payload}"
+            );
+            assert!(
+                payload["honesty"]["caveats"]
+                    .as_array()
+                    .is_some_and(|c| !c.is_empty()),
+                "{label} missing structured honesty caveats: {payload}"
+            );
+        }
         std::fs::remove_dir_all(&root).ok();
     }
 

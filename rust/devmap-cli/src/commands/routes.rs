@@ -44,6 +44,15 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             if let Some(filter) = filter {
                 devmap_query::api_routes::retain_matching_routes(&mut mapped, filter);
             }
+            let mut extra = devmap_query::HonestySummary::default();
+            if let Some(reason) = stacked.incompleteness_reason()? {
+                extra.push_coverage_gap(devmap_query::HonestyCategory::Overlay, None, reason);
+            }
+            devmap_query::api_routes::attach_route_honesty(
+                &mut mapped,
+                read_store.source_freshness(),
+                extra,
+            );
             mapped
         }
     };
@@ -142,13 +151,65 @@ completeness claim."
             return;
         }
     }
-    outln!(
+    outln!("{}", format_scan_incomplete_line(scan));
+}
+
+fn format_scan_incomplete_line(scan: &serde_json::Value) -> String {
+    let unreadable_shape = scan["sites_unreadable_shape"].as_u64().unwrap_or(0);
+    let shape_suffix = if unreadable_shape > 0 {
+        format!(", {unreadable_shape} unreadable shape(s)")
+    } else {
+        String::new()
+    };
+    format!(
         "  scan incomplete: read {} of {} file(s); {} skipped for budget, \
-{} over size, {} unreadable. Counts above are lower bounds.",
+{} over size, {} unreadable{shape_suffix}. Counts above are lower bounds.",
         scan["files_read"].as_u64().unwrap_or(0),
         scan["files_eligible"].as_u64().unwrap_or(0),
         scan["files_skipped_budget"].as_u64().unwrap_or(0),
         scan["files_over_size"].as_u64().unwrap_or(0),
         scan["files_unreadable"].as_u64().unwrap_or(0),
-    );
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::format_scan_incomplete_line;
+    use serde_json::json;
+
+    #[test]
+    fn report_scan_line_includes_sites_unreadable_shape_when_nonzero() {
+        let scan = json!({
+            "files_read": 100,
+            "files_eligible": 100,
+            "files_skipped_budget": 0,
+            "files_over_size": 0,
+            "files_unreadable": 0,
+            "sites_unreadable_shape": 62,
+            "complete": false,
+        });
+        let line = format_scan_incomplete_line(&scan);
+        assert!(
+            line.contains("62 unreadable shape(s)"),
+            "expected sites_unreadable_shape count in incomplete scan line: {line}"
+        );
+    }
+
+    #[test]
+    fn report_scan_line_omits_unreadable_shape_when_zero() {
+        let scan = json!({
+            "files_read": 50,
+            "files_eligible": 100,
+            "files_skipped_budget": 50,
+            "files_over_size": 0,
+            "files_unreadable": 0,
+            "sites_unreadable_shape": 0,
+            "complete": false,
+        });
+        let line = format_scan_incomplete_line(&scan);
+        assert!(
+            !line.contains("unreadable shape"),
+            "unexpected unreadable shape phrase when count is zero: {line}"
+        );
+    }
 }
