@@ -438,18 +438,6 @@ pub enum Resolution {
         via_file: String,
         via_symbol: String,
     },
-    /// A runtime-chosen dynamic dispatch site (such as Python's
-    /// `getattr(self, "_op_" + method)(p)`) bound to a bounded set of matching
-    /// methods on the owner class.
-    ///
-    /// Maps to [`ResolutionKind::Dispatch`] (`Confidence::LOW`, strictly below
-    /// the 0.90 confident-edge threshold) so precision gates remain protected
-    /// and no SQLite store schema migration is required.
-    DynamicDispatch {
-        candidates: Arc<[(String, String)]>, // shared immutable (file_path, symbol_name)
-        receiver: Option<String>,
-        name_prefix: String,
-    },
     Unresolved {
         reason: String,
     },
@@ -512,9 +500,7 @@ impl Resolution {
                 ResolutionKind::AmbiguousGlobal
             }
             Resolution::LanguageServerDispatch { .. } => ResolutionKind::LanguageServerDispatch,
-            Resolution::Dispatch { .. } | Resolution::DynamicDispatch { .. } => {
-                ResolutionKind::Dispatch
-            }
+            Resolution::Dispatch { .. } => ResolutionKind::Dispatch,
             Resolution::Unresolved { .. } => ResolutionKind::Unresolved,
             Resolution::Structural { .. } => ResolutionKind::Structural,
             // The same rung as UniqueGlobal: one declaration of the name in the
@@ -544,8 +530,7 @@ impl Resolution {
             Resolution::AmbiguousGlobal { .. }
             | Resolution::CappedGlobal { .. }
             | Resolution::LanguageServerDispatch { .. } => true,
-            Resolution::Dispatch { candidates, .. }
-            | Resolution::DynamicDispatch { candidates, .. } => candidates.len() > 1,
+            Resolution::Dispatch { candidates, .. } => candidates.len() > 1,
             _ => false,
         }
     }
@@ -601,7 +586,6 @@ impl Resolution {
             | Resolution::CappedGlobal { .. }
             | Resolution::LanguageServerDispatch { .. }
             | Resolution::Dispatch { .. }
-            | Resolution::DynamicDispatch { .. }
             | Resolution::Unresolved { .. } => None,
         }
     }

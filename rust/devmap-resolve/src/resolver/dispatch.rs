@@ -318,7 +318,7 @@ impl Resolver {
     ///
     /// Owner-scoped (`self`/`cls`) sites with a non-empty literal prefix bind to
     /// matching methods on the enclosing class at [`Confidence::LOW`]
-    /// (`Resolution::DynamicDispatch`, strictly below the 0.90 confident-edge
+    /// ([`Resolution::Dispatch`], strictly below the 0.90 confident-edge
     /// threshold) up to [`DISPATCH_FANOUT_CAP`]. Unbounded sites, non-owner
     /// receivers, zero-match prefixes, and sites exceeding [`DISPATCH_FANOUT_CAP`]
     /// abstain with an explicit `dynamic_dispatch:` unresolved ledger row.
@@ -435,17 +435,17 @@ impl Resolver {
                 continue;
             }
 
-            let resolution = Arc::new(Resolution::DynamicDispatch {
-                candidates: candidates.clone().into(),
-                receiver: dd.receiver.clone(),
-                name_prefix: prefix.to_string(),
-            });
             let recv_display = dd.receiver.as_deref().unwrap_or("self");
             let detail = if dd.name_is_literal {
                 format!("dynamic_dispatch getattr({recv_display}, {prefix:?})")
             } else {
                 format!("dynamic_dispatch getattr({recv_display}, {prefix:?}*)")
             };
+            let resolution = Arc::new(Resolution::Dispatch {
+                candidates: candidates.clone().into(),
+                via_file: ext.file_path.clone(),
+                via_symbol: detail.clone(),
+            });
             for (target_f, target_sym) in &candidates {
                 edges.push(ResolvedEdge::resolved(
                     ext.file_path.clone(),

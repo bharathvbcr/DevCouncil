@@ -195,7 +195,13 @@ use super::*;
 /// a dispatch candidate only for test callers in its own package directory.
 /// Stored Go edges and unresolved classes are stale. (Neither pull request
 /// bumped; their merges take 33.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "33";
+/// 34: unifies `UniqueGlobal` scope guards across calls, references, and route
+/// bindings (`unique_global_is_out_of_scope`, closing cross-module/out-of-scope
+/// Swift reference leaks and cross-file Python route bindings) and resolves
+/// Python `Extraction::dynamic_dispatch` (`getattr`) facts from extraction v144
+/// into `Resolution::Dispatch` edges (or explicit `dynamic_dispatch:` unresolved
+/// rows), so stored Swift and Python edges and unresolved rows are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "34";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
