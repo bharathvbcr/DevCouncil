@@ -1,6 +1,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use devmap_extract::model::{Extraction, SymbolKind};
+use serde::{Deserialize, Serialize};
 
 use super::{LangFamily, ResolvedImportTarget, Resolver};
 
@@ -13,7 +14,7 @@ const TS_EXPORT_GRAPH_MAX_DEPTH: usize = 16;
 /// Built once during [`Resolver::index_extractions`] using deterministic
 /// `BTreeMap` / sorted `Vec` storage so parallel indexing produces identical
 /// graphs regardless of file arrival order.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub(super) struct TsModuleExportNode {
     /// Namespace re-exports (`export * as ns from './m'` and
     /// `import * as ns from './m'; export { ns }`): exported name -> target module file.

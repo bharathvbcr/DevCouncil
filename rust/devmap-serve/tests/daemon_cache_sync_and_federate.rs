@@ -28,9 +28,33 @@ mod unix_tests {
         serde_json::from_str(reply.trim()).expect("parse reply json")
     }
 
+    /// Bound on every wait below for the daemon to reach a state. The waits
+    /// end as soon as the state is observed; this only turns a daemon that
+    /// never gets there into a failure instead of a hang.
+    const STATE_DEADLINE: Duration = Duration::from_secs(120);
+
+    /// Polls `status` until `reached` holds for its `cache_sync` object, and
+    /// returns that object, or `None` once [`STATE_DEADLINE`] has passed.
+    async fn wait_for_cache_sync(socket: &Path, reached: impl Fn(&Value) -> bool) -> Option<Value> {
+        let deadline = tokio::time::Instant::now() + STATE_DEADLINE;
+        loop {
+            let status = send_ipc(socket, json!({"version": 1, "cmd": "status"})).await;
+            let cache_sync = &status["result"]["cache_sync"];
+            if reached(cache_sync) {
+                return Some(cache_sync.clone());
+            }
+            if tokio::time::Instant::now() >= deadline {
+                return None;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+    }
+
     struct RecordingRunner {
         pulls: AtomicUsize,
         pushes: AtomicUsize,
+        /// Told when a pull has started and is holding at the gate.
+        pull_entered: Mutex<Option<std::sync::mpsc::Sender<()>>>,
         pull_gate: Mutex<Option<std::sync::mpsc::Receiver<()>>>,
         last_scope: Mutex<Option<String>>,
     }
@@ -40,16 +64,23 @@ mod unix_tests {
             Self {
                 pulls: AtomicUsize::new(0),
                 pushes: AtomicUsize::new(0),
+                pull_entered: Mutex::new(None),
                 pull_gate: Mutex::new(None),
                 last_scope: Mutex::new(None),
             }
         }
 
-        fn with_pull_gate(rx: std::sync::mpsc::Receiver<()>) -> Self {
+        /// A runner whose pull reports on `entered` that it started, then
+        /// holds until `gate` is released (or its sender dropped).
+        fn with_pull_gate(
+            entered: std::sync::mpsc::Sender<()>,
+            gate: std::sync::mpsc::Receiver<()>,
+        ) -> Self {
             Self {
                 pulls: AtomicUsize::new(0),
                 pushes: AtomicUsize::new(0),
-                pull_gate: Mutex::new(Some(rx)),
+                pull_entered: Mutex::new(Some(entered)),
+                pull_gate: Mutex::new(Some(gate)),
                 last_scope: Mutex::new(None),
             }
         }
@@ -58,8 +89,13 @@ mod unix_tests {
     impl CacheSyncRunner for RecordingRunner {
         fn run_pull(&self, _root: &Path, creds: &CacheSyncCredentials) -> anyhow::Result<()> {
             *self.last_scope.lock().unwrap() = Some(creds.scope.clone());
+            if let Some(entered) = self.pull_entered.lock().unwrap().take() {
+                let _ = entered.send(());
+            }
             if let Some(rx) = self.pull_gate.lock().unwrap().take() {
-                let _ = rx.recv_timeout(Duration::from_secs(5));
+                // Held until the test releases it. A test that fails first
+                // drops the sender, which ends this wait too.
+                let _ = rx.recv();
             }
             self.pulls.fetch_add(1, Ordering::SeqCst);
             Ok(())
@@ -89,7 +125,8 @@ mod unix_tests {
         let sock = dir.join("ipc.sock");
         let store = Store::open(&db).expect("open store");
         let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
-        let runner = Arc::new(RecordingRunner::with_pull_gate(gate_rx));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel::<()>();
+        let runner = Arc::new(RecordingRunner::with_pull_gate(entered_tx, gate_rx));
 
         let daemon = Daemon::new(store, dir.clone())
             .with_store_path(db)
@@ -127,37 +164,30 @@ mod unix_tests {
         assert!(!serialized.contains(&test_tok));
         assert!(!serialized.contains(&test_key));
 
-        // Poll status until active pulling phase is observed.
-        let mut saw_pulling = false;
-        for _ in 0..40 {
-            let status = send_ipc(&sock, json!({"version": 1, "cmd": "status"})).await;
-            if status["result"]["cache_sync"]["active"] == true
-                && status["result"]["cache_sync"]["phase"] == "pulling"
-            {
-                saw_pulling = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
+        // Wait until the queued pull is running and held at the gate. While it
+        // is held the daemon is in the pulling phase, so one status read must
+        // report it; no polling window is involved.
+        let entered = tokio::task::spawn_blocking(move || entered_rx.recv_timeout(STATE_DEADLINE))
+            .await
+            .expect("the wait for the pull to start");
         assert!(
-            saw_pulling,
-            "expected status to report active pulling phase"
+            entered.is_ok(),
+            "the pull queued on attach never started within {STATE_DEADLINE:?}"
+        );
+        let status = send_ipc(&sock, json!({"version": 1, "cmd": "status"})).await;
+        assert!(
+            status["result"]["cache_sync"]["active"] == true
+                && status["result"]["cache_sync"]["phase"] == "pulling",
+            "expected status to report active pulling phase: {status}"
         );
 
         // Release pull gate and verify completion.
         let _ = gate_tx.send(());
-        let mut saw_pull_done = false;
-        for _ in 0..40 {
-            let status = send_ipc(&sock, json!({"version": 1, "cmd": "status"})).await;
-            if status["result"]["cache_sync"]["active"] == false
-                && status["result"]["cache_sync"]["last_pull_ok"] == true
-            {
-                saw_pull_done = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(25)).await;
-        }
-        assert!(saw_pull_done, "expected pull to complete cleanly");
+        let done = wait_for_cache_sync(&sock, |cache_sync| {
+            cache_sync["active"] == false && cache_sync["last_pull_ok"] == true
+        })
+        .await;
+        assert!(done.is_some(), "expected pull to complete cleanly");
         assert_eq!(runner.pulls.load(Ordering::SeqCst), 1);
         assert_eq!(runner.last_scope.lock().unwrap().as_deref(), Some("space"));
 
@@ -217,18 +247,14 @@ mod unix_tests {
         assert_eq!(resp["result"]["pull_queued"], false);
 
         // Wait for initial drain + debounced push to fire.
-        let mut pushed = false;
-        for _ in 0..80 {
-            let status = send_ipc(&sock, json!({"version": 1, "cmd": "status"})).await;
-            if status["result"]["cache_sync"]["last_push_ok"] == true
-                && status["result"]["cache_sync"]["last_synced_generation"].is_number()
-            {
-                pushed = true;
-                break;
-            }
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        assert!(pushed, "expected debounced cache push after settled drain");
+        let pushed = wait_for_cache_sync(&sock, |cache_sync| {
+            cache_sync["last_push_ok"] == true && cache_sync["last_synced_generation"].is_number()
+        })
+        .await;
+        assert!(
+            pushed.is_some(),
+            "expected debounced cache push after settled drain"
+        );
         assert!(runner.pushes.load(Ordering::SeqCst) >= 1);
 
         daemon.request_shutdown();

@@ -18,6 +18,11 @@ LANGUAGE_IDS = {
     "rust": "rust",
     "go": "go",
     "typescript": "typescript",
+    "python": "python",
+    "swift": "swift",
+    "kotlin": "kotlin",
+    "c": "c",
+    "java": "java",
 }
 
 
@@ -46,6 +51,8 @@ def lsp_command(server_name: str, binary: str) -> list[str]:
         return [binary, "--stdio"]
     if server_name == "gopls":
         return [binary, "serve"]
+    if server_name == "pyright-langserver":
+        return [binary, "--stdio"]
     return [binary]
 
 
@@ -55,6 +62,11 @@ def find_workspace_root(repo_root: Path, rel_file: str, language: str) -> Path:
         "go": ["go.mod"],
         "typescript": ["tsconfig.json", "package.json"],
         "rust": ["Cargo.toml"],
+        "python": ["pyproject.toml", "setup.cfg", "setup.py"],
+        "swift": ["Package.swift"],
+        "kotlin": ["settings.gradle.kts", "settings.gradle", "build.gradle.kts", "pom.xml"],
+        "c": ["compile_commands.json", "CMakeLists.txt", "Makefile"],
+        "java": ["pom.xml", "build.gradle", "build.gradle.kts"],
     }.get(language, [])
     if not markers:
         return repo_root

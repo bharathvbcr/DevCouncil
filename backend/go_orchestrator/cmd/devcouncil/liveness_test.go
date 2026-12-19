@@ -1,6 +1,8 @@
 package main
 
 import (
+	"os"
+	"path/filepath"
 	"regexp"
 	"sort"
 	"strings"
@@ -215,6 +217,77 @@ func TestLivenessScannerCatchesTheRetiredShapes(t *testing.T) {
 	}
 	if served("devcouncil_status") || !served("devcouncil_verify_task") {
 		t.Fatal("served() does not read the registry's tool list")
+	}
+	if served("devcouncil_code_extended") {
+		t.Fatal("devcouncil_code_extended is not served by this host")
+	}
+}
+
+// TestAgentDefinitionsNameOnlyLiveTools scans all Claude, Codex, and
+// Antigravity agent definitions for devcouncil_* MCP tool names and rejects any
+// tool not served by this host, except for the explicitly allowlisted retired
+// Python-host tools named inside "not served" disclaimers.
+func TestAgentDefinitionsNameOnlyLiveTools(t *testing.T) {
+	// Explicitly retired Python-host tools that agent prompts name only to tell
+	// agents they are NOT served by this host.
+	retiredDisclaimerTools := map[string]bool{
+		"devcouncil_write_file":    true,
+		"devcouncil_apply_patch":   true,
+		"devcouncil_run_command":   true,
+		"devcouncil_live_review":   true,
+		"devcouncil_live_cards":    true,
+		"devcouncil_graph_context": true,
+	}
+
+	repoRoot, err := filepath.Abs(filepath.Join("..", "..", "..", ".."))
+	if err != nil {
+		t.Fatalf("resolve repo root: %v", err)
+	}
+
+	globs := []string{
+		filepath.Join(repoRoot, ".claude", "agents", "*.md"),
+		filepath.Join(repoRoot, ".codex", "agents", "*.toml"),
+		filepath.Join(repoRoot, "backend", "go_orchestrator", "devcouncil", "agents", "library", "*.md"),
+	}
+
+	filesChecked := 0
+	liveSeen := 0
+	for _, pattern := range globs {
+		matches, err := filepath.Glob(pattern)
+		if err != nil {
+			t.Fatalf("glob %s: %v", pattern, err)
+		}
+		if len(matches) < 3 {
+			t.Fatalf("glob %s matched %d files, expected at least 3", pattern, len(matches))
+		}
+		sort.Strings(matches)
+		for _, path := range matches {
+			data, err := os.ReadFile(path)
+			if err != nil {
+				t.Fatalf("read %s: %v", path, err)
+			}
+			rel, err := filepath.Rel(repoRoot, path)
+			if err != nil {
+				rel = path
+			}
+			filesChecked++
+			for _, tool := range toolRe.FindAllString(string(data), -1) {
+				if retiredDisclaimerTools[tool] {
+					continue
+				}
+				if !served(tool) {
+					t.Errorf("%s names %s, which this host does not serve", rel, tool)
+					continue
+				}
+				liveSeen++
+			}
+		}
+	}
+	if filesChecked < 9 {
+		t.Fatalf("checked only %d agent definition files, expected at least 9", filesChecked)
+	}
+	if liveSeen == 0 {
+		t.Fatal("no live devcouncil_* tool was found in any agent definition")
 	}
 }
 
