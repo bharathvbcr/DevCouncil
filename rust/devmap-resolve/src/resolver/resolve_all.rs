@@ -195,7 +195,13 @@ use super::*;
 /// a dispatch candidate only for test callers in its own package directory.
 /// Stored Go edges and unresolved classes are stale. (Neither pull request
 /// bumped; their merges take 33.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "33";
+/// 34: unifies `UniqueGlobal` scope guards across calls, references, and route
+/// bindings (`unique_global_is_out_of_scope`, closing cross-module/out-of-scope
+/// Swift reference leaks and cross-file Python route bindings) and resolves
+/// Python `Extraction::dynamic_dispatch` (`getattr`) facts from extraction v144
+/// into `Resolution::Dispatch` edges (or explicit `dynamic_dispatch:` unresolved
+/// rows), so stored Swift and Python edges and unresolved rows are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "34";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -2688,34 +2694,14 @@ impl Resolver {
                             }));
                         } else if candidates.declarations == 1 {
                             let (target_f, target_identity) = &candidates.rows[0];
-                            // A Swift type nested in another type is named
-                            // bare only from inside that type; a Swift method
-                            // is reachable bare only from its owning type or a
-                            // subtype; and a declaration in another Swift
-                            // module is unreachable without sharing or
-                            // importing that module.
-                            let out_of_scope = family == LangFamily::Swift
-                                && (self.swift_nested_type_is_out_of_scope(
-                                    &ext.file_path,
-                                    call.caller_symbol.as_deref(),
-                                    target_f,
-                                    target_identity,
-                                ) || self.swift_method_is_out_of_scope(
-                                    &ext.file_path,
-                                    call.caller_symbol.as_deref(),
-                                    target_f,
-                                    target_identity,
-                                ) || self.swift_module_is_out_of_scope(
-                                    ext,
-                                    target_f,
-                                ));
-                            // Python has no implicit cross-file globals: an
-                            // unimported bare name never reaches a declaration
-                            // in another file, so UniqueGlobal must abstain.
-                            let python_cross_file =
-                                family == LangFamily::Python && target_f != &ext.file_path;
-                            if !out_of_scope
-                                && !python_cross_file
+                            if !self.unique_global_is_out_of_scope(
+                                ext,
+                                family,
+                                call.caller_symbol.as_deref(),
+                                target_f,
+                                target_identity,
+                                true,
+                            )
                                 && !self.plain_c_caller_declines_method(
                                     family,
                                     devmap_extract::model::code_language_of(
@@ -3578,8 +3564,44 @@ impl Resolver {
                     if route.handler_name.is_empty() {
                         continue;
                     }
-                    let route_target =
-                        self.bind_route_reference(ext, family, &route.handler_name, None);
+                    let handler_qualifier = if family == LangFamily::Python {
+                        let next_route_start = ext
+                            .routes
+                            .iter()
+                            .filter(|other| other.span.start_byte > route.span.start_byte)
+                            .map(|other| other.span.start_byte)
+                            .min();
+                        let route_enclosing = ext
+                            .symbols
+                            .iter()
+                            .filter(|s| {
+                                matches!(s.kind, SymbolKind::Function | SymbolKind::Method)
+                                    && s.span.start_byte <= route.span.start_byte
+                                    && route.span.end_byte <= s.span.end_byte
+                            })
+                            .min_by_key(|s| s.span.end_byte - s.span.start_byte)
+                            .map(|s| s.qualified_name.as_str());
+                        ext.references
+                            .iter()
+                            .filter(|r| {
+                                r.name == route.handler_name
+                                    && r.span.start_byte >= route.span.start_byte
+                                    && next_route_start
+                                        .is_none_or(|next| r.span.start_byte < next)
+                                    && r.enclosing_symbol.as_deref() == route_enclosing
+                            })
+                            .min_by_key(|r| r.span.start_byte)
+                            .and_then(|r| r.receiver_expr.as_deref())
+                            .filter(|recv| !recv.is_empty())
+                    } else {
+                        None
+                    };
+                    let route_target = self.bind_route_reference(
+                        ext,
+                        family,
+                        &route.handler_name,
+                        handler_qualifier,
+                    );
                     let (target_f, resolution) = match route_target {
                         Ok(bound) => bound,
                         Err(candidate_count) => {
@@ -3607,7 +3629,7 @@ impl Resolver {
                                 ),
                             }),
                             class: UnresolvedClass::Unresolved,
-                            receiver: None,
+                            receiver: handler_qualifier.map(str::to_string),
                             site: None,
                         });
                         continue;
@@ -3622,7 +3644,10 @@ impl Resolver {
                     // assumed: `called_symbols` inserts both the full target
                     // and its `rsplit("::")` tail, so a routed handler stays
                     // reached under either spelling.
-                    let target_symbol = self.qualified_for(&target_f, &route.handler_name);
+                    let target_symbol = resolution
+                        .target()
+                        .map(|(_, sym)| self.qualified_for(&target_f, sym))
+                        .unwrap_or_else(|| self.qualified_for(&target_f, &route.handler_name));
                     edges.push(ResolvedEdge::resolved(
                         ext.file_path.clone(),
                         target_f,
@@ -3632,6 +3657,9 @@ impl Resolver {
                         Arc::new(resolution),
                         Some(route.framework.clone()),
                     ));
+                }
+                if !ext.dynamic_dispatch.is_empty() {
+                    self.resolve_dynamic_dispatches(ext, &mut edges, &mut unresolved);
                 }
                 // Record inert-value post-pass dependencies for every `Calls`
                 // edge so a target flipping inert <-> callable invalidates this
