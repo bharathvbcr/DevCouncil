@@ -749,11 +749,6 @@ impl Resolver {
             files.sort();
         }
         self.files_by_dir.replace(files_by_dir);
-        if self.go_modules.is_empty() {
-            if let Some(inferred) = self.infer_synthetic_go_module(extractions) {
-                self.go_modules.replace(vec![inferred]);
-            }
-        }
         let mut py_files_by_name: BTreeMap<String, Vec<String>> = BTreeMap::new();
         for path in self
             .file_symbols

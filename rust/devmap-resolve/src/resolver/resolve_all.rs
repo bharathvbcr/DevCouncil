@@ -188,13 +188,7 @@ use super::*;
 /// factory locals, and single-provider structural `type` aliases (including
 /// React `createContext<T>` + `<Context.Provider value={...}>`), so stored
 /// JS/TS/TSX/Svelte edges and unresolved classes are stale.
-/// 33 is wave 25's resolution epoch, taken once for the resolution changes it
-/// merges. Pull request #766: with no `go.mod` supplied, the resolver infers a
-/// synthetic root `GoModule` from a unique canonical `// import "..."`
-/// comment or from a shared intra-repository import prefix, so Go imports of
-/// local packages bind to them and stored Go edges and unresolved classes are
-/// stale. (Pull request #766 did not bump; its merge takes 33.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "33";
+pub const RESOLUTION_REUSE_EPOCH: &str = "32";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
