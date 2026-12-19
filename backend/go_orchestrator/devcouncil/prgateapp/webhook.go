@@ -10,6 +10,10 @@
 //   - DeliveryCache is held in-memory per replica (single-replica deployment;
 //     restarts clear recent delivery IDs, which is safe because Check Runs are
 //     idempotent per commit SHA).
+//   - VerdictCache is held in-memory alongside DeliveryCache, partitioned by
+//     (installationID, owner, repo) and salted with toolVersion, so reopens,
+//     clean rebases, and merge_group promotions reuse deterministic verdicts
+//     without repeating cold builds.
 //   - Webhook deliveries return `202 Accepted` immediately and execute on a
 //     bounded worker pool with per-installation/repo rate limiting so long
 //     analyses never hit GitHub's 10-second webhook delivery timeout.
