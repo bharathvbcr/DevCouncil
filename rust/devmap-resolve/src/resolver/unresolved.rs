@@ -349,24 +349,6 @@ impl Resolver {
         })
     }
 
-    /// Whether any indexed file this family may resolve into declares a
-    /// non-member symbol named `name` (excluding `SymbolKind::Field` and
-    /// `SymbolKind::Method`).
-    ///
-    /// Used as the corpus veto for `HostGlobal` classification: an interface
-    /// property or class member named `document`, `process`, or `window` does
-    /// not shadow the runtime global object, whereas a top-level class,
-    /// function, variable, interface, enum, or module declaration still vetoes
-    /// it.
-    fn family_declares_top_level(&self, family: LangFamily, name: &str) -> bool {
-        self.symbol_index.get(name).is_some_and(|hits| {
-            hits.iter().any(|(_, kind, candidate_family, _)| {
-                family.admits(*candidate_family)
-                    && !matches!(kind, SymbolKind::Field | SymbolKind::Method)
-            })
-        })
-    }
-
     /// Whether the Rust corpus declares its own type/trait/module symbol
     /// shadowing a prelude type name. Preserves real corpus shadowing while
     /// allowing non-type symbols (such as `SymbolKind::Method` named `Drop`)
@@ -1279,7 +1261,7 @@ impl Resolver {
         // returned `External` several rungs above.
         if !root_is_a_value_here && receiver == root && Self::receiver_is_property_path(receiver) {
             if let Some(environment) = crate::builtins::host_global_object(family, root) {
-                if !self.family_declares_top_level(family, root) {
+                if !self.family_declares(family, root) {
                     return UnresolvedClass::HostGlobal {
                         environment: environment.to_string(),
                     };

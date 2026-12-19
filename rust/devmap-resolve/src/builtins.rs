@@ -544,24 +544,10 @@ pub fn host_global_object(family: LangFamily, name: &str) -> Option<&'static str
     {
         return Some("svelte");
     }
-    if let Ok(index) = HOST_GLOBAL_OBJECTS.binary_search_by_key(&name, |(global, _)| *global) {
-        return Some(HOST_GLOBAL_OBJECTS[index].1);
-    }
-    // PascalCase constructors in `HOST_GLOBALS` (e.g. `AbortController`,
-    // `AbortSignal`, `Buffer`, `TextDecoder`, `TextEncoder`, `URL`,
-    // `URLSearchParams`) are also global objects with static/prototype members
-    // (`Buffer.from(...)`, `URL.createObjectURL(...)`, `AbortSignal.timeout(...)`).
-    // Consulting `HOST_GLOBALS` here keeps `HOST_GLOBALS` and
-    // `HOST_GLOBAL_OBJECTS` strictly disjoint with a single source of truth for
-    // each constructor's environment, while lowercase host functions (`fetch`,
-    // `setTimeout`, `require`) remain excluded as receiver roots.
-    if name.starts_with(|c: char| c.is_ascii_uppercase()) {
-        return HOST_GLOBALS
-            .binary_search_by_key(&name, |(global, _)| *global)
-            .ok()
-            .map(|index| HOST_GLOBALS[index].1);
-    }
-    None
+    HOST_GLOBAL_OBJECTS
+        .binary_search_by_key(&name, |(global, _)| *global)
+        .ok()
+        .map(|index| HOST_GLOBAL_OBJECTS[index].1)
 }
 
 /// Whether `name` is declared by the language itself for this family.
@@ -2170,37 +2156,6 @@ mod tests {
                 "{name:?} is claimed as both a host global function and a host \
                  global object; the tier would then depend on the position the \
                  name was written in rather than on evidence"
-            );
-        }
-    }
-
-    #[test]
-    fn pascal_case_host_global_constructors_are_recognised_as_objects_without_table_overlap() {
-        for (name, expected_env) in [
-            ("AbortController", "web+node"),
-            ("AbortSignal", "web+node"),
-            ("Buffer", "node"),
-            ("TextDecoder", "web+node"),
-            ("TextEncoder", "web+node"),
-            ("URL", "web+node"),
-            ("URLSearchParams", "web+node"),
-        ] {
-            assert_eq!(
-                host_global_object(LangFamily::JsTs, name),
-                Some(expected_env),
-                "PascalCase Web/Node constructor {name:?} should be recognised as a receiver root"
-            );
-            assert_eq!(
-                host_global_object(LangFamily::Python, name),
-                None,
-                "{name:?} must remain JsTs-only"
-            );
-        }
-        for func in ["fetch", "setTimeout", "require", "structuredClone"] {
-            assert_eq!(
-                host_global_object(LangFamily::JsTs, func),
-                None,
-                "lowercase host global function {func:?} must not be admitted as a receiver object"
             );
         }
     }
