@@ -943,6 +943,16 @@ pub(super) struct BlastWalk {
     pub(super) unresolved_seeds: bool,
     pub(super) coverage_gap: Option<String>,
     pub(super) attribution_gap: Option<String>,
+    /// Structured caveat when one or more start files belong to a call-blind
+    /// language (or exceeded `MAX_CALL_BLIND_FILES_CHECKED`).
+    pub(super) call_blind_caveat: Option<crate::honesty::HonestyCaveat>,
+    /// Refusal reason when nothing was measured because every checked start is
+    /// call-blind and no inbound edges were reached (or no start matched in a
+    /// call-blind file).
+    pub(super) call_blind_refusal: Option<String>,
+    /// True when at least one start was checked, every checked start is
+    /// call-blind, and none went unread.
+    pub(super) every_start_is_blind: bool,
 }
 
 /// Reason attached to `ResolutionAvailability::Unavailable` when no target
@@ -982,7 +992,23 @@ impl BlastWalk {
                 gap.clone(),
             );
         }
+        if let Some(caveat) = &self.call_blind_caveat {
+            summary.push(caveat.clone());
+        }
         summary
+    }
+
+    /// Refusal reason when the walk could not measure reachability, preferring
+    /// an explicit call-blind disclosure over the generic unmatched-target
+    /// message.
+    pub(super) fn unavailable_reason(&self) -> Option<String> {
+        if let Some(reason) = &self.call_blind_refusal {
+            Some(reason.clone())
+        } else if self.unresolved_seeds {
+            Some(NO_TARGET_MATCHED_REASON.to_string())
+        } else {
+            None
+        }
     }
 
     /// Why the walk is a lower bound, or `None` when it ran to completion:
@@ -999,6 +1025,7 @@ impl BlastWalk {
     /// `nodes_omitted` per band, `hidden`/`truncated` for the band list.
     pub(super) fn into_radius(self, token_budget: u32) -> BlastRadius {
         let honesty = self.honesty_summary();
+        let unavailable_reason = self.unavailable_reason();
         let layers: Vec<BlastLayer> = self
             .bands
             .into_iter()
@@ -1040,10 +1067,8 @@ impl BlastWalk {
             self.total_impacted,
             token_budget,
         );
-        if self.unresolved_seeds {
-            radius.layers.resolution = ResolutionAvailability::Unavailable {
-                reason: NO_TARGET_MATCHED_REASON.to_string(),
-            };
+        if let Some(reason) = unavailable_reason {
+            radius.layers.resolution = ResolutionAvailability::Unavailable { reason };
         }
         radius.layers.merge_honesty(honesty);
         radius
@@ -1063,6 +1088,7 @@ impl BlastWalk {
         generation_id: Option<u32>,
     ) -> BlastRadius {
         let honesty = self.honesty_summary();
+        let unavailable_reason = self.unavailable_reason();
         let effective_page_limit = cursor
             .and_then(|c| c.page_limit)
             .unwrap_or(BLAST_LAYER_NODE_SAMPLE);
@@ -1210,10 +1236,8 @@ impl BlastWalk {
             nodes_omitted: total_omitted,
             next_cursor,
         };
-        if self.unresolved_seeds {
-            radius.layers.resolution = ResolutionAvailability::Unavailable {
-                reason: NO_TARGET_MATCHED_REASON.to_string(),
-            };
+        if let Some(reason) = unavailable_reason {
+            radius.layers.resolution = ResolutionAvailability::Unavailable { reason };
         }
         radius.layers.merge_honesty(honesty);
         radius

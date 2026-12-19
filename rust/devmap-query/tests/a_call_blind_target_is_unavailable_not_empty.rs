@@ -253,3 +253,220 @@ fn a_symbol_in_a_language_with_call_extraction_is_not_qualified() {
         answer.walk_incomplete
     );
 }
+
+/// Synthesise a clean grammar-read extraction for a call-blind language (`vb`
+/// or `cobol`) whose capability row declares no `Capability::Calls`, mirroring
+/// [`call_blind_cfml`].
+fn call_blind_language_fixture(path: &str, language: &str, symbol_name: &str) -> Extraction {
+    let mut ext = call_blind_cfml("seed.cfc");
+    ext.file_path = path.to_string();
+    ext.language = language.to_string();
+    ext.symbols[0].name = path.to_string();
+    ext.symbols[0].qualified_name = path.to_string();
+    ext.symbols.truncate(1);
+    let mut declared = ext.symbols[0].clone();
+    declared.name = symbol_name.to_string();
+    declared.qualified_name = format!("{path}::{symbol_name}");
+    declared.kind = SymbolKind::Function;
+    ext.symbols.push(declared);
+    assert!(
+        ext.is_call_blind(),
+        "fixture assumption: {language} is still call-blind"
+    );
+    ext
+}
+
+fn corpus_with_cobol_and_vb() -> Store {
+    let extractions = vec![
+        extract_file(
+            "lib.py",
+            "def helper():\n    return 1\n\n\ndef main():\n    return helper()\n",
+        ),
+        extract_file(
+            "tests/test_lib.py",
+            "from lib import main\n\n\ndef test_main():\n    assert main() == 1\n",
+        ),
+        call_blind_cfml("util.cfc"),
+        call_blind_language_fixture("payroll.cob", "cobol", "CALC-TAX"),
+        call_blind_language_fixture("billing.vb", "vb", "ComputeTotal"),
+        {
+            let mut empty_vb = call_blind_language_fixture("empty.vb", "vb", "Unused");
+            empty_vb.symbols.truncate(1);
+            empty_vb
+        },
+    ];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let resolution = resolver.resolve_all(&extractions).unwrap();
+    let analysis = devmap_analyze::analyze(&extractions, &resolution);
+    let store = Store::open_in_memory().expect("in-memory store");
+    store
+        .save_generation_with_opts(
+            &extractions,
+            &resolution,
+            &analysis,
+            GenerationWriteOpts::default(),
+        )
+        .expect("generation writes");
+    store
+}
+
+#[test]
+fn affected_tests_on_call_blind_cobol_and_vb_discloses_call_blindness() {
+    let store = corpus_with_cobol_and_vb();
+    let engine = StoreQueryEngine::new(&store);
+
+    for target in [
+        "payroll.cob::CALC-TAX",
+        "billing.vb::ComputeTotal",
+        "util.cfc::region",
+    ] {
+        let report = engine
+            .affected_tests(&[target.to_string()], 2_000, 0.0, 3)
+            .expect("affected_tests");
+        assert!(
+            matches!(
+                &report.tests.resolution,
+                ResolutionAvailability::Unavailable { reason } if reason.contains(CALL_BLIND_MARKER)
+            ),
+            "affected_tests({target}) must return Unavailable naming call-blindness, got {:?} / {:?}",
+            report.tests.resolution,
+            report.tests.walk_incomplete
+        );
+        assert!(
+            report
+                .tests
+                .honesty
+                .caveats
+                .iter()
+                .any(|c| c.category() == devmap_query::HonestyCategory::CallBlind),
+            "affected_tests({target}) must emit structured CallBlind caveat, got {:?}",
+            report.tests.honesty
+        );
+        assert!(
+            names_the_blindness(
+                &report.blast_radius.layers.resolution,
+                report.blast_radius.layers.walk_incomplete.as_deref()
+            ),
+            "affected_tests({target}) blast_radius must disclose call-blindness, got {:?} / {:?}",
+            report.blast_radius.layers.resolution,
+            report.blast_radius.layers.walk_incomplete
+        );
+    }
+
+    // Control: Python target stays Available with no call-blind caveat.
+    let py_report = engine
+        .affected_tests(&["lib.py::helper".to_string()], 2_000, 0.0, 3)
+        .expect("affected_tests python");
+    assert!(
+        matches!(py_report.tests.resolution, ResolutionAvailability::Available),
+        "Python control must stay Available, got {:?}",
+        py_report.tests.resolution
+    );
+    assert!(
+        !names_the_blindness(
+            &py_report.tests.resolution,
+            py_report.tests.walk_incomplete.as_deref()
+        ),
+        "call-blind caveat leaked onto Python affected_tests: {:?}",
+        py_report.tests.walk_incomplete
+    );
+}
+
+#[test]
+fn blast_radius_on_call_blind_cobol_and_vb_discloses_call_blindness() {
+    let store = corpus_with_cobol_and_vb();
+    let engine = StoreQueryEngine::new(&store);
+
+    // A call-blind file with zero indexed edges must refuse as Unavailable
+    // naming call-blindness rather than returning a generic unmatched-target
+    // message.
+    let empty_layered = engine
+        .impact_layered_many(&["empty.vb".to_string()], 2_000, 0.0, 3)
+        .expect("impact_layered_many empty.vb");
+    assert!(
+        matches!(
+            &empty_layered.blast_radius.layers.resolution,
+            ResolutionAvailability::Unavailable { reason } if reason.contains(CALL_BLIND_MARKER)
+        ),
+        "blast_radius(empty.vb) must return Unavailable naming call-blindness, got {:?} / {:?}",
+        empty_layered.blast_radius.layers.resolution,
+        empty_layered.blast_radius.layers.walk_incomplete
+    );
+    assert!(
+        empty_layered
+            .blast_radius
+            .layers
+            .honesty
+            .caveats
+            .iter()
+            .any(|c| c.category() == devmap_query::HonestyCategory::CallBlind),
+        "blast_radius(empty.vb) must emit structured CallBlind caveat, got {:?}",
+        empty_layered.blast_radius.layers.honesty
+    );
+
+    // File-level and symbol-level call-blind targets (which may have an
+    // enclosing-file Contains edge) must always disclose call-blindness in
+    // honesty and walk_incomplete, and refuse if empty.
+    for target in [
+        "payroll.cob",
+        "billing.vb",
+        "util.cfc",
+        "payroll.cob::CALC-TAX",
+        "billing.vb::ComputeTotal",
+        "util.cfc::region",
+    ] {
+        let layered = engine
+            .impact_layered_many(&[target.to_string()], 2_000, 0.0, 3)
+            .expect("impact_layered_many");
+        let radius = &layered.blast_radius;
+        if radius.total_impacted == 0 {
+            assert!(
+                matches!(
+                    &radius.layers.resolution,
+                    ResolutionAvailability::Unavailable { reason } if reason.contains(CALL_BLIND_MARKER)
+                ),
+                "empty blast_radius({target}) must return Unavailable naming call-blindness, got {:?}",
+                radius.layers.resolution
+            );
+        }
+        assert!(
+            names_the_blindness(
+                &radius.layers.resolution,
+                radius.layers.walk_incomplete.as_deref()
+            ),
+            "blast_radius({target}) must disclose call-blindness, got {:?} / {:?}",
+            radius.layers.resolution,
+            radius.layers.walk_incomplete
+        );
+        assert!(
+            radius
+                .layers
+                .honesty
+                .caveats
+                .iter()
+                .any(|c| c.category() == devmap_query::HonestyCategory::CallBlind),
+            "blast_radius({target}) must emit structured CallBlind caveat, got {:?}",
+            radius.layers.honesty
+        );
+    }
+
+    // Control: Python target stays Available with no call-blind caveat.
+    let py_layered = engine
+        .impact_layered_many(&["lib.py::helper".to_string()], 2_000, 0.0, 3)
+        .expect("impact_layered_many python");
+    let py_radius = &py_layered.blast_radius;
+    assert!(
+        matches!(py_radius.layers.resolution, ResolutionAvailability::Available),
+        "Python control must stay Available, got {:?}",
+        py_radius.layers.resolution
+    );
+    assert!(
+        !names_the_blindness(
+            &py_radius.layers.resolution,
+            py_radius.layers.walk_incomplete.as_deref()
+        ),
+        "call-blind caveat leaked onto Python blast_radius: {:?}",
+        py_radius.layers.walk_incomplete
+    );
+}

@@ -59,7 +59,7 @@ use self::traversal::{
     reached_by, refuse_ambiguous_endpoint, sort_traversed_edges_by_hop_depth,
     stratify_edges_by_depth, symbol_not_indexed_reason, BlastBand, BlastWalk, NamesakeRead,
     AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS, EXPLORE_DEFINITION_OVERHEAD_TOKENS,
-    MAX_NEAR_MATCH_CANDIDATES, NO_TARGET_MATCHED_REASON, TRAVERSAL_MAX_NODES,
+    MAX_NEAR_MATCH_CANDIDATES, TRAVERSAL_MAX_NODES,
 };
 pub use self::traversal::{traversal_starts, traversed_resolution_edges};
 /// Tokens one edge costs in an answer's budget; public for callers that cut
@@ -1345,12 +1345,9 @@ impl<'a> StoreQueryEngine<'a> {
             ));
         };
         let walk = self.blast_walk(&index, targets, max_depth, min_confidence)?;
-        let resolution = if walk.unresolved_seeds {
-            ResolutionAvailability::Unavailable {
-                reason: NO_TARGET_MATCHED_REASON.to_string(),
-            }
-        } else {
-            ResolutionAvailability::Available
+        let resolution = match walk.unavailable_reason() {
+            Some(reason) => ResolutionAvailability::Unavailable { reason },
+            None => ResolutionAvailability::Available,
         };
         let mut honesty = walk.honesty_summary();
         let mut notes_sink = budget_take(Vec::<ResolvedEdge>::new(), 0, |_| EDGE_TOKENS);
@@ -3668,9 +3665,18 @@ path, or `file::symbol` for both `from` and `to`"
         // Nearest first, then alphabetically — ranked before the budgeter cuts.
         tests.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.path.cmp(&b.path)));
         let mut response = budget_take(tests, list_budget, affected_test_tokens);
-        if walk.unresolved_seeds {
+        if let Some(reason) = walk.unavailable_reason() {
+            if walk.unresolved_seeds || response.items.is_empty() {
+                response.resolution = ResolutionAvailability::Unavailable { reason };
+            }
+        } else if walk.every_start_is_blind && response.items.is_empty() {
+            let detail = walk
+                .call_blind_caveat
+                .as_ref()
+                .map(|caveat| caveat.message())
+                .unwrap_or("target is in a language with no call extractor");
             response.resolution = ResolutionAvailability::Unavailable {
-                reason: NO_TARGET_MATCHED_REASON.to_string(),
+                reason: format!("{} has no measured affected tests: {detail}", targets.join(", ")),
             };
         }
         // A test list derived from a walk that stopped early is a lower bound,
@@ -3727,14 +3733,14 @@ path, or `file::symbol` for both `from` and `to`"
         let depth_cap = max_depth.min(MAX_TRAVERSAL_DEPTH);
         let mut seed_set: BTreeSet<(String, String)> = BTreeSet::new();
         let mut unmatched: Vec<String> = Vec::new();
+        let repo_root = self.latest_repo_root()?;
+        let normalized: Vec<String> = targets
+            .iter()
+            .map(|t| crate::path_norm::normalize_query_target(t, repo_root.as_deref()))
+            .collect();
         let resolved_starts = match precomputed_starts {
             Some(starts) => starts,
             None => {
-                let repo_root = self.latest_repo_root()?;
-                let normalized: Vec<String> = targets
-                    .iter()
-                    .map(|t| crate::path_norm::normalize_query_target(t, repo_root.as_deref()))
-                    .collect();
                 let target_refs: Vec<&str> = normalized.iter().map(|t| t.trim()).collect();
                 indexed_traversal_starts_batch(
                     index,
@@ -3745,13 +3751,24 @@ path, or `file::symbol` for both `from` and `to`"
                 )?
             }
         };
-        for (target, matched) in targets.iter().zip(resolved_starts) {
+        let mut unmatched_files: Vec<&str> = Vec::new();
+        for ((target, norm), matched) in targets.iter().zip(&normalized).zip(resolved_starts) {
             if matched.is_empty() {
                 unmatched.push(target.clone());
+                if let Some(file) = query_file(norm.trim()) {
+                    unmatched_files.push(file);
+                }
                 continue;
             }
             seed_set.extend(matched);
         }
+        let call_blind = self.call_blind_starts_with_summary(
+            seed_set
+                .iter()
+                .map(|(_, file)| file.as_str())
+                .chain(unmatched_files.into_iter()),
+            summary,
+        )?;
         let starts_dropped = seed_set.len().saturating_sub(TRAVERSAL_MAX_NODES);
         let seeds: Vec<(String, String)> = seed_set.into_iter().take(TRAVERSAL_MAX_NODES).collect();
         let mut walk = BlastWalk {
@@ -3768,9 +3785,18 @@ path, or `file::symbol` for both `from` and `to`"
             // The corpus half; the reached radius adds its own below.
             coverage_gap: analysis_status_gap(index.analysis()),
             attribution_gap: None,
+            call_blind_caveat: call_blind.honesty_caveat(),
+            call_blind_refusal: None,
+            every_start_is_blind: call_blind.every_start_is_blind(),
         };
         if walk.seeds.is_empty() {
             walk.unresolved_seeds = true;
+            if let Some(blind) = call_blind.reason() {
+                walk.call_blind_refusal = Some(format!(
+                    "{} has no indexed call edges: {blind}",
+                    targets.join(", ")
+                ));
+            }
             return Ok(walk);
         }
 
@@ -3903,6 +3929,14 @@ path, or `file::symbol` for both `from` and `to`"
         )?;
         walk.coverage_gap = corpus;
         walk.attribution_gap = radius;
+        if call_blind.every_start_is_blind() && walk.bands.is_empty() {
+            if let Some(blind) = call_blind.reason() {
+                walk.call_blind_refusal = Some(format!(
+                    "{} has no indexed call edges: {blind}",
+                    targets.join(", ")
+                ));
+            }
+        }
         Ok(walk)
     }
 
