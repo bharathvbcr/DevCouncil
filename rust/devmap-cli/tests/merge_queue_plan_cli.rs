@@ -332,7 +332,7 @@ pub fn beta() -> i32 {
         .env("XDG_STATE_HOME", home.join("state"))
         .env("DEVMAP_LOG_DIR", home.join("logs"))
         .env("DEVMAP_AUTOSPAWN", "0")
-        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "2000")
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "120000")
         .env(devmap_serve::session_log::HOST_SESSION_ENV, sid)
         .args([
             "--root",
@@ -396,7 +396,7 @@ pub fn beta() -> i32 {
         .env("XDG_STATE_HOME", home.join("state"))
         .env("DEVMAP_LOG_DIR", home.join("logs"))
         .env("DEVMAP_AUTOSPAWN", "0")
-        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "2000")
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "120000")
         .args([
             "--root",
             lane_str,

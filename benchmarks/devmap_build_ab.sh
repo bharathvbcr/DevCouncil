@@ -39,7 +39,7 @@ REPS=$3
 shift 3
 mkdir -p "$OUT"
 TSV="$OUT/runs.tsv"
-printf 'arm\trep\tkind\ttotal\textract\tresolve\tanalyze\tpersist\twrite\tprune_gen\tprune_ext\tvacuum\tartifacts\tart_status\tart_freshness\tart_load\tart_render\tart_write\tart_stamp\tsymbols\tedges\tunresolved\tdb_bytes\tdaemon_peak_rss_mib\n' > "$TSV"
+printf 'arm\trep\tkind\ttotal\textract\tresolver_index\tresolve\tanalyze\tpersist\twrite\tprune_gen\tprune_ext\tvacuum\tartifacts\tart_status\tart_freshness\tart_load\tart_render\tart_write\tart_stamp\tsymbols\tedges\tunresolved\tdb_bytes\tpeak_rss_mib\tsidecar_bytes\tdaemon_peak_rss_mib\n' > "$TSV"
 MANIFEST_FLAG=""
 if [ "${AB_MANIFEST:-0}" = 1 ]; then MANIFEST_FLAG="--manifest"; fi
 
@@ -70,10 +70,10 @@ sample_peak_rss_mib() {
 }
 
 row() {
-  # $1 arm $2 rep $3 kind $4 json $5 db $6 daemon_peak_rss_mib
-  python3 -I - "$1" "$2" "$3" "$4" "$5" "${6:-}" >> "$TSV" <<'PY'
-import json, os, sys
-arm, rep, kind, path, db, rss_mib = sys.argv[1:]
+  # $1 arm $2 rep $3 kind $4 json $5 db $6 rss_file $7 daemon_peak_rss_mib
+  python3 -I - "$1" "$2" "$3" "$4" "$5" "$6" "${7:-}" "$CORPUS" >> "$TSV" <<'PY'
+import glob, json, os, sys
+arm, rep, kind, path, db, rss_file, daemon_rss_mib, corpus = sys.argv[1:]
 d = json.load(open(path))
 t = d["timings"]
 def find(stages, prefix):
@@ -88,25 +88,51 @@ def sec(prefix):
     s = find(t["stages"], prefix)
     return "%.4f" % s["seconds"] if s else ""
 size = sum(os.path.getsize(db + x) for x in ("", "-wal") if os.path.exists(db + x))
-print("\t".join([arm, rep, kind, "%.4f" % t["total_seconds"], sec("extract:files"), sec("resolving"),
-                 sec("analyzing"), sec("persisting"), sec("persist:write"), sec("persist:prune_generations"),
-                 sec("persist:prune_extractions"), sec("persist:vacuum"),
+rss = open(rss_file).read().strip() if os.path.exists(rss_file) else ""
+sidecar_names = ("resolver-index.bin.zst", "resolution-meta.bin.zst", "resolution-state.bin.zst", "analysis-extractions.bin.zst")
+sidecar_bytes = 0
+state_dirs = [os.environ["DEVMAP_STATE_DIR"]] if os.environ.get("DEVMAP_STATE_DIR") else [
+    os.path.join(corpus, ".devcouncil"),
+    os.path.join(corpus, ".devmap"),
+]
+for state_dir in state_dirs:
+    for pattern in ("resolution-delta-*", "resolution-reuse-*"):
+        for dpath in glob.glob(os.path.join(state_dir, pattern)):
+            if not os.path.isdir(dpath):
+                continue
+            for fname in sidecar_names:
+                fpath = os.path.join(dpath, fname)
+                if os.path.isfile(fpath):
+                    sidecar_bytes += os.path.getsize(fpath)
+print("\t".join([arm, rep, kind, "%.4f" % t["total_seconds"], sec("extract:files"), sec("resolver:index"),
+                 sec("resolving"), sec("analyzing"), sec("persisting"), sec("persist:write"),
+                 sec("persist:prune_generations"), sec("persist:prune_extractions"), sec("persist:vacuum"),
                  sec("writing consumer artifacts"), sec("artifacts:status"), sec("artifacts:freshness"),
                  sec("artifacts:load"), sec("artifacts:render"), sec("artifacts:write"),
                  sec("artifacts:stamp_write"), str(d["symbols"]), str(d["edges"]),
-                 str(d["unresolved_calls"]), str(size), rss_mib]))
+                 str(d["unresolved_calls"]), str(size), rss, str(sidecar_bytes), daemon_rss_mib]))
 PY
 }
 
 build() {
   # $1 binary $2 db $3 json $4 ipc_sock (empty for cold CLI) $5.. extra flags
-  local bin=$1 db=$2 json=$3 sock=$4
+  local bin=$1 db=$2 json=$3 sock=$4 rss="${3%.json}.rss"
   shift 4
-  if [ -n "$sock" ]; then
-    DEVMAP_IPC_PATH="$sock" "$bin" build "$CORPUS" --db "$db" --json --progress never ${MANIFEST_FLAG:+"$MANIFEST_FLAG"} "$@" > "$json" 2> "${json%.json}.err"
-  else
-    "$bin" build "$CORPUS" --db "$db" --json --progress never ${MANIFEST_FLAG:+"$MANIFEST_FLAG"} "$@" > "$json" 2> "${json%.json}.err"
-  fi
+  python3 -I - "$json" "${json%.json}.err" "$rss" "$sock" "$bin" build "$CORPUS" --db "$db" --json --progress never ${MANIFEST_FLAG:+"$MANIFEST_FLAG"} "$@" <<'PY'
+import os, resource, subprocess, sys
+out_path, err_path, rss_path, sock = sys.argv[1:5]
+cmd = sys.argv[5:]
+env = os.environ.copy()
+if sock:
+    env["DEVMAP_IPC_PATH"] = sock
+with open(out_path, "wb") as fout, open(err_path, "wb") as ferr:
+    proc = subprocess.run(cmd, stdout=fout, stderr=ferr, env=env)
+ru = resource.getrusage(resource.RUSAGE_CHILDREN)
+divisor = 1024.0 * 1024.0 if sys.platform == "darwin" else 1024.0
+with open(rss_path, "w") as frss:
+    frss.write("%.2f\n" % (ru.ru_maxrss / divisor))
+sys.exit(proc.returncode)
+PY
 }
 
 FAILURES=()
@@ -115,9 +141,10 @@ step() {
   # One build, then its runs.tsv row. A build that exits non-zero, or whose
   # result `row` cannot read, contributes no row and is recorded for the report
   # at the end: a missing row must never look like a build that was not run.
-  local arm=$1 rep=$2 kind=$3 bin=$4 db=$5 sock=$6 dpid=$7 json rc rss
+  local arm=$1 rep=$2 kind=$3 bin=$4 db=$5 sock=$6 dpid=$7 json rss_file daemon_rss rc
   shift 7
   json="$OUT/$arm-$rep-$kind.json"
+  rss_file="${json%.json}.rss"
   build "$bin" "$db" "$json" "$sock" "$@"
   rc=$?
   if ((rc != 0)); then
@@ -125,11 +152,11 @@ step() {
     echo "FAILED: ${FAILURES[${#FAILURES[@]} - 1]}" >&2
     return 0
   fi
-  rss=""
+  daemon_rss=""
   if [ -n "$dpid" ]; then
-    rss=$(sample_peak_rss_mib "$dpid")
+    daemon_rss=$(sample_peak_rss_mib "$dpid")
   fi
-  if ! row "$arm" "$rep" "$kind" "$json" "$db" "$rss"; then
+  if ! row "$arm" "$rep" "$kind" "$json" "$db" "$rss_file" "$daemon_rss"; then
     FAILURES+=("arm $arm rep $rep kind $kind: build exit 0 but its result $json could not be read, stderr in ${json%.json}.err")
     echo "FAILED: ${FAILURES[${#FAILURES[@]} - 1]}" >&2
   fi
@@ -155,6 +182,7 @@ for ((rep = 1; rep <= REPS; rep++)); do
     sock=""
     dpid=""
     rm -f "$db" "$db"-wal "$db"-shm "$db".writer.lock
+    rm -rf "$CORPUS/.devmap/resolution-delta-"* "$CORPUS/.devcouncil/resolution-delta-"*
     if ((warm_mode == 1)); then
       sock="$OUT/$arm-$rep.sock"
       dlog="$OUT/$arm-$rep-daemon.err"
@@ -190,6 +218,7 @@ for ((rep = 1; rep <= REPS; rep++)); do
     fi
     (cd "$CORPUS" && git checkout -q -- "$EDIT1" "$EDIT2")
     rm -f "$db" "$db"-wal "$db"-shm "$db".writer.lock
+    rm -rf "$CORPUS/.devmap/resolution-delta-"* "$CORPUS/.devcouncil/resolution-delta-"*
   done
 done
 
@@ -205,7 +234,7 @@ for spec in arm_specs:
     arm_meta[label] = (mode, bin_path)
 
 rows = list(csv.DictReader(open(tsv_path), delimiter="\t"))
-cols = ["total", "extract", "resolve", "analyze", "persist", "write", "prune_gen", "vacuum", "artifacts", "art_status", "art_freshness", "art_load", "art_render", "art_write", "art_stamp", "db_bytes", "daemon_peak_rss_mib"]
+cols = ["total", "extract", "resolver_index", "resolve", "analyze", "persist", "write", "prune_gen", "vacuum", "artifacts", "art_status", "art_freshness", "art_load", "art_render", "art_write", "art_stamp", "db_bytes", "peak_rss_mib", "sidecar_bytes", "daemon_peak_rss_mib"]
 groups = {}
 for r in rows:
     groups.setdefault((r["kind"], r["arm"]), []).append(r)
@@ -218,9 +247,9 @@ for (kind, arm), rs in sorted(groups.items()):
         v = [float(r[c]) for r in rs if r.get(c)]
         if not v:
             cells.append("-")
-        elif c == "db_bytes":
+        elif c in ("db_bytes", "sidecar_bytes"):
             cells.append("%.1f/%.1f/%.1f MB" % (min(v) / 1e6, statistics.median(v) / 1e6, max(v) / 1e6))
-        elif c == "daemon_peak_rss_mib":
+        elif c in ("peak_rss_mib", "daemon_peak_rss_mib"):
             cells.append("%.1f/%.1f/%.1f MiB" % (min(v), statistics.median(v), max(v)))
         else:
             med = statistics.median(v)

@@ -2936,3 +2936,506 @@ fn default_daemon_rejects_ipc_build_and_cli_falls_back_locally() {
     let _ = daemon.wait();
     let _ = std::fs::remove_dir_all(&base);
 }
+
+fn unresolved_rows(root: &std::path::Path) -> Vec<String> {
+    let store = devmap_store::Store::open(db_path(root)).unwrap();
+    let mut rows: Vec<String> = store
+        .latest_unresolved(10_000)
+        .unwrap()
+        .into_iter()
+        .map(|(file, sym, target)| format!("{file}::{sym} -> {target}"))
+        .collect();
+    rows.sort();
+    rows
+}
+
+fn node_rows(root: &std::path::Path) -> Vec<String> {
+    let store = devmap_store::Store::open(db_path(root)).unwrap();
+    let mut rows: Vec<String> = store
+        .latest_extractions()
+        .unwrap()
+        .into_iter()
+        .flat_map(|ext| {
+            let path = ext.file_path;
+            ext.symbols.into_iter().map(move |sym| {
+                format!(
+                    "{}::{} [{:?}] {}-{}",
+                    path, sym.name, sym.kind, sym.span.start_byte, sym.span.end_byte
+                )
+            })
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+fn run_query_json(root: &std::path::Path, args: &[&str]) -> serde_json::Value {
+    let mut cmd = Command::new(devmap());
+    cmd.arg("--json").args(args).current_dir(root);
+    let out = cmd.output().expect("devmap query");
+    assert!(
+        out.status.success(),
+        "devmap {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut val: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("devmap query emitted valid JSON");
+    // Strip path/generation envelope fields that differ between two scratch roots.
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("repository");
+        obj.remove("source_freshness");
+        obj.remove("repo_root");
+        obj.remove("db_path");
+        obj.remove("generation");
+        obj.remove("generation_id");
+        if let Some(un) = obj
+            .get_mut("unresolved_namesakes")
+            .and_then(|v| v.as_object_mut())
+        {
+            un.remove("generation_id");
+        }
+    }
+    val
+}
+
+fn assert_full_build_and_query_parity_with_cold(inc_root: &std::path::Path, label: &str) {
+    let cold_root = scratch(&format!("{label}-cold"));
+    let _ = std::fs::remove_dir_all(&cold_root);
+    copy_tree(inc_root, &cold_root);
+    let cold_out = build_json(&cold_root);
+    assert_eq!(
+        cold_out["delta_index_used"].as_bool(),
+        Some(false),
+        "{label}: cold build must not use delta sidecars"
+    );
+
+    assert_eq!(
+        node_rows(inc_root),
+        node_rows(&cold_root),
+        "{label}: nodes mismatch between delta-incremental and cold build"
+    );
+    assert_eq!(
+        graph(inc_root),
+        graph(&cold_root),
+        "{label}: resolved edges mismatch between delta-incremental and cold build"
+    );
+    assert_eq!(
+        unresolved_rows(inc_root),
+        unresolved_rows(&cold_root),
+        "{label}: unresolved references mismatch between delta-incremental and cold build"
+    );
+    assert_eq!(
+        analysis(inc_root),
+        analysis(&cold_root),
+        "{label}: analysis summary mismatch between delta-incremental and cold build"
+    );
+    assert_eq!(
+        dead(inc_root),
+        dead(&cold_root),
+        "{label}: dead symbols mismatch between delta-incremental and cold build"
+    );
+
+    // Compare real CLI query surfaces end-to-end.
+    for query_args in [
+        &["search", "compute"][..],
+        &["deps", "src/consumer.ts"][..],
+        &["impact", "compute"][..],
+        &["dead"][..],
+    ] {
+        assert_eq!(
+            run_query_json(inc_root, query_args),
+            run_query_json(&cold_root, query_args),
+            "{label}: CLI query {:?} diverged between delta-incremental and cold build",
+            query_args
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&cold_root);
+}
+
+/// End-to-end build-level parity test proving that incremental `devmap build`
+/// runs which actually read the persisted delta sidecars (`delta_index_used: true`)
+/// across TypeScript, Rust, Go, and Python edits (both body-local and
+/// symbol/call-mutating edits, chained across `inc1` -> `inc2`) produce the
+/// exact same store tables and CLI query answers as a fresh cold rebuild.
+#[test]
+fn persisted_delta_sidecars_multi_language_incremental_build_matches_cold_rebuild() {
+    let root = scratch("delta-sidecar-parity");
+    let src = root.join("src");
+    let pkg = root.join("pkg");
+    let cmd = root.join("cmd");
+    let py = root.join("py");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::create_dir_all(&cmd).unwrap();
+    std::fs::create_dir_all(&py).unwrap();
+
+    // TypeScript files
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 1; }\n\
+         export function auxiliary(x: number): number { return x * 2; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("consumer.ts"),
+        "import { compute, auxiliary } from './math';\n\
+         export function runTs(n: number): number { return compute(n); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("filler.ts"),
+        "export function fillerTs(): number { return 42; }\n",
+    )
+    .unwrap();
+
+    // Rust files
+    std::fs::write(src.join("lib.rs"), "pub mod helper;\npub mod caller;\n").unwrap();
+    std::fs::write(
+        src.join("helper.rs"),
+        "pub fn rs_compute(v: i32) -> i32 { v + 1 }\n\
+         pub fn rs_extra(v: i32) -> i32 { v * 3 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("caller.rs"),
+        "use crate::helper::{rs_compute, rs_extra};\n\
+         pub fn run_rs(v: i32) -> i32 { rs_compute(v) }\n",
+    )
+    .unwrap();
+
+    // Go files
+    std::fs::write(
+        root.join("go.mod"),
+        "module example.com/parity\n\ngo 1.22\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("calc.go"),
+        "package pkg\n\nfunc Compute(x int) int { return x + 1 }\nfunc Extra(x int) int { return x * 2 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cmd.join("main.go"),
+        "package main\n\nimport \"example.com/parity/pkg\"\n\nfunc main() { _ = pkg.Compute(5) }\n",
+    )
+    .unwrap();
+
+    // Python files
+    std::fs::write(
+        py.join("calc.py"),
+        "def py_compute(x):\n    return x + 1\n\ndef py_extra(x):\n    return x * 2\n",
+    )
+    .unwrap();
+    std::fs::write(
+        py.join("app.py"),
+        "from calc import py_compute, py_extra\n\ndef run_py(x):\n    return py_compute(x)\n",
+    )
+    .unwrap();
+
+    // 1. Cold build writes all 4 persisted delta sidecars + stamp under the
+    //    schema-and-epoch-keyed directory.
+    let cold_build = build_json(&root);
+    assert_eq!(
+        cold_build["delta_index_used"].as_bool(),
+        Some(false),
+        "initial cold build cannot use delta sidecars: {cold_build}"
+    );
+    let delta_dir = devmap_store::reuse_cache::delta_reuse_dir(&root);
+    let dir_name = delta_dir.file_name().unwrap().to_str().unwrap();
+    assert!(
+        dir_name.contains(devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH)
+            && dir_name.contains(devmap_extract::cache::EXTRACTION_SCHEMA_VERSION),
+        "delta sidecar dir name must embed both RESOLUTION_REUSE_EPOCH and EXTRACTION_SCHEMA_VERSION: {dir_name}"
+    );
+    for sidecar in [
+        devmap_store::reuse_cache::RESOLVER_INDEX_SIDECAR,
+        devmap_store::reuse_cache::RESOLUTION_META_SIDECAR,
+        devmap_store::reuse_cache::RESOLUTION_STATE_SIDECAR,
+        devmap_store::reuse_cache::ANALYSIS_EXTRACTIONS_SIDECAR,
+        devmap_store::reuse_cache::SIDECAR_STAMP_FILE,
+    ] {
+        assert!(
+            delta_dir.join(sidecar).is_file(),
+            "cold build must persist {sidecar} in {}",
+            delta_dir.display()
+        );
+    }
+
+    // 2. inc1: multi-language edits changing cross-file call edges and dead
+    //    symbols across TS, Rust, Go, and Python while preserving global surfaces.
+    std::fs::write(
+        src.join("consumer.ts"),
+        "import { compute, auxiliary } from './math';\n\
+         export function runTs(n: number): number {\n\
+           const a = compute(n);\n\
+           return auxiliary(a);\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("caller.rs"),
+        "use crate::helper::{rs_compute, rs_extra};\n\
+         pub fn run_rs(v: i32) -> i32 {\n\
+             let a = rs_compute(v);\n\
+             rs_extra(a)\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cmd.join("main.go"),
+        "package main\n\nimport \"example.com/parity/pkg\"\n\nfunc main() { _ = pkg.Extra(123) }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        py.join("app.py"),
+        "from calc import py_compute, py_extra\n\n\
+         def run_py(x):\n    y = py_compute(x)\n    return py_extra(y)\n",
+    )
+    .unwrap();
+
+    let inc1 = build_json(&root);
+    assert_eq!(
+        inc1["delta_index_used"].as_bool(),
+        Some(true),
+        "inc1 must activate the persisted delta sidecar fast path: {inc1}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "delta-sidecar-inc1");
+
+    // 3. inc2: chained edit on top of inc1-updated sidecars (adding a new
+    //    non-exported TS helper, adding a new Python symbol + cross-function
+    //    call, and editing a Rust body) must still activate delta sidecars and
+    //    match a cold rebuild identically.
+    std::fs::write(
+        src.join("filler.ts"),
+        "function fillerTsHelper(): number { return 40 + 2; }\n\
+         export function fillerTs(): number {\n  return fillerTsHelper();\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        py.join("calc.py"),
+        "def py_compute(x):\n    return x + 10\n\n\
+         def py_extra(x):\n    return x * 2\n\n\
+         def py_bonus(x):\n    return py_compute(x)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("helper.rs"),
+        "pub fn rs_compute(v: i32) -> i32 {\n    let doubled = v + 1;\n    doubled\n}\n\
+         pub fn rs_extra(v: i32) -> i32 { v * 3 }\n",
+    )
+    .unwrap();
+
+    let inc2 = build_json(&root);
+    assert_eq!(
+        inc2["delta_index_used"].as_bool(),
+        Some(true),
+        "inc2 must activate the persisted delta sidecar fast path: {inc2}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "delta-sidecar-inc2");
+
+    // 4. inc3: adding a new JS/TS export mutates the global export surface,
+    //    cleanly falling back to full indexing while preserving exact cold parity.
+    std::fs::write(
+        src.join("filler.ts"),
+        "function fillerTsHelper(): number { return 40 + 2; }\n\
+         export function fillerTs(): number {\n  return fillerTsHelper();\n}\n\
+         export function fillerTsExported(): number { return fillerTs(); }\n",
+    )
+    .unwrap();
+    let inc3 = build_json(&root);
+    assert_eq!(
+        inc3["delta_index_used"].as_bool(),
+        Some(false),
+        "inc3 export surface change must cleanly fall back to full index: {inc3}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "delta-sidecar-inc3");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Persisted delta sidecars must be invalidated whenever the extraction schema
+/// version, stored generation payload identity, or binary identity changes, and
+/// older `resolution-delta-*` directories must be pruned automatically.
+#[test]
+fn delta_sidecars_are_invalidated_on_extraction_schema_and_binary_stamp_mismatch() {
+    let root = scratch("delta-sidecar-invalidation");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 1; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("consumer.ts"),
+        "import { compute } from './math';\nexport function run(x: number): number { return compute(x); }\n",
+    )
+    .unwrap();
+
+    build_json(&root);
+    let delta_dir = devmap_store::reuse_cache::delta_reuse_dir(&root);
+    let stamp_path = delta_dir.join(devmap_store::reuse_cache::SIDECAR_STAMP_FILE);
+    assert!(
+        stamp_path.is_file(),
+        "cold build must write sidecar-stamp.json"
+    );
+
+    // 1. Stale directory from an older EXTRACTION_SCHEMA_VERSION is removed on build.
+    let stale_dir = devmap_extract::paths::state_dir(&root).join(format!(
+        "resolution-delta-{}-ext0-zst1",
+        devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH
+    ));
+    std::fs::create_dir_all(&stale_dir).unwrap();
+    std::fs::write(stale_dir.join("stale.bin.zst"), b"stale").unwrap();
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 2; }\n",
+    )
+    .unwrap();
+    let after_stale = build_json(&root);
+    assert_eq!(
+        after_stale["delta_index_used"].as_bool(),
+        Some(true),
+        "current schema sidecar dir remains valid while stale dir is pruned: {after_stale}"
+    );
+    assert!(
+        !stale_dir.exists(),
+        "stale resolution-delta-*-ext0-zst1 directory must be pruned"
+    );
+
+    // 2. Tampering extraction_schema_version in sidecar-stamp.json invalidates delta path.
+    let mut stamp: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&stamp_path).unwrap()).unwrap();
+    stamp["extraction_schema_version"] = serde_json::json!("0");
+    std::fs::write(&stamp_path, serde_json::to_vec(&stamp).unwrap()).unwrap();
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 3; }\n",
+    )
+    .unwrap();
+    let schema_mismatch = build_json(&root);
+    assert_eq!(
+        schema_mismatch["delta_index_used"].as_bool(),
+        Some(false),
+        "extraction_schema_version mismatch in sidecar-stamp.json must invalidate delta path: {schema_mismatch}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "delta-invalidated-schema");
+
+    // 3. Tampering binary_identity in sidecar-stamp.json invalidates delta path,
+    //    and the rebuild re-stamps it so the following edit re-activates delta.
+    let mut stamp: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&stamp_path).unwrap()).unwrap();
+    stamp["binary_identity"] = serde_json::json!("0:0:0:0");
+    std::fs::write(&stamp_path, serde_json::to_vec(&stamp).unwrap()).unwrap();
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 4; }\n",
+    )
+    .unwrap();
+    let binary_mismatch = build_json(&root);
+    assert_eq!(
+        binary_mismatch["delta_index_used"].as_bool(),
+        Some(false),
+        "binary_identity mismatch in sidecar-stamp.json must invalidate delta path: {binary_mismatch}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "delta-invalidated-binary");
+
+    // Subsequent edit with the freshly rewritten stamp activates delta again.
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 5; }\n",
+    )
+    .unwrap();
+    let recovered = build_json(&root);
+    assert_eq!(
+        recovered["delta_index_used"].as_bool(),
+        Some(true),
+        "after full fallback rewrites sidecars, subsequent edit must reactivate delta: {recovered}"
+    );
+
+    // 4. Aging stored generation payloads to an older EXTRACTION_SCHEMA_VERSION
+    //    must invalidate delta sidecars and rebuild cleanly.
+    age_stored_payloads(&root, Some("0.0.0:extract-v1"));
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 6; }\n",
+    )
+    .unwrap();
+    let aged_store = build_json(&root);
+    assert_eq!(
+        aged_store["delta_index_used"].as_bool(),
+        Some(false),
+        "aged extraction schema in store must invalidate delta path: {aged_store}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "delta-invalidated-aged-store");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Corrupt or header-mismatched sidecars (`resolver-index.bin.zst` and
+/// `analysis-extractions.bin.zst`) must cause a clean fallback to full build
+/// with exact cold-build parity.
+#[test]
+fn corrupt_or_header_mismatched_delta_sidecar_falls_back_cleanly_and_matches_cold() {
+    let root = scratch("delta-sidecar-corrupt");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 1; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("consumer.ts"),
+        "import { compute } from './math';\nexport function run(x: number): number { return compute(x); }\n",
+    )
+    .unwrap();
+
+    build_json(&root);
+    let delta_dir = devmap_store::reuse_cache::delta_reuse_dir(&root);
+
+    // Corrupt resolver-index.bin.zst with a mismatched header.
+    let bad_frame = zstd::stream::encode_all(&b"DMRSLV01\x01\x00\x00\x00\x01\x000"[..], 1).unwrap();
+    std::fs::write(
+        delta_dir.join(devmap_store::reuse_cache::RESOLVER_INDEX_SIDECAR),
+        &bad_frame,
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 2; }\n",
+    )
+    .unwrap();
+    let fallback1 = build_json(&root);
+    assert_eq!(
+        fallback1["delta_index_used"].as_bool(),
+        Some(false),
+        "header-mismatched resolver-index sidecar must fall back cleanly: {fallback1}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "delta-corrupt-resolver");
+
+    // Corrupt analysis-extractions.bin.zst with a mismatched header.
+    let bad_analysis =
+        zstd::stream::encode_all(&b"DMEXAN01\x01\x00\x00\x00\x01\x000"[..], 1).unwrap();
+    std::fs::write(
+        delta_dir.join(devmap_store::reuse_cache::ANALYSIS_EXTRACTIONS_SIDECAR),
+        &bad_analysis,
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 3; }\n",
+    )
+    .unwrap();
+    let fallback2 = build_json(&root);
+    assert_eq!(
+        fallback2["delta_index_used"].as_bool(),
+        Some(false),
+        "header-mismatched analysis-extractions sidecar must fall back cleanly: {fallback2}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "delta-corrupt-analysis");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

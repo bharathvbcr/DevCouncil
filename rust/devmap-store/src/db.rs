@@ -54,7 +54,66 @@ impl std::error::Error for StoreRefusal {}
 /// the first sets it up and the rest find it ready. Other processes still
 /// coordinate through SQLite's own locks, and everything after the open runs
 /// concurrently.
-static CONNECTION_SETUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+///
+/// There is one such lock per database file ([`connection_setup_for`]), not
+/// one per process: the livelock is between connections setting up the same
+/// file, and a setup can wait out [`Store::BUSY_TIMEOUT`] for another
+/// process's lock on its file. Under a single process-wide lock that wait held
+/// up every open of every other store in the process too, so a hook read
+/// bounded to 400 ms on one lane took five seconds because an unrelated
+/// store was busy. This map only hands the per-file locks out; it is held for
+/// the lookup, never across a setup.
+static CONNECTION_SETUP: std::sync::Mutex<
+    Option<std::collections::HashMap<std::path::PathBuf, std::sync::Arc<std::sync::Mutex<()>>>>,
+> = std::sync::Mutex::new(None);
+
+/// The setup lock for the database file at `path` (see [`CONNECTION_SETUP`]).
+/// Every spelling of one file maps to one lock.
+pub(crate) fn connection_setup_for(path: &std::path::Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    let key = connection_setup_key(path);
+    let mut locks = CONNECTION_SETUP
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let locks = locks.get_or_insert_with(std::collections::HashMap::new);
+    // Drop the locks no connection holds or waits for, so the map stays the
+    // size of the opens in flight rather than of every store ever opened.
+    locks.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+    std::sync::Arc::clone(locks.entry(key).or_default())
+}
+
+/// The file's canonical path; for a file not yet created (a store being
+/// created), its canonical directory and its name.
+fn connection_setup_key(path: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => {
+            let parent = if parent.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                parent
+            };
+            parent
+                .canonicalize()
+                .map(|dir| dir.join(name))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Whether some connection is inside its setup of the file at `path` now.
+#[cfg(test)]
+fn connection_setup_is_held_for(path: &std::path::Path) -> bool {
+    let key = connection_setup_key(path);
+    let lock = CONNECTION_SETUP
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .as_ref()
+        .and_then(|locks| locks.get(&key).cloned());
+    lock.is_some_and(|lock| matches!(lock.try_lock(), Err(std::sync::TryLockError::WouldBlock)))
+}
 
 /// The writer locks this process holds, by lock-file path, and the thread that
 /// took each. An `flock` taken on a second descriptor conflicts with the
@@ -180,6 +239,104 @@ pub fn count_sql_statements<T>(f: impl FnOnce() -> T) -> (T, usize) {
     let output = f();
     let executed = SQL_STMT_COUNT.with(|count| count.get());
     (output, executed)
+}
+
+/// Counts of heavy store reads performed on the current thread inside
+/// [`count_query_reads`].
+#[cfg(any(test, feature = "test-hooks"))]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct QueryReadCounts {
+    pub extraction_json_decodes: usize,
+    pub scoped_attribution_rows_scanned: usize,
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+thread_local! {
+    static QUERY_READ_COUNTING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    static EXTRACTION_JSON_DECODES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    static SCOPED_ATTR_ROWS_SCANNED: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub(super) fn record_extraction_json_decodes(n: usize) {
+    QUERY_READ_COUNTING.with(|active| {
+        if active.get() {
+            EXTRACTION_JSON_DECODES.with(|count| count.set(count.get().saturating_add(n)));
+        }
+    });
+}
+
+#[cfg(not(any(test, feature = "test-hooks")))]
+#[inline(always)]
+pub(super) fn record_extraction_json_decodes(_n: usize) {}
+
+#[cfg(any(test, feature = "test-hooks"))]
+pub(super) fn record_scoped_attribution_row_scan() {
+    QUERY_READ_COUNTING.with(|active| {
+        if active.get() {
+            SCOPED_ATTR_ROWS_SCANNED.with(|count| count.set(count.get().saturating_add(1)));
+        }
+    });
+}
+
+#[cfg(not(any(test, feature = "test-hooks")))]
+#[inline(always)]
+pub(super) fn record_scoped_attribution_row_scan() {}
+
+/// Runs `f` and returns `(output, QueryReadCounts)` counting decoded
+/// `extraction_json` blobs and scanned `generation_scoped_attribution_buckets`
+/// rows on the current thread.
+#[cfg(any(test, feature = "test-hooks"))]
+#[doc(hidden)]
+pub fn count_query_reads<T>(f: impl FnOnce() -> T) -> (T, QueryReadCounts) {
+    struct ResetGuard {
+        prev_active: bool,
+        prev_extractions: usize,
+        prev_scoped_rows: usize,
+    }
+    impl Drop for ResetGuard {
+        fn drop(&mut self) {
+            QUERY_READ_COUNTING.with(|active| active.set(self.prev_active));
+            EXTRACTION_JSON_DECODES.with(|count| count.set(self.prev_extractions));
+            SCOPED_ATTR_ROWS_SCANNED.with(|count| count.set(self.prev_scoped_rows));
+        }
+    }
+    let prev_active = QUERY_READ_COUNTING.with(|active| active.replace(true));
+    let prev_extractions = EXTRACTION_JSON_DECODES.with(|count| count.replace(0));
+    let prev_scoped_rows = SCOPED_ATTR_ROWS_SCANNED.with(|count| count.replace(0));
+    let _guard = ResetGuard {
+        prev_active,
+        prev_extractions,
+        prev_scoped_rows,
+    };
+    let output = f();
+    let counts = QueryReadCounts {
+        extraction_json_decodes: EXTRACTION_JSON_DECODES.with(|count| count.get()),
+        scoped_attribution_rows_scanned: SCOPED_ATTR_ROWS_SCANNED.with(|count| count.get()),
+    };
+    (output, counts)
+}
+
+/// Lightweight symbol metadata streamed from `payload_nodes` for budgeted
+/// semantic snapshots without decoding `file_payloads.extraction_json`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSnapshotSymbol {
+    pub name: String,
+    pub qualified_name: String,
+    pub kind: String,
+    pub is_exported: bool,
+}
+
+/// One file's metadata and symbols streamed from `file_rows`, `paths`,
+/// `file_payloads`, and `payload_nodes` in `ORDER BY p.path`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StoredSnapshotFile {
+    pub file_path: String,
+    pub language: String,
+    /// Populated only when `language == "c"` so callers avoid decoding
+    /// `engine_json` for other languages.
+    pub engine_json: Option<String>,
+    pub symbols: Vec<StoredSnapshotSymbol>,
 }
 
 /// What a reader is told about a damaged full-text index, and what to do.

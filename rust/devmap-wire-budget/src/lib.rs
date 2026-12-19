@@ -24,11 +24,15 @@ use serde_json::{json, Map, Value};
 /// `id` is measured separately.
 pub const ENVELOPE_RESERVE_BYTES: usize = 512;
 
-/// Largest the compact text block of a modern MCP result may be. A modern
-/// client reads `structuredContent`; the text exists for clients that read
-/// nothing else, and carrying both full-size doubled every large result on the
-/// wire.
-pub const TEXT_MIRROR_BYTES: usize = 256 * 1024;
+/// Default maximum compact JSON byte size for a modern MCP tool result
+/// (~16k tokens at 4 bytes/token). Both `content[0].text` and
+/// `structuredContent` serialize the exact same fitted payload so text-only
+/// and structured MCP hosts see identical data within context budgets.
+pub const DEFAULT_MCP_RESULT_BYTES: usize = 64 * 1024;
+
+/// Alias for [`DEFAULT_MCP_RESULT_BYTES`], retained for callers referencing the
+/// historical text-mirror cap.
+pub const TEXT_MIRROR_BYTES: usize = DEFAULT_MCP_RESULT_BYTES;
 
 /// Default maximum byte size for `devmap --json` CLI output when the caller
 /// does not pass `--max-json-bytes`.
@@ -160,8 +164,7 @@ pub fn escaped_prefix(text: &str, budget: usize) -> &str {
 /// What an MCP tool result is sent as.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Fitted {
-    /// The text block: compact JSON (bounded by [`TEXT_MIRROR_BYTES`] in modern
-    /// mode).
+    /// The text block: compact JSON identical to `structured` in modern mode.
     pub text: String,
     /// `structuredContent`, present in modern mode only.
     pub structured: Option<Value>,
@@ -174,15 +177,16 @@ pub fn fit(modern: bool, payload: Value, budget: usize) -> Result<Fitted, String
     fit_for_tool(None, modern, payload, budget)
 }
 
-/// Fit `payload` into `budget` wire bytes for `tool`.
+/// Fit `payload` into `budget` wire bytes for `tool`, using
+/// [`DEFAULT_MCP_RESULT_BYTES`] as the default single-copy payload limit in
+/// modern mode.
 ///
 /// * **Legacy** (`modern` false): the text is the only copy and gets the whole
 ///   budget; it is shortened only as far as cutting the payload requires.
-/// * **Modern** (`modern` true): `structuredContent` is the payload, cut to
-///   what the budget leaves after the text. The text is the same compact JSON
-///   up to [`TEXT_MIRROR_BYTES`] (never more than half the budget); past that
-///   it is the compact form of the payload cut to that size, still JSON of the
-///   same shape.
+/// * **Modern** (`modern` true): a single canonical `Value` is fitted to
+///   [`DEFAULT_MCP_RESULT_BYTES`] (and to `budget` across both wire copies),
+///   and both `text` and `structuredContent` are rendered from that same fitted
+///   value.
 ///
 /// `Err` is the message of a tool execution error: the payload is too large and
 /// holds no list left to cut, or what is left is a page (a list beside a
@@ -193,10 +197,28 @@ pub fn fit_for_tool(
     payload: Value,
     budget: usize,
 ) -> Result<Fitted, String> {
+    fit_for_tool_with_limit(spec, modern, payload, budget, DEFAULT_MCP_RESULT_BYTES)
+}
+
+/// Fit `payload` for `tool` under both a total `wire_budget` (counting both
+/// wire copies in modern mode) and a single-copy `payload_limit` (compact JSON
+/// bytes in modern mode).
+///
+/// Both `content[0].text` and `structuredContent` are always rendered from the
+/// exact same fitted `Value`. If the payload cannot be shortened to the active
+/// limit, returns `Err` with a tool-accurate refusal message rather than an
+/// empty text stub.
+pub fn fit_for_tool_with_limit(
+    spec: Option<&ToolBudgetSpec>,
+    modern: bool,
+    payload: Value,
+    wire_budget: usize,
+    payload_limit: usize,
+) -> Result<Fitted, String> {
     let compact = serde_json::to_string(&payload)
         .map_err(|error| format!("result could not be serialized: {error}"))?;
     if !modern {
-        if escaped_len(&compact) <= budget {
+        if escaped_len(&compact) <= wire_budget {
             return Ok(Fitted {
                 text: compact,
                 structured: None,
@@ -204,8 +226,8 @@ pub fn fit_for_tool(
         }
         let original = compact.len();
         drop(compact);
-        let cut = truncate(spec, payload, original, budget, escaped_compact_len)
-            .map_err(|refusal| refusal_message(spec, &refusal, original, budget))?;
+        let cut = truncate(spec, payload, original, wire_budget, escaped_compact_len)
+            .map_err(|refusal| refusal_message(spec, &refusal, original, wire_budget))?;
         return Ok(Fitted {
             text: to_compact(&cut)?,
             structured: None,
@@ -213,44 +235,41 @@ pub fn fit_for_tool(
     }
 
     let original = compact.len();
-    // The mirror never takes more than half the budget, so the copy a modern
-    // client reads always has at least the other half to itself.
-    let mirror = TEXT_MIRROR_BYTES.min(budget / 2);
-    let text = if escaped_len(&compact) <= mirror {
-        compact
-    } else {
-        drop(compact);
-        match truncate(spec, payload.clone(), original, mirror, escaped_compact_len) {
-            Ok(cut) => to_compact(&cut)?,
-            // Whatever stops the mirror (a page that cannot be cut honestly, or
-            // a payload of long text with no list to cut) is the mirror's
-            // problem, not the call's: the text says so and points at
-            // `structuredContent`, which carries the result whole when the
-            // budget allows. The call fails only if that copy cannot fit,
-            // below.
-            Err(_) => to_compact(&json!({
-                TRUNCATION_KEY: {
-                    "budget_bytes": mirror,
-                    "original_bytes": original,
-                    "arrays": [],
-                    "arrays_total": 0,
-                    "retry_guidance": retry_guidance(spec),
-                    "note": "this result is too large to mirror as text; read structuredContent",
-                }
-            }))?,
-        }
-    };
-    let room = budget.saturating_sub(escaped_len(&text));
-    let structured = if original <= room {
-        payload
-    } else {
-        truncate(spec, payload, original, room, compact_len)
-            .map_err(|refusal| refusal_message(spec, &refusal, original, budget))?
-    };
+    let initial_wire = escaped_len(&compact) + original;
+    if original <= payload_limit && initial_wire <= wire_budget {
+        return Ok(Fitted {
+            text: compact,
+            structured: Some(payload),
+        });
+    }
+    drop(compact);
+
+    // When `wire_budget / 2 <= payload_limit`, fitting `modern_wire_len <=
+    // wire_budget` automatically implies `compact_len < wire_budget / 2 <=
+    // payload_limit` (since `escaped_compact_len(v) > compact_len(v)`), and
+    // keeps any refusal message citing `wire_budget`. Otherwise fit the single
+    // canonical payload to `payload_limit` first, then enforce `wire_budget`
+    // in case JSON escaping pushes the combined wire size over the frame cap.
+    let mut fitted = payload;
+    if payload_limit < wire_budget / 2 && compact_len(&fitted) > payload_limit {
+        fitted = truncate(spec, fitted, original, payload_limit, compact_len)
+            .map_err(|refusal| refusal_message(spec, &refusal, original, payload_limit))?;
+    }
+    if modern_wire_len(&fitted) > wire_budget {
+        fitted = truncate(spec, fitted, original, wire_budget, modern_wire_len)
+            .map_err(|refusal| refusal_message(spec, &refusal, original, wire_budget))?;
+    }
+
     Ok(Fitted {
-        text,
-        structured: Some(structured),
+        text: to_compact(&fitted)?,
+        structured: Some(fitted),
     })
+}
+
+/// Combined wire size of a single canonical `Value` sent in both
+/// `content[0].text` (as a JSON-escaped string) and `structuredContent`.
+fn modern_wire_len(value: &Value) -> usize {
+    escaped_compact_len(value) + compact_len(value)
 }
 
 /// Fit a single compact JSON value (such as `devmap --json` CLI output) into
@@ -525,10 +544,131 @@ fn cuttable_lists(root: &Value, min_len: usize, floor: usize) -> (Vec<String>, b
     )
 }
 
+/// Whether `items` is an `EvidencePack`-style `files` array whose parent
+/// `shown`/`hidden`/`total` counters count nested `units` entries rather than
+/// file entries.
+fn is_unit_counted_files(key: &str, items: &[Value]) -> bool {
+    key == "files"
+        && !items.is_empty()
+        && items
+            .iter()
+            .all(|item| item.get("units").is_some_and(Value::is_array))
+}
+
+fn sum_file_units(items: &[Value]) -> usize {
+    items
+        .iter()
+        .filter_map(|item| item.get("units").and_then(Value::as_array))
+        .map(Vec::len)
+        .sum()
+}
+
+/// Update generic unprefixed `shown`, `returned`, and `hidden` counters on
+/// `parent`. Keeps `shown + hidden == total` when numeric `total` is present,
+/// or increments `hidden` by `dropped` otherwise.
+fn update_generic_counts(parent: &mut Map<String, Value>, kept: usize, dropped: usize) {
+    for count in ["shown", "returned"] {
+        if parent.get(count).is_some_and(Value::is_number) {
+            parent.insert(count.into(), json!(kept));
+        }
+    }
+    if parent.get("hidden").is_some_and(Value::is_number) {
+        let new_hidden = if let Some(total) = parent.get("total").and_then(Value::as_u64) {
+            total.saturating_sub(kept as u64)
+        } else {
+            let prev_hidden = parent.get("hidden").and_then(Value::as_u64).unwrap_or(0);
+            prev_hidden.saturating_add(dropped as u64)
+        };
+        parent.insert("hidden".into(), json!(new_hidden));
+    }
+}
+
+/// Update numeric `{key}_shown`, `{key}_returned`, `{key}_hidden`, and
+/// `{key}_truncated` counters on `parent` when present. Returns `true` if the
+/// cut array owns any numeric prefixed counter (so generic unprefixed counters
+/// must not be clobbered).
+fn update_prefixed_counts(
+    parent: &mut Map<String, Value>,
+    key: &str,
+    keep: usize,
+    dropped: usize,
+) -> bool {
+    let key_shown = format!("{key}_shown");
+    let key_returned = format!("{key}_returned");
+    let key_hidden = format!("{key}_hidden");
+    let key_total = format!("{key}_total");
+    let key_truncated = format!("{key}_truncated");
+
+    let has_prefixed = [&key_shown, &key_returned, &key_hidden, &key_truncated]
+        .iter()
+        .any(|field| parent.get(*field).is_some_and(Value::is_number));
+    if !has_prefixed {
+        return false;
+    }
+
+    for field in [&key_shown, &key_returned] {
+        if parent.get(field).is_some_and(Value::is_number) {
+            parent.insert(field.clone(), json!(keep));
+        }
+    }
+    if parent.get(&key_hidden).is_some_and(Value::is_number) {
+        let new_hidden = if let Some(total) = parent.get(&key_total).and_then(Value::as_u64) {
+            total.saturating_sub(keep as u64)
+        } else {
+            let prev_hidden = parent.get(&key_hidden).and_then(Value::as_u64).unwrap_or(0);
+            prev_hidden.saturating_add(dropped as u64)
+        };
+        parent.insert(key_hidden, json!(new_hidden));
+    }
+    if parent.get(&key_truncated).is_some_and(Value::is_number) {
+        let prev_truncated = parent
+            .get(&key_truncated)
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        parent.insert(
+            key_truncated,
+            json!(prev_truncated.saturating_add(dropped as u64)),
+        );
+    }
+    true
+}
+
+/// When `cuttable_lists` descends into `/files/<idx>/units` (for instance, a
+/// single-file `EvidencePack`), reconcile the ancestor `EvidencePack`'s
+/// unit-counted `shown`/`returned`/`hidden` and `truncated` fields.
+fn reconcile_evidence_pack_ancestor(root: &mut Value, parent_pointer: &str, dropped_units: usize) {
+    let Some((files_pointer, index_str)) = parent_pointer.rsplit_once('/') else {
+        return;
+    };
+    if index_str.is_empty() || !index_str.bytes().all(|b| b.is_ascii_digit()) {
+        return;
+    }
+    let Some((ancestor_pointer, array_key)) = files_pointer.rsplit_once('/') else {
+        return;
+    };
+    if array_key != "files" {
+        return;
+    }
+    let Some(Value::Object(ancestor)) = root.pointer_mut(ancestor_pointer) else {
+        return;
+    };
+    let Some(Value::Array(files)) = ancestor.get("files") else {
+        return;
+    };
+    if !is_unit_counted_files("files", files) {
+        return;
+    }
+    let kept_units = sum_file_units(files);
+    update_generic_counts(ancestor, kept_units, dropped_units);
+    if ancestor.get("truncated").is_some_and(Value::is_boolean) {
+        ancestor.insert("truncated".into(), json!(true));
+    }
+}
+
 /// Cut the list at `pointer` to the longest prefix that removes at least
 /// `overshoot` bytes (or down to `floor` elements), and bring its parent's
-/// counts (`shown`, `returned`, `hidden`) and flags into line. Returns the
-/// bytes removed.
+/// counts (`shown`, `returned`, `hidden`, `{key}_*`) and flags into line.
+/// Returns the bytes removed.
 fn cut_list(
     root: &mut Value,
     pointer: &str,
@@ -536,6 +676,9 @@ fn cut_list(
     floor: usize,
     cuts: &mut Cuts,
 ) -> usize {
+    let (parent_pointer, raw_key) = pointer.rsplit_once('/').unwrap_or(("", pointer));
+    let key = raw_key.replace("~1", "/").replace("~0", "~");
+
     let Some(Value::Array(items)) = root.pointer_mut(pointer) else {
         return 0;
     };
@@ -546,6 +689,15 @@ fn cut_list(
         keep -= 1;
         removed += compact_len(&items[keep]) + 1;
     }
+    let unit_counted_files = is_unit_counted_files(&key, items);
+    let (kept_units, dropped_units) = if unit_counted_files {
+        (
+            sum_file_units(&items[..keep]),
+            sum_file_units(&items[keep..]),
+        )
+    } else {
+        (keep, before - keep)
+    };
     items.truncate(keep);
     let last_id = items
         .last()
@@ -555,47 +707,55 @@ fn cut_list(
     cuts.record(pointer, keep, before);
 
     let removed_bytes = removed;
-    let (parent_pointer, key) = pointer.rsplit_once('/').unwrap_or(("", pointer));
-    let key = key.replace("~1", "/").replace("~0", "~");
-    let Some(Value::Object(parent)) = root.pointer_mut(parent_pointer) else {
-        return removed_bytes;
-    };
     if keep == before {
         return removed_bytes;
     }
-    for count in ["shown", "returned"] {
-        if parent.get(count).is_some_and(Value::is_number) {
-            parent.insert(count.into(), json!(keep));
-        }
-    }
-    // Keep `shown + hidden == total` when the parent carries a numeric `hidden`
-    // count. Prefer `total.saturating_sub(keep)` so multi-round cuts stay exact;
-    // fall back to adding the newly dropped count if `total` is absent.
-    if parent.get("hidden").is_some_and(Value::is_number) {
-        let new_hidden = if let Some(total) = parent.get("total").and_then(Value::as_u64) {
-            total.saturating_sub(keep as u64)
-        } else {
-            let prev_hidden = parent.get("hidden").and_then(Value::as_u64).unwrap_or(0);
-            prev_hidden.saturating_add((before - keep) as u64)
-        };
-        parent.insert("hidden".into(), json!(new_hidden));
-    }
-    // Flags that already say "more exists" say it now, whatever they said.
-    for flag in ["truncated".to_string(), format!("{key}_truncated")] {
-        if parent.get(&flag).is_some_and(Value::is_boolean) {
-            parent.insert(flag, json!(true));
-        }
-    }
-    // A cursor says where the next page starts, and the rows this cut dropped
-    // are the next page's first, so a numeric cursor naming the last row of the
-    // page is moved back to the last row that is left.
-    if let (Some(id), Some(cursor)) = (last_id, parent.get_mut("next_cursor")) {
-        *cursor = json!(id);
-        for flag in ["has_more", "truncated"] {
-            if parent.get(flag).is_some_and(Value::is_boolean) {
-                parent.insert(flag.into(), json!(true));
+    let dropped = before - keep;
+    if let Some(Value::Object(parent)) = root.pointer_mut(parent_pointer) {
+        if !update_prefixed_counts(parent, &key, keep, dropped) {
+            if unit_counted_files {
+                update_generic_counts(parent, kept_units, dropped_units);
+            } else if parent.get("reads").is_some_and(Value::is_array)
+                && parent.get("writes").is_some_and(Value::is_array)
+            {
+                if key == "reads" || key == "writes" {
+                    let reads_len = parent
+                        .get("reads")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    let writes_len = parent
+                        .get("writes")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len);
+                    update_generic_counts(parent, reads_len + writes_len, dropped);
+                }
+            } else {
+                let array_count = parent.values().filter(|value| value.is_array()).count();
+                if array_count <= 1 || matches!(key.as_str(), "items" | "subsystems") {
+                    update_generic_counts(parent, keep, dropped);
+                }
             }
         }
+        // Flags that already say "more exists" say it now, whatever they said.
+        for flag in ["truncated".to_string(), format!("{key}_truncated")] {
+            if parent.get(&flag).is_some_and(Value::is_boolean) {
+                parent.insert(flag, json!(true));
+            }
+        }
+        // A cursor says where the next page starts, and the rows this cut dropped
+        // are the next page's first, so a numeric cursor naming the last row of the
+        // page is moved back to the last row that is left.
+        if let (Some(id), Some(cursor)) = (last_id, parent.get_mut("next_cursor")) {
+            *cursor = json!(id);
+            for flag in ["has_more", "truncated"] {
+                if parent.get(flag).is_some_and(Value::is_boolean) {
+                    parent.insert(flag.into(), json!(true));
+                }
+            }
+        }
+    }
+    if key == "units" {
+        reconcile_evidence_pack_ancestor(root, parent_pointer, dropped);
     }
     removed_bytes
 }
@@ -732,20 +892,92 @@ mod tests {
     }
 
     #[test]
-    fn modern_text_mirror_is_capped_at_text_mirror_bytes() {
-        let payload = json!({ "ok": true, "events": rows(300, 4000) });
-        let fitted = fit(true, payload, 4 * 1024 * 1024 - 1000).unwrap();
+    fn modern_mode_unifies_text_and_structured_within_64kib_default() {
+        // 400+ KiB payload with a cuttable `items` array.
+        let payload = json!({
+            "ok": true,
+            "items": rows(110, 4_000),
+            "shown": 110,
+            "hidden": 0,
+            "total": 110,
+            "truncated": false,
+        });
+        assert!(compact_len(&payload) > 400 * 1024);
+        let fitted =
+            fit_for_tool(Some(&SEARCH_SPEC), true, payload, 4 * 1024 * 1024 - 1000).unwrap();
         assert!(
-            fitted.text.len() <= TEXT_MIRROR_BYTES,
-            "mirror was {} bytes",
+            fitted.text.len() <= DEFAULT_MCP_RESULT_BYTES,
+            "text was {} bytes (limit {DEFAULT_MCP_RESULT_BYTES})",
             fitted.text.len()
         );
-        let mirror: Value = serde_json::from_str(&fitted.text).unwrap();
-        assert!(mirror["events"].is_array());
-        assert!(mirror[TRUNCATION_KEY].is_object());
+        let parsed_text: Value = serde_json::from_str(&fitted.text).unwrap();
         let structured = fitted.structured.unwrap();
-        assert_eq!(structured["events"].as_array().unwrap().len(), 300);
-        assert!(structured.get(TRUNCATION_KEY).is_none());
+        assert_eq!(
+            parsed_text, structured,
+            "content[0].text and structuredContent must serialize the exact same fitted payload"
+        );
+        assert!(compact_len(&structured) <= DEFAULT_MCP_RESULT_BYTES);
+        assert!(structured["items"].as_array().unwrap().len() < 110);
+        assert_eq!(structured["truncated"], true);
+        assert!(structured[TRUNCATION_KEY].is_object());
+    }
+
+    #[test]
+    fn modern_mode_refuses_uncuttable_or_opaque_cursor_payloads_without_stub() {
+        // 300+ KiB payload with an opaque string `next_cursor`.
+        let paged = json!({
+            "has_more": true,
+            "next_cursor": "opaque-cursor-token",
+            "returned": 80,
+            "items": rows(80, 4_000),
+        });
+        assert!(compact_len(&paged) > 300 * 1024);
+        let paged_err = fit_for_tool(Some(&SEARCH_SPEC), true, paged, 4 * 1024 * 1024)
+            .expect_err("opaque cursor payload over 64 KiB must return Err, not a text stub");
+        assert!(paged_err.contains("smaller `limit`"), "{paged_err}");
+        assert!(!paged_err.contains("read structuredContent"), "{paged_err}");
+
+        // 300 KiB payload with no cuttable arrays.
+        let uncuttable = json!({
+            "verdict": "fail",
+            "giant": "z".repeat(310 * 1024),
+        });
+        let uncuttable_err = fit_for_tool(Some(&SEARCH_SPEC), true, uncuttable, 4 * 1024 * 1024)
+            .expect_err("uncuttable payload over 64 KiB must return Err, not a text stub");
+        assert!(uncuttable_err.contains("`budget`"), "{uncuttable_err}");
+        assert!(uncuttable_err.contains("`paths`"), "{uncuttable_err}");
+        assert!(
+            !uncuttable_err.contains("read structuredContent"),
+            "{uncuttable_err}"
+        );
+    }
+
+    #[test]
+    fn explicit_payload_limit_allows_larger_unified_responses_within_wire_budget() {
+        let payload = json!({
+            "items": rows(60, 4_000),
+            "shown": 60,
+            "hidden": 0,
+            "total": 60,
+            "truncated": false,
+        });
+        // Explicit 160 KiB payload limit inside an 8 MiB wire budget.
+        let explicit_limit = 160 * 1024;
+        let wire_budget = 8 * 1024 * 1024 - ENVELOPE_RESERVE_BYTES;
+        let fitted = fit_for_tool_with_limit(
+            Some(&SEARCH_SPEC),
+            true,
+            payload,
+            wire_budget,
+            explicit_limit,
+        )
+        .unwrap();
+        assert!(wire(&fitted) <= wire_budget);
+        let parsed_text: Value = serde_json::from_str(&fitted.text).unwrap();
+        let structured = fitted.structured.unwrap();
+        assert_eq!(parsed_text, structured);
+        assert!(fitted.text.len() > DEFAULT_MCP_RESULT_BYTES);
+        assert!(fitted.text.len() <= explicit_limit);
     }
 
     #[test]
@@ -919,12 +1151,53 @@ mod tests {
         let structured_access = fitted_access.structured.unwrap();
         assert_eq!(structured_access["truncated"], true);
         assert!(structured_access[TRUNCATION_KEY].is_object());
+        let reads_kept = structured_access["reads"].as_array().unwrap().len() as u64;
+        let writes_kept = structured_access["writes"].as_array().unwrap().len() as u64;
+        let writers_kept = structured_access["writers"].as_array().unwrap().len() as u64;
         assert!(
-            structured_access["reads"].as_array().unwrap().len() < 40
-                || structured_access["writes"].as_array().unwrap().len() < 20
-                || structured_access["writers"].as_array().unwrap().len() < 20,
+            reads_kept < 40 || writes_kept < 20 || writers_kept < 20,
             "expected at least one of reads/writes/writers to be trimmed"
         );
+        assert_eq!(
+            structured_access["shown"].as_u64().unwrap(),
+            reads_kept + writes_kept,
+            "devmap_access shown must equal reads.len() + writes.len(): {structured_access}"
+        );
+        assert_eq!(
+            structured_access["shown"].as_u64().unwrap()
+                + structured_access["hidden"].as_u64().unwrap(),
+            structured_access["total"].as_u64().unwrap(),
+            "devmap_access shown + hidden must equal total: {structured_access}"
+        );
+
+        // When only `writers` is large enough to be cut on devmap_access,
+        // `shown` and `hidden` (which count reads + writes) must remain intact.
+        let writers_heavy_access = json!({
+            "target": "Counter",
+            "resolution": "Available",
+            "reads": rows(3, 50),
+            "writes": rows(2, 50),
+            "writers": rows(60, 800),
+            "read_count": 3,
+            "write_count": 2,
+            "writer_count": 60,
+            "shown": 5,
+            "total": 8,
+            "hidden": 3,
+            "truncated": true,
+            "walk_incomplete": Value::Null,
+            "unrecorded_sites": 0,
+            "tokens_used": 100,
+        });
+        let fitted_writers_heavy =
+            fit_for_tool(Some(&ACCESS_SPEC), true, writers_heavy_access, 20_000).unwrap();
+        let structured_wh = fitted_writers_heavy.structured.unwrap();
+        assert!(structured_wh["writers"].as_array().unwrap().len() < 60);
+        assert_eq!(structured_wh["reads"].as_array().unwrap().len(), 3);
+        assert_eq!(structured_wh["writes"].as_array().unwrap().len(), 2);
+        assert_eq!(structured_wh["shown"].as_u64().unwrap(), 5);
+        assert_eq!(structured_wh["hidden"].as_u64().unwrap(), 3);
+        assert_eq!(structured_wh["total"].as_u64().unwrap(), 8);
 
         let writers_payload = json!({
             "target": "Counter",
@@ -949,5 +1222,282 @@ mod tests {
         assert_eq!(structured_writers["hidden"].as_u64().unwrap(), 50 - kept);
         assert_eq!(structured_writers["truncated"], true);
         assert!(structured_writers[TRUNCATION_KEY].is_object());
+    }
+
+    #[test]
+    fn architecture_payload_reconciles_edges_and_subsystem_counters() {
+        const ARCH_SPEC: ToolBudgetSpec = ToolBudgetSpec {
+            name: "devmap_architecture",
+            narrowing_params: &["budget", "max_edges"],
+            note: None,
+        };
+        let payload = json!({
+            "generation_id": 1,
+            "layers": rows(12, 300),
+            "subsystems": rows(5, 200),
+            "edges": rows(40, 800),
+            "shown": 5,
+            "hidden": 0,
+            "total": 5,
+            "truncated": false,
+            "total_layers": 12,
+            "edges_shown": 40,
+            "edges_hidden": 10,
+            "edges_total": 50,
+            "edges_truncated": true,
+        });
+        let fitted = fit_for_tool(Some(&ARCH_SPEC), true, payload, 15_000).unwrap();
+        assert!(wire(&fitted) <= 15_000);
+        let structured = fitted.structured.unwrap();
+        let subs_kept = structured["subsystems"].as_array().unwrap().len() as u64;
+        let edges_kept = structured["edges"].as_array().unwrap().len() as u64;
+        assert!(edges_kept < 40, "expected edges to be trimmed");
+        assert_eq!(
+            structured["edges_shown"].as_u64().unwrap(),
+            edges_kept,
+            "edges_shown must match kept edges: {structured}"
+        );
+        assert_eq!(
+            structured["edges_hidden"].as_u64().unwrap(),
+            50 - edges_kept,
+            "edges_hidden must equal edges_total - edges_shown: {structured}"
+        );
+        assert_eq!(structured["edges_truncated"], true);
+        assert_eq!(
+            structured["shown"].as_u64().unwrap(),
+            subs_kept,
+            "shown must match subsystems count, not edges or layers: {structured}"
+        );
+        assert!(structured["shown"].as_u64().unwrap() <= 5);
+        assert_eq!(
+            structured["shown"].as_u64().unwrap() + structured["hidden"].as_u64().unwrap(),
+            5,
+            "shown + hidden must equal total: {structured}"
+        );
+        assert_eq!(structured["truncated"], true);
+
+        // When `layers` (a secondary array) is trimmed, `shown`/`hidden`
+        // (which count `subsystems`) must not be clobbered.
+        let layers_heavy = json!({
+            "generation_id": 1,
+            "layers": rows(40, 800),
+            "subsystems": rows(5, 100),
+            "edges": rows(3, 100),
+            "shown": 5,
+            "hidden": 2,
+            "total": 7,
+            "truncated": true,
+            "total_layers": 40,
+            "edges_shown": 3,
+            "edges_hidden": 0,
+            "edges_total": 3,
+            "edges_truncated": false,
+        });
+        let fitted_layers = fit_for_tool(Some(&ARCH_SPEC), true, layers_heavy, 15_000).unwrap();
+        let structured_layers = fitted_layers.structured.unwrap();
+        assert!(structured_layers["layers"].as_array().unwrap().len() < 40);
+        assert_eq!(structured_layers["subsystems"].as_array().unwrap().len(), 5);
+        assert_eq!(structured_layers["shown"].as_u64().unwrap(), 5);
+        assert_eq!(structured_layers["hidden"].as_u64().unwrap(), 2);
+        assert_eq!(structured_layers["edges_shown"].as_u64().unwrap(), 3);
+    }
+
+    #[test]
+    fn ask_evidence_payload_reconciles_unit_counted_files_and_ranked_files() {
+        const ASK_EVIDENCE_SPEC: ToolBudgetSpec = ToolBudgetSpec {
+            name: "devmap_ask_evidence",
+            narrowing_params: &["budget", "paths"],
+            note: None,
+        };
+        let files: Vec<Value> = (0..10)
+            .map(|i| {
+                json!({
+                    "file_path": format!("src/mod_{i}.rs"),
+                    "role": "implementation",
+                    "score": 1.0,
+                    "units": rows(3, 600),
+                })
+            })
+            .collect();
+        let payload = json!({
+            "files": files,
+            "ranked_files": rows(25, 300),
+            "related_tests": {
+                "items": rows(4, 100),
+                "shown": 4,
+                "hidden": 0,
+                "total": 4,
+                "truncated": false,
+            },
+            "shown": 30,
+            "hidden": 10,
+            "total": 40,
+            "truncated": true,
+            "tokens_used": 500,
+            "resolution": "Available",
+        });
+        let fitted = fit_for_tool(Some(&ASK_EVIDENCE_SPEC), true, payload, 20_000).unwrap();
+        assert!(wire(&fitted) <= 20_000);
+        let structured = fitted.structured.unwrap();
+        let kept_files = structured["files"].as_array().unwrap();
+        assert!(kept_files.len() < 10, "expected files to be trimmed");
+        let kept_units: u64 = kept_files
+            .iter()
+            .map(|f| f["units"].as_array().unwrap().len() as u64)
+            .sum();
+        assert_eq!(
+            structured["shown"].as_u64().unwrap(),
+            kept_units,
+            "shown must equal total units across kept files: {structured}"
+        );
+        assert_eq!(
+            structured["shown"].as_u64().unwrap() + structured["hidden"].as_u64().unwrap(),
+            40,
+            "shown + hidden must equal total: {structured}"
+        );
+
+        // When only `ranked_files` is trimmed, `shown`/`hidden` (which count
+        // units across `files`) must stay untouched.
+        let ranked_heavy = json!({
+            "files": [{
+                "file_path": "src/a.rs",
+                "role": "implementation",
+                "score": 1.0,
+                "units": rows(3, 80),
+            }, {
+                "file_path": "src/b.rs",
+                "role": "implementation",
+                "score": 0.8,
+                "units": rows(2, 80),
+            }],
+            "ranked_files": rows(50, 800),
+            "related_tests": {
+                "items": [],
+                "shown": 0,
+                "hidden": 0,
+                "total": 0,
+                "truncated": false,
+            },
+            "shown": 5,
+            "hidden": 3,
+            "total": 8,
+            "truncated": true,
+            "tokens_used": 200,
+            "resolution": "Available",
+        });
+        let fitted_ranked =
+            fit_for_tool(Some(&ASK_EVIDENCE_SPEC), true, ranked_heavy, 15_000).unwrap();
+        let structured_ranked = fitted_ranked.structured.unwrap();
+        assert!(structured_ranked["ranked_files"].as_array().unwrap().len() < 50);
+        assert_eq!(structured_ranked["shown"].as_u64().unwrap(), 5);
+        assert_eq!(structured_ranked["hidden"].as_u64().unwrap(), 3);
+
+        // Single-file EvidencePack where cuttable_lists descends into `/files/0/units`.
+        let single_file_payload = json!({
+            "files": [{
+                "file_path": "src/big.rs",
+                "role": "implementation",
+                "score": 1.0,
+                "units": rows(25, 600),
+            }],
+            "related_tests": {
+                "items": [],
+                "shown": 0,
+                "hidden": 0,
+                "total": 0,
+                "truncated": false,
+            },
+            "shown": 25,
+            "hidden": 5,
+            "total": 30,
+            "truncated": false,
+            "tokens_used": 500,
+            "resolution": "Available",
+        });
+        let fitted_single =
+            fit_for_tool(Some(&ASK_EVIDENCE_SPEC), true, single_file_payload, 12_000).unwrap();
+        assert!(wire(&fitted_single) <= 12_000);
+        let structured_single = fitted_single.structured.unwrap();
+        let single_units = structured_single["files"][0]["units"]
+            .as_array()
+            .unwrap()
+            .len() as u64;
+        assert!(single_units < 25, "expected /files/0/units to be trimmed");
+        assert_eq!(structured_single["shown"].as_u64().unwrap(), single_units);
+        assert_eq!(
+            structured_single["hidden"].as_u64().unwrap(),
+            30 - single_units
+        );
+        assert_eq!(structured_single["truncated"], true);
+    }
+
+    #[test]
+    fn diagnostics_dead_symbols_payload_reconciles_dead_clusters_truncated() {
+        const DIAG_SPEC: ToolBudgetSpec = ToolBudgetSpec {
+            name: "devmap_diagnostics",
+            narrowing_params: &["budget", "check"],
+            note: None,
+        };
+        let payload = json!({
+            "check": "dead_symbols",
+            "items": rows(10, 200),
+            "dead_clusters": rows(40, 800),
+            "dead_clusters_truncated": 2,
+            "unreachable_files": rows(20, 300),
+            "shown": 10,
+            "hidden": 5,
+            "total": 15,
+            "truncated": true,
+        });
+        let fitted = fit_for_tool(Some(&DIAG_SPEC), true, payload, 15_000).unwrap();
+        assert!(wire(&fitted) <= 15_000);
+        let structured = fitted.structured.unwrap();
+        let items_kept = structured["items"].as_array().unwrap().len() as u64;
+        let clusters_kept = structured["dead_clusters"].as_array().unwrap().len() as u64;
+        assert!(clusters_kept < 40, "expected dead_clusters to be trimmed");
+        assert_eq!(
+            structured["dead_clusters_truncated"].as_u64().unwrap(),
+            2 + (40 - clusters_kept),
+            "dead_clusters_truncated must increment by dropped clusters: {structured}"
+        );
+        assert_eq!(
+            structured["shown"].as_u64().unwrap(),
+            items_kept,
+            "shown must match items count, not dead_clusters or unreachable_files: {structured}"
+        );
+        assert_eq!(
+            structured["shown"].as_u64().unwrap() + structured["hidden"].as_u64().unwrap(),
+            15,
+            "shown + hidden must equal total: {structured}"
+        );
+        assert_eq!(structured["truncated"], true);
+
+        // Multi-round cut (tight budget forcing floor=1 then floor=0) plus
+        // secondary `unreachable_files` trimming must keep counters exact.
+        let tight_payload = json!({
+            "check": "dead_symbols",
+            "items": rows(4, 100),
+            "dead_clusters": rows(15, 900),
+            "dead_clusters_truncated": 3,
+            "unreachable_files": rows(30, 600),
+            "shown": 4,
+            "hidden": 6,
+            "total": 10,
+            "truncated": true,
+        });
+        let fitted_tight = fit_json(Some(&DIAG_SPEC), tight_payload, 1_800).unwrap();
+        assert!(compact_len(&fitted_tight) <= 1_800);
+        let tight_items = fitted_tight["items"].as_array().unwrap().len() as u64;
+        let tight_clusters = fitted_tight["dead_clusters"].as_array().unwrap().len() as u64;
+        assert!(tight_clusters < 15);
+        assert_eq!(
+            fitted_tight["dead_clusters_truncated"].as_u64().unwrap(),
+            3 + (15 - tight_clusters)
+        );
+        assert_eq!(fitted_tight["shown"].as_u64().unwrap(), tight_items);
+        assert_eq!(
+            fitted_tight["shown"].as_u64().unwrap() + fitted_tight["hidden"].as_u64().unwrap(),
+            10
+        );
     }
 }
