@@ -1360,6 +1360,31 @@ pub struct WriterLockWait<'a> {
     pub bound: std::time::Duration,
 }
 
+/// The refusal a bounded writer-lock wait ends with when another holder kept
+/// the lock for the whole bound. A type of its own so a caller that treats
+/// contention as "try later" (a best-effort sweep) can tell it apart from a
+/// lock that could not be taken at all, which says nothing about ownership.
+/// Its message is the one this refusal has always carried.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WriterLockHeld {
+    pub lock_path: std::path::PathBuf,
+    /// The pid the holder recorded, or `"unknown"`.
+    pub holder_pid: String,
+    pub waited: std::time::Duration,
+}
+
+impl std::fmt::Display for WriterLockHeld {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "another devmap writer holds {:?} (pid {}); waited {:?}. Wait for it to finish, or stop that process.",
+            self.lock_path, self.holder_pid, self.waited
+        )
+    }
+}
+
+impl std::error::Error for WriterLockHeld {}
+
 impl WriterLockWait<'_> {
     /// The pid the holder recorded, or `"unknown"`. Reads the lock file, so a
     /// watcher that reports on every poll should ask only when it reports.

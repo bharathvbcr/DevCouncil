@@ -121,7 +121,7 @@ pub fn discard_staged(path: &Path) {
 /// Whether process `pid` exists. Conservative: a platform with no way to ask,
 /// or an answer other than "no such process", reports it alive, so nothing a
 /// live process might be using is ever swept.
-fn process_is_alive(pid: u32) -> bool {
+pub fn process_is_alive(pid: u32) -> bool {
     #[cfg(unix)]
     {
         let Ok(pid) = libc::pid_t::try_from(pid) else {
