@@ -4174,26 +4174,72 @@ impl Resolver {
                     }
                     Resolution::Dispatch {
                         candidates,
+                        via_file,
                         via_symbol,
-                        ..
                     } => {
                         // One edge per implementing method, each carrying
                         // the interface method it was reached through. Past
-                        // the cap: no edges, and one ledger row holding the
-                        // whole candidate list — the interface method's own
-                        // direct edge stays.
+                        // the cap: partition Go `*_test.go` stubs behind
+                        // production implementers so mock-heavy test suites
+                        // do not drop production dispatch edges. When
+                        // production candidates alone exceed the cap, keep
+                        // the zero-edge ledger row; otherwise emit all
+                        // production edges plus remaining-budget stubs and
+                        // record an explicit ledger row for omitted stubs.
                         let via = via_symbol.rsplit("::").next().unwrap_or(via_symbol);
                         if candidates.len() > DISPATCH_FANOUT_CAP {
-                            unresolved.push(UnresolvedReference {
-                                source_file: ext.file_path.clone(),
-                                source_symbol: caller_sym.clone(),
-                                callee_name: call.callee_name.clone(),
-                                kind: UnresolvedKind::Call,
-                                resolution: Arc::clone(resolution),
-                                class: UnresolvedClass::Unresolved,
-                                receiver: call.receiver_expr.clone(),
-                                site: Some(SiteBytes::of(&call.span)),
-                            });
+                            let (prod, test_stubs): (Vec<_>, Vec<_>) = candidates
+                                .iter()
+                                .partition(|(target_f, _)| !target_f.ends_with("_test.go"));
+                            if prod.len() > DISPATCH_FANOUT_CAP {
+                                unresolved.push(UnresolvedReference {
+                                    source_file: ext.file_path.clone(),
+                                    source_symbol: caller_sym.clone(),
+                                    callee_name: call.callee_name.clone(),
+                                    kind: UnresolvedKind::Call,
+                                    resolution: Arc::clone(resolution),
+                                    class: UnresolvedClass::Unresolved,
+                                    receiver: call.receiver_expr.clone(),
+                                    site: Some(SiteBytes::of(&call.span)),
+                                });
+                            } else {
+                                let remaining = DISPATCH_FANOUT_CAP - prod.len();
+                                let (kept_stubs, omitted_stubs) =
+                                    test_stubs.split_at(remaining.min(test_stubs.len()));
+                                for (target_f, target_sym) in
+                                    prod.into_iter().chain(kept_stubs.iter().copied())
+                                {
+                                    edges.push(ResolvedEdge::resolved(
+                                        ext.file_path.clone(),
+                                        target_f.clone(),
+                                        caller_sym.clone(),
+                                        self.qualified_for(target_f, target_sym),
+                                        EdgeKind::Calls,
+                                        Arc::clone(resolution),
+                                        Some(format!("via {via}")),
+                                    ));
+                                }
+                                if !omitted_stubs.is_empty() {
+                                    let omitted: Arc<[(String, String)]> = omitted_stubs
+                                        .iter()
+                                        .map(|(f, s)| (f.clone(), s.clone()))
+                                        .collect();
+                                    unresolved.push(UnresolvedReference {
+                                        source_file: ext.file_path.clone(),
+                                        source_symbol: caller_sym.clone(),
+                                        callee_name: call.callee_name.clone(),
+                                        kind: UnresolvedKind::Call,
+                                        resolution: Arc::new(Resolution::Dispatch {
+                                            candidates: omitted,
+                                            via_file: via_file.clone(),
+                                            via_symbol: via_symbol.clone(),
+                                        }),
+                                        class: UnresolvedClass::Unresolved,
+                                        receiver: call.receiver_expr.clone(),
+                                        site: Some(SiteBytes::of(&call.span)),
+                                    });
+                                }
+                            }
                         } else {
                             for (target_f, target_sym) in candidates.iter() {
                                 edges.push(ResolvedEdge::resolved(
