@@ -1741,6 +1741,24 @@ fn open_gates(record: &Value, pins: &[Pin], gates: &Gates) -> Vec<String> {
             }
         }
     }
+    let mut pinned_keys: BTreeSet<&str> = BTreeSet::new();
+    for pin in pins {
+        for lang in &pin.languages {
+            if lang == "rust" {
+                pinned_keys.insert("rust_free_self");
+                pinned_keys.insert("rust_non_self");
+            } else {
+                pinned_keys.insert(lang.as_str());
+            }
+        }
+    }
+    for key in RECALL_KEYS {
+        if !pinned_keys.contains(key) {
+            out.insert(format!(
+                "corpora.json: {key}: no pinned corpus covers recall key {key}, so it is unmeasured and cannot pass"
+            ));
+        }
+    }
     out.into_iter().collect()
 }
 
@@ -4001,9 +4019,10 @@ fn a_stale_or_missing_measurement_is_an_open_gate() {
     record["measurements"][0]["includes_commits"] = json!(g.must_include);
     record["corpora"] = json!([{ "name": "corpus", "corpus_commit": "a".repeat(40), "languages": { "go": meeting_go_claims() } }]);
     let open = open_gates(&record, std::slice::from_ref(&p), &g);
+    let corpus_open: Vec<&String> = open.iter().filter(|f| f.starts_with("corpus:")).collect();
     assert!(
-        open.is_empty(),
-        "fresh, labelled and meeting every claim: {open:?}"
+        corpus_open.is_empty(),
+        "fresh, labelled and meeting every claim: {corpus_open:?}"
     );
 
     // A labelled row at another corpus commit is not a measurement of the pin.
@@ -4013,6 +4032,43 @@ fn a_stale_or_missing_measurement_is_an_open_gate() {
         open.iter()
             .any(|f| f.contains("confident edge precision is unmeasured")),
         "{open:?}"
+    );
+}
+
+#[test]
+fn open_gates_reports_unpinned_recall_keys() {
+    let (pins, g) = load_pins();
+    let record = load_record();
+    let open = open_gates(&record, &pins, &g);
+    for unpinned in ["c", "java"] {
+        assert!(
+            open.iter()
+                .any(|f| f.contains(&format!("corpora.json: {unpinned}: no pinned corpus"))),
+            "expected unpinned recall key diagnostic for {unpinned}, got: {open:#?}"
+        );
+    }
+
+    // When pins cover every language family in RECALL_KEYS, zero unpinned-key diagnostics are emitted.
+    let all_langs_pin = pin(
+        "all",
+        &[
+            "go",
+            "python",
+            "typescript",
+            "rust",
+            "swift",
+            "kotlin",
+            "c",
+            "java",
+        ],
+    );
+    let empty_record = json!({ "corpora": [], "measurements": [] });
+    let open_all = open_gates(&empty_record, std::slice::from_ref(&all_langs_pin), &g);
+    assert!(
+        !open_all
+            .iter()
+            .any(|f| f.starts_with("corpora.json:") && f.contains("no pinned corpus")),
+        "unexpected unpinned-key diagnostic when all RECALL_KEYS are covered: {open_all:#?}"
     );
 }
 
