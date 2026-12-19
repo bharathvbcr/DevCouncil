@@ -1069,7 +1069,8 @@ mod tests {
         for &(src, dst) in edges {
             builder.add_edge(src, dst, 0);
         }
-        CsrGraphReader::from_bytes(builder.build()).expect("open CSR from bytes")
+        CsrGraphReader::from_bytes(builder.build().expect("build CSR"))
+            .expect("open CSR from bytes")
     }
 
     fn make_target(
