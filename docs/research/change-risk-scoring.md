@@ -2,9 +2,9 @@
 
 - **Study ID**: `change-risk-scoring`
 - **Repository**: `DevCouncil`
-- **Flag**: `DEVMAP_EXP_CHANGE_RISK` (environment variable; `1|true|yes|on` enables it; off by default)
-- **Code references**: `rust/devmap-query/src/change_risk.rs`, `rust/devmap-query/src/merge_queue.rs`, `benchmarks/change-risk/{extract_dataset.py,model.py,metrics.py,run_benchmark.py,test_change_risk.py}`
-- **Status**: `iterate`
+- **Flag**: `DEVMAP_EXP_CHANGE_RISK` (retired and removed from code)
+- **Code references**: `rust/devmap-query/src/merge_queue.rs` (default heuristic retained; `rust/devmap-query/src/change_risk.rs` deleted on retirement), `rust/devmap-analyze/src/graph_intel.rs`, `benchmarks/change-risk/{extract_dataset.py,model.py,metrics.py,run_benchmark.py,test_change_risk.py}` (archived)
+- **Status**: `drop`
 - **Owning loop**: `devmap-query`
 
 ## Pre-stated hypothesis
@@ -74,18 +74,16 @@ The approach is refuted (and must not be adopted as default) if the per-repo tre
 
 ## Decision
 
-**Status: `iterate` (do not adopt; retain behind `DEVMAP_EXP_CHANGE_RISK` off by default, and retire to `drop` unless the next effort-normalized / cross-repo iteration clears both gates).**
+**Status: `drop` (retired; `DEVMAP_EXP_CHANGE_RISK` and `rust/devmap-query/src/change_risk.rs` removed; built-in deterministic heuristics in `merge_queue.rs` and `graph_intel.rs` retained as default).**
 
-The first-trial evidence refutes adopting per-repo GBDT ensembles as the default merge-queue risk scorer: although release-build inference (`76.23 µs` p95) and Recall@20% LOC vs. diff-size (`+0.0860`, CI `[+0.0439, +0.1414]`) pass, the model overfits small per-repo histories (`+0.12` to `+0.33` train-test PR-AUC gap), fails to beat `diff_size` on PR-AUC (`-0.1184`, CI `[-0.1612, -0.0755]`), and does not justify its training/sidecar complexity over the existing `merge_queue.rs` and `graph_intel.rs` heuristics.
+The recorded trial evidence refutes adopting per-repo GBDT ensembles as the default merge-queue risk scorer: although release-build inference (`76.23 µs` p95) and Recall@20% LOC vs. diff-size (`+0.0860`, CI `[+0.0439, +0.1414]`) pass, the model overfits small per-repo histories (`+0.1219` to `+0.3348` train-test PR-AUC gap), fails to beat `diff_size` on PR-AUC (`-0.1184`, CI `[-0.1612, -0.0755]`), and trails the zero-training `graph_intel.rs` heuristic on both pooled PR-AUC (`0.4048` vs `0.4421`) and pooled Recall@20% LOC (`0.0930` vs `0.1186`). Keeping the unused sidecar code path behind `DEVMAP_EXP_CHANGE_RISK` adds maintenance drag without justifying its training/sidecar complexity over the existing `merge_queue.rs` and `graph_intel.rs` heuristics, so the study is closed as `drop`.
 
 ## Owning-loop handover spec
 
-- **Owner**: `devmap-query` maintainers (`rust/devmap-query/src/change_risk.rs`, `rust/devmap-query/src/merge_queue.rs`).
-- **Current contract & guardrails**:
-  - `DEVMAP_EXP_CHANGE_RISK` remains **off by default**. When unset, `plan_merge_queue` performs zero sidecar I/O and emits byte-identical JSON and CLI/PR-gate output (`merge_queue_plan.rs`, `dedup.go`).
-  - Blocking PR gate verdicts in `backend/go_orchestrator/devcouncil/prgate/evaluate.go` are untouched, and no trained repo-specific weights are committed into release artifacts.
-  - Cold-start repositories (`labeled_fix_commits < 30`) or missing/invalid sidecars report explicit `experimental_risk_status` (`degraded_missing_sidecar`, `degraded_cold_start`, `degraded_invalid_sidecar`) and fall back safely to the existing heuristic formula.
-- **Next iteration (or retirement path)**:
-  1. Test an **effort-normalized objective** (`defect_density = label / log1p(diff_loc)`) and **depth-1/depth-2 stumps or pooled cross-repo priors** with stronger regularization to eliminate the `+0.12`–`+0.33` overfitting gap, using real DevMap CSR graph snapshots per fold rather than pinned-HEAD static approximations.
-  2. Re-run `benchmarks/change-risk/run_benchmark.py` across `ripgrep`, `zap`, and `zod`.
-  3. **Graduation criteria**: Paired 95% bootstrap intervals (2,000 resamples) must exclude zero on **both** PR-AUC and Recall@20% LOC against `diff_size`, `merge_queue.rs`, and the linear ablation, with release-build p95 latency `< 250 ms`. If the next iteration still fails either gate, set `status` to `"drop"` in `docs/research/ledger.json` and delete `DEVMAP_EXP_CHANGE_RISK` and `change_risk.rs` in the same PR.
+- **Owner**: `devmap-query` maintainers (`rust/devmap-query/src/merge_queue.rs`) and `devmap-analyze` maintainers (`rust/devmap-analyze/src/graph_intel.rs`).
+- **Closure & retained contract**:
+  - `DEVMAP_EXP_CHANGE_RISK`, `rust/devmap-query/src/change_risk.rs`, `plan_merge_queue_from_targets_with_change_risk`, and experimental report fields (`experimental_risk_status`, `experimental_risk_bps`, `experimental_top_features`) have been deleted.
+  - `plan_merge_queue` computes merge risk solely via the deterministic heuristic formula in `rust/devmap-query/src/merge_queue.rs` with zero sidecar I/O and byte-identical default JSON/CLI/PR-gate output (`merge_queue_plan.rs`, `dedup.go`).
+  - Hotspot scoring continues to use the zero-training `score_hotspots_from_coupling` formula in `rust/devmap-analyze/src/graph_intel.rs`.
+  - Blocking PR gate verdicts in `backend/go_orchestrator/devcouncil/prgate/evaluate.go` remain untouched, and no trained weights or model sidecars are shipped in release artifacts.
+  - Offline benchmark scripts under `benchmarks/change-risk/` remain archived as a reproducible record of the refuted study. Any future learned risk scorer must open a new tracked research study in `docs/research/ledger.json` rather than reviving `DEVMAP_EXP_CHANGE_RISK`.

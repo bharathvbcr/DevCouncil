@@ -1,5 +1,11 @@
 # Per-Repo Change-Risk Scorer Offline Benchmark Harness
 
+> **Status: Archived (`drop`).** The `change-risk-scoring` study
+> (`DEVMAP_EXP_CHANGE_RISK`, registered in `docs/research/ledger.json`) was
+> refuted and retired to `drop` (see `docs/research/change-risk-scoring.md`).
+> The runtime GBDT sidecar scorer has been removed from `devmap-query`; these
+> scripts remain archived as a reproducible offline record of the study.
+
 Reproducible, 100% offline-during-measurement training and rolling temporal
 evaluation harness for the `change-risk-scoring` research study
 (`DEVMAP_EXP_CHANGE_RISK`, registered in `docs/research/ledger.json`).
