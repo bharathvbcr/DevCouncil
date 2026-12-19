@@ -1720,7 +1720,7 @@ mod tests {
         for &(src, dst) in edges {
             builder.add_edge(src, dst, 0);
         }
-        CsrGraphReader::from_bytes(builder.build()).expect("open CSR")
+        CsrGraphReader::from_bytes(builder.build().expect("build CSR")).expect("open CSR")
     }
 
     fn empty_target(name: &str, nodes: &[u32]) -> PrecollectedMergeTarget {
