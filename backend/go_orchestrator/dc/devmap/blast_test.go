@@ -276,3 +276,33 @@ func TestBlastImpactedConfidenceValidation(t *testing.T) {
 		}
 	}
 }
+
+func TestBlastDecodesWalkCaveats(t *testing.T) {
+	base := blastDoc("[]", "[]")
+	withCaveats := strings.Replace(base, `"unavailable": []`, `"unavailable": [],
+  "walk_caveats": [
+    {"kind": "isolated_seeds", "message": "2 indexed seed(s) have no inbound callers", "seed_count": 2},
+    {"kind": "unresolved_namesakes", "message": "ambiguous helper name"}
+  ]`, 1)
+	b, err := DecodeBlast([]byte(withCaveats))
+	if err != nil {
+		t.Fatalf("DecodeBlast with walk_caveats failed: %v", err)
+	}
+	if len(b.WalkCaveats) != 2 {
+		t.Fatalf("walk_caveats = %+v, want 2 entries", b.WalkCaveats)
+	}
+	if b.WalkCaveats[0].Kind != "isolated_seeds" || b.WalkCaveats[0].SeedCount == nil || *b.WalkCaveats[0].SeedCount != 2 {
+		t.Errorf("walk_caveats[0] = %+v", b.WalkCaveats[0])
+	}
+	if b.WalkCaveats[1].Kind != "unresolved_namesakes" || b.WalkCaveats[1].SeedCount != nil || b.WalkCaveats[1].Message != "ambiguous helper name" {
+		t.Errorf("walk_caveats[1] = %+v", b.WalkCaveats[1])
+	}
+	// Omitting walk_caveats remains valid (Rust skips serializing empty vecs).
+	plain, err := DecodeBlast([]byte(base))
+	if err != nil {
+		t.Fatalf("DecodeBlast without walk_caveats failed: %v", err)
+	}
+	if len(plain.WalkCaveats) != 0 {
+		t.Errorf("expected empty walk_caveats, got %+v", plain.WalkCaveats)
+	}
+}

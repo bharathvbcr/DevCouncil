@@ -46,6 +46,18 @@ type Blast struct {
 	Unattributed []BlastUnattributed
 	// Unavailable names every way the answer is a lower bound.
 	Unavailable []BlastUnavailable
+	// WalkCaveats carries structured non-fatal walk diagnostics (for example,
+	// indexed seeds with no inbound edges or unresolved-namesake candidates)
+	// that do not make the report incomplete.
+	WalkCaveats []BlastWalkCaveat
+}
+
+// BlastWalkCaveat is a structured non-fatal diagnostic recorded during a
+// multi-seed blast graph walk.
+type BlastWalkCaveat struct {
+	Kind      string `json:"kind"`
+	Message   string `json:"message"`
+	SeedCount *int   `json:"seed_count,omitempty"`
 }
 
 // BlastChangedFile is one file of the diff. Status is the producer's kind:
@@ -160,6 +172,7 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 			} `json:"reason"`
 		} `json:"unattributed"`
 		Unavailable *[]json.RawMessage `json:"unavailable"`
+		WalkCaveats []BlastWalkCaveat  `json:"walk_caveats"`
 	}
 	if err := json.Unmarshal(trimmed, &w); err != nil {
 		return nil, fmt.Errorf("devmap blast returned unparseable output: %w", err)
@@ -183,11 +196,12 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 	}
 
 	b := &Blast{
-		Change:   *w.Change,
-		Complete: *w.Complete,
-		Seeds:    *w.Seeds,
-		Impacted: make([]BlastImpact, 0, len(*w.Impacted)),
-		Tests:    *w.Tests,
+		Change:      *w.Change,
+		Complete:    *w.Complete,
+		Seeds:       *w.Seeds,
+		Impacted:    make([]BlastImpact, 0, len(*w.Impacted)),
+		Tests:       *w.Tests,
+		WalkCaveats: w.WalkCaveats,
 	}
 	for i, imp := range *w.Impacted {
 		if err := checkRepoPath(imp.FilePath); err != nil || imp.QualifiedName == "" || imp.Distance < 0 {

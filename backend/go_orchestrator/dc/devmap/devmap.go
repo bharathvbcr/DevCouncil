@@ -1104,12 +1104,37 @@ func isUnsupportedPathFlagErr(err error) bool {
 			strings.Contains(msg, "unrecognized"))
 }
 
+// DeadOptions configures a `devmap dead` query.
+type DeadOptions struct {
+	Paths []string
+}
+
 // Dead lists symbols with no discovered callers, preserving dead_clusters,
 // dead_clusters_truncated, dead_clusters_incomplete, and excluded fields.
 func (c *Client) Dead(ctx context.Context) (DeadResult, error) {
+	return c.DeadWithOptions(ctx, DeadOptions{})
+}
+
+// DeadWithOptions lists symbols with no discovered callers, optionally scoped
+// to one or more repository-relative path prefixes via repeatable `--path`
+// flags, preserving dead_clusters and excluded fields.
+func (c *Client) DeadWithOptions(ctx context.Context, opts DeadOptions) (DeadResult, error) {
 	args := []string{"dead", "--budget", strconv.Itoa(c.Budget)}
+	hasPaths := false
+	for _, p := range opts.Paths {
+		if p != "" {
+			hasPaths = true
+			args = append(args, "--path", p)
+		}
+	}
 	var wire deadResult
 	if _, err := c.decode(ctx, &wire, c.Timeout, args...); err != nil {
+		if hasPaths && isUnsupportedPathFlagErr(err) {
+			return DeadResult{}, fmt.Errorf(
+				"installed devmap binary does not support `--path` on `devmap dead`; upgrade or rebuild devmap to run path-scoped dead-symbol queries: %w",
+				err,
+			)
+		}
 		return DeadResult{}, err
 	}
 	if err := assertShape(args[0], wire.Items); err != nil {
