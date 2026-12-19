@@ -803,6 +803,7 @@ impl Resolver {
                     // declares, derefs to, inherits and is blanket-supplied no
                     // member of this name (set by the typed-receiver rung).
                     let mut rust_member_miss = false;
+                    let mut rust_derived_class: Option<UnresolvedClass> = None;
                     let mut typed_member_absent = false;
                     // A Rust call the receiver's wrapper answers itself
                     // (`Arc::clone`): the module declaring that wrapper.
@@ -1066,14 +1067,22 @@ impl Resolver {
                                 && inherited.is_none()
                                 && blanket.is_none()
                                 && !self.type_methods.contains_key(&key)
-                                && self.declares_type(family, &class_type)
-                                && !self.rust_type_is_external_in_caller(
+                            {
+                                if let Some(derived_class) = self.rust_derived_trait_class(
                                     &ext.file_path,
                                     &class_type,
-                                    receiver_mod_qualifier,
-                                )
-                            {
-                                rust_member_miss = true;
+                                    &call.callee_name,
+                                ) {
+                                    rust_derived_class = Some(derived_class);
+                                } else if self.declares_type(family, &class_type)
+                                    && !self.rust_type_is_external_in_caller(
+                                        &ext.file_path,
+                                        &class_type,
+                                        receiver_mod_qualifier,
+                                    )
+                                {
+                                    rust_member_miss = true;
+                                }
                             }
                             if let Some((target_f, target_symbol)) = blanket {
                                 resolution = Some(Arc::new(Resolution::UniqueGlobal {
@@ -2875,6 +2884,8 @@ impl Resolver {
                             UnresolvedClass::External {
                                 module: module.to_string(),
                             }
+                        } else if let Some(derived_class) = rust_derived_class {
+                            derived_class
                         } else if typed_member_absent {
                             UnresolvedClass::UnresolvedMember
                         } else if local_binding_miss {

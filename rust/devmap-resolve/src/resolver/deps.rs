@@ -365,6 +365,10 @@ pub(super) enum TableId {
     RustLocalBindings = 156,
     StructuralTypes = 157,
     StructuralAliasesByName = 158,
+    RustTypeTableCrateKeys = 159,
+    RustTypeTableTypesInCrate = 160,
+    RustTypeTableDerivedTraits = 161,
+    RustTypeTableGlobRoots = 162,
 }
 
 #[inline]

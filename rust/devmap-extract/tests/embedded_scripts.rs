@@ -1196,8 +1196,9 @@ fn the_cache_identity_covers_the_embedded_grammars() {
         // v141 records TypeScript object type alias property_signature members as Field symbols, FieldType entries and JS_ELEMENT_SLOT element bindings (pull request #667).
         // v142 populates LocalBinding.element_of and RUST_ELEMENT_SLOT for Rust collection fields/loops/closures and adds Rayon par_iter* support (pull request #672, stamped 138 on its branch).
         // v143 adds Extraction::structural_shapes (factory return shapes, local initializers, structural type aliases, JSX context providers) and destructured call local initializers.
+        // v144 extracts Rust tuple-struct positional field types (ordered_field_declaration_list) and #[derive(...)] traits on Rust structs/enums in RustScopeFacts::derived_traits.
         EXTRACTION_SCHEMA_VERSION,
-        "143",
+        "144",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

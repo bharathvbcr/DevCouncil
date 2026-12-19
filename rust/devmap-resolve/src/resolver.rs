@@ -535,6 +535,7 @@ pub struct Resolver {
     /// Root-down Rust crate-instance and module-parent graph (replaces `rust_path_modules`
     /// and `rust_crate_src_root`).
     rust_module_graph: rust_site_scope::RustModuleGraph,
+    rust_type_table: rust_type_table::RustTypeTable,
     /// Rust: `<file>` -> the module files its `use m::*;` globs name, private
     /// ones included. A child module sees what its parent's private globs
     /// brought in, which `rust_module_globs` (the `pub use` surface) does not say.
@@ -1219,6 +1220,7 @@ impl Resolver {
             rust_crate_of_file: TrackedMap::new(TableId::RustCrateOfFile),
             rust_glob_names: TrackedMap::new(TableId::RustGlobNames),
             rust_module_graph: rust_site_scope::RustModuleGraph::default(),
+            rust_type_table: rust_type_table::RustTypeTable::default(),
             rust_scope_globs: TrackedMap::new(TableId::RustScopeGlobs),
             rust_scope_named: TrackedMap::new(TableId::RustScopeNamed),
             default_exports: TrackedMap::new(TableId::DefaultExports),
@@ -1401,6 +1403,7 @@ impl Resolver {
         self.rust_crate_of_file.write_fingerprints(&mut out);
         self.rust_glob_names.write_fingerprints(&mut out);
         self.rust_module_graph.write_fingerprints(&mut out);
+        self.rust_type_table.write_fingerprints(&mut out);
         self.rust_scope_globs.write_fingerprints(&mut out);
         self.rust_scope_named.write_fingerprints(&mut out);
         self.default_exports.write_fingerprints(&mut out);
@@ -1672,6 +1675,7 @@ mod php_namespace;
 
 mod rust_modules;
 mod rust_type_route;
+mod rust_type_table;
 
 mod rust_site_scope;
 use rust_site_scope::{RustOrigin, Site};

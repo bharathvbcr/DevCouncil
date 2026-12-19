@@ -1368,6 +1368,23 @@ impl Resolver {
         }
     }
 
+    /// Whether `receiver` is a Rust literal expression (string, raw string,
+    /// byte/c-string, char, byte char, bool, or numeric literal) whose built-in
+    /// methods come from `core`/`std` rather than an uninferred value binding.
+    pub(super) fn is_rust_literal_receiver(receiver: &str) -> bool {
+        if !Self::rust_literal_types(receiver).is_empty() {
+            return true;
+        }
+        let text = receiver.trim();
+        text.starts_with("b\"")
+            || text.starts_with("br\"")
+            || text.starts_with("br#")
+            || text.starts_with("c\"")
+            || text.starts_with("cr\"")
+            || text.starts_with("cr#")
+            || text.starts_with("b'")
+    }
+
     /// The type of a Rust call's value spelled as a receiver.
     ///
     /// The extractor names a call receiver by the call's callee (`make().run()`
@@ -1517,7 +1534,10 @@ impl Resolver {
         }
         (self.unique_indexed_type(LangFamily::Rust, &nominal)
             || self.unique_indexed_trait(&nominal)
-            || self.names_one_type_in_both(file, callee_file, &nominal))
+            || self.names_one_type_in_both(file, callee_file, &nominal)
+            || self
+                .rust_type_table
+                .names_same_type_in_crate(file, callee_file, &nominal))
         .then_some(nominal)
     }
 
@@ -2507,7 +2527,13 @@ impl Resolver {
         } else {
             (raw_member, false)
         };
-        if !Self::is_plain_ident(member) {
+        let valid_member = if family == LangFamily::Rust {
+            Self::is_plain_ident(member)
+                || (!member.is_empty() && member.bytes().all(|b| b.is_ascii_digit()))
+        } else {
+            Self::is_plain_ident(member)
+        };
+        if !valid_member {
             return None;
         }
         let root = Self::path_root(prefix);
@@ -3580,20 +3606,26 @@ impl Resolver {
         let nominal = self.field_type_on(&owner_file, &owner, field)?;
         (self.unique_indexed_type(family, &nominal)
             || self.names_one_type_in_both(file, &owner_file, &nominal)
+            || (family == LangFamily::Rust
+                && self
+                    .rust_type_table
+                    .names_same_type_in_crate(file, &owner_file, &nominal))
             || (family != LangFamily::Rust
                 && self.unique_indexed_interface_or_mixin(family, &nominal)))
         .then_some(nominal)
     }
 
     /// The file declaring the Rust struct `owner` when it is not `file`: the
-    /// file this one imports it from, else the one Rust struct of that name.
+    /// file this one imports it from, else the one Rust struct of that name in
+    /// the owning crate, else the unique Rust struct of that name.
     fn rust_struct_elsewhere(&self, file: &str, owner: &str) -> Option<(String, String)> {
         self.type_elsewhere(LangFamily::Rust, file, owner)
     }
 
     /// The file declaring a `family` class/struct `owner` when it is not
-    /// `file`: the file this one imports it from, else the unique same-family
-    /// class/struct of that name.
+    /// `file`: the file this one imports it from, else (for Rust) the unique
+    /// struct in the caller's crate, else the unique same-family class/struct
+    /// of that name.
     fn type_elsewhere(
         &self,
         family: LangFamily,
@@ -3616,6 +3648,18 @@ impl Resolver {
                 // may be where it comes from.
                 if self.names_a_non_local_import(file, &owner) {
                     return None;
+                }
+                if family == LangFamily::Rust {
+                    if let Some(crate_decl_file) =
+                        self.rust_type_table.unique_struct_in_crate(file, &owner)
+                    {
+                        return Some(crate_decl_file);
+                    }
+                    // If the caller's crate itself declares multiple structs of
+                    // this name, abstain rather than falling through to another crate.
+                    if self.rust_type_table.declares_type_in_crate(file, &owner) {
+                        return None;
+                    }
                 }
                 // Outside Rust an interface, trait or (Ruby) module can own
                 // the field too: Java/C# interface constants, PHP traits, and

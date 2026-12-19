@@ -2351,6 +2351,16 @@ pub struct RustMethodImpl {
     pub span: TextRange,
 }
 
+/// Derived traits attached to a Rust `struct` or `enum` via `#[derive(...)]`
+/// or `#[cfg_attr(..., derive(...))]`.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub struct RustDerivedTraits {
+    /// Bare name of the declaring `struct` or `enum`.
+    pub type_name: String,
+    /// Sorted, deduplicated derived trait names (tail identifier segment, e.g. `"Clone"`).
+    pub traits: Vec<String>,
+}
+
 /// Rust facts the symbol table cannot carry. See [`Extraction::rust_scope_facts`].
 ///
 /// The extractor files an inline module's items, and the items of a function
@@ -2391,6 +2401,10 @@ pub struct RustScopeFacts {
     /// inline modules whose leading `super`s were absorbed into `self::..`.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub absorbed_super_sites: Vec<(usize, usize)>,
+    /// Derived traits attached to `struct_item` and `enum_item` declarations
+    /// in this file, sorted and deduplicated by `type_name`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub derived_traits: Vec<RustDerivedTraits>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

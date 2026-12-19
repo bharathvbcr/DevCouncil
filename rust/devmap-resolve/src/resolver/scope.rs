@@ -498,10 +498,130 @@ impl Resolver {
             {
                 return true;
             }
+            if self
+                .rust_cargo_external_roots
+                .get(caller_file)
+                .is_some_and(|roots| roots.contains(root))
+            {
+                return true;
+            }
+            // A qualified path like `tree_sitter::Node` whose root is neither a
+            // Rust path keyword nor a local module/workspace crate and whose
+            // path prefix matches no indexed declaration of `type_name` names an
+            // external dependency type even when no `use` or `Cargo.toml` is
+            // present.
+            if !matches!(root, "crate" | "self" | "super")
+                && !self
+                    .local_module_roots
+                    .get(caller_file)
+                    .is_some_and(|roots| roots.contains(root))
+                && self.rust_crate_root_for(caller_file, root).is_none()
+            {
+                let qual_prefix = qualifier.replace("::", "/");
+                let matches_any_decl = self.symbol_index.get(type_name).into_iter().flatten().any(
+                    |(path, kind, candidate_family, _)| {
+                        LangFamily::Rust.admits(*candidate_family)
+                            && matches!(
+                                kind,
+                                SymbolKind::Struct
+                                    | SymbolKind::Enum
+                                    | SymbolKind::Interface
+                                    | SymbolKind::Trait
+                            )
+                            && (path.starts_with(&format!("{qual_prefix}/"))
+                                || path.contains(&format!("/{qual_prefix}/"))
+                                || path.starts_with(&format!("{root}/"))
+                                || path.contains(&format!("/{root}/")))
+                    },
+                );
+                if !matches_any_decl {
+                    return true;
+                }
+            }
         }
-        self.external_imports
+        if let Some(imports) = self.external_imports.get(caller_file) {
+            if imports.contains_key(type_name) {
+                return true;
+            }
+            // An external glob import (`use tree_sitter::*;`) claims any bare
+            // type name that is neither locally imported nor declared in the
+            // caller's crate.
+            let has_external_glob = imports.contains_key(STAR_IMPORT)
+                || self
+                    .rust_type_table
+                    .glob_roots_of_file(caller_file)
+                    .is_some_and(|roots| {
+                        roots.iter().any(|root| {
+                            imports.contains_key(root)
+                                || crate::builtins::is_reserved_module_root(LangFamily::Rust, root)
+                                || self
+                                    .external_module_roots
+                                    .get(caller_file)
+                                    .is_some_and(|ext_roots| ext_roots.contains(root))
+                                || self
+                                    .rust_cargo_external_roots
+                                    .get(caller_file)
+                                    .is_some_and(|ext_roots| ext_roots.contains(root))
+                        })
+                    });
+            if has_external_glob
+                && !self
+                    .import_bindings
+                    .get(caller_file)
+                    .is_some_and(|bindings| bindings.contains_key(type_name))
+                && !self
+                    .rust_type_table
+                    .declares_type_in_crate(caller_file, type_name)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// If `type_name` in `caller_file` (same-file, explicitly imported, or
+    /// unique in the owning crate) derives a standard trait supplying `method`
+    /// (such as `#[derive(Clone)]` for `.clone()`), return its
+    /// [`UnresolvedClass`] so the call is not misclassified as
+    /// `UnresolvedMember`.
+    pub(super) fn rust_derived_trait_class(
+        &self,
+        caller_file: &str,
+        type_name: &str,
+        method: &str,
+    ) -> Option<UnresolvedClass> {
+        let (trait_name, class) =
+            super::rust_type_table::RustTypeTable::derived_trait_for_method(method)?;
+        if self
+            .rust_type_table
+            .has_derived_trait(caller_file, type_name, trait_name)
+        {
+            return Some(class);
+        }
+        if let Some((target_file, original_name)) = self
+            .import_bindings
             .get(caller_file)
-            .is_some_and(|imports| imports.contains_key(type_name))
+            .and_then(|bindings| bindings.get(type_name))
+        {
+            if self
+                .rust_type_table
+                .has_derived_trait(target_file, original_name, trait_name)
+            {
+                return Some(class);
+            }
+        }
+        if let Some(crate_file) = self
+            .rust_type_table
+            .unique_type_in_crate(caller_file, type_name)
+        {
+            if self
+                .rust_type_table
+                .has_derived_trait(&crate_file, type_name, trait_name)
+            {
+                return Some(class);
+            }
+        }
+        None
     }
 
     /// The indexed type declares no member of this name on itself, on any

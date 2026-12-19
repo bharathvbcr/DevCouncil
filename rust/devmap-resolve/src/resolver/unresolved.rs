@@ -909,6 +909,9 @@ impl Resolver {
         // `metrics.counters.Inc()` is evidence about `metrics` and
         // `std::fs::write()` is evidence about `std`. Both separators are
         // handled because Rust's `scoped_identifier` receivers use `::`.
+        if family == LangFamily::Rust && Self::is_rust_literal_receiver(receiver) {
+            return UnresolvedClass::Builtin;
+        }
         let root = Self::path_root(receiver);
         let receiver_binding = match position {
             UsePosition::Value { receiver_binding } => receiver_binding,

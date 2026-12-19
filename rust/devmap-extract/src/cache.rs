@@ -1245,7 +1245,11 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// local initializers, TypeScript structural object type aliases, `createContext<T>`,
 /// and JSX `<Context.Provider value={...}>`) and populates `LocalBinding::initializer`
 /// for JS/TS destructured call locals (`makeStore().store`).
-pub const EXTRACTION_SCHEMA_VERSION: &str = "143";
+/// v144 extracts positional Rust tuple-struct field types (`ordered_field_declaration_list`)
+/// into `declared_types` (`0`, `1`, ...) and records `#[derive(...)]` traits on Rust
+/// `struct_item` / `enum_item` declarations in `RustScopeFacts::derived_traits`.
+/// A v143 Rust payload omits tuple-struct field types and derive metadata.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "144";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

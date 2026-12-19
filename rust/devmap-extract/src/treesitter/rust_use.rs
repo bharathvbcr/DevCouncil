@@ -331,6 +331,7 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
     let mut cfg_attr_spans: Vec<(usize, usize)> = Vec::new();
     let mut method_impls: Vec<RustMethodImpl> = Vec::new();
     let mut absorbed_super_sites: Vec<(usize, usize)> = Vec::new();
+    let mut derived_traits_by_type: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
     let mut derefs = BTreeSet::new();
     let mut blankets = BTreeSet::new();
     let mut complete = true;
@@ -592,6 +593,24 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
                     }
                 }
             }
+            if matches!(node.kind(), "struct_item" | "enum_item") {
+                if let Some(type_name) = get_child_text(node, "name", source) {
+                    if !type_name.is_empty() {
+                        let leaves = rust_item_attribute_leaves(node, source);
+                        let traits: Vec<String> = leaves
+                            .iter()
+                            .filter(|leaf| leaf.name == "derive")
+                            .flat_map(|leaf| rust_all_derive_tail_names(&leaf.whole))
+                            .collect();
+                        if !traits.is_empty() {
+                            derived_traits_by_type
+                                .entry(type_name)
+                                .or_default()
+                                .extend(traits);
+                        }
+                    }
+                }
+            }
         }
         push_named_children(node, &mut walk_cursor, &mut stack);
     }
@@ -638,6 +657,13 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
             }),
             method_impls,
             absorbed_super_sites,
+            derived_traits: derived_traits_by_type
+                .into_iter()
+                .map(|(type_name, traits)| crate::model::RustDerivedTraits {
+                    type_name,
+                    traits: traits.into_iter().collect(),
+                })
+                .collect(),
         }),
         deref_targets: derefs.into_iter().collect(),
         blanket_impl_params: blankets.into_iter().collect(),
@@ -1011,6 +1037,27 @@ fn rust_bare_derive_names(whole: &str) -> Vec<String> {
         .map(str::trim)
         .filter(|t| !t.is_empty() && !t.contains("::"))
         .map(str::to_string)
+        .collect()
+}
+
+/// Tail identifier segments of every trait listed in a `derive(..)` attribute,
+/// accepting both bare (`Clone`) and path-qualified (`std::clone::Clone`,
+/// `serde::Serialize`) spellings.
+fn rust_all_derive_tail_names(whole: &str) -> Vec<String> {
+    let args = whole
+        .split_once('(')
+        .map_or("", |(_, rest)| rest.trim_end_matches(')'));
+    rust_split_top_level_commas(args)
+        .into_iter()
+        .filter_map(|raw| {
+            let trimmed = raw.trim();
+            let tail = trimmed.rsplit("::").next().unwrap_or(trimmed).trim();
+            (!tail.is_empty()
+                && tail
+                    .chars()
+                    .all(|ch| ch.is_ascii_alphanumeric() || ch == '_'))
+            .then(|| tail.to_string())
+        })
         .collect()
 }
 

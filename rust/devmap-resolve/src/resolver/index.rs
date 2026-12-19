@@ -34,6 +34,7 @@ impl Resolver {
         self.rust_crate_of_file.clear();
         self.rust_glob_names.clear();
         self.rust_module_graph = super::rust_site_scope::RustModuleGraph::default();
+        self.rust_type_table.clear();
         self.rust_scope_globs.clear();
         self.rust_scope_named.clear();
         self.default_exports.clear();
@@ -1003,6 +1004,11 @@ impl Resolver {
             extractions,
             &self.rust_manifest_crates,
             self.rust_site_scope.as_untracked(),
+        );
+        self.rust_type_table = super::rust_type_table::RustTypeTable::build(
+            extractions,
+            &self.rust_module_graph,
+            self.rust_crate_of_file.as_untracked(),
         );
         self.rust_restricted_claims
             .replace(Self::collect_rust_restricted_claims(extractions));
