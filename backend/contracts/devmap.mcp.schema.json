@@ -1104,6 +1104,15 @@
             ],
             "type": "string"
           },
+          "clone_kind": {
+            "description": "Clone-only filter: restrict to one clone kind. Rejected unless `check` is `clones` or `snapshot`.",
+            "enum": [
+              "exact",
+              "structural",
+              "near"
+            ],
+            "type": "string"
+          },
           "cross_file_only": {
             "default": false,
             "description": "Clone-only filter: return only clone groups spanning at least two distinct files.",
@@ -1130,12 +1139,31 @@
             "type": "boolean"
           },
           "kind": {
-            "description": "Clone-only filter: restrict to one clone kind. Rejected unless `check` is `clones` or `snapshot`.",
+            "description": "Dead-symbols / snapshot filter: one symbol kind (`function`, `struct`, `method`). Same as a single entry of `kinds`. On `check: \"clones\"`, a deprecated fallback accepts a clone kind (`exact`, `structural`, `near`) when `clone_kind` is omitted.",
             "enum": [
-              "exact",
-              "structural",
-              "near"
+              "file",
+              "module",
+              "class",
+              "struct",
+              "enum",
+              "interface",
+              "trait",
+              "function",
+              "method",
+              "field",
+              "variable",
+              "route",
+              "endpoint",
+              "eventsubscriber",
+              "markupanchor",
+              "stylerule",
+              "macro",
+              "dependency",
+              "subsystem",
+              "community"
             ],
+            "maxLength": 64,
+            "minLength": 1,
             "type": "string"
           },
           "kinds": {

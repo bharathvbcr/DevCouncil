@@ -517,10 +517,29 @@ pub fn status_output_schema(extra_properties: Value, extra_required: &[&str]) ->
             properties.insert(k, v);
         }
     }
+    properties
+        .entry("index_state".to_string())
+        .or_insert_with(|| {
+            json!({
+                "type": "string",
+                "description": "Machine-readable index health state: `ready`, `missing_store`, `unbuilt`, `stale`, `schema_mismatch`, or `degraded`."
+            })
+        });
+    properties
+        .entry("recovery_action".to_string())
+        .or_insert_with(|| {
+            json!({
+                "type": "object",
+                "description": "Structured recovery command (`command`, `summary`) when `index_state` is not `ready`; omitted on healthy `ready` answers."
+            })
+        });
     let mut required: Vec<Value> = CANONICAL_STATUS_REQUIRED_FIELDS
         .iter()
         .map(|s| json!(s))
         .collect();
+    if !required.iter().any(|v| v.as_str() == Some("index_state")) {
+        required.push(json!("index_state"));
+    }
     for &field in extra_required {
         if !required.iter().any(|v| v.as_str() == Some(field)) {
             required.push(json!(field));
@@ -838,6 +857,22 @@ mod tests {
                 "status schema missing required field {field}"
             );
         }
+        assert!(
+            req.iter().any(|v| v.as_str() == Some("index_state")),
+            "status schema must require index_state"
+        );
+        assert!(
+            schema["properties"]["index_state"].is_object(),
+            "status schema must declare index_state property"
+        );
+        assert!(
+            schema["properties"]["recovery_action"].is_object(),
+            "status schema must declare recovery_action property"
+        );
+        assert!(
+            !req.iter().any(|v| v.as_str() == Some("recovery_action")),
+            "status schema must keep recovery_action optional"
+        );
         assert_eq!(schema["properties"]["source_freshness"]["type"], "object");
     }
 
