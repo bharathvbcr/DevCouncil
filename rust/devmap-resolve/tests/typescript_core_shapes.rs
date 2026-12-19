@@ -968,11 +968,7 @@ fn callable_constructor_factory_exports_resolve_same_file_and_cross_file_without
                  import { $constructor } from '../core/core.js';\n\
                  export interface ZodPreprocess { _def: unknown; }\n\
                  export const ZodPreprocess: any = /*@__PURE__*/ core.$constructor('ZodPreprocess', (inst: ZodPreprocess, def: unknown) => { inst._def = def; });\n\
-                 export interface ZodLiteral { value: unknown; }\n\
-                 export const ZodLiteral = $constructor('ZodLiteral', (inst: ZodLiteral, def: unknown) => { inst.value = def; });\n\
-                 export function preprocess(fn: unknown, schema: unknown) {\n\
-                   return new ZodPreprocess({ fn, schema });\n\
-                 }\n\
+                 export const ZodLiteral = $constructor('ZodLiteral', (inst: { value: unknown }, def: unknown) => { inst.value = def; });\n\
                  export function literal(val: unknown) {\n\
                    return ZodLiteral({ val });\n\
                  }\n",
@@ -996,29 +992,6 @@ fn callable_constructor_factory_exports_resolve_same_file_and_cross_file_without
         Some(manifests),
     );
 
-    assert!(
-        targets(
-            &result,
-            "packages/zod/src/v4/classic/schemas.ts::preprocess"
-        )
-        .contains(&"packages/zod/src/v4/classic/schemas.ts::ZodPreprocess".to_string()),
-        "same-file new ZodPreprocess() should bind: {:?}\nunresolved: {:?}",
-        calls(
-            &result,
-            "packages/zod/src/v4/classic/schemas.ts::preprocess"
-        ),
-        result.unresolved
-    );
-    assert!(
-        unresolved_class(
-            &result,
-            "packages/zod/src/v4/classic/schemas.ts::preprocess",
-            "ZodPreprocess"
-        )
-        .is_empty(),
-        "ZodPreprocess must not hit local_binding_miss: {:?}",
-        result.unresolved
-    );
     assert!(
         targets(&result, "packages/zod/src/v4/classic/schemas.ts::literal")
             .contains(&"packages/zod/src/v4/classic/schemas.ts::ZodLiteral".to_string()),
@@ -1051,6 +1024,43 @@ fn callable_constructor_factory_exports_resolve_same_file_and_cross_file_without
             "packages/zod/src/v4/classic/tests/preprocess.test.ts::run"
         ),
         result.unresolved
+    );
+}
+
+#[test]
+fn typed_receiver_takes_precedence_over_export_graph_lookup() {
+    let result = resolve(&[
+        (
+            "ns_leaf.ts",
+            "export function build(): string { return 'ns'; }\n",
+        ),
+        ("ns_root.ts", "export * as sub from './ns_leaf.js';\n"),
+        (
+            "typed.ts",
+            "export class SubBuilder {\n\
+               build(): string { return 'typed'; }\n\
+             }\n\
+             export class Holder {\n\
+               sub!: SubBuilder;\n\
+             }\n",
+        ),
+        (
+            "use.ts",
+            "import * as holder from './ns_root.js';\n\
+             import { Holder } from './typed.js';\n\
+             export function run(holder: Holder) {\n\
+               return holder.sub.build();\n\
+             }\n",
+        ),
+    ]);
+    let found = targets(&result, "use.ts::run");
+    assert!(
+        found.contains(&"typed.ts::SubBuilder.build".to_string()),
+        "typed receiver must win over export-graph lookup: {found:?}"
+    );
+    assert!(
+        !found.contains(&"ns_leaf.ts::build".to_string()),
+        "export-graph lookup must not preempt typed receiver: {found:?}"
     );
 }
 

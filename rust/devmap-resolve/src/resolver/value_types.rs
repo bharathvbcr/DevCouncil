@@ -383,16 +383,18 @@ impl Resolver {
                     }
                 }
             } else {
-                if family == LangFamily::JsTs && !shadowed {
-                    if let Some(hit) = self
-                        .ts_export_graph_resolve_receiver_member(file, scope, receiver, function)
+                if let Some(base_type) = self.receiver_type_for(file, scope, receiver, None) {
+                    let key = (family, base_type, function.to_string());
+                    if let Some(hit) = self.type_methods.get(&key).and_then(|v| v.first()).cloned()
                     {
                         return Some(hit);
                     }
                 }
-                let base_type = self.receiver_type_for(file, scope, receiver, None)?;
-                let key = (family, base_type, function.to_string());
-                self.type_methods.get(&key)?.first().cloned()
+                if family == LangFamily::JsTs && !shadowed {
+                    return self
+                        .ts_export_graph_resolve_receiver_member(file, scope, receiver, function);
+                }
+                None
             }
         } else {
             if !Self::is_plain_ident(shape)
@@ -618,8 +620,6 @@ impl Resolver {
         let effective_written = instantiated_cpp.as_deref().unwrap_or(written.as_str());
         let mut nominal = if awaited {
             Self::admissible_awaited_nominal_type_for(Some(family), effective_written)?
-        } else if family == LangFamily::JsTs {
-            self.ts_admissible_nominal_return_type(effective_written, None)?
         } else {
             Self::admissible_nominal_type_for(Some(family), effective_written)?
         };

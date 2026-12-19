@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use devmap_extract::model::Extraction;
+use devmap_extract::model::{Extraction, SymbolKind};
 
 use super::{LangFamily, ResolvedImportTarget, Resolver};
 
@@ -232,6 +232,39 @@ impl Resolver {
         self.ts_export_graph_resolve_member_inner(module_file, member, 0, &mut visited)
     }
 
+    /// Look up an exported member in a TypeScript/JavaScript module file.
+    /// Delegates to [`Self::lookup_in_package`] first; only when that returns
+    /// `None` does it check for a TS companion pair (`export interface Foo` +
+    /// `export const Foo = $constructor(...)`) sharing one identity, admitting
+    /// the single `Function`/`Class` declaration when every other same-file
+    /// file-level declaration of `name` is an `Interface`.
+    fn ts_lookup_module_member(&self, module_file: &str, name: &str) -> Option<(String, String)> {
+        if let Some(hit) = self.lookup_in_package(module_file, name) {
+            return Some(hit);
+        }
+        let hits = self.symbol_index.get(name)?;
+        let mut callable: Option<String> = None;
+        for (path, kind, fam, identity) in hits {
+            if path != module_file
+                || *fam != LangFamily::JsTs
+                || !self.declared_at_file_level(path, identity)
+            {
+                continue;
+            }
+            match kind {
+                SymbolKind::Function | SymbolKind::Class => {
+                    if callable.is_some() {
+                        return None;
+                    }
+                    callable = Some(identity.to_string());
+                }
+                SymbolKind::Interface => {}
+                _ => return None,
+            }
+        }
+        callable.map(|id| (module_file.to_string(), id))
+    }
+
     fn ts_export_graph_resolve_member_inner(
         &self,
         module_file: &str,
@@ -248,12 +281,12 @@ impl Resolver {
         }
         if member == "default" {
             if let Some(local) = self.default_exports.get(module_file) {
-                if let Some(hit) = self.lookup_in_package(module_file, local) {
+                if let Some(hit) = self.ts_lookup_module_member(module_file, local) {
                     return Some(hit);
                 }
             }
         }
-        if let Some(hit) = self.lookup_in_package(module_file, member) {
+        if let Some(hit) = self.ts_lookup_module_member(module_file, member) {
             return Some(hit);
         }
         let node = self.ts_export_graph.get(module_file)?;

@@ -2508,11 +2508,6 @@ impl Resolver {
                 return Some(ty);
             }
         }
-        if family == LangFamily::JsTs {
-            if let Some(ty) = self.evaluate_ts_fluent_chain(file, scope, chain, binding) {
-                return Some(ty);
-            }
-        }
         let (prefix, raw_member) = Self::split_last_member(chain)?;
         let (member, is_call) = if family == LangFamily::JsTs {
             match Self::called_receiver(raw_member) {
@@ -2538,11 +2533,41 @@ impl Resolver {
             }
 
             // 2. Check if member is a method on base_type
-            return self.method_return_nominal_type(family, file, scope, &base_type, member);
+            if let Some(ty) =
+                self.method_return_nominal_type(family, file, scope, &base_type, member)
+            {
+                return Some(ty);
+            }
+            if family == LangFamily::JsTs {
+                return self.evaluate_ts_fluent_chain(file, scope, chain, binding);
+            }
+            return None;
         }
 
-        // Namespace-rooted TypeScript factory chains are handled by
-        // `evaluate_ts_fluent_chain` at the top of this function.
+        // Namespace-rooted TypeScript factory chain: `z.string().regex(...)` or
+        // `z.object(...).partial()` where `z` is a namespace import or
+        // re-exported namespace rather than a typed value.
+        if family == LangFamily::JsTs && Self::is_plain_ident(prefix) {
+            if let Some((callee_file, callee)) =
+                self.resolve_factory_callee(family, file, scope, &format!("{prefix}.{member}"))
+            {
+                if let Some(written) = self.return_types.get(&(callee_file, callee)) {
+                    if let Some(ty) =
+                        Self::admissible_nominal_type_for(Some(family), written.trim())
+                    {
+                        return Some(ty);
+                    }
+                }
+            }
+        }
+
+        // Multi-step TypeScript fluent chain fallback (`z.string().min().max()`,
+        // `z.core.string().min()`, `z.object().nullable().refine()`).
+        if family == LangFamily::JsTs {
+            if let Some(ty) = self.evaluate_ts_fluent_chain(file, scope, chain, binding) {
+                return Some(ty);
+            }
+        }
 
         // Rust constructor / associated function prefix: `Client::new().send()`
         // (`Client.new`) or `crate_a::Client::new().send()` (`crate_a::Client.new`).
@@ -2657,15 +2682,45 @@ impl Resolver {
             }
         }
 
-        let mut nominal = if family == LangFamily::JsTs {
-            self.ts_admissible_nominal_return_type(written, Some(bare_base))?
-        } else {
-            Self::admissible_nominal_type_for(Some(family), written)?
-        };
+        let mut nominal = Self::admissible_nominal_type_for(Some(family), written)?;
         if nominal == "Self" {
             nominal = bare_base.to_string();
         }
         Some(nominal)
+    }
+
+    /// Fluent-chain-only variant of [`Self::method_return_nominal_type`] for
+    /// TypeScript builder methods whose written return type is `this` or an
+    /// indexed parameterized nominal type (`ZodNullable<this>`,
+    /// `ZodFunction<Args, Out>`).
+    fn ts_fluent_method_return_nominal_type(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        base_type: &str,
+        method: &str,
+    ) -> Option<String> {
+        if let Some(nominal) =
+            self.method_return_nominal_type(LangFamily::JsTs, file, scope, base_type, method)
+        {
+            return Some(nominal);
+        }
+        let bare_base = base_type.rsplit("::").next().unwrap_or(base_type);
+        let key = (LangFamily::JsTs, bare_base.to_string(), method.to_string());
+        let (callee_file, callee) = if let Some(hits) = self.type_methods.get(&key) {
+            match hits.as_slice() {
+                [(target_file, target_sym)] => (target_file.clone(), target_sym.clone()),
+                _ => return None,
+            }
+        } else if let Some((found_file, found, _)) =
+            self.inherited_method(LangFamily::JsTs, bare_base, method)
+        {
+            (found_file, found)
+        } else {
+            return None;
+        };
+        let written = self.return_types.get(&(callee_file, callee))?.trim();
+        self.ts_admissible_nominal_return_type(written, Some(bare_base))
     }
 
     /// Maximum segments evaluated in a single TypeScript fluent expression
@@ -2866,8 +2921,7 @@ impl Resolver {
                     continue;
                 }
             }
-            current =
-                self.method_return_nominal_type(LangFamily::JsTs, file, scope, &current, member)?;
+            current = self.ts_fluent_method_return_nominal_type(file, scope, &current, member)?;
         }
 
         Some(current)
