@@ -69,8 +69,33 @@ type CompatibleBatch struct {
 	TotalRiskScore uint64   `json:"total_risk_score"`
 }
 
+// RecoveryAction describes a structured remediation command when index_state is not ready.
+type RecoveryAction struct {
+	Command string `json:"command"`
+	Summary string `json:"summary"`
+}
+
+// SourceFreshness carries the 4-field whole-tree source freshness verdict.
+type SourceFreshness struct {
+	Fresh         *bool   `json:"fresh"`
+	GenerationID  *uint32 `json:"generation_id,omitempty"`
+	Reason        string  `json:"reason,omitempty"`
+	VerifiedAgeMS *uint64 `json:"verified_age_ms,omitempty"`
+}
+
+// RepositoryAttribution identifies the repository and store a CLI answer was read from.
+type RepositoryAttribution struct {
+	Root         string  `json:"root"`
+	Store        *string `json:"store"`
+	ResolvedFrom string  `json:"resolved_from,omitempty"`
+}
+
 // MergeQueuePlanReport is the decoded JSON output of `devmap merge-queue-plan --json`.
 type MergeQueuePlanReport struct {
+	IndexState        string                   `json:"index_state,omitempty"`
+	RecoveryAction    *RecoveryAction          `json:"recovery_action,omitempty"`
+	SourceFreshness   *SourceFreshness         `json:"source_freshness,omitempty"`
+	Repository        *RepositoryAttribution   `json:"repository,omitempty"`
 	Status            string                   `json:"status"`
 	Verified          bool                     `json:"verified"`
 	CSRGraphAvailable bool                     `json:"csr_graph_available"`

@@ -321,6 +321,29 @@ fn unreachable_file_lines(
                 .to_string(),
         ];
     };
+    if let Some(detailed) = resp.unreachable_files_detailed.as_ref() {
+        if detailed.is_empty() {
+            return vec!["\nunreachable files: none".to_string()];
+        }
+        let mut lines = vec![format!(
+            "\nunreachable files: {} file(s) wholly inside abandoned cycles",
+            detailed.len()
+        )];
+        for entry in detailed {
+            if let Some(cid) = entry.cluster_id {
+                lines.push(format!(
+                    "  {}  (confidence: {:.2}, cluster #{cid})",
+                    entry.path, entry.confidence
+                ));
+            } else {
+                lines.push(format!(
+                    "  {}  (confidence: {:.2})",
+                    entry.path, entry.confidence
+                ));
+            }
+        }
+        return lines;
+    }
     if files.is_empty() {
         return vec!["\nunreachable files: none".to_string()];
     }
@@ -448,6 +471,7 @@ mod tests {
                 dead_clusters_truncated: 0,
                 dead_clusters_incomplete: incomplete.map(str::to_string),
                 unreachable_files: None,
+                unreachable_files_detailed: None,
                 unwired_candidates: None,
                 unwired_candidates_detailed: None,
                 unwired_excluded: None,
@@ -522,6 +546,7 @@ mod tests {
             dead_clusters_truncated: 0,
             dead_clusters_incomplete: None,
             unreachable_files: None,
+            unreachable_files_detailed: None,
             unwired_candidates: None,
             unwired_candidates_detailed: None,
             unwired_excluded: None,
@@ -538,6 +563,11 @@ mod tests {
         // Populated unreachable files & unwired candidates
         let mut populated = base();
         populated.unreachable_files = Some(vec!["src/orphan.py".to_string()]);
+        populated.unreachable_files_detailed = Some(vec![devmap_analyze::UnreachableFileEntry {
+            path: "src/orphan.py".to_string(),
+            confidence: 0.40,
+            cluster_id: Some(7),
+        }]);
         populated.unwired_candidates = Some(vec!["src/orphan.py".to_string()]);
         populated.unwired_excluded = Some(devmap_analyze::UnwiredExcluded {
             excluded_exempt: 1,
@@ -545,7 +575,13 @@ mod tests {
             ..Default::default()
         });
         let unreach = unreachable_file_lines(&populated).join("\n");
-        assert!(unreach.contains("unreachable files: 1") && unreach.contains("src/orphan.py"));
+        assert!(
+            unreach.contains("unreachable files: 1")
+                && unreach.contains("src/orphan.py")
+                && unreach.contains("confidence: 0.40")
+                && unreach.contains("cluster #7"),
+            "got: {unreach}"
+        );
         let unwired = unwired_candidate_lines(&populated).join("\n");
         assert!(
             unwired.contains("unwired candidates: 1")

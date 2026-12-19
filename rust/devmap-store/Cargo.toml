@@ -64,6 +64,11 @@ required-features = ["parse"]
 
 # Builds its generation from extracted source.
 [[test]]
+name = "a_version_1_csr_sidecar_is_rebuilt"
+required-features = ["parse"]
+
+# Builds its generation from extracted source.
+[[test]]
 name = "full_text_damage_open"
 required-features = ["parse"]
 

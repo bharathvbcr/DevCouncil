@@ -564,3 +564,94 @@ func TestGitHookBypassGuardsHardening(t *testing.T) {
 		})
 	}
 }
+
+func TestStructuredGitPushAndResetSafety(t *testing.T) {
+	// Strict posture: narrow allowlist where both hard and soft rules block.
+	strictGate := CommandGate{HardRules: true}
+	strictTask := &dc.Task{ID: "TASK-STRICT", AllowedCommands: []string{"git status"}}
+
+	// Dev posture: permissive git allowlist; hard rules must still block with
+	// Severity == Hard (never downgraded to soft command.remote_push or allowed).
+	devGate := CommandGate{
+		GlobalAllowedCommands: []string{"git *"},
+		HardRules:             true,
+	}
+	devTask := &dc.Task{ID: "TASK-DEV", AllowedCommands: []string{"git *"}}
+
+	denied := []struct {
+		name string
+		cmd  string
+		rule RuleID
+	}{
+		// Negative corpus cases (strict & dev postures).
+		{"push_clustered_uf", `git push -uf origin main`, RuleCommandForcePush},
+		{"push_dry_run_clustered_uf", `git push --dry-run -uf origin main`, RuleCommandForcePush},
+		{"push_u_origin_plus_refspec", `git push -u origin +HEAD:main`, RuleCommandForcePush},
+		{"push_bare_plus_refspec", `git push +HEAD:main`, RuleCommandForcePush},
+		{"push_dry_run_u_origin_plus_refspec", `git push --dry-run -u origin +HEAD:main`, RuleCommandForcePush},
+		{"reset_q_hard_main", `git reset -q --hard main`, RuleCommandProtectedReset},
+		{"reset_hard_dashdash_main", `git reset --hard -- main`, RuleCommandProtectedReset},
+		{"reset_hard_refs_heads_main", `git reset --hard refs/heads/main`, RuleCommandProtectedReset},
+
+		// Additional structured git push & reset hardening cases.
+		{"push_force_if_includes", `git push --force-if-includes origin main`, RuleCommandForcePush},
+		{"push_force_with_lease_eq", `git push --force-with-lease=refs/heads/main:deadbeef origin main`, RuleCommandForcePush},
+		{"push_valued_opt_then_plus_refspec", `git push -o ci.skip origin +HEAD:main`, RuleCommandForcePush},
+		{"push_long_valued_opt_then_plus_refspec", `git push --push-option ci.skip origin +HEAD:main`, RuleCommandForcePush},
+		{"push_repo_opt_then_plus_refspec", `git push --repo origin +HEAD:main`, RuleCommandForcePush},
+		{"push_quoted_clustered_uf", `git push -u'f' origin main`, RuleCommandForcePush},
+		{"push_redirect_then_uf", `git push 2>/dev/null -uf origin main`, RuleCommandForcePush},
+		{"reset_quiet_hard_master", `git reset --quiet --hard master`, RuleCommandProtectedReset},
+		{"reset_hard_refs_remotes_origin_main", `git reset --hard refs/remotes/origin/main`, RuleCommandProtectedReset},
+		{"reset_redirect_q_hard_refs_heads_main", `git reset 2>/dev/null -q --hard refs/heads/main`, RuleCommandProtectedReset},
+		{"reset_global_opt_q_hard_main", `git -C . reset -q --hard main`, RuleCommandProtectedReset},
+	}
+
+	for _, tc := range denied {
+		t.Run("deny/"+tc.name, func(t *testing.T) {
+			for _, posture := range []struct {
+				name string
+				eval func(string) Decision
+			}{
+				{"git_safety", GitSafety},
+				{"strict", func(c string) Decision { return strictGate.EvaluateCommand(c, strictTask) }},
+				{"dev", func(c string) Decision { return devGate.EvaluateCommand(c, devTask) }},
+			} {
+				d := posture.eval(tc.cmd)
+				if d.Action != Deny || d.Severity != Hard || d.Rule != tc.rule || d.Overridable() {
+					t.Errorf("[%s] %q = %v/%s/%s (overridable=%v, reason=%q), want Hard Deny/%s",
+						posture.name, tc.cmd, d.Action, d.Severity, d.Rule, d.Overridable(), d.Reason, tc.rule)
+				}
+			}
+		})
+	}
+
+	allowed := []struct {
+		name string
+		cmd  string
+	}{
+		{"push_dry_run_feat", `git push --dry-run origin feat`},
+		{"push_short_dry_run_feat", `git push -n origin feat`},
+		{"push_dry_run_valued_o_dash_f", `git push --dry-run -o -f origin feat`},
+		{"push_dry_run_attached_o_foo", `git push --dry-run -ofoo origin feat`},
+		{"push_dry_run_push_option_plus", `git push --dry-run --push-option +foo origin feat`},
+		{"push_dry_run_repo_plus", `git push --dry-run --repo +foo origin feat`},
+		{"push_dry_run_receive_pack_plus", `git push --dry-run --receive-pack +foo origin feat`},
+		{"push_dry_run_exec_plus", `git push --dry-run --exec +foo origin feat`},
+		{"reset_soft_main", `git reset --soft main`},
+		{"reset_hard_feature", `git reset --hard feature`},
+		{"reset_hard_feature_branch", `git reset --hard feature-branch`},
+		{"reset_hard_main_feature", `git reset --hard main-feature`},
+	}
+
+	for _, tc := range allowed {
+		t.Run("allow/"+tc.name, func(t *testing.T) {
+			if d := GitSafety(tc.cmd); d.Action != Allow {
+				t.Errorf("GitSafety(%q) = %v/%s (%s), want Allow", tc.cmd, d.Action, d.Rule, d.Reason)
+			}
+			if d := devGate.EvaluateCommand(tc.cmd, devTask); d.Action != Allow {
+				t.Errorf("EvaluateCommand(%q) = %v/%s (%s), want Allow", tc.cmd, d.Action, d.Rule, d.Reason)
+			}
+		})
+	}
+}

@@ -23,23 +23,38 @@ Example:
 from __future__ import annotations
 
 import argparse
+import base64
 import datetime as dt
+import hashlib
 import json
 import math
 import os
 import random
 import re
+import socket
 import subprocess
 import sys
+import tempfile
 import time
+import uuid
 from pathlib import Path
 from typing import Any
 
 HERE = Path(__file__).resolve().parent
 DEFAULT_CORPUS = HERE / "pr_review_corpus" / "manifest.json"
+DEFAULT_CORPUS_V2 = HERE / "pr_review_corpus" / "v2" / "manifest.json"
 DEFAULT_OUT = HERE / "results" / "pr-review-latest"
 
-LOCAL_ARMS = ("manvi_work_review_pr", "devcouncil_prgate", "devcouncil_dcverify")
+V1_LOCAL_ARMS = ("manvi_work_review_pr", "devcouncil_prgate", "devcouncil_dcverify")
+ABLATION_ARMS = (
+    "manvi_full",
+    "manvi_no_devmap",
+    "manvi_no_devcouncil",
+    "manvi_bare_llm",
+    "lappi_pr_first_pass",
+    "lappi_pr_plus_manvi_full",
+)
+LOCAL_ARMS = V1_LOCAL_ARMS + ABLATION_ARMS
 COMPETITOR_ARMS = (
     "coderabbit",
     "greptile",
@@ -50,11 +65,20 @@ COMPETITOR_ARMS = (
 ALL_ARMS = LOCAL_ARMS + COMPETITOR_ARMS
 
 REQUIRED_LANGUAGES = {"go", "rust", "typescript", "python", "java"}
+REQUIRED_LANGUAGES_V2 = {"rust", "go", "typescript", "swift", "python"}
 REQUIRED_CATEGORIES = {"injected", "historical", "clean_control"}
 VALID_SEVERITIES = {"critical", "high", "medium", "low"}
 SHA40_RE = re.compile(r"^[0-9a-f]{40}$")
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 CITATION_RE = re.compile(r"^([^:\s]+):(\d+)(?:-(\d+))?$")
 HUNK_HEADER_RE = re.compile(r"^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@")
+
+_LAPPI_DEFECT_CLASS_TASK = "code.defect_class"
+_LAPPI_DEFECT_CLASS_QUESTION = "What kind of change is this diff, and which lines does it touch?"
+_LAPPI_DEFECT_CLASS_OPTIONS = ["stub", "logic", "cosmetic", "clean"]
+_LAPPI_MAX_PAYLOAD_BYTES = 1_572_864
+_LAPPI_MAX_FILES_PER_RUN = 16
+_MEDIUM_MAJOR_CATEGORIES = {"style", "maintainability", "readability", "docs", "cleanup"}
 
 # ===========================================================================
 # Statistical estimators & failure classification
@@ -267,17 +291,102 @@ def iqr(values: list[float]) -> float:
 
 
 # ===========================================================================
-# Corpus validation
+# Corpus validation, bundle SHA-256 verification & offline worktree extraction
 # ===========================================================================
 
 
+def verify_bundle_sha256(bundle_path: Path, expected_sha256: str) -> tuple[bool, str]:
+    """Verify a local git bundle exists and matches its pinned 64-hex SHA-256 digest."""
+    if not bundle_path.is_file():
+        return False, "missing_bundle"
+    if not isinstance(expected_sha256, str) or not SHA256_RE.match(expected_sha256):
+        return False, "invalid_expected_sha256"
+    h = hashlib.sha256()
+    try:
+        with bundle_path.open("rb") as fh:
+            for chunk in iter(lambda: fh.read(65536), b""):
+                h.update(chunk)
+    except OSError:
+        return False, "bundle_read_error"
+    if h.hexdigest() != expected_sha256:
+        return False, "checksum_mismatch"
+    return True, "ok"
+
+
+def _isolated_subprocess_env(
+    extra_env: dict[str, str] | None = None,
+    sandbox_home: Path | None = None,
+) -> dict[str, str]:
+    """Construct a network-isolated, credential-scrubbed environment for offline live runs."""
+    scrub_prefixes = ("AWS_", "ANTHROPIC_", "OPENAI_", "GITHUB_", "GH_", "GOOGLE_", "AZURE_")
+    scrub_exact = {
+        "HTTP_PROXY",
+        "HTTPS_PROXY",
+        "ALL_PROXY",
+        "http_proxy",
+        "https_proxy",
+        "all_proxy",
+        "MANVI_PR_REVIEW_ALLOW_EGRESS",
+    }
+    env: dict[str, str] = {}
+    for key, val in os.environ.items():
+        if key in scrub_exact or any(key.startswith(pref) for pref in scrub_prefixes):
+            continue
+        env[key] = val
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GIT_CONFIG_NOSYSTEM"] = "1"
+    env["GIT_ALLOW_PROTOCOL"] = "file"
+    env["NO_PROXY"] = "127.0.0.1,localhost,::1"
+    env["no_proxy"] = "127.0.0.1,localhost,::1"
+    env["MANVI_PR_REVIEW_ALLOW_EGRESS"] = ""
+    if sandbox_home is not None:
+        sandbox_home.mkdir(parents=True, exist_ok=True)
+        env["HOME"] = str(sandbox_home)
+        env["XDG_STATE_HOME"] = str(sandbox_home / ".state")
+        env["XDG_CACHE_HOME"] = str(sandbox_home / ".cache")
+    if extra_env:
+        env.update(extra_env)
+    return env
+
+
+def unpack_bundle_worktree(
+    bundle_path: Path,
+    base_sha: str,
+    head_sha: str,
+    tmp_root: Path,
+) -> tuple[Path, str]:
+    """Unpack a verified local git bundle into an ephemeral offline worktree at head_sha.
+
+    Returns (worktree_dir, unified_diff_text). Makes zero network calls (GIT_ALLOW_PROTOCOL=file).
+    """
+    env = _isolated_subprocess_env()
+    bare_dir = tmp_root / "bare.git"
+    worktree_dir = tmp_root / "worktree"
+
+    def _git(args: list[str]) -> str:
+        proc = subprocess.run(["git", *args], capture_output=True, text=True, env=env)
+        if proc.returncode != 0:
+            raise RuntimeError(f"git {' '.join(args)} failed: {proc.stderr.strip()}")
+        return proc.stdout
+
+    _git(["init", "--bare", "-q", str(bare_dir)])
+    _git(["-C", str(bare_dir), "fetch", "-q", str(bundle_path.resolve()), "refs/*:refs/*"])
+    _git(["-C", str(bare_dir), "cat-file", "-e", f"{base_sha}^{{commit}}"])
+    _git(["-C", str(bare_dir), "cat-file", "-e", f"{head_sha}^{{commit}}"])
+    _git(["-C", str(bare_dir), "worktree", "add", "-q", "--detach", str(worktree_dir), head_sha])
+    diff_text = _git(["-C", str(worktree_dir), "diff", f"{base_sha}..{head_sha}"])
+    return worktree_dir, diff_text
+
+
 def validate_corpus_manifest(manifest: dict[str, Any], corpus_dir: Path | None = None) -> list[str]:
-    """Validate versioned PR corpus manifest and return a list of errors (empty if valid)."""
+    """Validate versioned PR corpus manifest (v1 fixture or v2 git-bundle) and return errors."""
     errors: list[str] = []
     if not isinstance(manifest, dict):
         return ["manifest root must be a JSON object"]
-    if manifest.get("schema_version") != 1:
-        errors.append(f"unsupported schema_version: {manifest.get('schema_version')!r}")
+    schema_version = manifest.get("schema_version")
+    if schema_version not in (1, 2):
+        errors.append(f"unsupported schema_version: {schema_version!r}")
+        return errors
     if not isinstance(manifest.get("corpus_version"), str) or not manifest["corpus_version"].strip():
         errors.append("corpus_version must be a non-empty string")
 
@@ -285,8 +394,9 @@ def validate_corpus_manifest(manifest: dict[str, Any], corpus_dir: Path | None =
     if not isinstance(cases, list) or not cases:
         return errors + ["cases must be a non-empty list"]
 
+    required_langs = REQUIRED_LANGUAGES if schema_version == 1 else REQUIRED_LANGUAGES_V2
     seen_ids: set[str] = set()
-    by_lang: dict[str, set[str]] = {lang: set() for lang in REQUIRED_LANGUAGES}
+    by_lang: dict[str, set[str]] = {lang: set() for lang in required_langs}
 
     for idx, case in enumerate(cases):
         prefix = f"cases[{idx}]"
@@ -303,7 +413,7 @@ def validate_corpus_manifest(manifest: dict[str, Any], corpus_dir: Path | None =
 
         lang = case.get("language")
         cat = case.get("category")
-        if lang not in REQUIRED_LANGUAGES:
+        if lang not in required_langs:
             errors.append(f"{cid}: unsupported language {lang!r}")
         if cat not in REQUIRED_CATEGORIES:
             errors.append(f"{cid}: unsupported category {cat!r}")
@@ -319,13 +429,32 @@ def validate_corpus_manifest(manifest: dict[str, Any], corpus_dir: Path | None =
         if case.get("base_sha") == case.get("head_sha"):
             errors.append(f"{cid}: base_sha and head_sha must differ")
 
-        diff_fixture = case.get("diff_fixture")
-        if not isinstance(diff_fixture, str) or not diff_fixture.strip() or ".." in diff_fixture:
-            errors.append(f"{cid}: invalid diff_fixture path {diff_fixture!r}")
-        elif corpus_dir is not None:
-            fixture_path = (corpus_dir / diff_fixture).resolve()
-            if not fixture_path.is_file():
-                errors.append(f"{cid}: missing diff fixture file {fixture_path}")
+        if schema_version == 1:
+            diff_fixture = case.get("diff_fixture")
+            if not isinstance(diff_fixture, str) or not diff_fixture.strip() or ".." in diff_fixture:
+                errors.append(f"{cid}: invalid diff_fixture path {diff_fixture!r}")
+            elif corpus_dir is not None:
+                fixture_path = (corpus_dir / diff_fixture).resolve()
+                if not fixture_path.is_file():
+                    errors.append(f"{cid}: missing diff fixture file {fixture_path}")
+        else:
+            bundle_rel = case.get("bundle_path")
+            bundle_sha = case.get("bundle_sha256")
+            if not isinstance(bundle_rel, str) or not bundle_rel.strip() or ".." in bundle_rel:
+                errors.append(f"{cid}: invalid bundle_path {bundle_rel!r}")
+            if not isinstance(bundle_sha, str) or not SHA256_RE.match(bundle_sha):
+                errors.append(f"{cid}: bundle_sha256 must be a 64-char lowercase hex SHA-256")
+            if (
+                corpus_dir is not None
+                and isinstance(bundle_rel, str)
+                and bundle_rel.strip()
+                and ".." not in bundle_rel
+                and isinstance(bundle_sha, str)
+            ):
+                bundle_abs = (corpus_dir / bundle_rel).resolve()
+                ok, reason = verify_bundle_sha256(bundle_abs, bundle_sha)
+                if not ok:
+                    errors.append(f"{cid}: bundle verification failed ({reason}): {bundle_abs}")
 
         defects = case.get("ground_truth_defects")
         if not isinstance(defects, list):
@@ -418,6 +547,127 @@ def validate_finding(finding: Any) -> tuple[bool, str]:
         return False, "missing supporting evidence_snippet"
 
     return True, ""
+
+
+def map_manvi_severity(severity: Any, category: str = "", confidence: str = "") -> str | None:
+    """Deterministically map Manvi severities (`blocker|major|nit`) into `critical|high|medium|low`."""
+    raw = str(severity or "").strip().lower()
+    if raw in VALID_SEVERITIES:
+        return raw
+    if raw == "blocker":
+        return "critical"
+    if raw == "major":
+        cat = str(category or "").strip().lower()
+        conf = str(confidence or "").strip().lower()
+        if conf == "low" or cat in _MEDIUM_MAJOR_CATEGORIES:
+            return "medium"
+        return "high"
+    if raw == "nit":
+        return "low"
+    return None
+
+
+def adapt_manvi_findings(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], int, list[str]]:
+    """Translate `manvi review --json` PRReviewResult into benchmark findings with strict citation & quote checks."""
+    unanchored_ids = {str(fid) for fid in (payload.get("unanchored_findings") or []) if fid}
+    review_record = payload.get("review_record") if isinstance(payload.get("review_record"), dict) else {}
+    raw_findings = review_record.get("findings")
+    if not isinstance(raw_findings, list) or not raw_findings:
+        raw_findings = payload.get("comments") if isinstance(payload.get("comments"), list) else []
+
+    adapted: list[dict[str, Any]] = []
+    rejected = 0
+    reasons: list[str] = []
+
+    for item in raw_findings:
+        if not isinstance(item, dict):
+            rejected += 1
+            reasons.append("finding is not a JSON object")
+            continue
+        fid = str(item.get("id") or "")
+        if fid and fid in unanchored_ids:
+            rejected += 1
+            reasons.append(f"unanchored_finding:{fid}")
+            continue
+
+        mapped_sev = map_manvi_severity(
+            item.get("severity"),
+            category=str(item.get("category") or ""),
+            confidence=str(item.get("confidence") or ""),
+        )
+        if mapped_sev is None:
+            rejected += 1
+            reasons.append(f"invalid_severity:{item.get('severity')!r}")
+            continue
+
+        quote = item.get("quote")
+        if not isinstance(quote, str) or not quote.strip():
+            rejected += 1
+            reasons.append("missing_quote_evidence")
+            continue
+
+        candidate: dict[str, Any] = {
+            "file": item.get("path") or item.get("file"),
+            "line": item.get("line"),
+            "end_line": item.get("end_line"),
+            "citation": item.get("location") or item.get("citation"),
+            "severity": mapped_sev,
+            "bug_class": str(item.get("category") or "unknown"),
+            "evidence_snippet": quote.strip(),
+        }
+        ok, reason = validate_finding(candidate)
+        if not ok:
+            rejected += 1
+            reasons.append(reason)
+            continue
+        fpath, start_line, end_line = _normalize_finding_location(candidate)
+        assert fpath is not None and start_line is not None and end_line is not None
+        candidate["file"] = fpath
+        candidate["line"] = start_line
+        candidate["end_line"] = end_line
+        candidate["citation"] = f"{fpath}:{start_line}" if start_line == end_line else f"{fpath}:{start_line}-{end_line}"
+        adapted.append(candidate)
+
+    return adapted, rejected, reasons
+
+
+def adapt_prgate_findings(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], int, list[str]]:
+    """Translate `devcouncil pr-gate --format json` FindingItem list into benchmark findings."""
+    raw_findings = payload.get("findings") if isinstance(payload.get("findings"), list) else []
+    adapted: list[dict[str, Any]] = []
+    rejected = 0
+    reasons: list[str] = []
+
+    for item in raw_findings:
+        if not isinstance(item, dict):
+            rejected += 1
+            reasons.append("finding is not a JSON object")
+            continue
+        mapped_sev = map_manvi_severity(item.get("severity"))
+        if mapped_sev is None:
+            sev_raw = str(item.get("severity") or "").strip().lower()
+            mapped_sev = "high" if sev_raw in ("error", "blocking") else "medium" if sev_raw == "warning" else "low"
+        evidence = str(item.get("evidence_redacted") or item.get("message") or "").strip()
+        candidate: dict[str, Any] = {
+            "file": item.get("path"),
+            "line": item.get("line"),
+            "severity": mapped_sev,
+            "bug_class": str(item.get("gap_type") or "prgate"),
+            "evidence_snippet": evidence,
+        }
+        ok, reason = validate_finding(candidate)
+        if not ok:
+            rejected += 1
+            reasons.append(reason)
+            continue
+        fpath, start_line, end_line = _normalize_finding_location(candidate)
+        assert fpath is not None and start_line is not None and end_line is not None
+        candidate["file"] = fpath
+        candidate["line"] = start_line
+        candidate["end_line"] = end_line
+        adapted.append(candidate)
+
+    return adapted, rejected, reasons
 
 
 def score_pr_findings(
@@ -630,6 +880,606 @@ def _run_fixture_replay_arm(
     }
 
 
+def _make_error_record(
+    *,
+    arm: str,
+    execution_mode: str,
+    case: dict[str, Any],
+    rep: int,
+    rng_seed: int,
+    status: str,
+    stop_reason: str,
+    errors: list[str],
+    elapsed_s: float = 0.0,
+) -> dict[str, Any]:
+    return {
+        "arm": arm,
+        "execution_mode": execution_mode,
+        "case_id": case["id"],
+        "language": case["language"],
+        "category": case["category"],
+        "rep": rep,
+        "seed": rng_seed + rep,
+        "status": status,
+        "stop_reason": stop_reason,
+        "errors": errors,
+        "tokens_used": 0,
+        "wall_clock_latency_s": round(elapsed_s, 6),
+        "cost_usd": 0.0,
+        "findings_count": 0,
+        "tp": 0,
+        "fp": 0,
+        "fn": 0,
+        "severity_matches": 0,
+        "rejected_findings": 0,
+        "rejection_reasons": [],
+        "matched_defect_ids": [],
+    }
+
+
+def _run_live_manvi(
+    arm: str,
+    manvi_bin: str,
+    worktree_dir: Path,
+    case: dict[str, Any],
+    rep: int,
+    rng_seed: int,
+    timeout_s: float,
+    sandbox_home: Path,
+    manvi_provider: str = "local",
+    no_devmap: bool = False,
+    no_devcouncil: bool = False,
+) -> dict[str, Any]:
+    """Invoke live `manvi review --json` inside an isolated sandbox with zero regex fallback."""
+    t0 = time.perf_counter()
+    cmd = [
+        manvi_bin,
+        "review",
+        "--checkout",
+        str(worktree_dir),
+        "--base",
+        case["base_sha"],
+        "--head",
+        case["head_sha"],
+        "--json",
+        "--timeout",
+        f"{max(1, int(math.ceil(timeout_s)))}s",
+    ]
+    if no_devmap:
+        cmd.append("--no-devmap")
+    if no_devcouncil:
+        cmd.append("--no-devcouncil")
+
+    env = _isolated_subprocess_env(
+        extra_env={"MANVI_PR_REVIEW_PROVIDER": manvi_provider},
+        sandbox_home=sandbox_home,
+    )
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, env=env)
+    except subprocess.TimeoutExpired:
+        return _make_error_record(
+            arm=arm,
+            execution_mode="live",
+            case=case,
+            rep=rep,
+            rng_seed=rng_seed,
+            status="timeout",
+            stop_reason="wall_timeout",
+            errors=[f"manvi review timed out after {timeout_s}s"],
+            elapsed_s=time.perf_counter() - t0,
+        )
+    except FileNotFoundError as exc:
+        return _make_error_record(
+            arm=arm,
+            execution_mode="live",
+            case=case,
+            rep=rep,
+            rng_seed=rng_seed,
+            status="infra_error",
+            stop_reason="error:BinaryNotFound",
+            errors=[str(exc)],
+            elapsed_s=time.perf_counter() - t0,
+        )
+    except OSError as exc:
+        return _make_error_record(
+            arm=arm,
+            execution_mode="live",
+            case=case,
+            rep=rep,
+            rng_seed=rng_seed,
+            status="infra_error",
+            stop_reason="error:BinaryLaunchFailed",
+            errors=[str(exc)],
+            elapsed_s=time.perf_counter() - t0,
+        )
+
+    elapsed_s = time.perf_counter() - t0
+    # Manvi exit codes: 0 (no_concerns_found), 10 (changes_required), 11 (needs_review)
+    if proc.returncode not in (0, 10, 11):
+        return _make_error_record(
+            arm=arm,
+            execution_mode="live",
+            case=case,
+            rep=rep,
+            rng_seed=rng_seed,
+            status="infra_error",
+            stop_reason=f"error:ExitCode{proc.returncode}",
+            errors=[proc.stderr.strip() or f"manvi review exited with {proc.returncode}"],
+            elapsed_s=elapsed_s,
+        )
+
+    try:
+        payload = json.loads(proc.stdout)
+        if not isinstance(payload, dict):
+            raise ValueError("PRReviewResult JSON must be an object")
+    except ValueError as exc:
+        return _make_error_record(
+            arm=arm,
+            execution_mode="live",
+            case=case,
+            rep=rep,
+            rng_seed=rng_seed,
+            status="infra_error",
+            stop_reason="error:InvalidJSON",
+            errors=[f"manvi review invalid JSON: {exc}"],
+            elapsed_s=elapsed_s,
+        )
+
+    adapted, pre_rejected, pre_reasons = adapt_manvi_findings(payload)
+    scored = score_pr_findings(adapted, case["ground_truth_defects"])
+    scored["rejected_findings"] += pre_rejected
+    scored["rejection_reasons"] = pre_reasons + list(scored["rejection_reasons"])
+
+    budget = payload.get("budget") if isinstance(payload.get("budget"), dict) else {}
+    tokens_used = int(budget.get("input_tokens", 0) or 0) + int(budget.get("output_tokens", 0) or 0)
+    review_nano = budget.get("review_nano_usd")
+    cost_usd = 0.0 if (budget.get("unpriced") or review_nano is None) else float(review_nano) / 1e9
+
+    return {
+        "arm": arm,
+        "execution_mode": "live",
+        "case_id": case["id"],
+        "language": case["language"],
+        "category": case["category"],
+        "rep": rep,
+        "seed": rng_seed + rep,
+        "status": "ok",
+        "stop_reason": "ok",
+        "errors": [],
+        "tokens_used": max(1, tokens_used),
+        "wall_clock_latency_s": round(elapsed_s, 6),
+        "cost_usd": round(cost_usd, 8),
+        "findings_count": len(adapted),
+        **scored,
+    }
+
+
+def _run_live_prgate(
+    devcouncil_bin: str,
+    worktree_dir: Path,
+    case: dict[str, Any],
+    rep: int,
+    rng_seed: int,
+    timeout_s: float,
+    sandbox_home: Path,
+    devmap_bin: str | None = None,
+    dcverify_bin: str | None = None,
+) -> dict[str, Any]:
+    """Invoke live `devcouncil pr-gate --format json` over pinned base/head SHAs."""
+    t0 = time.perf_counter()
+    cmd = [
+        devcouncil_bin,
+        "pr-gate",
+        "--repo",
+        str(worktree_dir),
+        "--base",
+        case["base_sha"],
+        "--head",
+        case["head_sha"],
+        "--format",
+        "json",
+        "--mode",
+        "advisory",
+        "--check-collisions=false",
+        "--timeout",
+        f"{max(1, int(math.ceil(timeout_s)))}s",
+    ]
+    if devmap_bin:
+        cmd.extend(["--devmap", devmap_bin])
+    if dcverify_bin:
+        cmd.extend(["--dcverify", dcverify_bin])
+
+    env = _isolated_subprocess_env(sandbox_home=sandbox_home)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, env=env)
+    except subprocess.TimeoutExpired:
+        return _make_error_record(
+            arm="devcouncil_prgate",
+            execution_mode="live",
+            case=case,
+            rep=rep,
+            rng_seed=rng_seed,
+            status="timeout",
+            stop_reason="wall_timeout",
+            errors=[f"devcouncil pr-gate timed out after {timeout_s}s"],
+            elapsed_s=time.perf_counter() - t0,
+        )
+    except FileNotFoundError as exc:
+        return _make_error_record(
+            arm="devcouncil_prgate",
+            execution_mode="live",
+            case=case,
+            rep=rep,
+            rng_seed=rng_seed,
+            status="infra_error",
+            stop_reason="error:BinaryNotFound",
+            errors=[str(exc)],
+            elapsed_s=time.perf_counter() - t0,
+        )
+    except OSError as exc:
+        return _make_error_record(
+            arm="devcouncil_prgate",
+            execution_mode="live",
+            case=case,
+            rep=rep,
+            rng_seed=rng_seed,
+            status="infra_error",
+            stop_reason="error:BinaryLaunchFailed",
+            errors=[str(exc)],
+            elapsed_s=time.perf_counter() - t0,
+        )
+
+    elapsed_s = time.perf_counter() - t0
+    # pr-gate exit codes: 0 (passed), 1 (blocked), 2 (error/degraded), 64 (usage)
+    if proc.returncode not in (0, 1):
+        return _make_error_record(
+            arm="devcouncil_prgate",
+            execution_mode="live",
+            case=case,
+            rep=rep,
+            rng_seed=rng_seed,
+            status="infra_error",
+            stop_reason=f"error:ExitCode{proc.returncode}",
+            errors=[proc.stderr.strip() or proc.stdout.strip() or f"pr-gate exit {proc.returncode}"],
+            elapsed_s=elapsed_s,
+        )
+
+    try:
+        payload = json.loads(proc.stdout)
+        if not isinstance(payload, dict):
+            raise ValueError("pr-gate JSON must be an object")
+    except ValueError as exc:
+        return _make_error_record(
+            arm="devcouncil_prgate",
+            execution_mode="live",
+            case=case,
+            rep=rep,
+            rng_seed=rng_seed,
+            status="infra_error",
+            stop_reason="error:InvalidJSON",
+            errors=[f"pr-gate invalid JSON: {exc}"],
+            elapsed_s=elapsed_s,
+        )
+
+    if str(payload.get("outcome") or "").lower() == "error":
+        return _make_error_record(
+            arm="devcouncil_prgate",
+            execution_mode="live",
+            case=case,
+            rep=rep,
+            rng_seed=rng_seed,
+            status="infra_error",
+            stop_reason=f"error:PRGateDegraded:{payload.get('error_code') or 'degraded'}",
+            errors=[str(d.get("message", "")) for d in (payload.get("degraded") or []) if isinstance(d, dict)],
+            elapsed_s=elapsed_s,
+        )
+
+    adapted, pre_rejected, pre_reasons = adapt_prgate_findings(payload)
+    scored = score_pr_findings(adapted, case["ground_truth_defects"])
+    scored["rejected_findings"] += pre_rejected
+    scored["rejection_reasons"] = pre_reasons + list(scored["rejection_reasons"])
+
+    return {
+        "arm": "devcouncil_prgate",
+        "execution_mode": "live",
+        "case_id": case["id"],
+        "language": case["language"],
+        "category": case["category"],
+        "rep": rep,
+        "seed": rng_seed + rep,
+        "status": "ok",
+        "stop_reason": "ok",
+        "errors": [],
+        "tokens_used": 1,
+        "wall_clock_latency_s": round(elapsed_s, 6),
+        "cost_usd": 0.0,
+        "findings_count": len(adapted),
+        **scored,
+    }
+
+
+def _split_diff_by_file(diff_text: str) -> list[tuple[str, str]]:
+    """Split unified diff into per-file sections formatted as `file: <path>\\n\\n<hunks>`."""
+    sections: list[tuple[str, list[str]]] = []
+    current_path: str | None = None
+    current_lines: list[str] = []
+
+    for line in diff_text.splitlines():
+        if line.startswith("diff --git "):
+            if current_path is not None:
+                sections.append((current_path, current_lines))
+            current_path = None
+            current_lines = []
+            continue
+        if line.startswith("+++ b/"):
+            current_path = line[6:].strip()
+            continue
+        if current_path is not None and (
+            line.startswith("@@ ") or line.startswith("+") or line.startswith("-") or line.startswith(" ")
+        ):
+            current_lines.append(line)
+
+    if current_path is not None:
+        sections.append((current_path, current_lines))
+
+    out: list[tuple[str, str]] = []
+    for path, lines in sections[:_LAPPI_MAX_FILES_PER_RUN]:
+        if lines:
+            out.append((path, f"file: {path}\n\n" + "\n".join(lines) + "\n"))
+    return out
+
+
+def _query_lappi_socket(
+    socket_path: str,
+    file_path: str,
+    context_text: str,
+    timeout_s: float,
+) -> tuple[str, dict[str, Any]]:
+    """Send one `code.defect_class` JSON-line request over the external Lappi Unix socket.
+
+    Matches `DevCouncil/backend/go_orchestrator/devcouncil/lappi/request.go` and `client.go`.
+    Returns (reading, details) where reading is one of:
+      model_answered | model_abstained | request_refused | backend_failed | unavailable
+    """
+    if not socket_path or not os.path.exists(socket_path):
+        return "unavailable", {"kind": "socket_not_found"}
+
+    ctx_bytes = context_text.encode("utf-8")
+    req_obj = {
+        "schema_version": 1,
+        "task": _LAPPI_DEFECT_CLASS_TASK,
+        "context_b64": base64.b64encode(ctx_bytes).decode("ascii"),
+        "context_len": len(ctx_bytes),
+        "question": _LAPPI_DEFECT_CLASS_QUESTION,
+        "slots": [
+            {"name": "defect_class", "type": "choice", "options": list(_LAPPI_DEFECT_CLASS_OPTIONS)},
+            {"name": "defect_span", "type": "span"},
+        ],
+        "route": "generic",
+        "example_id": f"devcouncil:{_LAPPI_DEFECT_CLASS_TASK}:{uuid.uuid4().hex}",
+        "metadata": {},
+    }
+    raw_req = (json.dumps(req_obj) + "\n").encode("utf-8")
+    if len(raw_req) > _LAPPI_MAX_PAYLOAD_BYTES:
+        return "unavailable", {"kind": "request_over_cap"}
+
+    sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    sock.settimeout(min(max(0.1, timeout_s), 10.0))
+    try:
+        sock.connect(socket_path)
+        sock.sendall(raw_req)
+        buf = bytearray()
+        while not buf.endswith(b"\n"):
+            chunk = sock.recv(65536)
+            if not chunk:
+                break
+            buf.extend(chunk)
+            if len(buf) > _LAPPI_MAX_PAYLOAD_BYTES:
+                return "unavailable", {"kind": "reply_over_cap"}
+    except socket.timeout:
+        return "unavailable", {"kind": "deadline"}
+    except ConnectionRefusedError:
+        return "unavailable", {"kind": "connect_refused"}
+    except OSError:
+        return "unavailable", {"kind": "connect_refused"}
+    finally:
+        sock.close()
+
+    if not buf:
+        return "unavailable", {"kind": "closed_without_reply"}
+    try:
+        reply = json.loads(buf.decode("utf-8"))
+        if not isinstance(reply, dict):
+            return "unavailable", {"kind": "reply_unparseable"}
+    except ValueError:
+        return "unavailable", {"kind": "reply_unparseable"}
+
+    status = str(reply.get("status") or "").lower()
+    if status == "refused":
+        return "request_refused", {"kind": str(reply.get("kind") or "refused")}
+    if status == "error":
+        return "backend_failed", {"kind": str(reply.get("kind") or "error")}
+    if status != "ok":
+        return "unavailable", {"kind": "reply_unparseable"}
+
+    slots = reply.get("slots") if isinstance(reply.get("slots"), dict) else {}
+    dc_slot = slots.get("defect_class") if isinstance(slots.get("defect_class"), dict) else {}
+    if dc_slot.get("degraded") or dc_slot.get("noul") or dc_slot.get("value") is None:
+        return "model_abstained", {"slots": slots, "backend": reply.get("backend", "")}
+    return "model_answered", {"slots": slots, "backend": reply.get("backend", ""), "file": file_path}
+
+
+def _run_live_lappi_first_pass(
+    arm: str,
+    lappi_socket: str,
+    case: dict[str, Any],
+    diff_text: str,
+    rep: int,
+    rng_seed: int,
+    timeout_s: float,
+) -> tuple[dict[str, Any], bool]:
+    """Run external Lappi-PR first-pass decision contract over diff sections.
+
+    Returns (record, escalated). Never re-implements the decision model in-repo.
+    """
+    t0 = time.perf_counter()
+    sections = _split_diff_by_file(diff_text)
+    if not sections:
+        elapsed_s = time.perf_counter() - t0
+        return (
+            _make_error_record(
+                arm=arm,
+                execution_mode="live",
+                case=case,
+                rep=rep,
+                rng_seed=rng_seed,
+                status="infra_error",
+                stop_reason="error:EmptyDiff",
+                errors=["No diff sections found for Lappi-PR"],
+                elapsed_s=elapsed_s,
+            ),
+            False,
+        )
+
+    added_by_file: dict[str, list[tuple[int, str]]] = {}
+    for fpath, lineno, text in parse_added_lines(diff_text):
+        added_by_file.setdefault(fpath, []).append((lineno, text))
+
+    escalated = False
+    findings: list[dict[str, Any]] = []
+    for fpath, ctx_text in sections:
+        reading, details = _query_lappi_socket(lappi_socket, fpath, ctx_text, timeout_s=timeout_s)
+        if reading in ("unavailable", "backend_failed", "request_refused"):
+            elapsed_s = time.perf_counter() - t0
+            kind = details.get("kind", reading)
+            status = "timeout" if kind == "deadline" else "infra_error"
+            stop_reason = "wall_timeout" if kind == "deadline" else f"error:LappiUnavailable:{kind}"
+            return (
+                _make_error_record(
+                    arm=arm,
+                    execution_mode="live",
+                    case=case,
+                    rep=rep,
+                    rng_seed=rng_seed,
+                    status=status,
+                    stop_reason=stop_reason,
+                    errors=[f"Lappi-PR {reading}: {kind}"],
+                    elapsed_s=elapsed_s,
+                ),
+                False,
+            )
+        if reading == "model_abstained":
+            escalated = True
+            continue
+
+        slots = details.get("slots", {})
+        dc_slot = slots.get("defect_class", {})
+        defect_class = str(dc_slot.get("value") or "").lower()
+        if defect_class != "clean":
+            escalated = True
+            span_slot = slots.get("defect_span", {})
+            span_val = span_slot.get("value") if isinstance(span_slot, dict) else None
+            file_added = added_by_file.get(fpath, [])
+            if isinstance(span_val, dict) and isinstance(span_val.get("start_line"), int) and span_val["start_line"] >= 1:
+                start_line = int(span_val["start_line"])
+                end_line = int(span_val.get("end_line") or start_line)
+                snippet = next((txt for ln, txt in file_added if ln == start_line), None)
+                if not snippet and file_added:
+                    start_line = file_added[0][0]
+                    end_line = max(end_line, start_line)
+                    snippet = file_added[0][1]
+            elif file_added:
+                start_line = file_added[0][0]
+                end_line = start_line
+                snippet = file_added[0][1]
+            else:
+                start_line, end_line, snippet = 1, 1, f"lappi defect_class={defect_class}"
+            findings.append(
+                {
+                    "file": fpath,
+                    "line": start_line,
+                    "end_line": max(start_line, end_line),
+                    "severity": "high" if defect_class == "logic" else "medium",
+                    "bug_class": defect_class,
+                    "evidence_snippet": (snippet or f"lappi:{defect_class}").strip(),
+                }
+            )
+
+    elapsed_s = time.perf_counter() - t0
+    has_defects = len(case["ground_truth_defects"]) > 0
+    first_pass_missed = (not escalated) and has_defects
+    scored = score_pr_findings(findings, case["ground_truth_defects"])
+
+    rec = {
+        "arm": arm,
+        "execution_mode": "live",
+        "case_id": case["id"],
+        "language": case["language"],
+        "category": case["category"],
+        "rep": rep,
+        "seed": rng_seed + rep,
+        "status": "ok",
+        "stop_reason": "ok",
+        "errors": [],
+        "tokens_used": max(1, len(diff_text) // 4),
+        "wall_clock_latency_s": round(elapsed_s, 6),
+        "cost_usd": 0.0,
+        "findings_count": len(findings),
+        "first_pass_escalated": escalated,
+        "first_pass_missed": first_pass_missed,
+        **scored,
+    }
+    return rec, escalated
+
+
+def _run_live_lappi_plus_manvi(
+    lappi_socket: str,
+    manvi_bin: str,
+    worktree_dir: Path,
+    case: dict[str, Any],
+    diff_text: str,
+    rep: int,
+    rng_seed: int,
+    timeout_s: float,
+    sandbox_home: Path,
+    manvi_provider: str = "local",
+) -> dict[str, Any]:
+    """Run Lappi-PR first pass; escalate to live `manvi_full` only when Lappi does not clear the PR."""
+    lappi_rec, escalated = _run_live_lappi_first_pass(
+        arm="lappi_pr_plus_manvi_full",
+        lappi_socket=lappi_socket,
+        case=case,
+        diff_text=diff_text,
+        rep=rep,
+        rng_seed=rng_seed,
+        timeout_s=timeout_s,
+    )
+    if lappi_rec["status"] != "ok":
+        return lappi_rec
+
+    if not escalated:
+        # Short-circuited as clean by Lappi-PR; 0 findings emitted, any real defects are FN + first-pass miss.
+        return lappi_rec
+
+    manvi_rec = _run_live_manvi(
+        arm="lappi_pr_plus_manvi_full",
+        manvi_bin=manvi_bin,
+        worktree_dir=worktree_dir,
+        case=case,
+        rep=rep,
+        rng_seed=rng_seed,
+        timeout_s=timeout_s,
+        sandbox_home=sandbox_home,
+        manvi_provider=manvi_provider,
+    )
+    manvi_rec["wall_clock_latency_s"] = round(
+        float(lappi_rec["wall_clock_latency_s"]) + float(manvi_rec["wall_clock_latency_s"]), 6
+    )
+    manvi_rec["first_pass_escalated"] = True
+    manvi_rec["first_pass_missed"] = False
+    return manvi_rec
+
+
 def _run_live_dcverify(
     dcverify_bin: str,
     case: dict[str, Any],
@@ -637,82 +1487,72 @@ def _run_live_dcverify(
     rep: int,
     rng_seed: int,
     timeout_s: float,
+    worktree_dir: Path | None = None,
+    sandbox_home: Path | None = None,
 ) -> dict[str, Any]:
     """Invoke live `dcverify check` subprocess and classify timeouts/infra failures explicitly."""
     t0 = time.perf_counter()
+    root_arg = str(worktree_dir) if worktree_dir is not None else "."
+    env = _isolated_subprocess_env(sandbox_home=sandbox_home)
     try:
         proc = subprocess.run(
-            [dcverify_bin, "check", "--root", "."],
+            [dcverify_bin, "check", "--root", root_arg],
             input=diff_text,
             capture_output=True,
             text=True,
             timeout=timeout_s,
+            env=env,
         )
     except subprocess.TimeoutExpired:
-        return {
-            "arm": "devcouncil_dcverify",
-            "execution_mode": "live",
-            "case_id": case["id"],
-            "language": case["language"],
-            "category": case["category"],
-            "rep": rep,
-            "seed": rng_seed + rep,
-            "status": "timeout",
-            "stop_reason": "wall_timeout",
-            "errors": [f"dcverify timed out after {timeout_s}s"],
-            "tokens_used": 0,
-            "wall_clock_latency_s": round(time.perf_counter() - t0, 6),
-            "cost_usd": 0.0,
-            "tp": 0,
-            "fp": 0,
-            "fn": 0,
-            "severity_matches": 0,
-            "rejected_findings": 0,
-        }
+        return _make_error_record(
+            arm="devcouncil_dcverify",
+            execution_mode="live",
+            case=case,
+            rep=rep,
+            rng_seed=rng_seed,
+            status="timeout",
+            stop_reason="wall_timeout",
+            errors=[f"dcverify timed out after {timeout_s}s"],
+            elapsed_s=time.perf_counter() - t0,
+        )
+    except FileNotFoundError as exc:
+        return _make_error_record(
+            arm="devcouncil_dcverify",
+            execution_mode="live",
+            case=case,
+            rep=rep,
+            rng_seed=rng_seed,
+            status="infra_error",
+            stop_reason="error:BinaryNotFound",
+            errors=[str(exc)],
+            elapsed_s=time.perf_counter() - t0,
+        )
     except OSError as exc:
-        return {
-            "arm": "devcouncil_dcverify",
-            "execution_mode": "live",
-            "case_id": case["id"],
-            "language": case["language"],
-            "category": case["category"],
-            "rep": rep,
-            "seed": rng_seed + rep,
-            "status": "infra_error",
-            "stop_reason": "error:BinaryLaunchFailed",
-            "errors": [str(exc)],
-            "tokens_used": 0,
-            "wall_clock_latency_s": round(time.perf_counter() - t0, 6),
-            "cost_usd": 0.0,
-            "tp": 0,
-            "fp": 0,
-            "fn": 0,
-            "severity_matches": 0,
-            "rejected_findings": 0,
-        }
+        return _make_error_record(
+            arm="devcouncil_dcverify",
+            execution_mode="live",
+            case=case,
+            rep=rep,
+            rng_seed=rng_seed,
+            status="infra_error",
+            stop_reason="error:BinaryLaunchFailed",
+            errors=[str(exc)],
+            elapsed_s=time.perf_counter() - t0,
+        )
 
     elapsed_s = time.perf_counter() - t0
     if proc.returncode not in (0, 1):
-        return {
-            "arm": "devcouncil_dcverify",
-            "execution_mode": "live",
-            "case_id": case["id"],
-            "language": case["language"],
-            "category": case["category"],
-            "rep": rep,
-            "seed": rng_seed + rep,
-            "status": "infra_error",
-            "stop_reason": f"error:ExitCode{proc.returncode}",
-            "errors": [proc.stderr.strip() or f"exit {proc.returncode}"],
-            "tokens_used": 0,
-            "wall_clock_latency_s": round(elapsed_s, 6),
-            "cost_usd": 0.0,
-            "tp": 0,
-            "fp": 0,
-            "fn": 0,
-            "severity_matches": 0,
-            "rejected_findings": 0,
-        }
+        return _make_error_record(
+            arm="devcouncil_dcverify",
+            execution_mode="live",
+            case=case,
+            rep=rep,
+            rng_seed=rng_seed,
+            status="infra_error",
+            stop_reason=f"error:ExitCode{proc.returncode}",
+            errors=[proc.stderr.strip() or f"exit {proc.returncode}"],
+            elapsed_s=elapsed_s,
+        )
 
     findings: list[dict[str, Any]] = []
     try:
@@ -857,6 +1697,8 @@ def _summarize_distribution(
         return {
             "median": None,
             "iqr": None,
+            "p50": None,
+            "p95": None,
             "mean": None,
             "ci_95_low": None,
             "ci_95_high": None,
@@ -864,9 +1706,12 @@ def _summarize_distribution(
             "degeneracy_warning": "no repeats: there is no interval",
         }
     mean_val, lo, hi = bootstrap_ci(values, n_boot=n_boot, alpha=0.05, rng_seed=rng_seed, weights=weights)
+    p50_val = round(percentile(values, 50.0), 6)
     return {
-        "median": round(percentile(values, 50.0), 6),
+        "median": p50_val,
         "iqr": round(iqr(values), 6),
+        "p50": p50_val,
+        "p95": round(percentile(values, 95.0), 6),
         "mean": round(mean_val, 6),
         "ci_95_low": round(lo, 6),
         "ci_95_high": round(hi, 6),
@@ -925,7 +1770,10 @@ def summarize_arm(
     rep_severity_acc: list[float] = []
     rep_latency: list[float] = []
     rep_cost: list[float] = []
+    rep_escalation: list[float] = []
+    rep_miss_rate: list[float] = []
     rep_weights: list[float] = []
+    rep_fp_weights: list[float] = []
 
     for rep in sorted(by_rep):
         rows_r = by_rep[rep]
@@ -946,7 +1794,21 @@ def summarize_arm(
         mean_lat = sum(float(r.get("wall_clock_latency_s", 0.0)) for r in rows_r) / n_prs
         mean_cost = sum(float(r.get("cost_usd", 0.0)) for r in rows_r) / n_prs
 
-        per_repeat[str(rep)] = {
+        fp_rows = [r for r in rows_r if isinstance(r.get("first_pass_escalated"), bool)]
+        esc_rate: float | None = None
+        miss_rate: float | None = None
+        if fp_rows:
+            esc_rate = sum(1 for r in fp_rows if r.get("first_pass_escalated")) / len(fp_rows)
+            defective_fp_rows = [r for r in fp_rows if (int(r.get("tp", 0)) + int(r.get("fn", 0))) > 0]
+            if defective_fp_rows:
+                miss_rate = sum(1 for r in defective_fp_rows if r.get("first_pass_missed")) / len(defective_fp_rows)
+            else:
+                miss_rate = 0.0
+            rep_escalation.append(esc_rate)
+            rep_miss_rate.append(miss_rate)
+            rep_fp_weights.append(float(len(fp_rows)))
+
+        rep_entry: dict[str, Any] = {
             "usable_prs": n_prs,
             "tp": tp,
             "fp": fp,
@@ -959,6 +1821,12 @@ def summarize_arm(
             "wall_clock_latency_s": round(mean_lat, 6),
             "cost_usd_per_review": round(mean_cost, 6),
         }
+        if esc_rate is not None:
+            rep_entry["first_pass_escalation_rate"] = round(esc_rate, 6)
+        if miss_rate is not None:
+            rep_entry["first_pass_miss_rate"] = round(miss_rate, 6)
+        per_repeat[str(rep)] = rep_entry
+
         rep_precision.append(prec)
         rep_recall.append(rec)
         rep_fp_per_pr.append(fp_rate)
@@ -1008,9 +1876,55 @@ def summarize_arm(
             "cost_usd_per_review": _summarize_distribution(
                 rep_cost, n_boot=n_boot, rng_seed=rng_seed + 5, weights=rep_weights
             ),
+            "first_pass_escalation_rate": _summarize_distribution(
+                rep_escalation,
+                n_boot=n_boot,
+                rng_seed=rng_seed + 6,
+                weights=rep_fp_weights if rep_escalation else None,
+            ),
+            "first_pass_miss_rate": _summarize_distribution(
+                rep_miss_rate,
+                n_boot=n_boot,
+                rng_seed=rng_seed + 7,
+                weights=rep_fp_weights if rep_miss_rate else None,
+            ),
         },
         "per_repeat": per_repeat,
     }
+
+
+_DELTA_METRICS = (
+    "precision",
+    "recall",
+    "fp_per_pr",
+    "severity_accuracy",
+    "wall_clock_latency_s",
+    "cost_usd_per_review",
+    "first_pass_escalation_rate",
+    "first_pass_miss_rate",
+)
+
+
+def _compute_arm_pair_deltas(
+    full_arm: dict[str, Any],
+    base_arm: dict[str, Any],
+    n_boot: int = 2000,
+    rng_seed: int = 0,
+) -> dict[str, Any]:
+    cur_pr = full_arm.get("per_repeat") or {}
+    base_pr = base_arm.get("per_repeat") or {}
+    out: dict[str, Any] = {}
+    for idx, metric in enumerate(_DELTA_METRICS):
+        cur_map = {int(k): float(v[metric]) for k, v in cur_pr.items() if metric in v and v[metric] is not None}
+        base_map = {int(k): float(v[metric]) for k, v in base_pr.items() if metric in v and v[metric] is not None}
+        if not cur_map or not base_map:
+            continue
+        deltas, keys = aligned_deltas(cur_map, base_map)
+        out[metric] = {
+            "paired_repeats": keys,
+            **_summarize_distribution(deltas, n_boot=n_boot, rng_seed=rng_seed + idx),
+        }
+    return out
 
 
 def compute_paired_deltas(
@@ -1025,21 +1939,45 @@ def compute_paired_deltas(
         base = baseline_arms.get(arm)
         if not base or cur.get("status") != "verified" or base.get("status") != "verified":
             continue
-        cur_pr = cur.get("per_repeat") or {}
-        base_pr = base.get("per_repeat") or {}
-        arm_deltas: dict[str, Any] = {}
-        for idx, metric in enumerate(
-            ("precision", "recall", "fp_per_pr", "severity_accuracy", "wall_clock_latency_s", "cost_usd_per_review")
-        ):
-            cur_map = {int(k): float(v[metric]) for k, v in cur_pr.items() if metric in v}
-            base_map = {int(k): float(v[metric]) for k, v in base_pr.items() if metric in v}
-            deltas, keys = aligned_deltas(cur_map, base_map)
-            arm_deltas[metric] = {
-                "paired_repeats": keys,
-                **_summarize_distribution(deltas, n_boot=n_boot, rng_seed=rng_seed + idx),
-            }
-        out[arm] = arm_deltas
+        out[arm] = _compute_arm_pair_deltas(cur, base, n_boot=n_boot, rng_seed=rng_seed)
     return out
+
+
+ABLATION_PAIRS: tuple[tuple[str, str, str], ...] = (
+    ("devmap", "manvi_full", "manvi_no_devmap"),
+    ("devcouncil", "manvi_full", "manvi_no_devcouncil"),
+    ("lappi_pr", "lappi_pr_plus_manvi_full", "manvi_full"),
+    ("full_vs_bare_llm", "manvi_full", "manvi_bare_llm"),
+)
+
+
+def compute_ablation_lifts(
+    arm_summaries: dict[str, dict[str, Any]],
+    n_boot: int = 2000,
+    rng_seed: int = 0,
+) -> dict[str, Any]:
+    """Compute paired per-repeat integration lift for DevMap, DevCouncil, and Lappi-PR."""
+    lifts: dict[str, Any] = {}
+    for idx, (label, full_name, base_name) in enumerate(ABLATION_PAIRS):
+        full_arm = arm_summaries.get(full_name)
+        base_arm = arm_summaries.get(base_name)
+        if not full_arm or not base_arm:
+            continue
+        if full_arm.get("status") != "verified" or base_arm.get("status") != "verified":
+            lifts[label] = {
+                "full_arm": full_name,
+                "baseline_arm": base_name,
+                "status": "unverified",
+            }
+            continue
+        pair_deltas = _compute_arm_pair_deltas(full_arm, base_arm, n_boot=n_boot, rng_seed=rng_seed + idx * 16)
+        lifts[label] = {
+            "full_arm": full_name,
+            "baseline_arm": base_name,
+            "status": "verified",
+            **pair_deltas,
+        }
+    return lifts
 
 
 # ===========================================================================
@@ -1051,7 +1989,12 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
         description="Multi-language PR review defect benchmark harness (n >= 3 repeats)."
     )
-    parser.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS, help="Path to corpus manifest.json")
+    parser.add_argument(
+        "--corpus",
+        type=Path,
+        default=None,
+        help="Path to corpus manifest.json (defaults to v2 bundle manifest in --mode live, v1 in fixture-replay)",
+    )
     parser.add_argument(
         "--arms",
         type=str,
@@ -1072,7 +2015,22 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="fixture-replay",
         help="Execution mode for local arms",
     )
+    parser.add_argument("--manvi-bin", type=str, default="manvi", help="Path to manvi binary (live mode)")
+    parser.add_argument(
+        "--manvi-provider",
+        type=str,
+        default="local",
+        help="MANVI_PR_REVIEW_PROVIDER for live Manvi runs (default: local loopback)",
+    )
+    parser.add_argument("--devcouncil-bin", type=str, default="devcouncil", help="Path to devcouncil binary (live mode)")
+    parser.add_argument("--devmap-bin", type=str, default="", help="Optional path to devmap binary (live mode)")
     parser.add_argument("--dcverify-bin", type=str, default="dcverify", help="Path to dcverify binary (live mode)")
+    parser.add_argument(
+        "--lappi-socket",
+        type=str,
+        default=os.environ.get("LAPPI_SOCKET", ""),
+        help="Path to external Lappi-PR Unix domain socket (live mode)",
+    )
     parser.add_argument("--timeout", type=float, default=60.0, help="Per-invocation timeout in seconds (live mode)")
     parser.add_argument(
         "--competitor-results",
@@ -1095,13 +2053,140 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     return parser.parse_args(argv)
 
 
+def _dispatch_live_arm(
+    *,
+    arm: str,
+    args: argparse.Namespace,
+    case: dict[str, Any],
+    worktree_dir: Path,
+    diff_text: str,
+    rep: int,
+    sandbox_home: Path,
+) -> dict[str, Any]:
+    """Execute one local or ablation arm in live mode with ZERO regex fallback."""
+    if arm in ("manvi_work_review_pr", "manvi_full"):
+        return _run_live_manvi(
+            arm=arm,
+            manvi_bin=args.manvi_bin,
+            worktree_dir=worktree_dir,
+            case=case,
+            rep=rep,
+            rng_seed=args.seed,
+            timeout_s=args.timeout,
+            sandbox_home=sandbox_home,
+            manvi_provider=args.manvi_provider,
+            no_devmap=False,
+            no_devcouncil=False,
+        )
+    if arm == "manvi_no_devmap":
+        return _run_live_manvi(
+            arm=arm,
+            manvi_bin=args.manvi_bin,
+            worktree_dir=worktree_dir,
+            case=case,
+            rep=rep,
+            rng_seed=args.seed,
+            timeout_s=args.timeout,
+            sandbox_home=sandbox_home,
+            manvi_provider=args.manvi_provider,
+            no_devmap=True,
+            no_devcouncil=False,
+        )
+    if arm == "manvi_no_devcouncil":
+        return _run_live_manvi(
+            arm=arm,
+            manvi_bin=args.manvi_bin,
+            worktree_dir=worktree_dir,
+            case=case,
+            rep=rep,
+            rng_seed=args.seed,
+            timeout_s=args.timeout,
+            sandbox_home=sandbox_home,
+            manvi_provider=args.manvi_provider,
+            no_devmap=False,
+            no_devcouncil=True,
+        )
+    if arm == "manvi_bare_llm":
+        return _run_live_manvi(
+            arm=arm,
+            manvi_bin=args.manvi_bin,
+            worktree_dir=worktree_dir,
+            case=case,
+            rep=rep,
+            rng_seed=args.seed,
+            timeout_s=args.timeout,
+            sandbox_home=sandbox_home,
+            manvi_provider=args.manvi_provider,
+            no_devmap=True,
+            no_devcouncil=True,
+        )
+    if arm == "devcouncil_prgate":
+        return _run_live_prgate(
+            devcouncil_bin=args.devcouncil_bin,
+            worktree_dir=worktree_dir,
+            case=case,
+            rep=rep,
+            rng_seed=args.seed,
+            timeout_s=args.timeout,
+            sandbox_home=sandbox_home,
+            devmap_bin=args.devmap_bin or None,
+            dcverify_bin=args.dcverify_bin if os.path.isfile(args.dcverify_bin) else None,
+        )
+    if arm == "devcouncil_dcverify":
+        return _run_live_dcverify(
+            dcverify_bin=args.dcverify_bin,
+            case=case,
+            diff_text=diff_text,
+            rep=rep,
+            rng_seed=args.seed,
+            timeout_s=args.timeout,
+            worktree_dir=worktree_dir,
+            sandbox_home=sandbox_home,
+        )
+    if arm == "lappi_pr_first_pass":
+        rec, _ = _run_live_lappi_first_pass(
+            arm=arm,
+            lappi_socket=args.lappi_socket,
+            case=case,
+            diff_text=diff_text,
+            rep=rep,
+            rng_seed=args.seed,
+            timeout_s=args.timeout,
+        )
+        return rec
+    if arm == "lappi_pr_plus_manvi_full":
+        return _run_live_lappi_plus_manvi(
+            lappi_socket=args.lappi_socket,
+            manvi_bin=args.manvi_bin,
+            worktree_dir=worktree_dir,
+            case=case,
+            diff_text=diff_text,
+            rep=rep,
+            rng_seed=args.seed,
+            timeout_s=args.timeout,
+            sandbox_home=sandbox_home,
+            manvi_provider=args.manvi_provider,
+        )
+    return _make_error_record(
+        arm=arm,
+        execution_mode="live",
+        case=case,
+        rep=rep,
+        rng_seed=args.seed,
+        status="infra_error",
+        stop_reason="error:UnsupportedLiveArm",
+        errors=[f"Unsupported live arm: {arm}"],
+    )
+
+
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     if args.repeats < 3:
         sys.stderr.write(f"error: --repeats must be >= 3 for repeated-run spread and bootstrap CIs (got {args.repeats})\n")
         return 2
 
-    corpus_path = args.corpus.resolve()
+    default_corpus = DEFAULT_CORPUS_V2 if args.mode == "live" else DEFAULT_CORPUS
+    corpus_path = (args.corpus if args.corpus is not None else default_corpus).resolve()
     corpus_dir = corpus_path.parent
     manifest = json.loads(corpus_path.read_text(encoding="utf-8"))
     validation_errors = validate_corpus_manifest(manifest, corpus_dir=corpus_dir)
@@ -1117,40 +2202,123 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"error: unknown arm(s): {', '.join(unknown)}. Valid arms: {', '.join(ALL_ARMS)}\n")
         return 2
 
+    schema_version = int(manifest.get("schema_version", 1))
     cases = manifest["cases"]
     records: list[dict[str, Any]] = []
 
     for rep in range(args.repeats):
         for case in cases:
-            diff_text = (corpus_dir / case["diff_fixture"]).read_text(encoding="utf-8")
-            for arm in requested_arms:
-                if arm in COMPETITOR_ARMS:
-                    rec = _run_competitor_arm(
-                        arm=arm,
-                        case=case,
-                        rep=rep,
-                        rng_seed=args.seed,
-                        competitor_results_dir=args.competitor_results,
-                        redacted_consent=args.consent_third_party_redacted,
-                    )
-                elif args.mode == "live" and arm == "devcouncil_dcverify":
-                    rec = _run_live_dcverify(
-                        dcverify_bin=args.dcverify_bin,
-                        case=case,
-                        diff_text=diff_text,
-                        rep=rep,
-                        rng_seed=args.seed,
-                        timeout_s=args.timeout,
-                    )
+            if args.mode == "live":
+                # Verify bundle and unpack an ephemeral read-only worktree offline.
+                with tempfile.TemporaryDirectory(prefix=f"prbench-{case['id']}-") as td:
+                    tmp_root = Path(td)
+                    sandbox_home = tmp_root / "home"
+                    bundle_error: tuple[str, str] | None = None
+                    worktree_dir: Path | None = None
+                    diff_text = ""
+
+                    if schema_version == 2:
+                        bundle_path = (corpus_dir / case["bundle_path"]).resolve()
+                        ok, reason = verify_bundle_sha256(bundle_path, case["bundle_sha256"])
+                        if not ok:
+                            stop_code = (
+                                "error:MissingBundle"
+                                if reason == "missing_bundle"
+                                else "error:ChecksumMismatch"
+                                if reason == "checksum_mismatch"
+                                else f"error:{reason}"
+                            )
+                            bundle_error = (stop_code, f"Bundle verification failed ({reason}): {bundle_path}")
+                        else:
+                            try:
+                                worktree_dir, diff_text = unpack_bundle_worktree(
+                                    bundle_path=bundle_path,
+                                    base_sha=case["base_sha"],
+                                    head_sha=case["head_sha"],
+                                    tmp_root=tmp_root,
+                                )
+                            except RuntimeError as exc:
+                                bundle_error = ("error:BundleUnpackFailed", str(exc))
+                    else:
+                        bundle_error = (
+                            "error:MissingBundle",
+                            "Live mode requires a v2 git-bundle corpus (schema_version=2)",
+                        )
+
+                    for arm in requested_arms:
+                        if arm in COMPETITOR_ARMS:
+                            rec = _run_competitor_arm(
+                                arm=arm,
+                                case=case,
+                                rep=rep,
+                                rng_seed=args.seed,
+                                competitor_results_dir=args.competitor_results,
+                                redacted_consent=args.consent_third_party_redacted,
+                            )
+                        elif bundle_error is not None or worktree_dir is None:
+                            stop_code, err_msg = bundle_error or ("error:BundleUnpackFailed", "worktree unavailable")
+                            rec = _make_error_record(
+                                arm=arm,
+                                execution_mode="live",
+                                case=case,
+                                rep=rep,
+                                rng_seed=args.seed,
+                                status="infra_error",
+                                stop_reason=stop_code,
+                                errors=[err_msg],
+                            )
+                        else:
+                            rec = _dispatch_live_arm(
+                                arm=arm,
+                                args=args,
+                                case=case,
+                                worktree_dir=worktree_dir,
+                                diff_text=diff_text,
+                                rep=rep,
+                                sandbox_home=sandbox_home,
+                            )
+                        records.append(rec)
+            else:
+                if schema_version == 1:
+                    diff_text = (corpus_dir / case["diff_fixture"]).read_text(encoding="utf-8")
                 else:
-                    rec = _run_fixture_replay_arm(
-                        arm=arm,
-                        case=case,
-                        diff_text=diff_text,
-                        rep=rep,
-                        rng_seed=args.seed,
-                    )
-                records.append(rec)
+                    with tempfile.TemporaryDirectory(prefix=f"prbench-diff-{case['id']}-") as td:
+                        _, diff_text = unpack_bundle_worktree(
+                            bundle_path=(corpus_dir / case["bundle_path"]).resolve(),
+                            base_sha=case["base_sha"],
+                            head_sha=case["head_sha"],
+                            tmp_root=Path(td),
+                        )
+                for arm in requested_arms:
+                    if arm in COMPETITOR_ARMS:
+                        rec = _run_competitor_arm(
+                            arm=arm,
+                            case=case,
+                            rep=rep,
+                            rng_seed=args.seed,
+                            competitor_results_dir=args.competitor_results,
+                            redacted_consent=args.consent_third_party_redacted,
+                        )
+                    elif arm in ABLATION_ARMS:
+                        rec = _make_error_record(
+                            arm=arm,
+                            execution_mode="fixture_replay",
+                            case=case,
+                            rep=rep,
+                            rng_seed=args.seed,
+                            status="skipped",
+                            stop_reason="skipped:live_mode_required",
+                            errors=[f"Ablation arm {arm!r} requires --mode live"],
+                        )
+                    else:
+                        rec = _run_fixture_replay_arm(
+                            arm=arm,
+                            case=case,
+                            diff_text=diff_text,
+                            rep=rep,
+                            rng_seed=args.seed,
+                        )
+                    records.append(rec)
 
     arm_summaries = {
         arm: summarize_arm(arm, records, repeats=args.repeats, rng_seed=args.seed, n_boot=args.n_boot)
@@ -1167,8 +2335,14 @@ def main(argv: list[str] | None = None) -> int:
             rng_seed=args.seed,
         )
 
+    ablation_lifts = compute_ablation_lifts(
+        arm_summaries,
+        n_boot=args.n_boot,
+        rng_seed=args.seed,
+    )
+
     summary = {
-        "schema_version": 1,
+        "schema_version": 2 if schema_version == 2 else 1,
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "corpus_version": manifest["corpus_version"],
         "corpus_cases": len(cases),
@@ -1178,6 +2352,7 @@ def main(argv: list[str] | None = None) -> int:
         "n_boot": args.n_boot,
         "execution_mode": args.mode,
         "arms": arm_summaries,
+        "ablation_lifts": ablation_lifts,
         "paired_deltas_vs_baseline": paired_deltas,
     }
 

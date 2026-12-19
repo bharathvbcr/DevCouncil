@@ -24,11 +24,11 @@ inputs:
     required: false
     default: "bharathvbcr/DevCouncil"
   binary-dir:
-    description: "Optional directory outside $GITHUB_WORKSPACE containing pre-built devcouncil, devmap, and dcverify (and optional dcredact) binaries"
+    description: "Optional directory outside $GITHUB_WORKSPACE containing pre-built devcouncil, devmap, dcverify, and dcredact binaries"
     required: false
     default: ""
   dcredact:
-    description: "Optional path outside $GITHUB_WORKSPACE to dcredact binary for egress scrubbing (uses pure-Go fallback scrubber when omitted)"
+    description: "Path outside $GITHUB_WORKSPACE to dcredact binary for fail-closed egress scrubbing (required when dcredact is not bundled in binary-dir; fails closed if missing)"
     required: false
     default: ""
   coverage:
@@ -264,6 +264,10 @@ runs:
         GOTOOLCHAIN: local
       run: |
         set -euo pipefail
+        if [ "$GATE_MODE" != "off" ] && [ -z "$DCREDACT_IN" ] && [ ! -x "$BIN_DIR/dcredact" ]; then
+          echo "::error::devcouncil pr-gate: required executable dcredact not found in binary directory and dcredact input is unset"
+          exit 2
+        fi
         exec "$BIN_DIR/devcouncil" pr-gate action \
           --defer-exit-code \
           --mode "$GATE_MODE" \
