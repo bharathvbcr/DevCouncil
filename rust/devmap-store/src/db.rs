@@ -2399,6 +2399,10 @@ pub struct GenerationWriteOpts {
     /// Any `generation_id` set on the snapshot before the transaction is ignored;
     /// the store always stamps the committed `gen_id`.
     pub architecture: Option<crate::architecture::StoredArchitecture>,
+    /// Optional precomputed graph intelligence (god nodes, circular imports,
+    /// and per-file coupling) supplied by a warm daemon's incremental analysis
+    /// pass. When `None`, `save_generation_tx` computes it from scratch.
+    pub precomputed_intel: Option<devmap_analyze::PrecomputedGraphIntel>,
 }
 
 /// What one generation write spent, charged to the relation that spent it.

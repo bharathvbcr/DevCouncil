@@ -2518,3 +2518,421 @@ fn go_package_rename_reresolves_all_and_body_edit_reuses_cache() {
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&cold_scratch);
 }
+
+/// End-to-end warm-daemon CLI build routing and full-query parity test:
+/// starts a live `devmap serve` daemon, routes `cold`, `inc1`, and `inc2`
+/// builds over IPC (`DEVMAP_IPC_PATH`), then compares all 17 `devmap-query`
+/// `StoreQueryEngine` methods against a fresh cold `--full --no-daemon` build
+/// on the exact same working tree.
+#[cfg(unix)]
+#[test]
+fn warm_daemon_incremental_build_matches_cold_full_across_all_query_methods() {
+    use devmap_query::{Request, StoreQueryEngine};
+    use std::time::{Duration, Instant};
+
+    let base = scratch("warm-daemon-17-queries");
+    let root = base.join("repo");
+    let src = root.join("src");
+    let tests_dir = root.join("tests");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&tests_dir).unwrap();
+
+    std::fs::write(
+        root.join("pyproject.toml"),
+        "[project]\nname = \"parity-demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("core.py"),
+        "def compute(x):\n    return x + 1\n\n\ndef unused_core():\n    return 0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("service.py"),
+        "from core import compute\n\n\ndef run_service(v):\n    return compute(v) * 2\n",
+    )
+    .unwrap();
+    std::fs::write(src.join("leaf_a.py"), "def alpha():\n    return 10\n").unwrap();
+    std::fs::write(src.join("leaf_b.py"), "def beta():\n    return 20\n").unwrap();
+    std::fs::write(
+        tests_dir.join("test_service.py"),
+        "from service import run_service\n\n\ndef test_run_service():\n    assert run_service(2) == 6\n",
+    )
+    .unwrap();
+
+    let warm_db = base.join("warm.sqlite");
+    let cold_db = base.join("cold.sqlite");
+    let sock = base.join("warm.sock");
+
+    // Start live `devmap serve --allow-ipc-build` bound to `warm_db` and `sock`.
+    let mut daemon = Command::new(devmap())
+        .args([
+            "serve",
+            root.to_str().unwrap(),
+            "--db",
+            warm_db.to_str().unwrap(),
+            "--socket",
+            sock.to_str().unwrap(),
+            "--allow-ipc-build",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn devmap serve");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sock.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(sock.exists(), "daemon socket did not appear at {sock:?}");
+
+    let run_warm_build = |extra: &[&str]| -> serde_json::Value {
+        let mut cmd = Command::new(devmap());
+        cmd.args([
+            "build",
+            root.to_str().unwrap(),
+            "--db",
+            warm_db.to_str().unwrap(),
+            "--json",
+            "--progress",
+            "never",
+        ]);
+        cmd.args(extra);
+        cmd.env("DEVMAP_IPC_PATH", &sock);
+        let out = cmd.output().expect("warm devmap build");
+        assert!(
+            out.status.success(),
+            "warm build failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("parse warm build json")
+    };
+
+    // 1. Cold full build through daemon primes the warm cache.
+    let b0 = run_warm_build(&["--full"]);
+    assert_eq!(b0["warm_daemon"], serde_json::json!(true));
+
+    // 2. inc1: local edit to leaf_a.py.
+    std::fs::write(
+        src.join("leaf_a.py"),
+        "def alpha():\n    return 11\n# inc1 edit\n",
+    )
+    .unwrap();
+    let b1 = run_warm_build(&[]);
+    assert_eq!(b1["warm_daemon"], serde_json::json!(true));
+    assert_eq!(b1["warm_cache_hit"], serde_json::json!(true));
+
+    // 3. inc2: local edit to leaf_b.py (steady-state incremental analysis).
+    std::fs::write(
+        src.join("leaf_b.py"),
+        "def beta():\n    return 22\n# inc2 edit\n",
+    )
+    .unwrap();
+    let b2 = run_warm_build(&[]);
+    assert_eq!(b2["warm_daemon"], serde_json::json!(true));
+    assert_eq!(b2["warm_cache_hit"], serde_json::json!(true));
+    assert_eq!(b2["incremental_analysis"], serde_json::json!(true));
+
+    // Stop daemon cleanly.
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+
+    // 4. Fresh cold --full --no-daemon build of the exact same tree.
+    let cold_out = Command::new(devmap())
+        .args([
+            "build",
+            root.to_str().unwrap(),
+            "--db",
+            cold_db.to_str().unwrap(),
+            "--full",
+            "--no-daemon",
+            "--json",
+            "--progress",
+            "never",
+        ])
+        .output()
+        .expect("cold devmap build");
+    assert!(
+        cold_out.status.success(),
+        "cold build failed: {}",
+        String::from_utf8_lossy(&cold_out.stderr)
+    );
+
+    // 5. Compare all 17 devmap-query methods between warm_db and cold_db.
+    let warm_store = devmap_store::Store::open_read_only(&warm_db).unwrap();
+    let cold_store = devmap_store::Store::open_read_only(&cold_db).unwrap();
+    let warm_q = StoreQueryEngine::new(&warm_store);
+    let cold_q = StoreQueryEngine::new(&cold_store);
+
+    fn normalize(mut v: serde_json::Value) -> serde_json::Value {
+        fn strip(val: &mut serde_json::Value) {
+            match val {
+                serde_json::Value::Object(map) => {
+                    map.remove("generation_id");
+                    map.remove("built_at");
+                    map.remove("build_ms");
+                    for child in map.values_mut() {
+                        strip(child);
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for child in arr.iter_mut() {
+                        strip(child);
+                    }
+                }
+                _ => {}
+            }
+        }
+        strip(&mut v);
+        v
+    }
+
+    let check = |name: &str, w: serde_json::Value, c: serde_json::Value| {
+        assert_eq!(
+            normalize(w),
+            normalize(c),
+            "warm daemon vs cold full parity mismatch on query method `{name}`"
+        );
+    };
+
+    let req = |q: &str| Request {
+        query: q.to_string(),
+        token_budget: 2000,
+        min_confidence: 0.0,
+        max_depth: 3,
+    };
+
+    // 1. search
+    check(
+        "search",
+        serde_json::to_value(warm_q.search(req("compute")).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.search(req("compute")).unwrap()).unwrap(),
+    );
+    // 2. dependencies
+    check(
+        "dependencies",
+        serde_json::to_value(warm_q.dependencies(req("run_service")).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.dependencies(req("run_service")).unwrap()).unwrap(),
+    );
+    // 3. impact
+    check(
+        "impact",
+        serde_json::to_value(warm_q.impact(req("compute")).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.impact(req("compute")).unwrap()).unwrap(),
+    );
+    // 4. impact_layered
+    check(
+        "impact_layered",
+        serde_json::to_value(warm_q.impact_layered(req("compute")).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.impact_layered(req("compute")).unwrap()).unwrap(),
+    );
+    // 5. neighbors
+    let targets = vec!["compute".to_string()];
+    check(
+        "neighbors",
+        serde_json::to_value(warm_q.neighbors(&targets, 2000, 0.0, 2).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.neighbors(&targets, 2000, 0.0, 2).unwrap()).unwrap(),
+    );
+    // 6. trace
+    check(
+        "trace",
+        serde_json::to_value(warm_q.trace(req("run_service -> compute")).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.trace(req("run_service -> compute")).unwrap()).unwrap(),
+    );
+    // 7. explore
+    check(
+        "explore",
+        serde_json::to_value(warm_q.explore("compute", 10, 2000, 0.0, 2).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.explore("compute", 10, 2000, 0.0, 2).unwrap()).unwrap(),
+    );
+    // 8. affected_tests
+    check(
+        "affected_tests",
+        serde_json::to_value(warm_q.affected_tests(&targets, 2000, 0.0, 4).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.affected_tests(&targets, 2000, 0.0, 4).unwrap()).unwrap(),
+    );
+    // 9. dead_symbols
+    check(
+        "dead_symbols",
+        serde_json::to_value(warm_q.dead_symbols(2000).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.dead_symbols(2000).unwrap()).unwrap(),
+    );
+    // 10. architecture
+    let arch_q = devmap_query::architecture::ArchitectureQuery::default();
+    check(
+        "architecture",
+        serde_json::to_value(warm_q.architecture(&arch_q).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.architecture(&arch_q).unwrap()).unwrap(),
+    );
+    // 11. clones
+    check(
+        "clones",
+        serde_json::to_value(warm_q.clones(2000, None, 1, None).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.clones(2000, None, 1, None).unwrap()).unwrap(),
+    );
+    // 12. bloat
+    check(
+        "bloat",
+        serde_json::to_value(warm_q.bloat(2000, None, None, None, true).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.bloat(2000, None, None, None, true).unwrap()).unwrap(),
+    );
+    // 13. graph_intel
+    check(
+        "graph_intel",
+        serde_json::to_value(warm_q.graph_intel(2000, None, None).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.graph_intel(2000, None, None).unwrap()).unwrap(),
+    );
+    // 14. diagnostics
+    check(
+        "diagnostics",
+        serde_json::to_value(warm_q.diagnostics(2000, &[], false).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.diagnostics(2000, &[], false).unwrap()).unwrap(),
+    );
+    // 15. skeleton
+    check(
+        "skeleton",
+        serde_json::to_value(warm_q.skeleton("src/core.py", 2000).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.skeleton("src/core.py", 2000).unwrap()).unwrap(),
+    );
+    // 16. package_manifests
+    check(
+        "package_manifests",
+        serde_json::to_value(warm_q.package_manifests().unwrap()).unwrap(),
+        serde_json::to_value(cold_q.package_manifests().unwrap()).unwrap(),
+    );
+    // 17. symbol_accesses
+    let acc_opts = devmap_query::access::AccessQueryOptions::default();
+    check(
+        "symbol_accesses",
+        serde_json::to_value(
+            warm_q
+                .symbol_accesses("run_service", acc_opts.clone())
+                .unwrap(),
+        )
+        .unwrap(),
+        serde_json::to_value(cold_q.symbol_accesses("run_service", acc_opts).unwrap()).unwrap(),
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Security regression test: a default `devmap serve` (without `--allow-ipc-build`)
+/// must reject `IpcCommand::Build` on the socket with `build_disabled`, report
+/// `ipc_build_enabled: false` in `handshake`, and cause `devmap build` to fall
+/// back cleanly to local execution instead of triggering a daemon-side write.
+#[cfg(unix)]
+#[test]
+fn default_daemon_rejects_ipc_build_and_cli_falls_back_locally() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    let base = scratch("default-daemon-ipc-build-disabled");
+    let root = base.join("repo");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("mod.py"), "def hello():\n    return 1\n").unwrap();
+
+    let db = base.join("store.sqlite");
+    let sock = base.join("default.sock");
+
+    // Start default `devmap serve` (no `--allow-ipc-build`).
+    let mut daemon = Command::new(devmap())
+        .args([
+            "serve",
+            root.to_str().unwrap(),
+            "--db",
+            db.to_str().unwrap(),
+            "--socket",
+            sock.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn default devmap serve");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sock.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(sock.exists(), "daemon socket did not appear at {sock:?}");
+
+    let send_raw = |payload: serde_json::Value| -> serde_json::Value {
+        let mut stream = UnixStream::connect(&sock).expect("connect to daemon socket");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut bytes = serde_json::to_vec(&payload).unwrap();
+        bytes.push(b'\n');
+        stream.write_all(&bytes).unwrap();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("parse daemon json reply")
+    };
+
+    // 1. Handshake reports `ipc_build_enabled: false` and a non-null `store_path`.
+    let hs = send_raw(serde_json::json!({
+        "version": 1,
+        "cmd": "handshake",
+    }));
+    assert_eq!(hs["ok"], serde_json::json!(true), "handshake reply: {hs}");
+    assert_eq!(
+        hs["result"]["ipc_build_enabled"],
+        serde_json::json!(false),
+        "default daemon must report ipc_build_enabled=false: {hs}"
+    );
+    assert!(
+        hs["result"]["store_path"].is_string(),
+        "default daemon must report non-null store_path: {hs}"
+    );
+
+    // 2. Direct `IpcCommand::Build` on the socket is rejected with `build_disabled`.
+    let build_reply = send_raw(serde_json::json!({
+        "version": 1,
+        "cmd": "build",
+        "full": false,
+    }));
+    assert_eq!(
+        build_reply["ok"],
+        serde_json::json!(false),
+        "default daemon must reject IpcCommand::Build: {build_reply}"
+    );
+    assert_eq!(
+        build_reply["error"]["code"],
+        serde_json::json!("build_disabled"),
+        "expected build_disabled error code: {build_reply}"
+    );
+
+    // 3. `devmap build` with `DEVMAP_IPC_PATH` pointing to the default daemon
+    //    falls back locally instead of executing inside the daemon.
+    let out = Command::new(devmap())
+        .args([
+            "build",
+            root.to_str().unwrap(),
+            "--db",
+            db.to_str().unwrap(),
+            "--json",
+            "--progress",
+            "never",
+        ])
+        .env("DEVMAP_IPC_PATH", &sock)
+        .output()
+        .expect("run devmap build");
+    assert!(
+        out.status.success(),
+        "local fallback build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse fallback build json");
+    assert_ne!(
+        parsed.get("warm_daemon"),
+        Some(&serde_json::json!(true)),
+        "build must not route through a default daemon without --allow-ipc-build: {parsed}"
+    );
+
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    let _ = std::fs::remove_dir_all(&base);
+}

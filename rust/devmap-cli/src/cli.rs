@@ -734,7 +734,7 @@ impl From<InventoryFlags> for InventoryLimits {
 /// a budget degrades the affected candidate lists and records a
 /// `coverage_gaps.resolution_budget` row saying what was capped, unless
 /// `--refuse-on-resolve-limit` asks for the old refusal.
-#[derive(Debug, Clone, Copy, Default, clap::Args)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::Args)]
 pub(crate) struct ResolveLimitFlags {
     /// Most candidate-table entries resolution may visit looking up bare names.
     #[arg(long, value_name = "N")]
