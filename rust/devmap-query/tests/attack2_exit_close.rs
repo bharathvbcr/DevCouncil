@@ -203,10 +203,27 @@ fn an_answer_never_carries_another_generations_verified_verdict() {
                 }
             }
         });
+        // After each landed generation, wait for the reader to answer twice
+        // more, so the queries interleave with every land and the run has
+        // well over the 50 answers asserted below however the host schedules
+        // the reader (a fixed 200 ms tail let a starved reader stop at 41).
+        // The bound only turns a reader that stopped answering into a failure.
+        let wait_for_answers = |at_least: usize| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+            while seen.lock().unwrap().len() < at_least {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "the reader stopped answering at {} answers",
+                    seen.lock().unwrap().len()
+                );
+                std::thread::yield_now();
+            }
+        };
         for generation in 2..=40 {
+            let answered = seen.lock().unwrap().len();
             land_generation(&fx.root, &writer, generation);
+            wait_for_answers(answered + 2);
         }
-        std::thread::sleep(std::time::Duration::from_millis(200));
         stop.store(true, Ordering::Relaxed);
     });
     let seen = seen.into_inner().unwrap();
