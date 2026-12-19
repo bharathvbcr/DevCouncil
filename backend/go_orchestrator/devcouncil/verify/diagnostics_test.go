@@ -494,7 +494,7 @@ echo '{}'
 for arg in "$@"; do
   case "$arg" in
     status)
-      echo '{"db_path":"/tmp/codeintel.db","generation_id":2,"node_count":10,"edge_count":5,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":31,"expected_schema_version":31,"host_contract_version":3,"reader_ready":true,"query_ready":true,"capabilities":{"affected":true}}'
+      echo '{"db_path":"/tmp/codeintel.db","generation_id":2,"node_count":10,"edge_count":5,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":31,"expected_schema_version":31,"host_contract_version":4,"reader_ready":true,"query_ready":true,"capabilities":{"affected":true}}'
       exit 0
       ;;
     affected)
@@ -750,7 +750,7 @@ echo "$*" >> "` + logFile + `"
 for arg in "$@"; do
   case "$arg" in
     status)
-      echo '{"db_path":"` + sqlitePath + `","generation_id":7,"node_count":10,"edge_count":5,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":31,"expected_schema_version":31,"host_contract_version":3,"reader_ready":true,"query_ready":true,"capabilities":{"affected":true}}'
+      echo '{"db_path":"` + sqlitePath + `","generation_id":7,"node_count":10,"edge_count":5,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":31,"expected_schema_version":31,"host_contract_version":4,"reader_ready":true,"query_ready":true,"capabilities":{"affected":true}}'
       exit 0
       ;;
     affected)

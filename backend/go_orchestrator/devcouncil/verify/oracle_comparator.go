@@ -840,7 +840,7 @@ type DevMapConeVerdict struct {
 // embedded DevMapCompletenessEnvelope.
 func VerifyDevMapCone(taskID string, ev DevMapConeEvidence) DevMapConeVerdict {
 	verdict := DevMapConeVerdict{Strength: dcverify.StrengthDerived}
-	walkIncomplete := ev.WalkIncomplete || ev.CompletenessEnvelope.WalkIncomplete
+	walkIncomplete := ev.WalkIncomplete || ev.CompletenessEnvelope.IsWalkIncomplete()
 	truncated := ev.Truncated || ev.CompletenessEnvelope.Truncated
 	if walkIncomplete {
 		verdict.DegradedReasons = append(verdict.DegradedReasons,
