@@ -139,3 +139,76 @@ func TestRemotePrMutationGhApiEndpointAndMethodHardening(t *testing.T) {
 		}
 	}
 }
+
+func TestRemotePrMutationFailClosedGraphQLAndRestIssues(t *testing.T) {
+	gate := CommandGate{HardRules: true}
+	task := &dc.Task{ID: "TASK-001", AllowedCommands: []string{"gh *"}}
+
+	blocked := []string{
+		// Negative-case corpus commands: 4 unmodeled GraphQL mutations + REST issues PATCH.
+		`gh api graphql -f query='mutation { enqueuePullRequest(input:{pullRequestId:"PR_1"}) { mergeQueueEntry { id } } }'`,
+		`gh api graphql -f query='mutation { addPullRequestReview(input:{pullRequestId:"PR_1", event:APPROVE}) { pullRequestReview { id } } }'`,
+		`gh api graphql -f query='mutation { updatePullRequest(input:{pullRequestId:"PR_1", baseRefName:"main"}) { pullRequest { id } } }'`,
+		`gh api graphql -f query='mutation { markPullRequestReadyForReview(input:{pullRequestId:"PR_1"}) { pullRequest { id } } }'`,
+		`gh api -X PATCH repos/o/r/issues/1 -f state=closed`,
+		// Additional GraphQL mutation and non-query forms.
+		`gh api graphql -f query='mutation Approve { addPullRequestReview(input:{pullRequestId:"PR_1", event:APPROVE}) { pullRequestReview { id } } }'`,
+		`gh api graphql -f query='mutation Merge($id: ID!) { mergePullRequest(input:{pullRequestId:$id}) { clientMutationId } }'`,
+		"gh api graphql -f query='# comment\nmutation { enqueuePullRequest(input:{pullRequestId:\"PR_1\"}) { mergeQueueEntry { id } } }'",
+		"gh api graphql -f query='\ufeff  # leading comment\r\n  mutation { updatePullRequest(input:{pullRequestId:\"PR_1\"}) { pullRequest { id } } }'",
+		`gh api graphql -f query='query Safe { viewer { login } } mutation Hidden { enqueuePullRequest(input:{pullRequestId:"PR_1"}) { mergeQueueEntry { id } } }'`,
+		`gh api graphql -f query='fragment F on PullRequest { id } mutation { updatePullRequest(input:{pullRequestId:"PR_1"}) { pullRequest { ...F } } }'`,
+		`gh api graphql -f query='subscription { pullRequestUpdated { id } }'`,
+		`gh api graphql -fquery='mutation { enqueuePullRequest(input:{pullRequestId:"PR_1"}) { mergeQueueEntry { id } } }'`,
+		`gh api graphql --field=query='mutation { updatePullRequest(input:{pullRequestId:"PR_1"}) { pullRequest { id } } }'`,
+		`gh api graphql --raw-field=query='mutation { markPullRequestReadyForReview(input:{pullRequestId:"PR_1"}) { pullRequest { id } } }'`,
+		// Additional mutating REST /issues/{number} forms (implicit POST and subpaths).
+		`gh api repos/o/r/issues/7 -f state=closed`,
+		`gh api -X POST repos/o/r/issues/7/comments -f body=approved`,
+		`gh api -X PATCH https://api.github.com/repos/o/r/issues/42?foo=1 -f state=closed`,
+	}
+
+	for _, cmd := range blocked {
+		d := gate.EvaluateCommand(cmd, task)
+		if !d.Blocked() || d.Rule != RuleCommandRemotePrMutation {
+			t.Errorf("%q must be refused under %s, got %+v", cmd, RuleCommandRemotePrMutation, d)
+		}
+	}
+
+	allowed := []string{
+		`gh api graphql -f query='query { viewer { login } }'`,
+		`gh api graphql -f query='{ repository(owner:"o", name:"r") { name } }'`,
+		"gh api graphql -f query='# read-only query\n{ repository(owner:\"o\", name:\"r\") { name } }'",
+		`gh api graphql -f query='query MyQuery($x: String = "mutation", $obj: Input = { a: 1 }) { viewer { login } }' -F x=ok`,
+		`gh api graphql -f query='fragment F on User { login } query { viewer { ...F } }'`,
+		`gh api repos/o/r/issues/1`,
+		`gh api -X GET repos/o/r/issues/1`,
+		`gh api -X GET repos/o/r/issues/1/comments`,
+	}
+
+	for _, cmd := range allowed {
+		if d := gate.EvaluateCommand(cmd, task); d.Blocked() {
+			t.Errorf("%q does not mutate a pull request and must stay allowed, got %+v", cmd, d)
+		}
+	}
+
+	// Verify PR number extraction from /issues/{number} for approval ticket binding.
+	for _, tc := range []struct {
+		cmd     string
+		wantNum uint64
+	}{
+		{`gh api -X PATCH repos/o/r/issues/1 -f state=closed`, 1},
+		{`gh api repos/o/r/issues/7 -f state=closed`, 7},
+		{`gh api -X POST repos/o/r/issues/7/comments -f body=hi`, 7},
+		{`gh api -X PATCH https://api.github.com/repos/o/r/issues/42?foo=1 -f state=closed`, 42},
+	} {
+		m, ok := ParseRemotePrMutation(tc.cmd)
+		if !ok {
+			t.Fatalf("ParseRemotePrMutation(%q) = false, want true", tc.cmd)
+		}
+		if m.Action != "api_mutation" || m.Number != tc.wantNum {
+			t.Errorf("ParseRemotePrMutation(%q) = {Action:%q, Number:%d}, want {Action:\"api_mutation\", Number:%d}",
+				tc.cmd, m.Action, m.Number, tc.wantNum)
+		}
+	}
+}
