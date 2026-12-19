@@ -61,15 +61,6 @@ func (r VerifyReport) BlockingCount() int {
 // content gates + range/policy gates) against the ephemeral checkout strictly
 // AFTER installation credentials have been purged.
 func runManviVerifyStage(ctx context.Context, repoDir, baseSHA, headSHA, dcverifyBin string) VerifyReport {
-	report := VerifyReport{
-		BaseSHA:      baseSHA,
-		HeadSHA:      headSHA,
-		Verdict:      VerifyVerdictDegraded,
-		Passed:       false,
-		ChangedFiles: []string{},
-		Degraded:     []string{},
-	}
-
 	state, gitErr := verify.CollectRangeState(ctx, repoDir, baseSHA, headSHA)
 	var rigorClient *dcverify.Client
 	if strings.TrimSpace(dcverifyBin) != "" {
@@ -85,6 +76,21 @@ func runManviVerifyStage(ctx context.Context, repoDir, baseSHA, headSHA, dcverif
 		GitErr:   gitErr,
 		Rigor:    rigorClient,
 	})
+	return deriveVerifyReportFromRange(baseSHA, headSHA, res, gitErr)
+}
+
+// deriveVerifyReportFromRange converts a single-pass verify.RangeResult from
+// the shared prgate/pipeline into a privacy-safe VerifyReport without
+// re-running git range collection or dcverify.
+func deriveVerifyReportFromRange(baseSHA, headSHA string, res verify.RangeResult, gitErr error) VerifyReport {
+	report := VerifyReport{
+		BaseSHA:      baseSHA,
+		HeadSHA:      headSHA,
+		Verdict:      VerifyVerdictDegraded,
+		Passed:       false,
+		ChangedFiles: []string{},
+		Degraded:     []string{},
+	}
 
 	report.ChangedFiles = append([]string(nil), res.ChangedFiles...)
 	report.SensitivePaths = append([]string(nil), res.SensitiveFiles...)
@@ -327,6 +333,33 @@ func buildDegradedVerifyCheckRun(headSHA, summary string) CheckRunRequest {
 		Output: CheckRunOutput{
 			Title:   "DevCouncil Verify: verification degraded (failing closed)",
 			Summary: summary,
+		},
+	}
+}
+
+func (s *Server) buildShortCircuitedVerifyCheckRun(ctx context.Context, headSHA string, dedup DedupReport) CheckRunRequest {
+	summary := formatShortCircuitSummary("DevCouncil Manvi Verification", VerifyCheckRunName, headSHA, dedup)
+	scrubbed, err := s.cfg.Scrubber.Scrub(ctx, summary)
+	if err != nil {
+		return CheckRunRequest{
+			Name:       VerifyCheckRunName,
+			HeadSHA:    headSHA,
+			Status:     "completed",
+			Conclusion: "failure",
+			Output: CheckRunOutput{
+				Title:   "DevCouncil Verify: blocked by Stage 1 PR Dedup collision (failing closed)",
+				Summary: "Verification skipped due to a blocking Stage 1 PR Dedup collision; failing closed.",
+			},
+		}
+	}
+	return CheckRunRequest{
+		Name:       VerifyCheckRunName,
+		HeadSHA:    headSHA,
+		Status:     "completed",
+		Conclusion: "failure", // NEVER neutral or success
+		Output: CheckRunOutput{
+			Title:   "DevCouncil Verify: blocked by Stage 1 PR Dedup collision",
+			Summary: enforceMaxSummaryBytes(scrubbed),
 		},
 	}
 }

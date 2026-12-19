@@ -15,13 +15,11 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/console"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate/pipeline"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/repomap"
 )
 
 type prGateEvalOptions struct {
@@ -61,16 +59,16 @@ type prGateEvalOptions struct {
 
 func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.Report, int) {
 	if opts.Mode == "off" {
-		rep := prgate.Evaluate(prgate.EvalInput{
+		res := pipeline.Run(ctx, pipeline.Options{
 			Mode:    "off",
 			BaseSHA: opts.BaseSHA,
 			HeadSHA: opts.HeadSHA,
 		})
-		if err := emitPRGateOutputs(ctx, rep, nil, opts.Format, opts.EmitAnnotations, opts.JSONOut, opts.MarkdownOut, opts.SARIFOut, os.Stdout, os.Stderr); err != nil {
+		if err := emitPRGateOutputs(ctx, res.Report, nil, opts.Format, opts.EmitAnnotations, opts.JSONOut, opts.MarkdownOut, opts.SARIFOut, os.Stdout, os.Stderr); err != nil {
 			console.Errorf("pr-gate: %v\n", err)
-			return rep, prgate.ExitError
+			return res.Report, prgate.ExitError
 		}
-		return rep, rep.ExitCode
+		return res.Report, res.Report.ExitCode
 	}
 
 	// Resolve dcredact egress scrubber outside repository using shared strict
@@ -82,268 +80,31 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		return prgate.Report{Outcome: prgate.OutcomeError, ExitCode: prgate.ExitError}, prgate.ExitError
 	}
 
-	git, gitSessErr := proc.NewGitSession(opts.Root)
-	if gitSessErr != nil {
-		rep := prgate.Evaluate(prgate.EvalInput{
-			Mode:    opts.Mode,
-			BaseSHA: opts.BaseSHA,
-			HeadSHA: opts.HeadSHA,
-			Range: verify.RunRange(ctx, verify.RangeInput{
-				Root:     opts.Root,
-				BaseSHA:  opts.BaseSHA,
-				HeadSHA:  opts.HeadSHA,
-				GateMode: opts.Mode,
-				GitErr:   gitSessErr,
-			}),
-		})
-		if err := emitPRGateOutputs(ctx, rep, scrubber, opts.Format, opts.EmitAnnotations, opts.JSONOut, opts.MarkdownOut, opts.SARIFOut, os.Stdout, os.Stderr); err != nil {
-			console.Errorf("pr-gate: %v\n", err)
-			return rep, prgate.ExitError
-		}
-		return rep, rep.ExitCode
-	}
-
-	actualHead, headErr := gitrev.ResolveRevSession(ctx, git, "HEAD")
-	if headErr != nil {
-		rep := prgate.Evaluate(prgate.EvalInput{
-			Mode:    opts.Mode,
-			BaseSHA: opts.BaseSHA,
-			HeadSHA: opts.HeadSHA,
-			Range: verify.RunRange(ctx, verify.RangeInput{
-				Root:     opts.Root,
-				BaseSHA:  opts.BaseSHA,
-				HeadSHA:  opts.HeadSHA,
-				GateMode: opts.Mode,
-				GitErr:   fmt.Errorf("resolve HEAD: %w", headErr),
-			}),
-		})
-		if err := emitPRGateOutputs(ctx, rep, scrubber, opts.Format, opts.EmitAnnotations, opts.JSONOut, opts.MarkdownOut, opts.SARIFOut, os.Stdout, os.Stderr); err != nil {
-			console.Errorf("pr-gate: %v\n", err)
-			return rep, prgate.ExitError
-		}
-		return rep, rep.ExitCode
-	}
-
-	headSHA := opts.HeadSHA
-	if headSHA == "" {
-		headSHA = actualHead
-	}
-	if actualHead != headSHA {
-		rep := prgate.Evaluate(prgate.EvalInput{
-			Mode:             opts.Mode,
-			BaseSHA:          opts.BaseSHA,
-			HeadSHA:          headSHA,
-			CheckoutMismatch: true,
-		})
-		if err := emitPRGateOutputs(ctx, rep, scrubber, opts.Format, opts.EmitAnnotations, opts.JSONOut, opts.MarkdownOut, opts.SARIFOut, os.Stdout, os.Stderr); err != nil {
-			console.Errorf("pr-gate: %v\n", err)
-			return rep, prgate.ExitError
-		}
-		return rep, rep.ExitCode
-	}
-
-	mergeBaseSHA, mbErr := gitrev.MergeBaseSession(ctx, git, opts.BaseSHA, headSHA)
-
-	var state verify.RangeState
-	var rangeGitErr error
-	if mbErr != nil {
-		rangeGitErr = fmt.Errorf("merge-base(%s, %s): %w", opts.BaseSHA, headSHA, mbErr)
-	} else {
-		state, rangeGitErr = verify.CollectRangeState(ctx, opts.Root, mergeBaseSHA, headSHA)
-	}
-
-	// Resolve dcverify strictly outside the repository under analysis.
-	rigorClient, dcverifyErr := resolvePRGateDCVerify(opts.Root, opts.DCVerifyFlag)
-	if dcverifyErr != nil {
-		// Pass nil client so verify.RunRange records dcverify_missing / error
-		// (fail closed, no AllowNoRigor).
-		rigorClient = nil
-	}
-
-	rangeRes := verify.RunRange(ctx, verify.RangeInput{
-		Root:             opts.Root,
-		BaseSHA:          mergeBaseSHA,
-		HeadSHA:          headSHA,
-		GateMode:         opts.Mode,
-		State:            state,
-		GitErr:           rangeGitErr,
-		Rigor:            rigorClient,
-		CoveragePath:     opts.CoveragePath,
-		EnforceCoverage:  opts.EnforceCoverage,
-		MinCoverageRatio: opts.MinCoverageRatio,
-	})
-	if dcverifyErr != nil && rangeRes.RigorError {
-		rangeRes.RigorErrorDetail = dcverifyErr.Error()
-	}
-
-	// Run DevMap build (if requested) + blast + breaking-check + diff-check + diagnostics + preview + shape-check on mergeBase..headSHA.
-	var (
-		blast         *devmap.Blast
-		blastErr      error
-		diffCheck     *devmap.DiffCheck
-		diffCheckErr  error
-		previews      []prgate.PreviewCheckResult
-		shapeCheck    *devmap.ShapeCheckReport
-		shapeCheckErr error
-		breaking      *devmap.BreakingCheckReport
-		breakingErr   error
-	)
-	var (
-		diag    *devmap.Diagnostics
-		diagErr error
-	)
-	var accessSummary *prgate.AccessProvenanceSummary
-	if rangeGitErr != nil {
-		blastErr = rangeGitErr
-		diffCheckErr = rangeGitErr
-		diagErr = rangeGitErr
-	} else {
-		dmBin, dmErr := resolvePRGateDevmap(opts.Root, opts.DevmapFlag)
-		if dmErr != nil {
-			blastErr = dmErr
-			diffCheckErr = dmErr
-			diagErr = dmErr
-		} else {
-			gateCtx, gateCancel := context.WithTimeout(ctx, opts.Timeout)
-			defer gateCancel()
-
-			dm := devmap.New(dmBin, opts.Root)
-			dm.Timeout = opts.Timeout
-			defer dm.Close()
-			if opts.BuildIndex {
-				if _, buildErr := dm.Build(gateCtx, opts.Timeout); buildErr != nil {
-					blastErr = fmt.Errorf("devmap build: %w", buildErr)
-					diffCheckErr = blastErr
-					diagErr = blastErr
-				}
-			}
-			if blastErr == nil {
-				accessTimeout := prgate.DefaultAccessTimeout
-				if opts.Timeout > 0 && opts.Timeout < accessTimeout {
-					accessTimeout = opts.Timeout
-				}
-				perFileTimeout := prGatePreviewPerFileTimeout
-				if opts.Timeout > 0 && opts.Timeout < perFileTimeout {
-					perFileTimeout = opts.Timeout
-				}
-
-				bundle, bundleErr := dm.PRGateBundle(gateCtx, devmap.PRGateBundleOptions{
-					Since:               mergeBaseSHA,
-					Head:                headSHA,
-					DiagnosticPaths:     state.Changed,
-					ChangedFiles:        rangeRes.ChangedFiles,
-					AccessProvenance:    opts.AccessProvenance,
-					AccessMaxSeeds:      prgate.DefaultAccessMaxSeeds,
-					AccessTimeout:       accessTimeout,
-					PreviewTimeout:      perFileTimeout,
-					PreviewMaxFileBytes: prGatePreviewMaxFileBytes,
-				})
-				switch {
-				case bundleErr == nil:
-					blast, blastErr = bundle.Blast, bundle.BlastErr
-					diffCheck, diffCheckErr = bundle.DiffCheck, bundle.DiffCheckErr
-					breaking, breakingErr = bundle.BreakingCheck, bundle.BreakingCheckErr
-					diag, diagErr = bundle.Diagnostics, bundle.DiagnosticsErr
-					shapeCheck, shapeCheckErr = bundle.ShapeCheck, bundle.ShapeCheckErr
-					if len(bundle.Previews) > 0 {
-						previews = make([]prgate.PreviewCheckResult, len(bundle.Previews))
-						for i, item := range bundle.Previews {
-							rep := item.Report
-							if rep != nil {
-								normalizePRGatePreviewDirection(rep)
-							}
-							previews[i] = prgate.PreviewCheckResult{
-								Path:    item.Path,
-								Report:  rep,
-								Err:     item.Err,
-								Skipped: item.Skipped,
-							}
-						}
-					}
-					if opts.AccessProvenance && blastErr == nil && blast != nil {
-						if bundle.AccessProvenance != nil {
-							accessSummary = &prgate.AccessProvenanceSummary{
-								Probed:          bundle.AccessProvenance.Probed,
-								Available:       bundle.AccessProvenance.Available,
-								SeedsChecked:    bundle.AccessProvenance.SeedsChecked,
-								SeedsOmitted:    bundle.AccessProvenance.SeedsOmitted,
-								MutatingSeeds:   bundle.AccessProvenance.MutatingSeeds,
-								ReadOnlySeeds:   bundle.AccessProvenance.ReadOnlySeeds,
-								UnrecordedSites: bundle.AccessProvenance.UnrecordedSites,
-								TruncatedWalks:  bundle.AccessProvenance.TruncatedWalks,
-							}
-						} else if bundle.AccessProvenanceErr != nil {
-							accessSummary = &prgate.AccessProvenanceSummary{
-								Probed:    true,
-								Available: false,
-							}
-						}
-					}
-				case errors.Is(bundleErr, devmap.ErrPRGateBundleUnsupported):
-					// Start the warm MCP session only after optional index build completes
-					// so every fallback PR gate query stage and preview worker shares one fresh session.
-					dm.EnableWarmMCPContext(gateCtx)
-					blast, blastErr = dm.Blast(gateCtx, mergeBaseSHA)
-					diffCheck, diffCheckErr = dm.DiffCheck(gateCtx, mergeBaseSHA)
-					breaking, breakingErr = dm.BreakingCheck(gateCtx, mergeBaseSHA, headSHA)
-					diag, diagErr = dm.Diagnostics(gateCtx, devmap.DiagnosticsOptions{
-						Paths: state.Changed,
-					})
-					if blastErr == nil {
-						previews = runPRGatePreviews(gateCtx, git, dm, mergeBaseSHA, rangeRes.ChangedFiles, blast)
-						shapeCheck, shapeCheckErr = dm.ShapeCheck(gateCtx, "")
-					}
-					if blastErr == nil && blast != nil && opts.AccessProvenance {
-						accessSummary = prgate.CollectAccessProvenance(gateCtx, dm, blast.Seeds, prgate.AccessProvenanceOptions{
-							Timeout: accessTimeout,
-						})
-					}
-				default:
-					blastErr = fmt.Errorf("devmap prgate-bundle: %w", bundleErr)
-					diffCheckErr = blastErr
-					diagErr = blastErr
-				}
-			}
-		}
-	}
-
-	var collisions *prgate.CollisionCheckResult
-	if opts.CheckCollisions {
-		res := prgate.CheckRemoteClaimCollisions(ctx, git, blast, headSHA, opts.BaseSHA)
-		collisions = &res
-	}
-
-	repoMap, _ := repomap.LoadForRoot(opts.Root)
-
-	rep := prgate.Evaluate(prgate.EvalInput{
-		Mode:                 opts.Mode,
-		BaseSHA:              opts.BaseSHA,
-		HeadSHA:              headSHA,
-		MergeBaseSHA:         mergeBaseSHA,
-		Range:                rangeRes,
-		Blast:                blast,
-		BlastErr:             blastErr,
-		DiffCheck:            diffCheck,
-		DiffCheckErr:         diffCheckErr,
-		Previews:             previews,
-		ShapeCheck:           shapeCheck,
-		ShapeCheckErr:        shapeCheckErr,
-		RepoMap:              repoMap,
-		Diagnostics:          diag,
-		DiagnosticsErr:       diagErr,
-		Breaking:             breaking,
-		BreakingErr:          breakingErr,
-		AccessProvenance:     accessSummary,
-		StrictUnattributed:   opts.StrictUnattributed,
-		FullSuiteVerifiedSHA: opts.FullSuiteVerifiedSHA,
-		Collisions:           collisions,
+	res := pipeline.Run(ctx, pipeline.Options{
+		Root:                     opts.Root,
+		BaseSHA:                  opts.BaseSHA,
+		HeadSHA:                  opts.HeadSHA,
+		Mode:                     opts.Mode,
+		DevMapBin:                opts.DevmapFlag,
+		DCVerifyBin:              opts.DCVerifyFlag,
+		DCRedactBin:              opts.DCRedactFlag,
+		AllowLocalRedactFallback: opts.AllowLocalRedactFallback,
+		BuildIndex:               opts.BuildIndex,
+		Timeout:                  opts.Timeout,
+		CoveragePath:             opts.CoveragePath,
+		EnforceCoverage:          opts.EnforceCoverage,
+		MinCoverageRatio:         opts.MinCoverageRatio,
+		AccessProvenance:         opts.AccessProvenance,
+		StrictUnattributed:       opts.StrictUnattributed,
+		FullSuiteVerifiedSHA:     opts.FullSuiteVerifiedSHA,
+		CheckCollisions:          opts.CheckCollisions,
 	})
 
-	if err := emitPRGateOutputs(ctx, rep, scrubber, opts.Format, opts.EmitAnnotations, opts.JSONOut, opts.MarkdownOut, opts.SARIFOut, os.Stdout, os.Stderr); err != nil {
+	if err := emitPRGateOutputs(ctx, res.Report, scrubber, opts.Format, opts.EmitAnnotations, opts.JSONOut, opts.MarkdownOut, opts.SARIFOut, os.Stdout, os.Stderr); err != nil {
 		console.Errorf("pr-gate: %v\n", err)
-		return rep, prgate.ExitError
+		return res.Report, prgate.ExitError
 	}
-	return rep, rep.ExitCode
+	return res.Report, res.Report.ExitCode
 }
 
 func runPRGateAction(args []string) int {

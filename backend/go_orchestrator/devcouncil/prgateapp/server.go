@@ -459,7 +459,10 @@ func (s *Server) processJob(job prGateJob) {
 		dedupReq  CheckRunRequest
 	)
 
-	var runReport *prgate.Report
+	var (
+		runReport      *prgate.Report
+		shortCircuited bool
+	)
 	if s.cfg.Runner == nil {
 		prGateReq = buildDegradedCheckRun(job.headSHA, "DevCouncil PR Gate runner is not configured")
 		verifyReq = buildDegradedVerifyCheckRun(job.headSHA, "DevCouncil Manvi verification runner is not configured")
@@ -491,6 +494,11 @@ func (s *Server) processJob(job prGateJob) {
 				prGateReq = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
 				verifyReq = buildDegradedVerifyCheckRun(job.headSHA, "Manvi verification failed to complete cleanly; failing closed")
 				dedupReq = buildDegradedDedupCheckRun(job.headSHA, "PR Dedup evaluation failed to complete cleanly; failing closed")
+			} else if suite.ShortCircuitedByDedup {
+				shortCircuited = true
+				prGateReq = s.buildShortCircuitedPRGateCheckRun(ctx, job.headSHA, suite.Dedup)
+				verifyReq = s.buildShortCircuitedVerifyCheckRun(ctx, job.headSHA, suite.Dedup)
+				dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, suite.Dedup)
 			} else {
 				if suite.PRGateErr != nil {
 					prGateReq = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
@@ -535,9 +543,11 @@ func (s *Server) processJob(job prGateJob) {
 	}
 
 	// Structured auto-fix intent for failing pull_request Check Runs. Merge-group
-	// runs have no pull request branch to fix, so they never emit an intent.
+	// runs have no pull request branch to fix, and Stage 1 dedup short-circuits
+	// require resolving the duplicate/conflicting PR rather than auto-fixing code,
+	// so neither emits an intent.
 	var intent *AutoFixIntent
-	if job.eventType == "pull_request" && prGateReq.Conclusion == "failure" {
+	if !shortCircuited && job.eventType == "pull_request" && prGateReq.Conclusion == "failure" {
 		built := BuildAutoFixIntent(job, prGateReq, runReport, time.Now())
 		prGateReq.Output.Summary = AppendAutoFixIntentSummary(prGateReq.Output.Summary, built)
 		intent = &built
@@ -882,6 +892,59 @@ func buildDegradedCheckRun(headSHA, summary string) CheckRunRequest {
 			Summary: summary,
 		},
 	}
+}
+
+func (s *Server) buildShortCircuitedPRGateCheckRun(ctx context.Context, headSHA string, dedup DedupReport) CheckRunRequest {
+	summary := formatShortCircuitSummary("DevCouncil PR Gate", CheckRunName, headSHA, dedup)
+	scrubbed, err := s.cfg.Scrubber.Scrub(ctx, summary)
+	if err != nil {
+		return CheckRunRequest{
+			Name:       CheckRunName,
+			HeadSHA:    headSHA,
+			Status:     "completed",
+			Conclusion: "failure",
+			Output: CheckRunOutput{
+				Title:   "DevCouncil PR Gate: blocked by Stage 1 PR Dedup collision (failing closed)",
+				Summary: "PR Gate evaluation skipped due to a blocking Stage 1 PR Dedup collision; failing closed.",
+			},
+		}
+	}
+	return CheckRunRequest{
+		Name:       CheckRunName,
+		HeadSHA:    headSHA,
+		Status:     "completed",
+		Conclusion: "failure", // NEVER neutral or success
+		Output: CheckRunOutput{
+			Title:   "DevCouncil PR Gate: blocked by Stage 1 PR Dedup collision",
+			Summary: enforceMaxSummaryBytes(scrubbed),
+		},
+	}
+}
+
+func formatShortCircuitSummary(heading, checkName, headSHA string, dedup DedupReport) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "### %s\n\n", heading)
+	fmt.Fprintf(&b, "- **Outcome:** `failure` (`%s`, short-circuited by `%s`)\n", sanitizeCode(checkName), DedupCheckRunName)
+	if len(headSHA) >= 12 {
+		fmt.Fprintf(&b, "- **Commit:** `%s`\n", headSHA[:12])
+	}
+	var dupPRs, conflictPRs []string
+	for _, ov := range dedup.Overlaps {
+		if ov.DuplicatePatch {
+			dupPRs = append(dupPRs, fmt.Sprintf("#%d", ov.Number))
+		}
+		if ov.HasConflict {
+			conflictPRs = append(conflictPRs, fmt.Sprintf("#%d", ov.Number))
+		}
+	}
+	if len(dupPRs) > 0 {
+		fmt.Fprintf(&b, "- **Duplicate patch sibling PR(s):** %s\n", strings.Join(dupPRs, ", "))
+	}
+	if len(conflictPRs) > 0 {
+		fmt.Fprintf(&b, "- **3-way merge conflict sibling PR(s):** %s\n", strings.Join(conflictPRs, ", "))
+	}
+	fmt.Fprintf(&b, "\nVerification and DevMap indexing were skipped because Stage 1 (`%s`) detected a blocking collision. Resolve the collision and push a new commit to re-run all checks.\n", DedupCheckRunName)
+	return b.String()
 }
 
 func buildCheckTitle(scrubbed prgate.ScrubbedReport, conclusion string, isDegraded bool) string {
