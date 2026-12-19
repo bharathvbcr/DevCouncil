@@ -31,6 +31,9 @@ const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(1);
 /// the write finishes; bounded, it answers with a structured error the caller
 /// can report instead of hanging.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound on how long an IPC-routed incremental `build` may occupy its
+/// connection task before the CLI falls back locally.
+const BUILD_TIMEOUT: Duration = Duration::from_secs(300);
 /// Overall ceiling on reading one request frame, per connection. Per-read
 /// timeouts bound a silent peer; this bounds a peer that keeps the exchange
 /// alive without ever finishing — bytes trickling forever would otherwise
@@ -239,6 +242,11 @@ pub struct ServeIdentity {
     pub(crate) started_executable: crate::binary_identity::ExecutableIdentity,
 }
 
+/// Callback executed by a running daemon when a CLI client routes an eligible
+/// incremental `devmap build` request over IPC.
+pub type DaemonBuildHandler =
+    Arc<dyn Fn(crate::daemon::DaemonBuildRequest) -> anyhow::Result<Value> + Send + Sync>;
+
 /// The daemon-side state an IPC handler has to see.
 ///
 /// One object rather than a parameter per fact. Both members answer questions
@@ -253,6 +261,9 @@ pub struct ServeState {
     /// When present, `IpcCommand::FederateImpact` is answered from this root's
     /// workspace registry over the local Unix socket.
     pub owner_root: Option<std::path::PathBuf>,
+    /// Optional handler for `IpcCommand::Build` routed from `devmap build`
+    /// when a live daemon owns the target store.
+    pub build_handler: Option<DaemonBuildHandler>,
     /// In-memory background cache sync coordinator state and ephemeral credentials.
     pub cache_sync: Arc<crate::cache_sync::CacheSyncState>,
     retire_requested: std::sync::atomic::AtomicBool,
@@ -266,6 +277,7 @@ impl Default for ServeState {
             unapplied: UnappliedEdits::default(),
             identity: ServeIdentity::default(),
             owner_root: None,
+            build_handler: None,
             cache_sync: Arc::new(crate::cache_sync::CacheSyncState::default()),
             retire_requested: std::sync::atomic::AtomicBool::new(false),
             retire_notify: Arc::new(tokio::sync::Notify::new()),
@@ -280,6 +292,7 @@ impl ServeState {
             unapplied: UnappliedEdits::default(),
             identity,
             owner_root: None,
+            build_handler: None,
             cache_sync: Arc::new(crate::cache_sync::CacheSyncState::default()),
             retire_requested: std::sync::atomic::AtomicBool::new(false),
             retire_notify,
@@ -569,6 +582,12 @@ pub enum IpcCommand {
         client_binary_version: Option<String>,
         #[serde(default)]
         client_schema_version: Option<i32>,
+    },
+    /// Execute an incremental (or full) build inside the warm daemon, reusing
+    /// retained workspace extractions, resolver index, and analysis state.
+    Build {
+        #[serde(default)]
+        full: bool,
     },
     Status {
         /// Omit per-bucket `paths` arrays in `coverage_gaps`, keeping only
@@ -1532,7 +1551,9 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
     }
 
     let (text, budget, depth, min_confidence) = match &request.command {
-        IpcCommand::Handshake { .. } | IpcCommand::Status { .. } => return Ok(()),
+        IpcCommand::Handshake { .. } | IpcCommand::Build { .. } | IpcCommand::Status { .. } => {
+            return Ok(())
+        }
         // The two git-joined directions take a revision or a location rather
         // than a graph query, and carry no token budget or confidence floor.
         // They are checked here and returned, rather than being given a
@@ -3046,6 +3067,9 @@ pub(crate) fn dispatch_with_stacked(
             "schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
             "retiring": false,
         })),
+        IpcCommand::Build { .. } => {
+            anyhow::bail!("IPC build command requires a live daemon build handler")
+        }
         IpcCommand::Status {
             summary,
             no_freshness_walk,
@@ -4870,12 +4894,45 @@ where
                                 .store_path
                                 .as_ref()
                                 .map(|p| p.display().to_string()),
+                            "ipc_build_enabled": state.build_handler.is_some(),
                             "retiring": retiring,
                         }))
                     }
                 } else {
                     state.activity.touch();
                     match request.command {
+                        IpcCommand::Build { full } => {
+                            if let Some(handler) = state.build_handler.clone() {
+                                let req = crate::daemon::DaemonBuildRequest { full };
+                                let dispatched = tokio::time::timeout(
+                                    BUILD_TIMEOUT,
+                                    tokio::task::spawn_blocking(move || handler(req)),
+                                )
+                                .await;
+                                match dispatched {
+                                    Ok(Ok(Ok(result))) => success(result),
+                                    Ok(Ok(Err(error))) => {
+                                        failure("build_failed", format!("{error:#}"))
+                                    }
+                                    Ok(Err(join_error)) => failure(
+                                        "build_failed",
+                                        format!("build worker failed: {join_error}"),
+                                    ),
+                                    Err(_) => failure(
+                                        "timeout",
+                                        format!(
+                                            "build timed out after {}s",
+                                            BUILD_TIMEOUT.as_secs()
+                                        ),
+                                    ),
+                                }
+                            } else {
+                                failure(
+                                    "build_disabled",
+                                    "IPC build is disabled on this daemon (start with `devmap serve --allow-ipc-build` to opt in)",
+                                )
+                            }
+                        }
                         IpcCommand::CacheSyncConfig {
                             relay_url,
                             relay_token,

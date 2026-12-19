@@ -171,3 +171,119 @@ fn daemon_drain_persists_and_reuses_resolution_cache_across_incremental_edits() 
         "incremental daemon drain with reuse must produce identical edges to a cold drain"
     );
 }
+
+#[test]
+fn warm_daemon_reuses_workspace_state_and_incremental_analysis() {
+    let fixture = Fixture::new("warm-inc");
+    let daemon = fixture.daemon();
+
+    // 1. Initial full build warms the workspace cache.
+    let cold_json = daemon
+        .run_incremental_build(devmap_serve::DaemonBuildRequest { full: true })
+        .unwrap();
+    assert_eq!(cold_json["warm_daemon"], serde_json::json!(true));
+    assert_eq!(cold_json["warm_cache_hit"], serde_json::json!(false));
+    assert_eq!(daemon.warm_cache().stats().entries, 1);
+
+    // 2. Local edit on z.py hits the warm cache and runs incremental analysis.
+    fs::write(
+        fixture.root.join("z.py"),
+        "def z():\n    return 2\n# warm edit\n",
+    )
+    .unwrap();
+    let inc_json = daemon
+        .run_incremental_build(devmap_serve::DaemonBuildRequest { full: false })
+        .unwrap();
+    assert_eq!(inc_json["warm_daemon"], serde_json::json!(true));
+    assert_eq!(inc_json["warm_cache_hit"], serde_json::json!(true));
+    assert_eq!(inc_json["incremental_analysis"], serde_json::json!(true));
+    let stats = daemon.warm_cache().stats();
+    assert!(stats.hits >= 1, "expected warm cache hit, stats={stats:?}");
+    assert!(
+        stats.incremental_analyses >= 1,
+        "expected incremental analysis, stats={stats:?}"
+    );
+
+    // 3. Full parity with a fresh cold daemon on the identical tree.
+    let cold_fixture = Fixture::new("warm-inc-cold");
+    fs::write(
+        cold_fixture.root.join("z.py"),
+        "def z():\n    return 2\n# warm edit\n",
+    )
+    .unwrap();
+    let cold_daemon = cold_fixture.daemon();
+    cold_daemon
+        .run_incremental_build(devmap_serve::DaemonBuildRequest { full: true })
+        .unwrap();
+
+    let warm_store = fixture.store();
+    let cold_store = cold_fixture.store();
+    assert_eq!(
+        warm_store.latest_edges_for_test().unwrap(),
+        cold_store.latest_edges_for_test().unwrap(),
+        "warm incremental build edges must match cold build"
+    );
+    assert_eq!(
+        serde_json::to_string(&warm_store.latest_analysis().unwrap()).unwrap(),
+        serde_json::to_string(&cold_store.latest_analysis().unwrap()).unwrap(),
+        "warm incremental build analysis must match cold build"
+    );
+
+    // 4. --full request inside warm daemon falls back cleanly to full analysis.
+    let full_json = daemon
+        .run_incremental_build(devmap_serve::DaemonBuildRequest { full: true })
+        .unwrap();
+    assert_eq!(full_json["incremental_analysis"], serde_json::json!(false));
+    assert!(daemon.warm_cache().stats().full_fallbacks >= 1);
+
+    // 5. Manifest change triggers full fallback cleanly.
+    fs::write(
+        fixture.root.join("pyproject.toml"),
+        "[project]\nname = \"demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    fs::write(
+        fixture.root.join("z.py"),
+        "def z():\n    return 3\n# after manifest\n",
+    )
+    .unwrap();
+    let manifest_json = daemon
+        .run_incremental_build(devmap_serve::DaemonBuildRequest { full: false })
+        .unwrap();
+    assert_eq!(
+        manifest_json["incremental_analysis"],
+        serde_json::json!(false),
+        "manifest change must fall back to full analysis"
+    );
+}
+
+#[test]
+fn warm_daemon_enforces_memory_cap_and_idle_eviction() {
+    // 1. Tight memory cap (1 byte) refuses retention and counts eviction.
+    let capped = Fixture::new("warm-cap");
+    let capped_daemon = capped.daemon().with_warm_state_memory_cap(1);
+    capped_daemon
+        .run_incremental_build(devmap_serve::DaemonBuildRequest { full: true })
+        .unwrap();
+    let cap_stats = capped_daemon.warm_cache().stats();
+    assert_eq!(cap_stats.entries, 0, "oversized entry must not be retained");
+    assert!(
+        cap_stats.memory_cap_evictions >= 1,
+        "expected memory_cap_evictions >= 1, got {cap_stats:?}"
+    );
+
+    // 2. Idle timeout evicts warm state once idle period elapses.
+    let idle = Fixture::new("warm-idle");
+    let idle_daemon = idle
+        .daemon()
+        .with_warm_state_idle_timeout(std::time::Duration::from_millis(25));
+    idle_daemon
+        .run_incremental_build(devmap_serve::DaemonBuildRequest { full: true })
+        .unwrap();
+    assert_eq!(idle_daemon.warm_cache().stats().entries, 1);
+    std::thread::sleep(std::time::Duration::from_millis(40));
+    let evicted = idle_daemon.warm_cache().evict_idle();
+    assert_eq!(evicted, 1, "idle warm state must be evicted after timeout");
+    assert_eq!(idle_daemon.warm_cache().stats().entries, 0);
+    assert!(idle_daemon.warm_cache().stats().idle_evictions >= 1);
+}
