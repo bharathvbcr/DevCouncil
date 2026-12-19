@@ -422,6 +422,8 @@ fn doctor_report(
         "expected_schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
         "code_graph_schema_version": CODE_GRAPH_SCHEMA_VERSION,
         "host_contract_version": devmap_query::contract::HOST_CONTRACT_VERSION,
+        "csr_graph_version": devmap_store::csr::DC_GRAPH_VERSION,
+        "resolution_reuse_epoch": devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH,
         "linked_grammar_count": devmap_extract::linked_grammar_count(),
         "store_path": db.display().to_string(),
         "version": env!("CARGO_PKG_VERSION"),
