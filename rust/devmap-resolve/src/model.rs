@@ -179,6 +179,35 @@ impl LangFamily {
             LangFamily::Generic => "generic",
         }
     }
+
+    /// Every [`LangFamily`] variant in deterministic order.
+    pub const ALL: &'static [LangFamily] = &[
+        LangFamily::Python,
+        LangFamily::JsTs,
+        LangFamily::Go,
+        LangFamily::Rust,
+        LangFamily::CStyle,
+        LangFamily::Java,
+        LangFamily::CSharp,
+        LangFamily::Swift,
+        LangFamily::Kotlin,
+        LangFamily::Ruby,
+        LangFamily::Php,
+        LangFamily::Scala,
+        LangFamily::Lua,
+        LangFamily::R,
+        LangFamily::Dart,
+        LangFamily::Erlang,
+        LangFamily::Nix,
+        LangFamily::Pascal,
+        LangFamily::Shell,
+        LangFamily::Solidity,
+        LangFamily::Sql,
+        LangFamily::Hcl,
+        LangFamily::Protobuf,
+        LangFamily::Powershell,
+        LangFamily::Generic,
+    ];
 }
 
 /// The evidence tier of a [`Resolution`], without its payload.
