@@ -31,6 +31,9 @@ const FIRST_BYTE_TIMEOUT: Duration = Duration::from_secs(1);
 /// the write finishes; bounded, it answers with a structured error the caller
 /// can report instead of hanging.
 const QUERY_TIMEOUT: Duration = Duration::from_secs(30);
+/// Upper bound on how long an IPC-routed incremental `build` may occupy its
+/// connection task before the CLI falls back locally.
+const BUILD_TIMEOUT: Duration = Duration::from_secs(300);
 /// Overall ceiling on reading one request frame, per connection. Per-read
 /// timeouts bound a silent peer; this bounds a peer that keeps the exchange
 /// alive without ever finishing — bytes trickling forever would otherwise
@@ -239,6 +242,11 @@ pub struct ServeIdentity {
     pub(crate) started_executable: crate::binary_identity::ExecutableIdentity,
 }
 
+/// Callback executed by a running daemon when a CLI client routes an eligible
+/// incremental `devmap build` request over IPC.
+pub type DaemonBuildHandler =
+    Arc<dyn Fn(crate::daemon::DaemonBuildRequest) -> anyhow::Result<Value> + Send + Sync>;
+
 /// The daemon-side state an IPC handler has to see.
 ///
 /// One object rather than a parameter per fact. Both members answer questions
@@ -253,6 +261,9 @@ pub struct ServeState {
     /// When present, `IpcCommand::FederateImpact` is answered from this root's
     /// workspace registry over the local Unix socket.
     pub owner_root: Option<std::path::PathBuf>,
+    /// Optional handler for `IpcCommand::Build` routed from `devmap build`
+    /// when a live daemon owns the target store.
+    pub build_handler: Option<DaemonBuildHandler>,
     /// In-memory background cache sync coordinator state and ephemeral credentials.
     pub cache_sync: Arc<crate::cache_sync::CacheSyncState>,
     retire_requested: std::sync::atomic::AtomicBool,
@@ -266,6 +277,7 @@ impl Default for ServeState {
             unapplied: UnappliedEdits::default(),
             identity: ServeIdentity::default(),
             owner_root: None,
+            build_handler: None,
             cache_sync: Arc::new(crate::cache_sync::CacheSyncState::default()),
             retire_requested: std::sync::atomic::AtomicBool::new(false),
             retire_notify: Arc::new(tokio::sync::Notify::new()),
@@ -280,6 +292,7 @@ impl ServeState {
             unapplied: UnappliedEdits::default(),
             identity,
             owner_root: None,
+            build_handler: None,
             cache_sync: Arc::new(crate::cache_sync::CacheSyncState::default()),
             retire_requested: std::sync::atomic::AtomicBool::new(false),
             retire_notify,
@@ -570,6 +583,12 @@ pub enum IpcCommand {
         #[serde(default)]
         client_schema_version: Option<i32>,
     },
+    /// Execute an incremental (or full) build inside the warm daemon, reusing
+    /// retained workspace extractions, resolver index, and analysis state.
+    Build {
+        #[serde(default)]
+        full: bool,
+    },
     Status {
         /// Omit per-bucket `paths` arrays in `coverage_gaps`, keeping only
         /// counts (`total`, `shown: 0`, `truncated`).
@@ -853,7 +872,10 @@ pub enum IpcCommand {
         since: Option<u32>,
         #[serde(default)]
         granularity: Option<String>,
+        #[serde(default)]
         limit: Option<usize>,
+        #[serde(default)]
+        budget: Option<u32>,
     },
     /// Test files reachable through the inbound blast radius of some targets.
     Affected {
@@ -876,6 +898,8 @@ pub enum IpcCommand {
         since: String,
         #[serde(default = "default_cone_depth")]
         depth: u32,
+        #[serde(default)]
+        budget: Option<u32>,
     },
     /// What a change affects: the symbols, files, modules and tests
     /// downstream of the lines it touched.
@@ -892,6 +916,8 @@ pub enum IpcCommand {
         at: Option<String>,
         #[serde(default = "default_cone_depth")]
         depth: u32,
+        #[serde(default)]
+        budget: Option<u32>,
     },
     /// HTTP routes, their handlers, their middleware, and the clients that
     /// call them — `devmap routes`.
@@ -911,6 +937,8 @@ pub enum IpcCommand {
     ApiImpact {
         /// The route path or its `"VERB /path"` id.
         route: String,
+        #[serde(default)]
+        budget: Option<u32>,
     },
     /// The openCypher subset `devmap cypher` runs. A query outside it is
     /// refused, never widened.
@@ -1187,6 +1215,8 @@ pub enum IpcCommand {
         max_files: usize,
         #[serde(default = "default_route_max_file_bytes")]
         max_file_bytes: u64,
+        #[serde(default)]
+        budget: Option<u32>,
     },
     /// Generation-cached breaking-change check over a git commit range (`base..head`).
     BreakingCheck {
@@ -1201,6 +1231,8 @@ pub enum IpcCommand {
         no_cache: bool,
         #[serde(default)]
         no_routes: bool,
+        #[serde(default)]
+        budget: Option<u32>,
     },
     /// HTTP route response-shape comparison across handlers and client call sites.
     ShapeCheck {
@@ -1210,6 +1242,8 @@ pub enum IpcCommand {
         max_files: usize,
         #[serde(default = "default_route_max_file_bytes")]
         max_file_bytes: u64,
+        #[serde(default)]
+        budget: Option<u32>,
     },
 }
 
@@ -1517,7 +1551,9 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
     }
 
     let (text, budget, depth, min_confidence) = match &request.command {
-        IpcCommand::Handshake { .. } | IpcCommand::Status { .. } => return Ok(()),
+        IpcCommand::Handshake { .. } | IpcCommand::Build { .. } | IpcCommand::Status { .. } => {
+            return Ok(())
+        }
         // The two git-joined directions take a revision or a location rather
         // than a graph query, and carry no token budget or confidence floor.
         // They are checked here and returned, rather than being given a
@@ -1527,6 +1563,7 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             symptom,
             since,
             depth,
+            budget,
         } => {
             if symptom.len() > MAX_QUERY_BYTES {
                 return Err(format!("symptom exceeds {MAX_QUERY_BYTES} bytes"));
@@ -1535,9 +1572,15 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                 return Err(format!("since exceeds {MAX_QUERY_BYTES} bytes"));
             }
             check_since(since)?;
+            check_optional_budget(*budget)?;
             return check_walk_depth(*depth);
         }
-        IpcCommand::Blast { since, at, depth } => {
+        IpcCommand::Blast {
+            since,
+            at,
+            depth,
+            budget,
+        } => {
             for (name, value) in [("since", since), ("at", at)] {
                 if value.as_ref().is_some_and(|v| v.len() > MAX_QUERY_BYTES) {
                     return Err(format!("blast {name} exceeds {MAX_QUERY_BYTES} bytes"));
@@ -1551,23 +1594,24 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             // environment-dependent ones, or the environment's problems mask
             // the caller's.
             blast_selector(since.as_deref(), at.as_deref())?;
+            check_optional_budget(*budget)?;
             return check_walk_depth(*depth);
         }
         // Graph-wide views: no walk depth and no confidence floor, so the
         // shared tail below has nothing of theirs to check beyond what is
-        // checked here. `api_impact` and `cypher` carry no token budget at all
-        // — the first answers about one route, the second is bounded by its
-        // row ceiling — and are returned rather than handed a placeholder.
+        // checked here. `cypher` carries no token budget — it is bounded by its
+        // row ceiling — and is returned rather than handed a placeholder.
         IpcCommand::Routes { filter, budget } => {
             (filter.as_deref().unwrap_or_default(), *budget, 1, None)
         }
-        IpcCommand::ApiImpact { route } => {
+        IpcCommand::ApiImpact { route, budget } => {
             if route.trim().is_empty() {
                 return Err("api_impact needs a route path or \"VERB /path\" id".to_string());
             }
             if route.len() > MAX_QUERY_BYTES {
                 return Err(format!("route exceeds {MAX_QUERY_BYTES} bytes"));
             }
+            check_optional_budget(*budget)?;
             return Ok(());
         }
         IpcCommand::DiffCheck {
@@ -1576,6 +1620,7 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             min_confidence,
             max_files,
             max_file_bytes,
+            budget,
         } => {
             if since.trim().is_empty() || since.starts_with('-') || since.len() > MAX_QUERY_BYTES {
                 return Err("diff_check `since` must be a valid non-empty git revision".to_string());
@@ -1596,6 +1641,7 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             if *max_file_bytes == 0 || *max_file_bytes > (16 << 20) {
                 return Err("max_file_bytes must be between 1 and 16777216".to_string());
             }
+            check_optional_budget(*budget)?;
             return Ok(());
         }
         IpcCommand::BreakingCheck {
@@ -1603,6 +1649,7 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             head,
             min_confidence,
             max_depth,
+            budget,
             ..
         } => {
             if base.trim().is_empty() || base.starts_with('-') || base.len() > MAX_QUERY_BYTES {
@@ -1624,12 +1671,14 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                     dc_breaking_check::MAX_TRANSITIVE_DEPTH
                 ));
             }
+            check_optional_budget(*budget)?;
             return Ok(());
         }
         IpcCommand::ShapeCheck {
             filter,
             max_files,
             max_file_bytes,
+            budget,
         } => {
             if let Some(f) = filter.as_deref() {
                 if f.len() > MAX_QUERY_BYTES {
@@ -1644,6 +1693,7 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             if *max_file_bytes == 0 || *max_file_bytes > (16 << 20) {
                 return Err("max_file_bytes must be between 1 and 16777216".to_string());
             }
+            check_optional_budget(*budget)?;
             return Ok(());
         }
         IpcCommand::WorkspaceSearch { query, budget } => (query.as_str(), *budget, 1, None),
@@ -1998,6 +2048,7 @@ trace or pass a symbol name, file path, or `file::symbol`"
             min_confidence,
             granularity,
             limit,
+            budget,
             ..
         } => {
             if let Some(path) = config {
@@ -2025,6 +2076,7 @@ trace or pass a symbol name, file path, or `file::symbol`"
             if *limit == Some(0) {
                 return Err("arch_check limit must be at least 1, got 0".to_string());
             }
+            check_optional_budget(*budget)?;
             ("", 1, 1, None)
         }
         IpcCommand::Affected {
@@ -2578,6 +2630,39 @@ trace or pass a symbol name, file path, or `file::symbol`"
     Ok(())
 }
 
+fn check_optional_budget(budget: Option<u32>) -> Result<(), String> {
+    if let Some(tokens) = budget {
+        if tokens == 0 {
+            return Err(
+                "token budget must be at least 1: a zero budget returns an empty page \
+                    that cannot be told apart from a complete answer"
+                    .to_string(),
+            );
+        }
+        if tokens > MAX_TOKEN_BUDGET {
+            return Err(format!("token budget exceeds {MAX_TOKEN_BUDGET}"));
+        }
+    }
+    Ok(())
+}
+
+/// Apply an optional caller-specified token budget to a tool JSON payload via
+/// [`devmap_wire_budget::fit_json`], charging [`devmap_query::BYTES_PER_TOKEN`]
+/// bytes per token and preserving tool-accurate `retry_guidance`.
+pub(crate) fn apply_optional_budget(
+    tool_name: &str,
+    value: Value,
+    budget: Option<u32>,
+) -> anyhow::Result<Value> {
+    let Some(tokens) = budget else {
+        return Ok(value);
+    };
+    let max_bytes = (tokens as usize).saturating_mul(devmap_query::BYTES_PER_TOKEN as usize);
+    let spec = crate::mcp::tool_budget_spec(tool_name);
+    devmap_wire_budget::fit_json(spec.as_ref(), value, max_bytes)
+        .map_err(|refusal| anyhow::anyhow!(refusal))
+}
+
 /// Whether the persisted index is actually current.
 ///
 /// K-A6. Two different claims that an empty store pulls apart: *nothing is
@@ -2982,6 +3067,9 @@ pub(crate) fn dispatch_with_stacked(
             "schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
             "retiring": false,
         })),
+        IpcCommand::Build { .. } => {
+            anyhow::bail!("IPC build command requires a live daemon build handler")
+        }
         IpcCommand::Status {
             summary,
             no_freshness_walk,
@@ -3278,10 +3366,6 @@ pub(crate) fn dispatch_with_stacked(
             budget,
             limit,
         } => {
-            let repo_root: Option<std::path::PathBuf> = match stacked {
-                Some(s) => Some(s.worktree_root().to_path_buf()),
-                None => store.latest_repo_root()?.map(std::path::PathBuf::from),
-            };
             if targets.is_empty() {
                 let single = target.unwrap_or_default();
                 let resp = engine.impact(Request {
@@ -3292,13 +3376,16 @@ pub(crate) fn dispatch_with_stacked(
                 })?;
                 // Stacked lane incompleteness is attached once by `lane_answer` via
                 // `StackedStore::attach_incompleteness`, matching every other lane tool.
-                let report = devmap_query::access_report::build_access_report(
+                let report = devmap_query::access_report::build_access_report_hydrated(
                     &resp,
-                    repo_root.as_deref(),
                     None,
                     &single,
                     limit,
-                );
+                    |path| {
+                        cancel.check()?;
+                        engine.latest_extraction_for_path(path)
+                    },
+                )?;
                 Ok(report.to_json())
             } else {
                 let mut reports = Vec::with_capacity(targets.len());
@@ -3310,13 +3397,16 @@ pub(crate) fn dispatch_with_stacked(
                         min_confidence: 0.0,
                         max_depth: depth,
                     })?;
-                    reports.push(devmap_query::access_report::build_access_report(
+                    reports.push(devmap_query::access_report::build_access_report_hydrated(
                         &resp,
-                        repo_root.as_deref(),
                         None,
                         sym,
                         limit,
-                    ));
+                        |path| {
+                            cancel.check()?;
+                            engine.latest_extraction_for_path(path)
+                        },
+                    )?);
                 }
                 let index_state = reports[0].index_state;
                 let recovery_action = reports
@@ -3350,17 +3440,16 @@ pub(crate) fn dispatch_with_stacked(
                 min_confidence: 0.0,
                 max_depth: depth,
             })?;
-            let repo_root: Option<std::path::PathBuf> = match stacked {
-                Some(s) => Some(s.worktree_root().to_path_buf()),
-                None => store.latest_repo_root()?.map(std::path::PathBuf::from),
-            };
-            let report = devmap_query::access_report::build_writers_report(
+            let report = devmap_query::access_report::build_writers_report_hydrated(
                 &resp,
-                repo_root.as_deref(),
                 None,
                 &target,
                 limit,
-            );
+                |path| {
+                    cancel.check()?;
+                    engine.latest_extraction_for_path(path)
+                },
+            )?;
             Ok(report.to_json())
         }
         IpcCommand::Trace {
@@ -3502,6 +3591,7 @@ pub(crate) fn dispatch_with_stacked(
             since,
             granularity,
             limit,
+            budget,
         } => {
             let parsed_granularity = granularity
                 .as_deref()
@@ -3510,7 +3600,7 @@ pub(crate) fn dispatch_with_stacked(
                         .map_err(|err| anyhow::anyhow!(err))
                 })
                 .transpose()?;
-            Ok(serde_json::to_value(engine.arch_check(
+            let value = serde_json::to_value(engine.arch_check(
                 &devmap_query::ArchCheckOptions {
                     config_path: config,
                     min_confidence,
@@ -3518,7 +3608,8 @@ pub(crate) fn dispatch_with_stacked(
                     granularity: parsed_granularity,
                     limit,
                 },
-            )?)?)
+            )?)?;
+            apply_optional_budget("devmap_arch_check", value, budget)
         }
         IpcCommand::Affected {
             targets,
@@ -3536,26 +3627,31 @@ pub(crate) fn dispatch_with_stacked(
             symptom,
             since,
             depth,
+            budget,
         } => {
             // Before the store, for the same reason as `Blast` above.
             check_since(&since).map_err(|error| anyhow::anyhow!(error))?;
             let graph = git_joined_graph(store, stacked)?;
             let root = graph.indexed_repo().to_path_buf();
             let until = indexed_head_of(&graph)?;
-            Ok(serde_json::to_value(
-                dc_regress::suspects::suspects_bounded(
-                    std::ffi::OsStr::new("git"),
-                    &root,
-                    &graph,
-                    &symptom,
-                    &since,
-                    &until,
-                    depth,
-                    &analysis_budget(cancel),
-                ),
-            )?)
+            let value = serde_json::to_value(dc_regress::suspects::suspects_bounded(
+                std::ffi::OsStr::new("git"),
+                &root,
+                &graph,
+                &symptom,
+                &since,
+                &until,
+                depth,
+                &analysis_budget(cancel),
+            ))?;
+            apply_optional_budget("devmap_suspects", value, budget)
         }
-        IpcCommand::Blast { since, at, depth } => {
+        IpcCommand::Blast {
+            since,
+            at,
+            depth,
+            budget,
+        } => {
             // The selector first, before the store is touched: an argument the
             // caller can fix must not be masked by an environment problem they
             // cannot.
@@ -3589,7 +3685,8 @@ pub(crate) fn dispatch_with_stacked(
                     )
                 }
             };
-            Ok(serde_json::to_value(report)?)
+            let value = serde_json::to_value(report)?;
+            apply_optional_budget("devmap_blast", value, budget)
         }
         IpcCommand::Routes { filter, budget } => {
             let root = route_scan_root(store, stacked)?;
@@ -3622,7 +3719,7 @@ pub(crate) fn dispatch_with_stacked(
             devmap_query::api_routes::budget_routes(&mut mapped, budget);
             Ok(mapped)
         }
-        IpcCommand::ApiImpact { route } => {
+        IpcCommand::ApiImpact { route, budget } => {
             let root = route_scan_root(store, stacked)?;
             let impact = match stacked {
                 Some(stacked) => {
@@ -3642,7 +3739,7 @@ pub(crate) fn dispatch_with_stacked(
                 )?,
             };
             cancel.check()?;
-            Ok(impact)
+            apply_optional_budget("devmap_api_impact", impact, budget)
         }
         IpcCommand::DiffCheck {
             since,
@@ -3650,6 +3747,7 @@ pub(crate) fn dispatch_with_stacked(
             min_confidence,
             max_files,
             max_file_bytes,
+            budget,
         } => {
             let root = route_scan_root(store, stacked)?;
             let options = devmap_query::DiffCheckOptions {
@@ -3661,7 +3759,8 @@ pub(crate) fn dispatch_with_stacked(
             };
             let report = devmap_query::diff_check_store(store, &root, &since, &options)?;
             cancel.check()?;
-            Ok(serde_json::to_value(report)?)
+            let value = serde_json::to_value(report)?;
+            apply_optional_budget("devmap_diff_check", value, budget)
         }
         IpcCommand::BreakingCheck {
             base,
@@ -3670,6 +3769,7 @@ pub(crate) fn dispatch_with_stacked(
             max_depth,
             no_cache,
             no_routes,
+            budget,
         } => {
             let root = route_scan_root(store, stacked)?;
             let opts = dc_breaking_check::BreakingCheckOptions {
@@ -3681,31 +3781,38 @@ pub(crate) fn dispatch_with_stacked(
             };
             let report = dc_breaking_check::check_range(&root, store, &base, &head, &opts);
             cancel.check()?;
-            Ok(serde_json::to_value(report)?)
+            let value = serde_json::to_value(report)?;
+            apply_optional_budget("devmap_breaking_check", value, budget)
         }
         IpcCommand::ShapeCheck {
             filter,
             max_files,
             max_file_bytes,
+            budget,
         } => {
             let root = route_scan_root(store, stacked)?;
-            let mut budget = route_scan_budget(cancel);
-            budget.max_files = max_files;
-            budget.max_file_bytes = max_file_bytes;
+            let mut scan_budget = route_scan_budget(cancel);
+            scan_budget.max_files = max_files;
+            scan_budget.max_file_bytes = max_file_bytes;
             let checked = match stacked {
                 Some(stacked) => {
                     let graph = devmap_query::graph_core_for_stacked_cancellable(stacked, cancel)?;
-                    devmap_query::api_routes::shape_check(&root, &graph, &budget, filter.as_deref())
+                    devmap_query::api_routes::shape_check(
+                        &root,
+                        &graph,
+                        &scan_budget,
+                        filter.as_deref(),
+                    )
                 }
                 None => devmap_query::api_routes::shape_check_from_store(
                     &root,
                     store,
-                    &budget,
+                    &scan_budget,
                     filter.as_deref(),
                 )?,
             };
             cancel.check()?;
-            Ok(checked)
+            apply_optional_budget("devmap_shape_check", checked, budget)
         }
         IpcCommand::WorkspaceSearch { .. }
         | IpcCommand::WorkspaceLinks { .. }
@@ -4787,12 +4894,45 @@ where
                                 .store_path
                                 .as_ref()
                                 .map(|p| p.display().to_string()),
+                            "ipc_build_enabled": state.build_handler.is_some(),
                             "retiring": retiring,
                         }))
                     }
                 } else {
                     state.activity.touch();
                     match request.command {
+                        IpcCommand::Build { full } => {
+                            if let Some(handler) = state.build_handler.clone() {
+                                let req = crate::daemon::DaemonBuildRequest { full };
+                                let dispatched = tokio::time::timeout(
+                                    BUILD_TIMEOUT,
+                                    tokio::task::spawn_blocking(move || handler(req)),
+                                )
+                                .await;
+                                match dispatched {
+                                    Ok(Ok(Ok(result))) => success(result),
+                                    Ok(Ok(Err(error))) => {
+                                        failure("build_failed", format!("{error:#}"))
+                                    }
+                                    Ok(Err(join_error)) => failure(
+                                        "build_failed",
+                                        format!("build worker failed: {join_error}"),
+                                    ),
+                                    Err(_) => failure(
+                                        "timeout",
+                                        format!(
+                                            "build timed out after {}s",
+                                            BUILD_TIMEOUT.as_secs()
+                                        ),
+                                    ),
+                                }
+                            } else {
+                                failure(
+                                    "build_disabled",
+                                    "IPC build is disabled on this daemon (start with `devmap serve --allow-ipc-build` to opt in)",
+                                )
+                            }
+                        }
                         IpcCommand::CacheSyncConfig {
                             relay_url,
                             relay_token,
@@ -8720,6 +8860,219 @@ mod workspace_socket_tests {
                 }))
                 .is_err(),
                 "expected IPC merge_queue_plan to reject max_targets={max_targets}, limit={limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn audit_and_impact_commands_validate_and_apply_optional_budget() {
+        let mk_req = |command| IpcRequest {
+            version: PROTOCOL_VERSION,
+            command,
+        };
+        let cases: Vec<(&str, IpcCommand, IpcCommand, IpcCommand)> = vec![
+            (
+                "devmap_arch_check",
+                IpcCommand::ArchCheck {
+                    config: None,
+                    min_confidence: None,
+                    since: None,
+                    granularity: None,
+                    limit: None,
+                    budget: Some(500),
+                },
+                IpcCommand::ArchCheck {
+                    config: None,
+                    min_confidence: None,
+                    since: None,
+                    granularity: None,
+                    limit: None,
+                    budget: Some(0),
+                },
+                IpcCommand::ArchCheck {
+                    config: None,
+                    min_confidence: None,
+                    since: None,
+                    granularity: None,
+                    limit: None,
+                    budget: Some(MAX_TOKEN_BUDGET + 1),
+                },
+            ),
+            (
+                "devmap_suspects",
+                IpcCommand::Suspects {
+                    symptom: "foo".into(),
+                    since: "HEAD~1".into(),
+                    depth: 3,
+                    budget: Some(500),
+                },
+                IpcCommand::Suspects {
+                    symptom: "foo".into(),
+                    since: "HEAD~1".into(),
+                    depth: 3,
+                    budget: Some(0),
+                },
+                IpcCommand::Suspects {
+                    symptom: "foo".into(),
+                    since: "HEAD~1".into(),
+                    depth: 3,
+                    budget: Some(MAX_TOKEN_BUDGET + 1),
+                },
+            ),
+            (
+                "devmap_blast",
+                IpcCommand::Blast {
+                    since: Some("HEAD~1".into()),
+                    at: None,
+                    depth: 3,
+                    budget: Some(500),
+                },
+                IpcCommand::Blast {
+                    since: Some("HEAD~1".into()),
+                    at: None,
+                    depth: 3,
+                    budget: Some(0),
+                },
+                IpcCommand::Blast {
+                    since: Some("HEAD~1".into()),
+                    at: None,
+                    depth: 3,
+                    budget: Some(MAX_TOKEN_BUDGET + 1),
+                },
+            ),
+            (
+                "devmap_api_impact",
+                IpcCommand::ApiImpact {
+                    route: "/api/users".into(),
+                    budget: Some(500),
+                },
+                IpcCommand::ApiImpact {
+                    route: "/api/users".into(),
+                    budget: Some(0),
+                },
+                IpcCommand::ApiImpact {
+                    route: "/api/users".into(),
+                    budget: Some(MAX_TOKEN_BUDGET + 1),
+                },
+            ),
+            (
+                "devmap_diff_check",
+                IpcCommand::DiffCheck {
+                    since: "HEAD~1".into(),
+                    head: None,
+                    min_confidence: 0.7,
+                    max_files: 100,
+                    max_file_bytes: 1024,
+                    budget: Some(500),
+                },
+                IpcCommand::DiffCheck {
+                    since: "HEAD~1".into(),
+                    head: None,
+                    min_confidence: 0.7,
+                    max_files: 100,
+                    max_file_bytes: 1024,
+                    budget: Some(0),
+                },
+                IpcCommand::DiffCheck {
+                    since: "HEAD~1".into(),
+                    head: None,
+                    min_confidence: 0.7,
+                    max_files: 100,
+                    max_file_bytes: 1024,
+                    budget: Some(MAX_TOKEN_BUDGET + 1),
+                },
+            ),
+            (
+                "devmap_breaking_check",
+                IpcCommand::BreakingCheck {
+                    base: "HEAD~1".into(),
+                    head: "HEAD".into(),
+                    min_confidence: 0.7,
+                    max_depth: 3,
+                    no_cache: false,
+                    no_routes: false,
+                    budget: Some(500),
+                },
+                IpcCommand::BreakingCheck {
+                    base: "HEAD~1".into(),
+                    head: "HEAD".into(),
+                    min_confidence: 0.7,
+                    max_depth: 3,
+                    no_cache: false,
+                    no_routes: false,
+                    budget: Some(0),
+                },
+                IpcCommand::BreakingCheck {
+                    base: "HEAD~1".into(),
+                    head: "HEAD".into(),
+                    min_confidence: 0.7,
+                    max_depth: 3,
+                    no_cache: false,
+                    no_routes: false,
+                    budget: Some(MAX_TOKEN_BUDGET + 1),
+                },
+            ),
+            (
+                "devmap_shape_check",
+                IpcCommand::ShapeCheck {
+                    filter: None,
+                    max_files: 100,
+                    max_file_bytes: 1024,
+                    budget: Some(500),
+                },
+                IpcCommand::ShapeCheck {
+                    filter: None,
+                    max_files: 100,
+                    max_file_bytes: 1024,
+                    budget: Some(0),
+                },
+                IpcCommand::ShapeCheck {
+                    filter: None,
+                    max_files: 100,
+                    max_file_bytes: 1024,
+                    budget: Some(MAX_TOKEN_BUDGET + 1),
+                },
+            ),
+        ];
+
+        for (tool, ok_cmd, zero_cmd, over_cmd) in cases {
+            assert!(
+                validate_request(&mk_req(ok_cmd)).is_ok(),
+                "{tool} must accept budget=500"
+            );
+            assert!(
+                validate_request(&mk_req(zero_cmd)).is_err(),
+                "{tool} must reject budget=0"
+            );
+            assert!(
+                validate_request(&mk_req(over_cmd)).is_err(),
+                "{tool} must reject budget > MAX_TOKEN_BUDGET"
+            );
+
+            let items: Vec<Value> = (0..40)
+                .map(|i| json!({"id": i, "detail": "x".repeat(200)}))
+                .collect();
+            let oversized = json!({
+                "findings": items,
+                "shown": 40,
+                "hidden": 0,
+                "total": 40,
+                "truncated": false,
+            });
+            let fitted = apply_optional_budget(tool, oversized, Some(500))
+                .unwrap_or_else(|e| panic!("{tool} failed to fit budget=500: {e}"));
+            let serialized_len = devmap_wire_budget::compact_len(&fitted);
+            assert!(
+                serialized_len <= 500 * devmap_query::BYTES_PER_TOKEN as usize,
+                "{tool} fitted payload was {serialized_len} bytes (> 2000)"
+            );
+            assert_eq!(fitted["truncated"], json!(true), "{tool}");
+            let guidance = fitted[devmap_wire_budget::TRUNCATION_KEY]["retry_guidance"]
+                .as_str()
+                .unwrap_or_default();
+            assert!(
+                guidance.contains("`budget`"),
+                "{tool} retry_guidance must mention `budget`: {guidance}"
             );
         }
     }

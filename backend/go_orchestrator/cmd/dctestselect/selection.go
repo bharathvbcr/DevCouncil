@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/testplan"
 )
 
 // unitSel is what one cargo package or Go package contributes to the selection.
@@ -25,19 +26,35 @@ type unitSel struct {
 	skipped  bool
 }
 
+type multiProjectKey struct {
+	lang    string
+	workDir string
+}
+
 // selection maps changed and reached paths onto the commands the job's full
 // suite also runs. A path inside the mapping is placed; a path it cannot place
 // is refused with a reason, and the caller runs everything.
 type selection struct {
-	in       Inputs
-	excluded map[string]bool
-	rust     map[string]*unitSel
-	gos      map[string]*unitSel
-	dropped  []Dropped
+	in                   Inputs
+	excluded             map[string]bool
+	rust                 map[string]*unitSel
+	gos                  map[string]*unitSel
+	multiTests           map[string]bool
+	multiTestProjects    map[multiProjectKey]bool
+	multiSourceByProject map[multiProjectKey]string
+	dropped              []Dropped
 }
 
 func newSelection(in Inputs) *selection {
-	s := &selection{in: in, excluded: map[string]bool{}, rust: map[string]*unitSel{}, gos: map[string]*unitSel{}}
+	s := &selection{
+		in:                   in,
+		excluded:             map[string]bool{},
+		rust:                 map[string]*unitSel{},
+		gos:                  map[string]*unitSel{},
+		multiTests:           map[string]bool{},
+		multiTestProjects:    map[multiProjectKey]bool{},
+		multiSourceByProject: map[multiProjectKey]string{},
+	}
 	for _, ex := range in.Excludes {
 		s.excluded[ex] = true
 	}
@@ -139,7 +156,7 @@ func (s *selection) widenGoImporters(ws *GoWorkspace) {
 // Every other path (examples/, benches/, fixtures outside tests/, a crate of
 // another cargo workspace, a Go file outside every package of the module) is
 // not placed. commands widens each unit to the units that depend on it.
-func (s *selection) place(p string) (reason string, ok bool) {
+func (s *selection) place(p string, isChanged bool) (reason string, ok bool) {
 	switch {
 	case strings.HasSuffix(p, ".go"):
 		pkg, found := s.goOwner(p)
@@ -171,8 +188,61 @@ func (s *selection) place(p string) (reason string, ok bool) {
 			ps.why = "every target of " + pkg.Name + ": " + p
 		}
 		return "", true
+	case testplan.DetectLanguage(p) == testplan.LangTypeScript,
+		testplan.DetectLanguage(p) == testplan.LangPython,
+		testplan.DetectLanguage(p) == testplan.LangSwift:
+		lang := testplan.DetectLanguage(p)
+		workDir, reason, ok := testplan.ValidateProjectForSource(s.in.RepoRoot, p)
+		if !ok {
+			return reason, false
+		}
+		if testplan.IsTestPath(p) {
+			tp := testplan.PlanTests(s.in.RepoRoot, []string{p}, testplan.Options{})
+			if len(tp.Unsupported) > 0 || len(tp.Groups) == 0 {
+				return p + " has no supported test target or runner", false
+			}
+			s.multiTests[p] = true
+			for _, g := range tp.Groups {
+				s.multiTestProjects[multiProjectKey{lang: g.Kind, workDir: g.WorkDir}] = true
+			}
+			return "", true
+		}
+		if !isChanged {
+			return p + " is not a runnable " + lang + " test path", false
+		}
+		key := multiProjectKey{lang: lang, workDir: workDir}
+		if _, exists := s.multiSourceByProject[key]; !exists {
+			s.multiSourceByProject[key] = p
+		}
+		return "", true
 	}
-	return p + " is neither a Rust nor a Go file", false
+	return p + " is neither a Rust nor a Go file (nor a supported TypeScript, Python, or Swift file)", false
+}
+
+// unreachedMultiSource returns the first changed non-test TypeScript, Python,
+// or Swift source file whose (language, project workDir) had no test placed by
+// blast, so the caller can fail closed to everything rather than silently
+// running nothing (or letting another project's tests mask an unreached script).
+func (s *selection) unreachedMultiSource() (string, bool) {
+	if len(s.multiSourceByProject) == 0 {
+		return "", false
+	}
+	keys := make([]multiProjectKey, 0, len(s.multiSourceByProject))
+	for k := range s.multiSourceByProject {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool {
+		if keys[i].lang != keys[j].lang {
+			return keys[i].lang < keys[j].lang
+		}
+		return keys[i].workDir < keys[j].workDir
+	})
+	for _, k := range keys {
+		if !s.multiTestProjects[k] {
+			return s.multiSourceByProject[k], true
+		}
+	}
+	return "", false
 }
 
 func sortedKeys[V any](m map[string]V) []string {
@@ -243,6 +313,33 @@ func (s *selection) commands(seeds []devmap.BlastSeed) []Selected {
 				func(names []string) Command {
 					return newCommand(s.in.GoDir, append([]string{"go", "test", "-count=1", "-json"}, names...)...)
 				}))
+		}
+	}
+	if len(s.multiTests) > 0 {
+		tp := testplan.PlanTests(s.in.RepoRoot, sortedKeys(s.multiTests), testplan.Options{})
+		for _, g := range tp.Groups {
+			cmd := newCommand(g.WorkDir, g.Argv...)
+			if len(g.Env) > 0 {
+				cmd.Env = append(cmd.Env, g.Env...)
+			}
+			cmd.Log = "selected-" + g.Kind + ".log"
+			units := make([]Unit, 0, len(g.Targets))
+			for _, t := range g.Targets {
+				units = append(units, Unit{Kind: g.Kind, Pkg: t})
+			}
+			own := seedsUnder(seeds, func(file string) bool {
+				if g.WorkDir == "." || g.WorkDir == "" {
+					return true
+				}
+				return strings.HasPrefix(file, g.WorkDir+"/")
+			})
+			out = append(out, Selected{
+				Command: cmd,
+				Units:   units,
+				Files:   g.Files,
+				Seeds:   own,
+				Why:     fmt.Sprintf("blast %s tests (%s)", g.Kind, g.Runner),
+			})
 		}
 	}
 	return out

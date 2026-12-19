@@ -3777,79 +3777,85 @@ impl Store {
             // (`generation_intel_meta`, `generation_god_nodes`,
             // `generation_import_cycles`, `generation_file_coupling`) so
             // `diagnostics` and `intel` read pre-aggregated rows in O(k).
-            let live_symbol_sizes: Vec<devmap_analyze::SymbolSizeRecord> = if extractions_cover_all
-            {
-                let mut records = Vec::new();
-                for ext in extractions {
-                    if deleted.contains(&ext.file_path) {
-                        continue;
-                    }
-                    for symbol in &ext.symbols {
-                        if symbol.kind == devmap_extract::model::SymbolKind::File {
-                            continue;
-                        }
-                        records.push(devmap_analyze::SymbolSizeRecord {
-                            file_path: ext.file_path.clone(),
-                            symbol_name: symbol.name.clone(),
-                            qualified_name: symbol.qualified_name.clone(),
-                            kind: symbol.kind,
-                            span_start: symbol.span.start_byte,
-                            span_end: symbol.span.end_byte,
-                            is_exported: symbol.is_exported,
-                            body_nodes: symbol.body_signature.map(|sig| sig.nodes),
-                        });
-                    }
-                }
-                records
+            let precomputed = if let Some(precomputed) = opts.precomputed_intel {
+                precomputed
             } else {
-                let mut records = Vec::new();
-                let mut stmt = tx.prepare(
-                    "SELECT p.path, n.name, n.qualified_name, n.kind, n.span_start, n.span_end,
-                            n.is_exported, n.body_nodes
-                       FROM file_rows r
-                       JOIN payload_nodes n ON n.payload_id = r.payload_id
-                       JOIN paths p ON p.id = r.file_id
-                      WHERE r.valid_to IS NULL
-                        AND n.kind != 'File'",
-                )?;
-                let mut rows = stmt.query([])?;
-                while let Some(row) = rows.next()? {
-                    let path: String = row.get(0)?;
-                    let name: String = row.get(1)?;
-                    let qn: String = row.get(2)?;
-                    let kind_str: String = row.get(3)?;
-                    let Some(kind) = devmap_extract::model::SymbolKind::from_persisted(&kind_str)
-                    else {
-                        continue;
+                let live_symbol_sizes: Vec<devmap_analyze::SymbolSizeRecord> =
+                    if extractions_cover_all {
+                        let mut records = Vec::new();
+                        for ext in extractions {
+                            if deleted.contains(&ext.file_path) {
+                                continue;
+                            }
+                            for symbol in &ext.symbols {
+                                if symbol.kind == devmap_extract::model::SymbolKind::File {
+                                    continue;
+                                }
+                                records.push(devmap_analyze::SymbolSizeRecord {
+                                    file_path: ext.file_path.clone(),
+                                    symbol_name: symbol.name.clone(),
+                                    qualified_name: symbol.qualified_name.clone(),
+                                    kind: symbol.kind,
+                                    span_start: symbol.span.start_byte,
+                                    span_end: symbol.span.end_byte,
+                                    is_exported: symbol.is_exported,
+                                    body_nodes: symbol.body_signature.map(|sig| sig.nodes),
+                                });
+                            }
+                        }
+                        records
+                    } else {
+                        let mut records = Vec::new();
+                        let mut stmt = tx.prepare(
+                            "SELECT p.path, n.name, n.qualified_name, n.kind, n.span_start, n.span_end,
+                                    n.is_exported, n.body_nodes
+                               FROM file_rows r
+                               JOIN payload_nodes n ON n.payload_id = r.payload_id
+                               JOIN paths p ON p.id = r.file_id
+                              WHERE r.valid_to IS NULL
+                                AND n.kind != 'File'",
+                        )?;
+                        let mut rows = stmt.query([])?;
+                        while let Some(row) = rows.next()? {
+                            let path: String = row.get(0)?;
+                            let name: String = row.get(1)?;
+                            let qn: String = row.get(2)?;
+                            let kind_str: String = row.get(3)?;
+                            let Some(kind) =
+                                devmap_extract::model::SymbolKind::from_persisted(&kind_str)
+                            else {
+                                continue;
+                            };
+                            if kind == devmap_extract::model::SymbolKind::File {
+                                continue;
+                            }
+                            let start: i64 = row.get(4)?;
+                            let end: i64 = row.get(5)?;
+                            let (span_start, span_end) =
+                                crate::db::checked_span(&path, &name, start, end)?;
+                            let is_exported: i64 = row.get(6)?;
+                            let body_nodes: Option<i64> = row.get(7)?;
+                            records.push(devmap_analyze::SymbolSizeRecord {
+                                file_path: path,
+                                symbol_name: name,
+                                qualified_name: qn,
+                                kind,
+                                span_start,
+                                span_end,
+                                is_exported: is_exported != 0,
+                                body_nodes: body_nodes.and_then(|v| u32::try_from(v).ok()),
+                            });
+                        }
+                        records
                     };
-                    if kind == devmap_extract::model::SymbolKind::File {
-                        continue;
-                    }
-                    let start: i64 = row.get(4)?;
-                    let end: i64 = row.get(5)?;
-                    let (span_start, span_end) = crate::db::checked_span(&path, &name, start, end)?;
-                    let is_exported: i64 = row.get(6)?;
-                    let body_nodes: Option<i64> = row.get(7)?;
-                    records.push(devmap_analyze::SymbolSizeRecord {
-                        file_path: path,
-                        symbol_name: name,
-                        qualified_name: qn,
-                        kind,
-                        span_start,
-                        span_end,
-                        is_exported: is_exported != 0,
-                        body_nodes: body_nodes.and_then(|v| u32::try_from(v).ok()),
-                    });
-                }
-                records
+                let known_files_set: std::collections::BTreeSet<&str> =
+                    live_file_inputs.iter().map(|f| f.path.as_str()).collect();
+                devmap_analyze::compute_precomputed_intel(
+                    &resolution.edges,
+                    &known_files_set,
+                    &live_symbol_sizes,
+                )
             };
-            let known_files_set: std::collections::BTreeSet<&str> =
-                live_file_inputs.iter().map(|f| f.path.as_str()).collect();
-            let precomputed = devmap_analyze::compute_precomputed_intel(
-                &resolution.edges,
-                &known_files_set,
-                &live_symbol_sizes,
-            );
             {
                 let mut insert_god = tx.prepare(
                     "INSERT INTO generation_god_nodes

@@ -839,12 +839,12 @@ break before it is written."
 /// Agents query directly first instead of paying for a ~27 KB `devmap status --json`
 /// dump on every session; `devmap status --summary` (< 2 KiB) handles quick checks,
 /// and `devmap paths --json` / `devmap status --json` stay on demand.
-pub const QUERY_PREFLIGHT_RULE: &str = "Query directly first. Use `devmap status --summary` \
-(< 2 KiB) for quick index checks, and run `devmap paths --json` (when resolving an unfamiliar \
-checkout's `repo_map` path) or `devmap status --json` (~27 KB) only on demand when diagnosing a \
-missing, stale, or partially parsed index. Generated state is per-worktree and is not copied by \
-Git; if the store or map is missing, run `devmap build --manifest` from this worktree's root \
-(never copy a sibling worktree's database).";
+pub const QUERY_PREFLIGHT_RULE: &str = "Query directly first with `--root <absolute repo path>`. \
+Use `devmap status --summary` (< 2 KiB) for quick index checks, and run `devmap paths --json` \
+(when resolving an unfamiliar checkout's `repo_map` path) or `devmap status --json` (~27 KB) only \
+on demand when diagnosing a missing, stale, or partially parsed index. Generated state is \
+per-worktree and is not copied by Git; if the store or map is missing, run `devmap build \
+--manifest` from this worktree's root (never copy a sibling worktree's database).";
 
 /// How an agent records a question DevMap could not answer, in every guide.
 ///

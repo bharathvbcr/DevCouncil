@@ -157,14 +157,18 @@ fn generator_check_mode_reports_zero_drift() {
 }
 
 #[test]
-fn guides_and_cursor_rule_avoid_mandatory_status_preflight_and_name_summary() {
+fn agent_reference_and_cursor_rule_avoid_mandatory_status_preflight_and_name_summary() {
+    let map = serde_json::json!({
+        "files": [],
+        "subsystems": []
+    });
     let reference = devmap_query::guides::agent_reference_text(
-        &serde_json::json!({}),
-        ".devcouncil/codeintel/repo_map.json",
-        ".devcouncil/codeintel/code_graph.json",
-        ".devcouncil/codeintel/devmap.sqlite",
+        &map,
+        ".devmap/codeintel/repo_map.json",
+        ".devmap/codeintel/code_graph.json",
+        ".devmap/codeintel/devmap.sqlite",
     );
-    let cursor_rule = devmap_query::guides::cursor_rule_text(".devcouncil/codeintel/repo_map.json");
+    let cursor_rule = devmap_query::guides::cursor_rule_text(".devmap/codeintel/repo_map.json");
 
     for (label, text) in [
         ("agent_reference_text", &reference),
@@ -172,108 +176,122 @@ fn guides_and_cursor_rule_avoid_mandatory_status_preflight_and_name_summary() {
     ] {
         assert!(
             !text.contains("Run `devmap paths --json` and `devmap status --json` first"),
-            "{label} still mandates `devmap paths --json` and `devmap status --json` first"
+            "{label} still mandates running paths --json and status --json first:\n{text}"
         );
         assert!(
             !text.contains(
                 "Run `devmap paths --json` and `devmap status --json` before relying on graph answers"
             ),
-            "{label} still mandates `devmap paths --json` and `devmap status --json` before querying"
+            "{label} still mandates running paths --json and status --json before querying:\n{text}"
+        );
+        assert!(
+            text.contains("Query directly first"),
+            "{label} should instruct agents to query directly first:\n{text}"
         );
         assert!(
             text.contains("devmap status --summary"),
-            "{label} must recommend `devmap status --summary` for quick index checks"
+            "{label} must reference `devmap status --summary` for quick checks:\n{text}"
         );
     }
 }
 
 #[test]
-fn antigravity_configs_default_to_stdio_and_align_skill_paths() {
+fn antigravity_integrate_matches_sidecar_manifest_and_syncs_user_skills() {
     let root = repo_root();
+    let static_sidecar: Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("antigravity/sidecars/devmap/sidecar.json"))
+            .expect("read antigravity/sidecars/devmap/sidecar.json"),
+    )
+    .expect("parse sidecar.json");
+    let static_mcp: Value = serde_json::from_str(
+        &std::fs::read_to_string(root.join("antigravity/config/mcp_config.json"))
+            .expect("read antigravity/config/mcp_config.json"),
+    )
+    .expect("parse mcp_config.json");
 
-    // 1. antigravity/config/mcp_config.json
-    let json_raw = std::fs::read_to_string(root.join("antigravity/config/mcp_config.json"))
-        .expect("read antigravity/config/mcp_config.json");
-    let json_cfg: Value =
-        serde_json::from_str(&json_raw).expect("parse antigravity/config/mcp_config.json");
-    let devmap_json = &json_cfg["mcpServers"]["devmap"];
-    assert_eq!(
-        devmap_json["transport"].as_str(),
-        Some("stdio"),
-        "antigravity/config/mcp_config.json must default devmap to stdio transport"
-    );
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let temp = std::env::temp_dir().join(format!(
+        "devmap-parity-antigravity-{}-{stamp}",
+        std::process::id()
+    ));
+    let home = temp.join("home");
+    let project = temp.join("project");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::create_dir_all(&project).unwrap();
+
+    let output = Command::new(env!("CARGO_BIN_EXE_devmap"))
+        .args([
+            "--json",
+            "integrate",
+            "antigravity",
+            "--project-root",
+            project.to_str().unwrap(),
+        ])
+        .env("HOME", &home)
+        .output()
+        .expect("run devmap integrate antigravity");
     assert!(
-        devmap_json.get("url").is_none(),
-        "antigravity/config/mcp_config.json devmap must not point at an unstarted HTTP URL by default"
-    );
-    assert!(
-        devmap_json.get("fallback_transport").is_none(),
-        "antigravity/config/mcp_config.json devmap should not need fallback_transport when stdio is default"
+        output.status.success(),
+        "devmap integrate antigravity failed:\nstdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
     );
 
-    // 2. antigravity/config/mcp_config.yaml
-    let yaml_raw = std::fs::read_to_string(root.join("antigravity/config/mcp_config.yaml"))
-        .expect("read antigravity/config/mcp_config.yaml");
-    let mut in_devmap = false;
-    let mut devmap_yaml_lines = Vec::new();
-    for line in yaml_raw.lines() {
-        if line.starts_with("  devmap:") {
-            in_devmap = true;
-            continue;
-        }
-        if in_devmap
-            && line.starts_with("  ")
-            && !line.starts_with("    ")
-            && !line.trim().is_empty()
-        {
-            break;
-        }
-        if in_devmap {
-            devmap_yaml_lines.push(line.trim());
-        }
+    let expected_url = &static_mcp["mcpServers"]["devmap"]["url"];
+    let expected_transport = &static_mcp["mcpServers"]["devmap"]["transport"];
+    let expected_fallback = &static_mcp["mcpServers"]["devmap"]["fallback_transport"];
+
+    for mcp_path in [
+        project.join(".agents/mcp_config.json"),
+        home.join(".gemini/config/mcp_config.json"),
+    ] {
+        let doc: Value = serde_json::from_str(
+            &std::fs::read_to_string(&mcp_path).expect("read generated mcp_config.json"),
+        )
+        .expect("parse generated mcp_config.json");
+        assert_eq!(&doc["mcpServers"]["devmap"]["url"], expected_url);
+        assert_eq!(
+            &doc["mcpServers"]["devmap"]["transport"],
+            expected_transport
+        );
+        assert_eq!(
+            &doc["mcpServers"]["devmap"]["fallback_transport"],
+            expected_fallback
+        );
     }
-    assert!(
-        devmap_yaml_lines.contains(&"transport: stdio"),
-        "antigravity/config/mcp_config.yaml must default devmap to `transport: stdio`"
-    );
-    assert!(
-        !devmap_yaml_lines.contains(&"transport: http"),
-        "antigravity/config/mcp_config.yaml must not default devmap to `transport: http`"
-    );
-    assert!(
-        !devmap_yaml_lines
-            .iter()
-            .any(|l| l.starts_with("url:") || l.starts_with("fallback_transport:")),
-        "antigravity/config/mcp_config.yaml devmap block should not set url or fallback_transport by default"
-    );
 
-    // 3. antigravity/config/agent_config.py
-    let py_raw = std::fs::read_to_string(root.join("antigravity/config/agent_config.py"))
-        .expect("read antigravity/config/agent_config.py");
-    assert!(
-        py_raw.contains("use_http_for_devmap: bool = False"),
-        "antigravity/config/agent_config.py must default use_http_for_devmap to False"
-    );
-    assert!(
-        py_raw.contains(r#"os.path.join(ws, ".agents", "skills")"#),
-        "antigravity/config/agent_config.py must include .agents/skills matching Host::Antigravity"
-    );
-    assert!(
-        !py_raw.contains("~/.gemini/antigravity/skills"),
-        "antigravity/config/agent_config.py must align skill paths with Host::Antigravity (.agents/skills only)"
-    );
+    for sidecar_path in [
+        project.join(".agents/sidecars/devmap/sidecar.json"),
+        home.join(".gemini/antigravity/sidecars/devmap/sidecar.json"),
+    ] {
+        let doc: Value = serde_json::from_str(
+            &std::fs::read_to_string(&sidecar_path).expect("read installed sidecar.json"),
+        )
+        .expect("parse installed sidecar.json");
+        assert_eq!(doc["args"], static_sidecar["args"]);
+        assert_eq!(doc["display_name"], static_sidecar["display_name"]);
+        assert_eq!(doc["has_web_ui"], static_sidecar["has_web_ui"]);
+        assert_eq!(doc["ui_config"], static_sidecar["ui_config"]);
+    }
 
-    // 4. Sidecar config stays intact for explicit opt-in HTTP users.
-    let sidecar_raw =
-        std::fs::read_to_string(root.join("antigravity/sidecars/devmap/sidecar.json"))
-            .expect("read antigravity/sidecars/devmap/sidecar.json");
-    let sidecar: Value =
-        serde_json::from_str(&sidecar_raw).expect("parse antigravity/sidecars/devmap/sidecar.json");
-    assert_eq!(sidecar["command"].as_str(), Some("devmap"));
-    assert!(
-        sidecar["args"]
-            .as_array()
-            .is_some_and(|args| args.iter().any(|a| a.as_str() == Some("127.0.0.1:9095"))),
-        "antigravity/sidecars/devmap/sidecar.json must remain intact for opt-in HTTP sidecar users"
-    );
+    for skill_name in [
+        "devmap",
+        "devmap-debugging",
+        "devmap-exploring",
+        "devmap-impact",
+        "devmap-refactoring",
+    ] {
+        assert!(
+            home.join(".gemini/antigravity/skills")
+                .join(skill_name)
+                .join("SKILL.md")
+                .is_file(),
+            "missing user-level Antigravity skill {skill_name}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&temp);
 }

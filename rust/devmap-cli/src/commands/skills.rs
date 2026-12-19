@@ -51,13 +51,14 @@ pub(crate) enum SkillsAction {
 fn run_skills(cli: &Cli, action: &SkillsAction) -> anyhow::Result<()> {
     match action {
         SkillsAction::Install {
-            project_root,
+            project_root: _,
             destinations,
             dry_run,
             check,
             library_stdin,
             refresh,
         } => {
+            let project_root = &cli.root_hint();
             let report = if *refresh {
                 let dests: Vec<&str> = destinations.iter().map(String::as_str).collect();
                 skills::refresh_devmap_skills(project_root, &dests, *dry_run, *check)?

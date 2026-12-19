@@ -808,8 +808,8 @@ fn the_plugin_is_branded_in_the_manifests_that_render_branding() {
     let codex = read("devmap/.codex-plugin/plugin.json");
     assert_eq!(codex["name"], "devmap");
     assert_eq!(codex["hooks"], "./hooks/hooks.json");
-    assert!(codex.get("mcpServers").is_none());
-    assert!(codex.get("skills").is_none());
+    assert_eq!(codex["mcpServers"], "./.mcp.json");
+    assert_eq!(codex["skills"], "./skills");
 
     // Portable Agent Plugins 1.0.0 root manifests (Antigravity + spec clients).
     let portable = read("devmap/plugin.json");

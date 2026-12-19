@@ -26,7 +26,9 @@
       "args": [
         "mcp"
       ],
-      "transport": "stdio",
+      "url": "http://127.0.0.1:9095/mcp",
+      "transport": "http",
+      "fallback_transport": "stdio",
       "tools": [
         "devmap_status",
         "devmap_search",

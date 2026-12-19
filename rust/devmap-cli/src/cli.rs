@@ -557,7 +557,12 @@ impl Cli {
             }
             // Hook templates retain project-relative paths for the host that
             // will execute them; they are not a query against this checkout.
-            Commands::Claude(_) | Commands::Skills(_) | Commands::Hook(_) => PathBuf::from("."),
+            Commands::Claude(_) | Commands::Hook(_) => PathBuf::from("."),
+            Commands::Skills(commands::skills::Args { action }) => match action {
+                commands::skills::SkillsAction::Install { project_root, .. } => {
+                    project_root.clone()
+                }
+            },
             Commands::Integrate(commands::integrate::Args { project_root, .. }) => {
                 project_root.clone()
             }
@@ -734,7 +739,7 @@ impl From<InventoryFlags> for InventoryLimits {
 /// a budget degrades the affected candidate lists and records a
 /// `coverage_gaps.resolution_budget` row saying what was capped, unless
 /// `--refuse-on-resolve-limit` asks for the old refusal.
-#[derive(Debug, Clone, Copy, Default, clap::Args)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, clap::Args)]
 pub(crate) struct ResolveLimitFlags {
     /// Most candidate-table entries resolution may visit looking up bare names.
     #[arg(long, value_name = "N")]
@@ -2242,5 +2247,175 @@ mod tests {
                 "expected validation failure for {bad_args:?}"
             );
         }
+    }
+
+    /// Splits a command span on `|` outside `<...>` angle brackets so
+    /// pipe-delimited alternatives like `devmap diagnostics | devmap dead`
+    /// split into separate commands while `<path|->` stays intact.
+    fn split_pipe_alternatives(span: &str) -> Vec<&str> {
+        let mut out = Vec::new();
+        let mut angle_depth = 0usize;
+        let mut start = 0usize;
+        for (idx, ch) in span.char_indices() {
+            match ch {
+                '<' => angle_depth += 1,
+                '>' => angle_depth = angle_depth.saturating_sub(1),
+                '|' if angle_depth == 0 => {
+                    out.push(span[start..idx].trim());
+                    start = idx + 1;
+                }
+                _ => {}
+            }
+        }
+        out.push(span[start..].trim());
+        out
+    }
+
+    /// Tokenizes a shell-like devmap invocation, keeping quoted strings and
+    /// `<...>` placeholders (which may contain spaces) as single tokens, and
+    /// substituting placeholder tokens with concrete dummy values.
+    fn tokenize_and_substitute_devmap_invocation(cmd: &str) -> Option<Vec<String>> {
+        let mut raw_tokens = Vec::new();
+        let mut current = String::new();
+        let mut in_quotes = false;
+        let mut angle_depth = 0usize;
+        for ch in cmd.chars() {
+            match ch {
+                '"' if angle_depth == 0 => {
+                    in_quotes = !in_quotes;
+                }
+                '<' if !in_quotes => {
+                    angle_depth += 1;
+                    current.push(ch);
+                }
+                '>' if !in_quotes && angle_depth > 0 => {
+                    angle_depth -= 1;
+                    current.push(ch);
+                }
+                c if c.is_whitespace() && !in_quotes && angle_depth == 0 => {
+                    if !current.is_empty() {
+                        raw_tokens.push(std::mem::take(&mut current));
+                    }
+                }
+                _ => current.push(ch),
+            }
+        }
+        if !current.is_empty() {
+            raw_tokens.push(current);
+        }
+        if raw_tokens.first().map(String::as_str) != Some("devmap") {
+            return None;
+        }
+        // Skip generic template spans like `devmap <cmd> … --json --root <path>`.
+        if raw_tokens
+            .get(1)
+            .is_some_and(|tok| tok.starts_with('<') || tok.starts_with('$') || tok == "…")
+        {
+            return None;
+        }
+        let substituted = raw_tokens
+            .into_iter()
+            .filter(|tok| tok != "…" && tok != "...")
+            .map(|tok| {
+                if tok.contains('<') && tok.contains('>') {
+                    "placeholder".to_string()
+                } else {
+                    tok
+                }
+            })
+            .collect();
+        Some(substituted)
+    }
+
+    #[test]
+    fn skill_and_manifest_devmap_invocations_parse_with_clap() {
+        let repo_root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let mut invocations: Vec<(String, String)> = Vec::new();
+
+        // 1. Every `cli` entry in protocols/devmap/tools.v1.json.
+        let manifest_path = repo_root.join("protocols/devmap/tools.v1.json");
+        let manifest_raw = std::fs::read_to_string(&manifest_path)
+            .unwrap_or_else(|e| panic!("read {}: {e}", manifest_path.display()));
+        let manifest: serde_json::Value = serde_json::from_str(&manifest_raw)
+            .unwrap_or_else(|e| panic!("parse {}: {e}", manifest_path.display()));
+        let tools = manifest["tools"]
+            .as_array()
+            .expect("tools.v1.json tools array");
+        assert!(tools.len() >= 30, "expected >= 30 tools in tools.v1.json");
+        for entry in tools {
+            let name = entry["name"].as_str().unwrap_or("<unnamed>");
+            let cli_str = entry["cli"]
+                .as_str()
+                .unwrap_or_else(|| panic!("tools.v1.json entry {name} missing cli string"));
+            invocations.push((format!("tools.v1.json:{name}"), cli_str.to_string()));
+        }
+
+        // 2. Every inline code span in rust/devmap-cli/skills/*/SKILL.md.
+        let skills_dir = repo_root.join("rust/devmap-cli/skills");
+        let mut skill_count = 0usize;
+        for entry in std::fs::read_dir(&skills_dir)
+            .unwrap_or_else(|e| panic!("read {}: {e}", skills_dir.display()))
+        {
+            let skill_path = entry.expect("dir entry").path().join("SKILL.md");
+            if !skill_path.is_file() {
+                continue;
+            }
+            skill_count += 1;
+            let label = skill_path
+                .strip_prefix(&repo_root)
+                .unwrap_or(&skill_path)
+                .display()
+                .to_string();
+            let text = std::fs::read_to_string(&skill_path)
+                .unwrap_or_else(|e| panic!("read {}: {e}", skill_path.display()));
+            let mut in_fence = false;
+            for line in text.lines() {
+                let trimmed = line.trim_start();
+                if trimmed.starts_with("```") || trimmed.starts_with("~~~") {
+                    in_fence = !in_fence;
+                    continue;
+                }
+                if in_fence {
+                    continue;
+                }
+                let mut parts = line.split('`');
+                parts.next();
+                while let (Some(inside), Some(_)) = (parts.next(), parts.next()) {
+                    invocations.push((label.clone(), inside.to_string()));
+                }
+            }
+        }
+        assert_eq!(
+            skill_count, 5,
+            "expected 5 DevMap skills under rust/devmap-cli/skills"
+        );
+
+        let mut checked = 0usize;
+        for (label, span) in invocations {
+            for segment in split_pipe_alternatives(&span) {
+                let Some(argv) = tokenize_and_substitute_devmap_invocation(segment) else {
+                    continue;
+                };
+                checked += 1;
+                match Cli::try_parse_from(&argv) {
+                    Ok(_) => {}
+                    Err(err)
+                        if matches!(
+                            err.kind(),
+                            clap::error::ErrorKind::DisplayHelp
+                                | clap::error::ErrorKind::DisplayVersion
+                        ) => {}
+                    Err(err) => {
+                        panic!(
+                            "{label}: devmap invocation `{segment}` (parsed as {argv:?}) failed clap parsing: {err}"
+                        );
+                    }
+                }
+            }
+        }
+        assert!(
+            checked >= 40,
+            "expected at least 40 devmap invocations across manifest and skills, checked {checked}"
+        );
     }
 }
