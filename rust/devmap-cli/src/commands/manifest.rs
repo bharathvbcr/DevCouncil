@@ -76,7 +76,7 @@ pub(crate) struct Args {
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let Args {
-        path,
+        path: _,
         output,
         graph_output,
         compact_graph_output,
@@ -87,6 +87,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         stamps,
         inventory,
     } = args;
+    let path = &cli.root_hint();
     let store = open_for_read(cli)?.require_plain()?;
     let outcome = write_consumer_artifacts(
         &store,

@@ -12,7 +12,7 @@ Lead with the CLI: `devmap <cmd> … --json --root <absolute repo path>` works i
 
 1. Explore and assess impact with `devmap explore <name> --json` (MCP `devmap_explore`) and `devmap impact <target> --json` (MCP `devmap_impact`).
 2. Find all references using `devmap search <name> --json` (MCP `devmap_search`), `devmap literals <query> --json` (MCP `devmap_literals`), and direct source inspection, including registries, generated bindings, and dynamic calls the graph may miss.
-3. Use `devmap preview <file> --json` (MCP `devmap_preview`) where supported, and check `devmap dead --json` (MCP `devmap_dead_symbols`) / `devmap clones --json` (MCP `devmap_clones`) when retiring or consolidating code. Do not invent a graph-coordinated rename command; use language tooling or a suitable available fallback when required.
+3. Use `devmap preview --file <file> --content <path|->` (MCP `devmap_preview`) where supported, and check `devmap dead --json` (MCP `devmap_dead_symbols`) / `devmap clones --json` (MCP `devmap_clones`) when retiring or consolidating code. Do not invent a graph-coordinated rename command; use language tooling or a suitable available fallback when required.
 4. Inspect the resolved map's unwired candidates before adding a module, and verify its real callers after the edit.
 5. Review the complete diff and run candidate tests from `devmap affected <target> --json` (MCP `devmap_affected_tests`) plus the repository's required checks.
 

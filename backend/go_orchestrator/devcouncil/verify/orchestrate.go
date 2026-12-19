@@ -284,10 +284,17 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 		meta.DegradedReasons = append(meta.DegradedReasons, cone.DegradedReasons...)
 		coneEnv := in.DevMapCone.CompletenessEnvelope
 		if coneEnv.SchemaVersion == 0 {
+			var walkReason *string
+			switch {
+			case in.DevMapCone.WalkIncomplete:
+				walkReason = devmap.WalkIncompleteReason("cone_walk_incomplete")
+			case len(in.DevMapCone.PartialParseFiles) > 0:
+				walkReason = devmap.WalkIncompleteReason("cone_partial_parse")
+			}
 			coneEnv = devmap.DevMapCompletenessEnvelope{
 				SchemaVersion:  devmap.CompletenessEnvelopeSchemaVersion,
 				Complete:       !in.DevMapCone.WalkIncomplete && !in.DevMapCone.Truncated && len(in.DevMapCone.PartialParseFiles) == 0,
-				WalkIncomplete: in.DevMapCone.WalkIncomplete || len(in.DevMapCone.PartialParseFiles) > 0,
+				WalkIncomplete: walkReason,
 				Truncated:      in.DevMapCone.Truncated,
 			}
 			if len(cone.DegradedReasons) > 0 {
