@@ -1,0 +1,41 @@
+{
+  "schema_version": 1,
+  "train_id": "baseline-2026-12-19",
+  "paused": false,
+  "pause_reason": "",
+  "lag_limits": {
+    "max_commits": 50,
+    "max_days": 7
+  },
+  "toolchains": {
+    "go": "1.27.5",
+    "go_toolchain": "go1.27.5",
+    "rust": "1.100.0"
+  },
+  "upstreams": {
+    "DevCouncil": {
+      "repo": "bharathvbcr/DevCouncil",
+      "branch": "main",
+      "commit": "7a38ae6409e99254fa3d2cd7a2bef97f5f6d8131",
+      "pseudo_version": "v0.0.0-20261219150459-7a38ae6409e9"
+    },
+    "Manvi": {
+      "repo": "bharathvbcr/Manvi",
+      "branch": "main",
+      "commit": "f13549ef90d089d9c333ba54a99f6162f90e8cfb",
+      "pseudo_version": "v0.0.0-20261219144918-f13549ef90d0"
+    },
+    "gusset": {
+      "repo": "bharathvbcr/gusset",
+      "branch": "main",
+      "commit": "4bf426aeaa18a3f70908b87f7385835be553bd9a",
+      "pseudo_version": "v0.0.4-0.20261205023559-4bf426aeaa18"
+    }
+  },
+  "consumers": [
+    "bharathvbcr/Manvi",
+    "bharathvbcr/Jarvis",
+    "bharathvbcr/GitPulse",
+    "bharathvbcr/gusset"
+  ]
+}
