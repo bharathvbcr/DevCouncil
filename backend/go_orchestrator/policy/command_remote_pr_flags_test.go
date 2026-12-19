@@ -212,3 +212,63 @@ func TestRemotePrMutationFailClosedGraphQLAndRestIssues(t *testing.T) {
 		}
 	}
 }
+
+func TestRemotePrMutationGhApiClusteredShortFlags(t *testing.T) {
+	gate := CommandGate{HardRules: true}
+	task := &dc.Task{ID: "TASK-001", AllowedCommands: []string{"gh *"}}
+
+	blocked := []string{
+		// Clustered short-flag corpus cases.
+		`gh api -iXPUT repos/o/r/pulls/1/merge`,
+		`gh api -iX PUT repos/o/r/pulls/1/merge`,
+		`gh api -if state=closed repos/o/r/pulls/1`,
+		`gh api graphql -iF query='mutation { mergePullRequest(input:{pullRequestId:"PR_1"}) { clientMutationId } }'`,
+		`gh api graphql -iFquery=@mutation.graphql`,
+		// Additional clustered forms with inline/expanded/ANSI-C values.
+		`gh api -isXPUT repos/o/r/pulls/1/merge`,
+		`gh api -iX=PUT repos/o/r/pulls/1/merge`,
+		`gh api -ifstate=closed repos/o/r/pulls/1`,
+		`gh api -iX"$M" repos/o/r/pulls/1/merge`,
+		`gh api -iX "$M" repos/o/r/pulls/1/merge`,
+		`gh api -iX$'PUT' repos/o/r/pulls/1/merge`,
+		`gh api graphql -ifquery="$Q"`,
+		`gh api graphql -iF query=@-`,
+	}
+
+	for _, cmd := range blocked {
+		d := gate.EvaluateCommand(cmd, task)
+		if !d.Blocked() || d.Rule != RuleCommandRemotePrMutation {
+			t.Errorf("%q must be refused under %s, got %+v", cmd, RuleCommandRemotePrMutation, d)
+		}
+	}
+
+	allowed := []string{
+		`gh api -i repos/o/r/pulls/5`,
+		`gh api -is repos/o/r/pulls/5`,
+		`gh api -iH "Accept: application/vnd.github+json" repos/o/r/pulls/5`,
+		`gh api -iH"Accept: application/vnd.github+json" repos/o/r/pulls/5`,
+		`gh api -HX-Custom: 1 repos/o/r/pulls/5`,
+		`gh api -iHX-Custom: 1 repos/o/r/pulls/5`,
+		`gh api -q.field repos/o/r/pulls/5`,
+		`gh api -iq.field repos/o/r/pulls/5`,
+		`gh api -i=false repos/o/r/pulls/5`,
+		`gh api -iX GET repos/o/r/pulls/5`,
+		`gh api graphql -iF query='query { viewer { login } }'`,
+	}
+
+	for _, cmd := range allowed {
+		if d := gate.EvaluateCommand(cmd, task); d.Blocked() {
+			t.Errorf("%q does not mutate a pull request and must stay allowed, got %+v", cmd, d)
+		}
+	}
+
+	oid := "0123456789abcdef0123456789abcdef01234567"
+	m, ok := ParseRemotePrMutation("gh api -iX PUT -ifsha=" + oid + " repos/o/r/pulls/1/merge")
+	if !ok {
+		t.Fatalf("ParseRemotePrMutation with clustered -ifsha= returned false, want true")
+	}
+	if m.Action != "merge" || m.Number != 1 || m.HeadOID != oid {
+		t.Errorf("ParseRemotePrMutation = {Action:%q, Number:%d, HeadOID:%q}, want {Action:\"merge\", Number:1, HeadOID:%q}",
+			m.Action, m.Number, m.HeadOID, oid)
+	}
+}
