@@ -287,7 +287,7 @@ impl<'a> StoreQueryEngine<'a> {
         }
     }
 
-    fn latest_extraction_for_path(&self, path: &str) -> anyhow::Result<Option<Extraction>> {
+    pub fn latest_extraction_for_path(&self, path: &str) -> anyhow::Result<Option<Extraction>> {
         if let Some(stacked) = self.stacked {
             stacked.latest_extraction_for_path(path)
         } else {

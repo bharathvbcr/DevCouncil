@@ -48,7 +48,12 @@ fn emit_writers_text(report: &WritersReport) {
         report.writer_count
     );
     for site in &report.writers {
-        outln!("  write  {}  {}", site.file_path, site.symbol);
+        outln!(
+            "  {:10}  {}  {}",
+            site.access_kind,
+            site.file_path,
+            site.symbol
+        );
     }
     if report.truncated {
         outln!(
