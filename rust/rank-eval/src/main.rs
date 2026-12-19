@@ -6,7 +6,6 @@
 //!     rank-eval doc-comments --root DIR --corpus corpus.txt --out-queries q.jsonl --out-stripped DIR
 //!     rank-eval dcgrep       --bin dcgrep --root DIR --queries q.jsonl --out run.jsonl [--top-k 100]
 //!     rank-eval devmap-ask   --bin devmap (--root DIR | --db DB) --queries q.jsonl --out run.jsonl [--budget 2000] [--evidence 1] [--top-k 100]
-//!     rank-eval context-pack --bin devmap --db DB --queries q.jsonl --out run.jsonl [--budget 4000] [--max-hops 2] [--max-nodes 64] [--focal-count 5] [--min-confidence 1.0]
 //!     rank-eval fuse         --corpus corpus.txt --out run.jsonl [--k 60] a.jsonl b.jsonl
 //!     rank-eval score        --queries q.jsonl --corpus corpus.txt --baseline A --arm A=a.jsonl ...
 
@@ -82,7 +81,7 @@ impl Args {
 fn run(argv: Vec<String>) -> Result<(), String> {
     let Some((cmd, rest)) = argv.split_first() else {
         return Err(
-            "usage: rank-eval corpus|commits|doc-comments|dcgrep|devmap-ask|context-pack|fuse|score ...".into(),
+            "usage: rank-eval corpus|commits|doc-comments|dcgrep|devmap-ask|fuse|score ...".into(),
         );
     };
     let args = Args::parse(rest)?;
@@ -92,7 +91,6 @@ fn run(argv: Vec<String>) -> Result<(), String> {
         "doc-comments" => cmd_doc_comments(&args),
         "dcgrep" => cmd_dcgrep(&args),
         "devmap-ask" => cmd_devmap_ask(&args),
-        "context-pack" => cmd_context_pack(&args),
         "fuse" => cmd_fuse(&args),
         "score" => cmd_score(&args),
         other => Err(format!("unknown command {other:?}")),
@@ -339,37 +337,6 @@ fn cmd_devmap_ask(args: &Args) -> Result<(), String> {
     let rows = run_parallel(&queries, jobs, top_k, |q| {
         runs::devmap_ask(&bin, &root, &q.query, budget, min_confidence)
     })?;
-    runs::write_run(Path::new(args.one("out")?), &rows)
-}
-
-fn cmd_context_pack(args: &Args) -> Result<(), String> {
-    let bin = PathBuf::from(args.one("bin")?);
-    let db = PathBuf::from(args.one("db")?);
-    let budget = args.num("budget", 4000u32)?;
-    let max_hops = args.num("max-hops", 2u32)?;
-    let max_nodes = args.num("max-nodes", 64usize)?;
-    let focal_count = args.num("focal-count", 5usize)?;
-    let min_confidence = args.num("min-confidence", 1.0f32)?;
-    let queries = runs::read_queries(Path::new(args.one("queries")?))?;
-    let mut telemetry = runs::RunTelemetry::default();
-    let mut rows = Vec::new();
-    for q in &queries {
-        rows.push((
-            q.id.clone(),
-            runs::devmap_context_pack_rank(
-                &bin,
-                &db,
-                &q.query,
-                budget,
-                max_hops,
-                max_nodes,
-                focal_count,
-                min_confidence,
-                &mut telemetry,
-            )?,
-        ));
-    }
-    telemetry.print_summary("context-pack");
     runs::write_run(Path::new(args.one("out")?), &rows)
 }
 

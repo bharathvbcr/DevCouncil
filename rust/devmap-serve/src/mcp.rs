@@ -2061,16 +2061,11 @@ fn tool_manifest() -> &'static ToolManifest {
     })
 }
 
-const EXP_CONTEXT_PACK_TOOL: (&str, &str) = ("devmap_context_pack", "context_pack");
-
-fn resolve_tool_cmd(name: &str, include_experimental: bool) -> Option<&'static str> {
-    if let Some(tool) = TOOLS.iter().find(|tool| tool.name == name) {
-        return Some(tool.cmd);
-    }
-    if include_experimental && name == EXP_CONTEXT_PACK_TOOL.0 {
-        return Some(EXP_CONTEXT_PACK_TOOL.1);
-    }
-    None
+fn resolve_tool_cmd(name: &str) -> Option<&'static str> {
+    TOOLS
+        .iter()
+        .find(|tool| tool.name == name)
+        .map(|tool| tool.cmd)
 }
 
 fn manifest_tool(name: &str) -> Option<&'static ToolManifestEntry> {
@@ -2437,52 +2432,6 @@ that left out.",
                         "description": "A plain-language question or description of behaviour."},
                     "budget": budget_prop(devmap_query::params::DEFAULT_TOKEN_BUDGET),
                     "min_confidence": confidence_prop_defaulting(devmap_query::params::ASK_DEFAULT_MIN_CONFIDENCE),
-                    "min_rung": rung_prop(),
-                    "path": singular_filter_prop(
-                        "One repository-relative path prefix. Same as a single entry of paths."),
-                    "paths": scope_paths_prop("the question"),
-                    "language": singular_filter_prop(
-                        "One language, as the index labels it. Same as a single entry of languages."),
-                    "languages": scope_languages_prop("the question")
-                },
-                "required": ["query"],
-                "additionalProperties": false
-            }),
-        ),
-        "context_pack" => (
-            "Experimental graph-guided context packer (enabled via `DEVMAP_EXP_CONTEXT_PACK=1`). \
-Combines lexical symbol/docstring matches with file-body BM25 seeding, expands a bounded k-hop \
-CSR ego-graph under the confidence floor, and returns full source bodies for top focal symbols \
-plus compact skeletons for graph neighbors within the token budget, along with explicit omission \
-metadata.",
-            json!({
-                "type": "object",
-                "properties": {
-                    "query": {"type": "string", "maxLength": 4096,
-                        "description": "A plain-language question or bug description."},
-                    "budget": budget_prop(devmap_query::CONTEXT_PACK_DEFAULT_BUDGET),
-                    "max_hops": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": devmap_query::CONTEXT_PACK_MAX_HOPS,
-                        "default": devmap_query::CONTEXT_PACK_DEFAULT_HOPS,
-                        "description": "Maximum k-hop ego-graph expansion depth."
-                    },
-                    "max_nodes": {
-                        "type": "integer",
-                        "minimum": 0,
-                        "maximum": devmap_query::CONTEXT_PACK_MAX_NODES,
-                        "default": devmap_query::CONTEXT_PACK_DEFAULT_MAX_NODES,
-                        "description": "Maximum number of graph neighbors expanded."
-                    },
-                    "focal_count": {
-                        "type": "integer",
-                        "minimum": 1,
-                        "maximum": devmap_query::CONTEXT_PACK_MAX_FOCAL_COUNT,
-                        "default": devmap_query::CONTEXT_PACK_DEFAULT_FOCAL_COUNT,
-                        "description": "Maximum number of top focal symbols packed with full bodies."
-                    },
-                    "min_confidence": confidence_prop_defaulting(devmap_query::CONTEXT_PACK_DEFAULT_MIN_CONFIDENCE),
                     "min_rung": rung_prop(),
                     "path": singular_filter_prop(
                         "One repository-relative path prefix. Same as a single entry of paths."),
@@ -3532,34 +3481,6 @@ fn describe_output(cmd: &str) -> Value {
             "Symbols matching a plain-language question, seeded by name/docstring TF-IDF and \
 re-ranked by personalized PageRank over call edges. Read `truncated` and `walk_incomplete`.",
         )),
-        "context_pack" => with_repository_output(json!({
-            "type": "object",
-            "properties": {
-                "index_state": {"type": "string"},
-                "recovery_action": {"type": ["object", "null"]},
-                "query": {"type": "string"},
-                "token_budget": {"type": "integer"},
-                "tokens_used": {"type": "integer"},
-                "max_hops": {"type": "integer"},
-                "max_nodes": {"type": "integer"},
-                "min_confidence": {"type": "number"},
-                "seed_count": {"type": "integer"},
-                "focal": {"type": "array"},
-                "neighbors": {"type": "array"},
-                "omissions": {"type": "object"},
-                "source_freshness": {"type": "object"},
-                "resolution": {"type": ["string", "object"]}
-            },
-            "required": [
-                "index_state",
-                "query",
-                "token_budget",
-                "tokens_used",
-                "focal",
-                "neighbors",
-                "omissions"
-            ]
-        })),
         "ask_evidence" => with_scope_output(json!({
             "type": "object",
             "properties": {
@@ -4571,7 +4492,7 @@ fn with_repository_output(schema: Value) -> Value {
 /// Why `value` does not satisfy the `outputSchema` `tool` published, if it does
 /// not.
 pub fn structured_content_violation(tool: &str, value: &Value) -> Option<String> {
-    let Some(cmd) = resolve_tool_cmd(tool, true) else {
+    let Some(cmd) = resolve_tool_cmd(tool) else {
         return Some(format!(
             "'{tool}' is not a tool this server declares, so there is no outputSchema to check \
 this against; a result cannot be reported as conforming to a schema that does not exist"
@@ -4777,28 +4698,11 @@ fn build_tool_spec(name: &str, cmd: &str, tool_set: ToolSet) -> Value {
 
 /// The specs of the tools `tool_set` serves, in [`TOOLS`] order.
 pub fn tool_specs_in(tool_set: ToolSet) -> Vec<Value> {
-    tool_specs_in_with_experimental(tool_set, false)
-}
-
-/// Like [`tool_specs_in`], optionally appending feature-flagged experimental
-/// tools (e.g. `devmap_context_pack` when `DEVMAP_EXP_CONTEXT_PACK=1`).
-pub fn tool_specs_in_with_experimental(
-    tool_set: ToolSet,
-    include_context_pack: bool,
-) -> Vec<Value> {
-    let mut specs: Vec<Value> = TOOLS
+    TOOLS
         .iter()
         .filter(|tool| tool_set.serves(tool.name))
         .map(|tool| build_tool_spec(tool.name, tool.cmd, tool_set))
-        .collect();
-    if include_context_pack {
-        specs.push(build_tool_spec(
-            EXP_CONTEXT_PACK_TOOL.0,
-            EXP_CONTEXT_PACK_TOOL.1,
-            tool_set,
-        ));
-    }
-    specs
+        .collect()
 }
 
 /// Translate an MCP tool call into the socket protocol's own command type.
@@ -4813,19 +4717,11 @@ pub fn tool_specs_in_with_experimental(
 /// over messages further down would be a second place for that judgement to
 /// live, and to drift.
 pub fn to_ipc_command(name: &str, arguments: Option<&Value>) -> Result<IpcCommand, RpcError> {
-    to_ipc_command_with_experimental(name, arguments, devmap_query::is_context_pack_enabled())
-}
-
-pub fn to_ipc_command_with_experimental(
-    name: &str,
-    arguments: Option<&Value>,
-    include_context_pack: bool,
-) -> Result<IpcCommand, RpcError> {
     // A request fault, not a tool-input fault: "any errors in *finding* the
     // tool ... should be reported as an MCP error response". The model cannot
     // fix a name that is not in the list it was given — the runtime that holds
     // the list can.
-    let cmd = resolve_tool_cmd(name, include_context_pack)
+    let cmd = resolve_tool_cmd(name)
         .ok_or_else(|| RpcError::new(codes::INVALID_PARAMS, format!("unknown tool '{name}'")))?;
 
     // `arguments` absent and `arguments: {}` are the same request: the tools
@@ -5015,7 +4911,7 @@ fn take_repo_scope_args(object: &mut Map<String, Value>) -> Result<Option<String
 /// and the disagreement would be silent in the direction that matters: a
 /// property declared but not accepted, or accepted but not declared.
 fn schema_properties(tool: &str) -> Vec<String> {
-    let Some(cmd) = resolve_tool_cmd(tool, true) else {
+    let Some(cmd) = resolve_tool_cmd(tool) else {
         return Vec::new();
     };
     let (_, schema) = describe(cmd);
@@ -5382,9 +5278,7 @@ async fn call_tool(
     // naming the matching `devmap` CLI subcommand so the model can recover on
     // the next turn. Truly unknown tool names fall through to `to_ipc_command`
     // and still return JSON-RPC -32602 (`INVALID_PARAMS`).
-    let is_exp_context_pack =
-        name == EXP_CONTEXT_PACK_TOOL.0 && devmap_query::is_context_pack_enabled();
-    if !is_exp_context_pack && !store.tool_set().serves(&name) {
+    if !store.tool_set().serves(&name) {
         if let Some(cli_command) = cli_command_for_tool(&name) {
             return Ok(tool_error(format!(
                 "tool '{name}' is not served by this server because it is running in core mode \
@@ -6608,7 +6502,7 @@ without a cursor."
     // answering one cacheable method with a hint and the other without is a
     // client-visible inconsistency with no reason behind it.
     Ok(json!({
-        "tools": tool_specs_in_with_experimental(tool_set, devmap_query::is_context_pack_enabled()),
+        "tools": tool_specs_in(tool_set),
         "ttlMs": CACHE_TTL_MS,
         "cacheScope": "private"
     }))
@@ -10254,47 +10148,6 @@ pub fn entry() -> i32 {
         );
     }
 
-    #[test]
-    fn context_pack_tool_is_omitted_by_default_and_exposed_when_enabled() {
-        for tool_set in [super::ToolSet::All, super::ToolSet::Core] {
-            let default_specs = super::tool_specs_in_with_experimental(tool_set, false);
-            assert!(
-                !default_specs
-                    .iter()
-                    .any(|t| t["name"] == "devmap_context_pack"),
-                "devmap_context_pack must be omitted when DEVMAP_EXP_CONTEXT_PACK is unset"
-            );
-            let exp_specs = super::tool_specs_in_with_experimental(tool_set, true);
-            assert!(
-                exp_specs.iter().any(|t| t["name"] == "devmap_context_pack"),
-                "devmap_context_pack must be listed when DEVMAP_EXP_CONTEXT_PACK=1"
-            );
-        }
-
-        let err = super::to_ipc_command_with_experimental(
-            "devmap_context_pack",
-            Some(&json!({"query": "how does lease work"})),
-            false,
-        )
-        .unwrap_err();
-        assert_eq!(err.code, super::codes::INVALID_PARAMS);
-
-        let cmd = super::to_ipc_command_with_experimental(
-            "devmap_context_pack",
-            Some(&json!({"query": "how does lease work", "budget": 2000, "max_hops": 2})),
-            true,
-        )
-        .unwrap();
-        assert!(matches!(
-            cmd,
-            crate::protocol::IpcCommand::ContextPack {
-                budget: 2000,
-                max_hops: 2,
-                ..
-            }
-        ));
-    }
-
     #[tokio::test]
     async fn pinned_subdirectory_repo_path_and_root_resolve_to_worktree_and_reject_nested_git() {
         let _scratch = scratch("pinned-subdir-root");
@@ -11167,50 +11020,43 @@ def handle_request(token):
 
     #[test]
     fn core_tool_specs_only_reference_served_devmap_tools() {
-        for include_context_pack in [false, true] {
-            let specs = super::tool_specs_in_with_experimental(ToolSet::Core, include_context_pack);
-            let mut violations = Vec::new();
+        let specs = super::tool_specs_in(ToolSet::Core);
+        let mut violations = Vec::new();
 
-            for spec in &specs {
-                let tool_name = spec["name"].as_str().unwrap_or("<unnamed>");
-                let mut prose_fields = Vec::new();
-                if let Some(desc) = spec["description"].as_str() {
-                    prose_fields.push(("description", vec![desc]));
-                }
-                let mut input_strings = Vec::new();
-                collect_json_strings(&spec["inputSchema"], &mut input_strings);
-                prose_fields.push(("inputSchema", input_strings));
+        for spec in &specs {
+            let tool_name = spec["name"].as_str().unwrap_or("<unnamed>");
+            let mut prose_fields = Vec::new();
+            if let Some(desc) = spec["description"].as_str() {
+                prose_fields.push(("description", vec![desc]));
+            }
+            let mut input_strings = Vec::new();
+            collect_json_strings(&spec["inputSchema"], &mut input_strings);
+            prose_fields.push(("inputSchema", input_strings));
 
-                let mut output_strings = Vec::new();
-                collect_json_strings(&spec["outputSchema"], &mut output_strings);
-                prose_fields.push(("outputSchema", output_strings));
+            let mut output_strings = Vec::new();
+            collect_json_strings(&spec["outputSchema"], &mut output_strings);
+            prose_fields.push(("outputSchema", output_strings));
 
-                for (field, strings) in prose_fields {
-                    for s in strings {
-                        for tok in extract_devmap_tokens(s) {
-                            let is_manifest_tool = super::manifest_tool(tok).is_some();
-                            let is_exp_tool = tok == super::EXP_CONTEXT_PACK_TOOL.0;
-                            if !is_manifest_tool && !is_exp_tool {
-                                continue;
-                            }
-                            let is_served =
-                                ToolSet::Core.serves(tok) || (include_context_pack && is_exp_tool);
-                            if !is_served {
-                                violations.push(format!(
-                                    "{tool_name}.{field} references unserved `{tok}`"
-                                ));
-                            }
+            for (field, strings) in prose_fields {
+                for s in strings {
+                    for tok in extract_devmap_tokens(s) {
+                        if super::manifest_tool(tok).is_none() {
+                            continue;
+                        }
+                        if !ToolSet::Core.serves(tok) {
+                            violations
+                                .push(format!("{tool_name}.{field} references unserved `{tok}`"));
                         }
                     }
                 }
             }
-
-            assert!(
-                violations.is_empty(),
-                "ToolSet::Core (include_context_pack={include_context_pack}) advertised unserved devmap_* tools:\n{}",
-                violations.join("\n")
-            );
         }
+
+        assert!(
+            violations.is_empty(),
+            "ToolSet::Core advertised unserved devmap_* tools:\n{}",
+            violations.join("\n")
+        );
     }
 
     #[test]

@@ -19,7 +19,6 @@ pub(crate) mod build;
 pub(crate) mod cache;
 pub(crate) mod claude;
 pub(crate) mod clones;
-pub(crate) mod context_pack;
 pub(crate) mod cypher;
 pub(crate) mod dead;
 pub(crate) mod deps;
@@ -118,7 +117,6 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::Search(args) => search::run(cli, args),
         Commands::Ask(args) => ask::run(cli, args),
         Commands::AskEvidence(args) => ask::run_evidence(cli, args),
-        Commands::ContextPack(args) => context_pack::run(cli, args),
         Commands::Deps(args) => deps::run(cli, args),
         Commands::Impact(args) => impact::run(cli, args),
         Commands::Neighbors(args) => neighbors::run(cli, args),

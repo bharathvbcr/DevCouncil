@@ -18,7 +18,13 @@ use std::path::{Path, PathBuf};
 use devmap_store::Store;
 use serde::{Deserialize, Serialize};
 
-use crate::context_pack::parse_exp_flag;
+/// Parse a boolean experimental feature flag value (`1`, `true`, `yes`, `on`, case-insensitive).
+pub fn parse_exp_flag(raw: &str) -> bool {
+    matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
+}
 
 /// Environment variable gating the experimental per-repo change-risk scorer.
 pub const EXP_CHANGE_RISK_ENV: &str = "DEVMAP_EXP_CHANGE_RISK";

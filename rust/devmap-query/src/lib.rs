@@ -18,7 +18,6 @@ pub mod cancel;
 pub mod cas;
 pub mod change_risk;
 pub mod code_graph;
-pub use crate::engine::context_pack;
 pub mod contract;
 pub mod cypher;
 pub mod delta;
@@ -99,9 +98,9 @@ pub use bounded::{
 pub use cancel::{cancelled_queries, Cancel, QueryCancelled};
 pub use change_risk::{
     candidate_sidecar_paths, is_change_risk_enabled, load_change_risk_sidecar,
-    load_change_risk_sidecar_from_path, ChangeRiskError, ChangeRiskEvaluation, ChangeRiskFeatures,
-    ChangeRiskModel, DecisionTree, FeatureContribution, SidecarLoadOutcome, TreeNode,
-    CANONICAL_FEATURE_NAMES, CHANGE_RISK_SCHEMA_VERSION, CHANGE_RISK_SIDECAR_FILENAME,
+    load_change_risk_sidecar_from_path, parse_exp_flag, ChangeRiskError, ChangeRiskEvaluation,
+    ChangeRiskFeatures, ChangeRiskModel, DecisionTree, FeatureContribution, SidecarLoadOutcome,
+    TreeNode, CANONICAL_FEATURE_NAMES, CHANGE_RISK_SCHEMA_VERSION, CHANGE_RISK_SIDECAR_FILENAME,
     DEFAULT_MIN_LABELED_FIXES, EXP_CHANGE_RISK_ENV, MAX_NODES_PER_TREE, MAX_SIDECAR_BYTES,
     MAX_TREE_COUNT, MAX_TREE_DEPTH,
 };
@@ -110,14 +109,6 @@ pub use code_graph::{
     generate_code_graph_encodings, generate_code_graph_json, write_code_graph_atomically,
     write_verbose_code_graph_atomically, CODE_GRAPH_COMPACT_ENCODING, CODE_GRAPH_EXPORT_MAX_BYTES,
     CODE_GRAPH_SCHEMA_VERSION, CODE_GRAPH_TOP_LEVEL_KEYS, EDGE_KIND_LABELS,
-};
-pub use context_pack::{
-    body_fts_path_for_store, is_context_pack_enabled, parse_exp_flag, BodyFtsBuildStats,
-    ContextPackOmissions, ContextPackOptions, ContextPackReport, FocalSymbol, NeighborSkeleton,
-    CONTEXT_PACK_DEFAULT_BUDGET, CONTEXT_PACK_DEFAULT_FOCAL_COUNT, CONTEXT_PACK_DEFAULT_HOPS,
-    CONTEXT_PACK_DEFAULT_MAX_NODES, CONTEXT_PACK_DEFAULT_MIN_CONFIDENCE,
-    CONTEXT_PACK_MAX_FOCAL_COUNT, CONTEXT_PACK_MAX_HOPS, CONTEXT_PACK_MAX_NODES,
-    EXP_CONTEXT_PACK_ENV,
 };
 pub use devmap_analyze::SubsystemGranularity;
 pub use diff_check::{
