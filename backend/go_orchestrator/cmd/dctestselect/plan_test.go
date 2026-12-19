@@ -1077,4 +1077,21 @@ func TestMultiLanguageManifestsAndUnmappedChangesWidenToEverything(t *testing.T)
 		in.RepoRoot = root
 		wantEverything(t, BuildPlan(in), "Package.swift")
 	})
+
+	t.Run("missing_python_manifest_widens", func(t *testing.T) {
+		root := t.TempDir()
+		writeTestFixture(t, root, "scripts/helper.py", "def helper():\n    return 1\n")
+		in := inputs(withChanged("scripts/helper.py"))
+		in.RepoRoot = root
+		wantEverything(t, BuildPlan(in), "pyproject.toml")
+	})
+
+	t.Run("unreached_python_source_widens", func(t *testing.T) {
+		root := t.TempDir()
+		writeTestFixture(t, root, "py/pyproject.toml", "[tool.pytest.ini_options]\n")
+		writeTestFixture(t, root, "py/app.py", "def app():\n    return 1\n")
+		in := inputs(withChanged("py/app.py"))
+		in.RepoRoot = root
+		wantEverything(t, BuildPlan(in), "no reached test")
+	})
 }

@@ -30,21 +30,23 @@ type unitSel struct {
 // suite also runs. A path inside the mapping is placed; a path it cannot place
 // is refused with a reason, and the caller runs everything.
 type selection struct {
-	in         Inputs
-	excluded   map[string]bool
-	rust       map[string]*unitSel
-	gos        map[string]*unitSel
-	multiTests map[string]bool
-	dropped    []Dropped
+	in                Inputs
+	excluded          map[string]bool
+	rust              map[string]*unitSel
+	gos               map[string]*unitSel
+	multiTests        map[string]bool
+	multiSourceByLang map[string]string
+	dropped           []Dropped
 }
 
 func newSelection(in Inputs) *selection {
 	s := &selection{
-		in:         in,
-		excluded:   map[string]bool{},
-		rust:       map[string]*unitSel{},
-		gos:        map[string]*unitSel{},
-		multiTests: map[string]bool{},
+		in:                in,
+		excluded:          map[string]bool{},
+		rust:              map[string]*unitSel{},
+		gos:               map[string]*unitSel{},
+		multiTests:        map[string]bool{},
+		multiSourceByLang: map[string]string{},
 	}
 	for _, ex := range in.Excludes {
 		s.excluded[ex] = true
@@ -182,6 +184,7 @@ func (s *selection) place(p string) (reason string, ok bool) {
 	case testplan.DetectLanguage(p) == testplan.LangTypeScript,
 		testplan.DetectLanguage(p) == testplan.LangPython,
 		testplan.DetectLanguage(p) == testplan.LangSwift:
+		lang := testplan.DetectLanguage(p)
 		if _, reason, ok := testplan.ValidateProjectForSource(s.in.RepoRoot, p); !ok {
 			return reason, false
 		}
@@ -191,10 +194,31 @@ func (s *selection) place(p string) (reason string, ok bool) {
 				return p + " has no supported test target or runner", false
 			}
 			s.multiTests[p] = true
+		} else if _, exists := s.multiSourceByLang[lang]; !exists {
+			s.multiSourceByLang[lang] = p
 		}
 		return "", true
 	}
 	return p + " is neither a Rust nor a Go file (nor a supported TypeScript, Python, or Swift file)", false
+}
+
+// unreachedMultiSource returns the first changed non-test TypeScript, Python,
+// or Swift source file whose language had no test placed by blast, so the
+// caller can fail closed to everything rather than silently running nothing.
+func (s *selection) unreachedMultiSource() (string, bool) {
+	if len(s.multiSourceByLang) == 0 {
+		return "", false
+	}
+	testedLangs := map[string]bool{}
+	for p := range s.multiTests {
+		testedLangs[testplan.DetectLanguage(p)] = true
+	}
+	for _, lang := range sortedKeys(s.multiSourceByLang) {
+		if !testedLangs[lang] {
+			return s.multiSourceByLang[lang], true
+		}
+	}
+	return "", false
 }
 
 func sortedKeys[V any](m map[string]V) []string {

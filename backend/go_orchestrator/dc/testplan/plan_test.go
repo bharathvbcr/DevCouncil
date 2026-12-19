@@ -271,3 +271,20 @@ func TestFailClosedOnMissingManifestOrPathTraversal(t *testing.T) {
 		t.Fatalf("expected 5 unsupported paths, got %v", plan.Unsupported)
 	}
 }
+
+func TestValidateProjectForSourceRequiresPythonManifest(t *testing.T) {
+	root := t.TempDir()
+	writeFile(t, root, "scripts/helper.py", "def helper():\n    return 1\n")
+
+	if _, reason, ok := ValidateProjectForSource(root, "scripts/helper.py"); ok {
+		t.Fatalf("expected helper.py without Python manifest to fail closed, got ok=true")
+	} else if !strings.Contains(reason, "pyproject.toml") {
+		t.Errorf("reason = %q, want mention of pyproject.toml", reason)
+	}
+
+	writeFile(t, root, "py/pyproject.toml", "[tool.pytest.ini_options]\n")
+	writeFile(t, root, "py/app.py", "def app():\n    return 1\n")
+	if workDir, reason, ok := ValidateProjectForSource(root, "py/app.py"); !ok || workDir != "py" {
+		t.Fatalf("expected py/app.py with pyproject.toml to validate with workDir=py, got ok=%t workDir=%q reason=%q", ok, workDir, reason)
+	}
+}

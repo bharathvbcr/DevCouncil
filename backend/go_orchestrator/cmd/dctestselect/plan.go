@@ -402,6 +402,9 @@ func BuildPlan(in Inputs) Plan {
 			sel.drop(t.Path, reason)
 		}
 	}
+	if src, ok := sel.unreachedMultiSource(); ok {
+		return everything(src + " changed with no reached test")
+	}
 	p.Selected = sel.commands(blast.Seeds)
 	p.Dropped = sel.dropped
 	// A selected command that is the full suite's own command for its kind gives
