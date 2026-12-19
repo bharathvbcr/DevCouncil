@@ -803,6 +803,7 @@ impl Resolver {
                     // declares, derefs to, inherits and is blanket-supplied no
                     // member of this name (set by the typed-receiver rung).
                     let mut rust_member_miss = false;
+                    let mut rust_derived_clone = false;
                     let mut typed_member_absent = false;
                     // A Rust call the receiver's wrapper answers itself
                     // (`Arc::clone`): the module declaring that wrapper.
@@ -1073,7 +1074,17 @@ impl Resolver {
                                     receiver_mod_qualifier,
                                 )
                             {
-                                rust_member_miss = true;
+                                if matches!(call.callee_name.as_str(), "clone" | "clone_from") {
+                                    rust_derived_clone = true;
+                                    resolution = Some(Arc::new(Resolution::Unresolved {
+                                        reason: format!(
+                                            "the receiver is a {class_type}, whose Clone::{} has no explicit indexed impl",
+                                            call.callee_name
+                                        ),
+                                    }));
+                                } else {
+                                    rust_member_miss = true;
+                                }
                             }
                             if let Some((target_f, target_symbol)) = blanket {
                                 resolution = Some(Arc::new(Resolution::UniqueGlobal {
@@ -2875,6 +2886,8 @@ impl Resolver {
                             UnresolvedClass::External {
                                 module: module.to_string(),
                             }
+                        } else if rust_derived_clone {
+                            UnresolvedClass::Builtin
                         } else if typed_member_absent {
                             UnresolvedClass::UnresolvedMember
                         } else if local_binding_miss {
