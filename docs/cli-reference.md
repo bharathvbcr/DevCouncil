@@ -406,7 +406,8 @@ High-performance multi-language code graph and symbol analysis engine (extract â
 ```bash
 # Build & Lifecycle
 devmap build --manifest     # Generate repo_map.json and code_graph.json
-devmap seed [--stacked] [--sync-delta]   # Seed or stack a linked worktree's index (`stack_lease.json` + `delta.sqlite`)
+devmap seed [--stacked [--no-gc-bases]] [--sync-delta]   # Seed or stack a linked worktree's index (`stack_lease.json` + `delta.sqlite`); `--stacked` then runs a bounded collection of `<common_git_dir>/devmap/bases/`
+devmap seed --gc-bases   # Collect base snapshots: superseded generations, a removed donor's entries, entries past 7 days or 1 GiB, abandoned `.stage-*` dirs
 devmap cache pack|unpack|status|push|pull  # Deterministic store/CSR archive & relay transport (`GITPULSE_RELAY_URL` / `GITPULSE_RELAY_TOKEN`)
 devmap build --full         # Cold rebuild: re-parse every source, ignore the extraction cache
 devmap build --verify-rows  # Incremental extraction, but re-derive every stored edge's validity
