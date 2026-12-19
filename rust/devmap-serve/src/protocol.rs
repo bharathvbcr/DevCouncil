@@ -3310,10 +3310,6 @@ pub(crate) fn dispatch_with_stacked(
             budget,
             limit,
         } => {
-            let repo_root: Option<std::path::PathBuf> = match stacked {
-                Some(s) => Some(s.worktree_root().to_path_buf()),
-                None => store.latest_repo_root()?.map(std::path::PathBuf::from),
-            };
             if targets.is_empty() {
                 let single = target.unwrap_or_default();
                 let resp = engine.impact(Request {
@@ -3326,11 +3322,14 @@ pub(crate) fn dispatch_with_stacked(
                 // `StackedStore::attach_incompleteness`, matching every other lane tool.
                 let report = devmap_query::access_report::build_access_report(
                     &resp,
-                    repo_root.as_deref(),
                     None,
                     &single,
                     limit,
-                );
+                    |path| {
+                        cancel.check()?;
+                        engine.latest_extraction_for_path(path)
+                    },
+                )?;
                 Ok(report.to_json())
             } else {
                 let mut reports = Vec::with_capacity(targets.len());
@@ -3344,11 +3343,14 @@ pub(crate) fn dispatch_with_stacked(
                     })?;
                     reports.push(devmap_query::access_report::build_access_report(
                         &resp,
-                        repo_root.as_deref(),
                         None,
                         sym,
                         limit,
-                    ));
+                        |path| {
+                            cancel.check()?;
+                            engine.latest_extraction_for_path(path)
+                        },
+                    )?);
                 }
                 let index_state = reports[0].index_state;
                 let recovery_action = reports
@@ -3382,17 +3384,16 @@ pub(crate) fn dispatch_with_stacked(
                 min_confidence: 0.0,
                 max_depth: depth,
             })?;
-            let repo_root: Option<std::path::PathBuf> = match stacked {
-                Some(s) => Some(s.worktree_root().to_path_buf()),
-                None => store.latest_repo_root()?.map(std::path::PathBuf::from),
-            };
             let report = devmap_query::access_report::build_writers_report(
                 &resp,
-                repo_root.as_deref(),
                 None,
                 &target,
                 limit,
-            );
+                |path| {
+                    cancel.check()?;
+                    engine.latest_extraction_for_path(path)
+                },
+            )?;
             Ok(report.to_json())
         }
         IpcCommand::Trace {

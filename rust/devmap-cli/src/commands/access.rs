@@ -94,7 +94,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
 
 pub(crate) fn compute_access(
     store: &ReadStore,
-    repo_root: &Path,
+    _repo_root: &Path,
     target: &str,
     depth: usize,
     budget: u32,
@@ -108,22 +108,14 @@ pub(crate) fn compute_access(
         max_depth: depth,
     };
     let resp = engine.impact(req)?;
-    let scan_root = match store {
-        ReadStore::Plain(_) => repo_root,
-        ReadStore::Stacked(stacked) => stacked.worktree_root(),
-    };
-    Ok(build_access_report(
-        &resp,
-        Some(scan_root),
-        None,
-        target,
-        limit,
-    ))
+    build_access_report(&resp, None, target, limit, |path| {
+        engine.latest_extraction_for_path(path)
+    })
 }
 
 pub(crate) fn compute_writers(
     store: &ReadStore,
-    repo_root: &Path,
+    _repo_root: &Path,
     target: &str,
     depth: usize,
     budget: u32,
@@ -137,17 +129,9 @@ pub(crate) fn compute_writers(
         max_depth: depth,
     };
     let resp = engine.impact(req)?;
-    let scan_root = match store {
-        ReadStore::Plain(_) => repo_root,
-        ReadStore::Stacked(stacked) => stacked.worktree_root(),
-    };
-    Ok(build_writers_report(
-        &resp,
-        Some(scan_root),
-        None,
-        target,
-        limit,
-    ))
+    build_writers_report(&resp, None, target, limit, |path| {
+        engine.latest_extraction_for_path(path)
+    })
 }
 
 fn emit_access_text(report: &AccessReport) {
@@ -159,10 +143,28 @@ fn emit_access_text(report: &AccessReport) {
         report.writer_count
     );
     for site in &report.writes {
-        outln!("  write  {}  {}", site.file_path, site.symbol);
+        outln!(
+            "  {:10}  {}  {}",
+            site.access_kind,
+            site.file_path,
+            site.symbol
+        );
     }
     for site in &report.reads {
-        outln!("  read   {}  {}", site.file_path, site.symbol);
+        outln!(
+            "  {:10}  {}  {}",
+            site.access_kind,
+            site.file_path,
+            site.symbol
+        );
+    }
+    for site in &report.unrecorded {
+        outln!(
+            "  {:10}  {}  {}",
+            site.access_kind,
+            site.file_path,
+            site.symbol
+        );
     }
     if report.truncated {
         outln!(
