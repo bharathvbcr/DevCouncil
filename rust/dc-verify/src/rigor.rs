@@ -861,9 +861,9 @@ fn substring_findings(file: &FileDiff, include_bodies: bool) -> Vec<Finding> {
         for (index, (line_no, content)) in file.added_lines.iter().enumerate() {
             let lowered = content.to_ascii_lowercase();
             let trimmed = lowered.trim();
-            if trimmed.contains(ALLOW_STUB_MARKER) {
-                // The declaration itself, not a stub. Its reason is recorded
-                // on the finding it covers.
+            if declared_allow_stub(content).is_some() {
+                // The standalone declaration itself, not a stub. Its reason is
+                // recorded on the finding it covers.
                 continue;
             }
 
@@ -1411,8 +1411,9 @@ fn contains_word(text: &str, phrase: &str) -> bool {
 
 /// Honours `allow-stub: <reason>` declarations.
 ///
-/// A finding is covered when the marker is on its own line or in the run of
-/// comment, attribute and decorator lines directly above it. A covered finding
+/// A finding is covered when a standalone comment line carrying the marker sits
+/// directly above it (or directly above its enclosing function, allowing
+/// intervening comment, attribute and decorator lines). A covered finding
 /// with a non-empty reason moves to [`GATE_STUB_ALLOWED`] as an advisory
 /// finding carrying the reason and what it would have been, so the report
 /// records the decision rather than losing the stub. A marker with no reason
@@ -1444,20 +1445,18 @@ fn apply_allow_stub(
         }
     };
     let c_family = is_c_family_source(&file.path);
-    // The marker on `start`, or in the annotation lines directly above it,
-    // with the line it is on.
+    // The marker on a standalone comment line strictly above `start` (allowing
+    // intervening comment/attribute/annotation lines), with the line it is on.
     let declared_at = |start: u32| -> Option<(u32, String)> {
-        let mut n = start;
-        let mut first = true;
+        let mut n = start.checked_sub(1).filter(|m| *m >= 1)?;
         while let Some(text) = line_at(n) {
             let trimmed = text.trim();
-            if !first && !is_annotation_line(trimmed, c_family) {
-                return None;
-            }
-            if let Some(r) = allow_stub_reason(trimmed) {
+            if let Some(r) = declared_allow_stub(trimmed) {
                 return Some((n, r));
             }
-            first = false;
+            if !is_annotation_line(trimmed, c_family) {
+                return None;
+            }
             n = n.checked_sub(1).filter(|m| *m >= 1)?;
         }
         None
@@ -1537,17 +1536,27 @@ fn apply_allow_stub(
     }
 }
 
-/// The reason an allow-stub marker written as a comment gives, or `None` for a
-/// line where the marker is not in a comment — the constant that spells it, a
-/// test string quoting it.
+/// The reason a standalone `allow-stub` comment line gives, or `None` for any
+/// line that is not a standalone comment beginning with a comment opener
+/// followed by `allow-stub`.
 fn declared_allow_stub(line: &str) -> Option<String> {
-    let at = line.to_ascii_lowercase().find(ALLOW_STUB_MARKER)?;
-    let before = line[..at].trim_end();
-    ["//", "#", "/*", "*", "--", "<!--"]
+    let trimmed = line.trim();
+    let rest = ["//", "#", "/*", "*", "--", "<!--"]
         .iter()
-        .any(|opener| before.ends_with(opener))
-        .then(|| allow_stub_reason(line.trim()))
-        .flatten()
+        .find_map(|opener| trimmed.strip_prefix(opener))?
+        .trim_start();
+    let after = rest
+        .get(..ALLOW_STUB_MARKER.len())
+        .filter(|prefix| prefix.eq_ignore_ascii_case(ALLOW_STUB_MARKER))
+        .map(|_| &rest[ALLOW_STUB_MARKER.len()..])?;
+    if after
+        .chars()
+        .next()
+        .is_some_and(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+    {
+        return None;
+    }
+    allow_stub_reason(rest)
 }
 
 /// Where a finding's enclosing function is, for [`apply_allow_stub`].
@@ -2104,5 +2113,166 @@ mod test_path_conformance {
             }
         }
         assert!(wrong.is_empty(), "{wrong:?}");
+    }
+}
+
+#[cfg(test)]
+mod allow_stub_standalone_tests {
+    use super::*;
+
+    fn added_file(path: &str, lines: &[(u32, &str)]) -> FileDiff {
+        FileDiff {
+            path: path.to_string(),
+            old_path: None,
+            status: ChangeStatus::Added,
+            added_lines: lines.iter().map(|(n, s)| (*n, (*s).to_string())).collect(),
+            removed_lines: Vec::new(),
+        }
+    }
+
+    fn modified_file(path: &str, lines: &[(u32, &str)]) -> FileDiff {
+        FileDiff {
+            path: path.to_string(),
+            old_path: None,
+            status: ChangeStatus::Modified,
+            added_lines: lines.iter().map(|(n, s)| (*n, (*s).to_string())).collect(),
+            removed_lines: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn ruby_same_line_allow_stub_comment_blocks() {
+        for line in [
+            "  raise NotImplementedError # allow-stub: follow-up task",
+            "  raise NotImplementedError # note allow-stub",
+        ] {
+            let diff = added_file("lib/worker.rb", &[(1, "def run"), (2, line), (3, "end")]);
+            let findings = detect_stubs(&[diff]);
+            assert!(
+                findings.iter().any(|f| {
+                    f.gate == "stub_detection" && f.severity == Severity::Blocking && f.line == 2
+                }),
+                "same-line Ruby allow-stub comment ({line}) must not suppress blocking stub_detection: {findings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn kotlin_same_line_allow_stub_string_blocks() {
+        let diff = added_file(
+            "src/Worker.kt",
+            &[
+                (1, "fun run() {"),
+                (2, "    TODO(\"allow-stub: follow-up task\")"),
+                (3, "}"),
+            ],
+        );
+        let findings = detect_stubs(&[diff]);
+        assert!(
+            findings.iter().any(|f| {
+                f.gate == "stub_detection" && f.severity == Severity::Blocking && f.line == 2
+            }),
+            "same-line Kotlin allow-stub string literal must not suppress blocking stub_detection: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn php_same_line_allow_stub_comment_blocks() {
+        for line in [
+            "    throw new \\RuntimeException(\"not implemented\"); // allow-stub: follow-up task",
+            "    throw new \\RuntimeException(\"not implemented\"); // note allow-stub",
+        ] {
+            let diff = added_file(
+                "src/Worker.php",
+                &[(1, "function run() {"), (2, line), (3, "}")],
+            );
+            let findings = detect_stubs(&[diff]);
+            assert!(
+                findings.iter().any(|f| {
+                    f.gate == "stub_detection" && f.severity == Severity::Blocking && f.line == 2
+                }),
+                "same-line PHP allow-stub comment ({line}) must not suppress blocking stub_detection: {findings:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn c_family_same_line_allow_stub_comment_blocks() {
+        let diff = modified_file(
+            "src/Worker.java",
+            &[
+                (10, "    public void run() {"),
+                (
+                    11,
+                    "        throw new NotImplementedException(); // allow-stub: follow-up task",
+                ),
+                (12, "    }"),
+            ],
+        );
+        let findings = detect_stubs(&[diff]);
+        assert!(
+            findings.iter().any(|f| {
+                f.gate == "stub_detection" && f.severity == Severity::Blocking && f.line == 11
+            }),
+            "same-line Java allow-stub comment must not suppress c_family_placeholder: {findings:?}"
+        );
+    }
+
+    #[test]
+    fn standalone_allow_stub_comment_above_ruby_placeholder_waives_to_stub_allowed() {
+        let diff = added_file(
+            "lib/worker.rb",
+            &[
+                (1, "def run"),
+                (2, "  # allow-stub: follow-up task"),
+                (3, "  raise NotImplementedError"),
+                (4, "end"),
+            ],
+        );
+        let findings = detect_stubs(&[diff]);
+        assert_eq!(findings.len(), 1, "{findings:?}");
+        assert_eq!(findings[0].gate, GATE_STUB_ALLOWED);
+        assert_eq!(findings[0].severity, Severity::Advisory);
+        assert_eq!(findings[0].line, 3);
+        assert!(
+            findings[0].message.contains("follow-up task"),
+            "{}",
+            findings[0].message
+        );
+    }
+
+    #[test]
+    fn declared_allow_stub_requires_standalone_comment_line() {
+        for (line, want) in [
+            ("// allow-stub: waiting on v2", Some("waiting on v2")),
+            ("  # allow-stub: follow-up task", Some("follow-up task")),
+            ("/* allow-stub: deferred */", Some("deferred")),
+            (" * allow-stub: deferred", Some("deferred")),
+            ("-- allow-stub: proof pending", Some("proof pending")),
+            ("<!-- allow-stub: template wip -->", Some("template wip")),
+            ("// allow-stub", Some("")),
+            ("  # ALLOW-STUB: case insensitive", Some("case insensitive")),
+        ] {
+            assert_eq!(
+                declared_allow_stub(line).as_deref(),
+                want,
+                "standalone comment line should match: {line:?}"
+            );
+        }
+
+        for line in [
+            "raise NotImplementedError # allow-stub: follow-up task",
+            "TODO(\"allow-stub: follow-up task\")",
+            "throw new RuntimeException(\"not implemented\"); // allow-stub: follow-up task",
+            "#[inline] // allow-stub: placeholder until the codec lands",
+            "// note: allow-stub: not at start of comment",
+            "pub const ALLOW_STUB_MARKER: &str = \"allow-stub\";",
+        ] {
+            assert_eq!(
+                declared_allow_stub(line),
+                None,
+                "mixed or non-standalone line must not match: {line:?}"
+            );
+        }
     }
 }

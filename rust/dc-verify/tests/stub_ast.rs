@@ -69,10 +69,11 @@ fn a_parsed_placeholder_is_proven_and_an_allowed_one_keeps_its_reason() {
 new file mode 100644
 --- /dev/null
 +++ b/src/x.rs
-@@ -0,0 +1,4 @@
+@@ -0,0 +1,5 @@
 +pub fn a() -> u8 { todo!() }
 +/// Docs.
-+#[inline] // allow-stub: placeholder until the codec lands
++// allow-stub: placeholder until the codec lands
++#[inline]
 +pub fn b() -> u8 { unimplemented!() }
 ";
     let files = parse_unified(diff).unwrap();
@@ -87,8 +88,8 @@ new file mode 100644
     );
     let b = findings
         .iter()
-        .find(|f| f.line == 4)
-        .expect("a finding on line 4");
+        .find(|f| f.line == 5)
+        .expect("a finding on line 5");
     assert_eq!(b.gate, GATE_STUB_ALLOWED);
     assert_eq!(b.severity, Severity::Advisory);
     assert!(
