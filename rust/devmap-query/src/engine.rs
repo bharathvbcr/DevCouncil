@@ -3715,7 +3715,10 @@ path, or `file::symbol` for both `from` and `to`"
                 .map(|caveat| caveat.message())
                 .unwrap_or("target is in a language with no call extractor");
             response.resolution = ResolutionAvailability::Unavailable {
-                reason: format!("{} has no measured affected tests: {detail}", targets.join(", ")),
+                reason: format!(
+                    "{} has no measured affected tests: {detail}",
+                    targets.join(", ")
+                ),
             };
         }
         // A test list derived from a walk that stopped early is a lower bound,
@@ -3805,7 +3808,7 @@ path, or `file::symbol` for both `from` and `to`"
             seed_set
                 .iter()
                 .map(|(_, file)| file.as_str())
-                .chain(unmatched_files.into_iter()),
+                .chain(unmatched_files),
             summary,
         )?;
         let starts_dropped = seed_set.len().saturating_sub(TRAVERSAL_MAX_NODES);

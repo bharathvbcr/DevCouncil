@@ -47,9 +47,7 @@ fn clones_with_skipped_lsh_buckets_populates_walk_incomplete_and_honesty() {
     let store = save_store(vec![extract_file("bulk.py", &body)]);
     let engine = StoreQueryEngine::new(&store);
 
-    let report = engine
-        .clones(4_000, None, 1, None)
-        .expect("clones");
+    let report = engine.clones(4_000, None, 1, None).expect("clones");
     assert!(
         report.lsh_incomplete,
         "fixture assumption: 270 near-clones should overflow an LSH bucket"
@@ -101,9 +99,7 @@ fn clones_with_pattern_recovered_corpus_populates_walk_incomplete_and_honesty() 
     let store = save_store(vec![clean, fallback]);
     let engine = StoreQueryEngine::new(&store);
 
-    let report = engine
-        .clones(4_000, None, 1, None)
-        .expect("clones");
+    let report = engine.clones(4_000, None, 1, None).expect("clones");
     assert!(
         report
             .groups
@@ -147,14 +143,20 @@ def step_d():
 
     let response = engine
         .trace_between(Request {
-            query: ("chain.py::step_a".to_string(), "chain.py::step_d".to_string()),
+            query: (
+                "chain.py::step_a".to_string(),
+                "chain.py::step_d".to_string(),
+            ),
             token_budget: 2_000,
             min_confidence: 0.0,
             max_depth: 1,
         })
         .expect("trace_between");
     assert!(
-        matches!(response.resolution, ResolutionAvailability::Unavailable { .. }),
+        matches!(
+            response.resolution,
+            ResolutionAvailability::Unavailable { .. }
+        ),
         "depth-1 trace over a 3-hop chain must be Unavailable (exhausted), got {:?}",
         response.resolution
     );
@@ -181,13 +183,23 @@ def step_d():
     // Control: sufficient depth finds the path with an empty honesty summary.
     let found = engine
         .trace_between(Request {
-            query: ("chain.py::step_a".to_string(), "chain.py::step_d".to_string()),
+            query: (
+                "chain.py::step_a".to_string(),
+                "chain.py::step_d".to_string(),
+            ),
             token_budget: 2_000,
             min_confidence: 0.0,
             max_depth: 5,
         })
         .expect("trace_between found");
-    assert!(matches!(found.resolution, ResolutionAvailability::Available));
-    assert!(found.honesty.is_empty(), "clean found path should have empty honesty: {:?}", found.honesty);
+    assert!(matches!(
+        found.resolution,
+        ResolutionAvailability::Available
+    ));
+    assert!(
+        found.honesty.is_empty(),
+        "clean found path should have empty honesty: {:?}",
+        found.honesty
+    );
     assert!(found.walk_incomplete.is_none());
 }

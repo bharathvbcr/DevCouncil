@@ -359,7 +359,10 @@ fn affected_tests_on_call_blind_cobol_and_vb_discloses_call_blindness() {
         .affected_tests(&["lib.py::helper".to_string()], 2_000, 0.0, 3)
         .expect("affected_tests python");
     assert!(
-        matches!(py_report.tests.resolution, ResolutionAvailability::Available),
+        matches!(
+            py_report.tests.resolution,
+            ResolutionAvailability::Available
+        ),
         "Python control must stay Available, got {:?}",
         py_report.tests.resolution
     );
@@ -457,7 +460,10 @@ fn blast_radius_on_call_blind_cobol_and_vb_discloses_call_blindness() {
         .expect("impact_layered_many python");
     let py_radius = &py_layered.blast_radius;
     assert!(
-        matches!(py_radius.layers.resolution, ResolutionAvailability::Available),
+        matches!(
+            py_radius.layers.resolution,
+            ResolutionAvailability::Available
+        ),
         "Python control must stay Available, got {:?}",
         py_radius.layers.resolution
     );

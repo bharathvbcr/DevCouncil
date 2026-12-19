@@ -562,7 +562,9 @@ pub fn attribution_coverage_caveat(
         ));
     };
     match analysis.resolution_rate.as_ref() {
-        Some(coverage) if coverage.unresolved_sites == total && coverage.explained_sites <= total => {
+        Some(coverage)
+            if coverage.unresolved_sites == total && coverage.explained_sites <= total =>
+        {
             let remaining = total - coverage.explained_sites;
             (remaining > 0).then(|| {
                 HonestyCaveat::coverage_gap(
@@ -710,13 +712,12 @@ mod tests {
         assert!(!clean_map.contains_key("walk_incomplete"));
         assert!(!clean_map.contains_key("honesty"));
 
-        let capped = HonestyEnvelope::unverified("in-memory graph").with_caveat(
-            HonestyCaveat::WalkCap {
+        let capped =
+            HonestyEnvelope::unverified("in-memory graph").with_caveat(HonestyCaveat::WalkCap {
                 category: HonestyCategory::NodeLimit,
                 count: Some(50),
                 message: "capped at 50 rows".to_string(),
-            },
-        );
+            });
         let mut capped_map = serde_json::Map::new();
         capped.apply_to_json(&mut capped_map);
         assert!(capped_map.contains_key("source_freshness"));
@@ -730,13 +731,16 @@ mod tests {
             .and_then(|v| v.as_array())
             .expect("honesty.caveats array");
         assert_eq!(caveats.len(), 1);
-        assert_eq!(caveats[0].get("kind").and_then(|v| v.as_str()), Some("walk_cap"));
+        assert_eq!(
+            caveats[0].get("kind").and_then(|v| v.as_str()),
+            Some("walk_cap")
+        );
     }
 
     #[test]
     fn honesty_envelope_applies_to_response_and_preserves_existing_caveats() {
-        let mut response: crate::model::Response<String> = serde_json::from_value(
-            serde_json::json!({
+        let mut response: crate::model::Response<String> =
+            serde_json::from_value(serde_json::json!({
                 "index_state": "ready",
                 "items": [],
                 "shown": 0,
@@ -746,9 +750,8 @@ mod tests {
                 "tokens_used": 0,
                 "resolution": "Available",
                 "source_freshness": crate::model::SourceFreshness::default()
-            }),
-        )
-        .expect("construct test response");
+            }))
+            .expect("construct test response");
         let envelope = HonestyEnvelope::unverified("test")
             .with_traversal_stop(
                 &TraversalStop {
@@ -766,7 +769,10 @@ mod tests {
         envelope.apply_to_response(&mut response);
         assert_eq!(response.honesty.caveats.len(), 2);
         assert_eq!(response.honesty.severity(), Some(HonestySeverity::Warning));
-        let legacy = response.walk_incomplete.as_deref().expect("walk_incomplete");
+        let legacy = response
+            .walk_incomplete
+            .as_deref()
+            .expect("walk_incomplete");
         assert!(legacy.contains("stopped at depth 2"), "{legacy}");
         assert!(legacy.contains("3 file(s) failed to parse"), "{legacy}");
     }
