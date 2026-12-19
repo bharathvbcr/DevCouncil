@@ -13,11 +13,16 @@
 //! CPU, which is the script's default device; both sides on the GPU would
 //! be timing each other's contention.
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use std::io::{BufRead, BufReader, Write};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use std::path::Path;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use std::process::{Child, ChildStdin, Command, Stdio};
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use std::time::Instant;
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use crate::tokenize::document_ids;
 
 /// Fewer than this and the minimum is one sample with a warm-up mixed in.
@@ -42,6 +47,7 @@ pub fn schedule(repeats: usize) -> Vec<[Side; 2]> {
         .collect()
 }
 
+#[cfg(any(test, all(target_os = "macos", target_arch = "aarch64")))]
 pub fn min_of(samples: &[f64]) -> Option<f64> {
     samples
         .iter()
@@ -50,6 +56,7 @@ pub fn min_of(samples: &[f64]) -> Option<f64> {
         .reduce(f64::min)
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub struct Report {
     pub repeats: usize,
     pub documents: usize,
@@ -184,6 +191,7 @@ fn time_torch(
     }
 }
 
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub fn format_report(model_id: &str, report: &Report) -> String {
     format!(
         "bench: {model_id}, {} documents, N={}, torch on CPU, tessl on Metal\n\

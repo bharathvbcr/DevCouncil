@@ -7,7 +7,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use dc_sparse_encode::{
-    DEFAULT_MAX_FILES, DEFAULT_MODEL, MIN_REPEATS, frozen_record_message, self_test, walk,
+    DEFAULT_MAX_FILES, DEFAULT_MODEL, MIN_REPEATS, frozen_record_message, self_test,
 };
 
 fn main() -> ExitCode {
@@ -83,7 +83,7 @@ fn bench(args: &Args) -> Result<u8, String> {
     #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
     {
         let _ = args;
-        return Err("the benchmark runs the tessl forward, which is Apple silicon only".into());
+        Err("the benchmark runs the tessl forward, which is Apple silicon only".into())
     }
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
@@ -92,7 +92,7 @@ fn bench(args: &Args) -> Result<u8, String> {
                 "--repeats must be at least {MIN_REPEATS}; a shorter run is not a min-of-N comparison"
             ));
         }
-        let files = walk(&args.root, args.max_files)?;
+        let files = dc_sparse_encode::walk(&args.root, args.max_files)?;
         if files.is_empty() {
             return Err(format!("no encodable files under {}", args.root.display()));
         }

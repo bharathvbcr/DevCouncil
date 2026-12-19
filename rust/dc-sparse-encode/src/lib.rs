@@ -85,7 +85,6 @@ pub fn encode_repository(
         tokens: &loaded.tokens,
         weights: &loaded.weights,
         vocab: &loaded.vocab,
-        max_positions: loaded.max_positions,
     };
     let header = jsonl::header(&prepared)?;
     let mut docs = Vec::new();
@@ -113,6 +112,7 @@ pub fn encode_repository(
             let forward = loaded.forward(&ids, false)?;
             docs.extend(jsonl::lines_from_pooled(
                 &prepared,
+                loaded.max_positions,
                 &root,
                 &paths,
                 &texts,

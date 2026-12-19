@@ -7,10 +7,9 @@
 use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
-use crate::post::{special_drop, terms_of};
-use crate::tokenize::{document_ids, query_ids};
+use crate::tokenize::query_ids;
 use crate::vocab;
 
 pub struct Prepared<'a> {
@@ -18,7 +17,6 @@ pub struct Prepared<'a> {
     pub tokens: &'a [String],
     pub weights: &'a [f64],
     pub vocab: &'a HashMap<String, u32>,
-    pub max_positions: usize,
 }
 
 pub struct DocLine {
@@ -61,13 +59,20 @@ pub fn header(prepared: &Prepared<'_>) -> Result<serde_json::Value, String> {
 /// One batch of pooled rows, each `vocab` wide, in the same order as `paths`
 /// and `texts`. A row that rounds to no terms is omitted, as the script
 /// omitted it: an empty document line is not a document.
+///
+/// Only the Apple-silicon encoder has pooled rows to hand it.
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 pub fn lines_from_pooled(
     prepared: &Prepared<'_>,
+    max_positions: usize,
     root: &Path,
-    paths: &[PathBuf],
+    paths: &[std::path::PathBuf],
     texts: &[String],
     pooled: &[f32],
 ) -> Result<Vec<DocLine>, String> {
+    use crate::post::{special_drop, terms_of};
+    use crate::tokenize::document_ids;
+
     let width = prepared.tokens.len();
     if pooled.len() != paths.len() * width {
         return Err(format!(
@@ -87,7 +92,7 @@ pub fn lines_from_pooled(
         if terms.is_empty() {
             continue;
         }
-        let ids = document_ids(&texts[i], prepared.vocab, prepared.max_positions)?;
+        let ids = document_ids(&texts[i], prepared.vocab, max_positions)?;
         let rel = path.trim_prefix(root);
         lines.push(DocLine {
             path: rel.to_string_lossy().replace('\\', "/"),
@@ -147,7 +152,7 @@ pub fn write_lines(out: &Path, header: &serde_json::Value, docs: &[DocLine]) -> 
 /// The wordpiece conformance fixture stays as it was recorded. Regenerating
 /// it from this crate's tokeniser would compare the implementation to itself.
 pub fn frozen_record_message() -> String {
-    format!(
+    String::from(
         "\
 The wordpiece conformance fixture is frozen.
 
@@ -165,6 +170,6 @@ that fixture. Regenerate it, from the local cache and without downloading, with:
     uv venv /tmp/oracle && uv pip install --python /tmp/oracle torch transformers numpy
     /tmp/oracle/bin/python -I rust/dc-sparse-encode/tests/fixtures/record.py
 
-scripts/encode-sparse.py is gone. --record does not rewrite either fixture."
+scripts/encode-sparse.py is gone. --record does not rewrite either fixture.",
     )
 }
