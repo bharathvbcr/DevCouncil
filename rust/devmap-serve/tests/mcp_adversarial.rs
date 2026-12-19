@@ -351,6 +351,7 @@ async fn every_published_default_is_the_default_that_is_applied() {
     // `repo_path`, so each default is compared over real repositories.
     let workspace = workspace_fixture::Fixture::new("defaults")
         .expect("git is required for the workspace tools' fixture");
+    let workspace_store = Arc::new(StoreSlot::resolving(None, workspace.app.clone(), None));
     let app = workspace.app.display().to_string();
     let mut checked = 0usize;
 
@@ -437,8 +438,20 @@ async fn every_published_default_is_the_default_that_is_applied() {
                 .expect("object")
                 .insert(field.clone(), declared.clone());
 
-            let mut omitted = call(&store, &tool, base.clone()).await;
-            let mut explicit = call(&store, &tool, explicit).await;
+            let target = if matches!(
+                tool.as_str(),
+                "devmap_workspace_search"
+                    | "devmap_workspace_links"
+                    | "devmap_federate_impact"
+                    | "devmap_workspace_clones"
+                    | "devmap_workspace_dead"
+            ) {
+                &workspace_store
+            } else {
+                &store
+            };
+            let mut omitted = call(target, &tool, base.clone()).await;
+            let mut explicit = call(target, &tool, explicit).await;
             // `devmap_status` declares a default (`summary`), so this gate
             // runs `status`, which remembers a source-freshness verdict; every
             // later answer then reports that verdict's age. The age is when
