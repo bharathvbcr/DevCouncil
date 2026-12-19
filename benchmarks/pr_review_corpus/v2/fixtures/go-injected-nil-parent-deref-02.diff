@@ -1,0 +1,15 @@
+diff --git a/command.go b/command.go
+index c05fed4..75d8963 100644
+--- a/command.go
++++ b/command.go
+@@ -410,6 +410,10 @@ func (c *Command) InOrStdin() io.Reader {
+ }
+ 
+ func (c *Command) getOut(def io.Writer) io.Writer {
++	// Injected defect: dereferences c.parent without checking c.parent != nil
++	if c.parent.outWriter != nil {
++		return c.parent.outWriter
++	}
+ 	if c.outWriter != nil {
+ 		return c.outWriter
+ 	}

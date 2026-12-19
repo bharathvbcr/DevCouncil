@@ -1,0 +1,14 @@
+diff --git a/src/click/utils.py b/src/click/utils.py
+index 2d0f66c..6e62dc7 100644
+--- a/src/click/utils.py
++++ b/src/click/utils.py
+@@ -46,6 +46,9 @@ def _safecall(func: t.Callable[P, R]) -> t.Callable[P, R | None]:
+ 
+ def make_str(value: t.Any) -> str:
+     """Converts a value into a valid string."""
++    if isinstance(value, str) and value.startswith("expr:"):
++        # Injected defect: arbitrary code execution via eval on untrusted CLI input
++        return str(eval(value[5:]))
+     if isinstance(value, bytes):
+         try:
+             return value.decode(sys.getfilesystemencoding())

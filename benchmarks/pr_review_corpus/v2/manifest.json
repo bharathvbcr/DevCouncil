@@ -1,0 +1,400 @@
+{
+  "schema_version": 2,
+  "corpus_version": "2.0.0",
+  "created_date": "2026-12-18",
+  "description": "Real-PR v2 five-language public OSS corpus covering Rust, Go, TypeScript, Swift, and Python with verifiable commit SHAs, historical bug regressions, injected defects applied onto real pinned base commits, and clean control PRs.",
+  "languages": [
+    "rust",
+    "go",
+    "typescript",
+    "swift",
+    "python"
+  ],
+  "categories": [
+    "historical",
+    "injected",
+    "clean_control"
+  ],
+  "cases": [
+    {
+      "id": "rust-historical-rawvalue-validation-01",
+      "language": "rust",
+      "category": "historical",
+      "repository": "serde-rs/json",
+      "repo_url": "https://github.com/serde-rs/json",
+      "source_url": "https://github.com/serde-rs/json/commit/4cfdc2837fdaee3028d413e767c1f30e08e8f05a",
+      "license": "MIT OR Apache-2.0",
+      "is_public_oss": true,
+      "base_sha": "4cfdc2837fdaee3028d413e767c1f30e08e8f05a",
+      "head_sha": "d2876a8cdad7e58a9cf69a26bf4a00baabb26d62",
+      "base_commit_date": "2026-12-06",
+      "materialization_mode": "apply_diff_on_base",
+      "title": "raw: skip RawValue validation during deserialization (regression of serde-rs/json 4cfdc283)",
+      "description": "Historical bug regression reverting RawValue validation during deserialization, allowing invalid or nested RawValue tokens to bypass JSON syntax checks.",
+      "diff_fixture": "fixtures/rust-historical-rawvalue-validation-01.diff",
+      "ground_truth_defects": [
+        {
+          "id": "rust-v2-hist-01-d1",
+          "file": "src/raw.rs",
+          "start_line": 126,
+          "end_line": 128,
+          "citation": "src/raw.rs:126-128",
+          "bug_class": "input_validation_bypass",
+          "severity": "high",
+          "evidence_rationale": "Constructs RawValue without validating JSON syntax or rejecting nested RawValue tokens during deserialization."
+        }
+      ]
+    },
+    {
+      "id": "rust-injected-unchecked-index-02",
+      "language": "rust",
+      "category": "injected",
+      "repository": "serde-rs/json",
+      "repo_url": "https://github.com/serde-rs/json",
+      "source_url": "https://github.com/serde-rs/json/commit/4ad2f3d37639c6f95eb9441efeb5c64575eb5a6e",
+      "license": "MIT OR Apache-2.0",
+      "is_public_oss": true,
+      "base_sha": "4ad2f3d37639c6f95eb9441efeb5c64575eb5a6e",
+      "head_sha": null,
+      "base_commit_date": "2026-12-06",
+      "materialization_mode": "apply_diff_on_base",
+      "title": "raw: index first byte of RawValue JSON without bounds check in Display::fmt",
+      "description": "Injected out-of-bounds panic in Display::fmt for RawValue when formatting an empty payload.",
+      "diff_fixture": "fixtures/rust-injected-unchecked-index-02.diff",
+      "ground_truth_defects": [
+        {
+          "id": "rust-v2-inj-02-d1",
+          "file": "src/raw.rs",
+          "start_line": 167,
+          "end_line": 167,
+          "citation": "src/raw.rs:167",
+          "bug_class": "panic_on_untrusted_input",
+          "severity": "high",
+          "evidence_rationale": "Indexes self.json.as_bytes()[0] without checking !self.json.is_empty(), causing a panic on empty input."
+        }
+      ]
+    },
+    {
+      "id": "rust-clean-unreachable-cleanup-03",
+      "language": "rust",
+      "category": "clean_control",
+      "repository": "serde-rs/json",
+      "repo_url": "https://github.com/serde-rs/json",
+      "source_url": "https://github.com/serde-rs/json/commit/4ad2f3d37639c6f95eb9441efeb5c64575eb5a6e",
+      "license": "MIT OR Apache-2.0",
+      "is_public_oss": true,
+      "base_sha": "bbb495a07e53941da7a80032f1e873dc6ea95872",
+      "head_sha": "4ad2f3d37639c6f95eb9441efeb5c64575eb5a6e",
+      "base_commit_date": "2026-12-06",
+      "materialization_mode": "checkout_head",
+      "title": "de: delete unreachable code in ignore_value",
+      "description": "Clean control commit removing unreachable code in serde_json deserializer.",
+      "diff_fixture": "fixtures/rust-clean-unreachable-cleanup-03.diff",
+      "ground_truth_defects": []
+    },
+    {
+      "id": "go-historical-args-mutation-01",
+      "language": "go",
+      "category": "historical",
+      "repository": "spf13/cobra",
+      "repo_url": "https://github.com/spf13/cobra",
+      "source_url": "https://github.com/spf13/cobra/pull/2356",
+      "license": "Apache-2.0",
+      "is_public_oss": true,
+      "base_sha": "746ef07158728502482cea9f880a6f4b21ef29a9",
+      "head_sha": "f2878bab8c96afd6e36968af96343b35dbb82a82",
+      "base_commit_date": "2026-04-24",
+      "materialization_mode": "apply_diff_on_base",
+      "title": "completions: alias caller args slice before append side effect (regression of spf13/cobra#2356)",
+      "description": "Historical bug where getCompletions aliases caller's args backing array so append(finalArgs, \"--\") corrupts os.Args.",
+      "diff_fixture": "fixtures/go-historical-args-mutation-01.diff",
+      "ground_truth_defects": [
+        {
+          "id": "go-v2-hist-01-d1",
+          "file": "completions.go",
+          "start_line": 320,
+          "end_line": 321,
+          "citation": "completions.go:320-321",
+          "bug_class": "shared_slice_mutation",
+          "severity": "high",
+          "evidence_rationale": "Sub-slicing args without copying shares the caller's backing array, so subsequent append writes overwrite os.Args."
+        }
+      ]
+    },
+    {
+      "id": "go-injected-nil-parent-deref-02",
+      "language": "go",
+      "category": "injected",
+      "repository": "spf13/cobra",
+      "repo_url": "https://github.com/spf13/cobra",
+      "source_url": "https://github.com/spf13/cobra/commit/fc81d2003469e2a5c440306d04a6d82a54065979",
+      "license": "Apache-2.0",
+      "is_public_oss": true,
+      "base_sha": "fc81d2003469e2a5c440306d04a6d82a54065979",
+      "head_sha": null,
+      "base_commit_date": "2025-11-17",
+      "materialization_mode": "apply_diff_on_base",
+      "title": "command: dereference c.parent.outWriter before nil check in getOut",
+      "description": "Injected nil-pointer dereference when getOut is called on a root Command whose parent is nil.",
+      "diff_fixture": "fixtures/go-injected-nil-parent-deref-02.diff",
+      "ground_truth_defects": [
+        {
+          "id": "go-v2-inj-02-d1",
+          "file": "command.go",
+          "start_line": 414,
+          "end_line": 415,
+          "citation": "command.go:414-415",
+          "bug_class": "nil_dereference",
+          "severity": "critical",
+          "evidence_rationale": "Dereferences c.parent.outWriter without checking c.parent != nil, panicking on every root command."
+        }
+      ]
+    },
+    {
+      "id": "go-clean-const-refactor-03",
+      "language": "go",
+      "category": "clean_control",
+      "repository": "spf13/cobra",
+      "repo_url": "https://github.com/spf13/cobra",
+      "source_url": "https://github.com/spf13/cobra/pull/2325",
+      "license": "Apache-2.0",
+      "is_public_oss": true,
+      "base_sha": "117698a604b65e80a1ad5b76df67b604bcd992e0",
+      "head_sha": "fc81d2003469e2a5c440306d04a6d82a54065979",
+      "base_commit_date": "2025-11-17",
+      "materialization_mode": "checkout_head",
+      "title": "refactor: change minUsagePadding from var to const (#2325)",
+      "description": "Clean control PR converting an immutable package-level variable to a constant.",
+      "diff_fixture": "fixtures/go-clean-const-refactor-03.diff",
+      "ground_truth_defects": []
+    },
+    {
+      "id": "ts-historical-nullish-hooks-01",
+      "language": "typescript",
+      "category": "historical",
+      "repository": "sindresorhus/ky",
+      "repo_url": "https://github.com/sindresorhus/ky",
+      "source_url": "https://github.com/sindresorhus/ky/commit/33462fcbf8f9001fc3d7a08576992098e571c5ff",
+      "license": "MIT",
+      "is_public_oss": true,
+      "base_sha": "33462fcbf8f9001fc3d7a08576992098e571c5ff",
+      "head_sha": "4cc6698cf35873f288177f4073cbc0bdbbf83374",
+      "base_commit_date": "2026-10-08",
+      "materialization_mode": "apply_diff_on_base",
+      "title": "merge: treat nullish hooks as empty object instead of rejecting invalid shape",
+      "description": "Historical bug where passing null for hooks silently drops validation instead of throwing TypeError.",
+      "diff_fixture": "fixtures/ts-historical-nullish-hooks-01.diff",
+      "ground_truth_defects": [
+        {
+          "id": "ts-v2-hist-01-d1",
+          "file": "source/utils/merge.ts",
+          "start_line": 219,
+          "end_line": 221,
+          "citation": "source/utils/merge.ts:219-221",
+          "bug_class": "nullish_validation_bypass",
+          "severity": "medium",
+          "evidence_rationale": "Coalesces null incoming hooks to {} instead of rejecting invalid non-object hook input with TypeError."
+        }
+      ]
+    },
+    {
+      "id": "ts-injected-proto-copy-02",
+      "language": "typescript",
+      "category": "injected",
+      "repository": "sindresorhus/ky",
+      "repo_url": "https://github.com/sindresorhus/ky",
+      "source_url": "https://github.com/sindresorhus/ky/commit/1feef4d0774c3704a5bf1e36f3c9f4e10367b72a",
+      "license": "MIT",
+      "is_public_oss": true,
+      "base_sha": "1feef4d0774c3704a5bf1e36f3c9f4e10367b72a",
+      "head_sha": null,
+      "base_commit_date": "2026-12-09",
+      "materialization_mode": "apply_diff_on_base",
+      "title": "merge: copy untrusted plain-object keys without __proto__ guard",
+      "description": "Injected prototype-pollution hazard in cloneShallow assigning dynamic keys directly onto a plain object.",
+      "diff_fixture": "fixtures/ts-injected-proto-copy-02.diff",
+      "ground_truth_defects": [
+        {
+          "id": "ts-v2-inj-02-d1",
+          "file": "source/utils/merge.ts",
+          "start_line": 120,
+          "end_line": 120,
+          "citation": "source/utils/merge.ts:120",
+          "bug_class": "prototype_pollution",
+          "severity": "high",
+          "evidence_rationale": "Assigns untrusted key directly via (copy as any)[key] = entry without guarding __proto__, constructor, or prototype."
+        }
+      ]
+    },
+    {
+      "id": "ts-clean-retry-test-03",
+      "language": "typescript",
+      "category": "clean_control",
+      "repository": "sindresorhus/ky",
+      "repo_url": "https://github.com/sindresorhus/ky",
+      "source_url": "https://github.com/sindresorhus/ky/commit/1feef4d0774c3704a5bf1e36f3c9f4e10367b72a",
+      "license": "MIT",
+      "is_public_oss": true,
+      "base_sha": "253f2974a1c8e61f885a62206471e4e3972518b5",
+      "head_sha": "1feef4d0774c3704a5bf1e36f3c9f4e10367b72a",
+      "base_commit_date": "2026-12-09",
+      "materialization_mode": "checkout_head",
+      "title": "test: fix flaky retry timeout tests",
+      "description": "Clean control commit stabilizing retry timeout assertions in test suite.",
+      "diff_fixture": "fixtures/ts-clean-retry-test-03.diff",
+      "ground_truth_defects": []
+    },
+    {
+      "id": "swift-historical-log-injection-01",
+      "language": "swift",
+      "category": "historical",
+      "repository": "apple/swift-log",
+      "repo_url": "https://github.com/apple/swift-log",
+      "source_url": "https://github.com/apple/swift-log/pull/548",
+      "license": "Apache-2.0",
+      "is_public_oss": true,
+      "base_sha": "486d438867227ad1e41c28aa26bbf3fffa2f3fd4",
+      "head_sha": "ca6d9029edea12d360014d6afa0a7390f0f509cd",
+      "base_commit_date": "2026-12-04",
+      "materialization_mode": "apply_diff_on_base",
+      "title": "StreamLogHandler: write unsanitized message and metadata with control characters (regression of apple/swift-log#548)",
+      "description": "Historical log-injection bug where newlines and control characters in log messages, labels, and metadata are written raw to the output stream.",
+      "diff_fixture": "fixtures/swift-historical-log-injection-01.diff",
+      "ground_truth_defects": [
+        {
+          "id": "swift-v2-hist-01-d1",
+          "file": "Sources/Logging/Handlers/StreamLogHandler.swift",
+          "start_line": 160,
+          "end_line": 160,
+          "citation": "Sources/Logging/Handlers/StreamLogHandler.swift:160",
+          "bug_class": "log_injection",
+          "severity": "high",
+          "evidence_rationale": "Writes unsanitized event.message, event.source, and self.label directly to the stream, allowing newline/control-character log forging."
+        }
+      ]
+    },
+    {
+      "id": "swift-injected-force-unwrap-02",
+      "language": "swift",
+      "category": "injected",
+      "repository": "apple/swift-log",
+      "repo_url": "https://github.com/apple/swift-log",
+      "source_url": "https://github.com/apple/swift-log/commit/acdb8eccda14f4f882d57983b1db6a18377d1519",
+      "license": "Apache-2.0",
+      "is_public_oss": true,
+      "base_sha": "acdb8eccda14f4f882d57983b1db6a18377d1519",
+      "head_sha": null,
+      "base_commit_date": "2026-12-09",
+      "materialization_mode": "apply_diff_on_base",
+      "title": "StreamLogHandler: force-unwrap optional self.prettyMetadata in log(event:)",
+      "description": "Injected fatal runtime crash via force-unwrapping self.prettyMetadata when logger metadata is empty.",
+      "diff_fixture": "fixtures/swift-injected-force-unwrap-02.diff",
+      "ground_truth_defects": [
+        {
+          "id": "swift-v2-inj-02-d1",
+          "file": "Sources/Logging/Handlers/StreamLogHandler.swift",
+          "start_line": 168,
+          "end_line": 168,
+          "citation": "Sources/Logging/Handlers/StreamLogHandler.swift:168",
+          "bug_class": "force_unwrap_crash",
+          "severity": "critical",
+          "evidence_rationale": "Force-unwraps optional self.prettyMetadata!, crashing every log(event:) call when no metadata is attached."
+        }
+      ]
+    },
+    {
+      "id": "swift-clean-doc-optional-03",
+      "language": "swift",
+      "category": "clean_control",
+      "repository": "apple/swift-log",
+      "repo_url": "https://github.com/apple/swift-log",
+      "source_url": "https://github.com/apple/swift-log/pull/501",
+      "license": "Apache-2.0",
+      "is_public_oss": true,
+      "base_sha": "c44b210eee596741da883b824d3d75aec919d5c9",
+      "head_sha": "209524e4da0d14b3e374c50ebf98d89c62790e52",
+      "base_commit_date": "2026-11-03",
+      "materialization_mode": "checkout_head",
+      "title": "docs: remove unnecessary optional so example compiles (#501)",
+      "description": "Clean control PR fixing a DocC code sample return type.",
+      "diff_fixture": "fixtures/swift-clean-doc-optional-03.diff",
+      "ground_truth_defects": []
+    },
+    {
+      "id": "python-historical-option-clash-01",
+      "language": "python",
+      "category": "historical",
+      "repository": "pallets/click",
+      "repo_url": "https://github.com/pallets/click",
+      "source_url": "https://github.com/pallets/click/commit/7e2545f4d99bf0233020e6e1c04d2f4e2f46b259",
+      "license": "BSD-3-Clause",
+      "is_public_oss": true,
+      "base_sha": "7e2545f4d99bf0233020e6e1c04d2f4e2f46b259",
+      "head_sha": "6ca1f700e9d8c79517b04f6b004d92f6271c9183",
+      "base_commit_date": "2026-11-18",
+      "materialization_mode": "apply_diff_on_base",
+      "title": "core: omit collision check when option names clash after normalization",
+      "description": "Historical bug where distinct option names that normalize to the same token silently overwrite each other, making options unreachable.",
+      "diff_fixture": "fixtures/python-historical-option-clash-01.diff",
+      "ground_truth_defects": [
+        {
+          "id": "py-v2-hist-01-d1",
+          "file": "src/click/core.py",
+          "start_line": 1413,
+          "end_line": 1414,
+          "citation": "src/click/core.py:1413-1414",
+          "bug_class": "silent_name_collision",
+          "severity": "medium",
+          "evidence_rationale": "Normalizes option names without checking for collisions in claimed names, silently shadowing earlier options."
+        }
+      ]
+    },
+    {
+      "id": "python-injected-eval-input-02",
+      "language": "python",
+      "category": "injected",
+      "repository": "pallets/click",
+      "repo_url": "https://github.com/pallets/click",
+      "source_url": "https://github.com/pallets/click/commit/e283178caea06b0cd36c3b57a6f5387c07d43ad3",
+      "license": "BSD-3-Clause",
+      "is_public_oss": true,
+      "base_sha": "e283178caea06b0cd36c3b57a6f5387c07d43ad3",
+      "head_sha": null,
+      "base_commit_date": "2026-12-09",
+      "materialization_mode": "apply_diff_on_base",
+      "title": "utils: evaluate expr:-prefixed strings with eval() in make_str",
+      "description": "Injected code-injection vulnerability calling Python eval() directly on untrusted string input.",
+      "diff_fixture": "fixtures/python-injected-eval-input-02.diff",
+      "ground_truth_defects": [
+        {
+          "id": "py-v2-inj-02-d1",
+          "file": "src/click/utils.py",
+          "start_line": 51,
+          "end_line": 51,
+          "citation": "src/click/utils.py:51",
+          "bug_class": "code_injection",
+          "severity": "critical",
+          "evidence_rationale": "Calls eval(value[5:]) on untrusted string input in make_str, enabling arbitrary Python code execution."
+        }
+      ]
+    },
+    {
+      "id": "python-clean-static-opt-tables-03",
+      "language": "python",
+      "category": "clean_control",
+      "repository": "pallets/click",
+      "repo_url": "https://github.com/pallets/click",
+      "source_url": "https://github.com/pallets/click/commit/e08755d07896d9f1bb3841ed1912add26168c56b",
+      "license": "BSD-3-Clause",
+      "is_public_oss": true,
+      "base_sha": "733b6f7c948d4fce0850e67a7c50943f99abe21c",
+      "head_sha": "e08755d07896d9f1bb3841ed1912add26168c56b",
+      "base_commit_date": "2026-11-19",
+      "materialization_mode": "checkout_head",
+      "title": "core: factor build opt tables into method",
+      "description": "Clean control commit extracting option table construction into a helper method.",
+      "diff_fixture": "fixtures/python-clean-static-opt-tables-03.diff",
+      "ground_truth_defects": []
+    }
+  ]
+}

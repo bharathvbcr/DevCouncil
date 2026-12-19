@@ -1,0 +1,14 @@
+diff --git a/Sources/Logging/Handlers/StreamLogHandler.swift b/Sources/Logging/Handlers/StreamLogHandler.swift
+index efd8c83..7ef979c 100644
+--- a/Sources/Logging/Handlers/StreamLogHandler.swift
++++ b/Sources/Logging/Handlers/StreamLogHandler.swift
+@@ -164,7 +164,8 @@ public struct StreamLogHandler: LogHandler {
+         if let effectiveMetadata = effectiveMetadata {
+             prettyMetadata = self.prettify(effectiveMetadata)
+         } else {
+-            prettyMetadata = self.prettyMetadata
++            // Injected defect: force-unwraps optional self.prettyMetadata when metadata is empty
++            prettyMetadata = self.prettyMetadata!
+         }
+ 
+         let escapeWhitespace = self.escapeWhitespace

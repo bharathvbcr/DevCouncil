@@ -1,0 +1,16 @@
+diff --git a/src/de.rs b/src/de.rs
+index 9dc8e79..ee892df 100644
+--- a/src/de.rs
++++ b/src/de.rs
+@@ -1153,10 +1153,7 @@ impl<'de, R: Read<'de>> Deserializer<R> {
+                 Some(frame) => (false, frame),
+                 None => match enclosing.take() {
+                     Some(frame) => (true, frame),
+-                    None => match self.scratch.pop() {
+-                        Some(frame) => (true, frame),
+-                        None => return Ok(()),
+-                    },
++                    None => return Ok(()),
+                 },
+             };
+ 

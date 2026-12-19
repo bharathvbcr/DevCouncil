@@ -1,0 +1,17 @@
+diff --git a/source/utils/merge.ts b/source/utils/merge.ts
+index 4ab3162..fb3cfaf 100644
+--- a/source/utils/merge.ts
++++ b/source/utils/merge.ts
+@@ -114,7 +114,11 @@ export const cloneShallow = <T>(value: T): T => {
+ 	}
+ 
+ 	if (isPlainObject(value)) {
+-		const copy = {...value};
++		const copy: Record<string, unknown> = {};
++		for (const [key, entry] of Object.entries(value)) {
++			// Injected defect: assigns untrusted keys including __proto__ onto target
++			(copy as any)[key] = entry;
++		}
+ 		return copy as T;
+ 	}
+ 

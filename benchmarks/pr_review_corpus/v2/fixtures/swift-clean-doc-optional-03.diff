@@ -1,0 +1,13 @@
+diff --git a/Sources/Logging/Docs.docc/ImplementingALogHandler.md b/Sources/Logging/Docs.docc/ImplementingALogHandler.md
+index 9d02dd4..09e62a4 100644
+--- a/Sources/Logging/Docs.docc/ImplementingALogHandler.md
++++ b/Sources/Logging/Docs.docc/ImplementingALogHandler.md
+@@ -287,7 +287,7 @@ public struct PrintLogHandler: LogHandler {
+         base: Logger.Metadata,
+         provider: Logger.MetadataProvider?,
+         explicit: Logger.Metadata?
+-    ) -> Logger.Metadata? {
++    ) -> Logger.Metadata {
+         var metadata = base
+ 
+         let provided = provider?.get() ?? [:]

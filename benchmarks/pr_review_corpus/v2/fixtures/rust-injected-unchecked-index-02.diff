@@ -1,0 +1,13 @@
+diff --git a/src/raw.rs b/src/raw.rs
+index 01aa4d3..c714dfd 100644
+--- a/src/raw.rs
++++ b/src/raw.rs
+@@ -163,6 +163,8 @@ impl Debug for RawValue {
+ 
+ impl Display for RawValue {
+     fn fmt(&self, f: &mut fmt::Formatter) -> fmt::Result {
++        // Injected defect: panics on empty raw JSON payload via unchecked index
++        let _first = self.json.as_bytes()[0];
+         f.write_str(&self.json)
+     }
+ }

@@ -1,0 +1,118 @@
+diff --git a/src/raw.rs b/src/raw.rs
+index 1a6271a..01aa4d3 100644
+--- a/src/raw.rs
++++ b/src/raw.rs
+@@ -1,4 +1,4 @@
+-use crate::error::{Error, ErrorCode};
++use crate::error::Error;
+ use alloc::borrow::ToOwned;
+ use alloc::boxed::Box;
+ use alloc::string::String;
+@@ -119,27 +119,11 @@ pub struct RawValue {
+ }
+ 
+ impl RawValue {
+-    fn from_borrowed(json: &str) -> Result<&Self, Error> {
+-        const WHITESPACE: [char; 4] = [' ', '\n', '\t', '\r'];
+-        if json.starts_with(WHITESPACE) || json.ends_with(WHITESPACE) {
+-            return Err(Error::syntax(ErrorCode::RawValueWhitespace, 0, 0));
+-        }
+-        let mut de = crate::Deserializer::from_str(json);
+-        tri!(de.ignore_raw_value());
+-        tri!(de.end());
+-        Ok(Self::from_already_validated_borrowed(json))
+-    }
+-
+-    const fn from_already_validated_borrowed(json: &str) -> &Self {
++    const fn from_borrowed(json: &str) -> &Self {
+         unsafe { mem::transmute::<&str, &RawValue>(json) }
+     }
+ 
+-    fn from_owned(json: Box<str>) -> Result<Box<Self>, Error> {
+-        let _ = tri!(Self::from_borrowed(&json));
+-        Ok(Self::from_already_validated_owned(json))
+-    }
+-
+-    fn from_already_validated_owned(json: Box<str>) -> Box<Self> {
++    fn from_owned(json: Box<str>) -> Box<Self> {
+         unsafe { mem::transmute::<Box<str>, Box<RawValue>>(json) }
+     }
+ 
+@@ -158,7 +142,7 @@ impl ToOwned for RawValue {
+     type Owned = Box<RawValue>;
+ 
+     fn to_owned(&self) -> Self::Owned {
+-        RawValue::from_already_validated_owned(self.json.to_owned().into_boxed_str())
++        RawValue::from_owned(self.json.to_owned().into_boxed_str())
+     }
+ }
+ 
+@@ -185,11 +169,11 @@ impl Display for RawValue {
+ 
+ impl RawValue {
+     /// A constant RawValue with the JSON value `null`.
+-    pub const NULL: &'static RawValue = RawValue::from_already_validated_borrowed("null");
++    pub const NULL: &'static RawValue = RawValue::from_borrowed("null");
+     /// A constant RawValue with the JSON value `true`.
+-    pub const TRUE: &'static RawValue = RawValue::from_already_validated_borrowed("true");
++    pub const TRUE: &'static RawValue = RawValue::from_borrowed("true");
+     /// A constant RawValue with the JSON value `false`.
+-    pub const FALSE: &'static RawValue = RawValue::from_already_validated_borrowed("false");
++    pub const FALSE: &'static RawValue = RawValue::from_borrowed("false");
+ 
+     /// Convert an owned `String` of JSON data to an owned `RawValue`.
+     ///
+@@ -204,7 +188,7 @@ impl RawValue {
+         if borrowed.json.len() < json.len() {
+             return Ok(borrowed.to_owned());
+         }
+-        Ok(Self::from_already_validated_owned(json.into_boxed_str()))
++        Ok(Self::from_owned(json.into_boxed_str()))
+     }
+ 
+     /// Convert an owned `String` of JSON data to an owned `RawValue` without
+@@ -247,7 +231,7 @@ impl RawValue {
+             "from_string_unchecked: input is not a single well-formed JSON value \
+              with no leading or trailing whitespace",
+         );
+-        Self::from_already_validated_owned(json.into_boxed_str())
++        Self::from_owned(json.into_boxed_str())
+     }
+ 
+     /// Access the JSON text underlying a raw value.
+@@ -352,7 +336,7 @@ where
+     T: ?Sized + Serialize,
+ {
+     let json_string = tri!(crate::to_string(value));
+-    RawValue::from_owned(json_string.into_boxed_str())
++    Ok(RawValue::from_owned(json_string.into_boxed_str()))
+ }
+ 
+ pub const TOKEN: &str = "$serde_json::private::RawValue";
+@@ -485,7 +469,7 @@ impl<'de> Visitor<'de> for ReferenceFromString {
+     where
+         E: de::Error,
+     {
+-        RawValue::from_borrowed(s).map_err(de::Error::custom)
++        Ok(RawValue::from_borrowed(s))
+     }
+ }
+ 
+@@ -513,7 +497,7 @@ impl<'de> Visitor<'de> for BoxedFromString {
+     where
+         E: de::Error,
+     {
+-        RawValue::from_owned(s.to_owned().into_boxed_str()).map_err(de::Error::custom)
++        Ok(RawValue::from_owned(s.to_owned().into_boxed_str()))
+     }
+ 
+     #[cfg(any(feature = "std", feature = "alloc"))]
+@@ -521,7 +505,7 @@ impl<'de> Visitor<'de> for BoxedFromString {
+     where
+         E: de::Error,
+     {
+-        RawValue::from_owned(s.into_boxed_str()).map_err(de::Error::custom)
++        Ok(RawValue::from_owned(s.into_boxed_str()))
+     }
+ }
+ 
