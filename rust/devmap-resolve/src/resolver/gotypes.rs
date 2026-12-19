@@ -237,9 +237,10 @@ impl Fingerprint for GoPkg {
     }
 }
 
-/// Implementers per `(interface, caller is a test file)`; `None` when unbounded,
-/// paired with the index buckets read while computing the entry.
-type ImplementerCache = HashMap<(TypeKey, bool), (Option<Arc<Vec<TypeKey>>>, Vec<u64>)>;
+/// Implementers per `(interface, caller test directory if caller is a test file)`;
+/// `None` when unbounded, paired with the index buckets read while computing
+/// the entry.
+type ImplementerCache = HashMap<(TypeKey, Option<String>), (Option<Arc<Vec<TypeKey>>>, Vec<u64>)>;
 
 type CachedGoImports = (BTreeMap<String, ImportTarget>, Vec<u64>);
 type CachedMethodNames = (Arc<BTreeSet<String>>, Vec<u64>);
@@ -1016,13 +1017,14 @@ impl Resolver {
     /// bound of a dispatch edge. An interface with an unexported method is
     /// satisfied only by types of its own package, as Go requires.
     fn go_implementers(&self, iface: &TypeKey, from: &str) -> Option<Arc<Vec<TypeKey>>> {
-        let from_test = from.ends_with("_test.go");
+        let caller_test_dir = from.ends_with("_test.go").then(|| Self::parent_dir(from));
+        let cache_key = (iface.clone(), caller_test_dir);
         if let Some((cached, captured)) = self
             .go_model
             .implementers
             .lock()
             .ok()
-            .and_then(|cache| cache.get(&(iface.clone(), from_test)).cloned())
+            .and_then(|cache| cache.get(&cache_key).cloned())
         {
             deps::record_buckets(&captured);
             return cached;
@@ -1032,7 +1034,7 @@ impl Resolver {
         let captured = guard.finish_sorted();
         deps::record_buckets(&captured);
         if let Ok(mut cache) = self.go_model.implementers.lock() {
-            cache.insert((iface.clone(), from_test), (computed.clone(), captured));
+            cache.insert(cache_key, (computed.clone(), captured));
         }
         computed
     }
@@ -1045,7 +1047,7 @@ impl Resolver {
         let same_package_only = required
             .iter()
             .any(|method| Self::go_name_is_unexported(&method.name));
-        let from_test = from.ends_with("_test.go");
+        let caller_test_dir = from.ends_with("_test.go").then(|| Self::parent_dir(from));
         let mut out = Vec::new();
         for (pkg_key, pkg) in self.go_model.pkgs.iter() {
             if same_package_only && *pkg_key != iface.pkg {
@@ -1059,7 +1061,9 @@ impl Resolver {
                 ) {
                     continue;
                 }
-                if !from_test && info.file.ends_with("_test.go") {
+                if info.file.ends_with("_test.go")
+                    && caller_test_dir.as_deref() != Some(pkg_key.0.as_str())
+                {
                     continue;
                 }
                 let key = TypeKey {
@@ -1271,6 +1275,7 @@ impl Resolver {
                             .collect(),
                     )
                 }
+                Member::External(path) => Op::Val(Ty::External { path }),
                 _ => Op::Unknown,
             },
             _ => Op::Unknown,
@@ -1296,7 +1301,9 @@ impl Resolver {
             Op::IfaceFun(results) => Self::go_pack(results),
             Op::Type(ty) => Op::Val(ty),
             Op::Val(Ty::Func(_, results)) => Self::go_pack(results),
-            Op::ExternalPkgMember(path) if targs.is_empty() => Op::Val(Ty::External { path }),
+            Op::ExternalPkgMember(path) | Op::Val(Ty::External { path }) if targs.is_empty() => {
+                Op::Val(Ty::External { path })
+            }
             Op::Builtin(name) => {
                 let Some(first) = arg0 else {
                     return Op::Unknown;

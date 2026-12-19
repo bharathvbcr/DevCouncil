@@ -467,6 +467,8 @@ type runMeta struct {
 	// DegradedReasons are checks that could not run and did not become a
 	// blocking gap. A run with any is "degraded": never passed.
 	DegradedReasons []string
+	// Checks carries optional deterministic per-check status records.
+	Checks []CheckStatus
 	// Structural holds optional DevMap structural diagnostics summary metadata.
 	Structural *StructuralReport
 	// CompletenessEnvelope holds the merged DevMapCompletenessEnvelope from
@@ -637,6 +639,10 @@ func ToMCP(taskID string, gaps []Gap, meta runMeta) MCPResult {
 	if rigor == nil {
 		rigor = []string{}
 	}
+	var checks []CheckStatus
+	if len(meta.Checks) > 0 {
+		checks = SortCheckStatuses(meta.Checks)
+	}
 	return MCPResult{
 		OK:                    true,
 		TaskID:                taskID,
@@ -656,6 +662,7 @@ func ToMCP(taskID string, gaps []Gap, meta runMeta) MCPResult {
 		RigorApplied:          rigor,
 		RigorSkippedReason:    meta.RigorSkippedReason,
 		DegradedReasons:       reasons,
+		Checks:                checks,
 		Structural:            meta.Structural,
 		CompletenessEnvelope:  meta.CompletenessEnvelope,
 		BlockingGaps:          blockingGaps,
@@ -684,6 +691,10 @@ func ToCLITask(taskID string, gaps []Gap, meta runMeta) TaskCLIResult {
 	if gaps == nil {
 		gaps = []Gap{}
 	}
+	var checks []CheckStatus
+	if len(meta.Checks) > 0 {
+		checks = SortCheckStatuses(meta.Checks)
+	}
 	return TaskCLIResult{
 		TaskID:                taskID,
 		Status:                status,
@@ -700,6 +711,7 @@ func ToCLITask(taskID string, gaps []Gap, meta runMeta) TaskCLIResult {
 		RigorApplied:          rigor,
 		RigorSkippedReason:    meta.RigorSkippedReason,
 		DegradedReasons:       reasons,
+		Checks:                checks,
 		Structural:            meta.Structural,
 		CompletenessEnvelope:  meta.CompletenessEnvelope,
 		GapCount:              len(gaps),
