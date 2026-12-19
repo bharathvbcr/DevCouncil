@@ -567,6 +567,36 @@ fn doctor_json_names_schemas_grammar_count_and_store_path() {
         serde_json::json!(devmap_query::CODE_GRAPH_SCHEMA_VERSION),
         "{payload}"
     );
+    assert_eq!(
+        payload["extraction_schema_version"],
+        serde_json::json!(devmap_extract::cache::EXTRACTION_SCHEMA_VERSION),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["resolution_reuse_epoch"],
+        serde_json::json!(devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["stack_lease_format"],
+        serde_json::json!(devmap_query::stacked::STACK_FORMAT_VERSION),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["csr_graph_version"],
+        serde_json::json!(devmap_store::csr::DC_GRAPH_VERSION),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["dc_store"],
+        serde_json::json!(dc_store::SCHEMA_VERSION),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["workbench_schema"],
+        serde_json::json!(dc_store::workbench::WORKBENCH_SCHEMA),
+        "{payload}"
+    );
     let grammar_count = payload["linked_grammar_count"]
         .as_u64()
         .unwrap_or_else(|| panic!("linked_grammar_count must be a number: {payload}"));
@@ -1068,8 +1098,9 @@ fn stdio_contract_problems(
     problems
 }
 
-/// Pin `devmap --json` stdout against `protocols/devmap/stdio.v3.json`, the
-/// shared wire contract consumed by `backend/go_orchestrator/dc/devmap`.
+/// Pin `devmap --json` stdout against `protocols/devmap/stdio.v3.json` (legacy
+/// replay) and `protocols/devmap/stdio.v4.json` (current host contract v4),
+/// the shared wire contracts consumed by `backend/go_orchestrator/dc/devmap`.
 #[test]
 fn devmap_json_satisfies_stdio_v3_contract() {
     let contract_path = concat!(
@@ -1081,10 +1112,7 @@ fn devmap_json_satisfies_stdio_v3_contract() {
     let contract: serde_json::Value =
         serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {contract_path}: {e}"));
     assert_eq!(contract["contract"], "devmap-stdio/v3");
-    assert_eq!(
-        contract["host_contract_version"],
-        devmap_query::contract::HOST_CONTRACT_VERSION
-    );
+    assert_eq!(contract["host_contract_version"], 3);
 
     let assert_conforms = |name: &str, doc: &serde_json::Value| {
         let spec = &contract["documents"][name];
@@ -1145,11 +1173,6 @@ fn devmap_json_satisfies_stdio_v3_contract() {
     );
     let status_doc = one_json_line(&status_out, "stdio contract status_result");
     assert_conforms("status_result", &status_doc);
-    assert_eq!(
-        status_doc["host_contract_version"],
-        devmap_query::contract::HOST_CONTRACT_VERSION,
-        "status_result.host_contract_version must match HOST_CONTRACT_VERSION: {status_doc}"
-    );
 
     let access_out = run(
         &root,
@@ -1211,10 +1234,189 @@ fn devmap_json_satisfies_stdio_v3_contract() {
     let sc_doc = one_json_line(&sc_out, "stdio contract semantic_conflicts_result");
     assert_conforms("semantic_conflicts_result", &sc_doc);
 
-    // Verify union-type validation catches boolean or missing `walk_incomplete`.
+    let err_out = run(&root, &["--json", "build", "does-not-exist"]);
+    assert!(!err_out.status.success(), "missing root must fail");
+    let err_doc = one_json_line(&err_out, "stdio contract error_envelope");
+    assert_conforms("error_envelope", &err_doc);
+}
+
+/// Pin `devmap --json` stdout against `protocols/devmap/stdio.v4.json`,
+/// including `repo_map_result`, `lean_tcb_result`, and unified nullable-string
+/// `walk_incomplete` semantics across CLI reports and `DevMapCompletenessEnvelope` v2.
+#[test]
+fn devmap_json_satisfies_stdio_v4_contract() {
+    let contract_path = concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../protocols/devmap/stdio.v4.json"
+    );
+    let raw = std::fs::read_to_string(contract_path)
+        .unwrap_or_else(|e| panic!("read {contract_path}: {e}"));
+    let contract: serde_json::Value =
+        serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {contract_path}: {e}"));
+    assert_eq!(contract["contract"], "devmap-stdio/v4");
+    assert_eq!(
+        contract["host_contract_version"],
+        devmap_query::contract::HOST_CONTRACT_VERSION
+    );
+
+    let assert_conforms = |name: &str, doc: &serde_json::Value| {
+        let spec = &contract["documents"][name];
+        assert!(
+            spec.is_object(),
+            "stdio.v4.json missing document spec `{name}`"
+        );
+        let problems = stdio_contract_problems(doc, spec, name);
+        assert!(
+            problems.is_empty(),
+            "{name} departs from stdio.v4.json: {problems:?}\ndoc: {doc}"
+        );
+    };
+
+    let root = fixture("stdio-contract-v4");
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .args(args)
+            .current_dir(&root)
+            .env("GIT_AUTHOR_NAME", "Contract Test")
+            .env("GIT_AUTHOR_EMAIL", "contract@example.com")
+            .env("GIT_COMMITTER_NAME", "Contract Test")
+            .env("GIT_COMMITTER_EMAIL", "contract@example.com")
+            .output()
+            .unwrap_or_else(|e| panic!("git {args:?} failed to spawn: {e}"));
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    run_git(&["init"]);
+    std::fs::write(
+        root.join("app.py"),
+        "COUNTER = 0\n\ndef run():\n    global COUNTER\n    COUNTER += 1\n    return COUNTER\n",
+    )
+    .unwrap();
+    run_git(&["add", "app.py"]);
+    run_git(&["commit", "-m", "initial"]);
+    std::fs::write(root.join("helper.py"), "def helper():\n    return 42\n").unwrap();
+    run_git(&["add", "helper.py"]);
+    run_git(&["commit", "-m", "add helper"]);
+
+    let build_out = run(&root, &["--json", "build", "."]);
+    assert!(
+        build_out.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+    let build_doc = one_json_line(&build_out, "stdio v4 build_result");
+    assert_conforms("build_result", &build_doc);
+
+    let status_out = run(&root, &["--json", "status"]);
+    assert!(
+        status_out.status.success(),
+        "status failed: {}",
+        String::from_utf8_lossy(&status_out.stderr)
+    );
+    let status_doc = one_json_line(&status_out, "stdio v4 status_result");
+    assert_conforms("status_result", &status_doc);
+    assert_eq!(
+        status_doc["host_contract_version"],
+        devmap_query::contract::HOST_CONTRACT_VERSION,
+        "status_result.host_contract_version must match HOST_CONTRACT_VERSION: {status_doc}"
+    );
+
+    let repo_map_out = run(&root, &["--json", "repo-map", "--budget", "500"]);
+    assert!(
+        repo_map_out.status.success(),
+        "repo-map failed: {}",
+        String::from_utf8_lossy(&repo_map_out.stderr)
+    );
+    let repo_map_doc = one_json_line(&repo_map_out, "stdio v4 repo_map_result");
+    assert_conforms("repo_map_result", &repo_map_doc);
+    assert!(
+        repo_map_doc["walk_incomplete"].is_null() || repo_map_doc["walk_incomplete"].is_string(),
+        "repo_map_result.walk_incomplete must be string or null: {repo_map_doc}"
+    );
+
+    let lean_tcb_out = run(&root, &["--json", "lean-tcb"]);
+    assert!(
+        lean_tcb_out.status.success(),
+        "lean-tcb failed: {}",
+        String::from_utf8_lossy(&lean_tcb_out.stderr)
+    );
+    let lean_tcb_doc = one_json_line(&lean_tcb_out, "stdio v4 lean_tcb_result");
+    assert_conforms("lean_tcb_result", &lean_tcb_doc);
+    assert!(
+        lean_tcb_doc["walk_incomplete"].is_null() || lean_tcb_doc["walk_incomplete"].is_string(),
+        "lean_tcb_result.walk_incomplete must be string or null: {lean_tcb_doc}"
+    );
+
+    let access_out = run(
+        &root,
+        &[
+            "--json", "access", "--depth", "2", "--budget", "2000", "--limit", "50", "COUNTER",
+        ],
+    );
+    assert!(
+        access_out.status.success(),
+        "access failed: {}",
+        String::from_utf8_lossy(&access_out.stderr)
+    );
+    let access_doc = one_json_line(&access_out, "stdio v4 access_result");
+    assert_conforms("access_result", &access_doc);
+
+    let writers_out = run(
+        &root,
+        &[
+            "--json", "writers", "--depth", "2", "--budget", "2000", "--limit", "50", "COUNTER",
+        ],
+    );
+    assert!(
+        writers_out.status.success(),
+        "writers failed: {}",
+        String::from_utf8_lossy(&writers_out.stderr)
+    );
+    let writers_doc = one_json_line(&writers_out, "stdio v4 writers_result");
+    assert_conforms("writers_result", &writers_doc);
+
+    let mq_out = run(
+        &root,
+        &["--json", "merge-queue-plan", "--allow-degraded", "HEAD"],
+    );
+    assert!(
+        matches!(mq_out.status.code(), Some(0) | Some(1)),
+        "merge-queue-plan failed with {:?}: {}",
+        mq_out.status.code(),
+        String::from_utf8_lossy(&mq_out.stderr)
+    );
+    let mq_doc = one_json_line(&mq_out, "stdio v4 merge_queue_plan_result");
+    assert_conforms("merge_queue_plan_result", &mq_doc);
+
+    let sc_out = run(
+        &root,
+        &[
+            "--json",
+            "semantic-conflicts",
+            "--allow-degraded",
+            "HEAD~1",
+            "HEAD",
+        ],
+    );
+    assert!(
+        matches!(sc_out.status.code(), Some(0) | Some(1)),
+        "semantic-conflicts failed with {:?}: {}",
+        sc_out.status.code(),
+        String::from_utf8_lossy(&sc_out.stderr)
+    );
+    let sc_doc = one_json_line(&sc_out, "stdio v4 semantic_conflicts_result");
+    assert_conforms("semantic_conflicts_result", &sc_doc);
+
+    // Verify union-type validation catches boolean or missing `walk_incomplete`
+    // across access_result, writers_result, repo_map_result, and lean_tcb_result.
     for (name, sample) in [
         ("access_result", &access_doc),
         ("writers_result", &writers_doc),
+        ("repo_map_result", &repo_map_doc),
+        ("lean_tcb_result", &lean_tcb_doc),
     ] {
         let spec = &contract["documents"][name];
         let mut with_bool = sample.clone();
@@ -1240,8 +1442,41 @@ fn devmap_json_satisfies_stdio_v3_contract() {
         );
     }
 
+    // Verify FederatedStatusReport also serializes walk_incomplete as string | null.
+    let ws_dir = root.join(".devmap");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    std::fs::write(
+        ws_dir.join("workspace.json"),
+        serde_json::json!({
+            "schema_version": 1,
+            "repositories": [{"name": "self", "root": "."}]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let fed_out = run(
+        &root,
+        &[
+            "--json",
+            "federate",
+            "status",
+            "--workspace",
+            ws_dir.join("workspace.json").to_str().unwrap(),
+        ],
+    );
+    assert!(
+        fed_out.status.success(),
+        "federate status failed: {}",
+        String::from_utf8_lossy(&fed_out.stderr)
+    );
+    let fed_doc = one_json_line(&fed_out, "stdio v4 federate status");
+    assert!(
+        fed_doc["walk_incomplete"].is_null() || fed_doc["walk_incomplete"].is_string(),
+        "FederatedStatusReport.walk_incomplete must be string or null, got: {fed_doc}"
+    );
+
     let err_out = run(&root, &["--json", "build", "does-not-exist"]);
     assert!(!err_out.status.success(), "missing root must fail");
-    let err_doc = one_json_line(&err_out, "stdio contract error_envelope");
+    let err_doc = one_json_line(&err_out, "stdio v4 error_envelope");
     assert_conforms("error_envelope", &err_doc);
 }

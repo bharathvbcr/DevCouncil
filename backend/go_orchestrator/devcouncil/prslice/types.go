@@ -275,7 +275,7 @@ func (s *Slice) RenderPrompt() string {
 	}
 	if s.CompletenessEnvelope.SchemaVersion > 0 && !s.CompletenessEnvelope.Complete {
 		fmt.Fprintf(&b, "Completeness: complete=false (walk_incomplete=%t, truncated=%t, stale=%t, reasons=%s)\n",
-			s.CompletenessEnvelope.WalkIncomplete,
+			s.CompletenessEnvelope.IsWalkIncomplete(),
 			s.CompletenessEnvelope.Truncated,
 			s.CompletenessEnvelope.Stale,
 			strings.Join(s.CompletenessEnvelope.DegradedReasons, ", "))

@@ -30,11 +30,12 @@ pub(crate) struct Args {
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let Args {
-        path,
+        path: _,
         out,
         level,
         max_nodes,
     } = args;
+    let path = &cli.root_hint();
     let store = open_for_read(cli)?.require_plain()?;
     let gen_id = store.latest_generation_id()?.unwrap_or(0);
     let repo_root = store.latest_repo_root()?;

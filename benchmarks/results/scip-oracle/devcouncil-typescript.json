@@ -1,0 +1,159 @@
+{
+  "schema": "scip-caller-oracle/v1",
+  "language": "typescript",
+  "repository": {
+    "name": "devcouncil",
+    "language": "typescript",
+    "commit": "358514d789faedd13f6ea7d72ad0cf983a9bea1c"
+  },
+  "indexer": {
+    "name": "scip-typescript",
+    "version": "0.3.20",
+    "sha256": null
+  },
+  "counts": {
+    "definitions": 8,
+    "edges": 4,
+    "by_stratum": {
+      "direct": 1,
+      "namesake": 1,
+      "interface": 2
+    }
+  },
+  "definitions": [
+    [
+      "scripts/gen-benchmark-docs.mjs",
+      "assertSameSession",
+      116
+    ],
+    [
+      "scripts/gen-benchmark-docs.mjs",
+      "countWins",
+      398
+    ],
+    [
+      "scripts/gen-benchmark-docs.mjs",
+      "loadLegacyV022Run",
+      194
+    ],
+    [
+      "scripts/gen-benchmark-docs.mjs",
+      "loadRunManifest",
+      319
+    ],
+    [
+      "scripts/gen-benchmark-docs.mjs",
+      "run",
+      1027
+    ],
+    [
+      "scripts/gen-benchmark-docs.mjs",
+      "validateManifest",
+      34
+    ],
+    [
+      "scripts/gen-benchmark-docs.test.mjs",
+      "makeValidManifest",
+      20
+    ],
+    [
+      "scripts/gen-benchmark-docs.test.mjs",
+      "run",
+      141
+    ]
+  ],
+  "edges": [
+    {
+      "caller": {
+        "file": "scripts/gen-benchmark-docs.mjs",
+        "symbol": "countWins",
+        "line": 398,
+        "scip_symbol": "scip-typescript npm devcouncil 0.2.5 `scripts/gen-benchmark-docs.mjs`/countWins()."
+      },
+      "callee": {
+        "file": "scripts/gen-benchmark-docs.mjs",
+        "symbol": "assertSameSession",
+        "line": 116,
+        "scip_symbol": "scip-typescript npm devcouncil 0.2.5 `scripts/gen-benchmark-docs.mjs`/assertSameSession()."
+      },
+      "stratum": "direct",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "scripts/gen-benchmark-docs.test.mjs",
+        "symbol": "run",
+        "line": 141,
+        "scip_symbol": "scip-typescript npm devcouncil 0.2.5 `scripts/gen-benchmark-docs.test.mjs`/run()."
+      },
+      "callee": {
+        "file": "scripts/gen-benchmark-docs.mjs",
+        "symbol": "run",
+        "line": 1027,
+        "scip_symbol": "scip-typescript npm devcouncil 0.2.5 `scripts/gen-benchmark-docs.mjs`/run()."
+      },
+      "stratum": "namesake",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "scripts/gen-benchmark-docs.mjs",
+        "symbol": "loadLegacyV022Run",
+        "line": 194,
+        "scip_symbol": "scip-typescript npm devcouncil 0.2.5 `scripts/gen-benchmark-docs.mjs`/loadLegacyV022Run()."
+      },
+      "callee": {
+        "file": "scripts/gen-benchmark-docs.mjs",
+        "symbol": "validateManifest",
+        "line": 34,
+        "scip_symbol": "scip-typescript npm devcouncil 0.2.5 `scripts/gen-benchmark-docs.mjs`/validateManifest()."
+      },
+      "stratum": "interface",
+      "language": "typescript"
+    },
+    {
+      "caller": {
+        "file": "scripts/gen-benchmark-docs.mjs",
+        "symbol": "loadRunManifest",
+        "line": 319,
+        "scip_symbol": "scip-typescript npm devcouncil 0.2.5 `scripts/gen-benchmark-docs.mjs`/loadRunManifest()."
+      },
+      "callee": {
+        "file": "scripts/gen-benchmark-docs.mjs",
+        "symbol": "validateManifest",
+        "line": 34,
+        "scip_symbol": "scip-typescript npm devcouncil 0.2.5 `scripts/gen-benchmark-docs.mjs`/validateManifest()."
+      },
+      "stratum": "interface",
+      "language": "typescript"
+    }
+  ],
+  "callers": {
+    "assertSameSession": [
+      [
+        "scripts/gen-benchmark-docs.mjs",
+        "countWins",
+        398
+      ]
+    ],
+    "run": [
+      [
+        "scripts/gen-benchmark-docs.test.mjs",
+        "run",
+        141
+      ]
+    ],
+    "validateManifest": [
+      [
+        "scripts/gen-benchmark-docs.mjs",
+        "loadLegacyV022Run",
+        194
+      ],
+      [
+        "scripts/gen-benchmark-docs.mjs",
+        "loadRunManifest",
+        319
+      ]
+    ]
+  }
+}

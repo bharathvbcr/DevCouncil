@@ -123,15 +123,19 @@ async fn raw_state_directory_aliases_are_refused_before_canonicalization() {
 }
 
 #[test]
-fn every_tool_declares_required_repo_path_and_omits_root() {
+fn every_tool_declares_optional_nullable_repo_path_and_omits_root() {
     for spec in tool_specs() {
         let name = spec["name"].as_str().unwrap();
         let properties = spec["inputSchema"]["properties"]
             .as_object()
             .unwrap_or_else(|| panic!("{name} has no properties object"));
-        assert!(
-            properties.contains_key("repo_path"),
-            "{name} must accept repo_path"
+        let repo_path_schema = properties
+            .get("repo_path")
+            .unwrap_or_else(|| panic!("{name} must accept repo_path"));
+        assert_eq!(
+            repo_path_schema["type"],
+            json!(["string", "null"]),
+            "{name}: repo_path must declare type [\"string\", \"null\"]: {repo_path_schema}"
         );
         assert!(
             !properties.contains_key("root"),
@@ -155,8 +159,8 @@ fn every_tool_declares_required_repo_path_and_omits_root() {
             .cloned()
             .unwrap_or_default();
         assert!(
-            required.iter().any(|v| v.as_str() == Some("repo_path")),
-            "{name}: repo_path must be required in published inputSchema"
+            !required.iter().any(|v| v.as_str() == Some("repo_path")),
+            "{name}: repo_path must be optional (absent from inputSchema.required)"
         );
     }
 }
@@ -2707,7 +2711,7 @@ async fn stacked_worktree_mcp_access_and_writers_handle_clean_writes_and_dirty_i
     //    `Counter` without a mutator function prefix, then sync it into the delta.
     //    Base checkout still has the read-only `state.py`, so reading from the base
     //    root would misclassify this as a read.
-    let edited_state_py = "class Counter:\n    pass\n\ndef inspect_counter(c: Counter):\n    Counter = 2\n    return c\n";
+    let edited_state_py = "class Counter:\n    pass\n\ndef inspect_counter(c: Counter):\n    global Counter\n    Counter = 2\n    return c\n";
     std::fs::write(stacked_wt.join("state.py"), edited_state_py).unwrap();
     {
         let mut s = devmap_query::stacked::StackedStore::open(&stacked_wt).unwrap();
@@ -2781,4 +2785,154 @@ async fn stacked_worktree_mcp_access_and_writers_handle_clean_writes_and_dirty_i
     }
 
     let _ = std::fs::remove_dir_all(&base);
+}
+
+#[tokio::test]
+async fn omitted_and_null_repo_path_succeed_while_invalid_types_are_rejected() {
+    let root = scratch("opt-null-repo-path");
+    let db = plant_store(&root);
+    let slot = Arc::new(StoreSlot::new(&db));
+
+    // Omitted repo_path succeeds and answers from the pinned store.
+    let omitted = call(&slot, "devmap_status", json!({})).await;
+    assert_eq!(
+        omitted["result"]["isError"],
+        json!(false),
+        "omitted repo_path must succeed: {omitted}"
+    );
+    let expected_root = root.canonicalize().unwrap();
+    assert_eq!(
+        Path::new(
+            structured(&omitted)["repository"]["root"]
+                .as_str()
+                .unwrap_or_default()
+        ),
+        expected_root.as_path()
+    );
+
+    // Explicit null repo_path is stripped and succeeds identically.
+    let nulled = call(&slot, "devmap_status", json!({"repo_path": null})).await;
+    assert_eq!(
+        nulled["result"]["isError"],
+        json!(false),
+        "null repo_path must succeed: {nulled}"
+    );
+    assert_eq!(
+        Path::new(
+            structured(&nulled)["repository"]["root"]
+                .as_str()
+                .unwrap_or_default()
+        ),
+        expected_root.as_path()
+    );
+    to_ipc_command("devmap_status", Some(&json!({"repo_path": null})))
+        .expect("to_ipc_command must accept null repo_path");
+
+    // Non-string, non-null repo_path values must still be rejected.
+    for bad in [json!(123), json!(true), json!([]), json!({})] {
+        let reply = call(&slot, "devmap_status", json!({"repo_path": bad})).await;
+        let text = tool_error_text(&reply);
+        assert!(
+            text.contains("repo_path") && text.contains("string"),
+            "invalid repo_path {bad} must be rejected as non-string: {text}"
+        );
+        assert!(
+            to_ipc_command("devmap_status", Some(&json!({"repo_path": bad}))).is_err(),
+            "to_ipc_command must reject invalid repo_path {bad}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[tokio::test]
+async fn pinned_and_db_slots_reject_cross_repository_repo_path() {
+    let repo_a = scratch("pin-enforce-a");
+    let repo_b = scratch("pin-enforce-b");
+    let db_a = plant_store(&repo_a);
+    let _db_b = plant_store(&repo_b);
+    let repo_a_str = repo_a.display().to_string();
+    let repo_b_str = repo_b.display().to_string();
+
+    let in_memory_store = Arc::new(Store::open_in_memory().expect("in-memory store"));
+    let ready_disk_store = Arc::new(Store::open(&db_a).expect("open store A"));
+
+    let pinned_cases: Vec<(&str, Arc<StoreSlot>, bool)> = vec![
+        ("StoreSlot::new", Arc::new(StoreSlot::new(&db_a)), true),
+        (
+            "StoreSlot::ready(disk)",
+            Arc::new(StoreSlot::ready(&db_a, ready_disk_store)),
+            true,
+        ),
+        (
+            "StoreSlot::ready(in-memory)",
+            Arc::new(StoreSlot::ready("in-memory", in_memory_store)),
+            false,
+        ),
+        (
+            "StoreSlot::resolving(--db)",
+            Arc::new(StoreSlot::resolving(
+                Some(db_a.clone()),
+                scratch("pin-enforce-cwd"),
+                None,
+            )),
+            true,
+        ),
+    ];
+
+    for (label, slot, same_repo_matches) in pinned_cases {
+        // Omitted and null repo_path continue to answer from the pinned store.
+        let omitted = call(&slot, "devmap_status", json!({})).await;
+        assert_eq!(
+            omitted["result"]["isError"],
+            json!(false),
+            "{label}: omitted repo_path must succeed: {omitted}"
+        );
+        let nulled = call(&slot, "devmap_status", json!({"repo_path": null})).await;
+        assert_eq!(
+            nulled["result"]["isError"],
+            json!(false),
+            "{label}: null repo_path must succeed: {nulled}"
+        );
+
+        // Passing a foreign repository in repo_path must be rejected by both
+        // checkout_for_call (via handle_line) and open_for_call.
+        let foreign_reply = call(&slot, "devmap_status", json!({"repo_path": repo_b_str})).await;
+        let text = tool_error_text(&foreign_reply);
+        assert!(
+            text.contains("does not match this server's") && names(&text, &repo_b),
+            "{label}: foreign repo_path must be rejected by pin: {text}"
+        );
+        let open_err = slot
+            .open_for_call(Some(&repo_b_str))
+            .map(|_| ())
+            .expect_err(&format!(
+                "{label}: open_for_call must reject foreign repo_path"
+            ));
+        assert!(
+            open_err.contains("does not match this server's") && names(&open_err, &repo_b),
+            "{label}: open_for_call error must name pin mismatch: {open_err}"
+        );
+
+        // Workspace tools must be refused by pin unless --workspace-tools was enabled.
+        let ws_reply = call(&slot, "devmap_workspace_links", json!({})).await;
+        let ws_text = tool_error_text(&ws_reply);
+        assert!(
+            ws_text.contains("refused_by_pin") && ws_text.contains("--workspace-tools"),
+            "{label}: workspace tools must be refused by pin: {ws_text}"
+        );
+
+        // When the slot is pinned to repo_a on disk, passing repo_a explicitly still succeeds.
+        if same_repo_matches {
+            let own = call(&slot, "devmap_status", json!({"repo_path": repo_a_str})).await;
+            assert_eq!(
+                own["result"]["isError"],
+                json!(false),
+                "{label}: own repo_path must succeed: {own}"
+            );
+        }
+    }
+
+    let _ = std::fs::remove_dir_all(&repo_a);
+    let _ = std::fs::remove_dir_all(&repo_b);
 }

@@ -317,7 +317,7 @@ func verifyRelocationBoundary(checkout, oldCommon, wtName, candidateCommon strin
 		return err == nil && resolvedBack == checkout
 	}
 	// Stale absolute back-pointer must not point at an existing live checkout elsewhere.
-	if _, statErr := os.Lstat(backPath); statErr == nil {
+	if _, statErr := os.Lstat(backPath); statErr == nil || !os.IsNotExist(statErr) {
 		return false
 	}
 	oldCheckout := filepath.Dir(backPath)
@@ -409,7 +409,7 @@ func tryRepairRelocatedWorktree(candPath, knownCommonDir string) bool {
 	}
 	// Only repair when the existing absolute pointer target is actually missing.
 	staleTarget := filepath.Clean(filepath.FromSlash(normalizeSlashes(strings.TrimRight(targetRaw, "\r\n"))))
-	if _, statErr := os.Lstat(staleTarget); statErr == nil {
+	if _, statErr := os.Lstat(staleTarget); statErr == nil || !os.IsNotExist(statErr) {
 		return false
 	}
 

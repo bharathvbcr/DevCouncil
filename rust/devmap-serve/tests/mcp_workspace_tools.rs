@@ -16,11 +16,9 @@ use serde_json::{json, Value};
 use workspace_fixture::{Fixture, PolyrepoFixture};
 
 async fn call(tool: &str, arguments: Value) -> Value {
-    // Any slot: `repo_path` selects the repository, and the store at its
-    // standard path, for every call here.
-    let slot = Arc::new(StoreSlot::new(
-        std::env::temp_dir().join("devmap-ws-tools-unused.sqlite"),
-    ));
+    // Unpinned resolving slot: `repo_path` selects the repository, and the
+    // store at its standard path, for every call here.
+    let slot = Arc::new(StoreSlot::resolving(None, std::env::temp_dir(), None));
     let frame = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
         "params": {"name": tool, "arguments": arguments},
