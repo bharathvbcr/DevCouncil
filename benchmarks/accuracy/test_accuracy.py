@@ -352,6 +352,48 @@ class AccuracyMetricsTest(unittest.TestCase):
             self.assertEqual(auto_dir.parent, results_root.resolve())
             self.assertFalse(auto_dir.exists())
 
+    def test_corpus_schema_and_covers_all_recall_keys(self) -> None:
+        import re
+
+        repo_root = Path(__file__).resolve().parent.parent.parent
+        corpus = json.loads((Path(__file__).resolve().parent / "corpus.json").read_text())
+        self.assertEqual(corpus.get("schema_version"), 1)
+        repos = corpus.get("repositories")
+        self.assertIsInstance(repos, list)
+
+        seen_names: set[str] = set()
+        covered_languages: set[str] = set()
+        required_fields = {"name", "repo", "url", "language", "extensions", "pinned_commit", "lsp_server"}
+        for entry in repos:
+            self.assertTrue(required_fields.issubset(entry.keys()), f"missing fields in {entry}")
+            self.assertNotIn(entry["name"], seen_names, f"duplicate repo name: {entry['name']}")
+            seen_names.add(entry["name"])
+            self.assertRegex(entry["pinned_commit"], r"^[0-9a-f]{40}$")
+            self.assertTrue(entry["url"].startswith("https://github.com/"))
+            self.assertIsInstance(entry["extensions"], list)
+            self.assertGreater(len(entry["extensions"]), 0)
+            for forbidden in ra.EXCLUDED_OWNER_REPOS:
+                self.assertNotIn(forbidden, entry["repo"].lower())
+                self.assertNotEqual(forbidden, entry["name"].lower())
+            covered_languages.add(entry["language"])
+
+        rs_src = (repo_root / "rust" / "devmap-analyze" / "tests" / "real_corpus_accuracy.rs").read_text()
+        m = re.search(r"const\s+RECALL_KEYS\s*:\s*\[&str;\s*\d+\]\s*=\s*\[(.*?)\];", rs_src, re.S)
+        self.assertIsNotNone(m, "RECALL_KEYS declaration not found in real_corpus_accuracy.rs")
+        recall_keys = re.findall(r'"([^"]+)"', m.group(1))
+        self.assertEqual(len(recall_keys), 9)
+
+        def recall_key_to_language(key: str) -> str:
+            return "rust" if key.startswith("rust_") else key
+
+        expected_languages = {recall_key_to_language(k) for k in recall_keys}
+        missing = sorted(expected_languages - covered_languages)
+        self.assertEqual(
+            missing,
+            [],
+            f"corpus.json is missing repositories for RECALL_KEYS language families: {missing}",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
