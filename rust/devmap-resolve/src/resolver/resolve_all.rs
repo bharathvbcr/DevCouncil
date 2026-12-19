@@ -2681,34 +2681,14 @@ impl Resolver {
                             }));
                         } else if candidates.declarations == 1 {
                             let (target_f, target_identity) = &candidates.rows[0];
-                            // A Swift type nested in another type is named
-                            // bare only from inside that type; a Swift method
-                            // is reachable bare only from its owning type or a
-                            // subtype; and a declaration in another Swift
-                            // module is unreachable without sharing or
-                            // importing that module.
-                            let out_of_scope = family == LangFamily::Swift
-                                && (self.swift_nested_type_is_out_of_scope(
-                                    &ext.file_path,
-                                    call.caller_symbol.as_deref(),
-                                    target_f,
-                                    target_identity,
-                                ) || self.swift_method_is_out_of_scope(
-                                    &ext.file_path,
-                                    call.caller_symbol.as_deref(),
-                                    target_f,
-                                    target_identity,
-                                ) || self.swift_module_is_out_of_scope(
-                                    ext,
-                                    target_f,
-                                ));
-                            // Python has no implicit cross-file globals: an
-                            // unimported bare name never reaches a declaration
-                            // in another file, so UniqueGlobal must abstain.
-                            let python_cross_file =
-                                family == LangFamily::Python && target_f != &ext.file_path;
-                            if !out_of_scope
-                                && !python_cross_file
+                            if !self.unique_global_is_out_of_scope(
+                                ext,
+                                family,
+                                call.caller_symbol.as_deref(),
+                                target_f,
+                                target_identity,
+                                true,
+                            )
                                 && !self.plain_c_caller_declines_method(
                                     family,
                                     devmap_extract::model::code_language_of(

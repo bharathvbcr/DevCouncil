@@ -864,6 +864,14 @@ impl Resolver {
                         || Self::go_symbol_visible_from(&ext.file_path, path, name))
                     && (*candidate_family != LangFamily::CStyle
                         || self.candidate_is_visible_from(family, &ext.file_path, path, identity))
+                    && !self.unique_global_is_out_of_scope(
+                        ext,
+                        family,
+                        None,
+                        path,
+                        identity,
+                        qualifier.is_none(),
+                    )
                     && qualifier.is_none_or(|qualifier| {
                         let dir = Self::parent_dir(path);
                         let stem = path
