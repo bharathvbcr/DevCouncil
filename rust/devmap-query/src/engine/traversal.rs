@@ -1754,6 +1754,9 @@ mod tests {
             unresolved_seeds: false,
             coverage_gap: None,
             attribution_gap: None,
+            call_blind_caveat: None,
+            call_blind_refusal: None,
+            every_start_is_blind: false,
         };
         let depth_radius = depth_walk.into_radius(10_000);
         assert_eq!(depth_radius.layers.honesty.depth_only(), Some(2));
@@ -1779,6 +1782,9 @@ mod tests {
             unresolved_seeds: false,
             coverage_gap: Some("corpus had a partial file".to_string()),
             attribution_gap: Some("3 unresolved call site(s)".to_string()),
+            call_blind_caveat: None,
+            call_blind_refusal: None,
+            every_start_is_blind: false,
         };
         let capped_radius = capped_walk.into_radius(10_000);
         assert!(

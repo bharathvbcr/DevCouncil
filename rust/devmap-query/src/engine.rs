@@ -1846,15 +1846,33 @@ path, or `file::symbol` for both `from` and `to`"
                 radius_side,
                 analysis_status_gap(index.analysis()),
             )?;
-            let coverage_gap = devmap_analyze::combine_reasons(
-                devmap_analyze::combine_reasons(corpus, attribution),
-                call_blind.reason(),
+            let mut envelope = crate::honesty::HonestyEnvelope::with_freshness(
+                crate::model::SourceFreshness::default(),
             );
+            if let Some(gap) = corpus {
+                envelope.push_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, gap);
+            }
+            if let Some(gap) = attribution {
+                envelope.push_coverage_gap(
+                    crate::honesty::HonestyCategory::UnresolvedAttribution,
+                    None,
+                    gap,
+                );
+            }
+            if let Some(caveat) = call_blind.honesty_caveat() {
+                envelope.push_caveat(caveat);
+            }
             let unavailable_with_recovery =
-                |reason: String, recovery: Option<crate::model::RecoveryHint>| {
+                |reason: String,
+                 recovery: Option<crate::model::RecoveryHint>,
+                 extra: Option<crate::honesty::HonestySummary>| {
                     let mut response =
                         unavailable_response(ResolutionAvailability::Unavailable { reason });
-                    response.walk_incomplete = coverage_gap.clone();
+                    let mut env = envelope.clone();
+                    if let Some(extra) = extra {
+                        env.extend_summary(extra);
+                    }
+                    env.apply_honesty_to_response(&mut response);
                     response.recovery = recovery;
                     response
                 };
@@ -1866,7 +1884,7 @@ path, or `file::symbol` for both `from` and `to`"
                 PathSearch::NoPath => {
                     if from_indexed && to_indexed {
                         let reason = format!("no indexed path from {from:?} to {to:?}");
-                        return Ok(unavailable_with_recovery(reason, None));
+                        return Ok(unavailable_with_recovery(reason, None, None));
                     }
                     let from_candidates = if from_indexed {
                         Vec::new()
@@ -1939,7 +1957,7 @@ path, or `file::symbol` for both `from` and `to`"
                         (!to_indexed).then_some(to),
                         suggestions,
                     );
-                    return Ok(unavailable_with_recovery(reason, Some(hint)));
+                    return Ok(unavailable_with_recovery(reason, Some(hint), None));
                 }
                 // A limit stopped the walk, so the graph was never asked. Saying
                 // "no path" here is how an agent concludes two symbols are
@@ -1965,11 +1983,32 @@ path, or `file::symbol` for both `from` and `to`"
                     };
                     let (reason, hint) =
                         crate::recovery::path_exhausted_hint(from, to, &limits, visited);
-                    return Ok(unavailable_with_recovery(reason, Some(hint)));
+                    let stop = TraversalStop {
+                        depth_capped,
+                        node_capped,
+                        ..TraversalStop::default()
+                    };
+                    let mut stop_summary = crate::honesty::HonestySummary::from_traversal_stop(
+                        &stop, max_depth, max_nodes,
+                    );
+                    if stop_summary.is_empty() {
+                        stop_summary.push(crate::honesty::HonestyCaveat::WalkCap {
+                            category: crate::honesty::HonestyCategory::NodeLimit,
+                            count: Some(visited),
+                            message: format!(
+                                "path search exhausted {limits} after visiting {visited} node(s)"
+                            ),
+                        });
+                    }
+                    return Ok(unavailable_with_recovery(
+                        reason,
+                        Some(hint),
+                        Some(stop_summary),
+                    ));
                 }
             };
             let mut response = atomic_budget_take(path, req.token_budget, |_| 25);
-            response.walk_incomplete = coverage_gap;
+            envelope.apply_honesty_to_response(&mut response);
             Ok(response)
         })
     }
@@ -4464,7 +4503,11 @@ path, or `file::symbol` for both `from` and `to`"
                 )?;
                 if let Some(reason) = basis.delta_incomplete.clone() {
                     let mut groups = budget_take(Vec::new(), token_budget, clone_group_tokens);
-                    groups.walk_incomplete = Some(reason);
+                    crate::honesty::HonestyEnvelope::with_freshness(
+                        crate::model::SourceFreshness::default(),
+                    )
+                    .with_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, reason)
+                    .apply_honesty_to_response(&mut groups);
                     groups.delta_basis = Some(basis.clone());
                     let signed_symbols = candidates.iter().filter(|c| !c.is_block).count();
                     return Ok(CloneReport {
@@ -4495,7 +4538,15 @@ path, or `file::symbol` for both `from` and `to`"
                                 basis.delta_incomplete = Some(reason.clone());
                                 let mut groups =
                                     budget_take(Vec::new(), token_budget, clone_group_tokens);
-                                groups.walk_incomplete = Some(reason);
+                                crate::honesty::HonestyEnvelope::with_freshness(
+                                    crate::model::SourceFreshness::default(),
+                                )
+                                .with_coverage_gap(
+                                    crate::honesty::HonestyCategory::CoverageGap,
+                                    None,
+                                    reason,
+                                )
+                                .apply_honesty_to_response(&mut groups);
                                 groups.delta_basis = Some(basis.clone());
                                 let signed_symbols =
                                     candidates.iter().filter(|c| !c.is_block).count();
@@ -4593,7 +4644,11 @@ path, or `file::symbol` for both `from` and `to`"
                         basis.delta_incomplete = Some(reason.clone());
                     }
                     let mut groups = budget_take(Vec::new(), token_budget, clone_group_tokens);
-                    groups.walk_incomplete = Some(reason);
+                    crate::honesty::HonestyEnvelope::with_freshness(
+                        crate::model::SourceFreshness::default(),
+                    )
+                    .with_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, reason)
+                    .apply_honesty_to_response(&mut groups);
                     groups.delta_basis = delta_basis.clone();
                     return Ok(CloneReport {
                         groups,
@@ -4638,6 +4693,23 @@ path, or `file::symbol` for both `from` and `to`"
             }
 
             let mut groups = budget_take(matching, token_budget, clone_group_tokens);
+            let mut envelope = crate::honesty::HonestyEnvelope::with_freshness(
+                crate::model::SourceFreshness::default(),
+            )
+            .with_store_analysis_status(self.store)
+            .with_store_pattern_recovered(self.store);
+            if summary.lsh_incomplete {
+                envelope.push_caveat(crate::honesty::HonestyCaveat::WalkCap {
+                    category: crate::honesty::HonestyCategory::CoverageGap,
+                    count: Some(summary.lsh_buckets_skipped),
+                    message: format!(
+                        "LSH near-clone scan skipped {} oversized bucket(s) affecting {} \
+                         candidate(s); clone groups are a lower bound",
+                        summary.lsh_buckets_skipped, summary.lsh_candidates_affected
+                    ),
+                });
+            }
+            envelope.apply_honesty_to_response(&mut groups);
             groups.delta_basis = delta_basis.clone();
             Ok(CloneReport {
                 groups,

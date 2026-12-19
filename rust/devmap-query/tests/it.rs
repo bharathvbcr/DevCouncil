@@ -103,6 +103,8 @@ mod git_is_bounded_on_the_artifact_path;
 #[cfg(feature = "parse")]
 mod graph_intel_is_emitted;
 mod guide_write_security;
+#[cfg(feature = "parse")]
+mod honesty_envelope_clones_and_trace;
 mod host_artifact_provider;
 #[cfg(feature = "parse")]
 mod impact_layers_come_from_the_kernel;

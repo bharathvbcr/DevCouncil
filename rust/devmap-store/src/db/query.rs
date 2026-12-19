@@ -2483,6 +2483,35 @@ impl Store {
     /// One owner because two readers of the same column would eventually
     /// disagree about which arrays to strip, and the caller that strips less
     /// pulls 10 MB per query without anything saying so.
+    /// Lightweight [`AnalysisDisclosure`] for the latest generation, stripping
+    /// the unbounded `dead_symbols` and `communities` arrays inside SQLite so
+    /// callers checking corpus honesty pay ~200 bytes instead of decoding the
+    /// full `AnalysisSummary`.
+    pub fn latest_analysis_disclosure(&self) -> Result<Option<AnalysisDisclosure>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+            return Ok(None);
+        };
+        Self::analysis_disclosure_in(&snapshot, generation)
+    }
+
+    /// Count of pattern-recovered files (`gap = 'pattern_recovered'`) in the
+    /// latest generation. Reads only `generation_coverage_gaps`, never
+    /// touching `file_payloads`.
+    pub fn latest_pattern_recovered_count(&self) -> Result<usize> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+            return Ok(0);
+        };
+        let count: i64 = snapshot.query_row(
+            "SELECT COUNT(*) FROM generation_coverage_gaps
+             WHERE generation_id = ?1 AND gap = 'pattern_recovered'",
+            params![generation],
+            |row| row.get(0),
+        )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
     fn analysis_disclosure_in(
         snapshot: &Connection,
         generation: u32,
