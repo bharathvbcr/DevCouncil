@@ -1047,18 +1047,6 @@ impl OpenedWorkspace {
             .collect()
     }
 
-    /// One opened repository's extractions, abandoned when the bound runs out.
-    /// The workspace index sync builds a whole repository snapshot from them;
-    /// queries that can drop rows as they go use [`Self::visit_extractions`].
-    pub(crate) fn read_extractions(
-        &self,
-        opened: &OpenedRepo,
-    ) -> std::result::Result<Vec<devmap_extract::model::Extraction>, ExtractionsUnread> {
-        let mut extractions = Vec::new();
-        self.visit_extractions(opened, |extraction| extractions.push(extraction))?;
-        Ok(extractions)
-    }
-
     /// Stream one opened repository's extractions one row at a time via
     /// `visit`, abandoned when the bound runs out.
     pub(crate) fn visit_extractions<F>(

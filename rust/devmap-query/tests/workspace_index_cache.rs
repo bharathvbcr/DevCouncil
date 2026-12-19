@@ -556,10 +556,10 @@ fn synced_v3_cache_matches_live_transitive_reexport_closure_and_upgrades_v2() {
     {
         let conn = rusqlite::Connection::open(&cache_path).unwrap();
         let ver: i32 = conn
-            .query_row("PRAGMA user_version;", [], |row| row.get(0))
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
             .unwrap();
         assert_eq!(ver, WORKSPACE_INDEX_SCHEMA_VERSION);
-        assert_eq!(ver, 3);
+        assert_eq!(ver, 4);
 
         let reexp_count: i64 = conn
             .query_row(
@@ -625,7 +625,7 @@ fn synced_v3_cache_matches_live_transitive_reexport_closure_and_upgrades_v2() {
         let ver: i32 = conn
             .query_row("PRAGMA user_version;", [], |row| row.get(0))
             .unwrap();
-        assert_eq!(ver, 3);
+        assert_eq!(ver, 4);
     }
 
     let _ = std::fs::remove_dir_all(&base);
@@ -1436,6 +1436,257 @@ fn workspace_answer_reports_lane_metadata_for_fast_and_heavy_questions() {
     .expect("clones answer");
     assert_eq!(clones_ans["queue_lane"], "heavy");
     assert!(clones_ans["queued_ms"].is_u64());
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+#[test]
+fn interned_symbol_refs_layout_bounded_bytes_and_full_impact_parity() {
+    let base = scratch("interned-parity");
+    let core_repo = base.join("core-lib");
+    let barrel_repo = base.join("barrel-lib");
+    let app_repo = base.join("app-svc");
+    let bloat_repo = base.join("repeated-refs-repo");
+
+    // 1. Exported symbol + re-exported (direct & renamed) + aliased import + undefined namesake
+    build_repo(
+        &core_repo,
+        &[
+            ("package.json", r#"{"name": "@acme/core"}"#),
+            (
+                "src/math.ts",
+                "export function computeSettlement(n: number): number { return n * 2; }\n\
+                 export function computeRebate(n: number): number { return n + 1; }\n",
+            ),
+        ],
+    );
+    build_repo(
+        &barrel_repo,
+        &[
+            ("package.json", r#"{"name": "@acme/barrel"}"#),
+            (
+                "src/index.ts",
+                "export { computeSettlement } from '@acme/core';\n\
+                 export { computeRebate as applyRebate } from '@acme/core';\n",
+            ),
+        ],
+    );
+    build_repo(
+        &app_repo,
+        &[
+            ("package.json", r#"{"name": "@acme/app"}"#),
+            (
+                "src/checkout.ts",
+                "import { computeSettlement as calcSettle, applyRebate } from '@acme/barrel';\n\
+                 export function runCheckout(x: number): number {\n\
+                   const a = calcSettle(x);\n\
+                   const b = applyRebate(a);\n\
+                   return ghostUndefinedHelper(b);\n\
+                 }\n",
+            ),
+        ],
+    );
+
+    // 2. Multi-file repo with long paths, long enclosing symbol names, and repeated bare names
+    //    to assert bounded cache bytes per symbol_refs row.
+    let mut bloat_files: Vec<(String, String)> = Vec::new();
+    bloat_files.push((
+        "package.json".to_string(),
+        r#"{"name": "@acme/bloat"}"#.to_string(),
+    ));
+    for i in 0..50 {
+        let path = format!(
+            "src/deeply/nested/enterprise/subsystem/module_{i:02}/long_handler_implementation_{i:02}.ts"
+        );
+        let mut body = format!(
+            "export function handleEnterpriseTransactionPipelineBatchProcessor_{i:02}(x: number): number {{\n  let acc = x;\n"
+        );
+        for j in 0..200 {
+            body.push_str(&format!(
+                "  acc += sharedRepeatedHelper_{:02}(acc + {j});\n",
+                j % 5
+            ));
+        }
+        body.push_str("  return acc;\n}\n");
+        bloat_files.push((path, body));
+    }
+    let bloat_refs: Vec<(&str, &str)> = bloat_files
+        .iter()
+        .map(|(p, b)| (p.as_str(), b.as_str()))
+        .collect();
+    build_repo(&bloat_repo, &bloat_refs);
+
+    let manifest = base.join("workspace.json");
+    write_manifest(
+        &manifest,
+        &[
+            ("core-lib", &core_repo),
+            ("barrel-lib", &barrel_repo),
+            ("app-svc", &app_repo),
+            ("repeated-refs-repo", &bloat_repo),
+        ],
+    );
+
+    let ws = open_ws(&manifest, false);
+
+    // 3. Collect unsynced (live) reports across exported, aliased/re-exported, undefined namesake,
+    //    and completely nonexistent symbols.
+    let queries: &[(&str, Option<&str>)] = &[
+        ("computeSettlement", Some("core-lib")),
+        ("computeRebate", Some("core-lib")),
+        ("ghostUndefinedHelper", None),
+        ("totallyNonexistentSymbolXYZ", None),
+    ];
+    let mut live_reports = Vec::new();
+    for &(sym, src) in queries {
+        let rep = federate_impact_in(&ws, sym, src, 200).unwrap();
+        live_reports.push((sym, serde_json::to_value(&rep).unwrap()));
+    }
+
+    // 4. Sync workspace index and verify v4 integer-interned schema layout.
+    let sync = sync_workspace_index(&ws).unwrap();
+    assert_eq!(sync.repos_synced, 4);
+
+    let cache_path = workspace_index_path(&manifest);
+    {
+        let conn = rusqlite::Connection::open(&cache_path).unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+
+        let ver: i32 = conn
+            .query_row("PRAGMA user_version;", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(ver, 4, "expected workspace index schema version 4");
+
+        // All 5 dictionary tables must exist and be populated.
+        for table in [
+            "ws_repos",
+            "ws_files",
+            "ws_languages",
+            "ws_bare_names",
+            "ws_symbols",
+        ] {
+            let count: i64 = conn
+                .query_row(&format!("SELECT COUNT(*) FROM {table}"), [], |r| r.get(0))
+                .unwrap_or_else(|e| panic!("dictionary table {table} missing or unreadable: {e}"));
+            assert!(count > 0, "dictionary table {table} should be populated");
+        }
+
+        // `symbol_refs` must have integer-interned columns and no un-interned text columns.
+        let mut stmt = conn.prepare("PRAGMA table_info(symbol_refs)").unwrap();
+        let cols: Vec<String> = stmt
+            .query_map([], |r| r.get::<_, String>(1))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        for expected in [
+            "repo_id",
+            "file_id",
+            "is_call",
+            "bare_id",
+            "ref_kind_id",
+            "enclosing_id",
+            "start_byte",
+            "end_byte",
+            "full_name",
+        ] {
+            assert!(
+                cols.iter().any(|c| c == expected),
+                "symbol_refs missing expected column `{expected}`, got: {cols:?}"
+            );
+        }
+        for forbidden in [
+            "repo_name",
+            "file_path",
+            "language",
+            "bare_name",
+            "enclosing_symbol",
+        ] {
+            assert!(
+                !cols.iter().any(|c| c == forbidden),
+                "symbol_refs still has un-interned column `{forbidden}`: {cols:?}"
+            );
+        }
+
+        // `full_name` must be NULL when `name == bare_name`.
+        let total_refs: i64 = conn
+            .query_row("SELECT COUNT(*) FROM symbol_refs", [], |r| r.get(0))
+            .unwrap();
+        let null_full_names: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM symbol_refs WHERE full_name IS NULL",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert!(
+            total_refs >= 1_600,
+            "expected >= 1600 symbol_refs rows, got {total_refs}"
+        );
+        assert!(
+            null_full_names > total_refs / 2,
+            "expected most bare calls to store NULL full_name ({null_full_names}/{total_refs})"
+        );
+
+        // Bounded cache bytes per symbol_refs row: un-interned text columns on this corpus
+        // exceed 220 bytes/row; integer-interned layout stays well under 130 bytes/row total DB.
+        let db_bytes = std::fs::metadata(&cache_path).unwrap().len();
+        let bytes_per_row = db_bytes as f64 / total_refs as f64;
+        assert!(
+            bytes_per_row < 130.0,
+            "expected bounded cache size < 130 bytes/row, got {bytes_per_row:.1} bytes/row ({db_bytes} bytes / {total_refs} rows)"
+        );
+    }
+
+    // 5. Strict synced-vs-unsynced parity across all 4 query categories.
+    for ((sym, src), (_, live_json)) in queries.iter().zip(live_reports.iter()) {
+        let synced_rep = federate_impact_in(&ws, sym, *src, 200).unwrap();
+        let synced_json = serde_json::to_value(&synced_rep).unwrap();
+        assert_eq!(
+            *live_json, synced_json,
+            "synced vs unsynced FederatedImpactReport diverged for `{sym}`"
+        );
+    }
+
+    // 6. Removing a repo and re-syncing must garbage-collect orphaned dictionary rows.
+    write_manifest(
+        &manifest,
+        &[
+            ("core-lib", &core_repo),
+            ("barrel-lib", &barrel_repo),
+            ("app-svc", &app_repo),
+        ],
+    );
+    let ws_trimmed = open_ws(&manifest, false);
+    let resync = sync_workspace_index(&ws_trimmed).unwrap();
+    assert_eq!(resync.repos_unchanged, 3);
+    {
+        let conn = rusqlite::Connection::open(&cache_path).unwrap();
+        let orphan_bare: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ws_bare_names WHERE id NOT IN (SELECT bare_id FROM symbol_refs)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let orphan_syms: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ws_symbols WHERE id NOT IN (SELECT enclosing_id FROM symbol_refs WHERE enclosing_id IS NOT NULL)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let orphan_files: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM ws_files WHERE repo_id NOT IN (SELECT id FROM ws_repos)",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(orphan_bare, 0, "leaked orphaned ws_bare_names rows");
+        assert_eq!(orphan_syms, 0, "leaked orphaned ws_symbols rows");
+        assert_eq!(orphan_files, 0, "leaked orphaned ws_files rows");
+    }
 
     let _ = std::fs::remove_dir_all(&base);
 }

@@ -12,10 +12,10 @@
 //!   so confined/refused repositories are never served from cache and stale generations
 //!   transparently fall back to live extraction reads.
 //! - `sync_workspace_index` opens admitted repositories under `Freshness::GenerationOnly`,
-//!   skips unchanged repositories, extracts changed repositories in parallel, and writes each
-//!   repository in an atomic SQLite WAL transaction.
+//!   skips unchanged repositories, streams changed repositories via `visit_extractions`,
+//!   and commits each repository in an atomic SQLite WAL transaction.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -37,10 +37,7 @@ use crate::federate::{
 pub const WORKSPACE_INDEX_FILENAME: &str = "workspace_index.sqlite";
 
 /// Current SQLite `PRAGMA user_version` for `workspace_index.sqlite`.
-pub const WORKSPACE_INDEX_SCHEMA_VERSION: i32 = 3;
-
-/// Maximum parallel worker threads used when refreshing changed repositories.
-const MAX_SYNC_WORKERS: usize = 8;
+pub const WORKSPACE_INDEX_SCHEMA_VERSION: i32 = 4;
 
 /// Hard per-repository cap on materialized `intra_repo_call_edges` rows to prevent
 /// unbounded cache growth on large monorepos.
@@ -138,35 +135,35 @@ pub(crate) fn compute_workspace_digest(stamps: &[(&str, &str, &str, u32, usize)]
     hex
 }
 
-fn ref_kind_to_str(kind: ReferenceKind) -> &'static str {
+fn ref_kind_to_id(kind: ReferenceKind) -> i64 {
     match kind {
-        ReferenceKind::Call => "Call",
-        ReferenceKind::Constructor => "Constructor",
-        ReferenceKind::Type => "Type",
-        ReferenceKind::TypeQualifier => "TypeQualifier",
-        ReferenceKind::Heritage => "Heritage",
-        ReferenceKind::HeritageInterface => "HeritageInterface",
-        ReferenceKind::Decorator => "Decorator",
-        ReferenceKind::JsxTag => "JsxTag",
-        ReferenceKind::Name => "Name",
-        ReferenceKind::Selector => "Selector",
-        ReferenceKind::EntryName => "EntryName",
+        ReferenceKind::Call => 1,
+        ReferenceKind::Constructor => 2,
+        ReferenceKind::Type => 3,
+        ReferenceKind::TypeQualifier => 4,
+        ReferenceKind::Heritage => 5,
+        ReferenceKind::HeritageInterface => 6,
+        ReferenceKind::Decorator => 7,
+        ReferenceKind::JsxTag => 8,
+        ReferenceKind::Name => 9,
+        ReferenceKind::Selector => 10,
+        ReferenceKind::EntryName => 11,
     }
 }
 
-fn ref_kind_from_str(s: &str) -> Option<ReferenceKind> {
-    match s {
-        "Call" => Some(ReferenceKind::Call),
-        "Constructor" => Some(ReferenceKind::Constructor),
-        "Type" => Some(ReferenceKind::Type),
-        "TypeQualifier" => Some(ReferenceKind::TypeQualifier),
-        "Heritage" => Some(ReferenceKind::Heritage),
-        "HeritageInterface" => Some(ReferenceKind::HeritageInterface),
-        "Decorator" => Some(ReferenceKind::Decorator),
-        "JsxTag" => Some(ReferenceKind::JsxTag),
-        "Name" => Some(ReferenceKind::Name),
-        "Selector" => Some(ReferenceKind::Selector),
-        "EntryName" => Some(ReferenceKind::EntryName),
+fn ref_kind_from_id(id: i64) -> Option<ReferenceKind> {
+    match id {
+        1 => Some(ReferenceKind::Call),
+        2 => Some(ReferenceKind::Constructor),
+        3 => Some(ReferenceKind::Type),
+        4 => Some(ReferenceKind::TypeQualifier),
+        5 => Some(ReferenceKind::Heritage),
+        6 => Some(ReferenceKind::HeritageInterface),
+        7 => Some(ReferenceKind::Decorator),
+        8 => Some(ReferenceKind::JsxTag),
+        9 => Some(ReferenceKind::Name),
+        10 => Some(ReferenceKind::Selector),
+        11 => Some(ReferenceKind::EntryName),
         _ => None,
     }
 }
@@ -399,20 +396,47 @@ CREATE TABLE IF NOT EXISTS entry_name_refs (
 CREATE INDEX IF NOT EXISTS idx_entry_name_refs_repo_name
     ON entry_name_refs(repo_name, name);
 
-CREATE TABLE IF NOT EXISTS symbol_refs (
-    repo_name TEXT NOT NULL,
+CREATE TABLE IF NOT EXISTS ws_repos (
+    id INTEGER PRIMARY KEY,
+    repo_name TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS ws_languages (
+    id INTEGER PRIMARY KEY,
+    language TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS ws_files (
+    id INTEGER PRIMARY KEY,
+    repo_id INTEGER NOT NULL,
     file_path TEXT NOT NULL,
-    language TEXT NOT NULL,
+    language_id INTEGER NOT NULL,
+    UNIQUE(repo_id, file_path)
+);
+
+CREATE TABLE IF NOT EXISTS ws_bare_names (
+    id INTEGER PRIMARY KEY,
+    bare_name TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS ws_symbols (
+    id INTEGER PRIMARY KEY,
+    symbol_name TEXT NOT NULL UNIQUE
+);
+
+CREATE TABLE IF NOT EXISTS symbol_refs (
+    repo_id INTEGER NOT NULL,
+    file_id INTEGER NOT NULL,
     is_call INTEGER NOT NULL,
-    name TEXT NOT NULL,
-    bare_name TEXT NOT NULL,
-    ref_kind TEXT,
-    enclosing_symbol TEXT,
+    bare_id INTEGER NOT NULL,
+    ref_kind_id INTEGER,
+    enclosing_id INTEGER,
     start_byte INTEGER NOT NULL,
-    end_byte INTEGER NOT NULL
+    end_byte INTEGER NOT NULL,
+    full_name TEXT
 );
 CREATE INDEX IF NOT EXISTS idx_symbol_refs_repo_bare
-    ON symbol_refs(repo_name, bare_name);
+    ON symbol_refs(repo_id, bare_id);
 
 CREATE TABLE IF NOT EXISTS repo_providers (
     repo_name TEXT PRIMARY KEY,
@@ -428,6 +452,11 @@ DROP TABLE IF EXISTS resolved_provider_links;
 DROP TABLE IF EXISTS repo_files;
 DROP TABLE IF EXISTS repo_providers;
 DROP TABLE IF EXISTS symbol_refs;
+DROP TABLE IF EXISTS ws_files;
+DROP TABLE IF EXISTS ws_languages;
+DROP TABLE IF EXISTS ws_bare_names;
+DROP TABLE IF EXISTS ws_symbols;
+DROP TABLE IF EXISTS ws_repos;
 DROP TABLE IF EXISTS entry_name_refs;
 DROP TABLE IF EXISTS metal_entry_points;
 DROP TABLE IF EXISTS reexports;
@@ -459,7 +488,8 @@ fn open_read_write_cache(cache_path: &Path) -> Result<Connection> {
     conn.execute_batch(
         "PRAGMA busy_timeout = 5000;
          PRAGMA journal_mode = WAL;
-         PRAGMA synchronous = NORMAL;",
+         PRAGMA synchronous = NORMAL;
+         PRAGMA cache_size = -16000;",
     )
     .with_context(|| {
         format!(
@@ -1038,17 +1068,38 @@ impl WorkspaceIndexReader {
         repo_name: &str,
         bare: &str,
     ) -> Result<Vec<CachedSymbolRef>> {
+        let Some(repo_id): Option<i64> = self
+            .conn
+            .prepare_cached("SELECT id FROM ws_repos WHERE repo_name = ?1")?
+            .query_row(params![repo_name], |row| row.get(0))
+            .optional()?
+        else {
+            return Ok(Vec::new());
+        };
+        let Some(bare_id): Option<i64> = self
+            .conn
+            .prepare_cached("SELECT id FROM ws_bare_names WHERE bare_name = ?1")?
+            .query_row(params![bare], |row| row.get(0))
+            .optional()?
+        else {
+            return Ok(Vec::new());
+        };
+
         let mut stmt = self.conn.prepare_cached(
-            "SELECT file_path, language, is_call, name, ref_kind, enclosing_symbol, start_byte, end_byte
-             FROM symbol_refs
-             WHERE repo_name = ?1 AND bare_name = ?2",
+            "SELECT f.file_path, l.language, r.is_call, r.full_name, r.ref_kind_id,
+                    s.symbol_name, r.start_byte, r.end_byte
+             FROM symbol_refs r
+             JOIN ws_files f ON f.id = r.file_id
+             JOIN ws_languages l ON l.id = f.language_id
+             LEFT JOIN ws_symbols s ON s.id = r.enclosing_id
+             WHERE r.repo_id = ?1 AND r.bare_id = ?2",
         )?;
-        let rows = stmt.query_map(params![repo_name, bare], |row| {
+        let rows = stmt.query_map(params![repo_id, bare_id], |row| {
             let file_path: String = row.get(0)?;
             let language: String = row.get(1)?;
             let is_call: i64 = row.get(2)?;
-            let name: String = row.get(3)?;
-            let ref_kind: Option<String> = row.get(4)?;
+            let full_name: Option<String> = row.get(3)?;
+            let ref_kind_id: Option<i64> = row.get(4)?;
             let enclosing_symbol: Option<String> = row.get(5)?;
             let start_byte: i64 = row.get(6)?;
             let end_byte: i64 = row.get(7)?;
@@ -1060,15 +1111,17 @@ impl WorkspaceIndexReader {
                 file_path,
                 language,
                 is_call != 0,
-                name,
-                ref_kind,
+                full_name,
+                ref_kind_id,
                 enclosing_symbol,
                 span,
             ))
         })?;
         let mut out = Vec::new();
         for row in rows {
-            let (file_path, language, is_call, name, ref_kind, enclosing_symbol, span) = row?;
+            let (file_path, language, is_call, full_name, ref_kind_id, enclosing_symbol, span) =
+                row?;
+            let name = full_name.unwrap_or_else(|| bare.to_string());
             if is_call {
                 out.push(CachedSymbolRef::Call {
                     file_path,
@@ -1081,7 +1134,7 @@ impl WorkspaceIndexReader {
                         span,
                     },
                 });
-            } else if let Some(kind) = ref_kind.as_deref().and_then(ref_kind_from_str) {
+            } else if let Some(kind) = ref_kind_id.and_then(ref_kind_from_id) {
                 out.push(CachedSymbolRef::Reference {
                     file_path,
                     language,
@@ -1135,292 +1188,15 @@ fn decode_import_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<CachedFileImpo
     })
 }
 
-/// Extracted rows for one repository, built in parallel and committed in one atomic transaction.
-struct RepoSnapshot {
-    repo_name: String,
-    stamp: RepoStamp,
-    provided: crate::engine::workspace::Provided,
-    file_paths: Vec<String>,
-    definitions: Vec<DefRow>,
-    imports: Vec<ImportRow>,
-    reexports: Vec<ReexportRow>,
-    metal_entry_points: Vec<MetalEntryRow>,
-    entry_name_refs: Vec<EntryNameRefRow>,
-    symbol_refs: Vec<SymbolRefRow>,
-    intra_repo_call_edges: Vec<IntraRepoCallEdge>,
-}
+fn delete_repo_rows(tx: &rusqlite::Transaction<'_>, repo_name: &str) -> Result<bool> {
+    let repo_id: Option<i64> = tx
+        .query_row(
+            "SELECT id FROM ws_repos WHERE repo_name = ?1",
+            params![repo_name],
+            |row| row.get(0),
+        )
+        .optional()?;
 
-struct DefRow {
-    file_path: String,
-    symbol_name: String,
-    bare_name: String,
-    qualified_name: String,
-    qualified_bare_name: String,
-    kind: String,
-    is_exported: bool,
-}
-
-struct ImportRow {
-    file_path: String,
-    language: String,
-    module_specifier: String,
-    specifier_trimmed: String,
-    imported_names_json: String,
-    local_names_json: String,
-    alias: Option<String>,
-    start_byte: usize,
-    end_byte: usize,
-    bare_names: Vec<String>,
-}
-
-struct ReexportRow {
-    file_path: String,
-    exported_name: String,
-    local_name: Option<String>,
-    module_specifier: String,
-    bare_name: String,
-    local_bare_name: Option<String>,
-}
-
-struct MetalEntryRow {
-    file_path: String,
-    name: String,
-    qualified_name: String,
-}
-
-struct EntryNameRefRow {
-    file_path: String,
-    name: String,
-    from_symbol: Option<String>,
-}
-
-struct SymbolRefRow {
-    file_path: String,
-    language: String,
-    is_call: bool,
-    name: String,
-    bare_name: String,
-    ref_kind: Option<&'static str>,
-    enclosing_symbol: Option<String>,
-    start_byte: usize,
-    end_byte: usize,
-}
-
-fn build_repo_snapshot(
-    repo_name: String,
-    root_path: String,
-    db_path: String,
-    generation_id: u32,
-    pending_count: usize,
-    provided: crate::engine::workspace::Provided,
-    extractions: Vec<Extraction>,
-) -> RepoSnapshot {
-    let mut file_paths = Vec::with_capacity(extractions.len());
-    let mut definitions = Vec::new();
-    let mut imports = Vec::new();
-    let mut reexports = Vec::new();
-    let mut metal_entry_points = Vec::new();
-    let mut entry_name_refs = Vec::new();
-    let mut symbol_refs = Vec::new();
-    let mut intra_repo_call_edges = Vec::new();
-    let mut seen_call_edges: BTreeSet<(String, String, String)> = BTreeSet::new();
-    let mut dynamic_import_count = 0usize;
-
-    for ext in &extractions {
-        file_paths.push(ext.file_path.clone());
-        // 1. Exported / importable definitions (mirrors federate_impact_in Step 1)
-        let mut seen_def_names: BTreeSet<&str> = BTreeSet::new();
-        for sym in &ext.symbols {
-            if importable(ext, sym) {
-                seen_def_names.insert(sym.name.as_str());
-                definitions.push(DefRow {
-                    file_path: ext.file_path.clone(),
-                    symbol_name: sym.name.clone(),
-                    bare_name: index_bare_key(&sym.name).to_string(),
-                    qualified_name: sym.qualified_name.clone(),
-                    qualified_bare_name: index_bare_key(&sym.qualified_name).to_string(),
-                    kind: sym.kind.as_str().to_string(),
-                    is_exported: sym.is_exported,
-                });
-            }
-        }
-        for exp in &ext.exports {
-            if !seen_def_names.contains(exp.exported_name.as_str()) {
-                seen_def_names.insert(exp.exported_name.as_str());
-                let qualified = format!("{}::{}", ext.file_path, exp.exported_name);
-                let bare = index_bare_key(&exp.exported_name).to_string();
-                definitions.push(DefRow {
-                    file_path: ext.file_path.clone(),
-                    symbol_name: exp.exported_name.clone(),
-                    bare_name: bare.clone(),
-                    qualified_name: qualified,
-                    qualified_bare_name: bare,
-                    kind: "Export".to_string(),
-                    is_exported: true,
-                });
-            }
-            if let Some(specifier) = &exp.module_specifier {
-                let local_bare_name = exp
-                    .local_name
-                    .as_deref()
-                    .map(index_bare_key)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_string);
-                reexports.push(ReexportRow {
-                    file_path: ext.file_path.clone(),
-                    exported_name: exp.exported_name.clone(),
-                    local_name: exp.local_name.clone(),
-                    module_specifier: specifier.clone(),
-                    bare_name: index_bare_key(&exp.exported_name).to_string(),
-                    local_bare_name,
-                });
-            }
-        }
-
-        // 2. Metal entry points
-        for sym in ext.metal_entry_points() {
-            metal_entry_points.push(MetalEntryRow {
-                file_path: ext.file_path.clone(),
-                name: sym.name.clone(),
-                qualified_name: sym.qualified_name.clone(),
-            });
-        }
-
-        // 3. Imports
-        for imp in &ext.imports {
-            if imp.path_load.is_some() {
-                dynamic_import_count += 1;
-                continue;
-            }
-            let spec_trimmed = imp.module_specifier.trim().to_string();
-            let mut bare_set: BTreeSet<String> = BTreeSet::new();
-            for n in &imp.imported_names {
-                let k = index_bare_key(n);
-                if !k.is_empty() {
-                    bare_set.insert(k.to_string());
-                }
-            }
-            let spec_bare = index_bare_key(&spec_trimmed);
-            if !spec_bare.is_empty() {
-                bare_set.insert(spec_bare.to_string());
-            }
-            imports.push(ImportRow {
-                file_path: ext.file_path.clone(),
-                language: ext.language.clone(),
-                module_specifier: imp.module_specifier.clone(),
-                specifier_trimmed: spec_trimmed,
-                imported_names_json: serde_json::to_string(&imp.imported_names)
-                    .unwrap_or_else(|_| "[]".to_string()),
-                local_names_json: serde_json::to_string(&imp.local_names)
-                    .unwrap_or_else(|_| "[]".to_string()),
-                alias: imp.alias.clone(),
-                start_byte: imp.span.start_byte,
-                end_byte: imp.span.end_byte,
-                bare_names: bare_set.into_iter().collect(),
-            });
-        }
-
-        // 4. Calls (+ bounded compact intra-repo caller -> callee adjacency)
-        for call in &ext.calls {
-            let bare = index_bare_key(&call.callee_name);
-            if bare.is_empty() {
-                continue;
-            }
-            if let Some(caller) = call
-                .caller_symbol
-                .as_deref()
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-            {
-                if intra_repo_call_edges.len() < MAX_INTRA_REPO_CALL_EDGES_PER_REPO
-                    && seen_call_edges.insert((
-                        caller.to_string(),
-                        bare.to_string(),
-                        ext.file_path.clone(),
-                    ))
-                {
-                    intra_repo_call_edges.push(IntraRepoCallEdge {
-                        caller_symbol: caller.to_string(),
-                        callee_bare_name: bare.to_string(),
-                        file_path: ext.file_path.clone(),
-                        start_byte: call.span.start_byte,
-                        end_byte: call.span.end_byte,
-                    });
-                }
-            }
-            symbol_refs.push(SymbolRefRow {
-                file_path: ext.file_path.clone(),
-                language: ext.language.clone(),
-                is_call: true,
-                name: call.callee_name.clone(),
-                bare_name: bare.to_string(),
-                ref_kind: None,
-                enclosing_symbol: call.caller_symbol.clone(),
-                start_byte: call.span.start_byte,
-                end_byte: call.span.end_byte,
-            });
-        }
-
-        // 5. References (excluding receiver-typing slots; also capturing EntryName refs)
-        for reference in &ext.references {
-            if reference.kind == ReferenceKind::EntryName {
-                let from_symbol = reference.enclosing_symbol.clone().or_else(|| {
-                    reference
-                        .assigned_to
-                        .as_ref()
-                        .map(|binding| format!("{}::{binding}", ext.file_path))
-                });
-                entry_name_refs.push(EntryNameRefRow {
-                    file_path: ext.file_path.clone(),
-                    name: reference.name.clone(),
-                    from_symbol,
-                });
-            }
-            if is_receiver_slot(reference) {
-                continue;
-            }
-            let bare = index_bare_key(&reference.name);
-            if bare.is_empty() {
-                continue;
-            }
-            symbol_refs.push(SymbolRefRow {
-                file_path: ext.file_path.clone(),
-                language: ext.language.clone(),
-                is_call: false,
-                name: reference.name.clone(),
-                bare_name: bare.to_string(),
-                ref_kind: Some(ref_kind_to_str(reference.kind)),
-                enclosing_symbol: reference.enclosing_symbol.clone(),
-                start_byte: reference.span.start_byte,
-                end_byte: reference.span.end_byte,
-            });
-        }
-    }
-
-    file_paths.sort();
-    file_paths.dedup();
-    RepoSnapshot {
-        repo_name,
-        stamp: RepoStamp {
-            root_path,
-            db_path,
-            generation_id,
-            pending_count,
-            dynamic_import_count,
-        },
-        provided,
-        file_paths,
-        definitions,
-        imports,
-        reexports,
-        metal_entry_points,
-        entry_name_refs,
-        symbol_refs,
-        intra_repo_call_edges,
-    }
-}
-
-fn delete_repo_rows(tx: &rusqlite::Transaction<'_>, repo_name: &str) -> Result<()> {
     tx.execute(
         "DELETE FROM intra_repo_call_edges WHERE repo_name = ?1",
         params![repo_name],
@@ -1457,182 +1233,470 @@ fn delete_repo_rows(tx: &rusqlite::Transaction<'_>, repo_name: &str) -> Result<(
         "DELETE FROM entry_name_refs WHERE repo_name = ?1",
         params![repo_name],
     )?;
-    tx.execute(
-        "DELETE FROM symbol_refs WHERE repo_name = ?1",
-        params![repo_name],
-    )?;
+    if let Some(rid) = repo_id {
+        tx.execute("DELETE FROM symbol_refs WHERE repo_id = ?1", params![rid])?;
+        tx.execute("DELETE FROM ws_files WHERE repo_id = ?1", params![rid])?;
+        tx.execute("DELETE FROM ws_repos WHERE id = ?1", params![rid])?;
+    }
     tx.execute(
         "DELETE FROM repo_stamps WHERE repo_name = ?1",
         params![repo_name],
     )?;
+    Ok(repo_id.is_some())
+}
+
+fn gc_unreferenced_dictionary_rows(conn: &mut Connection) -> Result<()> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute(
+        "DELETE FROM ws_bare_names
+         WHERE id NOT IN (SELECT bare_id FROM symbol_refs)",
+        [],
+    )?;
+    tx.execute(
+        "DELETE FROM ws_symbols
+         WHERE id NOT IN (SELECT enclosing_id FROM symbol_refs WHERE enclosing_id IS NOT NULL)",
+        [],
+    )?;
+    tx.execute(
+        "DELETE FROM ws_languages
+         WHERE id NOT IN (SELECT language_id FROM ws_files)",
+        [],
+    )?;
+    tx.commit()?;
     Ok(())
 }
 
-fn write_repo_snapshot(conn: &mut Connection, snapshot: &RepoSnapshot) -> Result<()> {
+fn intern_string(
+    tx: &rusqlite::Transaction<'_>,
+    cache: &mut HashMap<String, i64>,
+    insert_sql: &str,
+    select_sql: &str,
+    value: &str,
+) -> Result<i64> {
+    if let Some(&id) = cache.get(value) {
+        return Ok(id);
+    }
+    let changed = {
+        let mut insert_stmt = tx.prepare_cached(insert_sql)?;
+        insert_stmt.execute(params![value])?
+    };
+    let id = if changed == 1 {
+        tx.last_insert_rowid()
+    } else {
+        let mut select_stmt = tx.prepare_cached(select_sql)?;
+        select_stmt.query_row(params![value], |row| row.get(0))?
+    };
+    cache.insert(value.to_string(), id);
+    Ok(id)
+}
+
+fn intern_repo_file(
+    tx: &rusqlite::Transaction<'_>,
+    repo_id: i64,
+    file_path: &str,
+    language_id: i64,
+) -> Result<i64> {
+    let changed = {
+        let mut insert_stmt = tx.prepare_cached(
+            "INSERT OR IGNORE INTO ws_files (repo_id, file_path, language_id)
+             VALUES (?1, ?2, ?3)",
+        )?;
+        insert_stmt.execute(params![repo_id, file_path, language_id])?
+    };
+    if changed == 1 {
+        Ok(tx.last_insert_rowid())
+    } else {
+        let mut select_stmt =
+            tx.prepare_cached("SELECT id FROM ws_files WHERE repo_id = ?1 AND file_path = ?2")?;
+        Ok(select_stmt.query_row(params![repo_id, file_path], |row| row.get(0))?)
+    }
+}
+
+struct RepoStreamState<'a> {
+    repo_name: &'a str,
+    repo_id: i64,
+    lang_cache: HashMap<String, i64>,
+    bare_cache: HashMap<String, i64>,
+    symbol_cache: HashMap<String, i64>,
+    seen_call_edges: BTreeSet<(String, String, String)>,
+    intra_repo_call_edge_count: usize,
+    dynamic_import_count: usize,
+}
+
+impl<'a> RepoStreamState<'a> {
+    fn new(repo_name: &'a str, repo_id: i64) -> Self {
+        Self {
+            repo_name,
+            repo_id,
+            lang_cache: HashMap::new(),
+            bare_cache: HashMap::new(),
+            symbol_cache: HashMap::new(),
+            seen_call_edges: BTreeSet::new(),
+            intra_repo_call_edge_count: 0,
+            dynamic_import_count: 0,
+        }
+    }
+
+    fn write_extraction(&mut self, tx: &rusqlite::Transaction<'_>, ext: &Extraction) -> Result<()> {
+        let repo_name = self.repo_name;
+        let repo_id = self.repo_id;
+        let language_id = intern_string(
+            tx,
+            &mut self.lang_cache,
+            "INSERT OR IGNORE INTO ws_languages (language) VALUES (?1)",
+            "SELECT id FROM ws_languages WHERE language = ?1",
+            &ext.language,
+        )?;
+        let file_id = intern_repo_file(tx, repo_id, &ext.file_path, language_id)?;
+
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO repo_files (repo_name, file_path) VALUES (?1, ?2)",
+            )?;
+            stmt.execute(params![repo_name, &ext.file_path])?;
+        }
+
+        // 1. Exported / importable definitions (mirrors federate_impact_in Step 1)
+        let mut seen_def_names: BTreeSet<&str> = BTreeSet::new();
+        {
+            let mut def_stmt = tx.prepare_cached(
+                "INSERT INTO exported_definitions
+                 (repo_name, file_path, symbol_name, bare_name, qualified_name, qualified_bare_name, kind, is_exported)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+            )?;
+            let mut reexp_stmt = tx.prepare_cached(
+                "INSERT INTO reexports
+                 (repo_name, file_path, exported_name, local_name, module_specifier, bare_name, local_bare_name)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            )?;
+            for sym in &ext.symbols {
+                if importable(ext, sym) {
+                    seen_def_names.insert(sym.name.as_str());
+                    let bare_name = index_bare_key(&sym.name);
+                    let qualified_bare_name = index_bare_key(&sym.qualified_name);
+                    def_stmt.execute(params![
+                        repo_name,
+                        &ext.file_path,
+                        &sym.name,
+                        bare_name,
+                        &sym.qualified_name,
+                        qualified_bare_name,
+                        sym.kind.as_str(),
+                        i64::from(sym.is_exported),
+                    ])?;
+                }
+            }
+            for exp in &ext.exports {
+                if !seen_def_names.contains(exp.exported_name.as_str()) {
+                    seen_def_names.insert(exp.exported_name.as_str());
+                    let qualified = format!("{}::{}", ext.file_path, exp.exported_name);
+                    let bare = index_bare_key(&exp.exported_name);
+                    def_stmt.execute(params![
+                        repo_name,
+                        &ext.file_path,
+                        &exp.exported_name,
+                        bare,
+                        &qualified,
+                        bare,
+                        "Export",
+                        1_i64,
+                    ])?;
+                }
+                if let Some(specifier) = &exp.module_specifier {
+                    let local_bare_name = exp
+                        .local_name
+                        .as_deref()
+                        .map(index_bare_key)
+                        .filter(|s| !s.is_empty());
+                    let bare_name = index_bare_key(&exp.exported_name);
+                    reexp_stmt.execute(params![
+                        repo_name,
+                        &ext.file_path,
+                        &exp.exported_name,
+                        exp.local_name.as_deref(),
+                        specifier,
+                        bare_name,
+                        local_bare_name,
+                    ])?;
+                }
+            }
+        }
+
+        // 2. Metal entry points
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT INTO metal_entry_points (repo_name, file_path, name, qualified_name)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for sym in ext.metal_entry_points() {
+                stmt.execute(params![
+                    repo_name,
+                    &ext.file_path,
+                    &sym.name,
+                    &sym.qualified_name,
+                ])?;
+            }
+        }
+
+        // 3. Imports
+        {
+            let mut imp_stmt = tx.prepare_cached(
+                "INSERT INTO repo_imports
+                 (repo_name, file_path, language, module_specifier, specifier_trimmed,
+                  imported_names_json, local_names_json, alias, start_byte, end_byte)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+            )?;
+            let mut name_stmt = tx.prepare_cached(
+                "INSERT INTO repo_import_names (repo_name, bare_name, import_id)
+                 VALUES (?1, ?2, ?3)",
+            )?;
+            for imp in &ext.imports {
+                if imp.path_load.is_some() {
+                    self.dynamic_import_count += 1;
+                    continue;
+                }
+                let spec_trimmed = imp.module_specifier.trim();
+                let mut bare_set: BTreeSet<&str> = BTreeSet::new();
+                for n in &imp.imported_names {
+                    let k = index_bare_key(n);
+                    if !k.is_empty() {
+                        bare_set.insert(k);
+                    }
+                }
+                let spec_bare = index_bare_key(spec_trimmed);
+                if !spec_bare.is_empty() {
+                    bare_set.insert(spec_bare);
+                }
+                let imported_names_json =
+                    serde_json::to_string(&imp.imported_names).unwrap_or_else(|_| "[]".to_string());
+                let local_names_json =
+                    serde_json::to_string(&imp.local_names).unwrap_or_else(|_| "[]".to_string());
+                imp_stmt.execute(params![
+                    repo_name,
+                    &ext.file_path,
+                    &ext.language,
+                    &imp.module_specifier,
+                    spec_trimmed,
+                    &imported_names_json,
+                    &local_names_json,
+                    imp.alias.as_deref(),
+                    imp.span.start_byte as i64,
+                    imp.span.end_byte as i64,
+                ])?;
+                let import_id = tx.last_insert_rowid();
+                for bare in bare_set {
+                    name_stmt.execute(params![repo_name, bare, import_id])?;
+                }
+            }
+        }
+
+        // 4. Calls (+ bounded compact intra-repo caller -> callee adjacency)
+        for call in &ext.calls {
+            let bare = index_bare_key(&call.callee_name);
+            if bare.is_empty() {
+                continue;
+            }
+            if let Some(caller) = call
+                .caller_symbol
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+            {
+                if self.intra_repo_call_edge_count < MAX_INTRA_REPO_CALL_EDGES_PER_REPO
+                    && self.seen_call_edges.insert((
+                        caller.to_string(),
+                        bare.to_string(),
+                        ext.file_path.clone(),
+                    ))
+                {
+                    let mut edge_stmt = tx.prepare_cached(
+                        "INSERT INTO intra_repo_call_edges
+                         (repo_name, caller_symbol, callee_bare_name, file_path, start_byte, end_byte)
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                    )?;
+                    edge_stmt.execute(params![
+                        repo_name,
+                        caller,
+                        bare,
+                        &ext.file_path,
+                        call.span.start_byte as i64,
+                        call.span.end_byte as i64,
+                    ])?;
+                    self.intra_repo_call_edge_count += 1;
+                }
+            }
+            let bare_id = intern_string(
+                tx,
+                &mut self.bare_cache,
+                "INSERT OR IGNORE INTO ws_bare_names (bare_name) VALUES (?1)",
+                "SELECT id FROM ws_bare_names WHERE bare_name = ?1",
+                bare,
+            )?;
+            let enclosing_id = match call.caller_symbol.as_deref() {
+                Some(sym) => Some(intern_string(
+                    tx,
+                    &mut self.symbol_cache,
+                    "INSERT OR IGNORE INTO ws_symbols (symbol_name) VALUES (?1)",
+                    "SELECT id FROM ws_symbols WHERE symbol_name = ?1",
+                    sym,
+                )?),
+                None => None,
+            };
+            let full_name = (call.callee_name != bare).then_some(call.callee_name.as_str());
+            let mut ref_stmt = tx.prepare_cached(
+                "INSERT INTO symbol_refs
+                 (repo_id, file_id, is_call, bare_id, ref_kind_id, enclosing_id, start_byte, end_byte, full_name)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?;
+            ref_stmt.execute(params![
+                repo_id,
+                file_id,
+                1_i64,
+                bare_id,
+                None::<i64>,
+                enclosing_id,
+                call.span.start_byte as i64,
+                call.span.end_byte as i64,
+                full_name,
+            ])?;
+        }
+
+        // 5. References (excluding receiver-typing slots; also capturing EntryName refs)
+        for reference in &ext.references {
+            if reference.kind == ReferenceKind::EntryName {
+                let from_symbol = reference.enclosing_symbol.clone().or_else(|| {
+                    reference
+                        .assigned_to
+                        .as_ref()
+                        .map(|binding| format!("{}::{binding}", ext.file_path))
+                });
+                let mut entry_stmt = tx.prepare_cached(
+                    "INSERT INTO entry_name_refs (repo_name, file_path, name, from_symbol)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                entry_stmt.execute(params![
+                    repo_name,
+                    &ext.file_path,
+                    &reference.name,
+                    from_symbol.as_deref(),
+                ])?;
+            }
+            if is_receiver_slot(reference) {
+                continue;
+            }
+            let bare = index_bare_key(&reference.name);
+            if bare.is_empty() {
+                continue;
+            }
+            let bare_id = intern_string(
+                tx,
+                &mut self.bare_cache,
+                "INSERT OR IGNORE INTO ws_bare_names (bare_name) VALUES (?1)",
+                "SELECT id FROM ws_bare_names WHERE bare_name = ?1",
+                bare,
+            )?;
+            let enclosing_id = match reference.enclosing_symbol.as_deref() {
+                Some(sym) => Some(intern_string(
+                    tx,
+                    &mut self.symbol_cache,
+                    "INSERT OR IGNORE INTO ws_symbols (symbol_name) VALUES (?1)",
+                    "SELECT id FROM ws_symbols WHERE symbol_name = ?1",
+                    sym,
+                )?),
+                None => None,
+            };
+            let full_name = (reference.name != bare).then_some(reference.name.as_str());
+            let mut ref_stmt = tx.prepare_cached(
+                "INSERT INTO symbol_refs
+                 (repo_id, file_id, is_call, bare_id, ref_kind_id, enclosing_id, start_byte, end_byte, full_name)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            )?;
+            ref_stmt.execute(params![
+                repo_id,
+                file_id,
+                0_i64,
+                bare_id,
+                Some(ref_kind_to_id(reference.kind)),
+                enclosing_id,
+                reference.span.start_byte as i64,
+                reference.span.end_byte as i64,
+                full_name,
+            ])?;
+        }
+
+        Ok(())
+    }
+}
+
+/// Stream one repository's extractions via `visit_extractions` directly into an atomic
+/// SQLite WAL transaction and commit as soon as the stream finishes.
+///
+/// Returns `Ok(Ok(had_prior_rows))` on commit, `Ok(Err(degraded))` if reading extractions
+/// failed or stopped (rolling back any partial inserts), or `Err(err)` on SQLite error.
+fn sync_single_repo_streaming(
+    conn: &mut Connection,
+    workspace: &OpenedWorkspace,
+    opened: &crate::federate::OpenedRepo,
+) -> Result<std::result::Result<bool, FederatedDegradedRepo>> {
+    let repo_name = &opened.spec.name;
+    let root_path = opened.resolved_root.display().to_string();
+    let db_path = opened.db_path.display().to_string();
+    let provided = crate::engine::workspace::provided_modules(&opened.resolved_root);
+
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0);
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let had_prior_rows = delete_repo_rows(&tx, repo_name)?;
 
-    delete_repo_rows(&tx, &snapshot.repo_name)?;
+    tx.execute(
+        "INSERT INTO ws_repos (repo_name) VALUES (?1)",
+        params![repo_name],
+    )?;
+    let repo_id = tx.last_insert_rowid();
 
-    {
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO exported_definitions
-             (repo_name, file_path, symbol_name, bare_name, qualified_name, qualified_bare_name, kind, is_exported)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-        )?;
-        for d in &snapshot.definitions {
-            stmt.execute(params![
-                &snapshot.repo_name,
-                &d.file_path,
-                &d.symbol_name,
-                &d.bare_name,
-                &d.qualified_name,
-                &d.qualified_bare_name,
-                &d.kind,
-                i64::from(d.is_exported),
-            ])?;
+    let mut state = RepoStreamState::new(repo_name, repo_id);
+    let mut write_err: Option<anyhow::Error> = None;
+
+    let visit_res = workspace.visit_extractions(opened, |ext| {
+        if write_err.is_some() {
+            return;
         }
+        if let Err(err) = state.write_extraction(&tx, &ext) {
+            write_err = Some(err);
+        }
+    });
+
+    if let Some(err) = write_err {
+        return Err(err);
     }
 
-    {
-        let mut imp_stmt = tx.prepare_cached(
-            "INSERT INTO repo_imports
-             (repo_name, file_path, language, module_specifier, specifier_trimmed,
-              imported_names_json, local_names_json, alias, start_byte, end_byte)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        )?;
-        let mut name_stmt = tx.prepare_cached(
-            "INSERT INTO repo_import_names (repo_name, bare_name, import_id)
-             VALUES (?1, ?2, ?3)",
-        )?;
-        for imp in &snapshot.imports {
-            imp_stmt.execute(params![
-                &snapshot.repo_name,
-                &imp.file_path,
-                &imp.language,
-                &imp.module_specifier,
-                &imp.specifier_trimmed,
-                &imp.imported_names_json,
-                &imp.local_names_json,
-                imp.alias.as_deref(),
-                imp.start_byte as i64,
-                imp.end_byte as i64,
-            ])?;
-            let import_id = tx.last_insert_rowid();
-            for bare in &imp.bare_names {
-                name_stmt.execute(params![&snapshot.repo_name, bare, import_id])?;
+    if let Err(unread) = visit_res {
+        // Dropping `tx` rolls back all partial writes for this repository.
+        drop(tx);
+        let reason = match unread {
+            crate::federate::ExtractionsUnread::Failed(err) => {
+                format!("stored extractions could not be decoded: {err}")
             }
-        }
+            crate::federate::ExtractionsUnread::Stopped(why) => {
+                format!("not examined: {why} while its extractions were being read")
+            }
+        };
+        return Ok(Err(FederatedDegradedRepo {
+            repo: repo_name.clone(),
+            root: root_path,
+            db_path,
+            degraded_reason: reason,
+        }));
     }
 
-    {
-        let mut stmt = tx.prepare_cached(
-            "INSERT OR IGNORE INTO repo_files (repo_name, file_path)
-             VALUES (?1, ?2)",
-        )?;
-        for path in &snapshot.file_paths {
-            stmt.execute(params![&snapshot.repo_name, path])?;
-        }
-    }
-
-    {
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO reexports
-             (repo_name, file_path, exported_name, local_name, module_specifier, bare_name, local_bare_name)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
-        )?;
-        for r in &snapshot.reexports {
-            stmt.execute(params![
-                &snapshot.repo_name,
-                &r.file_path,
-                &r.exported_name,
-                r.local_name.as_deref(),
-                &r.module_specifier,
-                &r.bare_name,
-                r.local_bare_name.as_deref(),
-            ])?;
-        }
-    }
-
-    {
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO intra_repo_call_edges
-             (repo_name, caller_symbol, callee_bare_name, file_path, start_byte, end_byte)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-        )?;
-        for edge in &snapshot.intra_repo_call_edges {
-            stmt.execute(params![
-                &snapshot.repo_name,
-                &edge.caller_symbol,
-                &edge.callee_bare_name,
-                &edge.file_path,
-                edge.start_byte as i64,
-                edge.end_byte as i64,
-            ])?;
-        }
-    }
-
-    {
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO metal_entry_points (repo_name, file_path, name, qualified_name)
-             VALUES (?1, ?2, ?3, ?4)",
-        )?;
-        for m in &snapshot.metal_entry_points {
-            stmt.execute(params![
-                &snapshot.repo_name,
-                &m.file_path,
-                &m.name,
-                &m.qualified_name,
-            ])?;
-        }
-    }
-
-    {
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO entry_name_refs (repo_name, file_path, name, from_symbol)
-             VALUES (?1, ?2, ?3, ?4)",
-        )?;
-        for e in &snapshot.entry_name_refs {
-            stmt.execute(params![
-                &snapshot.repo_name,
-                &e.file_path,
-                &e.name,
-                e.from_symbol.as_deref(),
-            ])?;
-        }
-    }
-
-    {
-        let mut stmt = tx.prepare_cached(
-            "INSERT INTO symbol_refs
-             (repo_name, file_path, language, is_call, name, bare_name, ref_kind, enclosing_symbol, start_byte, end_byte)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-        )?;
-        for s in &snapshot.symbol_refs {
-            stmt.execute(params![
-                &snapshot.repo_name,
-                &s.file_path,
-                &s.language,
-                i64::from(s.is_call),
-                &s.name,
-                &s.bare_name,
-                s.ref_kind,
-                s.enclosing_symbol.as_deref(),
-                s.start_byte as i64,
-                s.end_byte as i64,
-            ])?;
-        }
-    }
-
-    let provided_json = serde_json::to_string(&snapshot.provided)
-        .context("failed to serialize cached repo providers")?;
+    let provided_json =
+        serde_json::to_string(&provided).context("failed to serialize cached repo providers")?;
     tx.execute(
         "INSERT OR REPLACE INTO repo_providers (repo_name, provided_json)
          VALUES (?1, ?2)",
-        params![&snapshot.repo_name, &provided_json],
+        params![repo_name, &provided_json],
     )?;
 
     tx.execute(
@@ -1640,18 +1704,18 @@ fn write_repo_snapshot(conn: &mut Connection, snapshot: &RepoSnapshot) -> Result
          (repo_name, root_path, db_path, generation_id, pending_count, dynamic_import_count, synced_at_ms)
          VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
         params![
-            &snapshot.repo_name,
-            &snapshot.stamp.root_path,
-            &snapshot.stamp.db_path,
-            i64::from(snapshot.stamp.generation_id),
-            snapshot.stamp.pending_count as i64,
-            snapshot.stamp.dynamic_import_count as i64,
+            repo_name,
+            &root_path,
+            &db_path,
+            i64::from(opened.latest_generation),
+            opened.pending_count as i64,
+            state.dynamic_import_count as i64,
             now_ms,
         ],
     )?;
 
     tx.commit()?;
-    Ok(())
+    Ok(Ok(had_prior_rows))
 }
 
 /// Build or incrementally refresh `.devmap/workspace_index.sqlite` beside `workspace.manifest_path()`.
@@ -1730,6 +1794,7 @@ pub fn sync_workspace_index(workspace: &OpenedWorkspace) -> Result<WorkspaceSync
     }
 
     // Remove cached rows for repositories no longer admitted or removed from the manifest.
+    let mut deleted_any_existing_repo = false;
     let stale_cached: Vec<String> = existing_stamps
         .keys()
         .filter(|name| !active_names.contains(*name))
@@ -1738,90 +1803,39 @@ pub fn sync_workspace_index(workspace: &OpenedWorkspace) -> Result<WorkspaceSync
     if !stale_cached.is_empty() {
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         for name in &stale_cached {
-            delete_repo_rows(&tx, name)?;
+            if delete_repo_rows(&tx, name)? {
+                deleted_any_existing_repo = true;
+            }
         }
         tx.commit()?;
     }
 
-    // Extract changed repositories in parallel with bounded worker threads.
-    let worker_count = std::thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(4)
-        .min(MAX_SYNC_WORKERS)
-        .min(to_refresh_indices.len().max(1));
-
-    let next_job = std::sync::atomic::AtomicUsize::new(0);
-    let results: std::sync::Mutex<Vec<std::result::Result<RepoSnapshot, FederatedDegradedRepo>>> =
-        std::sync::Mutex::new(Vec::with_capacity(to_refresh_indices.len()));
-
-    if !to_refresh_indices.is_empty() {
-        std::thread::scope(|scope| {
-            for _ in 0..worker_count {
-                scope.spawn(|| loop {
-                    let pos = next_job.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                    let Some(&entry_idx) = to_refresh_indices.get(pos) else {
-                        break;
-                    };
-                    let entry = &workspace.entries[entry_idx];
-                    let outcome = match workspace.open_entry_with(entry, Freshness::GenerationOnly)
-                    {
-                        Ok(opened) => match workspace.read_extractions(&opened) {
-                            Ok(extractions) => {
-                                let provided = crate::engine::workspace::provided_modules(
-                                    &opened.resolved_root,
-                                );
-                                Ok(build_repo_snapshot(
-                                    opened.spec.name.clone(),
-                                    opened.resolved_root.display().to_string(),
-                                    opened.db_path.display().to_string(),
-                                    opened.latest_generation,
-                                    opened.pending_count,
-                                    provided,
-                                    extractions,
-                                ))
-                            }
-                            Err(unread) => {
-                                let reason = match unread {
-                                    crate::federate::ExtractionsUnread::Failed(err) => {
-                                        format!("stored extractions could not be decoded: {err}")
-                                    }
-                                    crate::federate::ExtractionsUnread::Stopped(why) => {
-                                        format!(
-                                            "not examined: {why} while its extractions were being read"
-                                        )
-                                    }
-                                };
-                                Err(FederatedDegradedRepo {
-                                    repo: opened.spec.name.clone(),
-                                    root: opened.resolved_root.display().to_string(),
-                                    db_path: opened.db_path.display().to_string(),
-                                    degraded_reason: reason,
-                                })
-                            }
-                        },
-                        Err(refused) => Err(refused),
-                    };
-                    results
-                        .lock()
-                        .unwrap_or_else(|p| p.into_inner())
-                        .push(outcome);
-                });
-            }
-        });
-    }
-
+    // Stream each changed repository's extractions directly into SQLite and commit
+    // immediately when its stream finishes so full repository Vec<Extraction> and
+    // snapshot buffers are never materialized in memory.
     let mut synced_repos = Vec::new();
-    let collected = results.into_inner().unwrap_or_else(|p| p.into_inner());
-    for outcome in collected {
-        match outcome {
-            Ok(snapshot) => {
-                write_repo_snapshot(&mut conn, &snapshot)?;
-                synced_repos.push(snapshot.repo_name);
-            }
-            Err(degraded) => {
-                repos_degraded.push(degraded);
+    for entry_idx in to_refresh_indices {
+        let entry = &workspace.entries[entry_idx];
+        match workspace.open_entry_with(entry, Freshness::GenerationOnly) {
+            Ok(opened) => match sync_single_repo_streaming(&mut conn, workspace, &opened)? {
+                Ok(had_prior_rows) => {
+                    if had_prior_rows {
+                        deleted_any_existing_repo = true;
+                    }
+                    synced_repos.push(opened.spec.name);
+                }
+                Err(degraded) => {
+                    repos_degraded.push(degraded);
+                }
+            },
+            Err(refused) => {
+                repos_degraded.push(refused);
             }
         }
+    }
+
+    if deleted_any_existing_repo {
+        gc_unreferenced_dictionary_rows(&mut conn)?;
     }
 
     // Ensure deterministic output order regardless of parallel completion order.
@@ -2200,7 +2214,7 @@ mod tests {
         let report = sync_workspace_index(&ws).unwrap();
         assert_eq!(report.repos_synced, 2);
 
-        // Verify schema version is 3 and `repo_providers` + `repo_files` are populated.
+        // Verify schema version is 4 and `repo_providers` + `repo_files` are populated.
         let cache_path = workspace_index_path(&manifest);
         {
             let conn = Connection::open(&cache_path).unwrap();
@@ -2208,7 +2222,7 @@ mod tests {
                 .query_row("PRAGMA user_version;", [], |row| row.get(0))
                 .unwrap();
             assert_eq!(user_ver, WORKSPACE_INDEX_SCHEMA_VERSION);
-            assert_eq!(user_ver, 3);
+            assert_eq!(user_ver, 4);
         }
         let reader = WorkspaceIndexReader::open_read_only(&manifest).expect("open cache");
         let cached_files = reader
@@ -2259,11 +2273,11 @@ mod tests {
             impact.hits
         );
 
-        // Downgrading `PRAGMA user_version` to 2 (schema v2 mismatch) must
+        // Downgrading `PRAGMA user_version` to 3 (schema v3 mismatch) must
         // transparently fall back to live `provided_modules` without failing.
         {
             let conn = Connection::open(&cache_path).unwrap();
-            conn.execute_batch("PRAGMA user_version = 2;").unwrap();
+            conn.execute_batch("PRAGMA user_version = 3;").unwrap();
         }
         assert!(WorkspaceIndexReader::open_read_only(&manifest).is_none());
 
@@ -2276,7 +2290,7 @@ mod tests {
         );
         assert_eq!(fallback_links.links.len(), links.links.len());
 
-        // Re-syncing cleanly rebuilds the v2 cache to v3.
+        // Re-syncing cleanly rebuilds the v3 cache to v4.
         let rebuilt = sync_workspace_index(&ws).unwrap();
         assert_eq!(rebuilt.repos_synced, 2);
         assert!(WorkspaceIndexReader::open_read_only(&manifest).is_some());
@@ -2285,7 +2299,7 @@ mod tests {
             let user_ver: i32 = conn
                 .query_row("PRAGMA user_version;", [], |row| row.get(0))
                 .unwrap();
-            assert_eq!(user_ver, 3);
+            assert_eq!(user_ver, 4);
         }
 
         let _ = std::fs::remove_dir_all(&base);
