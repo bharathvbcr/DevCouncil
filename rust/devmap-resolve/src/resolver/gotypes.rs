@@ -1252,6 +1252,7 @@ impl Resolver {
                             .collect(),
                     )
                 }
+                Member::External(path) => Op::Val(Ty::External { path }),
                 _ => Op::Unknown,
             },
             _ => Op::Unknown,
@@ -1277,7 +1278,9 @@ impl Resolver {
             Op::IfaceFun(results) => Self::go_pack(results),
             Op::Type(ty) => Op::Val(ty),
             Op::Val(Ty::Func(_, results)) => Self::go_pack(results),
-            Op::ExternalPkgMember(path) if targs.is_empty() => Op::Val(Ty::External { path }),
+            Op::ExternalPkgMember(path) | Op::Val(Ty::External { path }) if targs.is_empty() => {
+                Op::Val(Ty::External { path })
+            }
             Op::Builtin(name) => {
                 let Some(first) = arg0 else {
                     return Op::Unknown;
