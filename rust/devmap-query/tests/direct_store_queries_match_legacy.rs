@@ -213,7 +213,31 @@ fn direct_cypher_matches_legacy_on_nodes_edges_routes_and_refusals() {
     for (q, limit) in queries {
         let legacy = cypher::run(&f.core_graph, q, limit);
         let direct = cypher::run_from_store(&f.store, q, limit, &cancel).unwrap();
-        assert_eq!(direct, legacy, "cypher mismatch for query: {q}");
+        let mut direct_for_parity = direct.clone();
+        if let Some(obj) = direct_for_parity.as_object_mut() {
+            // `cypher::run_from_store` attaches store-level `honesty` and
+            // `walk_incomplete` from `latest_analysis_disclosure()` (e.g.
+            // unresolved attribution on relationship queries), which the
+            // legacy `core_graph` JSON (`{schema_version, nodes, edges}`)
+            // does not carry.
+            let has_relationships = obj
+                .get("relationships")
+                .and_then(|v| v.as_array())
+                .is_some_and(|r| !r.is_empty());
+            if has_relationships && obj.get("ok").and_then(|v| v.as_bool()) == Some(true) {
+                assert!(
+                    obj.get("honesty").is_some(),
+                    "expected store-backed relationship cypher query to report honesty: {q} -> {direct}"
+                );
+                assert!(
+                    obj.get("walk_incomplete").is_some(),
+                    "expected store-backed relationship cypher query to report walk_incomplete: {q} -> {direct}"
+                );
+                obj.remove("honesty");
+                obj.remove("walk_incomplete");
+            }
+        }
+        assert_eq!(direct_for_parity, legacy, "cypher mismatch for query: {q}");
     }
 }
 

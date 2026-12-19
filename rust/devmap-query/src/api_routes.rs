@@ -883,9 +883,7 @@ pub fn route_map(root: &Path, graph: &Value, budget: &ScanBudget) -> Value {
     });
     attach_route_honesty(
         &mut out,
-        crate::model::SourceFreshness::unverified(
-            "in-memory graph query; store freshness not checked",
-        ),
+        unverified_route_source_freshness(),
         crate::honesty::HonestySummary::default(),
     );
     out
@@ -994,16 +992,19 @@ pub fn attach_route_honesty(
     }
 }
 
+fn unverified_route_source_freshness() -> crate::model::SourceFreshness {
+    crate::model::SourceFreshness::unverified(
+        "whole-tree source freshness was not checked for this answer; run `devmap status` \
+(or call `devmap_status`) for a verified verdict",
+    )
+}
+
 fn inherit_route_honesty(from_mapped: &Value, out: &mut Value) {
     let source_freshness = from_mapped
         .get("source_freshness")
         .cloned()
         .and_then(|v| serde_json::from_value::<crate::model::SourceFreshness>(v).ok())
-        .unwrap_or_else(|| {
-            crate::model::SourceFreshness::unverified(
-                "in-memory graph query; store freshness not checked",
-            )
-        });
+        .unwrap_or_else(unverified_route_source_freshness);
     if let Some(existing_honesty) = from_mapped
         .get("honesty")
         .cloned()
@@ -1136,9 +1137,7 @@ pub fn shape_check(
         });
         attach_route_honesty(
             &mut out,
-            crate::model::SourceFreshness::unverified(
-                "in-memory graph query; store freshness not checked",
-            ),
+            unverified_route_source_freshness(),
             crate::honesty::HonestySummary::default(),
         );
         return out;
@@ -1443,9 +1442,7 @@ fn api_impact_miss(target: &str, all_routes: &[Value], scan: Value) -> Value {
     });
     attach_route_honesty(
         &mut out,
-        crate::model::SourceFreshness::unverified(
-            "in-memory graph query; store freshness not checked",
-        ),
+        unverified_route_source_freshness(),
         crate::honesty::HonestySummary::default(),
     );
     out

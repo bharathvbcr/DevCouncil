@@ -695,7 +695,8 @@ pub fn run(graph: &Value, query: &str, default_limit: usize) -> Value {
     attach_cypher_honesty(
         &mut result,
         crate::model::SourceFreshness::unverified(
-            "in-memory graph query; store freshness not checked",
+            "whole-tree source freshness was not checked for this answer; run `devmap status` \
+(or call `devmap_status`) for a verified verdict",
         ),
         crate::honesty::HonestySummary::default(),
     );
