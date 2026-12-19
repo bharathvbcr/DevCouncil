@@ -184,6 +184,7 @@ pub(super) fn is_symbol_binding(node: Node, source: &str) -> bool {
                 value.kind(),
                 "arrow_function" | "function_expression" | "generator_function"
             ) || js_wrapped_function(value, source).is_some()
+                || (is_module_level(parent) && js_is_constructor_factory_call(value, source))
         });
     }
     false

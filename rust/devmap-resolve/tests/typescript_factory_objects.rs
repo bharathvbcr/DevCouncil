@@ -372,3 +372,140 @@ fn svelte5_attach_expressions_resolve_to_script_functions() {
         "expected Calls edge to watchActivity, got {calls:?}"
     );
 }
+
+#[test]
+fn module_level_dollar_constructor_factory_exports_resolve_same_file_calls_without_local_binding_miss() {
+    let schemas = "\
+import * as core from './core';
+import { $constructor } from './core';
+
+export interface ZodPreprocess {
+  _def: unknown;
+}
+
+export const ZodPreprocess: core.$constructor<ZodPreprocess> = /*@__PURE__*/ core.$constructor(
+  'ZodPreprocess',
+  (inst, def) => {
+    inst._def = def;
+  }
+);
+
+export const ZodMiniOptional = $constructor('ZodMiniOptional', (inst, def) => {
+  inst._def = def;
+});
+
+const InternalCtor = core.$constructor('InternalCtor', (inst, def) => {
+  inst._def = def;
+});
+
+export function preprocess(fn: unknown, schema: unknown) {
+  return new ZodPreprocess({ fn, schema });
+}
+
+export function callDirectly(def: unknown) {
+  return ZodPreprocess(def);
+}
+
+export function optional(inner: unknown) {
+  return new ZodMiniOptional({ inner });
+}
+
+export function buildInternal(def: unknown) {
+  return InternalCtor(def);
+}
+
+export function shadowed(ZodPreprocess: any) {
+  return ZodPreprocess();
+}
+";
+    let core = "\
+export function $constructor(name: string, init: unknown) {
+  return function Ctor(def: unknown) { return def; };
+}
+";
+    let schemas_ext = extract_file("src/schemas.ts", schemas);
+    for (name, expected_exported) in [
+        ("ZodPreprocess", true),
+        ("ZodMiniOptional", true),
+        ("InternalCtor", false),
+    ] {
+        assert!(
+            schemas_ext.symbols.iter().any(|s| {
+                s.name == name
+                    && s.kind == devmap_extract::model::SymbolKind::Function
+                    && s.is_exported == expected_exported
+            }),
+            "expected {name} to be extracted as Function (exported={expected_exported}), got: {:?}",
+            schemas_ext
+                .symbols
+                .iter()
+                .filter(|s| s.name == name)
+                .map(|s| (&s.name, s.kind, s.is_exported))
+                .collect::<Vec<_>>()
+        );
+    }
+
+    let res = resolve(&[("src/core.ts", core), ("src/schemas.ts", schemas)]);
+
+    for (caller, expected) in [
+        (
+            "src/schemas.ts::preprocess",
+            "src/schemas.ts::ZodPreprocess",
+        ),
+        (
+            "src/schemas.ts::callDirectly",
+            "src/schemas.ts::ZodPreprocess",
+        ),
+        (
+            "src/schemas.ts::optional",
+            "src/schemas.ts::ZodMiniOptional",
+        ),
+        (
+            "src/schemas.ts::buildInternal",
+            "src/schemas.ts::InternalCtor",
+        ),
+    ] {
+        let found: Vec<&str> = res
+            .edges
+            .iter()
+            .filter(|e| e.edge_kind == EdgeKind::Calls && e.source_symbol == caller)
+            .map(|e| e.target_symbol.as_str())
+            .collect();
+        assert!(
+            found.contains(&expected),
+            "{caller}: expected {expected}, got {found:?}\nunresolved: {:?}",
+            res.unresolved
+        );
+    }
+
+    let local_binding_misses: Vec<_> = res
+        .unresolved
+        .iter()
+        .filter(|u| {
+            u.source_file == "src/schemas.ts"
+                && u.source_symbol != "src/schemas.ts::shadowed"
+                && matches!(
+                    u.callee_name.as_str(),
+                    "ZodPreprocess" | "ZodMiniOptional" | "InternalCtor"
+                )
+        })
+        .collect();
+    assert!(
+        local_binding_misses.is_empty(),
+        "same-file calls to $constructor exports must not hit local_binding_miss: {local_binding_misses:?}"
+    );
+
+    let shadowed_calls: Vec<&str> = res
+        .edges
+        .iter()
+        .filter(|e| {
+            e.edge_kind == EdgeKind::Calls && e.source_symbol == "src/schemas.ts::shadowed"
+        })
+        .map(|e| e.target_symbol.as_str())
+        .collect();
+    assert!(
+        !shadowed_calls.contains(&"src/schemas.ts::ZodPreprocess"),
+        "local parameter shadowing ZodPreprocess must abstain: {shadowed_calls:?}"
+    );
+}
+

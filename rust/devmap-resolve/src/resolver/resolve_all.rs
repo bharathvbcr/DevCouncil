@@ -781,7 +781,16 @@ impl Resolver {
                             // Only a Kotlin value of unknown or function type shadows.
                             let typed_non_invokable = family == LangFamily::Java
                                 || (family == LangFamily::Kotlin && binding.declared_type.is_some());
-                            if !typed_non_invokable {
+                            let file_scope_callable = family == LangFamily::JsTs
+                                && binding.scope.as_deref() == Some(ext.file_path.as_str())
+                                && self.symbol_index.get(&call.callee_name).is_some_and(|hits| {
+                                    hits.iter().any(|(path, kind, _, identity)| {
+                                        path == &ext.file_path
+                                            && *kind == SymbolKind::Function
+                                            && self.declared_at_file_level(path, identity)
+                                    })
+                                });
+                            if !typed_non_invokable && !file_scope_callable {
                                 local_binding_miss = true;
                                 resolution = Some(Arc::new(Resolution::Unresolved {
                                     reason: "the callee is a local binding whose value is not known".to_string(),
@@ -1938,7 +1947,11 @@ impl Resolver {
                                     .filter(|identity| {
                                         !self.file_declares_as(&ext.file_path, identity, |kind| {
                                             Self::never_a_call_target(family, kind)
-                                        })
+                                        }) || self.file_declares_as(
+                                            &ext.file_path,
+                                            identity,
+                                            |kind| !Self::never_a_call_target(family, kind),
+                                        )
                                     })
                                 {
                                     resolution = Some(Arc::new(Resolution::SameFile {
