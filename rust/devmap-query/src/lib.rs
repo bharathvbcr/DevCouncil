@@ -188,12 +188,16 @@ pub use merge_queue::{
 pub use model::*;
 pub use snapshots::{semantic_snapshot_for_file, semantic_snapshots, SemanticSnapshot};
 pub use stacked::{
-    base_generation_dir, bases_root_dir, gc_unused_bases, gc_unused_bases_waiting,
-    legacy_base_store_anchor_root, provision_stacked_worktree, publish_base_snapshot,
+    base_generation_dir, bases_root_dir, gc_bases_best_effort, gc_bases_with_policy,
+    gc_unused_bases, gc_unused_bases_waiting, legacy_base_store_anchor_root,
+    provision_stacked_worktree, provision_stacked_worktree_with_gc, publish_base_snapshot,
     query_semantic_conflicts, refuse_legacy_base_store_ref,
-    seed_derived_artifacts_and_reuse_caches, BaseKey, BaseManifest, FileRecord, GcBasesReport,
-    StackLease, StackedStatus, StackedStore, StackedSyncReport, SyncTarget,
-    DEFAULT_REBASE_DELTA_BYTES, DEFAULT_REBASE_DIRTY_FILES, STACK_FORMAT_VERSION,
+    seed_derived_artifacts_and_reuse_caches, BaseKey, BaseManifest, FileRecord, GcBasesPolicy,
+    GcBasesReport, StackLease, StackedStatus, StackedStore, StackedSyncReport, SyncTarget,
+    BACKGROUND_GC_LOCK_WAIT, DEFAULT_AUTO_GC_MAX_REMOVALS, DEFAULT_AUTO_GC_TIME_BUDGET,
+    DEFAULT_BASES_MAX_AGE, DEFAULT_BASES_MAX_BYTES, DEFAULT_GC_MAX_REMOVALS,
+    DEFAULT_GC_TIME_BUDGET, DEFAULT_REBASE_DELTA_BYTES, DEFAULT_REBASE_DIRTY_FILES,
+    DEFAULT_STAGE_GRACE_WINDOW, STACK_FORMAT_VERSION,
 };
 pub use workspace_index::{
     sync_workspace_index, workspace_index_path, WorkspaceSyncReport, WORKSPACE_INDEX_FILENAME,
