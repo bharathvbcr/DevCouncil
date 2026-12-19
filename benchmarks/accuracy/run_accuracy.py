@@ -818,9 +818,7 @@ def render_report(summary: dict) -> str:
         "|---|---|---|",
     ])
     for tool, info in sorted(prov["binaries"].items()):
-        path_disp = info.get("path") or "not installed"
-        sha_disp = info.get("sha256") or "—"
-        lines.append(f"| `{tool}` | `{path_disp}` | `{sha_disp}` |")
+        lines.append(f"| `{tool}` | `{info['path']}` | `{info['sha256']}` |")
 
     lines.extend([
         "",
@@ -873,20 +871,20 @@ def main(argv: list[str] | None = None) -> int:
     if not rg_bin:
         raise SystemExit("rg binary not found on PATH")
 
-    lsp_bins: dict[str, str | None] = {}
+    lsp_bins: dict[str, str] = {}
     for r in corpus["repositories"]:
         srv = r["lsp_server"]
-        lsp_bins[srv] = resolve_lsp_binary(srv)
+        b = resolve_lsp_binary(srv)
+        if not b:
+            raise SystemExit(f"LSP binary not found: {srv}")
+        lsp_bins[srv] = b
 
-    binaries_prov: dict[str, dict] = {
+    binaries_prov = {
         "devmap": {"path": str(devmap_bin), "sha256": sha256_file(devmap_bin)},
         "rg": {"path": rg_bin, "sha256": sha256_file(Path(rg_bin))},
     }
     for srv, bpath in lsp_bins.items():
-        if bpath:
-            binaries_prov[srv] = {"path": bpath, "sha256": sha256_file(Path(bpath))}
-        else:
-            binaries_prov[srv] = {"path": None, "sha256": None, "status": "not_installed"}
+        binaries_prov[srv] = {"path": bpath, "sha256": sha256_file(Path(bpath))}
 
     blast_cases = json.loads((args.cases_dir / "blast_cases.json").read_text())
     suspects_cases = json.loads((args.cases_dir / "suspects_cases.json").read_text())
@@ -958,29 +956,19 @@ def main(argv: list[str] | None = None) -> int:
                     lambda: run_rg_baseline(wt, case["symbol"], case["def_file"], rmeta["extensions"], rg_bin),
                     args.repeats,
                 )
-                lsp_bin = lsp_bins.get(rmeta["lsp_server"])
-                if lsp_bin:
-                    lsp_res = run_repeated(
-                        lambda: query_lsp_references(
-                            wt,
-                            case["def_file"],
-                            case["def_line"],
-                            case["def_col"],
-                            rmeta["language"],
-                            rmeta["lsp_server"],
-                            lsp_bin,
-                            timeout_s=args.lsp_timeout,
-                        ),
-                        args.repeats,
-                    )
-                else:
-                    lsp_res = {
-                        "ok": False,
-                        "files": [],
-                        "locations": 0,
-                        "error": "lsp_binary_not_found",
-                        **compute_wall_stats([0.0] * args.repeats),
-                    }
+                lsp_res = run_repeated(
+                    lambda: query_lsp_references(
+                        wt,
+                        case["def_file"],
+                        case["def_line"],
+                        case["def_col"],
+                        rmeta["language"],
+                        rmeta["lsp_server"],
+                        lsp_bins[rmeta["lsp_server"]],
+                        timeout_s=args.lsp_timeout,
+                    ),
+                    args.repeats,
+                )
                 lsp_files = {f for f in lsp_res["files"] if f != case["def_file"]}
 
                 ensure_clean_checkout(wt, case["commit"])
