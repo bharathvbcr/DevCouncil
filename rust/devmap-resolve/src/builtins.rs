@@ -493,10 +493,13 @@ const HOST_GLOBALS: &[(&str, &str)] = &[
 ///
 /// Sorted by name: `host_global_object` uses `binary_search_by_key`.
 const HOST_GLOBAL_OBJECTS: &[(&str, &str)] = &[
+    ("AbortController", "web+node"),
+    ("AbortSignal", "web+node"),
     ("Array", "ecma"),
     ("Atomics", "ecma"),
     ("BigInt", "ecma"),
     ("Boolean", "ecma"),
+    ("Buffer", "node"),
     ("Date", "ecma"),
     ("Intl", "ecma"),
     ("JSON", "ecma"),
@@ -511,6 +514,10 @@ const HOST_GLOBAL_OBJECTS: &[(&str, &str)] = &[
     ("Set", "ecma"),
     ("String", "ecma"),
     ("Symbol", "ecma"),
+    ("TextDecoder", "web+node"),
+    ("TextEncoder", "web+node"),
+    ("URL", "web+node"),
+    ("URLSearchParams", "web+node"),
     ("WeakMap", "ecma"),
     ("WeakSet", "ecma"),
     ("console", "web+node"),
@@ -2127,11 +2134,17 @@ mod tests {
         }
     }
 
-    /// X48. The object table, held to the same two properties, plus the one
-    /// that keeps the two tables from answering each other's question: a
-    /// *function* the runtime injects and an *object* it injects are asked
-    /// about in different positions — callee and receiver root — and a name in
-    /// both would make the answer depend on which position it was written in.
+    /// X48. The object table, held to the same two properties, plus the rule
+    /// keeping non-constructor functions and non-callable objects disjoint:
+    /// lowercase host objects (`console`, `window`, `process`) must never be
+    /// callable in `HOST_GLOBALS`, and lowercase host functions (`fetch`,
+    /// `setTimeout`) must never appear in `HOST_GLOBAL_OBJECTS`. PascalCase
+    /// Web/Node constructors (`Buffer`, `URL`, `TextEncoder`, `AbortSignal`,
+    /// etc.) legitimately appear in both (for `new URL(...)` and
+    /// `URL.createObjectURL(...)` / `new TextEncoder().encode(...)`), just as
+    /// ECMA constructors appear in both `JS_BUILTINS` and
+    /// `HOST_GLOBAL_OBJECTS`, provided both tables cite the exact same
+    /// environment.
     #[test]
     fn the_host_global_object_table_is_sorted_unique_and_disjoint() {
         let names: Vec<&str> = HOST_GLOBAL_OBJECTS.iter().map(|(name, _)| *name).collect();
@@ -2149,14 +2162,19 @@ mod tests {
                 "{name:?} names an environment {environment:?} that is not one \
                  of the four this crate can cite"
             );
-            assert!(
-                HOST_GLOBALS
-                    .binary_search_by_key(name, |(global, _)| *global)
-                    .is_err(),
-                "{name:?} is claimed as both a host global function and a host \
-                 global object; the tier would then depend on the position the \
-                 name was written in rather than on evidence"
-            );
+            if let Ok(idx) = HOST_GLOBALS.binary_search_by_key(name, |(global, _)| *global) {
+                assert!(
+                    name.starts_with(|c: char| c.is_ascii_uppercase()),
+                    "{name:?} is a lowercase name claimed as both a host global \
+                     function and a host global object; non-constructor names must \
+                     remain strictly disjoint"
+                );
+                assert_eq!(
+                    HOST_GLOBALS[idx].1, *environment,
+                    "{name:?} must cite the same environment in HOST_GLOBALS and \
+                     HOST_GLOBAL_OBJECTS"
+                );
+            }
         }
     }
 

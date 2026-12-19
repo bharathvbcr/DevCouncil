@@ -251,3 +251,232 @@ def area(radius):
          {classes:?}"
     );
 }
+
+/// Interface/class `Field` and `Method` symbols named `document`, `process`, or
+/// `window` must NOT veto `HostGlobal` classification for runtime globals.
+#[test]
+fn field_and_method_members_do_not_veto_host_globals() {
+    const MEMBERS: &str = "\
+export interface ConflictSession {
+  document: string;
+  process: number;
+  window: boolean;
+}
+
+export class SessionHolder {
+  document: string = '';
+  process() {
+    return 1;
+  }
+  window() {
+    return 2;
+  }
+}
+
+export class LocalDom {
+  querySelector(s: string) { return s; }
+  exit(code: number) { return code; }
+  addEventListener(ev: string) { return ev; }
+}
+";
+    const CALLER: &str = "\
+export function boot() {
+  document.querySelector('#app');
+  window.addEventListener('load');
+  return process.exit(0);
+}
+";
+    let result = resolve(&[("session.ts", MEMBERS), ("boot.ts", CALLER)]);
+
+    for (name, expected_env) in [
+        ("querySelector", "web"),
+        ("addEventListener", "web"),
+        ("exit", "node"),
+    ] {
+        let classes = classes_for(&result, name);
+        assert!(
+            !classes.is_empty(),
+            "{name} must be recorded in unresolved ledger"
+        );
+        assert!(
+            classes.iter().all(|class| class == "host_global"),
+            "`Field`/`Method` members named `document`/`process`/`window` must not veto \
+             host global `{name}` — got {classes:?}"
+        );
+        assert_eq!(
+            environment_for(&result, name).as_deref(),
+            Some(expected_env)
+        );
+    }
+}
+
+/// Top-level class, function, or variable declarations named `document`,
+/// `process`, or `window` MUST still veto `HostGlobal`.
+#[test]
+fn top_level_declarations_still_veto_host_globals() {
+    const SHADOW_DECLS: &str = "\
+export class document {
+  static querySelector(s: string) { return s; }
+}
+export function process() { return 0; }
+export const window = { addEventListener: (_e: string) => {} };
+";
+    const CALLER: &str = "\
+export function run() {
+  document.querySelector('#x');
+  process.exit(1);
+  window.addEventListener('click');
+}
+";
+    let result = resolve(&[("shadow.ts", SHADOW_DECLS), ("run.ts", CALLER)]);
+
+    for name in ["querySelector", "exit", "addEventListener"] {
+        let classes = classes_for(&result, name);
+        assert!(
+            classes.iter().all(|class| class != "host_global"),
+            "top-level declaration must still veto host global `{name}` — got {classes:?}"
+        );
+    }
+}
+
+/// All seven added Web/Node globals (`AbortController`, `AbortSignal`,
+/// `Buffer`, `TextDecoder`, `TextEncoder`, `URL`, `URLSearchParams`) classify
+/// as `host_global` with their respective environments.
+#[test]
+fn expanded_web_and_node_host_global_objects_classify_cleanly() {
+    const NAMESAKES: &str = "\
+export class Local {
+  abort() {}
+  timeout(ms: number) { return ms; }
+  from(s: string) { return s; }
+  decode(b: unknown) { return b; }
+  encode(s: string) { return s; }
+  createObjectURL(x: unknown) { return x; }
+  toString() { return ''; }
+}
+";
+    const CALLER: &str = "\
+export function useGlobals(x: unknown) {
+  AbortController.abort();
+  AbortSignal.timeout(100);
+  Buffer.from('hi');
+  TextDecoder.decode(x);
+  TextEncoder.encode('hi');
+  URL.createObjectURL(x);
+  URLSearchParams.toString();
+}
+";
+    let result = resolve(&[("local.ts", NAMESAKES), ("globals.ts", CALLER)]);
+
+    for (name, expected_env) in [
+        ("abort", "web+node"),
+        ("timeout", "web+node"),
+        ("from", "node"),
+        ("decode", "web+node"),
+        ("encode", "web+node"),
+        ("createObjectURL", "web+node"),
+        ("toString", "web+node"),
+    ] {
+        let classes = classes_for(&result, name);
+        assert!(
+            !classes.is_empty(),
+            "{name} must be recorded in unresolved ledger"
+        );
+        assert!(
+            classes.iter().all(|class| class == "host_global"),
+            "expanded host global member `{name}` should be `host_global` — got {classes:?}"
+        );
+        assert_eq!(
+            environment_for(&result, name).as_deref(),
+            Some(expected_env)
+        );
+    }
+}
+
+/// JS/TS string-literal receivers classify as `builtin` strictly by receiver
+/// literal syntax, never by `callee_name`. Local methods sharing DOM/stdlib
+/// names on untyped receivers must remain `uninferred_receiver`.
+#[test]
+fn jsts_string_literal_receivers_are_builtin_without_callee_name_heuristics() {
+    const NAMESAKES: &str = "\
+export class Custom {
+  repeat(n: number) { return n; }
+  split(sep: string) { return [sep]; }
+  trim() { return ''; }
+  replace(a: string, b: string) { return a + b; }
+  get(k: string) { return k; }
+  send(msg: string) { return msg; }
+  close() {}
+}
+";
+    const CALLER: &str = "\
+export function literals(name: string, obj: any) {
+  const a = \"x\".repeat(4);
+  const b = 'a,b'.split(',');
+  const c = `hello ${name}`.trim();
+  const d = \"say \\\"hi\\\"\".replace('hi', 'bye');
+  const e = \"0123456789012345678901234567890123456789012345678901234567890123456789\".trim();
+  const chained = \"x\".repeat(2).trim();
+  const cmp = (\"a\" === \"b\").toString();
+  obj.get('k');
+  obj.send('m');
+  obj.close();
+  obj.repeat(3);
+  return [a, b, c, d, e, chained, cmp];
+}
+";
+    let result = resolve(&[("custom.ts", NAMESAKES), ("literals.ts", CALLER)]);
+
+    let class_of = |receiver_prefix: &str, callee: &str| -> Vec<String> {
+        result
+            .unresolved
+            .iter()
+            .filter(|row| {
+                row.callee_name == callee
+                    && row
+                        .receiver
+                        .as_deref()
+                        .is_some_and(|r| r.starts_with(receiver_prefix))
+            })
+            .map(|row| row.class.label().to_string())
+            .collect()
+    };
+
+    // Pure string-literal receivers (double-quoted, single-quoted, template,
+    // escaped quotes, and >64-char truncated literal) are `builtin`.
+    let repeat_classes = class_of("\"x\"", "repeat");
+    assert!(
+        !repeat_classes.is_empty() && repeat_classes.iter().all(|c| c == "builtin"),
+        "\"x\".repeat(...) must be builtin — got {repeat_classes:?}"
+    );
+    assert_eq!(class_of("'a,b'", "split"), vec!["builtin"]);
+    assert_eq!(class_of("`hello ${name}`", "trim"), vec!["builtin"]);
+    assert_eq!(class_of("\"say \\\"hi\\\"\"", "replace"), vec!["builtin"]);
+    assert_eq!(class_of("\"0123456789", "trim"), vec!["builtin"]);
+
+    // Chained call on a string literal (`"x".repeat(2).trim()`) and binary
+    // expression (`("a" === "b").toString()`) are NOT pure string literals.
+    let chained = class_of("\"x\".repeat", "trim");
+    assert!(
+        !chained.is_empty() && chained.iter().all(|c| c != "builtin"),
+        "chained call on string literal must not be classified as builtin — got {chained:?}"
+    );
+    let cmp = class_of("\"a\" === \"b\"", "toString");
+    assert!(
+        !cmp.is_empty() && cmp.iter().all(|c| c != "builtin"),
+        "comparison expression starting with string literal must not be builtin — got {cmp:?}"
+    );
+
+    // Local methods sharing DOM/stdlib `callee_name` values on untyped `obj`
+    // must NEVER be misclassified as `builtin` or `host_global`.
+    for name in ["get", "send", "close", "repeat"] {
+        let obj_classes = class_of("obj", name);
+        assert!(
+            !obj_classes.is_empty()
+                && obj_classes
+                    .iter()
+                    .all(|c| c == "uninferred_receiver"),
+            "untyped receiver `obj.{name}()` must remain `uninferred_receiver` — got {obj_classes:?}"
+        );
+    }
+}
