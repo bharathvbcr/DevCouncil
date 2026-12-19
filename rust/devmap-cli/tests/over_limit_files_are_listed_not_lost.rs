@@ -322,16 +322,33 @@ fn a_vendored_or_data_file_over_the_limit_is_listed_without_degrading() {
 fn the_under_limit_fixture_extracts_well_inside_the_production_budget() {
     let source = under_limit_caller(848_958);
     let budget = devmap_extract::treesitter::DEFAULT_PARSE_BUDGET / 5;
-    let extraction = devmap_extract::treesitter::extract_treesitter_with_budget(
-        "gen.py", "python", &source, budget,
-    );
+    // The cost of the fixture is the CPU time its extraction spends on this
+    // thread (one file extracts on one thread), not the wall clock: on a
+    // loaded host the scheduler can hold the thread off the CPU past a 1 s
+    // wall-clock deadline (measured "extraction finalization exceeded the 1s
+    // budget" at load 60) while the extraction itself is cheap. So the call
+    // gets a ceiling that only bounds a hang, and the 1 s bound is asserted
+    // against the thread's CPU time (wall clock where there is no thread
+    // clock to read, as before).
+    let (extraction, cpu_spent) = thread_cost(|| {
+        devmap_extract::treesitter::extract_treesitter_with_budget(
+            "gen.py",
+            "python",
+            &source,
+            std::time::Duration::from_secs(120),
+        )
+    });
     assert!(
         !matches!(
             extraction.parse_outcome,
             devmap_extract::ParseOutcome::Failed { .. }
         ),
-        "the fixture needed more than {budget:?} to extract: {:?}",
+        "the fixture did not extract: {:?}",
         extraction.parse_outcome
+    );
+    assert!(
+        cpu_spent < budget,
+        "the fixture needed {cpu_spent:?} of CPU to extract, more than {budget:?}"
     );
     assert!(
         extraction
@@ -341,4 +358,33 @@ fn the_under_limit_fixture_extracts_well_inside_the_production_budget() {
         "the fixture must still call the helper"
     );
     assert!(source.len() as u64 >= 848_958 && (source.len() as u64) < LIMIT);
+}
+
+/// Runs `work` and returns its result with the CPU time this thread spent in it.
+#[cfg(unix)]
+fn thread_cost<T>(work: impl FnOnce() -> T) -> (T, std::time::Duration) {
+    fn now() -> std::time::Duration {
+        let mut now = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: `now` is a valid, writable timespec for the whole call.
+        let status = unsafe { libc::clock_gettime(libc::CLOCK_THREAD_CPUTIME_ID, &mut now) };
+        assert_eq!(status, 0, "clock_gettime(CLOCK_THREAD_CPUTIME_ID) failed");
+        std::time::Duration::new(
+            u64::try_from(now.tv_sec).expect("thread CPU time is not negative"),
+            u32::try_from(now.tv_nsec).expect("tv_nsec is below one second"),
+        )
+    }
+    let before = now();
+    let result = work();
+    (result, now().saturating_sub(before))
+}
+
+/// Without a thread clock, the wall clock: the bound this test always had.
+#[cfg(not(unix))]
+fn thread_cost<T>(work: impl FnOnce() -> T) -> (T, std::time::Duration) {
+    let started = std::time::Instant::now();
+    let result = work();
+    (result, started.elapsed())
 }
