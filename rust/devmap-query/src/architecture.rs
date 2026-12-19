@@ -215,18 +215,25 @@ fn merge_architecture_structure(
     for (sub_id, sub_files) in &files_by_sub {
         let paths: Vec<&str> = sub_files.iter().map(|f| f.file_path.as_str()).collect();
         let (inferred_layer, inferred_rank) = infer_layer(sub_id, &paths);
-        let layer_name = base_sub_map
-            .get(sub_id)
-            .map(|b| b.layer_name.as_str())
-            .unwrap_or(inferred_layer);
-        let rank = if base_sub_map.contains_key(sub_id) {
+        let parent_id = parent_subsystem_of(sub_id);
+        let depth = subsystem_depth(sub_id);
+        let file_count = sub_files.len() as u32;
+        let base_fc = base_file_counts.get(sub_id).copied().unwrap_or(0);
+        let delta_fc = delta_file_counts_by_sub.get(sub_id).copied().unwrap_or(0);
+        let untouched_non_empty = base_fc > 0 && delta_fc == 0 && file_count == base_fc;
+        let layer_name = if untouched_non_empty {
+            base_sub_map
+                .get(sub_id)
+                .map(|b| b.layer_name.as_str())
+                .unwrap_or(inferred_layer)
+        } else {
+            inferred_layer
+        };
+        let rank = if untouched_non_empty && base_sub_map.contains_key(sub_id) {
             layer_rank(layer_name)
         } else {
             inferred_rank
         };
-        let parent_id = parent_subsystem_of(sub_id);
-        let depth = subsystem_depth(sub_id);
-        let file_count = sub_files.len() as u32;
         let mut entry_points: Vec<String> = sub_files
             .iter()
             .filter(|f| f.is_entry_point)
@@ -241,9 +248,7 @@ fn merge_architecture_structure(
             .get(sub_id)
             .map(|b| b.symbol_count)
             .unwrap_or(0);
-        let base_fc = base_file_counts.get(sub_id).copied().unwrap_or(0);
         let delta_syms = delta_symbol_counts_by_sub.get(sub_id).copied().unwrap_or(0);
-        let delta_fc = delta_file_counts_by_sub.get(sub_id).copied().unwrap_or(0);
         let symbol_count = if base_fc == 0 {
             delta_syms
         } else if delta_fc == 0 && file_count == base_fc {
@@ -256,10 +261,14 @@ fn merge_architecture_structure(
             scaled_base.saturating_add(delta_syms)
         };
 
-        let cohesion_score = base_sub_map
-            .get(sub_id)
-            .map(|b| b.cohesion_score)
-            .unwrap_or(0.0);
+        let cohesion_score = if file_count == 0 {
+            0.0
+        } else {
+            base_sub_map
+                .get(sub_id)
+                .map(|b| b.cohesion_score)
+                .unwrap_or(0.0)
+        };
         let summary =
             build_subsystem_summary(sub_id, layer_name, file_count, symbol_count, &entry_points);
 
@@ -412,9 +421,12 @@ pub fn merge_architecture_with_delta(
         .collect();
 
     let structure = merge_architecture_structure(base, overrides);
+    // Only non-empty subsystems (those owning at least one live file) can be
+    // edge endpoints, matching `derive_generation_architecture` on cold builds.
     let active_subs: BTreeSet<&str> = structure
         .subsystems
         .iter()
+        .filter(|s| s.file_count > 0)
         .map(|s| s.subsystem_id.as_str())
         .collect();
 
@@ -1248,6 +1260,63 @@ mod tests {
             .edges
             .iter()
             .any(|e| e.target_subsystem == "core/domain"));
+    }
+
+    #[test]
+    fn merge_with_delta_recomputes_layer_and_drops_edges_when_subsystem_becomes_empty_ancestor() {
+        let mut base = sample_base_architecture();
+        // Add a child file under `api/v2/routes.ts` so `api` remains a materialized
+        // ancestor after `api/handler.ts` is tombstoned, and add an edge targeting `api`.
+        base.subsystems.push(StoredSubsystem {
+            subsystem_id: "api/v2".to_string(),
+            name: "api/v2".to_string(),
+            layer_name: "api".to_string(),
+            parent_id: Some("api".to_string()),
+            depth: 1,
+            summary: "api/v2 subsystem".to_string(),
+            cohesion_score: 0.7,
+            file_count: 1,
+            symbol_count: 3,
+            entry_points: Vec::new(),
+        });
+        base.files.push(StoredFileSubsystem {
+            file_path: "api/v2/routes.ts".to_string(),
+            subsystem_id: "api/v2".to_string(),
+            layer_name: "api".to_string(),
+            is_entry_point: false,
+        });
+        base.edges.push(StoredSubsystemEdge {
+            source_subsystem: "store".to_string(),
+            target_subsystem: "api".to_string(),
+            edge_count: 10,
+            sample_edges: vec!["store/db.ts -> api/handler.ts".to_string()],
+        });
+
+        let overrides = DeltaArchitectureOverrides {
+            file_subsystems: vec![],
+            subsystem_edges: vec![],
+            tombstoned_paths: vec!["api/handler.ts".to_string()],
+            dirty_paths: vec!["api/handler.ts".to_string()],
+        };
+
+        let merged = merge_architecture_with_delta(base, &overrides, &[], &[]);
+        // `api` stays materialized as a 0-file ancestor because `api/v2` still exists.
+        let api_sub = merged
+            .subsystems
+            .iter()
+            .find(|s| s.subsystem_id == "api")
+            .expect("api materialized ancestor");
+        assert_eq!(api_sub.file_count, 0);
+        assert_eq!(api_sub.cohesion_score, 0.0);
+        // No edge may target or originate from a 0-file materialized ancestor.
+        assert!(
+            !merged
+                .edges
+                .iter()
+                .any(|e| e.source_subsystem == "api" || e.target_subsystem == "api"),
+            "0-file ancestor must not carry edges: {:?}",
+            merged.edges
+        );
     }
 
     #[test]
