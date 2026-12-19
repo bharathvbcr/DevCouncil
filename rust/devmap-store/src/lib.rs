@@ -39,8 +39,9 @@ pub use coverage::{
     GAP_EXCLUDED_BY_POLICY, GAP_OVER_LIMIT, GAP_RESOLUTION_BUDGET,
 };
 pub use csr::{
-    AtomicGraphHandle, CsrFileChanged, CsrGraphReader, CsrGraphWriter, CsrHeader, CsrNodeRecord,
-    FastBitSet, IncrementalDigestEngine, DC_GRAPH_MAGIC, DC_GRAPH_VERSION,
+    AtomicGraphHandle, CsrFileChanged, CsrGraphReader, CsrGraphWriter, CsrHashEntry,
+    CsrHashMatches, CsrHeader, CsrNodeRecord, CsrUnsupportedVersion, FastBitSet,
+    IncrementalDigestEngine, CSR_FLAG_HASH_INDICES, DC_GRAPH_MAGIC, DC_GRAPH_VERSION,
 };
 pub use db::{
     checked_min_confidence, current_git_head, resolve_base_branch_head_shas, AskFtsCandidate,

@@ -2070,7 +2070,7 @@ fn build_random_csr(src: &mut Source) -> RandomCsr {
     }
 
     RandomCsr {
-        bytes: writer.build(),
+        bytes: writer.build().unwrap(),
         generation,
         node_count: n,
         expected_edges,

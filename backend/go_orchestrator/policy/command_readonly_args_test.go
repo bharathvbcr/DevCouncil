@@ -283,3 +283,97 @@ func TestPytestWriteTargetsAreJudgedByTheFileRules(t *testing.T) {
 		}
 	}
 }
+
+// `git worktree list` was refused as "not an allowlisted git subcommand" even
+// under a task that lists it, because worktree is left off allowedGitSubcommands
+// for its write forms. Its read forms are admitted and argument-checked like
+// diff/log/show; every write form still refuses. stash stays refused whole: its
+// listings print stashed content (see gitReadOnlyForm). branch, tag and remote
+// listings were already admitted and stay so.
+func TestGitReadFormsOfWriteModelledSubcommands(t *testing.T) {
+	root := readOnlyRoot(t)
+	gate := CommandGate{HardRules: true, Root: root}
+	task := &dc.Task{ID: "t", AllowedCommands: []string{
+		"git worktree *", "git stash *", "git branch *", "git tag *", "git remote *", "git --no-pager *",
+	}}
+	for _, command := range []string{
+		"git worktree list",
+		"git worktree list --porcelain",
+		"git worktree list --porcelain -z",
+		"git worktree list -v",
+		"git --no-pager worktree list",
+		"git worktree prune --dry-run",
+		"git worktree prune -n",
+		"git worktree prune -n -v",
+		"git worktree prune -vn",
+		"git worktree prune --dry-run --expire 1.day",
+		"git branch --list",
+		"git branch -a",
+		"git tag -l",
+		"git tag --list 'v*'",
+		"git remote -v",
+		"git remote show origin",
+	} {
+		if reason := readOnlyArgumentViolation(command, root); reason != "" {
+			t.Errorf("%q refused by the read-argument rung: %s", command, reason)
+		}
+		if d := gate.EvaluateCommand(command, task); d.Action != Allow {
+			t.Errorf("%q = %s/%s (%s); want allow", command, d.Action, d.Rule, d.Reason)
+		}
+	}
+	for _, command := range []string{
+		"git worktree add ../x",
+		"git worktree add -b feature ../x",
+		"git worktree remove ../x",
+		"git worktree remove --force ../x",
+		"git worktree move ../x ../y",
+		"git worktree prune",
+		"git worktree prune -v",
+		"git worktree prune --dry",
+		"git worktree prune -- -n",
+		"git worktree lock ../x",
+		"git worktree unlock ../x",
+		"git worktree repair",
+		"git worktree",
+		"git stash",
+		"git stash push",
+		"git stash pop",
+		"git stash apply",
+		"git stash drop",
+		"git stash clear",
+		"git stash -n",
+		"git stash list",
+		"git stash list -p",
+		"git stash show",
+		"git stash show -p",
+		"git stash show --include-untracked -p",
+		"git stash list --output=../x",
+		"git stash show --output=.git/config",
+		"git stash show --ext-diff",
+	} {
+		d := gate.EvaluateCommand(command, task)
+		if d.Action != Deny || d.Rule != RuleCommandGitReadArgument {
+			t.Errorf("%q = %s/%s (%s); want deny/%s", command, d.Action, d.Rule, d.Reason, RuleCommandGitReadArgument)
+		}
+	}
+}
+
+// The sibling-worktree rung and the read-argument rung share gitReadOnlyForm for
+// worktree: a dry-run prune of a sibling is a look, and a real one is still
+// refused. The sibling rung's own stash rule is unchanged.
+func TestSiblingGitWorktreeReadFormsAgree(t *testing.T) {
+	for command, want := range map[string]bool{
+		"git worktree list":            true,
+		"git worktree prune --dry-run": true,
+		"git worktree prune":           false,
+		"git worktree remove x":        false,
+		"git stash list":               true,
+		"git stash show -p":            true,
+		"git stash pop":                false,
+	} {
+		words := shellWords(command)[1:]
+		if got := siblingGitUnjudged(words) == ""; got != want {
+			t.Errorf("sibling %q allowed = %v, want %v", command, got, want)
+		}
+	}
+}
