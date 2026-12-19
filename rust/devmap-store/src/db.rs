@@ -1085,6 +1085,14 @@ pub struct Store {
     /// Number of [`Store::latest_extraction_for_path`] decodes performed on
     /// this handle.
     latest_extraction_for_path_calls: std::sync::atomic::AtomicU64,
+    /// Diagnostics from the most recent `save_generation_*` call recording
+    /// which incremental persistence fast paths were taken.
+    last_persist_stats: Mutex<Option<PersistFastPathStats>>,
+    /// One-shot hint set by incremental builders (e.g. `devmap build`) when
+    /// the resolution reuse cache guarantees that unaffected files' edges and
+    /// unresolved calls are unchanged from the prior generation. Consumed and
+    /// reset by the next `save_generation_*` call.
+    trust_affected_resolution_scope: std::sync::atomic::AtomicBool,
     /// The latest generation's full edge set, kept for the life of that
     /// generation.
     ///
@@ -2497,6 +2505,36 @@ pub struct GenerationWriteOpts {
     /// Any `generation_id` set on the snapshot before the transaction is ignored;
     /// the store always stamps the committed `gen_id`.
     pub architecture: Option<crate::architecture::StoredArchitecture>,
+    /// Optional precomputed graph intelligence (god nodes, circular imports,
+    /// and per-file coupling) supplied by a warm daemon's incremental analysis
+    /// pass. When `None`, `save_generation_tx` computes it from scratch.
+    pub precomputed_intel: Option<devmap_analyze::PrecomputedGraphIntel>,
+}
+
+/// Diagnostics from the most recent `save_generation_*` call on a [`Store`],
+/// recording which incremental persistence fast paths were taken vs. fallen
+/// back to a full rebuild.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PersistFastPathStats {
+    /// Edge and unresolved digests were computed only for affected/deleted files.
+    pub scoped_digests: bool,
+    /// `generation_edge_snapshots` was updated by patching the prior snapshot
+    /// (header-only or `patch_files`) instead of rebuilding `GenerationEdgesBuilder`.
+    pub edge_snapshot_patched: bool,
+    /// `generation_summary_snapshots` and `generation_scoped_attribution_buckets`
+    /// were carried forward from the prior generation.
+    pub summary_snapshot_carried: bool,
+    /// `generation_dead_symbols` rows were carried forward from the prior generation.
+    pub dead_symbols_carried: bool,
+    /// `generation_layers`, `generation_subsystems`, `generation_file_subsystems`,
+    /// and `generation_subsystem_edges` were carried forward from the prior generation.
+    pub architecture_carried: bool,
+    /// `generation_god_nodes`, `generation_import_cycles`, `generation_file_coupling`,
+    /// and `generation_intel_meta` were carried forward from the prior generation.
+    pub intel_carried: bool,
+    /// `generation_packages`, `generation_package_members`, and
+    /// `generation_package_deps` were carried forward from the prior generation.
+    pub packages_carried: bool,
 }
 
 /// What one generation write spent, charged to the relation that spent it.

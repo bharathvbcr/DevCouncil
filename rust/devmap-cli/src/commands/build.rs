@@ -315,6 +315,68 @@ fn run_build(
     // success.
     let path = &cli.root_hint();
     let progress = progress.expect("main supplies a build reporter");
+
+    // Route eligible incremental (and daemon-hosted full) builds through a
+    // live, schema-compatible `devmap serve` daemon so consecutive builds
+    // reuse retained workspace extractions, resolver index, and incremental
+    // graph analysis without cold reloads.
+    let daemon_build_eligible = !*verify_rows
+        && !*write_manifest
+        && !*write_repo_map
+        && output.is_none()
+        && graph_output.is_none()
+        && !*guides
+        && !*adopt_guides
+        && !*force
+        && !*lsp
+        && seed_from.is_none()
+        && affected_flag.is_none()
+        && deleted.is_none()
+        && *resolve_limits == crate::cli::ResolveLimitFlags::default();
+    if daemon_build_eligible {
+        match crate::daemon_client::try_build(cli, *full) {
+            crate::daemon_client::DaemonQueryOutcome::Answered(result) => {
+                let gen_id = result
+                    .get("generation_id")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0) as u32;
+                progress.complete(gen_id);
+                if !emit_output {
+                    return Ok(());
+                }
+                if cli.json {
+                    emit_json(cli, &result)?;
+                } else {
+                    let files = result
+                        .get("files_indexed")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let symbols = result
+                        .get("symbols")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let edges = result
+                        .get("edges")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let dead = result
+                        .get("dead_candidates")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let _ = std::io::Write::write_fmt(
+                        &mut std::io::stdout(),
+                        format_args!(
+                            "Built generation #{gen_id} (warm daemon): {files} files, {symbols} symbols, {edges} edges, {dead} dead candidates\n"
+                        ),
+                    );
+                }
+                return Ok(());
+            }
+            crate::daemon_client::DaemonQueryOutcome::Rejected(err) => return Err(err),
+            crate::daemon_client::DaemonQueryOutcome::Fallback => {}
+        }
+    }
+
     let seed = seed_from
         .as_deref()
         .map(|from| crate::commands::seed::plan(cli, from))
@@ -999,12 +1061,21 @@ fn run_build(
                                                                         parse_failed_files_json(
                                                                             &analysis_extractions,
                                                                         );
+                                                                    let mut narrowed_paths_set: std::collections::BTreeSet<String> =
+                                                                        scanned_change
+                                                                            .changed
+                                                                            .iter()
+                                                                            .cloned()
+                                                                            .collect();
+                                                                    narrowed_paths_set.extend(
+                                                                        invalidated_paths
+                                                                            .iter()
+                                                                            .cloned(),
+                                                                    );
                                                                     let narrowed_paths: Vec<
                                                                         String,
-                                                                    > = scanned_change
-                                                                        .changed
-                                                                        .iter()
-                                                                        .cloned()
+                                                                    > = narrowed_paths_set
+                                                                        .into_iter()
                                                                         .collect();
                                                                     delta_output = Some(
                                                                         DeltaFastPathOutput {
@@ -1097,6 +1168,7 @@ fn run_build(
         lsp_report,
         lsp_file_enrichments,
         delta_narrowed_paths,
+        all_blobs_match_binding,
     ) = if let Some(delta) = delta_output {
         drop(scanned);
         drop(manifests);
@@ -1137,6 +1209,7 @@ fn run_build(
             None,
             std::collections::BTreeMap::new(),
             delta.narrowed_paths,
+            true,
         )
     } else {
         // Only now, with the tree known to have moved, is extraction worth
@@ -1257,6 +1330,7 @@ fn run_build(
             lsp_files: mut reused_lsp_files,
             usage: saved_usage,
             diagnostics: reuse_diagnostics,
+            all_blobs_match_binding,
         } = loaded;
         for line in &reuse_diagnostics {
             progress.display.diagnostic(format_args!("{line}"));
@@ -1400,6 +1474,7 @@ fn run_build(
             lsp_report,
             lsp_file_enrichments,
             Vec::new(),
+            all_blobs_match_binding,
         )
     };
     progress.stage(
@@ -1453,17 +1528,26 @@ fn run_build(
         &resolution,
         &analysis,
     );
+    let explicit_affected = split_csv(affected_flag);
+    let trust_affected_resolution_scope = !*full
+        && !full_resolve
+        && !*lsp
+        && explicit_affected.is_empty()
+        && !narrowed_affected.is_empty()
+        && all_blobs_match_binding;
     let opts = GenerationWriteOpts {
-        affected_paths: match split_csv(affected_flag) {
+        affected_paths: if *full {
             // `--full` overrides both: an empty list is the
             // full-rewrite signal and must not be narrowed by a stale
             // `--affected` from the caller.
-            _ if *full => Vec::new(),
+            Vec::new()
+        } else if !explicit_affected.is_empty() {
             // An explicit --affected list wins; otherwise narrow the store
             // write to the files that changed content hashes or failed reuse
             // validation. Empty means a full rewrite.
-            explicit if !explicit.is_empty() => explicit,
-            _ => narrowed_affected,
+            explicit_affected
+        } else {
+            narrowed_affected
         },
         deleted_paths: split_csv(deleted),
         // Canonical, so a query process resolves node paths against a
@@ -1477,6 +1561,7 @@ fn run_build(
         over_limit: Some(discovery_inventory.over_limit),
         package_manifests: Some(package_manifests),
         architecture: Some(architecture),
+        precomputed_intel: None,
         verify_every_row: *verify_rows,
     };
     let head_sha =
@@ -1510,6 +1595,7 @@ fn run_build(
     // and those have nothing in common as fixes. The store measures the
     // split — the node and full-text inserts are one interleaved loop,
     // so nothing out here can separate them.
+    store.set_trust_affected_resolution_scope(trust_affected_resolution_scope);
     let gen_id = progress.timed_split("persist:write", || {
         store
             .save_generation_timed_with_policy(
@@ -1782,6 +1868,17 @@ fn run_build(
         // reader can tell "none failed" from "this build did not say".
         // Absent on the unchanged early return, which extracts nothing.
         result["parse_failed_files"] = parse_failed_files;
+        if let Some(stats) = store.last_persist_stats() {
+            result["persist_fast_path"] = serde_json::json!({
+                "scoped_digests": stats.scoped_digests,
+                "edge_snapshot_patched": stats.edge_snapshot_patched,
+                "dead_symbols_carried": stats.dead_symbols_carried,
+                "architecture_carried": stats.architecture_carried,
+                "summary_snapshot_carried": stats.summary_snapshot_carried,
+                "intel_carried": stats.intel_carried,
+                "packages_carried": stats.packages_carried,
+            });
+        }
         emit_json(cli, &result)?;
     } else {
         let mut summary = vec![

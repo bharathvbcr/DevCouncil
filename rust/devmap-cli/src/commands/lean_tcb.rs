@@ -63,13 +63,14 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             "Lean 4 kernel + lean4checker TCB gate failed: tier={}, unsound_files={}, walk_incomplete={}, note={}",
             tier_str(report.verification_tier),
             report.unsound_files,
-            report.walk_incomplete,
+            report.walk_incomplete.is_some(),
             report.kernel_note.as_deref().unwrap_or("none")
         ))
     } else if args.strict && !report.sound {
         Some(format!(
             "Lean 4 TCB boundary audit failed: {} unsound file(s), walk_incomplete={}",
-            report.unsound_files, report.walk_incomplete
+            report.unsound_files,
+            report.walk_incomplete.is_some()
         ))
     } else {
         None
@@ -133,7 +134,7 @@ fn render_human(report: &LeanTcbTreeReport) {
         "audited={} unsound={} walk_incomplete={} tier={} sound={}",
         report.files_audited,
         report.unsound_files,
-        report.walk_incomplete,
+        report.walk_incomplete.is_some(),
         tier_str(report.verification_tier),
         report.sound
     );

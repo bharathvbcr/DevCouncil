@@ -5,7 +5,33 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
+
+// stagedDevmapForTest copies testsupport's devmap binary to a non-symlinked
+// path outside target/devcouncil-testbin under the test's isolated HOME.
+// CheckCodexRegistration invokes `devmap integrate codex --scope project
+// --check` without `--binary`, and devmap rightly refuses to register a hashed
+// test binary under target/devcouncil-testbin in `.codex-plugin/.mcp.json`.
+func stagedDevmapForTest(t *testing.T) string {
+	t.Helper()
+	builtBin := testsupport.Devmap(t)
+	home := testsupport.IsolateHostConfig(t).Home
+	installedDir := filepath.Join(home, ".local", "bin")
+	if err := os.MkdirAll(installedDir, 0o755); err != nil {
+		t.Fatalf("mkdir installed bin: %v", err)
+	}
+	staged := filepath.Join(installedDir, testsupport.ExecutableName("devmap"))
+	raw, err := os.ReadFile(builtBin)
+	if err != nil {
+		t.Fatalf("read built devmap: %v", err)
+	}
+	if err := os.WriteFile(staged, raw, 0o755); err != nil {
+		t.Fatalf("stage devmap: %v", err)
+	}
+	return staged
+}
 
 func writeCodexConfig(t *testing.T, root, content string) string {
 	t.Helper()
@@ -86,7 +112,7 @@ func TestCheckCodexRegistrationChecksDevCouncilEntryWithoutReceipt(t *testing.T)
 		}
 	})
 
-	bin := devmapForTest(t)
+	bin := stagedDevmapForTest(t)
 
 	t.Run("drifted_entry_without_receipt", func(t *testing.T) {
 		root := newRepo(t)
@@ -110,7 +136,7 @@ func TestCheckCodexRegistrationChecksDevCouncilEntryWithoutReceipt(t *testing.T)
 }
 
 func TestCheckCodexRegistrationChecksWhenReceiptPresentEvenWithoutMention(t *testing.T) {
-	bin := devmapForTest(t)
+	bin := stagedDevmapForTest(t)
 	root := newRepo(t)
 	apply(t, bin, root, "codex")
 
