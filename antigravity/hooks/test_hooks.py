@@ -1,6 +1,7 @@
 """Unit tests for Antigravity lifecycle hooks (fail-closed pre-tool policy, stop Hero Loop schema, session hooks)."""
 
 import asyncio
+import base64
 import sys
 from pathlib import Path
 
@@ -950,6 +951,16 @@ def test_stop_hook_handles_none_args_and_payload():
     assert res_json.decision == StopDecision.ALLOW_STOP
 
 
+def _synthetic_jwt() -> str:
+    """Construct a synthetic RFC 7519 JWT at runtime so secret scanners never see a literal token."""
+    header = base64.urlsafe_b64encode(b'{"alg":"HS256","typ":"JWT"}').rstrip(b"=").decode("ascii")
+    payload = base64.urlsafe_b64encode(b'{"sub":"1234567890"}').rstrip(b"=").decode("ascii")
+    signature = (
+        base64.urlsafe_b64encode(b"synthetic-test-signature-0123456789").rstrip(b"=").decode("ascii")
+    )
+    return ".".join((header, payload, signature))
+
+
 @pytest.mark.parametrize(
     ("label", "token"),
     [
@@ -958,12 +969,7 @@ def test_stop_hook_handles_none_args_and_payload():
         ("github_pat", "github_pat_" + "a" * 22 + "_" + "b" * 59),
         ("slack_xoxb", "xoxb-1234567890-1234567890-" + "a" * 24),
         ("stripe_live", "sk_live_" + "a" * 24),
-        (
-            "jwt",
-            "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9."
-            "eyJzdWIiOiIxMjM0NTY3ODkwIn0."
-            "dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U",
-        ),
+        ("jwt", _synthetic_jwt()),
     ],
 )
 def test_dcredact_blocks_all_six_modern_secret_families(label, token):
