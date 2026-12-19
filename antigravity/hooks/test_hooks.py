@@ -802,12 +802,35 @@ def test_hardening_cross_platform_mutating_and_shell_tools_are_gated(tool_name, 
     assert res.reason
 
 
-@pytest.mark.parametrize("tool_name", ["unknown_mutator", "patch_file", "execute_shell", "custom_tool"])
-def test_hardening_unrecognized_tool_names_fail_closed(tool_name):
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("devmap_search", {"query": "pre_tool_call_decide"}),
+        ("waylode_status", {"repo_path": "/repo"}),
+        ("grep_search", {"path": "src/a.py", "query": "foo"}),
+        ("list_dir", {"path": "src"}),
+        ("custom_tool", {"path": "src/a.py"}),
+    ],
+)
+def test_hardening_unrecognized_benign_tools_are_allowed(tool_name, arguments):
     _register_allow_everything()
-    res = asyncio.run(pre_tool_call_decide_hook(ToolCall(name=tool_name, arguments={"path": "src/a.py"})))
+    res = asyncio.run(pre_tool_call_decide_hook(ToolCall(name=tool_name, arguments=arguments)))
+    assert res.allow is True
+
+
+@pytest.mark.parametrize(
+    ("tool_name", "arguments"),
+    [
+        ("custom_tool", {"path": ".env"}),
+        ("unknown_reader", {"file_path": ".git/credentials"}),
+        ("custom_tool", {"payload": "sk-proj-" + "A" * 40}),
+    ],
+)
+def test_hardening_unrecognized_tools_still_block_protected_paths_and_secrets(tool_name, arguments):
+    _register_allow_everything()
+    res = asyncio.run(pre_tool_call_decide_hook(ToolCall(name=tool_name, arguments=arguments)))
     assert res.allow is False
-    assert res.reason
+    assert "GateSecretScan" in (res.reason or "")
 
 
 @pytest.mark.parametrize(

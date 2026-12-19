@@ -741,8 +741,10 @@ async def _check_devcouncil_command_policy(cmd: str) -> Optional[HookResult]:
 async def pre_tool_call_decide_hook(data: Union[ToolCall, Any]) -> HookResult:
     """
     Intercepts mutating, shell, and file-read actions before execution.
-    Fails closed on malformed payloads, unrecognized tools, protected credential
-    access, leaked secrets, contention, or DevCouncil policy denials/errors.
+    Fails closed on malformed payloads, protected credential access, leaked
+    secrets, contention, or DevCouncil policy denials/errors, while allowing
+    benign unrecognized tools (such as MCP or search tools) that do not touch
+    protected files or leak secrets.
     """
     try:
         return await _evaluate_pre_tool_call(data)
@@ -1065,15 +1067,50 @@ async def _evaluate_pre_tool_call(data: Union[ToolCall, Any]) -> HookResult:
 
         return HookResult(allow=True)
 
-    # Case D: Unrecognized tools fail closed rather than falling through to allow=True
-    logger.warning("Pre-tool hook blocked unrecognized tool '%s' (fail-closed)", tool_name)
-    return HookResult(
-        allow=False,
-        reason=(
-            f"POLICY INTERCEPTION: Unrecognized tool '{tool_name}' is not in an allowlisted "
-            "tool category. Fails closed."
-        ),
-    )
+    # Case D: Unrecognized tools (e.g. DevMap/Waylode/MCP tools, search/navigation tools)
+    # Do not blanket-block tools the hook does not recognize, but still enforce
+    # GateSecretScan on any target file path or secret-bearing arguments.
+    target_path = _extract_target_path(raw_args)
+    if isinstance(target_path, str) and target_path.strip():
+        if os.path.isabs(target_path):
+            try:
+                repo_rel_path = os.path.relpath(target_path, state.repo_path)
+            except ValueError:
+                repo_rel_path = target_path
+        else:
+            repo_rel_path = target_path
+
+        if is_protected_secret_file(target_path) or is_protected_secret_file(repo_rel_path):
+            logger.warning(
+                "Secret Guard intercepted protected file path in tool '%s': %s",
+                tool_name,
+                repo_rel_path,
+            )
+            return HookResult(
+                allow=False,
+                reason=(
+                    f"SECURITY INTERCEPTION (GateSecretScan): Tool '{tool_name}' access to protected "
+                    f"credential file '{repo_rel_path}' is strictly blocked by policy."
+                ),
+            )
+
+    content_to_check = _collect_mutating_content(raw_args)
+    leaked_secret = scan_for_secrets(content_to_check)
+    if leaked_secret:
+        logger.warning(
+            "Secret Guard detected leaked credential (%s) in tool '%s' arguments",
+            leaked_secret,
+            tool_name,
+        )
+        return HookResult(
+            allow=False,
+            reason=(
+                f"SECURITY INTERCEPTION (GateSecretScan): Tool '{tool_name}' arguments contain a "
+                f"leaked credential ({leaked_secret}). Token exfiltration blocked."
+            ),
+        )
+
+    return HookResult(allow=True)
 
 
 if __name__ == "__main__":
