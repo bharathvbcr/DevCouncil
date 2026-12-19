@@ -361,6 +361,225 @@ export function discoverRuns(competitionDir = COMPETITION_DIR) {
   return runs;
 }
 
+const RUN_ID_DATE_RE = /^(\d{4})(\d{2})(\d{2})/;
+
+function deriveRunDateFromId(runId) {
+  const m = RUN_ID_DATE_RE.exec(runId);
+  if (!m) return "0000-00-00";
+  return `${m[1]}-${m[2]}-${m[3]}`;
+}
+
+/**
+ * Discover gated SCIP accuracy (`mode === "accuracy"`) and noise-gated latency
+ * (`mode === "latency"`) runs under competitionDir, sorted newest-first.
+ * @param {string} [competitionDir]
+ */
+export function discoverGatedRuns(competitionDir = COMPETITION_DIR) {
+  if (!fs.existsSync(competitionDir)) return [];
+  const entries = fs.readdirSync(competitionDir, { withFileTypes: true });
+  const gated = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const dir = path.join(competitionDir, entry.name);
+    const summaryPath = path.join(dir, "summary.json");
+    if (!fs.existsSync(summaryPath)) continue;
+    const raw = readJson(summaryPath);
+    if (!raw || typeof raw !== "object") continue;
+    if (raw.mode !== "accuracy" && raw.mode !== "latency") continue;
+    const runId = entry.name;
+    const runDate = deriveRunDateFromId(runId);
+    if (raw.mode === "accuracy") {
+      if (!raw.cells || typeof raw.cells !== "object" || !Array.isArray(raw.tools)) {
+        throw new Error(`${summaryPath}: accuracy summary must include "cells" object and "tools" array`);
+      }
+    } else if (raw.mode === "latency") {
+      if (
+        !raw.cells ||
+        typeof raw.cells !== "object" ||
+        !raw.comparisons ||
+        typeof raw.comparisons !== "object" ||
+        !raw.noise_floor ||
+        !raw.load_gate
+      ) {
+        throw new Error(
+          `${summaryPath}: latency summary must include "cells", "comparisons", "noise_floor", and "load_gate"`
+        );
+      }
+    }
+    gated.push({
+      ...raw,
+      run_id: runId,
+      run_date: runDate,
+      session_id: runId,
+      report_path: fs.existsSync(path.join(dir, "REPORT.md")) ? "REPORT.md" : null,
+    });
+  }
+  gated.sort((a, b) => {
+    if (a.run_date !== b.run_date) return b.run_date.localeCompare(a.run_date);
+    return b.run_id.localeCompare(a.run_id);
+  });
+  return gated;
+}
+
+const TOOL_LABELS = {
+  devmap: "**DevMap**",
+  devmap_b: "DevMap (B)",
+  codegraph: "CodeGraph",
+  cbm: "codebase-memory-mcp",
+  gitnexus: "GitNexus",
+  graphify: "Graphify",
+  gortex: "Gortex",
+  serena: "Serena",
+  aider: "Aider",
+  scip: "SCIP",
+  codeql: "CodeQL",
+  semgrep: "Semgrep",
+};
+
+function labelForTool(toolId) {
+  return TOOL_LABELS[toolId] ?? toolId;
+}
+
+function formatStratumCell(stratum) {
+  if (!stratum || typeof stratum !== "object") return "—";
+  const { precision, recall, f1, unverified_cells: unv = 0, symbols = 0 } = stratum;
+  if (typeof precision === "number" && typeof recall === "number" && typeof f1 === "number") {
+    return `${precision.toFixed(3)} / ${recall.toFixed(3)} / ${f1.toFixed(3)}`;
+  }
+  if (unv > 0) return `— (${unv} unverified)`;
+  if (symbols === 0) return "— (0 symbols)";
+  return "—";
+}
+
+/**
+ * Render the SCIP-verified caller accuracy table block for docs/devmap/comparison.md.
+ */
+export function renderScipAccuracyBlock(accuracyRun, relCompBase = "../../benchmarks/results/competition") {
+  if (!accuracyRun) {
+    return [
+      "| Tool | Transport | Direct P / R / F1 | Namesake P / R / F1 | Interface P / R / F1 | Unverified cells |",
+      "|---|---|---|---|---|---:|",
+      "| — | — | No SCIP accuracy run committed yet | — | — | 0 |",
+    ].join("\n");
+  }
+  const repos = Array.isArray(accuracyRun.repositories) ? accuracyRun.repositories : [];
+  assertSameSession([{ session_id: accuracyRun.session_id, corpora: repos.map((name) => ({ name })) }]);
+
+  const links = [];
+  if (accuracyRun.report_path) {
+    links.push(`[REPORT.md](${joinLink(relCompBase, accuracyRun.run_id, accuracyRun.report_path)})`);
+  }
+  links.push(`[summary.json](${joinLink(relCompBase, accuracyRun.run_id, "summary.json")})`);
+  links.push(`[accuracy.json](${joinLink(relCompBase, accuracyRun.run_id, "accuracy.json")})`);
+
+  const cellEntries = Object.entries(accuracyRun.cells).sort(([a], [b]) => a.localeCompare(b));
+  const multiRepo = repos.length > 1;
+  const rows = [];
+  for (const [cellKey, cell] of cellEntries) {
+    const parts = cellKey.split("/");
+    const repoName = parts[0] ?? "";
+    const toolId = parts[1] ?? cellKey;
+    const transport = (parts[2] ?? "").toUpperCase();
+    const toolLabel = multiRepo ? `${labelForTool(toolId)} (${repoName})` : labelForTool(toolId);
+    if (cell.status === "not_supported") {
+      rows.push(`| ${toolLabel} | ${transport} | not supported | not supported | not supported | 0 |`);
+      continue;
+    }
+    const strata = cell.by_stratum ?? {};
+    const unverified = typeof cell.unverified_cells === "number" ? cell.unverified_cells : 0;
+    rows.push(
+      `| ${toolLabel} | ${transport} | ${formatStratumCell(strata.direct)} | ${formatStratumCell(strata.namesake)} | ${formatStratumCell(strata.interface)} | ${unverified} |`
+    );
+  }
+
+  const skipped = Array.isArray(accuracyRun.skipped_tools) ? accuracyRun.skipped_tools : [];
+  const lines = [
+    `Session: \`${accuracyRun.session_id}\` (${accuracyRun.run_date}, corpus: ${repos.map((r) => `\`${r}\``).join(", ")}, measured: ${accuracyRun.tools.map((t) => `\`${t}\``).join(", ")}). Raw data: ${links.join(" · ")}.`,
+    "",
+    "| Tool | Transport | Direct P / R / F1 | Namesake P / R / F1 | Interface P / R / F1 | Unverified cells |",
+    "|---|---|---|---|---|---:|",
+    ...rows,
+  ];
+  if (skipped.length > 0) {
+    lines.push(
+      "",
+      `*Skipped peers (not installed on host):* ${skipped.map((t) => `\`${t}\``).join(", ")}.`
+    );
+  }
+  return lines.join("\n");
+}
+
+/**
+ * Render the noise-gated latency table block for docs/devmap/comparison.md.
+ */
+export function renderNoiseGatedLatencyBlock(latencyRun, relCompBase = "../../benchmarks/results/competition") {
+  if (!latencyRun) {
+    return [
+      "| Arm comparison | Scenario | Delta (ms) | 95% CI (ms) | A/A Noise Floor (mde_ms) | Load gate | Verdict |",
+      "|---|---|---:|---:|---:|---|---|",
+      "| — | — | — | — | — | — | No latency run committed yet |",
+    ].join("\n");
+  }
+  const repos = Array.isArray(latencyRun.repositories) ? latencyRun.repositories : [];
+  assertSameSession([{ session_id: latencyRun.session_id, corpora: repos.map((name) => ({ name })) }]);
+
+  const links = [];
+  if (latencyRun.report_path) {
+    links.push(`[REPORT.md](${joinLink(relCompBase, latencyRun.run_id, latencyRun.report_path)})`);
+  }
+  links.push(`[summary.json](${joinLink(relCompBase, latencyRun.run_id, "summary.json")})`);
+  links.push(`[latency.json](${joinLink(relCompBase, latencyRun.run_id, "latency.json")})`);
+
+  const nf = latencyRun.noise_floor ?? {};
+  const lg = latencyRun.load_gate ?? {};
+  const loadGateLabel = lg.passed
+    ? `passed (max ${lg.max_load}, 0 rejected)`
+    : `failed (${lg.rounds_rejected ?? "?"} rejected)`;
+
+  const compEntries = Object.entries(latencyRun.comparisons).sort(([a], [b]) => a.localeCompare(b));
+  const rows = [];
+  for (const [compKey, comp] of compEntries) {
+    const [pairPart, scenario = ""] = compKey.split("/");
+    const pairLabel = pairPart.replace(/_vs_/g, " vs ");
+    const delta =
+      typeof comp.delta_ms === "number"
+        ? `${comp.delta_ms >= 0 ? "+" : ""}${comp.delta_ms.toFixed(1)}`
+        : "—";
+    const ci =
+      Array.isArray(comp.ci95_delta_ms) && comp.ci95_delta_ms.length === 2
+        ? `[${comp.ci95_delta_ms[0].toFixed(1)}, ${comp.ci95_delta_ms[1].toFixed(1)}]`
+        : "—";
+    const mde =
+      typeof comp.noise_floor_mde_ms === "number"
+        ? comp.noise_floor_mde_ms.toFixed(1)
+        : typeof nf.mde_ms === "number"
+          ? nf.mde_ms.toFixed(1)
+          : "—";
+    const verdict = comp.reason ? `**${comp.verdict}** (\`${comp.reason}\`)` : `**${comp.verdict}**`;
+    rows.push(`| ${pairLabel} | \`${scenario}\` | ${delta} | ${ci} | ${mde} | ${loadGateLabel} | ${verdict} |`);
+  }
+
+  const skippedArms = Array.isArray(latencyRun.skipped_arms) ? latencyRun.skipped_arms : [];
+  const nfSummary =
+    nf.status === "calibrated" && typeof nf.mde_ms === "number"
+      ? `calibrated (\`mde_ms=${nf.mde_ms.toFixed(1)}\`, \`mde_pct=${nf.mde_pct.toFixed(2)}%\`)`
+      : `\`${nf.status ?? "unknown"}\``;
+  const lines = [
+    `Session: \`${latencyRun.session_id}\` (${latencyRun.run_date}, corpus: ${repos.map((r) => `\`${r}\``).join(", ")}, arms: ${(latencyRun.arms ?? []).map((a) => `\`${a}\``).join(", ")}, A/A noise floor: ${nfSummary}). Raw data: ${links.join(" · ")}.`,
+    "",
+    "| Arm comparison | Scenario | Delta (ms) | 95% CI (ms) | A/A Noise Floor (mde_ms) | Load gate | Verdict |",
+    "|---|---|---:|---:|---:|---|---|",
+    ...rows,
+  ];
+  if (skippedArms.length > 0) {
+    lines.push(
+      "",
+      `*Skipped edit-capable peers (not installed on host):* ${skippedArms.map((t) => `\`${t}\``).join(", ")}.`
+    );
+  }
+  return lines.join("\n");
+}
+
 function getMetric(run, corpus, stage, tool) {
   const found = run.metrics.find((m) => m.corpus === corpus && m.stage === stage && m.tool === tool);
   if (!found) {
@@ -825,7 +1044,7 @@ export function renderDevmapReadmeBlock(runs, relCompBase = "../../benchmarks/re
 /**
  * Render the benchmarks/results/competition/README.md index block.
  */
-export function renderCompetitionIndexBlock(runs, relCompBase = ".") {
+export function renderCompetitionIndexBlock(runs, relCompBase = ".", gatedRuns = []) {
   const orbit1105 = runs.find((r) => r.run_id === "20261105-orbit");
   const orbit1119 = runs.find((r) => r.run_id === "20261119-orbit");
   const v022 = runs.find((r) => r.run_id === "20260914-v0.2.2");
@@ -843,6 +1062,30 @@ export function renderCompetitionIndexBlock(runs, relCompBase = ".") {
   const refW = orbit1105 ? countWins(orbit1105, "refresh", "devmap", "orbit") : null;
   const instr = orbit1119 ? summarize1119InstructionRatios(orbit1119) : null;
 
+  const gatedSection = [];
+  if (gatedRuns.length > 0) {
+    gatedSection.push(
+      "",
+      "### Gated SCIP accuracy and noise-gated latency runs (auto-indexed from `summary.json`)",
+      "",
+      "| Run | Date | Mode | Corpora | Measured tools / arms | Artifacts |",
+      "|---|---|---|---:|---|---|"
+    );
+    for (const gr of gatedRuns) {
+      const repos = Array.isArray(gr.repositories) ? gr.repositories.length : 0;
+      const participants = gr.mode === "accuracy" ? (gr.tools ?? []).join(", ") : (gr.arms ?? []).join(", ");
+      const detailFile = gr.mode === "accuracy" ? "accuracy.json" : "latency.json";
+      const links = [
+        gr.report_path ? `[REPORT.md](${joinLink(relCompBase, gr.run_id, gr.report_path)})` : null,
+        `[summary.json](${joinLink(relCompBase, gr.run_id, "summary.json")})`,
+        `[${detailFile}](${joinLink(relCompBase, gr.run_id, detailFile)})`,
+      ]
+        .filter(Boolean)
+        .join(" · ");
+      gatedSection.push(`| \`${gr.run_id}\` | ${gr.run_date} | \`${gr.mode}\` | ${repos} | ${participants} | ${links} |`);
+    }
+  }
+
   return [
     "### Structured competition runs (auto-indexed from `summary.json`)",
     "",
@@ -851,6 +1094,7 @@ export function renderCompetitionIndexBlock(runs, relCompBase = ".") {
     "| Run | Date | Corpora | Statistic | Tools | Artifacts |",
     "|---|---|---:|---|---|---|",
     ...tableRows,
+    ...gatedSection,
     "",
     "### Latest session headlines",
     "",
@@ -920,6 +1164,9 @@ export function replaceGeneratedBlock(content, blockId, renderedBody) {
 export function renderAllTargets(repoRoot = REPO_ROOT) {
   const compDir = path.join(repoRoot, "benchmarks", "results", "competition");
   const runs = discoverRuns(compDir);
+  const gatedRuns = discoverGatedRuns(compDir);
+  const latestAccuracy = gatedRuns.find((r) => r.mode === "accuracy") ?? null;
+  const latestLatency = gatedRuns.find((r) => r.mode === "latency") ?? null;
   const orbit1105 = runs.find((r) => r.run_id === "20261105-orbit");
   const orbit1119 = runs.find((r) => r.run_id === "20261119-orbit");
   const v022 = runs.find((r) => r.run_id === "20260914-v0.2.2");
@@ -950,6 +1197,14 @@ export function renderAllTargets(repoRoot = REPO_ROOT) {
           body: renderV022DevCouncilMatrixBlock(v022, "../../benchmarks/results/competition"),
         },
         {
+          id: "devmap-scip-accuracy",
+          body: renderScipAccuracyBlock(latestAccuracy, "../../benchmarks/results/competition"),
+        },
+        {
+          id: "devmap-noise-gated-latency",
+          body: renderNoiseGatedLatencyBlock(latestLatency, "../../benchmarks/results/competition"),
+        },
+        {
           id: "devmap-orbit-20261105",
           body: renderOrbit20261105Block(orbit1105, "../../benchmarks/results/competition"),
         },
@@ -977,7 +1232,7 @@ export function renderAllTargets(repoRoot = REPO_ROOT) {
       blocks: [
         {
           id: "competition-index",
-          body: renderCompetitionIndexBlock(runs, "."),
+          body: renderCompetitionIndexBlock(runs, ".", gatedRuns),
         },
       ],
     },

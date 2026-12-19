@@ -1,0 +1,88 @@
+{
+  "schema": "scip-caller-oracle/v1",
+  "language": "rust",
+  "repository": {
+    "name": "devcouncil",
+    "language": "rust",
+    "commit": "358514d789faedd13f6ea7d72ad0cf983a9bea1c"
+  },
+  "indexer": {
+    "name": "rust-analyzer",
+    "version": "2026-03-01",
+    "sha256": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b"
+  },
+  "counts": {
+    "definitions": 3,
+    "edges": 2,
+    "by_stratum": {
+      "direct": 2,
+      "namesake": 0,
+      "interface": 0
+    }
+  },
+  "definitions": [
+    [
+      "rust/devmap-cli/tests/test_scholarlm_findings.rs",
+      "db_size_gate_scales_with_file_count_and_keeps_a_floor",
+      11
+    ],
+    [
+      "rust/devmap-extract/src/model.rs",
+      "db_size_gate_bytes",
+      11
+    ],
+    [
+      "rust/devmap-extract/src/model.rs",
+      "size_gate_constants_are_their_declared_magnitudes",
+      31
+    ]
+  ],
+  "edges": [
+    {
+      "caller": {
+        "file": "rust/devmap-cli/tests/test_scholarlm_findings.rs",
+        "symbol": "db_size_gate_scales_with_file_count_and_keeps_a_floor",
+        "line": 11,
+        "scip_symbol": "scip-rust cargo devcouncil 0.2.5 `rust/devmap-cli/tests/test_scholarlm_findings.rs`/db_size_gate_scales_with_file_count_and_keeps_a_floor()."
+      },
+      "callee": {
+        "file": "rust/devmap-extract/src/model.rs",
+        "symbol": "db_size_gate_bytes",
+        "line": 11,
+        "scip_symbol": "scip-rust cargo devcouncil 0.2.5 `rust/devmap-extract/src/model.rs`/db_size_gate_bytes()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    },
+    {
+      "caller": {
+        "file": "rust/devmap-extract/src/model.rs",
+        "symbol": "size_gate_constants_are_their_declared_magnitudes",
+        "line": 31,
+        "scip_symbol": "scip-rust cargo devcouncil 0.2.5 `rust/devmap-extract/src/model.rs`/size_gate_constants_are_their_declared_magnitudes()."
+      },
+      "callee": {
+        "file": "rust/devmap-extract/src/model.rs",
+        "symbol": "db_size_gate_bytes",
+        "line": 11,
+        "scip_symbol": "scip-rust cargo devcouncil 0.2.5 `rust/devmap-extract/src/model.rs`/db_size_gate_bytes()."
+      },
+      "stratum": "direct",
+      "language": "rust"
+    }
+  ],
+  "callers": {
+    "db_size_gate_bytes": [
+      [
+        "rust/devmap-cli/tests/test_scholarlm_findings.rs",
+        "db_size_gate_scales_with_file_count_and_keeps_a_floor",
+        11
+      ],
+      [
+        "rust/devmap-extract/src/model.rs",
+        "size_gate_constants_are_their_declared_magnitudes",
+        31
+      ]
+    ]
+  }
+}

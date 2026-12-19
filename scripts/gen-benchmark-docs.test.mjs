@@ -8,10 +8,13 @@ import {
   COMPETITION_DIR,
   REPO_ROOT,
   assertSameSession,
+  discoverGatedRuns,
   discoverRuns,
   formatPrimaryWithSpread,
   formatSpread,
   loadRunManifest,
+  renderNoiseGatedLatencyBlock,
+  renderScipAccuracyBlock,
   replaceGeneratedBlock,
   run,
   validateManifest,
@@ -191,5 +194,71 @@ describe("drift detection (--check)", () => {
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+});
+
+describe("gated SCIP accuracy and noise-gated latency blocks", () => {
+  it("discovers committed gated accuracy and latency runs", () => {
+    const gated = discoverGatedRuns(COMPETITION_DIR);
+    const accuracy = gated.find((r) => r.mode === "accuracy");
+    const latency = gated.find((r) => r.mode === "latency");
+    assert.ok(accuracy, "expected a committed SCIP accuracy run");
+    assert.ok(latency, "expected a committed noise-gated latency run");
+  });
+
+  it("renders SCIP accuracy cells including not_supported without pending placeholders", () => {
+    const rendered = renderScipAccuracyBlock({
+      run_id: "20261218-scip-accuracy",
+      run_date: "2026-12-18",
+      session_id: "20261218-scip-accuracy",
+      report_path: "REPORT.md",
+      repositories: ["devcouncil"],
+      tools: ["devmap", "semgrep"],
+      skipped_tools: ["codegraph"],
+      cells: {
+        "devcouncil/devmap/cli": {
+          status: "verified",
+          unverified_cells: 0,
+          by_stratum: {
+            direct: { precision: 0.9, recall: 1.0, f1: 0.947, symbols: 10, unverified_cells: 0 },
+            namesake: { precision: 0.5, recall: 0.5, f1: 0.5, symbols: 2, unverified_cells: 0 },
+            interface: { precision: 0.8, recall: 1.0, f1: 0.889, symbols: 4, unverified_cells: 0 },
+          },
+        },
+        "devcouncil/semgrep/mcp": {
+          status: "not_supported",
+          unverified_cells: 0,
+        },
+      },
+    });
+    assert.match(rendered, /\*\*DevMap\*\* \| CLI \| 0\.900 \/ 1\.000 \/ 0\.947/);
+    assert.match(rendered, /Semgrep \| MCP \| not supported \| not supported \| not supported \| 0/);
+    assert.doesNotMatch(rendered, /pending/i);
+  });
+
+  it("renders noise-gated latency comparisons with CI, MDE, load gate, and verdict", () => {
+    const rendered = renderNoiseGatedLatencyBlock({
+      run_id: "20261218-noise-gated-latency",
+      run_date: "2026-12-18",
+      session_id: "20261218-noise-gated-latency",
+      report_path: "REPORT.md",
+      repositories: ["devcouncil_scripts"],
+      arms: ["devmap", "devmap_b"],
+      skipped_arms: ["codegraph"],
+      noise_floor: { status: "calibrated", mde_ms: 21.88, mde_pct: 5.99 },
+      load_gate: { max_load: 8.0, rounds_rejected: 0, passed: true },
+      comparisons: {
+        "devmap_b_vs_devmap/edit": {
+          verdict: "indistinguishable",
+          reason: "ci_crosses_zero",
+          delta_ms: -6.12,
+          ci95_delta_ms: [-26.35, 9.4],
+          noise_floor_mde_ms: 21.88,
+        },
+      },
+    });
+    assert.match(rendered, /devmap_b vs devmap \| `edit` \| -6\.1 \| \[-26\.4, 9\.4\] \| 21\.9 \| passed/);
+    assert.match(rendered, /\*\*indistinguishable\*\* \(`ci_crosses_zero`\)/);
+    assert.doesNotMatch(rendered, /pending/i);
   });
 });

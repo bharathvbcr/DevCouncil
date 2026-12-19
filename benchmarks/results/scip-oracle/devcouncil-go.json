@@ -1,0 +1,62 @@
+{
+  "schema": "scip-caller-oracle/v1",
+  "language": "go",
+  "repository": {
+    "name": "devcouncil",
+    "language": "go",
+    "commit": "358514d789faedd13f6ea7d72ad0cf983a9bea1c"
+  },
+  "indexer": {
+    "name": "scip-go",
+    "version": "0.1.26",
+    "sha256": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809"
+  },
+  "counts": {
+    "definitions": 2,
+    "edges": 1,
+    "by_stratum": {
+      "direct": 1,
+      "namesake": 0,
+      "interface": 0
+    }
+  },
+  "definitions": [
+    [
+      "backend/go_orchestrator/repomap/repomap.go",
+      "Load",
+      31
+    ],
+    [
+      "backend/go_orchestrator/repomap/repomap.go",
+      "loadBounded",
+      11
+    ]
+  ],
+  "edges": [
+    {
+      "caller": {
+        "file": "backend/go_orchestrator/repomap/repomap.go",
+        "symbol": "Load",
+        "line": 31,
+        "scip_symbol": "scip-go gomod devcouncil 0.2.5 `backend/go_orchestrator/repomap`/Load()."
+      },
+      "callee": {
+        "file": "backend/go_orchestrator/repomap/repomap.go",
+        "symbol": "loadBounded",
+        "line": 11,
+        "scip_symbol": "scip-go gomod devcouncil 0.2.5 `backend/go_orchestrator/repomap`/loadBounded()."
+      },
+      "stratum": "direct",
+      "language": "go"
+    }
+  ],
+  "callers": {
+    "loadBounded": [
+      [
+        "backend/go_orchestrator/repomap/repomap.go",
+        "Load",
+        31
+      ]
+    ]
+  }
+}
