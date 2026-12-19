@@ -147,9 +147,7 @@ impl Resolver {
         if !self.can_snapshot() {
             return Err("resolver is not eligible for snapshotting".to_string());
         }
-        writer
-            .write_all(RESOLVER_SNAPSHOT_MAGIC)
-            .map_err(|e| format!("write resolver snapshot header: {e}"))?;
+        super::bincodec::write_sidecar_header(&mut writer, RESOLVER_SNAPSHOT_MAGIC)?;
         super::bincodec::to_writer(writer, self).map_err(|e| e.to_string())
     }
 
@@ -159,13 +157,7 @@ impl Resolver {
         mut reader: R,
         manifests: &devmap_extract::ProjectManifests,
     ) -> Result<Self, String> {
-        let mut magic = [0u8; 8];
-        reader
-            .read_exact(&mut magic)
-            .map_err(|e| format!("read resolver snapshot header: {e}"))?;
-        if &magic != RESOLVER_SNAPSHOT_MAGIC {
-            return Err("invalid resolver snapshot header".to_string());
-        }
+        super::bincodec::verify_sidecar_header(&mut reader, RESOLVER_SNAPSHOT_MAGIC)?;
         let mut resolver: Self = super::bincodec::from_reader(reader)
             .map_err(|e| format!("resolver snapshot decode failed: {e}"))?;
         let expected_fp = resolver.manifests_fingerprint;

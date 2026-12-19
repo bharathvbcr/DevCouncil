@@ -288,7 +288,7 @@ pub struct ResolveReuse {
     pub budget: ResolutionBudgetUsage,
 }
 
-const RESOLUTION_STATE_MAGIC: &[u8] = b"DMRSLT01";
+const RESOLUTION_STATE_MAGIC: &[u8; 8] = b"DMRSLT01";
 
 /// Compact, generation-bound snapshot of the post-resolution graph and per-file
 /// dependency index. Persisted as `resolution-state.bin.zst` inside the reuse
@@ -338,27 +338,17 @@ impl ResolutionMetaSnapshot {
             seam_state: super::seams::SeamIndexState::from_extractions(extractions),
             usage,
         };
-        writer
-            .write_all(RESOLUTION_META_MAGIC)
-            .map_err(|e| format!("write resolution meta header: {e}"))?;
+        super::bincodec::write_sidecar_header(&mut writer, RESOLUTION_META_MAGIC)?;
         super::bincodec::to_writer(writer, &borrowed).map_err(|e| e.to_string())
     }
 
     pub fn write_to<W: std::io::Write>(&self, mut writer: W) -> Result<(), String> {
-        writer
-            .write_all(RESOLUTION_META_MAGIC)
-            .map_err(|e| format!("write resolution meta header: {e}"))?;
+        super::bincodec::write_sidecar_header(&mut writer, RESOLUTION_META_MAGIC)?;
         super::bincodec::to_writer(writer, self).map_err(|e| e.to_string())
     }
 
     pub fn read_from<R: std::io::Read>(mut reader: R) -> Result<Self, String> {
-        let mut magic = [0u8; 8];
-        reader
-            .read_exact(&mut magic)
-            .map_err(|e| format!("read resolution meta header: {e}"))?;
-        if &magic != RESOLUTION_META_MAGIC {
-            return Err("invalid resolution meta snapshot header".to_string());
-        }
+        super::bincodec::verify_sidecar_header(&mut reader, RESOLUTION_META_MAGIC)?;
         super::bincodec::from_reader(reader)
             .map_err(|e| format!("resolution meta snapshot decode failed: {e}"))
     }
@@ -414,28 +404,18 @@ impl ResolutionEdgesSnapshot {
             edges: &'a [ResolvedEdge],
             unresolved: &'a [UnresolvedReference],
         }
-        writer
-            .write_all(RESOLUTION_EDGES_MAGIC)
-            .map_err(|e| format!("write resolution edges header: {e}"))?;
+        super::bincodec::write_sidecar_header(&mut writer, RESOLUTION_EDGES_MAGIC)?;
         super::bincodec::to_writer(writer, &Borrowed { edges, unresolved })
             .map_err(|e| e.to_string())
     }
 
     pub fn write_to<W: std::io::Write>(&self, mut writer: W) -> Result<(), String> {
-        writer
-            .write_all(RESOLUTION_EDGES_MAGIC)
-            .map_err(|e| format!("write resolution edges header: {e}"))?;
+        super::bincodec::write_sidecar_header(&mut writer, RESOLUTION_EDGES_MAGIC)?;
         super::bincodec::to_writer(writer, self).map_err(|e| e.to_string())
     }
 
     pub fn read_from<R: std::io::Read>(mut reader: R) -> Result<Self, String> {
-        let mut magic = [0u8; 8];
-        reader
-            .read_exact(&mut magic)
-            .map_err(|e| format!("read resolution edges header: {e}"))?;
-        if &magic != RESOLUTION_EDGES_MAGIC {
-            return Err("invalid resolution edges snapshot header".to_string());
-        }
+        super::bincodec::verify_sidecar_header(&mut reader, RESOLUTION_EDGES_MAGIC)?;
         super::bincodec::from_reader(reader)
             .map_err(|e| format!("resolution edges snapshot decode failed: {e}"))
     }
@@ -513,31 +493,26 @@ impl ResolutionStateSnapshot {
             seam_state: super::seams::SeamIndexState::from_extractions(extractions),
             usage,
         };
-        let body = super::bincodec::to_bytes(&borrowed).map_err(|e| e.to_string())?;
-        let mut out = Vec::with_capacity(RESOLUTION_STATE_MAGIC.len() + body.len());
-        out.extend_from_slice(RESOLUTION_STATE_MAGIC);
-        out.extend_from_slice(&body);
+        let mut out = Vec::new();
+        super::bincodec::write_sidecar_header(&mut out, RESOLUTION_STATE_MAGIC)?;
+        super::bincodec::to_writer(&mut out, &borrowed).map_err(|e| e.to_string())?;
         Ok(out)
     }
 
     /// Serialize this snapshot into a compact binary byte buffer (uncompressed;
     /// caller applies zstd).
     pub fn to_bytes(&self) -> Result<Vec<u8>, String> {
-        let body = super::bincodec::to_bytes(self).map_err(|e| e.to_string())?;
-        let mut out = Vec::with_capacity(RESOLUTION_STATE_MAGIC.len() + body.len());
-        out.extend_from_slice(RESOLUTION_STATE_MAGIC);
-        out.extend_from_slice(&body);
+        let mut out = Vec::new();
+        super::bincodec::write_sidecar_header(&mut out, RESOLUTION_STATE_MAGIC)?;
+        super::bincodec::to_writer(&mut out, self).map_err(|e| e.to_string())?;
         Ok(out)
     }
 
     /// Deserialize a [`ResolutionStateSnapshot`] from bytes produced by [`Self::to_bytes`].
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, String> {
-        if bytes.len() < RESOLUTION_STATE_MAGIC.len()
-            || &bytes[..RESOLUTION_STATE_MAGIC.len()] != RESOLUTION_STATE_MAGIC
-        {
-            return Err("invalid resolution state snapshot header".to_string());
-        }
-        super::bincodec::from_bytes(&bytes[RESOLUTION_STATE_MAGIC.len()..])
+        let mut cursor = bytes;
+        super::bincodec::verify_sidecar_header(&mut cursor, RESOLUTION_STATE_MAGIC)?;
+        super::bincodec::from_reader(cursor)
             .map_err(|e| format!("resolution state snapshot decode failed: {e}"))
     }
 

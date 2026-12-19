@@ -22,6 +22,109 @@ use serde::ser::{
 /// Maximum single allocation hint when pre-sizing containers from untrusted bytes.
 const MAX_PREALLOC_ELEMS: usize = 1 << 20;
 const IO_BUF_SIZE: usize = 64 * 1024;
+/// Wire format version for the custom binary serde codec.
+pub const BINCODEC_FORMAT_VERSION: u32 = 1;
+const MAX_HEADER_FIELD_BYTES: usize = 256;
+
+/// Write a versioned sidecar header binding the stream to `magic`,
+/// [`BINCODEC_FORMAT_VERSION`], `EXTRACTION_SCHEMA_VERSION`,
+/// `RESOLUTION_REUSE_EPOCH`, and `ANALYZER_VERSION`.
+pub fn write_sidecar_header<W: Write>(writer: &mut W, magic: &[u8; 8]) -> Result<(), String> {
+    write_sidecar_header_with(
+        writer,
+        magic,
+        BINCODEC_FORMAT_VERSION,
+        devmap_extract::cache::EXTRACTION_SCHEMA_VERSION,
+        super::RESOLUTION_REUSE_EPOCH,
+        devmap_extract::cache::ANALYZER_VERSION,
+    )
+}
+
+fn write_sidecar_header_with<W: Write>(
+    writer: &mut W,
+    magic: &[u8; 8],
+    codec_version: u32,
+    extraction_schema_version: &str,
+    resolution_reuse_epoch: &str,
+    analyzer_version: &str,
+) -> Result<(), String> {
+    writer
+        .write_all(magic)
+        .map_err(|e| format!("write sidecar magic: {e}"))?;
+    writer
+        .write_all(&codec_version.to_le_bytes())
+        .map_err(|e| format!("write sidecar codec version: {e}"))?;
+    for (label, value) in [
+        ("extraction_schema_version", extraction_schema_version),
+        ("resolution_reuse_epoch", resolution_reuse_epoch),
+        ("analyzer_version", analyzer_version),
+    ] {
+        let len = u16::try_from(value.len())
+            .map_err(|_| format!("sidecar header {label} exceeds u16 length"))?;
+        writer
+            .write_all(&len.to_le_bytes())
+            .map_err(|e| format!("write sidecar {label} length: {e}"))?;
+        writer
+            .write_all(value.as_bytes())
+            .map_err(|e| format!("write sidecar {label}: {e}"))?;
+    }
+    Ok(())
+}
+
+/// Verify a versioned sidecar header written by [`write_sidecar_header`].
+/// Rejects any mismatch in `magic`, [`BINCODEC_FORMAT_VERSION`],
+/// `EXTRACTION_SCHEMA_VERSION`, `RESOLUTION_REUSE_EPOCH`, or `ANALYZER_VERSION`.
+pub fn verify_sidecar_header<R: Read>(
+    reader: &mut R,
+    expected_magic: &[u8; 8],
+) -> Result<(), String> {
+    let mut magic = [0u8; 8];
+    reader
+        .read_exact(&mut magic)
+        .map_err(|e| format!("read sidecar header magic: {e}"))?;
+    if &magic != expected_magic {
+        return Err("invalid sidecar header magic".to_string());
+    }
+    let mut ver_bytes = [0u8; 4];
+    reader
+        .read_exact(&mut ver_bytes)
+        .map_err(|e| format!("read sidecar codec version: {e}"))?;
+    let codec_version = u32::from_le_bytes(ver_bytes);
+    if codec_version != BINCODEC_FORMAT_VERSION {
+        return Err(format!(
+            "sidecar codec version mismatch: found {codec_version}, expected {BINCODEC_FORMAT_VERSION}"
+        ));
+    }
+    for (label, expected) in [
+        (
+            "extraction_schema_version",
+            devmap_extract::cache::EXTRACTION_SCHEMA_VERSION,
+        ),
+        ("resolution_reuse_epoch", super::RESOLUTION_REUSE_EPOCH),
+        ("analyzer_version", devmap_extract::cache::ANALYZER_VERSION),
+    ] {
+        let mut len_bytes = [0u8; 2];
+        reader
+            .read_exact(&mut len_bytes)
+            .map_err(|e| format!("read sidecar {label} length: {e}"))?;
+        let len = usize::from(u16::from_le_bytes(len_bytes));
+        if len > MAX_HEADER_FIELD_BYTES {
+            return Err(format!("sidecar {label} length {len} exceeds cap"));
+        }
+        let mut field_bytes = vec![0u8; len];
+        reader
+            .read_exact(&mut field_bytes)
+            .map_err(|e| format!("read sidecar {label}: {e}"))?;
+        let found = String::from_utf8(field_bytes)
+            .map_err(|e| format!("sidecar {label} invalid utf-8: {e}"))?;
+        if found != expected {
+            return Err(format!(
+                "sidecar {label} mismatch: found {found:?}, expected {expected:?}"
+            ));
+        }
+    }
+    Ok(())
+}
 
 #[derive(Debug, Clone)]
 pub struct CodecError(String);
@@ -973,5 +1076,84 @@ mod tests {
         let bytes = to_bytes(&input).unwrap();
         let decoded: Sample = from_bytes(&bytes).unwrap();
         assert_eq!(decoded, input);
+    }
+
+    #[test]
+    fn sidecar_header_rejects_extraction_schema_epoch_analyzer_or_codec_mismatch() {
+        let magic = b"DMTEST01";
+        let mut valid = Vec::new();
+        write_sidecar_header(&mut valid, magic).unwrap();
+        verify_sidecar_header(&mut valid.as_slice(), magic).unwrap();
+
+        // Wrong magic
+        assert!(verify_sidecar_header(&mut valid.as_slice(), b"DMTEST99").is_err());
+
+        // Wrong codec version
+        let mut bad_codec = Vec::new();
+        write_sidecar_header_with(
+            &mut bad_codec,
+            magic,
+            BINCODEC_FORMAT_VERSION + 1,
+            devmap_extract::cache::EXTRACTION_SCHEMA_VERSION,
+            super::super::RESOLUTION_REUSE_EPOCH,
+            devmap_extract::cache::ANALYZER_VERSION,
+        )
+        .unwrap();
+        let err = verify_sidecar_header(&mut bad_codec.as_slice(), magic).unwrap_err();
+        assert!(
+            err.contains("codec version mismatch"),
+            "unexpected err: {err}"
+        );
+
+        // Wrong EXTRACTION_SCHEMA_VERSION
+        let mut bad_extract = Vec::new();
+        write_sidecar_header_with(
+            &mut bad_extract,
+            magic,
+            BINCODEC_FORMAT_VERSION,
+            "0",
+            super::super::RESOLUTION_REUSE_EPOCH,
+            devmap_extract::cache::ANALYZER_VERSION,
+        )
+        .unwrap();
+        let err = verify_sidecar_header(&mut bad_extract.as_slice(), magic).unwrap_err();
+        assert!(
+            err.contains("extraction_schema_version mismatch"),
+            "unexpected err: {err}"
+        );
+
+        // Wrong RESOLUTION_REUSE_EPOCH
+        let mut bad_epoch = Vec::new();
+        write_sidecar_header_with(
+            &mut bad_epoch,
+            magic,
+            BINCODEC_FORMAT_VERSION,
+            devmap_extract::cache::EXTRACTION_SCHEMA_VERSION,
+            "0",
+            devmap_extract::cache::ANALYZER_VERSION,
+        )
+        .unwrap();
+        let err = verify_sidecar_header(&mut bad_epoch.as_slice(), magic).unwrap_err();
+        assert!(
+            err.contains("resolution_reuse_epoch mismatch"),
+            "unexpected err: {err}"
+        );
+
+        // Wrong ANALYZER_VERSION
+        let mut bad_analyzer = Vec::new();
+        write_sidecar_header_with(
+            &mut bad_analyzer,
+            magic,
+            BINCODEC_FORMAT_VERSION,
+            devmap_extract::cache::EXTRACTION_SCHEMA_VERSION,
+            super::super::RESOLUTION_REUSE_EPOCH,
+            "0.0.0-other",
+        )
+        .unwrap();
+        let err = verify_sidecar_header(&mut bad_analyzer.as_slice(), magic).unwrap_err();
+        assert!(
+            err.contains("analyzer_version mismatch"),
+            "unexpected err: {err}"
+        );
     }
 }

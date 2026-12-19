@@ -42,11 +42,56 @@ pub const RESOLUTION_META_SIDECAR: &str = "resolution-meta.bin.zst";
 pub const RESOLUTION_STATE_SIDECAR: &str = "resolution-state.bin.zst";
 pub const ANALYSIS_EXTRACTIONS_SIDECAR: &str = "analysis-extractions.bin.zst";
 const BLOBS_FINGERPRINT_FILE: &str = "blobs-fingerprint.json";
+pub const SIDECAR_STAMP_FILE: &str = "sidecar-stamp.json";
 /// Fast zstd compression level for generation-bound delta sidecars.
 const SIDECAR_ZSTD_LEVEL: i32 = 1;
 
 fn delta_reuse_dir_name() -> String {
-    format!("resolution-delta-{RESOLUTION_REUSE_EPOCH}-zst1")
+    format!(
+        "resolution-delta-{RESOLUTION_REUSE_EPOCH}-ext{}-zst1",
+        devmap_extract::cache::EXTRACTION_SCHEMA_VERSION
+    )
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeltaSidecarStamp {
+    extraction_schema_version: String,
+    resolution_reuse_epoch: String,
+    analyzer_version: String,
+    codec_version: u32,
+    binary_identity: String,
+}
+
+fn current_binary_identity() -> Result<String, String> {
+    let exe = std::env::current_exe().map_err(|e| format!("resolve current_exe: {e}"))?;
+    let canonical = exe.canonicalize().unwrap_or(exe);
+    let meta = std::fs::metadata(&canonical)
+        .map_err(|e| format!("stat current_exe {}: {e}", canonical.display()))?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let (ino, ctime_ns) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.ino(), meta.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let (ino, ctime_ns) = (0u64, 0i64);
+    Ok(format!("{}:{}:{}:{}", meta.len(), mtime_ns, ino, ctime_ns))
+}
+
+fn current_delta_sidecar_stamp() -> Result<DeltaSidecarStamp, String> {
+    Ok(DeltaSidecarStamp {
+        extraction_schema_version: devmap_extract::cache::EXTRACTION_SCHEMA_VERSION.to_string(),
+        resolution_reuse_epoch: RESOLUTION_REUSE_EPOCH.to_string(),
+        analyzer_version: devmap_extract::cache::ANALYZER_VERSION.to_string(),
+        codec_version: devmap_resolve::resolver::bincodec::BINCODEC_FORMAT_VERSION,
+        binary_identity: current_binary_identity()?,
+    })
 }
 
 /// Directory storing the generation-bound delta sidecars (`resolver-index.bin.zst`,
@@ -173,6 +218,14 @@ pub fn check_delta_sidecars_eligible(
     store: &Store,
     limits: &ResolutionLimits,
 ) -> Result<(), String> {
+    if !store
+        .latest_generation_payload_is_current()
+        .map_err(|e| e.to_string())?
+    {
+        return Err(
+            "stored generation extraction schema or grammar identity is not current".to_string(),
+        );
+    }
     if store
         .latest_analysis_status()
         .map_err(|e| e.to_string())?
@@ -186,6 +239,16 @@ pub fn check_delta_sidecars_eligible(
     let delta_dir = delta_reuse_dir(repo);
     check_reuse_binding(&dir, store)?;
     check_reuse_binding(&delta_dir, store)?;
+    let expected_stamp = current_delta_sidecar_stamp()?;
+    let stamp_bytes = std::fs::read(delta_dir.join(SIDECAR_STAMP_FILE))
+        .map_err(|e| format!("{SIDECAR_STAMP_FILE} unreadable: {e}"))?;
+    let saved_stamp: DeltaSidecarStamp = serde_json::from_slice(&stamp_bytes)
+        .map_err(|e| format!("{SIDECAR_STAMP_FILE} malformed: {e}"))?;
+    if saved_stamp != expected_stamp {
+        return Err(format!(
+            "delta sidecar stamp mismatch (schema/epoch/analyzer/codec/binary changed): saved={saved_stamp:?}, expected={expected_stamp:?}"
+        ));
+    }
     let receipt_bytes = std::fs::read(dir.join("budget.json"))
         .map_err(|e| format!("budget.json unreadable: {e}"))?;
     let receipt: ReuseBudgetReceipt = serde_json::from_slice(&receipt_bytes)
@@ -312,12 +375,10 @@ pub fn persist_resolution_state_snapshot(
 pub fn load_analysis_extractions_snapshot(repo: &Path) -> Result<Vec<Extraction>, String> {
     let path = delta_reuse_dir(repo).join(ANALYSIS_EXTRACTIONS_SIDECAR);
     let mut decoder = open_sidecar_zst_reader(&path)?;
-    let mut magic = [0u8; 8];
-    std::io::Read::read_exact(&mut decoder, &mut magic)
-        .map_err(|e| format!("read {ANALYSIS_EXTRACTIONS_SIDECAR} header: {e}"))?;
-    if &magic != ANALYSIS_EXTRACTIONS_MAGIC {
-        return Err("invalid analysis extractions sidecar header".to_string());
-    }
+    devmap_resolve::resolver::bincodec::verify_sidecar_header(
+        &mut decoder,
+        ANALYSIS_EXTRACTIONS_MAGIC,
+    )?;
     devmap_resolve::resolver::bincodec::from_reader(decoder)
         .map_err(|e| format!("analysis extractions sidecar decode failed: {e}"))
 }
@@ -362,8 +423,7 @@ pub fn persist_analysis_extractions_snapshot_streaming(
         already_slim_except,
     };
     write_sidecar_zst_atomic(&target, |enc| {
-        std::io::Write::write_all(enc, ANALYSIS_EXTRACTIONS_MAGIC)
-            .map_err(|e| format!("write {ANALYSIS_EXTRACTIONS_SIDECAR} header: {e}"))?;
+        devmap_resolve::resolver::bincodec::write_sidecar_header(enc, ANALYSIS_EXTRACTIONS_MAGIC)?;
         devmap_resolve::resolver::bincodec::to_writer(enc, &slice).map_err(|e| e.to_string())
     })
 }
@@ -391,6 +451,11 @@ pub fn finalize_delta_sidecars(
     let fp = reuse_blobs_fingerprint(&dir)?;
     write_atomic(&delta_dir.join(BLOBS_FINGERPRINT_FILE), fp.as_bytes())
         .map_err(|e| format!("write {BLOBS_FINGERPRINT_FILE}: {e}"))?;
+    let stamp = current_delta_sidecar_stamp()?;
+    let stamp_bytes =
+        serde_json::to_vec(&stamp).map_err(|e| format!("encode {SIDECAR_STAMP_FILE}: {e}"))?;
+    write_atomic(&delta_dir.join(SIDECAR_STAMP_FILE), &stamp_bytes)
+        .map_err(|e| format!("write {SIDECAR_STAMP_FILE}: {e}"))?;
     bind_reuse_cache(&dir, store, generation_id)?;
     bind_reuse_cache(&delta_dir, store, generation_id)?;
     remove_old_reuse_epochs(repo).map_err(|error| {
