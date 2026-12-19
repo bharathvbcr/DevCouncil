@@ -63,7 +63,14 @@ fn run_cli(root: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
         .env_remove("DEVMAP_AUTOSPAWN")
         // The lazy freshness walk's 30 ms default cancels on a loaded host and
         // the footer then says "unverified" instead of "stale".
-        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "2000");
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "120000")
+        // The daemon probe's 12 ms connect and handshake bounds are wall-clock:
+        // on a loaded host a listening daemon (or the mock one below) is not
+        // scheduled in time, the CLI reads it as wedged and answers locally,
+        // and a test about the daemon path never takes it. The probe still
+        // ends as soon as the daemon answers; no test here wants a wedged
+        // daemon (`daemon_client`'s unit tests cover the 12 ms default).
+        .env("DEVMAP_DAEMON_PROBE_TIMEOUT_MS", "120000");
     for (k, v) in extra_env {
         cmd.env(k, v);
     }
@@ -315,7 +322,8 @@ fn daemon_routed_impact_and_deps_enforce_access_mode_filters_without_opening_sql
 #[test]
 fn daemon_omitting_access_accounting_falls_back_to_local_store() {
     use std::io::{BufRead, BufReader, Write};
-    use std::os::unix::net::UnixListener;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::sync::atomic::AtomicBool;
     use std::sync::{Arc, Mutex};
 
     let repo = build_access_mode_fixture("mixed-version-fallback");
@@ -332,12 +340,20 @@ fn daemon_omitting_access_accounting_falls_back_to_local_store() {
     let seen_clone = Arc::clone(&seen_requests);
     let db_path_str = db_path.display().to_string();
 
-    // Serve 4 connections: (handshake + impact), (handshake + deps).
+    // Serves every connection until told to stop, so a CLI that opens fewer
+    // or more connections than the expected (handshake + impact), (handshake
+    // + deps) fails the assertions below instead of leaving this thread
+    // blocked in `accept` and the test hung in `join`.
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_server = Arc::clone(&stop);
     let server = std::thread::spawn(move || {
-        for _ in 0..4 {
+        loop {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
             };
+            if stop_server.load(Ordering::SeqCst) {
+                break;
+            }
             let mut line = String::new();
             {
                 let mut reader = BufReader::new(&stream);
@@ -403,7 +419,10 @@ fn daemon_omitting_access_accounting_falls_back_to_local_store() {
         &[],
     );
 
-    let _ = server.join();
+    // Wake the accept loop with one last connection after raising the flag.
+    stop.store(true, Ordering::SeqCst);
+    let _ = UnixStream::connect(&sock);
+    server.join().expect("mock daemon thread");
     let _ = std::fs::remove_file(&sock);
 
     assert!(

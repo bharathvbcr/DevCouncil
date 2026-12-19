@@ -15,6 +15,11 @@ fn run(root: &Path, args: &[&str]) -> Output {
     Command::new(devmap())
         .args(args)
         .current_dir(root)
+        // The p5 probes assert a complete answer carries no warning. The lazy
+        // freshness walk's 30 ms CLI default is wall-clock and, cancelled on a
+        // loaded host, adds a "freshness unverified" warning; the walk still
+        // ends as soon as it has compared the tree.
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "120000")
         .output()
         .unwrap_or_else(|error| panic!("devmap {args:?}: {error}"))
 }

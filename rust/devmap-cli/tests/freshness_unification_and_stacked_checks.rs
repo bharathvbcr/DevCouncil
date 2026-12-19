@@ -44,7 +44,7 @@ fn run_devmap(root: &Path, args: &[&str]) -> Output {
         .current_dir(root)
         .env_remove("DEVMAP_HOME")
         .env_remove("DEVMAP_NO_CLI_FRESHNESS")
-        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "2000")
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "120000")
         .env_remove("GIT_DIR")
         .env_remove("GIT_WORK_TREE")
         .env("DEVMAP_AUTOSPAWN", "0")

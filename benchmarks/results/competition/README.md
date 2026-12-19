@@ -12,6 +12,13 @@ Each row is a separate benchmark session. **Do not compare cells across sessions
 | `20260914-v0.2.2` | 2026-09-14 | 4 | min-of-3 interleaved | DevMap, CodeGraph, codebase-memory-mcp, Graphify, GitNexus, Gortex | [REPORT.md](20260914-v0.2.2/REPORT.md) · [summary.json](20260914-v0.2.2/summary.json) · [comparison.json](20260914-v0.2.2/comparison.json) |
 | `20260913-multirepo` | 2026-09-13 | 4 | min-of-3 interleaved | DevMap, CodeGraph, codebase-memory-mcp, Graphify, GitNexus, Gortex | [REPORT.md](20260913-multirepo/REPORT.md) · [summary.json](20260913-multirepo/summary.json) · [comparison.json](20260913-multirepo/comparison.json) |
 
+### Gated SCIP accuracy and noise-gated latency runs (auto-indexed from `summary.json`)
+
+| Run | Date | Mode | Corpora | Measured tools / arms | Artifacts |
+|---|---|---|---:|---|---|
+| `20261218-scip-accuracy` | 2026-12-18 | `accuracy` | 1 | devmap | [REPORT.md](20261218-scip-accuracy/REPORT.md) · [summary.json](20261218-scip-accuracy/summary.json) · [accuracy.json](20261218-scip-accuracy/accuracy.json) |
+| `20261218-noise-gated-latency` | 2026-12-18 | `latency` | 1 | devmap, devmap_b | [REPORT.md](20261218-noise-gated-latency/REPORT.md) · [summary.json](20261218-noise-gated-latency/summary.json) · [latency.json](20261218-noise-gated-latency/latency.json) |
+
 ### Latest session headlines
 
 - **2026-11-05 (`20261105-orbit`, DevMap 0.2.5 vs Orbit):** Orbit beat DevMap schema 29 on **4/5 cold indexes** (1.7×–2.7× faster) and **4/5 one-file edits** (1.3×–3.2× faster); DevMap led **4/5 unchanged refreshes** and `scholarlm` cold/edit.
