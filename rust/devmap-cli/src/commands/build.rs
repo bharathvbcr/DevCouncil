@@ -315,6 +315,68 @@ fn run_build(
     // success.
     let path = &cli.root_hint();
     let progress = progress.expect("main supplies a build reporter");
+
+    // Route eligible incremental (and daemon-hosted full) builds through a
+    // live, schema-compatible `devmap serve` daemon so consecutive builds
+    // reuse retained workspace extractions, resolver index, and incremental
+    // graph analysis without cold reloads.
+    let daemon_build_eligible = !*verify_rows
+        && !*write_manifest
+        && !*write_repo_map
+        && output.is_none()
+        && graph_output.is_none()
+        && !*guides
+        && !*adopt_guides
+        && !*force
+        && !*lsp
+        && seed_from.is_none()
+        && affected_flag.is_none()
+        && deleted.is_none()
+        && *resolve_limits == crate::cli::ResolveLimitFlags::default();
+    if daemon_build_eligible {
+        match crate::daemon_client::try_build(cli, *full) {
+            crate::daemon_client::DaemonQueryOutcome::Answered(result) => {
+                let gen_id = result
+                    .get("generation_id")
+                    .and_then(serde_json::Value::as_u64)
+                    .unwrap_or(0) as u32;
+                progress.complete(gen_id);
+                if !emit_output {
+                    return Ok(());
+                }
+                if cli.json {
+                    emit_json(cli, &result)?;
+                } else {
+                    let files = result
+                        .get("files_indexed")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let symbols = result
+                        .get("symbols")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let edges = result
+                        .get("edges")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let dead = result
+                        .get("dead_candidates")
+                        .and_then(serde_json::Value::as_u64)
+                        .unwrap_or(0);
+                    let _ = std::io::Write::write_fmt(
+                        &mut std::io::stdout(),
+                        format_args!(
+                            "Built generation #{gen_id} (warm daemon): {files} files, {symbols} symbols, {edges} edges, {dead} dead candidates\n"
+                        ),
+                    );
+                }
+                return Ok(());
+            }
+            crate::daemon_client::DaemonQueryOutcome::Rejected(err) => return Err(err),
+            crate::daemon_client::DaemonQueryOutcome::Fallback => {}
+        }
+    }
+
     let seed = seed_from
         .as_deref()
         .map(|from| crate::commands::seed::plan(cli, from))
@@ -1477,6 +1539,7 @@ fn run_build(
         over_limit: Some(discovery_inventory.over_limit),
         package_manifests: Some(package_manifests),
         architecture: Some(architecture),
+        precomputed_intel: None,
         verify_every_row: *verify_rows,
     };
     let head_sha =
