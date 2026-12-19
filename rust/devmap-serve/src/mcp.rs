@@ -3684,6 +3684,8 @@ Candidate list to verify, not a delete list.",
                 "edges_hidden": {"type": "integer"},
                 "edges_total": {"type": "integer"},
                 "edges_truncated": {"type": "boolean"},
+                "walk_incomplete": {"type": "string"},
+                "honesty": {"type": "object"},
                 "resolution": {"type": ["string", "object"]},
                 "source_freshness": {"type": "object"}
             },
