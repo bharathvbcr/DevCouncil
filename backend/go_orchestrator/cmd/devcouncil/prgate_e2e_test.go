@@ -35,7 +35,36 @@ func setupPRGateRepo(t *testing.T) (string, func(args ...string) string) {
 		return strings.TrimSpace(string(out))
 	}
 	runGit("init", "-b", "main")
+	if runtime.GOOS != "windows" {
+		t.Setenv("DCREDACT_BIN", makeFakeDCRedactForPRGate(t))
+	}
 	return dir, runGit
+}
+
+func makeFakeDCRedactForPRGate(t *testing.T) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	pyPath, err := exec.LookPath("python3")
+	if err != nil {
+		t.Skip("python3 required for fake dcredact script")
+	}
+	bin := filepath.Join(t.TempDir(), "dcredact")
+	script := "#!/bin/sh\nexec " + pyPath + ` -c '
+import json, sys
+if len(sys.argv) > 1 and sys.argv[1] == "health":
+    print(json.dumps({"ok": True, "id": "dcredact", "component": "dc-redact", "version": "0.2.5", "schema_version": 1, "limits": {"max_request_bytes": 8388608, "max_text_bytes": 1048576}}))
+    sys.exit(0)
+req = json.loads(sys.stdin.read())
+t = req["text"]
+n = len(t.encode("utf-8"))
+print(json.dumps({"ok": True, "id": "dcredact", "component": "dc-redact", "schema_version": 1, "redaction_ran": True, "text": t, "redacted_lines": 0, "redacted_spans": 0, "kinds": [], "input_bytes": n, "output_bytes": n}))
+' "$@"` + "\n"
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return bin
 }
 
 func writeRepoFile(t *testing.T, root, rel, content string) {
@@ -680,8 +709,45 @@ esac
 	dcverifyReply := `{"ok":true,"schema_version":2,"files":1,"in_scope":[],"orphans":["` + plantedPath + `"],"untouched_planned":[],"findings":[{"gate":"stub_detection","severity":"blocking","strength":"derived","path":"` + plantedPath + `","line":2,"evidence":"panic(\"todo\")","message":"stub detected"}],"coverage_unmeasured":["` + plantedPath + `"],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"binary_scan_degraded":[],"substance":{"added_lines":2,"substantive_lines":2,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"` + plantedPath + `","added_lines":2,"substantive_lines":2}]}}`
 	dcverifyBin := makeFakeDCVerifyForPRGate(t, dcverifyReply)
 
-	// 1. Pure-Go fallback scrubber (no --dcredact, unset DCREDACT_BIN).
+	// 1a. Missing dcredact (no --dcredact, unset DCREDACT_BIN, isolated PATH/HOME)
+	// MUST fail closed (exit 2) and write NO output files.
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	isolatedPath := t.TempDir()
+	if err := os.Symlink(gitBin, filepath.Join(isolatedPath, filepath.Base(gitBin))); err != nil {
+		t.Fatal(err)
+	}
+	isolatedHome := t.TempDir()
 	t.Setenv("DCREDACT_BIN", "")
+	t.Setenv("PATH", isolatedPath)
+	t.Setenv("HOME", isolatedHome)
+	t.Setenv("USERPROFILE", isolatedHome)
+	missingOutDir := t.TempDir()
+	missingMD := filepath.Join(missingOutDir, "pr-gate.md")
+	stdoutMissing, restoreOutMissing := swapStdout(t)
+	_, restoreErrMissing := swapStderr(t)
+	codeMissing := dispatch([]string{
+		"pr-gate",
+		"--repo", repo,
+		"--base", base,
+		"--head", head,
+		"--devmap", devmapBin,
+		"--dcverify", dcverifyBin,
+		"--format", "json",
+		"--markdown-out", missingMD,
+	})
+	restoreErrMissing()
+	restoreOutMissing()
+	if codeMissing != prgate.ExitError {
+		t.Fatalf("missing dcredact exit=%d want 2\nstdout=%s", codeMissing, stdoutMissing.String())
+	}
+	if _, err := os.Stat(missingMD); !os.IsNotExist(err) {
+		t.Fatalf("missing dcredact must not write markdown output file")
+	}
+
+	// 1b. Explicit local-only --allow-local-redact-fallback permits pure-Go fallback scrubber.
 	outDir := t.TempDir()
 	jsonPath := filepath.Join(outDir, "pr-gate.json")
 	mdPath := filepath.Join(outDir, "pr-gate.md")
@@ -696,6 +762,7 @@ esac
 		"--head", head,
 		"--devmap", devmapBin,
 		"--dcverify", dcverifyBin,
+		"--allow-local-redact-fallback",
 		"--format", "annotations",
 		"--json-out", jsonPath,
 		"--markdown-out", mdPath,
@@ -1242,9 +1309,11 @@ func makeFakeBinDirForPRGateAction(t *testing.T, baseSHA, headSHA, dcverifyReply
 	binDir := t.TempDir()
 	dmSrc := makeFakeDevmapForPRGate(t, baseSHA, headSHA)
 	dcvSrc := makeFakeDCVerifyForPRGate(t, dcverifyReply)
+	dcrSrc := makeFakeDCRedactForPRGate(t)
 	for _, pair := range [][2]string{
 		{dmSrc, filepath.Join(binDir, "devmap")},
 		{dcvSrc, filepath.Join(binDir, "dcverify")},
+		{dcrSrc, filepath.Join(binDir, "dcredact")},
 	} {
 		data, err := os.ReadFile(pair[0])
 		if err != nil {
@@ -1899,6 +1968,14 @@ esac
 		if err := os.WriteFile(filepath.Join(binDir, "dcverify"), dcvBytes, 0o755); err != nil {
 			t.Fatal(err)
 		}
+		dcrSrc := makeFakeDCRedactForPRGate(t)
+		dcrBytes, err := os.ReadFile(dcrSrc)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(binDir, "dcredact"), dcrBytes, 0o755); err != nil {
+			t.Fatal(err)
+		}
 		return binDir
 	}
 
@@ -2022,5 +2099,65 @@ esac
 	restoreOut2b()
 	if code2b != prgate.ExitError {
 		t.Fatalf("action impact_incomplete with mismatched --full-suite-verified exit=%d want 2", code2b)
+	}
+}
+
+func TestPRGateActionFailsClosedWithoutDCRedactAndActionYMLRequiresIt(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	repo, git := setupPRGateRepo(t)
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 1 }\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+	base := git("rev-parse", "HEAD")
+
+	writeRepoFile(t, repo, "app.go", "package app\nfunc Run() int { return 2 }\n")
+	git("add", ".")
+	git("commit", "-m", "head")
+	head := git("rev-parse", "HEAD")
+
+	// Construct a binDir containing devmap and dcverify, but deliberately NO dcredact.
+	binDir := makeFakeBinDirForPRGateAction(t, base, head, e2eCleanDCVerify)
+	if err := os.Remove(filepath.Join(binDir, "dcredact")); err != nil {
+		t.Fatal(err)
+	}
+
+	outDir := t.TempDir()
+	_, restoreOut := swapStdout(t)
+	stderr, restoreErr := swapStderr(t)
+	code := dispatch([]string{
+		"pr-gate", "action",
+		"--mode", "enforce",
+		"--repo", repo,
+		"--workspace", repo,
+		"--bin-dir", binDir,
+		"--base", base,
+		"--head", head,
+		"--out-dir", outDir,
+		"--post-comment", "false",
+		"--post-status", "false",
+	})
+	restoreErr()
+	restoreOut()
+	if code != prgate.ExitError {
+		t.Fatalf("pr-gate action without dcredact exit=%d want 2\nstderr=%s", code, stderr.String())
+	}
+	if !strings.Contains(stderr.String(), "dcredact") {
+		t.Fatalf("expected stderr to mention dcredact, got: %s", stderr.String())
+	}
+
+	// Verify repository action.yml requires dcredact and no longer advertises pure-Go fallback.
+	actionPath := filepath.Join("..", "..", "..", "..", "action.yml")
+	actionBytes, err := os.ReadFile(actionPath)
+	if err != nil {
+		t.Fatalf("read action.yml: %v", err)
+	}
+	actionText := string(actionBytes)
+	if strings.Contains(actionText, "uses pure-Go fallback scrubber when omitted") {
+		t.Fatal("action.yml still documents pure-Go fallback when dcredact is omitted")
+	}
+	if !strings.Contains(actionText, `required executable dcredact not found`) {
+		t.Fatal("action.yml must fail closed when dcredact is absent")
 	}
 }
