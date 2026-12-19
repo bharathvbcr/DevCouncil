@@ -9,7 +9,7 @@
   "indexer": {
     "name": "scip-typescript",
     "version": "0.3.20",
-    "sha256": "5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d"
+    "sha256": null
   },
   "counts": {
     "definitions": 8,

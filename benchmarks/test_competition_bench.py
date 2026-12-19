@@ -961,17 +961,46 @@ class NewPeerProjectionTests(unittest.TestCase):
 
 
 class ScipPinnedDigestTests(unittest.TestCase):
-    def test_pinned_indexers_populate_platform_sha256_metadata(self):
+    def test_pinned_indexers_fail_closed_by_default(self):
         self.assertTrue(hasattr(scip_oracle, "resolve_pinned_sha256"))
         for lang, spec in scip_oracle.PINNED_INDEXERS.items():
             with self.subTest(language=lang):
-                by_platform = spec.get("sha256_by_platform")
-                self.assertIsInstance(by_platform, dict)
-                self.assertGreater(len(by_platform), 0)
-                for plat, digest in by_platform.items():
-                    self.assertRegex(digest, r"^[0-9a-f]{64}$", f"{lang}/{plat}")
-                resolved = scip_oracle.resolve_pinned_sha256(lang, platform_key=next(iter(by_platform)))
-                self.assertRegex(resolved, r"^[0-9a-f]{64}$")
+                self.assertIsNone(spec.get("sha256"))
+                self.assertEqual(spec.get("sha256_by_platform"), {})
+                with self.assertRaisesRegex(BenchError, "missing or invalid pinned SHA-256"):
+                    scip_oracle.resolve_pinned_sha256(lang)
+
+    def test_generate_repo_oracle_refuses_unset_sha256(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            binary = root / "fake_scip_python"
+            binary.write_bytes(b"#!/bin/sh\nexit 0\n")
+            binary.chmod(binary.stat().st_mode | stat.S_IEXEC)
+            with self.assertRaisesRegex(BenchError, "missing or invalid pinned SHA-256"):
+                scip_oracle.generate_repo_oracle(
+                    {"name": "demo", "language": "python", "path": str(root), "commit": "a" * 40},
+                    {"binary": str(binary)},
+                    root / "work",
+                    root / "out.json",
+                )
+
+    def test_resolve_pinned_sha256_accepts_explicit_and_platform_digests(self):
+        explicit = hashlib.sha256(b"custom-indexer-binary").hexdigest()
+        self.assertEqual(
+            scip_oracle.resolve_pinned_sha256("python", {"sha256": explicit.upper()}),
+            explicit,
+        )
+        with self.assertRaisesRegex(BenchError, "missing or invalid pinned SHA-256"):
+            scip_oracle.resolve_pinned_sha256("python", {"sha256": "not-a-digest"})
+        plat_digest = hashlib.sha256(b"linux-indexer-binary").hexdigest()
+        with patch.dict(
+            scip_oracle.PINNED_INDEXERS["python"],
+            {"sha256_by_platform": {"linux-x86_64": plat_digest}},
+        ):
+            self.assertEqual(
+                scip_oracle.resolve_pinned_sha256("python", platform_key="linux-x86_64"),
+                plat_digest,
+            )
 
 
 class MultiPeerEndToEndTests(unittest.TestCase):

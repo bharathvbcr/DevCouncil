@@ -26,22 +26,22 @@
     {
       "name": "scip-python",
       "version": "0.6.48",
-      "sha256": "8c5f2c4e1a6b7d9e0f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f80"
+      "sha256": null
     },
     {
       "name": "scip-go",
       "version": "0.1.26",
-      "sha256": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809"
+      "sha256": null
     },
     {
       "name": "rust-analyzer",
       "version": "2026-03-01",
-      "sha256": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b"
+      "sha256": null
     },
     {
       "name": "scip-typescript",
       "version": "0.3.20",
-      "sha256": "5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d"
+      "sha256": null
     }
   ],
   "counts": {

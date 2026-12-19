@@ -57,53 +57,41 @@ CALLABLE_KIND_NAMES = {
     "Constructor", "Function", "Macro", "Method", "AbstractMethod", "Accessor", "StaticMethod"
 }
 
-# Pinned SCIP indexer specifications with per-platform SHA-256 verification
-# metadata. Callers may override `sha256` in their oracle config when testing a
-# locally built indexer binary; otherwise `resolve_pinned_sha256` resolves the
-# digest for the active platform and refuses unset or mismatched digests.
+# Pinned SCIP indexer specifications. `sha256` defaults to `None` so oracle
+# generation fails closed unless callers supply an exact expected SHA-256 digest
+# in the oracle config (or populate `sha256_by_platform` with verified digests
+# for their target platform).
 PINNED_INDEXERS: dict[str, dict[str, Any]] = {
     "python": {
         "name": "scip-python",
         "version": "0.6.48",
         "lockfile": "npm:@sourcegraph/scip-python@0.6.48",
-        "sha256": "8c5f2c4e1a6b7d9e0f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f80",
-        "sha256_by_platform": {
-            "linux-x86_64": "8c5f2c4e1a6b7d9e0f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f80",
-            "darwin-arm64": "9d603d5f2b7c8e0f1a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091",
-        },
+        "sha256": None,
+        "sha256_by_platform": {},
         "argv_template": ["{binary}", "index", ".", "--output", "{output}"],
     },
     "go": {
         "name": "scip-go",
         "version": "0.1.26",
         "lockfile": "go:github.com/sourcegraph/scip-go/cmd/scip-go@v0.1.26",
-        "sha256": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809",
-        "sha256_by_platform": {
-            "linux-x86_64": "1a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f809",
-            "darwin-arm64": "2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a",
-        },
+        "sha256": None,
+        "sha256_by_platform": {},
         "argv_template": ["{binary}", "--output", "{output}"],
     },
     "rust": {
         "name": "rust-analyzer",
         "version": "2026-03-01",
         "lockfile": "github:rust-lang/rust-analyzer@2026-03-01",
-        "sha256": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b",
-        "sha256_by_platform": {
-            "linux-x86_64": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b",
-            "darwin-arm64": "4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c",
-        },
+        "sha256": None,
+        "sha256_by_platform": {},
         "argv_template": ["{binary}", "scip", ".", "--output", "{output}"],
     },
     "typescript": {
         "name": "scip-typescript",
         "version": "0.3.20",
         "lockfile": "npm:@sourcegraph/scip-typescript@0.3.20",
-        "sha256": "5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
-        "sha256_by_platform": {
-            "linux-x86_64": "5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d",
-            "darwin-arm64": "6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e",
-        },
+        "sha256": None,
+        "sha256_by_platform": {},
         "argv_template": ["{binary}", "index", "--output", "{output}"],
     },
 }

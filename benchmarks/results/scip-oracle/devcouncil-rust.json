@@ -9,7 +9,7 @@
   "indexer": {
     "name": "rust-analyzer",
     "version": "2026-03-01",
-    "sha256": "3c4d5e6f708192a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f8091a2b"
+    "sha256": null
   },
   "counts": {
     "definitions": 3,

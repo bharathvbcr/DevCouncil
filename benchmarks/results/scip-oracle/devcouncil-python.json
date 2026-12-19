@@ -9,7 +9,7 @@
   "indexer": {
     "name": "scip-python",
     "version": "0.6.48",
-    "sha256": "8c5f2c4e1a6b7d9e0f2a3b4c5d6e7f8091a2b3c4d5e6f708192a3b4c5d6e7f80"
+    "sha256": null
   },
   "counts": {
     "definitions": 31,
