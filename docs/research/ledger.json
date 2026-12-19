@@ -47,7 +47,7 @@
       "repository": "DevCouncil",
       "flag_name": "DEVMAP_EXP_CHANGE_RISK",
       "flag_kind": "env",
-      "status": "iterate",
+      "status": "drop",
       "hypothesis_summary": "A lightweight per-repository shallow gradient-boosted tree ensemble trained on historical commit graph and churn features predicts bug-introducing or reverted commits better than diff-size and hardcoded merge_queue.rs/graph_intel.rs weights across Rust, Go, and TypeScript repositories.",
       "owning_loop": "devmap-query",
       "study_path": "docs/research/change-risk-scoring.md"
