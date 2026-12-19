@@ -100,6 +100,8 @@ mod go_qualifier_scope;
 #[cfg(feature = "parse")]
 mod go_root_package_receiver;
 #[cfg(feature = "parse")]
+mod go_test_stub_scoping;
+#[cfg(feature = "parse")]
 mod go_unexported_selector;
 #[cfg(feature = "parse")]
 mod go_var_declared_type;
