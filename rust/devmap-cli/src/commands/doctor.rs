@@ -467,6 +467,14 @@ fn doctor_report(
         .map(|d| d.to_json())
         .collect();
     if let Some(fields) = report.as_object_mut() {
+        fields.insert(
+            "dc_store".into(),
+            serde_json::json!(dc_store::SCHEMA_VERSION),
+        );
+        fields.insert(
+            "workbench_schema".into(),
+            serde_json::json!(dc_store::workbench::WORKBENCH_SCHEMA),
+        );
         fields.insert("diagnostics".into(), serde_json::Value::Array(diagnostics));
     }
     Ok(report)

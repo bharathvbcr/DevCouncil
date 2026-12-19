@@ -568,13 +568,33 @@ fn doctor_json_names_schemas_grammar_count_and_store_path() {
         "{payload}"
     );
     assert_eq!(
-        payload["csr_graph_version"],
-        serde_json::json!(devmap_store::csr::DC_GRAPH_VERSION),
+        payload["extraction_schema_version"],
+        serde_json::json!(devmap_extract::cache::EXTRACTION_SCHEMA_VERSION),
         "{payload}"
     );
     assert_eq!(
         payload["resolution_reuse_epoch"],
         serde_json::json!(devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["stack_lease_format"],
+        serde_json::json!(devmap_query::stacked::STACK_FORMAT_VERSION),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["csr_graph_version"],
+        serde_json::json!(devmap_store::csr::DC_GRAPH_VERSION),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["dc_store"],
+        serde_json::json!(dc_store::SCHEMA_VERSION),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["workbench_schema"],
+        serde_json::json!(dc_store::workbench::WORKBENCH_SCHEMA),
         "{payload}"
     );
     let grammar_count = payload["linked_grammar_count"]

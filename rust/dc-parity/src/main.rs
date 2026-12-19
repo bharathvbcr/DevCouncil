@@ -20,6 +20,7 @@ Usage:
 
 Options:
   --json                   Emit machine-readable JSON
+  --source-only            Check source manifests, vendored crates, pins, and contracts only (skip binary probes)
   --vendor-check           Check Waylode vendored devmap schemas (store, extract, lease) against devmap CLI
   --allow-missing-cli      With --vendor-check, pass when devmap is not installed
   --devcouncil <path>      Path to DevCouncil checkout
@@ -81,6 +82,10 @@ fn main() -> ExitCode {
         let res: Result<(), String> = match arg {
             "--json" => {
                 json = true;
+                Ok(())
+            }
+            "--source-only" => {
+                opts.source_only = true;
                 Ok(())
             }
             "--vendor-check" => {
