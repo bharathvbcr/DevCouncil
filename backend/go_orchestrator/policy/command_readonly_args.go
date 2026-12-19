@@ -32,6 +32,53 @@ var allowedGitSubcommands = map[string]bool{
 	"reset": true, "cherry-pick": true, "revert": true, "tag": true, "remote": true,
 }
 
+// gitReadOnlyForm reports whether a git subcommand that is not on
+// allowedGitSubcommands, because most of its forms write state no rule models
+// (a worktree, a stash), is being run in one of its forms that only looks:
+// `worktree list` and `worktree prune --dry-run`/`-n`, which print worktree paths,
+// branches and heads and nothing of any file. Every other worktree form (add,
+// move, remove, lock, unlock, repair, a real prune) stays refused by the
+// allowlist. rest is the words after the subcommand. The sibling-worktree rung
+// (siblingGitUnjudged) asks the same question for worktree, so the two cannot
+// disagree about what a worktree listing is.
+//
+// stash has no read form here: `stash show -p`, `stash show --include-untracked`
+// and `stash list -p` print the stashed content, which can be an untracked
+// credential file (`stash -u` takes .env), and no path rule can judge what a
+// stash holds. branch, tag and remote are allowlisted as whole subcommands, so
+// their listings (`branch --list`, `tag -l`, `remote -v`) were never refused here.
+func gitReadOnlyForm(sub string, rest []shellWord) bool {
+	switch sub {
+	case "worktree":
+		switch firstOperand(rest) {
+		case "list":
+			return true
+		case "prune":
+			return gitDryRunRequested(rest)
+		}
+	}
+	return false
+}
+
+// gitDryRunRequested reports whether words carry `--dry-run` or `-n`, alone or in a
+// short-option cluster (`-vn`). An abbreviation of --dry-run is not recognised,
+// so it is refused rather than guessed at.
+func gitDryRunRequested(words []shellWord) bool {
+	for _, w := range words {
+		t := w.text
+		if t == "--" {
+			return false
+		}
+		if t == "--dry-run" {
+			return true
+		}
+		if len(t) > 1 && t[0] == '-' && t[1] != '-' && !hasExpansion(t) && strings.ContainsRune(t[1:], 'n') {
+			return true
+		}
+	}
+	return false
+}
+
 // safeGitGlobalOptions are the global options a git invocation may carry:
 // presentation, locking, and version query only. Every other one is refused, so
 // an option git grows later is refused until someone decides it is safe. The
@@ -232,7 +279,8 @@ func readOnlyArgumentViolation(clause, root string) string {
 		return ""
 	}
 	sub := words[i].text
-	if !allowedGitSubcommands[sub] {
+	readForm := !allowedGitSubcommands[sub] && gitReadOnlyForm(sub, words[i+1:])
+	if !allowedGitSubcommands[sub] && !readForm {
 		return fmt.Sprintf("`git %s` is not an allowlisted git subcommand: unmodelled plumbing commands "+
 			"and aliases are refused under hard rules.", sub)
 	}
@@ -247,7 +295,9 @@ func readOnlyArgumentViolation(clause, root string) string {
 				"programs, configuration or trees than the ones the gate judged.", sub, name)
 		}
 	}
-	if !readOnlyGitSubcommands[sub] {
+	// A read form of a write-modelled subcommand gets the same argument checks
+	// as diff/log/show, so an option git grows on it later is judged too.
+	if !readOnlyGitSubcommands[sub] && !readForm {
 		return ""
 	}
 

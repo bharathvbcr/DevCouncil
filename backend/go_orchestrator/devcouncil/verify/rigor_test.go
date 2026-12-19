@@ -14,6 +14,10 @@ package verify_test
 
 import (
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
+	"encoding/base64"
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -168,9 +172,10 @@ func TestRigorFindingsRouteToRepairActions(t *testing.T) {
 	}
 }
 
-// The AST checks' gates reach the gap vocabulary: a declared stub as
-// stub_declared carrying its reason, and the two test-rigor checks as their
-// own advisory gaps routed to add_test.
+// The AST checks' gates reach the gap vocabulary: an unwaived allow-stub is
+// reclassified as a blocking stub_detected gap routed to fix_code, a validly
+// waived allow-stub becomes a non-blocking stub_declared gap routed to review,
+// and the two test-rigor checks become advisory gaps routed to add_test.
 func TestStubFamilyGatesBecomeTheirGaps(t *testing.T) {
 	in := withRigor(t, "TASK-AST", "enforce")
 	in.Task.PlannedFiles = []dc.PlannedFile{{Path: "src/t.rs", AllowedChange: dc.ChangeCreate}}
@@ -191,13 +196,13 @@ new file mode 100644
 `
 	gaps, meta := verify.Run(context.Background(), in)
 	byType := gapsByType(gaps)
-	declared := byType["stub_declared"]
-	if len(declared) != 1 || !declared[0].Blocking ||
-		!strings.Contains(declared[0].Description, "the parser lands in the next task") {
-		t.Errorf("stub_declared = %+v, want one blocking gap in enforce mode without signed waiver", declared)
+	detected := byType["stub_detected"]
+	if len(detected) != 1 || !detected[0].Blocking || detected[0].Severity != "high" ||
+		!strings.Contains(detected[0].Description, "the parser lands in the next task") {
+		t.Errorf("stub_detected = %+v, want one blocking high-severity gap without signed waiver", detected)
 	}
-	if n := len(byType["stub_detected"]); n != 0 {
-		t.Errorf("an allowed stub still produced %d stub_detected gaps", n)
+	if n := len(byType["stub_declared"]); n != 0 {
+		t.Errorf("an unwaived allow-stub still produced %d stub_declared gaps", n)
 	}
 	result := verify.ToMCP("TASK-AST", gaps, meta)
 	routed := map[string]string{}
@@ -214,8 +219,60 @@ new file mode 100644
 			t.Errorf("%s routed to %q, want %q", gapType, routed[gapType], category)
 		}
 	}
-	if routed["stub_declared"] != "review" {
-		t.Errorf("stub_declared routed to %q, want %q", routed["stub_declared"], "review")
+	if routed["stub_detected"] != "fix_code" {
+		t.Errorf("stub_detected routed to %q, want %q", routed["stub_detected"], "fix_code")
+	}
+
+	// With a valid out-of-band signed waiver, the same allow-stub emits a
+	// non-blocking stub_declared gap routed to review.
+	pub, priv, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(root, ".devcouncil"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	signersJSON, err := json.Marshal(map[string]any{
+		"signers": []map[string]string{
+			{"key_id": "lead-1", "public_key": base64.StdEncoding.EncodeToString(pub)},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(dc.ReviewSignersRel)), signersJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	waiver := dc.StubWaiver{TaskID: "TASK-AST", Path: "src/t.rs", Reason: "the parser lands in the next task"}
+	if err := waiver.Sign("lead-1", priv); err != nil {
+		t.Fatal(err)
+	}
+	waiversJSON, err := json.Marshal(dc.StubWaiverSet{Waivers: []dc.StubWaiver{waiver}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(root, filepath.FromSlash(dc.StubWaiversRel)), waiversJSON, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	in.Root = root
+	waivedGaps, waivedMeta := verify.Run(context.Background(), in)
+	waivedByType := gapsByType(waivedGaps)
+	declared := waivedByType["stub_declared"]
+	if len(declared) != 1 || declared[0].Blocking || declared[0].Severity != "low" ||
+		!strings.Contains(declared[0].Description, "the parser lands in the next task") {
+		t.Errorf("waived stub_declared = %+v, want one non-blocking low-severity gap", declared)
+	}
+	if n := len(waivedByType["stub_detected"]); n != 0 {
+		t.Errorf("a validly waived allow-stub produced %d stub_detected gaps", n)
+	}
+	waivedResult := verify.ToMCP("TASK-AST", waivedGaps, waivedMeta)
+	waivedRouted := map[string]string{}
+	for _, a := range append(waivedResult.NextActions, waivedResult.AdvisoryActions...) {
+		waivedRouted[a.GapType] = a.Category
+	}
+	if waivedRouted["stub_declared"] != "review" {
+		t.Errorf("stub_declared routed to %q, want %q", waivedRouted["stub_declared"], "review")
 	}
 }
 

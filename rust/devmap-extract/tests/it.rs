@@ -90,6 +90,7 @@ mod extract_bindings;
 mod field_symbols_and_private_globals;
 #[cfg(feature = "parse")]
 mod file_liveness_eligibility;
+mod grammar_lockfile;
 #[cfg(feature = "parse")]
 mod grammar_matrix;
 #[cfg(feature = "parse")]
