@@ -49,13 +49,14 @@ pub use db::{
     DeadFilter, DeadPage, FileEdges, FileSymbolsPage, GenerationKindStats, GenerationWriteOpts,
     KeywordNarrowing, LiteralPage, MissingDeclaredIndexes, MultiFileSymbolsPage,
     PageSizeConversion, PendingClaim, PendingEnqueueReport, PendingReconcile, PendingSupersede,
-    PendingWatermark, PrecomputedIntelMeta, QuerySourceFreshness, ReaderMemory, ResolverStamp,
-    SearchNarrowing, SearchPage, SourceTreeDelta, Store, StoreStatus, StoredEdge, StoredFile,
-    StoredGraphNode, StoredGraphRoute, StoredLiteral, StoredRouteSite, StoredRouteSiteScan,
-    StoredSnapshotFile, StoredSnapshotSymbol, StoredSymbol, StoredSymbolDefinition,
-    UnresolvedSiteRow, UnresolvedSitesByName, UnsupportedSchema, VacuumAction, VacuumOutcome,
-    WalCheckpointMode, WalCheckpointResult, WriteBreakdown, WriterLock, WriterLockHeld,
-    WriterLockWait, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON, UNAVAILABLE_HEAD,
+    PendingWatermark, PersistFastPathStats, PrecomputedIntelMeta, QuerySourceFreshness,
+    ReaderMemory, ResolverStamp, SearchNarrowing, SearchPage, SourceTreeDelta, Store, StoreStatus,
+    StoredEdge, StoredFile, StoredGraphNode, StoredGraphRoute, StoredLiteral, StoredRouteSite,
+    StoredRouteSiteScan, StoredSnapshotFile, StoredSnapshotSymbol, StoredSymbol,
+    StoredSymbolDefinition, UnresolvedSiteRow, UnresolvedSitesByName, UnsupportedSchema,
+    VacuumAction, VacuumOutcome, WalCheckpointMode, WalCheckpointResult, WriteBreakdown,
+    WriterLock, WriterLockHeld, WriterLockWait, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON,
+    UNAVAILABLE_HEAD,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use db::{count_query_reads, QueryReadCounts};

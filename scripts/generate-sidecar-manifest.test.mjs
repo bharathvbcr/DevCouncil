@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { execFileSync } from "node:child_process";
 import crypto from "node:crypto";
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -7,21 +8,47 @@ import test from "node:test";
 import { fileURLToPath } from "node:url";
 import {
   buildSignedDevmapManifest,
+  buildSignedManviManifest,
+  buildSignedSidecarManifest,
   canonicalSidecarManifestPayload,
   DEVMAP_TARGETS,
+  MANVI_TARGETS,
   parseSigningKey,
   readSchemaVersions,
 } from "./generate-sidecar-manifest.mjs";
 
 const REPO_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
+const GENERATOR_PATH = path.join(REPO_ROOT, "scripts", "generate-sidecar-manifest.mjs");
 const GOLDEN_PATH = path.join(REPO_ROOT, "protocols", "sidecar-manifest", "golden.v1.json");
 
-test("parseSigningKey rejects non-Ed25519 PEM keys", () => {
-  const { privateKey } = crypto.generateKeyPairSync("ed448");
-  const ed448Pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+test("parseSigningKey rejects non-Ed25519 PEM keys (Ed448 and RSA)", () => {
+  const { privateKey: ed448Key } = crypto.generateKeyPairSync("ed448");
+  const ed448Pem = ed448Key.export({ type: "pkcs8", format: "pem" }).toString();
   assert.throws(
     () => parseSigningKey(ed448Pem),
     /must be an Ed25519 key \(got ed448\)/,
+  );
+
+  const { privateKey: rsaKey } = crypto.generateKeyPairSync("rsa", { modulusLength: 2048 });
+  const rsaPem = rsaKey.export({ type: "pkcs8", format: "pem" }).toString();
+  assert.throws(
+    () => parseSigningKey(rsaPem),
+    /must be an Ed25519 key \(got rsa\)/,
+  );
+});
+
+test("buildSignedSidecarManifest rejects unknown tool profiles", () => {
+  const { privateKey } = crypto.generateKeyPairSync("ed25519");
+  const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  assert.throws(
+    () =>
+      buildSignedSidecarManifest({
+        tool: /** @type {any} */ ("unknown"),
+        tag: "v0.1.0",
+        artifactsDir: tmpdir(),
+        signingKeyRaw: pem,
+      }),
+    /unknown sidecar tool profile/,
   );
 });
 
@@ -48,6 +75,7 @@ test("buildSignedDevmapManifest covers all 5 targets, embeds schemas, and verifi
     assert.equal(manifest.dc_store_schema, schemas.dc_store_schema);
     assert.equal(manifest.workbench_schema, schemas.workbench_schema);
     assert.equal(manifest.assets.length, 5);
+    assert.ok(manifest.assets.some((a) => a.target === "x86_64-pc-windows-msvc" && a.format === "zip"));
     assert.ok(manifest.assets.some((a) => a.target === "aarch64-unknown-linux-gnu"));
 
     const payload = canonicalSidecarManifestPayload(manifest);
@@ -62,7 +90,75 @@ test("buildSignedDevmapManifest covers all 5 targets, embeds schemas, and verifi
   }
 });
 
-test("canonical golden fixture matches 6-line payload bytes, Ed25519 signatures, and DEVMAP_TARGETS", () => {
+test("buildSignedManviManifest covers 4 Unix-only targets, excludes Windows, and verifies Ed25519 signature", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "dc-manvi-manifest-test-"));
+  try {
+    const tag = "v0.1.3";
+    for (const { suffix } of MANVI_TARGETS) {
+      writeFileSync(path.join(dir, `manvi-${tag}-${suffix}`), `manvi-binary-${suffix}`);
+    }
+    // Windows binary may sit alongside Unix binaries in dist/ but must never enter the manifest.
+    writeFileSync(path.join(dir, `manvi-${tag}-windows-amd64.exe`), "windows-binary");
+
+    const { privateKey, publicKey } = crypto.generateKeyPairSync("ed25519");
+    const pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+
+    const manifest = buildSignedManviManifest({
+      tag,
+      artifactsDir: dir,
+      signingKeyRaw: pem,
+    });
+
+    const schemas = readSchemaVersions();
+    assert.equal(manifest.schema_version, 1);
+    assert.equal(manifest.tool, "manvi");
+    assert.equal(manifest.version, tag);
+    assert.equal(manifest.devmap_store_schema, schemas.devmap_store_schema);
+    assert.equal(manifest.dc_store_schema, schemas.dc_store_schema);
+    assert.equal(manifest.workbench_schema, schemas.workbench_schema);
+    assert.equal(manifest.assets.length, 4);
+    assert.ok(
+      manifest.assets.every((a) => !a.target.includes("windows") && a.format === "raw"),
+      "manvi manifest must include only Unix raw binaries",
+    );
+
+    const payload = canonicalSidecarManifestPayload(manifest);
+    const sig = Buffer.from(manifest.signature, "base64");
+    assert.equal(crypto.verify(null, payload, publicKey, sig), true);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("CLI accepts --tool devmap and --tool manvi and writes signed manifests", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "dc-manifest-cli-test-"));
+  try {
+    const golden = JSON.parse(readFileSync(GOLDEN_PATH, "utf8"));
+    const tag = "v0.1.3";
+    for (const { suffix } of MANVI_TARGETS) {
+      writeFileSync(path.join(dir, `manvi-${tag}-${suffix}`), `manvi-binary-${suffix}`);
+    }
+    const outPath = path.join(dir, "waylode-sidecar-manifest.json");
+    execFileSync(
+      process.execPath,
+      [GENERATOR_PATH, "--tool", "manvi", "--tag", tag, "--artifacts", dir, "--out", outPath],
+      {
+        env: {
+          ...process.env,
+          WAYLODE_RELEASE_MANIFEST_SIGNING_KEY: golden.test_keypair.seed_hex,
+        },
+      },
+    );
+    const written = JSON.parse(readFileSync(outPath, "utf8"));
+    assert.equal(written.tool, "manvi");
+    assert.equal(written.assets.length, 4);
+    assert.ok(written.assets.every((a) => !a.target.includes("windows")));
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test("canonical golden fixture matches 6-line payload bytes, Ed25519 signatures, DEVMAP_TARGETS, and MANVI_TARGETS", () => {
   const golden = JSON.parse(readFileSync(GOLDEN_PATH, "utf8"));
   assert.equal(golden.schema_version, 1);
 
@@ -94,7 +190,11 @@ test("canonical golden fixture matches 6-line payload bytes, Ed25519 signatures,
     golden.devmap.manifest.assets.map((a) => ({ target: a.target, assetName: a.asset_name, format: a.format })),
     DEVMAP_TARGETS,
   );
-  // Verify golden manvi excludes Windows and uses Linux -musl raw targets.
+  // Verify golden manvi targets & formats align with MANVI_TARGETS (4 Unix raw targets, no Windows).
+  assert.deepEqual(
+    golden.manvi.manifest.assets.map((a) => ({ target: a.target, format: a.format })),
+    MANVI_TARGETS.map(({ target, format }) => ({ target, format })),
+  );
   assert.ok(golden.manvi.manifest.assets.every((a) => !a.target.includes("windows") && a.format === "raw"));
 });
 
@@ -131,4 +231,3 @@ test("buildSignedDevmapManifest accepts semver prerelease tags and rejects malfo
     rmSync(dir, { recursive: true, force: true });
   }
 });
-

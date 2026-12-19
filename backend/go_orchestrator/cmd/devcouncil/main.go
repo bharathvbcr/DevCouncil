@@ -36,6 +36,12 @@ func main() {
 	os.Exit(runCLI(os.Args[1:]))
 }
 
+const ProtocolVersion = 1
+
+func versionJSON() string {
+	return fmt.Sprintf(`{"ok":true,"id":"host","component":"devcouncil","version":%q,"protocol_version":%d}`, Version, ProtocolVersion)
+}
+
 func isVersionArg(arg string) bool {
 	return arg == "version" || arg == "--version" || arg == "-V" || arg == "-v"
 }
@@ -46,7 +52,7 @@ func dispatch(args []string) int {
 		return 2
 	}
 	if args[0] == "--json" && len(args) > 1 && isVersionArg(args[1]) {
-		if _, err := console.Println(`{"ok":true,"id":"host","component":"devcouncil","version":"` + Version + `","protocol_version":1}`); err != nil {
+		if _, err := console.Println(versionJSON()); err != nil {
 			console.Errorf("version: %v\n", err)
 			return 1
 		}
@@ -109,7 +115,7 @@ var commands = map[string]func(args []string) int{
 func runVersion(args []string) int {
 	for _, arg := range args {
 		if arg == "--json" {
-			console.Println(`{"ok":true,"id":"host","component":"devcouncil","version":"` + Version + `","protocol_version":1}`)
+			console.Println(versionJSON())
 			return 0
 		}
 	}

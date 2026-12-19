@@ -26,6 +26,8 @@ pub struct DevmapProbe {
     pub lease: Option<i64>,
     pub code_graph: Option<i64>,
     pub host_contract: Option<i64>,
+    pub csr_graph: Option<i64>,
+    pub resolution_reuse_epoch: Option<i64>,
     pub version_line: String,
     pub source: &'static str,
     pub reason: Option<String>,
@@ -128,6 +130,16 @@ pub fn probe_devmap(bin: &Path, cwd: Option<&Path>) -> DevmapProbe {
             let host_contract = parsed["host_contract_version"]
                 .as_i64()
                 .or_else(|| probe_status_host_contract(bin, cwd));
+            let csr_graph = parsed["csr_graph_version"].as_i64();
+            let resolution_reuse_epoch = parsed["resolution_reuse_epoch"]
+                .as_i64()
+                .or_else(|| {
+                    parsed["resolution_reuse_epoch"]
+                        .as_str()
+                        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                        .and_then(|s| s.parse::<i64>().ok())
+                })
+                .or_else(|| parse_version_token(&ver_text, "resolution reuse epoch"));
             let version = parsed["version"].as_str().unwrap_or("?");
             return DevmapProbe {
                 available: true,
@@ -136,12 +148,20 @@ pub fn probe_devmap(bin: &Path, cwd: Option<&Path>) -> DevmapProbe {
                 lease,
                 code_graph,
                 host_contract,
+                csr_graph,
+                resolution_reuse_epoch,
                 version_line: format!(
-                    "doctor expected_schema_version {expected} (code_graph {}, host_contract {}, version {version})",
+                    "doctor expected_schema_version {expected} (code_graph {}, host_contract {}, csr_graph {}, resolution_reuse_epoch {}, version {version})",
                     code_graph
                         .map(|n| n.to_string())
                         .unwrap_or_else(|| "?".to_string()),
                     host_contract
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "?".to_string()),
+                    csr_graph
+                        .map(|n| n.to_string())
+                        .unwrap_or_else(|| "?".to_string()),
+                    resolution_reuse_epoch
                         .map(|n| n.to_string())
                         .unwrap_or_else(|| "?".to_string())
                 ),
@@ -180,6 +200,8 @@ pub fn probe_devmap(bin: &Path, cwd: Option<&Path>) -> DevmapProbe {
     let lease = parse_version_token(&version_line, "stack lease format");
     let code_graph = parse_version_token(&version_line, "code graph schema");
     let mut host_contract = parse_version_token(&version_line, "host contract");
+    let csr_graph = parse_version_token(&version_line, "csr graph");
+    let resolution_reuse_epoch = parse_version_token(&version_line, "resolution reuse epoch");
 
     // Fallback to `devmap status --json --progress never` for store schema and host_contract_version
     let mut status_cmd = Command::new(bin);
@@ -220,6 +242,8 @@ pub fn probe_devmap(bin: &Path, cwd: Option<&Path>) -> DevmapProbe {
         lease,
         code_graph,
         host_contract,
+        csr_graph,
+        resolution_reuse_epoch,
         version_line,
         source: "version",
         reason: None,
@@ -252,6 +276,12 @@ pub fn devmap_row(bin: Option<&Path>, cwd: Option<&Path>, owner: &OwnerSchemas) 
         ("devmap-extract", probe.extract, owner.extract),
         ("stack lease", probe.lease, owner.lease),
         ("host contract", probe.host_contract, owner.host_contract),
+        ("csr graph", probe.csr_graph, owner.csr_graph),
+        (
+            "resolution reuse epoch",
+            probe.resolution_reuse_epoch,
+            owner.resolution_reuse_epoch,
+        ),
     ];
     judge_pairs(reader, &pairs, None)
 }
@@ -372,6 +402,8 @@ pub struct McpManifest {
     pub workbench: Option<i64>,
     pub extract: Option<i64>,
     pub lease: Option<i64>,
+    pub csr_graph: Option<i64>,
+    pub resolution_reuse_epoch: Option<i64>,
     pub error: Option<String>,
 }
 
@@ -433,6 +465,8 @@ fn parse_mcp_manifest_message(msg: &Value, accept_legacy_uri: bool) -> McpManife
         workbench: pos_int("workbenchSchemaVersion"),
         extract: pos_int("extractionSchemaVersion"),
         lease: pos_int("stackLeaseFormatVersion"),
+        csr_graph: pos_int("csrGraphVersion"),
+        resolution_reuse_epoch: pos_int("resolutionReuseEpoch"),
         error: None,
     }
 }
@@ -653,6 +687,12 @@ pub fn mcp_server_row(
         ("workbench", probe.workbench, owner.workbench),
         ("devmap-extract", probe.extract, owner.extract),
         ("stack lease", probe.lease, owner.lease),
+        ("csr graph", probe.csr_graph, owner.csr_graph),
+        (
+            "resolution reuse epoch",
+            probe.resolution_reuse_epoch,
+            owner.resolution_reuse_epoch,
+        ),
     ];
     let note = if probe.lease.is_none() {
         Some("the MCP server manifest does not name its stack lease format")
