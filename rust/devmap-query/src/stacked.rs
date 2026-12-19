@@ -11181,8 +11181,10 @@ mod tests {
         let wt = lane.canonicalize().unwrap();
         let delta_path = stack_delta_path(&wt);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let committed = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let writer = {
             let stop = Arc::clone(&stop);
+            let committed = Arc::clone(&committed);
             std::thread::spawn(move || {
                 let delta = DeltaStore::open(&delta_path).unwrap();
                 let mut commits = 0u64;
@@ -11195,14 +11197,33 @@ mod tests {
                         )
                         .unwrap();
                     commits += 1;
+                    committed.store(commits, std::sync::atomic::Ordering::SeqCst);
                 }
                 commits
             })
         };
+        // The reads go on for at least three seconds and until the writer has
+        // committed more than ten times, so on a loaded host, where the writer
+        // can manage fewer commits than that in three seconds, the opens still
+        // race that many commits instead of the fixture failing. The deadline
+        // only bounds a writer that never gets there.
+        let min_commits = 11u64;
+        let deadline = std::time::Duration::from_secs(120);
         let mut worst = std::time::Duration::ZERO;
         let began = std::time::Instant::now();
         let (mut opens, mut reads, mut busy) = (0u32, 0u32, 0u32);
-        while began.elapsed() < std::time::Duration::from_secs(3) {
+        while began.elapsed() < std::time::Duration::from_secs(3)
+            || committed.load(std::sync::atomic::Ordering::SeqCst) < min_commits
+        {
+            if began.elapsed() > deadline || writer.is_finished() {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                let outcome = writer.join();
+                panic!(
+                    "fixture: the writer committed {} of {min_commits} times in {:?}; writer: {outcome:?}",
+                    committed.load(std::sync::atomic::Ordering::SeqCst),
+                    began.elapsed()
+                );
+            }
             let t = std::time::Instant::now();
             match StackedStore::open_within(&lane, HOOK_READ_BUDGET) {
                 Ok(s) => {
