@@ -421,6 +421,32 @@ jobs:
       - name: Test
         run: bash dc-sparse-encode/ci-test.sh
 
+  # The half of dc-sparse-encode that needs no model (the tokeniser, the
+  # post-processing, --self-test and --record) builds on every target, and the
+  # crate is cfg-gated so it compiles off Apple silicon. Nothing built it there:
+  # the macOS job above runs only on main, and it is the only job that compiles
+  # this workspace. A Linux build failure (#688) and 20 Linux-only warnings
+  # landed unseen. This job holds that half to the same bar as the rest of the
+  # tree, on pull requests too.
+  sparse-encode-portable:
+    name: dc-sparse-encode portable half (ubuntu)
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+          workspaces: rust/dc-sparse-encode
+      - name: fmt, clippy -D warnings, and the model-free tests
+        working-directory: rust/dc-sparse-encode
+        run: |
+          cargo fmt -- --check
+          cargo clippy --locked --all-targets -- -D warnings
+          cargo test --locked
+
   synthetic-benchmarks:
     name: synthetic benchmarks (real devmap CLI)
     timeout-minutes: 15

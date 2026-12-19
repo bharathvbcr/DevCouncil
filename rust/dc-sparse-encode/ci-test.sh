@@ -50,4 +50,7 @@ if ! bash -c "$gpu_probe" 2>/dev/null | grep -qi 'metal'; then
   not_run "no Metal-capable device reported by system_profiler"
 fi
 
+# Warnings fail here as they do everywhere else in the tree; the Linux job
+# (sparse-encode-portable in rust.yml) holds the cfg-gated-off half to it.
+cargo clippy --locked --all-targets -- -D warnings
 cargo test --locked
