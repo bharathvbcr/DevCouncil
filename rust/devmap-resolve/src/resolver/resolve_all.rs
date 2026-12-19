@@ -204,12 +204,15 @@ use super::*;
 /// Python `Extraction::dynamic_dispatch` (`getattr`) facts from extraction v144
 /// into `Resolution::Dispatch` edges (or explicit `dynamic_dispatch:` unresolved
 /// rows), so stored Swift and Python edges and unresolved rows are stale.
-/// 36: with no `go.mod` supplied, the resolver infers a synthetic root
+/// 36: JS/TS value-position string-literal receivers (`"..."`, `'...'`,
+/// `` `...` ``) classify as `UnresolvedClass::Builtin` strictly by receiver
+/// literal syntax, so stored JS/TS unresolved classes are stale.
+/// 37: with no `go.mod` supplied, the resolver infers a synthetic root
 /// `GoModule` from shared intra-repository import prefixes (using only
 /// persisted extraction data, never `source_code`), so Go imports of local
 /// packages bind to them identically on cold, warm, and snapshot-delta builds
 /// and stored Go edges and unresolved classes are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "36";
+pub const RESOLUTION_REUSE_EPOCH: &str = "37";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

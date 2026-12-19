@@ -468,6 +468,14 @@ fn doctor_report(
         .collect();
     if let Some(fields) = report.as_object_mut() {
         fields.insert(
+            "contract_package_version".into(),
+            serde_json::json!(env!("DEVMAP_CONTRACT_PACKAGE_VERSION")),
+        );
+        fields.insert(
+            "contract_manifest_digest".into(),
+            serde_json::json!(env!("DEVMAP_CONTRACT_MANIFEST_DIGEST")),
+        );
+        fields.insert(
             "dc_store".into(),
             serde_json::json!(dc_store::SCHEMA_VERSION),
         );
@@ -1394,6 +1402,36 @@ mod tests {
             &[],
             std::slice::from_ref(&plugin),
         ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn doctor_reports_embedded_contract_metadata() {
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-doctor-contract-meta-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let db = dir.join("missing.sqlite");
+
+        let report = doctor_report(&db, &dir, true, std::time::Duration::from_secs(1)).unwrap();
+        let manifest_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../packages/shared-contracts/manifest.json");
+        let manifest: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&manifest_path).unwrap()).unwrap();
+
+        assert_eq!(
+            report["contract_package_version"].as_str(),
+            manifest["version"].as_str(),
+            "doctor contract_package_version must match shared contracts manifest"
+        );
+        assert_eq!(
+            report["contract_manifest_digest"].as_str(),
+            manifest["digest"].as_str(),
+            "doctor contract_manifest_digest must match shared contracts manifest"
+        );
 
         let _ = std::fs::remove_dir_all(&dir);
     }
