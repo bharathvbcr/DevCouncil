@@ -266,12 +266,14 @@ Session: `20260914-v0.2.2` (2026-09-14, DevCouncil corpus, min of 3 interleaved 
 | Gortex | 0.64.3 | 16.5 s to query-ready (daemon, n=1) | — | — | — | 398 MiB | 4/5 |
 <!-- END GENERATED: devmap-readme-benchmarks -->
 
-**What v0.2.2 changed**, from the controlled A/B: cold indexing 1.14–1.40×
-faster and the store 16–19% smaller on all four corpora, the largest corpus's
-one-file edit 1.37× faster — for a graph identical to v0.2.1's, with **query
-latency and caller accuracy unchanged**. Read across reports the raw query
-numbers appear to show a 3× speedup; the controlled measurement shows none, and
-attributes the difference to campaign conditions.
+**What v0.2.2 changed**, from the controlled A/B in
+[the v0.2.2 report](../../benchmarks/results/competition/20260914-v0.2.2/REPORT.md)
+([`summary.json`](../../benchmarks/results/competition/20260914-v0.2.2/summary.json)):
+cold indexing was faster and the store smaller on all four corpora, and the
+largest corpus's one-file edit was faster — for a graph identical to v0.2.1's,
+with **query latency and caller accuracy unchanged**. Read across separate
+reports the raw query numbers appear to show a large gain; the controlled
+measurement shows none, and attributes the difference to campaign conditions.
 
 **Competitors:** CBM also returned all five inspected caller pairs. Graphify
 had the smallest measured store. Gortex returned four pairs by default and
@@ -280,17 +282,17 @@ deletion after capped fuzzy searches were inconclusive. GitNexus again kept
 a deleted probe across two ordinary refreshes; a forced rebuild cleared it.
 Graphify, GitNexus, and CodeGraph missed both inspected Rust test callers.
 
-**Build comparison:** the separate alternating control measured `48cd3c7` at
-1.918 s cold (**1.05× faster**, -5.0%), 78.8 ms unchanged (**1.05× faster**,
--4.8%), and 784.3 ms edited (**1.002× faster**, -0.2%) against the preserved
-`506a617` executable. All three ranges overlap; these small samples do not
-establish a general regression or improvement. Both builds passed the selected
-definitions, caller pairs, and edit/removal controls, and produced an
-**identical** cold graph on this corpus — 857 files, 10,193 symbols, 33,789
-edges, and the same per-language resolution breakdown — so the 49 intervening
-commits did not change what was extracted from this workload. That is a
-statement about this corpus, not about the changed extractors in general.
-Keep these control samples separate from the competitor medians above.
+**Build comparison:** in the separate alternating control
+([build-48cd3c7 report](../../benchmarks/results/competition/20260913-48cd3c7/REPORT.md)),
+`48cd3c7` and the preserved `506a617` executable produced overlapping timing
+ranges across cold indexing, unchanged refresh, and single-file edit stages, so
+these small samples do not establish a general regression or improvement. Both
+builds passed the selected definitions, caller pairs, and edit/removal controls,
+and produced an **identical** cold graph on this corpus — 857 files, 10,193
+symbols, 33,789 edges, and the same per-language resolution breakdown — so the
+49 intervening commits did not change what was extracted from this workload.
+That is a statement about this corpus, not about the changed extractors in
+general. Keep these control samples separate from the competitor medians above.
 
 Graphify used AST-only extraction with clustering disabled. Gortex's cold
 figure is its query-ready log gate (16.51 s on this corpus, n=1; enrichment

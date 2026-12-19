@@ -45,14 +45,16 @@ coverage inventories) that until now lived only in the single-corpus reports.
 It also adds what no earlier report has — **two interleaved A/Bs between v0.2.1
 and v0.2.2 on the same corpora in the same session**.
 
-Its headlines: cold indexing 1.14–1.40× faster, scholarlm's one-file edit 1.37×
-faster, the store 16–19% smaller, for a graph identical to v0.2.1's on all four
-corpora — while **query latency and caller accuracy did not change at all**.
-That last point is why the query A/B exists: read across reports, the same
-numbers appear to show a 3× query speedup, and the controlled measurement shows
-none. Against those gains sit one real regression (DevPrism's unchanged refresh,
-+12%, ~5 ms) and two places DevMap no longer leads: Graphify uses less memory on
-scholarlm, and CodeGraph still wins the one-file edit on every corpus.
+Its headlines (see [REPORT.md](20260914-v0.2.2/REPORT.md) and
+[`summary.json`](20260914-v0.2.2/summary.json) for full figures): cold indexing
+was faster and the store smaller on all four corpora, `scholarlm`'s one-file
+edit was faster, and the extracted graph was identical to v0.2.1's — while
+**query latency and caller accuracy did not change at all**. That last point is
+why the query A/B exists: read across separate reports, raw query numbers appear
+to show a large improvement, whereas the controlled measurement shows none.
+Against those gains sit one real unchanged-refresh regression on DevPrism and
+two places DevMap no longer leads: Graphify uses less memory on `scholarlm`, and
+CodeGraph still wins the one-file edit on every corpus.
 
 On correctness it reproduces build-48cd3c7 tool-for-tool — DevMap 5/5 caller
 pairs, CBM 5/5, Gortex 4/5 (5/5 opt-in), CodeGraph/GitNexus/Graphify 3/5 — and

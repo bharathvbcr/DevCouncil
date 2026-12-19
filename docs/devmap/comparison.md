@@ -209,27 +209,28 @@ accepted:
 
 ### DevMap vs CodeGraph
 
-The closest comparison, and the one that splits. DevMap indexed cold **1.64×
-faster** and refreshed an unchanged tree **2.63× faster** on this corpus, and
-led on all four repositories at both stages. It answered definition lookups
-**~10× faster** and caller lookups **~3.7× faster**, on a quarter of the memory.
+The closest comparison in the historical `20260914-v0.2.2` CLI set, and the one
+that splits. In that pre-gate run (see the generated tables above and
+[`summary.json`](../../benchmarks/results/competition/20260914-v0.2.2/summary.json)),
+DevMap led cold indexing and unchanged-tree refresh on all four repositories,
+and answered definition and caller lookups with lower median CLI latency and
+lower peak RSS than CodeGraph.
 
-**CodeGraph wins the edit loop, on every corpus.** DevMap takes 1.08× its time
-on the smallest repository and **3.61×** on Waylode (measured as GitPulse in the 2026-09-14 run). The cause is known and
+**CodeGraph wins the edit loop, on every corpus.** The cause is known and
 measured: roughly 59% of a DevMap incremental build is whole-tree work that does
 not shrink with the change set, because resolution deliberately covers the whole
 tree so liveness and community detection mean the same thing on both paths. If
 your workload is dominated by tight edit-reindex cycles rather than cold starts
-and queries, that difference is real. CodeGraph also keeps a smaller store
-(73 MiB vs 144 MiB here; 1.6–2.0× smaller across the four). Caller precision
-and recall between DevMap and CodeGraph are now judged strictly by the SCIP
-oracle run above.
+and queries, that difference is real. CodeGraph also keeps a smaller store on
+disk across all four repositories. Caller precision and recall between DevMap
+and CodeGraph are now judged strictly by the SCIP oracle run above.
 
 ### DevMap vs GitNexus
 
-The widest gap in the set. DevMap indexed cold **16.7× faster**, edited **39×
-faster**, refreshed **7.8× faster**, and queried **~82× faster** on definitions
-and **~28× faster** on callers.
+The widest gap in the historical `20260914-v0.2.2` CLI set: DevMap led GitNexus
+across cold indexing, single-file edits, unchanged refreshes, and symbol
+queries (see the generated `20260914-v0.2.2` tables above and the linked report
+for exact figures).
 
 GitNexus also produced the run's one correctness failure. When a file is
 reverted to content GitNexus has already indexed, it keeps answering with a
@@ -242,52 +243,57 @@ which the narrower tools do not.
 ### DevMap vs codebase-memory-mcp
 
 codebase-memory-mcp reports the highest node and edge counts in the set. Its
-measured historical CLI latency is far higher across the board (9.4 s cold,
-5.7 s refresh, ~3.9 s queries), because these timings come from its standalone
-CLI, which opens a fresh process per call. **They do not qualify its persistent
-MCP engine**, which is now scored separately via `--mode accuracy` over both
-CLI and persistent MCP.
+measured historical CLI timings are substantially higher across cold indexing,
+unchanged refresh, and queries (see the generated `20260914-v0.2.2` table
+above), because these timings come from its standalone CLI, which opens a fresh
+process per call. **They do not qualify its persistent MCP engine**, which is
+now scored separately via `--mode accuracy` over both CLI and persistent MCP.
 
 ### DevMap vs Graphify
 
-Graphify ships the **smallest index in the set** — 49 MiB here, and 2.8–4.7×
-smaller than DevMap's across the four repositories — and completed AST-only
-extraction with no hosted inference. It also **used less memory than DevMap on
-the largest repository** (1,458 MB against 1,725 MB): its sampled peak barely
-moves with corpus size while DevMap's grows.
+Graphify ships the **smallest index in the set** across the four repositories
+and completed AST-only extraction with no hosted inference. It also **used less
+memory than DevMap on the largest repository** (see the linked
+`20260914-v0.2.2` report): its sampled peak barely moves with corpus size while
+DevMap's grows.
 
-Against that, it indexed cold 7.4× slower here, and its unchanged refresh
-degrades badly with scale — 14.0 s on the 4,335-file corpus, ~100× DevMap's.
-Its clustering and LLM enrichment were disabled for this run, so its
-full-feature behaviour is unmeasured.
+Against that, Graphify trailed DevMap on cold indexing and its unchanged
+refresh degraded sharply with scale (see the generated `20260914-v0.2.2` tables
+above and the linked report). Its clustering and LLM enrichment were disabled
+for this run, so its full-feature behaviour is unmeasured.
 
 ### DevMap vs Gortex
 
-Gortex runs a resident daemon, so its query latency (75–104 ms) reflects
-client-to-daemon transport rather than process startup, and its cold figure is a
-log gate — query-ready at 16.5 s on this corpus, enrichment complete at 36.9 s.
-It carries by far the largest store on the biggest corpus (2,334 MB).
+Gortex runs a resident daemon, so its query timings reflect client-to-daemon
+transport rather than process startup, and its cold figure is a log gate
+(query-ready before enrichment completes; see the generated `20260914-v0.2.2`
+table and linked report). It carries by far the largest store on the biggest
+corpus.
 
 ## What changed in v0.2.2
 
 Measured by running both binaries alternately on the same corpora in the same
-session — the only controlled way to compare releases on a shared machine.
+session — the only controlled way to compare releases on a shared machine
+(see the [v0.2.2 report](../../benchmarks/results/competition/20260914-v0.2.2/REPORT.md)
+and [`summary.json`](../../benchmarks/results/competition/20260914-v0.2.2/summary.json)
+for full figures):
 
 | | v0.2.1 → v0.2.2 |
 |---|---|
-| Cold index | **1.14–1.40× faster** on all four repositories |
-| One-file edit | **1.37× faster** on the largest corpus; unchanged elsewhere |
-| Store on disk | **16–19% smaller** on all four |
-| Extracted graph | **identical** on all four |
-| Query latency | **unchanged** — every cell within measurement spread |
-| Unchanged refresh | **~12% slower** on the smallest corpus (a real regression, ~5 ms) |
+| Cold index | **Faster** on all four repositories |
+| One-file edit | **Faster** on the largest corpus; unchanged elsewhere |
+| Store on disk | **Smaller** on all four repositories |
+| Extracted graph | **Identical** on all four repositories |
+| Query latency | **Unchanged** — every cell within measurement spread |
+| Unchanged refresh | **Slower** on the smallest corpus (a real regression) |
 
 ![devmap v0.2.1 vs v0.2.2, indexing A/B](../assets/benchmarks/ab-v0.2.1-vs-v0.2.2-indexing.svg)
 ![devmap v0.2.1 vs v0.2.2, query A/B](../assets/benchmarks/ab-v0.2.1-vs-v0.2.2-queries.svg)
 
-The query row matters for anyone reading across reports: the raw numbers appear
-to show a 3× query speedup against the previous report, and the controlled A/B
-shows none. The difference was campaign conditions, not the release.
+The query row matters for anyone reading across reports: raw numbers from
+separate campaigns appear to show a large query improvement against the previous
+report, whereas the controlled A/B shows none. The difference was campaign
+conditions, not the release.
 
 ## What this benchmark does not establish
 

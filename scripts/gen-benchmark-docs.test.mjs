@@ -14,6 +14,7 @@ import {
   loadRunManifest,
   replaceGeneratedBlock,
   run,
+  validateComparisonClaims,
   validateManifest,
 } from "./gen-benchmark-docs.mjs";
 
@@ -188,6 +189,140 @@ describe("drift detection (--check)", () => {
       const newManifestRes = run({ check: true, repoRoot: tmp });
       assert.equal(newManifestRes.ok, false);
       assert.ok(newManifestRes.drifted.includes("benchmarks/results/competition/README.md"));
+    } finally {
+      fs.rmSync(tmp, { recursive: true, force: true });
+    }
+  });
+});
+
+describe("validateComparisonClaims", () => {
+  it("passes cleanly on all four committed benchmark docs", () => {
+    for (const rel of [
+      "README.md",
+      "docs/devmap/comparison.md",
+      "docs/devmap/README.md",
+      "benchmarks/results/competition/README.md",
+    ]) {
+      const content = fs.readFileSync(path.join(REPO_ROOT, rel), "utf8");
+      const violations = validateComparisonClaims(content, rel);
+      assert.deepEqual(violations, [], `Expected zero violations in ${rel}, got: ${JSON.stringify(violations)}`);
+    }
+  });
+
+  it("flags unsourced DevCouncil competitor matrix rows with file and line numbers", () => {
+    const doc = [
+      "# Comparison",
+      "",
+      "| Dimension | CodeGraph | GitNexus | Graphify | Gortex | codebase-memory-mcp | CBM | Orbit | **DevMap** |",
+      "|---|---|---|---|---|---|---|---|---|",
+      "| **Incremental** | Fast edits. | Rebuilds graph. | AST only. | Resident daemon. | Persistent MCP. | CLI mode. | Rust binary. | **SQLite** |",
+      "| **Verified** | Behavior unverified. | Docs ([link](https://example.com/gitnexus), 2026-11-05). | Unverified. | Unverified. | Unverified. | Unverified. | Unverified. | **SQLite** |",
+      "| **Undated** | See [docs](https://example.com/codegraph) without date. | Unverified. | Unverified. | Unverified. | Unverified. | Unverified. | Unverified. | **SQLite** |",
+    ].join("\n");
+
+    const violations = validateComparisonClaims(doc, "docs/devmap/comparison.md");
+    assert.equal(violations.length, 8);
+    assert.equal(violations[0].file, "docs/devmap/comparison.md");
+    assert.equal(violations[0].line, 5);
+    assert.equal(violations[0].rule, "unsourced-competitor-claim");
+    assert.equal(violations[6].line, 5);
+    assert.equal(violations[7].line, 7);
+    assert.equal(violations[7].rule, "unsourced-competitor-claim");
+  });
+
+  it("flags unbacked speedup, percentage, latency, and zero-allocation claims outside generated blocks", () => {
+    const doc = [
+      "# Notes",
+      "DevMap indexed cold 1.64× faster than CodeGraph.",
+      "Unchanged refresh is 12% slower on the smallest corpus.",
+      "Cold start achieves 45 ms startup latency on macOS.",
+      "Our renderer uses zero-allocation diffing (0 bytes on idle ticks).",
+      "Backed speedup: 1.64× faster per benchmarks/results/competition/20260914-v0.2.2/summary.json.",
+      "Backed latency: 45 ms startup latency per summary.json.",
+      "Architecture note: 857 files, 10,193 symbols, 33,789 edges.",
+    ].join("\n");
+
+    const violations = validateComparisonClaims(doc, "docs/devmap/comparison.md");
+    assert.deepEqual(
+      violations.map((v) => ({ line: v.line, rule: v.rule })),
+      [
+        { line: 2, rule: "unbacked-performance-claim" },
+        { line: 3, rule: "unbacked-performance-claim" },
+        { line: 4, rule: "unbacked-performance-claim" },
+        { line: 5, rule: "unbacked-performance-claim" },
+      ]
+    );
+  });
+
+  it("ignores claims inside generated blocks and fenced code blocks while preserving line numbers", () => {
+    const doc = [
+      "<!-- BEGIN GENERATED: devmap-comparison-summary -->",
+      "DevMap indexed 16.7× faster with 45 ms startup latency inside generated block.",
+      "<!-- END GENERATED: devmap-comparison-summary -->",
+      "```bash",
+      "# 10x faster and 12 ms startup latency inside fenced code block",
+      "echo 'zero-allocation'",
+      "```",
+      "~~~text",
+      "39× faster inside tilde fence",
+      "~~~",
+      "Line 11 prose: 15 ms startup latency outside blocks.",
+    ].join("\n");
+
+    const violations = validateComparisonClaims(doc, "docs/devmap/comparison.md");
+    assert.equal(violations.length, 1);
+    assert.equal(violations[0].file, "docs/devmap/comparison.md");
+    assert.equal(violations[0].line, 11);
+    assert.equal(violations[0].rule, "unbacked-performance-claim");
+  });
+
+  it("fails run({ check: true }) when an unbacked claim or unsourced competitor row is introduced", () => {
+    const tmp = fs.mkdtempSync(path.join(os.tmpdir(), "dc-claim-lint-"));
+    try {
+      for (const rel of [
+        "README.md",
+        "docs/devmap/comparison.md",
+        "docs/devmap/README.md",
+        "benchmarks/results/competition/README.md",
+        "benchmarks/results/competition/20260914-v0.2.2/summary.json",
+        "benchmarks/results/competition/20260914-v0.2.2/comparison.json",
+        "benchmarks/results/competition/20261105-orbit/summary.json",
+        "benchmarks/results/competition/20261119-orbit/summary.json",
+      ]) {
+        const dst = path.join(tmp, rel);
+        fs.mkdirSync(path.dirname(dst), { recursive: true });
+        fs.copyFileSync(path.join(REPO_ROOT, rel), dst);
+      }
+
+      run({ check: false, repoRoot: tmp });
+      const cleanRes = run({ check: true, repoRoot: tmp });
+      assert.equal(cleanRes.ok, true, cleanRes.message);
+      assert.deepEqual(cleanRes.violations, []);
+
+      // 1. Inject an unbacked speedup claim into docs/devmap/comparison.md
+      const compPath = path.join(tmp, "docs/devmap/comparison.md");
+      const origComp = fs.readFileSync(compPath, "utf8");
+      fs.writeFileSync(compPath, `${origComp}\nDevMap is 10x faster than competitors.\n`, "utf8");
+
+      const perfRes = run({ check: true, repoRoot: tmp });
+      assert.equal(perfRes.ok, false);
+      assert.equal(perfRes.violations.length, 1);
+      assert.match(perfRes.message, /docs\/devmap\/comparison\.md:\d+: \[unbacked-performance-claim\]/);
+
+      // 2. Restore comparison.md and inject an unsourced competitor table into docs/devmap/README.md
+      fs.writeFileSync(compPath, origComp, "utf8");
+      const devmapReadmePath = path.join(tmp, "docs/devmap/README.md");
+      const origDevmapReadme = fs.readFileSync(devmapReadmePath, "utf8");
+      fs.writeFileSync(
+        devmapReadmePath,
+        `${origDevmapReadme}\n| Dimension | CodeGraph | Orbit | DevMap |\n|---|---|---|---|\n| **Speed** | Claims without source. | More claims without source. | **SQLite** |\n`,
+        "utf8"
+      );
+
+      const rowRes = run({ check: true, repoRoot: tmp });
+      assert.equal(rowRes.ok, false);
+      assert.equal(rowRes.violations.length, 2);
+      assert.match(rowRes.message, /docs\/devmap\/README\.md:\d+: \[unsourced-competitor-claim\]/);
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
