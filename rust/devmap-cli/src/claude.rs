@@ -1861,6 +1861,10 @@ pub fn plugin_manifest(version: Option<&str>) -> anyhow::Result<Value> {
 }
 
 /// Codex plugin manifest written beside the Claude bundle under `.codex-plugin/`.
+///
+/// Only `hooks` is declared here: `write_codex_plugin_assets` writes
+/// `plugin.json` and `hooks/hooks.json`, while Codex reads MCP from
+/// `~/.codex/config.toml` and skills from `.agents/skills`.
 pub fn codex_plugin_manifest(version: Option<&str>) -> anyhow::Result<Value> {
     let mut manifest = Map::new();
     manifest.insert("name".into(), json!(PLUGIN_NAME));
@@ -1875,8 +1879,6 @@ pub fn codex_plugin_manifest(version: Option<&str>) -> anyhow::Result<Value> {
         manifest.insert("version".into(), json!(version));
     }
     manifest.insert("hooks".into(), json!("./hooks/hooks.json"));
-    manifest.insert("mcpServers".into(), json!("./.mcp.json"));
-    manifest.insert("skills".into(), json!("./skills"));
     let value = Value::Object(manifest);
     Report::new(validate_plugin_manifest(&value), true).into_result()?;
     Ok(value)
