@@ -1,15 +1,21 @@
 package policy
 
 import (
+	"context"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
 
-const maxGitMetadataBytes = 4096
+const (
+	maxGitMetadataBytes   = 4096
+	worktreeRepairTimeout = 5 * time.Second
+)
 
 type gitWorktreeIdentity struct {
 	checkout  string
@@ -41,10 +47,99 @@ func SameRegisteredWorktree(baseRoot, candidate string) (string, bool) {
 		candPath = filepath.Join(baseID.checkout, candPath)
 	}
 	candID, ok := resolveWorktreeIdentity(candPath)
+	if !ok {
+		if tryRepairRelocatedWorktree(baseID, candPath) {
+			candID, ok = resolveWorktreeIdentity(candPath)
+		}
+	}
 	if !ok || candID.commonDir != baseID.commonDir {
 		return "", false
 	}
 	return candID.checkout, true
+}
+
+// tryRepairRelocatedWorktree performs a bounded, fail-closed `git worktree repair`
+// when candPath is a relocated linked worktree whose `.git` file still carries a
+// stale absolute `gitdir:` pointer to a worktree admin entry registered under
+// baseID.commonDir/worktrees/<name>.
+//
+// It refuses to run repair unless:
+//   - candPath is an existing directory with a regular (non-symlink) `.git` file;
+//   - the `.git` file's `gitdir:` target is an absolute path that no longer exists
+//     on disk and ends in `worktrees/<name>` (single safe segment);
+//   - `<baseID.commonDir>/worktrees/<name>` exists as a valid worktree admin
+//     directory whose recorded `gitdir` target is also stale/missing (so an active
+//     sibling worktree can never be hijacked).
+func tryRepairRelocatedWorktree(baseID gitWorktreeIdentity, candPath string) bool {
+	checkout, err := safefile.ResolvePath(candPath)
+	if err != nil {
+		return false
+	}
+	info, err := os.Stat(checkout)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+
+	dotgit := filepath.Join(checkout, ".git")
+	dotInfo, err := os.Lstat(dotgit)
+	if err != nil || safefile.IsReparsePoint(dotInfo) || !dotInfo.Mode().IsRegular() {
+		return false
+	}
+	raw, ok := readBoundedRegularFile(dotgit, maxGitMetadataBytes)
+	if !ok {
+		return false
+	}
+	targetRaw, hasPrefix := strings.CutPrefix(raw, "gitdir: ")
+	if !hasPrefix {
+		return false
+	}
+	targetPath, ok := resolveMetadataTarget(checkout, targetRaw)
+	if !ok || !filepath.IsAbs(targetPath) {
+		return false
+	}
+	// Only repair when the recorded absolute target is actually stale (missing).
+	if _, statErr := os.Lstat(targetPath); statErr == nil || !os.IsNotExist(statErr) {
+		return false
+	}
+
+	name := filepath.Base(targetPath)
+	parentDir := filepath.Base(filepath.Dir(targetPath))
+	if parentDir != "worktrees" || name == "" || name == "." || name == ".." ||
+		strings.ContainsAny(name, `/\`) {
+		return false
+	}
+
+	adminDir := filepath.Join(baseID.commonDir, "worktrees", name)
+	adminInfo, err := os.Lstat(adminDir)
+	if err != nil || safefile.IsReparsePoint(adminInfo) || !adminInfo.IsDir() {
+		return false
+	}
+	headInfo, err := os.Lstat(filepath.Join(adminDir, "HEAD"))
+	if err != nil || !headInfo.Mode().IsRegular() {
+		return false
+	}
+	regRaw, ok := readBoundedRegularFile(filepath.Join(adminDir, "gitdir"), maxGitMetadataBytes)
+	if !ok {
+		return false
+	}
+	regTarget, ok := resolveMetadataTarget(adminDir, regRaw)
+	if !ok || filepath.Base(regTarget) != ".git" {
+		return false
+	}
+	// Never hijack a registered worktree whose existing checkout still exists
+	// at a different location.
+	if holder, rerr := safefile.ResolvePath(filepath.Dir(regTarget)); rerr == nil && holder != checkout {
+		return false
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), worktreeRepairTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", "-c", "core.hooksPath=/dev/null", "-C", baseID.checkout, "worktree", "repair", checkout)
+	cmd.Env = append(os.Environ(), "GIT_TERMINAL_PROMPT=0", "GIT_CONFIG_NOSYSTEM=1")
+	if err := cmd.Run(); err != nil {
+		return false
+	}
+	return true
 }
 
 func resolveWorktreeIdentity(dir string) (gitWorktreeIdentity, bool) {
