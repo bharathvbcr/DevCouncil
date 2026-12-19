@@ -46,6 +46,18 @@ type Blast struct {
 	Unattributed []BlastUnattributed
 	// Unavailable names every way the answer is a lower bound.
 	Unavailable []BlastUnavailable
+	// WalkCaveats carries structured non-fatal walk diagnostics (for example,
+	// indexed seeds with no inbound edges or unresolved-namesake candidates)
+	// that do not make the report incomplete.
+	WalkCaveats []BlastWalkCaveat
+}
+
+// BlastWalkCaveat is a structured non-fatal diagnostic recorded during a
+// multi-seed blast graph walk.
+type BlastWalkCaveat struct {
+	Kind      string `json:"kind"`
+	Message   string `json:"message"`
+	SeedCount *int   `json:"seed_count,omitempty"`
 }
 
 // BlastChangedFile is one file of the diff. Status is the producer's kind:
@@ -94,6 +106,10 @@ type BlastUnattributed struct {
 	Status string
 	// From is set only for file_renamed: the pre-image path before the rename.
 	From string
+	// NonSymbolKind is set only for outside_every_symbol when the range consists
+	// strictly of benign whitespace, comments, or non-re-export imports
+	// ("whitespace", "comment", or "import"). Unknown kinds are kept, not rejected.
+	NonSymbolKind string
 }
 
 // BlastUnavailable is one declared limit on the answer.
@@ -152,9 +168,11 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 				NearestSymbol string `json:"nearest_symbol"`
 				Status        string `json:"status"`
 				From          string `json:"from"`
+				NonSymbolKind string `json:"non_symbol_kind"`
 			} `json:"reason"`
 		} `json:"unattributed"`
 		Unavailable *[]json.RawMessage `json:"unavailable"`
+		WalkCaveats []BlastWalkCaveat  `json:"walk_caveats"`
 	}
 	if err := json.Unmarshal(trimmed, &w); err != nil {
 		return nil, fmt.Errorf("devmap blast returned unparseable output: %w", err)
@@ -178,11 +196,12 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 	}
 
 	b := &Blast{
-		Change:   *w.Change,
-		Complete: *w.Complete,
-		Seeds:    *w.Seeds,
-		Impacted: make([]BlastImpact, 0, len(*w.Impacted)),
-		Tests:    *w.Tests,
+		Change:      *w.Change,
+		Complete:    *w.Complete,
+		Seeds:       *w.Seeds,
+		Impacted:    make([]BlastImpact, 0, len(*w.Impacted)),
+		Tests:       *w.Tests,
+		WalkCaveats: w.WalkCaveats,
 	}
 	for i, imp := range *w.Impacted {
 		if err := checkRepoPath(imp.FilePath); err != nil || imp.QualifiedName == "" || imp.Distance < 0 {
@@ -247,6 +266,7 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 			NearestSymbol: u.Reason.NearestSymbol,
 			Status:        u.Reason.Status,
 			From:          u.Reason.From,
+			NonSymbolKind: u.Reason.NonSymbolKind,
 		})
 	}
 	for i, entry := range *w.Unavailable {

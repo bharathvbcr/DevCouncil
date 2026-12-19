@@ -379,7 +379,7 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 			break
 		}
 		switch {
-		case tok == "-X" || tok == "--method":
+		case tok == "--method":
 			if i+1 < len(args) {
 				method = strings.ToUpper(strings.TrimSpace(args[i+1].text))
 				if args[i+1].expands || args[i+1].ansiC {
@@ -392,42 +392,125 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 			if args[i].expands || args[i].ansiC {
 				methodComputed = true
 			}
-		case strings.HasPrefix(tok, "-X") && len(tok) > 2:
-			method = strings.ToUpper(strings.TrimSpace(tok[2:]))
-			if args[i].expands || args[i].ansiC {
-				methodComputed = true
-			}
-		case tok == "-f" || tok == "-F" || tok == "--field" || tok == "--raw-field" || tok == "--input":
+		case tok == "--field" || tok == "--raw-field" || tok == "--input":
 			hasBodyField = true
 			if tok == "--input" {
 				opaqueBody = true
 			}
 			if i+1 < len(args) {
 				val := args[i+1].text
-				if args[i+1].expands || args[i+1].ansiC || ((tok == "-F" || tok == "--field") && fieldReadsFile(val)) {
+				tokenOpaque := tok == "--input" || args[i+1].expands || args[i+1].ansiC || (tok == "--field" && fieldReadsFile(val))
+				if tokenOpaque {
 					opaqueBody = true
 				}
 				if oid := extractShaField(val); oid != "" {
 					headOID = oid
 				}
-				if containsPrGraphQLMutation(val) {
-					prMutationGraphQL = true
+				if !tokenOpaque {
+					if doc, ok := extractGraphQLQueryField(val); ok && containsPrGraphQLMutation(doc) {
+						prMutationGraphQL = true
+					}
 				}
 				i++
 			}
 		case strings.HasPrefix(tok, "--field=") || strings.HasPrefix(tok, "--raw-field=") ||
-			strings.HasPrefix(tok, "--input=") || strings.HasPrefix(tok, "-f") || strings.HasPrefix(tok, "-F"):
+			strings.HasPrefix(tok, "--input="):
 			hasBodyField = true
-			if strings.HasPrefix(tok, "--input=") || args[i].expands || args[i].ansiC ||
-				(strings.HasPrefix(tok, "--field=") && fieldReadsFile(strings.TrimPrefix(tok, "--field="))) ||
-				(strings.HasPrefix(tok, "-F") && fieldReadsFile(strings.TrimPrefix(tok, "-F"))) {
+			var val string
+			switch {
+			case strings.HasPrefix(tok, "--field="):
+				val = strings.TrimPrefix(tok, "--field=")
+			case strings.HasPrefix(tok, "--raw-field="):
+				val = strings.TrimPrefix(tok, "--raw-field=")
+			default:
+				val = strings.TrimPrefix(tok, "--input=")
+			}
+			tokenOpaque := strings.HasPrefix(tok, "--input=") || args[i].expands || args[i].ansiC ||
+				(strings.HasPrefix(tok, "--field=") && fieldReadsFile(val))
+			if tokenOpaque {
 				opaqueBody = true
 			}
-			if oid := extractShaField(tok); oid != "" {
+			if oid := extractShaField(val); oid != "" {
 				headOID = oid
 			}
-			if containsPrGraphQLMutation(tok) {
-				prMutationGraphQL = true
+			if !tokenOpaque {
+				if doc, ok := extractGraphQLQueryField(val); ok && containsPrGraphQLMutation(doc) {
+					prMutationGraphQL = true
+				}
+			}
+		case strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") && len(tok) >= 2:
+		cluster:
+			for j := 1; j < len(tok); j++ {
+				ch := tok[j]
+				if ch == '=' {
+					// Value assignment for the preceding boolean short flag (e.g. -i=false).
+					break cluster
+				}
+				switch ch {
+				case 'X':
+					if j+1 < len(tok) {
+						val := strings.TrimPrefix(tok[j+1:], "=")
+						method = strings.ToUpper(strings.TrimSpace(val))
+						if args[i].expands || args[i].ansiC {
+							methodComputed = true
+						}
+					} else {
+						if args[i].expands || args[i].ansiC {
+							methodComputed = true
+						}
+						if i+1 < len(args) {
+							method = strings.ToUpper(strings.TrimSpace(args[i+1].text))
+							if args[i+1].expands || args[i+1].ansiC {
+								methodComputed = true
+							}
+							i++
+						}
+					}
+					break cluster
+				case 'f', 'F':
+					hasBodyField = true
+					if j+1 < len(tok) {
+						val := strings.TrimPrefix(tok[j+1:], "=")
+						tokenOpaque := args[i].expands || args[i].ansiC || (ch == 'F' && fieldReadsFile(val))
+						if tokenOpaque {
+							opaqueBody = true
+						}
+						if oid := extractShaField(val); oid != "" {
+							headOID = oid
+						}
+						if !tokenOpaque {
+							if doc, ok := extractGraphQLQueryField(val); ok && containsPrGraphQLMutation(doc) {
+								prMutationGraphQL = true
+							}
+						}
+					} else {
+						if args[i].expands || args[i].ansiC {
+							opaqueBody = true
+						}
+						if i+1 < len(args) {
+							val := args[i+1].text
+							tokenOpaque := args[i+1].expands || args[i+1].ansiC || (ch == 'F' && fieldReadsFile(val))
+							if tokenOpaque {
+								opaqueBody = true
+							}
+							if oid := extractShaField(val); oid != "" {
+								headOID = oid
+							}
+							if !tokenOpaque {
+								if doc, ok := extractGraphQLQueryField(val); ok && containsPrGraphQLMutation(doc) {
+									prMutationGraphQL = true
+								}
+							}
+							i++
+						}
+					}
+					break cluster
+				case 'H', 'q', 't', 'p':
+					if j+1 == len(tok) && i+1 < len(args) {
+						i++
+					}
+					break cluster
+				}
 			}
 		case strings.HasPrefix(tok, "-"):
 			if !strings.Contains(tok, "=") && valuedFlags[tok] && i+1 < len(args) {
@@ -555,6 +638,14 @@ func parseApiPrEndpoint(endpoint string) (uint64, bool) {
 			}
 			return num, true
 		}
+		// GitHub issues and pull requests share a single numeric namespace, so
+		// mutating calls to /issues/{number} (and subpaths) can close or alter
+		// a pull request.
+		if strings.EqualFold(part, "issues") && i+1 < len(parts) {
+			if n, err := strconv.ParseUint(parts[i+1], 10, 64); err == nil && n > 0 {
+				return n, true
+			}
+		}
 	}
 	return 0, false
 }
@@ -577,20 +668,180 @@ func extractShaField(field string) string {
 	return ""
 }
 
-func containsPrGraphQLMutation(s string) bool {
-	lower := strings.ToLower(s)
-	for _, kw := range []string{
-		"mergepullrequest",
-		"closepullrequest",
-		"reopenpullrequest",
-		"enablepullrequestautomerge",
-		"disablepullrequestautomerge",
-	} {
-		if strings.Contains(lower, kw) {
+func extractGraphQLQueryField(field string) (string, bool) {
+	key, val, ok := strings.Cut(field, "=")
+	if !ok {
+		return "", false
+	}
+	if strings.EqualFold(strings.TrimSpace(key), "query") {
+		return val, true
+	}
+	return "", false
+}
+
+// containsPrGraphQLMutation classifies a GraphQL document fail-closed: it
+// returns false only when the document consists solely of well-formed
+// read-only definitions (`query`, shorthand `{ ... }`, or `fragment`). Any
+// `mutation`, `subscription`, unknown top-level operation, or malformed
+// document returns true so it is gated as a remote mutation.
+func containsPrGraphQLMutation(doc string) bool {
+	doc = strings.TrimPrefix(doc, "\ufeff")
+
+	const (
+		stateExpectDef = iota
+		stateInHeader
+		stateInBody
+	)
+	state := stateExpectDef
+	braceDepth := 0
+	parenDepth := 0
+	sawDef := false
+
+	i := 0
+	n := len(doc)
+	for i < n {
+		c := doc[i]
+		if c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == ',' {
+			i++
+			continue
+		}
+		if strings.HasPrefix(doc[i:], "\ufeff") {
+			i += len("\ufeff")
+			continue
+		}
+		if c == '#' {
+			for i < n && doc[i] != '\n' && doc[i] != '\r' {
+				i++
+			}
+			continue
+		}
+		if c == '"' {
+			if state == stateExpectDef {
+				return true
+			}
+			if i+2 < n && doc[i+1] == '"' && doc[i+2] == '"' {
+				i += 3
+				closed := false
+				for i < n {
+					if doc[i] == '\\' && i+3 < n && doc[i+1] == '"' && doc[i+2] == '"' && doc[i+3] == '"' {
+						i += 4
+						continue
+					}
+					if i+2 < n && doc[i] == '"' && doc[i+1] == '"' && doc[i+2] == '"' {
+						i += 3
+						closed = true
+						break
+					}
+					i++
+				}
+				if !closed {
+					return true
+				}
+				continue
+			}
+			i++
+			closed := false
+			for i < n {
+				if doc[i] == '\\' {
+					if i+1 >= n {
+						return true
+					}
+					i += 2
+					continue
+				}
+				if doc[i] == '\n' || doc[i] == '\r' {
+					return true
+				}
+				if doc[i] == '"' {
+					i++
+					closed = true
+					break
+				}
+				i++
+			}
+			if !closed {
+				return true
+			}
+			continue
+		}
+
+		switch state {
+		case stateExpectDef:
+			if c == '{' {
+				sawDef = true
+				braceDepth = 1
+				state = stateInBody
+				i++
+				continue
+			}
+			if isGraphQLNameStart(c) {
+				start := i
+				i++
+				for i < n && isGraphQLNameContinue(doc[i]) {
+					i++
+				}
+				kw := doc[start:i]
+				if kw != "query" && kw != "fragment" {
+					return true
+				}
+				sawDef = true
+				state = stateInHeader
+				continue
+			}
 			return true
+
+		case stateInHeader:
+			switch c {
+			case '(':
+				parenDepth++
+				i++
+			case ')':
+				if parenDepth == 0 {
+					return true
+				}
+				parenDepth--
+				i++
+			case '{':
+				if parenDepth == 0 {
+					braceDepth = 1
+					state = stateInBody
+				}
+				i++
+			case '}':
+				if parenDepth == 0 {
+					return true
+				}
+				i++
+			default:
+				i++
+			}
+
+		case stateInBody:
+			switch c {
+			case '{':
+				braceDepth++
+				i++
+			case '}':
+				braceDepth--
+				if braceDepth == 0 {
+					state = stateExpectDef
+				}
+				i++
+			default:
+				i++
+			}
 		}
 	}
-	return false
+
+	return !sawDef || state != stateExpectDef || braceDepth != 0 || parenDepth != 0
+}
+
+func isGraphQLNameStart(c byte) bool {
+	return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+func isGraphQLNameContinue(c byte) bool {
+	return isGraphQLNameStart(c) || (c >= '0' && c <= '9')
 }
 
 func isHexOID(s string) bool {

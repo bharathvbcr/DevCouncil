@@ -1,0 +1,26 @@
+START 2026-12-19T05:10:41Z load 8.26 15.32 34.52 3/497 2746620
+32
+| nodes | arm | min | median | max | spread (max-min)/min | per query (min) |
+| --- | --- | --- | --- | --- | --- | --- |
+| 1000 | scan | 100.6 us | 104.4 us | 114.4 us | 13.6% | 393 ns |
+| 1000 | hashmap | 81.0 us | 84.4 us | 122.2 us | 50.9% | 316 ns |
+| 1000 | hashmap_probe | 3161 ns | 3435 ns | 6678 ns | 111.3% | 12 ns |
+| 1000 | tables | 7327 ns | 8175 ns | 14.6 us | 99.9% | 28 ns |
+| 1000 | open_mmap (v2, validates tables) | 7254 ns | 7423 ns | 21.3 us | 194.3% | n/a |
+| 100000 | scan | 21.8 ms | 21.8 ms | 21.9 ms | 0.6% | 85.0 us |
+| 100000 | hashmap | 13.1 ms | 13.2 ms | 18.2 ms | 39.5% | 51.0 us |
+| 100000 | hashmap_probe | 15.6 us | 19.1 us | 21.9 us | 40.9% | 60 ns |
+| 100000 | tables | 94.5 us | 98.8 us | 112.9 us | 19.5% | 369 ns |
+| 100000 | open_mmap (v2, validates tables) | 846.0 us | 863.9 us | 1080.9 us | 27.8% | n/a |
+| 1000000 | scan | 223.0 ms | 228.6 ms | 229.4 ms | 2.9% | 870.9 us |
+| 1000000 | hashmap | 219.7 ms | 268.8 ms | 325.2 ms | 48.0% | 858.2 us |
+| 1000000 | hashmap_probe | 51.6 us | 71.1 us | 85.7 us | 65.9% | 201 ns |
+| 1000000 | tables | 475.9 us | 489.7 us | 507.2 us | 6.6% | 1858 ns |
+| 1000000 | open_mmap (v2, validates tables) | 10.1 ms | 10.2 ms | 17.2 ms | 70.4% | n/a |
+
+- n=1000: file 69912 bytes, name table 983 entries, file table 878 entries, 256 queries matching 418 nodes in total, load average before 8.26 15.32 34.52 / after 8.26 15.32 34.52
+- n=100000: file 7008120 bytes, name table 97929 entries, file table 90070 entries, 256 queries matching 364 nodes in total, load average before 8.26 15.32 34.52 / after 8.26 15.32 34.52
+- n=1000000: file 70078232 bytes, name table 980040 entries, file table 899841 entries, 256 queries matching 371 nodes in total, load average before 8.26 15.32 34.52 / after 7.22 14.87 34.17
+- reps 15 per arm, interleaved; queries 256 per rep
+END 2026-12-19T05:10:51Z load 7.22 14.87 34.17 1/480 2746703
+EXIT 0
