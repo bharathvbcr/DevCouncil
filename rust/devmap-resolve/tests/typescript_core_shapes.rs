@@ -1080,3 +1080,26 @@ fn plain_non_factory_const_binding_still_triggers_local_binding_miss() {
         "non-$constructor local const binding must still report local_binding"
     );
 }
+
+#[test]
+fn interface_with_non_callable_const_does_not_resolve_same_file_call_while_nested_fn_does() {
+    let source = "export interface OnlyValue { x: number; }\n\
+         export const OnlyValue = 42;\n\
+         export function outer() {\n\
+           function inner() { return 1; }\n\
+           OnlyValue();\n\
+           return inner();\n\
+         }\n";
+    let result = resolve(&[("s.ts", source)]);
+    let targets = calls(&result, "s.ts::outer");
+    assert!(
+        !targets.iter().any(|(t, _)| t == "s.ts::OnlyValue"),
+        "interface paired with a non-callable const must not resolve as a call target; got {targets:?}"
+    );
+    assert!(
+        targets
+            .iter()
+            .any(|(t, rung)| t.ends_with("inner") && rung == "SameFile"),
+        "nested same-file function with qualified identity must still resolve via SameFile; got {targets:?}"
+    );
+}

@@ -1938,9 +1938,19 @@ impl Resolver {
                                         !self.rust_same_file_rung_declines(family, &ext.file_path, &call.callee_name, Site::of(call.span.start_byte))
                                     })
                                     .filter(|identity| {
-                                        self.file_declares_as(&ext.file_path, identity, |kind| {
-                                            !Self::never_a_call_target(family, kind)
-                                        })
+                                        !self.file_declares_as(&ext.file_path, identity, |kind| {
+                                            Self::never_a_call_target(family, kind)
+                                        }) || (family == LangFamily::JsTs
+                                            && self.file_declares_as(
+                                                &ext.file_path,
+                                                identity,
+                                                |kind| {
+                                                    matches!(
+                                                        kind,
+                                                        SymbolKind::Function | SymbolKind::Class
+                                                    )
+                                                },
+                                            ))
                                     })
                                 {
                                     resolution = Some(Arc::new(Resolution::SameFile {
