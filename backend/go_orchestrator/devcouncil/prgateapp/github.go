@@ -33,15 +33,51 @@ const (
 	VerifyCheckRunName = "devcouncil/verify"
 	// DedupCheckRunName is the GitHub Checks API check name posted for pre-CI PR dedup/collision checks.
 	DedupCheckRunName = "devcouncil/pr-dedup"
+	// ReviewCheckRunName is the GitHub Checks API check name emitted when inline review egress scrubbing fails closed.
+	ReviewCheckRunName = "devcouncil/pr-review"
 	// MaxCheckRunAnnotations matches GitHub's per-request Checks API ceiling.
 	MaxCheckRunAnnotations = 50
 	// MaxCheckRunSummaryBytes stays safely below GitHub's 65,535-byte summary cap.
 	MaxCheckRunSummaryBytes = 60_000
+	// MaxPullRequestReviewComments bounds inline diff comments submitted in a single PR review.
+	MaxPullRequestReviewComments = 50
+	// MaxPullRequestReviewBodyBytes stays safely below GitHub's 65,535-byte review body cap.
+	MaxPullRequestReviewBodyBytes = 60_000
 	// MaxGitHubListResponseBytes bounds REST list responses from GitHub.
 	MaxGitHubListResponseBytes = 4 << 20
 	// MaxMergeQueueEntries bounds merge-queue entries requested per GraphQL query.
 	MaxMergeQueueEntries = 100
 )
+
+// ErrReviewScrubFailed is returned by ScrubbingGitHubClient.CreatePullRequestReview
+// when egress redaction fails; Inner.CreatePullRequestReview is never called.
+var ErrReviewScrubFailed = errors.New("pull request review egress scrubbing failed (failing closed)")
+
+// PullRequestReviewComment is one inline diff comment submitted via
+// `POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews`.
+type PullRequestReviewComment struct {
+	Path      string `json:"path"`
+	Line      int    `json:"line"`
+	Side      string `json:"side,omitempty"`
+	StartLine int    `json:"start_line,omitempty"`
+	StartSide string `json:"start_side,omitempty"`
+	Body      string `json:"body"`
+}
+
+// PullRequestReviewRequest is the payload sent to
+// `POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews`.
+type PullRequestReviewRequest struct {
+	CommitID string                     `json:"commit_id"`
+	Body     string                     `json:"body,omitempty"`
+	Event    string                     `json:"event"` // COMMENT | REQUEST_CHANGES | APPROVE
+	Comments []PullRequestReviewComment `json:"comments,omitempty"`
+}
+
+// PullRequestReviewResponse holds the GitHub Pull Request Review response fields.
+type PullRequestReviewResponse struct {
+	ID      int64  `json:"id"`
+	HTMLURL string `json:"html_url,omitempty"`
+}
 
 // CheckRunAnnotation is one GitHub Checks API file annotation.
 type CheckRunAnnotation struct {
@@ -123,6 +159,7 @@ type GitHubClient interface {
 	CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error)
 	CreateCheckRun(ctx context.Context, token, owner, repo string, req CheckRunRequest) (*CheckRunResponse, error)
 	UpdateCheckRun(ctx context.Context, token, owner, repo string, checkRunID int64, req CheckRunRequest) (*CheckRunResponse, error)
+	CreatePullRequestReview(ctx context.Context, token, owner, repo string, pullNumber int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error)
 	ListOpenPullRequests(ctx context.Context, token, owner, repo, baseBranch string, limit int) ([]OpenPullRequest, error)
 	ListPullRequestFiles(ctx context.Context, token, owner, repo string, pullNumber int, limit int) ([]PullRequestFile, error)
 	QuerySiblingPRs(ctx context.Context, token, owner, repo, baseBranch string, maxPRs, maxFiles int) (SiblingDiscoverySnapshot, error)
@@ -191,6 +228,10 @@ type HTTPGitHubClient struct {
 	APIBase    string
 	HTTPClient *http.Client
 	Now        func() time.Time
+	// EnableInlineReviews opts in to requesting `pull_requests: write` on
+	// installation tokens so the App can submit inline Pull Request Reviews.
+	// Off by default so installation tokens remain least-privilege (`pull_requests: read`).
+	EnableInlineReviews bool
 }
 
 func (c *HTTPGitHubClient) baseURL() string {
@@ -216,7 +257,8 @@ func (c *HTTPGitHubClient) now() time.Time {
 }
 
 // CreateInstallationToken exchanges an RS256 App JWT for a repository-scoped
-// installation access token (`contents: read`, `checks: write`, `pull_requests: read`).
+// installation access token (`contents: read`, `checks: write`, and
+// `pull_requests: write` when EnableInlineReviews is true, otherwise `pull_requests: read`).
 func (c *HTTPGitHubClient) CreateInstallationToken(ctx context.Context, installationID int64, repoName string) (string, error) {
 	if installationID <= 0 {
 		return "", fmt.Errorf("invalid GitHub installation ID: %d", installationID)
@@ -225,11 +267,15 @@ func (c *HTTPGitHubClient) CreateInstallationToken(ctx context.Context, installa
 	if err != nil {
 		return "", err
 	}
+	prPerm := "read"
+	if c.EnableInlineReviews {
+		prPerm = "write"
+	}
 	reqBody := map[string]any{
 		"permissions": map[string]string{
 			"contents":      "read",
 			"checks":        "write",
-			"pull_requests": "read",
+			"pull_requests": prPerm,
 		},
 	}
 	if strings.TrimSpace(repoName) != "" {
@@ -288,6 +334,67 @@ func (c *HTTPGitHubClient) UpdateCheckRun(ctx context.Context, token, owner, rep
 	}
 	endpoint := fmt.Sprintf("%s/repos/%s/%s/check-runs/%d", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), checkRunID)
 	return c.doCheckRunRequest(ctx, http.MethodPatch, endpoint, token, owner, repo, check)
+}
+
+// CreatePullRequestReview submits a Pull Request Review with optional inline
+// diff comments via `POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews`.
+func (c *HTTPGitHubClient) CreatePullRequestReview(ctx context.Context, token, owner, repo string, pullNumber int, review PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
+	if strings.TrimSpace(token) == "" {
+		return nil, errors.New("installation token is empty")
+	}
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if pullNumber <= 0 {
+		return nil, fmt.Errorf("invalid pull request number: %d", pullNumber)
+	}
+	if !gitrev.IsSHA40(review.CommitID) {
+		return nil, fmt.Errorf("refusing to post pull request review without a valid 40-hex commit_id (got %q)", review.CommitID)
+	}
+	event := strings.TrimSpace(review.Event)
+	if event == "" {
+		event = "COMMENT"
+	}
+	switch event {
+	case "COMMENT", "REQUEST_CHANGES", "APPROVE":
+	default:
+		return nil, fmt.Errorf("refusing invalid pull request review event %q", review.Event)
+	}
+	review.Event = event
+
+	payload, err := json.Marshal(review)
+	if err != nil {
+		return nil, err
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews", c.baseURL(), url.PathEscape(owner), url.PathEscape(repo), pullNumber)
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+strings.TrimSpace(token))
+	req.Header.Set("Accept", "application/vnd.github+json")
+	req.Header.Set("X-GitHub-Api-Version", "2022-11-28")
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("User-Agent", "devcouncil-pr-gate-app")
+
+	resp, err := c.httpClient().Do(req)
+	if err != nil {
+		return nil, fmt.Errorf("github POST %s: %w", endpoint, err)
+	}
+	defer resp.Body.Close()
+
+	body, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, fmt.Errorf("read pull request review response: %w", err)
+	}
+	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
+		return nil, fmt.Errorf("github POST pull request review failed (HTTP %d)", resp.StatusCode)
+	}
+	var parsed PullRequestReviewResponse
+	if len(body) > 0 {
+		_ = json.Unmarshal(body, &parsed)
+	}
+	return &parsed, nil
 }
 
 func (c *HTTPGitHubClient) doCheckRunRequest(ctx context.Context, method, endpoint, token, owner, repo string, check CheckRunRequest) (*CheckRunResponse, error) {
@@ -791,6 +898,79 @@ func (c *ScrubbingGitHubClient) UpdateCheckRun(ctx context.Context, token, owner
 		scrubbed = failClosedCheckRun(req)
 	}
 	return c.Inner.UpdateCheckRun(ctx, token, owner, repo, checkRunID, scrubbed)
+}
+
+// CreatePullRequestReview scrubs the review summary, every inline comment body,
+// and every comment path fail-closed via Scrubber.Scrub before calling Inner.
+// Comments whose paths fail gitrev.CheckRepoPath, change under redaction, or
+// contain redaction markers are dropped. If scrubbing errors, Inner is NEVER
+// called and ErrReviewScrubFailed is returned.
+func (c *ScrubbingGitHubClient) CreatePullRequestReview(ctx context.Context, token, owner, repo string, pullNumber int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
+	if c == nil || c.Inner == nil {
+		return nil, errors.New("github client is nil")
+	}
+	scrubbed, err := c.scrubPullRequestReviewRequest(ctx, req)
+	if err != nil {
+		return nil, fmt.Errorf("%w: %v", ErrReviewScrubFailed, err)
+	}
+	return c.Inner.CreatePullRequestReview(ctx, token, owner, repo, pullNumber, scrubbed)
+}
+
+func (c *ScrubbingGitHubClient) scrubPullRequestReviewRequest(ctx context.Context, req PullRequestReviewRequest) (PullRequestReviewRequest, error) {
+	body, err := c.Scrubber.Scrub(ctx, req.Body)
+	if err != nil {
+		return PullRequestReviewRequest{}, fmt.Errorf("scrub pull request review body: %w", err)
+	}
+	body = enforceMaxSummaryBytes(body)
+
+	var comments []PullRequestReviewComment
+	if len(req.Comments) > 0 {
+		comments = make([]PullRequestReviewComment, 0, min(len(req.Comments), MaxPullRequestReviewComments))
+		for _, cm := range req.Comments {
+			if len(comments) >= MaxPullRequestReviewComments {
+				break
+			}
+			if cm.Line <= 0 {
+				continue
+			}
+			side := strings.TrimSpace(cm.Side)
+			if side == "" {
+				side = "RIGHT"
+			}
+			if side != "RIGHT" && side != "LEFT" {
+				continue
+			}
+			scrubbedPath, err := c.Scrubber.Scrub(ctx, cm.Path)
+			if err != nil {
+				return PullRequestReviewRequest{}, fmt.Errorf("scrub pull request review comment path: %w", err)
+			}
+			if scrubbedPath == "" || scrubbedPath != cm.Path || containsRedactionMarker(scrubbedPath) || gitrev.CheckRepoPath(scrubbedPath) != nil {
+				continue
+			}
+			scrubbedBody, err := c.Scrubber.Scrub(ctx, cm.Body)
+			if err != nil {
+				return PullRequestReviewRequest{}, fmt.Errorf("scrub pull request review comment body: %w", err)
+			}
+			if strings.TrimSpace(scrubbedBody) == "" {
+				continue
+			}
+			comments = append(comments, PullRequestReviewComment{
+				Path:      scrubbedPath,
+				Line:      cm.Line,
+				Side:      side,
+				StartLine: cm.StartLine,
+				StartSide: cm.StartSide,
+				Body:      scrubbedBody,
+			})
+		}
+		if len(comments) == 0 {
+			comments = nil
+		}
+	}
+
+	req.Body = body
+	req.Comments = comments
+	return req, nil
 }
 
 func (c *ScrubbingGitHubClient) scrubCheckRunRequest(ctx context.Context, req CheckRunRequest) (CheckRunRequest, error) {

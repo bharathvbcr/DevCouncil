@@ -289,3 +289,73 @@ func TestResolvePullRequestThreeTiersAndAmbiguity(t *testing.T) {
 		}
 	})
 }
+
+func TestCreatePullRequestReview(t *testing.T) {
+	sha := strings.Repeat("d", 40)
+	var gotMethod, gotPath, gotAuth string
+	var gotBody PullRequestReviewRequest
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod = r.Method
+		gotPath = r.URL.Path
+		gotAuth = r.Header.Get("Authorization")
+		if err := json.NewDecoder(r.Body).Decode(&gotBody); err != nil {
+			t.Fatalf("decode review body: %v", err)
+		}
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"id":707,"html_url":"https://github.com/octo/repo/pull/42#pullrequestreview-707"}`))
+	}))
+	defer srv.Close()
+
+	client := &GitHubClient{APIBase: srv.URL, Token: "ghs_review_tok"}
+	resp, err := client.CreatePullRequestReview(context.Background(), "octo", "repo", 42, PullRequestReviewRequest{
+		CommitID: sha,
+		Body:     "Manvi review summary",
+		Event:    "COMMENT",
+		Comments: []PullRequestReviewComment{
+			{Path: "pkg/service.go", Line: 18, Body: "Check nil error before dereference."},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreatePullRequestReview: %v", err)
+	}
+	if resp == nil || resp.ID != 707 {
+		t.Fatalf("unexpected response: %+v", resp)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/repos/octo/repo/pulls/42/reviews" {
+		t.Fatalf("request = %s %s", gotMethod, gotPath)
+	}
+	if gotAuth != "Bearer ghs_review_tok" {
+		t.Fatalf("auth = %q", gotAuth)
+	}
+	if gotBody.CommitID != sha || gotBody.Event != "COMMENT" || len(gotBody.Comments) != 1 || gotBody.Comments[0].Side != "RIGHT" {
+		t.Fatalf("unexpected payload: %+v", gotBody)
+	}
+
+	// Validation guardrails: invalid SHA, non-positive PR number, invalid event, traversal path.
+	if _, err := client.CreatePullRequestReview(context.Background(), "octo", "repo", 42, PullRequestReviewRequest{
+		CommitID: "not-a-sha",
+		Event:    "COMMENT",
+	}); err == nil {
+		t.Fatal("expected error for invalid commit_id")
+	}
+	if _, err := client.CreatePullRequestReview(context.Background(), "octo", "repo", 0, PullRequestReviewRequest{
+		CommitID: sha,
+		Event:    "COMMENT",
+	}); err == nil {
+		t.Fatal("expected error for non-positive prNumber")
+	}
+	if _, err := client.CreatePullRequestReview(context.Background(), "octo", "repo", 42, PullRequestReviewRequest{
+		CommitID: sha,
+		Event:    "INVALID_EVENT",
+	}); err == nil {
+		t.Fatal("expected error for invalid review event")
+	}
+	if _, err := client.CreatePullRequestReview(context.Background(), "octo", "repo", 42, PullRequestReviewRequest{
+		CommitID: sha,
+		Event:    "COMMENT",
+		Comments: []PullRequestReviewComment{{Path: "../escape.go", Line: 5, Body: "bad path"}},
+	}); err == nil {
+		t.Fatal("expected error for traversal comment path")
+	}
+}

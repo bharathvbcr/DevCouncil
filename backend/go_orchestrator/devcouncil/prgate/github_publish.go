@@ -25,7 +25,38 @@ const (
 
 	maxGitHubResponseBytes = 4 << 20
 	maxPaginationPages     = 100
+
+	// MaxPullRequestReviewComments bounds inline diff comments submitted in a single PR review.
+	MaxPullRequestReviewComments = 50
+	// MaxPullRequestReviewBodyBytes stays safely below GitHub's 65,535-byte review body limit.
+	MaxPullRequestReviewBodyBytes = 60_000
 )
+
+// PullRequestReviewComment is one inline diff comment submitted via
+// POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews.
+type PullRequestReviewComment struct {
+	Path      string `json:"path"`
+	Line      int    `json:"line"`
+	Side      string `json:"side,omitempty"`
+	StartLine int    `json:"start_line,omitempty"`
+	StartSide string `json:"start_side,omitempty"`
+	Body      string `json:"body"`
+}
+
+// PullRequestReviewRequest is the payload sent to
+// POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews.
+type PullRequestReviewRequest struct {
+	CommitID string                     `json:"commit_id"`
+	Body     string                     `json:"body,omitempty"`
+	Event    string                     `json:"event"` // COMMENT | REQUEST_CHANGES | APPROVE
+	Comments []PullRequestReviewComment `json:"comments,omitempty"`
+}
+
+// PullRequestReviewResponse holds the GitHub Pull Request Review response fields.
+type PullRequestReviewResponse struct {
+	ID      int64  `json:"id"`
+	HTMLURL string `json:"html_url,omitempty"`
+}
 
 // GitHubClient is a pure-stdlib net/http client for GitHub REST API operations
 // used by `devcouncil pr-gate` (commit statuses, sticky PR comments, and PR lookup).
@@ -286,6 +317,83 @@ func (c *GitHubClient) UpsertStickyComment(ctx context.Context, owner, repo stri
 	}
 	_ = json.Unmarshal(raw, &created)
 	return created.ID, true, nil
+}
+
+// CreatePullRequestReview submits a Pull Request Review with optional inline
+// diff comments via `POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews`.
+// It validates a 40-hex commit_id, positive prNumber, allowed review event,
+// and safe repository-relative comment paths before sending the request.
+func (c *GitHubClient) CreatePullRequestReview(ctx context.Context, owner, repo string, prNumber int, review PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if prNumber <= 0 {
+		return nil, fmt.Errorf("invalid pull request number: %d", prNumber)
+	}
+	if !gitrev.IsSHA40(review.CommitID) {
+		return nil, fmt.Errorf("refusing to post pull request review without a valid 40-hex commit_id (got %q)", review.CommitID)
+	}
+	event := strings.TrimSpace(review.Event)
+	if event == "" {
+		event = "COMMENT"
+	}
+	switch event {
+	case "COMMENT", "REQUEST_CHANGES", "APPROVE":
+	default:
+		return nil, fmt.Errorf("refusing invalid pull request review event %q", review.Event)
+	}
+	if len(review.Comments) > MaxPullRequestReviewComments {
+		return nil, fmt.Errorf("too many inline review comments: %d exceeds cap %d", len(review.Comments), MaxPullRequestReviewComments)
+	}
+	if len(review.Body) > MaxPullRequestReviewBodyBytes {
+		return nil, fmt.Errorf("pull request review body (%d bytes) exceeds cap %d", len(review.Body), MaxPullRequestReviewBodyBytes)
+	}
+
+	sanitizedComments := make([]PullRequestReviewComment, 0, len(review.Comments))
+	for i, cm := range review.Comments {
+		if err := gitrev.CheckRepoPath(cm.Path); err != nil {
+			return nil, fmt.Errorf("inline review comment %d has invalid path %q: %w", i, cm.Path, err)
+		}
+		if cm.Line <= 0 {
+			return nil, fmt.Errorf("inline review comment %d has non-positive line %d", i, cm.Line)
+		}
+		if strings.TrimSpace(cm.Body) == "" {
+			return nil, fmt.Errorf("inline review comment %d has empty body", i)
+		}
+		side := strings.TrimSpace(cm.Side)
+		if side == "" {
+			side = "RIGHT"
+		}
+		if side != "RIGHT" && side != "LEFT" {
+			return nil, fmt.Errorf("inline review comment %d has invalid side %q", i, cm.Side)
+		}
+		cm.Side = side
+		sanitizedComments = append(sanitizedComments, cm)
+	}
+
+	base, err := c.baseURL()
+	if err != nil {
+		return nil, err
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews", base, url.PathEscape(owner), url.PathEscape(repo), prNumber)
+	payload := PullRequestReviewRequest{
+		CommitID: review.CommitID,
+		Body:     review.Body,
+		Event:    event,
+		Comments: sanitizedComments,
+	}
+	raw, _, status, err := c.doRequest(ctx, http.MethodPost, endpoint, payload)
+	if err != nil {
+		return nil, err
+	}
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("github POST pull request review failed (HTTP %d)", status)
+	}
+	var created PullRequestReviewResponse
+	if len(raw) > 0 {
+		_ = json.Unmarshal(raw, &created)
+	}
+	return &created, nil
 }
 
 // GetPullRequest fetches authoritative pull request metadata from GitHub.

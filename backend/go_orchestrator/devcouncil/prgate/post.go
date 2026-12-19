@@ -10,7 +10,9 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"unicode/utf8"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 )
 
@@ -18,11 +20,26 @@ const (
 	// MetaSchemaVersion is the JSON schema identifier for pr-gate-meta.json.
 	MetaSchemaVersion = "devcouncil.pr_gate_meta/v1"
 
+	// ReviewArtifactSchemaVersion is the JSON schema identifier for optional
+	// inline pull request review artifacts (pr-review.json).
+	ReviewArtifactSchemaVersion = "devcouncil.pr_review/v1"
+
 	// Artifact size caps enforced before parsing untrusted/downloaded files.
 	MaxMetaBytes             int64 = 65536
 	MaxReportJSONBytes       int64 = 2097152
-	MaxMarkdownArtifactBytes int64 = 65535 // strictly < 65536
+	MaxMarkdownArtifactBytes int64 = 65535   // strictly < 65536
+	MaxReviewArtifactBytes   int64 = 1048576 // 1 MiB
 )
+
+// PRReviewArtifact is the canonical `devcouncil.pr_review/v1` review payload
+// written by a trusted analysis job and validated + scrubbed by the post job.
+type PRReviewArtifact struct {
+	Schema   string                     `json:"schema"`
+	HeadSHA  string                     `json:"head_sha"`
+	Event    string                     `json:"event,omitempty"`
+	Body     string                     `json:"body,omitempty"`
+	Comments []PullRequestReviewComment `json:"comments,omitempty"`
+}
 
 // PRMeta is the canonical `devcouncil.pr_gate_meta/v1` metadata artifact
 // written by the trusted analysis job and validated by the post job.
@@ -52,6 +69,7 @@ type PostClient interface {
 	GetPullRequest(ctx context.Context, owner, repo string, prNumber int) (*PullRequestInfo, error)
 	CreateCommitStatus(ctx context.Context, owner, repo, sha, state, description string) error
 	UpsertStickyComment(ctx context.Context, owner, repo string, prNumber int, body string) (int64, bool, error)
+	CreatePullRequestReview(ctx context.Context, owner, repo string, prNumber int, review PullRequestReviewRequest) (*PullRequestReviewResponse, error)
 }
 
 // PostConfig holds the inputs for ValidateAndPostArtifacts.
@@ -63,6 +81,9 @@ type PostConfig struct {
 	WorkflowRunHeadSHA    string
 	WorkflowRunHeadRepoID int64
 	AnalysisResult        string
+	// Scrubber optionally configures egress redaction for inline review artifacts
+	// (defaults to the pure-Go fallback scrubber when nil).
+	Scrubber *redact.Scrubber
 }
 
 var (
@@ -243,6 +264,28 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 		return failClosed("devcouncil pr-gate: live PR head repo ID does not match metadata")
 	}
 
+	// Optional inline review artifact (pr-review.json): validate and scrub
+	// fail-closed BEFORE posting any status/comment/review so scrub failures
+	// drop the inline payload and post a fixed error commit status instead.
+	var reviewReq *PullRequestReviewRequest
+	reviewPath := filepath.Join(cfg.ArtifactsDir, "pr-review.json")
+	if _, statErr := os.Lstat(reviewPath); statErr == nil {
+		reviewBytes, readErr := ReadRegularFileBounded(reviewPath, MaxReviewArtifactBytes)
+		if readErr != nil {
+			if errors.Is(readErr, errArtifactOversized) {
+				return failClosed("devcouncil pr-gate: review artifact exceeded size cap")
+			}
+			return failClosed("devcouncil pr-gate: invalid review artifact")
+		}
+		scrubbed, parseErr := validateAndScrubReviewArtifact(ctx, reviewBytes, meta.HeadSHA, cfg.Scrubber)
+		if parseErr != nil {
+			return failClosed(parseErr.Error())
+		}
+		reviewReq = scrubbed
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return failClosed("devcouncil pr-gate: failed to inspect review artifact")
+	}
+
 	// Post commit status on the verified PR head SHA.
 	if err := client.CreateCommitStatus(ctx, cfg.Owner, cfg.Repo, meta.HeadSHA, rep.StatusState, rep.StatusDescription); err != nil {
 		return fmt.Errorf("devcouncil pr-gate: post commit status: %w", err)
@@ -252,7 +295,121 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 	if _, _, err := client.UpsertStickyComment(ctx, cfg.Owner, cfg.Repo, meta.PRNumber, mdText); err != nil {
 		return fmt.Errorf("devcouncil pr-gate: upsert sticky comment: %w", err)
 	}
+
+	// Post scrubbed inline pull request review when present and non-empty.
+	if reviewReq != nil && (strings.TrimSpace(reviewReq.Body) != "" || len(reviewReq.Comments) > 0) {
+		if _, err := client.CreatePullRequestReview(ctx, cfg.Owner, cfg.Repo, meta.PRNumber, *reviewReq); err != nil {
+			return fmt.Errorf("devcouncil pr-gate: post pull request review: %w", err)
+		}
+	}
 	return nil
+}
+
+func validateAndScrubReviewArtifact(ctx context.Context, raw []byte, expectedHeadSHA string, scrubber *redact.Scrubber) (*PullRequestReviewRequest, error) {
+	if !isJSONObject(raw) {
+		return nil, errors.New("devcouncil pr-gate: malformed pr-review.json")
+	}
+	var art PRReviewArtifact
+	if err := json.Unmarshal(raw, &art); err != nil {
+		return nil, errors.New("devcouncil pr-gate: malformed pr-review.json")
+	}
+	if art.Schema != ReviewArtifactSchemaVersion {
+		return nil, errors.New("devcouncil pr-gate: invalid review artifact schema")
+	}
+	if !gitrev.IsSHA40(art.HeadSHA) || art.HeadSHA != expectedHeadSHA {
+		return nil, errors.New("devcouncil pr-gate: review artifact head_sha does not match metadata head_sha")
+	}
+	event := strings.TrimSpace(art.Event)
+	if event == "" {
+		event = "COMMENT"
+	}
+	switch event {
+	case "COMMENT", "REQUEST_CHANGES", "APPROVE":
+	default:
+		return nil, errors.New("devcouncil pr-gate: invalid event in review artifact")
+	}
+
+	if scrubber == nil {
+		scrubber = &redact.Scrubber{}
+	}
+	scrubbedBody, err := scrubber.Scrub(ctx, art.Body)
+	if err != nil {
+		return nil, errors.New("devcouncil pr-gate: review egress scrubbing failed (failing closed)")
+	}
+	scrubbedBody = clampReviewBodyBytes(scrubbedBody)
+
+	var comments []PullRequestReviewComment
+	if len(art.Comments) > 0 {
+		comments = make([]PullRequestReviewComment, 0, min(len(art.Comments), MaxPullRequestReviewComments))
+		for _, cm := range art.Comments {
+			if len(comments) >= MaxPullRequestReviewComments {
+				break
+			}
+			if cm.Line <= 0 {
+				continue
+			}
+			side := strings.TrimSpace(cm.Side)
+			if side == "" {
+				side = "RIGHT"
+			}
+			if side != "RIGHT" && side != "LEFT" {
+				continue
+			}
+			scrubbedPath, err := scrubber.Scrub(ctx, cm.Path)
+			if err != nil {
+				return nil, errors.New("devcouncil pr-gate: review egress scrubbing failed (failing closed)")
+			}
+			if scrubbedPath == "" || scrubbedPath != cm.Path || containsReviewRedactionMarker(scrubbedPath) || gitrev.CheckRepoPath(scrubbedPath) != nil {
+				continue
+			}
+			scrubbedCommentBody, err := scrubber.Scrub(ctx, cm.Body)
+			if err != nil {
+				return nil, errors.New("devcouncil pr-gate: review egress scrubbing failed (failing closed)")
+			}
+			if strings.TrimSpace(scrubbedCommentBody) == "" {
+				continue
+			}
+			comments = append(comments, PullRequestReviewComment{
+				Path:      scrubbedPath,
+				Line:      cm.Line,
+				Side:      side,
+				StartLine: cm.StartLine,
+				StartSide: cm.StartSide,
+				Body:      scrubbedCommentBody,
+			})
+		}
+		if len(comments) == 0 {
+			comments = nil
+		}
+	}
+
+	return &PullRequestReviewRequest{
+		CommitID: expectedHeadSHA,
+		Body:     scrubbedBody,
+		Event:    event,
+		Comments: comments,
+	}, nil
+}
+
+func containsReviewRedactionMarker(s string) bool {
+	return strings.Contains(s, "[REDACTED") ||
+		strings.Contains(s, "[withheld-secret-path]") ||
+		strings.Contains(s, "… (")
+}
+
+func clampReviewBodyBytes(body string) string {
+	const truncMarker = "\n\n_(truncated)_"
+	if len(body) <= MaxPullRequestReviewBodyBytes {
+		return body
+	}
+	cut := MaxPullRequestReviewBodyBytes - len(truncMarker)
+	if cut <= 0 {
+		return body[:MaxPullRequestReviewBodyBytes]
+	}
+	for cut > 0 && !utf8.RuneStart(body[cut]) {
+		cut--
+	}
+	return body[:cut] + truncMarker
 }
 
 func isJSONObject(raw []byte) bool {

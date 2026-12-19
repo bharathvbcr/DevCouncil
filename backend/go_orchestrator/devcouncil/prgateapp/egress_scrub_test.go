@@ -595,3 +595,143 @@ func TestStageBuildersScrubSummariesWhenScrubberIsNil(t *testing.T) {
 		t.Errorf("buildDedupCheckRun leaked secret in summary with nil scrubber")
 	}
 }
+
+func TestScrubbingGitHubClientScrubsPullRequestReviewAndDropsInvalidPaths(t *testing.T) {
+	awsKey, ghpTok, antKey, stripeKey := seededTestSecrets()
+	allSecrets := []string{awsKey, ghpTok, antKey, stripeKey}
+
+	inner := &fakeGitHub{}
+	client := &ScrubbingGitHubClient{Inner: inner, Scrubber: nil}
+
+	origComments := []PullRequestReviewComment{
+		{
+			Path: "pkg/clean/service.go",
+			Line: 25,
+			Side: "RIGHT",
+			Body: "Leaked " + ghpTok + " and " + stripeKey,
+		},
+		{
+			Path: "pkg/" + antKey + "/secret.go",
+			Line: 3,
+			Side: "RIGHT",
+			Body: "should be dropped because path changes under redaction",
+		},
+		{
+			Path: "[withheld-secret-path]",
+			Line: 3,
+			Side: "RIGHT",
+			Body: "should be dropped",
+		},
+		{
+			Path: "pkg/[REDACTED:aws-key]/a.go",
+			Line: 3,
+			Side: "RIGHT",
+			Body: "should be dropped",
+		},
+		{
+			Path: "../escape.go",
+			Line: 3,
+			Side: "RIGHT",
+			Body: "should be dropped because path traversal",
+		},
+		{
+			Path: "",
+			Line: 3,
+			Side: "RIGHT",
+			Body: "should be dropped because empty path",
+		},
+	}
+
+	req := PullRequestReviewRequest{
+		CommitID: testHeadSHA,
+		Body:     "Summary containing " + awsKey,
+		Event:    "COMMENT",
+		Comments: origComments,
+	}
+
+	resp, err := client.CreatePullRequestReview(context.Background(), "tok", "acme", "widget", 42, req)
+	if err != nil {
+		t.Fatalf("CreatePullRequestReview error: %v", err)
+	}
+	if resp == nil || resp.ID <= 0 {
+		t.Fatalf("unexpected review response: %+v", resp)
+	}
+	// Verify caller's slice was not mutated.
+	if origComments[0].Body != "Leaked "+ghpTok+" and "+stripeKey {
+		t.Fatalf("ScrubbingGitHubClient mutated caller comments slice")
+	}
+	reviews := inner.pullRequestReviews()
+	if len(reviews) != 1 {
+		t.Fatalf("expected 1 review call, got %d", len(reviews))
+	}
+	got := reviews[0].req
+	for _, secret := range allSecrets {
+		if strings.Contains(got.Body, secret) {
+			t.Errorf("review Body leaked secret %q: %q", secret, got.Body)
+		}
+		for i, cm := range got.Comments {
+			if strings.Contains(cm.Path, secret) || strings.Contains(cm.Body, secret) {
+				t.Errorf("review Comment[%d] leaked secret %q: %+v", i, secret, cm)
+			}
+		}
+	}
+	if !strings.Contains(got.Body, "[REDACTED:aws-key]") {
+		t.Errorf("expected redacted marker in review Body, got %q", got.Body)
+	}
+	if len(got.Comments) != 1 || got.Comments[0].Path != "pkg/clean/service.go" {
+		t.Fatalf("expected 1 surviving clean-path comment, got %+v", got.Comments)
+	}
+	if !strings.Contains(got.Comments[0].Body, "[REDACTED:github-token]") || !strings.Contains(got.Comments[0].Body, "[REDACTED:stripe-key]") {
+		t.Errorf("expected redacted markers in comment Body, got %q", got.Comments[0].Body)
+	}
+}
+
+func TestScrubbingGitHubClientPullRequestReviewFailsClosedWithoutCallingInner(t *testing.T) {
+	awsKey, ghpTok, _, _ := seededTestSecrets()
+
+	failingScrubbers := []struct {
+		name     string
+		scrubber *redact.Scrubber
+	}{
+		{
+			name:     "require_binary_missing",
+			scrubber: &redact.Scrubber{RequireBinary: true},
+		},
+	}
+	if runtime.GOOS != "windows" {
+		tmpDir := t.TempDir()
+		badBin := filepath.Join(tmpDir, "fake-dcredact-fail")
+		if err := os.WriteFile(badBin, []byte("#!/bin/sh\nexit 1\n"), 0o755); err != nil {
+			t.Fatalf("write fake failing binary: %v", err)
+		}
+		failingScrubbers = append(failingScrubbers, struct {
+			name     string
+			scrubber *redact.Scrubber
+		}{
+			name:     "subprocess_exit_1",
+			scrubber: &redact.Scrubber{Client: redact.New(badBin), RequireBinary: true},
+		})
+	}
+
+	for _, tc := range failingScrubbers {
+		t.Run(tc.name, func(t *testing.T) {
+			inner := &fakeGitHub{}
+			client := &ScrubbingGitHubClient{Inner: inner, Scrubber: tc.scrubber}
+
+			_, err := client.CreatePullRequestReview(context.Background(), "tok", "acme", "widget", 42, PullRequestReviewRequest{
+				CommitID: testHeadSHA,
+				Body:     "Secret " + awsKey,
+				Event:    "COMMENT",
+				Comments: []PullRequestReviewComment{
+					{Path: "pkg/clean/a.go", Line: 10, Side: "RIGHT", Body: "Token " + ghpTok},
+				},
+			})
+			if err == nil {
+				t.Fatal("expected error when scrubber fails, got nil")
+			}
+			if len(inner.pullRequestReviews()) != 0 {
+				t.Fatalf("Inner.CreatePullRequestReview MUST NOT be called on scrub error, got %d calls", len(inner.pullRequestReviews()))
+			}
+		})
+	}
+}

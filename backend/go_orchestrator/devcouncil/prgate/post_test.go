@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 )
 
 type fakePostClient struct {
@@ -14,7 +16,9 @@ type fakePostClient struct {
 	livePRErr       error
 	statusCalls     []statusCall
 	commentCalls    []commentCall
+	reviewCalls     []reviewCall
 	createStatusErr error
+	createReviewErr error
 }
 
 type statusCall struct {
@@ -25,6 +29,12 @@ type commentCall struct {
 	owner, repo string
 	prNumber    int
 	body        string
+}
+
+type reviewCall struct {
+	owner, repo string
+	prNumber    int
+	review      PullRequestReviewRequest
 }
 
 func (f *fakePostClient) GetPullRequest(_ context.Context, _, _ string, _ int) (*PullRequestInfo, error) {
@@ -42,6 +52,14 @@ func (f *fakePostClient) CreateCommitStatus(_ context.Context, owner, repo, sha,
 func (f *fakePostClient) UpsertStickyComment(_ context.Context, owner, repo string, prNumber int, body string) (int64, bool, error) {
 	f.commentCalls = append(f.commentCalls, commentCall{owner, repo, prNumber, body})
 	return 1, true, nil
+}
+
+func (f *fakePostClient) CreatePullRequestReview(_ context.Context, owner, repo string, prNumber int, review PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
+	f.reviewCalls = append(f.reviewCalls, reviewCall{owner, repo, prNumber, review})
+	if f.createReviewErr != nil {
+		return nil, f.createReviewErr
+	}
+	return &PullRequestReviewResponse{ID: 909}, nil
 }
 
 func writeValidArtifacts(t *testing.T, dir, headSHA, baseSHA string, prNum int, headRepoID, baseRepoID int64) {
@@ -269,6 +287,142 @@ func TestValidateAndPostArtifactsFailClosedCases(t *testing.T) {
 			if len(client.commentCalls) != 0 {
 				t.Fatalf("fail-closed must not post PR comment, got %+v", client.commentCalls)
 			}
+			if len(client.reviewCalls) != 0 {
+				t.Fatalf("fail-closed must not post PR review, got %+v", client.reviewCalls)
+			}
 		})
 	}
+}
+
+func TestValidateAndPostArtifactsInlineReviewScrubbingAndFailClosed(t *testing.T) {
+	headSHA := strings.Repeat("3", 40)
+	baseSHA := strings.Repeat("4", 40)
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+	ghpTok := "ghp_" + "1234567890abcdefghij1234567890abcdef"
+
+	t.Run("happy_path_scrubs_and_drops_invalid_paths", func(t *testing.T) {
+		dir := t.TempDir()
+		writeValidArtifacts(t, dir, headSHA, baseSHA, 99, 500, 100)
+		reviewArt := PRReviewArtifact{
+			Schema:  ReviewArtifactSchemaVersion,
+			HeadSHA: headSHA,
+			Event:   "COMMENT",
+			Body:    "Review summary with " + awsKey,
+			Comments: []PullRequestReviewComment{
+				{Path: "pkg/clean/handler.go", Line: 14, Side: "RIGHT", Body: "Token leaked: " + ghpTok},
+				{Path: "pkg/" + awsKey + "/secret.go", Line: 5, Side: "RIGHT", Body: "should be dropped"},
+				{Path: "../escape.go", Line: 2, Side: "RIGHT", Body: "should be dropped"},
+			},
+		}
+		raw, err := json.Marshal(reviewArt)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "pr-review.json"), raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		client := &fakePostClient{
+			livePR: &PullRequestInfo{Number: 99, State: "open", HeadSHA: headSHA, BaseSHA: baseSHA, HeadRepoID: 500, BaseRepoID: 100},
+		}
+		err = ValidateAndPostArtifacts(context.Background(), client, PostConfig{
+			ArtifactsDir:          dir,
+			Owner:                 "octo",
+			Repo:                  "repo",
+			BaseRepoID:            100,
+			WorkflowRunHeadSHA:    headSHA,
+			WorkflowRunHeadRepoID: 500,
+			AnalysisResult:        "success",
+		})
+		if err != nil {
+			t.Fatalf("ValidateAndPostArtifacts: %v", err)
+		}
+		if len(client.reviewCalls) != 1 {
+			t.Fatalf("expected 1 review call, got %d", len(client.reviewCalls))
+		}
+		got := client.reviewCalls[0].review
+		if strings.Contains(got.Body, awsKey) || !strings.Contains(got.Body, "[REDACTED:aws-key]") {
+			t.Fatalf("review body not scrubbed: %q", got.Body)
+		}
+		if len(got.Comments) != 1 || got.Comments[0].Path != "pkg/clean/handler.go" {
+			t.Fatalf("expected only clean-path comment to survive, got %+v", got.Comments)
+		}
+		if strings.Contains(got.Comments[0].Body, ghpTok) || !strings.Contains(got.Comments[0].Body, "[REDACTED:github-token]") {
+			t.Fatalf("comment body not scrubbed: %q", got.Comments[0].Body)
+		}
+	})
+
+	t.Run("scrubber_error_fails_closed_without_posting_review", func(t *testing.T) {
+		dir := t.TempDir()
+		writeValidArtifacts(t, dir, headSHA, baseSHA, 99, 500, 100)
+		reviewArt := PRReviewArtifact{
+			Schema:  ReviewArtifactSchemaVersion,
+			HeadSHA: headSHA,
+			Event:   "COMMENT",
+			Body:    "Unredacted secret " + awsKey,
+			Comments: []PullRequestReviewComment{
+				{Path: "pkg/clean/handler.go", Line: 14, Side: "RIGHT", Body: "comment " + ghpTok},
+			},
+		}
+		raw, _ := json.Marshal(reviewArt)
+		if err := os.WriteFile(filepath.Join(dir, "pr-review.json"), raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+
+		client := &fakePostClient{
+			livePR: &PullRequestInfo{Number: 99, State: "open", HeadSHA: headSHA, BaseSHA: baseSHA, HeadRepoID: 500, BaseRepoID: 100},
+		}
+		err := ValidateAndPostArtifacts(context.Background(), client, PostConfig{
+			ArtifactsDir:          dir,
+			Owner:                 "octo",
+			Repo:                  "repo",
+			BaseRepoID:            100,
+			WorkflowRunHeadSHA:    headSHA,
+			WorkflowRunHeadRepoID: 500,
+			AnalysisResult:        "success",
+			Scrubber:              &redact.Scrubber{RequireBinary: true},
+		})
+		if err == nil || !strings.Contains(err.Error(), "scrubbing failed") {
+			t.Fatalf("expected scrub failure error, got %v", err)
+		}
+		if len(client.reviewCalls) != 0 {
+			t.Fatalf("must not post unredacted review when scrubbing fails, got %+v", client.reviewCalls)
+		}
+		if len(client.statusCalls) != 1 || client.statusCalls[0].state != "error" {
+			t.Fatalf("expected fail-closed error commit status, got %+v", client.statusCalls)
+		}
+	})
+
+	t.Run("review_artifact_head_sha_mismatch_fails_closed", func(t *testing.T) {
+		dir := t.TempDir()
+		writeValidArtifacts(t, dir, headSHA, baseSHA, 99, 500, 100)
+		reviewArt := PRReviewArtifact{
+			Schema:  ReviewArtifactSchemaVersion,
+			HeadSHA: strings.Repeat("9", 40),
+			Event:   "COMMENT",
+			Body:    "stale review",
+		}
+		raw, _ := json.Marshal(reviewArt)
+		if err := os.WriteFile(filepath.Join(dir, "pr-review.json"), raw, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		client := &fakePostClient{
+			livePR: &PullRequestInfo{Number: 99, State: "open", HeadSHA: headSHA, BaseSHA: baseSHA, HeadRepoID: 500, BaseRepoID: 100},
+		}
+		err := ValidateAndPostArtifacts(context.Background(), client, PostConfig{
+			ArtifactsDir:          dir,
+			Owner:                 "octo",
+			Repo:                  "repo",
+			BaseRepoID:            100,
+			WorkflowRunHeadSHA:    headSHA,
+			WorkflowRunHeadRepoID: 500,
+			AnalysisResult:        "success",
+		})
+		if err == nil || !strings.Contains(err.Error(), "head_sha does not match") {
+			t.Fatalf("expected head_sha mismatch error, got %v", err)
+		}
+		if len(client.reviewCalls) != 0 {
+			t.Fatalf("must not post mismatched review, got %+v", client.reviewCalls)
+		}
+	})
 }

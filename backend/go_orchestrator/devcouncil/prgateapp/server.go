@@ -3,6 +3,7 @@ package prgateapp
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -42,6 +43,10 @@ type ServerConfig struct {
 	QueueCapacity      int
 	JobTimeout         time.Duration
 	RateLimitPerMinute int
+	// EnableInlineReviews opts in to publishing scrubbed Pull Request Reviews
+	// alongside Check Runs on pull_request events (requires pull_requests: write
+	// on installation tokens).
+	EnableInlineReviews bool
 }
 
 type prGateJob struct {
@@ -446,9 +451,10 @@ func (s *Server) processJob(job prGateJob) {
 	siblings, inspectedCount, dedupDegraded := s.discoverSiblingPRs(ctx, installToken, job)
 
 	var (
-		prGateReq CheckRunRequest
-		verifyReq CheckRunRequest
-		dedupReq  CheckRunRequest
+		prGateReq       CheckRunRequest
+		verifyReq       CheckRunRequest
+		dedupReq        CheckRunRequest
+		inlineReviewReq *PullRequestReviewRequest
 	)
 
 	var runReport *prgate.Report
@@ -493,6 +499,10 @@ func (s *Server) processJob(job prGateJob) {
 				}
 				verifyReq = s.buildVerifyCheckRun(ctx, job.headSHA, suite.Verify)
 				dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, suite.Dedup)
+				if suite.Review != nil {
+					reviewCopy := *suite.Review
+					inlineReviewReq = &reviewCopy
+				}
 			}
 		} else {
 			report, runErr := s.cfg.Runner.Run(ctx, runReq)
@@ -538,6 +548,31 @@ func (s *Server) processJob(job prGateJob) {
 	publishPRGateFinal(prGateReq)
 	publishAuxiliaryCheckRun(verifyReq)
 	publishAuxiliaryCheckRun(dedupReq)
+
+	if s.cfg.EnableInlineReviews && job.eventType == "pull_request" && job.pullNumber > 0 && inlineReviewReq != nil {
+		review := *inlineReviewReq
+		review.CommitID = job.headSHA
+		if strings.TrimSpace(review.Event) == "" {
+			review.Event = "COMMENT"
+		}
+		if _, reviewErr := s.cfg.GitHub.CreatePullRequestReview(ctx, installToken, job.owner, job.repoName, job.pullNumber, review); reviewErr != nil {
+			if errors.Is(reviewErr, ErrReviewScrubFailed) {
+				publishAuxiliaryCheckRun(CheckRunRequest{
+					Name:       ReviewCheckRunName,
+					HeadSHA:    job.headSHA,
+					Status:     "completed",
+					Conclusion: "failure",
+					Output: CheckRunOutput{
+						Title:       "DevCouncil: inline review egress scrubbing failed (failing closed)",
+						Summary:     "Egress redaction failed before publishing inline pull request review comments; inline review payload was dropped to prevent secret disclosure.",
+						Annotations: nil,
+					},
+				})
+			} else {
+				s.deliveries.Remove(job.deliveryID)
+			}
+		}
+	}
 
 	if intent != nil && s.cfg.Notifier != nil {
 		// Best-effort relay notification: never fail Check Run delivery if the

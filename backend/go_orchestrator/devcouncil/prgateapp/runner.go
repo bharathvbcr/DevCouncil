@@ -56,13 +56,17 @@ type RunRequest struct {
 	DedupDegraded     []string
 }
 
-// SuiteResult aggregates all three hosted PR Gate verification stages executed
-// against a single ephemeral checkout.
+// SuiteResult aggregates all hosted PR Gate verification stages executed
+// against a single ephemeral checkout, plus an optional Manvi inline review.
 type SuiteResult struct {
 	PRGate    prgate.Report
 	PRGateErr error
 	Verify    VerifyReport
 	Dedup     DedupReport
+	// Review optionally carries a Manvi pull request review payload (anchored
+	// inline comments + summary) to publish via Pull Request Reviews API when
+	// ServerConfig.EnableInlineReviews is true.
+	Review *PullRequestReviewRequest
 }
 
 // Runner executes `devcouncil pr-gate` against a pull request and returns the

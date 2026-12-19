@@ -31,14 +31,23 @@ const (
 	testAppSecret = "test-pr-gate-app-secret-0123456789"
 )
 
+type recordedReviewCall struct {
+	owner      string
+	repo       string
+	pullNumber int
+	req        PullRequestReviewRequest
+}
+
 type fakeGitHub struct {
 	mu                    sync.Mutex
 	tokenCalls            int
 	createCalls           []CheckRunRequest
 	updateCalls           []CheckRunRequest
+	reviewCalls           []recordedReviewCall
 	tokenToReturn         string
 	tokenErr              error
 	checkErr              error
+	reviewErr             error
 	openPRs               []OpenPullRequest
 	openPRsErr            error
 	openPRsHasNextPage    bool
@@ -156,6 +165,29 @@ func (f *fakeGitHub) UpdateCheckRun(_ context.Context, _, _, _ string, id int64,
 	}
 	f.updateCalls = append(f.updateCalls, req)
 	return &CheckRunResponse{ID: id}, nil
+}
+
+func (f *fakeGitHub) CreatePullRequestReview(_ context.Context, _, owner, repo string, pullNumber int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.reviewErr != nil {
+		return nil, f.reviewErr
+	}
+	f.reviewCalls = append(f.reviewCalls, recordedReviewCall{
+		owner:      owner,
+		repo:       repo,
+		pullNumber: pullNumber,
+		req:        req,
+	})
+	return &PullRequestReviewResponse{ID: int64(500 + len(f.reviewCalls))}, nil
+}
+
+func (f *fakeGitHub) pullRequestReviews() []recordedReviewCall {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	out := make([]recordedReviewCall, len(f.reviewCalls))
+	copy(out, f.reviewCalls)
+	return out
 }
 
 func (f *fakeGitHub) finalCheckRuns() []CheckRunRequest {
@@ -1026,4 +1058,202 @@ func TestBuildReportCheckRunFailsClosedWithZeroAnnotationsOnRequireBinaryError(t
 		t.Fatalf("expected zero annotations when RequireBinary fails closed, got %d: %+v",
 			len(req.Output.Annotations), req.Output.Annotations)
 	}
+}
+
+func TestHTTPGitHubClientInlineReviewsTokenScopeAndCreateReview(t *testing.T) {
+	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+
+	var gotPerms map[string]string
+	var gotReviewPath string
+	var gotReviewReq PullRequestReviewRequest
+
+	ghSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodPost && r.URL.Path == "/app/installations/777/access_tokens":
+			var body struct {
+				Permissions map[string]string `json:"permissions"`
+			}
+			if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+				t.Errorf("decode token body: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			gotPerms = body.Permissions
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusCreated)
+			_, _ = w.Write([]byte(`{"token":"ghs_inline_review_tok"}`))
+		case r.Method == http.MethodPost && r.URL.Path == "/repos/acme/widget/pulls/42/reviews":
+			gotReviewPath = r.URL.Path
+			if err := json.NewDecoder(r.Body).Decode(&gotReviewReq); err != nil {
+				t.Errorf("decode review body: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":808,"html_url":"https://github.com/acme/widget/pull/42#pullrequestreview-808"}`))
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer ghSrv.Close()
+
+	client := &HTTPGitHubClient{
+		AppID:               "123456",
+		PrivateKey:          privKey,
+		APIBase:             ghSrv.URL,
+		EnableInlineReviews: true,
+	}
+
+	tok, err := client.CreateInstallationToken(context.Background(), 777, "widget")
+	if err != nil {
+		t.Fatalf("CreateInstallationToken: %v", err)
+	}
+	if tok != "ghs_inline_review_tok" {
+		t.Fatalf("unexpected token %q", tok)
+	}
+	if gotPerms["contents"] != "read" || gotPerms["checks"] != "write" || gotPerms["pull_requests"] != "write" {
+		t.Fatalf("expected contents:read, checks:write, pull_requests:write when EnableInlineReviews=true; got %+v", gotPerms)
+	}
+
+	resp, err := client.CreatePullRequestReview(context.Background(), tok, "acme", "widget", 42, PullRequestReviewRequest{
+		CommitID: testHeadSHA,
+		Body:     "Inline review summary",
+		Event:    "COMMENT",
+		Comments: []PullRequestReviewComment{
+			{Path: "pkg/service.go", Line: 12, Side: "RIGHT", Body: "Handle nil return."},
+		},
+	})
+	if err != nil {
+		t.Fatalf("CreatePullRequestReview: %v", err)
+	}
+	if resp == nil || resp.ID != 808 || gotReviewPath != "/repos/acme/widget/pulls/42/reviews" {
+		t.Fatalf("unexpected review response=%+v path=%q", resp, gotReviewPath)
+	}
+	if gotReviewReq.CommitID != testHeadSHA || len(gotReviewReq.Comments) != 1 {
+		t.Fatalf("unexpected review request: %+v", gotReviewReq)
+	}
+}
+
+func TestServerProcessJobPublishesInlineReviewAlongsideCheckRuns(t *testing.T) {
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+	suite := SuiteResult{
+		PRGate: passingReport(),
+		Verify: VerifyReport{
+			BaseSHA: testBaseSHA,
+			HeadSHA: testHeadSHA,
+			Verdict: VerifyVerdictPassed,
+			Passed:  true,
+		},
+		Dedup: DedupReport{
+			BaseRef: "main",
+			BaseSHA: testBaseSHA,
+			HeadSHA: testHeadSHA,
+		},
+		Review: &PullRequestReviewRequest{
+			Body:  "Manvi review summary with " + awsKey,
+			Event: "COMMENT",
+			Comments: []PullRequestReviewComment{
+				{Path: "pkg/clean/handler.go", Line: 15, Side: "RIGHT", Body: "Check error return."},
+				{Path: "../escape.go", Line: 1, Side: "RIGHT", Body: "must be dropped"},
+			},
+		},
+	}
+
+	t.Run("enabled_publishes_scrubbed_inline_review_alongside_check_runs", func(t *testing.T) {
+		gh := &fakeGitHub{}
+		srv := NewServer(ServerConfig{
+			WebhookSecret:       testSecret,
+			GitHub:              gh,
+			Runner:              &egressSuiteRunner{suite: suite},
+			EnableInlineReviews: true,
+		})
+		defer srv.Shutdown(context.Background())
+
+		body := makePRPayload(t, false, "public")
+		sig := ComputeWebhookSignature(testSecret, body)
+		rec := postWebhook(srv.Handler(), body, sig, "delivery-inline-enabled", "pull_request")
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		waitIdle(t, srv)
+
+		completed := gh.allCompletedCheckRuns()
+		for _, checkName := range []string{CheckRunName, VerifyCheckRunName, DedupCheckRunName} {
+			if _, ok := completed[checkName]; !ok {
+				t.Fatalf("missing completed check run %q", checkName)
+			}
+		}
+		reviews := gh.pullRequestReviews()
+		if len(reviews) != 1 {
+			t.Fatalf("expected 1 inline review published, got %d", len(reviews))
+		}
+		if reviews[0].req.CommitID != testHeadSHA {
+			t.Fatalf("review CommitID = %q, want %q", reviews[0].req.CommitID, testHeadSHA)
+		}
+		if strings.Contains(reviews[0].req.Body, awsKey) || !strings.Contains(reviews[0].req.Body, "[REDACTED:aws-key]") {
+			t.Fatalf("review body not scrubbed: %q", reviews[0].req.Body)
+		}
+		if len(reviews[0].req.Comments) != 1 || reviews[0].req.Comments[0].Path != "pkg/clean/handler.go" {
+			t.Fatalf("expected only clean-path comment to survive, got %+v", reviews[0].req.Comments)
+		}
+	})
+
+	t.Run("disabled_skips_inline_review", func(t *testing.T) {
+		gh := &fakeGitHub{}
+		srv := NewServer(ServerConfig{
+			WebhookSecret:       testSecret,
+			GitHub:              gh,
+			Runner:              &egressSuiteRunner{suite: suite},
+			EnableInlineReviews: false,
+		})
+		defer srv.Shutdown(context.Background())
+
+		body := makePRPayload(t, false, "public")
+		sig := ComputeWebhookSignature(testSecret, body)
+		rec := postWebhook(srv.Handler(), body, sig, "delivery-inline-disabled", "pull_request")
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202, got %d", rec.Code)
+		}
+		waitIdle(t, srv)
+
+		if len(gh.pullRequestReviews()) != 0 {
+			t.Fatalf("expected 0 inline reviews when disabled, got %d", len(gh.pullRequestReviews()))
+		}
+	})
+
+	t.Run("scrub_error_drops_inline_review_and_emits_failed_check_run", func(t *testing.T) {
+		gh := &fakeGitHub{}
+		srv := NewServer(ServerConfig{
+			WebhookSecret:       testSecret,
+			GitHub:              gh,
+			Runner:              &egressSuiteRunner{suite: suite},
+			Scrubber:            &redact.Scrubber{RequireBinary: true},
+			EnableInlineReviews: true,
+		})
+		defer srv.Shutdown(context.Background())
+
+		body := makePRPayload(t, false, "public")
+		sig := ComputeWebhookSignature(testSecret, body)
+		rec := postWebhook(srv.Handler(), body, sig, "delivery-inline-scrub-fail", "pull_request")
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202, got %d", rec.Code)
+		}
+		waitIdle(t, srv)
+
+		if len(gh.pullRequestReviews()) != 0 {
+			t.Fatalf("must not publish unredacted inline review on scrub error, got %d", len(gh.pullRequestReviews()))
+		}
+		completed := gh.allCompletedCheckRuns()
+		reviewCR, ok := completed[ReviewCheckRunName]
+		if !ok {
+			t.Fatalf("expected fail-closed %q check run on review scrub error, got %+v", ReviewCheckRunName, completed)
+		}
+		if reviewCR.Conclusion != "failure" || reviewCR.Output.Annotations != nil {
+			t.Fatalf("expected failure conclusion and nil annotations on fail-closed review check run, got %+v", reviewCR)
+		}
+	})
 }
