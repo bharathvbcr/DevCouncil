@@ -479,7 +479,7 @@ func decodeGoList(raw []byte, repo string) (*GoWorkspace, error) {
 // answer carries its own error, and BuildPlan turns any of them into a full
 // run, so a failure of one source is not decided here by whichever came first.
 func gather(ctx context.Context, run Runner, o Options, readFile func(string) ([]byte, error)) Inputs {
-	in := Inputs{Trigger: o.Trigger, Excludes: o.Excludes, RustDir: o.RustDir, GoDir: o.GoDir}
+	in := Inputs{Trigger: o.Trigger, Excludes: o.Excludes, RustDir: o.RustDir, GoDir: o.GoDir, RepoRoot: o.Repo}
 	in.GussetDirs, in.GussetErr = gussetDependencies(o.RustDir, readFile)
 	in.Base, in.Head, in.BaseErr = resolveBase(ctx, run, o)
 	if in.BaseErr == nil {

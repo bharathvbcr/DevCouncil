@@ -133,13 +133,16 @@ fn live_probes_with_fake_binaries_and_vendor_check_mismatches() {
     let fake_devmap = make_script(
         "devmap",
         &format!(
-            "if [ \"$1\" = \"doctor\" ]; then\n  echo '{{\"expected_schema_version\":{},\"code_graph_schema_version\":{},\"host_contract_version\":{},\"version\":\"0.2.5\"}}'\n  exit 0\nfi\nif [ \"$1\" = \"--version\" ]; then\n  echo 'devmap 0.2.5 (store schema {}, extract schema {}, stack lease format {})'\n  exit 0\nfi\nexit 1",
+            "if [ \"$1\" = \"doctor\" ]; then\n  echo '{{\"expected_schema_version\":{},\"code_graph_schema_version\":{},\"host_contract_version\":{},\"csr_graph_version\":{},\"resolution_reuse_epoch\":\"{}\",\"version\":\"0.2.5\"}}'\n  exit 0\nfi\nif [ \"$1\" = \"--version\" ]; then\n  echo 'devmap 0.2.5 (store schema {}, extract schema {}, stack lease format {}, resolution reuse epoch {})'\n  exit 0\nfi\nexit 1",
             owner.store,
             owner.code_graph,
             owner.host_contract,
+            owner.csr_graph,
+            owner.resolution_reuse_epoch,
             owner.store,
             owner.extract,
-            owner.lease
+            owner.lease,
+            owner.resolution_reuse_epoch
         ),
     );
     let fake_dcstore = make_script(
@@ -166,8 +169,14 @@ fn live_probes_with_fake_binaries_and_vendor_check_mismatches() {
     let fake_mcp = make_script(
         "waylode-mcp",
         &format!(
-            "while IFS= read -r line; do\n  case \"$line\" in\n    *initialize*) echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"serverInfo\":{{\"version\":\"0.2.5\"}}}}}}' ;;\n    *resources/read*) echo '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"contents\":[{{\"uri\":\"waylode://server/manifest\",\"mimeType\":\"application/json\",\"text\":\"{{\\\"storeSchemaVersion\\\":{},\\\"dcStoreSchemaVersion\\\":{},\\\"workbenchSchemaVersion\\\":{},\\\"extractionSchemaVersion\\\":{},\\\"stackLeaseFormatVersion\\\":{}}}\"}}]}}}}' ;;\n  esac\ndone",
-            owner.store, owner.dc_store, owner.workbench, owner.extract, owner.lease
+            "while IFS= read -r line; do\n  case \"$line\" in\n    *initialize*) echo '{{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{{\"serverInfo\":{{\"version\":\"0.2.5\"}}}}}}' ;;\n    *resources/read*) echo '{{\"jsonrpc\":\"2.0\",\"id\":2,\"result\":{{\"contents\":[{{\"uri\":\"waylode://server/manifest\",\"mimeType\":\"application/json\",\"text\":\"{{\\\"storeSchemaVersion\\\":{},\\\"dcStoreSchemaVersion\\\":{},\\\"workbenchSchemaVersion\\\":{},\\\"extractionSchemaVersion\\\":{},\\\"stackLeaseFormatVersion\\\":{},\\\"csrGraphVersion\\\":{},\\\"resolutionReuseEpoch\\\":{}}}\"}}]}}}}' ;;\n  esac\ndone",
+            owner.store,
+            owner.dc_store,
+            owner.workbench,
+            owner.extract,
+            owner.lease,
+            owner.csr_graph,
+            owner.resolution_reuse_epoch
         ),
     );
 
@@ -485,8 +494,14 @@ fn devmap_probe_rejects_missing_or_mismatched_host_contract_version() {
     let ok_status = make_script(
         "devmap-ok-status",
         &format!(
-            "if [ \"$1\" = \"--version\" ]; then\n  echo 'devmap 0.2.5 (store schema {}, extract schema {}, stack lease format {})'\n  exit 0\nfi\nif [ \"$1\" = \"status\" ]; then\n  echo '{{\"expected_schema_version\":{},\"host_contract_version\":{}}}'\n  exit 0\nfi\nexit 1",
-            owner.store, owner.extract, owner.lease, owner.store, owner.host_contract
+            "if [ \"$1\" = \"--version\" ]; then\n  echo 'devmap 0.2.5 (store schema {}, extract schema {}, stack lease format {}, csr graph {}, resolution reuse epoch {})'\n  exit 0\nfi\nif [ \"$1\" = \"status\" ]; then\n  echo '{{\"expected_schema_version\":{},\"host_contract_version\":{}}}'\n  exit 0\nfi\nexit 1",
+            owner.store,
+            owner.extract,
+            owner.lease,
+            owner.csr_graph,
+            owner.resolution_reuse_epoch,
+            owner.store,
+            owner.host_contract
         ),
     );
     let row = devmap_row(Some(&ok_status), None, &owner);

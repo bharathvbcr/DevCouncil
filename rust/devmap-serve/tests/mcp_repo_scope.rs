@@ -2711,7 +2711,7 @@ async fn stacked_worktree_mcp_access_and_writers_handle_clean_writes_and_dirty_i
     //    `Counter` without a mutator function prefix, then sync it into the delta.
     //    Base checkout still has the read-only `state.py`, so reading from the base
     //    root would misclassify this as a read.
-    let edited_state_py = "class Counter:\n    pass\n\ndef inspect_counter(c: Counter):\n    Counter = 2\n    return c\n";
+    let edited_state_py = "class Counter:\n    pass\n\ndef inspect_counter(c: Counter):\n    global Counter\n    Counter = 2\n    return c\n";
     std::fs::write(stacked_wt.join("state.py"), edited_state_py).unwrap();
     {
         let mut s = devmap_query::stacked::StackedStore::open(&stacked_wt).unwrap();

@@ -38,7 +38,8 @@ impl<W: Write> Write for CountingWriter<W> {
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
-    let Args { path, out } = args;
+    let Args { path: _, out } = args;
+    let path = &cli.root_hint();
     if cli.json && out.as_deref() == Some(std::path::Path::new("-")) {
         anyhow::bail!("--json cannot be combined with --out -: choose a JSON receipt with an output file, or raw GraphML on stdout");
     }

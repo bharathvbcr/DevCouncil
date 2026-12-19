@@ -150,7 +150,7 @@ describe("check:workflows", () => {
     );
   });
 
-  it("signs the sidecar manifest before dist host and skips cleanly when the signing secret is unset", () => {
+  it("signs the sidecar manifest before dist host and fails closed when the signing secret is unset", () => {
     const source = readFileSync(
       fileURLToPath(new URL("../.github/workflows/release.yml", import.meta.url)),
       "utf8",
@@ -166,8 +166,8 @@ describe("check:workflows", () => {
     const manifestBlock = source.slice(manifestStepIdx, distHostIdx);
     assert.match(
       manifestBlock,
-      /if \[\[ -z "\$\{WAYLODE_RELEASE_MANIFEST_SIGNING_KEY:-\}" \]\]; then[\s\S]*?exit 0/,
-      "release.yml must skip sidecar manifest generation cleanly when WAYLODE_RELEASE_MANIFEST_SIGNING_KEY is unset",
+      /if \[\[ -z "\$\{WAYLODE_RELEASE_MANIFEST_SIGNING_KEY:-\}" \]\]; then[\s\S]*?exit 1/,
+      "release.yml must fail closed when WAYLODE_RELEASE_MANIFEST_SIGNING_KEY is unset on real publishes",
     );
   });
 

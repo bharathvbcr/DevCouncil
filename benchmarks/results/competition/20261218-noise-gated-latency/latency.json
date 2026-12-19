@@ -1,0 +1,267 @@
+{
+  "mode": "latency",
+  "repeat": 4,
+  "aa_rounds": 4,
+  "max_load": 8.0,
+  "collect_instructions": false,
+  "seed": 20261007,
+  "arms": [
+    "devmap",
+    "devmap_b"
+  ],
+  "skipped_arms": [
+    "codegraph",
+    "cbm",
+    "gitnexus",
+    "graphify",
+    "gortex"
+  ],
+  "not_supported_arms": [],
+  "repositories": [
+    {
+      "name": "devcouncil_scripts",
+      "planned_orders": [
+        [
+          "devmap",
+          "devmap_b"
+        ],
+        [
+          "devmap_b",
+          "devmap"
+        ],
+        [
+          "devmap_b",
+          "devmap"
+        ],
+        [
+          "devmap",
+          "devmap_b"
+        ]
+      ],
+      "executed_orders": [
+        [
+          "devmap",
+          "devmap_b"
+        ],
+        [
+          "devmap_b",
+          "devmap"
+        ],
+        [
+          "devmap_b",
+          "devmap"
+        ],
+        [
+          "devmap",
+          "devmap_b"
+        ]
+      ],
+      "source_verification": {
+        "devmap": "unchanged",
+        "devmap_b": "unchanged"
+      }
+    }
+  ],
+  "summary": {
+    "mode": "latency",
+    "arms": [
+      "devmap",
+      "devmap_b"
+    ],
+    "skipped_arms": [
+      "codegraph",
+      "cbm",
+      "gitnexus",
+      "graphify",
+      "gortex"
+    ],
+    "not_supported_arms": [],
+    "repositories": [
+      "devcouncil_scripts"
+    ],
+    "cells": {
+      "devmap/edit": {
+        "n": 4,
+        "min_ms": 356.4418490004755,
+        "median_ms": 368.21570150004845,
+        "max_ms": 383.04498399975273,
+        "ci95_ms": [
+          356.4418490004755,
+          383.04498399975273
+        ],
+        "failed": 0,
+        "by_position": {
+          "0": {
+            "n": 2,
+            "min_ms": 358.04105100032757,
+            "median_ms": 368.21570150004845,
+            "max_ms": 378.39035199976934,
+            "ci95_ms": [
+              358.04105100032757,
+              378.39035199976934
+            ]
+          },
+          "1": {
+            "n": 2,
+            "min_ms": 356.4418490004755,
+            "median_ms": 369.7434165001141,
+            "max_ms": 383.04498399975273,
+            "ci95_ms": [
+              356.4418490004755,
+              383.04498399975273
+            ]
+          }
+        }
+      },
+      "devmap/restore": {
+        "n": 4,
+        "min_ms": 331.85738300016965,
+        "median_ms": 355.09775650007214,
+        "max_ms": 376.1015709997082,
+        "ci95_ms": [
+          331.85738300016965,
+          376.1015709997082
+        ],
+        "failed": 0,
+        "by_position": {
+          "0": {
+            "n": 2,
+            "min_ms": 373.5105450004994,
+            "median_ms": 374.8060580001038,
+            "max_ms": 376.1015709997082,
+            "ci95_ms": [
+              373.5105450004994,
+              376.1015709997082
+            ]
+          },
+          "1": {
+            "n": 2,
+            "min_ms": 331.85738300016965,
+            "median_ms": 334.27117549990726,
+            "max_ms": 336.68496799964487,
+            "ci95_ms": [
+              331.85738300016965,
+              336.68496799964487
+            ]
+          }
+        }
+      },
+      "devmap_b/edit": {
+        "n": 4,
+        "min_ms": 348.5152590001235,
+        "median_ms": 362.0922804998372,
+        "max_ms": 367.74879099993996,
+        "ci95_ms": [
+          348.5152590001235,
+          367.74879099993996
+        ],
+        "failed": 0,
+        "by_position": {
+          "0": {
+            "n": 2,
+            "min_ms": 360.2408579999974,
+            "median_ms": 363.9948244999687,
+            "max_ms": 367.74879099993996,
+            "ci95_ms": [
+              360.2408579999974,
+              367.74879099993996
+            ]
+          },
+          "1": {
+            "n": 2,
+            "min_ms": 348.5152590001235,
+            "median_ms": 356.22948099990026,
+            "max_ms": 363.94370299967704,
+            "ci95_ms": [
+              348.5152590001235,
+              363.94370299967704
+            ]
+          }
+        }
+      },
+      "devmap_b/restore": {
+        "n": 4,
+        "min_ms": 329.6060590000707,
+        "median_ms": 337.29646499978116,
+        "max_ms": 361.7113380005321,
+        "ci95_ms": [
+          329.6060590000707,
+          361.7113380005321
+        ],
+        "failed": 0,
+        "by_position": {
+          "0": {
+            "n": 2,
+            "min_ms": 329.6060590000707,
+            "median_ms": 332.08290550010133,
+            "max_ms": 334.559752000132,
+            "ci95_ms": [
+              329.6060590000707,
+              334.559752000132
+            ]
+          },
+          "1": {
+            "n": 2,
+            "min_ms": 340.03317799943034,
+            "median_ms": 350.87225799998123,
+            "max_ms": 361.7113380005321,
+            "ci95_ms": [
+              340.03317799943034,
+              361.7113380005321
+            ]
+          }
+        }
+      }
+    },
+    "noise_floor": {
+      "status": "calibrated",
+      "aa_n": [
+        4,
+        4
+      ],
+      "mde_ms": 21.883015999719646,
+      "mde_pct": 5.987429777471781,
+      "ci95_diff_ms": [
+        -14.888420500028587,
+        23.958876000051532
+      ],
+      "ci_level": 0.95,
+      "resamples": 2000
+    },
+    "comparisons": {
+      "devmap_b_vs_devmap/edit": {
+        "verdict": "indistinguishable",
+        "reason": "ci_crosses_zero",
+        "baseline_median_ms": 368.21570150004845,
+        "candidate_median_ms": 362.0922804998372,
+        "delta_ms": -6.123421000211238,
+        "delta_pct": -1.6629983390891416,
+        "ci95_delta_ms": [
+          -26.351506837204376,
+          9.404397999333014
+        ],
+        "noise_floor_mde_ms": 21.883015999719646
+      },
+      "devmap_b_vs_devmap/restore": {
+        "verdict": "indistinguishable",
+        "reason": "ci_crosses_zero",
+        "baseline_median_ms": 355.09775650007214,
+        "candidate_median_ms": 337.29646499978116,
+        "delta_ms": -17.801291500290972,
+        "delta_pct": -5.0130678593254805,
+        "ci95_delta_ms": [
+          -42.72315250000247,
+          16.60108250007397
+        ],
+        "noise_floor_mde_ms": 21.883015999719646
+      }
+    },
+    "load_gate": {
+      "max_load": 8.0,
+      "rounds_rejected": 0,
+      "rejected_rounds": [],
+      "passed": true
+    },
+    "collect_instructions": false
+  }
+}
