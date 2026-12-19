@@ -31,6 +31,28 @@ const CONNECT_TIMEOUT: Duration = Duration::from_millis(12);
 /// (e.g. `SIGSTOP`'d) daemon times out within this window and falls back.
 const HANDSHAKE_IO_TIMEOUT: Duration = Duration::from_millis(12);
 
+/// Environment override, in milliseconds, for both probe bounds above
+/// ([`CONNECT_TIMEOUT`] and [`HANDSHAKE_IO_TIMEOUT`]). The 12 ms defaults are
+/// wall-clock: on a host whose scheduler does not run the daemon's accept loop
+/// (or this process's connect thread) inside that window, a live daemon is
+/// read as wedged and the CLI falls back to local execution. A caller that
+/// needs the daemon path to be taken whenever a daemon is listening, such as
+/// a test driving a mock daemon on a loaded machine, raises the bound here; a
+/// live daemon still answers as soon as it is scheduled.
+pub(crate) const PROBE_TIMEOUT_MS_ENV: &str = "DEVMAP_DAEMON_PROBE_TIMEOUT_MS";
+
+/// `default`, or the [`PROBE_TIMEOUT_MS_ENV`] override when it parses as a
+/// whole number of milliseconds.
+fn probe_timeout(default: Duration) -> Duration {
+    probe_timeout_from(std::env::var(PROBE_TIMEOUT_MS_ENV).ok().as_deref(), default)
+}
+
+fn probe_timeout_from(raw: Option<&str>, default: Duration) -> Duration {
+    raw.and_then(|raw| raw.trim().parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(default)
+}
+
 /// Bound on reading a query response after a live handshake succeeded.
 /// Matches `devmap-serve`'s `QUERY_TIMEOUT`.
 const QUERY_IO_TIMEOUT: Duration = Duration::from_secs(30);
@@ -138,9 +160,11 @@ fn verify_handshake(ipc_path: &Path, db_path: &Path) -> bool {
         "client_binary_version": env!("CARGO_PKG_VERSION"),
         "client_schema_version": devmap_store::CURRENT_SCHEMA_VERSION,
     });
-    let Some(IpcEnvelope::Ok(result)) =
-        send_ipc_request(ipc_path, &handshake_req, HANDSHAKE_IO_TIMEOUT)
-    else {
+    let Some(IpcEnvelope::Ok(result)) = send_ipc_request(
+        ipc_path,
+        &handshake_req,
+        probe_timeout(HANDSHAKE_IO_TIMEOUT),
+    ) else {
         return false;
     };
     if result.get("retiring").and_then(Value::as_bool) != Some(false) {
@@ -199,7 +223,7 @@ fn connect_unix_bounded(path: &Path, timeout: Duration) -> Option<std::os::unix:
 
 #[cfg(unix)]
 fn send_ipc_request(path: &Path, request: &Value, io_timeout: Duration) -> Option<IpcEnvelope> {
-    let mut stream = connect_unix_bounded(path, CONNECT_TIMEOUT)?;
+    let mut stream = connect_unix_bounded(path, probe_timeout(CONNECT_TIMEOUT))?;
     stream.set_write_timeout(Some(io_timeout)).ok()?;
     stream.set_read_timeout(Some(io_timeout)).ok()?;
 
@@ -303,6 +327,21 @@ fn maybe_autospawn_daemon(cli: &Cli, root: &Path, db_path: &Path) {
 mod tests {
     #[cfg(unix)]
     use super::*;
+
+    #[test]
+    fn the_probe_timeout_override_is_whole_milliseconds_or_the_default() {
+        use super::{probe_timeout_from, Duration};
+        let default = Duration::from_millis(12);
+        assert_eq!(probe_timeout_from(None, default), default);
+        assert_eq!(
+            probe_timeout_from(Some(" 2500 "), default),
+            Duration::from_millis(2500)
+        );
+        assert_eq!(probe_timeout_from(Some("0"), default), Duration::ZERO);
+        assert_eq!(probe_timeout_from(Some("12.5"), default), default);
+        assert_eq!(probe_timeout_from(Some("-1"), default), default);
+        assert_eq!(probe_timeout_from(Some(""), default), default);
+    }
 
     #[cfg(unix)]
     #[test]
