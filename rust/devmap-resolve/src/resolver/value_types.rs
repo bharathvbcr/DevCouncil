@@ -346,6 +346,24 @@ impl Resolver {
             if !Self::is_plain_ident(function) || (shadowed && family != LangFamily::CSharp) {
                 return None;
             }
+            if family == LangFamily::JsTs && !shadowed {
+                if let Some(module_file) = self.resolve_js_namespace_chain(
+                    file,
+                    scope,
+                    super::rust_site_scope::Site::of(0),
+                    receiver,
+                ) {
+                    if let Some(found) = self.lookup_module_member_from(
+                        family,
+                        file,
+                        super::rust_site_scope::Site::of(0),
+                        module_file,
+                        function,
+                    ) {
+                        return Some(found);
+                    }
+                }
+            }
             if Self::is_plain_ident(receiver) && !shadowed {
                 let module = self
                     .import_binding_at(family, file, scope, receiver)
@@ -565,6 +583,11 @@ impl Resolver {
         }
         if family == LangFamily::JsTs && shape.contains("().") {
             return self.structural_value_nominal_type(file, scope, shape);
+        }
+        if family == LangFamily::JsTs && !awaited && shape.contains('.') {
+            if let Some(chained) = self.resolve_chained_receiver_type(file, scope, shape, None) {
+                return Some(chained);
+            }
         }
         let Some((callee_file, callee)) = self.resolve_factory_callee(family, file, scope, shape)
         else {

@@ -2526,10 +2526,14 @@ impl Resolver {
             return self.method_return_nominal_type(family, file, scope, &base_type, member);
         }
 
-        // Namespace-rooted TypeScript factory chain: `z.string().regex(...)` or
-        // `z.object(...).partial()` where `z` is a namespace import or
-        // re-exported namespace rather than a typed value.
-        if family == LangFamily::JsTs && Self::is_plain_ident(prefix) {
+        // Namespace-rooted TypeScript factory chain: `z.string().regex(...)`,
+        // `z.core.string().min(1).max(5).regex(...)`, or `z.object(...).partial()`
+        // where `z` (or `z.core`) is a namespace import or re-exported namespace
+        // barrel rather than a typed value.
+        if family == LangFamily::JsTs
+            && !prefix.is_empty()
+            && prefix.split('.').all(Self::is_plain_ident)
+        {
             if let Some((callee_file, callee)) =
                 self.resolve_factory_callee(family, file, scope, &format!("{prefix}.{member}"))
             {
@@ -2933,6 +2937,8 @@ impl Resolver {
         // `?` / `!`, and star projections (`*`) remain refused.
         let s = if family == Some(LangFamily::Rust) && s.contains('<') {
             Self::strip_outer_generic_args(s)?
+        } else if family == Some(LangFamily::JsTs) && s.contains('<') {
+            Self::strip_ts_nominal_generic_args(s)?
         } else if family != Some(LangFamily::JsTs) && s.contains('<') {
             let open = s.find('<')?;
             if !s.ends_with('>') || s.contains('*') {
@@ -2979,6 +2985,78 @@ impl Resolver {
         }
         let bare = s.rsplit("::").next()?.rsplit('.').next()?.trim();
         Self::is_plain_ident(bare).then(|| bare.to_string())
+    }
+
+    /// Strip balanced outer generic arguments from a TypeScript nominal type
+    /// (`ZodObject<Shape>` -> `ZodObject`, `ZodNullable<this>` -> `ZodNullable`,
+    /// `core.ZodFunction<I, O>` -> `core.ZodFunction`), while refusing standard
+    /// container, promise, and utility type wrappers (`Promise<T>`, `Array<T>`,
+    /// `Map<K, V>`, `Partial<T>`, etc.).
+    fn strip_ts_nominal_generic_args(s: &str) -> Option<&str> {
+        let open = s.find('<')?;
+        if !s.ends_with('>') || s.contains('*') {
+            return None;
+        }
+        let mut depth = 0usize;
+        for (idx, ch) in s[open..].char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 && open + idx + 1 != s.len() {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        let head = s[..open].trim();
+        if head.is_empty() || !head.split('.').all(Self::is_plain_ident) {
+            return None;
+        }
+        let bare = head.rsplit('.').next()?;
+        const TS_GENERIC_NON_NOMINAL: &[&str] = &[
+            "Promise",
+            "PromiseLike",
+            "Array",
+            "ReadonlyArray",
+            "Map",
+            "ReadonlyMap",
+            "Set",
+            "ReadonlySet",
+            "WeakMap",
+            "WeakSet",
+            "Record",
+            "Partial",
+            "Required",
+            "Readonly",
+            "Pick",
+            "Omit",
+            "Exclude",
+            "Extract",
+            "NonNullable",
+            "ReturnType",
+            "Parameters",
+            "ConstructorParameters",
+            "InstanceType",
+            "ThisParameterType",
+            "OmitThisParameter",
+            "Awaited",
+            "Iterable",
+            "AsyncIterable",
+            "Iterator",
+            "AsyncIterator",
+            "Generator",
+            "AsyncGenerator",
+            "Observable",
+        ];
+        if TS_GENERIC_NON_NOMINAL.contains(&bare) {
+            return None;
+        }
+        Some(head)
     }
 
     /// Normalize TypeScript/JS transparent wrappers around a single nominal

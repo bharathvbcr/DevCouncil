@@ -1815,3 +1815,95 @@ void f() { auto p = build<Other>(); p->zzrun(); }
         "changing C++ call-site template args must change per-file dependency fingerprints"
     );
 }
+
+#[test]
+fn ts_multi_step_fluent_factory_chains_resolve_dotted_roots_and_generic_nominal_returns() {
+    let schemas = "\
+export class ZodType {
+  nullable(): ZodNullable<this> { return new ZodNullable(); }
+  refine(fn: unknown): this { return this; }
+  superRefine(fn: unknown): this { return this; }
+}
+export class ZodNullable<T> extends ZodType {}
+export class ZodString extends ZodType {
+  min(n: number): this { return this; }
+  max(n: number): this { return this; }
+  regex(re: RegExp): this { return this; }
+}
+export class ZodObject<T> extends ZodType {}
+export class ZodFunction<I, O> extends ZodType {
+  input(args: unknown): ZodFunction<I, O> { return this; }
+  output(ret: unknown): ZodFunction<I, O> { return this; }
+}
+export function string(): ZodString { return new ZodString(); }
+export function object<T>(shape: T): ZodObject<T> { return new ZodObject(); }
+export function fnFactory<I, O>(): ZodFunction<I, O> { return new ZodFunction(); }
+export function unindexedStep(): UnknownType { return {} as any; }
+export function asyncString(): Promise<ZodString> { return Promise.resolve(new ZodString()); }
+";
+    let core_index = "export * from './schemas.js';\n";
+    let barrel = "\
+export * from './schemas.js';\n\
+export * as core from './core_index.js';\n";
+    let caller = "\
+import * as z from './barrel';
+export function runBasic() {
+  z.string().min(1).max(5).regex(/^[a-z]+$/);
+}
+export function runDotted() {
+  z.core.string().min(1).max(5).regex(/^[0-9]+$/);
+}
+export function runObjectChain() {
+  z.object({ a: z.string() }).nullable().refine(() => true).superRefine(() => {});
+}
+export function runLocalChain() {
+  const chained = z.object({ a: z.string() }).nullable().refine(() => true);
+  chained.superRefine(() => {});
+}
+export function runFunctionChain() {
+  z.fnFactory().input([]).output({});
+}
+export function mustAbstain() {
+  z.unindexedStep().min(1).regex(/x/);
+  z.asyncString().regex(/x/);
+}
+";
+    let files = [
+        ("src/schemas.ts", schemas),
+        ("src/core_index.ts", core_index),
+        ("src/barrel.ts", barrel),
+        ("src/caller.ts", caller),
+    ];
+
+    for (caller_sym, expected) in [
+        ("src/caller.ts::runBasic", "src/schemas.ts::ZodString.regex"),
+        ("src/caller.ts::runDotted", "src/schemas.ts::ZodString.regex"),
+        (
+            "src/caller.ts::runObjectChain",
+            "src/schemas.ts::ZodType.superRefine",
+        ),
+        (
+            "src/caller.ts::runLocalChain",
+            "src/schemas.ts::ZodType.superRefine",
+        ),
+        (
+            "src/caller.ts::runFunctionChain",
+            "src/schemas.ts::ZodFunction.output",
+        ),
+    ] {
+        let targets = calls_from(&files, caller_sym);
+        assert!(
+            targets.iter().any(|t| t == expected),
+            "{caller_sym}: expected {expected}, got {targets:?}"
+        );
+    }
+
+    let abstained = calls_from(&files, "src/caller.ts::mustAbstain");
+    assert!(
+        !abstained
+            .iter()
+            .any(|t| t == "src/schemas.ts::ZodString.regex"),
+        "unindexed intermediate or unawaited Promise<ZodString> must abstain: {abstained:?}"
+    );
+}
+
