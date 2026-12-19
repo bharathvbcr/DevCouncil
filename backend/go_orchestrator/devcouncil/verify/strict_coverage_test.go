@@ -367,3 +367,155 @@ func TestProfilePathConfigValidationAndStaleness(t *testing.T) {
 		t.Fatalf("expected stale reason, got %q", meta.CoverageSkippedReason)
 	}
 }
+
+func TestConfiguredProfilePathUsedWhenCoveragePathEmpty(t *testing.T) {
+	setupRepo := func(t *testing.T, lcov string, stale bool) (string, *dcverify.Client, *store.Task, string) {
+		t.Helper()
+		root := t.TempDir()
+		srcDir := filepath.Join(root, "src")
+		if err := os.MkdirAll(srcDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		srcFile := filepath.Join(srcDir, "covered.go")
+		if err := os.WriteFile(srcFile, []byte("package src\nfunc covered() int {\n\treturn 1\n}\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		profDir := filepath.Join(root, "coverage")
+		if err := os.MkdirAll(profDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		profFile := filepath.Join(profDir, "diff.lcov")
+		if err := os.WriteFile(profFile, []byte(lcov), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		now := time.Now()
+		if stale {
+			oldTime := now.Add(-10 * time.Second)
+			if err := os.Chtimes(profFile, oldTime, oldTime); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			srcTime := now.Add(-5 * time.Second)
+			if err := os.Chtimes(srcFile, srcTime, srcTime); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chtimes(profFile, now, now); err != nil {
+				t.Fatal(err)
+			}
+		}
+		client := dcverify.New(testsupport.DCVerify(t), root)
+		task := &store.Task{
+			ID:            "COV-CONFIGURED",
+			ExpectedTests: []string{"true"},
+			PlannedFiles: []dc.PlannedFile{
+				{Path: "src/covered.go", AllowedChange: dc.ChangeModify},
+			},
+		}
+		diff := `diff --git a/src/covered.go b/src/covered.go
+--- a/src/covered.go
++++ b/src/covered.go
+@@ -1,1 +1,4 @@
+ package src
++func covered() int {
++	return 1
++}
+`
+		return root, client, task, diff
+	}
+
+	t.Run("enforce false measures fresh 0% profile and reports non-blocking gap", func(t *testing.T) {
+		root, client, task, diff := setupRepo(t, "SF:src/covered.go\nDA:2,0\nDA:3,0\nDA:4,0\nend_of_record\n", false)
+		gaps, meta := Run(context.Background(), Input{
+			Root:         root,
+			Task:         task,
+			GateMode:     "enforce",
+			ChangedFiles: []string{"src/covered.go"},
+			DiffContent:  diff,
+			Rigor:        client,
+			RunCommand:   func(string) CommandOutcome { return CommandOutcome{ExitCode: 0} },
+			VerificationConfig: VerificationConfig{
+				DiffCoverage: DiffCoverageConfig{
+					Enforce:     false,
+					Measure:     true,
+					MeasureSet:  true,
+					ProfilePath: "coverage/diff.lcov",
+				},
+			},
+		})
+		if !meta.CoverageMeasured {
+			t.Fatalf("expected CoverageMeasured=true, got false (skippedReason=%q)", meta.CoverageSkippedReason)
+		}
+		status, passed, reasons := Verdict(gaps, meta)
+		if status != "verified" || !passed {
+			t.Fatalf("expected verified verdict with enforce=false, got status=%q passed=%v reasons=%v gaps=%+v", status, passed, reasons, gaps)
+		}
+		foundNonBlocking := false
+		for _, g := range gaps {
+			if g.GapType == "diff_not_exercised" && !g.Blocking && g.File != nil && *g.File == "src/covered.go" {
+				foundNonBlocking = true
+			}
+		}
+		if !foundNonBlocking {
+			t.Fatalf("expected non-blocking diff_not_exercised gap for src/covered.go, got %+v", gaps)
+		}
+	})
+
+	t.Run("enforce true verifies fresh 100% profile", func(t *testing.T) {
+		root, client, task, diff := setupRepo(t, "SF:src/covered.go\nDA:2,1\nDA:3,1\nDA:4,1\nend_of_record\n", false)
+		gaps, meta := Run(context.Background(), Input{
+			Root:         root,
+			Task:         task,
+			GateMode:     "enforce",
+			ChangedFiles: []string{"src/covered.go"},
+			DiffContent:  diff,
+			Rigor:        client,
+			RunCommand:   func(string) CommandOutcome { return CommandOutcome{ExitCode: 0} },
+			VerificationConfig: VerificationConfig{
+				DiffCoverage: DiffCoverageConfig{
+					Enforce:     true,
+					Measure:     true,
+					MeasureSet:  true,
+					ProfilePath: "coverage/diff.lcov",
+				},
+			},
+		})
+		status, passed, reasons := Verdict(gaps, meta)
+		if status != "verified" || !passed {
+			t.Fatalf("expected verified verdict with fresh 100%% configured profile, got status=%q passed=%v reasons=%v gaps=%+v", status, passed, reasons, gaps)
+		}
+		if !meta.CoverageMeasured {
+			t.Fatalf("expected CoverageMeasured=true, got false (skippedReason=%q)", meta.CoverageSkippedReason)
+		}
+	})
+
+	t.Run("enforce true degrades on stale configured profile", func(t *testing.T) {
+		root, client, task, diff := setupRepo(t, "SF:src/covered.go\nDA:2,1\nDA:3,1\nDA:4,1\nend_of_record\n", true)
+		gaps, meta := Run(context.Background(), Input{
+			Root:         root,
+			Task:         task,
+			GateMode:     "enforce",
+			ChangedFiles: []string{"src/covered.go"},
+			DiffContent:  diff,
+			Rigor:        client,
+			RunCommand:   func(string) CommandOutcome { return CommandOutcome{ExitCode: 0} },
+			VerificationConfig: VerificationConfig{
+				DiffCoverage: DiffCoverageConfig{
+					Enforce:     true,
+					Measure:     true,
+					MeasureSet:  true,
+					ProfilePath: "coverage/diff.lcov",
+				},
+			},
+		})
+		status, passed, reasons := Verdict(gaps, meta)
+		if status != "degraded" || passed {
+			t.Fatalf("stale configured profile must degrade: status=%q passed=%v reasons=%v", status, passed, reasons)
+		}
+		if meta.CoverageMeasured {
+			t.Fatalf("expected CoverageMeasured=false for stale configured profile")
+		}
+		if !strings.Contains(meta.CoverageSkippedReason, "stale") {
+			t.Fatalf("expected stale reason, got %q", meta.CoverageSkippedReason)
+		}
+	})
+}
