@@ -16,6 +16,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/console"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
@@ -24,21 +25,22 @@ import (
 )
 
 type prGateEvalOptions struct {
-	Root            string
-	BaseSHA         string
-	HeadSHA         string
-	Mode            string
-	DevmapFlag      string
-	DCVerifyFlag    string
-	DCRedactFlag    string
-	Format          string
-	JSONOut         string
-	MarkdownOut     string
-	SARIFOut        string
-	EmitAnnotations bool
-	BuildIndex      bool
-	CoveragePath    string
-	Timeout         time.Duration
+	Root                     string
+	BaseSHA                  string
+	HeadSHA                  string
+	Mode                     string
+	DevmapFlag               string
+	DCVerifyFlag             string
+	DCRedactFlag             string
+	AllowLocalRedactFallback bool
+	Format                   string
+	JSONOut                  string
+	MarkdownOut              string
+	SARIFOut                 string
+	EmitAnnotations          bool
+	BuildIndex               bool
+	CoveragePath             string
+	Timeout                  time.Duration
 
 	// AccessProvenance runs the advisory DevMap access-provenance adapter for
 	// blast seeds.
@@ -71,10 +73,10 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		return rep, rep.ExitCode
 	}
 
-	// Resolve optional dcredact egress scrubber outside repository.
-	// If --dcredact (or DCREDACT_BIN) is explicitly passed and missing, inside
-	// the repo, or fails during scrubbing, fail closed with ExitError.
-	scrubber, dcredactErr := resolvePRGateDCRedact(opts.Root, opts.DCRedactFlag)
+	// Resolve dcredact egress scrubber outside repository using shared strict
+	// policy. Missing, repo-local, or failing binaries fail closed with
+	// ExitError unless an explicit local-only override is configured.
+	scrubber, dcredactErr := resolvePRGateDCRedact(opts.Root, opts.DCRedactFlag, opts.AllowLocalRedactFallback)
 	if dcredactErr != nil {
 		console.Errorf("pr-gate: %v\n", dcredactErr)
 		return prgate.Report{Outcome: prgate.OutcomeError, ExitCode: prgate.ExitError}, prgate.ExitError
@@ -394,7 +396,7 @@ func runPRGateAction(args []string) int {
 	fs.StringVar(&repoFlag, "repo", os.Getenv("GITHUB_WORKSPACE"), "repository directory to analyze")
 	fs.StringVar(&workspaceFlag, "workspace", os.Getenv("GITHUB_WORKSPACE"), "GITHUB_WORKSPACE directory for untrusted-path checks")
 	fs.StringVar(&binDirFlag, "bin-dir", "", "directory outside workspace/repo containing devmap, dcverify, and optional dcredact")
-	fs.StringVar(&dcredactFlag, "dcredact", "", "optional dcredact binary path outside workspace/repo")
+	fs.StringVar(&dcredactFlag, "dcredact", "", "dcredact binary path outside workspace/repo (required when not bundled in --bin-dir)")
 	fs.StringVar(&coverageFlag, "coverage", "", "optional coverage profile path")
 	fs.StringVar(&enforceCoverageFlag, "enforce-coverage", "auto", "diff coverage enforcement mode: auto, true, or false (never read from PR tree)")
 	fs.StringVar(&minCoverageRatioFlag, "min-coverage-ratio", "0.0", "minimum added-line coverage ratio in [0.0, 1.0] when diff coverage enforcement is enabled")
@@ -569,28 +571,20 @@ func runPRGateAction(args []string) int {
 			*tool.dst = resolved
 		}
 
-		if strings.TrimSpace(dcredactFlag) != "" {
-			if !isExecutableFile(dcredactFlag) {
-				emitWorkflowError("devcouncil pr-gate: configured dcredact binary is not executable")
-				return prgate.ExitError
-			}
-			resolved, err := ensureOutsideDirs(dcredactFlag, untrustedRoots)
-			if err != nil {
-				emitWorkflowError("devcouncil pr-gate: " + err.Error())
-				return prgate.ExitError
-			}
-			dcredactBin = resolved
-		} else {
-			bundled := filepath.Join(binDirReal, "dcredact")
-			if isExecutableFile(bundled) {
-				resolved, err := ensureOutsideDirs(bundled, untrustedRoots)
-				if err != nil {
-					emitWorkflowError("devcouncil pr-gate: " + err.Error())
-					return prgate.ExitError
-				}
-				dcredactBin = resolved
-			}
+		dcredactCandidate := strings.TrimSpace(dcredactFlag)
+		if dcredactCandidate == "" {
+			dcredactCandidate = filepath.Join(binDirReal, "dcredact")
 		}
+		dcredactScrubber, dcredactErr := redact.ResolveStrict(redact.StrictOptions{
+			Root:                repoReal,
+			ExplicitPath:        dcredactCandidate,
+			ExtraUntrustedRoots: untrustedRoots,
+		})
+		if dcredactErr != nil {
+			emitWorkflowError("devcouncil pr-gate: required dcredact binary could not be resolved: " + dcredactErr.Error())
+			return prgate.ExitError
+		}
+		dcredactBin = dcredactScrubber.Client.Binary
 
 		if strings.TrimSpace(coverageFlag) != "" {
 			covInfo, covErr := os.Stat(coverageFlag)

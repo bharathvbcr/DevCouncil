@@ -1,6 +1,6 @@
 {
-  "schema_version": 2,
-  "updated_date": "2026-12-17",
+  "schema_version": 3,
+  "updated_date": "2026-12-18",
   "tools": [
     {
       "id": "devmap",
@@ -10,27 +10,62 @@
     {
       "id": "sourcegraph-scip",
       "name": "Sourcegraph/SCIP",
-      "category": "competitor"
+      "category": "competitor",
+      "peer_group": "code_intelligence"
     },
     {
       "id": "github-codeql",
       "name": "GitHub CodeQL",
-      "category": "competitor"
+      "category": "competitor",
+      "peer_group": "code_intelligence"
     },
     {
       "id": "semgrep",
       "name": "Semgrep",
-      "category": "competitor"
+      "category": "competitor",
+      "peer_group": "code_intelligence"
     },
     {
       "id": "aider-repo-map",
       "name": "Aider repo-map",
-      "category": "competitor"
+      "category": "competitor",
+      "peer_group": "code_intelligence"
     },
     {
       "id": "serena",
       "name": "Serena",
-      "category": "competitor"
+      "category": "competitor",
+      "peer_group": "code_intelligence"
+    },
+    {
+      "id": "codegraph",
+      "name": "CodeGraph",
+      "category": "competitor",
+      "peer_group": "local_graph"
+    },
+    {
+      "id": "codebase-memory-mcp",
+      "name": "codebase-memory-mcp",
+      "category": "competitor",
+      "peer_group": "local_graph"
+    },
+    {
+      "id": "graphify",
+      "name": "Graphify",
+      "category": "competitor",
+      "peer_group": "local_graph"
+    },
+    {
+      "id": "gitnexus",
+      "name": "GitNexus",
+      "category": "competitor",
+      "peer_group": "local_graph"
+    },
+    {
+      "id": "gortex",
+      "name": "Gortex",
+      "category": "competitor",
+      "peer_group": "local_graph"
     }
   ],
   "dimensions": [
@@ -76,24 +111,26 @@
       "pinned_version": "0.2.2",
       "verified_date": "2026-09-14",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md"
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
     },
     {
       "tool_id": "devmap",
       "dimension_id": "symbol_reference_accuracy",
       "status": "verified",
-      "summary": "15/15 exact definitions, 3/3 edit visibility, clean after revert (DevCouncil 1,098-file corpus)",
+      "summary": "15/15 exact definitions, 5/5 caller pairs, 3/3 edit visibility, clean after revert (DevCouncil 1,098-file corpus)",
       "pinned_version": "0.2.2",
       "verified_date": "2026-09-14",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md"
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
     },
     {
       "tool_id": "devmap",
       "dimension_id": "impact_affected_test_recall",
       "status": "verified",
       "summary": "devmap impact 32.7% micro recall (87.6% walk_incomplete); devmap blast 45.4% recall across 113 breaking PRs (ripgrep, zap, zod)",
-      "pinned_version": "20261214-multirepo",
+      "pinned_version": "0.2.5",
       "verified_date": "2026-12-14",
       "source_type": "reproduced_run",
       "source_ref": "benchmarks/results/accuracy/20261214-multirepo/REPORT.md"
@@ -102,31 +139,34 @@
       "tool_id": "devmap",
       "dimension_id": "index_build_incremental_time",
       "status": "verified",
-      "summary": "3.18 s cold, 0.09 s unchanged refresh, 0.94 s 1-file edit on DevCouncil (2,110 indexed files; min of 5)",
-      "pinned_version": "0.2.5 (schema 29)",
+      "summary": "3.18 s cold, 0.09 s unchanged refresh, 0.94 s 1-file edit on DevCouncil (schema 29, 2,110 indexed files; min of 5)",
+      "pinned_version": "0.2.5",
       "verified_date": "2026-11-05",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261105-orbit/REPORT.md"
+      "source_ref": "benchmarks/results/competition/20261105-orbit/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261105-orbit/summary.json"
     },
     {
       "tool_id": "devmap",
       "dimension_id": "query_latency",
       "status": "verified",
-      "summary": "79.7-81.8 ms cold CLI symbol query median on DevCouncil (median of 5)",
-      "pinned_version": "0.2.5 (schema 29)",
+      "summary": "79.7-81.8 ms cold CLI symbol query median on DevCouncil (schema 29; median of 5)",
+      "pinned_version": "0.2.5",
       "verified_date": "2026-11-05",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261105-orbit/REPORT.md"
+      "source_ref": "benchmarks/results/competition/20261105-orbit/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261105-orbit/summary.json"
     },
     {
       "tool_id": "devmap",
       "dimension_id": "store_size",
       "status": "verified",
-      "summary": "176 MiB SQLite store on DevCouncil (44-432 MiB across 5 benchmarked repos)",
-      "pinned_version": "0.2.5 (schema 29)",
+      "summary": "176 MiB SQLite store on DevCouncil (schema 29; 44-432 MiB across 5 benchmarked repos)",
+      "pinned_version": "0.2.5",
       "verified_date": "2026-11-05",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261105-orbit/REPORT.md"
+      "source_ref": "benchmarks/results/competition/20261105-orbit/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261105-orbit/summary.json"
     },
     {
       "tool_id": "devmap",
@@ -142,21 +182,22 @@
       "tool_id": "devmap",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Single native devmap binary; 1,267 MiB cold peak RSS on DevCouncil (447-2,982 MiB across 5 repos)",
-      "pinned_version": "0.2.5 (schema 29)",
+      "summary": "Single native devmap binary; 1,267 MiB cold peak RSS on DevCouncil (schema 29; 447-2,982 MiB across 5 repos)",
+      "pinned_version": "0.2.5",
       "verified_date": "2026-11-05",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261105-orbit/REPORT.md"
+      "source_ref": "benchmarks/results/competition/20261105-orbit/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261105-orbit/summary.json"
     },
     {
       "tool_id": "sourcegraph-scip",
       "dimension_id": "languages_covered",
       "status": "verified",
       "summary": "Compiler-backed SCIP indexers for TypeScript/JavaScript, Go, Rust (rust-analyzer), Python, Java/Scala/Kotlin, C/C++, Ruby, and C#",
-      "pinned_version": "sourcegraph/scip docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v0.10.0",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/sourcegraph/scip"
+      "source_ref": "https://github.com/sourcegraph/scip/releases/tag/v0.10.0"
     },
     {
       "tool_id": "sourcegraph-scip",
@@ -188,30 +229,30 @@
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
       "summary": "Index format and CLI; no built-in MCP server (consumed by external tools or Sourcegraph)",
-      "pinned_version": "sourcegraph/scip docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v0.10.0",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/sourcegraph/scip"
+      "source_ref": "https://github.com/sourcegraph/scip/releases/tag/v0.10.0"
     },
     {
       "tool_id": "sourcegraph-scip",
       "dimension_id": "install_footprint",
       "status": "verified",
       "summary": "Per-language SCIP indexer binaries (scip-go, scip-typescript, scip-python, rust-analyzer) plus language toolchains",
-      "pinned_version": "sourcegraph/scip docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v0.10.0",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/sourcegraph/scip"
+      "source_ref": "https://github.com/sourcegraph/scip/releases/tag/v0.10.0"
     },
     {
       "tool_id": "github-codeql",
       "dimension_id": "languages_covered",
       "status": "verified",
       "summary": "C/C++, C#, Go, Java/Kotlin, JavaScript/TypeScript, Python, Ruby, Swift, and GitHub Actions",
-      "pinned_version": "github/codeql docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v2.27.7",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
-      "source_ref": "https://docs.github.com/en/code-security/codeql-overview/about-codeql"
+      "source_ref": "https://github.com/github/codeql-cli-binaries/releases/tag/v2.27.7"
     },
     {
       "tool_id": "github-codeql",
@@ -243,30 +284,30 @@
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
       "summary": "CLI and VS Code extension for database creation and QL queries; no built-in MCP server",
-      "pinned_version": "github/codeql-cli docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v2.27.7",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
-      "source_ref": "https://docs.github.com/en/code-security/codeql-cli/getting-started-with-the-codeql-cli/about-the-codeql-cli"
+      "source_ref": "https://github.com/github/codeql-cli-binaries/releases/tag/v2.27.7"
     },
     {
       "tool_id": "github-codeql",
       "dimension_id": "install_footprint",
       "status": "verified",
       "summary": "Standalone CodeQL CLI bundle (JVM-based extractors and query packs) plus build toolchains for compiled languages",
-      "pinned_version": "github/codeql-cli docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v2.27.7",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
-      "source_ref": "https://docs.github.com/en/code-security/codeql-cli/getting-started-with-the-codeql-cli/setting-up-the-codeql-cli"
+      "source_ref": "https://github.com/github/codeql-cli-binaries/releases/tag/v2.27.7"
     },
     {
       "tool_id": "semgrep",
       "dimension_id": "languages_covered",
       "status": "verified",
       "summary": "30+ languages (including Go, Python, JS/TS, Java, Rust, C/C++, C#, Ruby, Swift) plus generic pattern mode",
-      "pinned_version": "semgrep docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v1.190.0",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
-      "source_ref": "https://semgrep.dev/docs/supported-languages"
+      "source_ref": "https://github.com/semgrep/semgrep/releases/tag/v1.190.0"
     },
     {
       "tool_id": "semgrep",
@@ -298,30 +339,30 @@
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
       "summary": "Official Semgrep MCP server for static analysis scanning, rule checks, and AST inspection",
-      "pinned_version": "semgrep/mcp docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v1.190.0",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
-      "source_ref": "https://semgrep.dev/docs/mcp"
+      "source_ref": "https://github.com/semgrep/semgrep/releases/tag/v1.190.0"
     },
     {
       "tool_id": "semgrep",
       "dimension_id": "install_footprint",
       "status": "verified",
       "summary": "Python CLI package (pip/Homebrew) wrapping native OCaml/Rust semgrep-core binary",
-      "pinned_version": "semgrep docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v1.190.0",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
-      "source_ref": "https://semgrep.dev/docs/getting-started/quickstart"
+      "source_ref": "https://github.com/semgrep/semgrep/releases/tag/v1.190.0"
     },
     {
       "tool_id": "aider-repo-map",
       "dimension_id": "languages_covered",
       "status": "verified",
       "summary": "Tree-sitter tag-based repo map covering Python, JS/TS, Go, Rust, Java, C/C++, C#, Ruby, and other tree-sitter languages",
-      "pinned_version": "aider docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v0.86.0",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
-      "source_ref": "https://aider.chat/docs/repomap.html"
+      "source_ref": "https://github.com/Aider-AI/aider/releases/tag/v0.86.0"
     },
     {
       "tool_id": "aider-repo-map",
@@ -353,30 +394,30 @@
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
       "summary": "Internal prompt-context builder inside Aider CLI; not exposed as a standalone MCP server",
-      "pinned_version": "aider docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v0.86.0",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
-      "source_ref": "https://aider.chat/docs/repomap.html"
+      "source_ref": "https://github.com/Aider-AI/aider/releases/tag/v0.86.0"
     },
     {
       "tool_id": "aider-repo-map",
       "dimension_id": "install_footprint",
       "status": "verified",
       "summary": "Installed as part of the Python aider-chat package with tree-sitter and networkx dependencies",
-      "pinned_version": "aider docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v0.86.0",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
-      "source_ref": "https://aider.chat/docs/install.html"
+      "source_ref": "https://github.com/Aider-AI/aider/releases/tag/v0.86.0"
     },
     {
       "tool_id": "serena",
       "dimension_id": "languages_covered",
       "status": "verified",
       "summary": "Multi-language semantic code navigation backed by language servers (Python, TS/JS, Go, Rust, Java, C/C++, C#, Ruby, PHP, etc.)",
-      "pinned_version": "oraios/serena docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v2.1.0",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/oraios/serena"
+      "source_ref": "https://github.com/oraios/serena/releases/tag/v2.1.0"
     },
     {
       "tool_id": "serena",
@@ -408,20 +449,382 @@
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
       "summary": "MCP server exposing LSP-backed symbol lookup, reference search, and symbol-level editing tools",
-      "pinned_version": "oraios/serena docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v2.1.0",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/oraios/serena"
+      "source_ref": "https://github.com/oraios/serena/releases/tag/v2.1.0"
     },
     {
       "tool_id": "serena",
       "dimension_id": "install_footprint",
       "status": "verified",
       "summary": "Python/uvx package that spawns per-language LSP servers on demand",
-      "pinned_version": "oraios/serena docs",
-      "verified_date": "2026-12-17",
+      "pinned_version": "v2.1.0",
+      "verified_date": "2026-12-18",
       "source_type": "public_doc",
-      "source_ref": "https://github.com/oraios/serena"
+      "source_ref": "https://github.com/oraios/serena/releases/tag/v2.1.0"
+    },
+    {
+      "tool_id": "codegraph",
+      "dimension_id": "languages_covered",
+      "status": "verified",
+      "summary": "Rust, Go, TypeScript, Python, and Swift benchmarked across 4 repositories",
+      "pinned_version": "1.6.0",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "codegraph",
+      "dimension_id": "symbol_reference_accuracy",
+      "status": "verified",
+      "summary": "15/15 exact definitions, 3/5 caller pairs, 3/3 edit visibility, clean after revert (DevCouncil corpus)",
+      "pinned_version": "1.6.0",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "codegraph",
+      "dimension_id": "impact_affected_test_recall",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "codegraph",
+      "dimension_id": "index_build_incremental_time",
+      "status": "verified",
+      "summary": "3.294 s cold, 0.235 s unchanged refresh, 0.512 s 1-file edit on DevCouncil (min of 3; fastest 1-file edit across all 4 repos)",
+      "pinned_version": "1.6.0",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "codegraph",
+      "dimension_id": "query_latency",
+      "status": "verified",
+      "summary": "101.0-105.8 ms search, 101.6-105.2 ms callers on DevCouncil (standalone CLI median of 5)",
+      "pinned_version": "1.6.0",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "codegraph",
+      "dimension_id": "store_size",
+      "status": "verified",
+      "summary": "73 MiB on DevCouncil (49-295 MiB across 4 repos)",
+      "pinned_version": "1.6.0",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "codegraph",
+      "dimension_id": "mcp_tool_coverage",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "codegraph",
+      "dimension_id": "install_footprint",
+      "status": "verified",
+      "summary": "Standalone native binary; 2,430 MiB cold peak RSS on DevCouncil (940-2,884 MiB across 4 repos)",
+      "pinned_version": "1.6.0",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "codebase-memory-mcp",
+      "dimension_id": "languages_covered",
+      "status": "verified",
+      "summary": "Rust, Go, TypeScript, Python, and Swift benchmarked across 4 repositories",
+      "pinned_version": "0.10.8",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "codebase-memory-mcp",
+      "dimension_id": "symbol_reference_accuracy",
+      "status": "verified",
+      "summary": "15/15 exact definitions, 5/5 caller pairs, 3/3 edit visibility, clean after revert (DevCouncil corpus)",
+      "pinned_version": "0.10.8",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "codebase-memory-mcp",
+      "dimension_id": "impact_affected_test_recall",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "codebase-memory-mcp",
+      "dimension_id": "index_build_incremental_time",
+      "status": "verified",
+      "summary": "9.357 s cold, 5.726 s unchanged refresh, 8.894 s 1-file edit on DevCouncil (standalone CLI, --persistence false; min of 3)",
+      "pinned_version": "0.10.8",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "codebase-memory-mcp",
+      "dimension_id": "query_latency",
+      "status": "verified",
+      "summary": "3,937.6-3,948.5 ms search, 3,931.4-3,937.7 ms callers on DevCouncil (standalone CLI process startup; persistent MCP unmeasured)",
+      "pinned_version": "0.10.8",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "codebase-memory-mcp",
+      "dimension_id": "store_size",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "codebase-memory-mcp",
+      "dimension_id": "mcp_tool_coverage",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "codebase-memory-mcp",
+      "dimension_id": "install_footprint",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "graphify",
+      "dimension_id": "languages_covered",
+      "status": "verified",
+      "summary": "Rust, Go, TypeScript, Python, and Swift benchmarked across 4 repositories (AST-only, --no-cluster)",
+      "pinned_version": "0.9.59",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "graphify",
+      "dimension_id": "symbol_reference_accuracy",
+      "status": "verified",
+      "summary": "15/15 exact definitions, 3/5 caller pairs, 3/3 edit visibility, clean after revert (DevCouncil corpus)",
+      "pinned_version": "0.9.59",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "graphify",
+      "dimension_id": "impact_affected_test_recall",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "graphify",
+      "dimension_id": "index_build_incremental_time",
+      "status": "verified",
+      "summary": "14.989 s cold, 5.080 s unchanged refresh, 4.883 s 1-file edit on DevCouncil (AST-only, --no-cluster; min of 3)",
+      "pinned_version": "0.9.59",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "graphify",
+      "dimension_id": "query_latency",
+      "status": "verified",
+      "summary": "557.0-571.7 ms search, 254.8-267.2 ms callers on DevCouncil (standalone CLI median of 5)",
+      "pinned_version": "0.9.59",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "graphify",
+      "dimension_id": "store_size",
+      "status": "verified",
+      "summary": "49 MiB on DevCouncil (18-167 MiB across 4 repos; smallest in v0.2.2 set)",
+      "pinned_version": "0.9.59",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "graphify",
+      "dimension_id": "mcp_tool_coverage",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "graphify",
+      "dimension_id": "install_footprint",
+      "status": "verified",
+      "summary": "Python package (venv); 3,417 MiB cold peak RSS on DevCouncil (1,100-3,417 MiB across 4 repos; 1,458 MiB on scholarlm)",
+      "pinned_version": "0.9.59",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "gitnexus",
+      "dimension_id": "languages_covered",
+      "status": "verified",
+      "summary": "Rust, Go, TypeScript, Python, and Swift benchmarked across 4 repositories",
+      "pinned_version": "1.6.9",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "gitnexus",
+      "dimension_id": "symbol_reference_accuracy",
+      "status": "verified",
+      "summary": "15/15 exact definitions, 3/5 caller pairs, 3/3 edit visibility, stale after revert (DevCouncil corpus)",
+      "pinned_version": "1.6.9",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "gitnexus",
+      "dimension_id": "impact_affected_test_recall",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "gitnexus",
+      "dimension_id": "index_build_incremental_time",
+      "status": "verified",
+      "summary": "33.689 s cold, 0.699 s unchanged refresh, 31.841 s 1-file edit on DevCouncil (full analyze path; min of 3)",
+      "pinned_version": "1.6.9",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "gitnexus",
+      "dimension_id": "query_latency",
+      "status": "verified",
+      "summary": "791.5-808.0 ms search, 796.7-800.1 ms callers on DevCouncil (standalone CLI median of 5)",
+      "pinned_version": "1.6.9",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "gitnexus",
+      "dimension_id": "store_size",
+      "status": "verified",
+      "summary": "470 MiB on DevCouncil (254-743 MiB across 4 repos)",
+      "pinned_version": "1.6.9",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "gitnexus",
+      "dimension_id": "mcp_tool_coverage",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "gitnexus",
+      "dimension_id": "install_footprint",
+      "status": "verified",
+      "summary": "Homebrew CLI binary; 3,355 MiB cold peak RSS on DevCouncil (2,931-4,814 MiB across 4 repos)",
+      "pinned_version": "1.6.9",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "gortex",
+      "dimension_id": "languages_covered",
+      "status": "verified",
+      "summary": "Rust, Go, TypeScript, Python, and Swift benchmarked across 4 repositories",
+      "pinned_version": "0.64.3",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "gortex",
+      "dimension_id": "symbol_reference_accuracy",
+      "status": "verified",
+      "summary": "15/15 exact definitions, 4/5 default caller pairs (5/5 with name-only), 3/3 edit visibility; revert staleness unmeasured",
+      "pinned_version": "0.64.3",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "gortex",
+      "dimension_id": "impact_affected_test_recall",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "gortex",
+      "dimension_id": "index_build_incremental_time",
+      "status": "verified",
+      "summary": "16.51 s query-ready, 36.88 s enrichment complete on DevCouncil (resident daemon log gates, n=1; refresh/edit not CLI-comparable)",
+      "pinned_version": "0.64.3",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "gortex",
+      "dimension_id": "query_latency",
+      "status": "verified",
+      "summary": "91.6-103.5 ms search, 75.3-92.7 ms callers on DevCouncil (client-to-daemon median of 5)",
+      "pinned_version": "0.64.3",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "gortex",
+      "dimension_id": "store_size",
+      "status": "verified",
+      "summary": "398 MiB on DevCouncil (188-2,334 MiB across 4 repos)",
+      "pinned_version": "0.64.3",
+      "verified_date": "2026-09-14",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "gortex",
+      "dimension_id": "mcp_tool_coverage",
+      "status": "unverified"
+    },
+    {
+      "tool_id": "gortex",
+      "dimension_id": "install_footprint",
+      "status": "unverified"
     }
   ]
 }

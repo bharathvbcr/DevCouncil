@@ -652,3 +652,129 @@ func TestRunRangeDegradesCleanBinaryShAndPthAndPassesCleanPng(t *testing.T) {
 			pngRes.Status, pngRes.Passed, pngRes.Degraded, pngRes.Gaps)
 	}
 }
+
+func checkStatusMap(t *testing.T, checks []CheckStatus) map[string]CheckStatus {
+	t.Helper()
+	out := make(map[string]CheckStatus, len(checks))
+	for i, c := range checks {
+		if i > 0 && checks[i-1].Name > c.Name {
+			t.Fatalf("Checks not sorted by name: %+v", checks)
+		}
+		if _, dup := out[c.Name]; dup {
+			t.Fatalf("duplicate check name %q in %+v", c.Name, checks)
+		}
+		out[c.Name] = c
+	}
+	return out
+}
+
+func TestRunRangeChecksStatusList(t *testing.T) {
+	base := strings.Repeat("a", 40)
+	head := strings.Repeat("b", 40)
+
+	t.Run("clean_pass_with_unmeasured_coverage_and_no_binaries", func(t *testing.T) {
+		res := RunRange(context.Background(), RangeInput{
+			GateMode: "enforce",
+			BaseSHA:  base,
+			HeadSHA:  head,
+			State: RangeState{
+				Changed: []string{"app.go"},
+				Diff:    "diff --git a/app.go b/app.go\n+func A() int { return 1 }\n",
+			},
+			Rigor: fakeDCVerify(t, cleanDCVerifyJSON),
+		})
+		byName := checkStatusMap(t, res.Checks)
+		want := map[string]string{
+			"assert_free_test":   CheckStatusPassed,
+			"binary_secret_scan": CheckStatusNotApplicable,
+			"devmap_cone":        CheckStatusNotApplicable,
+			"diff_coverage":      CheckStatusNotRun,
+			"secret_scan":        CheckStatusPassed,
+			"stub_detection":     CheckStatusPassed,
+		}
+		for name, wantStatus := range want {
+			got, ok := byName[name]
+			if !ok {
+				t.Fatalf("missing check %q in %+v", name, res.Checks)
+			}
+			if got.Status != wantStatus {
+				t.Errorf("check %q status = %q (reason=%q), want %q", name, got.Status, got.Reason, wantStatus)
+			}
+		}
+		if byName["diff_coverage"].Reason == "" {
+			t.Errorf("expected fixed-vocabulary reason for unmeasured diff_coverage, got %+v", byName["diff_coverage"])
+		}
+	})
+
+	t.Run("stub_ast_not_applicable_and_binary_secret_scan_passed", func(t *testing.T) {
+		noASTReply := `{"ok":true,"schema_version":2,"files":1,"in_scope":["logo.png"],"orphans":[],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":["logo.png"],"stub_ast_parsed_files":0,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"binary_scan_degraded":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]}}`
+		res := RunRange(context.Background(), RangeInput{
+			GateMode: "enforce",
+			BaseSHA:  base,
+			HeadSHA:  head,
+			State: RangeState{
+				Changed:     []string{"logo.png"},
+				BinaryPaths: []string{"logo.png"},
+				Diff:        "diff --git a/logo.png b/logo.png\nBinary files /dev/null and b/logo.png differ\n",
+			},
+			Rigor: fakeDCVerify(t, noASTReply),
+		})
+		if !res.StubASTNotApplicable {
+			t.Fatalf("expected StubASTNotApplicable=true")
+		}
+		byName := checkStatusMap(t, res.Checks)
+		if got := byName["assert_free_test"]; got.Status != CheckStatusNotApplicable || got.Reason != "stub_ast_not_applicable" {
+			t.Fatalf("assert_free_test = %+v, want not_applicable/stub_ast_not_applicable", got)
+		}
+		if got := byName["binary_secret_scan"]; got.Status != CheckStatusPassed {
+			t.Fatalf("binary_secret_scan = %+v, want passed", got)
+		}
+	})
+
+	t.Run("missing_dcverify_reports_rigor_checks_not_run", func(t *testing.T) {
+		res := RunRange(context.Background(), RangeInput{
+			GateMode: "enforce",
+			BaseSHA:  base,
+			HeadSHA:  head,
+			State: RangeState{
+				Changed: []string{"app.go"},
+				Diff:    "diff --git a/app.go b/app.go\n+func A() int { return 1 }\n",
+			},
+			Rigor: nil,
+		})
+		byName := checkStatusMap(t, res.Checks)
+		for _, name := range []string{"secret_scan", "stub_detection", "assert_free_test", "diff_coverage"} {
+			got, ok := byName[name]
+			if !ok {
+				t.Fatalf("missing check %q in %+v", name, res.Checks)
+			}
+			if got.Status != CheckStatusNotRun || got.Reason != RangeErrDCVerifyMissing {
+				t.Errorf("check %q = %+v, want not_run/%s", name, got, RangeErrDCVerifyMissing)
+			}
+		}
+	})
+
+	t.Run("failed_secret_and_devmap_cone_incomplete", func(t *testing.T) {
+		secretReply := `{"ok":true,"schema_version":2,"files":1,"in_scope":["app.go"],"orphans":[],"untouched_planned":[],"findings":[{"gate":"secret_scan","severity":"blocking","strength":"derived","path":"app.go","line":2,"evidence":"token = [REDACTED]","message":"credential detected"}],"coverage_unmeasured":["app.go"],"coverage_gaps":[],"coverage_skipped_by_type":[],"stub_ast_parsed_files":1,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"binary_scan_degraded":[],"substance":{"added_lines":2,"substantive_lines":2,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"app.go","added_lines":2,"substantive_lines":2}]}}`
+		res := RunRange(context.Background(), RangeInput{
+			GateMode: "enforce",
+			BaseSHA:  base,
+			HeadSHA:  head,
+			State: RangeState{
+				Changed: []string{"app.go"},
+				Diff:    "diff --git a/app.go b/app.go\n+const k = \"secret\"\n",
+			},
+			Rigor: fakeDCVerify(t, secretReply),
+			DevMapCone: &DevMapConeEvidence{
+				WalkIncomplete: true,
+			},
+		})
+		byName := checkStatusMap(t, res.Checks)
+		if got := byName["secret_scan"]; got.Status != CheckStatusFailed || got.Reason != "security_risk" {
+			t.Fatalf("secret_scan = %+v, want failed/security_risk", got)
+		}
+		if got := byName["devmap_cone"]; got.Status != CheckStatusNotRun || got.Reason != DegradedDevMapConeIncomplete {
+			t.Fatalf("devmap_cone = %+v, want not_run/%s", got, DegradedDevMapConeIncomplete)
+		}
+	})
+}
