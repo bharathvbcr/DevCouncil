@@ -194,7 +194,7 @@ pub fn derive_generation_architecture(
     generation_id: u32,
     extractions: &[Extraction],
     resolution: &ResolutionResult,
-    analysis: &AnalysisSummary,
+    _analysis: &AnalysisSummary,
 ) -> StoredArchitecture {
     // Map file_path -> (subsystem_id, symbol_count, is_entry_point)
     let mut sub_files: BTreeMap<String, Vec<&Extraction>> = BTreeMap::new();
@@ -205,20 +205,48 @@ pub fn derive_generation_architecture(
         sub_files.entry(sub_id).or_default().push(ext);
     }
 
-    // Best community cohesion per subsystem from analysis.communities (without
-    // relying on analysis_json at query time).
-    let mut sub_cohesion: BTreeMap<String, (f32, usize)> = BTreeMap::new();
-    for comm in &analysis.communities {
-        let mut counts: BTreeMap<String, usize> = BTreeMap::new();
-        for member in &comm.members {
-            let sub_id = subsystem_id_for_path(member);
-            *counts.entry(sub_id).or_default() += 1;
+    // Single pass over resolved architectural edges (Imports, Calls,
+    // Implements, Extends, WiredTo — excluding References and containment noise)
+    // to compute both cross-subsystem edges and direct per-subsystem cohesion
+    // (internal / total resolved edges touching each subsystem).
+    let mut edge_counts: BTreeMap<(String, String), (u32, BTreeSet<String>)> = BTreeMap::new();
+    let mut internal_edges: BTreeMap<String, u32> = BTreeMap::new();
+    let mut total_edges: BTreeMap<String, u32> = BTreeMap::new();
+    for edge in &resolution.edges {
+        if !devmap_analyze::is_architectural_edge_kind(edge.edge_kind) {
+            continue;
         }
-        for (sub_id, member_count) in counts {
-            let entry = sub_cohesion.entry(sub_id).or_insert((0.0, 0));
-            if member_count > entry.1 {
-                *entry = (comm.cohesion_score, member_count);
+        let Some(src_sub) = file_to_subsystem.get(&edge.source_file) else {
+            continue;
+        };
+        let dst_sub_owned;
+        let dst_sub = if let Some(sub) = file_to_subsystem.get(&edge.target_file) {
+            sub.as_str()
+        } else if let Some(go_sub) = normalize_go_package_subsystem(&edge.target_file) {
+            if sub_files.contains_key(&go_sub) {
+                dst_sub_owned = go_sub;
+                dst_sub_owned.as_str()
+            } else {
+                continue;
             }
+        } else {
+            continue;
+        };
+        if src_sub.as_str() == dst_sub {
+            *internal_edges.entry(src_sub.clone()).or_default() += 1;
+            *total_edges.entry(src_sub.clone()).or_default() += 1;
+            continue;
+        }
+        *total_edges.entry(src_sub.clone()).or_default() += 1;
+        *total_edges.entry(dst_sub.to_string()).or_default() += 1;
+        let entry = edge_counts
+            .entry((src_sub.clone(), dst_sub.to_string()))
+            .or_insert_with(|| (0, BTreeSet::new()));
+        entry.0 = entry.0.saturating_add(1);
+        if entry.1.len() < MAX_SAMPLE_SUBSYSTEM_EDGES {
+            entry
+                .1
+                .insert(format!("{} -> {}", edge.source_file, edge.target_file));
         }
     }
 
@@ -244,10 +272,13 @@ pub fn derive_generation_architecture(
             .map(|e| e.symbols.len() as u32)
             .fold(0u32, u32::saturating_add);
         let file_count = exts.len() as u32;
-        let cohesion_score = sub_cohesion
-            .get(sub_id)
-            .map(|(score, _)| *score)
-            .unwrap_or(0.0);
+        let internal = internal_edges.get(sub_id).copied().unwrap_or(0);
+        let total = total_edges.get(sub_id).copied().unwrap_or(0);
+        let cohesion_score = if total == 0 {
+            0.0
+        } else {
+            internal as f32 / total as f32
+        };
         let summary =
             build_subsystem_summary(sub_id, layer_name, file_count, symbol_count, &entry_points);
 
@@ -298,43 +329,6 @@ pub fn derive_generation_architecture(
             .cmp(&b.rank)
             .then_with(|| a.layer_name.cmp(&b.layer_name))
     });
-
-    // Cross-subsystem edges from resolved architectural edges (Imports, Calls,
-    // Implements, Extends, WiredTo — excluding References and containment noise).
-    let mut edge_counts: BTreeMap<(String, String), (u32, BTreeSet<String>)> = BTreeMap::new();
-    for edge in &resolution.edges {
-        if !devmap_analyze::is_architectural_edge_kind(edge.edge_kind) {
-            continue;
-        }
-        let Some(src_sub) = file_to_subsystem.get(&edge.source_file) else {
-            continue;
-        };
-        let dst_sub_owned;
-        let dst_sub = if let Some(sub) = file_to_subsystem.get(&edge.target_file) {
-            sub.as_str()
-        } else if let Some(go_sub) = normalize_go_package_subsystem(&edge.target_file) {
-            if sub_files.contains_key(&go_sub) {
-                dst_sub_owned = go_sub;
-                dst_sub_owned.as_str()
-            } else {
-                continue;
-            }
-        } else {
-            continue;
-        };
-        if src_sub.as_str() == dst_sub {
-            continue;
-        }
-        let entry = edge_counts
-            .entry((src_sub.clone(), dst_sub.to_string()))
-            .or_insert_with(|| (0, BTreeSet::new()));
-        entry.0 = entry.0.saturating_add(1);
-        if entry.1.len() < MAX_SAMPLE_SUBSYSTEM_EDGES {
-            entry
-                .1
-                .insert(format!("{} -> {}", edge.source_file, edge.target_file));
-        }
-    }
 
     let edges: Vec<StoredSubsystemEdge> = edge_counts
         .into_iter()
@@ -917,5 +911,184 @@ mod tests {
                 .any(|e| e.target_subsystem == "external/missing"),
             "unindexed external package:* target must not appear in subsystem edges"
         );
+    }
+
+    #[test]
+    fn derive_generation_architecture_computes_direct_per_subsystem_cohesion() {
+        use devmap_extract::model::{Confidence, EdgeKind};
+        use devmap_resolve::model::ResolvedEdge;
+
+        let extractions = vec![
+            extract_file("pkg/alpha/a.ts", "export function a() {}\n"),
+            extract_file("pkg/alpha/b.ts", "export function b() {}\n"),
+            extract_file("pkg/beta/c.ts", "export function c() {}\n"),
+            extract_file("pkg/beta/d.ts", "export function d() {}\n"),
+            extract_file("pkg/gamma/e.ts", "export function e() {}\n"),
+        ];
+
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&extractions);
+        let mut resolution = resolver.resolve_all(&extractions).expect("resolve");
+        resolution.edges = vec![
+            // alpha has 1 internal edge and 1 outbound edge -> 1 / 2 = 0.5
+            ResolvedEdge {
+                source_symbol: "pkg/alpha/a.ts::a".to_string(),
+                source_file: "pkg/alpha/a.ts".to_string(),
+                target_symbol: "pkg/alpha/b.ts::b".to_string(),
+                target_file: "pkg/alpha/b.ts".to_string(),
+                edge_kind: EdgeKind::Calls,
+                confidence: Confidence(0.95),
+                resolution: None,
+                details: None,
+                evidence: None,
+                access_mode: None,
+            },
+            ResolvedEdge {
+                source_symbol: "pkg/alpha/a.ts::a".to_string(),
+                source_file: "pkg/alpha/a.ts".to_string(),
+                target_symbol: "pkg/beta/c.ts::c".to_string(),
+                target_file: "pkg/beta/c.ts".to_string(),
+                edge_kind: EdgeKind::Calls,
+                confidence: Confidence(0.95),
+                resolution: None,
+                details: None,
+                evidence: None,
+                access_mode: None,
+            },
+            // beta has 2 internal edges + 1 inbound edge from alpha -> 2 / 3
+            ResolvedEdge {
+                source_symbol: "pkg/beta/c.ts::c".to_string(),
+                source_file: "pkg/beta/c.ts".to_string(),
+                target_symbol: "pkg/beta/d.ts::d".to_string(),
+                target_file: "pkg/beta/d.ts".to_string(),
+                edge_kind: EdgeKind::Calls,
+                confidence: Confidence(0.95),
+                resolution: None,
+                details: None,
+                evidence: None,
+                access_mode: None,
+            },
+            ResolvedEdge {
+                source_symbol: "pkg/beta/d.ts::d".to_string(),
+                source_file: "pkg/beta/d.ts".to_string(),
+                target_symbol: "pkg/beta/c.ts::c".to_string(),
+                target_file: "pkg/beta/c.ts".to_string(),
+                edge_kind: EdgeKind::Imports,
+                confidence: Confidence(0.95),
+                resolution: None,
+                details: None,
+                evidence: None,
+                access_mode: None,
+            },
+            // References noise must not affect cohesion
+            ResolvedEdge {
+                source_symbol: "pkg/gamma/e.ts::e".to_string(),
+                source_file: "pkg/gamma/e.ts".to_string(),
+                target_symbol: "pkg/gamma/e.ts::e".to_string(),
+                target_file: "pkg/gamma/e.ts".to_string(),
+                edge_kind: EdgeKind::References,
+                confidence: Confidence(0.95),
+                resolution: None,
+                details: None,
+                evidence: None,
+                access_mode: None,
+            },
+        ];
+
+        let analysis = analyze(&extractions, &resolution);
+        let arch = super::derive_generation_architecture(1, &extractions, &resolution, &analysis);
+
+        let score = |id: &str| {
+            arch.subsystems
+                .iter()
+                .find(|s| s.subsystem_id == id)
+                .unwrap()
+                .cohesion_score
+        };
+        assert!((score("pkg/alpha") - 0.5).abs() < 1e-5);
+        assert!((score("pkg/beta") - (2.0 / 3.0)).abs() < 1e-5);
+        assert!((score("pkg/gamma") - 0.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn delta_insert_file_architecture_uses_subsystem_scoped_layers_and_go_package_edges() {
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-delta-arch-scoped-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let delta = DeltaStore::open(dir.join("delta.sqlite")).expect("open delta");
+        // 1. Insert `src/main.ts` first (alone it would infer `core`).
+        let main_ext = extract_file("src/main.ts", "export const boot = 1;\n");
+        delta
+            .upsert_extracted_file("src/main.ts", "h1", &main_ext, &[], 1000)
+            .expect("upsert main.ts");
+
+        // 2. Insert `src/App.svelte` into the same subsystem `src` — both files
+        //    must now reflect subsystem-scoped layer `ui`.
+        let app_ext = extract_file("src/App.svelte", "<script>export let x = 1;</script>\n");
+        delta
+            .upsert_extracted_file("src/App.svelte", "h2", &app_ext, &[], 1001)
+            .expect("upsert App.svelte");
+
+        // 3. Insert a Go file with a synthetic `package:*` import and a `References` edge.
+        let go_ext = extract_file(
+            "backend/go_orchestrator/devcouncil/main.go",
+            "package devcouncil\nfunc Run() {}\n",
+        );
+        let go_edges = vec![
+            DeltaEdgeRecord {
+                path: "backend/go_orchestrator/devcouncil/main.go".to_string(),
+                source_symbol: "backend/go_orchestrator/devcouncil/main.go".to_string(),
+                target_symbol: "package:backend/go_orchestrator/policy/policy".to_string(),
+                edge_kind: "Imports".to_string(),
+                confidence: 95,
+            },
+            DeltaEdgeRecord {
+                path: "backend/go_orchestrator/devcouncil/main.go".to_string(),
+                source_symbol: "backend/go_orchestrator/devcouncil/main.go::Run".to_string(),
+                target_symbol: "backend/go_orchestrator/policy/eval.go::Eval".to_string(),
+                edge_kind: "References".to_string(),
+                confidence: 90,
+            },
+        ];
+        delta
+            .upsert_extracted_file(
+                "backend/go_orchestrator/devcouncil/main.go",
+                "h3",
+                &go_ext,
+                &go_edges,
+                1002,
+            )
+            .expect("upsert go file");
+
+        let overrides = delta.load_architecture_overrides().expect("load overrides");
+        for file in overrides
+            .file_subsystems
+            .iter()
+            .filter(|f| f.subsystem_id == "src")
+        {
+            assert_eq!(
+                file.layer_name, "ui",
+                "subsystem `src` should use subsystem-scoped `ui` layer for {}",
+                file.path
+            );
+        }
+        assert_eq!(overrides.subsystem_edges.len(), 1);
+        assert_eq!(
+            overrides.subsystem_edges[0].source_subsystem,
+            "backend/go_orchestrator/devcouncil"
+        );
+        assert_eq!(
+            overrides.subsystem_edges[0].target_subsystem,
+            "backend/go_orchestrator/policy"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

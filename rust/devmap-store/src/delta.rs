@@ -1318,7 +1318,27 @@ fn insert_file_architecture(
     edges: &[DeltaEdgeRecord],
 ) -> Result<()> {
     let subsystem_id = crate::architecture::subsystem_id_for_path(rel_path);
-    let (layer_name, _) = crate::architecture::infer_layer(&subsystem_id, &[rel_path]);
+    // Infer the layer across all known delta files in this subsystem rather
+    // than inspecting `rel_path` in isolation.
+    let mut sibling_paths: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT path FROM delta_file_subsystems
+              WHERE subsystem_id = ?1 AND path != ?2
+              ORDER BY path",
+        )?;
+        let rows = stmt.query_map(params![subsystem_id, rel_path], |row| {
+            row.get::<_, String>(0)
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        out
+    };
+    sibling_paths.push(rel_path.to_string());
+    sibling_paths.sort();
+    let path_refs: Vec<&str> = sibling_paths.iter().map(String::as_str).collect();
+    let (layer_name, _) = crate::architecture::infer_layer(&subsystem_id, &path_refs);
     let is_entry_point = crate::architecture::is_entry_point_extraction(extraction);
     conn.execute(
         "INSERT OR REPLACE INTO delta_file_subsystems
@@ -1332,29 +1352,61 @@ fn insert_file_architecture(
             extraction.symbols.len() as i64,
         ],
     )?;
+    if sibling_paths.len() > 1 {
+        conn.execute(
+            "UPDATE delta_file_subsystems SET layer_name = ?1 WHERE subsystem_id = ?2",
+            params![layer_name, subsystem_id],
+        )?;
+    }
     let mut seen_sub_edges = std::collections::BTreeSet::new();
     for edge in edges {
-        if edge.edge_kind == "Imports" {
-            let target_file =
-                crate::architecture::resolve_relative_import_path(rel_path, &edge.target_symbol);
-            if let Some(target_file) = target_file {
-                let target_subsystem = crate::architecture::subsystem_id_for_path(&target_file);
-                if target_subsystem != subsystem_id
-                    && seen_sub_edges.insert((target_subsystem.clone(), target_file.clone()))
+        let resolved_target: Option<(String, String)> = match edge.edge_kind.as_str() {
+            "Imports" => {
+                if let Some(target_file) =
+                    crate::architecture::resolve_relative_import_path(rel_path, &edge.target_symbol)
                 {
-                    conn.execute(
-                        "INSERT INTO delta_subsystem_edges
-                                (path, source_subsystem, target_subsystem, source_file, target_file)
-                             VALUES (?1, ?2, ?3, ?4, ?5)",
-                        params![
-                            rel_path,
-                            subsystem_id,
-                            target_subsystem,
-                            rel_path,
-                            target_file,
-                        ],
-                    )?;
+                    let target_subsystem = crate::architecture::subsystem_id_for_path(&target_file);
+                    Some((target_subsystem, target_file))
+                } else {
+                    crate::architecture::normalize_go_package_subsystem(&edge.target_symbol)
+                        .map(|target_subsystem| (target_subsystem, edge.target_symbol.clone()))
                 }
+            }
+            "Calls" | "Implements" | "Extends" | "WiredTo" => {
+                if let Some(target_subsystem) =
+                    crate::architecture::normalize_go_package_subsystem(&edge.target_symbol)
+                {
+                    Some((target_subsystem, edge.target_symbol.clone()))
+                } else if let Some((file_part, _)) = edge.target_symbol.split_once("::") {
+                    if file_part.contains('/') || file_part.contains('.') {
+                        let target_subsystem =
+                            crate::architecture::subsystem_id_for_path(file_part);
+                        Some((target_subsystem, file_part.to_string()))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some((target_subsystem, target_file)) = resolved_target {
+            if target_subsystem != subsystem_id
+                && seen_sub_edges.insert((target_subsystem.clone(), target_file.clone()))
+            {
+                conn.execute(
+                    "INSERT INTO delta_subsystem_edges
+                            (path, source_subsystem, target_subsystem, source_file, target_file)
+                         VALUES (?1, ?2, ?3, ?4, ?5)",
+                    params![
+                        rel_path,
+                        subsystem_id,
+                        target_subsystem,
+                        rel_path,
+                        target_file,
+                    ],
+                )?;
             }
         }
     }

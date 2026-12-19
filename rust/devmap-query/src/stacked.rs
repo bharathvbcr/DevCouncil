@@ -6023,7 +6023,33 @@ fn resolve_delta_stored_edges_with_affected(
             });
             continue;
         }
-        if matches!(ext.language.as_str(), "rust" | "go")
+        if ext.language == "go" {
+            let mut matched_dirs: BTreeSet<&str> = BTreeSet::new();
+            for &live_path in live_files {
+                if live_path != rel_path && go_specifier_matches_file(spec, live_path) {
+                    let dir = parent_dir_str(live_path);
+                    if !dir.is_empty() && dir != "." {
+                        matched_dirs.insert(dir);
+                    }
+                }
+            }
+            if matched_dirs.len() == 1 {
+                let dir = matched_dirs.into_iter().next().unwrap();
+                let pkg = dir.rsplit('/').next().unwrap_or(dir);
+                let pkg_target = format!("package:{dir}/{pkg}");
+                out.push(StoredEdge {
+                    source_file: rel_path.to_string(),
+                    target_file: pkg_target.clone(),
+                    source_symbol: rel_path.to_string(),
+                    target_symbol: pkg_target,
+                    edge_kind: "Imports".to_string(),
+                    confidence: 1.0,
+                    resolution: Some("ImportScoped".to_string()),
+                });
+            }
+            continue;
+        }
+        if ext.language == "rust"
             || (LangFamily::from_lang(&ext.language) == LangFamily::JsTs
                 && (spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('@')))
         {
