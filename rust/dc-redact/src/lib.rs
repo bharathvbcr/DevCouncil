@@ -119,69 +119,95 @@ impl SecretPattern {
         &'a self,
         content: &'a str,
         boundary: &'a dyn Fn(usize) -> bool,
+        options: ScanOptions,
     ) -> impl Iterator<Item = std::ops::Range<usize>> + 'a {
         let pem_begin = self.prefix == "-----BEGIN";
         let pem_end = self.prefix == "-----END";
         let pem = pem_begin || pem_end;
+        let case_insensitive = pem && options.is_strict();
         let bytes = content.as_bytes();
         let mut quote_pos = 0;
         let mut quote_state: Option<u8> = None;
         let mut token_end = 0;
         let mut consumed = 0;
-        content
-            .match_indices(self.prefix)
-            .filter_map(move |(start, _)| {
-                // A PEM header or footer opens with its own dashes, which are the
-                // boundary; one glued to the word before it is still a header.
-                if start < consumed || !(pem || starts_a_token(content, start) || boundary(start)) {
+        prefix_match_starts(content, self.prefix, case_insensitive).filter_map(move |start| {
+            // A PEM header or footer opens with its own dashes, which are the
+            // boundary; one glued to the word before it is still a header.
+            if start < consumed || !(pem || starts_a_token(content, start) || boundary(start)) {
+                return None;
+            }
+            let end = if pem_begin {
+                let (header_end, header_label) =
+                    pem_private_header(content, start + self.prefix.len())?;
+                quote_state = advance_quote_state(bytes, quote_pos, start, quote_state);
+                quote_pos = start;
+                let limit = match quote_state {
+                    Some(q) => find_unescaped_quote(bytes, header_end, q).unwrap_or(content.len()),
+                    None => content.len(),
+                };
+                let end = first_pem_private_footer_end_matching(
+                    &content[..limit],
+                    header_end,
+                    header_label,
+                    case_insensitive,
+                )
+                .unwrap_or(limit);
+                quote_pos = end;
+                end
+            } else if pem_end {
+                pem_private_footer_end(content, start + self.prefix.len())?
+            } else {
+                // Reuse the token boundary when rejected prefixes occur in
+                // one long token, avoiding repeated scans of the same suffix.
+                // The run is measured after the prefix: the webhook's
+                // prefix carries `:`, which no key's body does.
+                let body = start + self.prefix.len();
+                if body >= token_end {
+                    token_end = body
+                        + content[body..]
+                            .find(|c: char| !self.body.continues(c))
+                            .unwrap_or(content.len() - body);
+                }
+                // A period closing a sentence is not part of the key.
+                let end = start + content[start..token_end].trim_end_matches('.').len();
+                let token = &content[start..end];
+                if token.len() < self.min_len || !self.body.admits(&token[self.prefix.len()..]) {
                     return None;
                 }
-                let end = if pem_begin {
-                    let (header_end, header_label) =
-                        pem_private_header(content, start + self.prefix.len())?;
-                    quote_state = advance_quote_state(bytes, quote_pos, start, quote_state);
-                    quote_pos = start;
-                    let limit = match quote_state {
-                        Some(q) => {
-                            find_unescaped_quote(bytes, header_end, q).unwrap_or(content.len())
-                        }
-                        None => content.len(),
-                    };
-                    let end = first_pem_private_footer_end_matching(
-                        &content[..limit],
-                        header_end,
-                        header_label,
-                    )
-                    .unwrap_or(limit);
-                    quote_pos = end;
-                    end
-                } else if pem_end {
-                    pem_private_footer_end(content, start + self.prefix.len())?
-                } else {
-                    // Reuse the token boundary when rejected prefixes occur in
-                    // one long token, avoiding repeated scans of the same suffix.
-                    // The run is measured after the prefix: the webhook's
-                    // prefix carries `:`, which no key's body does.
-                    let body = start + self.prefix.len();
-                    if body >= token_end {
-                        token_end = body
-                            + content[body..]
-                                .find(|c: char| !self.body.continues(c))
-                                .unwrap_or(content.len() - body);
-                    }
-                    // A period closing a sentence is not part of the key.
-                    let end = start + content[start..token_end].trim_end_matches('.').len();
-                    let token = &content[start..end];
-                    if token.len() < self.min_len || !self.body.admits(&token[self.prefix.len()..])
-                    {
-                        return None;
-                    }
-                    end
-                };
-                consumed = end;
-                Some(start..end)
-            })
+                end
+            };
+            consumed = end;
+            Some(start..end)
+        })
     }
+}
+
+/// Yields starting byte offsets of `prefix` in `content`, matching either
+/// exact bytes or ASCII case-insensitively.
+fn prefix_match_starts<'a>(
+    content: &'a str,
+    prefix: &'a str,
+    case_insensitive: bool,
+) -> impl Iterator<Item = usize> + 'a {
+    let mut cursor = 0usize;
+    let step = prefix.len().max(1);
+    std::iter::from_fn(move || {
+        if cursor >= content.len() {
+            return None;
+        }
+        let found = if case_insensitive {
+            contextual::find_ignore_ascii_case(content, cursor, prefix)
+        } else {
+            content[cursor..].find(prefix).map(|rel| cursor + rel)
+        };
+        if let Some(pos) = found {
+            cursor = pos + step;
+            Some(pos)
+        } else {
+            cursor = content.len();
+            None
+        }
+    })
 }
 
 /// Reports whether `at` begins a token rather than landing inside a word.
@@ -246,9 +272,9 @@ fn pem_private_footer_end(content: &str, label_at: usize) -> Option<usize> {
 }
 
 /// The end offset of the first private-key PEM footer on `line` at or after `from`.
-fn first_pem_private_footer_end(line: &str, from: usize) -> Option<usize> {
+fn first_pem_private_footer_end(line: &str, from: usize, case_insensitive: bool) -> Option<usize> {
     let prefix = "-----END";
-    for (rel, _) in line[from..].match_indices(prefix) {
+    for rel in prefix_match_starts(&line[from..], prefix, case_insensitive) {
         let start = from + rel;
         if let Some(end) = pem_private_footer_end(line, start + prefix.len()) {
             return Some(end);
@@ -264,10 +290,11 @@ fn first_pem_private_footer_end_matching(
     line: &str,
     from: usize,
     header_label: &str,
+    case_insensitive: bool,
 ) -> Option<usize> {
     let prefix = "-----END";
     let mut first_any = None;
-    for (rel, _) in line[from..].match_indices(prefix) {
+    for rel in prefix_match_starts(&line[from..], prefix, case_insensitive) {
         let start = from + rel;
         if let Some((end, label)) = pem_private_footer(line, start + prefix.len()) {
             if label.eq_ignore_ascii_case(header_label) {
@@ -330,14 +357,14 @@ fn find_unescaped_quote(bytes: &[u8], from: usize, quote: u8) -> Option<usize> {
 
 /// Whether `line` opens a private-key PEM block that is not closed on the same line
 /// (neither by a same-line footer nor by a closing quote of its enclosing string literal).
-fn opens_unclosed_pem_block(line: &str) -> bool {
+fn opens_unclosed_pem_block(line: &str, case_insensitive: bool) -> bool {
     let prefix = "-----BEGIN";
     let bytes = line.as_bytes();
     let mut quote_pos = 0;
     let mut quote_state: Option<u8> = None;
     let mut consumed = 0;
     let mut opens = false;
-    for (start, _) in line.match_indices(prefix) {
+    for start in prefix_match_starts(line, prefix, case_insensitive) {
         if start < consumed {
             continue;
         }
@@ -348,9 +375,12 @@ fn opens_unclosed_pem_block(line: &str) -> bool {
         quote_state = advance_quote_state(bytes, quote_pos, start, quote_state);
         let closing_quote = quote_state.and_then(|q| find_unescaped_quote(bytes, header_end, q));
         let limit = closing_quote.unwrap_or(line.len());
-        if let Some(footer_end) =
-            first_pem_private_footer_end_matching(&line[..limit], header_end, header_label)
-        {
+        if let Some(footer_end) = first_pem_private_footer_end_matching(
+            &line[..limit],
+            header_end,
+            header_label,
+            case_insensitive,
+        ) {
             consumed = footer_end;
             quote_pos = footer_end;
             opens = false;
@@ -371,10 +401,21 @@ fn opens_unclosed_pem_block(line: &str) -> bool {
 fn pem_partial_block_spans(
     line: &str,
     _boundary: &dyn Fn(usize) -> bool,
-    _options: ScanOptions,
+    options: ScanOptions,
 ) -> Vec<std::ops::Range<usize>> {
     let prefix = "-----BEGIN";
-    if !line.contains("-----END") || !line.contains(prefix) {
+    let case_insensitive = options.is_strict();
+    let has_end = if case_insensitive {
+        contextual::find_ignore_ascii_case(line, 0, "-----END").is_some()
+    } else {
+        line.contains("-----END")
+    };
+    let has_begin = if case_insensitive {
+        contextual::find_ignore_ascii_case(line, 0, prefix).is_some()
+    } else {
+        line.contains(prefix)
+    };
+    if !has_end || !has_begin {
         return Vec::new();
     }
     let bytes = line.as_bytes();
@@ -382,7 +423,7 @@ fn pem_partial_block_spans(
     let mut quote_state: Option<u8> = None;
     let mut consumed = 0;
     let mut spans = Vec::new();
-    for (start, _) in line.match_indices(prefix) {
+    for start in prefix_match_starts(line, prefix, case_insensitive) {
         if start < consumed {
             continue;
         }
@@ -406,11 +447,13 @@ fn pem_partial_block_spans(
             Some(q) => find_unescaped_quote(bytes, marker_end, q).unwrap_or(line.len()),
             None => line.len(),
         };
-        if let Some(footer_end) = first_pem_private_footer_end(&line[..limit], marker_end) {
+        if let Some(footer_end) =
+            first_pem_private_footer_end(&line[..limit], marker_end, case_insensitive)
+        {
             spans.push(start..footer_end);
             consumed = footer_end;
             quote_pos = footer_end;
-        } else if first_pem_private_footer_end(line, marker_end).is_none() {
+        } else if first_pem_private_footer_end(line, marker_end, case_insensitive).is_none() {
             break;
         }
     }
@@ -418,9 +461,16 @@ fn pem_partial_block_spans(
 }
 
 /// Whether `line` starts with a unified diff marker (`+`, `-`, or space) before a PEM header.
-fn is_diff_prefixed_pem_header(line: &str) -> bool {
-    matches!(line.as_bytes().first(), Some(b'+' | b'-' | b' '))
-        && line[1..].trim_start().starts_with("-----BEGIN")
+fn is_diff_prefixed_pem_header(line: &str, case_insensitive: bool) -> bool {
+    if !matches!(line.as_bytes().first(), Some(b'+' | b'-' | b' ')) {
+        return false;
+    }
+    let trimmed = line[1..].trim_start();
+    if case_insensitive {
+        contextual::starts_with_ignore_ascii_case(trimmed, 0, "-----BEGIN")
+    } else {
+        trimmed.starts_with("-----BEGIN")
+    }
 }
 
 /// Redacts a body or footer slice inside a multiline PEM private key block.
@@ -1282,11 +1332,45 @@ const CONTEXT_PATTERNS: &[ContextPattern] = &[
         spans: cli_password_spans,
     },
     ContextPattern {
+        name: "http authorization header",
+        keep: 0,
+        spans: strict_auth_header_spans,
+    },
+    ContextPattern {
+        name: "http cookie header",
+        keep: 0,
+        spans: strict_cookie_header_spans,
+    },
+    ContextPattern {
         name: "credential assigned to a named key",
         keep: 0,
         spans: assignment_spans,
     },
 ];
+
+fn strict_auth_header_spans(
+    line: &str,
+    _boundary: &dyn Fn(usize) -> bool,
+    options: ScanOptions,
+) -> Vec<std::ops::Range<usize>> {
+    if options.is_strict() {
+        contextual::strict_authorization_header_spans(line)
+    } else {
+        Vec::new()
+    }
+}
+
+fn strict_cookie_header_spans(
+    line: &str,
+    _boundary: &dyn Fn(usize) -> bool,
+    options: ScanOptions,
+) -> Vec<std::ops::Range<usize>> {
+    if options.is_strict() {
+        contextual::strict_cookie_header_spans(line)
+    } else {
+        Vec::new()
+    }
+}
 
 /// Shortest literal password or secret the context detectors report. Below it
 /// sit fixtures (`"test"`), flags and enum values.
@@ -1844,7 +1928,7 @@ fn detections_at<'a>(
     options: ScanOptions,
 ) -> impl Iterator<Item = (&'static str, std::ops::Range<usize>, usize)> + 'a {
     let prefixed = SECRET_PATTERNS.iter().flat_map(move |p| {
-        p.spans(line, boundary)
+        p.spans(line, boundary, options)
             .map(move |s| (p.name, s, p.prefix.len()))
     });
     let contextual = CONTEXT_PATTERNS.iter().flat_map(move |p| {
@@ -1878,7 +1962,7 @@ const MAX_JWT_HEADER_DECODE_BUDGET: usize = 64 * 1024;
 fn jwt_spans(
     line: &str,
     boundary: &dyn Fn(usize) -> bool,
-    _options: ScanOptions,
+    options: ScanOptions,
 ) -> Vec<std::ops::Range<usize>> {
     let bytes = line.as_bytes();
     let mut spans = Vec::new();
@@ -1889,7 +1973,7 @@ fn jwt_spans(
             continue;
         }
         let end = jwt_run_end(bytes, at);
-        jwt_in_run(line, at, end, boundary, &mut spans);
+        jwt_in_run(line, at, end, boundary, options, &mut spans);
         at = end;
     }
     spans
@@ -1940,6 +2024,7 @@ fn jwt_in_run(
     start: usize,
     end: usize,
     boundary: &dyn Fn(usize) -> bool,
+    options: ScanOptions,
     spans: &mut Vec<std::ops::Range<usize>>,
 ) {
     let run = &line[start..end];
@@ -1959,9 +2044,12 @@ fn jwt_in_run(
         return;
     }
 
+    let strict = options.is_strict();
+    let min_obj_seg = if strict { 8 } else { 10 };
+
     for i in 0..=segs.len() - 3 {
         let (s0, e0) = segs[i];
-        if e0 - s0 < 10 {
+        if e0 - s0 < min_obj_seg {
             continue;
         }
         let (s1, e1) = segs[i + 1];
@@ -1969,11 +2057,19 @@ fn jwt_in_run(
         let seg1 = &line[s1..e1];
         let seg2 = &line[s2..e2];
 
-        let jwt_tail = seg1.len() >= 10
-            && seg2.len() >= 10
-            && starts_with_json_obj_b64url(seg1)
-            && is_base64url_part(seg2)
-            && is_json_object_b64url(seg1);
+        let jwt_tail = if strict {
+            let sig_ok = seg2.is_empty() || (seg2.len() >= 10 && is_base64url_part(seg2));
+            seg1.len() >= min_obj_seg
+                && sig_ok
+                && starts_with_json_obj_or_ws_b64url(seg1)
+                && is_json_object_b64url(seg1)
+        } else {
+            seg1.len() >= 10
+                && seg2.len() >= 10
+                && starts_with_json_obj_b64url(seg1)
+                && is_base64url_part(seg2)
+                && is_json_object_b64url(seg1)
+        };
 
         let jwe_tail = if i + 4 < segs.len() {
             let (s3, e3) = segs[i + 3];
@@ -1995,7 +2091,8 @@ fn jwt_in_run(
             continue;
         }
 
-        let Some((at, header_has_enc)) = find_jwt_header_start(line, s0, e0, boundary) else {
+        let Some((at, header_has_enc)) = find_jwt_header_start(line, s0, e0, boundary, options)
+        else {
             continue;
         };
 
@@ -2018,10 +2115,58 @@ fn find_jwt_header_start(
     seg_start: usize,
     seg_end: usize,
     boundary: &dyn Fn(usize) -> bool,
+    options: ScanOptions,
 ) -> Option<(usize, bool)> {
     let seg = &line[seg_start..seg_end];
     let scan_from = seg.len().saturating_sub(MAX_JWT_HEADER_LEN);
     let bytes = &seg.as_bytes()[scan_from..];
+    if options.is_strict() {
+        let mut budget = MAX_JWT_HEADER_DECODE_BUDGET;
+        let mut pos = 0;
+        while pos + 8 <= bytes.len() {
+            let at = seg_start + scan_from + pos;
+            if (starts_a_token(line, at) || boundary(at))
+                && starts_with_json_obj_or_ws_b64url(&seg[scan_from + pos..])
+            {
+                let candidate_len = seg_end - at;
+                if candidate_len > budget {
+                    return Some((at, false));
+                }
+                budget -= candidate_len;
+                if let Some(decoded) = decode_base64url(&line[at..seg_end])
+                    && is_json_object(&decoded)
+                {
+                    let has_enc =
+                        std::str::from_utf8(&decoded).is_ok_and(|s| s.contains("\"enc\""));
+                    return Some((at, has_enc));
+                }
+            }
+            pos += 1;
+        }
+        if scan_from > 0 {
+            for pos in 0..scan_from {
+                let at = seg_start + pos;
+                if (starts_a_token(line, at) || boundary(at))
+                    && starts_with_json_obj_or_ws_b64url(&seg[pos..])
+                {
+                    let candidate_len = seg_end - at;
+                    if candidate_len > budget {
+                        return Some((at, false));
+                    }
+                    budget -= candidate_len;
+                    if let Some(decoded) = decode_base64url(&line[at..seg_end])
+                        && is_json_object(&decoded)
+                    {
+                        let has_enc =
+                            std::str::from_utf8(&decoded).is_ok_and(|s| s.contains("\"enc\""));
+                        return Some((at, has_enc));
+                    }
+                }
+            }
+        }
+        return None;
+    }
+
     let mut pos = 0;
     while pos + 10 <= bytes.len() {
         if bytes[pos] == b'e'
@@ -2083,6 +2228,30 @@ fn starts_with_json_obj_b64url(text: &str) -> bool {
     };
     let decoded_second = ((b1 & 0x0f) << 4) | (b2 >> 2);
     matches!(decoded_second, b'"' | b' ' | b'\t' | b'\n' | b'\r')
+}
+
+/// O(1) check for `StrictEgress` that a base64url slice's first decoded byte is
+/// either `{` (followed by a JSON object continuation byte) or ASCII whitespace
+/// (`' '`, `'\t'`, `'\n'`, `'\r'`), allowing leading whitespace before `{`.
+fn starts_with_json_obj_or_ws_b64url(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    if bytes.len() < 3 {
+        return false;
+    }
+    let (Some(b0), Some(b1), Some(b2)) = (
+        base64url_val(bytes[0]),
+        base64url_val(bytes[1]),
+        base64url_val(bytes[2]),
+    ) else {
+        return false;
+    };
+    let decoded_first = (b0 << 2) | (b1 >> 4);
+    if decoded_first == b'{' {
+        let decoded_second = ((b1 & 0x0f) << 4) | (b2 >> 2);
+        matches!(decoded_second, b'"' | b' ' | b'\t' | b'\n' | b'\r')
+    } else {
+        matches!(decoded_first, b' ' | b'\t' | b'\n' | b'\r')
+    }
 }
 
 /// Whether `seg` is a valid base64url segment (URL-safe alphabet with optional
@@ -2388,7 +2557,7 @@ fn auth_scheme_spans(
 fn cookie_header_spans(
     line: &str,
     _boundary: &dyn Fn(usize) -> bool,
-    _options: ScanOptions,
+    options: ScanOptions,
 ) -> Vec<std::ops::Range<usize>> {
     let lowered = line.to_ascii_lowercase();
     let bytes = line.as_bytes();
@@ -2434,7 +2603,10 @@ fn cookie_header_spans(
                 .map_or(line.len(), |n| val_start + n),
         };
         let raw_val = line[val_start..val_end].trim_end();
-        if raw_val.is_empty() || raw_val == "<redacted>" || is_placeholder(raw_val) {
+        if raw_val.is_empty()
+            || is_redaction_marker(raw_val)
+            || (!options.is_strict() && is_placeholder(raw_val))
+        {
             cursor = val_end;
             continue;
         }
@@ -2460,10 +2632,9 @@ fn cookie_header_spans(
                 };
                 if !is_attr
                     && v.len() >= MIN_LITERAL_LEN
-                    && !is_placeholder(v)
-                    && v != "<redacted>"
-                    && !v.contains("${")
-                    && !v.contains("{{")
+                    && !is_redaction_marker(v)
+                    && (options.is_strict() || !is_placeholder(v))
+                    && (options.is_strict() || (!v.contains("${") && !v.contains("{{")))
                     && v.bytes().any(|b| b.is_ascii_digit())
                     && v.bytes().any(|b| b.is_ascii_alphabetic())
                     && v.bytes()
@@ -2494,7 +2665,7 @@ fn cookie_header_spans(
 fn auth_header_spans(
     line: &str,
     _boundary: &dyn Fn(usize) -> bool,
-    _options: ScanOptions,
+    options: ScanOptions,
 ) -> Vec<std::ops::Range<usize>> {
     const HEADERS: &[&str] = &[
         "private-token",
@@ -2551,7 +2722,10 @@ fn auth_header_spans(
             };
             scanned_until = start + len;
             let value = &line[start..start + len];
-            if value.len() >= 4 && !is_placeholder(value) {
+            if value.len() >= 4
+                && !is_redaction_marker(value)
+                && (options.is_strict() || !is_placeholder(value))
+            {
                 spans.push(start..start + len);
             }
         }
@@ -2628,7 +2802,7 @@ fn decode_base64url(text: &str) -> Option<Vec<u8>> {
 fn url_password_spans(
     line: &str,
     _boundary: &dyn Fn(usize) -> bool,
-    _options: ScanOptions,
+    options: ScanOptions,
 ) -> Vec<std::ops::Range<usize>> {
     const GENERIC: &[&str] = &["pass", "password", "passwd", "pwd", "secret", "test"];
     line.match_indices("://")
@@ -2647,8 +2821,12 @@ fn url_password_spans(
                 // is excused is a generic word and a password that repeats the
                 // user name — a documented default like RabbitMQ's `guest:guest`.
                 let generic = GENERIC.contains(&password.to_ascii_lowercase().as_str());
-                (!password.is_empty() && !generic && password != user && !is_placeholder(password))
-                    .then(|| start..start + password.len())
+                (!password.is_empty()
+                    && !generic
+                    && password != user
+                    && !is_redaction_marker(password)
+                    && (options.is_strict() || !is_placeholder(password)))
+                .then(|| start..start + password.len())
             } else {
                 // Single-token URL userinfo (`https://<token>@host/repo.git`):
                 // require token-like shape (length + mixed letter/digit) so plain
@@ -2658,8 +2836,11 @@ fn url_password_spans(
                 let token_shaped = userinfo.len() >= 12
                     && userinfo.bytes().any(|b| b.is_ascii_digit())
                     && userinfo.bytes().any(|b| b.is_ascii_alphabetic());
-                (token_shaped && !generic && !is_placeholder(userinfo))
-                    .then(|| authority_start..authority_start + userinfo.len())
+                (token_shaped
+                    && !generic
+                    && !is_redaction_marker(userinfo)
+                    && (options.is_strict() || !is_placeholder(userinfo)))
+                .then(|| authority_start..authority_start + userinfo.len())
             }
         })
         .collect()
@@ -2678,7 +2859,7 @@ fn url_password_spans(
 fn gitlab_incoming_email_spans(
     line: &str,
     _boundary: &dyn Fn(usize) -> bool,
-    _options: ScanOptions,
+    options: ScanOptions,
 ) -> Vec<std::ops::Range<usize>> {
     /// Longest local part read. RFC 5321 allows 64 octets; a long project
     /// path can pass that, and the bound keeps a line of `incoming+` from
@@ -2731,7 +2912,11 @@ fn gitlab_incoming_email_spans(
         let token_ok = token
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
-        if token_ok && token.len() >= MIN_LITERAL_LEN && !is_placeholder(token) {
+        if token_ok
+            && token.len() >= MIN_LITERAL_LEN
+            && !is_redaction_marker(token)
+            && (options.is_strict() || !is_placeholder(token))
+        {
             let start = from + dash + 1;
             spans.push(start..start + token.len());
         }
@@ -2971,7 +3156,7 @@ fn assignment_spans(
         if b == b':' && value_from == i + 1 && annotates_a_type(line, i) {
             continue;
         }
-        if let Some(span) = literal_after(line, value_from, &mut ends) {
+        if let Some(span) = literal_after(line, value_from, &mut ends, options) {
             spans.push(span);
         }
     }
@@ -3238,7 +3423,12 @@ impl ValueEnds {
 /// to whitespace, a closing bracket or a `, ` — a comma inside it is part of
 /// it (`api_key: Ab12…Xy,zzzz` is one YAML value), and stopping at that comma
 /// left the rest of the secret on display.
-fn literal_after(line: &str, from: usize, ends: &mut ValueEnds) -> Option<std::ops::Range<usize>> {
+fn literal_after(
+    line: &str,
+    from: usize,
+    ends: &mut ValueEnds,
+    options: ScanOptions,
+) -> Option<std::ops::Range<usize>> {
     let rest = &line[from..];
     let start = from + (rest.len() - rest.trim_start().len());
     let rest = &line[start..];
@@ -3246,15 +3436,22 @@ fn literal_after(line: &str, from: usize, ends: &mut ValueEnds) -> Option<std::o
     if let Some(q) = ['"', '\'', '`'].iter().position(|c| *c == first) {
         let close = ends.quotes[q].closing_quote(line, start, first as u8);
         if close == line.len() {
+            if options.is_strict() {
+                let span = start + 1..line.len();
+                let val = &line[span.clone()];
+                if !val.is_empty() && !is_redaction_marker(val) {
+                    return Some(span);
+                }
+            }
             return None;
         }
         let span = start + 1..close;
-        return is_literal_secret(&line[span.clone()], true).then_some(span);
+        return is_literal_secret(&line[span.clone()], true, options).then_some(span);
     }
     let end = ends
         .unquoted
         .at_or_after(line, start, |c| c.is_whitespace() || ",;)}]\"'".contains(c));
-    if !is_literal_secret(&line[start..end], false) {
+    if !is_literal_secret(&line[start..end], false, options) {
         return None;
     }
     Some(start..ends.reach_past_commas(line, end))
@@ -3263,7 +3460,7 @@ fn literal_after(line: &str, from: usize, ends: &mut ValueEnds) -> Option<std::o
 /// Whether `value` reads as a literal password or secret rather than a
 /// reference to one. `quoted` relaxes the expression test: inside quotes a
 /// `.` or `(` is a character, not member access or a call.
-fn is_literal_secret(value: &str, quoted: bool) -> bool {
+fn is_literal_secret(value: &str, quoted: bool, options: ScanOptions) -> bool {
     // Judged on its first `MAX_JUDGED_VALUE` bytes. The detectors ask this at
     // every separator, and the value after a separator can run to the end of
     // the line: `password=` repeated made each ask read the whole rest, so a
@@ -3271,6 +3468,9 @@ fn is_literal_secret(value: &str, quoted: bool) -> bool {
     // within a credential's first kilobyte, and the redaction span is
     // unaffected: it still covers the whole value.
     let value = judged_prefix(value);
+    if is_redaction_marker(value) {
+        return false;
+    }
     let has_digit = value.bytes().any(|b| b.is_ascii_digit());
     // A name, not a value: `session_token`, `settings.api_token`, `apiToken`,
     // and the kebab-case settings a credential-ish key often holds —
@@ -3319,14 +3519,23 @@ fn is_literal_secret(value: &str, quoted: bool) -> bool {
     // or path (`Duration::ZERO`), a block or object literal or format slot
     // (`{scrubbed}`, which the unquoted value's end at `}` cuts to
     // `{scrubbed`), an operator applied.
+    let brace_expr = value.starts_with('{') && !(options.is_strict() && value.starts_with("{{"));
     let expression = !quoted
         && (value.contains(['(', '['])
-            || value.starts_with('{')
+            || brace_expr
             || value.contains("::")
             || value.contains('.') && !has_digit
             || qualified_name
             || operated_name);
     let plain_word = value.bytes().all(|b| b.is_ascii_lowercase()) && value.len() < 12;
+    if options.is_strict() {
+        return value.chars().count() >= MIN_LITERAL_LEN
+            && !value.contains(char::is_whitespace)
+            && !value.contains("://")
+            && !value.bytes().all(|b| b.is_ascii_digit())
+            && !expression
+            && !plain_word;
+    }
     value.chars().count() >= MIN_LITERAL_LEN
         && !value.contains(char::is_whitespace)
         && !value.contains("://")
@@ -3386,7 +3595,7 @@ fn reads_as_words(text: &str, min: usize) -> bool {
 fn cli_password_spans(
     line: &str,
     _boundary: &dyn Fn(usize) -> bool,
-    _options: ScanOptions,
+    options: ScanOptions,
 ) -> Vec<std::ops::Range<usize>> {
     const ATTACHED: &[&str] = &[
         "mysql",
@@ -3499,7 +3708,7 @@ fn cli_password_spans(
         } else {
             value.as_str()
         };
-        if is_literal_secret(judged, quoted) {
+        if is_literal_secret(judged, quoted, options) {
             spans.push(start..end);
         }
     }
@@ -3520,6 +3729,22 @@ fn shell_word_end(line: &str, start: usize) -> usize {
         }
     }
     line.len()
+}
+
+/// Narrow check for `dc-redact`'s own redaction markers (`<redacted>`,
+/// `<private key redacted>`, or `<prefix>… (<digits> chars)`), used in
+/// `StrictEgress` to guarantee convergence without exempting user placeholders.
+pub(crate) fn is_redaction_marker(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed == "<redacted>" || trimmed == "<private key redacted>" {
+        return true;
+    }
+    let Some(pos) = trimmed.find("… (") else {
+        return false;
+    };
+    let rest = &trimmed[pos + "… (".len()..];
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0 && &rest[digits..] == " chars)"
 }
 
 /// A value standing in for a credential rather than being one: a template, a
@@ -3636,13 +3861,17 @@ pub enum TemplatePolicy {
 pub struct ScanOptions {
     /// Whether closed `{{...}}` blocks suppress interior `=` and `:` separators.
     pub templates: TemplatePolicy,
+    /// Redaction aggressiveness profile.
+    pub mode: RedactionMode,
 }
 
 impl ScanOptions {
-    /// Default fail-closed scan options for raw text and source files.
+    /// Default scan options for raw text and source files (`HighConfidence`,
+    /// `DollarBraceOnly`).
     pub const fn new() -> Self {
         Self {
             templates: TemplatePolicy::DollarBraceOnly,
+            mode: RedactionMode::HighConfidence,
         }
     }
 
@@ -3650,6 +3879,16 @@ impl ScanOptions {
     pub const fn with_templates(mut self, templates: TemplatePolicy) -> Self {
         self.templates = templates;
         self
+    }
+
+    /// Returns a copy of these options with the given [`RedactionMode`].
+    pub const fn with_mode(mut self, mode: RedactionMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    const fn is_strict(self) -> bool {
+        matches!(self.mode, RedactionMode::StrictEgress)
     }
 }
 
@@ -3667,6 +3906,13 @@ pub enum RedactionMode {
     /// credential assignments, and shell secret flags in addition to vendor
     /// tokens.
     Full,
+    /// Fail-closed egress redaction profile for security-critical pipelines
+    /// (`dcredact`, `dc-verify` evidence withholding). Uses decode-first JWT/JWE
+    /// parsing (accepting leading ASCII whitespace and empty `alg: none`
+    /// signatures), redacts unclosed quoted assignments and `Authorization`/
+    /// `Cookie` headers through end of line, matches PEM boundaries
+    /// case-insensitively, and disables `is_placeholder` substring exemptions.
+    StrictEgress,
 }
 
 /// Redacts credentials in `text` according to `mode`.
@@ -3674,6 +3920,38 @@ pub fn redact_secrets_with_mode(text: &str, mode: RedactionMode) -> String {
     match mode {
         RedactionMode::HighConfidence => redact_secrets(text),
         RedactionMode::Full => redact_contextual(text),
+        RedactionMode::StrictEgress => {
+            redact_secrets_with_options(text, ScanOptions::new().with_mode(mode))
+        }
+    }
+}
+
+/// [`redact_secrets_report`] according to `mode`.
+pub fn redact_secrets_report_with_mode(text: &str, mode: RedactionMode) -> RedactionReport {
+    match mode {
+        RedactionMode::HighConfidence => redact_secrets_report(text),
+        RedactionMode::Full => {
+            let redacted = redact_contextual(text);
+            let spans = usize::from(redacted != text);
+            let kinds = if spans > 0 {
+                text.lines()
+                    .filter_map(|line| find_secret_with_mode(line, RedactionMode::Full))
+                    .map(|m| m.name)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            RedactionReport {
+                text: redacted,
+                spans,
+                kinds,
+            }
+        }
+        RedactionMode::StrictEgress => {
+            redact_secrets_report_with_options(text, ScanOptions::new().with_mode(mode))
+        }
     }
 }
 
@@ -3683,6 +3961,25 @@ pub fn find_secret_with_mode(line: &str, mode: RedactionMode) -> Option<SecretMa
         RedactionMode::HighConfidence => find_secret(line),
         RedactionMode::Full => {
             find_secret(line).or_else(|| contextual::find_contextual_secret(line))
+        }
+        RedactionMode::StrictEgress => {
+            find_secret_with_options(line, ScanOptions::new().with_mode(mode))
+        }
+    }
+}
+
+/// Reports whether `text` carries any credential under `mode`.
+pub fn contains_secret_with_mode(text: &str, mode: RedactionMode) -> bool {
+    match mode {
+        RedactionMode::HighConfidence => contains_secret(text),
+        RedactionMode::Full => {
+            contains_secret(text)
+                || text
+                    .lines()
+                    .any(|line| contextual::find_contextual_secret(line).is_some())
+        }
+        RedactionMode::StrictEgress => {
+            contains_secret_with_options(text, ScanOptions::new().with_mode(mode))
         }
     }
 }
@@ -3800,26 +4097,28 @@ fn redact_text(text: &str, options: ScanOptions, mut tally: Option<&mut Tally>) 
     let mut out = String::with_capacity(text.len());
     let mut in_pem_block = false;
     let mut pem_diff_mode = false;
+    let case_insensitive_pem = options.is_strict();
     for segment in text.split_inclusive('\n') {
         let line = segment.trim_suffix('\n');
         let line = line.trim_suffix('\r');
         if in_pem_block {
-            if let Some(footer_end) = first_pem_private_footer_end(line, 0) {
+            if let Some(footer_end) = first_pem_private_footer_end(line, 0, case_insensitive_pem) {
                 out.push_str(&redact_pem_segment(&line[..footer_end], pem_diff_mode));
                 let tail = &line[footer_end..];
                 if !tail.is_empty() {
                     out.push_str(&redact_line(tail, options, tally.as_deref_mut()));
                 }
-                in_pem_block = opens_unclosed_pem_block(tail);
-                pem_diff_mode = in_pem_block && is_diff_prefixed_pem_header(tail);
+                in_pem_block = opens_unclosed_pem_block(tail, case_insensitive_pem);
+                pem_diff_mode =
+                    in_pem_block && is_diff_prefixed_pem_header(tail, case_insensitive_pem);
             } else {
                 out.push_str(&redact_pem_segment(line, pem_diff_mode));
             }
         } else {
             out.push_str(&redact_line(line, options, tally.as_deref_mut()));
-            if opens_unclosed_pem_block(line) {
+            if opens_unclosed_pem_block(line, case_insensitive_pem) {
                 in_pem_block = true;
-                pem_diff_mode = is_diff_prefixed_pem_header(line);
+                pem_diff_mode = is_diff_prefixed_pem_header(line, case_insensitive_pem);
             }
         }
         out.push_str(&segment[line.len()..]);
@@ -4446,9 +4745,11 @@ mod redaction_tests {
             .lines()
             .enumerate()
             .filter(|(_, line)| {
-                SECRET_PATTERNS
-                    .iter()
-                    .any(|p| p.spans(line, &|_| false).next().is_some())
+                SECRET_PATTERNS.iter().any(|p| {
+                    p.spans(line, &|_| false, ScanOptions::default())
+                        .next()
+                        .is_some()
+                })
             })
             .map(|(i, _)| i + 1)
             .collect();
@@ -6521,5 +6822,219 @@ mod redaction_tests {
         ] {
             assert!(!contains_secret(line), "flagged: {line}");
         }
+    }
+
+    #[test]
+    fn strict_egress_redacts_leading_whitespace_and_alg_none_jwts() {
+        // Space-prefixed JSON header: base64url(" {\"alg\":\"HS256\",\"typ\":\"JWT\"}")
+        let ws_space_hdr = "IHsiYWxnIjoiSFMyNTYiLCJ0eXAiOiJKV1QifQ";
+        // Newline-prefixed JSON header: base64url("\n{\"alg\":\"HS256\"}")
+        let ws_nl_hdr = "CnsiYWxnIjoiSFMyNTYifQ";
+        // Tab-prefixed JSON header: base64url("\t{\"alg\":\"HS256\"}")
+        let ws_tab_hdr = "CXsiYWxnIjoiSFMyNTYifQ";
+        // Space-prefixed JSON payload: base64url(" {\"sub\":\"1234567890\"}")
+        let ws_payload = "IHsic3ViIjoiMTIzNDU2Nzg5MCJ9";
+        let sig = "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        // alg: none header: base64url("{\"alg\":\"none\",\"typ\":\"JWT\"}")
+        let alg_none_hdr = concat!("ey", "JhbGciOiJub25lIiwidHlwIjoiSldUIn0");
+        let std_payload = concat!("ey", "JzdWIiOiIxMjM0NTY3ODkwIn0");
+
+        let cases = [
+            (
+                "space-leading JWT",
+                format!("{ws_space_hdr}.{ws_payload}.{sig}"),
+                ws_payload,
+            ),
+            (
+                "newline-leading JWT",
+                format!("{ws_nl_hdr}.{ws_payload}.{sig}"),
+                ws_payload,
+            ),
+            (
+                "tab-leading JWT",
+                format!("{ws_tab_hdr}.{ws_payload}.{sig}"),
+                ws_payload,
+            ),
+            (
+                "alg:none empty-sig JWT",
+                format!("{alg_none_hdr}.{std_payload}."),
+                std_payload,
+            ),
+            (
+                "alg:none whitespace-leading empty-sig JWT",
+                format!("{ws_space_hdr}.{ws_payload}."),
+                ws_payload,
+            ),
+        ];
+
+        for (label, token_val, needle) in cases {
+            let input = format!("seen {token_val}");
+            let out = redact_secrets_with_mode(&input, RedactionMode::StrictEgress);
+            assert!(!out.contains(needle), "{label}: leaked in {out:?}");
+            assert!(
+                find_secret_with_mode(&input, RedactionMode::StrictEgress).is_some(),
+                "{label}: find_secret_with_mode missed"
+            );
+            assert_eq!(
+                redact_secrets_with_mode(&out, RedactionMode::StrictEgress),
+                out,
+                "{label}: not idempotent"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_egress_redacts_unclosed_quoted_assignments_and_headers_to_eol() {
+        let cases = [
+            (
+                "unclosed double-quoted password",
+                fixture("pass¦word=\"SecretValue123"),
+                "SecretValue123",
+            ),
+            (
+                "unclosed single-quoted password",
+                fixture("pass¦word='SecretValue456\nnext line"),
+                "SecretValue456",
+            ),
+            (
+                "unclosed quoted Authorization header",
+                fixture("Authori¦zation: \"Bea¦rer UnclosedAuthTok999\nkeep this"),
+                "UnclosedAuthTok999",
+            ),
+            (
+                "unclosed single-quoted Authorization header",
+                fixture("Authori¦zation: 'Ba¦sic dXNlcjpwYXNz\nkeep this"),
+                "dXNlcjpwYXNz",
+            ),
+            (
+                "unclosed quoted Cookie header",
+                fixture("Coo¦kie: \"session=UnclosedCookie999\nkeep this"),
+                "UnclosedCookie999",
+            ),
+            (
+                "unclosed quoted Set-Cookie header",
+                fixture("Set-Coo¦kie: \"sid=UnclosedSetCookie888; HttpOnly\nkeep this"),
+                "UnclosedSetCookie888",
+            ),
+        ];
+
+        for (label, input, needle) in cases {
+            let out = redact_secrets_with_mode(input, RedactionMode::StrictEgress);
+            assert!(!out.contains(needle), "{label}: leaked in {out:?}");
+            if input.contains("keep this") {
+                assert!(
+                    out.contains("keep this"),
+                    "{label}: redacted past EOL: {out:?}"
+                );
+            }
+            assert_eq!(
+                redact_secrets_with_mode(&out, RedactionMode::StrictEgress),
+                out,
+                "{label}: not idempotent"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_egress_redacts_lowercase_pem_blocks() {
+        let head = concat!("-----begin private", " key-----");
+        let foot = concat!("-----end private", " key-----");
+        let body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC";
+        let input = format!("{head}\n{body}\n{foot}\nafter\n");
+        let out = redact_secrets_with_mode(&input, RedactionMode::StrictEgress);
+        assert!(!out.contains(body), "body leaked: {out:?}");
+        assert!(!out.contains(foot), "footer leaked: {out:?}");
+        assert!(out.ends_with("\nafter\n"), "tail lost: {out:?}");
+        assert!(
+            find_secret_with_mode(head, RedactionMode::StrictEgress).is_some(),
+            "lowercase PEM header not detected"
+        );
+        assert_eq!(
+            redact_secrets_with_mode(&out, RedactionMode::StrictEgress),
+            out,
+            "lowercase PEM redaction not idempotent"
+        );
+    }
+
+    #[test]
+    fn strict_egress_redacts_placeholder_substring_secrets() {
+        let cases = [
+            (
+                "sample substring",
+                fixture("pass¦word=\"sample_prod_9f8e7d6c\""),
+                "sample_prod_9f8e7d6c",
+            ),
+            (
+                "fake substring",
+                fixture("pass¦word=\"fake-password-123\""),
+                "fake-password-123",
+            ),
+            (
+                "double-brace substring",
+                fixture("api_¦key=\"{{live_key_9f8e}}\""),
+                "live_key_9f8e",
+            ),
+            (
+                "angle-bracket substring",
+                fixture("api_¦key=\"<prod-token-9f8e>\""),
+                "prod-token-9f8e",
+            ),
+        ];
+
+        for (label, input, needle) in cases {
+            let out = redact_secrets_with_mode(input, RedactionMode::StrictEgress);
+            assert!(!out.contains(needle), "{label}: leaked in {out:?}");
+            assert!(
+                find_secret_with_mode(input, RedactionMode::StrictEgress).is_some(),
+                "{label}: find_secret_with_mode missed"
+            );
+            assert_eq!(
+                redact_secrets_with_mode(&out, RedactionMode::StrictEgress),
+                out,
+                "{label}: not idempotent"
+            );
+        }
+
+        // Legacy HighConfidence still skips documentation templates.
+        assert_eq!(
+            redact_secrets_with_mode("API_KEY=<your-api-key-here>", RedactionMode::HighConfidence),
+            "API_KEY=<your-api-key-here>"
+        );
+    }
+
+    #[test]
+    fn strict_egress_redacts_leading_whitespace_jwe_and_enforces_decode_budget() {
+        // Space-prefixed JWE header: base64url(" {\"alg\":\"dir\",\"enc\":\"A256GCM\"}")
+        let ws_jwe_hdr = "IHsiYWxnIjoiZGlyIiwiZW5jIjoiQTI1NkdDTSJ9";
+        let jwe =
+            format!("seen {ws_jwe_hdr}..IV0123456789abcd.CIPHERTEXT0123456789.TAG0123456789abcdef");
+        let out = redact_secrets_with_mode(&jwe, RedactionMode::StrictEgress);
+        assert!(
+            !out.contains("CIPHERTEXT0123456789"),
+            "leading-whitespace JWE leaked: {out:?}"
+        );
+        assert_eq!(
+            redact_secrets_with_mode(&out, RedactionMode::StrictEgress),
+            out,
+            "JWE redaction not idempotent"
+        );
+
+        // Adversarial oversized first segment full of `-IHs` boundaries must stay
+        // bounded by MAX_JWT_HEADER_DECODE_BUDGET and fail closed.
+        let std_payload = concat!("ey", "JzdWIiOiIxMjM0NTY3ODkwIn0");
+        let sig = "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let prefix_run = "IHsA-".repeat(2000);
+        let adversarial = format!("seen {prefix_run}AAAA.{std_payload}.{sig}");
+        let start = std::time::Instant::now();
+        let adv_out = redact_secrets_with_mode(&adversarial, RedactionMode::StrictEgress);
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(2),
+            "decode budget did not bound work: {:?}",
+            start.elapsed()
+        );
+        assert!(
+            !adv_out.contains(std_payload),
+            "budget exhaustion must fail closed"
+        );
     }
 }

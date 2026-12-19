@@ -888,3 +888,56 @@ fn secret_scan_gates_double_brace_templates_by_file_extension() {
         );
     }
 }
+
+#[test]
+fn stub_evidence_uses_strict_egress_to_withhold_negative_case_secrets() {
+    let ws_space_hdr = "IHsiYWxnIjoiSFMyNTYiLCJ0eXAiOiJKV1QifQ";
+    let ws_payload = "IHsic3ViIjoiMTIzNDU2Nzg5MCJ9";
+    let sig = "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+    let alg_none_hdr = concat!("ey", "JhbGciOiJub25lIiwidHlwIjoiSldUIn0");
+    let std_payload = concat!("ey", "JzdWIiOiIxMjM0NTY3ODkwIn0");
+    let lower_head = concat!("-----begin private", " key-----");
+
+    let cases = [
+        (
+            "leading-whitespace JWT",
+            format!("// TODO remove {ws_space_hdr}.{ws_payload}.{sig}"),
+            ws_payload,
+        ),
+        (
+            "alg:none JWT",
+            format!("// TODO remove {alg_none_hdr}.{std_payload}."),
+            std_payload,
+        ),
+        (
+            "unclosed quoted password",
+            format!("// TODO {}=\"SecretValue123", "password"),
+            "SecretValue123",
+        ),
+        (
+            "lowercase PEM",
+            format!("// TODO {lower_head}"),
+            "begin private",
+        ),
+        (
+            "placeholder-substring secret",
+            format!("// TODO {}=\"fake-password-123\"", "password"),
+            "fake-password-123",
+        ),
+    ];
+
+    for (label, line, needle) in cases {
+        let findings = detect_stubs(&[diff_of("src/example.rs", &[(1, &line)])]);
+        assert_eq!(findings.len(), 1, "{label}: expected one stub finding");
+        assert!(
+            findings[0].evidence.contains("withheld"),
+            "{label}: evidence was not withheld: {:?}",
+            findings[0].evidence
+        );
+        assert!(
+            !findings[0].evidence.contains(needle),
+            "{label}: leaked in evidence: {:?}",
+            findings[0].evidence
+        );
+    }
+}

@@ -47,7 +47,7 @@ pub struct Response {
     pub schema_version: u32,
     /// Always true in a success: the text was examined and this is the result.
     pub redaction_ran: bool,
-    /// `dc_redact::redact_secrets(text)`, byte for byte.
+    /// `dc_redact::redact_secrets_with_mode(text, RedactionMode::StrictEgress)`, byte for byte.
     pub text: String,
     /// Lines that carried a credential and were rewritten; one line with two
     /// keys counts once. See `redacted_spans` for the exact replacement count.
@@ -60,7 +60,8 @@ pub struct Response {
     pub output_bytes: usize,
 }
 
-/// Redacts `text`, or says why it could not.
+/// Redacts `text` using [`dc_redact::RedactionMode::StrictEgress`] by default,
+/// or says why it could not.
 pub fn redact(request: &Request) -> Result<Response, String> {
     let text = request.text.as_str();
     if text.len() > MAX_TEXT_BYTES {
@@ -69,9 +70,10 @@ pub fn redact(request: &Request) -> Result<Response, String> {
             text.len()
         ));
     }
-    let report = dc_redact::redact_secrets_report(text);
+    let report =
+        dc_redact::redact_secrets_report_with_mode(text, dc_redact::RedactionMode::StrictEgress);
     let redacted = report.text;
-    if dc_redact::contains_secret(&redacted) {
+    if dc_redact::contains_secret_with_mode(&redacted, dc_redact::RedactionMode::StrictEgress) {
         return Err(
             "redaction did not converge: the redacted text still carries a credential, \
              so it was not returned"

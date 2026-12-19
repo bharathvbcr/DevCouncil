@@ -4,7 +4,7 @@
 use std::io::Write;
 use std::process::{Command, Stdio};
 
-use dc_redact::redact_secrets;
+use dc_redact::{RedactionMode, redact_secrets_with_mode};
 use serde_json::Value;
 
 struct Run {
@@ -319,7 +319,7 @@ fn output_equals_the_library_over_the_existing_fixtures() {
     for line in &lines {
         let run = run(&["redact"], &request(line));
         assert_eq!(run.code, Some(0), "{line:?}: {}", run.stdout);
-        let want = redact_secrets(line);
+        let want = redact_secrets_with_mode(line, RedactionMode::StrictEgress);
         redacted_any |= want != *line;
         assert_eq!(
             run.json["text"],
@@ -336,7 +336,10 @@ fn output_equals_the_library_over_the_existing_fixtures() {
     let whole = lines.join("\n") + "\n";
     let run = run(&["redact"], &request(&whole));
     assert_eq!(run.code, Some(0), "{}", run.stderr);
-    assert_eq!(run.json["text"], redact_secrets(&whole).as_str());
+    assert_eq!(
+        run.json["text"],
+        redact_secrets_with_mode(&whole, RedactionMode::StrictEgress).as_str()
+    );
 }
 
 #[test]
@@ -387,4 +390,105 @@ fn redacts_json_escaped_inline_and_multiline_header_line_pem_keys() {
     assert!(!out3.contains(body2), "leaked body2: {out3}");
     assert!(!out3.contains(rsa_end), "leaked footer: {out3}");
     assert!(out3.ends_with("\nafter\n"), "{out3}");
+}
+
+#[test]
+fn default_invocation_uses_strict_egress_for_negative_cases() {
+    let ws_space_hdr = "IHsiYWxnIjoiSFMyNTYiLCJ0eXAiOiJKV1QifQ";
+    let ws_nl_hdr = "CnsiYWxnIjoiSFMyNTYifQ";
+    let ws_tab_hdr = "CXsiYWxnIjoiSFMyNTYifQ";
+    let ws_payload = "IHsic3ViIjoiMTIzNDU2Nzg5MCJ9";
+    let sig = "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+    let alg_none_hdr = concat!("ey", "JhbGciOiJub25lIiwidHlwIjoiSldUIn0");
+    let std_payload = concat!("ey", "JzdWIiOiIxMjM0NTY3ODkwIn0");
+    let lower_head = concat!("-----begin private", " key-----");
+    let lower_foot = concat!("-----end private", " key-----");
+    let pem_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC";
+
+    let cases = [
+        (
+            "leading-space JWT",
+            format!("seen {ws_space_hdr}.{ws_payload}.{sig}\n"),
+            ws_payload,
+        ),
+        (
+            "leading-newline JWT",
+            format!("seen {ws_nl_hdr}.{ws_payload}.{sig}\n"),
+            ws_payload,
+        ),
+        (
+            "leading-tab JWT",
+            format!("seen {ws_tab_hdr}.{ws_payload}.{sig}\n"),
+            ws_payload,
+        ),
+        (
+            "alg:none empty-sig JWT",
+            format!("seen {alg_none_hdr}.{std_payload}.\n"),
+            std_payload,
+        ),
+        (
+            "unclosed quoted password",
+            format!("{}=\"SecretValue123\nkeep\n", "password"),
+            "SecretValue123",
+        ),
+        (
+            "unclosed quoted Authorization header",
+            format!(
+                "{}: \"{} UnclosedAuth999\nkeep\n",
+                "Authorization", "Bearer"
+            ),
+            "UnclosedAuth999",
+        ),
+        (
+            "unclosed quoted Cookie header",
+            format!("{}: \"session=UnclosedCookie999\nkeep\n", "Cookie"),
+            "UnclosedCookie999",
+        ),
+        (
+            "lowercase PEM block",
+            format!("{lower_head}\n{pem_body}\n{lower_foot}\nkeep\n"),
+            pem_body,
+        ),
+        (
+            "sample placeholder secret",
+            format!("{}=\"sample_prod_9f8e7d6c\"\n", "password"),
+            "sample_prod_9f8e7d6c",
+        ),
+        (
+            "fake placeholder secret",
+            format!("{}=\"fake-password-123\"\n", "password"),
+            "fake-password-123",
+        ),
+        (
+            "double-brace secret",
+            format!("{}=\"{{{{live_key_9f8e}}}}\"\n", "api_key"),
+            "live_key_9f8e",
+        ),
+        (
+            "angle-bracket secret",
+            format!("{}=\"<prod-token-9f8e>\"\n", "api_key"),
+            "prod-token-9f8e",
+        ),
+    ];
+
+    for (label, input, needle) in cases {
+        let r = run(&["redact"], &request(&input));
+        assert_eq!(
+            r.code,
+            Some(0),
+            "{label}: stderr={} out={}",
+            r.stderr,
+            r.stdout
+        );
+        assert_eq!(r.json["ok"], true, "{label}");
+        assert_eq!(r.json["redaction_ran"], true, "{label}");
+        let out = r.json["text"].as_str().expect("text");
+        assert!(!out.contains(needle), "{label}: leaked in {out:?}");
+        if input.contains("\nkeep\n") {
+            assert!(
+                out.contains("\nkeep\n"),
+                "{label}: redacted past EOL: {out:?}"
+            );
+        }
+    }
 }

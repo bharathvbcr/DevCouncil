@@ -107,13 +107,13 @@ pub fn find_contextual_secret(line: &str) -> Option<SecretMatch> {
             redacted: "<private key redacted>".to_string(),
         });
     }
-    if redact_authorization_headers(Cow::Borrowed(line)).as_ref() != line {
+    if redact_authorization_headers(Cow::Borrowed(line), false).as_ref() != line {
         return Some(SecretMatch {
             name: "http authorization header",
             redacted: "<redacted>".to_string(),
         });
     }
-    if redact_cookie_headers(Cow::Borrowed(line)).as_ref() != line {
+    if redact_cookie_headers(Cow::Borrowed(line), false).as_ref() != line {
         return Some(SecretMatch {
             name: "http cookie header",
             redacted: "<redacted>".to_string(),
@@ -148,8 +148,8 @@ pub fn find_contextual_secret(line: &str) -> Option<SecretMatch> {
 
 fn redact_contextual_pass(value: Cow<'_, str>) -> Cow<'_, str> {
     let out = redact_private_key_blocks(value);
-    let out = redact_authorization_headers(out);
-    let out = redact_cookie_headers(out);
+    let out = redact_authorization_headers(out, false);
+    let out = redact_cookie_headers(out, false);
     let out = redact_url_passwords(out);
     let out = redact_named_assignments(out);
     redact_shell_flags(out)
@@ -176,14 +176,14 @@ fn quote_wrapped_redacted(raw: &str) -> &'static str {
 }
 
 /// Case-insensitive ASCII prefix check at byte offset `at`.
-fn starts_with_ignore_ascii_case(haystack: &str, at: usize, needle: &str) -> bool {
+pub(crate) fn starts_with_ignore_ascii_case(haystack: &str, at: usize, needle: &str) -> bool {
     haystack
         .get(at..at + needle.len())
         .is_some_and(|slice| slice.eq_ignore_ascii_case(needle))
 }
 
 /// Finds the next ASCII case-insensitive occurrence of `needle` at or after `from`.
-fn find_ignore_ascii_case(haystack: &str, from: usize, needle: &str) -> Option<usize> {
+pub(crate) fn find_ignore_ascii_case(haystack: &str, from: usize, needle: &str) -> Option<usize> {
     let hb = haystack.as_bytes();
     let nb = needle.as_bytes();
     if nb.is_empty() || from + nb.len() > hb.len() {
@@ -521,7 +521,9 @@ fn find_trailing_url(slice: &str) -> Option<usize> {
 
 /// Redacts `Authorization` headers in all four forms from `ledger/redact.rs`:
 /// quoted value, embedded double-quoted, embedded quote, and unquoted-to-EOL.
-fn redact_authorization_headers(value: Cow<'_, str>) -> Cow<'_, str> {
+/// When `strict` is true, unclosed quoted values are redacted fail-closed
+/// through end of line instead of being skipped.
+fn redact_authorization_headers(value: Cow<'_, str>, strict: bool) -> Cow<'_, str> {
     let text: &str = &value;
     let bytes = text.as_bytes();
     let mut out: Option<String> = None;
@@ -550,6 +552,19 @@ fn redact_authorization_headers(value: Cow<'_, str>) -> Cow<'_, str> {
                 copied = q_end;
             }
             cursor = q_end;
+            continue;
+        } else if strict && matches!(bytes.get(val_start), Some(b'"' | b'\'')) {
+            let line_end = text[val_start..]
+                .find(['\r', '\n'])
+                .map_or(text.len(), |n| val_start + n);
+            let inner = &text[val_start + 1..line_end];
+            if !inner.is_empty() && !already_redacted_value(inner) {
+                let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                buf.push_str(&text[copied..val_start + 1]);
+                buf.push_str("<redacted>");
+                copied = line_end;
+            }
+            cursor = line_end;
             continue;
         }
 
@@ -606,6 +621,17 @@ fn redact_authorization_headers(value: Cow<'_, str>) -> Cow<'_, str> {
             }
             cursor = line_end;
             continue;
+        } else if strict && raw_start < line_end {
+            // Unclosed or unbalanced quote after scheme: fail closed through EOL.
+            let body = &text[raw_start..line_end];
+            if !already_redacted_value(body) {
+                let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                buf.push_str(&text[copied..scheme_prefix_end]);
+                buf.push_str("<redacted>");
+                copied = line_end;
+            }
+            cursor = line_end;
+            continue;
         }
 
         cursor = val_start;
@@ -621,7 +647,9 @@ fn redact_authorization_headers(value: Cow<'_, str>) -> Cow<'_, str> {
 }
 
 /// Redacts `Cookie` / `Set-Cookie` headers in all four forms from `ledger/redact.rs`.
-fn redact_cookie_headers(value: Cow<'_, str>) -> Cow<'_, str> {
+/// When `strict` is true, unclosed quoted values are redacted fail-closed
+/// through end of line instead of being skipped.
+fn redact_cookie_headers(value: Cow<'_, str>, strict: bool) -> Cow<'_, str> {
     let text: &str = &value;
     let bytes = text.as_bytes();
     let mut out: Option<String> = None;
@@ -660,6 +688,19 @@ fn redact_cookie_headers(value: Cow<'_, str>) -> Cow<'_, str> {
                 copied = q_end;
             }
             cursor = q_end;
+            continue;
+        } else if strict && matches!(bytes.get(val_start), Some(b'"' | b'\'')) {
+            let line_end = text[val_start..]
+                .find(['\r', '\n'])
+                .map_or(text.len(), |n| val_start + n);
+            let inner = &text[val_start + 1..line_end];
+            if !inner.is_empty() && !already_redacted_value(inner) {
+                let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                buf.push_str(&text[copied..val_start + 1]);
+                buf.push_str("<redacted>");
+                copied = line_end;
+            }
+            cursor = line_end;
             continue;
         }
 
@@ -706,6 +747,17 @@ fn redact_cookie_headers(value: Cow<'_, str>) -> Cow<'_, str> {
                 cursor = line_end;
                 continue;
             }
+        } else if strict && val_start < line_end {
+            // Unclosed or unbalanced quote inside cookie value: fail closed through EOL.
+            let body = &text[val_start..line_end];
+            if !already_redacted_value(body) {
+                let buf = out.get_or_insert_with(|| String::with_capacity(text.len()));
+                buf.push_str(&text[copied..val_start]);
+                buf.push_str("<redacted>");
+                copied = line_end;
+            }
+            cursor = line_end;
+            continue;
         }
 
         cursor = val_start;
@@ -718,6 +770,241 @@ fn redact_cookie_headers(value: Cow<'_, str>) -> Cow<'_, str> {
             Cow::Owned(buf)
         }
     }
+}
+
+fn is_header_word_boundary(bytes: &[u8], pos: usize) -> bool {
+    pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_')
+}
+
+/// Strict-egress span scanner for `Authorization` headers, including closed
+/// quoted values, unclosed quoted values through EOL, embedded quotes, and
+/// bare-to-EOL values.
+pub(crate) fn strict_authorization_header_spans(line: &str) -> Vec<std::ops::Range<usize>> {
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(found) = find_ignore_ascii_case(line, cursor, "authorization") {
+        if !is_header_word_boundary(bytes, found) {
+            cursor = found + "authorization".len();
+            continue;
+        }
+        let start = if found > 0 && matches!(bytes[found - 1], b'"' | b'\'') {
+            found - 1
+        } else {
+            found
+        };
+        let Some((val_start, name_quoted)) = parse_header_prefix(line, start, "authorization")
+        else {
+            cursor = found + "authorization".len();
+            continue;
+        };
+
+        // Form 1: quoted value `"..."` or `'...'`, or unclosed quote to EOL.
+        if let Some(q_end) = quoted_same_line_end(line, val_start) {
+            let inner = &line[val_start + 1..q_end - 1];
+            if !inner.is_empty()
+                && !already_redacted_value(inner)
+                && !crate::is_redaction_marker(inner)
+            {
+                spans.push(val_start + 1..q_end - 1);
+            }
+            cursor = q_end;
+            continue;
+        } else if matches!(bytes.get(val_start), Some(b'"' | b'\'')) {
+            let inner = &line[val_start + 1..];
+            if !inner.is_empty()
+                && !already_redacted_value(inner)
+                && !crate::is_redaction_marker(inner)
+            {
+                spans.push(val_start + 1..line.len());
+            }
+            cursor = line.len();
+            continue;
+        }
+
+        // Optional scheme (Bearer / Basic / Digest / Token / Negotiate / AWS4-HMAC-SHA256).
+        let (scheme_prefix_end, raw_start) = match match_auth_scheme(line, val_start) {
+            Some((_scheme_end, after_ws)) => (after_ws, after_ws),
+            None => (val_start, val_start),
+        };
+
+        // Form 2 & 3: embedded quotes.
+        if !name_quoted {
+            if let Some(quote_pos) = header_embedded_double_quote_end(line, raw_start) {
+                let raw = &line[raw_start..quote_pos];
+                if !raw.is_empty()
+                    && !already_redacted_value(raw)
+                    && !crate::is_redaction_marker(raw)
+                {
+                    spans.push(scheme_prefix_end..quote_pos);
+                }
+                cursor = quote_pos + 1;
+                continue;
+            }
+            if let Some((raw_end, suffix_end)) = header_embedded_quote_end(line, raw_start) {
+                let raw = &line[raw_start..raw_end];
+                if !raw.is_empty()
+                    && !already_redacted_value(raw)
+                    && !crate::is_redaction_marker(raw)
+                {
+                    spans.push(scheme_prefix_end..raw_end);
+                }
+                cursor = suffix_end;
+                continue;
+            }
+        }
+
+        // Form 4: bare to EOL, or unclosed/unbalanced quote to EOL.
+        let line_end = line.len();
+        if let Some(body_end) = header_bare_body_end(line, raw_start, line_end) {
+            let body = &line[raw_start..body_end];
+            let raw_end = match find_trailing_url(body) {
+                Some(url_at) => raw_start + url_at,
+                None => body_end,
+            };
+            let raw_part = &line[raw_start..raw_end];
+            if !raw_part.is_empty()
+                && !already_redacted_value(raw_part)
+                && !crate::is_redaction_marker(raw_part)
+            {
+                spans.push(scheme_prefix_end..raw_end);
+            }
+            cursor = line_end;
+            continue;
+        } else if raw_start < line_end {
+            let span_start = if matches!(bytes.get(raw_start), Some(b'"' | b'\'')) {
+                raw_start + 1
+            } else {
+                scheme_prefix_end
+            };
+            let body = &line[span_start..line_end];
+            if !body.is_empty()
+                && !already_redacted_value(body)
+                && !crate::is_redaction_marker(body)
+            {
+                spans.push(span_start..line_end);
+            }
+            cursor = line_end;
+            continue;
+        }
+
+        cursor = val_start;
+    }
+
+    spans
+}
+
+/// Strict-egress span scanner for `Cookie` and `Set-Cookie` headers, including
+/// closed quoted values, unclosed quoted values through EOL, embedded quotes,
+/// and bare-to-EOL values.
+pub(crate) fn strict_cookie_header_spans(line: &str) -> Vec<std::ops::Range<usize>> {
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(found) = find_ignore_ascii_case(line, cursor, "cookie") {
+        let name_start = if found >= 4 && starts_with_ignore_ascii_case(line, found - 4, "set-") {
+            found - 4
+        } else {
+            found
+        };
+        if !is_header_word_boundary(bytes, name_start) {
+            cursor = found + "cookie".len();
+            continue;
+        }
+        let name = if name_start < found {
+            "set-cookie"
+        } else {
+            "cookie"
+        };
+        let start = if name_start > 0 && matches!(bytes[name_start - 1], b'"' | b'\'') {
+            name_start - 1
+        } else {
+            name_start
+        };
+        let Some((val_start, name_quoted)) = parse_header_prefix(line, start, name) else {
+            cursor = found + "cookie".len();
+            continue;
+        };
+
+        // Form 1: quoted value `"..."` or `'...'`, or unclosed quote to EOL.
+        if let Some(q_end) = quoted_same_line_end(line, val_start) {
+            let inner = &line[val_start + 1..q_end - 1];
+            if !inner.is_empty()
+                && !already_redacted_value(inner)
+                && !crate::is_redaction_marker(inner)
+            {
+                spans.push(val_start + 1..q_end - 1);
+            }
+            cursor = q_end;
+            continue;
+        } else if matches!(bytes.get(val_start), Some(b'"' | b'\'')) {
+            let inner = &line[val_start + 1..];
+            if !inner.is_empty()
+                && !already_redacted_value(inner)
+                && !crate::is_redaction_marker(inner)
+            {
+                spans.push(val_start + 1..line.len());
+            }
+            cursor = line.len();
+            continue;
+        }
+
+        // Form 2 & 3: embedded quotes.
+        if !name_quoted {
+            if let Some(quote_pos) = header_embedded_double_quote_end(line, val_start) {
+                let raw = &line[val_start..quote_pos];
+                if !raw.is_empty()
+                    && !already_redacted_value(raw)
+                    && !crate::is_redaction_marker(raw)
+                {
+                    spans.push(val_start..quote_pos);
+                }
+                cursor = quote_pos + 1;
+                continue;
+            }
+            if let Some((raw_end, suffix_end)) = header_embedded_quote_end(line, val_start) {
+                let raw = &line[val_start..raw_end];
+                if !raw.is_empty()
+                    && !already_redacted_value(raw)
+                    && !crate::is_redaction_marker(raw)
+                {
+                    spans.push(val_start..raw_end);
+                }
+                cursor = suffix_end;
+                continue;
+            }
+        }
+
+        // Form 4: bare to EOL, or unclosed/unbalanced quote to EOL.
+        let line_end = line.len();
+        if let Some(body_end) = header_bare_body_end(line, val_start, line_end) {
+            let body = &line[val_start..body_end];
+            if !body.is_empty()
+                && !already_redacted_value(body)
+                && !crate::is_redaction_marker(body)
+            {
+                spans.push(val_start..body_end);
+            }
+            cursor = line_end;
+            continue;
+        } else if val_start < line_end {
+            let body = &line[val_start..line_end];
+            if !body.is_empty()
+                && !already_redacted_value(body)
+                && !crate::is_redaction_marker(body)
+            {
+                spans.push(val_start..line_end);
+            }
+            cursor = line_end;
+            continue;
+        }
+
+        cursor = val_start;
+    }
+
+    spans
 }
 
 /// Redacts URL passwords: `scheme://user:password@` -> `scheme://user:<redacted>@`,
