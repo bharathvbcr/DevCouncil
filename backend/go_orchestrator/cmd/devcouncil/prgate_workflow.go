@@ -57,6 +57,13 @@ type prGateEvalOptions struct {
 	// CheckCollisions compares blast seeds against branch symbol claims in
 	// refs/notes/waylode-claims on local remote-tracking heads.
 	CheckCollisions bool
+
+	// MergeTree enables opt-in 1-by-N target-vs-sibling `git merge-tree` checks.
+	MergeTree bool
+	// MergeQueue enables opt-in `devmap merge-queue-plan` across head and siblings.
+	MergeQueue bool
+	// Siblings lists optional sibling refs/SHAs for MergeTree and MergeQueue.
+	Siblings []string
 }
 
 func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.Report, int) {
@@ -307,6 +314,42 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		}
 	}
 
+	var (
+		mergeTreeSummary        *prgate.MergeTreeSummary
+		mergeQueuePlan          *devmap.MergeQueuePlanReport
+		mergeQueueLabels        map[string]string
+		mergeQueueErr           error
+		mergeQueueExternalScope string
+	)
+	if (opts.MergeTree || opts.MergeQueue) && len(opts.Siblings) > 0 && rangeGitErr == nil {
+		var externalConflicts []devmap.ExternalConflictPair
+		var resolvedSibs []resolvedSiblingRef
+		mergeTreeSummary, externalConflicts, resolvedSibs = runStandaloneMergeTree(ctx, opts.Root, git, headSHA, opts.Siblings, opts.MergeTree)
+		if opts.MergeTree {
+			mergeQueueExternalScope = "target_vs_siblings"
+		}
+		if opts.MergeQueue {
+			dmBin, dmErr := resolvePRGateDevmap(opts.Root, opts.DevmapFlag)
+			if dmErr != nil {
+				mergeQueueErr = dmErr
+			} else {
+				mqCtx, mqCancel := context.WithTimeout(ctx, opts.Timeout)
+				defer mqCancel()
+				mergeQueuePlan, mergeQueueLabels, mergeQueueErr = runStandaloneMergeQueuePlan(
+					mqCtx,
+					opts.Root,
+					git,
+					dmBin,
+					mergeBaseSHA,
+					headSHA,
+					resolvedSibs,
+					externalConflicts,
+					opts.Timeout,
+				)
+			}
+		}
+	}
+
 	var collisions *prgate.CollisionCheckResult
 	if opts.CheckCollisions {
 		res := prgate.CheckRemoteClaimCollisions(ctx, git, blast, headSHA, opts.BaseSHA)
@@ -316,27 +359,32 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 	repoMap, _ := repomap.LoadForRoot(opts.Root)
 
 	rep := prgate.Evaluate(prgate.EvalInput{
-		Mode:                 opts.Mode,
-		BaseSHA:              opts.BaseSHA,
-		HeadSHA:              headSHA,
-		MergeBaseSHA:         mergeBaseSHA,
-		Range:                rangeRes,
-		Blast:                blast,
-		BlastErr:             blastErr,
-		DiffCheck:            diffCheck,
-		DiffCheckErr:         diffCheckErr,
-		Previews:             previews,
-		ShapeCheck:           shapeCheck,
-		ShapeCheckErr:        shapeCheckErr,
-		RepoMap:              repoMap,
-		Diagnostics:          diag,
-		DiagnosticsErr:       diagErr,
-		Breaking:             breaking,
-		BreakingErr:          breakingErr,
-		AccessProvenance:     accessSummary,
-		StrictUnattributed:   opts.StrictUnattributed,
-		FullSuiteVerifiedSHA: opts.FullSuiteVerifiedSHA,
-		Collisions:           collisions,
+		Mode:                    opts.Mode,
+		BaseSHA:                 opts.BaseSHA,
+		HeadSHA:                 headSHA,
+		MergeBaseSHA:            mergeBaseSHA,
+		Range:                   rangeRes,
+		Blast:                   blast,
+		BlastErr:                blastErr,
+		DiffCheck:               diffCheck,
+		DiffCheckErr:            diffCheckErr,
+		Previews:                previews,
+		ShapeCheck:              shapeCheck,
+		ShapeCheckErr:           shapeCheckErr,
+		RepoMap:                 repoMap,
+		Diagnostics:             diag,
+		DiagnosticsErr:          diagErr,
+		Breaking:                breaking,
+		BreakingErr:             breakingErr,
+		AccessProvenance:        accessSummary,
+		StrictUnattributed:      opts.StrictUnattributed,
+		FullSuiteVerifiedSHA:    opts.FullSuiteVerifiedSHA,
+		Collisions:              collisions,
+		MergeTree:               mergeTreeSummary,
+		MergeQueuePlan:          mergeQueuePlan,
+		MergeQueueLabels:        mergeQueueLabels,
+		MergeQueueErr:           mergeQueueErr,
+		MergeQueueExternalScope: mergeQueueExternalScope,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, opts.Format, opts.EmitAnnotations, opts.JSONOut, opts.MarkdownOut, opts.SARIFOut, os.Stdout, os.Stderr); err != nil {
@@ -390,6 +438,10 @@ func runPRGateAction(args []string) int {
 		prNumberFlag           string
 		githubAPIBase          string
 		deferExitCode          bool
+		mergeTreeFlag          string
+		mergeQueueFlag         string
+		siblingsFlag           string
+		siblingFlags           stringSliceFlag
 	)
 
 	fs.StringVar(&modeFlag, "mode", "enforce", "gate mode: enforce, advisory, or off")
@@ -420,6 +472,10 @@ func runPRGateAction(args []string) int {
 	fs.StringVar(&prNumberFlag, "pr-number", "", "numeric pull_request.number")
 	fs.StringVar(&githubAPIBase, "github-api-base", os.Getenv("GITHUB_API_URL"), "GitHub REST API base URL")
 	fs.BoolVar(&deferExitCode, "defer-exit-code", false, "exit 0 after writing exit_code to GITHUB_OUTPUT so subsequent action steps run")
+	fs.StringVar(&mergeTreeFlag, "merge-tree", "false", "run hardened 3-way git merge-tree checks against sibling refs (true|false)")
+	fs.StringVar(&mergeQueueFlag, "merge-queue", "false", "run devmap merge-queue-plan across head and sibling refs (true|false)")
+	fs.StringVar(&siblingsFlag, "siblings", "", "optional comma- or newline-separated sibling commit SHAs or git refs")
+	fs.Var(&siblingFlags, "sibling", "sibling commit SHA or git ref for merge-tree and merge-queue (repeatable)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -487,6 +543,25 @@ func runPRGateAction(args []string) int {
 	if err != nil {
 		emitWorkflowError("devcouncil pr-gate: post-status must be true or false")
 		return prgate.ExitUsage
+	}
+	mergeTree, err := parseStrictBool(mergeTreeFlag)
+	if err != nil {
+		emitWorkflowError("devcouncil pr-gate: merge-tree must be true or false")
+		return prgate.ExitUsage
+	}
+	mergeQueue, err := parseStrictBool(mergeQueueFlag)
+	if err != nil {
+		emitWorkflowError("devcouncil pr-gate: merge-queue must be true or false")
+		return prgate.ExitUsage
+	}
+	siblings := parseSiblingRefs(siblingsFlag, siblingFlags)
+	if mode != "off" {
+		for _, sib := range siblings {
+			if !gitrev.IsRefToken(sib) {
+				emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: invalid sibling ref %q", sib))
+				return prgate.ExitUsage
+			}
+		}
 	}
 
 	if strings.TrimSpace(repoFlag) == "" {
@@ -641,6 +716,9 @@ func runPRGateAction(args []string) int {
 		FullSuiteVerifiedSHA: fullSuiteVerifiedFlag,
 		// Same default as `pr-gate --check-collisions`.
 		CheckCollisions:  true,
+		MergeTree:        mergeTree,
+		MergeQueue:       mergeQueue,
+		Siblings:         siblings,
 		EnforceCoverage:  enforceCoverage,
 		MinCoverageRatio: minCoverageRatio,
 	})
