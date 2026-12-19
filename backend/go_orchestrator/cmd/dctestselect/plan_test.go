@@ -904,3 +904,177 @@ func TestAGoSelectionThatIsEveryTestedPackageCollapsesToEverything(t *testing.T)
 	}}
 	wantCollapsed(t, BuildPlan(in), "go")
 }
+
+func writeTestFixture(t *testing.T, root, rel, content string) {
+	t.Helper()
+	abs := filepath.Join(root, filepath.FromSlash(rel))
+	if err := os.MkdirAll(filepath.Dir(abs), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(abs, []byte(content), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestMultiLanguageTypeScriptSelectivePlans(t *testing.T) {
+	cases := []struct {
+		name        string
+		packageJSON string
+		changed     string
+		testFile    string
+		wantCmd     string
+	}{
+		{
+			name:        "vitest",
+			packageJSON: `{"devDependencies":{"vitest":"^2.0.0"}}`,
+			changed:     "web/src/calc.ts",
+			testFile:    "web/src/calc.test.ts",
+			wantCmd:     "npx --no-install vitest run src/calc.test.ts",
+		},
+		{
+			name:        "jest",
+			packageJSON: `{"devDependencies":{"jest":"^29.0.0"}}`,
+			changed:     "web/src/calc.tsx",
+			testFile:    "web/src/calc.spec.tsx",
+			wantCmd:     "npx --no-install jest --no-cache --runTestsByPath src/calc.spec.tsx",
+		},
+		{
+			name:        "node_test",
+			packageJSON: `{"scripts":{"test":"node --test"}}`,
+			changed:     "web/src/calc.mts",
+			testFile:    "web/src/calc.test.mts",
+			wantCmd:     "node --test src/calc.test.mts",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			writeTestFixture(t, root, "web/package.json", tc.packageJSON)
+			writeTestFixture(t, root, tc.changed, "export const x = 1;\n")
+			writeTestFixture(t, root, tc.testFile, "test('x', () => {});\n")
+
+			in := inputs(
+				withSeed(tc.changed, "x"),
+				withChanged(tc.changed),
+				withTests(tc.testFile),
+			)
+			in.RepoRoot = root
+			p := BuildPlan(in)
+			if p.Everything {
+				t.Fatalf("TypeScript change must not widen to everything: %+v", p.Widened)
+			}
+			sel := wantCmd(t, p, tc.wantCmd)
+			if sel.Dir != "web" {
+				t.Errorf("dir = %q, want web", sel.Dir)
+			}
+			if len(sel.Units) != 1 || sel.Units[0].Kind != "typescript" {
+				t.Errorf("units = %+v, want typescript unit", sel.Units)
+			}
+		})
+	}
+}
+
+func TestMultiLanguagePythonSelectivePlan(t *testing.T) {
+	root := t.TempDir()
+	writeTestFixture(t, root, "py/pyproject.toml", "[tool.pytest.ini_options]\n")
+	writeTestFixture(t, root, "py/app.py", "def f(): return 1\n")
+	writeTestFixture(t, root, "py/tests/test_app.py", "def test_f(): assert True\n")
+
+	in := inputs(
+		withSeed("py/app.py", "f"),
+		withChanged("py/app.py"),
+		withTests("py/tests/test_app.py"),
+	)
+	in.RepoRoot = root
+	p := BuildPlan(in)
+	if p.Everything {
+		t.Fatalf("Python change must not widen to everything: %+v", p.Widened)
+	}
+	sel := wantCmd(t, p, "pytest -p no:cacheprovider tests/test_app.py")
+	if sel.Dir != "py" {
+		t.Errorf("dir = %q, want py", sel.Dir)
+	}
+	if len(sel.Units) != 1 || sel.Units[0].Kind != "python" {
+		t.Errorf("units = %+v, want python unit", sel.Units)
+	}
+	if !strings.Contains(strings.Join(sel.Env, ","), "PYTHONDONTWRITEBYTECODE=1") {
+		t.Errorf("env = %v, want PYTHONDONTWRITEBYTECODE=1", sel.Env)
+	}
+}
+
+func TestMultiLanguageSwiftSelectivePlan(t *testing.T) {
+	root := t.TempDir()
+	writeTestFixture(t, root, "ios/Package.swift", `// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(
+    name: "App",
+    targets: [
+        .testTarget(name: "AppTests"),
+    ]
+)
+`)
+	writeTestFixture(t, root, "ios/Sources/App/Calc.swift", "func add() -> Int { 1 }\n")
+	writeTestFixture(t, root, "ios/Tests/AppTests/CalcTests.swift", "import XCTest\n")
+
+	in := inputs(
+		withSeed("ios/Sources/App/Calc.swift", "add"),
+		withChanged("ios/Sources/App/Calc.swift"),
+		withTests("ios/Tests/AppTests/CalcTests.swift"),
+	)
+	in.RepoRoot = root
+	p := BuildPlan(in)
+	if p.Everything {
+		t.Fatalf("Swift change must not widen to everything: %+v", p.Widened)
+	}
+	if len(p.Selected) != 1 {
+		t.Fatalf("expected 1 selected command, got %q", cmds(p))
+	}
+	sel := p.Selected[0]
+	if sel.Dir != "ios" {
+		t.Errorf("dir = %q, want ios", sel.Dir)
+	}
+	if len(sel.Units) != 1 || sel.Units[0].Kind != "swift" || sel.Units[0].Pkg != "AppTests" {
+		t.Errorf("units = %+v, want swift AppTests", sel.Units)
+	}
+	if len(sel.Argv) < 6 || sel.Argv[0] != "swift" || sel.Argv[1] != "test" || sel.Argv[2] != "--scratch-path" || sel.Argv[4] != "--filter" || sel.Argv[5] != "AppTests" {
+		t.Errorf("argv = %v, want swift test --scratch-path <tmp> --filter AppTests", sel.Argv)
+	}
+}
+
+func TestMultiLanguageManifestsAndUnmappedChangesWidenToEverything(t *testing.T) {
+	manifests := []string{
+		"package.json",
+		"web/package-lock.json",
+		"web/pnpm-lock.yaml",
+		"web/yarn.lock",
+		"web/tsconfig.json",
+		"py/pyproject.toml",
+		"py/requirements.txt",
+		"ios/Package.swift",
+		"ios/Package.resolved",
+	}
+	for _, m := range manifests {
+		t.Run("manifest_"+m, func(t *testing.T) {
+			in := inputs(withChanged(m), withTests("rust/ca/src/engine.rs"))
+			wantEverything(t, BuildPlan(in), m)
+		})
+	}
+
+	t.Run("unrecognized_ts_runner_widens", func(t *testing.T) {
+		root := t.TempDir()
+		writeTestFixture(t, root, "web/package.json", `{"scripts":{"test":"echo nope"}}`)
+		writeTestFixture(t, root, "web/src/a.ts", "")
+		in := inputs(withChanged("web/src/a.ts"), withTests("web/src/a.test.ts"))
+		in.RepoRoot = root
+		wantEverything(t, BuildPlan(in), "no recognized test runner")
+	})
+
+	t.Run("missing_swift_manifest_widens", func(t *testing.T) {
+		root := t.TempDir()
+		writeTestFixture(t, root, "ios/Sources/A.swift", "")
+		in := inputs(withChanged("ios/Sources/A.swift"))
+		in.RepoRoot = root
+		wantEverything(t, BuildPlan(in), "Package.swift")
+	})
+}

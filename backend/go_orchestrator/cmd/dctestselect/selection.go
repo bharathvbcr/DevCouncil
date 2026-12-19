@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/testplan"
 )
 
 // unitSel is what one cargo package or Go package contributes to the selection.
@@ -29,15 +30,22 @@ type unitSel struct {
 // suite also runs. A path inside the mapping is placed; a path it cannot place
 // is refused with a reason, and the caller runs everything.
 type selection struct {
-	in       Inputs
-	excluded map[string]bool
-	rust     map[string]*unitSel
-	gos      map[string]*unitSel
-	dropped  []Dropped
+	in         Inputs
+	excluded   map[string]bool
+	rust       map[string]*unitSel
+	gos        map[string]*unitSel
+	multiTests map[string]bool
+	dropped    []Dropped
 }
 
 func newSelection(in Inputs) *selection {
-	s := &selection{in: in, excluded: map[string]bool{}, rust: map[string]*unitSel{}, gos: map[string]*unitSel{}}
+	s := &selection{
+		in:         in,
+		excluded:   map[string]bool{},
+		rust:       map[string]*unitSel{},
+		gos:        map[string]*unitSel{},
+		multiTests: map[string]bool{},
+	}
 	for _, ex := range in.Excludes {
 		s.excluded[ex] = true
 	}
@@ -171,8 +179,22 @@ func (s *selection) place(p string) (reason string, ok bool) {
 			ps.why = "every target of " + pkg.Name + ": " + p
 		}
 		return "", true
+	case testplan.DetectLanguage(p) == testplan.LangTypeScript,
+		testplan.DetectLanguage(p) == testplan.LangPython,
+		testplan.DetectLanguage(p) == testplan.LangSwift:
+		if _, reason, ok := testplan.ValidateProjectForSource(s.in.RepoRoot, p); !ok {
+			return reason, false
+		}
+		if testplan.IsTestPath(p) {
+			tp := testplan.PlanTests(s.in.RepoRoot, []string{p}, testplan.Options{})
+			if len(tp.Unsupported) > 0 || len(tp.Groups) == 0 {
+				return p + " has no supported test target or runner", false
+			}
+			s.multiTests[p] = true
+		}
+		return "", true
 	}
-	return p + " is neither a Rust nor a Go file", false
+	return p + " is neither a Rust nor a Go file (nor a supported TypeScript, Python, or Swift file)", false
 }
 
 func sortedKeys[V any](m map[string]V) []string {
@@ -243,6 +265,33 @@ func (s *selection) commands(seeds []devmap.BlastSeed) []Selected {
 				func(names []string) Command {
 					return newCommand(s.in.GoDir, append([]string{"go", "test", "-count=1", "-json"}, names...)...)
 				}))
+		}
+	}
+	if len(s.multiTests) > 0 {
+		tp := testplan.PlanTests(s.in.RepoRoot, sortedKeys(s.multiTests), testplan.Options{})
+		for _, g := range tp.Groups {
+			cmd := newCommand(g.WorkDir, g.Argv...)
+			if len(g.Env) > 0 {
+				cmd.Env = append(cmd.Env, g.Env...)
+			}
+			cmd.Log = "selected-" + g.Kind + ".log"
+			units := make([]Unit, 0, len(g.Targets))
+			for _, t := range g.Targets {
+				units = append(units, Unit{Kind: g.Kind, Pkg: t})
+			}
+			own := seedsUnder(seeds, func(file string) bool {
+				if g.WorkDir == "." || g.WorkDir == "" {
+					return true
+				}
+				return strings.HasPrefix(file, g.WorkDir+"/")
+			})
+			out = append(out, Selected{
+				Command: cmd,
+				Units:   units,
+				Files:   g.Files,
+				Seeds:   own,
+				Why:     fmt.Sprintf("blast %s tests (%s)", g.Kind, g.Runner),
+			})
 		}
 	}
 	return out
