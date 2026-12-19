@@ -342,4 +342,3 @@ fn cyclic_namespace_barrels_terminate_without_an_edge() {
     ]);
     assert!(calls(&result, "consumer.ts::run").is_empty());
 }
-

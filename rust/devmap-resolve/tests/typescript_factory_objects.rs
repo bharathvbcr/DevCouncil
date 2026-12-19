@@ -374,7 +374,8 @@ fn svelte5_attach_expressions_resolve_to_script_functions() {
 }
 
 #[test]
-fn module_level_dollar_constructor_factory_exports_resolve_same_file_calls_without_local_binding_miss() {
+fn module_level_dollar_constructor_factory_exports_resolve_same_file_calls_without_local_binding_miss(
+) {
     let schemas = "\
 import * as core from './core';
 import { $constructor } from './core';
@@ -498,9 +499,7 @@ export function $constructor(name: string, init: unknown) {
     let shadowed_calls: Vec<&str> = res
         .edges
         .iter()
-        .filter(|e| {
-            e.edge_kind == EdgeKind::Calls && e.source_symbol == "src/schemas.ts::shadowed"
-        })
+        .filter(|e| e.edge_kind == EdgeKind::Calls && e.source_symbol == "src/schemas.ts::shadowed")
         .map(|e| e.target_symbol.as_str())
         .collect();
     assert!(
@@ -508,4 +507,3 @@ export function $constructor(name: string, init: unknown) {
         "local parameter shadowing ZodPreprocess must abstain: {shadowed_calls:?}"
     );
 }
-

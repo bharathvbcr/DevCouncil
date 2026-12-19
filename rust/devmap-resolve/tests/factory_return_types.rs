@@ -1877,7 +1877,10 @@ export function mustAbstain() {
 
     for (caller_sym, expected) in [
         ("src/caller.ts::runBasic", "src/schemas.ts::ZodString.regex"),
-        ("src/caller.ts::runDotted", "src/schemas.ts::ZodString.regex"),
+        (
+            "src/caller.ts::runDotted",
+            "src/schemas.ts::ZodString.regex",
+        ),
         (
             "src/caller.ts::runObjectChain",
             "src/schemas.ts::ZodType.superRefine",
@@ -1906,4 +1909,3 @@ export function mustAbstain() {
         "unindexed intermediate or unawaited Promise<ZodString> must abstain: {abstained:?}"
     );
 }
-
