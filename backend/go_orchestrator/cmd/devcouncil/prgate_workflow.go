@@ -71,9 +71,9 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		return rep, rep.ExitCode
 	}
 
-	// Resolve optional dcredact egress scrubber outside repository.
-	// If --dcredact (or DCREDACT_BIN) is explicitly passed and missing, inside
-	// the repo, or fails during scrubbing, fail closed with ExitError.
+	// Resolve required dcredact egress scrubber outside repository.
+	// If dcredact is missing, inside the repo, or fails during scrubbing,
+	// fail closed with OutcomeError and ExitError.
 	scrubber, dcredactErr := resolvePRGateDCRedact(opts.Root, opts.DCRedactFlag)
 	if dcredactErr != nil {
 		console.Errorf("pr-gate: %v\n", dcredactErr)
@@ -393,8 +393,8 @@ func runPRGateAction(args []string) int {
 	fs.StringVar(&modeFlag, "mode", "enforce", "gate mode: enforce, advisory, or off")
 	fs.StringVar(&repoFlag, "repo", os.Getenv("GITHUB_WORKSPACE"), "repository directory to analyze")
 	fs.StringVar(&workspaceFlag, "workspace", os.Getenv("GITHUB_WORKSPACE"), "GITHUB_WORKSPACE directory for untrusted-path checks")
-	fs.StringVar(&binDirFlag, "bin-dir", "", "directory outside workspace/repo containing devmap, dcverify, and optional dcredact")
-	fs.StringVar(&dcredactFlag, "dcredact", "", "optional dcredact binary path outside workspace/repo")
+	fs.StringVar(&binDirFlag, "bin-dir", "", "directory outside workspace/repo containing devmap, dcverify, and dcredact")
+	fs.StringVar(&dcredactFlag, "dcredact", "", "dcredact binary path outside workspace/repo (required in enforce and advisory modes)")
 	fs.StringVar(&coverageFlag, "coverage", "", "optional coverage profile path")
 	fs.StringVar(&enforceCoverageFlag, "enforce-coverage", "auto", "diff coverage enforcement mode: auto, true, or false (never read from PR tree)")
 	fs.StringVar(&minCoverageRatioFlag, "min-coverage-ratio", "0.0", "minimum added-line coverage ratio in [0.0, 1.0] when diff coverage enforcement is enabled")
@@ -531,7 +531,7 @@ func runPRGateAction(args []string) int {
 		}
 	}
 
-	// 2. Validate binary directory, required tools, optional dcredact, and coverage path.
+	// 2. Validate binary directory, required tools, dcredact, and coverage path.
 	var devmapBin, dcverifyBin, dcredactBin, coverageReal string
 	if mode != "off" {
 		if strings.TrimSpace(binDirFlag) == "" {

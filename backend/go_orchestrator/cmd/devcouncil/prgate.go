@@ -96,7 +96,7 @@ Exit codes:
 	fs.StringVar(&modeFlag, "mode", "enforce", "gate mode: enforce, advisory, or off (never read from PR tree)")
 	fs.StringVar(&devmapFlag, "devmap", "", "devmap binary path (must be outside repository)")
 	fs.StringVar(&dcverifyFlag, "dcverify", "", "dcverify binary path (must be outside repository)")
-	fs.StringVar(&dcredactFlag, "dcredact", "", "optional dcredact binary path for egress scrubbing (must be outside repository)")
+	fs.StringVar(&dcredactFlag, "dcredact", "", "dcredact binary path for egress scrubbing (required outside repository in enforce and advisory modes)")
 	fs.StringVar(&formatFlag, "format", "json", "stdout format: json, markdown, sarif, or annotations")
 	fs.StringVar(&jsonOut, "json-out", "", "write devcouncil.pr_gate/v1 JSON report to PATH")
 	fs.StringVar(&markdownOut, "markdown-out", "", "write privacy-safe Markdown summary to PATH")
@@ -389,28 +389,14 @@ func isPRGatePreviewSourcePath(p string) bool {
 }
 
 func resolvePRGateDCRedact(root, flagPath string) (*redact.Scrubber, error) {
-	if flagPath != "" {
-		client, err := redact.ResolveOutside(root, flagPath)
-		if err != nil {
-			return nil, err
+	client, err := redact.ResolveOutside(root, flagPath)
+	if err != nil {
+		if errors.Is(err, exec.ErrNotFound) {
+			return nil, fmt.Errorf("dcredact binary not found outside repository: %w: %w", redact.ErrNoBinary, err)
 		}
-		return &redact.Scrubber{Client: client, RequireBinary: true}, nil
+		return nil, err
 	}
-	if env := proc.EnvOverride(redact.BinaryEnv); env.Path != "" {
-		client, err := redact.ResolveOutside(root, "")
-		if err != nil {
-			return nil, err
-		}
-		return &redact.Scrubber{Client: client, RequireBinary: true}, nil
-	}
-	client, err := redact.ResolveOutside(root, "")
-	if err == nil {
-		return &redact.Scrubber{Client: client, RequireBinary: true}, nil
-	}
-	if errors.Is(err, exec.ErrNotFound) {
-		return &redact.Scrubber{}, nil
-	}
-	return nil, err
+	return &redact.Scrubber{Client: client, RequireBinary: true}, nil
 }
 
 func resolvePRGateDevmap(root, flagPath string) (string, error) {

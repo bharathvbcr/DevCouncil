@@ -63,6 +63,7 @@ exit 1
 		Mode:             "enforce",
 		DevmapFlag:       fakeBin,
 		DCVerifyFlag:     makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify),
+		DCRedactFlag:     makeFakeDCRedactForPRGate(t),
 		Format:           "json",
 		JSONOut:          jsonOut,
 		BuildIndex:       false,
@@ -144,6 +145,7 @@ esac
 		Mode:             "enforce",
 		DevmapFlag:       oldBin,
 		DCVerifyFlag:     makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify),
+		DCRedactFlag:     makeFakeDCRedactForPRGate(t),
 		Format:           "json",
 		JSONOut:          jsonOut,
 		BuildIndex:       false,
@@ -194,6 +196,7 @@ exit 0
 		Mode:             "enforce",
 		DevmapFlag:       fakeBin,
 		DCVerifyFlag:     makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify),
+		DCRedactFlag:     makeFakeDCRedactForPRGate(t),
 		Format:           "json",
 		JSONOut:          jsonOut,
 		BuildIndex:       false,
@@ -300,6 +303,7 @@ exec env DEVMAP_AUTOSPAWN=0 "` + realDevmap + `" "$@"
 	}
 
 	dcverifyBin := makeFakeDCVerifyForPRGate(t, e2eCleanDCVerify)
+	dcredactBin := makeFakeDCRedactForPRGate(t)
 
 	outDirA := t.TempDir()
 	repA, exitA := evaluateAndEmitPRGate(context.Background(), prGateEvalOptions{
@@ -309,6 +313,7 @@ exec env DEVMAP_AUTOSPAWN=0 "` + realDevmap + `" "$@"
 		Mode:             "enforce",
 		DevmapFlag:       wrapperBundle,
 		DCVerifyFlag:     dcverifyBin,
+		DCRedactFlag:     dcredactBin,
 		Format:           "json",
 		JSONOut:          filepath.Join(outDirA, "report.json"),
 		MarkdownOut:      filepath.Join(outDirA, "report.md"),
@@ -326,6 +331,7 @@ exec env DEVMAP_AUTOSPAWN=0 "` + realDevmap + `" "$@"
 		Mode:             "enforce",
 		DevmapFlag:       wrapperLegacy,
 		DCVerifyFlag:     dcverifyBin,
+		DCRedactFlag:     dcredactBin,
 		Format:           "json",
 		JSONOut:          filepath.Join(outDirB, "report.json"),
 		MarkdownOut:      filepath.Join(outDirB, "report.md"),
