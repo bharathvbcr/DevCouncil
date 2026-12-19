@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/testplan"
 )
 
 const planSchema = 1
@@ -27,8 +28,8 @@ type Widening struct {
 // package against these, so the unit is the same shape cargo prints in its
 // `to rerun pass` line, not a path this program invented.
 type Unit struct {
-	Kind string `json:"kind"` // "rust" or "go"
-	// Pkg is a cargo package name or a Go import path.
+	Kind string `json:"kind"` // "rust", "go", "typescript", "python", or "swift"
+	// Pkg is a cargo package name, Go import path, or multi-language test target.
 	Pkg string `json:"pkg"`
 	// Runs are the crate's test targets that cargo runs with no feature switched
 	// on. libtest prints a section for each, headed by its source and binary
@@ -237,6 +238,7 @@ type Inputs struct {
 	Excludes []string
 	RustDir  string // repository-relative, where cargo runs
 	GoDir    string // repository-relative, where go runs
+	RepoRoot string // absolute repository root for multi-language manifest resolution
 }
 
 // DefaultRustExcludes is rust.yml's `--exclude` list for its `Test` step: the
@@ -257,6 +259,12 @@ func everythingTrigger(p, rustDir string) (string, bool) {
 		return "build definition " + p, true
 	case "go.mod", "go.sum", "go.work", "go.work.sum":
 		return "Go module definition " + p, true
+	case "package.json", "package-lock.json", "pnpm-lock.yaml", "yarn.lock", "tsconfig.json":
+		return "TypeScript build definition " + p, true
+	case "pyproject.toml", "requirements.txt", "pytest.ini", "setup.cfg":
+		return "Python build definition " + p, true
+	case "Package.swift", "Package.resolved":
+		return "Swift package definition " + p, true
 	}
 	if strings.HasPrefix(p, ".github/") {
 		return "workflow or action " + p, true
@@ -324,12 +332,13 @@ func BuildPlan(in Inputs) Plan {
 			return everything(reason)
 		}
 	}
-	// A file that is neither Rust nor Go has no rule here for which test reads
-	// it: a script a test spawns, a fixture it includes. The graph may index
-	// it and still have no edge to the test, so it cannot be trusted to select.
-	// Rust and Go sources keep the graph-based rule.
+	// A file outside the supported languages (Rust, Go, TypeScript, Python, Swift)
+	// has no rule here for which test reads it: a script a test spawns, a fixture
+	// it includes. The graph may index it and still have no edge to the test, so
+	// it cannot be trusted to select.
 	for _, file := range changedPaths(in) {
-		if !strings.HasSuffix(file, ".rs") && !strings.HasSuffix(file, ".go") {
+		isRustOrGo := strings.HasSuffix(file, ".rs") || strings.HasSuffix(file, ".go")
+		if !isRustOrGo && (in.RepoRoot == "" || !testplan.IsSupportedSourcePath(file)) {
 			return everything(file + " changed with no graph edge to a test")
 		}
 	}
