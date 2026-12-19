@@ -2775,7 +2775,9 @@
     "GitPulse: rust: recall[non_self] card target 0.750 is unmeasured (no labels), so it cannot pass",
     "GitPulse: rust: recall[non_self] is unmeasured (no labels), so it cannot pass",
     "Lappi-decision: python: UniqueGlobal precision 0.042 is below 0.950",
-    "Lappi-decision: python: confident edge precision 0.858 does not meet the absolute floor 0.950"
+    "Lappi-decision: python: confident edge precision 0.858 does not meet the absolute floor 0.950",
+    "c: no pinned corpus in corpora.json covers c (floor 0.600, card target 0.850 unmeasured), so it cannot pass",
+    "java: no pinned corpus in corpora.json covers java (floor 0.600, card target 0.850 unmeasured), so it cannot pass"
   ],
   "schema": 1,
   "superseded": [
