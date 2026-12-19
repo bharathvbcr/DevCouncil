@@ -406,7 +406,8 @@ redacted afterwards.
   before truncation; a section with hunks whose names cannot be read is
   withheld too, and so is any text before the first section header, which
   git never writes.
-- **Verify.** `dcverify` still reads the whole diff — it is a local scanner and its secret
+- **Verify.** Lappi, a model, is shown the diff through the same rule.
+  `dcverify` still reads the whole diff — it is a local scanner and its secret
   gate exists to see credentials — but a gap built from a finding on a secret
   path carries `withheld: secret_path` in place of the quoted line.
 - **`dcgrep`.** `search`, `files` and `rank` refuse a target whose canonical
