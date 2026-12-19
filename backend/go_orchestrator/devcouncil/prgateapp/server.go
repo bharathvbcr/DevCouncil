@@ -114,6 +114,14 @@ func NewServer(cfg ServerConfig) *Server {
 			}
 		}
 	}
+	if cfg.Notifier != nil {
+		if _, already := cfg.Notifier.(*ScrubbingRelayNotifier); !already {
+			cfg.Notifier = &ScrubbingRelayNotifier{
+				Inner:    cfg.Notifier,
+				Scrubber: cfg.Scrubber,
+			}
+		}
+	}
 
 	baseCtx, cancel := context.WithCancel(context.Background())
 	s := &Server{
