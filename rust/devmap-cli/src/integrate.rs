@@ -122,14 +122,6 @@ impl Host {
             Self::OpenCode => &[".opencode/skills"],
         }
     }
-
-    fn registers_global_mcp(self) -> bool {
-        matches!(self, Self::Cursor | Self::Claude | Self::Antigravity)
-    }
-
-    fn registers_codex_mcp(self) -> bool {
-        matches!(self, Self::Codex)
-    }
 }
 
 /// Which config scope `devmap integrate` targets.
@@ -374,7 +366,7 @@ pub fn integrate_user_scope(
     check: bool,
 ) -> anyhow::Result<IntegrateReport> {
     let home = dirs_home()?;
-    let (user_path, _user_doc) = host.user_document(&home).ok_or_else(|| {
+    let (user_path, user_doc) = host.user_document(&home).ok_or_else(|| {
         anyhow!(
             "{}: host has no user-level MCP configuration; use --scope project",
             host.as_str()
@@ -391,55 +383,32 @@ pub fn integrate_user_scope(
         let exe = executable.ok_or_else(|| {
             anyhow!("internal error: devmap executable is required when --servers-only is unset")
         })?;
-        match host {
-            Host::Claude => {
-                let install = claude::claude_plugin_install(&home);
-                let plugin_registration = claude_plugin_registration(&install);
-                if plugin_registration.is_none() {
-                    for error in install.record_error.iter().chain(&install.load_error) {
-                        report.notes.push(format!(
-                            "claude: could not tell whether the Dev Map plugin registers devmap \
-                             ({error}); the user-scope entry was managed as if it does not"
-                        ));
-                    }
+        let plugin_registration = if host == Host::Claude {
+            let install = claude::claude_plugin_install(&home);
+            let registration = claude_plugin_registration(&install);
+            if registration.is_none() {
+                for error in install.record_error.iter().chain(&install.load_error) {
+                    report.notes.push(format!(
+                        "claude: could not tell whether the Dev Map plugin registers devmap \
+                         ({error}); the user-scope entry was managed as if it does not"
+                    ));
                 }
-                let outcome = match &plugin_registration {
-                    Some(plugin_mcp) => retire_beside_plugin(
-                        &user_path,
-                        plugin_mcp,
-                        "user-scope",
-                        None,
-                        false,
-                        dry_run || check,
-                    )?,
-                    None => merge_global_mcp(&user_path, exe, dry_run || check)?,
-                };
-                report.global_mcp.push(outcome);
             }
-            Host::Cursor => {
-                report
-                    .global_mcp
-                    .push(merge_global_mcp(&user_path, exe, dry_run || check)?);
-            }
-            Host::Antigravity => {
-                report.global_mcp.push(merge_antigravity_global_mcp(
-                    &user_path,
-                    exe,
-                    dry_run || check,
-                )?);
-            }
-            Host::Codex => {
-                report
-                    .global_mcp
-                    .push(merge_codex_mcp(&user_path, exe, dry_run || check)?);
-            }
-            Host::OpenCode => {
-                report
-                    .global_mcp
-                    .push(merge_opencode_user_mcp(&home, exe, dry_run || check)?);
-            }
-            Host::Warp => unreachable!("Warp refused above"),
-        }
+            registration
+        } else {
+            None
+        };
+        let outcome = merge_user_scope_devmap_doc(
+            host,
+            &user_path,
+            &user_doc,
+            exe,
+            None,
+            plugin_registration.as_deref(),
+            false,
+            dry_run || check,
+        )?;
+        report.global_mcp.push(outcome);
     }
 
     for spec in servers {
@@ -685,44 +654,25 @@ fn integrate_into(
         None => None,
     };
 
-    if scope != IntegrateScope::Project && host.registers_global_mcp() {
-        let claude_root = (host == Host::Claude).then_some(root.as_path());
-        for path in global_mcp_paths(host)? {
-            let outcome = match &plugin_registration {
-                Some(plugin_mcp) => retire_beside_plugin(
-                    &path,
-                    plugin_mcp,
-                    "user-scope",
-                    claude_root,
-                    retire_duplicates,
-                    dry_run || check,
-                )?,
-                None if host == Host::Antigravity => {
-                    merge_antigravity_global_mcp(&path, executable, dry_run || check)?
-                }
-                None => {
-                    merge_global_mcp_for_project(&path, executable, claude_root, dry_run || check)?
-                }
-            };
-            report.global_mcp.push(outcome);
-        }
-    }
-
-    if scope != IntegrateScope::Project && host == Host::OpenCode {
+    if scope != IntegrateScope::Project {
         let home = dirs_home()?;
-        report.global_mcp.push(merge_opencode_user_mcp(
-            &home,
-            executable,
-            dry_run || check,
-        )?);
-    }
-
-    if host.registers_codex_mcp() {
-        if scope != IntegrateScope::Project {
-            let path = dirs_home()?.join(".codex").join("config.toml");
-            let outcome = merge_codex_mcp(&path, executable, dry_run || check)?;
+        if let Some((user_path, user_doc)) = host.user_document(&home) {
+            let claude_root = (host == Host::Claude).then_some(root.as_path());
+            let outcome = merge_user_scope_devmap_doc(
+                host,
+                &user_path,
+                &user_doc,
+                executable,
+                claude_root,
+                plugin_registration.as_deref(),
+                retire_duplicates,
+                dry_run || check,
+            )?;
             report.global_mcp.push(outcome);
         }
+    }
+
+    if host == Host::Codex {
         report.notes.push(
             "Codex hooks require trust via `/hooks` after install (hash-based; \
              regenerating hooks re-requires trust)"
@@ -893,16 +843,49 @@ fn integrate_into(
     Ok(())
 }
 
-fn global_mcp_paths(host: Host) -> anyhow::Result<Vec<PathBuf>> {
-    let home = dirs_home()?;
-    Ok(match host {
-        Host::Cursor => vec![home.join(".cursor").join("mcp.json")],
-        Host::Claude => vec![claude::claude_global_config(&home)],
-        Host::Antigravity => vec![home.join(".gemini").join("config").join("mcp_config.json")],
-        // Codex uses its TOML path via `merge_codex_mcp`; OpenCode user-level
-        // config is managed under `--scope user`; Warp is project-only.
-        Host::Codex | Host::OpenCode | Host::Warp => Vec::new(),
-    })
+#[allow(clippy::too_many_arguments)]
+fn merge_user_scope_devmap_doc(
+    host: Host,
+    user_path: &Path,
+    user_doc: &HostMcpDoc,
+    executable: &Path,
+    claude_root: Option<&Path>,
+    plugin_registration: Option<&Path>,
+    retire_duplicates: bool,
+    read_only: bool,
+) -> anyhow::Result<McpMergeOutcome> {
+    match host {
+        Host::Claude => match plugin_registration {
+            Some(plugin_mcp) => retire_beside_plugin(
+                user_path,
+                plugin_mcp,
+                "user-scope",
+                claude_root,
+                retire_duplicates,
+                read_only,
+            ),
+            None => merge_global_mcp_for_project(user_path, executable, claude_root, read_only),
+        },
+        Host::Cursor => merge_global_mcp(user_path, executable, read_only),
+        Host::Antigravity => merge_antigravity_global_mcp(user_path, executable, read_only),
+        Host::Codex => merge_codex_mcp(user_path, executable, read_only),
+        Host::OpenCode => {
+            let standard = claude::mcp_entry(executable, None, None)?;
+            let command = standard
+                .get("command")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("mcp entry has no command"))?;
+            let args = standard
+                .get("args")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .cloned();
+            let entry = argv_entry(command, args, None);
+            merge_user_json_server(user_path, user_doc, MCP_SERVER_NAME, entry, read_only)
+        }
+        Host::Warp => unreachable!("Host::Warp has no user_document"),
+    }
 }
 
 /// One per-project `mcpServers` document the merge inspects.
@@ -1237,30 +1220,6 @@ fn attach_http_with_stdio_fallback(entry: &mut Value, url: &str) -> anyhow::Resu
     object.insert("transport".into(), json!("http"));
     object.insert("fallback_transport".into(), json!("stdio"));
     Ok(())
-}
-
-/// Merge `devmap` into OpenCode's user-level `~/.config/opencode/opencode.json`.
-fn merge_opencode_user_mcp(
-    home: &Path,
-    executable: &Path,
-    read_only: bool,
-) -> anyhow::Result<McpMergeOutcome> {
-    let (user_path, user_doc) = Host::OpenCode
-        .user_document(home)
-        .ok_or_else(|| anyhow!("opencode: missing user document definition"))?;
-    let standard = claude::mcp_entry(executable, None, None)?;
-    let command = standard
-        .get("command")
-        .and_then(Value::as_str)
-        .ok_or_else(|| anyhow!("mcp entry has no command"))?;
-    let args = standard
-        .get("args")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .cloned();
-    let entry = argv_entry(command, args, None);
-    merge_user_json_server(&user_path, &user_doc, MCP_SERVER_NAME, entry, read_only)
 }
 
 /// OpenCode's entry: one argv array, a declared local type, and its own name
@@ -7006,6 +6965,40 @@ command = \"/opt/theirs\"\n";
     }
 
     #[test]
+    fn codex_plugin_manifest_paths_all_resolve_inside_plugin_dir() {
+        let dir = scratch("codex-manifest-paths");
+        let plugin = dir.join(".codex-plugin");
+        let hooks = dir.join("hooks");
+        let exe = fixture_exe("/opt/devmap/bin/devmap");
+        write_codex_plugin_assets(&plugin, &hooks, &exe, false, false).unwrap();
+
+        let manifest: Value =
+            serde_json::from_str(&fs::read_to_string(plugin.join("plugin.json")).unwrap()).unwrap();
+        assert_eq!(manifest["hooks"].as_str(), Some("./hooks/hooks.json"));
+        assert_eq!(manifest["mcpServers"].as_str(), Some("./.mcp.json"));
+        assert_eq!(manifest["skills"].as_str(), Some("./skills"));
+
+        for field in ["hooks", "mcpServers", "skills"] {
+            let rel = manifest
+                .get(field)
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("missing `{field}` in plugin.json: {manifest}"));
+            assert!(
+                !rel.starts_with('/') && !rel.contains(".."),
+                "{field}: expected relative path inside .codex-plugin/, got {rel:?}"
+            );
+            let resolved = plugin.join(rel);
+            assert!(
+                resolved.exists(),
+                ".codex-plugin/plugin.json field `{field}` points to `{rel}`, which does not exist at {}",
+                resolved.display()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn codex_plugin_assets_writes_mcp_json_and_all_five_skills_with_ownership_checks() {
         let dir = scratch("codex-bundle-complete");
         let plugin = dir.join(".codex-plugin");
@@ -7080,6 +7073,21 @@ command = \"/opt/theirs\"\n";
         let exe = fixture_exe("/opt/devmap/bin/devmap");
         let map = empty_map();
 
+        // Pre-seed user config with an unrelated key and server to verify merge preserves them.
+        let user_cfg = home.join(".config").join("opencode").join("opencode.json");
+        fs::create_dir_all(user_cfg.parent().unwrap()).unwrap();
+        fs::write(
+            &user_cfg,
+            serde_json::to_string_pretty(&json!({
+                "theme": "solarized",
+                "mcp": {
+                    "other": { "type": "local", "command": ["/usr/bin/other"] }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
         with_test_home(&home, || {
             let oc_report = integrate_with_scope(
                 Host::OpenCode,
@@ -7100,12 +7108,16 @@ command = \"/opt/theirs\"\n";
             .unwrap();
             assert!(oc_report.kept.is_empty(), "{oc_report:?}");
 
-            let user_cfg = home.join(".config").join("opencode").join("opencode.json");
             assert!(
                 user_cfg.is_file(),
                 "IntegrateScope::All must write ~/.config/opencode/opencode.json"
             );
             let user_doc = read(&user_cfg);
+            assert_eq!(user_doc["theme"], "solarized");
+            assert!(
+                user_doc["mcp"].get("other").is_some(),
+                "existing user MCP server must survive: {user_doc}"
+            );
             assert_eq!(
                 user_doc["mcp"]["devmap"]["type"],
                 json!("local"),

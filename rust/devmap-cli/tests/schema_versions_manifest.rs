@@ -3,6 +3,8 @@
 //! pinned to this manifest so cross-repo parity checks (such as Waylode's
 //! `scripts/check-schema-parity.mjs`) never drift from the Rust kernel.
 
+use std::path::Path;
+
 use devmap_extract::cache::EXTRACTION_SCHEMA_VERSION;
 use devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION;
 use devmap_query::contract::HOST_CONTRACT_VERSION;
@@ -11,6 +13,7 @@ use devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
 use devmap_store::csr::DC_GRAPH_VERSION;
 use devmap_store::schema::{CURRENT_SCHEMA_VERSION, MIN_READER_SCHEMA_VERSION};
 use serde_json::Value;
+use std::process::Command;
 
 fn manifest() -> Value {
     let path = concat!(
@@ -51,6 +54,11 @@ fn manifest_pins_every_devmap_schema_and_format_constant() {
         "devmap_formats.code_graph_schema_version disagrees with CODE_GRAPH_SCHEMA_VERSION"
     );
     assert_eq!(
+        m["devmap_formats"]["csr_graph_version"].as_u64(),
+        Some(u64::from(DC_GRAPH_VERSION)),
+        "devmap_formats.csr_graph_version disagrees with DC_GRAPH_VERSION"
+    );
+    assert_eq!(
         m["devmap_formats"]["resolution_reuse_epoch"].as_str(),
         Some(RESOLUTION_REUSE_EPOCH),
         "devmap_formats.resolution_reuse_epoch disagrees with RESOLUTION_REUSE_EPOCH"
@@ -65,9 +73,129 @@ fn manifest_pins_every_devmap_schema_and_format_constant() {
         Some(u64::from(HOST_CONTRACT_VERSION)),
         "devmap_formats.host_contract_version disagrees with HOST_CONTRACT_VERSION"
     );
-    assert_eq!(
-        m["devmap_formats"]["csr_graph_version"].as_u64(),
-        Some(u64::from(DC_GRAPH_VERSION)),
-        "devmap_formats.csr_graph_version disagrees with DC_GRAPH_VERSION"
+}
+
+#[test]
+fn devmap_doctor_json_emits_all_canonical_manifest_schema_fields_without_creating_state() {
+    let m = manifest();
+    let dir = std::env::temp_dir().join(format!(
+        "devmap-doctor-manifest-test-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create temp dir");
+    let output = Command::new(env!("CARGO_BIN_EXE_devmap"))
+        .args(["doctor", "--json"])
+        .current_dir(&dir)
+        .output()
+        .expect("devmap doctor --json must execute");
+    let created_state = dir.join(".devcouncil").exists() || dir.join(".devmap").exists();
+    let _ = std::fs::remove_dir_all(&dir);
+    assert!(
+        output.status.success(),
+        "devmap doctor --json failed: status={:?}, stderr={}",
+        output.status.code(),
+        String::from_utf8_lossy(&output.stderr)
     );
+    let report: Value =
+        serde_json::from_slice(&output.stdout).expect("devmap doctor --json must emit valid JSON");
+
+    assert_eq!(
+        report["expected_schema_version"].as_i64(),
+        m["devmap_store"]["current_schema_version"].as_i64(),
+        "devmap doctor expected_schema_version must match v1.json"
+    );
+    assert_eq!(
+        report["code_graph_schema_version"].as_u64(),
+        m["devmap_formats"]["code_graph_schema_version"].as_u64(),
+        "devmap doctor code_graph_schema_version must match v1.json"
+    );
+    assert_eq!(
+        report["csr_graph_version"].as_u64(),
+        m["devmap_formats"]["csr_graph_version"].as_u64(),
+        "devmap doctor csr_graph_version must match v1.json"
+    );
+    assert_eq!(
+        report["extraction_schema_version"].as_str(),
+        m["devmap_formats"]["extraction_schema_version"].as_str(),
+        "devmap doctor extraction_schema_version must match v1.json"
+    );
+    assert_eq!(
+        report["resolution_reuse_epoch"].as_str(),
+        m["devmap_formats"]["resolution_reuse_epoch"].as_str(),
+        "devmap doctor resolution_reuse_epoch must match v1.json"
+    );
+    assert!(
+        !created_state,
+        "devmap doctor --json must not create workspace state directories"
+    );
+}
+
+#[test]
+fn manifest_sources_cover_every_devmap_and_store_key_and_resolve_on_disk() {
+    let m = manifest();
+    let sources = m["sources"]
+        .as_object()
+        .expect("v1.json must define a top-level `sources` object");
+    let rust_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+
+    // Every numeric/version key in devmap_store, devmap_formats, and dc_store
+    // must have source-location metadata so manifest-driven consumers (such as
+    // Waylode's scripts/check-schema-parity.mjs) discover it with zero hardcoded keys.
+    for group in ["devmap_store", "devmap_formats", "dc_store"] {
+        let obj = m[group]
+            .as_object()
+            .unwrap_or_else(|| panic!("v1.json missing group `{group}`"));
+        assert!(!obj.is_empty(), "v1.json group `{group}` must not be empty");
+        for (key, value) in obj {
+            let full_key = format!("{group}.{key}");
+            let meta = sources
+                .get(&full_key)
+                .and_then(Value::as_object)
+                .unwrap_or_else(|| {
+                    panic!("v1.json `sources` missing metadata entry for `{full_key}`")
+                });
+            let file = meta
+                .get("file")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| panic!("sources.{full_key}.file missing or empty"));
+            let constant = meta
+                .get("constant")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| panic!("sources.{full_key}.constant missing or empty"));
+            let label = meta
+                .get("label")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| panic!("sources.{full_key}.label missing or empty"));
+            let _ = label;
+
+            let full_path = rust_root.join(file);
+            let text = std::fs::read_to_string(&full_path).unwrap_or_else(|e| {
+                panic!(
+                    "sources.{full_key}.file ({}) unreadable: {e}",
+                    full_path.display()
+                )
+            });
+            let decl_prefix = format!("pub const {constant}:");
+            assert!(
+                text.contains(&decl_prefix),
+                "sources.{full_key} points to {file} which does not declare `{decl_prefix}`"
+            );
+
+            // Verify value is a positive integer or decimal integer string.
+            let num = value.as_i64().or_else(|| {
+                value
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|s| s.parse::<i64>().ok())
+            });
+            assert!(
+                num.is_some_and(|n| n > 0),
+                "{full_key} must be a positive integer or decimal string, got {value}"
+            );
+        }
+    }
 }

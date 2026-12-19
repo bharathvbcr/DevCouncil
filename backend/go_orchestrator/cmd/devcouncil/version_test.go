@@ -51,7 +51,7 @@ func TestVersionCommandJSONOutput(t *testing.T) {
 		if err := json.Unmarshal([]byte(strings.TrimSpace(stdout.String())), &payload); err != nil {
 			t.Fatalf("%v returned non-JSON: %v (%s)", args, err, stdout.String())
 		}
-		if !payload.OK || payload.ID != "host" || payload.Component != "devcouncil" || payload.Version != Version || payload.ProtocolVersion != 1 {
+		if !payload.OK || payload.ID != "host" || payload.Component != "devcouncil" || payload.Version != Version || payload.ProtocolVersion != ProtocolVersion {
 			t.Fatalf("%v returned unexpected payload: %+v", args, payload)
 		}
 	}
