@@ -195,7 +195,10 @@ use super::*;
 /// a dispatch candidate only for test callers in its own package directory.
 /// Stored Go edges and unresolved classes are stale. (Neither pull request
 /// bumped; their merges take 33.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "33";
+/// 34: persisted resolver index snapshot and file-scoped delta resolution
+/// sidecars (`resolution-delta-<epoch>-zst1`) with reuse-blob fingerprint
+/// binding, so pre-34 reuse directories cleanly rebuild with delta sidecars.
+pub const RESOLUTION_REUSE_EPOCH: &str = "34";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -3466,7 +3469,7 @@ impl Resolver {
                     Some(candidates) => Arc::clone(candidates),
                     None => {
                         let candidates = self.global_candidates(
-                            &global_candidates,
+                            global_candidates,
                             &ext.file_path,
                             family,
                             &call.callee_name,

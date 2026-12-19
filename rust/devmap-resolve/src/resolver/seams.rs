@@ -23,6 +23,13 @@ use serde::{Deserialize, Serialize};
 
 use super::*;
 
+/// `(dir, package)` key for Go binary hint/process invocation lookup.
+pub type GoPkgKey = (String, String);
+/// `(source_symbol, command_literal, command_expr)` projection of a process invocation.
+pub type ProcessInvocationEntry = (String, Option<String>, Option<String>);
+/// Per-file process invocation record stored in [`SeamIndexState`].
+pub type FileProcessInvocations = (Option<GoPkgKey>, Vec<ProcessInvocationEntry>);
+
 /// Compact per-file projection of the extraction facts consumed by
 /// [`Resolver::resolve_cross_language_seams`]. Stored inside
 /// `ResolutionStateSnapshot` so delta resolution can recompute all
@@ -30,15 +37,9 @@ use super::*;
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SeamIndexState {
     /// Non-test Go files with `go_binary_hints`: `file_path -> ((dir, pkg), hint_values)`.
-    pub go_binary_hints: BTreeMap<String, ((String, String), Vec<String>)>,
+    pub go_binary_hints: BTreeMap<String, (GoPkgKey, Vec<String>)>,
     /// Files with `process_invocations`: `file_path -> (go_pkg_key, Vec<(source_symbol, command_literal, command_expr)>)`.
-    pub process_invocations: BTreeMap<
-        String,
-        (
-            Option<(String, String)>,
-            Vec<(String, Option<String>, Option<String>)>,
-        ),
-    >,
+    pub process_invocations: BTreeMap<String, FileProcessInvocations>,
     /// Files with `embedded_assets`: `file_path -> Vec<(source_symbol, asset_path)>`.
     pub embedded_assets: BTreeMap<String, Vec<(String, String)>>,
     /// Files with `routes`: `file_path -> Vec<(route_node_id, http_method, path_pattern)>`.

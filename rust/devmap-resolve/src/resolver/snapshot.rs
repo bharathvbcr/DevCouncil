@@ -221,7 +221,7 @@ impl Resolver {
     }
 
     /// Helper for tests: return all current bucket fingerprints as a sorted map.
-    #[cfg(test)]
+    #[cfg(all(test, feature = "parse"))]
     pub(super) fn bucket_fingerprints_sorted(&self) -> std::collections::BTreeMap<u64, u64> {
         self.bucket_fingerprints
             .iter()

@@ -167,7 +167,7 @@ impl<W: Write> BinSerializer<W> {
     }
 }
 
-impl<'a, W: Write> ser::Serializer for &'a mut BinSerializer<W> {
+impl<W: Write> ser::Serializer for &mut BinSerializer<W> {
     type Ok = ();
     type Error = CodecError;
 
@@ -339,7 +339,7 @@ impl<'a, W: Write> ser::Serializer for &'a mut BinSerializer<W> {
     }
 }
 
-impl<'a, W: Write> SerializeSeq for &'a mut BinSerializer<W> {
+impl<W: Write> SerializeSeq for &mut BinSerializer<W> {
     type Ok = ();
     type Error = CodecError;
 
@@ -352,7 +352,7 @@ impl<'a, W: Write> SerializeSeq for &'a mut BinSerializer<W> {
     }
 }
 
-impl<'a, W: Write> SerializeTuple for &'a mut BinSerializer<W> {
+impl<W: Write> SerializeTuple for &mut BinSerializer<W> {
     type Ok = ();
     type Error = CodecError;
 
@@ -365,7 +365,7 @@ impl<'a, W: Write> SerializeTuple for &'a mut BinSerializer<W> {
     }
 }
 
-impl<'a, W: Write> SerializeTupleStruct for &'a mut BinSerializer<W> {
+impl<W: Write> SerializeTupleStruct for &mut BinSerializer<W> {
     type Ok = ();
     type Error = CodecError;
 
@@ -378,7 +378,7 @@ impl<'a, W: Write> SerializeTupleStruct for &'a mut BinSerializer<W> {
     }
 }
 
-impl<'a, W: Write> SerializeTupleVariant for &'a mut BinSerializer<W> {
+impl<W: Write> SerializeTupleVariant for &mut BinSerializer<W> {
     type Ok = ();
     type Error = CodecError;
 
@@ -391,7 +391,7 @@ impl<'a, W: Write> SerializeTupleVariant for &'a mut BinSerializer<W> {
     }
 }
 
-impl<'a, W: Write> SerializeMap for &'a mut BinSerializer<W> {
+impl<W: Write> SerializeMap for &mut BinSerializer<W> {
     type Ok = ();
     type Error = CodecError;
 
@@ -408,7 +408,7 @@ impl<'a, W: Write> SerializeMap for &'a mut BinSerializer<W> {
     }
 }
 
-impl<'a, W: Write> SerializeStruct for &'a mut BinSerializer<W> {
+impl<W: Write> SerializeStruct for &mut BinSerializer<W> {
     type Ok = ();
     type Error = CodecError;
 
@@ -426,7 +426,7 @@ impl<'a, W: Write> SerializeStruct for &'a mut BinSerializer<W> {
     }
 }
 
-impl<'a, W: Write> SerializeStructVariant for &'a mut BinSerializer<W> {
+impl<W: Write> SerializeStructVariant for &mut BinSerializer<W> {
     type Ok = ();
     type Error = CodecError;
 
@@ -584,7 +584,7 @@ impl<R: Read> BinDeserializer<R> {
     }
 }
 
-impl<'de, 'a, R: Read> de::Deserializer<'de> for &'a mut BinDeserializer<R> {
+impl<'de, R: Read> de::Deserializer<'de> for &mut BinDeserializer<R> {
     type Error = CodecError;
 
     fn deserialize_any<V: Visitor<'de>>(self, _visitor: V) -> CodecResult<V::Value> {
