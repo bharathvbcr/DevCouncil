@@ -63,7 +63,7 @@ fn run_cli(root: &Path, args: &[&str], extra_env: &[(&str, &str)]) -> Output {
         .env_remove("DEVMAP_AUTOSPAWN")
         // The lazy freshness walk's 30 ms default cancels on a loaded host and
         // the footer then says "unverified" instead of "stale".
-        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "2000")
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "120000")
         // The daemon probe's 12 ms connect and handshake bounds are wall-clock:
         // on a loaded host a listening daemon (or the mock one below) is not
         // scheduled in time, the CLI reads it as wedged and answers locally,

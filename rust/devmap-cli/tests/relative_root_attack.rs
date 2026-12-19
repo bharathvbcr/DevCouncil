@@ -45,6 +45,12 @@ fn repo(parent: &Path, name: &str) -> PathBuf {
 
 fn run(cwd: &Path, args: &[&str]) -> Output {
     Command::new(devmap())
+        // The lazy freshness walk's 30 ms default is a wall-clock budget: on a
+        // loaded host one of two otherwise identical queries had its walk
+        // cancelled and answered "unverified" while the other verified, so the
+        // `..` and plain answers differed. These tests compare what the store
+        // serves, so the walk gets a ceiling that only bounds a hang.
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "120000")
         .args(args)
         .current_dir(cwd)
         .output()

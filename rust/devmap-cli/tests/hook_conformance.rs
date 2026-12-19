@@ -2164,6 +2164,13 @@ fn skeleton_cli_empty_file_is_not_not_in_index() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// The lazy freshness walk's 30 ms default is a wall-clock budget: on a loaded
+/// host it was cancelled and the clean skeleton carried an "index freshness
+/// unverified" warning that has nothing to do with the parse. The skeleton
+/// warnings under test are the parse's, so the walk gets a ceiling that only
+/// bounds a hang.
+const FRESHNESS_CEILING_MS: &str = "120000";
+
 #[test]
 fn skeleton_cli_warns_on_broken_file_and_omits_warning_on_clean_file() {
     let root = scratch("skeleton-incomplete");
@@ -2182,6 +2189,7 @@ fn skeleton_cli_warns_on_broken_file_and_omits_warning_on_clean_file() {
 
     // Broken file: JSON must include walk_incomplete.
     let broken_json_out = Command::new(DEVMAP)
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", FRESHNESS_CEILING_MS)
         .args(["--json", "skeleton", "broken.rs"])
         .current_dir(&root)
         .output()
@@ -2202,6 +2210,7 @@ fn skeleton_cli_warns_on_broken_file_and_omits_warning_on_clean_file() {
 
     // Broken file: text output must include warning line.
     let broken_text_out = Command::new(DEVMAP)
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", FRESHNESS_CEILING_MS)
         .args(["skeleton", "broken.rs"])
         .current_dir(&root)
         .output()
@@ -2219,6 +2228,7 @@ fn skeleton_cli_warns_on_broken_file_and_omits_warning_on_clean_file() {
 
     // Clean file: JSON omits walk_incomplete, text output has no warning.
     let clean_json_out = Command::new(DEVMAP)
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", FRESHNESS_CEILING_MS)
         .args(["--json", "skeleton", "clean.rs"])
         .current_dir(&root)
         .output()
@@ -2235,6 +2245,7 @@ fn skeleton_cli_warns_on_broken_file_and_omits_warning_on_clean_file() {
     );
 
     let clean_text_out = Command::new(DEVMAP)
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", FRESHNESS_CEILING_MS)
         .args(["skeleton", "clean.rs"])
         .current_dir(&root)
         .output()
