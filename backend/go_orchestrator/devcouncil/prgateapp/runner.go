@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
@@ -59,10 +60,11 @@ type RunRequest struct {
 // SuiteResult aggregates all three hosted PR Gate verification stages executed
 // against a single ephemeral checkout.
 type SuiteResult struct {
-	PRGate    prgate.Report
-	PRGateErr error
-	Verify    VerifyReport
-	Dedup     DedupReport
+	PRGate                prgate.Report
+	PRGateErr             error
+	Verify                VerifyReport
+	Dedup                 DedupReport
+	ShortCircuitedByDedup bool
 }
 
 // Runner executes `devcouncil pr-gate` against a pull request and returns the
@@ -422,6 +424,9 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	if err != nil {
 		return prgate.Report{}, err
 	}
+	if res.ShortCircuitedByDedup {
+		return prgate.Report{}, errors.New("PR Gate evaluation short-circuited by Stage 1 deduplication collision")
+	}
 	if res.PRGateErr != nil {
 		return prgate.Report{}, res.PRGateErr
 	}
@@ -479,8 +484,15 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 		checkout.dedupDegraded,
 	)
 
+	if dedupReport.HasBlockingCollision() {
+		return SuiteResult{
+			Dedup:                 dedupReport,
+			ShortCircuitedByDedup: true,
+		}, nil
+	}
+
 	// Stage 2: Deterministic Manvi verification (`dcverify` + range/policy gates).
-	verifyReport := runManviVerifyStage(runCtx, checkout.repoDir, req.BaseSHA, req.HeadSHA, r.DCVerifyBin)
+	verifyReport, rangeRes, mergeBaseSHA := runManviVerifyStage(runCtx, checkout.repoDir, req.BaseSHA, req.HeadSHA, r.DCVerifyBin)
 
 	// Stage 3: Existing `devcouncil pr-gate` static analysis + DevMap blast.
 	jsonOut := filepath.Join(checkout.workDir, "pr-gate.json")
@@ -494,6 +506,31 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 		"--json-out", jsonOut,
 		fmt.Sprintf("--build-index=%t", r.BuildIndex),
 		"--timeout", timeout.String(),
+	}
+	if gitrev.IsSHA40(mergeBaseSHA) {
+		precomputedPath := filepath.Join(checkout.workDir, "precomputed-verify.json")
+		handoffBytes, marshalErr := json.Marshal(verify.PrecomputedRangeHandoff{
+			BaseSHA:      req.BaseSHA,
+			MergeBaseSHA: mergeBaseSHA,
+			HeadSHA:      req.HeadSHA,
+			GateMode:     "enforce",
+			Result:       rangeRes,
+		})
+		if marshalErr != nil {
+			return SuiteResult{
+				Verify:    verifyReport,
+				Dedup:     dedupReport,
+				PRGateErr: fmt.Errorf("marshal precomputed verify handoff: %w", marshalErr),
+			}, nil
+		}
+		if writeErr := os.WriteFile(precomputedPath, handoffBytes, 0o600); writeErr != nil {
+			return SuiteResult{
+				Verify:    verifyReport,
+				Dedup:     dedupReport,
+				PRGateErr: fmt.Errorf("write precomputed verify handoff: %w", writeErr),
+			}, nil
+		}
+		args = append(args, "--precomputed-verify-json", precomputedPath)
 	}
 	if r.DevMapBin != "" {
 		args = append(args, "--devmap", r.DevMapBin)

@@ -58,8 +58,13 @@ func setupShiftedOffsetMergeQueueFixture(t *testing.T) (fx *gitHTTPFixture, base
 	t.Helper()
 	fx = newGitHTTPFixture(t, "")
 	baseSrc := `pub fn alpha() -> i32 {
-    let x = 1;
-    x + 1
+    let a = 1;
+    let b = 2;
+    let c = 3;
+    let d = 4;
+    let e = 5;
+    let x = 6;
+    a + b + c + d + e + x
 }
 
 pub fn beta() -> i32 {
@@ -69,20 +74,22 @@ pub fn beta() -> i32 {
 `
 	baseSHA = fx.commitFile("src/shared.rs", baseSrc, "base commit")
 
-	// PR head expands alpha()'s body (shifting beta()'s byte offsets relative to base)
-	// without touching beta().
+	// PR head expands the top of alpha()'s body (shifting beta()'s byte offsets
+	// relative to base) while leaving the bottom of alpha() untouched so 3-way
+	// git merge-tree merges cleanly and Stage 4 detects the semantic conflict.
 	runGit(t, fx.workDir, "checkout", "-b", "pr-head", baseSHA)
 	headSrc := strings.Replace(
 		baseSrc,
-		"    let x = 1;\n    x + 1",
-		"    let pad_a = 100;\n    let pad_b = 200;\n    let pad_c = pad_a + pad_b;\n    let x = 10;\n    x + pad_c",
+		"    let a = 1;",
+		"    let pad_a = 100;\n    let pad_b = 200;\n    let pad_c = pad_a + pad_b;\n    let a = 10 + pad_c;",
 		1,
 	)
 	headSHA = fx.commitFile("src/shared.rs", headSrc, "pr head shifts offsets and edits alpha")
 
-	// Sibling PR 1 edits alpha() from base -> direct symbol conflict with PR head.
+	// Sibling PR 1 edits the bottom of alpha() from base -> clean 3-way textual
+	// merge with PR head, direct symbol conflict on alpha() in Stage 4.
 	runGit(t, fx.workDir, "checkout", "-b", "sib-conflict", baseSHA)
-	sibConflictSrc := strings.Replace(baseSrc, "let x = 1;", "let x = 99;", 1)
+	sibConflictSrc := strings.Replace(baseSrc, "let x = 6;", "let x = 99;", 1)
 	sibConflictSHA = fx.commitFile("src/shared.rs", sibConflictSrc, "sibling edits alpha")
 
 	// Sibling PR 2 edits only beta() from base -> disjoint from PR head and sibling 1.
