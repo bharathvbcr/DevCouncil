@@ -9,8 +9,20 @@ import (
 
 // CompletenessEnvelopeSchemaVersion is the current schema version of
 // DevMapCompletenessEnvelope shared between Go orchestrators and
-// rust/dc-evidence.
-const CompletenessEnvelopeSchemaVersion = 1
+// rust/dc-evidence. v2 unifies walk_incomplete to ["string", "null"]; v1
+// boolean payloads remain readable via UnmarshalJSON for historical replay.
+const CompletenessEnvelopeSchemaVersion = 2
+
+// WalkIncompleteReason returns a non-empty reason pointer suitable for
+// DevMapCompletenessEnvelope.WalkIncomplete. Blank inputs fall back to
+// "walk_incomplete".
+func WalkIncompleteReason(reason string) *string {
+	trimmed := strings.TrimSpace(reason)
+	if trimmed == "" {
+		trimmed = "walk_incomplete"
+	}
+	return &trimmed
+}
 
 // Canonical observation fact keys serialized for deterministic replay in
 // rust/dc-evidence.
@@ -38,11 +50,72 @@ type CompletenessUnattributed struct {
 type DevMapCompletenessEnvelope struct {
 	SchemaVersion   int                        `json:"schema_version"`
 	Complete        bool                       `json:"complete"`
-	WalkIncomplete  bool                       `json:"walk_incomplete"`
+	WalkIncomplete  *string                    `json:"walk_incomplete"`
 	Truncated       bool                       `json:"truncated"`
 	Stale           bool                       `json:"stale"`
 	DegradedReasons []string                   `json:"degraded_reasons"`
 	Unattributed    []CompletenessUnattributed `json:"unattributed,omitempty"`
+}
+
+// IsWalkIncomplete reports whether the envelope carries a non-empty
+// walk_incomplete reason.
+func (e DevMapCompletenessEnvelope) IsWalkIncomplete() bool {
+	return e.WalkIncomplete != nil && strings.TrimSpace(*e.WalkIncomplete) != ""
+}
+
+func (e *DevMapCompletenessEnvelope) markWalkIncomplete(reason string) {
+	if e.IsWalkIncomplete() {
+		return
+	}
+	e.WalkIncomplete = WalkIncompleteReason(reason)
+}
+
+// UnmarshalJSON decodes both v2 envelopes (walk_incomplete as string|null) and
+// legacy v1 envelopes (walk_incomplete as boolean) so historical provenance
+// logs continue to replay cleanly.
+func (e *DevMapCompletenessEnvelope) UnmarshalJSON(data []byte) error {
+	var raw struct {
+		SchemaVersion   int                        `json:"schema_version"`
+		Complete        bool                       `json:"complete"`
+		WalkIncomplete  json.RawMessage            `json:"walk_incomplete"`
+		Truncated       bool                       `json:"truncated"`
+		Stale           bool                       `json:"stale"`
+		DegradedReasons []string                   `json:"degraded_reasons"`
+		Unattributed    []CompletenessUnattributed `json:"unattributed,omitempty"`
+	}
+	if err := json.Unmarshal(data, &raw); err != nil {
+		return err
+	}
+	e.SchemaVersion = raw.SchemaVersion
+	e.Complete = raw.Complete
+	e.Truncated = raw.Truncated
+	e.Stale = raw.Stale
+	e.DegradedReasons = raw.DegradedReasons
+	e.Unattributed = raw.Unattributed
+	e.WalkIncomplete = nil
+
+	trimmed := strings.TrimSpace(string(raw.WalkIncomplete))
+	if trimmed == "" || trimmed == "null" {
+		return nil
+	}
+	var s string
+	if err := json.Unmarshal(raw.WalkIncomplete, &s); err == nil {
+		if strings.TrimSpace(s) != "" {
+			e.WalkIncomplete = &s
+		}
+		return nil
+	}
+	var b bool
+	if err := json.Unmarshal(raw.WalkIncomplete, &b); err == nil {
+		if raw.SchemaVersion >= 2 {
+			return fmt.Errorf("v2 completeness envelope walk_incomplete must be string or null, not boolean")
+		}
+		if b {
+			e.WalkIncomplete = WalkIncompleteReason("walk_incomplete")
+		}
+		return nil
+	}
+	return fmt.Errorf("walk_incomplete must be string or null (or legacy v1 bool), got %s", trimmed)
 }
 
 // Normalize canonicalizes slices and enforces the fail-closed Complete
@@ -51,12 +124,15 @@ func (e *DevMapCompletenessEnvelope) Normalize() {
 	if e.SchemaVersion <= 0 {
 		e.SchemaVersion = CompletenessEnvelopeSchemaVersion
 	}
+	if e.WalkIncomplete != nil && strings.TrimSpace(*e.WalkIncomplete) == "" {
+		e.WalkIncomplete = nil
+	}
 	e.DegradedReasons = uniqueSortedEnvelopeStrings(e.DegradedReasons)
 	e.Unattributed = uniqueSortedUnattributed(e.Unattributed)
 	if e.DegradedReasons == nil {
 		e.DegradedReasons = []string{}
 	}
-	if e.WalkIncomplete || e.Truncated || e.Stale || len(e.DegradedReasons) > 0 || len(e.Unattributed) > 0 {
+	if e.IsWalkIncomplete() || e.Truncated || e.Stale || len(e.DegradedReasons) > 0 || len(e.Unattributed) > 0 {
 		e.Complete = false
 	}
 }
@@ -79,10 +155,14 @@ func (e DevMapCompletenessEnvelope) ObservationFacts() map[string]any {
 		}
 		unattrib = append(unattrib, entry)
 	}
+	var walkIncomplete any
+	if norm.IsWalkIncomplete() {
+		walkIncomplete = *norm.WalkIncomplete
+	}
 	return map[string]any{
 		FactCompletenessSchemaVersion:   norm.SchemaVersion,
 		FactCompletenessComplete:        norm.Complete,
-		FactCompletenessWalkIncomplete:  norm.WalkIncomplete,
+		FactCompletenessWalkIncomplete:  walkIncomplete,
 		FactCompletenessTruncated:       norm.Truncated,
 		FactCompletenessStale:           norm.Stale,
 		FactCompletenessDegradedReasons: reasons,
@@ -104,8 +184,8 @@ func MergeCompletenessEnvelopes(envs ...DevMapCompletenessEnvelope) DevMapComple
 		if !norm.Complete {
 			out.Complete = false
 		}
-		if norm.WalkIncomplete {
-			out.WalkIncomplete = true
+		if norm.IsWalkIncomplete() {
+			out.markWalkIncomplete(*norm.WalkIncomplete)
 		}
 		if norm.Truncated {
 			out.Truncated = true
@@ -127,7 +207,7 @@ func CompletenessEnvelopeFromBlast(blast *Blast) DevMapCompletenessEnvelope {
 		env := DevMapCompletenessEnvelope{
 			SchemaVersion:   CompletenessEnvelopeSchemaVersion,
 			Complete:        false,
-			WalkIncomplete:  true,
+			WalkIncomplete:  WalkIncompleteReason("blast_unavailable"),
 			DegradedReasons: []string{"blast_unavailable"},
 		}
 		env.Normalize()
@@ -148,7 +228,7 @@ func CompletenessEnvelopeFromBlastClassification(complete bool, cls BlastClassif
 	}
 	if cls.UnattributedMismatch {
 		env.Complete = false
-		env.WalkIncomplete = true
+		env.markWalkIncomplete("blast_unattributed_mismatch")
 		env.DegradedReasons = append(env.DegradedReasons, "blast_unattributed_mismatch")
 		env.Normalize()
 		return env
@@ -157,15 +237,15 @@ func CompletenessEnvelopeFromBlastClassification(complete bool, cls BlastClassif
 	for _, sig := range cls.Signals {
 		switch sig.Kind {
 		case BlastSignalKindImpactIncomplete:
-			env.WalkIncomplete = true
+			env.markWalkIncomplete("blast_impact_incomplete")
 			env.Truncated = true
 			env.DegradedReasons = append(env.DegradedReasons, "blast_impact_incomplete")
 		case BlastSignalKindTestsIncomplete:
-			env.WalkIncomplete = true
+			env.markWalkIncomplete("blast_affected_tests_incomplete")
 			env.Truncated = true
 			env.DegradedReasons = append(env.DegradedReasons, "blast_affected_tests_incomplete")
 		case BlastSignalKindPartialCoverage:
-			env.WalkIncomplete = true
+			env.markWalkIncomplete("blast_partial_coverage")
 			env.Truncated = true
 			env.DegradedReasons = append(env.DegradedReasons, "blast_partial_coverage")
 		case BlastSignalKindOwnersUnavailable:
@@ -185,7 +265,7 @@ func CompletenessEnvelopeFromBlastClassification(complete bool, cls BlastClassif
 			})
 			env.DegradedReasons = append(env.DegradedReasons, "blast_no_post_image_binary")
 		case BlastSignalKindNoPostImageLines:
-			env.WalkIncomplete = true
+			env.markWalkIncomplete("blast_no_post_image_lines")
 			env.Unattributed = append(env.Unattributed, CompletenessUnattributed{
 				Path:   sig.Path,
 				Reason: string(sig.Kind),
@@ -198,7 +278,7 @@ func CompletenessEnvelopeFromBlastClassification(complete bool, cls BlastClassif
 			BlastSignalKindBasisMismatch,
 			BlastSignalKindContentUnavailable,
 			BlastSignalKindBeyondEndOfFile:
-			env.WalkIncomplete = true
+			env.markWalkIncomplete("blast_" + string(sig.Kind))
 			env.Unattributed = append(env.Unattributed, CompletenessUnattributed{
 				Path:   sig.Path,
 				Reason: string(sig.Kind),
@@ -206,14 +286,14 @@ func CompletenessEnvelopeFromBlastClassification(complete bool, cls BlastClassif
 			})
 			env.DegradedReasons = append(env.DegradedReasons, "blast_"+string(sig.Kind))
 		case BlastSignalKindIncompleteUnexplained:
-			env.WalkIncomplete = true
+			env.markWalkIncomplete("blast_incomplete_unexplained")
 			env.DegradedReasons = append(env.DegradedReasons, "blast_incomplete_unexplained")
 		case BlastSignalKindUnknownUnattributed:
-			env.WalkIncomplete = true
 			reason := strings.TrimSpace(sig.RawKind)
 			if reason == "" {
 				reason = string(BlastSignalKindUnknownUnattributed)
 			}
+			env.markWalkIncomplete("blast_unknown_unattributed:" + reason)
 			env.Unattributed = append(env.Unattributed, CompletenessUnattributed{
 				Path:   sig.Path,
 				Reason: reason,
@@ -221,15 +301,14 @@ func CompletenessEnvelopeFromBlastClassification(complete bool, cls BlastClassif
 			})
 			env.DegradedReasons = append(env.DegradedReasons, "blast_unknown_unattributed:"+reason)
 		case BlastSignalKindUnknownUnavailable:
-			env.WalkIncomplete = true
 			raw := strings.TrimSpace(sig.RawKind)
 			if raw == "" {
 				raw = string(BlastSignalKindUnknownUnavailable)
 			}
+			env.markWalkIncomplete("blast_unknown_unavailable:" + raw)
 			env.DegradedReasons = append(env.DegradedReasons, "blast_unknown_unavailable:"+raw)
 		default:
 			// Fail closed on any unrecognized signal kind.
-			env.WalkIncomplete = true
 			raw := strings.TrimSpace(sig.RawKind)
 			if raw == "" {
 				raw = strings.TrimSpace(string(sig.Kind))
@@ -237,12 +316,13 @@ func CompletenessEnvelopeFromBlastClassification(complete bool, cls BlastClassif
 			if raw == "" {
 				raw = "unknown"
 			}
+			env.markWalkIncomplete("blast_unknown_signal:" + raw)
 			env.DegradedReasons = append(env.DegradedReasons, "blast_unknown_signal:"+raw)
 		}
 	}
 
 	if !complete && len(env.DegradedReasons) == 0 && len(env.Unattributed) == 0 {
-		env.WalkIncomplete = true
+		env.markWalkIncomplete("blast_incomplete_unexplained")
 		env.DegradedReasons = append(env.DegradedReasons, "blast_incomplete_unexplained")
 	}
 	env.Normalize()
@@ -256,7 +336,7 @@ func CompletenessEnvelopeFromStatus(status *Status) DevMapCompletenessEnvelope {
 		env := DevMapCompletenessEnvelope{
 			SchemaVersion:   CompletenessEnvelopeSchemaVersion,
 			Complete:        false,
-			WalkIncomplete:  true,
+			WalkIncomplete:  WalkIncompleteReason("status_unavailable"),
 			Stale:           true,
 			DegradedReasons: []string{"status_unavailable"},
 		}
@@ -269,29 +349,30 @@ func CompletenessEnvelopeFromStatus(status *Status) DevMapCompletenessEnvelope {
 		DegradedReasons: []string{},
 	}
 	if status.GenerationID <= 0 || status.NodeCount <= 0 {
-		env.WalkIncomplete = true
+		env.markWalkIncomplete("index_uninitialized")
 		env.DegradedReasons = append(env.DegradedReasons, "index_uninitialized")
 	}
 	if !status.IsFresh {
 		env.Stale = true
-		env.WalkIncomplete = true
+		env.markWalkIncomplete("index_stale")
 		env.DegradedReasons = append(env.DegradedReasons, "index_stale")
 	}
 	if status.PendingCount > 0 {
 		env.Stale = true
-		env.WalkIncomplete = true
+		env.markWalkIncomplete("index_pending_updates")
 		env.DegradedReasons = append(env.DegradedReasons, "index_pending_updates")
 	}
 	if status.Quarantined > 0 {
-		env.WalkIncomplete = true
+		env.markWalkIncomplete("index_quarantined_files")
 		env.DegradedReasons = append(env.DegradedReasons, "index_quarantined_files")
 	}
 	if status.DegradedReason != nil && strings.TrimSpace(*status.DegradedReason) != "" {
-		env.WalkIncomplete = true
-		env.DegradedReasons = append(env.DegradedReasons, "index_degraded:"+strings.TrimSpace(*status.DegradedReason))
+		reason := "index_degraded:" + strings.TrimSpace(*status.DegradedReason)
+		env.markWalkIncomplete(reason)
+		env.DegradedReasons = append(env.DegradedReasons, reason)
 	}
 	if hasNonEmptyCoverageGaps(status.CoverageGaps) {
-		env.WalkIncomplete = true
+		env.markWalkIncomplete("index_coverage_gaps")
 		env.DegradedReasons = append(env.DegradedReasons, "index_coverage_gaps")
 	}
 	env.Normalize()
@@ -314,7 +395,7 @@ func CompletenessEnvelopeFromAdvancedResult(res AdvancedResult) DevMapCompletene
 		DegradedReasons: []string{},
 	}
 	if len(strings.TrimSpace(string(res.Data))) == 0 {
-		dataEnv.WalkIncomplete = true
+		dataEnv.markWalkIncomplete("advanced_payload_empty")
 		dataEnv.DegradedReasons = append(dataEnv.DegradedReasons, "advanced_payload_empty")
 		dataEnv.Normalize()
 		envs = append(envs, dataEnv)
@@ -322,7 +403,7 @@ func CompletenessEnvelopeFromAdvancedResult(res AdvancedResult) DevMapCompletene
 	}
 	var doc map[string]any
 	if err := json.Unmarshal(res.Data, &doc); err != nil || doc == nil {
-		dataEnv.WalkIncomplete = true
+		dataEnv.markWalkIncomplete("advanced_payload_invalid")
 		dataEnv.DegradedReasons = append(dataEnv.DegradedReasons, "advanced_payload_invalid")
 		dataEnv.Normalize()
 		envs = append(envs, dataEnv)
@@ -341,12 +422,12 @@ func inspectAdvancedCompleteness(m map[string]any, env *DevMapCompletenessEnvelo
 	switch v := m["walk_incomplete"].(type) {
 	case bool:
 		if v {
-			env.WalkIncomplete = true
+			env.markWalkIncomplete("walk_incomplete")
 			env.DegradedReasons = append(env.DegradedReasons, "walk_incomplete")
 		}
 	case string:
 		if trimmed := strings.TrimSpace(v); trimmed != "" {
-			env.WalkIncomplete = true
+			env.markWalkIncomplete(trimmed)
 			env.DegradedReasons = append(env.DegradedReasons, "walk_incomplete:"+trimmed)
 		}
 	}
@@ -360,23 +441,23 @@ func inspectAdvancedCompleteness(m map[string]any, env *DevMapCompletenessEnvelo
 	}
 	if stale, ok := m["stale"].(bool); ok && stale {
 		env.Stale = true
-		env.WalkIncomplete = true
+		env.markWalkIncomplete("stale")
 		env.DegradedReasons = append(env.DegradedReasons, "stale")
 	}
 	switch v := m["degraded"].(type) {
 	case bool:
 		if v {
-			env.WalkIncomplete = true
+			env.markWalkIncomplete("degraded")
 			env.DegradedReasons = append(env.DegradedReasons, "degraded")
 		}
 	case string:
 		if trimmed := strings.TrimSpace(v); trimmed != "" {
-			env.WalkIncomplete = true
+			env.markWalkIncomplete("degraded:" + trimmed)
 			env.DegradedReasons = append(env.DegradedReasons, "degraded:"+trimmed)
 		}
 	case []any:
 		if len(v) > 0 {
-			env.WalkIncomplete = true
+			env.markWalkIncomplete("degraded")
 			added := false
 			for _, elem := range v {
 				if s, ok := elem.(string); ok && strings.TrimSpace(s) != "" {
@@ -390,11 +471,11 @@ func inspectAdvancedCompleteness(m map[string]any, env *DevMapCompletenessEnvelo
 		}
 	}
 	if dr, ok := m["degraded_reason"].(string); ok && strings.TrimSpace(dr) != "" {
-		env.WalkIncomplete = true
+		env.markWalkIncomplete("degraded:" + strings.TrimSpace(dr))
 		env.DegradedReasons = append(env.DegradedReasons, "degraded:"+strings.TrimSpace(dr))
 	}
 	if drs, ok := m["degraded_reasons"].([]any); ok && len(drs) > 0 {
-		env.WalkIncomplete = true
+		env.markWalkIncomplete("degraded")
 		added := false
 		for _, elem := range drs {
 			if s, ok := elem.(string); ok && strings.TrimSpace(s) != "" {
@@ -407,16 +488,16 @@ func inspectAdvancedCompleteness(m map[string]any, env *DevMapCompletenessEnvelo
 		}
 	}
 	if inc, ok := m["incomplete_reason"].(string); ok && strings.TrimSpace(inc) != "" {
-		env.WalkIncomplete = true
+		env.markWalkIncomplete("incomplete:" + strings.TrimSpace(inc))
 		env.DegradedReasons = append(env.DegradedReasons, "incomplete:"+strings.TrimSpace(inc))
 	}
 	if res, ok := m["resolution"]; ok && isResolutionUnavailable(res) {
-		env.WalkIncomplete = true
+		env.markWalkIncomplete("resolution_unavailable")
 		env.DegradedReasons = append(env.DegradedReasons, "resolution_unavailable")
 	}
 	for _, key := range []string{"partial_parse", "partial_parse_files"} {
 		if raw, ok := m[key]; ok && hasNonEmptyValue(raw) {
-			env.WalkIncomplete = true
+			env.markWalkIncomplete("partial_parse")
 			env.DegradedReasons = append(env.DegradedReasons, "partial_parse")
 		}
 	}
@@ -451,27 +532,27 @@ func CompletenessEnvelopeFromDiagnostics(diag *Diagnostics, diagErr error) DevMa
 		DegradedReasons: []string{},
 	}
 	if diagErr != nil {
-		env.WalkIncomplete = true
+		env.markWalkIncomplete("diagnostics_unavailable")
 		env.DegradedReasons = append(env.DegradedReasons, "diagnostics_unavailable")
 		env.Normalize()
 		return env
 	}
 	if diag == nil {
-		env.WalkIncomplete = true
+		env.markWalkIncomplete("diagnostics_missing")
 		env.DegradedReasons = append(env.DegradedReasons, "diagnostics_missing")
 		env.Normalize()
 		return env
 	}
 	if strings.Contains(string(diag.Resolution), "Unavailable") {
-		env.WalkIncomplete = true
+		env.markWalkIncomplete("diagnostics_unavailable")
 		env.DegradedReasons = append(env.DegradedReasons, "diagnostics_unavailable")
 	}
 	if strings.TrimSpace(diag.Dead.WalkIncomplete) != "" {
-		env.WalkIncomplete = true
+		env.markWalkIncomplete(diag.Dead.WalkIncomplete)
 		env.DegradedReasons = append(env.DegradedReasons, "diagnostics_dead_incomplete")
 	}
 	if strings.TrimSpace(diag.Dead.DeadClustersIncomplete) != "" {
-		env.WalkIncomplete = true
+		env.markWalkIncomplete(diag.Dead.DeadClustersIncomplete)
 		env.DegradedReasons = append(env.DegradedReasons, "diagnostics_dead_clusters_incomplete")
 	}
 	if diag.Dead.DeadClustersTruncated > 0 || diag.Dead.Truncated {
@@ -479,11 +560,11 @@ func CompletenessEnvelopeFromDiagnostics(diag *Diagnostics, diagErr error) DevMa
 		env.DegradedReasons = append(env.DegradedReasons, "diagnostics_dead_truncated")
 	}
 	if strings.TrimSpace(diag.Unwired.IncompleteReason) != "" {
-		env.WalkIncomplete = true
+		env.markWalkIncomplete(diag.Unwired.IncompleteReason)
 		env.DegradedReasons = append(env.DegradedReasons, "diagnostics_unwired_incomplete")
 	}
 	if strings.TrimSpace(diag.Clones.Groups.WalkIncomplete) != "" {
-		env.WalkIncomplete = true
+		env.markWalkIncomplete(diag.Clones.Groups.WalkIncomplete)
 		env.DegradedReasons = append(env.DegradedReasons, "diagnostics_clones_incomplete")
 	}
 	if diag.Clones.Groups.Truncated || diag.Clones.Groups.Hidden > 0 {
@@ -492,7 +573,7 @@ func CompletenessEnvelopeFromDiagnostics(diag *Diagnostics, diagErr error) DevMa
 	}
 	gi := diag.GraphIntel
 	if strings.TrimSpace(gi.IncompleteReason) != "" || !gi.HotspotsComputed {
-		env.WalkIncomplete = true
+		env.markWalkIncomplete("diagnostics_graph_intel_incomplete")
 		env.DegradedReasons = append(env.DegradedReasons, "diagnostics_graph_intel_incomplete")
 	}
 	if gi.GodNodesTruncated || gi.CircularImportsTruncated || gi.HotspotsTruncated || gi.HotspotsChurnTruncated {

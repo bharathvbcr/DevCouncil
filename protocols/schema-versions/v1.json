@@ -9,7 +9,7 @@
     "code_graph_schema_version": 2,
     "resolution_reuse_epoch": "35",
     "stack_lease_format": 2,
-    "host_contract_version": 3,
+    "host_contract_version": 4,
     "csr_graph_version": 2
   },
   "dc_store": {
@@ -30,5 +30,14 @@
     "lexical_schema": 6,
     "lexical_store_schema": 6,
     "lexical_encoded_schema": 1
+  },
+  "devcouncil": {
+    "protocol_version": 1
+  },
+  "manvi_desktop": {
+    "protocol_version": 1
+  },
+  "jarvis_bank": {
+    "schema_version": 1
   }
 }
