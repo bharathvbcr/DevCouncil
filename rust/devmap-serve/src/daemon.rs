@@ -2005,6 +2005,9 @@ impl Daemon {
                     Some(excluded),
                 )
             };
+        let project_manifests_changed = warm_entry
+            .as_ref()
+            .is_some_and(|w| w.project_manifests != manifests);
         // Prefer the CLI's identical-tree restamp before resolve/analyze: a
         // batch whose bytes still match the latest generation (touch,
         // rewrite-same-content, empty HEAD move already handled above) must not
@@ -2013,6 +2016,7 @@ impl Daemon {
         // that case.
         if payload_is_current
             && policy_stamp_matches
+            && !project_manifests_changed
             && self.store.latest_generation_id()?.is_some()
             && Resolver::new().degraded_reason().is_none()
             && self.store.latest_analysis_status()?.is_none_or(|status| {
@@ -2071,9 +2075,10 @@ impl Daemon {
             ),
         };
 
-        let manifest_changed = warm_entry
-            .as_ref()
-            .is_some_and(|w| w.key.package_manifest_fingerprint != package_manifests.fingerprint);
+        let manifest_changed = project_manifests_changed
+            || warm_entry.as_ref().is_some_and(|w| {
+                w.key.package_manifest_fingerprint != package_manifests.fingerprint
+            });
 
         // Determine if warm resolver index inputs are completely unchanged so we
         // can skip `resolver.index_extractions` and reuse in-memory per-file
@@ -2103,17 +2108,19 @@ impl Daemon {
                 }
         });
 
-        let resolver = if let Some(entry) = warm_entry.as_mut() {
-            let mut r = std::mem::replace(&mut entry.resolver, Resolver::new());
-            if !warm_index_unchanged {
+        let resolver = if warm_index_unchanged {
+            if let Some(entry) = warm_entry.as_mut() {
+                std::mem::replace(&mut entry.resolver, Resolver::new())
+            } else {
+                let mut r = Resolver::new();
                 r.index_project_manifests(&manifests);
                 r.index_extractions(&extractions);
                 r.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
                     &self.root,
                     extractions.iter().map(|ext| ext.file_path.as_str()),
                 ));
+                r
             }
-            r
         } else {
             let mut r = Resolver::new();
             r.index_project_manifests(&manifests);
@@ -2125,7 +2132,6 @@ impl Daemon {
             ));
             r
         };
-        drop(manifests);
         let resolver_degraded_reason = resolver.degraded_reason();
         let disabled_rung = resolver_degraded_reason
             .as_deref()
@@ -2148,7 +2154,8 @@ impl Daemon {
                     )
                 }
             } else {
-                let reuse_change_state = if full_resolve_scope {
+                let force_full_resolve = full_resolve_scope || manifest_changed;
+                let reuse_change_state = if force_full_resolve {
                     None
                 } else {
                     Some(changed_file_state(&self.store, &extractions)?)
@@ -2159,7 +2166,7 @@ impl Daemon {
                     &resolver,
                     &extractions,
                     reuse_change_state.as_ref(),
-                    full_resolve_scope,
+                    force_full_resolve,
                     lsp_enabled,
                     lsp_path_override,
                     disabled_rung,
@@ -2447,6 +2454,7 @@ impl Daemon {
                     package_manifest_fingerprint: manifest_fingerprint,
                 },
                 extractions,
+                project_manifests: manifests,
                 resolver,
                 resolution,
                 reused_files: retained_reused_files,
@@ -2566,8 +2574,14 @@ impl Daemon {
             .cloned()
             .collect();
 
-        let can_reuse_unchanged =
-            !req.full && payload_is_current && policy_stamp_matches && prev_gen_id.is_some();
+        let project_manifests_changed = warm_entry
+            .as_ref()
+            .is_some_and(|w| w.project_manifests != manifests);
+        let can_reuse_unchanged = !req.full
+            && !project_manifests_changed
+            && payload_is_current
+            && policy_stamp_matches
+            && prev_gen_id.is_some();
 
         // Fast-path unchanged tree: restamp HEAD and return without writing a new generation.
         if can_reuse_unchanged
@@ -2698,9 +2712,10 @@ impl Daemon {
         let resolve_started = std::time::Instant::now();
         let discovery = inventory.coverage();
         let limits = ResolutionLimits::default();
-        let manifest_changed = warm_entry
-            .as_ref()
-            .is_some_and(|w| w.key.package_manifest_fingerprint != manifest_fingerprint);
+        let manifest_changed = project_manifests_changed
+            || warm_entry
+                .as_ref()
+                .is_some_and(|w| w.key.package_manifest_fingerprint != manifest_fingerprint);
 
         let warm_index_unchanged = warm_entry.as_ref().is_some_and(|w| {
             !full_scope
@@ -2727,17 +2742,19 @@ impl Daemon {
                 }
         });
 
-        let resolver = if let Some(entry) = warm_entry.as_mut() {
-            let mut r = std::mem::replace(&mut entry.resolver, Resolver::new());
-            if !warm_index_unchanged {
+        let resolver = if warm_index_unchanged {
+            if let Some(entry) = warm_entry.as_mut() {
+                std::mem::replace(&mut entry.resolver, Resolver::new())
+            } else {
+                let mut r = Resolver::new();
                 r.index_project_manifests(&manifests);
                 r.index_extractions(&extractions);
                 r.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
                     &self.root,
                     extractions.iter().map(|ext| ext.file_path.as_str()),
                 ));
+                r
             }
-            r
         } else {
             let mut r = Resolver::new();
             r.index_project_manifests(&manifests);
@@ -2748,14 +2765,14 @@ impl Daemon {
             ));
             r
         };
-        drop(manifests);
 
         let resolver_degraded_reason = resolver.degraded_reason();
         let disabled_rung = resolver_degraded_reason
             .as_deref()
             .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
 
-        let reuse_change_state = if full_scope {
+        let force_full_resolve = full_scope || manifest_changed;
+        let reuse_change_state = if force_full_resolve {
             None
         } else {
             Some(changed_file_state(&self.store, &extractions)?)
@@ -2766,7 +2783,7 @@ impl Daemon {
             &resolver,
             &extractions,
             reuse_change_state.as_ref(),
-            full_scope,
+            force_full_resolve,
             false,
             None,
             disabled_rung,
@@ -3005,6 +3022,7 @@ impl Daemon {
                     package_manifest_fingerprint: manifest_fingerprint,
                 },
                 extractions,
+                project_manifests: manifests,
                 resolver,
                 resolution,
                 reused_files: retained_reused_files,

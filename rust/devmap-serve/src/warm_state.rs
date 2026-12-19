@@ -19,7 +19,7 @@ use std::time::{Duration, Instant};
 
 use devmap_analyze::model::AnalysisSummary;
 use devmap_analyze::{PrecomputedGraphIntel, SymbolSizeRecord};
-use devmap_extract::Extraction;
+use devmap_extract::{Extraction, ProjectManifests};
 use devmap_resolve::resolver::{ResolutionBudgetUsage, ReusedFileResolution};
 use devmap_resolve::{ResolutionResult, Resolver};
 use devmap_store::architecture::StoredArchitecture;
@@ -80,7 +80,11 @@ pub struct WarmWorkspaceEntry {
     pub key: WarmWorkspaceKey,
     /// Sorted by `file_path`.
     pub extractions: Vec<Extraction>,
-    /// Pre-indexed resolver matching `extractions` and `key.package_manifest_fingerprint`.
+    /// Project manifests (`tsconfig.json`, `go.mod`, `Cargo.toml`, etc.)
+    /// indexed into `resolver`.
+    pub project_manifests: ProjectManifests,
+    /// Pre-indexed resolver matching `extractions`, `project_manifests`, and
+    /// `key.package_manifest_fingerprint`.
     pub resolver: Resolver,
     /// Complete resolution output for `key.generation_id`.
     pub resolution: ResolutionResult,
@@ -488,6 +492,7 @@ mod tests {
                 package_manifest_fingerprint: "fp".to_string(),
             },
             extractions: Vec::new(),
+            project_manifests: ProjectManifests::default(),
             resolver,
             resolution,
             reused_files: BTreeMap::new(),
