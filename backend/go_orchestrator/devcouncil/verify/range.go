@@ -144,6 +144,7 @@ type RangeResult struct {
 
 	Degraded        []RangeDegraded
 	DegradedReasons []string
+	Checks          []CheckStatus
 }
 
 // IsSensitivePRPath reports whether path controls gate policy, git diff
@@ -696,6 +697,7 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 			Gaps:             []Gap{},
 			RigorApplied:     []string{},
 			Degraded:         []RangeDegraded{},
+			Checks:           buildRangeNotRunChecks(RangeErrInvalidMode),
 		}
 	}
 
@@ -715,11 +717,13 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 		StubAllowed:      []Gap{},
 		RigorApplied:     []string{},
 		Degraded:         []RangeDegraded{},
+		Checks:           []CheckStatus{},
 	}
 
 	if mode == "off" {
 		res.Status = "skipped"
 		res.Passed = false
+		res.Checks = buildRangeNotRunChecks("gate_mode_off")
 		return res
 	}
 
@@ -739,11 +743,13 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 		res.Gaps = NormalizeGaps([]Gap{g})
 		res.BlockingGapCount = 1
 		res.HardSafetyCount = 1
+		res.Checks = buildRangeNotRunChecks(res.RigorErrorCode)
 		return res
 	}
 
 	var gaps []Gap
 	var meta runMeta
+	var devMapConeRan bool
 	meta.GateMode = mode
 	meta.DiffEmpty = in.State.Empty
 
@@ -873,6 +879,7 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 			VerificationConfig: verifyCfg,
 		}
 		if inner.DevMapCone != nil {
+			devMapConeRan = true
 			cone := VerifyDevMapCone(taskID, *inner.DevMapCone)
 			gaps = append(gaps, cone.Gaps...)
 			meta.DegradedReasons = append(meta.DegradedReasons, cone.DegradedReasons...)
@@ -986,7 +993,217 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 		res.Status = "verified"
 		res.Passed = passed
 	}
+	res.Checks = buildRangeChecks(in, res, devMapConeRan)
 	return res
+}
+
+func buildRangeNotRunChecks(reason string) []CheckStatus {
+	if reason == "" {
+		reason = "not_run"
+	}
+	return SortCheckStatuses([]CheckStatus{
+		{Name: dcverify.GateAssertFreeTest, Status: CheckStatusNotRun, Reason: reason},
+		{Name: "binary_secret_scan", Status: CheckStatusNotRun, Reason: reason},
+		{Name: "devmap_cone", Status: CheckStatusNotRun, Reason: reason},
+		{Name: dcverify.GateDiffCoverage, Status: CheckStatusNotRun, Reason: reason},
+		{Name: dcverify.GateSecretScan, Status: CheckStatusNotRun, Reason: reason},
+		{Name: dcverify.GateStubDetection, Status: CheckStatusNotRun, Reason: reason},
+	})
+}
+
+func buildRangeChecks(in RangeInput, res RangeResult, devMapConeRan bool) []CheckStatus {
+	diffSkippedTooLarge := in.Rigor != nil && in.State.DiffTooLarge && strings.TrimSpace(in.State.Diff) == ""
+	rigorReason := rangeRigorErrorReason(res.RigorErrorCode)
+
+	hasGapType := func(gapType string) bool {
+		for _, g := range res.Gaps {
+			if g.GapType == gapType {
+				return true
+			}
+		}
+		return false
+	}
+	hasBinarySecretGap := func() bool {
+		if len(in.State.BinaryPaths) == 0 {
+			return false
+		}
+		binSet := make(map[string]struct{}, len(in.State.BinaryPaths))
+		for _, p := range in.State.BinaryPaths {
+			binSet[p] = struct{}{}
+		}
+		for _, g := range res.Gaps {
+			if g.GapType == "security_risk" && g.File != nil {
+				if _, ok := binSet[*g.File]; ok {
+					return true
+				}
+			}
+		}
+		return false
+	}
+	hasDegraded := func(code string) bool {
+		for _, d := range res.Degraded {
+			if d.Code == code {
+				return true
+			}
+		}
+		return false
+	}
+
+	checks := make([]CheckStatus, 0, 6)
+
+	// 1. secret_scan
+	switch {
+	case in.Rigor == nil:
+		checks = append(checks, CheckStatus{Name: dcverify.GateSecretScan, Status: CheckStatusNotRun, Reason: RangeErrDCVerifyMissing})
+	case diffSkippedTooLarge:
+		checks = append(checks, CheckStatus{Name: dcverify.GateSecretScan, Status: CheckStatusNotRun, Reason: DegradedDiffTooLarge})
+	case in.State.Empty:
+		checks = append(checks, CheckStatus{Name: dcverify.GateSecretScan, Status: CheckStatusNotApplicable, Reason: "diff_empty"})
+	case !hasGate(res.RigorApplied, dcverify.GateSecretScan):
+		reason := rigorReason
+		if !res.RigorError {
+			reason = "gate_not_reported"
+		}
+		checks = append(checks, CheckStatus{Name: dcverify.GateSecretScan, Status: CheckStatusNotRun, Reason: reason})
+	case hasGapType("security_risk"):
+		checks = append(checks, CheckStatus{Name: dcverify.GateSecretScan, Status: CheckStatusFailed, Reason: "security_risk"})
+	default:
+		checks = append(checks, CheckStatus{Name: dcverify.GateSecretScan, Status: CheckStatusPassed})
+	}
+
+	// 2. stub_detection
+	switch {
+	case in.Rigor == nil:
+		checks = append(checks, CheckStatus{Name: dcverify.GateStubDetection, Status: CheckStatusNotRun, Reason: RangeErrDCVerifyMissing})
+	case diffSkippedTooLarge:
+		checks = append(checks, CheckStatus{Name: dcverify.GateStubDetection, Status: CheckStatusNotRun, Reason: DegradedDiffTooLarge})
+	case in.State.Empty:
+		checks = append(checks, CheckStatus{Name: dcverify.GateStubDetection, Status: CheckStatusNotApplicable, Reason: "diff_empty"})
+	case !hasGate(res.RigorApplied, dcverify.GateStubDetection):
+		reason := rigorReason
+		if !res.RigorError {
+			reason = "gate_not_reported"
+		}
+		checks = append(checks, CheckStatus{Name: dcverify.GateStubDetection, Status: CheckStatusNotRun, Reason: reason})
+	case hasGapType("stub_detected"):
+		checks = append(checks, CheckStatus{Name: dcverify.GateStubDetection, Status: CheckStatusFailed, Reason: "stub_detected"})
+	case hasDegraded(DegradedStubASTFallback):
+		checks = append(checks, CheckStatus{Name: dcverify.GateStubDetection, Status: CheckStatusPassed, Reason: DegradedStubASTFallback})
+	default:
+		checks = append(checks, CheckStatus{Name: dcverify.GateStubDetection, Status: CheckStatusPassed})
+	}
+
+	// 3. assert_free_test
+	switch {
+	case in.Rigor == nil:
+		checks = append(checks, CheckStatus{Name: dcverify.GateAssertFreeTest, Status: CheckStatusNotRun, Reason: RangeErrDCVerifyMissing})
+	case diffSkippedTooLarge:
+		checks = append(checks, CheckStatus{Name: dcverify.GateAssertFreeTest, Status: CheckStatusNotRun, Reason: DegradedDiffTooLarge})
+	case in.State.Empty:
+		checks = append(checks, CheckStatus{Name: dcverify.GateAssertFreeTest, Status: CheckStatusNotApplicable, Reason: "diff_empty"})
+	case res.StubASTNotApplicable:
+		checks = append(checks, CheckStatus{Name: dcverify.GateAssertFreeTest, Status: CheckStatusNotApplicable, Reason: "stub_ast_not_applicable"})
+	case !hasGate(res.RigorApplied, dcverify.GateAssertFreeTest):
+		reason := rigorReason
+		if !res.RigorError {
+			reason = "gate_not_reported"
+		}
+		checks = append(checks, CheckStatus{Name: dcverify.GateAssertFreeTest, Status: CheckStatusNotRun, Reason: reason})
+	case hasGapType("assert_free_test"):
+		checks = append(checks, CheckStatus{Name: dcverify.GateAssertFreeTest, Status: CheckStatusFailed, Reason: "assert_free_test"})
+	case hasGapType("skipped_test"):
+		checks = append(checks, CheckStatus{Name: dcverify.GateAssertFreeTest, Status: CheckStatusFailed, Reason: "skipped_test"})
+	default:
+		checks = append(checks, CheckStatus{Name: dcverify.GateAssertFreeTest, Status: CheckStatusPassed})
+	}
+
+	// 4. diff_coverage
+	switch {
+	case in.Rigor == nil:
+		checks = append(checks, CheckStatus{Name: dcverify.GateDiffCoverage, Status: CheckStatusNotRun, Reason: RangeErrDCVerifyMissing})
+	case diffSkippedTooLarge:
+		checks = append(checks, CheckStatus{Name: dcverify.GateDiffCoverage, Status: CheckStatusNotRun, Reason: DegradedDiffTooLarge})
+	case !res.CoverageMeasured:
+		reason := coverageSkippedReasonCode(res.CoverageSkippedReason, in.State.Empty, res.RigorError, rigorReason)
+		checks = append(checks, CheckStatus{Name: dcverify.GateDiffCoverage, Status: CheckStatusNotRun, Reason: reason})
+	case hasGapType("diff_not_exercised"):
+		checks = append(checks, CheckStatus{Name: dcverify.GateDiffCoverage, Status: CheckStatusFailed, Reason: "diff_not_exercised"})
+	default:
+		checks = append(checks, CheckStatus{Name: dcverify.GateDiffCoverage, Status: CheckStatusPassed})
+	}
+
+	// 5. devmap_cone
+	switch {
+	case !devMapConeRan && in.DevMapCone == nil && in.DevMap == nil:
+		checks = append(checks, CheckStatus{Name: "devmap_cone", Status: CheckStatusNotApplicable, Reason: "not_configured"})
+	case !devMapConeRan && in.Rigor == nil:
+		checks = append(checks, CheckStatus{Name: "devmap_cone", Status: CheckStatusNotRun, Reason: RangeErrDCVerifyMissing})
+	case !devMapConeRan && diffSkippedTooLarge:
+		checks = append(checks, CheckStatus{Name: "devmap_cone", Status: CheckStatusNotRun, Reason: DegradedDiffTooLarge})
+	case !devMapConeRan:
+		checks = append(checks, CheckStatus{Name: "devmap_cone", Status: CheckStatusNotApplicable, Reason: "not_configured"})
+	case hasDegraded(DegradedDevMapConeIncomplete):
+		checks = append(checks, CheckStatus{Name: "devmap_cone", Status: CheckStatusNotRun, Reason: DegradedDevMapConeIncomplete})
+	case hasGapType("architecture_drift"):
+		checks = append(checks, CheckStatus{Name: "devmap_cone", Status: CheckStatusFailed, Reason: "architecture_drift"})
+	default:
+		checks = append(checks, CheckStatus{Name: "devmap_cone", Status: CheckStatusPassed})
+	}
+
+	// 6. binary_secret_scan
+	switch {
+	case len(in.State.BinaryPaths) == 0:
+		checks = append(checks, CheckStatus{Name: "binary_secret_scan", Status: CheckStatusNotApplicable, Reason: "no_binary_paths"})
+	case in.Rigor == nil:
+		checks = append(checks, CheckStatus{Name: "binary_secret_scan", Status: CheckStatusNotRun, Reason: RangeErrDCVerifyMissing})
+	case diffSkippedTooLarge:
+		checks = append(checks, CheckStatus{Name: "binary_secret_scan", Status: CheckStatusNotRun, Reason: DegradedDiffTooLarge})
+	case res.RigorError:
+		checks = append(checks, CheckStatus{Name: "binary_secret_scan", Status: CheckStatusNotRun, Reason: rigorReason})
+	case hasDegraded(DegradedBinarySecretScanSkipped):
+		checks = append(checks, CheckStatus{Name: "binary_secret_scan", Status: CheckStatusNotRun, Reason: DegradedBinarySecretScanSkipped})
+	case hasBinarySecretGap():
+		checks = append(checks, CheckStatus{Name: "binary_secret_scan", Status: CheckStatusFailed, Reason: "security_risk"})
+	default:
+		checks = append(checks, CheckStatus{Name: "binary_secret_scan", Status: CheckStatusPassed})
+	}
+
+	return SortCheckStatuses(checks)
+}
+
+func rangeRigorErrorReason(code string) string {
+	switch code {
+	case RangeErrInvalidMode, RangeErrGitError, RangeErrDirtyWorktree,
+		RangeErrDCVerifyMissing, RangeErrDCVerifyFailed,
+		RangeErrRequiredGatesAbsent, RangeErrEmptyDiffWithPaths:
+		return code
+	default:
+		return RangeErrDCVerifyFailed
+	}
+}
+
+func coverageSkippedReasonCode(raw string, diffEmpty, rigorError bool, rigorReason string) string {
+	if rigorError {
+		return rigorReason
+	}
+	if diffEmpty {
+		return "no_diff"
+	}
+	lower := strings.ToLower(strings.TrimSpace(raw))
+	switch {
+	case strings.Contains(lower, "not supplied"):
+		return "coverage_profile_not_supplied"
+	case strings.Contains(lower, "disabled"):
+		return "coverage_disabled"
+	case strings.Contains(lower, "size limit"):
+		return DegradedDiffTooLarge
+	case strings.Contains(lower, "stale"):
+		return "coverage_profile_stale"
+	case strings.Contains(lower, "missing"), strings.Contains(lower, "not found"), strings.Contains(lower, "unreadable"):
+		return "coverage_profile_missing"
+	default:
+		return DegradedCoverageNotMeasured
+	}
 }
 
 func hasGate(applied []string, want string) bool {

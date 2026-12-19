@@ -1065,3 +1065,100 @@ func TestEvaluateTieredBlastPolicyAndFallback(t *testing.T) {
 		t.Fatalf("unexplained blast.Complete=false expected OutcomeError/exit 2, got %+v", repUnexplained)
 	}
 }
+
+func TestEvaluateChecksListMergesRangeAndPRGatePrivacySafely(t *testing.T) {
+	rng := cleanRange()
+	rng.StubASTNotApplicable = true
+	rng.Checks = []verify.CheckStatus{
+		{Name: "stub_detection", Status: verify.CheckStatusPassed},
+		{Name: "secret_scan", Status: verify.CheckStatusPassed},
+		{Name: "assert_free_test", Status: verify.CheckStatusNotApplicable, Reason: "stub_ast_not_applicable"},
+		{Name: "diff_coverage", Status: verify.CheckStatusNotRun, Reason: "coverage_profile_not_supplied"},
+		{Name: "devmap_cone", Status: verify.CheckStatusNotApplicable, Reason: "not_configured"},
+		{Name: "binary_secret_scan", Status: verify.CheckStatusNotApplicable, Reason: "no_binary_paths"},
+	}
+
+	rep := Evaluate(EvalInput{
+		Mode:         "enforce",
+		BaseSHA:      testBase,
+		HeadSHA:      testHead,
+		MergeBaseSHA: testBase,
+		Range:        rng,
+		Blast:        cleanBlast(),
+		Previews: []PreviewCheckResult{
+			{Path: "pkg/a.go", Err: errors.New("RAW_PREVIEW_STDERR_SENTINEL /secret/path.go")},
+		},
+		ShapeCheck: &devmap.ShapeCheckReport{
+			Scan: devmap.RouteScanStatus{Complete: true},
+			Mismatches: []devmap.ShapeCheckItem{
+				{RouteID: "GET /api/v1/items", Mismatch: true},
+			},
+		},
+		DiffCheckErr: errors.New("RAW_DIFFCHECK_STDERR_SENTINEL"),
+		Breaking: &devmap.BreakingCheckReport{
+			Schema:  "devmap.breaking/v1",
+			Verdict: "clean",
+		},
+		DiagnosticsErr: errors.New("RAW_DIAG_STDERR_SENTINEL"),
+		Collisions: &CollisionCheckResult{
+			Checked:       true,
+			NotesRefFound: true,
+		},
+	})
+
+	// Verify sorted order and deduplication.
+	byName := make(map[string]CheckStatus, len(rep.Checks))
+	for i, c := range rep.Checks {
+		if i > 0 && rep.Checks[i-1].Name >= c.Name {
+			t.Fatalf("Report.Checks not strictly sorted by name: %+v", rep.Checks)
+		}
+		byName[c.Name] = c
+	}
+
+	wantStatuses := map[string]string{
+		"assert_free_test":       verify.CheckStatusNotApplicable,
+		"binary_secret_scan":     verify.CheckStatusNotApplicable,
+		"breaking_check":         verify.CheckStatusPassed,
+		"devmap_blast":           verify.CheckStatusPassed,
+		"devmap_cone":            verify.CheckStatusNotApplicable,
+		"devmap_diff_check":      verify.CheckStatusNotRun,
+		"devmap_preview":         verify.CheckStatusNotRun,
+		"devmap_shape_check":     verify.CheckStatusFailed,
+		"diff_coverage":          verify.CheckStatusNotRun,
+		"secret_scan":            verify.CheckStatusPassed,
+		"structural_diagnostics": verify.CheckStatusNotRun,
+		"stub_detection":         verify.CheckStatusPassed,
+		"symbol_collisions":      verify.CheckStatusPassed,
+	}
+	for name, wantStatus := range wantStatuses {
+		got, ok := byName[name]
+		if !ok {
+			t.Fatalf("missing check %q in Report.Checks: %+v", name, rep.Checks)
+		}
+		if got.Status != wantStatus {
+			t.Errorf("check %q status = %q (reason=%q), want %q", name, got.Status, got.Reason, wantStatus)
+		}
+	}
+
+	// Verify privacy invariant: raw error strings never appear in Checks.
+	js, err := RenderJSON(rep)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, sentinel := range []string{"RAW_PREVIEW_STDERR_SENTINEL", "RAW_DIFFCHECK_STDERR_SENTINEL", "RAW_DIAG_STDERR_SENTINEL", "/secret/path.go"} {
+		if strings.Contains(string(js), sentinel) {
+			t.Fatalf("Report JSON leaked raw error text %q:\n%s", sentinel, js)
+		}
+	}
+
+	// Verify backwards-compatible v1 fields remain populated.
+	if rep.Schema != SchemaVersion {
+		t.Fatalf("schema = %q, want %q", rep.Schema, SchemaVersion)
+	}
+	if rep.Coverage.Status != "not measured" {
+		t.Fatalf("coverage.status = %q, want not measured", rep.Coverage.Status)
+	}
+	if len(rep.GatesRun) == 0 {
+		t.Fatalf("expected legacy GatesRun to remain populated")
+	}
+}
