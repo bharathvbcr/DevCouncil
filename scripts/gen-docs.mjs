@@ -28,6 +28,8 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { renderStackDocsForRoot, runStackDocsCli } from "./stack-docs.mjs";
+
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 export const REPO_ROOT = path.resolve(__dirname, "..");
@@ -441,15 +443,26 @@ export function renderDocsForRoot(root = REPO_ROOT) {
 }
 
 function main(argv) {
+  if (argv.includes("--repo") || argv.includes("--root") || argv.includes("--manifest-root")) {
+    return runStackDocsCli(argv);
+  }
   const check = argv.includes("--check");
   const { results } = renderDocsForRoot(REPO_ROOT);
+  const stack = renderStackDocsForRoot({ root: REPO_ROOT, manifestRoot: REPO_ROOT, repoName: "DevCouncil" });
   const drifted = results.filter((r) => r.changed);
+  const stackDrifted = stack.results.filter((r) => r.changed);
 
   if (check) {
-    if (drifted.length > 0) {
+    const problems = [
+      ...drifted.map((item) => item.relPath),
+      ...stack.missingMarkers,
+      ...stackDrifted.map((item) => `${item.relPath} (stack manifest)`),
+      ...stack.claimIssues,
+    ];
+    if (problems.length > 0) {
       console.error("Generated documentation is out of date:");
-      for (const item of drifted) {
-        console.error(`  - ${item.relPath}`);
+      for (const item of problems) {
+        console.error(`  - ${item}`);
       }
       console.error("Run `npm run gen:docs` to regenerate.");
       return 1;
@@ -457,11 +470,19 @@ function main(argv) {
     return 0;
   }
 
-  for (const item of drifted) {
+  if (stack.missingMarkers.length > 0) {
+    console.error("Cannot regenerate stack docs; missing generated markers:");
+    for (const m of stack.missingMarkers) {
+      console.error(`  - ${m}`);
+    }
+    return 1;
+  }
+
+  for (const item of [...drifted, ...stackDrifted]) {
     fs.writeFileSync(item.absPath, item.updated, "utf8");
     console.log(`Updated ${item.relPath}`);
   }
-  if (drifted.length === 0) {
+  if (drifted.length === 0 && stackDrifted.length === 0) {
     console.log("All generated docs are up to date.");
   }
   return 0;
