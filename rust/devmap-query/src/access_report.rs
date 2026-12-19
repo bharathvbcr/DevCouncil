@@ -1,10 +1,14 @@
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::Path;
 
 use devmap_extract::model::EdgeKind;
-use devmap_resolve::model::ResolvedEdge;
+use devmap_resolve::model::{AccessMode, ResolvedEdge};
 
-use crate::model::{IndexState, RecoveryAction, ResolutionAvailability, Response};
+use crate::honesty::{HonestyCategory, HonestyCaveat, HonestySummary};
+use crate::model::{
+    IndexState, RecoveryAction, ResolutionAvailability, Response, SourceFreshness,
+    UnresolvedNamesakes,
+};
 
 pub const DEFAULT_ACCESS_DEPTH: usize = 2;
 pub const DEFAULT_ACCESS_BUDGET: u32 = 2000;
@@ -41,11 +45,13 @@ impl AccessSite {
 pub struct AccessReport {
     pub index_state: IndexState,
     pub recovery_action: Option<RecoveryAction>,
+    pub source_freshness: SourceFreshness,
     pub target: String,
     pub resolution: String,
     pub reads: Vec<AccessSite>,
     pub writes: Vec<AccessSite>,
     pub writers: Vec<AccessSite>,
+    pub unrecorded: Vec<AccessSite>,
     pub read_count: usize,
     pub write_count: usize,
     pub writer_count: usize,
@@ -54,6 +60,8 @@ pub struct AccessReport {
     pub hidden: usize,
     pub truncated: bool,
     pub walk_incomplete: Option<String>,
+    pub honesty: HonestySummary,
+    pub unresolved_namesakes: Option<UnresolvedNamesakes>,
     pub unrecorded_sites: usize,
     pub tokens_used: u32,
 }
@@ -66,13 +74,17 @@ impl AccessReport {
             self.reads.iter().map(AccessSite::to_json).collect();
         let writers_json: Vec<serde_json::Value> =
             self.writers.iter().map(AccessSite::to_json).collect();
+        let unrecorded_json: Vec<serde_json::Value> =
+            self.unrecorded.iter().map(AccessSite::to_json).collect();
         let mut obj = serde_json::json!({
             "index_state": self.index_state,
+            "source_freshness": self.source_freshness,
             "target": self.target,
             "resolution": self.resolution,
             "reads": reads_json,
             "writes": writes_json,
             "writers": writers_json,
+            "unrecorded": unrecorded_json,
             "read_count": self.read_count,
             "write_count": self.write_count,
             "writer_count": self.writer_count,
@@ -84,8 +96,16 @@ impl AccessReport {
             "unrecorded_sites": self.unrecorded_sites,
             "tokens_used": self.tokens_used,
         });
-        if let (Some(map), Some(action)) = (obj.as_object_mut(), &self.recovery_action) {
-            map.insert("recovery_action".into(), serde_json::json!(action));
+        if let Some(map) = obj.as_object_mut() {
+            if let Some(action) = &self.recovery_action {
+                map.insert("recovery_action".into(), serde_json::json!(action));
+            }
+            if !self.honesty.is_empty() {
+                map.insert("honesty".into(), serde_json::json!(self.honesty));
+            }
+            if let Some(namesakes) = &self.unresolved_namesakes {
+                map.insert("unresolved_namesakes".into(), serde_json::json!(namesakes));
+            }
         }
         obj
     }
@@ -95,6 +115,7 @@ impl AccessReport {
 pub struct WritersReport {
     pub index_state: IndexState,
     pub recovery_action: Option<RecoveryAction>,
+    pub source_freshness: SourceFreshness,
     pub target: String,
     pub resolution: String,
     pub writers: Vec<AccessSite>,
@@ -104,6 +125,8 @@ pub struct WritersReport {
     pub hidden: usize,
     pub truncated: bool,
     pub walk_incomplete: Option<String>,
+    pub honesty: HonestySummary,
+    pub unresolved_namesakes: Option<UnresolvedNamesakes>,
     pub unrecorded_sites: usize,
     pub tokens_used: u32,
 }
@@ -114,6 +137,7 @@ impl WritersReport {
             self.writers.iter().map(AccessSite::to_json).collect();
         let mut obj = serde_json::json!({
             "index_state": self.index_state,
+            "source_freshness": self.source_freshness,
             "target": self.target,
             "resolution": self.resolution,
             "writers": writers_json,
@@ -126,8 +150,16 @@ impl WritersReport {
             "unrecorded_sites": self.unrecorded_sites,
             "tokens_used": self.tokens_used,
         });
-        if let (Some(map), Some(action)) = (obj.as_object_mut(), &self.recovery_action) {
-            map.insert("recovery_action".into(), serde_json::json!(action));
+        if let Some(map) = obj.as_object_mut() {
+            if let Some(action) = &self.recovery_action {
+                map.insert("recovery_action".into(), serde_json::json!(action));
+            }
+            if !self.honesty.is_empty() {
+                map.insert("honesty".into(), serde_json::json!(self.honesty));
+            }
+            if let Some(namesakes) = &self.unresolved_namesakes {
+                map.insert("unresolved_namesakes".into(), serde_json::json!(namesakes));
+            }
         }
         obj
     }
@@ -136,92 +168,128 @@ impl WritersReport {
 fn resolve_access_metadata(
     resp: &Response<ResolvedEdge>,
     stacked_incompleteness: Option<String>,
-) -> (String, Option<String>, usize) {
+) -> (String, Option<String>, HonestySummary) {
     let mut walk_incomplete = resp.walk_incomplete.clone();
+    let mut honesty = resp.effective_honesty();
     let resolution = match &resp.resolution {
         ResolutionAvailability::Available => "Available".to_string(),
         ResolutionAvailability::Unavailable { reason } => {
             walk_incomplete =
                 devmap_analyze::combine_reasons(walk_incomplete, Some(reason.clone()));
+            honesty.push(HonestyCaveat::coverage_gap(
+                HonestyCategory::CoverageGap,
+                None,
+                reason.clone(),
+            ));
             "Unavailable".to_string()
         }
     };
     if let Some(reason) = stacked_incompleteness {
-        walk_incomplete = devmap_analyze::combine_reasons(walk_incomplete, Some(reason));
+        walk_incomplete = devmap_analyze::combine_reasons(walk_incomplete, Some(reason.clone()));
+        honesty.push(HonestyCaveat::coverage_gap(
+            HonestyCategory::Overlay,
+            None,
+            reason,
+        ));
     }
 
-    let unrecorded_sites = resp
-        .unresolved_namesakes
-        .as_ref()
-        .map_or(0, |ns| ns.sites.len().saturating_add(ns.sites_omitted));
+    (resolution, walk_incomplete, honesty)
+}
 
-    (resolution, walk_incomplete, unrecorded_sites)
+/// Map a resolved edge's AST-hydrated [`AccessMode`] without ever silently
+/// classifying an unhydrated edge as `"read"`.
+pub fn classify_access_mode(edge: &ResolvedEdge) -> AccessMode {
+    if let Some(mode) = edge.access_mode {
+        return mode;
+    }
+    if edge.edge_kind == EdgeKind::TaintFlow {
+        return AccessMode::Write;
+    }
+    AccessMode::Unrecorded
 }
 
 pub fn build_access_report(
     resp: &Response<ResolvedEdge>,
-    repo_root: Option<&Path>,
+    _repo_root: Option<&Path>,
     stacked_incompleteness: Option<String>,
     target: &str,
     limit: usize,
 ) -> AccessReport {
-    let (resolution, walk_incomplete, unrecorded_sites) =
+    let (resolution, walk_incomplete, honesty) =
         resolve_access_metadata(resp, stacked_incompleteness);
 
     let mut all_reads = Vec::new();
     let mut all_writes = Vec::new();
-    let mut seen_writers: HashSet<(String, String)> = HashSet::new();
-    let mut all_writers = Vec::new();
+    let mut all_unrecorded = Vec::new();
+    let mut seen_writers: HashMap<(String, String), usize> = HashMap::new();
+    let mut all_writers: Vec<AccessSite> = Vec::new();
 
     for edge in &resp.items {
-        let is_write = is_write_edge(repo_root, edge);
+        let mode = classify_access_mode(edge);
         let site = AccessSite {
             file_path: edge.source_file.clone(),
             symbol: edge.source_symbol.clone(),
             target_file: edge.target_file.clone(),
             target_symbol: edge.target_symbol.clone(),
             edge_kind: edge.edge_kind,
-            access_kind: if is_write { "write" } else { "read" },
+            access_kind: mode.label(),
             confidence: edge.confidence.0,
         };
-        if is_write {
-            let key = (site.file_path.clone(), site.symbol.clone());
-            if seen_writers.insert(key) {
-                all_writers.push(site.clone());
+        match mode {
+            AccessMode::Read => all_reads.push(site),
+            AccessMode::Write | AccessMode::ReadWrite => {
+                let key = (site.file_path.clone(), site.symbol.clone());
+                if let Some(&idx) = seen_writers.get(&key) {
+                    if mode == AccessMode::ReadWrite {
+                        all_writers[idx].access_kind = AccessMode::ReadWrite.label();
+                    }
+                } else {
+                    seen_writers.insert(key, all_writers.len());
+                    all_writers.push(site.clone());
+                }
+                all_writes.push(site);
             }
-            all_writes.push(site);
-        } else {
-            all_reads.push(site);
+            AccessMode::Unrecorded => all_unrecorded.push(site),
         }
     }
 
     let read_count = all_reads.len();
     let write_count = all_writes.len();
     let writer_count = all_writers.len();
+    let unrecorded_sites = all_unrecorded.len();
 
     let reads_capped = all_reads.len() > limit;
     let writes_capped = all_writes.len() > limit;
     let writers_capped = all_writers.len() > limit;
+    let unrecorded_capped = all_unrecorded.len() > limit;
 
     all_reads.truncate(limit);
     all_writes.truncate(limit);
     all_writers.truncate(limit);
+    all_unrecorded.truncate(limit);
 
-    let shown = all_reads.len().saturating_add(all_writes.len());
+    let shown = all_reads
+        .len()
+        .saturating_add(all_writes.len())
+        .saturating_add(all_unrecorded.len());
     let total = read_count
         .saturating_add(write_count)
+        .saturating_add(unrecorded_sites)
         .saturating_add(resp.hidden as usize);
     let hidden = total.saturating_sub(shown);
-    let truncated = resp.truncated || reads_capped || writes_capped || writers_capped;
+    let truncated =
+        resp.truncated || reads_capped || writes_capped || writers_capped || unrecorded_capped;
 
     AccessReport {
         index_state: resp.index_state,
         recovery_action: resp.recovery_action.clone(),
+        source_freshness: resp.source_freshness.clone(),
         target: target.to_string(),
         resolution,
         reads: all_reads,
         writes: all_writes,
         writers: all_writers,
+        unrecorded: all_unrecorded,
         read_count,
         write_count,
         writer_count,
@@ -230,6 +298,8 @@ pub fn build_access_report(
         hidden,
         truncated,
         walk_incomplete,
+        honesty,
+        unresolved_namesakes: resp.unresolved_namesakes.clone(),
         unrecorded_sites,
         tokens_used: resp.tokens_used,
     }
@@ -237,32 +307,44 @@ pub fn build_access_report(
 
 pub fn build_writers_report(
     resp: &Response<ResolvedEdge>,
-    repo_root: Option<&Path>,
+    _repo_root: Option<&Path>,
     stacked_incompleteness: Option<String>,
     target: &str,
     limit: usize,
 ) -> WritersReport {
-    let (resolution, walk_incomplete, unrecorded_sites) =
+    let (resolution, walk_incomplete, honesty) =
         resolve_access_metadata(resp, stacked_incompleteness);
 
-    let mut seen_writers: HashSet<(String, String)> = HashSet::new();
-    let mut all_writers = Vec::new();
+    let mut seen_writers: HashMap<(String, String), usize> = HashMap::new();
+    let mut all_writers: Vec<AccessSite> = Vec::new();
+    let mut unrecorded_sites = 0usize;
 
     for edge in &resp.items {
-        if !is_write_edge(repo_root, edge) {
-            continue;
-        }
-        let key = (edge.source_file.clone(), edge.source_symbol.clone());
-        if seen_writers.insert(key) {
-            all_writers.push(AccessSite {
-                file_path: edge.source_file.clone(),
-                symbol: edge.source_symbol.clone(),
-                target_file: edge.target_file.clone(),
-                target_symbol: edge.target_symbol.clone(),
-                edge_kind: edge.edge_kind,
-                access_kind: "write",
-                confidence: edge.confidence.0,
-            });
+        let mode = classify_access_mode(edge);
+        match mode {
+            AccessMode::Write | AccessMode::ReadWrite => {
+                let key = (edge.source_file.clone(), edge.source_symbol.clone());
+                if let Some(&idx) = seen_writers.get(&key) {
+                    if mode == AccessMode::ReadWrite {
+                        all_writers[idx].access_kind = AccessMode::ReadWrite.label();
+                    }
+                } else {
+                    seen_writers.insert(key, all_writers.len());
+                    all_writers.push(AccessSite {
+                        file_path: edge.source_file.clone(),
+                        symbol: edge.source_symbol.clone(),
+                        target_file: edge.target_file.clone(),
+                        target_symbol: edge.target_symbol.clone(),
+                        edge_kind: edge.edge_kind,
+                        access_kind: mode.label(),
+                        confidence: edge.confidence.0,
+                    });
+                }
+            }
+            AccessMode::Unrecorded => {
+                unrecorded_sites += 1;
+            }
+            AccessMode::Read => {}
         }
     }
 
@@ -271,13 +353,14 @@ pub fn build_writers_report(
     all_writers.truncate(limit);
 
     let shown = all_writers.len();
-    let total = writer_count.saturating_add(resp.hidden as usize);
+    let total = writer_count;
     let hidden = total.saturating_sub(shown);
     let truncated = resp.truncated || writers_capped;
 
     WritersReport {
         index_state: resp.index_state,
         recovery_action: resp.recovery_action.clone(),
+        source_freshness: resp.source_freshness.clone(),
         target: target.to_string(),
         resolution,
         writers: all_writers,
@@ -287,14 +370,19 @@ pub fn build_writers_report(
         hidden,
         truncated,
         walk_incomplete,
+        honesty,
+        unresolved_namesakes: resp.unresolved_namesakes.clone(),
         unrecorded_sites,
         tokens_used: resp.tokens_used,
     }
 }
 
 /// Classify whether an inbound edge represents a state write/mutation rather than
-/// a read-only call or reference.
+/// a read-only call or reference. Honors hydrated [`AccessMode`] when present.
 pub fn is_write_edge(repo_root: Option<&Path>, edge: &ResolvedEdge) -> bool {
+    if let Some(mode) = edge.access_mode {
+        return matches!(mode, AccessMode::Write | AccessMode::ReadWrite);
+    }
     if edge.edge_kind == EdgeKind::TaintFlow {
         return true;
     }
@@ -393,14 +481,23 @@ fn is_ident_byte(b: u8) -> bool {
 #[cfg(test)]
 mod tests {
     use devmap_extract::model::{Confidence, EdgeKind};
-    use devmap_resolve::model::ResolvedEdge;
+    use devmap_resolve::model::{AccessMode, ResolvedEdge};
 
     use super::{
         build_access_report, build_writers_report, contains_assignment_to, has_mutator_prefix,
     };
-    use crate::model::{IndexState, ResolutionAvailability, Response, SourceFreshness};
+    use crate::honesty::{HonestyCategory, HonestyCaveat, HonestySummary};
+    use crate::model::{
+        IndexState, ResolutionAvailability, Response, SourceFreshness, UnresolvedNamesakes,
+        UnresolvedSite,
+    };
 
-    fn sample_edge(source_file: &str, source_symbol: &str, edge_kind: EdgeKind) -> ResolvedEdge {
+    fn sample_edge_with_mode(
+        source_file: &str,
+        source_symbol: &str,
+        edge_kind: EdgeKind,
+        access_mode: Option<AccessMode>,
+    ) -> ResolvedEdge {
         ResolvedEdge {
             source_file: source_file.to_string(),
             target_file: "state.rs".to_string(),
@@ -411,7 +508,7 @@ mod tests {
             resolution: None,
             evidence: None,
             details: None,
-            access_mode: None,
+            access_mode,
         }
     }
 
@@ -522,21 +619,24 @@ mod tests {
     fn read_heavy_writers_report_does_not_falsely_truncate_when_all_writers_fit() {
         let mut edges = Vec::new();
         for i in 0..5 {
-            edges.push(sample_edge(
+            edges.push(sample_edge_with_mode(
                 &format!("readers/r{i}.rs"),
                 &format!("read_counter_{i}"),
                 EdgeKind::References,
+                Some(AccessMode::Read),
             ));
         }
-        edges.push(sample_edge(
+        edges.push(sample_edge_with_mode(
             "writers/w1.rs",
             "set_counter_a",
             EdgeKind::References,
+            Some(AccessMode::Write),
         ));
-        edges.push(sample_edge(
+        edges.push(sample_edge_with_mode(
             "writers/w2.rs",
             "update_counter_b",
             EdgeKind::References,
+            Some(AccessMode::Write),
         ));
 
         let resp = sample_response(edges, false, 0);
@@ -556,17 +656,19 @@ mod tests {
     fn access_and_writers_json_omit_items_shrink_payload_and_use_string_or_null_walk_incomplete() {
         let mut edges = Vec::new();
         for i in 0..8 {
-            edges.push(sample_edge(
+            edges.push(sample_edge_with_mode(
                 &format!("src/readers/reader_{i}.rs"),
                 &format!("read_counter_{i}"),
                 EdgeKind::References,
+                Some(AccessMode::Read),
             ));
         }
         for i in 0..4 {
-            edges.push(sample_edge(
+            edges.push(sample_edge_with_mode(
                 &format!("src/writers/writer_{i}.rs"),
                 &format!("set_counter_{i}"),
                 EdgeKind::References,
+                Some(AccessMode::Write),
             ));
         }
 
@@ -650,5 +752,156 @@ mod tests {
             "expected substantial reduction on multi-site access response, got {:.1}% ({compact_access_bytes} vs {legacy_access_bytes})",
             access_reduction * 100.0
         );
+    }
+
+    #[test]
+    fn hydrated_modes_classify_non_mutator_writes_unrecorded_edges_and_exclude_hidden_reads_from_writers_total(
+    ) {
+        let edges = vec![
+            // Mutated reference with no mutator prefix ("process_tick" / "render")
+            sample_edge_with_mode(
+                "src/engine.rs",
+                "process_tick",
+                EdgeKind::References,
+                Some(AccessMode::Write),
+            ),
+            sample_edge_with_mode(
+                "src/ui.rs",
+                "render",
+                EdgeKind::References,
+                Some(AccessMode::ReadWrite),
+            ),
+            sample_edge_with_mode(
+                "src/view.rs",
+                "inspect",
+                EdgeKind::References,
+                Some(AccessMode::Read),
+            ),
+            // Unhydrated edge (access_mode: None) must NEVER silently classify as "read"
+            sample_edge_with_mode("src/legacy.rs", "unknown_touch", EdgeKind::References, None),
+        ];
+
+        // Simulate 1183 hidden read edges from a budget-capped impact walk.
+        let resp = sample_response(edges, true, 1183);
+
+        let access = build_access_report(&resp, None, None, "Counter", 50);
+        assert_eq!(access.read_count, 1);
+        assert_eq!(access.write_count, 2);
+        assert_eq!(access.writer_count, 2);
+        assert_eq!(access.unrecorded_sites, 1);
+        assert_eq!(access.reads[0].access_kind, "read");
+        assert_eq!(access.writes[0].access_kind, "write");
+        assert_eq!(access.writes[1].access_kind, "read_write");
+        assert_eq!(access.unrecorded.len(), 1);
+        assert_eq!(access.unrecorded[0].symbol, "unknown_touch");
+        assert_eq!(access.unrecorded[0].access_kind, "unrecorded");
+
+        let writers = build_writers_report(&resp, None, None, "Counter", 50);
+        assert_eq!(writers.writer_count, 2);
+        assert_eq!(writers.shown, 2);
+        assert_eq!(
+            writers.total, 2,
+            "hidden impact reads must not inflate WritersReport.total"
+        );
+        assert_eq!(
+            writers.hidden, 0,
+            "hidden impact reads must not inflate WritersReport.hidden"
+        );
+        assert_eq!(writers.unrecorded_sites, 1);
+        assert_eq!(writers.writers[0].access_kind, "write");
+        assert_eq!(writers.writers[1].access_kind, "read_write");
+
+        // Verify zero-writer report with 1183 hidden reads does not report total: 1183.
+        let read_only_resp = sample_response(
+            vec![sample_edge_with_mode(
+                "src/view.rs",
+                "inspect",
+                EdgeKind::References,
+                Some(AccessMode::Read),
+            )],
+            true,
+            1183,
+        );
+        let zero_writers =
+            build_writers_report(&read_only_resp, None, None, "StoreQueryEngine", 50);
+        assert_eq!(zero_writers.writer_count, 0);
+        assert_eq!(zero_writers.shown, 0);
+        assert_eq!(zero_writers.total, 0);
+        assert_eq!(zero_writers.hidden, 0);
+    }
+
+    #[test]
+    fn access_and_writers_to_json_emit_source_freshness_honesty_and_unresolved_namesakes() {
+        let mut resp = sample_response(
+            vec![sample_edge_with_mode(
+                "src/worker.rs",
+                "bump",
+                EdgeKind::References,
+                Some(AccessMode::ReadWrite),
+            )],
+            false,
+            0,
+        );
+        resp.source_freshness = SourceFreshness {
+            fresh: Some(true),
+            generation_id: Some(7),
+            reason: None,
+            verified_age_ms: Some(12),
+        };
+        let mut honesty = HonestySummary::default();
+        honesty.push(HonestyCaveat::coverage_gap(
+            HonestyCategory::UnresolvedAttribution,
+            Some(1),
+            "1 unresolved namesake site".to_string(),
+        ));
+        resp.honesty = honesty;
+        resp.unresolved_namesakes = Some(UnresolvedNamesakes {
+            generation_id: 7,
+            names: vec!["Counter".to_string()],
+            names_not_checked: 0,
+            sites: vec![UnresolvedSite {
+                source_file: "src/dyn.rs".to_string(),
+                source_symbol: "src/dyn.rs::caller".to_string(),
+                callee_name: "Counter".to_string(),
+                receiver: Some("obj".to_string()),
+                classification: "dynamic_receiver".to_string(),
+                withheld: None,
+            }],
+            sites_omitted: 0,
+            other_language_sites: 0,
+            truncated: false,
+        });
+
+        let access_json = build_access_report(&resp, None, None, "Counter", 50).to_json();
+        let writers_json = build_writers_report(&resp, None, None, "Counter", 50).to_json();
+
+        for (label, doc) in [("access", &access_json), ("writers", &writers_json)] {
+            assert_eq!(
+                doc["source_freshness"]["fresh"],
+                serde_json::json!(true),
+                "{label} must emit source_freshness"
+            );
+            assert_eq!(
+                doc["source_freshness"]["generation_id"],
+                serde_json::json!(7),
+                "{label} must emit source_freshness.generation_id"
+            );
+            assert!(
+                doc["honesty"]["caveats"].is_array()
+                    && !doc["honesty"]["caveats"].as_array().unwrap().is_empty(),
+                "{label} must emit non-empty honesty caveats: {doc}"
+            );
+            assert_eq!(
+                doc["unresolved_namesakes"]["sites"][0]["source_file"],
+                serde_json::json!("src/dyn.rs"),
+                "{label} must emit unresolved_namesakes"
+            );
+            // unrecorded_sites counts unhydrated edges (0), NOT unresolved_namesakes (1).
+            assert_eq!(
+                doc["unrecorded_sites"],
+                serde_json::json!(0),
+                "{label} must not conflate unresolved_namesakes with unrecorded_sites"
+            );
+        }
     }
 }

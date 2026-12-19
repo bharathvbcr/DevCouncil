@@ -424,6 +424,260 @@ impl<'a> StoreQueryEngine<'a> {
         })
     }
 
+    /// Shared hydrated access report entry point for CLI and daemon/MCP surfaces.
+    ///
+    /// Combines reverse graph traversal (`impact`) metadata — `source_freshness`,
+    /// `honesty`, `unresolved_namesakes`, `index_state`, `recovery_action`, and
+    /// `walk_incomplete` — with AST-backed access-mode hydration via
+    /// [`Self::hydrate_accesses`] so `References` edges classify as `"read"`,
+    /// `"write"`, `"read_write"`, or `"unrecorded"` rather than falling back to
+    /// heuristic `"read"`.
+    pub fn access_report(
+        &self,
+        target: &str,
+        depth: usize,
+        budget: u32,
+        limit: usize,
+    ) -> anyhow::Result<crate::access_report::AccessReport> {
+        let resp = self.hydrated_impact_for_access(target, depth, budget)?;
+        Ok(crate::access_report::build_access_report(
+            &resp, None, None, target, limit,
+        ))
+    }
+
+    /// Shared hydrated writers report entry point for CLI and daemon/MCP surfaces.
+    ///
+    /// Uses the same hydrated query pass as [`Self::access_report`], returning
+    /// only AST-verified writer and read-write sites with `total` and `hidden`
+    /// computed strictly from writer sites.
+    pub fn writers_report(
+        &self,
+        target: &str,
+        depth: usize,
+        budget: u32,
+        limit: usize,
+    ) -> anyhow::Result<crate::access_report::WritersReport> {
+        let resp = self.hydrated_impact_for_access(target, depth, budget)?;
+        Ok(crate::access_report::build_writers_report(
+            &resp, None, None, target, limit,
+        ))
+    }
+
+    fn hydrated_impact_for_access(
+        &self,
+        target: &str,
+        depth: usize,
+        budget: u32,
+    ) -> anyhow::Result<Response<ResolvedEdge>> {
+        let mut resp = self.impact(Request {
+            query: target.to_string(),
+            token_budget: budget,
+            min_confidence: 0.0,
+            max_depth: depth,
+        })?;
+        if resp.index_state == IndexState::Unbuilt {
+            return Ok(resp);
+        }
+
+        let options = crate::access::AccessQueryOptions::default();
+        let hydration = self.hydrate_accesses(
+            target,
+            crate::access::AccessDirection::Reverse,
+            options.clone(),
+        )?;
+
+        let mut exact_modes: std::collections::HashMap<
+            (String, String, String, String),
+            Option<devmap_extract::model::AccessMode>,
+        > = std::collections::HashMap::with_capacity(hydration.edges.len());
+        let mut fallback_modes: std::collections::HashMap<
+            (String, String, String),
+            Option<devmap_extract::model::AccessMode>,
+        > = std::collections::HashMap::with_capacity(hydration.edges.len());
+        for edge in &hydration.edges {
+            fallback_modes.insert(
+                (
+                    edge.source_file.clone(),
+                    edge.source_symbol.clone(),
+                    edge.target_symbol.clone(),
+                ),
+                edge.access_mode,
+            );
+            exact_modes.insert(
+                (
+                    edge.source_file.clone(),
+                    edge.target_file.clone(),
+                    edge.source_symbol.clone(),
+                    edge.target_symbol.clone(),
+                ),
+                edge.access_mode,
+            );
+        }
+
+        // Any `References` edge in `resp.items` not already covered by direct
+        // 1-hop `hydrate_accesses` (e.g. multi-hop edges or normalized targets)
+        // is hydrated within the remaining file-hydration budget.
+        let mut extra_edges: Vec<StoredEdge> = Vec::new();
+        for edge in &resp.items {
+            if edge.edge_kind != EdgeKind::References || edge.access_mode.is_some() {
+                continue;
+            }
+            let exact_key = (
+                edge.source_file.clone(),
+                edge.target_file.clone(),
+                edge.source_symbol.clone(),
+                edge.target_symbol.clone(),
+            );
+            let fallback_key = (
+                edge.source_file.clone(),
+                edge.source_symbol.clone(),
+                edge.target_symbol.clone(),
+            );
+            if !exact_modes.contains_key(&exact_key) && !fallback_modes.contains_key(&fallback_key)
+            {
+                extra_edges.push(StoredEdge {
+                    source_file: edge.source_file.clone(),
+                    target_file: edge.target_file.clone(),
+                    source_symbol: edge.source_symbol.clone(),
+                    target_symbol: edge.target_symbol.clone(),
+                    edge_kind: "References".to_string(),
+                    confidence: edge.confidence.0,
+                    resolution: None,
+                });
+            }
+        }
+
+        let mut total_truncated_files = hydration.truncated_files;
+        if !extra_edges.is_empty() {
+            let remaining_budget = options
+                .max_hydrated_files
+                .saturating_sub(hydration.hydrated_files);
+            let extra_opts = crate::access::AccessQueryOptions {
+                max_hydrated_files: remaining_budget,
+                ..options
+            };
+            let extra = crate::access::hydrate_access_edges(
+                target,
+                crate::access::AccessDirection::Reverse,
+                extra_edges,
+                &extra_opts,
+                |path| {
+                    self.cancel.check()?;
+                    self.latest_extraction_for_path(path)
+                },
+            )?;
+            total_truncated_files = total_truncated_files.saturating_add(extra.truncated_files);
+            for edge in extra.edges {
+                fallback_modes.insert(
+                    (
+                        edge.source_file.clone(),
+                        edge.source_symbol.clone(),
+                        edge.target_symbol.clone(),
+                    ),
+                    edge.access_mode,
+                );
+                exact_modes.insert(
+                    (
+                        edge.source_file,
+                        edge.target_file,
+                        edge.source_symbol,
+                        edge.target_symbol,
+                    ),
+                    edge.access_mode,
+                );
+            }
+        }
+
+        let to_resolve_mode = |mode: Option<devmap_extract::model::AccessMode>| match mode {
+            Some(devmap_extract::model::AccessMode::Read) => {
+                devmap_resolve::model::AccessMode::Read
+            }
+            Some(devmap_extract::model::AccessMode::Write) => {
+                devmap_resolve::model::AccessMode::Write
+            }
+            Some(devmap_extract::model::AccessMode::ReadWrite) => {
+                devmap_resolve::model::AccessMode::ReadWrite
+            }
+            None => devmap_resolve::model::AccessMode::Unrecorded,
+        };
+
+        let mut seen_ref_edges: std::collections::HashSet<(String, String, String)> =
+            std::collections::HashSet::with_capacity(resp.items.len());
+        for edge in &mut resp.items {
+            if edge.edge_kind != EdgeKind::References {
+                continue;
+            }
+            seen_ref_edges.insert((
+                edge.source_file.clone(),
+                edge.source_symbol.clone(),
+                edge.target_symbol.clone(),
+            ));
+            if edge.access_mode.is_some() {
+                continue;
+            }
+            let exact_key = (
+                edge.source_file.clone(),
+                edge.target_file.clone(),
+                edge.source_symbol.clone(),
+                edge.target_symbol.clone(),
+            );
+            let mode = exact_modes
+                .get(&exact_key)
+                .copied()
+                .or_else(|| {
+                    fallback_modes
+                        .get(&(
+                            edge.source_file.clone(),
+                            edge.source_symbol.clone(),
+                            edge.target_symbol.clone(),
+                        ))
+                        .copied()
+                })
+                .flatten();
+            edge.access_mode = Some(to_resolve_mode(mode));
+        }
+
+        // Ensure direct reverse `References` edges found by `hydrate_accesses`
+        // (including dirty `StackedStore` delta reference edges and direct
+        // references that may have been crowded out of `impact`'s token budget)
+        // are surfaced with their AST-hydrated mode.
+        for hydrated in hydration.edges {
+            let key = (
+                hydrated.source_file.clone(),
+                hydrated.source_symbol.clone(),
+                hydrated.target_symbol.clone(),
+            );
+            if seen_ref_edges.insert(key) {
+                resp.items.push(ResolvedEdge {
+                    source_file: hydrated.source_file,
+                    target_file: hydrated.target_file,
+                    source_symbol: hydrated.source_symbol,
+                    target_symbol: hydrated.target_symbol,
+                    edge_kind: EdgeKind::References,
+                    confidence: devmap_extract::model::Confidence(hydrated.confidence),
+                    resolution: None,
+                    evidence: None,
+                    details: None,
+                    access_mode: Some(to_resolve_mode(hydrated.access_mode)),
+                });
+            }
+        }
+
+        if total_truncated_files > 0 {
+            resp.truncated = true;
+            resp.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                crate::honesty::HonestyCategory::CoverageGap,
+                Some(total_truncated_files),
+                format!(
+                    "access hydration skipped {total_truncated_files} source file(s) after the {}-file budget",
+                    crate::access::DEFAULT_HYDRATION_FILE_BUDGET
+                ),
+            ));
+        }
+
+        Ok(resp)
+    }
+
     /// Run `hook` between building an answer and reading its freshness verdict.
     /// Exists so a test can land a generation or refresh the verdict cache in
     /// exactly that window; production callers never set it.

@@ -603,4 +603,34 @@ fn stacked_store_hydrates_dirty_files_from_delta_and_clean_files_from_base() {
         by_src("src/dirty.rs::mutate"),
         Some(Some(AccessMode::Write))
     );
+
+    // Shared hydrated report entry points (`access_report` & `writers_report`)
+    // must classify dirty delta writes and clean base reads via AST hydration
+    // and emit `source_freshness` and `unresolved_namesakes`.
+    let access = engine
+        .access_report("src/state.rs::State.count", 2, 2000, 50)
+        .unwrap();
+    assert_eq!(access.read_count, 1, "expected 1 clean base read");
+    assert_eq!(access.write_count, 1, "expected 1 dirty delta write");
+    assert_eq!(access.writer_count, 1, "expected 1 unique writer");
+    assert_eq!(access.unrecorded_sites, 0);
+    assert_eq!(access.reads[0].access_kind, "read");
+    assert_eq!(access.writes[0].access_kind, "write");
+    let access_json = access.to_json();
+    assert!(access_json.get("source_freshness").is_some());
+    assert!(access_json.get("unresolved_namesakes").is_some());
+
+    let writers = engine
+        .writers_report("src/state.rs::State.count", 2, 2000, 50)
+        .unwrap();
+    assert_eq!(writers.writer_count, 1);
+    assert_eq!(writers.shown, 1);
+    assert_eq!(writers.total, 1);
+    assert_eq!(writers.hidden, 0);
+    assert_eq!(writers.unrecorded_sites, 0);
+    assert_eq!(writers.writers[0].symbol, "src/dirty.rs::mutate");
+    assert_eq!(writers.writers[0].access_kind, "write");
+    let writers_json = writers.to_json();
+    assert!(writers_json.get("source_freshness").is_some());
+    assert!(writers_json.get("unresolved_namesakes").is_some());
 }
