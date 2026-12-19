@@ -379,7 +379,7 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 			break
 		}
 		switch {
-		case tok == "-X" || tok == "--method":
+		case tok == "--method":
 			if i+1 < len(args) {
 				method = strings.ToUpper(strings.TrimSpace(args[i+1].text))
 				if args[i+1].expands || args[i+1].ansiC {
@@ -392,19 +392,14 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 			if args[i].expands || args[i].ansiC {
 				methodComputed = true
 			}
-		case strings.HasPrefix(tok, "-X") && len(tok) > 2:
-			method = strings.ToUpper(strings.TrimSpace(tok[2:]))
-			if args[i].expands || args[i].ansiC {
-				methodComputed = true
-			}
-		case tok == "-f" || tok == "-F" || tok == "--field" || tok == "--raw-field" || tok == "--input":
+		case tok == "--field" || tok == "--raw-field" || tok == "--input":
 			hasBodyField = true
 			if tok == "--input" {
 				opaqueBody = true
 			}
 			if i+1 < len(args) {
 				val := args[i+1].text
-				if args[i+1].expands || args[i+1].ansiC || ((tok == "-F" || tok == "--field") && fieldReadsFile(val)) {
+				if args[i+1].expands || args[i+1].ansiC || (tok == "--field" && fieldReadsFile(val)) {
 					opaqueBody = true
 				}
 				if oid := extractShaField(val); oid != "" {
@@ -416,18 +411,94 @@ func inspectGhApiArgs(args []shellWord) (RemotePrMutation, bool) {
 				i++
 			}
 		case strings.HasPrefix(tok, "--field=") || strings.HasPrefix(tok, "--raw-field=") ||
-			strings.HasPrefix(tok, "--input=") || strings.HasPrefix(tok, "-f") || strings.HasPrefix(tok, "-F"):
+			strings.HasPrefix(tok, "--input="):
 			hasBodyField = true
+			var val string
+			switch {
+			case strings.HasPrefix(tok, "--field="):
+				val = strings.TrimPrefix(tok, "--field=")
+			case strings.HasPrefix(tok, "--raw-field="):
+				val = strings.TrimPrefix(tok, "--raw-field=")
+			default:
+				val = strings.TrimPrefix(tok, "--input=")
+			}
 			if strings.HasPrefix(tok, "--input=") || args[i].expands || args[i].ansiC ||
-				(strings.HasPrefix(tok, "--field=") && fieldReadsFile(strings.TrimPrefix(tok, "--field="))) ||
-				(strings.HasPrefix(tok, "-F") && fieldReadsFile(strings.TrimPrefix(tok, "-F"))) {
+				(strings.HasPrefix(tok, "--field=") && fieldReadsFile(val)) {
 				opaqueBody = true
 			}
-			if oid := extractShaField(tok); oid != "" {
+			if oid := extractShaField(val); oid != "" {
 				headOID = oid
 			}
-			if containsPrGraphQLMutation(tok) {
+			if containsPrGraphQLMutation(val) {
 				prMutationGraphQL = true
+			}
+		case strings.HasPrefix(tok, "-") && !strings.HasPrefix(tok, "--") && len(tok) >= 2:
+		cluster:
+			for j := 1; j < len(tok); j++ {
+				ch := tok[j]
+				if ch == '=' {
+					// Value assignment for the preceding boolean short flag (e.g. -i=false).
+					break cluster
+				}
+				switch ch {
+				case 'X':
+					if j+1 < len(tok) {
+						val := strings.TrimPrefix(tok[j+1:], "=")
+						method = strings.ToUpper(strings.TrimSpace(val))
+						if args[i].expands || args[i].ansiC {
+							methodComputed = true
+						}
+					} else {
+						if args[i].expands || args[i].ansiC {
+							methodComputed = true
+						}
+						if i+1 < len(args) {
+							method = strings.ToUpper(strings.TrimSpace(args[i+1].text))
+							if args[i+1].expands || args[i+1].ansiC {
+								methodComputed = true
+							}
+							i++
+						}
+					}
+					break cluster
+				case 'f', 'F':
+					hasBodyField = true
+					if j+1 < len(tok) {
+						val := strings.TrimPrefix(tok[j+1:], "=")
+						if args[i].expands || args[i].ansiC || (ch == 'F' && fieldReadsFile(val)) {
+							opaqueBody = true
+						}
+						if oid := extractShaField(val); oid != "" {
+							headOID = oid
+						}
+						if containsPrGraphQLMutation(val) {
+							prMutationGraphQL = true
+						}
+					} else {
+						if args[i].expands || args[i].ansiC {
+							opaqueBody = true
+						}
+						if i+1 < len(args) {
+							val := args[i+1].text
+							if args[i+1].expands || args[i+1].ansiC || (ch == 'F' && fieldReadsFile(val)) {
+								opaqueBody = true
+							}
+							if oid := extractShaField(val); oid != "" {
+								headOID = oid
+							}
+							if containsPrGraphQLMutation(val) {
+								prMutationGraphQL = true
+							}
+							i++
+						}
+					}
+					break cluster
+				case 'H', 'q', 't', 'p':
+					if j+1 == len(tok) && i+1 < len(args) {
+						i++
+					}
+					break cluster
+				}
 			}
 		case strings.HasPrefix(tok, "-"):
 			if !strings.Contains(tok, "=") && valuedFlags[tok] && i+1 < len(args) {
