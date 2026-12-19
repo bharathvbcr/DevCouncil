@@ -57,3 +57,41 @@ test("buildSignedDevmapManifest covers all 5 targets, embeds schemas, and verifi
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+test("canonicalSidecarManifestPayload includes workbench_schema and reproduces golden contract signature", () => {
+  const dir = mkdtempSync(path.join(tmpdir(), "dc-manifest-golden-"));
+  try {
+    for (const { assetName } of DEVMAP_TARGETS) {
+      writeFileSync(path.join(dir, assetName), `golden-devmap-fixture:${assetName}\n`);
+    }
+    const schemaFile = path.join(dir, "v1.json");
+    writeFileSync(
+      schemaFile,
+      JSON.stringify({
+        devmap_store: { current_schema_version: 45 },
+        dc_store: { schema_version: 11, workbench_schema: 19 },
+      }),
+    );
+    // Test-only Ed25519 seed (never used in production); matches Waylode Rust golden test.
+    const testOnlySeedHex = "42".repeat(32);
+    const manifest = buildSignedDevmapManifest({
+      tag: "v0.3.0",
+      artifactsDir: dir,
+      signingKeyRaw: testOnlySeedHex,
+      schemaFile,
+    });
+    const payloadText = canonicalSidecarManifestPayload(manifest).toString("utf8");
+    assert.ok(
+      payloadText.startsWith(
+        "waylode-sidecar-manifest-v1\ntool=devmap\nversion=v0.3.0\ndevmap_store_schema=45\ndc_store_schema=11\nworkbench_schema=19\n",
+      ),
+      `unexpected canonical header:\n${payloadText}`,
+    );
+    assert.equal(
+      manifest.signature,
+      "82ddubkFggCk/QSGR3K9uOjMGV/50o5rT0ljKJMU7U0pec6NFhuWr7ng2/EXsTiqareFQ+hiZ8MeAxRUij5fDQ==",
+    );
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});

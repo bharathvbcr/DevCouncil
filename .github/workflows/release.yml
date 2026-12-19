@@ -807,9 +807,9 @@ jobs:
         with:
           node-version: 22.22.2
       - name: Generate and sign Waylode sidecar release manifest
-        # Must run before `dist host --steps=release` so a malformed signing key
-        # fails before publishing anything. When the secret is not configured in
-        # the repository yet, skip cleanly so tagged releases are not blocked.
+        # Must run before `dist host --steps=release` so a missing or malformed
+        # signing key fails closed before publishing anything, matching Manvi's
+        # fail-closed release gate.
         env:
           RELEASE_TAG: ${{ needs.plan.outputs.tag }}
           WAYLODE_RELEASE_MANIFEST_SIGNING_KEY: ${{ secrets.WAYLODE_RELEASE_MANIFEST_SIGNING_KEY }}
@@ -817,13 +817,14 @@ jobs:
         run: |
           set -euo pipefail
           if [[ -z "${WAYLODE_RELEASE_MANIFEST_SIGNING_KEY:-}" ]]; then
-            echo "::warning::WAYLODE_RELEASE_MANIFEST_SIGNING_KEY secret is not configured; skipping waylode-sidecar-manifest.json generation."
-            exit 0
+            echo "::error::WAYLODE_RELEASE_MANIFEST_SIGNING_KEY secret is required to sign waylode-sidecar-manifest.json before publishing a release." >&2
+            exit 1
           fi
           node scripts/generate-sidecar-manifest.mjs \
             --tag "$RELEASE_TAG" \
             --artifacts target/distrib \
             --out "${RUNNER_TEMP}/waylode-sidecar-manifest.json"
+          test -s "${RUNNER_TEMP}/waylode-sidecar-manifest.json"
       - id: host
         shell: bash
         env:
@@ -868,9 +869,11 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          if [[ -f "${RUNNER_TEMP}/waylode-sidecar-manifest.json" ]]; then
-            cp "${RUNNER_TEMP}/waylode-sidecar-manifest.json" artifacts/waylode-sidecar-manifest.json
+          if [[ ! -s "${RUNNER_TEMP}/waylode-sidecar-manifest.json" ]]; then
+            echo "::error::Missing signed waylode-sidecar-manifest.json at ${RUNNER_TEMP}/waylode-sidecar-manifest.json" >&2
+            exit 1
           fi
+          cp "${RUNNER_TEMP}/waylode-sidecar-manifest.json" artifacts/waylode-sidecar-manifest.json
       - name: Publish GitHub Release notes and archives
         # Notes come from docs/releases/vX.Y.Z.md via --notes-file. They must
         # not travel through GITHUB_ENV (48 KB cap). cargo-dist's
