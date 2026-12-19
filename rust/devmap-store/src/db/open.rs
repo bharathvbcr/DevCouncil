@@ -1,6 +1,6 @@
 use super::{
     refusal, sidecar_links, GenerationChecks, LazyWalk, ReaderMemory, SidecarLinks, Store,
-    WriterLock, WriterLockWait, CONNECTION_SETUP,
+    WriterLock, WriterLockWait,
 };
 use crate::schema::CURRENT_SCHEMA_VERSION;
 use rusqlite::{Connection, Result, TransactionBehavior};
@@ -312,7 +312,8 @@ impl Store {
         // schema this reader cannot use is refused before any connection can
         // create `-wal`/`-shm`.
         Self::admit_store_for_read(path)?;
-        let setup = CONNECTION_SETUP
+        let setup_lock = super::connection_setup_for(path);
+        let setup = setup_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         // The `Store` returned here is held by long-lived readers (the MCP
@@ -537,7 +538,8 @@ impl Store {
         // waited on under.
         let _creation_lock = Self::lock_creation_and_sweep(path)?;
         // Held to the end of this open; see `CONNECTION_SETUP`.
-        let _setup = CONNECTION_SETUP
+        let setup_lock = super::connection_setup_for(path);
+        let _setup = setup_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         let mut conn = Connection::open(path)?;
@@ -1498,7 +1500,8 @@ impl Store {
             }
         }
 
-        let setup = CONNECTION_SETUP
+        let setup_lock = super::connection_setup_for(path);
+        let setup = setup_lock
             .lock()
             .unwrap_or_else(|poison| poison.into_inner());
         #[cfg(unix)]

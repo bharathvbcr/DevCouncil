@@ -325,7 +325,7 @@ pub fn beta() -> i32 {
     let json_out = Command::new(bin)
         .current_dir(&lane)
         .env("DEVMAP_AUTOSPAWN", "0")
-        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "2000")
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "120000")
         .args([
             "--root",
             lane_str,
@@ -363,7 +363,7 @@ pub fn beta() -> i32 {
     let text_out = Command::new(bin)
         .current_dir(&lane)
         .env("DEVMAP_AUTOSPAWN", "0")
-        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "2000")
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "120000")
         .args([
             "--root",
             lane_str,

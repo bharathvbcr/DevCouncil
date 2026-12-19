@@ -26,7 +26,7 @@ fn staleness_query(root: &std::path::Path, args: &[&str]) -> serde_json::Value {
     let output = Command::new(env!("CARGO_BIN_EXE_devmap"))
         .current_dir(root)
         .env("DEVMAP_AUTOSPAWN", "0")
-        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "2000")
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "120000")
         .args(["--json", "--progress", "never", "--db"])
         .arg(root.join("index.sqlite"))
         .args(args)

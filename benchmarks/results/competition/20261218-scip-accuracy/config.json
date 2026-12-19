@@ -1,0 +1,10 @@
+{
+  "devmap": "/app/DevCouncil/rust/target/release/devmap",
+  "repositories": [
+    {
+      "name": "devcouncil",
+      "path": "/app/DevCouncil",
+      "revision": "358514d789faedd13f6ea7d72ad0cf983a9bea1c"
+    }
+  ]
+}
