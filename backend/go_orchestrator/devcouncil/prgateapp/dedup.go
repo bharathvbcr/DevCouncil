@@ -668,17 +668,30 @@ func renderMergeQueuePlanMarkdown(b *strings.Builder, plan *devmap.MergeQueuePla
 
 	if len(plan.ConflictMatrix) > 0 {
 		b.WriteString("\n**Semantic Conflict Matrix**\n\n")
-		b.WriteString("| Pair | Relation | Direct | Add/Add | 1-Hop |\n| --- | --- | --- | --- | --- |\n")
+		b.WriteString("| Pair | Relation | Direct | Add/Add | 1-Hop | Merge Tree |\n| --- | --- | --- | --- | --- | --- |\n")
 		for _, edge := range plan.ConflictMatrix {
+			mergeTreeCell := "-"
+			if edge.GitMergeTreeConflict {
+				if len(edge.MergeTreePaths) > 0 {
+					var safePaths []string
+					for _, p := range edge.MergeTreePaths {
+						safePaths = append(safePaths, "`"+sanitizeCode(p)+"`")
+					}
+					mergeTreeCell = strings.Join(safePaths, ", ")
+				} else {
+					mergeTreeCell = "`conflict`"
+				}
+			}
 			fmt.Fprintf(
 				b,
-				"| `%s` <-> `%s` | `%s` | %d | %d | %d |\n",
+				"| `%s` <-> `%s` | `%s` | %d | %d | %d | %s |\n",
 				formatMergeQueueTarget(edge.TargetA, labels),
 				formatMergeQueueTarget(edge.TargetB, labels),
 				sanitizeCode(edge.Relation),
 				edge.DirectSymbolOverlap,
 				edge.PathAddAddCollisions,
 				edge.CallerCalleeLinks,
+				mergeTreeCell,
 			)
 		}
 	}

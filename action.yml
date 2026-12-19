@@ -91,6 +91,14 @@ inputs:
     description: "Token used for same-repo PR comment and commit status API calls"
     required: false
     default: "${{ github.token }}"
+  merge-queue:
+    description: "Enable opt-in DevMap N-by-N merge-queue planning with native git merge-tree conflict checks (true|false; requires siblings)"
+    required: false
+    default: "false"
+  siblings:
+    description: "Optional comma- or newline-separated sibling branch refs or commit SHAs to include in merge-queue planning"
+    required: false
+    default: ""
 
 outputs:
   outcome:
@@ -261,6 +269,8 @@ runs:
         GITHUB_REPO_ID: ${{ github.repository_id }}
         PR_HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
+        MERGE_QUEUE: ${{ inputs.merge-queue }}
+        SIBLINGS: ${{ inputs.siblings }}
         GOTOOLCHAIN: local
       run: |
         set -euo pipefail
@@ -294,7 +304,9 @@ runs:
           --github-repository "$GITHUB_REPOSITORY" \
           --github-repo-id "$GITHUB_REPO_ID" \
           --pr-head-repo-id "$PR_HEAD_REPO_ID" \
-          --pr-number "$PR_NUMBER"
+          --pr-number "$PR_NUMBER" \
+          --merge-queue "$MERGE_QUEUE" \
+          --siblings "$SIBLINGS"
 
     # Note: upload-sarif is same-repo PRs only (fork PRs lack security-events: write
     # and GitHub Code Scanning rejects SARIF uploads from untrusted fork tokens).

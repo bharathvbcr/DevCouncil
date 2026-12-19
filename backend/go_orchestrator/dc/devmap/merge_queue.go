@@ -12,9 +12,10 @@ import (
 
 // MergeQueuePlanOptions configures a `devmap merge-queue-plan` invocation.
 type MergeQueuePlanOptions struct {
-	BaseRef    string
-	Limit      int
-	MaxTargets int
+	BaseRef     string
+	Limit       int
+	MaxTargets  int
+	NoMergeTree bool
 }
 
 // MergeQueueSymbolRef identifies a symbol in a semantic conflict edge.
@@ -155,6 +156,9 @@ func (c *Client) MergeQueuePlan(
 	}
 	if opts.MaxTargets > 0 {
 		args = append(args, "--max-targets="+strconv.Itoa(opts.MaxTargets))
+	}
+	if opts.NoMergeTree {
+		args = append(args, "--no-merge-tree")
 	}
 	for _, t := range targets {
 		t = strings.TrimSpace(t)

@@ -425,3 +425,105 @@ pub fn beta() -> i32 {
         "expected emit_text_footer warning in stacked text output:\n{text_stdout}"
     );
 }
+
+#[test]
+fn devmap_merge_queue_plan_cli_native_merge_tree_and_no_merge_tree_flag() {
+    let scratch = ScratchArea::new("native-merge-tree");
+    let repo = scratch.0.join("repo");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+
+    fs::write(repo.join("src/lib.rs"), "pub fn base() -> i32 { 1 }\n").unwrap();
+    fs::write(repo.join("README.md"), "# Project\nstatus: initial\n").unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    let bin = env!("CARGO_BIN_EXE_devmap");
+    let root_str = repo.to_str().unwrap();
+
+    let build = Command::new(bin)
+        .args(["--root", root_str, "build", "--json"])
+        .output()
+        .expect("run devmap build");
+    assert!(
+        build.status.success(),
+        "devmap build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // Two branches edit the same line in unindexed README.md.
+    run_git(&repo, &["checkout", "-b", "doc-a"]);
+    fs::write(repo.join("README.md"), "# Project\nstatus: branch-a\n").unwrap();
+    run_git(&repo, &["commit", "-am", "doc-a"]);
+
+    run_git(&repo, &["checkout", "main"]);
+    run_git(&repo, &["checkout", "-b", "doc-b"]);
+    fs::write(repo.join("README.md"), "# Project\nstatus: branch-b\n").unwrap();
+    run_git(&repo, &["commit", "-am", "doc-b"]);
+    run_git(&repo, &["checkout", "main"]);
+
+    // Default: native git merge-tree detects the textual conflict -> exit 1, 2 batches.
+    let with_mt = Command::new(bin)
+        .args([
+            "--root",
+            root_str,
+            "merge-queue-plan",
+            "doc-a",
+            "doc-b",
+            "--base-ref",
+            "main",
+            "--json",
+        ])
+        .output()
+        .expect("run merge-queue-plan with native merge-tree");
+    assert_eq!(
+        with_mt.status.code(),
+        Some(1),
+        "expected exit 1 for textual conflict, stdout={}, stderr={}",
+        String::from_utf8_lossy(&with_mt.stdout),
+        String::from_utf8_lossy(&with_mt.stderr)
+    );
+    let mt_json: serde_json::Value =
+        serde_json::from_slice(&with_mt.stdout).expect("parse mt json");
+    assert_eq!(mt_json["status"], "conflicts");
+    assert_eq!(mt_json["verified"], true);
+    assert_eq!(mt_json["compatible_batches"].as_array().unwrap().len(), 2);
+    let edge = &mt_json["conflict_matrix"][0];
+    assert_eq!(edge["relation"], "git_merge_tree");
+    assert_eq!(edge["git_merge_tree_conflict"], true);
+    assert_eq!(edge["merge_tree_paths"], serde_json::json!(["README.md"]));
+
+    // --no-merge-tree: skips native git merge-tree -> exit 0, 1 batch, diagnostic_note set.
+    let without_mt = Command::new(bin)
+        .args([
+            "--root",
+            root_str,
+            "merge-queue-plan",
+            "doc-a",
+            "doc-b",
+            "--base-ref",
+            "main",
+            "--no-merge-tree",
+            "--json",
+        ])
+        .output()
+        .expect("run merge-queue-plan --no-merge-tree");
+    assert_eq!(
+        without_mt.status.code(),
+        Some(0),
+        "expected exit 0 with --no-merge-tree, stdout={}, stderr={}",
+        String::from_utf8_lossy(&without_mt.stdout),
+        String::from_utf8_lossy(&without_mt.stderr)
+    );
+    let no_mt_json: serde_json::Value =
+        serde_json::from_slice(&without_mt.stdout).expect("parse no-mt json");
+    assert_eq!(no_mt_json["status"], "clean");
+    assert_eq!(no_mt_json["verified"], true);
+    assert_eq!(
+        no_mt_json["compatible_batches"].as_array().unwrap().len(),
+        1
+    );
+    assert!(no_mt_json["diagnostic_note"]
+        .as_str()
+        .is_some_and(|n| n.contains("disabled")));
+}

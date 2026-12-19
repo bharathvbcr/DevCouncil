@@ -96,6 +96,10 @@ type EvalInput struct {
 	AccessProvenance *AccessProvenanceSummary
 	// Collisions holds optional cross-branch symbol collision results from refs/notes/waylode-claims.
 	Collisions *CollisionCheckResult
+	// MergeQueuePlan holds optional opt-in DevMap N-by-N merge-queue planning results
+	// when `--merge-queue` and sibling refs/SHAs are supplied.
+	MergeQueuePlan    *devmap.MergeQueuePlanReport
+	MergeQueuePlanErr error
 	// CheckoutMismatch is true when the checked-out HEAD does not equal HeadSHA.
 	CheckoutMismatch bool
 	// StrictUnattributed promotes `outside_every_symbol` blast signals from
@@ -252,34 +256,35 @@ type CheckStatus = verify.CheckStatus
 
 // Report is the canonical `devcouncil.pr_gate/v1` deterministic JSON payload.
 type Report struct {
-	Schema                string                  `json:"schema"`
-	Outcome               string                  `json:"outcome"`
-	ExitCode              int                     `json:"exit_code"`
-	ShouldPost            bool                    `json:"should_post"`
-	StatusContext         string                  `json:"status_context"`
-	StatusState           string                  `json:"status_state,omitempty"`
-	StatusDescription     string                  `json:"status_description,omitempty"`
-	Mode                  string                  `json:"mode"`
-	BaseSHA               string                  `json:"base_sha,omitempty"`
-	HeadSHA               string                  `json:"head_sha,omitempty"`
-	MergeBaseSHA          string                  `json:"merge_base_sha,omitempty"`
-	ErrorCode             string                  `json:"error_code,omitempty"`
-	BlastCompletenessTier string                  `json:"blast_completeness_tier,omitempty"`
-	FullSuiteVerified     bool                    `json:"full_suite_verified,omitempty"`
-	FullSuiteFallback     string                  `json:"full_suite_fallback,omitempty"`
-	Summary               SummaryCounts           `json:"summary"`
-	GatesRun              []string                `json:"gates_run"`
-	Checks                []CheckStatus           `json:"checks"`
-	Coverage              CoverageSummary         `json:"coverage"`
-	Blast                 BlastQualification      `json:"blast"`
-	Breaking              *BreakingQualification  `json:"breaking,omitempty"`
-	DiffCheck             *DiffCheckQualification `json:"diff_check,omitempty"`
-	Structural            *StructuralSummary      `json:"structural,omitempty"`
-	Findings              []FindingItem           `json:"findings"`
-	StubAllowed           []StubAllowedItem       `json:"stub_allowed"`
-	Degraded              []DegradedItem          `json:"degraded"`
-	Notices               []NoticeItem            `json:"notices"`
-	SensitivePaths        []string                `json:"sensitive_paths"`
-	DependencyPaths       []string                `json:"dependency_paths"`
-	UnscannedPaths        []string                `json:"unscanned_paths,omitempty"`
+	Schema                string                       `json:"schema"`
+	Outcome               string                       `json:"outcome"`
+	ExitCode              int                          `json:"exit_code"`
+	ShouldPost            bool                         `json:"should_post"`
+	StatusContext         string                       `json:"status_context"`
+	StatusState           string                       `json:"status_state,omitempty"`
+	StatusDescription     string                       `json:"status_description,omitempty"`
+	Mode                  string                       `json:"mode"`
+	BaseSHA               string                       `json:"base_sha,omitempty"`
+	HeadSHA               string                       `json:"head_sha,omitempty"`
+	MergeBaseSHA          string                       `json:"merge_base_sha,omitempty"`
+	ErrorCode             string                       `json:"error_code,omitempty"`
+	BlastCompletenessTier string                       `json:"blast_completeness_tier,omitempty"`
+	FullSuiteVerified     bool                         `json:"full_suite_verified,omitempty"`
+	FullSuiteFallback     string                       `json:"full_suite_fallback,omitempty"`
+	Summary               SummaryCounts                `json:"summary"`
+	GatesRun              []string                     `json:"gates_run"`
+	Checks                []CheckStatus                `json:"checks"`
+	Coverage              CoverageSummary              `json:"coverage"`
+	Blast                 BlastQualification           `json:"blast"`
+	Breaking              *BreakingQualification       `json:"breaking,omitempty"`
+	DiffCheck             *DiffCheckQualification      `json:"diff_check,omitempty"`
+	Structural            *StructuralSummary           `json:"structural,omitempty"`
+	MergeQueuePlan        *devmap.MergeQueuePlanReport `json:"merge_queue_plan,omitempty"`
+	Findings              []FindingItem                `json:"findings"`
+	StubAllowed           []StubAllowedItem            `json:"stub_allowed"`
+	Degraded              []DegradedItem               `json:"degraded"`
+	Notices               []NoticeItem                 `json:"notices"`
+	SensitivePaths        []string                     `json:"sensitive_paths"`
+	DependencyPaths       []string                     `json:"dependency_paths"`
+	UnscannedPaths        []string                     `json:"unscanned_paths,omitempty"`
 }

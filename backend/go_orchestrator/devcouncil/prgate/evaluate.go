@@ -121,6 +121,10 @@ func FixedDegradedMessage(code string) string {
 		return "DevMap duplicate-code analysis was incomplete or truncated."
 	case verify.DegradedDiagnosticsGraphIntelIncomplete:
 		return "DevMap graph intelligence analysis was incomplete or truncated."
+	case "merge_queue_plan_unavailable":
+		return "DevMap merge-queue plan could not run or was unavailable."
+	case "merge_queue_plan_degraded":
+		return "DevMap merge-queue plan degraded and could not verify all target pairs."
 	default:
 		return "Verification check degraded and could not run completely."
 	}
@@ -660,6 +664,21 @@ func Evaluate(in EvalInput) Report {
 	if in.Collisions != nil && in.Collisions.Checked && in.Collisions.NotesRefFound {
 		gatesRun = append(gatesRun, "symbol_collisions")
 	}
+	if in.MergeQueuePlan != nil || in.MergeQueuePlanErr != nil {
+		gatesRun = append(gatesRun, "merge_queue_plan")
+		if in.MergeQueuePlanErr != nil {
+			degraded = append(degraded, DegradedItem{
+				Code:    "merge_queue_plan_unavailable",
+				Message: FixedDegradedMessage("merge_queue_plan_unavailable"),
+			})
+		} else if in.MergeQueuePlan != nil && (!in.MergeQueuePlan.Verified || in.MergeQueuePlan.Status == "degraded") {
+			degraded = append(degraded, DegradedItem{
+				Code:    "merge_queue_plan_degraded",
+				Message: FixedDegradedMessage("merge_queue_plan_degraded"),
+			})
+		}
+		degraded = sortDegradedItems(degraded)
+	}
 	sort.Strings(gatesRun)
 
 	sensitive := redactPaths(in.Range.SensitiveFiles)
@@ -695,6 +714,7 @@ func Evaluate(in EvalInput) Report {
 		Breaking:              breakingQ,
 		DiffCheck:             diffCheckQ,
 		Structural:            structuralSummary,
+		MergeQueuePlan:        in.MergeQueuePlan,
 		Findings:              findings,
 		StubAllowed:           stubAllowed,
 		Degraded:              degraded,
@@ -1134,6 +1154,20 @@ func buildPRGateChecks(
 		add("symbol_collisions", verify.CheckStatusFailed, GapTypeSymbolCollision)
 	default:
 		add("symbol_collisions", verify.CheckStatusPassed, "")
+	}
+
+	// 8. merge_queue_plan (opt-in when --merge-queue and --sibling are provided)
+	if in.MergeQueuePlan != nil || in.MergeQueuePlanErr != nil {
+		switch {
+		case in.MergeQueuePlanErr != nil:
+			add("merge_queue_plan", verify.CheckStatusNotRun, "merge_queue_plan_unavailable")
+		case !in.MergeQueuePlan.Verified || in.MergeQueuePlan.Status == "degraded":
+			add("merge_queue_plan", verify.CheckStatusNotRun, "merge_queue_plan_degraded")
+		case in.MergeQueuePlan.Status == "conflicts":
+			add("merge_queue_plan", verify.CheckStatusFailed, "merge_queue_conflicts")
+		default:
+			add("merge_queue_plan", verify.CheckStatusPassed, "")
+		}
 	}
 
 	out := make([]CheckStatus, 0, len(byName))

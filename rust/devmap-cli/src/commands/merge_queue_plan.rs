@@ -41,6 +41,9 @@ pub(crate) struct Args {
     /// Exit 0 instead of 2 when the plan is degraded (e.g. missing CSR sidecar).
     #[arg(long, default_value_t = false)]
     pub(crate) allow_degraded: bool,
+    /// Skip native `git merge-tree` textual conflict checks and run CSR-only semantic planning.
+    #[arg(long, default_value_t = false)]
+    pub(crate) no_merge_tree: bool,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -54,6 +57,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         base_ref: args.base_ref.clone(),
         limit: args.limit,
         max_targets: args.max_targets,
+        include_merge_tree: !args.no_merge_tree,
         ..Default::default()
     };
     let engine = devmap_query::StoreQueryEngine::new(store).with_stacked(stacked);
@@ -112,16 +116,30 @@ fn emit_human(report: &devmap_query::MergeQueuePlanReport) {
         );
     }
     for edge in &report.conflict_matrix {
-        outln!(
-            "  [CONFLICT:{}] {} <-> {} (direct={} add_add={} 1hop={} merge_tree={})",
-            edge.relation,
-            edge.target_a,
-            edge.target_b,
-            edge.direct_symbol_overlap,
-            edge.path_add_add_collisions,
-            edge.caller_callee_links,
-            edge.git_merge_tree_conflict,
-        );
+        if edge.merge_tree_paths.is_empty() {
+            outln!(
+                "  [CONFLICT:{}] {} <-> {} (direct={} add_add={} 1hop={} merge_tree={})",
+                edge.relation,
+                edge.target_a,
+                edge.target_b,
+                edge.direct_symbol_overlap,
+                edge.path_add_add_collisions,
+                edge.caller_callee_links,
+                edge.git_merge_tree_conflict,
+            );
+        } else {
+            outln!(
+                "  [CONFLICT:{}] {} <-> {} (direct={} add_add={} 1hop={} merge_tree={} paths={})",
+                edge.relation,
+                edge.target_a,
+                edge.target_b,
+                edge.direct_symbol_overlap,
+                edge.path_add_add_collisions,
+                edge.caller_callee_links,
+                edge.git_merge_tree_conflict,
+                edge.merge_tree_paths.join(", "),
+            );
+        }
     }
     for batch in &report.compatible_batches {
         outln!(

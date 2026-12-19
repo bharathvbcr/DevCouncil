@@ -1180,6 +1180,8 @@ pub enum IpcCommand {
         limit: usize,
         #[serde(default = "default_merge_queue_max_targets")]
         max_targets: usize,
+        #[serde(default = "default_true")]
+        include_merge_tree: bool,
     },
     /// Static read/write access provenance for one target or a batch of up to 32 targets.
     Access {
@@ -2513,6 +2515,7 @@ trace or pass a symbol name, file path, or `file::symbol`"
             base_ref,
             limit,
             max_targets,
+            include_merge_tree: _,
         } => {
             devmap_query::contract::validate_merge_queue_plan_inputs(
                 targets,
@@ -4079,12 +4082,14 @@ pub(crate) fn dispatch_with_stacked(
             base_ref,
             limit,
             max_targets,
+            include_merge_tree,
         } => {
             let root = conflict_query_root(store, stacked)?;
             let opts = devmap_query::MergeQueuePlanOptions {
                 base_ref,
                 limit,
                 max_targets,
+                include_merge_tree,
                 ..Default::default()
             };
             let report = engine.merge_queue_plan(&root, &targets, &opts)?;
@@ -8854,6 +8859,7 @@ mod workspace_socket_tests {
             base_ref: None,
             limit: 16,
             max_targets: 32,
+            include_merge_tree: true,
         }))
         .is_err());
 
@@ -8864,10 +8870,42 @@ mod workspace_socket_tests {
                     base_ref: None,
                     limit,
                     max_targets,
+                    include_merge_tree: true,
                 }))
                 .is_err(),
                 "expected IPC merge_queue_plan to reject max_targets={max_targets}, limit={limit}"
             );
+        }
+
+        // include_merge_tree defaults to true when omitted and accepts explicit false.
+        let default_cmd: IpcCommand = serde_json::from_value(serde_json::json!({
+            "cmd": "merge_queue_plan",
+            "targets": ["HEAD"]
+        }))
+        .expect("deserialize default MergeQueuePlan");
+        match default_cmd {
+            IpcCommand::MergeQueuePlan {
+                include_merge_tree, ..
+            } => assert!(
+                include_merge_tree,
+                "include_merge_tree must default to true"
+            ),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let disabled_cmd: IpcCommand = serde_json::from_value(serde_json::json!({
+            "cmd": "merge_queue_plan",
+            "targets": ["HEAD"],
+            "include_merge_tree": false
+        }))
+        .expect("deserialize disabled MergeQueuePlan");
+        match disabled_cmd {
+            IpcCommand::MergeQueuePlan {
+                include_merge_tree, ..
+            } => assert!(
+                !include_merge_tree,
+                "include_merge_tree=false must be respected"
+            ),
+            other => panic!("unexpected command: {other:?}"),
         }
     }
 

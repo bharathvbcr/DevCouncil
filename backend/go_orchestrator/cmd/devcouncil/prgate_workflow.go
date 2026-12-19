@@ -57,6 +57,11 @@ type prGateEvalOptions struct {
 	// CheckCollisions compares blast seeds against branch symbol claims in
 	// refs/notes/waylode-claims on local remote-tracking heads.
 	CheckCollisions bool
+
+	// MergeQueue enables opt-in DevMap N-by-N merge-queue planning (including
+	// native git merge-tree conflict checks) across HeadSHA and Siblings.
+	MergeQueue bool
+	Siblings   []string
 }
 
 func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.Report, int) {
@@ -189,8 +194,10 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		breakingErr   error
 	)
 	var (
-		diag    *devmap.Diagnostics
-		diagErr error
+		diag           *devmap.Diagnostics
+		diagErr        error
+		mergeQueuePlan *devmap.MergeQueuePlanReport
+		mergeQueueErr  error
 	)
 	var accessSummary *prgate.AccessProvenanceSummary
 	if rangeGitErr != nil {
@@ -304,6 +311,17 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 					diagErr = blastErr
 				}
 			}
+			if opts.MergeQueue && len(opts.Siblings) > 0 {
+				mergeQueuePlan, mergeQueueErr = runPRGateMergeQueuePlan(
+					gateCtx,
+					git,
+					dmBin,
+					mergeBaseSHA,
+					headSHA,
+					opts.Siblings,
+					opts.Timeout,
+				)
+			}
 		}
 	}
 
@@ -337,6 +355,8 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		StrictUnattributed:   opts.StrictUnattributed,
 		FullSuiteVerifiedSHA: opts.FullSuiteVerifiedSHA,
 		Collisions:           collisions,
+		MergeQueuePlan:       mergeQueuePlan,
+		MergeQueuePlanErr:    mergeQueueErr,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, opts.Format, opts.EmitAnnotations, opts.JSONOut, opts.MarkdownOut, opts.SARIFOut, os.Stdout, os.Stderr); err != nil {
@@ -389,6 +409,8 @@ func runPRGateAction(args []string) int {
 		prHeadRepoIDFlag       string
 		prNumberFlag           string
 		githubAPIBase          string
+		mergeQueueFlag         string
+		siblingsFlag           string
 		deferExitCode          bool
 	)
 
@@ -419,6 +441,8 @@ func runPRGateAction(args []string) int {
 	fs.StringVar(&prHeadRepoIDFlag, "pr-head-repo-id", "", "numeric pull_request.head.repo.id")
 	fs.StringVar(&prNumberFlag, "pr-number", "", "numeric pull_request.number")
 	fs.StringVar(&githubAPIBase, "github-api-base", os.Getenv("GITHUB_API_URL"), "GitHub REST API base URL")
+	fs.StringVar(&mergeQueueFlag, "merge-queue", "false", "enable opt-in DevMap merge-queue planning with native git merge-tree checks (true|false)")
+	fs.StringVar(&siblingsFlag, "siblings", "", "optional comma- or newline-separated sibling branch refs or SHAs for merge-queue planning")
 	fs.BoolVar(&deferExitCode, "defer-exit-code", false, "exit 0 after writing exit_code to GITHUB_OUTPUT so subsequent action steps run")
 
 	if err := fs.Parse(args); err != nil {
@@ -487,6 +511,18 @@ func runPRGateAction(args []string) int {
 	if err != nil {
 		emitWorkflowError("devcouncil pr-gate: post-status must be true or false")
 		return prgate.ExitUsage
+	}
+	mergeQueue, err := parseStrictBool(mergeQueueFlag)
+	if err != nil {
+		emitWorkflowError("devcouncil pr-gate: merge-queue must be true or false")
+		return prgate.ExitUsage
+	}
+	actionSiblings := splitSiblingRefs(siblingsFlag)
+	for _, sib := range actionSiblings {
+		if err := validateSiblingRef(sib); err != nil {
+			emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: invalid sibling %q: %v", sib, err))
+			return prgate.ExitUsage
+		}
 	}
 
 	if strings.TrimSpace(repoFlag) == "" {
@@ -643,6 +679,8 @@ func runPRGateAction(args []string) int {
 		CheckCollisions:  true,
 		EnforceCoverage:  enforceCoverage,
 		MinCoverageRatio: minCoverageRatio,
+		MergeQueue:       mergeQueue,
+		Siblings:         actionSiblings,
 	})
 
 	outcome := rep.Outcome

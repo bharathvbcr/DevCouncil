@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 )
@@ -248,6 +249,10 @@ func RenderMarkdown(r Report) string {
 		}
 	}
 
+	if r.MergeQueuePlan != nil {
+		renderMergeQueuePlanSection(&b, r.MergeQueuePlan)
+	}
+
 	return enforceCommentCap(b.String())
 }
 
@@ -323,6 +328,123 @@ func shortSHA(sha string) string {
 		return sha[:12]
 	}
 	return sha
+}
+
+func escapeMarkdownRef(ref string) string {
+	ref = strings.TrimSpace(ref)
+	if ref == "" {
+		return "-"
+	}
+	if s := shortSHA(ref); s != "" {
+		return "`" + s + "`"
+	}
+	if len(ref) > 64 {
+		ref = ref[:64]
+	}
+	var b strings.Builder
+	b.Grow(len(ref))
+	for i := 0; i < len(ref); i++ {
+		c := ref[i]
+		switch {
+		case c < 0x20 || c == 0x7f:
+			fmt.Fprintf(&b, "\\x%02x", c)
+		case c == '`':
+			b.WriteString("\\x60")
+		case c == '<':
+			b.WriteString("\\x3c")
+		case c == '>':
+			b.WriteString("\\x3e")
+		case c == '|':
+			b.WriteString("\\|")
+		case c == ':' && i+1 < len(ref) && ref[i+1] == ':':
+			b.WriteString("\\x3a\\x3a")
+			i++
+		default:
+			b.WriteByte(c)
+		}
+	}
+	return "`" + b.String() + "`"
+}
+
+func renderMergeQueuePlanSection(b *strings.Builder, plan *devmap.MergeQueuePlanReport) {
+	b.WriteString("\n#### Merge Queue Plan\n\n")
+	fmt.Fprintf(b, "- **Planner status:** `%s` (verified: `%t`)\n", safeWord(plan.Status), plan.Verified)
+	if !plan.Verified || plan.Status == "degraded" {
+		b.WriteString("- **Fallback:** Failing closed because the DevMap merge-queue plan is unverified or degraded.\n")
+		return
+	}
+	if len(plan.Targets) > 0 {
+		b.WriteString("\n**Recommended Merge Order (Lowest Risk First)**\n\n")
+		b.WriteString("| Rank | Target | Risk | Tier | Blast Radius | Conflicts | Batch |\n| --- | --- | ---: | --- | ---: | ---: | --- |\n")
+		limit := len(plan.Targets)
+		if limit > MaxMarkdownRows {
+			limit = MaxMarkdownRows
+		}
+		for i := 0; i < limit; i++ {
+			t := plan.Targets[i]
+			fmt.Fprintf(
+				b,
+				"| %d | %s | %d | `%s` | %d | %d | Batch %d |\n",
+				t.Rank,
+				escapeMarkdownRef(t.Target),
+				t.RiskScore,
+				safeWord(t.RiskTier),
+				t.BlastRadius,
+				t.ConflictDegree,
+				t.BatchIndex+1,
+			)
+		}
+	}
+	if len(plan.ConflictMatrix) > 0 {
+		b.WriteString("\n**Conflict Matrix**\n\n")
+		b.WriteString("| Pair | Relation | Direct | Add/Add | 1-Hop | Merge Tree |\n| --- | --- | ---: | ---: | ---: | --- |\n")
+		limit := len(plan.ConflictMatrix)
+		if limit > MaxMarkdownRows {
+			limit = MaxMarkdownRows
+		}
+		for i := 0; i < limit; i++ {
+			edge := plan.ConflictMatrix[i]
+			mtCell := "-"
+			if edge.GitMergeTreeConflict {
+				if len(edge.MergeTreePaths) > 0 {
+					paths := make([]string, 0, len(edge.MergeTreePaths))
+					for _, p := range edge.MergeTreePaths {
+						paths = append(paths, EscapeMarkdownPath(p))
+					}
+					mtCell = strings.Join(paths, ", ")
+				} else {
+					mtCell = "`conflict`"
+				}
+			}
+			fmt.Fprintf(
+				b,
+				"| %s <-> %s | `%s` | %d | %d | %d | %s |\n",
+				escapeMarkdownRef(edge.TargetA),
+				escapeMarkdownRef(edge.TargetB),
+				safeWord(edge.Relation),
+				edge.DirectSymbolOverlap,
+				edge.PathAddAddCollisions,
+				edge.CallerCalleeLinks,
+				mtCell,
+			)
+		}
+	}
+	if len(plan.CompatibleBatches) > 0 {
+		b.WriteString("\n**Compatible Batches**\n\n")
+		for _, batch := range plan.CompatibleBatches {
+			members := make([]string, 0, len(batch.Targets))
+			for _, m := range batch.Targets {
+				members = append(members, escapeMarkdownRef(m))
+			}
+			fmt.Fprintf(
+				b,
+				"- **Batch %d** (max risk %d): %s\n",
+				batch.BatchIndex+1,
+				batch.MaxRiskScore,
+				strings.Join(members, ", "),
+			)
+		}
+	}
 }
 
 func enforceCommentCap(s string) string {
