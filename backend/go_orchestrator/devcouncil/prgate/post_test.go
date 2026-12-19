@@ -14,7 +14,14 @@ type fakePostClient struct {
 	livePRErr       error
 	statusCalls     []statusCall
 	commentCalls    []commentCall
+	reviewCalls     []reviewCall
 	createStatusErr error
+}
+
+type reviewCall struct {
+	owner, repo string
+	prNumber    int
+	req         PullRequestReviewRequest
 }
 
 type statusCall struct {
@@ -42,6 +49,11 @@ func (f *fakePostClient) CreateCommitStatus(_ context.Context, owner, repo, sha,
 func (f *fakePostClient) UpsertStickyComment(_ context.Context, owner, repo string, prNumber int, body string) (int64, bool, error) {
 	f.commentCalls = append(f.commentCalls, commentCall{owner, repo, prNumber, body})
 	return 1, true, nil
+}
+
+func (f *fakePostClient) CreatePullRequestReview(_ context.Context, owner, repo string, prNumber int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
+	f.reviewCalls = append(f.reviewCalls, reviewCall{owner, repo, prNumber, req})
+	return &PullRequestReviewResponse{ID: int64(len(f.reviewCalls))}, nil
 }
 
 func writeValidArtifacts(t *testing.T, dir, headSHA, baseSHA string, prNum int, headRepoID, baseRepoID int64) {
@@ -270,5 +282,81 @@ func TestValidateAndPostArtifactsFailClosedCases(t *testing.T) {
 				t.Fatalf("fail-closed must not post PR comment, got %+v", client.commentCalls)
 			}
 		})
+	}
+}
+
+func TestValidateAndPostArtifactsPostsScrubbedInlineReview(t *testing.T) {
+	headSHA := strings.Repeat("3", 40)
+	baseSHA := strings.Repeat("4", 40)
+	ghpTok := "ghp_" + "1234567890abcdefghij1234567890abcdef"
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+
+	dir := t.TempDir()
+	writeValidArtifacts(t, dir, headSHA, baseSHA, 99, 500, 100)
+
+	reviewBytes, err := json.Marshal(map[string]any{
+		"reviewed_head_sha": headSHA,
+		"summary":           "Manvi review summary " + ghpTok,
+		"comments": []map[string]any{
+			{
+				"path":     "pkg/service.go",
+				"line":     25,
+				"side":     "RIGHT",
+				"severity": "high",
+				"persona":  "security-auditor",
+				"body":     "Potential issue near " + awsKey,
+			},
+			{
+				"path": "pkg/" + awsKey + "/leak.go",
+				"line": 7,
+				"body": "Dropped due to secret path",
+			},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pr-review.json"), reviewBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &fakePostClient{
+		livePR: &PullRequestInfo{
+			Number:     99,
+			State:      "open",
+			HeadSHA:    headSHA,
+			BaseSHA:    baseSHA,
+			HeadRepoID: 500,
+			BaseRepoID: 100,
+		},
+	}
+
+	err = ValidateAndPostArtifacts(context.Background(), client, PostConfig{
+		ArtifactsDir:          dir,
+		Owner:                 "octo",
+		Repo:                  "repo",
+		BaseRepoID:            100,
+		WorkflowRunHeadSHA:    headSHA,
+		WorkflowRunHeadRepoID: 500,
+		AnalysisResult:        "success",
+	})
+	if err != nil {
+		t.Fatalf("ValidateAndPostArtifacts: %v", err)
+	}
+	if len(client.reviewCalls) != 1 {
+		t.Fatalf("reviewCalls = %d, want 1", len(client.reviewCalls))
+	}
+	got := client.reviewCalls[0]
+	if got.prNumber != 99 || got.req.CommitID != headSHA {
+		t.Fatalf("unexpected review call: %+v", got)
+	}
+	if strings.Contains(got.req.Body, ghpTok) {
+		t.Fatalf("review summary leaked secret: %q", got.req.Body)
+	}
+	if len(got.req.Comments) != 1 || got.req.Comments[0].Path != "pkg/service.go" {
+		t.Fatalf("unexpected inline comments: %+v", got.req.Comments)
+	}
+	if strings.Contains(got.req.Comments[0].Body, awsKey) {
+		t.Fatalf("inline comment body leaked secret: %q", got.req.Comments[0].Body)
 	}
 }

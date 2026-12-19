@@ -25,20 +25,21 @@ import (
 )
 
 type appConfig struct {
-	listenAddr         string
-	appID              string
-	privateKeyFile     string
-	githubAPIBase      string
-	relayURL           string
-	devcouncilBin      string
-	devmapBin          string
-	dcverifyBin        string
-	dcredactBin        string
-	buildIndex         bool
-	gateTimeout        time.Duration
-	workers            int
-	queueCapacity      int
-	rateLimitPerMinute int
+	listenAddr                 string
+	appID                      string
+	privateKeyFile             string
+	githubAPIBase              string
+	relayURL                   string
+	devcouncilBin              string
+	devmapBin                  string
+	dcverifyBin                string
+	dcredactBin                string
+	buildIndex                 bool
+	gateTimeout                time.Duration
+	workers                    int
+	queueCapacity              int
+	rateLimitPerMinute         int
+	enableInlineReviewComments bool
 }
 
 func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
@@ -63,9 +64,10 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 	}
 
 	ghClient := &prgateapp.HTTPGitHubClient{
-		AppID:      cfg.appID,
-		PrivateKey: privKey,
-		APIBase:    cfg.githubAPIBase,
+		AppID:                      cfg.appID,
+		PrivateKey:                 privKey,
+		APIBase:                    cfg.githubAPIBase,
+		EnableInlineReviewComments: cfg.enableInlineReviewComments,
 	}
 
 	var entChecker prgateapp.EntitlementChecker
@@ -99,15 +101,16 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 	}
 
 	return prgateapp.NewServer(prgateapp.ServerConfig{
-		WebhookSecret:      webhookSecret,
-		GitHub:             ghClient,
-		Entitlements:       entChecker,
-		Runner:             runner,
-		Scrubber:           scrubber,
-		WorkerCount:        cfg.workers,
-		QueueCapacity:      cfg.queueCapacity,
-		JobTimeout:         cfg.gateTimeout,
-		RateLimitPerMinute: cfg.rateLimitPerMinute,
+		WebhookSecret:              webhookSecret,
+		GitHub:                     ghClient,
+		Entitlements:               entChecker,
+		Runner:                     runner,
+		Scrubber:                   scrubber,
+		WorkerCount:                cfg.workers,
+		QueueCapacity:              cfg.queueCapacity,
+		JobTimeout:                 cfg.gateTimeout,
+		RateLimitPerMinute:         cfg.rateLimitPerMinute,
+		EnableInlineReviewComments: cfg.enableInlineReviewComments,
 	}), nil
 }
 
@@ -128,6 +131,7 @@ func run(args []string) int {
 	fs.IntVar(&cfg.workers, "workers", prgateapp.DefaultWorkerCount, "Bounded concurrent PR Gate worker count")
 	fs.IntVar(&cfg.queueCapacity, "queue-capacity", prgateapp.DefaultQueueCapacity, "Bounded pending webhook queue capacity")
 	fs.IntVar(&cfg.rateLimitPerMinute, "rate-limit-per-minute", prgateapp.DefaultRateLimitPerMinute, "Per-installation/repo webhook rate limit per minute")
+	fs.BoolVar(&cfg.enableInlineReviewComments, "enable-inline-review-comments", false, "Opt in to native GitHub Pull Request Reviews (requests pull_requests: write; default false uses Check Run annotations)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

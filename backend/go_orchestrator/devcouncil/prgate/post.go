@@ -11,6 +11,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 )
 
@@ -22,6 +23,7 @@ const (
 	MaxMetaBytes             int64 = 65536
 	MaxReportJSONBytes       int64 = 2097152
 	MaxMarkdownArtifactBytes int64 = 65535 // strictly < 65536
+	MaxReviewArtifactBytes   int64 = 2097152
 )
 
 // PRMeta is the canonical `devcouncil.pr_gate_meta/v1` metadata artifact
@@ -52,6 +54,7 @@ type PostClient interface {
 	GetPullRequest(ctx context.Context, owner, repo string, prNumber int) (*PullRequestInfo, error)
 	CreateCommitStatus(ctx context.Context, owner, repo, sha, state, description string) error
 	UpsertStickyComment(ctx context.Context, owner, repo string, prNumber int, body string) (int64, bool, error)
+	CreatePullRequestReview(ctx context.Context, owner, repo string, prNumber int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error)
 }
 
 // PostConfig holds the inputs for ValidateAndPostArtifacts.
@@ -63,6 +66,56 @@ type PostConfig struct {
 	WorkflowRunHeadSHA    string
 	WorkflowRunHeadRepoID int64
 	AnalysisResult        string
+	Scrubber              *redact.Scrubber
+}
+
+// ManviReviewArtifact is the bounded subset of `manvi review --json`
+// (`serve.PRReviewResult`) consumed when publishing inline pull request reviews.
+type ManviReviewArtifact struct {
+	ReviewedHeadSHA string `json:"reviewed_head_sha,omitempty"`
+	Summary         string `json:"summary,omitempty"`
+	Comments        []struct {
+		Path     string `json:"path"`
+		Line     int    `json:"line"`
+		Side     string `json:"side,omitempty"`
+		Severity string `json:"severity,omitempty"`
+		Persona  string `json:"persona,omitempty"`
+		Body     string `json:"body"`
+	} `json:"comments,omitempty"`
+}
+
+// ParseManviReviewArtifact parses a `manvi review --json` artifact and constructs
+// a PullRequestReviewRequest anchored to commitID.
+func ParseManviReviewArtifact(raw []byte, commitID string) (PullRequestReviewRequest, string, error) {
+	if !isJSONObject(raw) {
+		return PullRequestReviewRequest{}, "", errors.New("malformed pr-review.json")
+	}
+	var art ManviReviewArtifact
+	if err := json.Unmarshal(raw, &art); err != nil {
+		return PullRequestReviewRequest{}, "", fmt.Errorf("malformed pr-review.json: %w", err)
+	}
+	comments := make([]PullRequestReviewComment, 0, len(art.Comments))
+	for _, c := range art.Comments {
+		body := strings.TrimSpace(c.Body)
+		if c.Persona != "" || c.Severity != "" {
+			prefix := strings.TrimSpace(strings.Trim(fmt.Sprintf("[%s %s]", c.Severity, c.Persona), " "))
+			if prefix != "[]" && !strings.HasPrefix(body, "[") {
+				body = prefix + " " + body
+			}
+		}
+		comments = append(comments, PullRequestReviewComment{
+			Path: c.Path,
+			Line: c.Line,
+			Side: c.Side,
+			Body: body,
+		})
+	}
+	return PullRequestReviewRequest{
+		CommitID: commitID,
+		Body:     strings.TrimSpace(art.Summary),
+		Event:    "COMMENT",
+		Comments: comments,
+	}, strings.TrimSpace(art.ReviewedHeadSHA), nil
 }
 
 var (
@@ -252,6 +305,38 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 	if _, _, err := client.UpsertStickyComment(ctx, cfg.Owner, cfg.Repo, meta.PRNumber, mdText); err != nil {
 		return fmt.Errorf("devcouncil pr-gate: upsert sticky comment: %w", err)
 	}
+
+	// Optional Manvi inline review artifact (pr-review.json). When present,
+	// enforce symlink/size/JSON/SHA/scrubbing checks fail-closed before posting.
+	reviewPath := filepath.Join(cfg.ArtifactsDir, "pr-review.json")
+	if _, statErr := os.Lstat(reviewPath); statErr == nil {
+		reviewBytes, err := ReadRegularFileBounded(reviewPath, MaxReviewArtifactBytes)
+		if err != nil {
+			if errors.Is(err, errArtifactOversized) {
+				return failClosed("devcouncil pr-gate: review artifact exceeded size cap")
+			}
+			return failClosed("devcouncil pr-gate: invalid review artifact")
+		}
+		reviewReq, reviewedHeadSHA, err := ParseManviReviewArtifact(reviewBytes, meta.HeadSHA)
+		if err != nil {
+			return failClosed("devcouncil pr-gate: malformed pr-review.json")
+		}
+		if reviewedHeadSHA != "" && reviewedHeadSHA != meta.HeadSHA {
+			return failClosed("devcouncil pr-gate: review artifact head_sha does not match metadata head_sha")
+		}
+		scrubbedReq, err := ScrubPullRequestReviewRequest(ctx, reviewReq, cfg.Scrubber)
+		if err != nil {
+			return failClosed("devcouncil pr-gate: review egress scrubbing failed")
+		}
+		if len(scrubbedReq.Comments) > 0 || scrubbedReq.Body != "" {
+			if _, err := client.CreatePullRequestReview(ctx, cfg.Owner, cfg.Repo, meta.PRNumber, scrubbedReq); err != nil {
+				return fmt.Errorf("devcouncil pr-gate: post pull request review: %w", err)
+			}
+		}
+	} else if !errors.Is(statErr, os.ErrNotExist) {
+		return failClosed("devcouncil pr-gate: unable to inspect review artifact")
+	}
+
 	return nil
 }
 

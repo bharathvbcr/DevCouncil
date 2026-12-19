@@ -30,18 +30,19 @@ const (
 
 // ServerConfig configures the hosted DevCouncil PR Gate GitHub App server.
 type ServerConfig struct {
-	WebhookSecret      string
-	GitHub             GitHubClient
-	Entitlements       EntitlementChecker
-	Runner             Runner
-	Notifier           RelayNotifier
-	Scrubber           *redact.Scrubber
-	Deliveries         *DeliveryCache
-	RateLimiter        *KeyedRateLimiter
-	WorkerCount        int
-	QueueCapacity      int
-	JobTimeout         time.Duration
-	RateLimitPerMinute int
+	WebhookSecret              string
+	GitHub                     GitHubClient
+	Entitlements               EntitlementChecker
+	Runner                     Runner
+	Notifier                   RelayNotifier
+	Scrubber                   *redact.Scrubber
+	Deliveries                 *DeliveryCache
+	RateLimiter                *KeyedRateLimiter
+	WorkerCount                int
+	QueueCapacity              int
+	JobTimeout                 time.Duration
+	RateLimitPerMinute         int
+	EnableInlineReviewComments bool
 }
 
 type prGateJob struct {
@@ -446,9 +447,11 @@ func (s *Server) processJob(job prGateJob) {
 	siblings, inspectedCount, dedupDegraded := s.discoverSiblingPRs(ctx, installToken, job)
 
 	var (
-		prGateReq CheckRunRequest
-		verifyReq CheckRunRequest
-		dedupReq  CheckRunRequest
+		prGateReq      CheckRunRequest
+		verifyReq      CheckRunRequest
+		dedupReq       CheckRunRequest
+		reviewSummary  string
+		reviewComments []PRReviewComment
 	)
 
 	var runReport *prgate.Report
@@ -493,6 +496,8 @@ func (s *Server) processJob(job prGateJob) {
 				}
 				verifyReq = s.buildVerifyCheckRun(ctx, job.headSHA, suite.Verify)
 				dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, suite.Dedup)
+				reviewSummary = suite.ReviewSummary
+				reviewComments = suite.ReviewComments
 			}
 		} else {
 			report, runErr := s.cfg.Runner.Run(ctx, runReq)
@@ -535,9 +540,25 @@ func (s *Server) processJob(job prGateJob) {
 		intent = &built
 	}
 
+	// Phase 1 staged inline review delivery: when EnableInlineReviewComments is
+	// false (default), map Manvi review comments into scrubbed CheckRunAnnotation
+	// entries capped at MaxCheckRunAnnotations (50) and report any omitted count
+	// honestly in the Check Run summary without requiring pull_requests: write.
+	if !s.cfg.EnableInlineReviewComments && len(reviewComments) > 0 {
+		appendReviewCommentAnnotations(&prGateReq, reviewComments)
+	}
+
 	publishPRGateFinal(prGateReq)
 	publishAuxiliaryCheckRun(verifyReq)
 	publishAuxiliaryCheckRun(dedupReq)
+
+	// Phase 2 opt-in native Pull Request Reviews: only runs when the operator
+	// explicitly sets EnableInlineReviewComments (which requests pull_requests: write).
+	if s.cfg.EnableInlineReviewComments && job.eventType == "pull_request" && job.pullNumber > 0 && (len(reviewComments) > 0 || strings.TrimSpace(reviewSummary) != "") {
+		if reviewReq, ok := buildPullRequestReviewRequest(job.headSHA, reviewSummary, reviewComments); ok {
+			_, _ = s.cfg.GitHub.CreatePullRequestReview(ctx, installToken, job.owner, job.repoName, job.pullNumber, reviewReq)
+		}
+	}
 
 	if intent != nil && s.cfg.Notifier != nil {
 		// Best-effort relay notification: never fail Check Run delivery if the
@@ -941,6 +962,106 @@ func buildCheckAnnotations(scrubbed prgate.ScrubbedReport) []CheckRunAnnotation 
 		})
 	}
 	return out
+}
+
+// appendReviewCommentAnnotations maps Manvi PR review comments into Phase 1
+// Check Run annotations capped at MaxCheckRunAnnotations (50) and appends an
+// honest omission notice to the Check Run summary whenever comments exceed the
+// remaining annotation budget.
+func appendReviewCommentAnnotations(req *CheckRunRequest, comments []PRReviewComment) {
+	if req == nil || len(comments) == 0 {
+		return
+	}
+	omitted := 0
+	for _, c := range comments {
+		if err := gitrev.CheckRepoPath(c.Path); err != nil {
+			omitted++
+			continue
+		}
+		if len(req.Output.Annotations) >= MaxCheckRunAnnotations {
+			omitted++
+			continue
+		}
+		line := c.Line
+		if line <= 0 {
+			line = 1
+		}
+		level := "warning"
+		switch strings.ToLower(strings.TrimSpace(c.Severity)) {
+		case "error", "failure", "high", "critical":
+			level = "failure"
+		case "notice", "info", "low":
+			level = "notice"
+		}
+		title := "manvi/review"
+		if sev := sanitizeCode(c.Severity); sev != "" && sev != "unknown" {
+			title = "manvi/" + sev
+		}
+		msg := sanitizeAnnotationText(c.Body)
+		if msg == "" {
+			msg = "Manvi PR review comment"
+		}
+		req.Output.Annotations = append(req.Output.Annotations, CheckRunAnnotation{
+			Path:            c.Path,
+			StartLine:       line,
+			EndLine:         line,
+			AnnotationLevel: level,
+			Title:           title,
+			Message:         msg,
+		})
+	}
+	if omitted > 0 {
+		notice := fmt.Sprintf("\n\n_Note: %d additional Manvi inline review comment(s) were omitted from Check Run annotations due to the %d-annotation limit or invalid paths._", omitted, MaxCheckRunAnnotations)
+		req.Output.Summary += notice
+	}
+}
+
+// buildPullRequestReviewRequest builds a Phase 2 Pull Request review payload
+// from Manvi PR review comments. Only valid repo paths with positive line
+// numbers are included, bounded by MaxPullRequestReviewComments.
+func buildPullRequestReviewRequest(headSHA, summary string, comments []PRReviewComment) (PullRequestReviewRequest, bool) {
+	if !gitrev.IsSHA40(headSHA) || len(comments) == 0 {
+		return PullRequestReviewRequest{}, false
+	}
+	out := make([]PullRequestReviewComment, 0, len(comments))
+	omitted := 0
+	for _, c := range comments {
+		if err := gitrev.CheckRepoPath(c.Path); err != nil || c.Line <= 0 {
+			omitted++
+			continue
+		}
+		body := strings.TrimSpace(c.Body)
+		if body == "" {
+			omitted++
+			continue
+		}
+		if len(out) >= MaxPullRequestReviewComments {
+			omitted++
+			continue
+		}
+		out = append(out, PullRequestReviewComment{
+			Path: c.Path,
+			Line: c.Line,
+			Side: "RIGHT",
+			Body: body,
+		})
+	}
+	if len(out) == 0 {
+		return PullRequestReviewRequest{}, false
+	}
+	reviewBody := strings.TrimSpace(summary)
+	if reviewBody == "" {
+		reviewBody = "Manvi automated pull request review."
+	}
+	if omitted > 0 {
+		reviewBody += fmt.Sprintf("\n\n_Note: %d additional review comment(s) were omitted due to limits or invalid paths._", omitted)
+	}
+	return PullRequestReviewRequest{
+		CommitID: headSHA,
+		Event:    "COMMENT",
+		Body:     reviewBody,
+		Comments: out,
+	}, true
 }
 
 func sanitizeAnnotationText(raw string) string {
