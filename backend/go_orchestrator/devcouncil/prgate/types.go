@@ -246,6 +246,10 @@ type SummaryCounts struct {
 	UnrecordedSites         int `json:"unrecorded_sites,omitempty"`
 }
 
+// CheckStatus aliases verify.CheckStatus so PR gate reports emit the same
+// deterministic, privacy-safe per-check status records as range verification.
+type CheckStatus = verify.CheckStatus
+
 // Report is the canonical `devcouncil.pr_gate/v1` deterministic JSON payload.
 type Report struct {
 	Schema                string                  `json:"schema"`
@@ -265,6 +269,7 @@ type Report struct {
 	FullSuiteFallback     string                  `json:"full_suite_fallback,omitempty"`
 	Summary               SummaryCounts           `json:"summary"`
 	GatesRun              []string                `json:"gates_run"`
+	Checks                []CheckStatus           `json:"checks"`
 	Coverage              CoverageSummary         `json:"coverage"`
 	Blast                 BlastQualification      `json:"blast"`
 	Breaking              *BreakingQualification  `json:"breaking,omitempty"`

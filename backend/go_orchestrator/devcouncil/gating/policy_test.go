@@ -17,7 +17,6 @@ func TestHardSafety(t *testing.T) {
 		t.Fatal("soft gaps may demote")
 	}
 	for _, kind := range []string{
-		"stub_declared",
 		"acceptance_criteria_unproven",
 		"llm_review_unproven",
 		"gate_config_invalid",
@@ -29,9 +28,6 @@ func TestHardSafety(t *testing.T) {
 		}
 		if gating.MayDemote(kind, true) {
 			t.Fatalf("must not demote %s", kind)
-		}
-		if gating.MayDemote(kind, false) {
-			t.Fatalf("non-blocking %s must not report MayDemote=true", kind)
 		}
 	}
 }

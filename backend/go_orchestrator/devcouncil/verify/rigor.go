@@ -196,8 +196,16 @@ func runDiffRigorGates(ctx context.Context, in Input, taskID string, planned []s
 		coverageReason = "disabled by verification.diff_coverage.measure: false"
 	} else if profRel := in.VerificationConfig.DiffCoverage.ProfilePath; profRel != "" && in.Root != "" {
 		if coveragePath == "" {
-			if _, skipWhy, ok := ResolveConfiguredCoveragePath(in.Root, profRel); !ok && skipWhy != "" {
-				coverageReason = skipWhy
+			if resolved, skipWhy, ok := ResolveConfiguredCoveragePath(in.Root, profRel); !ok {
+				if skipWhy != "" {
+					coverageReason = skipWhy
+				}
+			} else if staleWhy, fresh := checkConfiguredCoverageFreshness(in.Root, profRel, resolved, in.ChangedFiles); !fresh {
+				if staleWhy != "" {
+					coverageReason = staleWhy
+				}
+			} else {
+				coveragePath = resolved
 			}
 		} else {
 			configuredAbs := filepath.Join(in.Root, filepath.FromSlash(profRel))
@@ -615,9 +623,11 @@ func gapsFromFindingsWithWaivers(
 			}
 		case dcverify.GateStubAllowed:
 			// A stub an `allow-stub: <reason>` marker declared intentional.
-			// Self-authored inline comments cannot waive a stub in any
-			// verification mode without an out-of-band signed waiver from
-			// ReviewSigners.
+			// Self-authored inline comments cannot waive a stub in any active
+			// gate mode without an out-of-band signed waiver from ReviewSigners.
+			// Unwaived stubs are reclassified as hard-safety stub_detected gaps
+			// so advisory and warn modes cannot demote them; stub_declared is
+			// reserved strictly for validly waived stubs.
 			authorized := waiversErr == nil && signersErr == nil &&
 				waivers.Authorizes(taskID, f.Path, f.Message, signers)
 			if authorized {
@@ -625,6 +635,7 @@ func gapsFromFindingsWithWaivers(
 				blocking = false
 				fix = "Review the declared stub and its signed waiver; replace it before the work is called done."
 			} else {
+				gapType = "stub_detected"
 				severity = "high"
 				blocking = true
 				fix = "Remove the stub or add an out-of-band signed stub waiver in " +

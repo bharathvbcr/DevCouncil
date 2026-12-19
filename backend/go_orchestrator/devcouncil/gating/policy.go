@@ -7,15 +7,11 @@ package gating
 // HardSafetyGapTypes are gap types that must never be demoted to advisory,
 // matching Python gating.policy.is_hard_safety_gap.
 var HardSafetyGapTypes = map[string]struct{}{
-	"security_risk":        {},
-	"dependency_risk":      {},
-	"orphan_diff":          {},
-	"task_not_implemented": {},
-	"stub_detected":        {},
-	// An inline allow-stub marker without a valid out-of-band signed waiver is
-	// emitted as a blocking stub_declared gap and must never be demoted under
-	// warn/advisory modes; validly waived stubs are already non-blocking.
-	"stub_declared":                {},
+	"security_risk":                {},
+	"dependency_risk":              {},
+	"orphan_diff":                  {},
+	"task_not_implemented":         {},
+	"stub_detected":                {},
 	"invalid_verification_command": {},
 	"skipped_verification_command": {}, // required evidence was not produced
 	// The credential scanner and stub detector were configured and could not

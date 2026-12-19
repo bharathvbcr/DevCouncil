@@ -264,21 +264,27 @@ new file mode 100644
 		}
 	}
 
-	// 1. Enforce mode without signed waiver -> blocked.
+	// 1. Enforce mode without signed waiver -> blocked with stub_detected.
 	gaps, meta := verify.Run(context.Background(), baseInput("enforce"))
 	res := verify.ToMCP("TASK-WAIVER", gaps, meta)
 	if res.Status != "blocked" || res.Passed {
 		t.Fatalf("unwaived allow-stub in enforce must block, got status=%q passed=%v gaps=%+v", res.Status, res.Passed, gaps)
 	}
+	if detected := gapsOfType(gaps, "stub_detected"); len(detected) != 1 || !detected[0].Blocking {
+		t.Fatalf("unwaived allow-stub in enforce must emit blocking stub_detected, got %+v", gaps)
+	}
 
-	// 2. Advisory mode without signed waiver -> blocked (hard-safety fail-closed).
+	// 2. Advisory mode without signed waiver -> blocked with stub_detected (hard-safety cannot be bypassed).
 	advGaps, advMeta := verify.Run(context.Background(), baseInput("advisory"))
 	advRes := verify.ToMCP("TASK-WAIVER", advGaps, advMeta)
 	if advRes.Status != "blocked" || advRes.Passed {
 		t.Fatalf("unwaived allow-stub in advisory mode must block, got status=%q passed=%v gaps=%+v", advRes.Status, advRes.Passed, advGaps)
 	}
+	if detected := gapsOfType(advGaps, "stub_detected"); len(detected) != 1 || !detected[0].Blocking {
+		t.Fatalf("unwaived allow-stub in advisory must emit blocking stub_detected, got %+v", advGaps)
+	}
 
-	// 3. Enforce and advisory modes WITH valid out-of-band signed waiver -> verified.
+	// 3. Enforce and advisory modes WITH valid out-of-band signed waiver -> verified with non-blocking stub_declared.
 	if err := os.MkdirAll(filepath.Join(root, ".devcouncil"), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -303,6 +309,9 @@ new file mode 100644
 		signedRes := verify.ToMCP("TASK-WAIVER", signedGaps, signedMeta)
 		if signedRes.Status != "verified" || !signedRes.Passed {
 			t.Fatalf("signed waiver in %s should allow stub, got status=%q passed=%v gaps=%+v", mode, signedRes.Status, signedRes.Passed, signedGaps)
+		}
+		if declared := gapsOfType(signedGaps, "stub_declared"); len(declared) != 1 || declared[0].Blocking {
+			t.Fatalf("signed waiver in %s must emit non-blocking stub_declared, got %+v", mode, signedGaps)
 		}
 	}
 }
