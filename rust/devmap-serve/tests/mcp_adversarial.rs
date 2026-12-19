@@ -416,6 +416,7 @@ async fn every_published_default_is_the_default_that_is_applied() {
             "devmap_workspace_clones" => json!({"repo_path": app}),
             "devmap_workspace_dead" => json!({"repo_path": app}),
             "devmap_access" | "devmap_writers" => json!({"target": "helper"}),
+            "devmap_repo_map" => json!({}),
             "devmap_diff_check" => json!({"since": "HEAD~1"}),
             "devmap_breaking_check" => json!({"base": "HEAD~1"}),
             "devmap_shape_check" => json!({}),

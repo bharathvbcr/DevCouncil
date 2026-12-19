@@ -50,6 +50,7 @@ pub mod path_norm;
 pub mod query_match;
 pub(crate) mod query_view;
 pub mod recovery;
+pub mod repo_map;
 pub mod rung;
 pub mod scope;
 pub mod snapshots;
@@ -220,6 +221,9 @@ pub use params::{
     DEFAULT_EXPLORE_LIMIT, DEFAULT_MIN_CONFIDENCE, DEFAULT_TOKEN_BUDGET, DEFAULT_WALK_DEPTH,
     MAX_EXPLORE_LIMIT, MAX_LISTED_ALTERNATIVES, NEIGHBOR_FAN_OUT_MULTIPLIER, RUNG_LABELS,
     SYMBOL_KIND_LABELS,
+};
+pub use repo_map::{
+    build_repo_map, RepoMapQuery, RepoMapReport, RepoMapSymbol, DEFAULT_REPO_MAP_BUDGET,
 };
 pub use rung::{
     filter_by_rung, histogram as rung_histogram, LadderHistogram, ResolutionLadderTier, Rung,

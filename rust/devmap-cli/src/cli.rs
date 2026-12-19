@@ -370,6 +370,16 @@ impl Cli {
                 ],
             ),
             Commands::Skeleton(_) => spec("skeleton", &["--budget", "--max-json-bytes"]),
+            Commands::RepoMap(_) => spec(
+                "repo-map",
+                &[
+                    "--budget",
+                    "--focus-path",
+                    "--language",
+                    "--min-confidence",
+                    "--max-json-bytes",
+                ],
+            ),
             Commands::ArchCheck(_) => spec(
                 "arch-check",
                 &["--limit", "--min-confidence", "--max-json-bytes"],
@@ -824,6 +834,8 @@ pub(crate) enum Commands {
     /// different envelopes (`presence`), so "nothing here" is never confused
     /// with "not examined".
     Skeleton(commands::skeleton::Args),
+    /// Token-budgeted, PageRank-ranked whole-repository symbol map.
+    RepoMap(commands::repo_map::Args),
     /// Which commits since `--since` could have caused a symptom.
     ///
     /// Runs the graph first and git second: the symptom names a symbol, the
@@ -1316,6 +1328,14 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             check_confidence(*min_confidence)
         }
         Commands::Skeleton(commands::skeleton::Args { budget, .. }) => check_budget(*budget),
+        Commands::RepoMap(commands::repo_map::Args {
+            budget,
+            min_confidence,
+            ..
+        }) => {
+            check_budget(*budget)?;
+            check_confidence(*min_confidence)
+        }
         Commands::Suspects(commands::suspects::Args { since, depth, .. }) => {
             // A blank revision would make the window `..HEAD`, which git reads
             // as every commit ever — the opposite of the bounded question this
@@ -1753,6 +1773,7 @@ impl Commands {
             Commands::Trace(_) => "trace",
             Commands::Dead(_) => "dead",
             Commands::Skeleton(_) => "skeleton",
+            Commands::RepoMap(_) => "repo_map",
             Commands::Suspects(_) => "suspects",
             Commands::Blast(_) => "blast",
             Commands::DiffCheck(_) => "diff_check",
