@@ -36,6 +36,12 @@ pub(crate) struct Args {
     /// Maximum unresolved files opened per `--lsp` server during a drain (default: 256).
     #[arg(long, value_name = "N", requires = "lsp")]
     pub(crate) lsp_max_files: Option<usize>,
+    /// Opt in to handling `IpcCommand::Build` requests from `devmap build`
+    /// clients over the 0600 local IPC socket. Off by default so the socket
+    /// stays read-only for queries and only the daemon's watcher/drain loop
+    /// writes to the store.
+    #[arg(long)]
+    pub(crate) allow_ipc_build: bool,
 }
 
 /// How often a start that is waiting on a seed's writer lock says so.
@@ -142,6 +148,7 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         lsp_timeout,
         lsp_memory_mb,
         lsp_max_files,
+        allow_ipc_build,
     } = args;
     // Canonicalize once, here: the daemon's watcher, reconcile sweep
     // and path-containment guards each canonicalized independently
@@ -218,6 +225,7 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         // removed inode until its idle bound expires half an hour later.
         .with_store_path(cli.db())
         .with_ipc_path(ipc_path)
+        .with_ipc_build_enabled(*allow_ipc_build)
         .with_lsp_config(lsp_config);
     daemon.run_loop().await?;
     Ok(())

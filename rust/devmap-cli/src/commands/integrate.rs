@@ -76,7 +76,7 @@ pub(crate) struct Args {
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let Args {
         host,
-        project_root,
+        project_root: _,
         scope,
         dry_run,
         check,
@@ -89,6 +89,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         force,
         retire_duplicates,
     } = args;
+    let project_root = &cli.root_hint();
     if *remove {
         return run_remove(
             cli,

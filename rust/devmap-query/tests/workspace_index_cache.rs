@@ -1101,7 +1101,7 @@ fn opt_in_intra_repo_caller_expansion_respects_hop_limit_and_reports_truncation(
         hop1_callers[0]
     );
     assert!(
-        !hop1.complete && hop1.walk_incomplete,
+        !hop1.complete && hop1.walk_incomplete.is_some(),
         "hop1 truncation must mark walk_incomplete"
     );
     assert!(
