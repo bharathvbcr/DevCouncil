@@ -567,6 +567,16 @@ fn doctor_json_names_schemas_grammar_count_and_store_path() {
         serde_json::json!(devmap_query::CODE_GRAPH_SCHEMA_VERSION),
         "{payload}"
     );
+    assert_eq!(
+        payload["csr_graph_version"],
+        serde_json::json!(devmap_store::csr::DC_GRAPH_VERSION),
+        "{payload}"
+    );
+    assert_eq!(
+        payload["resolution_reuse_epoch"],
+        serde_json::json!(devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH),
+        "{payload}"
+    );
     let grammar_count = payload["linked_grammar_count"]
         .as_u64()
         .unwrap_or_else(|| panic!("linked_grammar_count must be a number: {payload}"));

@@ -3,6 +3,8 @@
 //! pinned to this manifest so cross-repo parity checks (such as Waylode's
 //! `scripts/check-schema-parity.mjs`) never drift from the Rust kernel.
 
+use std::path::Path;
+
 use devmap_extract::cache::EXTRACTION_SCHEMA_VERSION;
 use devmap_query::code_graph::CODE_GRAPH_SCHEMA_VERSION;
 use devmap_query::contract::HOST_CONTRACT_VERSION;
@@ -70,4 +72,73 @@ fn manifest_pins_every_devmap_schema_and_format_constant() {
         Some(u64::from(DC_GRAPH_VERSION)),
         "devmap_formats.csr_graph_version disagrees with DC_GRAPH_VERSION"
     );
+}
+
+#[test]
+fn manifest_sources_cover_every_devmap_and_store_key_and_resolve_on_disk() {
+    let m = manifest();
+    let sources = m["sources"]
+        .as_object()
+        .expect("v1.json must define a top-level `sources` object");
+    let rust_root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+
+    // Every numeric/version key in devmap_store, devmap_formats, and dc_store
+    // must have source-location metadata so manifest-driven consumers (such as
+    // Waylode's scripts/check-schema-parity.mjs) discover it with zero hardcoded keys.
+    for group in ["devmap_store", "devmap_formats", "dc_store"] {
+        let obj = m[group]
+            .as_object()
+            .unwrap_or_else(|| panic!("v1.json missing group `{group}`"));
+        assert!(!obj.is_empty(), "v1.json group `{group}` must not be empty");
+        for (key, value) in obj {
+            let full_key = format!("{group}.{key}");
+            let meta = sources
+                .get(&full_key)
+                .and_then(Value::as_object)
+                .unwrap_or_else(|| {
+                    panic!("v1.json `sources` missing metadata entry for `{full_key}`")
+                });
+            let file = meta
+                .get("file")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| panic!("sources.{full_key}.file missing or empty"));
+            let constant = meta
+                .get("constant")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| panic!("sources.{full_key}.constant missing or empty"));
+            let label = meta
+                .get("label")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .unwrap_or_else(|| panic!("sources.{full_key}.label missing or empty"));
+            let _ = label;
+
+            let full_path = rust_root.join(file);
+            let text = std::fs::read_to_string(&full_path).unwrap_or_else(|e| {
+                panic!(
+                    "sources.{full_key}.file ({}) unreadable: {e}",
+                    full_path.display()
+                )
+            });
+            let decl_prefix = format!("pub const {constant}:");
+            assert!(
+                text.contains(&decl_prefix),
+                "sources.{full_key} points to {file} which does not declare `{decl_prefix}`"
+            );
+
+            // Verify value is a positive integer or decimal integer string.
+            let num = value.as_i64().or_else(|| {
+                value
+                    .as_str()
+                    .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
+                    .and_then(|s| s.parse::<i64>().ok())
+            });
+            assert!(
+                num.is_some_and(|n| n > 0),
+                "{full_key} must be a positive integer or decimal string, got {value}"
+            );
+        }
+    }
 }
