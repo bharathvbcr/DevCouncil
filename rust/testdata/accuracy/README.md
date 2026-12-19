@@ -115,6 +115,43 @@ namesake method, `apply {}` over a namesake, callable references, `invoke`,
 import aliases, `super.m()`, companions, nested constructors). They carry no
 `dead.tsv`, so the dead-tier eligibility binding does not read them.
 
+## The smoke gate (`devmap-accuracy-smoke`)
+
+`rust/devmap-accuracy-smoke` is the part of the accuracy question that runs
+everywhere, in seconds: six small fixtures (Rust, Go, Python, TypeScript, Java,
+C), each built through the product's scan, manifest, extract, resolve and
+analyze path and scored against complete truth written from the language's
+semantics (`src/fixtures.rs`). The world is closed, so every confident
+`Calls`/`References` edge to a fixture function or method must be a listed use
+(precision), every listed use must be a confident edge (recall), every symbol
+nothing reaches must be reported dead in the confident branch, and no symbol
+something reaches may be reported dead above 0.4. Each fixture carries two
+namesakes (one function name in two modules, one method name on two types), so
+binding by name alone fails it. A gate with nothing to judge fails, and so does
+a truth row naming a symbol the build lacks. Its own tests break real builds
+(drop a use, bind the namesake, demote an edge, lose a dead row, report a live
+symbol dead) and require the scorer to name each break.
+
+It is a workspace member, so `cargo test --workspace` (CI and `verify.sh`) runs
+it. Its tests live under `src/` because embedders vendor DevMap crates by
+copying `Cargo.toml`, `src/` and `build.rs` only; Waylode runs the vendored copy
+with:
+
+```text
+DEVMAP_GRAMMAR_LOCKFILE="$PWD/src-tauri/vendored/devmap-accuracy-smoke/Cargo.lock" \
+  cargo test --manifest-path src-tauri/vendored/devmap-accuracy-smoke/Cargo.toml \
+  -p devmap-accuracy-smoke
+```
+
+`DEVMAP_GRAMMAR_LOCKFILE` is needed there because `devmap-extract`'s build script
+stamps grammar versions from the build's lockfile and Cargo does not tell a
+build script where that is: the nearest ancestor of the vendored
+`devmap-extract` is the app's `src-tauri/Cargo.lock`, where `parse` is off.
+Without it the build refuses and names the variable
+(`devmap-extract/src/build_lockfile.rs`). The smoke gate does not replace the
+corpus record: it measures six toy programs, so it says nothing about the
+private corpora's gates and lists none of them.
+
 ## The corpus record
 
 `corpora.json` pins one commit per private corpus. The `#[ignore]`d runner

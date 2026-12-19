@@ -1,0 +1,25 @@
+[package]
+name = "devmap-accuracy-smoke"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Closed-world DevMap accuracy gate over small multi-language fixtures, vendorable by embedders"
+publish = false
+
+# Every dependency is a workspace crate this gate measures; nothing new enters
+# the lockfile. The fixtures and the tests live under src/ (not tests/) so the
+# gate survives being vendored by a consumer that copies only Cargo.toml, src/
+# and build.rs (Waylode's scripts/vendor-crates.mjs).
+[dependencies]
+devmap-analyze = { path = "../devmap-analyze" }
+devmap-extract = { path = "../devmap-extract" }
+devmap-resolve = { path = "../devmap-resolve" }
+
+[lints]
+workspace = true
+
+# A measuring instrument, not a product binary.
+[package.metadata.dist]
+dist = false
