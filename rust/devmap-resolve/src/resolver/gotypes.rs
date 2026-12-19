@@ -1233,8 +1233,9 @@ impl Resolver {
     fn go_eval_selector<'a>(&'a self, cx: &Cx, base: Op<'a>, name: &str) -> Op<'a> {
         match base {
             Op::Pkg(ImportTargetRef::Repo(key)) => self.go_pkg_member(&key, name, cx.file),
-            Op::Pkg(ImportTargetRef::External(path)) => Op::ExternalPkgMember(path),
-            Op::ExternalPkgMember(path) => Op::Val(Ty::External { path }),
+            Op::Pkg(ImportTargetRef::External(path)) | Op::ExternalPkgMember(path) => {
+                Op::ExternalPkgMember(path)
+            }
             Op::Val(ty) | Op::Type(ty) => match self.go_member(&ty, name, cx.file) {
                 Member::Field { ty, .. } => Op::Val(ty),
                 Member::Method { info, owner, .. } => Op::Fun(FunRef {
@@ -1252,6 +1253,7 @@ impl Resolver {
                             .collect(),
                     )
                 }
+                Member::External(path) => Op::ExternalPkgMember(path),
                 _ => Op::Unknown,
             },
             _ => Op::Unknown,
