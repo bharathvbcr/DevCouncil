@@ -9,7 +9,7 @@
 //! scans it once. These tests pin both halves: the rewrite changed no answer,
 //! and the plan stays a single scan.
 
-use super::generation::{keyed_ledger_sql, LedgerReceiverFilter};
+use super::generation::{keyed_ledger_sql, keyed_source_symbol_scoped_sql, LedgerReceiverFilter};
 use super::*;
 use devmap_analyze::analyze;
 use devmap_extract::extract_file;
@@ -407,22 +407,23 @@ fn a_keyed_ledger_read_scans_the_ledger_once_and_not_per_key_and_label() {
     }
 }
 
-/// On the latest generation, `LedgerKey::SourceSymbol` emits `u.valid_to IS NULL`
-/// so SQLite selects the partial index `idx_unresolved_rows_source_symbol`
+/// `keyed_source_symbol_scoped_sql` filters `u.source_file_id IN (...) AND
+/// u.source_symbol IN (...)`, so SQLite selects `idx_unresolved_rows_live_source`
 /// instead of full-scanning `unresolved_rows`.
 #[test]
-fn latest_generation_source_symbol_read_uses_partial_source_symbol_index() {
+fn scoped_source_symbol_read_uses_live_source_index() {
     let (store, [_, latest]) = two_generations();
+    let file_ids = [1i64, 2i64];
     let keys = strings(&["alpha.py::sym_0", "gamma.py::sym_2"]);
-    let sql = keyed_ledger_sql(
-        LedgerKey::SourceSymbol,
+    let sql = keyed_source_symbol_scoped_sql(
+        file_ids.len(),
         keys.len(),
         true,
         true,
         LedgerReceiverFilter::Any,
-        false,
     );
-    let mut bound: Vec<Value> = keys.iter().map(|k| Value::Text(k.clone())).collect();
+    let mut bound: Vec<Value> = file_ids.iter().map(|&id| Value::Integer(id)).collect();
+    bound.extend(keys.iter().map(|k| Value::Text(k.clone())));
     bound.push(Value::Integer(i64::from(latest)));
     bound.extend(
         devmap_resolve::UNATTRIBUTED_LABELS
@@ -434,8 +435,8 @@ fn latest_generation_source_symbol_read_uses_partial_source_symbol_index() {
     assert!(
         details
             .iter()
-            .any(|d| d.contains("SEARCH u USING INDEX idx_unresolved_rows_source_symbol")),
-        "expected SEARCH u USING INDEX idx_unresolved_rows_source_symbol, got:\n{}",
+            .any(|d| d.contains("SEARCH u USING INDEX idx_unresolved_rows_live_source")),
+        "expected SEARCH u USING INDEX idx_unresolved_rows_live_source, got:\n{}",
         details.join("\n")
     );
 }

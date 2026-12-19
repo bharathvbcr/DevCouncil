@@ -1799,6 +1799,11 @@ ALTER TABLE generations ADD COLUMN policy_rule_set TEXT;
 /// valid_to IS NULL`, so `unattributed_sites_within` on the latest generation
 /// searches by `source_symbol` instead of full-scanning the ledger
 /// (`keyed_ledger_sql` filters the latest generation with `u.valid_to IS NULL`).
+pub const CREATE_IDX_UNRESOLVED_ROWS_LIVE_SOURCE: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_live_source
+    ON unresolved_rows(source_file_id);
+"#;
+
 pub const MIGRATION_V30_TO_V31: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_unresolved_rows_live_source
     ON unresolved_rows(source_file_id);
@@ -2227,7 +2232,25 @@ CREATE VIRTUAL TABLE IF NOT EXISTS ask_body_fts USING fts5(
 );
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 45;
+/// v46: drop `idx_unresolved_rows_source_symbol` (reclaiming ~75 MiB on
+/// GitPulse-cold and ~41 MiB on DevCouncil-cold). `Store::unattributed_sites_within`
+/// resolves requested symbols to active `source_file_id` values via
+/// `payload_nodes` and `file_rows` and filters `unresolved_rows` through
+/// `idx_unresolved_rows_live_source` instead.
+///
+/// Dropping an optional secondary index does not alter any table, view, or
+/// column selected by v30..v45 readers, so `MIN_READER_SCHEMA_VERSION` stays
+/// at 30.
+pub const MIGRATION_V45_TO_V46: &str = r#"
+DROP INDEX IF EXISTS idx_unresolved_rows_source_symbol;
+"#;
+
+/// Indexes declared in earlier batches of [`FRESH_SCHEMA_BATCHES`] that v46
+/// explicitly drops and that must not be recreated by `heal_declared_indexes`
+/// or demanded by the index gate.
+pub const INDEXES_REMOVED_BY_V46: &[&str] = &["idx_unresolved_rows_source_symbol"];
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 46;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2286,6 +2309,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (43, 30),
     (44, 30),
     (45, 30),
+    (46, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2398,6 +2422,8 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V43_TO_V44,
     // v45 adds `ask_body_fts` for bounded symbol body-token BM25 seeding.
     MIGRATION_V44_TO_V45,
+    // v46 drops `idx_unresolved_rows_source_symbol` (replaced by file-scoped lookup via `idx_unresolved_rows_live_source`).
+    MIGRATION_V45_TO_V46,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
@@ -2490,9 +2516,9 @@ pub fn declared_index_statements() -> Vec<String> {
                 continue;
             };
             let statement = format!("CREATE {};", chunk[..end].trim());
-            if INDEXES_REMOVED_BY_V28
-                .iter()
-                .any(|removed| index_name_of(body) == *removed)
+            let index_name = index_name_of(body);
+            if INDEXES_REMOVED_BY_V28.contains(&index_name)
+                || INDEXES_REMOVED_BY_V46.contains(&index_name)
             {
                 continue;
             }
@@ -2523,7 +2549,10 @@ pub fn declared_index_names() -> Vec<String> {
                 .chars()
                 .take_while(|c| !c.is_whitespace() && *c != '(' && *c != ';')
                 .collect();
-            if !name.is_empty() && !INDEXES_REMOVED_BY_V28.contains(&name.as_str()) {
+            if !name.is_empty()
+                && !INDEXES_REMOVED_BY_V28.contains(&name.as_str())
+                && !INDEXES_REMOVED_BY_V46.contains(&name.as_str())
+            {
                 names.push(name);
             }
         }

@@ -59,11 +59,14 @@ SELECT 'total=' || count(*), 'live=' || ifnull(sum(valid_to IS NULL), 0), 'close
 FROM unresolved_rows;" > "$OUT/rows-count.txt"
 EDIT_CLOSED=$(sqlite3 "$DB" "SELECT count(*) FROM unresolved_rows u JOIN paths p ON p.id = u.source_file_id WHERE p.path = '$EDIT' AND u.valid_to IS NOT NULL;")
 EDIT_LIVE=$(sqlite3 "$DB" "SELECT count(*) FROM unresolved_rows u JOIN paths p ON p.id = u.source_file_id WHERE p.path = '$EDIT' AND u.valid_to IS NULL;")
+HAS_SOURCE_SYMBOL_IDX=$(sqlite3 "$DB" "SELECT count(*) FROM sqlite_master WHERE type = 'index' AND name = 'idx_unresolved_rows_source_symbol';")
+VERBATIM_CANDIDATES=$(sqlite3 "$DB" "SELECT count(*) FROM unresolved_texts WHERE text LIKE 'AmbiguousGlobal { candidates: [%' OR text LIKE 'CappedGlobal { candidates: [%' OR text LIKE '%no resolution ladder rung matched \"%' OR text LIKE '%no resolution rung matched % reference \"%';")
 shasum -a 256 "$OUT/texts.tsv" "$OUT/rows-all.tsv" > "$OUT/ledger.sha"
 (cd "$CORPUS" && git checkout -q -- "$EDIT")
 rm -f "$DB" "$DB"-wal "$DB"-shm "$DB".writer.lock
 cat "$OUT/rows-count.txt" "$OUT/ledger.sha"
 echo "edited file $EDIT: closed=$EDIT_CLOSED live=$EDIT_LIVE"
+echo "v46 compaction checks: idx_unresolved_rows_source_symbol=$HAS_SOURCE_SYMBOL_IDX verbatim_candidate_reasons=$VERBATIM_CANDIDATES"
 
 STATUS=0
 read -r _ LIVE CLOSED OPENED < "$OUT/rows-count.txt"
@@ -78,4 +81,6 @@ for want in "live:$LIVE" "closed:$CLOSED" "opened:$OPENED"; do
 done
 [[ ${EDIT_CLOSED:-} =~ ^[1-9][0-9]*$ ]] || { echo "FAIL: closed rows in $EDIT = '${EDIT_CLOSED:-}': the edit closed nothing" >&2; STATUS=1; }
 [[ ${EDIT_LIVE:-} =~ ^[1-9][0-9]*$ ]] || { echo "FAIL: live rows in $EDIT = '${EDIT_LIVE:-}': the edit left the file with no rows" >&2; STATUS=1; }
+[[ ${HAS_SOURCE_SYMBOL_IDX:-} == "0" ]] || { echo "FAIL: idx_unresolved_rows_source_symbol still exists (count=${HAS_SOURCE_SYMBOL_IDX:-})" >&2; STATUS=1; }
+[[ ${VERBATIM_CANDIDATES:-} == "0" ]] || { echo "FAIL: unresolved_texts still contains ${VERBATIM_CANDIDATES:-} verbatim candidate list(s)" >&2; STATUS=1; }
 exit $STATUS

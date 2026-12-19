@@ -2833,32 +2833,14 @@ impl Store {
                         Ok(slot)
                     };
                 let mut class_memo: Vec<((*const u8, usize), u32)> = Vec::new();
-                let mut by_reason: std::collections::HashMap<std::rc::Rc<str>, u32> =
-                    std::collections::HashMap::with_capacity(slot_hint);
 
                 for (index, unresolved) in resolution.unresolved.iter().enumerate() {
                     if unchanged_unresolved_files.contains(&source_ids[index]) {
                         continue;
                     }
-                    use std::fmt::Write as _;
-                    let reason_slot = match unresolved.resolution.as_ref() {
-                        devmap_resolve::model::Resolution::Unresolved { reason } => {
-                            if let Some(slot) = by_reason.get(reason.as_str()) {
-                                *slot
-                            } else {
-                                scratch.clear();
-                                let _ = write!(scratch, "Unresolved {{ reason: {reason:?} }}");
-                                let slot = slot_for(&scratch, &mut slot_of_text, &mut slot_text)?;
-                                by_reason.insert(std::rc::Rc::from(reason.as_str()), slot);
-                                slot
-                            }
-                        }
-                        other => {
-                            scratch.clear();
-                            let _ = write!(scratch, "{other:?}");
-                            slot_for(&scratch, &mut slot_of_text, &mut slot_text)?
-                        }
-                    };
+                    scratch.clear();
+                    format_ledger_reason(unresolved.resolution.as_ref(), &mut scratch);
+                    let reason_slot = slot_for(&scratch, &mut slot_of_text, &mut slot_text)?;
                     reason_slots[index] = reason_slot;
 
                     let label = unresolved.class.label();
@@ -3139,8 +3121,7 @@ impl Store {
                     tx.prepare_cached(UNRESOLVED_INSERT_SQL)?.discard();
                     tx.execute_batch(
                         "DROP INDEX IF EXISTS idx_unresolved_rows_callee;
-                         DROP INDEX IF EXISTS idx_unresolved_rows_live_source;
-                         DROP INDEX IF EXISTS idx_unresolved_rows_source_symbol;",
+                         DROP INDEX IF EXISTS idx_unresolved_rows_live_source;",
                     )?;
                 }
                 write_unresolved_rows(
@@ -3154,7 +3135,7 @@ impl Store {
                 )?;
                 if rebuild_ledger_indexes {
                     tx.execute_batch(crate::schema::MIGRATION_V23_TO_V24)?;
-                    tx.execute_batch(crate::schema::MIGRATION_V30_TO_V31)?;
+                    tx.execute_batch(crate::schema::CREATE_IDX_UNRESOLVED_ROWS_LIVE_SOURCE)?;
                 }
                 Ok(())
             };
@@ -4050,20 +4031,81 @@ fn unresolved_tuple_at<'a>(
 
 #[cfg(feature = "parse")]
 #[derive(Hash)]
-enum UnresolvedReasonDigest<'a> {
-    Unresolved(&'a str),
-    Other(&'a str),
-}
-
-#[cfg(feature = "parse")]
-#[derive(Hash)]
 struct UnresolvedDigestTuple<'a> {
     source_file_id: u32,
     source_symbol: &'a str,
     callee_name: &'a str,
-    reason: UnresolvedReasonDigest<'a>,
+    reason: &'a str,
     classification: &'a str,
     receiver: Option<&'a str>,
+}
+
+/// Format a `Resolution` into its canonical bounded `unresolved_texts.text`
+/// reason string.
+///
+/// Three resolver outputs otherwise create hundreds of thousands of unique
+/// strings in `unresolved_texts` (and its `UNIQUE` autoindex):
+/// - `AmbiguousGlobal` and `CappedGlobal` carry verbatim candidate arrays; we
+///   record only variant, language family, and candidate count/budget bounds
+///   while preserving the `AmbiguousGlobal` / `CappedGlobal` prefixes.
+/// - Boilerplate `Resolution::Unresolved { reason }` messages (`no resolution
+///   ladder rung matched "<callee>" in <path> family <Family>` and `no
+///   resolution rung matched <Kind> reference "<callee>" in <path> family
+///   <Family>...`) repeat `callee_name` and `source_file`, which are already
+///   columns on `unresolved_rows`; we strip the redundant per-site `(callee,
+///   path)` pair and retain the kind, family, and any trailing qualifier.
+///
+/// Any other `Resolution::Unresolved` diagnostic message (visibility errors,
+/// custom reasons, test fixtures) is preserved verbatim.
+#[cfg(feature = "parse")]
+fn format_ledger_reason(resolution: &devmap_resolve::model::Resolution, out: &mut String) {
+    use std::fmt::Write as _;
+    match resolution {
+        devmap_resolve::model::Resolution::Unresolved { reason } => {
+            if let Some(rest) = reason.strip_prefix("no resolution ladder rung matched ") {
+                if let Some((_, family_tail)) = rest.rsplit_once(" family ") {
+                    let _ = write!(
+                        out,
+                        "Unresolved {{ reason: \"no resolution ladder rung matched (family {family_tail})\" }}"
+                    );
+                    return;
+                }
+            } else if let Some(rest) = reason.strip_prefix("no resolution rung matched ") {
+                if let Some((ref_kind, after_ref)) = rest.split_once(" reference ") {
+                    if let Some((_, family_tail)) = after_ref.rsplit_once(" family ") {
+                        let _ = write!(
+                            out,
+                            "Unresolved {{ reason: \"no resolution rung matched {ref_kind} reference (family {family_tail})\" }}"
+                        );
+                        return;
+                    }
+                }
+            }
+            let _ = write!(out, "Unresolved {{ reason: {reason:?} }}");
+        }
+        devmap_resolve::model::Resolution::AmbiguousGlobal { candidates, family } => {
+            let _ = write!(
+                out,
+                "AmbiguousGlobal {{ candidates: {}, family: {family:?} }}",
+                candidates.len()
+            );
+        }
+        devmap_resolve::model::Resolution::CappedGlobal {
+            candidates,
+            total,
+            limit,
+            family,
+        } => {
+            let _ = write!(
+                out,
+                "CappedGlobal {{ candidates: {}, total: {total:?}, limit: {limit:?}, family: {family:?} }}",
+                candidates.len()
+            );
+        }
+        other => {
+            let _ = write!(out, "{other:?}");
+        }
+    }
 }
 
 #[cfg(feature = "parse")]
@@ -4071,26 +4113,17 @@ fn fold_unresolved_digests(
     source_ids: &[u32],
     resolution: &devmap_resolve::model::ResolutionResult,
 ) -> std::collections::HashMap<u32, RowSetDigest> {
-    use std::fmt::Write as _;
     let mut digests: std::collections::HashMap<u32, RowSetDigest> =
         std::collections::HashMap::new();
     let mut scratch = String::new();
     for (index, unresolved) in resolution.unresolved.iter().enumerate() {
-        let reason = match &*unresolved.resolution {
-            devmap_resolve::model::Resolution::Unresolved { reason } => {
-                UnresolvedReasonDigest::Unresolved(reason.as_str())
-            }
-            other => {
-                scratch.clear();
-                let _ = write!(scratch, "{other:?}");
-                UnresolvedReasonDigest::Other(scratch.as_str())
-            }
-        };
+        scratch.clear();
+        format_ledger_reason(&unresolved.resolution, &mut scratch);
         let tuple = UnresolvedDigestTuple {
             source_file_id: source_ids[index],
             source_symbol: unresolved.source_symbol.as_str(),
             callee_name: unresolved.callee_name.as_str(),
-            reason,
+            reason: scratch.as_str(),
             classification: unresolved.class.label(),
             receiver: unresolved.receiver.as_deref(),
         };

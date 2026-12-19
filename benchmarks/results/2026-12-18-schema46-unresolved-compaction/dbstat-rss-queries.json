@@ -1,0 +1,158 @@
+{
+  "devcouncil": {
+    "v45": {
+      "build_sec": 61.091,
+      "peak_rss_mib": 2649.25,
+      "db_mib": 501.45,
+      "idx_unresolved_rows_source_symbol_mib": 40.84,
+      "unresolved_texts_mib": 14.48,
+      "sqlite_autoindex_unresolved_texts_1_mib": 16.42,
+      "idx_unresolved_rows_live_source_mib": 5.34,
+      "idx_unresolved_rows_callee_mib": 7.39,
+      "unresolved_rows_mib": 54.78,
+      "query_min_ms": {
+        "status": 918.11,
+        "dead": 245.26,
+        "impact": 608.03,
+        "neighbors": 654.65,
+        "search": 102.91
+      },
+      "query_sha16": {
+        "status": "f4fae932f62837e9",
+        "dead": "173b4adeb1e2f34f",
+        "impact": "4b83bf3fa346f6fb",
+        "neighbors": "029d22bf8a2525cb",
+        "search": "451aa126fec2fff3"
+      },
+      "v45_reads_v46_identically": null,
+      "top_dbstat_mib": {
+        "payload_literals": 58.17,
+        "file_payloads": 56.17,
+        "unresolved_rows": 54.78,
+        "edge_rows": 44.02,
+        "idx_unresolved_rows_source_symbol": 40.84,
+        "idx_payload_literals_value": 38.12,
+        "payload_clone_blocks": 28.45,
+        "generation_scoped_attribution_buckets": 27.38,
+        "ask_body_fts_content": 26.97,
+        "sqlite_autoindex_unresolved_texts_1": 16.42,
+        "unresolved_texts": 14.48,
+        "payload_nodes": 13.83,
+        "ask_body_fts_data": 9.12,
+        "nodes_fts_content": 9.06,
+        "generations": 7.61
+      }
+    },
+    "v46": {
+      "build_sec": 60.088,
+      "peak_rss_mib": 2644.07,
+      "db_mib": 428.53,
+      "idx_unresolved_rows_source_symbol_mib": 0.0,
+      "unresolved_texts_mib": 0.08,
+      "sqlite_autoindex_unresolved_texts_1_mib": 0.09,
+      "idx_unresolved_rows_live_source_mib": 5.34,
+      "idx_unresolved_rows_callee_mib": 7.39,
+      "unresolved_rows_mib": 53.45,
+      "query_min_ms": {
+        "status": 911.65,
+        "dead": 245.04,
+        "impact": 608.09,
+        "neighbors": 652.63,
+        "search": 102.75
+      },
+      "query_sha16": {
+        "status": "9a70809354509a0c",
+        "dead": "b1e17a7c38cb0f7a",
+        "impact": "83f56b91f7007c18",
+        "neighbors": "1eab99d03f435b5b",
+        "search": "385238cb98209a64"
+      },
+      "v45_reads_v46_identically": false,
+      "top_dbstat_mib": {
+        "payload_literals": 58.17,
+        "file_payloads": 56.17,
+        "unresolved_rows": 53.45,
+        "edge_rows": 44.02,
+        "idx_payload_literals_value": 38.12,
+        "payload_clone_blocks": 28.45,
+        "generation_scoped_attribution_buckets": 27.38,
+        "ask_body_fts_content": 26.97,
+        "payload_nodes": 13.83,
+        "ask_body_fts_data": 9.12,
+        "nodes_fts_content": 9.06,
+        "generations": 7.61,
+        "idx_unresolved_rows_callee": 7.39,
+        "ask_fts_content": 7.19,
+        "generation_dead_symbols": 5.92
+      }
+    }
+  },
+  "gitpulse": {
+    "v45": {
+      "build_sec": 133.625,
+      "peak_rss_mib": 5056.72,
+      "db_mib": 870.34,
+      "idx_unresolved_rows_source_symbol_mib": 75.66,
+      "unresolved_texts_mib": 29.89,
+      "sqlite_autoindex_unresolved_texts_1_mib": 33.86,
+      "idx_unresolved_rows_live_source_mib": 11.59,
+      "idx_unresolved_rows_callee_mib": 16.22,
+      "unresolved_rows_mib": 105.97,
+      "query_min_ms": {
+        "status": 1716.02,
+        "dead": 386.1,
+        "search": 152.52
+      },
+      "top_dbstat_mib": {
+        "unresolved_rows": 105.97,
+        "file_payloads": 94.11,
+        "edge_rows": 84.73,
+        "idx_unresolved_rows_source_symbol": 75.66,
+        "generation_scoped_attribution_buckets": 68.09,
+        "payload_literals": 65.17,
+        "ask_body_fts_content": 44.8,
+        "idx_payload_literals_value": 42.88,
+        "payload_clone_blocks": 38.98,
+        "sqlite_autoindex_unresolved_texts_1": 33.86,
+        "unresolved_texts": 29.89,
+        "payload_nodes": 26.22,
+        "nodes_fts_content": 17.97,
+        "idx_unresolved_rows_callee": 16.22,
+        "ask_fts_content": 14.75
+      }
+    },
+    "v46": {
+      "build_sec": 130.292,
+      "peak_rss_mib": 5065.69,
+      "db_mib": 728.3,
+      "idx_unresolved_rows_source_symbol_mib": 0.0,
+      "unresolved_texts_mib": 0.2,
+      "sqlite_autoindex_unresolved_texts_1_mib": 0.22,
+      "idx_unresolved_rows_live_source_mib": 11.59,
+      "idx_unresolved_rows_callee_mib": 16.22,
+      "unresolved_rows_mib": 102.94,
+      "query_min_ms": {
+        "status": 1733.42,
+        "dead": 391.42,
+        "search": 154.01
+      },
+      "top_dbstat_mib": {
+        "unresolved_rows": 102.94,
+        "file_payloads": 94.11,
+        "edge_rows": 84.73,
+        "generation_scoped_attribution_buckets": 68.09,
+        "payload_literals": 65.17,
+        "ask_body_fts_content": 44.8,
+        "idx_payload_literals_value": 42.88,
+        "payload_clone_blocks": 38.98,
+        "payload_nodes": 26.22,
+        "nodes_fts_content": 17.97,
+        "idx_unresolved_rows_callee": 16.22,
+        "ask_fts_content": 14.75,
+        "ask_body_fts_data": 14.59,
+        "generations": 13.39,
+        "idx_unresolved_rows_live_source": 11.59
+      }
+    }
+  }
+}

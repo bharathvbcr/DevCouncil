@@ -21,6 +21,10 @@ use std::path::Path;
 /// [`Store::coverage_gap_rows_in`].
 pub type CoverageGapRows = (Vec<(String, String, String)>, usize);
 
+/// Active `(file_id -> symbols)` grouping plus symbols not present in any
+/// active `payload_nodes` row at the requested generation.
+type SymbolFileResolution<'a> = (BTreeMap<i64, Vec<&'a String>>, Vec<&'a String>);
+
 thread_local! {
     /// Full [`Store::status_snapshot`] reads on this thread, for the test that
     /// pins how many one `status` takes.
@@ -149,8 +153,7 @@ pub(super) fn keyed_ledger_sql(
         ),
     };
     // For the latest generation, no row has `valid_to > generation`, so
-    // `u.valid_to IS NULL` is exact and lets SQLite select the partial index
-    // `idx_unresolved_rows_source_symbol` (`WHERE valid_to IS NULL`).
+    // `u.valid_to IS NULL` is exact.
     let validity_filter = if is_latest {
         "AND u.valid_from <= ?\n                   AND u.valid_to IS NULL"
     } else {
@@ -202,6 +205,55 @@ pub(super) fn keyed_ledger_sql(
              ORDER BY key, p.path, u.source_symbol, u.unresolved_id"
         )
     }
+}
+
+/// Ledger query for `LedgerKey::SourceSymbol` scoped by pre-resolved active
+/// `source_file_id` values so SQLite uses `idx_unresolved_rows_live_source`
+/// (`unresolved_rows(source_file_id)`) instead of scanning `unresolved_rows`.
+///
+/// Placeholder order: `file_id_count` file IDs, `symbol_count` source symbols,
+/// `generation` once (`is_latest`) or twice (`!is_latest`), then — only when
+/// `unattributed_only` — [`devmap_resolve::UNATTRIBUTED_LABELS`].
+pub(super) fn keyed_source_symbol_scoped_sql(
+    file_id_count: usize,
+    symbol_count: usize,
+    unattributed_only: bool,
+    is_latest: bool,
+    receiver_filter: LedgerReceiverFilter,
+) -> String {
+    let file_placeholders = vec!["?"; file_id_count].join(", ");
+    let sym_placeholders = vec!["?"; symbol_count].join(", ");
+    let validity_filter = if is_latest {
+        "AND u.valid_from <= ?\n               AND u.valid_to IS NULL"
+    } else {
+        "AND u.valid_from <= ?\n               AND (u.valid_to IS NULL OR u.valid_to > ?)"
+    };
+    let class_filter = if unattributed_only {
+        let recv_clause = match receiver_filter {
+            LedgerReceiverFilter::Any => "",
+            LedgerReceiverFilter::ReceiverNullOnly => "\n               AND u.receiver IS NULL",
+        };
+        format!(
+            "AND u.classification_id IN (SELECT id FROM unresolved_texts WHERE text IN ({})){recv_clause}",
+            vec!["?"; devmap_resolve::UNATTRIBUTED_LABELS.len()].join(", ")
+        )
+    } else {
+        String::new()
+    };
+    format!(
+        "SELECT u.source_symbol AS key, p.path AS path,
+                u.source_symbol AS source_symbol, u.receiver AS receiver,
+                c.text AS class, u.callee_name AS callee_name,
+                u.unresolved_id AS unresolved_id
+         FROM unresolved_rows u
+         JOIN paths p            ON p.id = u.source_file_id
+         JOIN unresolved_texts c ON c.id = u.classification_id
+         WHERE u.source_file_id IN ({file_placeholders})
+           AND u.source_symbol IN ({sym_placeholders})
+           {validity_filter}
+           {class_filter}
+         ORDER BY key, p.path, u.source_symbol, u.unresolved_id"
+    )
 }
 
 /// How a generation's resolver stamp relates to this binary's
@@ -680,10 +732,10 @@ impl Store {
     /// and that may hide an edge (same filter as
     /// [`Self::unattributed_sites_naming`]).
     ///
-    /// The ledger has no index on `source_symbol` (adding one is a schema
-    /// change), so this is one scan of it: measured on ScholarLM's 573,716
-    /// rows at 51–228 ms. One scan answers every symbol, which is why the caller
-    /// passes them all at once.
+    /// Resolves `symbols` to their active `source_file_id` values via
+    /// `payload_nodes` and `file_rows`, then filters `unresolved_rows` by
+    /// `u.source_file_id IN (...) AND u.source_symbol IN (...)` so SQLite uses
+    /// `idx_unresolved_rows_live_source`.
     pub fn unattributed_sites_within(
         &self,
         generation: u32,
@@ -761,6 +813,66 @@ impl Store {
             }
         }
         Ok(present)
+    }
+
+    /// Resolve active `(file_id, qualified_name)` pairs for `symbols` at
+    /// `generation` via `file_rows` and `payload_nodes`, so `SourceSymbol`
+    /// ledger lookups can scope `unresolved_rows` through
+    /// `idx_unresolved_rows_live_source`.
+    fn source_file_ids_for_symbols_at_generation<'a>(
+        conn: &rusqlite::Connection,
+        generation: i64,
+        is_latest: bool,
+        symbols: &[&'a String],
+    ) -> Result<SymbolFileResolution<'a>> {
+        let mut by_file: BTreeMap<i64, Vec<&'a String>> = BTreeMap::new();
+        if symbols.is_empty() {
+            return Ok((by_file, Vec::new()));
+        }
+        let symbol_lookup: std::collections::HashMap<&str, &'a String> =
+            symbols.iter().map(|s| (s.as_str(), *s)).collect();
+        let mut matched: std::collections::HashSet<&str> = std::collections::HashSet::new();
+        let validity = if is_latest {
+            "r.valid_from <= ? AND r.valid_to IS NULL"
+        } else {
+            "r.valid_from <= ? AND (r.valid_to IS NULL OR r.valid_to > ?)"
+        };
+        for chunk in symbols.chunks(Self::MAX_CALLER_BATCH) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let sql = format!(
+                "SELECT DISTINCT r.file_id, n.qualified_name
+                   FROM file_rows r
+                   JOIN payload_nodes n ON n.payload_id = r.payload_id
+                  WHERE {validity}
+                    AND n.qualified_name IN ({placeholders})"
+            );
+            let mut stmt = conn.prepare(&sql)?;
+            let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 2);
+            values.push(rusqlite::types::Value::Integer(generation));
+            if !is_latest {
+                values.push(rusqlite::types::Value::Integer(generation));
+            }
+            values.extend(
+                chunk
+                    .iter()
+                    .map(|sym| rusqlite::types::Value::Text((*sym).clone())),
+            );
+            let mut rows = stmt.query(rusqlite::params_from_iter(values.iter()))?;
+            while let Some(row) = rows.next()? {
+                let file_id: i64 = row.get(0)?;
+                let qname: String = row.get(1)?;
+                if let Some(&sym_ref) = symbol_lookup.get(qname.as_str()) {
+                    matched.insert(sym_ref.as_str());
+                    by_file.entry(file_id).or_default().push(sym_ref);
+                }
+            }
+        }
+        let unmatched: Vec<&'a String> = symbols
+            .iter()
+            .copied()
+            .filter(|sym| !matched.contains(sym.as_str()))
+            .collect();
+        Ok((by_file, unmatched))
     }
 
     /// The one ledger read behind the four above: rows at `generation` whose
@@ -884,11 +996,199 @@ impl Store {
                 LedgerReceiverFilter::ReceiverNullOnly,
                 &mut found,
             )?;
+        } else if key == LedgerKey::SourceSymbol {
+            // Resolve requested symbols to their active `source_file_id` values
+            // via `file_rows` + `payload_nodes`, then query `unresolved_rows`
+            // with `u.source_file_id IN (...) AND u.source_symbol IN (...)` so
+            // SQLite uses `idx_unresolved_rows_live_source`. Any requested
+            // symbol absent from `payload_nodes` (for example synthetic test
+            // rows or module-level callers) falls back to the unscoped
+            // `u.source_symbol IN (...)` query.
+            let (by_file, unmatched) = Self::source_file_ids_for_symbols_at_generation(
+                &snapshot, generation, is_latest, &unique,
+            )?;
+            let mut candidates: Vec<(String, i64, UnresolvedSiteRow)> = Vec::new();
+            let mut receiver_callees: std::collections::BTreeSet<String> =
+                std::collections::BTreeSet::new();
+
+            // Pack `(file_ids, symbols)` batches within `MAX_CALLER_BATCH`
+            // parameters while keeping `(file_id, symbol)` pairs disjoint.
+            let mut batches: Vec<(Vec<i64>, Vec<&String>)> = Vec::new();
+            let mut cur_files: Vec<i64> = Vec::new();
+            let mut cur_syms: Vec<&String> = Vec::new();
+            let mut cur_sym_set: std::collections::HashSet<&str> = std::collections::HashSet::new();
+            let max_params = Self::MAX_CALLER_BATCH;
+            for (file_id, syms) in by_file {
+                if syms.len() + 1 > max_params {
+                    if !cur_files.is_empty() {
+                        batches.push((
+                            std::mem::take(&mut cur_files),
+                            std::mem::take(&mut cur_syms),
+                        ));
+                        cur_sym_set.clear();
+                    }
+                    for sym_chunk in syms.chunks(max_params - 1) {
+                        batches.push((vec![file_id], sym_chunk.to_vec()));
+                    }
+                    continue;
+                }
+                let new_syms = syms
+                    .iter()
+                    .filter(|s| !cur_sym_set.contains(s.as_str()))
+                    .count();
+                if !cur_files.is_empty()
+                    && cur_files.len() + 1 + cur_syms.len() + new_syms > max_params
+                {
+                    batches.push((
+                        std::mem::take(&mut cur_files),
+                        std::mem::take(&mut cur_syms),
+                    ));
+                    cur_sym_set.clear();
+                }
+                cur_files.push(file_id);
+                for s in syms {
+                    if cur_sym_set.insert(s.as_str()) {
+                        cur_syms.push(s);
+                    }
+                }
+            }
+            if !cur_files.is_empty() {
+                batches.push((cur_files, cur_syms));
+            }
+
+            let mut seen_unresolved_ids: std::collections::HashSet<i64> =
+                std::collections::HashSet::new();
+            for (file_ids, syms) in batches {
+                let sql = keyed_source_symbol_scoped_sql(
+                    file_ids.len(),
+                    syms.len(),
+                    true,
+                    is_latest,
+                    LedgerReceiverFilter::Any,
+                );
+                let mut stmt = snapshot.prepare(&sql)?;
+                let mut values: Vec<rusqlite::types::Value> = Vec::with_capacity(
+                    file_ids.len() + syms.len() + 2 + devmap_resolve::UNATTRIBUTED_LABELS.len(),
+                );
+                values.extend(file_ids.into_iter().map(rusqlite::types::Value::Integer));
+                values.extend(
+                    syms.iter()
+                        .map(|name| rusqlite::types::Value::Text((*name).clone())),
+                );
+                values.push(rusqlite::types::Value::Integer(generation));
+                if !is_latest {
+                    values.push(rusqlite::types::Value::Integer(generation));
+                }
+                values.extend(
+                    devmap_resolve::UNATTRIBUTED_LABELS
+                        .iter()
+                        .map(|label| rusqlite::types::Value::Text((*label).to_string())),
+                );
+                let mut rows = stmt.query(rusqlite::params_from_iter(values.iter()))?;
+                while let Some(row) = rows.next()? {
+                    let unresolved_id: i64 = row.get(6)?;
+                    if !seen_unresolved_ids.insert(unresolved_id) {
+                        continue;
+                    }
+                    let key_val: String = row.get(0)?;
+                    let receiver: Option<String> = row.get(3)?;
+                    let callee_name: String = row.get(5)?;
+                    if receiver.is_some() {
+                        receiver_callees.insert(callee_name.clone());
+                    }
+                    candidates.push((
+                        key_val,
+                        unresolved_id,
+                        UnresolvedSiteRow {
+                            source_file: row.get(1)?,
+                            source_symbol: row.get(2)?,
+                            receiver,
+                            classification: row.get(4)?,
+                            callee_name,
+                        },
+                    ));
+                }
+            }
+
+            for chunk in unmatched.chunks(Self::MAX_CALLER_BATCH) {
+                let sql = keyed_ledger_sql(
+                    LedgerKey::SourceSymbol,
+                    chunk.len(),
+                    true,
+                    is_latest,
+                    LedgerReceiverFilter::Any,
+                    false,
+                );
+                let mut stmt = snapshot.prepare(&sql)?;
+                let mut values: Vec<rusqlite::types::Value> = chunk
+                    .iter()
+                    .map(|name| rusqlite::types::Value::Text((*name).clone()))
+                    .collect();
+                values.push(rusqlite::types::Value::Integer(generation));
+                if !is_latest {
+                    values.push(rusqlite::types::Value::Integer(generation));
+                }
+                values.extend(
+                    devmap_resolve::UNATTRIBUTED_LABELS
+                        .iter()
+                        .map(|label| rusqlite::types::Value::Text((*label).to_string())),
+                );
+                let mut rows = stmt.query(rusqlite::params_from_iter(values.iter()))?;
+                let mut fallback_seq: i64 = i64::MAX / 2;
+                while let Some(row) = rows.next()? {
+                    fallback_seq += 1;
+                    let key_val: String = row.get(0)?;
+                    let receiver: Option<String> = row.get(3)?;
+                    let callee_name: String = row.get(5)?;
+                    if receiver.is_some() {
+                        receiver_callees.insert(callee_name.clone());
+                    }
+                    candidates.push((
+                        key_val,
+                        fallback_seq,
+                        UnresolvedSiteRow {
+                            source_file: row.get(1)?,
+                            source_symbol: row.get(2)?,
+                            receiver,
+                            classification: row.get(4)?,
+                            callee_name,
+                        },
+                    ));
+                }
+            }
+
+            candidates.sort_by(|(ka, ida, sa), (kb, idb, sb)| {
+                ka.cmp(kb)
+                    .then_with(|| sa.source_file.cmp(&sb.source_file))
+                    .then_with(|| sa.source_symbol.cmp(&sb.source_symbol))
+                    .then_with(|| ida.cmp(idb))
+            });
+
+            let callee_refs: Vec<&str> = receiver_callees.iter().map(|s| s.as_str()).collect();
+            let existing = Self::existing_node_names_at_generation(
+                &snapshot,
+                generation,
+                is_latest,
+                &callee_refs,
+            )?;
+            for (name, _, site) in candidates {
+                if site.receiver.is_some() && !existing.contains(&site.callee_name) {
+                    continue;
+                }
+                let Some((sites, truncated)) = found.get_mut(&name) else {
+                    continue;
+                };
+                if sites.len() >= limit_per_key {
+                    *truncated = true;
+                    continue;
+                }
+                sites.push(site);
+            }
         } else {
-            // `SourceSymbol` / `SourceFile`: fetch matched candidate rows first
-            // (using `idx_unresolved_rows_source_symbol` when `is_latest`), then
-            // hoist the `generation_nodes` check to ONLY the distinct
-            // `callee_name`s of matched rows that carry a receiver.
+            // `SourceFile`: fetch matched candidate rows first (using
+            // `idx_unresolved_rows_live_source`), then hoist the
+            // `generation_nodes` check to ONLY the distinct `callee_name`s of
+            // matched rows that carry a receiver.
             let mut candidates: Vec<(String, UnresolvedSiteRow)> = Vec::new();
             let mut receiver_callees: std::collections::BTreeSet<String> =
                 std::collections::BTreeSet::new();

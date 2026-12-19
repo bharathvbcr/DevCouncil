@@ -268,10 +268,16 @@ fn interning_preserves_every_reason_byte_and_never_merges_two_rows() {
 
     assert_eq!(stored.len(), unresolved.len(), "a row went missing");
     for (index, reference) in unresolved.iter().enumerate() {
+        let expected_reason = match reference.resolution.as_ref() {
+            Resolution::AmbiguousGlobal { candidates, family } => format!(
+                "AmbiguousGlobal {{ candidates: {}, family: {family:?} }}",
+                candidates.len()
+            ),
+            other => format!("{other:?}"),
+        };
         assert_eq!(
-            stored[index].3,
-            format!("{:?}", reference.resolution),
-            "reason {index} did not survive interning verbatim"
+            stored[index].3, expected_reason,
+            "reason {index} did not survive interning with expected format"
         );
         assert_eq!(
             stored[index].1, reference.source_symbol,
@@ -427,9 +433,8 @@ fn the_ledger_carries_only_the_indexes_its_readers_use() {
             "idx_unresolved_rows_callee".to_string(),
             "idx_unresolved_rows_closed".to_string(),
             "idx_unresolved_rows_live_source".to_string(),
-            "idx_unresolved_rows_source_symbol".to_string(),
         ],
-        "the ledger should carry exactly impact's callee index, the prune's partial index, the incremental live-source index, and the partial source_symbol index"
+        "the ledger should carry exactly impact's callee index, the prune's partial index, and the live-source index (no source_symbol index in v46+)"
     );
     let _ = fs::remove_dir_all(&dir);
 }
@@ -907,9 +912,8 @@ fn expect_ledger_indexes(db: &Path) {
             "idx_unresolved_rows_callee".to_string(),
             "idx_unresolved_rows_closed".to_string(),
             "idx_unresolved_rows_live_source".to_string(),
-            "idx_unresolved_rows_source_symbol".to_string(),
         ],
-        "the finished store must still carry impact's callee index, the prune's partial index, the incremental live-source index, and the partial source_symbol index"
+        "the finished store must carry impact's callee index, the prune's partial index, and the live-source index (no source_symbol index in v46+)"
     );
 }
 
@@ -1159,5 +1163,203 @@ fn a_sampled_symbol_keeps_the_literal_the_extractor_emitted() {
             .any(|(value, symbol)| value == "schema29-literal-sample" && symbol == &enclosing_name),
         "payload_literals dropped the sampled literal (symbol {enclosing_name}); stored {stored:?}"
     );
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// v46 regression test:
+/// 1. `idx_unresolved_rows_source_symbol` is absent from `sqlite_master` on
+///    both fresh v46 stores and stores migrated from v45.
+/// 2. `Resolution::AmbiguousGlobal` and `Resolution::CappedGlobal` rows with
+///    many distinct candidate arrays collapse to bounded canonical strings in
+///    `unresolved_texts` (never storing verbatim candidate arrays).
+/// 3. `unattributed_sites_within`, `unattributed_sites_naming`,
+///    `unattributed_sites_in_files`, and `latest_unresolved` return exact
+///    expected rows through `idx_unresolved_rows_live_source`.
+#[test]
+fn v46_drops_source_symbol_index_and_compacts_ambiguous_reasons() {
+    let dir = tmp_dir("v46-compaction");
+    let db = dir.join("devmap.sqlite");
+    let store = Store::open(&db).unwrap();
+
+    let extractions = vec![
+        extract_file("src/a.py", "def caller_a():\n    return 1\n"),
+        extract_file("src/b.py", "def caller_b():\n    return 2\n"),
+    ];
+
+    // 40 distinct AmbiguousGlobal candidate lists (all 2-candidate Python) +
+    // 10 distinct CappedGlobal candidate lists (all 2-candidate, total=Some(20))
+    // must collapse to 2 distinct reason rows in `unresolved_texts` instead of 50.
+    let mut unresolved = Vec::new();
+    for i in 0..40usize {
+        let (file, sym) = if i % 2 == 0 {
+            ("src/a.py", "src/a.py::caller_a")
+        } else {
+            ("src/b.py", "src/b.py::caller_b")
+        };
+        unresolved.push(UnresolvedReference {
+            source_file: file.into(),
+            source_symbol: sym.into(),
+            callee_name: format!("ambig_{i}"),
+            kind: UnresolvedKind::Call,
+            resolution: std::sync::Arc::new(Resolution::AmbiguousGlobal {
+                candidates: std::sync::Arc::<[(String, String)]>::from(vec![
+                    (format!("cand_{i}_0.py"), format!("ambig_{i}")),
+                    (format!("cand_{i}_1.py"), format!("ambig_{i}")),
+                ]),
+                family: devmap_resolve::model::LangFamily::Python,
+            }),
+            class: UnresolvedClass::Unresolved,
+            receiver: None,
+            site: None,
+        });
+    }
+    for i in 0..10usize {
+        unresolved.push(UnresolvedReference {
+            source_file: "src/a.py".into(),
+            source_symbol: "src/a.py::caller_a".into(),
+            callee_name: format!("capped_{i}"),
+            kind: UnresolvedKind::Call,
+            resolution: std::sync::Arc::new(Resolution::CappedGlobal {
+                candidates: std::sync::Arc::<[(String, String)]>::from(vec![
+                    (format!("cap_{i}_0.py"), format!("capped_{i}")),
+                    (format!("cap_{i}_1.py"), format!("capped_{i}")),
+                ]),
+                total: Some(20),
+                limit: std::sync::Arc::from("global_cap"),
+                family: devmap_resolve::model::LangFamily::Python,
+            }),
+            class: UnresolvedClass::Unresolved,
+            receiver: None,
+            site: None,
+        });
+    }
+    for i in 0..10usize {
+        unresolved.push(UnresolvedReference {
+            source_file: "src/b.py".into(),
+            source_symbol: "src/b.py::caller_b".into(),
+            callee_name: format!("missing_call_{i}"),
+            kind: UnresolvedKind::Call,
+            resolution: std::sync::Arc::new(Resolution::Unresolved {
+                reason: format!(
+                    "no resolution ladder rung matched \"missing_call_{i}\" in src/b.py family Python"
+                ),
+            }),
+            class: UnresolvedClass::Unresolved,
+            receiver: None,
+            site: None,
+        });
+    }
+
+    let resolution = ResolutionResult {
+        edges: Vec::new(),
+        receiver_types: Default::default(),
+        reexport_chains: Default::default(),
+        unresolved,
+    };
+    let analysis = analyze(&extractions, &resolution);
+    let gen_id = store
+        .save_generation(&extractions, &resolution, &analysis)
+        .unwrap();
+
+    // 1. Index check: `idx_unresolved_rows_source_symbol` must not exist, while
+    //    `idx_unresolved_rows_live_source` and `idx_unresolved_rows_callee` remain.
+    let indexes = ledger_index_names(&db);
+    assert!(
+        !indexes
+            .iter()
+            .any(|n| n == "idx_unresolved_rows_source_symbol"),
+        "idx_unresolved_rows_source_symbol must not exist on v46 stores: {indexes:?}"
+    );
+    assert!(indexes
+        .iter()
+        .any(|n| n == "idx_unresolved_rows_live_source"));
+    assert!(indexes.iter().any(|n| n == "idx_unresolved_rows_callee"));
+
+    // 2. Reason compaction check in `unresolved_texts`.
+    let conn = Connection::open(&db).unwrap();
+    let texts: Vec<String> = conn
+        .prepare("SELECT text FROM unresolved_texts ORDER BY text")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(
+        texts
+            .iter()
+            .all(|t| !t.contains("candidates: [")
+                && !t.contains("cand_0_0.py")
+                && !t.contains("missing_call_0")),
+        "unresolved_texts must not store verbatim candidate arrays or per-site boilerplate: {texts:?}"
+    );
+    assert!(
+        texts.contains(&"AmbiguousGlobal { candidates: 2, family: Python }".to_string()),
+        "expected compact AmbiguousGlobal reason in {texts:?}"
+    );
+    assert!(
+        texts.contains(
+            &"CappedGlobal { candidates: 2, total: Some(20), limit: \"global_cap\", family: Python }"
+                .to_string()
+        ),
+        "expected compact CappedGlobal reason in {texts:?}"
+    );
+    assert!(
+        texts.contains(
+            &"Unresolved { reason: \"no resolution ladder rung matched (family Python)\" }"
+                .to_string()
+        ),
+        "expected compact Unresolved boilerplate reason in {texts:?}"
+    );
+    // 3 compact reasons + 1 classification label ("unresolved") = 4 total rows.
+    assert_eq!(
+        texts.len(),
+        4,
+        "60 distinct site reasons should collapse to 3 reason rows + 1 class row: {texts:?}"
+    );
+
+    // 3. Query parity checks: `unattributed_sites_within`, `unattributed_sites_naming`,
+    //    `unattributed_sites_in_files`, and `latest_unresolved`.
+    let within = store
+        .unattributed_sites_within(
+            gen_id,
+            &[
+                "src/a.py::caller_a".to_string(),
+                "src/b.py::caller_b".to_string(),
+            ],
+            100,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(within["src/a.py::caller_a"].0.len(), 30);
+    assert!(!within["src/a.py::caller_a"].1);
+    assert_eq!(within["src/b.py::caller_b"].0.len(), 30);
+    assert!(!within["src/b.py::caller_b"].1);
+
+    let naming = store
+        .unattributed_sites_naming(gen_id, &["ambig_0".to_string(), "capped_0".to_string()], 10)
+        .unwrap()
+        .unwrap();
+    assert_eq!(naming["ambig_0"].0.len(), 1);
+    assert_eq!(naming["capped_0"].0.len(), 1);
+
+    let in_files = store
+        .unattributed_sites_in_files(
+            gen_id,
+            &["src/a.py".to_string(), "src/b.py".to_string()],
+            100,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(in_files["src/a.py"].0.len(), 30);
+    assert_eq!(in_files["src/b.py"].0.len(), 30);
+
+    let latest = store.latest_unresolved(100).unwrap();
+    assert_eq!(latest.len(), 60);
+    assert!(latest
+        .iter()
+        .all(|(_, _, reason)| reason.starts_with("AmbiguousGlobal ")
+            || reason.starts_with("CappedGlobal ")
+            || reason.starts_with("Unresolved ")));
+
     let _ = fs::remove_dir_all(&dir);
 }
