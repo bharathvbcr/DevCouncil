@@ -3564,8 +3564,44 @@ impl Resolver {
                     if route.handler_name.is_empty() {
                         continue;
                     }
-                    let route_target =
-                        self.bind_route_reference(ext, family, &route.handler_name, None);
+                    let handler_qualifier = if family == LangFamily::Python {
+                        let next_route_start = ext
+                            .routes
+                            .iter()
+                            .filter(|other| other.span.start_byte > route.span.start_byte)
+                            .map(|other| other.span.start_byte)
+                            .min();
+                        let route_enclosing = ext
+                            .symbols
+                            .iter()
+                            .filter(|s| {
+                                matches!(s.kind, SymbolKind::Function | SymbolKind::Method)
+                                    && s.span.start_byte <= route.span.start_byte
+                                    && route.span.end_byte <= s.span.end_byte
+                            })
+                            .min_by_key(|s| s.span.end_byte - s.span.start_byte)
+                            .map(|s| s.qualified_name.as_str());
+                        ext.references
+                            .iter()
+                            .filter(|r| {
+                                r.name == route.handler_name
+                                    && r.span.start_byte >= route.span.start_byte
+                                    && next_route_start
+                                        .is_none_or(|next| r.span.start_byte < next)
+                                    && r.enclosing_symbol.as_deref() == route_enclosing
+                            })
+                            .min_by_key(|r| r.span.start_byte)
+                            .and_then(|r| r.receiver_expr.as_deref())
+                            .filter(|recv| !recv.is_empty())
+                    } else {
+                        None
+                    };
+                    let route_target = self.bind_route_reference(
+                        ext,
+                        family,
+                        &route.handler_name,
+                        handler_qualifier,
+                    );
                     let (target_f, resolution) = match route_target {
                         Ok(bound) => bound,
                         Err(candidate_count) => {
@@ -3593,7 +3629,7 @@ impl Resolver {
                                 ),
                             }),
                             class: UnresolvedClass::Unresolved,
-                            receiver: None,
+                            receiver: handler_qualifier.map(str::to_string),
                             site: None,
                         });
                         continue;
@@ -3608,7 +3644,10 @@ impl Resolver {
                     // assumed: `called_symbols` inserts both the full target
                     // and its `rsplit("::")` tail, so a routed handler stays
                     // reached under either spelling.
-                    let target_symbol = self.qualified_for(&target_f, &route.handler_name);
+                    let target_symbol = resolution
+                        .target()
+                        .map(|(_, sym)| self.qualified_for(&target_f, sym))
+                        .unwrap_or_else(|| self.qualified_for(&target_f, &route.handler_name));
                     edges.push(ResolvedEdge::resolved(
                         ext.file_path.clone(),
                         target_f,

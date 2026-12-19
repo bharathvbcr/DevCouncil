@@ -148,3 +148,156 @@ fn python_cross_file_route_binding_abstains() {
         "abstained Python route binding should be recorded in the unresolved ledger"
     );
 }
+
+#[test]
+fn django_qualified_route_binds_through_module_import() {
+    // `urls.py` imports `views` as a module (`from . import views`) and maps
+    // `path("x/", views.x)`. The Python same-file guard on `UniqueGlobal` must
+    // NOT stop this route from binding to `app/views.py::x`, or live views
+    // would be reported dead.
+    let result = resolve_files(&[
+        ("app/views.py", "def x(request):\n    return 'ok'\n"),
+        (
+            "app/urls.py",
+            "from django.urls import path\n\
+             from . import views\n\n\
+             urlpatterns = [\n\
+                 path(\"x/\", views.x),\n\
+             ]\n",
+        ),
+    ]);
+    let route_edges: Vec<_> = result
+        .edges
+        .iter()
+        .filter(|edge| edge.edge_kind == EdgeKind::HandlesRoute)
+        .collect();
+    assert_eq!(
+        route_edges.len(),
+        1,
+        "expected one HandlesRoute edge for path(\"x/\", views.x), got {route_edges:?}; unresolved={:?}",
+        result.unresolved
+    );
+    assert_eq!(route_edges[0].source_file, "app/urls.py");
+    assert_eq!(route_edges[0].source_symbol, "app/urls.py::ANY x/");
+    assert_eq!(route_edges[0].target_file, "app/views.py");
+    assert_eq!(route_edges[0].target_symbol, "app/views.py::x");
+    assert_eq!(
+        route_edges[0].resolution.as_deref().map(Resolution::kind),
+        Some(ResolutionKind::ImportScoped)
+    );
+}
+
+#[test]
+fn django_qualified_routes_disambiguate_two_imported_view_modules() {
+    let result = resolve_files(&[
+        ("app/views_a.py", "def detail(request):\n    return 'a'\n"),
+        ("app/views_b.py", "def detail(request):\n    return 'b'\n"),
+        (
+            "app/urls.py",
+            "from django.urls import path\n\
+             from . import views_a, views_b\n\n\
+             urlpatterns = [\n\
+                 path(\"a/\", views_a.detail),\n\
+                 path(\"b/\", views_b.detail),\n\
+             ]\n",
+        ),
+    ]);
+    let mut route_edges: Vec<(&str, &str)> = result
+        .edges
+        .iter()
+        .filter(|edge| edge.edge_kind == EdgeKind::HandlesRoute)
+        .map(|edge| (edge.source_symbol.as_str(), edge.target_symbol.as_str()))
+        .collect();
+    route_edges.sort();
+    assert_eq!(
+        route_edges,
+        vec![
+            ("app/urls.py::ANY a/", "app/views_a.py::detail"),
+            ("app/urls.py::ANY b/", "app/views_b.py::detail"),
+        ],
+        "expected each qualified Django route to bind to its own imported module"
+    );
+}
+
+#[test]
+fn django_aliased_dotted_and_cbv_routes_bind() {
+    let result = resolve_files(&[
+        (
+            "app/views.py",
+            "def aliased(request):\n\
+                 return 'a'\n\n\
+             class ItemView:\n\
+                 @classmethod\n\
+                 def as_view(cls):\n\
+                     return cls\n",
+        ),
+        ("app/other.py", "def dotted(request):\n    return 'd'\n"),
+        (
+            "app/urls.py",
+            "from django.urls import path\n\
+             from . import views as v\n\
+             import app.other\n\n\
+             urlpatterns = [\n\
+                 path(\"a/\", v.aliased),\n\
+                 path(\"items/\", v.ItemView.as_view()),\n\
+                 path(\"d/\", app.other.dotted),\n\
+             ]\n",
+        ),
+    ]);
+    let mut route_edges: Vec<(&str, &str)> = result
+        .edges
+        .iter()
+        .filter(|edge| edge.edge_kind == EdgeKind::HandlesRoute)
+        .map(|edge| (edge.source_symbol.as_str(), edge.target_symbol.as_str()))
+        .collect();
+    route_edges.sort();
+    assert_eq!(
+        route_edges,
+        vec![
+            ("app/urls.py::ANY a/", "app/views.py::aliased"),
+            ("app/urls.py::ANY d/", "app/other.py::dotted"),
+            ("app/urls.py::ANY items/", "app/views.py::ItemView"),
+        ],
+        "expected aliased, CBV .as_view(), and dotted module Django routes to bind; unresolved={:?}",
+        result.unresolved
+    );
+}
+
+#[test]
+fn django_qualified_route_follows_package_reexport() {
+    let result = resolve_files(&[
+        (
+            "app/views/items.py",
+            "def list_items(request):\n    return []\n",
+        ),
+        ("app/views/__init__.py", "from .items import list_items\n"),
+        (
+            "app/urls.py",
+            "from django.urls import path\n\
+             from . import views\n\n\
+             urlpatterns = [\n\
+                 path(\"items/\", views.list_items),\n\
+             ]\n",
+        ),
+    ]);
+    let route_edges: Vec<_> = result
+        .edges
+        .iter()
+        .filter(|edge| edge.edge_kind == EdgeKind::HandlesRoute)
+        .collect();
+    assert_eq!(
+        route_edges.len(),
+        1,
+        "expected HandlesRoute edge through views/__init__.py re-export, got {route_edges:?}; unresolved={:?}",
+        result.unresolved
+    );
+    assert_eq!(route_edges[0].target_file, "app/views/items.py");
+    assert_eq!(
+        route_edges[0].target_symbol,
+        "app/views/items.py::list_items"
+    );
+    assert_eq!(
+        route_edges[0].resolution.as_deref().map(Resolution::kind),
+        Some(ResolutionKind::ImportScoped)
+    );
+}
