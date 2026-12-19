@@ -28,6 +28,7 @@ members = [
     "devmap-wire-budget",
     "devmap-serve",
     "devmap-cli",
+    "devmap-accuracy-smoke",
     "tools/soak",
     "tools/rustlabel",
     "tools/tslabel",

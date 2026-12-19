@@ -74,12 +74,13 @@ func scopeCmd(args []string, stdout io.Writer) (int, error) {
 			return full("an unattributed blast entry is missing its path")
 		}
 		unattributed = append(unattributed, devmap.BlastUnattributed{
-			Path:   u.Path,
-			Reason: u.Reason,
-			Status: u.Status,
+			Path:          u.Path,
+			Reason:        u.Reason,
+			Status:        u.Status,
+			NonSymbolKind: u.NonSymbolKind,
 		})
 	}
-	cls := devmap.ClassifyBlastCompleteness(plan.Blast.Complete, unavailable, unattributed)
+	cls := devmap.ClassifyBlastCompleteness(plan.Blast.Complete, unavailable, unattributed, plan.Blast.SeedsTotal > 0)
 	if cls.UnattributedMismatch {
 		return full("the blast's change_unattributed and unattributed entries disagree")
 	}

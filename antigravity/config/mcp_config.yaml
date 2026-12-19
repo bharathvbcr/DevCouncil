@@ -67,6 +67,7 @@ mcpServers:
       - devmap_diff_check
       - devmap_breaking_check
       - devmap_shape_check
+      - devmap_repo_map
     description: DevMap high-precision 11-tier code intelligence, AST extraction, and graph search
 
   waylode:

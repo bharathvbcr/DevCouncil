@@ -718,7 +718,8 @@ def generate_repo_oracle(
         raise BenchError(f"unsupported SCIP language: {language!r}")
 
     binary_path = Path(indexer_spec["binary"])
-    verified_sha = verify_binary_sha256(binary_path, indexer_spec["sha256"])
+    expected_sha = indexer_spec.get("sha256") or PINNED_INDEXERS[language]["sha256"]
+    verified_sha = verify_binary_sha256(binary_path, expected_sha)
 
     repo_dir = work_dir / f"{repo_spec['name']}-repo"
     repo_dir.parent.mkdir(parents=True, exist_ok=True)

@@ -909,26 +909,13 @@ func (c *Client) Available(ctx context.Context) (*Status, error) {
 	return status, nil
 }
 
-// statusQualifiesWarm reports whether a warm MCP `devmap_status` response
-// carries all host-contract fields required to qualify a query snapshot
-// directly without spawning a cold CLI `devmap --json status` process.
-func statusQualifiesWarm(status *Status) bool {
-	return status != nil &&
-		status.HostContractVersion == HostContractVersion &&
-		strings.TrimSpace(status.DBPath) != "" &&
-		status.GenerationID > 0 &&
-		status.ReaderReady &&
-		status.QueryReady
-}
-
 // Status reads the index's self-report.
 //
-// Inside a call scope (WithCall) the first complete status read (from CLI or a
-// qualifying warm MCP `devmap_status`) is remembered for the rest of that call,
-// so Available, Advanced, and the freshness check a query makes after it reuse
-// the read instead of repeating it. Outside a scope every call reads fresh.
+// Inside a call scope (WithCall) the first complete CLI read is remembered for
+// the rest of that call, so Available, Advanced, and the freshness check a
+// query makes after it are one process instead of two or three. Outside a scope
+// every call is a process.
 func (c *Client) Status(ctx context.Context) (*Status, error) {
-	cliOnly := isCLIStatusOnly(ctx)
 	m, ok := ctx.Value(callKey{}).(*callMemo)
 	if !ok {
 		status, _, err := c.readStatus(ctx)
@@ -940,7 +927,7 @@ func (c *Client) Status(ctx context.Context) (*Status, error) {
 	case <-ctx.Done():
 		return nil, ctx.Err()
 	}
-	if m.client == c && m.status != nil && (m.statusIsCLI || (!cliOnly && statusQualifiesWarm(m.status))) {
+	if m.client == c && m.status != nil && m.statusIsCLI {
 		cached := *m.status
 		return &cached, nil
 	}
@@ -948,44 +935,22 @@ func (c *Client) Status(ctx context.Context) (*Status, error) {
 	if err != nil {
 		return nil, err
 	}
-	if fromCLI || statusQualifiesWarm(status) {
-		m.client, m.status, m.statusIsCLI = c, status, fromCLI
+	if fromCLI {
+		m.client, m.status, m.statusIsCLI = c, status, true
 	}
 	cached := *status
 	return &cached, nil
 }
 
 // readStatus is one `devmap status` read, returning whether it was served by
-// the CLI (complete host-contract payload) rather than warm MCP. When warm MCP
-// is active and CLI-only mode is not forced, it tries warm `devmap_status`
-// first and qualifies directly if the response carries the required
-// host-contract fields; otherwise it falls back to cold CLI `devmap --json status`.
+// the CLI (complete host-contract payload) rather than warm MCP.
 func (c *Client) readStatus(ctx context.Context) (*Status, bool, error) {
-	if !isCLIStatusOnly(ctx) {
-		var warmStatus Status
-		if handled, err := c.decodeWarmMCPWithStdin(ctx, &warmStatus, c.Timeout, nil, "status"); handled {
-			if err == nil && statusQualifiesWarm(&warmStatus) {
-				return &warmStatus, false, nil
-			}
-			if ctx.Err() != nil {
-				return nil, false, err
-			}
-			// Warm status either failed (e.g. unbuilt store or older server)
-			// or omitted required host-contract fields; fall back to CLI.
-		}
-	}
 	var status Status
-	out, err := c.invoke(ctx, c.Timeout, nil, "status")
+	_, fromWarm, err := c.decodeWithSource(ctx, &status, c.Timeout, nil, "status")
 	if err != nil {
 		return nil, false, err
 	}
-	if out.runErr != nil {
-		return nil, false, out.failure("status")
-	}
-	if err := json.Unmarshal(bytes.TrimSpace(out.stdout), &status); err != nil {
-		return nil, false, fmt.Errorf("devmap status returned unparseable output: %w", err)
-	}
-	return &status, true, nil
+	return &status, !fromWarm, nil
 }
 
 // SearchOptions configures optional scoping filters for `devmap search`.
@@ -1104,12 +1069,37 @@ func isUnsupportedPathFlagErr(err error) bool {
 			strings.Contains(msg, "unrecognized"))
 }
 
+// DeadOptions configures a `devmap dead` query.
+type DeadOptions struct {
+	Paths []string
+}
+
 // Dead lists symbols with no discovered callers, preserving dead_clusters,
 // dead_clusters_truncated, dead_clusters_incomplete, and excluded fields.
 func (c *Client) Dead(ctx context.Context) (DeadResult, error) {
+	return c.DeadWithOptions(ctx, DeadOptions{})
+}
+
+// DeadWithOptions lists symbols with no discovered callers, optionally scoped
+// to one or more repository-relative path prefixes via repeatable `--path`
+// flags, preserving dead_clusters and excluded fields.
+func (c *Client) DeadWithOptions(ctx context.Context, opts DeadOptions) (DeadResult, error) {
 	args := []string{"dead", "--budget", strconv.Itoa(c.Budget)}
+	hasPaths := false
+	for _, p := range opts.Paths {
+		if p != "" {
+			hasPaths = true
+			args = append(args, "--path", p)
+		}
+	}
 	var wire deadResult
 	if _, err := c.decode(ctx, &wire, c.Timeout, args...); err != nil {
+		if hasPaths && isUnsupportedPathFlagErr(err) {
+			return DeadResult{}, fmt.Errorf(
+				"installed devmap binary does not support `--path` on `devmap dead`; upgrade or rebuild devmap to run path-scoped dead-symbol queries: %w",
+				err,
+			)
+		}
 		return DeadResult{}, err
 	}
 	if err := assertShape(args[0], wire.Items); err != nil {

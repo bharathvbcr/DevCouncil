@@ -28,7 +28,7 @@ fn compiled_owner_matches_protocols_manifest() {
         "manifest must match compiled crate constants: {}",
         row.detail
     );
-    assert!(row.detail.contains("all 15 constants match"));
+    assert!(row.detail.contains("all 16 constants match"));
 }
 
 #[test]
@@ -357,6 +357,65 @@ fn manifest_rejects_missing_or_mismatched_host_contract_version() {
     let _ = std::fs::remove_dir_all(&tmp);
 }
 
+#[test]
+fn manifest_rejects_missing_or_mismatched_csr_graph_version() {
+    let owner = OwnerSchemas::compiled();
+    let tmp = std::env::temp_dir().join(format!(
+        "dc-parity-manifest-csr-graph-{}",
+        std::process::id()
+    ));
+    let _ = std::fs::remove_dir_all(&tmp);
+    let manifest_dir = tmp.join("protocols").join("schema-versions");
+    std::fs::create_dir_all(&manifest_dir).unwrap();
+    let manifest_path = manifest_dir.join("v1.json");
+    let real_text = std::fs::read_to_string(
+        devcouncil_root()
+            .join("protocols")
+            .join("schema-versions")
+            .join("v1.json"),
+    )
+    .unwrap();
+    let mut doc: serde_json::Value = serde_json::from_str(&real_text).unwrap();
+    assert_eq!(
+        doc["devmap_formats"]["csr_graph_version"].as_i64(),
+        Some(owner.csr_graph),
+        "the real manifest pins the compiled CSR graph version"
+    );
+
+    doc["devmap_formats"]
+        .as_object_mut()
+        .unwrap()
+        .remove("csr_graph_version");
+    std::fs::write(&manifest_path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+    let missing_row = verify_manifest(Some(&tmp), &owner);
+    assert_eq!(
+        missing_row.verdict,
+        Verdict::Unverifiable,
+        "{}",
+        missing_row.detail
+    );
+    assert!(
+        missing_row
+            .detail
+            .contains("devmap_formats.csr_graph_version"),
+        "{}",
+        missing_row.detail
+    );
+
+    doc["devmap_formats"]["csr_graph_version"] = serde_json::json!(owner.csr_graph - 1);
+    std::fs::write(&manifest_path, serde_json::to_string_pretty(&doc).unwrap()).unwrap();
+    let stale_row = verify_manifest(Some(&tmp), &owner);
+    assert_eq!(stale_row.verdict, Verdict::Stale, "{}", stale_row.detail);
+    assert!(
+        stale_row
+            .detail
+            .contains("devmap_formats.csr_graph_version"),
+        "{}",
+        stale_row.detail
+    );
+    let _ = std::fs::remove_dir_all(&tmp);
+}
+
 #[cfg(unix)]
 #[test]
 fn devmap_probe_rejects_missing_or_mismatched_host_contract_version() {
@@ -506,6 +565,13 @@ fn pin_checks_detect_drift_across_all_newly_added_constants_and_vendored_host_co
                 ),
             ),
             (
+                "rust/devmap-store/src/csr/graph.rs",
+                format!(
+                    "pub const DC_GRAPH_VERSION: u32 = {};\n",
+                    val("csr graph", owner.csr_graph),
+                ),
+            ),
+            (
                 "rust/dc-store/src/lib.rs",
                 format!(
                     "pub const SCHEMA_VERSION: u32 = {};\n",
@@ -591,7 +657,7 @@ fn pin_checks_detect_drift_across_all_newly_added_constants_and_vendored_host_co
     git(&["init", "-q"]);
     write_all_constants(&[]);
     git(&["add", "."]);
-    git(&["commit", "-q", "-m", "baseline matching all 15 constants"]);
+    git(&["commit", "-q", "-m", "baseline matching all 16 constants"]);
     let rev_ok = git(&["rev-parse", "HEAD"]);
 
     let run_for_rev = |rev: &str| {
@@ -620,7 +686,7 @@ fn pin_checks_detect_drift_across_all_newly_added_constants_and_vendored_host_co
             .expect("Manvi pin row must exist")
     };
 
-    // Baseline commit matches all 15 constants
+    // Baseline commit matches all 16 constants
     let baseline_row = run_for_rev(&rev_ok);
     assert_eq!(
         baseline_row.verdict,
@@ -633,6 +699,7 @@ fn pin_checks_detect_drift_across_all_newly_added_constants_and_vendored_host_co
     // must cause a Stale verdict when it drifts.
     let newly_added = [
         ("host contract", owner.host_contract + 1),
+        ("csr graph", owner.csr_graph + 1),
         ("devmap min_reader", owner.min_reader_store + 1),
         ("code_graph", owner.code_graph + 1),
         ("resolution_reuse_epoch", owner.resolution_reuse_epoch + 1),
@@ -683,6 +750,7 @@ fn pin_checks_detect_drift_across_all_newly_added_constants_and_vendored_host_co
         "devmap-resolve/src/resolver/resolve_all.rs",
         "devmap-query/src/stacked.rs",
         "devmap-query/src/contract.rs",
+        "devmap-store/src/csr/graph.rs",
         "dc-evidence/src/lib.rs",
     ] {
         copy_vendored(rel);
@@ -714,6 +782,24 @@ fn pin_checks_detect_drift_across_all_newly_added_constants_and_vendored_host_co
         stale_vendored.detail.contains("host contract"),
         "{}",
         stale_vendored.detail
+    );
+
+    // ...and a vendored CSR reader still on an older graph format.
+    copy_vendored("devmap-query/src/contract.rs");
+    std::fs::write(
+        vendored.join("devmap-store/src/csr/graph.rs"),
+        format!(
+            "pub const DC_GRAPH_VERSION: u32 = {};\n",
+            owner.csr_graph - 1
+        ),
+    )
+    .unwrap();
+    let stale_csr = vendored_crates_row(Some(&fake_waylode), &owner);
+    assert_eq!(stale_csr.verdict, Verdict::Stale, "{}", stale_csr.detail);
+    assert!(
+        stale_csr.detail.contains("csr graph"),
+        "{}",
+        stale_csr.detail
     );
 
     let _ = std::fs::remove_dir_all(&tmp);
@@ -780,6 +866,10 @@ fn manvi_pin_checks_dc_verify_schema_and_flags_stale_pin() {
                     "pub const HOST_CONTRACT_VERSION: u32 = {};\n",
                     owner.host_contract
                 ),
+            ),
+            (
+                "rust/devmap-store/src/csr/graph.rs",
+                format!("pub const DC_GRAPH_VERSION: u32 = {};\n", owner.csr_graph),
             ),
             (
                 "rust/dc-evidence/src/lib.rs",
