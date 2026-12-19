@@ -88,6 +88,8 @@ mod global_rung_requires_no_other_evidence;
 #[cfg(feature = "parse")]
 mod go_build_variants_are_one_callee_set;
 #[cfg(feature = "parse")]
+mod go_external_chains;
+#[cfg(feature = "parse")]
 mod go_field_references;
 #[cfg(feature = "parse")]
 mod go_own_package_receiver;
@@ -99,6 +101,8 @@ mod go_qualified_embedding;
 mod go_qualifier_scope;
 #[cfg(feature = "parse")]
 mod go_root_package_receiver;
+#[cfg(feature = "parse")]
+mod go_test_stub_scoping;
 #[cfg(feature = "parse")]
 mod go_unexported_selector;
 #[cfg(feature = "parse")]

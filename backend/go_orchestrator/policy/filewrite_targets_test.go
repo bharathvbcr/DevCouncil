@@ -4,6 +4,8 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 )
 
 // The files rm, truncate, touch, install, ln, rsync, patch, dd and perl -i
@@ -154,5 +156,161 @@ func TestFileWritersRespectTheTargetBound(t *testing.T) {
 	}
 	if !set.Opaque || len(set.Targets) != maxRedirectTargets {
 		t.Errorf("got %d targets opaque=%v, want %d and opaque", len(set.Targets), set.Opaque, maxRedirectTargets)
+	}
+}
+
+func TestMoveSourceDeletesInRedirectWrites(t *testing.T) {
+	tests := []struct {
+		name    string
+		input   string
+		targets []string
+		deletes []string
+		opaque  bool
+	}{
+		{
+			name:    "mv records source in targets and deletes",
+			input:   "mv src/a.go src/b.go",
+			targets: []string{"src/b.go", "src/a.go"},
+			deletes: []string{"src/a.go"},
+		},
+		{
+			name:    "git mv records source in targets and deletes",
+			input:   "git mv src/a.go src/b.go",
+			targets: []string{"src/b.go", "src/a.go"},
+			deletes: []string{"src/a.go"},
+		},
+		{
+			name:    "mv -t records all sources in deletes and destinations only in targets",
+			input:   "mv -t src/dir src/a.go src/c.go",
+			targets: []string{"src/dir/a.go", "src/dir/c.go", "src/a.go", "src/c.go"},
+			deletes: []string{"src/a.go", "src/c.go"},
+		},
+		{
+			name:    "mv -b records backup only in targets and source in deletes",
+			input:   "mv -b src/a.go src/b.go",
+			targets: []string{"src/b.go", "src/b.go~", "src/a.go"},
+			deletes: []string{"src/a.go"},
+		},
+		{
+			name:    "mv with unresolvable substitution source sets opaque",
+			input:   "mv $(pick) src/b.go",
+			targets: []string{"src/b.go"},
+			deletes: nil,
+			opaque:  true,
+		},
+		{
+			name:    "mv with unbound variable source records literal in targets and deletes",
+			input:   "mv $VAR src/b.go",
+			targets: []string{"src/b.go", "$VAR"},
+			deletes: []string{"$VAR"},
+		},
+		{
+			name:    "cp does not record source in deletes",
+			input:   "cp src/a.go src/b.go",
+			targets: []string{"src/b.go"},
+			deletes: nil,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			set, err := RedirectWrites(tc.input)
+			if err != nil {
+				t.Fatalf("RedirectWrites(%q): %v", tc.input, err)
+			}
+			gotTargets := set.Targets
+			if len(gotTargets) == 0 && len(tc.targets) == 0 {
+				gotTargets = tc.targets
+			}
+			gotDeletes := set.Deletes
+			if len(gotDeletes) == 0 && len(tc.deletes) == 0 {
+				gotDeletes = tc.deletes
+			}
+			if !reflect.DeepEqual(gotTargets, tc.targets) || !reflect.DeepEqual(gotDeletes, tc.deletes) || set.Opaque != tc.opaque {
+				t.Errorf("RedirectWrites(%q) = targets:%q deletes:%q opaque:%v; want targets:%q deletes:%q opaque:%v",
+					tc.input, set.Targets, set.Deletes, set.Opaque, tc.targets, tc.deletes, tc.opaque)
+			}
+			for _, d := range set.Deletes {
+				if !containsString(set.Targets, d) {
+					t.Errorf("RedirectWrites(%q): delete %q missing from targets %q", tc.input, d, set.Targets)
+				}
+			}
+		})
+	}
+}
+
+func TestMoveSourceEnforcesDeleteOperation(t *testing.T) {
+	evalWrites := func(t *testing.T, command string, task *dc.Task) Decision {
+		t.Helper()
+		set, err := RedirectWrites(command)
+		if err != nil {
+			t.Fatalf("RedirectWrites(%q): %v", command, err)
+		}
+		deleted := make(map[string]bool, len(set.Deletes))
+		for _, d := range set.Deletes {
+			deleted[d] = true
+		}
+		fg := FileGate{Root: t.TempDir(), HardRules: true}
+		for _, target := range set.Targets {
+			op := dc.OpWrite
+			if deleted[target] {
+				op = dc.OpDelete
+			}
+			if d := fg.EvaluateFileChange(target, task, op, false); d.Blocked() {
+				return d
+			}
+		}
+		return Decision{Action: Allow}
+	}
+
+	modifyOnlyTask := &dc.Task{
+		ID: "TASK-MOVE-NEG",
+		PlannedFiles: []dc.PlannedFile{
+			{Path: "src/a.go", AllowedChange: dc.ChangeModify},
+			{Path: "src/b.go", AllowedChange: dc.ChangeCreate},
+			{Path: "src/dir/a.go", AllowedChange: dc.ChangeCreate},
+		},
+	}
+
+	for _, cmd := range []string{
+		"mv src/a.go src/b.go",
+		"git mv src/a.go src/b.go",
+		"mv -t src/dir src/a.go",
+	} {
+		t.Run("deny_modify_only/"+cmd, func(t *testing.T) {
+			d := evalWrites(t, cmd, modifyOnlyTask)
+			if !d.Blocked() || d.Rule != RuleOperation {
+				t.Errorf("%q = %s/%s (%s); want deny/%s", cmd, d.Action, d.Rule, d.Reason, RuleOperation)
+			}
+		})
+	}
+
+	t.Run("allow_cp_modify_only", func(t *testing.T) {
+		d := evalWrites(t, "cp src/a.go src/b.go", modifyOnlyTask)
+		if d.Blocked() {
+			t.Errorf("cp src/a.go src/b.go = %s/%s (%s); want allow", d.Action, d.Rule, d.Reason)
+		}
+	})
+
+	deleteAllowedTask := &dc.Task{
+		ID: "TASK-MOVE-POS",
+		PlannedFiles: []dc.PlannedFile{
+			{Path: "src/a.go", AllowedChange: dc.ChangeDelete},
+			{Path: "src/b.go", AllowedChange: dc.ChangeCreate},
+			{Path: "src/dir/a.go", AllowedChange: dc.ChangeCreate},
+		},
+	}
+
+	for _, cmd := range []string{
+		"mv src/a.go src/b.go",
+		"git mv src/a.go src/b.go",
+		"mv -t src/dir src/a.go",
+	} {
+		t.Run("allow_delete_permitted/"+cmd, func(t *testing.T) {
+			d := evalWrites(t, cmd, deleteAllowedTask)
+			if d.Blocked() {
+				t.Errorf("%q = %s/%s (%s); want allow", cmd, d.Action, d.Rule, d.Reason)
+			}
+		})
 	}
 }
