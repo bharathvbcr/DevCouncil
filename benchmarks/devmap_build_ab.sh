@@ -10,7 +10,7 @@
 #   inc2    another file changed                   (2 -> 3, prunes back to 2: steady state)
 # Every build's `--json` result is kept as <out>/<arm>-<rep>-<kind>.json and one
 # row per build lands in <out>/runs.tsv:
-#   arm rep kind total extract resolve analyze persist write prune_gen prune_ext vacuum artifacts art_status art_freshness art_load art_render art_write art_stamp symbols edges unresolved db_bytes
+#   arm rep kind total extract resolve resolver_index analyze persist write prune_gen prune_ext vacuum artifacts art_status art_freshness art_load art_render art_write art_stamp symbols edges unresolved peak_rss_kib db_bytes db_main_bytes db_wal_bytes
 # AB_MANIFEST=1 adds --manifest to every build, so the "writing consumer
 # artifacts" stage and its artifacts:* phases are measured (a build without the
 # flag writes none and those columns are empty). A binary that predates the
@@ -34,7 +34,7 @@ REPS=$3
 shift 3
 mkdir -p "$OUT"
 TSV="$OUT/runs.tsv"
-printf 'arm\trep\tkind\ttotal\textract\tresolve\tanalyze\tpersist\twrite\tprune_gen\tprune_ext\tvacuum\tartifacts\tart_status\tart_freshness\tart_load\tart_render\tart_write\tart_stamp\tsymbols\tedges\tunresolved\tdb_bytes\n' > "$TSV"
+printf 'arm\trep\tkind\ttotal\textract\tresolve\tresolver_index\tanalyze\tpersist\twrite\tprune_gen\tprune_ext\tvacuum\tartifacts\tart_status\tart_freshness\tart_load\tart_render\tart_write\tart_stamp\tsymbols\tedges\tunresolved\tpeak_rss_kib\tdb_bytes\tdb_main_bytes\tdb_wal_bytes\n' > "$TSV"
 MANIFEST_FLAG=""
 if [ "${AB_MANIFEST:-0}" = 1 ]; then MANIFEST_FLAG="--manifest"; fi
 
@@ -44,12 +44,16 @@ EDIT1=$(cd "$CORPUS" && git ls-files '*.ts' | head -1)
 if [ -z "$EDIT1" ]; then EDIT1=$(cd "$CORPUS" && git ls-files '*.go' | head -1); fi
 if [ -z "$EDIT1" ]; then echo "no .ts or .go file in $CORPUS to edit" >&2; exit 2; fi
 EDIT2=$(cd "$CORPUS" && git ls-files '*.rs' | head -1)
+if [ -z "$EDIT2" ]; then
+  EDIT2=$(cd "$CORPUS" && git ls-files '*.ts' '*.go' | grep -Fxv "$EDIT1" | head -1)
+fi
+if [ -z "$EDIT2" ]; then EDIT2="$EDIT1"; fi
 
 row() {
-  # $1 arm $2 rep $3 kind $4 json $5 db
-  python3 -I - "$1" "$2" "$3" "$4" "$5" >> "$TSV" <<'PY'
+  # $1 arm $2 rep $3 kind $4 json $5 db $6 rss_file
+  python3 -I - "$1" "$2" "$3" "$4" "$5" "$6" >> "$TSV" <<'PY'
 import json, os, sys
-arm, rep, kind, path, db = sys.argv[1:]
+arm, rep, kind, path, db, rss_path = sys.argv[1:]
 d = json.load(open(path))
 t = d["timings"]
 def find(stages, prefix):
@@ -63,22 +67,37 @@ def find(stages, prefix):
 def sec(prefix):
     s = find(t["stages"], prefix)
     return "%.4f" % s["seconds"] if s else ""
-size = sum(os.path.getsize(db + x) for x in ("", "-wal") if os.path.exists(db + x))
+db_main = os.path.getsize(db) if os.path.exists(db) else 0
+db_wal = os.path.getsize(db + "-wal") if os.path.exists(db + "-wal") else 0
+size = db_main + db_wal
+peak_rss = open(rss_path).read().strip() if os.path.exists(rss_path) else ""
 print("\t".join([arm, rep, kind, "%.4f" % t["total_seconds"], sec("extract:files"), sec("resolving"),
+                 sec("resolver:index"),
                  sec("analyzing"), sec("persisting"), sec("persist:write"), sec("persist:prune_generations"),
                  sec("persist:prune_extractions"), sec("persist:vacuum"),
                  sec("writing consumer artifacts"), sec("artifacts:status"), sec("artifacts:freshness"),
                  sec("artifacts:load"), sec("artifacts:render"), sec("artifacts:write"),
                  sec("artifacts:stamp_write"), str(d["symbols"]), str(d["edges"]),
-                 str(d["unresolved_calls"]), str(size)]))
+                 str(d["unresolved_calls"]), peak_rss, str(size), str(db_main), str(db_wal)]))
 PY
 }
 
 build() {
   # $1 binary $2 db $3 json $4.. extra flags
-  local bin=$1 db=$2 json=$3
+  local bin=$1 db=$2 json=$3 err="${3%.json}.err" rss="${3%.json}.rss"
   shift 3
-  "$bin" build "$CORPUS" --db "$db" --json --progress never ${MANIFEST_FLAG:+"$MANIFEST_FLAG"} "$@" > "$json" 2> "${json%.json}.err"
+  python3 -I - "$json" "$err" "$rss" "$bin" build "$CORPUS" --db "$db" --json --progress never ${MANIFEST_FLAG:+"$MANIFEST_FLAG"} "$@" <<'PY'
+import resource, subprocess, sys
+out_path, err_path, rss_path, *cmd = sys.argv[1:]
+with open(out_path, "wb") as out_f, open(err_path, "wb") as err_f:
+    proc = subprocess.run(cmd, stdout=out_f, stderr=err_f)
+maxrss = resource.getrusage(resource.RUSAGE_CHILDREN).ru_maxrss
+if sys.platform == "darwin":
+    maxrss //= 1024
+with open(rss_path, "w") as rss_f:
+    rss_f.write(str(maxrss))
+sys.exit(proc.returncode)
+PY
 }
 
 FAILURES=()
@@ -87,9 +106,10 @@ step() {
   # One build, then its runs.tsv row. A build that exits non-zero, or whose
   # result `row` cannot read, contributes no row and is recorded for the report
   # at the end: a missing row must never look like a build that was not run.
-  local arm=$1 rep=$2 kind=$3 bin=$4 db=$5 json rc
+  local arm=$1 rep=$2 kind=$3 bin=$4 db=$5 json rss rc
   shift 5
   json="$OUT/$arm-$rep-$kind.json"
+  rss="${json%.json}.rss"
   build "$bin" "$db" "$json" "$@"
   rc=$?
   if ((rc != 0)); then
@@ -97,7 +117,7 @@ step() {
     echo "FAILED: ${FAILURES[${#FAILURES[@]} - 1]}" >&2
     return 0
   fi
-  if ! row "$arm" "$rep" "$kind" "$json" "$db"; then
+  if ! row "$arm" "$rep" "$kind" "$json" "$db" "$rss"; then
     FAILURES+=("arm $arm rep $rep kind $kind: build exit 0 but its result $json could not be read, stderr in ${json%.json}.err")
     echo "FAILED: ${FAILURES[${#FAILURES[@]} - 1]}" >&2
   fi
@@ -126,7 +146,7 @@ done
 python3 -I - "$TSV" > "$OUT/summary.txt" <<'PY'
 import csv, statistics, sys
 rows = list(csv.DictReader(open(sys.argv[1]), delimiter="\t"))
-cols = ["total", "extract", "resolve", "analyze", "persist", "write", "prune_gen", "vacuum", "artifacts", "art_status", "art_freshness", "art_load", "art_render", "art_write", "art_stamp", "db_bytes"]
+cols = ["total", "extract", "resolve", "resolver_index", "analyze", "persist", "write", "prune_gen", "vacuum", "artifacts", "art_status", "art_freshness", "art_load", "art_render", "art_write", "art_stamp", "peak_rss_kib", "db_bytes", "db_main_bytes", "db_wal_bytes"]
 groups = {}
 for r in rows:
     groups.setdefault((r["kind"], r["arm"]), []).append(r)
@@ -137,8 +157,10 @@ for (kind, arm), rs in sorted(groups.items()):
         v = [float(r[c]) for r in rs if r[c]]
         if not v:
             cells.append("-")
-        elif c == "db_bytes":
+        elif c in ("db_bytes", "db_main_bytes", "db_wal_bytes"):
             cells.append("%.1f/%.1f/%.1f MB" % (min(v) / 1e6, statistics.median(v) / 1e6, max(v) / 1e6))
+        elif c == "peak_rss_kib":
+            cells.append("%.1f/%.1f/%.1f MiB" % (min(v) / 1024.0, statistics.median(v) / 1024.0, max(v) / 1024.0))
         else:
             cells.append("%.3f/%.3f/%.3f" % (min(v), statistics.median(v), max(v)))
     counts = sorted({(r["symbols"], r["edges"], r["unresolved"]) for r in rs})

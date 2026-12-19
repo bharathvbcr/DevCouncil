@@ -2518,3 +2518,408 @@ fn go_package_rename_reresolves_all_and_body_edit_reuses_cache() {
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&cold_scratch);
 }
+
+#[test]
+fn incremental_carry_forward_matches_cold_across_all_query_operations() {
+    fn build_json(
+        root: &std::path::Path,
+        db: &std::path::Path,
+        extra: &[&str],
+    ) -> serde_json::Value {
+        let mut cmd = Command::new(devmap());
+        cmd.arg("build")
+            .arg(".")
+            .arg("--db")
+            .arg(db)
+            .arg("--json")
+            .arg("--progress")
+            .arg("never");
+        for arg in extra {
+            cmd.arg(arg);
+        }
+        let out = cmd.current_dir(root).output().expect("devmap build --json");
+        assert!(
+            out.status.success(),
+            "build failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("valid build json")
+    }
+
+    fn normalize_json(
+        v: &mut serde_json::Value,
+        replace_from: Option<&str>,
+        replace_to: Option<&str>,
+    ) {
+        match v {
+            serde_json::Value::Object(map) => {
+                for (k, val) in map.iter_mut() {
+                    if k == "generation" || k == "generation_id" {
+                        *val = serde_json::json!(0);
+                    } else {
+                        normalize_json(val, replace_from, replace_to);
+                    }
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr.iter_mut() {
+                    normalize_json(item, replace_from, replace_to);
+                }
+            }
+            serde_json::Value::String(s) => {
+                if let (Some(from), Some(to)) = (replace_from, replace_to) {
+                    if s.contains(from) {
+                        *s = s.replace(from, to);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn copy_sources(from: &std::path::Path, to: &std::path::Path) {
+        let _ = std::fs::remove_dir_all(to);
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if name_s.starts_with('.') {
+                continue;
+            }
+            let src_p = entry.path();
+            let dst_p = to.join(&name);
+            if src_p.is_dir() {
+                copy_sources(&src_p, &dst_p);
+            } else {
+                std::fs::copy(&src_p, &dst_p).unwrap();
+            }
+        }
+    }
+
+    fn query_all_17(
+        db: &std::path::Path,
+        replace_from: Option<&str>,
+        replace_to: Option<&str>,
+    ) -> std::collections::BTreeMap<&'static str, serde_json::Value> {
+        let store = devmap_store::Store::open(db).expect("open store");
+        let engine = devmap_query::StoreQueryEngine::new(&store);
+        let req = |q: &str| devmap_query::Request {
+            query: q.to_string(),
+            token_budget: 20_000,
+            min_confidence: 0.0,
+            max_depth: 3,
+        };
+        let mut results: std::collections::BTreeMap<&'static str, serde_json::Value> =
+            std::collections::BTreeMap::new();
+        results.insert(
+            "search",
+            serde_json::to_value(engine.search(req("caller")).expect("search")).unwrap(),
+        );
+        results.insert(
+            "dependencies",
+            serde_json::to_value(engine.dependencies(req("hub")).expect("dependencies")).unwrap(),
+        );
+        results.insert(
+            "impact",
+            serde_json::to_value(engine.impact(req("leaf_0")).expect("impact")).unwrap(),
+        );
+        results.insert(
+            "impact_layered",
+            serde_json::to_value(
+                engine
+                    .impact_layered(req("leaf_0"))
+                    .expect("impact_layered"),
+            )
+            .unwrap(),
+        );
+        results.insert(
+            "neighbors",
+            serde_json::to_value(
+                engine
+                    .neighbors(&["hub".to_string(), "leaf_0".to_string()], 20_000, 0.0, 2)
+                    .expect("neighbors"),
+            )
+            .unwrap(),
+        );
+        results.insert(
+            "trace",
+            serde_json::to_value(engine.trace(req("hub")).expect("trace")).unwrap(),
+        );
+        results.insert(
+            "explore",
+            serde_json::to_value(
+                engine
+                    .explore("caller_0", 10, 20_000, 0.0, 2)
+                    .expect("explore"),
+            )
+            .unwrap(),
+        );
+        results.insert(
+            "affected_tests",
+            serde_json::to_value(
+                engine
+                    .affected_tests(&["leaf_0".to_string()], 20_000, 0.0, 3)
+                    .expect("affected_tests"),
+            )
+            .unwrap(),
+        );
+        results.insert(
+            "dead_symbols",
+            serde_json::to_value(engine.dead_symbols(20_000).expect("dead_symbols")).unwrap(),
+        );
+        results.insert(
+            "architecture",
+            serde_json::to_value(
+                engine
+                    .architecture(&devmap_query::architecture::ArchitectureQuery {
+                        subsystem: None,
+                        layer: None,
+                        depth: None,
+                        budget: 20_000,
+                    })
+                    .expect("architecture"),
+            )
+            .unwrap(),
+        );
+        results.insert(
+            "clones",
+            serde_json::to_value(engine.clones(20_000, None, 1, None).expect("clones")).unwrap(),
+        );
+        results.insert(
+            "bloat",
+            serde_json::to_value(
+                engine
+                    .bloat(20_000, Some(1), Some(1), None, true)
+                    .expect("bloat"),
+            )
+            .unwrap(),
+        );
+        results.insert(
+            "graph_intel",
+            serde_json::to_value(engine.graph_intel(20_000, None, None).expect("graph_intel"))
+                .unwrap(),
+        );
+        results.insert(
+            "diagnostics",
+            serde_json::to_value(engine.diagnostics(20_000, &[], false).expect("diagnostics"))
+                .unwrap(),
+        );
+        results.insert(
+            "skeleton",
+            serde_json::to_value(engine.skeleton("src/hub.py", 20_000).expect("skeleton")).unwrap(),
+        );
+        results.insert(
+            "package_manifests",
+            serde_json::to_value(engine.package_manifests().expect("package_manifests")).unwrap(),
+        );
+        results.insert(
+            "symbol_accesses",
+            serde_json::to_value(
+                engine
+                    .symbol_accesses(
+                        "hub",
+                        devmap_query::access::AccessQueryOptions {
+                            min_confidence: 0.0,
+                            max_hydrated_files: 32,
+                            mode_filter: None,
+                        },
+                    )
+                    .expect("symbol_accesses"),
+            )
+            .unwrap(),
+        );
+        for val in results.values_mut() {
+            normalize_json(val, replace_from, replace_to);
+        }
+        results
+    }
+
+    let root = scratch("carry-forward-17-ops");
+    let cold1_root = scratch("carry-forward-17-ops-cold1");
+    let cold2_root = scratch("carry-forward-17-ops-cold2");
+    let src = root.join("src");
+    let tests = root.join("tests");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&tests).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"demo-pkg","version":"1.0.0","dependencies":{}}"#,
+    )
+    .unwrap();
+    for i in 0..12 {
+        std::fs::write(
+            src.join(format!("mod_{i}.py")),
+            format!(
+                "def leaf_{i}(x):\n    y = x + {i}\n    return y * 2\n\n\
+                 def caller_{i}(x):\n    return leaf_{i}(x)\n\n\
+                 def unused_{i}():\n    return {i}\n"
+            ),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        src.join("hub.py"),
+        "from mod_0 import caller_0\nfrom mod_1 import caller_1\n\n\
+         def hub(x):\n    return caller_0(x) + caller_1(x)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tests.join("test_hub.py"),
+        "from hub import hub\n\n\
+         def test_hub_runs():\n    assert hub(1) >= 0\n",
+    )
+    .unwrap();
+
+    let inc_db = root.join(".inc.sqlite");
+    let root_canon = root.canonicalize().unwrap().to_string_lossy().into_owned();
+
+    // 1. Cold build: fast path must NOT trigger.
+    let cold0 = build_json(&root, &inc_db, &["--full"]);
+    let fp0 = &cold0["persist_fast_path"];
+    assert_eq!(
+        fp0["scoped_digests"],
+        serde_json::json!(false),
+        "cold build must not scope digests: {fp0}"
+    );
+    assert_eq!(
+        fp0["edge_snapshot_patched"],
+        serde_json::json!(false),
+        "cold build must not patch edge snapshot: {fp0}"
+    );
+
+    // 2. inc1: trailing comment edit on mod_10.py (edges, spans, and evidence bytes unchanged -> full carry-forward).
+    std::fs::write(
+        src.join("mod_10.py"),
+        "def leaf_10(x):\n    y = x + 10\n    return y * 2\n\n\
+         def caller_10(x):\n    return leaf_10(x)\n\n\
+         def unused_10():\n    return 10\n\n\
+         # trailing comment change\n",
+    )
+    .unwrap();
+    let inc1 = build_json(&root, &inc_db, &[]);
+    let fp1 = &inc1["persist_fast_path"];
+    assert_eq!(
+        fp1["scoped_digests"],
+        serde_json::json!(true),
+        "inc1 must take scoped digest fast path: {fp1}"
+    );
+    assert_eq!(
+        fp1["edge_snapshot_patched"],
+        serde_json::json!(true),
+        "inc1 must reuse/patch edge snapshot: {fp1}"
+    );
+    assert_eq!(
+        fp1["dead_symbols_carried"],
+        serde_json::json!(true),
+        "inc1 must carry dead symbols: {fp1}"
+    );
+    assert_eq!(
+        fp1["architecture_carried"],
+        serde_json::json!(true),
+        "inc1 must carry architecture: {fp1}"
+    );
+    assert_eq!(
+        fp1["summary_snapshot_carried"],
+        serde_json::json!(true),
+        "inc1 must carry summary snapshot: {fp1}"
+    );
+    assert_eq!(
+        fp1["intel_carried"],
+        serde_json::json!(true),
+        "inc1 must carry graph intel: {fp1}"
+    );
+    assert_eq!(
+        fp1["packages_carried"],
+        serde_json::json!(true),
+        "inc1 must carry packages: {fp1}"
+    );
+
+    // Verify all 17 devmap-query operations match a clean cold build on the same tree.
+    copy_sources(&root, &cold1_root);
+    let cold_db_1 = cold1_root.join(".cold1.sqlite");
+    let _ = build_json(&cold1_root, &cold_db_1, &["--full"]);
+    let cold1_canon = cold1_root
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let inc1_q = query_all_17(&inc_db, None, None);
+    let cold1_q = query_all_17(&cold_db_1, Some(&cold1_canon), Some(&root_canon));
+    for (op, inc_val) in &inc1_q {
+        assert_eq!(
+            inc_val, &cold1_q[op],
+            "inc1 (full carry-forward) disagreed with cold --full on query operation `{op}`"
+        );
+    }
+
+    // 3. inc2: edge-modifying edit on mod_11.py (adds a cross-file call -> delta edge snapshot patch).
+    std::fs::write(
+        src.join("mod_11.py"),
+        "from mod_0 import leaf_0\n\n\
+         def leaf_11(x):\n    y = x + 11\n    return y * 2\n\n\
+         def caller_11(x):\n    return leaf_11(x) + leaf_0(x)\n\n\
+         def unused_11():\n    return 11\n",
+    )
+    .unwrap();
+    let inc2 = build_json(&root, &inc_db, &[]);
+    let fp2 = &inc2["persist_fast_path"];
+    assert_eq!(
+        fp2["scoped_digests"],
+        serde_json::json!(true),
+        "inc2 must take scoped digest fast path: {fp2}"
+    );
+    assert_eq!(
+        fp2["edge_snapshot_patched"],
+        serde_json::json!(true),
+        "inc2 must patch edge snapshot incrementally: {fp2}"
+    );
+    assert_eq!(
+        fp2["packages_carried"],
+        serde_json::json!(true),
+        "inc2 must carry packages: {fp2}"
+    );
+
+    // Verify all 17 devmap-query operations match a clean cold build on the inc2 tree.
+    copy_sources(&root, &cold2_root);
+    let cold_db_2 = cold2_root.join(".cold2.sqlite");
+    let _ = build_json(&cold2_root, &cold_db_2, &["--full"]);
+    let cold2_canon = cold2_root
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let inc2_q = query_all_17(&inc_db, None, None);
+    let cold2_q = query_all_17(&cold_db_2, Some(&cold2_canon), Some(&root_canon));
+    for (op, inc_val) in &inc2_q {
+        assert_eq!(
+            inc_val, &cold2_q[op],
+            "inc2 (delta edge patch) disagreed with cold --full on query operation `{op}`"
+        );
+    }
+
+    // 4. --verify-rows must force fallback to full-generation write.
+    std::fs::write(
+        src.join("mod_9.py"),
+        "def leaf_9(x):\n    # verify fallback\n    y = x + 9\n    return y * 2\n\n\
+         def caller_9(x):\n    return leaf_9(x)\n\n\
+         def unused_9():\n    return 9\n",
+    )
+    .unwrap();
+    let verified = build_json(&root, &inc_db, &["--verify-rows"]);
+    let fp_v = &verified["persist_fast_path"];
+    assert_eq!(
+        fp_v["scoped_digests"],
+        serde_json::json!(false),
+        "--verify-rows must disable scoped digests: {fp_v}"
+    );
+    assert_eq!(
+        fp_v["edge_snapshot_patched"],
+        serde_json::json!(false),
+        "--verify-rows must disable edge snapshot patching: {fp_v}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&cold1_root);
+    let _ = std::fs::remove_dir_all(&cold2_root);
+}

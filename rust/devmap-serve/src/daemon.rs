@@ -2047,6 +2047,7 @@ impl Daemon {
             lsp_files: mut reused_lsp_files,
             usage: saved_usage,
             diagnostics: reuse_diagnostics,
+            ..
         } = loaded;
         for line in &reuse_diagnostics {
             debug!("{line}");

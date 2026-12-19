@@ -70,6 +70,10 @@ pub struct LoadedReuse {
     pub lsp_files: BTreeMap<String, LspFileReuseBlob>,
     pub usage: Option<ResolutionBudgetUsage>,
     pub diagnostics: Vec<String>,
+    /// True when every reused syntax blob's filesystem mtime is `<=` the reuse
+    /// binding file's mtime (i.e. no blob on disk was overwritten after the
+    /// previous generation committed its binding).
+    pub all_blobs_predate_binding: bool,
 }
 
 pub fn reuse_dir(repo: &Path) -> PathBuf {
@@ -212,6 +216,7 @@ pub fn load_resolution_reuse_with_path(
         lsp_files: BTreeMap::new(),
         usage: None,
         diagnostics: Vec::new(),
+        all_blobs_predate_binding: true,
     };
     // `--full`, a cold build, and an extractor-upgrade build resolve every
     // file. `--lsp` reuses unchanged files whose syntax blob is valid and
@@ -282,11 +287,22 @@ pub fn load_resolution_reuse_with_path(
     }
     loaded.usage = Some(receipt.usage);
 
+    let binding_mtime = std::fs::metadata(reuse_binding_path(&dir))
+        .ok()
+        .and_then(|meta| meta.modified().ok());
+    if binding_mtime.is_none() {
+        loaded.all_blobs_predate_binding = false;
+    }
+
     // Parallel read + zstd inflate + JSON parse across all unchanged files.
     // `par_iter().map().collect::<Vec<_>>()` on a slice is an
     // `IndexedParallelIterator`, so `outcomes` preserves the exact input order
     // of `extractions` and yields deterministic diagnostic ordering.
-    let outcomes: Vec<Option<(&str, Result<ReusedFileResolution, String>)>> = extractions
+    type BlobReadOutcome<'a> = (
+        &'a str,
+        Result<(ReusedFileResolution, Option<std::time::SystemTime>), String>,
+    );
+    let outcomes: Vec<Option<BlobReadOutcome<'_>>> = extractions
         .par_iter()
         .map(|extraction| {
             if state.changed.contains(&extraction.file_path) {
@@ -315,9 +331,12 @@ pub fn load_resolution_reuse_with_path(
 
     for (file_path, result) in outcomes.into_iter().flatten() {
         match result {
-            Ok(file) => {
+            Ok((file, blob_mtime)) => {
                 if !resolver.dependencies_match(&file.index_deps) {
                     continue;
+                }
+                if !matches!((blob_mtime, binding_mtime), (Some(bm), Some(bind)) if bm <= bind) {
+                    loaded.all_blobs_predate_binding = false;
                 }
                 if !lsp {
                     loaded.files.insert(file_path.to_string(), file);
@@ -468,9 +487,10 @@ fn read_reuse_blob(
     dir: &Path,
     file_path: &str,
     content_hash: u64,
-) -> Result<ReusedFileResolution, String> {
+) -> Result<(ReusedFileResolution, Option<std::time::SystemTime>), String> {
     let path = reuse_blob_path(dir, file_path);
     let meta = std::fs::metadata(&path).map_err(|error| format!("{}: {error}", path.display()))?;
+    let mtime = meta.modified().ok();
     if !meta.is_file() {
         return Err(format!("{} is not a file", path.display()));
     }
@@ -513,7 +533,7 @@ fn read_reuse_blob(
             content_hash
         ));
     }
-    Ok(parsed)
+    Ok((parsed, mtime))
 }
 
 fn read_lsp_reuse_blob(
