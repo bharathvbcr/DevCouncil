@@ -188,12 +188,19 @@ use super::*;
 /// factory locals, and single-provider structural `type` aliases (including
 /// React `createContext<T>` + `<Context.Provider value={...}>`), so stored
 /// JS/TS/TSX/Svelte edges and unresolved classes are stale.
-/// 33: Unified TypeScript module export graph (`ts_export_graph`), multi-hop
+/// 33 is wave 25's resolution epoch, taken once for the resolution changes it
+/// merges. Pull request #777: a Go selector or call on a value of an external
+/// type keeps its external provenance (`Ty::External`) instead of becoming
+/// unknown. Pull request #783: an implementer declared in a `*_test.go` file is
+/// a dispatch candidate only for test callers in its own package directory.
+/// Stored Go edges and unresolved classes are stale. (Neither pull request
+/// bumped; their merges take 33.)
+/// 34: Unified TypeScript module export graph (`ts_export_graph`), multi-hop
 /// namespace path-walking, multi-step TypeScript fluent expression evaluator
 /// (`evaluate_ts_fluent_chain`), and callable `$constructor(...)` factory
 /// bindings (extraction v144), so stored JS/TS edges and unresolved classes
 /// are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "33";
+pub const RESOLUTION_REUSE_EPOCH: &str = "34";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

@@ -7,7 +7,7 @@
   "devmap_formats": {
     "extraction_schema_version": "144",
     "code_graph_schema_version": 2,
-    "resolution_reuse_epoch": "33",
+    "resolution_reuse_epoch": "34",
     "stack_lease_format": 2,
     "host_contract_version": 3,
     "csr_graph_version": 2

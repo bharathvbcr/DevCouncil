@@ -82,18 +82,41 @@ type BlastClassification struct {
 	Signals              []BlastSignal
 }
 
+// IsBenignUnattributed reports whether an unattributed range is a benign
+// non-symbol edit that dc-regress keeps in unattributed for transparency
+// without emitting change_unattributed or flipping complete to false.
+//
+// Mirrors rust/dc-regress/src/blast.rs::is_benign_unattributed:
+//   - outside_every_symbol with non_symbol_kind "whitespace" or "comment" -> true
+//   - outside_every_symbol with non_symbol_kind "import" -> hasSeeds
+//   - everything else (including empty or unknown non_symbol_kind) -> false
+func IsBenignUnattributed(u BlastUnattributed, hasSeeds bool) bool {
+	if u.Reason != "outside_every_symbol" {
+		return false
+	}
+	switch u.NonSymbolKind {
+	case "whitespace", "comment":
+		return true
+	case "import":
+		return hasSeeds
+	default:
+		return false
+	}
+}
+
 // ClassifyCompleteness classifies this blast's completeness signals using the
 // canonical fail-closed policy.
 func (b *Blast) ClassifyCompleteness() BlastClassification {
-	return ClassifyBlastCompleteness(b.Complete, b.Unavailable, b.Unattributed)
+	return ClassifyBlastCompleteness(b.Complete, b.Unavailable, b.Unattributed, len(b.Seeds) > 0)
 }
 
 // ClassifyBlastCompleteness classifies DevMap blast completeness signals using
 // one canonical fail-closed policy shared between prgate and dctestselect:
 //
-//   - change_unattributed presence must agree with len(unattributed) > 0.
+//   - change_unattributed presence must agree with whether any non-benign
+//     unattributed entries exist (per IsBenignUnattributed).
 //   - owners_unavailable -> BlastSignalOwnersUnavailable.
-//   - outside_every_symbol -> BlastSignalOutsideEverySymbol.
+//   - non-benign outside_every_symbol -> BlastSignalOutsideEverySymbol.
 //   - impact_incomplete, affected_tests_incomplete -> BlastSignalCapLimit.
 //   - binary no_post_image_lines -> BlastSignalNoPostImageBinary.
 //   - non-deleted, non-binary no_post_image_lines -> BlastSignalNoPostImageOther.
@@ -101,7 +124,7 @@ func (b *Blast) ClassifyCompleteness() BlastClassification {
 //     no_post_image_lines, basis_mismatch, content_unavailable,
 //     beyond_end_of_file, unexplained !complete, and any unknown unavailable or
 //     unattributed kind -> BlastSignalHardFailure.
-func ClassifyBlastCompleteness(complete bool, unavailable []BlastUnavailable, unattributed []BlastUnattributed) BlastClassification {
+func ClassifyBlastCompleteness(complete bool, unavailable []BlastUnavailable, unattributed []BlastUnattributed, hasSeeds bool) BlastClassification {
 	hasChangeUnattrib := false
 	for _, u := range unavailable {
 		if u.Kind == "change_unattributed" {
@@ -109,7 +132,14 @@ func ClassifyBlastCompleteness(complete bool, unavailable []BlastUnavailable, un
 			break
 		}
 	}
-	if hasChangeUnattrib != (len(unattributed) > 0) {
+	hasSignificantUnattrib := false
+	for _, u := range unattributed {
+		if !IsBenignUnattributed(u, hasSeeds) {
+			hasSignificantUnattrib = true
+			break
+		}
+	}
+	if hasChangeUnattrib != hasSignificantUnattrib {
 		return BlastClassification{UnattributedMismatch: true}
 	}
 
@@ -162,6 +192,9 @@ func ClassifyBlastCompleteness(complete bool, unavailable []BlastUnavailable, un
 	}
 
 	for _, u := range unattributed {
+		if IsBenignUnattributed(u, hasSeeds) {
+			continue
+		}
 		switch u.Reason {
 		case "outside_every_symbol":
 			signals = append(signals, BlastSignal{
@@ -243,7 +276,7 @@ func ClassifyBlastCompleteness(complete bool, unavailable []BlastUnavailable, un
 	}
 
 	// Fail closed if DevMap reported Complete=false without any explained cause.
-	if !complete && len(unavailable) == 0 && len(unattributed) == 0 {
+	if !complete && len(unavailable) == 0 && !hasSignificantUnattrib {
 		signals = append(signals, BlastSignal{
 			Class: BlastSignalHardFailure,
 			Kind:  BlastSignalKindIncompleteUnexplained,
