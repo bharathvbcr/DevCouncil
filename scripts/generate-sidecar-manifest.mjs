@@ -47,7 +47,13 @@ export function parseSigningKey(raw) {
   const trimmed = raw.trim();
   if (!trimmed) throw new Error("WAYLODE_RELEASE_MANIFEST_SIGNING_KEY is empty");
   if (trimmed.includes("BEGIN PRIVATE KEY")) {
-    return crypto.createPrivateKey({ key: trimmed, format: "pem", type: "pkcs8" });
+    const key = crypto.createPrivateKey({ key: trimmed, format: "pem", type: "pkcs8" });
+    if (key.asymmetricKeyType !== "ed25519") {
+      throw new Error(
+        `WAYLODE_RELEASE_MANIFEST_SIGNING_KEY must be an Ed25519 key (got ${key.asymmetricKeyType ?? "unknown"})`,
+      );
+    }
+    return key;
   }
   const seed = /^[0-9a-fA-F]{64}$/.test(trimmed)
     ? Buffer.from(trimmed, "hex")

@@ -64,6 +64,11 @@ required-features = ["parse"]
 
 # Builds its generation from extracted source.
 [[test]]
+name = "a_version_1_csr_sidecar_is_rebuilt"
+required-features = ["parse"]
+
+# Builds its generation from extracted source.
+[[test]]
 name = "full_text_damage_open"
 required-features = ["parse"]
 
@@ -249,3 +254,9 @@ required-features = ["parse"]
 [[test]]
 name = "v43_scoped_attribution_buckets"
 required-features = ["parse"]
+
+# Not `[lints] workspace = true`: its SQLite generation handling and the CSR graph use unsafe blocks, and the workspace's
+# `unsafe_code = "forbid"` would refuse that. Clippy is held at the workspace's
+# level.
+[lints.clippy]
+all = "warn"
