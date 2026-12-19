@@ -25,7 +25,7 @@ fn run(root: &Path, args: &[&str]) -> Output {
     // `cli_lazy_freshness_walk` covers the default 30ms budget and overrun.
     Command::new(devmap())
         .args(args)
-        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "2000")
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "120000")
         .current_dir(root)
         .output()
         .unwrap_or_else(|error| panic!("devmap {args:?}: {error}"))

@@ -930,10 +930,7 @@ fn killing_the_migration_at_any_moment_leaves_the_store_whole() {
     let exe = std::env::current_exe().unwrap();
     let mut finished_29 = 0;
     let mut killed_28 = 0;
-    for (round, delay_ms) in [2u64, 8, 15, 25, 40, 60, 90, 130, 200, 300, 450, 700]
-        .iter()
-        .enumerate()
-    {
+    let kill_round = |round: usize, delay_ms: u64| -> bool {
         let trial = dir.join(format!("trial-{round}.sqlite"));
         // Copy the checkpointed v28 file.
         fs::copy(&db, &trial).unwrap();
@@ -949,7 +946,7 @@ fn killing_the_migration_at_any_moment_leaves_the_store_whole() {
             .stderr(std::process::Stdio::null())
             .spawn()
             .unwrap();
-        std::thread::sleep(std::time::Duration::from_millis(*delay_ms));
+        std::thread::sleep(std::time::Duration::from_millis(delay_ms));
         let _ = child.kill();
         let _ = child.wait();
         let conn = Connection::open(&trial).unwrap();
@@ -978,10 +975,10 @@ fn killing_the_migration_at_any_moment_leaves_the_store_whole() {
             "delay {delay_ms:4} ms: user_version={version} text={text} blob={blob} has_col={has_col} integrity={integrity}"
         );
         assert_eq!(integrity, "ok");
-        match version {
+        let committed = match version {
             28 => {
                 assert_eq!((blob, has_col), (0, 0), "stamped 28 but partly converted");
-                killed_28 += 1;
+                false
             }
             v if v == i64::from(devmap_store::CURRENT_SCHEMA_VERSION) => {
                 assert_eq!(text, 0, "STAMPED {v} WITH TEXT PAYLOADS");
@@ -993,10 +990,10 @@ fn killing_the_migration_at_any_moment_leaves_the_store_whole() {
                     )
                     .unwrap();
                 assert_eq!(null_wiring, 0);
-                finished_29 += 1;
+                true
             }
             other => panic!("stamped {other}"),
-        }
+        };
         drop(conn);
         // Whatever happened, the next writer open completes it.
         drop(Store::open(&trial).expect("the survivor opens"));
@@ -1011,6 +1008,39 @@ fn killing_the_migration_at_any_moment_leaves_the_store_whole() {
             ),
             0
         );
+        committed
+    };
+    let schedule = [2u64, 8, 15, 25, 40, 60, 90, 130, 200, 300, 450, 700];
+    for (round, delay_ms) in schedule.iter().enumerate() {
+        if kill_round(round, *delay_ms) {
+            finished_29 += 1;
+        } else {
+            killed_28 += 1;
+        }
+    }
+    // The fixed delays assume the migration commits inside 700 ms. On a loaded
+    // host it did not, every kill landed before the commit (28: 12, 29: 0) and
+    // the run proved nothing about a kill after it. Keep killing at doubling
+    // delays until one lands after the commit, bounded so a migration that
+    // never commits still fails below; and kill at once after spawn if no
+    // kill landed before it.
+    let mut round = schedule.len();
+    let mut delay_ms = 700u64;
+    while finished_29 == 0 && delay_ms < 120_000 {
+        delay_ms *= 2;
+        if kill_round(round, delay_ms) {
+            finished_29 += 1;
+        } else {
+            killed_28 += 1;
+        }
+        round += 1;
+    }
+    if killed_28 == 0 {
+        if kill_round(round, 0) {
+            finished_29 += 1;
+        } else {
+            killed_28 += 1;
+        }
     }
     println!("killed-before-commit(28)={killed_28} committed(29)={finished_29}");
     assert!(

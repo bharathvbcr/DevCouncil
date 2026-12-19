@@ -98,7 +98,14 @@ fn verbose_artifact_output_releases_the_writer_before_stdout_backpressure() {
         .stderr(std::process::Stdio::null())
         .spawn()
         .unwrap();
-    let deadline = Instant::now() + Duration::from_secs(3);
+    // Polls for the condition, not for a time: the build has to write its
+    // artifacts and then block on the full pipe, which took longer than the
+    // old 3 s window on a loaded host (the artifact existed, the lock had not
+    // been seen free yet). If the writer were held behind stdout it would
+    // never be released, so the ceiling only bounds that failure. The child
+    // must still be alive (blocked on stdout) when the lock is seen free, or
+    // the release proves nothing.
+    let deadline = Instant::now() + Duration::from_secs(120);
     let mut released = false;
     while Instant::now() < deadline {
         if root.join("graph.json").exists() {
@@ -110,6 +117,7 @@ fn verbose_artifact_output_releases_the_writer_before_stdout_backpressure() {
         }
         std::thread::sleep(Duration::from_millis(10));
     }
+    let exited_early = child.try_wait().unwrap();
     child.kill().unwrap();
     child.wait().unwrap();
     assert!(
@@ -120,6 +128,10 @@ fn verbose_artifact_output_releases_the_writer_before_stdout_backpressure() {
     assert!(
         released,
         "verbose artifact output held the writer behind stdout"
+    );
+    assert_eq!(
+        exited_early, None,
+        "the build exited instead of blocking on stdout, so the release proves nothing"
     );
 }
 
