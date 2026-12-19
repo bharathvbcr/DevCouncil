@@ -36,7 +36,9 @@ func advGateFixture(t *testing.T, posture string) (*Gate, *dc.Task) {
 		}
 	}
 	task := testTask()
-	task.PlannedFiles = append(task.PlannedFiles, dc.PlannedFile{Path: "**", AllowedChange: dc.ChangeModify},
+	task.PlannedFiles = append(task.PlannedFiles,
+		dc.PlannedFile{Path: "stage", AllowedChange: dc.ChangeDelete},
+		dc.PlannedFile{Path: "**", AllowedChange: dc.ChangeModify},
 		dc.PlannedFile{Path: "**", AllowedChange: dc.ChangeDelete})
 	// A task that allows the writers under test, so the verdict is the write
 	// rungs' and not command.not_allowed's. The strict-without-allowlist case is
