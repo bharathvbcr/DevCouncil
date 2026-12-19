@@ -383,6 +383,13 @@ impl Resolver {
                     }
                 }
             } else {
+                if family == LangFamily::JsTs && !shadowed {
+                    if let Some(hit) = self
+                        .ts_export_graph_resolve_receiver_member(file, scope, receiver, function)
+                    {
+                        return Some(hit);
+                    }
+                }
                 let base_type = self.receiver_type_for(file, scope, receiver, None)?;
                 let key = (family, base_type, function.to_string());
                 self.type_methods.get(&key)?.first().cloned()

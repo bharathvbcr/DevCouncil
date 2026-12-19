@@ -601,3 +601,146 @@ fn circular_namespace_reexports_terminate_safely_without_binding() {
     ]);
     assert!(targets(&result, "use.ts::run").is_empty());
 }
+
+#[test]
+fn export_graph_resolves_zod_subpaths_and_nested_namespace_barrels() {
+    let zod_pkg = devmap_extract::workspaces::parse_package_json(
+        r#"{
+            "name": "zod",
+            "exports": {
+                "./v4": {
+                    "types": "./v4/index.d.cts",
+                    "import": "./v4/index.js"
+                },
+                "./v4/core": {
+                    "types": "./v4/core/index.d.cts",
+                    "import": "./v4/core/index.js"
+                }
+            }
+        }"#,
+    )
+    .unwrap();
+    let root_pkg =
+        devmap_extract::workspaces::parse_package_json(r#"{"workspaces": ["packages/*"]}"#)
+            .unwrap();
+    let linked = devmap_extract::workspaces::link_workspaces(&[
+        ("package.json".into(), root_pkg),
+        ("packages/zod/package.json".into(), zod_pkg),
+    ]);
+    let manifests = ProjectManifests {
+        ts_workspaces: linked.packages,
+        ..ProjectManifests::default()
+    };
+
+    let result = resolve_with(
+        &[
+            (
+                "packages/zod/src/v4/core/errors.ts",
+                "export function flattenError(err: unknown) { return err; }\n",
+            ),
+            (
+                "packages/zod/src/v4/core/index.ts",
+                "export * from './errors.js';\n",
+            ),
+            (
+                "packages/zod/src/v4/classic/external.ts",
+                "export * as core from '../core/index.js';\n",
+            ),
+            (
+                "packages/zod/src/v4/classic/index.ts",
+                "export * from './external.js';\n",
+            ),
+            (
+                "packages/zod/src/v4/index.ts",
+                "export * as z from './classic/index.js';\nexport * from './classic/index.js';\n",
+            ),
+            (
+                "packages/zod/src/v4/classic/tests/error-utils.test.ts",
+                "import { z } from 'zod/v4';\n\
+                 import * as zStar from 'zod/v4';\n\
+                 import { flattenError as directFlatten } from 'zod/v4/core';\n\
+                 import * as coreNs from 'zod/v4/core';\n\
+                 export function check(e: unknown) {\n\
+                   z.core.flattenError(e);\n\
+                   zStar.z.core.flattenError(e);\n\
+                   directFlatten(e);\n\
+                   coreNs.flattenError(e);\n\
+                 }\n",
+            ),
+        ],
+        Some(manifests),
+    );
+
+    let found = calls(
+        &result,
+        "packages/zod/src/v4/classic/tests/error-utils.test.ts::check",
+    );
+    assert_eq!(
+        found
+            .iter()
+            .filter(|(t, k)| {
+                t == "packages/zod/src/v4/core/errors.ts::flattenError" && k == "ImportScoped"
+            })
+            .count(),
+        4,
+        "expected all 4 subpath and nested namespace barrel calls to resolve as ImportScoped: {found:?}\nunresolved: {:?}",
+        result.unresolved
+    );
+    assert!(
+        result
+            .unresolved
+            .iter()
+            .filter(|row| row.kind == devmap_resolve::UnresolvedKind::Call)
+            .count()
+            == 0,
+        "expected zero unresolved calls: {:?}",
+        result.unresolved
+    );
+}
+
+#[test]
+fn export_graph_refuses_cyclic_ambiguous_and_shadowed_namespace_paths() {
+    let result = resolve(&[
+        ("cyc_a.ts", "export * as next from './cyc_b.js';\n"),
+        ("cyc_b.ts", "export * as next from './cyc_a.js';\n"),
+        (
+            "left.ts",
+            "export function flattenError(e: unknown) { return e; }\n",
+        ),
+        (
+            "right.ts",
+            "export function flattenError(e: unknown) { return e; }\n",
+        ),
+        (
+            "ambig.ts",
+            "export * from './left.js';\nexport * from './right.js';\n",
+        ),
+        (
+            "barrel.ts",
+            "export * as ambig from './ambig.js';\nexport * as ok from './left.js';\n",
+        ),
+        (
+            "use.ts",
+            "import * as cyc from './cyc_a.js';\n\
+             import * as b from './barrel.js';\n\
+             export function run(e: unknown) {\n\
+               cyc.next.next.next.flattenError(e);\n\
+               b.ambig.flattenError(e);\n\
+             }\n\
+             export function shadowed(e: unknown) {\n\
+               const b = { ok: { flattenError: (_: unknown) => 0 } };\n\
+               b.ok.flattenError(e);\n\
+             }\n",
+        ),
+    ]);
+    assert!(
+        targets(&result, "use.ts::run").is_empty(),
+        "cyclic and ambiguous namespace walks must abstain: {:?}",
+        calls(&result, "use.ts::run")
+    );
+    assert!(
+        !targets(&result, "use.ts::shadowed").contains(&"left.ts::flattenError".to_string()),
+        "shadowed local binding must not walk imported namespace: {:?}",
+        calls(&result, "use.ts::shadowed")
+    );
+}

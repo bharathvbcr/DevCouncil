@@ -1664,10 +1664,31 @@ impl Resolver {
                             && ext.local_binding_at(call.span.start_byte, &recv).is_none()
                             && !self.rust_import_rung_declines(family, &ext.file_path, &recv, Site::of(call.span.start_byte)) {
                             {
+                                let recv_scope = read_scope(call.caller_symbol.as_deref(), &call.span);
+                                if family == LangFamily::JsTs && recv.contains('.') {
+                                    let root = Self::path_root(&recv);
+                                    if ext.local_binding_at(call.span.start_byte, root).is_none() {
+                                        if let Some((resolved_file, resolved_sym)) =
+                                            self.ts_export_graph_resolve_receiver_member(
+                                                &ext.file_path,
+                                                recv_scope.as_deref(),
+                                                &recv,
+                                                &method,
+                                            )
+                                        {
+                                            resolution = Some(Arc::new(Resolution::ImportScoped {
+                                                target_symbol: resolved_sym,
+                                                target_file: resolved_file,
+                                                imported_from: recv.clone(),
+                                            }));
+                                        }
+                                    }
+                                }
+                                if resolution.is_none() {
                                 if let Some((target_f, imported)) = self.import_binding_for_site(
                                     family,
                                     &ext.file_path,
-                                    read_scope(call.caller_symbol.as_deref(), &call.span).as_deref(),
+                                    recv_scope.as_deref(),
                                     &recv,
                                     Site::of(call.span.start_byte),
                                 ) {
@@ -1770,6 +1791,7 @@ impl Resolver {
                                             reason: "the receiver is an imported value whose type is not known".to_string(),
                                         }));
                                     }
+                                }
                                 }
                             }
                         }

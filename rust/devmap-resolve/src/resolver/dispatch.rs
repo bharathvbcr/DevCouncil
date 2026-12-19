@@ -219,6 +219,11 @@ impl Resolver {
         }
         self.lookup_in_package(module_file, name)
             .or_else(|| {
+                if family == super::LangFamily::JsTs {
+                    if let Some(hit) = self.ts_export_graph_resolve_member(module_file, name) {
+                        return Some(hit);
+                    }
+                }
                 let terminal = self
                     .reexport_chains
                     .get(&format!("{module_file}::{name}"))?;
@@ -238,12 +243,15 @@ impl Resolver {
     pub(super) fn lookup_in_package(&self, file: &str, name: &str) -> Option<(String, String)> {
         let hits = self.symbol_index.get(name)?;
         let eligible = |path: &str, identity: &str| self.declared_at_file_level(path, identity);
-        let local: Vec<_> = hits
+        let mut local: Vec<String> = hits
             .iter()
             .filter(|(path, _, _, identity)| path == file && eligible(path, identity))
+            .map(|(_, _, _, identity)| identity.to_string())
             .collect();
+        local.sort();
+        local.dedup();
         if local.len() == 1 {
-            return Some((file.to_string(), local[0].3.to_string()));
+            return Some((file.to_string(), local.pop().unwrap()));
         }
         if !local.is_empty() || !file.ends_with(".go") {
             return None;
