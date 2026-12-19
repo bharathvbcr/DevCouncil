@@ -25,7 +25,8 @@ impl std::error::Error for MergeQueuePlanExit {}
 #[derive(clap::Args)]
 #[group(id = "MergeQueuePlan")]
 pub(crate) struct Args {
-    /// Git branch/revision names or worktree directory paths to plan (1 to 32).
+    /// Git branch/revision names or worktree directory paths to plan
+    /// (up to 256 accepted; truncated to --max-targets, capped at 32).
     #[arg(required = true)]
     pub(crate) targets: Vec<String>,
     /// Optional base commit or ref to compute merge-bases against (defaults to

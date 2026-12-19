@@ -1693,6 +1693,13 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             if targets.is_empty() || targets.iter().any(|t| t.trim().is_empty()) {
                 return Err("merge-queue-plan requires non-empty targets".to_string());
             }
+            if targets.len() > devmap_query::MAX_MERGE_QUEUE_REQUEST_TARGETS {
+                return Err(format!(
+                    "merge-queue-plan accepts at most {} targets, got {}",
+                    devmap_query::MAX_MERGE_QUEUE_REQUEST_TARGETS,
+                    targets.len()
+                ));
+            }
             if *limit == 0 || *limit > devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT {
                 return Err(format!(
                     "--limit must be between 1 and {}, got {limit}",

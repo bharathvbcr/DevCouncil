@@ -10,7 +10,7 @@ import (
 )
 
 func TestAdvancedQueryPreservesProducerEnvelopeAndIndexContract(t *testing.T) {
-	status := `{"host_contract_version":3,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":7,"node_count":10,"edge_count":20,"is_fresh":true,"capabilities":{"explore":true}}`
+	status := `{"host_contract_version":4,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":7,"node_count":10,"edge_count":20,"is_fresh":true,"capabilities":{"explore":true}}`
 	c := fake(t, map[string]string{
 		"explore": `{"definitions":{"items":[{"symbol_name":"Router"}],"resolution":"Available","shown":1,"total":9,"hidden":8,"truncated":true,"tokens_used":12},"blast_radius":{"layers":{"items":[],"resolution":"Available","shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":0}},"budget":{},"query":"Router","limit":20}`,
 		"status":  status,
@@ -54,9 +54,9 @@ func TestAdvancedQueryRefusesUnboundedOrMalformedArguments(t *testing.T) {
 
 func TestAdvancedQueryRefusesUnadvertisedOrIncompatibleProducer(t *testing.T) {
 	cases := map[string]string{
-		"future contract":    `{"host_contract_version":4,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"generation_id":7,"capabilities":{"impact":true}}`,
-		"schema mismatch":    `{"host_contract_version":3,"schema_version":18,"expected_schema_version":19,"schema_relation":"upgradeable","reader_ready":false,"query_ready":false,"generation_id":7,"capabilities":{"impact":true}}`,
-		"missing capability": `{"host_contract_version":3,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"generation_id":7,"capabilities":{"impact":false}}`,
+		"future contract":    `{"host_contract_version":5,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"generation_id":7,"capabilities":{"impact":true}}`,
+		"schema mismatch":    `{"host_contract_version":4,"schema_version":18,"expected_schema_version":19,"schema_relation":"upgradeable","reader_ready":false,"query_ready":false,"generation_id":7,"capabilities":{"impact":true}}`,
+		"missing capability": `{"host_contract_version":4,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"generation_id":7,"capabilities":{"impact":false}}`,
 	}
 	for name, status := range cases {
 		t.Run(name, func(t *testing.T) {
@@ -76,7 +76,7 @@ case "$*" in
   *status*)
     n=1
     if [ -f "` + count + `" ]; then n=2; fi
-    echo '{"host_contract_version":3,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":'"$n"',"capabilities":{"impact":true}}'
+    echo '{"host_contract_version":4,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":'"$n"',"capabilities":{"impact":true}}'
     ;;
   *impact*) touch "` + count + `"; echo '{"items":[],"resolution":"Available","shown":0,"total":0,"hidden":0,"truncated":false,"tokens_used":0}' ;;
 esac
@@ -91,7 +91,7 @@ esac
 }
 
 func TestAdvancedQueryRefusesANonObjectEnvelope(t *testing.T) {
-	status := `{"host_contract_version":3,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":7,"capabilities":{"impact":true}}`
+	status := `{"host_contract_version":4,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":7,"capabilities":{"impact":true}}`
 	for _, payload := range []string{"null", `[]`, `"ok"`, `123`} {
 		t.Run(payload, func(t *testing.T) {
 			c := fake(t, map[string]string{"status": status, "impact": payload})
@@ -104,7 +104,7 @@ func TestAdvancedQueryRefusesANonObjectEnvelope(t *testing.T) {
 }
 
 func TestAdvancedQueryRefusesObjectWithoutKindEnvelope(t *testing.T) {
-	status := `{"host_contract_version":3,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":7,"capabilities":{"impact":true}}`
+	status := `{"host_contract_version":4,"schema_version":19,"expected_schema_version":19,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":7,"capabilities":{"impact":true}}`
 	c := fake(t, map[string]string{"status": status, "impact": `{}`})
 	_, err := c.Advanced(context.Background(), AdvancedQuery{Kind: QueryImpact, Query: "Router", Depth: 1, Budget: 1})
 	if err == nil || !strings.Contains(err.Error(), "completeness") {
@@ -217,7 +217,7 @@ func TestAdvancedResultRefusesNullResolution(t *testing.T) {
 }
 
 func TestAdvancedExtendedKindsValidateAndExecuteOverCLI(t *testing.T) {
-	status := `{"host_contract_version":3,"schema_version":29,"expected_schema_version":29,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":7,"node_count":10,"edge_count":20,"is_fresh":true,"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`
+	status := `{"host_contract_version":4,"schema_version":29,"expected_schema_version":29,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":7,"node_count":10,"edge_count":20,"is_fresh":true,"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`
 	c := fake(t, map[string]string{
 		"status":     status,
 		"blast":      `{"complete":true,"symbols":[]}`,
@@ -278,7 +278,7 @@ func TestAdvancedExtendedKindsValidateAndExecuteOverCLI(t *testing.T) {
 	}
 
 	// Explicitly disabled extended capability is still refused.
-	disabledStatus := `{"host_contract_version":3,"schema_version":29,"expected_schema_version":29,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":7,"capabilities":{"blast":false}}`
+	disabledStatus := `{"host_contract_version":4,"schema_version":29,"expected_schema_version":29,"schema_relation":"current","reader_ready":true,"query_ready":true,"db_path":"db","generation_id":7,"capabilities":{"blast":false}}`
 	disabledClient := fake(t, map[string]string{"status": disabledStatus, "blast": `{}`})
 	if _, err := disabledClient.Advanced(context.Background(), AdvancedQuery{Kind: QueryBlast, Since: "HEAD~1"}); err == nil {
 		t.Fatalf("expected explicit blast=false capability to be refused")

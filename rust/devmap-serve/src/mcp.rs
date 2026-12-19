@@ -3141,16 +3141,16 @@ as a change that affects nothing.",
             }),
         ),
         "merge_queue_plan" => (
-            "Plan an N-by-N merge queue across up to 32 git branches/revisions or worktree directory paths against the shared base CSR graph. Computes each target's dirty node bitmap once per call, evaluates layered blast radius, classifies every conflicting pair by direct symbol overlap, path add/add collision, and 1-hop caller/callee adjacency, scores per-target merge risk, sorts lowest-risk-first with topological tie-breaking, and partitions targets into zero-conflict compatible landing batches. Returns `status` (`clean`, `conflicts`, or `degraded`), `verified`, and `has_conflicts` (`null` when degraded so callers fall back safely to `git merge-tree` and FIFO ordering).",
+            "Plan an N-by-N merge queue across git branches/revisions or worktree directory paths against the shared base CSR graph (accepts up to 256 targets and gracefully truncates to `max_targets`, capped at 32, with `truncated: true`). Computes each target's dirty node bitmap once per call, evaluates layered blast radius, classifies every conflicting pair by direct symbol overlap, path add/add collision, and 1-hop caller/callee adjacency, scores per-target merge risk, sorts lowest-risk-first with topological tie-breaking, and partitions targets into zero-conflict compatible landing batches. Returns `status` (`clean`, `conflicts`, or `degraded`), `verified`, and `has_conflicts` (`null` when degraded so callers fall back safely to `git merge-tree` and FIFO ordering).",
             json!({
                 "type": "object",
                 "properties": {
                     "targets": {
                         "type": "array",
                         "minItems": 1,
-                        "maxItems": devmap_query::MAX_MERGE_QUEUE_TARGETS,
+                        "maxItems": devmap_query::MAX_MERGE_QUEUE_REQUEST_TARGETS,
                         "items": {"type": "string", "minLength": 1, "maxLength": 4096},
-                        "description": "List of 1 to 32 git branch/revision names or worktree directory paths to plan."
+                        "description": "List of 1 to 256 git branch/revision names or worktree directory paths to plan (truncated to `max_targets`, capped at 32, with `truncated: true`)."
                     },
                     "base_ref": {"type": "string", "maxLength": 4096,
                         "description": "Optional base commit or ref to diff against (defaults to the indexed generation's HEAD SHA)."},
@@ -10044,6 +10044,166 @@ pub fn entry() -> i32 {
             wt_sc["caller_callee_linked_nodes"].as_u64().unwrap_or(0) >= 1,
             "expected caller/callee conflict for worktree pair: {wt_sc}"
         );
+    }
+
+    #[tokio::test]
+    async fn mcp_merge_queue_truncates_over_32_and_validates_limit_bounds() {
+        let scratch_dir = scratch("mcp-mq-truncation-parity");
+        let root = scratch_dir.0.canonicalize().unwrap();
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+
+        let src = "pub fn alpha() -> i32 { 1 }\n";
+        std::fs::write(repo.join("src/lib.rs"), src).unwrap();
+
+        let run_git = |dir: &std::path::Path, args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(dir)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+
+        run_git(&repo, &["init", "-b", "main"]);
+        run_git(&repo, &["add", "."]);
+        run_git(&repo, &["commit", "-m", "init"]);
+        let head = run_git(&repo, &["rev-parse", "HEAD"]);
+
+        let targets_33: Vec<String> = (0..33).map(|i| format!("pr-{i:03}")).collect();
+        for branch in &targets_33 {
+            run_git(&repo, &["branch", branch]);
+        }
+
+        let db_path = repo.join(".devcouncil/devmap/index.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        {
+            let store = Store::open(&db_path).unwrap();
+            store.bind_repo_root(&repo).unwrap();
+            let exts = vec![devmap_extract::extract_file("src/lib.rs", src)];
+            let mut resolver = devmap_resolve::Resolver::new();
+            resolver.index_extractions(&exts);
+            let res = resolver.resolve_all(&exts).unwrap();
+            let analysis = devmap_analyze::analyze(&exts, &res);
+            store
+                .save_generation_with_metadata(
+                    &exts,
+                    &res,
+                    &analysis,
+                    devmap_store::GenerationWriteOpts::default(),
+                    &head,
+                )
+                .unwrap();
+            let _ = store.write_latest_csr_sidecar().unwrap();
+        }
+
+        let slot = Arc::new(StoreSlot::new(&db_path));
+
+        // 1. 33 targets succeeds with graceful truncation to 32.
+        let frame_33 = json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_merge_queue_plan",
+                "arguments": {
+                    "targets": targets_33,
+                    "base_ref": "main"
+                }
+            }
+        })
+        .to_string();
+        let reply_33 = handle_line(&slot, &frame_33)
+            .await
+            .expect("33-target reply");
+        assert_eq!(
+            reply_33["result"]["isError"],
+            json!(false),
+            "33-target MCP call must succeed: {reply_33}"
+        );
+        let sc = &reply_33["result"]["structuredContent"];
+        assert_eq!(sc["truncated"], json!(true), "{sc}");
+        assert_eq!(sc["targets_requested"], json!(33), "{sc}");
+        assert_eq!(sc["targets_analyzed"], json!(32), "{sc}");
+
+        // 2. > 256 targets is rejected by MCP schema validation.
+        let targets_257: Vec<String> = (0..=devmap_query::MAX_MERGE_QUEUE_REQUEST_TARGETS)
+            .map(|i| format!("pr-{i:03}"))
+            .collect();
+        let frame_257 = json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "devmap_merge_queue_plan",
+                "arguments": {
+                    "targets": targets_257
+                }
+            }
+        })
+        .to_string();
+        let reply_257 = handle_line(&slot, &frame_257)
+            .await
+            .expect("257-target reply");
+        assert_eq!(
+            reply_257["result"]["isError"],
+            json!(true),
+            "257-target MCP call must be rejected: {reply_257}"
+        );
+
+        // 3. limit outside 1..=128 is rejected on both tools.
+        for bad_limit in [0, devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT + 1] {
+            let mq_bad = json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": {
+                    "name": "devmap_merge_queue_plan",
+                    "arguments": {
+                        "targets": ["pr-000"],
+                        "limit": bad_limit
+                    }
+                }
+            })
+            .to_string();
+            let mq_reply = handle_line(&slot, &mq_bad).await.expect("mq bad limit");
+            assert_eq!(
+                mq_reply["result"]["isError"],
+                json!(true),
+                "MCP merge_queue_plan must reject limit={bad_limit}: {mq_reply}"
+            );
+
+            let sc_bad = json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": {
+                    "name": "devmap_semantic_conflicts",
+                    "arguments": {
+                        "target_a": "pr-000",
+                        "target_b": "pr-001",
+                        "limit": bad_limit
+                    }
+                }
+            })
+            .to_string();
+            let sc_reply = handle_line(&slot, &sc_bad).await.expect("sc bad limit");
+            assert_eq!(
+                sc_reply["result"]["isError"],
+                json!(true),
+                "MCP semantic_conflicts must reject limit={bad_limit}: {sc_reply}"
+            );
+        }
     }
 
     #[test]

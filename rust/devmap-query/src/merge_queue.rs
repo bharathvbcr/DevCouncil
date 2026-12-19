@@ -33,6 +33,10 @@ use std::time::{Duration, Instant};
 pub const DEFAULT_MERGE_QUEUE_MAX_TARGETS: usize = 32;
 /// Hard ceiling on targets analyzed in a single merge-queue plan.
 pub const MAX_MERGE_QUEUE_TARGETS: usize = 32;
+/// Hard ceiling on targets accepted at transport ingress (CLI, IPC, MCP) before
+/// deterministic truncation to `max_targets` (`1..=MAX_MERGE_QUEUE_TARGETS`) with
+/// `truncated: true`.
+pub const MAX_MERGE_QUEUE_REQUEST_TARGETS: usize = 256;
 /// Default wall-clock budget in milliseconds for a single merge-queue plan.
 pub const DEFAULT_MERGE_QUEUE_BUDGET_MS: u64 = 15_000;
 /// Default diagnostic entries cap per conflict edge category.

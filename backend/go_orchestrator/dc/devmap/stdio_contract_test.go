@@ -14,9 +14,9 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
-// contractPath is protocols/devmap/stdio.v3.json, the document that says what
+// contractPath is protocols/devmap/stdio.v4.json, the document that says what
 // devmap's stdout promises this package.
-var contractPath = filepath.Join("..", "..", "..", "..", "protocols", "devmap", "stdio.v3.json")
+var contractPath = filepath.Join("..", "..", "..", "..", "protocols", "devmap", "stdio.v4.json")
 
 // typeSpec represents either a single JSON type name (e.g. "string") or a
 // union array of JSON type names (e.g. ["string", "null"]).
@@ -75,7 +75,7 @@ func loadContract(t *testing.T) (int, map[string]contractDoc) {
 		t.Fatal(err)
 	}
 	if len(contract.Documents) == 0 {
-		t.Fatal("protocols/devmap/stdio.v3.json names no documents")
+		t.Fatal("protocols/devmap/stdio.v4.json names no documents")
 	}
 	return contract.HostContractVersion, contract.Documents
 }
@@ -427,7 +427,7 @@ func TestStdioContractConformsDetectsDrift(t *testing.T) {
 	}
 }
 
-// TestTheLiveStdioContractReplay replays protocols/devmap/stdio.v3.json against
+// TestTheLiveStdioContractReplay replays protocols/devmap/stdio.v4.json against
 // the real binary: every document the contract names is produced by a real
 // command and checked against it, and the error envelope is shown to be
 // distinguishable from a report.
@@ -435,7 +435,7 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 	bin := devmapBinary(t)
 	wantHostContractVersion, contract := loadContract(t)
 	if wantHostContractVersion != HostContractVersion {
-		t.Fatalf("protocols/devmap/stdio.v3.json declares host_contract_version=%d, want HostContractVersion=%d",
+		t.Fatalf("protocols/devmap/stdio.v4.json declares host_contract_version=%d, want HostContractVersion=%d",
 			wantHostContractVersion, HostContractVersion)
 	}
 	home := t.TempDir()
@@ -450,11 +450,11 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 		t.Helper()
 		want, ok := contract[name]
 		if !ok {
-			t.Fatalf("protocols/devmap/stdio.v3.json has no %q document", name)
+			t.Fatalf("protocols/devmap/stdio.v4.json has no %q document", name)
 		}
 		replayed[name] = true
 		if problems := conforms(doc, want); len(problems) > 0 {
-			t.Errorf("%s departs from protocols/devmap/stdio.v3.json: %v\n%v", name, problems, doc)
+			t.Errorf("%s departs from protocols/devmap/stdio.v4.json: %v\n%v", name, problems, doc)
 		}
 	}
 
@@ -550,6 +550,31 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 	check("access_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "access", "--depth", "2", "--budget", "2000", "--limit", "50", "Alpha"))
 	check("writers_result", devmapStdout(t, bin, home, nil, "--root", root, "--json", "writers", "--depth", "2", "--budget", "2000", "--limit", "50", "Alpha"))
 
+	// 28-29. Merge-queue planner and semantic conflicts (strict v4 envelope decoding parity).
+	mqDoc := devmapStdout(t, bin, home, nil, "--root", root, "--json", "merge-queue-plan", "--allow-degraded", "HEAD", "contract-wt")
+	check("merge_queue_plan_result", mqDoc)
+	mqRaw, err := json.Marshal(mqDoc)
+	if err != nil {
+		t.Fatalf("marshal merge_queue_plan_result: %v", err)
+	}
+	if rep, err := DecodeMergeQueuePlan(mqRaw); err != nil {
+		t.Errorf("DecodeMergeQueuePlan rejected live CLI output: %v", err)
+	} else if rep.IndexState == "" || rep.SourceFreshness == nil || rep.Repository == nil {
+		t.Errorf("DecodeMergeQueuePlan dropped envelope fields: %+v", rep)
+	}
+
+	scDoc := devmapStdout(t, bin, home, nil, "--root", root, "--json", "semantic-conflicts", "--allow-degraded", "HEAD", "contract-wt")
+	check("semantic_conflicts_result", scDoc)
+	scRaw, err := json.Marshal(scDoc)
+	if err != nil {
+		t.Fatalf("marshal semantic_conflicts_result: %v", err)
+	}
+	if rep, err := DecodeSemanticConflicts(scRaw); err != nil {
+		t.Errorf("DecodeSemanticConflicts rejected live CLI output: %v", err)
+	} else if rep.IndexState == "" || rep.SourceFreshness == nil || rep.Repository == nil {
+		t.Errorf("DecodeSemanticConflicts dropped envelope fields: %+v", rep)
+	}
+
 	// Error envelope: a refusal writes the envelope, and the envelope is not a report.
 	jsonc := filepath.Join(home, ".cursor", "mcp.json")
 	if err := os.MkdirAll(filepath.Dir(jsonc), 0o755); err != nil {
@@ -564,7 +589,7 @@ func TestTheLiveStdioContractReplay(t *testing.T) {
 	// Guard against unexercised contract documents.
 	for name := range contract {
 		if !replayed[name] {
-			t.Errorf("protocols/devmap/stdio.v3.json defines %q, but TestTheLiveStdioContractReplay did not replay it", name)
+			t.Errorf("protocols/devmap/stdio.v4.json defines %q, but TestTheLiveStdioContractReplay did not replay it", name)
 		}
 	}
 }

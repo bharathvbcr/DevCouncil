@@ -69,8 +69,34 @@ type CompatibleBatch struct {
 	TotalRiskScore uint64   `json:"total_risk_score"`
 }
 
+// SourceFreshness reports whole-tree source freshness for the answered generation.
+// Fresh == nil with Reason != nil means freshness was not verified.
+type SourceFreshness struct {
+	Fresh         *bool   `json:"fresh"`
+	GenerationID  *uint32 `json:"generation_id,omitempty"`
+	Reason        *string `json:"reason,omitempty"`
+	VerifiedAgeMs *uint64 `json:"verified_age_ms,omitempty"`
+}
+
+// RecoveryAction provides a structured command and summary when IndexState is not "ready".
+type RecoveryAction struct {
+	Command string `json:"command"`
+	Summary string `json:"summary"`
+}
+
+// RepositoryAttribution identifies the repository and store that produced a report.
+type RepositoryAttribution struct {
+	Root         string  `json:"root"`
+	Store        *string `json:"store"`
+	ResolvedFrom string  `json:"resolved_from,omitempty"`
+}
+
 // MergeQueuePlanReport is the decoded JSON output of `devmap merge-queue-plan --json`.
 type MergeQueuePlanReport struct {
+	IndexState        string                   `json:"index_state"`
+	RecoveryAction    *RecoveryAction          `json:"recovery_action,omitempty"`
+	SourceFreshness   *SourceFreshness         `json:"source_freshness"`
+	Repository        *RepositoryAttribution   `json:"repository"`
 	Status            string                   `json:"status"`
 	Verified          bool                     `json:"verified"`
 	CSRGraphAvailable bool                     `json:"csr_graph_available"`
@@ -86,6 +112,55 @@ type MergeQueuePlanReport struct {
 	RecommendedOrder  []string                 `json:"recommended_order,omitempty"`
 	ConflictMatrix    []MergeQueueConflictEdge `json:"conflict_matrix,omitempty"`
 	CompatibleBatches []CompatibleBatch        `json:"compatible_batches,omitempty"`
+}
+
+func validateStrictReportEnvelope(
+	trimmed []byte,
+	command string,
+	indexState string,
+	freshness *SourceFreshness,
+	repo *RepositoryAttribution,
+) error {
+	var rawFields map[string]json.RawMessage
+	if err := json.Unmarshal(trimmed, &rawFields); err != nil {
+		return fmt.Errorf("decode devmap %s envelope: %w", command, err)
+	}
+	if _, ok := rawFields["index_state"]; !ok {
+		return fmt.Errorf("devmap %s missing required field index_state", command)
+	}
+	switch indexState {
+	case "ready", "missing_store", "unbuilt", "stale", "schema_mismatch", "degraded":
+	default:
+		return fmt.Errorf("devmap %s invalid index_state %q", command, indexState)
+	}
+
+	rawFreshness, ok := rawFields["source_freshness"]
+	if !ok || freshness == nil {
+		return fmt.Errorf("devmap %s missing required field source_freshness", command)
+	}
+	var freshnessObj map[string]json.RawMessage
+	if err := json.Unmarshal(rawFreshness, &freshnessObj); err != nil || freshnessObj == nil {
+		return fmt.Errorf("devmap %s source_freshness must be a JSON object", command)
+	}
+	if _, hasFresh := freshnessObj["fresh"]; !hasFresh {
+		return fmt.Errorf("devmap %s source_freshness missing required field fresh", command)
+	}
+
+	rawRepo, ok := rawFields["repository"]
+	if !ok || repo == nil {
+		return fmt.Errorf("devmap %s missing required field repository", command)
+	}
+	var repoObj map[string]json.RawMessage
+	if err := json.Unmarshal(rawRepo, &repoObj); err != nil || repoObj == nil {
+		return fmt.Errorf("devmap %s repository must be a JSON object", command)
+	}
+	if strings.TrimSpace(repo.Root) == "" {
+		return fmt.Errorf("devmap %s repository missing required field root", command)
+	}
+	if _, hasStore := repoObj["store"]; !hasStore {
+		return fmt.Errorf("devmap %s repository missing required field store", command)
+	}
+	return nil
 }
 
 // DecodeMergeQueuePlan validates and decodes a `devmap merge-queue-plan --json` payload.
@@ -105,6 +180,9 @@ func DecodeMergeQueuePlan(raw []byte) (*MergeQueuePlanReport, error) {
 	case "clean", "conflicts", "degraded":
 	default:
 		return nil, fmt.Errorf("unknown merge-queue-plan status %q", rep.Status)
+	}
+	if err := validateStrictReportEnvelope(trimmed, "merge-queue-plan", rep.IndexState, rep.SourceFreshness, rep.Repository); err != nil {
+		return nil, err
 	}
 	return &rep, nil
 }

@@ -2425,8 +2425,11 @@ trace or pass a symbol name, file path, or `file::symbol`"
             if *limit == 0 {
                 return Err("semantic_conflicts limit must be at least 1".to_string());
             }
-            if *limit > 1024 {
-                return Err("semantic_conflicts limit exceeds 1024".to_string());
+            if *limit > devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT {
+                return Err(format!(
+                    "semantic_conflicts limit exceeds {}",
+                    devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT
+                ));
             }
             ("", default_budget(), 1, None)
         }
@@ -2439,10 +2442,10 @@ trace or pass a symbol name, file path, or `file::symbol`"
             if targets.is_empty() {
                 return Err("merge_queue_plan requires at least one target".to_string());
             }
-            if targets.len() > devmap_query::MAX_MERGE_QUEUE_TARGETS {
+            if targets.len() > devmap_query::MAX_MERGE_QUEUE_REQUEST_TARGETS {
                 return Err(format!(
                     "merge_queue_plan accepts at most {} targets",
-                    devmap_query::MAX_MERGE_QUEUE_TARGETS
+                    devmap_query::MAX_MERGE_QUEUE_REQUEST_TARGETS
                 ));
             }
             for target in targets {
@@ -8648,6 +8651,171 @@ mod workspace_socket_tests {
         );
 
         drop(stacked);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn ipc_merge_queue_truncates_over_32_and_validates_limit_bounds() {
+        let targets_33: Vec<String> = (0..33).map(|i| format!("pr-{i:03}")).collect();
+        let targets_256: Vec<String> = (0..devmap_query::MAX_MERGE_QUEUE_REQUEST_TARGETS)
+            .map(|i| format!("pr-{i:03}"))
+            .collect();
+        let targets_257: Vec<String> = (0..=devmap_query::MAX_MERGE_QUEUE_REQUEST_TARGETS)
+            .map(|i| format!("pr-{i:03}"))
+            .collect();
+
+        // Validation: 33 and 256 targets are accepted; 257 is rejected.
+        for targets in [&targets_33, &targets_256] {
+            let req = IpcRequest {
+                version: PROTOCOL_VERSION,
+                command: IpcCommand::MergeQueuePlan {
+                    targets: targets.clone(),
+                    base_ref: None,
+                    limit: devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT,
+                    max_targets: devmap_query::MAX_MERGE_QUEUE_TARGETS,
+                },
+            };
+            assert!(
+                validate_request(&req).is_ok(),
+                "IPC must accept {} targets",
+                targets.len()
+            );
+        }
+        let req_over = IpcRequest {
+            version: PROTOCOL_VERSION,
+            command: IpcCommand::MergeQueuePlan {
+                targets: targets_257,
+                base_ref: None,
+                limit: 16,
+                max_targets: 32,
+            },
+        };
+        assert!(
+            validate_request(&req_over).is_err(),
+            "IPC must reject > 256 targets"
+        );
+
+        // Validation: limit outside 1..=128 is rejected on both commands.
+        for bad_limit in [0, devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT + 1] {
+            let sc_bad = IpcRequest {
+                version: PROTOCOL_VERSION,
+                command: IpcCommand::SemanticConflicts {
+                    target_a: "a".to_string(),
+                    target_b: "b".to_string(),
+                    base_ref: None,
+                    limit: bad_limit,
+                },
+            };
+            assert!(
+                validate_request(&sc_bad).is_err(),
+                "IPC semantic_conflicts must reject limit={bad_limit}"
+            );
+            let mq_bad = IpcRequest {
+                version: PROTOCOL_VERSION,
+                command: IpcCommand::MergeQueuePlan {
+                    targets: vec!["a".to_string()],
+                    base_ref: None,
+                    limit: bad_limit,
+                    max_targets: 32,
+                },
+            };
+            assert!(
+                validate_request(&mq_bad).is_err(),
+                "IPC merge_queue_plan must reject limit={bad_limit}"
+            );
+        }
+        let sc_ok = IpcRequest {
+            version: PROTOCOL_VERSION,
+            command: IpcCommand::SemanticConflicts {
+                target_a: "a".to_string(),
+                target_b: "b".to_string(),
+                base_ref: None,
+                limit: devmap_query::MAX_SEMANTIC_CONFLICTS_LIMIT,
+            },
+        };
+        assert!(validate_request(&sc_ok).is_ok());
+
+        // Execution: 33 real branches truncate gracefully to 32 with truncated: true.
+        let root = std::env::temp_dir().join(format!(
+            "devmap-ipc-mq-trunc-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let src = "pub fn alpha() -> i32 { 1 }\n";
+        std::fs::write(root.join("src/lib.rs"), src).unwrap();
+
+        let run_git = |args: &[&str]| {
+            let out = std::process::Command::new("git")
+                .current_dir(&root)
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        run_git(&["init", "-b", "main"]);
+        run_git(&["add", "."]);
+        run_git(&["commit", "-m", "init"]);
+        let head = run_git(&["rev-parse", "HEAD"]);
+        for t in &targets_33 {
+            run_git(&["branch", t]);
+        }
+
+        let db_path = root.join(".devcouncil/devmap/index.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let store = Store::open(&db_path).unwrap();
+        store.bind_repo_root(&root).unwrap();
+        let exts = vec![devmap_extract::extract_file("src/lib.rs", src)];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).unwrap();
+        let analysis = devmap_analyze::analyze(&exts, &res);
+        store
+            .save_generation_with_metadata(
+                &exts,
+                &res,
+                &analysis,
+                devmap_store::GenerationWriteOpts::default(),
+                &head,
+            )
+            .unwrap();
+        let _ = store.write_latest_csr_sidecar().unwrap();
+
+        let answer = dispatch_with_stacked(
+            &store,
+            None,
+            IpcRequest {
+                version: PROTOCOL_VERSION,
+                command: IpcCommand::MergeQueuePlan {
+                    targets: targets_33,
+                    base_ref: Some("main".to_string()),
+                    limit: 16,
+                    max_targets: 32,
+                },
+            },
+            &devmap_query::Cancel::new(),
+            &UnappliedEdits::default(),
+        )
+        .expect("IPC merge_queue_plan with 33 targets");
+
+        assert_eq!(answer["truncated"], json!(true), "{answer}");
+        assert_eq!(answer["targets_requested"], json!(33), "{answer}");
+        assert_eq!(answer["targets_analyzed"], json!(32), "{answer}");
+
+        drop(store);
         let _ = std::fs::remove_dir_all(&root);
     }
 }

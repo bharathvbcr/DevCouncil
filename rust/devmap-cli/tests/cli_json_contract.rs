@@ -1068,19 +1068,19 @@ fn stdio_contract_problems(
     problems
 }
 
-/// Pin `devmap --json` stdout against `protocols/devmap/stdio.v3.json`, the
+/// Pin `devmap --json` stdout against `protocols/devmap/stdio.v4.json`, the
 /// shared wire contract consumed by `backend/go_orchestrator/dc/devmap`.
 #[test]
-fn devmap_json_satisfies_stdio_v3_contract() {
+fn devmap_json_satisfies_stdio_v4_contract() {
     let contract_path = concat!(
         env!("CARGO_MANIFEST_DIR"),
-        "/../../protocols/devmap/stdio.v3.json"
+        "/../../protocols/devmap/stdio.v4.json"
     );
     let raw = std::fs::read_to_string(contract_path)
         .unwrap_or_else(|e| panic!("read {contract_path}: {e}"));
     let contract: serde_json::Value =
         serde_json::from_str(&raw).unwrap_or_else(|e| panic!("parse {contract_path}: {e}"));
-    assert_eq!(contract["contract"], "devmap-stdio/v3");
+    assert_eq!(contract["contract"], "devmap-stdio/v4");
     assert_eq!(
         contract["host_contract_version"],
         devmap_query::contract::HOST_CONTRACT_VERSION
@@ -1090,21 +1090,41 @@ fn devmap_json_satisfies_stdio_v3_contract() {
         let spec = &contract["documents"][name];
         assert!(
             spec.is_object(),
-            "stdio.v3.json missing document spec `{name}`"
+            "stdio.v4.json missing document spec `{name}`"
         );
         let problems = stdio_contract_problems(doc, spec, name);
         assert!(
             problems.is_empty(),
-            "{name} departs from stdio.v3.json: {problems:?}\ndoc: {doc}"
+            "{name} departs from stdio.v4.json: {problems:?}\ndoc: {doc}"
         );
     };
 
-    let root = fixture("stdio-contract-v3");
+    let root = fixture("stdio-contract-v4");
     std::fs::write(
         root.join("app.py"),
         "COUNTER = 0\n\ndef run():\n    global COUNTER\n    COUNTER += 1\n    return COUNTER\n",
     )
     .unwrap();
+
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("git {args:?}: {e}"));
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "test@devcouncil.dev"]);
+    git(&["config", "user.name", "DevCouncil Test"]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "initial"]);
+    git(&["branch", "feat-a"]);
+    git(&["branch", "feat-b"]);
 
     let build_out = run(&root, &["--json", "build", "."]);
     assert!(
@@ -1157,6 +1177,58 @@ fn devmap_json_satisfies_stdio_v3_contract() {
     let writers_doc = one_json_line(&writers_out, "stdio contract writers_result");
     assert_conforms("writers_result", &writers_doc);
 
+    let mq_out = run(
+        &root,
+        &[
+            "--json",
+            "merge-queue-plan",
+            "--allow-degraded",
+            "feat-a",
+            "feat-b",
+        ],
+    );
+    assert!(
+        mq_out.status.success(),
+        "merge-queue-plan failed: {}",
+        String::from_utf8_lossy(&mq_out.stderr)
+    );
+    let mq_doc = one_json_line(&mq_out, "stdio contract merge_queue_plan_result");
+    assert_conforms("merge_queue_plan_result", &mq_doc);
+
+    let sc_out = run(
+        &root,
+        &[
+            "--json",
+            "semantic-conflicts",
+            "--allow-degraded",
+            "feat-a",
+            "feat-b",
+        ],
+    );
+    assert!(
+        sc_out.status.success(),
+        "semantic-conflicts failed: {}",
+        String::from_utf8_lossy(&sc_out.stderr)
+    );
+    let sc_doc = one_json_line(&sc_out, "stdio contract semantic_conflicts_result");
+    assert_conforms("semantic_conflicts_result", &sc_doc);
+
+    // Verify required envelope fields are strictly enforced for v4 reports.
+    for (name, sample) in [
+        ("merge_queue_plan_result", &mq_doc),
+        ("semantic_conflicts_result", &sc_doc),
+    ] {
+        let spec = &contract["documents"][name];
+        for required_key in ["index_state", "source_freshness", "repository"] {
+            let mut without = sample.clone();
+            without.as_object_mut().unwrap().remove(required_key);
+            assert!(
+                !stdio_contract_problems(&without, spec, name).is_empty(),
+                "{name} validator must reject missing {required_key}"
+            );
+        }
+    }
+
     // Verify union-type validation catches boolean or missing `walk_incomplete`.
     for (name, sample) in [
         ("access_result", &access_doc),
@@ -1190,4 +1262,107 @@ fn devmap_json_satisfies_stdio_v3_contract() {
     assert!(!err_out.status.success(), "missing root must fail");
     let err_doc = one_json_line(&err_out, "stdio contract error_envelope");
     assert_conforms("error_envelope", &err_doc);
+}
+
+#[test]
+fn cli_merge_queue_truncates_over_32_and_validates_bounds() {
+    let root = fixture("cli-mq-truncation-parity");
+    std::fs::write(root.join("app.py"), "def alpha():\n    return 1\n").unwrap();
+
+    let git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .current_dir(&root)
+            .args(args)
+            .output()
+            .unwrap_or_else(|e| panic!("git {args:?}: {e}"));
+        assert!(
+            out.status.success(),
+            "git {args:?} failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    };
+    git(&["init", "-b", "main"]);
+    git(&["config", "user.email", "test@devcouncil.dev"]);
+    git(&["config", "user.name", "DevCouncil Test"]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "initial"]);
+
+    let mut targets = Vec::new();
+    for i in 0..33 {
+        let branch = format!("pr-{i:03}");
+        git(&["branch", &branch]);
+        targets.push(branch);
+    }
+
+    let build_out = run(&root, &["--json", "build", "."]);
+    assert!(
+        build_out.status.success(),
+        "build failed: {}",
+        String::from_utf8_lossy(&build_out.stderr)
+    );
+
+    // 33 targets (between 33 and 256) gracefully truncates to 32 with truncated: true.
+    let mut args: Vec<&str> = vec!["--json", "merge-queue-plan", "--allow-degraded"];
+    args.extend(targets.iter().map(String::as_str));
+    let mq_out = run(&root, &args);
+    assert!(
+        mq_out.status.success(),
+        "merge-queue-plan with 33 targets failed: {}",
+        String::from_utf8_lossy(&mq_out.stderr)
+    );
+    let mq_doc = one_json_line(&mq_out, "merge-queue-plan 33 targets");
+    assert_eq!(mq_doc["truncated"], serde_json::json!(true), "{mq_doc}");
+    assert_eq!(
+        mq_doc["targets_requested"],
+        serde_json::json!(33),
+        "{mq_doc}"
+    );
+    assert!(
+        mq_doc["targets_analyzed"].as_u64().unwrap_or(99) <= 32,
+        "targets_analyzed must be <= 32: {mq_doc}"
+    );
+    assert_eq!(
+        mq_doc["targets_analyzed"],
+        serde_json::json!(32),
+        "{mq_doc}"
+    );
+
+    // > 256 targets is rejected at CLI ingress.
+    let too_many: Vec<String> = (0..=devmap_query::MAX_MERGE_QUEUE_REQUEST_TARGETS)
+        .map(|i| format!("pr-{i:03}"))
+        .collect();
+    let mut over_cap_args: Vec<&str> = vec!["--json", "merge-queue-plan"];
+    over_cap_args.extend(too_many.iter().map(String::as_str));
+    let over_cap_out = run(&root, &over_cap_args);
+    assert!(
+        !over_cap_out.status.success(),
+        "merge-queue-plan with 257 targets must be rejected"
+    );
+
+    // limit outside 1..=128 is rejected on both commands.
+    for bad_limit in ["0", "129"] {
+        let mq_bad = run(
+            &root,
+            &["--json", "merge-queue-plan", "--limit", bad_limit, "pr-000"],
+        );
+        assert!(
+            !mq_bad.status.success(),
+            "merge-queue-plan --limit {bad_limit} must fail"
+        );
+        let sc_bad = run(
+            &root,
+            &[
+                "--json",
+                "semantic-conflicts",
+                "--limit",
+                bad_limit,
+                "pr-000",
+                "pr-001",
+            ],
+        );
+        assert!(
+            !sc_bad.status.success(),
+            "semantic-conflicts --limit {bad_limit} must fail"
+        );
+    }
 }

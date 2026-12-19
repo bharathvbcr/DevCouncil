@@ -1410,7 +1410,7 @@ func writeFakeStage4DevMap(t *testing.T) string {
 for arg in "$@"; do
   case "$arg" in
     merge-queue-plan)
-      printf '%s' '{"status":"clean","verified":true,"csr_graph_available":true,"has_conflicts":false,"targets_requested":2,"targets_analyzed":2}'
+      printf '%s' '{"index_state":"ready","source_freshness":{"fresh":true,"generation_id":1,"verified_age_ms":0},"repository":{"root":"/tmp/repo","store":"/tmp/repo/.devmap/devmap.sqlite"},"status":"clean","verified":true,"csr_graph_available":true,"has_conflicts":false,"targets_requested":2,"targets_analyzed":2}'
       exit 0 ;;
     build)
       printf '{}'
