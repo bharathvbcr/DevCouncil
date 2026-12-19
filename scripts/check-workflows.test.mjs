@@ -150,6 +150,27 @@ describe("check:workflows", () => {
     );
   });
 
+  it("signs the sidecar manifest before dist host and skips cleanly when the signing secret is unset", () => {
+    const source = readFileSync(
+      fileURLToPath(new URL("../.github/workflows/release.yml", import.meta.url)),
+      "utf8",
+    );
+    const manifestStepIdx = source.indexOf("Generate and sign Waylode sidecar release manifest");
+    const distHostIdx = source.indexOf('dist host --steps=upload --steps=release --tag="$DIST_TAG"');
+    assert.ok(manifestStepIdx !== -1, "release.yml must include the sidecar manifest signing step");
+    assert.ok(distHostIdx !== -1, "release.yml must include the dist host publish step");
+    assert.ok(
+      manifestStepIdx < distHostIdx,
+      "sidecar manifest signing must run before dist host publishes the release",
+    );
+    const manifestBlock = source.slice(manifestStepIdx, distHostIdx);
+    assert.match(
+      manifestBlock,
+      /if \[\[ -z "\$\{WAYLODE_RELEASE_MANIFEST_SIGNING_KEY:-\}" \]\]; then[\s\S]*?exit 0/,
+      "release.yml must skip sidecar manifest generation cleanly when WAYLODE_RELEASE_MANIFEST_SIGNING_KEY is unset",
+    );
+  });
+
   it("passes the structural checks on this repository", () => {
     assert.deepEqual(structuralFailures(fileURLToPath(new URL("..", import.meta.url))), []);
   });

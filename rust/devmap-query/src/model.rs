@@ -1085,6 +1085,9 @@ pub struct UnsampledBlastWalk {
     /// `TRAVERSAL_MAX_NODES`, `starts_dropped`), partial unmatched targets,
     /// coverage gaps, unresolved namesakes, and failed parses.
     pub walk_incomplete: Option<String>,
+    /// Typed honesty caveats for this walk (depth stops, walk caps,
+    /// coverage gaps, failed parses, and unresolved attribution).
+    pub honesty: crate::honesty::HonestySummary,
 }
 
 /// One matched definition, with its source and both call-graph directions.
