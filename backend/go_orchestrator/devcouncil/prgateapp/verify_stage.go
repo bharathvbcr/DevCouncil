@@ -150,10 +150,16 @@ func runManviVerifyStage(ctx context.Context, repoDir, baseSHA, headSHA, dcverif
 // deriveVerifyReportFromPRGate converts a prgate.Report into a VerifyReport
 // when a legacy Runner (without SuiteRunner) is injected.
 func deriveVerifyReportFromPRGate(baseSHA, headSHA string, report prgate.Report) VerifyReport {
+	gatesRun := make([]string, 0, len(report.Checks))
+	for _, c := range report.Checks {
+		if c.Status == prgate.CheckStatusPassed || c.Status == prgate.CheckStatusFailed {
+			gatesRun = append(gatesRun, c.Name)
+		}
+	}
 	out := VerifyReport{
 		BaseSHA:        baseSHA,
 		HeadSHA:        headSHA,
-		GatesRun:       append([]string(nil), report.GatesRun...),
+		GatesRun:       gatesRun,
 		SensitivePaths: append([]string(nil), report.SensitivePaths...),
 	}
 	for _, f := range report.Findings {

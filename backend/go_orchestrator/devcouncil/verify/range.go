@@ -142,6 +142,10 @@ type RangeResult struct {
 	CoverageMeasured      bool
 	CoverageSkippedReason string
 
+	// Checks is the canonical, sorted per-check status list forwarded directly
+	// from dcverify plus range-level checks.
+	Checks []Check
+
 	Degraded        []RangeDegraded
 	DegradedReasons []string
 }
@@ -695,6 +699,7 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 			RigorErrorDetail: err.Error(),
 			Gaps:             []Gap{},
 			RigorApplied:     []string{},
+			Checks:           []Check{},
 			Degraded:         []RangeDegraded{},
 		}
 	}
@@ -714,6 +719,7 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 		Gaps:             []Gap{},
 		StubAllowed:      []Gap{},
 		RigorApplied:     []string{},
+		Checks:           []Check{},
 		Degraded:         []RangeDegraded{},
 	}
 
@@ -739,6 +745,7 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 		res.Gaps = NormalizeGaps([]Gap{g})
 		res.BlockingGapCount = 1
 		res.HardSafetyCount = 1
+		res.Checks = allBuiltInChecks(CheckStatusNotRun, res.RigorErrorCode)
 		return res
 	}
 
@@ -872,6 +879,7 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 			DevMapCone:         devMapCone,
 			VerificationConfig: verifyCfg,
 		}
+		var coneCheck *Check
 		if inner.DevMapCone != nil {
 			cone := VerifyDevMapCone(taskID, *inner.DevMapCone)
 			gaps = append(gaps, cone.Gaps...)
@@ -882,10 +890,31 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 					Detail: reason,
 				})
 			}
+			cc := Check{Name: "devmap_cone", Status: CheckStatusPassed}
+			hasDrift := false
+			for _, g := range cone.Gaps {
+				if g.GapType == "architecture_drift" && g.Blocking {
+					hasDrift = true
+					break
+				}
+			}
+			switch {
+			case hasDrift:
+				cc.Status = CheckStatusFailed
+				cc.ReasonCode = "architecture_drift"
+			case len(cone.DegradedReasons) > 0:
+				cc.Status = CheckStatusNotRun
+				cc.ReasonCode = DegradedDevMapConeIncomplete
+			}
+			coneCheck = &cc
 		}
 		rigor := runDiffRigorGates(ctx, inner, taskID, binaryPlanned)
 		gaps = append(gaps, rigor.gaps...)
 		res.RigorApplied = append([]string(nil), rigor.applied...)
+		res.Checks = append(res.Checks, rigor.checks...)
+		if coneCheck != nil {
+			res.Checks = append(res.Checks, *coneCheck)
+		}
 		res.CoverageMeasured = rigor.coverageMeasured
 		res.CoverageSkippedReason = rigor.coverageSkippedReason
 		meta.RigorApplied = rigor.applied
@@ -945,7 +974,10 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 	} else {
 		// DiffTooLarge with empty budgeted diff: coverage and rigor did not run.
 		res.CoverageSkippedReason = "diff exceeded size limit"
+		res.Checks = append(res.Checks, allBuiltInChecks(CheckStatusNotRun, DegradedDiffTooLarge)...)
 	}
+
+	res.Checks = appendRangeLevelChecks(res.Checks, in.State)
 
 	gaps = NormalizeGaps(gaps)
 	status, passed, verdictDegraded := Verdict(gaps, meta)
@@ -1035,6 +1067,55 @@ func sortDegraded(in []RangeDegraded) []RangeDegraded {
 			return out[i].Path < out[j].Path
 		}
 		return out[i].Detail < out[j].Detail
+	})
+	return out
+}
+
+// appendRangeLevelChecks appends range-level structural checks (diff size cap,
+// gitlink scan, binary diff suppression, sensitive paths) to forwarded dcverify
+// checks and returns a deterministically sorted, deduplicated slice.
+func appendRangeLevelChecks(base []Check, state RangeState) []Check {
+	byName := make(map[string]Check, len(base)+4)
+	for _, c := range base {
+		if c.Name != "" {
+			byName[c.Name] = c
+		}
+	}
+
+	diffSize := Check{Name: "diff_size_cap", Status: CheckStatusPassed}
+	if state.DiffTooLarge {
+		diffSize.Status = CheckStatusNotRun
+		diffSize.ReasonCode = DegradedDiffTooLarge
+	}
+	byName[diffSize.Name] = diffSize
+
+	gitlink := Check{Name: "gitlink_scan", Status: CheckStatusNotApplicable, ReasonCode: "no_moved_gitlinks"}
+	if len(state.MovedGitlinks) > 0 {
+		gitlink.Status = CheckStatusNotRun
+		gitlink.ReasonCode = DegradedGitlinkMoved
+	}
+	byName[gitlink.Name] = gitlink
+
+	binSuppress := Check{Name: "binary_diff_suppression", Status: CheckStatusPassed}
+	if len(state.BinarySuppressed) > 0 {
+		binSuppress.Status = CheckStatusNotRun
+		binSuppress.ReasonCode = DegradedBinaryDiffSuppressed
+	}
+	byName[binSuppress.Name] = binSuppress
+
+	sensitive := Check{Name: "sensitive_paths", Status: CheckStatusPassed}
+	if len(state.SensitiveFiles) > 0 {
+		sensitive.Status = CheckStatusNotRun
+		sensitive.ReasonCode = DegradedSensitivePathChanged
+	}
+	byName[sensitive.Name] = sensitive
+
+	out := make([]Check, 0, len(byName))
+	for _, c := range byName {
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name
 	})
 	return out
 }

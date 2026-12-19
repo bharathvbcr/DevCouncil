@@ -652,3 +652,67 @@ func TestRunRangeDegradesCleanBinaryShAndPthAndPassesCleanPng(t *testing.T) {
 			pngRes.Status, pngRes.Passed, pngRes.Degraded, pngRes.Gaps)
 	}
 }
+
+func TestRunRangeForwardsDCVerifyChecksAndAppendsRangeChecks(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fake requires unix")
+	}
+	base := strings.Repeat("a", 40)
+	head := strings.Repeat("b", 40)
+	diff := "diff --git a/README.md b/README.md\n--- a/README.md\n+++ b/README.md\n@@ -1,0 +1,1 @@\n+hello\n"
+
+	replyWithChecks := `{"ok":true,"schema_version":2,"files":1,"in_scope":[],"orphans":["README.md"],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":["README.md"],"stub_ast_parsed_files":0,"runner_hijack_checked":true,"lean_tcb_checked":false,"stub_ast_degraded":[],"binary_scan_degraded":[],"substance":{"added_lines":1,"substantive_lines":1,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[{"path":"README.md","added_lines":1,"substantive_lines":1}]},"checks":[{"name":"assert_free_test","status":"not_applicable","reason_code":"no_supported_ast_files"},{"name":"binary_scan","status":"not_applicable","reason_code":"no_binary_files"},{"name":"diff_coverage","status":"not_run","reason_code":"coverage_profile_not_supplied"},{"name":"lean_tcb","status":"not_applicable","reason_code":"no_lean_files"},{"name":"runner_hijack","status":"passed","reason_code":""},{"name":"secret_scan","status":"passed","reason_code":""},{"name":"stub_detection","status":"passed","reason_code":""}]}`
+
+	res := RunRange(context.Background(), RangeInput{
+		GateMode: "enforce",
+		BaseSHA:  base,
+		HeadSHA:  head,
+		State: RangeState{
+			Changed:        []string{"README.md", ".github/workflows/ci.yml"},
+			SensitiveFiles: []string{".github/workflows/ci.yml"},
+			Diff:           diff,
+		},
+		Rigor: fakeDCVerify(t, replyWithChecks),
+	})
+
+	byName := make(map[string]Check, len(res.Checks))
+	for i, c := range res.Checks {
+		if i > 0 && res.Checks[i-1].Name >= c.Name {
+			t.Fatalf("RangeResult.Checks not sorted: %+v", res.Checks)
+		}
+		byName[c.Name] = c
+	}
+
+	// Forwarded dcverify checks.
+	if got := byName["assert_free_test"]; got.Status != CheckStatusNotApplicable || got.ReasonCode != "no_supported_ast_files" {
+		t.Errorf("assert_free_test = %+v, want not_applicable/no_supported_ast_files", got)
+	}
+	if got := byName["diff_coverage"]; got.Status != CheckStatusNotRun || got.ReasonCode != "coverage_profile_not_supplied" {
+		t.Errorf("diff_coverage = %+v, want not_run/coverage_profile_not_supplied", got)
+	}
+	if got := byName["secret_scan"]; got.Status != CheckStatusPassed {
+		t.Errorf("secret_scan = %+v, want passed", got)
+	}
+
+	// Appended range-level checks.
+	if got := byName["sensitive_paths"]; got.Status != CheckStatusNotRun || got.ReasonCode != DegradedSensitivePathChanged {
+		t.Errorf("sensitive_paths = %+v, want not_run/%s", got, DegradedSensitivePathChanged)
+	}
+	if got := byName["diff_size_cap"]; got.Status != CheckStatusPassed {
+		t.Errorf("diff_size_cap = %+v, want passed", got)
+	}
+	if got := byName["gitlink_scan"]; got.Status != CheckStatusNotApplicable {
+		t.Errorf("gitlink_scan = %+v, want not_applicable", got)
+	}
+	if got := byName["binary_diff_suppression"]; got.Status != CheckStatusPassed {
+		t.Errorf("binary_diff_suppression = %+v, want passed", got)
+	}
+
+	// Verify ToMCP and ToCLITask forward Checks.
+	meta := runMeta{GateMode: "enforce", Checks: res.Checks}
+	mcp := ToMCP("T-1", nil, meta)
+	cli := ToCLITask("T-1", nil, meta)
+	if len(mcp.Checks) != len(res.Checks) || len(cli.Checks) != len(res.Checks) {
+		t.Fatalf("MCP/CLI Checks length mismatch: mcp=%d cli=%d want=%d", len(mcp.Checks), len(cli.Checks), len(res.Checks))
+	}
+}

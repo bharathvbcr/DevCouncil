@@ -59,6 +59,15 @@ test("v2 schema validates canonical health, check, evidence-check, and error env
       },
       stub_ast_degraded: [],
       binary_scan_degraded: [{ path: "blob.bin", reason: "refusing to follow a symlink" }],
+      checks: [
+        { name: "assert_free_test", status: "passed", reason_code: "" },
+        { name: "binary_scan", status: "not_run", reason_code: "binary_scan_degraded" },
+        { name: "diff_coverage", status: "not_run", reason_code: "coverage_profile_not_supplied" },
+        { name: "lean_tcb", status: "not_applicable", reason_code: "no_lean_files" },
+        { name: "runner_hijack", status: "passed", reason_code: "" },
+        { name: "secret_scan", status: "passed", reason_code: "" },
+        { name: "stub_detection", status: "passed", reason_code: "" },
+      ],
     }),
     []
   );
@@ -126,6 +135,7 @@ test("v2 schema rejects unknown fields and wrong schema_version", () => {
     },
     stub_ast_degraded: [],
     binary_scan_degraded: [],
+    checks: [],
   });
   assert.ok(wrongVersionErrs.some((e) => e.includes("expected const 2")));
 });

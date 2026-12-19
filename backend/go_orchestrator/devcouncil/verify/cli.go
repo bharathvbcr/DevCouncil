@@ -90,6 +90,7 @@ func RunCLI(ctx context.Context, root string, client *store.Client, taskID strin
 			// the pair exists to make impossible, reintroduced one surface
 			// down from where it was fixed.
 			RigorSkippedReason: mcp.RigorSkippedReason,
+			Checks:             mcp.Checks,
 			Structural:         mcp.Structural,
 		}
 		entry := ToCLITask(id, gaps, meta)

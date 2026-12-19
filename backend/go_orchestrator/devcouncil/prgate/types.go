@@ -21,7 +21,12 @@ import (
 
 const (
 	// SchemaVersion is the JSON schema identifier for `devcouncil pr-gate`.
-	SchemaVersion = "devcouncil.pr_gate/v1"
+	SchemaVersion = "devcouncil.pr_gate/v2"
+
+	CheckStatusPassed        = verify.CheckStatusPassed
+	CheckStatusFailed        = verify.CheckStatusFailed
+	CheckStatusNotRun        = verify.CheckStatusNotRun
+	CheckStatusNotApplicable = verify.CheckStatusNotApplicable
 
 	// StatusContext is the dedicated GitHub commit status context for PR Gate.
 	// Distinct from GitPulse's `devcouncil/verify` so they never overwrite each other.
@@ -149,7 +154,7 @@ type SubsystemBlast struct {
 }
 
 // StructuralSummary is the privacy-safe JSON sidecar summary block for DevMap
-// structural diagnostics in `devcouncil.pr_gate/v1`.
+// structural diagnostics in `devcouncil.pr_gate/v2`.
 type StructuralSummary struct {
 	Available        bool     `json:"available"`
 	Degraded         bool     `json:"degraded"`
@@ -219,10 +224,12 @@ type NoticeItem struct {
 	Message string `json:"message"`
 }
 
-// CoverageSummary summarizes diff coverage status (never measured as pass when absent).
-type CoverageSummary struct {
-	Measured bool   `json:"measured"`
-	Status   string `json:"status"`
+// CheckItem is one canonical, privacy-safe per-check execution status in
+// `devcouncil.pr_gate/v2`. All fields use fixed-vocabulary words only.
+type CheckItem struct {
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	ReasonCode string `json:"reason_code,omitempty"`
 }
 
 // SummaryCounts holds aggregate counts rendered in JSON, Markdown, and status descriptions.
@@ -246,7 +253,7 @@ type SummaryCounts struct {
 	UnrecordedSites         int `json:"unrecorded_sites,omitempty"`
 }
 
-// Report is the canonical `devcouncil.pr_gate/v1` deterministic JSON payload.
+// Report is the canonical `devcouncil.pr_gate/v2` deterministic JSON payload.
 type Report struct {
 	Schema                string                  `json:"schema"`
 	Outcome               string                  `json:"outcome"`
@@ -264,8 +271,7 @@ type Report struct {
 	FullSuiteVerified     bool                    `json:"full_suite_verified,omitempty"`
 	FullSuiteFallback     string                  `json:"full_suite_fallback,omitempty"`
 	Summary               SummaryCounts           `json:"summary"`
-	GatesRun              []string                `json:"gates_run"`
-	Coverage              CoverageSummary         `json:"coverage"`
+	Checks                []CheckItem             `json:"checks"`
 	Blast                 BlastQualification      `json:"blast"`
 	Breaking              *BreakingQualification  `json:"breaking,omitempty"`
 	DiffCheck             *DiffCheckQualification `json:"diff_check,omitempty"`

@@ -201,8 +201,20 @@ func TestEvaluateExitCodesAndFailClosedContract(t *testing.T) {
 	if rep.Outcome != OutcomeSuccess || rep.ExitCode != ExitPass || rep.StatusState != "success" || !rep.ShouldPost {
 		t.Fatalf("pass report = %+v", rep)
 	}
-	if rep.Coverage.Status != "not measured" {
-		t.Fatalf("coverage status = %q, want not measured", rep.Coverage.Status)
+	if rep.Schema != SchemaVersion {
+		t.Fatalf("schema = %q, want %q", rep.Schema, SchemaVersion)
+	}
+	foundCov := false
+	for _, c := range rep.Checks {
+		if c.Name == "diff_coverage" {
+			foundCov = true
+			if c.Status != CheckStatusNotRun {
+				t.Fatalf("diff_coverage check status = %q, want %q", c.Status, CheckStatusNotRun)
+			}
+		}
+	}
+	if !foundCov {
+		t.Fatalf("expected diff_coverage check in rep.Checks, got %+v", rep.Checks)
 	}
 
 	// Blocking finding -> 1, status failure.
@@ -1063,5 +1075,72 @@ func TestEvaluateTieredBlastPolicyAndFallback(t *testing.T) {
 	})
 	if repUnexplained.Outcome != OutcomeError || repUnexplained.ExitCode != ExitError {
 		t.Fatalf("unexplained blast.Complete=false expected OutcomeError/exit 2, got %+v", repUnexplained)
+	}
+}
+
+func TestEvaluateV2CanonicalChecksAndPrivacy(t *testing.T) {
+	rng := cleanRange()
+	rng.StubASTNotApplicable = true
+	rng.Checks = []verify.Check{
+		{Name: "assert_free_test", Status: verify.CheckStatusNotApplicable, ReasonCode: "no_supported_ast_files"},
+		{Name: "diff_coverage", Status: verify.CheckStatusNotRun, ReasonCode: "coverage_profile_not_supplied"},
+		{Name: "secret_scan", Status: verify.CheckStatusPassed},
+		// Inject unsafe raw stderr/path in ReasonCode to verify safeWord sanitization.
+		{Name: "custom_check", Status: verify.CheckStatusNotRun, ReasonCode: "stderr: /etc/passwd SECRET_SYMBOL"},
+	}
+
+	rep := Evaluate(EvalInput{
+		Mode: "enforce", BaseSHA: testBase, HeadSHA: testHead, MergeBaseSHA: testBase,
+		Range: rng, Blast: cleanBlast(),
+	})
+
+	if rep.Schema != "devcouncil.pr_gate/v2" {
+		t.Fatalf("Schema = %q, want devcouncil.pr_gate/v2", rep.Schema)
+	}
+	// Legacy stub_ast_not_applicable notice must not be emitted in v2.
+	for _, n := range rep.Notices {
+		if n.Code == "stub_ast_not_applicable" {
+			t.Fatalf("unexpected legacy stub_ast_not_applicable notice in v2: %+v", rep.Notices)
+		}
+	}
+
+	// Checks must be strictly sorted and cover both range and PR-gate checks.
+	byName := make(map[string]CheckItem, len(rep.Checks))
+	for i, c := range rep.Checks {
+		if i > 0 && rep.Checks[i-1].Name >= c.Name {
+			t.Fatalf("Report.Checks not sorted: %+v", rep.Checks)
+		}
+		byName[c.Name] = c
+	}
+	if got := byName["assert_free_test"]; got.Status != CheckStatusNotApplicable || got.ReasonCode != "no_supported_ast_files" {
+		t.Errorf("assert_free_test = %+v, want not_applicable/no_supported_ast_files", got)
+	}
+	if got := byName["diff_coverage"]; got.Status != CheckStatusNotRun || got.ReasonCode != "coverage_profile_not_supplied" {
+		t.Errorf("diff_coverage = %+v, want not_run/coverage_profile_not_supplied", got)
+	}
+	if got := byName["devmap_blast"]; got.Status != CheckStatusPassed {
+		t.Errorf("devmap_blast = %+v, want passed", got)
+	}
+	if got := byName["custom_check"]; strings.Contains(got.ReasonCode, "passwd") || strings.Contains(got.ReasonCode, "SECRET_SYMBOL") {
+		t.Errorf("unsafe reason_code leaked into Report.Checks: %+v", got)
+	}
+
+	// Serialized JSON must carry "checks" and must NOT carry legacy "gates_run" or "coverage" keys.
+	raw, err := RenderJSON(rep)
+	if err != nil {
+		t.Fatalf("RenderJSON: %v", err)
+	}
+	var doc map[string]any
+	if err := json.Unmarshal(raw, &doc); err != nil {
+		t.Fatalf("unmarshal RenderJSON: %v", err)
+	}
+	if _, ok := doc["checks"]; !ok {
+		t.Fatalf("v2 JSON missing top-level checks key: %s", raw)
+	}
+	if _, ok := doc["gates_run"]; ok {
+		t.Fatalf("v2 JSON still contains legacy gates_run key: %s", raw)
+	}
+	if _, ok := doc["coverage"]; ok {
+		t.Fatalf("v2 JSON still contains legacy coverage key: %s", raw)
 	}
 }

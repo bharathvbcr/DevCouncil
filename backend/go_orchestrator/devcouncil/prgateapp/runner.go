@@ -66,7 +66,7 @@ type SuiteResult struct {
 }
 
 // Runner executes `devcouncil pr-gate` against a pull request and returns the
-// parsed `devcouncil.pr_gate/v1` report.
+// parsed `devcouncil.pr_gate/v2` report.
 type Runner interface {
 	Run(ctx context.Context, req RunRequest) (prgate.Report, error)
 }

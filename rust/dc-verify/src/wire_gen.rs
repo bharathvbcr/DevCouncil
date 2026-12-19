@@ -77,6 +77,14 @@ pub struct BinaryScanDegradedEntry {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct WireCheckEntry {
+    pub name: String,
+    pub status: String,
+    pub reason_code: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CheckResponse {
     pub ok: bool,
     pub schema_version: u32,
@@ -95,6 +103,7 @@ pub struct CheckResponse {
     pub substance: WireSubstance,
     pub stub_ast_degraded: Vec<String>,
     pub binary_scan_degraded: Vec<BinaryScanDegradedEntry>,
+    pub checks: Vec<WireCheckEntry>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

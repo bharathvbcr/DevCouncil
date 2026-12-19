@@ -418,6 +418,7 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	}
 	meta.RigorApplied = rigor.applied
 	meta.RigorSkippedReason = rigor.skippedReason
+	meta.Checks = append([]Check(nil), rigor.checks...)
 	meta.CoverageEnforced = isCoverageEnforced(in.VerificationConfig.DiffCoverage, in.VerificationConfig.Rigor, meta.Difficulty)
 	meta.CoverageMeasured = rigor.coverageMeasured
 	meta.CoverageSkippedReason = rigor.coverageSkippedReason
@@ -464,6 +465,8 @@ type runMeta struct {
 	// was introduced to remove.
 	RigorApplied       []string
 	RigorSkippedReason string
+	// Checks carries canonical per-check statuses forwarded from dcverify.
+	Checks []Check
 	// DegradedReasons are checks that could not run and did not become a
 	// blocking gap. A run with any is "degraded": never passed.
 	DegradedReasons []string
@@ -655,6 +658,7 @@ func ToMCP(taskID string, gaps []Gap, meta runMeta) MCPResult {
 		Sandbox:               meta.Sandbox,
 		RigorApplied:          rigor,
 		RigorSkippedReason:    meta.RigorSkippedReason,
+		Checks:                append([]Check(nil), meta.Checks...),
 		DegradedReasons:       reasons,
 		Structural:            meta.Structural,
 		CompletenessEnvelope:  meta.CompletenessEnvelope,
@@ -699,6 +703,7 @@ func ToCLITask(taskID string, gaps []Gap, meta runMeta) TaskCLIResult {
 		VerificationSkipped:   skipped,
 		RigorApplied:          rigor,
 		RigorSkippedReason:    meta.RigorSkippedReason,
+		Checks:                append([]Check(nil), meta.Checks...),
 		DegradedReasons:       reasons,
 		Structural:            meta.Structural,
 		CompletenessEnvelope:  meta.CompletenessEnvelope,

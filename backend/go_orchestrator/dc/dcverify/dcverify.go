@@ -84,6 +84,20 @@ const (
 	GateStubAllowed = "stub_allowed"
 )
 
+// GateBinaryScan names the binary working-tree scan check emitted in Result.Checks.
+const GateBinaryScan = "binary_scan"
+
+// BuiltInCheckNames is the sorted list of canonical built-in checks emitted by dcverify.
+var BuiltInCheckNames = []string{
+	GateAssertFreeTest,
+	GateBinaryScan,
+	GateDiffCoverage,
+	GateLeanTCB,
+	GateRunnerHijack,
+	GateSecretScan,
+	GateStubDetection,
+}
+
 // GateDiffCoverage names the coverage half of the rigor layer. It is not a
 // findings gate — coverage arrives as its own arrays rather than as findings —
 // so it is spelled here for the caller that reports which gates ran, and never
@@ -364,6 +378,10 @@ type Result struct {
 	// not be read by the secret scanner, each with its structured path and reason.
 	BinaryScanDegraded []BinaryScanDegradedEntry `json:"binary_scan_degraded"`
 
+	// Checks is the canonical, sorted per-check execution status array emitted
+	// by dcverify (or synthesized cleanly from legacy v2 fields during rollout).
+	Checks []CheckEntry `json:"checks"`
+
 	// The coverage arrays as they arrive. Callers read Coverage instead, which
 	// carries the same data with the measured/unmeasured distinction that makes
 	// it safe to act on; these stay unexported-by-intent behind that accessor.
@@ -503,11 +521,17 @@ func (c *Client) Check(ctx context.Context, req Request) (*Result, error) {
 		LeanTCBChecked:        wire.LeanTCBChecked,
 		StubASTDegraded:       wire.StubASTDegraded,
 		BinaryScanDegraded:    wire.BinaryScanDegraded,
+		Checks:                wire.Checks,
 		coverageGaps:          wire.CoverageGaps,
 		coverageUnmeasured:    wire.CoverageUnmeasured,
 		coverageSkippedByType: wire.CoverageSkippedByType,
 		coverageWarnings:      wire.CoverageWarnings,
 		coverageMeasured:      req.CoveragePath != "",
+	}
+	if wire.Checks == nil {
+		// Older v2 binary predating the canonical checks array: synthesize
+		// checks cleanly from the legacy v2 fields during rollout.
+		out.Checks = synthesizeChecks(out)
 	}
 	if wire.Substance == nil {
 		return nil, fmt.Errorf(
@@ -830,7 +854,139 @@ func validate(out *Result) error {
 			return fmt.Errorf("binary_scan_degraded entry for %s has empty reason", entry.Path)
 		}
 	}
+	if err := validateChecks(out.Checks); err != nil {
+		return err
+	}
 	return nil
+}
+
+func validCheckStatus(status string) bool {
+	switch status {
+	case CheckStatusPassed, CheckStatusFailed, CheckStatusNotRun, CheckStatusNotApplicable:
+		return true
+	default:
+		return false
+	}
+}
+
+func validateChecks(checks []CheckEntry) error {
+	if len(checks) == 0 {
+		return errors.New("verifier returned empty checks array")
+	}
+	seen := make(map[string]struct{}, len(checks))
+	for i, c := range checks {
+		if strings.TrimSpace(c.Name) == "" {
+			return fmt.Errorf("checks[%d] has empty name", i)
+		}
+		if !validCheckStatus(c.Status) {
+			return fmt.Errorf("check %q carries unknown status %q", c.Name, c.Status)
+		}
+		if i > 0 && checks[i-1].Name >= c.Name {
+			return fmt.Errorf("checks array is not strictly sorted by name (%q followed by %q)", checks[i-1].Name, c.Name)
+		}
+		seen[c.Name] = struct{}{}
+	}
+	for _, required := range BuiltInCheckNames {
+		if _, ok := seen[required]; !ok {
+			return fmt.Errorf("verifier checks array omitted required built-in check %q", required)
+		}
+	}
+	return nil
+}
+
+// synthesizeChecks derives canonical CheckEntry values from legacy v2 wire
+// fields when communicating with an older dcverify v2 binary that does not yet
+// emit the checks array.
+func synthesizeChecks(out *Result) []CheckEntry {
+	hasFinding := func(gate string) bool {
+		for _, f := range out.Findings {
+			if f.Gate == gate {
+				return true
+			}
+		}
+		return false
+	}
+
+	assertFree := CheckEntry{Name: GateAssertFreeTest, Status: CheckStatusPassed}
+	switch {
+	case hasFinding(GateAssertFreeTest):
+		assertFree.Status = CheckStatusFailed
+		assertFree.ReasonCode = "findings_detected"
+	case out.StubASTParsedFiles == 0 && len(out.StubASTDegraded) > 0:
+		assertFree.Status = CheckStatusNotRun
+		assertFree.ReasonCode = "stub_ast_degraded"
+	case out.StubASTParsedFiles == 0:
+		assertFree.Status = CheckStatusNotApplicable
+		assertFree.ReasonCode = "no_supported_ast_files"
+	}
+
+	binaryScan := CheckEntry{Name: GateBinaryScan, Status: CheckStatusNotApplicable, ReasonCode: "no_binary_files"}
+	if len(out.BinaryScanDegraded) > 0 {
+		binaryScan.Status = CheckStatusNotRun
+		binaryScan.ReasonCode = "binary_scan_degraded"
+	}
+
+	diffCov := CheckEntry{Name: GateDiffCoverage, Status: CheckStatusPassed}
+	switch {
+	case !out.coverageMeasured:
+		diffCov.Status = CheckStatusNotRun
+		diffCov.ReasonCode = "coverage_profile_not_supplied"
+	case len(out.coverageGaps) > 0:
+		diffCov.Status = CheckStatusFailed
+		diffCov.ReasonCode = "coverage_gaps_detected"
+	case len(out.coverageUnmeasured) > 0:
+		diffCov.Status = CheckStatusNotRun
+		diffCov.ReasonCode = "coverage_unmeasured_files"
+	case out.Files == 0 || len(out.coverageSkippedByType) >= out.Files:
+		diffCov.Status = CheckStatusNotApplicable
+		diffCov.ReasonCode = "no_executable_files"
+	}
+
+	leanTCB := CheckEntry{Name: GateLeanTCB, Status: CheckStatusPassed}
+	switch {
+	case hasFinding(GateLeanTCB):
+		leanTCB.Status = CheckStatusFailed
+		leanTCB.ReasonCode = "findings_detected"
+	case !out.LeanTCBChecked:
+		leanTCB.Status = CheckStatusNotApplicable
+		leanTCB.ReasonCode = "no_lean_files"
+	}
+
+	runnerHijack := CheckEntry{Name: GateRunnerHijack, Status: CheckStatusPassed}
+	switch {
+	case hasFinding(GateRunnerHijack):
+		runnerHijack.Status = CheckStatusFailed
+		runnerHijack.ReasonCode = "findings_detected"
+	case !out.RunnerHijackChecked:
+		runnerHijack.Status = CheckStatusNotRun
+		runnerHijack.ReasonCode = "runner_hijack_not_checked"
+	}
+
+	secretScan := CheckEntry{Name: GateSecretScan, Status: CheckStatusPassed}
+	if hasFinding(GateSecretScan) {
+		secretScan.Status = CheckStatusFailed
+		secretScan.ReasonCode = "findings_detected"
+	}
+
+	stubDetect := CheckEntry{Name: GateStubDetection, Status: CheckStatusPassed}
+	switch {
+	case hasFinding(GateStubDetection):
+		stubDetect.Status = CheckStatusFailed
+		stubDetect.ReasonCode = "findings_detected"
+	case len(out.StubASTDegraded) > 0:
+		stubDetect.Status = CheckStatusNotRun
+		stubDetect.ReasonCode = "stub_ast_degraded"
+	}
+
+	return []CheckEntry{
+		assertFree,
+		binaryScan,
+		diffCov,
+		leanTCB,
+		runnerHijack,
+		secretScan,
+		stubDetect,
+	}
 }
 
 // validPath refuses anything that is not a repository-relative file path.

@@ -145,8 +145,7 @@ func Evaluate(in EvalInput) Report {
 			BaseSHA:         in.BaseSHA,
 			HeadSHA:         in.HeadSHA,
 			MergeBaseSHA:    in.MergeBaseSHA,
-			GatesRun:        []string{},
-			Coverage:        CoverageSummary{Measured: false, Status: "not measured"},
+			Checks:          []CheckItem{},
 			Blast:           BlastQualification{AffectedTests: []string{}, Degraded: []DegradedItem{}, Notices: []NoticeItem{}},
 			Findings:        []FindingItem{},
 			StubAllowed:     []StubAllowedItem{},
@@ -557,12 +556,6 @@ func Evaluate(in EvalInput) Report {
 			Message: "Dependency manifest or lockfile changed.",
 		})
 	}
-	if in.Range.StubASTNotApplicable {
-		notices = append(notices, NoticeItem{
-			Code:    "stub_ast_not_applicable",
-			Message: "AST stub/test rigor checks are not applicable to the changed file types.",
-		})
-	}
 	var structuralSummary *StructuralSummary
 	if hasStructuralDiagnostics {
 		var degradedCodes []string
@@ -625,35 +618,11 @@ func Evaluate(in EvalInput) Report {
 	}
 	notices = sortNoticeItems(notices)
 
-	gatesRun := append([]string(nil), in.Range.RigorApplied...)
-	if len(in.Previews) > 0 || in.PreviewSkippedCount > 0 {
-		gatesRun = append(gatesRun, "devmap_preview")
-	}
-	if in.ShapeCheck != nil || in.ShapeCheckErr != nil {
-		gatesRun = append(gatesRun, "devmap_shape_check")
-	}
-	if in.Diagnostics != nil {
-		gatesRun = append(gatesRun, "structural_diagnostics")
-	}
-	if gatesRun == nil {
-		gatesRun = []string{}
-	}
-	if diffCheckQ != nil {
-		gatesRun = append(gatesRun, "devmap_diff_check")
-	}
-	if in.Collisions != nil && in.Collisions.Checked && in.Collisions.NotesRefFound {
-		gatesRun = append(gatesRun, "symbol_collisions")
-	}
-	sort.Strings(gatesRun)
+	checks := buildPRGateChecks(in, blastQ, breakingQ, diffCheckQ, structuralSummary, findings, degraded)
 
 	sensitive := redactPaths(in.Range.SensitiveFiles)
 	deps := redactPaths(in.Range.DependencyFiles)
 	unscanned := redactPaths(in.Range.UnscannedPaths)
-
-	cov := CoverageSummary{Measured: in.Range.CoverageMeasured, Status: "not measured"}
-	if in.Range.CoverageMeasured {
-		cov.Status = "measured"
-	}
 
 	var mutatingSeeds, readOnlySeeds, unrecordedSites int
 	if in.AccessProvenance != nil && in.AccessProvenance.Available {
@@ -673,8 +642,7 @@ func Evaluate(in EvalInput) Report {
 		BlastCompletenessTier: blastQ.CompletenessTier,
 		FullSuiteVerified:     blastQ.FullSuiteVerified,
 		FullSuiteFallback:     blastQ.FullSuiteFallback,
-		GatesRun:              gatesRun,
-		Coverage:              cov,
+		Checks:                checks,
 		Blast:                 blastQ,
 		Breaking:              breakingQ,
 		DiffCheck:             diffCheckQ,
@@ -862,8 +830,7 @@ func errorReport(in EvalInput, code, desc string) Report {
 		HeadSHA:           in.HeadSHA,
 		MergeBaseSHA:      in.MergeBaseSHA,
 		ErrorCode:         code,
-		GatesRun:          []string{},
-		Coverage:          CoverageSummary{Measured: false, Status: "not measured"},
+		Checks:            []CheckItem{},
 		Blast:             BlastQualification{AffectedTests: []string{}, Degraded: []DegradedItem{}, Notices: []NoticeItem{}},
 		Findings:          []FindingItem{},
 		StubAllowed:       []StubAllowedItem{},
@@ -959,6 +926,228 @@ func sortNoticeItems(in []NoticeItem) []NoticeItem {
 			return out[i].Path < out[j].Path
 		}
 		return out[i].Message < out[j].Message
+	})
+	return out
+}
+
+func sanitizeCheckItem(c CheckItem) CheckItem {
+	name := safeWord(c.Name)
+	status := CheckStatusNotRun
+	switch c.Status {
+	case CheckStatusPassed, CheckStatusFailed, CheckStatusNotRun, CheckStatusNotApplicable:
+		status = c.Status
+	}
+	reason := ""
+	if c.ReasonCode != "" {
+		reason = safeWord(c.ReasonCode)
+	}
+	return CheckItem{
+		Name:       name,
+		Status:     status,
+		ReasonCode: reason,
+	}
+}
+
+// buildPRGateChecks assembles the single canonical, privacy-safe, sorted
+// Report.Checks array from verify.RangeResult.Checks plus PR-gate-level checks.
+func buildPRGateChecks(
+	in EvalInput,
+	blastQ BlastQualification,
+	breakingQ *BreakingQualification,
+	diffCheckQ *DiffCheckQualification,
+	structuralSummary *StructuralSummary,
+	findings []FindingItem,
+	degraded []DegradedItem,
+) []CheckItem {
+	byName := make(map[string]CheckItem, len(in.Range.Checks)+8)
+	put := func(c CheckItem) {
+		s := sanitizeCheckItem(c)
+		byName[s.Name] = s
+	}
+
+	if len(in.Range.Checks) > 0 {
+		for _, c := range in.Range.Checks {
+			put(CheckItem{
+				Name:       c.Name,
+				Status:     c.Status,
+				ReasonCode: c.ReasonCode,
+			})
+		}
+	} else {
+		// Synthetic RangeResult without Checks populated: derive range checks
+		// cleanly from RigorApplied, CoverageMeasured, and StubASTNotApplicable.
+		for _, g := range in.Range.RigorApplied {
+			put(CheckItem{Name: g, Status: CheckStatusPassed})
+		}
+		if in.Range.StubASTNotApplicable {
+			put(CheckItem{
+				Name:       "assert_free_test",
+				Status:     CheckStatusNotApplicable,
+				ReasonCode: "no_supported_ast_files",
+			})
+		}
+		if in.Range.CoverageMeasured {
+			covStatus := CheckStatusPassed
+			covReason := ""
+			for _, f := range findings {
+				if f.GapType == "diff_not_exercised" {
+					covStatus = CheckStatusFailed
+					covReason = "coverage_gaps_detected"
+					break
+				}
+			}
+			put(CheckItem{Name: "diff_coverage", Status: covStatus, ReasonCode: covReason})
+		} else {
+			put(CheckItem{
+				Name:       "diff_coverage",
+				Status:     CheckStatusNotRun,
+				ReasonCode: "coverage_profile_not_supplied",
+			})
+		}
+	}
+
+	// PR-gate-level checks:
+	// 1. DevMap blast qualification.
+	blastCheck := CheckItem{Name: "devmap_blast", Status: CheckStatusPassed}
+	switch {
+	case blastQ.Error:
+		blastCheck.Status = CheckStatusNotRun
+		blastCheck.ReasonCode = blastQ.ErrorCode
+		if blastCheck.ReasonCode == "" {
+			blastCheck.ReasonCode = BlastErrUnavailable
+		}
+	case !blastQ.Available:
+		blastCheck.Status = CheckStatusNotRun
+		blastCheck.ReasonCode = BlastErrUnavailable
+	case len(blastQ.Degraded) > 0:
+		blastCheck.Status = CheckStatusNotRun
+		blastCheck.ReasonCode = blastQ.Degraded[0].Code
+	}
+	put(blastCheck)
+
+	// 2. DevMap preview.
+	if len(in.Previews) > 0 || in.PreviewSkippedCount > 0 {
+		previewCheck := CheckItem{Name: "devmap_preview", Status: CheckStatusPassed}
+		for _, d := range degraded {
+			if d.Code == "preview_unavailable" || d.Code == "preview_parse_failed" || d.Code == "preview_skipped_files" {
+				previewCheck.Status = CheckStatusNotRun
+				previewCheck.ReasonCode = d.Code
+				break
+			}
+		}
+		put(previewCheck)
+	}
+
+	// 3. DevMap API shape check.
+	if in.ShapeCheck != nil || in.ShapeCheckErr != nil {
+		shapeCheck := CheckItem{Name: "devmap_shape_check", Status: CheckStatusPassed}
+		for _, f := range findings {
+			if f.GapType == "api_shape_mismatch" {
+				shapeCheck.Status = CheckStatusFailed
+				shapeCheck.ReasonCode = "api_shape_mismatch"
+				break
+			}
+		}
+		if shapeCheck.Status == CheckStatusPassed {
+			for _, d := range degraded {
+				if d.Code == "shape_check_unavailable" || d.Code == "shape_check_incomplete" {
+					shapeCheck.Status = CheckStatusNotRun
+					shapeCheck.ReasonCode = d.Code
+					break
+				}
+			}
+		}
+		put(shapeCheck)
+	}
+
+	// 4. DevMap diff check.
+	if diffCheckQ != nil {
+		dcCheck := CheckItem{Name: "devmap_diff_check", Status: CheckStatusPassed}
+		switch {
+		case diffCheckQ.Error:
+			dcCheck.Status = CheckStatusNotRun
+			dcCheck.ReasonCode = diffCheckQ.ErrorCode
+			if dcCheck.ReasonCode == "" {
+				dcCheck.ReasonCode = "diff_check_error"
+			}
+		case !diffCheckQ.Complete:
+			dcCheck.Status = CheckStatusNotRun
+			dcCheck.ReasonCode = "diff_check_incomplete"
+		case diffCheckQ.FindingsCount > 0:
+			dcCheck.Status = CheckStatusFailed
+			dcCheck.ReasonCode = "findings_detected"
+		}
+		put(dcCheck)
+	}
+
+	// 5. Breaking-change check.
+	if breakingQ != nil {
+		brkCheck := CheckItem{Name: "breaking_check", Status: CheckStatusPassed}
+		switch {
+		case breakingQ.Error || !breakingQ.Available:
+			brkCheck.Status = CheckStatusNotRun
+			brkCheck.ReasonCode = breakingQ.ErrorCode
+			if brkCheck.ReasonCode == "" {
+				brkCheck.ReasonCode = "breaking_check_unavailable"
+			}
+		case breakingQ.BlockingCount > 0:
+			brkCheck.Status = CheckStatusFailed
+			brkCheck.ReasonCode = "breaking_changes_detected"
+		}
+		put(brkCheck)
+	}
+
+	// 6. Structural diagnostics.
+	if in.Diagnostics != nil || in.DiagnosticsErr != nil || in.Structural != nil {
+		structCheck := CheckItem{Name: "structural_diagnostics", Status: CheckStatusPassed}
+		hasStructFinding := false
+		for _, f := range findings {
+			switch f.GapType {
+			case "unwired_file", "dead_symbol", "stranded_code", "duplicate_code", "structural_bloat":
+				hasStructFinding = true
+			}
+		}
+		switch {
+		case hasStructFinding:
+			structCheck.Status = CheckStatusFailed
+			structCheck.ReasonCode = "findings_detected"
+		case structuralSummary != nil && (!structuralSummary.Available || structuralSummary.Degraded):
+			structCheck.Status = CheckStatusNotRun
+			if len(structuralSummary.DegradedCodes) > 0 {
+				structCheck.ReasonCode = structuralSummary.DegradedCodes[0]
+			} else {
+				structCheck.ReasonCode = "structural_diagnostics_degraded"
+			}
+		case in.DiagnosticsErr != nil:
+			structCheck.Status = CheckStatusNotRun
+			structCheck.ReasonCode = verify.DegradedDiagnosticsUnavailable
+		}
+		put(structCheck)
+	}
+
+	// 7. Cross-branch symbol collisions.
+	if in.Collisions != nil {
+		collCheck := CheckItem{Name: "symbol_collisions", Status: CheckStatusPassed}
+		switch {
+		case in.Collisions.Incomplete:
+			collCheck.Status = CheckStatusNotRun
+			collCheck.ReasonCode = DegradedCollisionCheckIncomplete
+		case len(in.Collisions.Collisions) > 0:
+			collCheck.Status = CheckStatusFailed
+			collCheck.ReasonCode = GapTypeSymbolCollision
+		case !in.Collisions.NotesRefFound:
+			collCheck.Status = CheckStatusNotApplicable
+			collCheck.ReasonCode = "no_claims_ref"
+		}
+		put(collCheck)
+	}
+
+	out := make([]CheckItem, 0, len(byName))
+	for _, c := range byName {
+		out = append(out, c)
+	}
+	sort.Slice(out, func(i, j int) bool {
+		return out[i].Name < out[j].Name
 	})
 	return out
 }

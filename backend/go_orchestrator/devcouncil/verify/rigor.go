@@ -107,6 +107,36 @@ type rigorOutcome struct {
 	// were not tool state and not already covered by Input.ChangedFiles.
 	// verify.Run routes them through Go's shared ScopeJudge detectors.
 	orphans []string
+	// checks holds canonical per-check statuses forwarded directly from dcverify
+	// (or synthesized for skipped/error rigor passes).
+	checks []Check
+}
+
+func checksFromDCVerify(entries []dcverify.CheckEntry) []Check {
+	if len(entries) == 0 {
+		return nil
+	}
+	out := make([]Check, len(entries))
+	for i, e := range entries {
+		out[i] = Check{
+			Name:       e.Name,
+			Status:     e.Status,
+			ReasonCode: e.ReasonCode,
+		}
+	}
+	return out
+}
+
+func allBuiltInChecks(status, reasonCode string) []Check {
+	out := make([]Check, len(dcverify.BuiltInCheckNames))
+	for i, name := range dcverify.BuiltInCheckNames {
+		out[i] = Check{
+			Name:       name,
+			Status:     status,
+			ReasonCode: reasonCode,
+		}
+	}
+	return out
 }
 
 // rigorSkipped builds the outcome for a pass that did not happen.
@@ -153,6 +183,7 @@ func runDiffRigorGates(ctx context.Context, in Input, taskID string, planned []s
 				"or point "+dcverify.BinaryEnv+" at a build",
 			coverageReason)
 		out.unavailable = true
+		out.checks = allBuiltInChecks(CheckStatusNotRun, RangeErrDCVerifyMissing)
 		return out
 	}
 	// A name list with an empty body is not "nothing changed". git diff HEAD
@@ -177,11 +208,14 @@ func runDiffRigorGates(ctx context.Context, in Input, taskID string, planned []s
 			skippedReason:         "",
 			coverageMeasured:      false,
 			coverageSkippedReason: coverageReason,
+			checks:                allBuiltInChecks(CheckStatusNotRun, RangeErrEmptyDiffWithPaths),
 		}
 	}
 	if in.DiffEmpty || strings.TrimSpace(in.DiffContent) == "" {
 		// Not a failure. The gates read added lines, and there are none.
-		return rigorSkipped("no diff to check", coverageReason)
+		out := rigorSkipped("no diff to check", coverageReason)
+		out.checks = allBuiltInChecks(CheckStatusNotApplicable, "empty_diff")
+		return out
 	}
 
 	difficulty := in.Difficulty
@@ -245,6 +279,7 @@ func runDiffRigorGates(ctx context.Context, in Input, taskID string, planned []s
 			skippedReason:         "",
 			coverageMeasured:      false,
 			coverageSkippedReason: coverageReason,
+			checks:                allBuiltInChecks(CheckStatusNotRun, RangeErrDCVerifyFailed),
 		}
 	}
 
@@ -254,6 +289,7 @@ func runDiffRigorGates(ctx context.Context, in Input, taskID string, planned []s
 		applied:          result.GatesRun(),
 		coverageMeasured: result.Coverage().Measured,
 		orphans:          unseenOrphanPaths(in.ChangedFiles, result.Orphans),
+		checks:           checksFromDCVerify(result.Checks),
 	}
 	stubDegraded := result.StubASTDegraded
 	if len(stubDegraded) > 0 {

@@ -100,7 +100,7 @@ outputs:
     description: "Gate exit code: 0 (pass/skipped), 1 (failure), 2 (error/degraded), 64 (usage)"
     value: ${{ steps.gate.outputs.exit_code }}
   report-json:
-    description: "Path to devcouncil.pr_gate/v1 JSON report in RUNNER_TEMP"
+    description: "Path to devcouncil.pr_gate/v2 JSON report in RUNNER_TEMP"
     value: ${{ steps.gate.outputs.report_json }}
   report-markdown:
     description: "Path to privacy-safe Markdown summary in RUNNER_TEMP"

@@ -15,7 +15,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 )
 
-// RenderJSON renders the deterministic `devcouncil.pr_gate/v1` JSON report.
+// RenderJSON renders the deterministic `devcouncil.pr_gate/v2` JSON report.
 func RenderJSON(r Report) ([]byte, error) {
 	b, err := json.MarshalIndent(r, "", "  ")
 	if err != nil {
@@ -114,16 +114,16 @@ func RenderMarkdown(r Report) string {
 	if r.ErrorCode != "" {
 		fmt.Fprintf(&b, "- **Error code:** `%s`\n", safeWord(r.ErrorCode))
 	}
-	fmt.Fprintf(&b, "- **Coverage:** %s\n", safeCoverageLabel(r.Coverage))
+	fmt.Fprintf(&b, "- **Coverage:** %s\n", safeCoverageLabel(r.Checks))
 	fmt.Fprintf(&b, "- **Blast complete:** %s\n", safeBlastCompleteLabel(r.Blast))
 	fmt.Fprintf(&b, "- **Blast policy:** `%s`\n", safeBlastTierLabel(r))
 	fmt.Fprintf(&b, "- **Full-suite fallback:** %s\n", safeFullSuiteFallbackLabel(r))
-	if len(r.GatesRun) > 0 {
-		safeGates := make([]string, 0, len(r.GatesRun))
-		for _, g := range r.GatesRun {
-			safeGates = append(safeGates, "`"+safeWord(g)+"`")
+	if len(r.Checks) > 0 {
+		safeChecks := make([]string, 0, len(r.Checks))
+		for _, c := range r.Checks {
+			safeChecks = append(safeChecks, fmt.Sprintf("`%s` (%s)", safeWord(c.Name), safeWord(c.Status)))
 		}
-		fmt.Fprintf(&b, "- **Gates run:** %s\n", strings.Join(safeGates, ", "))
+		fmt.Fprintf(&b, "- **Checks:** %s\n", strings.Join(safeChecks, ", "))
 	}
 
 	b.WriteString("\n| Metric | Count |\n| --- | ---: |\n")
@@ -266,9 +266,19 @@ func outcomeHeadline(outcome string) string {
 	}
 }
 
-func safeCoverageLabel(c CoverageSummary) string {
-	if c.Measured {
-		return "measured"
+func safeCoverageLabel(checks []CheckItem) string {
+	for _, c := range checks {
+		if c.Name != "diff_coverage" {
+			continue
+		}
+		switch c.Status {
+		case CheckStatusPassed, CheckStatusFailed:
+			return "measured"
+		case CheckStatusNotApplicable:
+			return "not applicable"
+		default:
+			return "not measured"
+		}
 	}
 	return "not measured"
 }
@@ -587,7 +597,7 @@ type ScrubbedReport struct {
 // Report returns a read-only copy of the egress-scrubbed Report.
 func (s ScrubbedReport) Report() Report {
 	cp := s.report
-	cp.GatesRun = slices.Clone(s.report.GatesRun)
+	cp.Checks = slices.Clone(s.report.Checks)
 	cp.Blast.AffectedTests = slices.Clone(s.report.Blast.AffectedTests)
 	cp.Blast.AffectedSubsystems = slices.Clone(s.report.Blast.AffectedSubsystems)
 	cp.Blast.AffectedLayers = slices.Clone(s.report.Blast.AffectedLayers)

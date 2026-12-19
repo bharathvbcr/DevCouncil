@@ -45,7 +45,7 @@ fi
 
 mb="$(git -C "$repo" merge-base "$base" "$head")"
 cat > "$json_out" <<EOF
-{"schema":"devcouncil.pr_gate/v1","outcome":"success","exit_code":0,"mode":"enforce","base_sha":"$base","head_sha":"$head","merge_base_sha":"$mb"}
+{"schema":"devcouncil.pr_gate/v2","outcome":"success","exit_code":0,"mode":"enforce","base_sha":"$base","head_sha":"$head","merge_base_sha":"$mb"}
 EOF
 `
 	if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {

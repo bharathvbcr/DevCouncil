@@ -854,8 +854,16 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 	if err := json.Unmarshal(stdoutNoCov.Bytes(), &rep0); err != nil {
 		t.Fatal(err)
 	}
-	if rep0.Coverage.Measured || rep0.Coverage.Status != "not measured" {
-		t.Fatalf("expected unmeasured coverage without --coverage, got %+v", rep0.Coverage)
+	findCheck := func(checks []prgate.CheckItem, name string) (prgate.CheckItem, bool) {
+		for _, c := range checks {
+			if c.Name == name {
+				return c, true
+			}
+		}
+		return prgate.CheckItem{}, false
+	}
+	if covChk, ok := findCheck(rep0.Checks, "diff_coverage"); !ok || covChk.Status != prgate.CheckStatusNotRun {
+		t.Fatalf("expected diff_coverage not_run without --coverage, got checks=%+v", rep0.Checks)
 	}
 
 	// 2. Real Go coverprofile (mode: set) covering all added lines (lines 4-7, count=1).
@@ -890,8 +898,8 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 	if err := json.Unmarshal(stdoutCov.Bytes(), &rep1); err != nil {
 		t.Fatal(err)
 	}
-	if !rep1.Coverage.Measured || rep1.Coverage.Status != "measured" {
-		t.Fatalf("expected measured coverage, got %+v", rep1.Coverage)
+	if covChk, ok := findCheck(rep1.Checks, "diff_coverage"); !ok || covChk.Status != prgate.CheckStatusPassed {
+		t.Fatalf("expected diff_coverage passed on covered diff, got checks=%+v", rep1.Checks)
 	}
 	if rep1.Summary.AdvisoryFindings != 0 || rep1.Summary.BlockingFindings != 0 {
 		t.Fatalf("expected 0 findings on fully covered diff, got findings=%+v", rep1.Findings)
@@ -930,8 +938,8 @@ func TestPRGateE2ECoverageRealGoProfile(t *testing.T) {
 	if err := json.Unmarshal(stdoutUncov.Bytes(), &rep2); err != nil {
 		t.Fatal(err)
 	}
-	if !rep2.Coverage.Measured || rep2.Coverage.Status != "measured" {
-		t.Fatalf("expected measured coverage on uncovered diff, got %+v", rep2.Coverage)
+	if covChk, ok := findCheck(rep2.Checks, "diff_coverage"); !ok || covChk.Status != prgate.CheckStatusFailed {
+		t.Fatalf("expected diff_coverage failed on uncovered diff, got checks=%+v", rep2.Checks)
 	}
 	foundDiffNotExercised := false
 	for _, f := range rep2.Findings {

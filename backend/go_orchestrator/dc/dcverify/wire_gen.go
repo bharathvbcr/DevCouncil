@@ -17,6 +17,14 @@ const (
 	EvidenceVerdictIncomplete = "incomplete"
 )
 
+// Canonical per-check status values derived from protocols/dcverify/v2.schema.json.
+const (
+	CheckStatusPassed        = "passed"
+	CheckStatusFailed        = "failed"
+	CheckStatusNotRun        = "not_run"
+	CheckStatusNotApplicable = "not_applicable"
+)
+
 type ErrorResponse struct {
 	OK    bool   `json:"ok"`
 	Error string `json:"error"`
@@ -72,6 +80,12 @@ type BinaryScanDegradedEntry struct {
 	Reason string `json:"reason"`
 }
 
+type CheckEntry struct {
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	ReasonCode string `json:"reason_code"`
+}
+
 type wireResult struct {
 	OK                    bool                      `json:"ok"`
 	Error                 string                    `json:"error,omitempty"`
@@ -91,6 +105,7 @@ type wireResult struct {
 	Substance             *Substance                `json:"substance"`
 	StubASTDegraded       []string                  `json:"stub_ast_degraded"`
 	BinaryScanDegraded    []BinaryScanDegradedEntry `json:"binary_scan_degraded"`
+	Checks                []CheckEntry              `json:"checks"`
 }
 
 type EvidenceCheckRequest struct {

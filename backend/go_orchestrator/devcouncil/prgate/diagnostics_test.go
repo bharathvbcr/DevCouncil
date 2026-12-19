@@ -77,13 +77,16 @@ func TestPRGateStructuralDiagnosticsPrivacyAndFailClosed(t *testing.T) {
 		t.Fatalf("expected OutcomeFailure/ExitFail in enforce mode, got outcome=%s exit=%d degraded=%+v", ev.Outcome, ev.ExitCode, ev.Degraded)
 	}
 	foundGate := false
-	for _, g := range ev.GatesRun {
-		if g == "structural_diagnostics" {
+	for _, c := range ev.Checks {
+		if c.Name == "structural_diagnostics" {
 			foundGate = true
+			if c.Status != CheckStatusFailed {
+				t.Fatalf("expected structural_diagnostics status=%q, got %+v", CheckStatusFailed, c)
+			}
 		}
 	}
 	if !foundGate {
-		t.Fatalf("expected structural_diagnostics in GatesRun, got %+v", ev.GatesRun)
+		t.Fatalf("expected structural_diagnostics in Checks, got %+v", ev.Checks)
 	}
 	if ev.Structural == nil || !ev.Structural.Available || ev.Structural.Degraded ||
 		ev.Structural.GenerationID != 9 || ev.Structural.UnwiredFiles != 1 ||

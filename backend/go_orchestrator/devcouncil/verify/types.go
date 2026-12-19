@@ -56,6 +56,22 @@ type NextAction struct {
 	StderrPath                 *string  `json:"stderr_path"`
 }
 
+// Canonical per-check execution status values shared across dcverify, verify,
+// and prgate.
+const (
+	CheckStatusPassed        = dcverify.CheckStatusPassed
+	CheckStatusFailed        = dcverify.CheckStatusFailed
+	CheckStatusNotRun        = dcverify.CheckStatusNotRun
+	CheckStatusNotApplicable = dcverify.CheckStatusNotApplicable
+)
+
+// Check is one canonical, privacy-safe per-check execution status entry.
+type Check struct {
+	Name       string `json:"name"`
+	Status     string `json:"status"`
+	ReasonCode string `json:"reason_code,omitempty"`
+}
+
 // MCPResult is the leased verify_task success payload (golden mcp/verify).
 type MCPResult struct {
 	OK                    bool     `json:"ok"`
@@ -75,6 +91,9 @@ type MCPResult struct {
 	Sandbox               string   `json:"sandbox"`
 	RigorApplied          []string `json:"rigor_applied"`
 	RigorSkippedReason    string   `json:"rigor_skipped_reason,omitempty"`
+	// Checks is the canonical per-check execution status list forwarded from
+	// dcverify plus verify-level checks.
+	Checks []Check `json:"checks,omitempty"`
 	// DegradedReasons names the checks that could not run or failed without
 	// blocking when Status is "degraded". Degraded is never passed.
 	DegradedReasons      []string                           `json:"degraded_reasons,omitempty"`
@@ -102,6 +121,7 @@ type TaskCLIResult struct {
 	VerificationSkipped   bool                               `json:"verification_skipped"`
 	RigorApplied          []string                           `json:"rigor_applied"`
 	RigorSkippedReason    string                             `json:"rigor_skipped_reason,omitempty"`
+	Checks                []Check                            `json:"checks,omitempty"`
 	DegradedReasons       []string                           `json:"degraded_reasons,omitempty"`
 	Structural            *StructuralReport                  `json:"structural,omitempty"`
 	CompletenessEnvelope  *devmap.DevMapCompletenessEnvelope `json:"devmap_completeness,omitempty"`

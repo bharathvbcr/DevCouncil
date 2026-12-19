@@ -67,6 +67,7 @@ const RUST_TYPE_NAMES = {
   file_substance: "WireFileSubstance",
   substance: "WireSubstance",
   binary_scan_degraded_entry: "BinaryScanDegradedEntry",
+  check_entry: "WireCheckEntry",
   check_response: "CheckResponse",
   evidence_check_request: "EvidenceCheckRequest",
   evidence_criterion_result: "EvidenceCriterionResult",
@@ -180,6 +181,7 @@ const GO_TYPE_CONFIG = [
   { def: "file_substance", name: "FileSubstance", withErrorField: false },
   { def: "substance", name: "Substance", withErrorField: false },
   { def: "binary_scan_degraded_entry", name: "BinaryScanDegradedEntry", withErrorField: false },
+  { def: "check_entry", name: "CheckEntry", withErrorField: false },
   {
     def: "check_response",
     name: "wireResult",
@@ -283,6 +285,20 @@ export function generateGo(schema) {
   const maxVerdictLen = Math.max(...verdictNames.map((v) => v.name.length));
   for (const v of verdictNames) {
     lines.push(`\t${v.name}${" ".repeat(maxVerdictLen - v.name.length + 1)}= ${v.val}`);
+  }
+  lines.push(")");
+
+  lines.push("");
+  lines.push("// Canonical per-check status values derived from protocols/dcverify/v2.schema.json.");
+  lines.push("const (");
+  const checkStatusValues = defs.check_status.enum;
+  const checkStatusNames = checkStatusValues.map((v) => ({
+    name: `CheckStatus${toGoFieldName(v)}`,
+    val: JSON.stringify(v),
+  }));
+  const maxCheckStatusLen = Math.max(...checkStatusNames.map((v) => v.name.length));
+  for (const v of checkStatusNames) {
+    lines.push(`\t${v.name}${" ".repeat(maxCheckStatusLen - v.name.length + 1)}= ${v.val}`);
   }
   lines.push(")");
 

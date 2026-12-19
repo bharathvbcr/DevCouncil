@@ -278,6 +278,28 @@
         }
       }
     },
+    "check_status": {
+      "type": "string",
+      "enum": ["passed", "failed", "not_run", "not_applicable"]
+    },
+    "check_entry": {
+      "type": "object",
+      "description": "Canonical per-check execution outcome emitted by dcverify.",
+      "additionalProperties": false,
+      "required": ["name", "status", "reason_code"],
+      "properties": {
+        "name": {
+          "type": "string",
+          "minLength": 1
+        },
+        "status": {
+          "$ref": "#/$defs/check_status"
+        },
+        "reason_code": {
+          "type": "string"
+        }
+      }
+    },
     "check_response": {
       "type": "object",
       "description": "Structured verification report returned by `dcverify check`.",
@@ -298,7 +320,8 @@
         "coverage_skipped_by_type",
         "substance",
         "stub_ast_degraded",
-        "binary_scan_degraded"
+        "binary_scan_degraded",
+        "checks"
       ],
       "properties": {
         "ok": {
@@ -384,6 +407,12 @@
           "type": "array",
           "items": {
             "$ref": "#/$defs/binary_scan_degraded_entry"
+          }
+        },
+        "checks": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/check_entry"
           }
         }
       }

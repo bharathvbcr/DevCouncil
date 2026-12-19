@@ -20,7 +20,7 @@ use dc_verify::rigor::{
 };
 use dc_verify::wire_gen::{
     BinaryScanDegradedEntry, COMPONENT_ID, CheckResponse, ErrorResponse, HealthResponse, IDENTITY,
-    SCHEMA_VERSION, WireCoverageGap, WireFileSubstance, WireFinding, WireSubstance,
+    SCHEMA_VERSION, WireCheckEntry, WireCoverageGap, WireFileSubstance, WireFinding, WireSubstance,
 };
 use dc_verify::{classify_scope, parse_unified};
 
@@ -266,7 +266,7 @@ fn check(
         .map(|u| format!("{}: {}", u.path, u.reason))
         .collect();
     let mut binary_degraded: Vec<BinaryScanDegradedEntry> = Vec::new();
-    scan_binary_paths(
+    let (binary_sections_seen, binary_findings_found) = scan_binary_paths(
         &diff,
         &files,
         root,
@@ -306,6 +306,19 @@ fn check(
     // could not run and therefore no `substance_skipped_reason` to invent.
     let substance = dc_verify::substance::measure(&files);
 
+    let checks = build_canonical_checks(
+        &files,
+        &findings,
+        stubs.parsed_files,
+        &stub_degraded,
+        binary_sections_seen,
+        binary_findings_found,
+        &binary_degraded,
+        lean_checked_files,
+        coverage_path.is_some(),
+        &coverage,
+    );
+
     let response = CheckResponse {
         ok: true,
         schema_version: SCHEMA_VERSION,
@@ -334,6 +347,7 @@ fn check(
         stub_ast_degraded: stub_degraded,
         // Binary files the secret scan could not read from the working tree.
         binary_scan_degraded: binary_degraded,
+        checks,
     };
     serde_json::to_string(&response).map_err(|e| format!("serializing check response: {e}"))
 }
@@ -383,6 +397,128 @@ fn unbounded_device(kind: &std::fs::FileType) -> bool {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn build_canonical_checks(
+    files: &[dc_verify::FileDiff],
+    findings: &[Finding],
+    stub_ast_parsed_files: usize,
+    stub_degraded: &[String],
+    binary_sections_seen: usize,
+    binary_findings_found: bool,
+    binary_degraded: &[BinaryScanDegradedEntry],
+    lean_checked_files: usize,
+    coverage_supplied: bool,
+    coverage: &dc_verify::rigor::CoverageReport,
+) -> Vec<WireCheckEntry> {
+    let has_finding = |gate: &str| findings.iter().any(|f| f.gate == gate);
+
+    let assert_free_test = if has_finding("assert_free_test") {
+        ("failed", "findings_detected")
+    } else if stub_ast_parsed_files == 0 && !stub_degraded.is_empty() {
+        ("not_run", "stub_ast_degraded")
+    } else if stub_ast_parsed_files == 0 {
+        ("not_applicable", "no_supported_ast_files")
+    } else {
+        ("passed", "")
+    };
+
+    let binary_scan = if binary_findings_found {
+        ("failed", "findings_detected")
+    } else if !binary_degraded.is_empty() {
+        ("not_run", "binary_scan_degraded")
+    } else if binary_sections_seen > 0 {
+        ("passed", "")
+    } else {
+        ("not_applicable", "no_binary_files")
+    };
+
+    let diff_coverage = if !coverage_supplied {
+        ("not_run", "coverage_profile_not_supplied")
+    } else if !coverage.gaps.is_empty() {
+        ("failed", "coverage_gaps_detected")
+    } else if !coverage.unmeasured.is_empty() {
+        ("not_run", "coverage_unmeasured_files")
+    } else {
+        let non_deleted_files = files
+            .iter()
+            .filter(|f| f.status != dc_verify::ChangeStatus::Deleted && !f.added_lines.is_empty())
+            .count();
+        if non_deleted_files == 0 || coverage.skipped_by_type.len() >= non_deleted_files {
+            ("not_applicable", "no_executable_files")
+        } else {
+            ("passed", "")
+        }
+    };
+
+    let lean_tcb = if has_finding("lean_tcb") {
+        ("failed", "findings_detected")
+    } else if lean_checked_files == 0 {
+        ("not_applicable", "no_lean_files")
+    } else {
+        ("passed", "")
+    };
+
+    let runner_hijack = if has_finding("runner_hijack") {
+        ("failed", "findings_detected")
+    } else {
+        ("passed", "")
+    };
+
+    let secret_scan = if has_finding("secret_scan") {
+        ("failed", "findings_detected")
+    } else {
+        ("passed", "")
+    };
+
+    let stub_detection = if has_finding("stub_detection") {
+        ("failed", "findings_detected")
+    } else if !stub_degraded.is_empty() {
+        ("not_run", "stub_ast_degraded")
+    } else {
+        ("passed", "")
+    };
+
+    let mut checks = vec![
+        WireCheckEntry {
+            name: "assert_free_test".to_string(),
+            status: assert_free_test.0.to_string(),
+            reason_code: assert_free_test.1.to_string(),
+        },
+        WireCheckEntry {
+            name: "binary_scan".to_string(),
+            status: binary_scan.0.to_string(),
+            reason_code: binary_scan.1.to_string(),
+        },
+        WireCheckEntry {
+            name: "diff_coverage".to_string(),
+            status: diff_coverage.0.to_string(),
+            reason_code: diff_coverage.1.to_string(),
+        },
+        WireCheckEntry {
+            name: "lean_tcb".to_string(),
+            status: lean_tcb.0.to_string(),
+            reason_code: lean_tcb.1.to_string(),
+        },
+        WireCheckEntry {
+            name: "runner_hijack".to_string(),
+            status: runner_hijack.0.to_string(),
+            reason_code: runner_hijack.1.to_string(),
+        },
+        WireCheckEntry {
+            name: "secret_scan".to_string(),
+            status: secret_scan.0.to_string(),
+            reason_code: secret_scan.1.to_string(),
+        },
+        WireCheckEntry {
+            name: "stub_detection".to_string(),
+            status: stub_detection.0.to_string(),
+            reason_code: stub_detection.1.to_string(),
+        },
+    ];
+    checks.sort_by(|a, b| a.name.cmp(&b.name));
+    checks
+}
+
 /// Non-deleted paths whose diff section is a binary marker and no hunk.
 ///
 /// Their bytes are not in the diff. Read the working-tree file under the
@@ -407,8 +543,11 @@ fn scan_binary_paths(
     stub_degraded: &mut Vec<String>,
     binary_degraded: &mut Vec<BinaryScanDegradedEntry>,
     lean_checked_files: &mut usize,
-) {
+) -> (usize, bool) {
+    let before_findings = findings.len();
+    let mut binary_sections_seen = 0usize;
     for section in binary_sections_without_hunks(diff) {
+        binary_sections_seen += 1;
         // The diff parser makes one entry per `diff --git` line, in order, and
         // has already named the file (rename and copy lines included), so the
         // path comes from there and not from re-reading the header.
@@ -451,6 +590,7 @@ fn scan_binary_paths(
             }),
         }
     }
+    (binary_sections_seen, findings.len() > before_findings)
 }
 
 /// Secret-scans, and for a source or `.pth` file stub- and hijack-scans, the bytes of one binary-marked path.
