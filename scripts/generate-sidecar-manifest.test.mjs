@@ -8,8 +8,18 @@ import {
   buildSignedDevmapManifest,
   canonicalSidecarManifestPayload,
   DEVMAP_TARGETS,
+  parseSigningKey,
   readSchemaVersions,
 } from "./generate-sidecar-manifest.mjs";
+
+test("parseSigningKey rejects non-Ed25519 PEM keys", () => {
+  const { privateKey } = crypto.generateKeyPairSync("ed448");
+  const ed448Pem = privateKey.export({ type: "pkcs8", format: "pem" }).toString();
+  assert.throws(
+    () => parseSigningKey(ed448Pem),
+    /must be an Ed25519 key \(got ed448\)/,
+  );
+});
 
 test("buildSignedDevmapManifest covers all 5 targets, embeds schemas, and verifies Ed25519 signature", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "dc-manifest-test-"));
