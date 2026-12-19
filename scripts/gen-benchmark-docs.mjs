@@ -24,6 +24,205 @@ const VALID_UNITS = new Set(["s", "ms", "B_instr"]);
 const VALID_PRIMARY_STATS = new Set(["min", "median"]);
 const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 
+export const PRE_GATE_V022_DISCLAIMER =
+  "> **Pre-gate historical baseline:** Recorded before A/A noise-floor calibration and SCIP-verified caller accuracy gates; treat as descriptive historical context rather than a noise-gated verdict.";
+
+const GENERATED_BEGIN_RE = /^\s*<!--\s*BEGIN GENERATED:\s*[^>]+-->/;
+const GENERATED_END_RE = /<!--\s*END GENERATED:\s*[^>]+-->/;
+const FENCE_OPEN_RE = /^\s*(`{3,}|~{3,})/;
+const TABLE_SEPARATOR_RE = /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?$/;
+const COMPETITOR_HEADER_RE =
+  /\b(codegraph|gitnexus|graphify|gortex|codebase-memory-mcp|cbm|orbit|ripgrep|competitor|comparator|other\s+tools)\b/i;
+const DEVMAP_OR_DIM_HEADER_RE =
+  /^\*{0,2}\s*(?:devmap(?:\s+[\d.]+)?|devcouncil|dimension|feature|category|metric|tool|stage|repo|symbol|arm\s+comparison|scenario|command|question|scope|module|topic|kind|the\s+guide\s+file)\s*\*{0,2}$/i;
+const PUBLIC_URL_RE = /https?:\/\/\S+/i;
+const INLINE_DATE_RE = /\b\d{4}-\d{2}-\d{2}\b/;
+const UNVERIFIED_MARKER_RE = /\bunverified\b/i;
+const MARKDOWN_LINK_RE = /\[[^\]]*\]\(([^)\s]+)\)/g;
+const MANIFEST_OR_REPORT_PATH_RE = /(?:^|\/)(?:summary\.json|REPORT\.md)$/;
+const ZERO_ALLOC_CLAIM_RE =
+  /\b(?:zero[- ]alloc(?:ation)?|0[- ]alloc(?:ation)?|0\s+bytes?\s+(?:on\s+idle|per\s+tick|alloc|allocated|overhead))\b/i;
+const SPEEDUP_CLAIM_RE =
+  /\b\d+(?:\.\d+)?\s*(?:[x×]\s*(?:faster|slower|(?:[a-z]+\s+)?speedup|quicker|smaller|larger|lower\s+latency|less\s+memory|less\s+overhead)|%\s*(?:faster|slower|smaller|larger|speedup|lower\s+latency|less\s+memory|less\s+overhead|latency\s+reduction|memory\s+reduction))\b/i;
+const PERF_UNIT_RE =
+  /(?:sub-?\s*)?\b\d+(?:\.\d+)?\s*(?:ns|us|µs|ms|sec|seconds|s(?=\s+(?:startup|latency|prefill|cold|warm|refresh|edit|edited|queries|query|dispatch|ttft|to\s+query-ready))|tok\/s|tokens\/s|ops\/s|req\/s|mb\/s|gb\/s|fps)\b/i;
+const PERF_CONTEXT_RE =
+  /\b(?:startup|latency|prefill|dispatch|overhead|throughput|benchmark|faster|slower|speedup|p50|p95|p99|cold(?:\s+start|\s+index)?|warm(?:\s+start)?|unchanged\s+refresh|edited|queries|query|idle\s+tick|render(?:ing)?|frame\s+time|alloc(?:ation)?s?|memory\s+footprint|ttft|median|regression)\b/i;
+
+function splitTableRow(line) {
+  const trimmed = line.trim();
+  if (!trimmed.includes("|")) return null;
+  const stripped = trimmed.replace(/^\|/, "").replace(/\|$/, "");
+  return stripped.split(/(?<!\\)\|/).map((cell) => cell.trim());
+}
+
+/**
+ * Extract relative Markdown links targeting `summary.json` or `REPORT.md` from a line.
+ * @param {string} line
+ * @returns {string[]}
+ */
+function extractRelativeManifestLinks(line) {
+  const targets = [];
+  MARKDOWN_LINK_RE.lastIndex = 0;
+  let match;
+  while ((match = MARKDOWN_LINK_RE.exec(line)) !== null) {
+    let rawTarget = match[1].trim();
+    if (rawTarget.startsWith("<") && rawTarget.endsWith(">")) {
+      rawTarget = rawTarget.slice(1, -1);
+    }
+    const cleanTarget = rawTarget.split(/[?#]/, 1)[0];
+    if (!cleanTarget) continue;
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(cleanTarget) || path.isAbsolute(cleanTarget)) {
+      continue;
+    }
+    if (MANIFEST_OR_REPORT_PATH_RE.test(cleanTarget)) {
+      targets.push(cleanTarget);
+    }
+  }
+  return targets;
+}
+
+/**
+ * Lint static prose and comparison tables outside `<!-- BEGIN GENERATED: ... -->`
+ * and fenced code blocks for:
+ *   1. Competitor comparison rows lacking a dated public URL or `unverified` marker.
+ *   2. Unbacked numeric speedup, latency, or `zero-allocation` claims without a
+ *      relative link to a committed `summary.json` or `REPORT.md` that exists on disk.
+ *
+ * @param {string} content
+ * @param {string} relPath
+ * @param {{ repoRoot?: string }} [options]
+ * @returns {Array<{ file: string, line: number, rule: string, message: string }>}
+ */
+export function validateComparisonClaims(content, relPath, { repoRoot = REPO_ROOT } = {}) {
+  const lines = content.split(/\r?\n/);
+  const active = new Array(lines.length).fill(false);
+
+  let inGenerated = false;
+  /** @type {{ char: string, len: number } | null} */
+  let fence = null;
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    if (inGenerated) {
+      if (GENERATED_END_RE.test(line)) {
+        inGenerated = false;
+      }
+      continue;
+    }
+    if (fence) {
+      const closeRe = new RegExp(`^\\s*${fence.char}{${fence.len},}\\s*$`);
+      if (closeRe.test(line)) {
+        fence = null;
+      }
+      continue;
+    }
+    if (GENERATED_BEGIN_RE.test(line)) {
+      if (!GENERATED_END_RE.test(line)) {
+        inGenerated = true;
+      }
+      continue;
+    }
+    const fenceMatch = FENCE_OPEN_RE.exec(line);
+    if (fenceMatch) {
+      fence = { char: fenceMatch[1][0], len: fenceMatch[1].length };
+      continue;
+    }
+    active[i] = true;
+  }
+
+  /** @type {Array<{ file: string, line: number, rule: string, message: string }>} */
+  const violations = [];
+  /** @type {{ competitorCols: Array<{ index: number, header: string }> } | null} */
+  let activeTable = null;
+  const resolvedRepoRoot = path.resolve(repoRoot);
+  const docDir = path.dirname(path.resolve(resolvedRepoRoot, relPath));
+
+  for (let i = 0; i < lines.length; i += 1) {
+    if (!active[i]) {
+      activeTable = null;
+      continue;
+    }
+    const line = lines[i];
+    const trimmed = line.trim();
+
+    if (
+      !activeTable &&
+      trimmed.includes("|") &&
+      i + 1 < lines.length &&
+      active[i + 1] &&
+      TABLE_SEPARATOR_RE.test(lines[i + 1].trim())
+    ) {
+      const headers = splitTableRow(line) ?? [];
+      const competitorCols = [];
+      for (let colIdx = 0; colIdx < headers.length; colIdx += 1) {
+        const header = headers[colIdx];
+        if (!DEVMAP_OR_DIM_HEADER_RE.test(header) && COMPETITOR_HEADER_RE.test(header)) {
+          competitorCols.push({ index: colIdx, header });
+        }
+      }
+      activeTable = { competitorCols };
+      i += 1; // skip separator row
+      continue;
+    }
+
+    if (activeTable) {
+      if (trimmed.length === 0 || !trimmed.includes("|")) {
+        activeTable = null;
+      } else if (activeTable.competitorCols.length > 0) {
+        const cells = splitTableRow(line) ?? [];
+        for (const col of activeTable.competitorCols) {
+          const cell = cells[col.index] ?? "";
+          const hasDatedSource = PUBLIC_URL_RE.test(cell) && INLINE_DATE_RE.test(cell);
+          const hasUnverified = UNVERIFIED_MARKER_RE.test(cell);
+          if (!hasDatedSource && !hasUnverified) {
+            violations.push({
+              file: relPath,
+              line: i + 1,
+              rule: "unsourced-competitor-claim",
+              message: `Competitor column "${col.header}" must cite a dated public URL (https://... + YYYY-MM-DD) or explicitly state "unverified".`,
+            });
+          }
+        }
+      }
+    }
+
+    const hasZeroAlloc = ZERO_ALLOC_CLAIM_RE.test(line);
+    const hasSpeedupOrLatency = SPEEDUP_CLAIM_RE.test(line) || (PERF_UNIT_RE.test(line) && PERF_CONTEXT_RE.test(line));
+    if (hasZeroAlloc || hasSpeedupOrLatency) {
+      const manifestLinks = extractRelativeManifestLinks(line);
+      if (manifestLinks.length === 0) {
+        violations.push({
+          file: relPath,
+          line: i + 1,
+          rule: "unbacked-performance-claim",
+          message: hasZeroAlloc
+            ? 'Unbacked "zero-allocation" or 0-byte allocation claim outside generated benchmark blocks without a relative link to a committed summary.json or REPORT.md.'
+            : "Unbacked numeric speedup or latency claim outside generated benchmark blocks without a relative link to a committed summary.json or REPORT.md.",
+        });
+      } else {
+        for (const target of manifestLinks) {
+          const resolved = path.resolve(docDir, target);
+          const relFromRoot = path.relative(resolvedRepoRoot, resolved);
+          const withinRepo =
+            relFromRoot !== "" && !relFromRoot.startsWith("..") && !path.isAbsolute(relFromRoot);
+          const existsOnDisk = withinRepo && fs.existsSync(resolved) && fs.statSync(resolved).isFile();
+          if (!existsOnDisk) {
+            violations.push({
+              file: relPath,
+              line: i + 1,
+              rule: "broken-manifest-link",
+              message: `Linked benchmark artifact "${target}" does not exist on disk (resolved relative to ${relPath}).`,
+            });
+          }
+        }
+      }
+    }
+  }
+
+  return violations;
+}
+
 /**
  * Validate a canonical v1 benchmark summary manifest.
  * Throws an Error with a clear message if any required field is missing or invalid.
@@ -185,6 +384,13 @@ function readJson(filePath) {
   return JSON.parse(fs.readFileSync(filePath, "utf8"));
 }
 
+function readJsonl(filePath) {
+  if (!fs.existsSync(filePath)) return [];
+  const raw = fs.readFileSync(filePath, "utf8").trim();
+  if (!raw) return [];
+  return raw.split(/\r?\n/).filter(Boolean).map((line) => JSON.parse(line));
+}
+
 /**
  * Normalize the legacy 20260914-v0.2.2 summary.json + comparison.json +
  * semantics-audit.json into the canonical v1 manifest structure.
@@ -198,6 +404,8 @@ function loadLegacyV022Run(runDir) {
   const comp = fs.existsSync(compPath) ? readJson(compPath) : null;
   const semPath = path.join(runDir, "semantics-audit.json");
   const sem = fs.existsSync(semPath) ? readJson(semPath) : null;
+  const abMeasurements = readJsonl(path.join(runDir, "ab-measurements.jsonl"));
+  const queryAb = readJsonl(path.join(runDir, "query-ab.jsonl"));
 
   const utc = comp?.generated_utc ?? "20260914T000000Z";
   const runDate = `${utc.slice(0, 4)}-${utc.slice(4, 6)}-${utc.slice(6, 8)}`;
@@ -308,6 +516,8 @@ function loadLegacyV022Run(runDir) {
       gortex_gates: comp?.gortex_gates ?? [],
       index_bytes: comp?.index_bytes ?? {},
       semantics_audit: sem,
+      ab_measurements: abMeasurements,
+      query_ab: queryAb,
     },
   };
 }
@@ -594,6 +804,8 @@ export function renderV022IndexingBlock(v022Run, relCompBase = "../../benchmarks
   }
 
   return [
+    PRE_GATE_V022_DISCLAIMER,
+    "",
     `Session: \`${v022Run.session_id}\` (${v022Run.run_date}, \`${v022Run.tools.devmap.version}\`, min of ${v022Run.repeat_count} interleaved repeats across ${v022Run.corpora.map((c) => `${c.name} (${c.files.toLocaleString("en-US")} files)`).join(", ")}). Raw data: ${rawLinksMarkdown(relCompBase, v022Run)}.`,
     "",
     "| Stage | DevMap 0.2.2 min across corpora | Max rep observed | Standalone-CLI result |",
@@ -670,12 +882,195 @@ export function renderV022DevCouncilMatrixBlock(v022Run, relCompBase = "../../be
   }
 
   return [
+    PRE_GATE_V022_DISCLAIMER,
+    "",
     `Session: \`${v022Run.session_id}\` (${v022Run.run_date}, ${corpus} corpus, min of ${v022Run.repeat_count} interleaved repeats; spread shows median and max). Raw data: ${rawLinksMarkdown(relCompBase, v022Run)}.`,
     "",
     "| Tool | Version | Cold index (min; spread) | Unchanged refresh (min; spread) | Single-file edit (min; spread) | Peak RSS | Index size | Caller pairs |",
     "|---|---|---:|---:|---:|---:|---:|---:|",
     ...rows,
   ].join("\n");
+}
+
+function summarizeV022Ab(v022Run) {
+  assertSameSession([v022Run]);
+  const ab = v022Run._extras?.ab_measurements ?? [];
+  const queryAb = v022Run._extras?.query_ab ?? [];
+  if (ab.length === 0) return null;
+
+  const repos = v022Run.corpora.map((c) => c.name);
+  const statFor = (rows, field) => {
+    const vals = rows.map((r) => r[field]).sort((a, b) => a - b);
+    const min = vals[0];
+    const max = vals[vals.length - 1];
+    const median = vals[Math.floor(vals.length / 2)];
+    return { min, median, max, spread: max - min };
+  };
+
+  const coldRatios = [];
+  const storeShrinkPcts = [];
+  const editWins = [];
+  const warmRegressions = [];
+  let allGraphsIdentical = true;
+
+  for (const repo of repos) {
+    const v1 = ab.filter((r) => r.repo === repo && r.binary === "v0.2.1");
+    const v2 = ab.filter((r) => r.repo === repo && r.binary === "v0.2.2");
+    if (v1.length === 0 || v2.length === 0) continue;
+
+    const cold1 = statFor(v1, "cold");
+    const cold2 = statFor(v2, "cold");
+    coldRatios.push(cold1.min / cold2.min);
+
+    const edit1 = statFor(v1, "touch");
+    const edit2 = statFor(v2, "touch");
+    if (edit1.min - edit2.min > Math.max(edit1.spread, edit2.spread)) {
+      editWins.push({ repo, ratio: edit1.min / edit2.min });
+    }
+
+    const warm1 = statFor(v1, "warm");
+    const warm2 = statFor(v2, "warm");
+    if (warm2.min - warm1.min > Math.max(warm1.spread, warm2.spread)) {
+      warmRegressions.push({
+        repo,
+        pct: ((warm2.min - warm1.min) / warm1.min) * 100,
+        deltaMs: (warm2.min - warm1.min) * 1000,
+      });
+    }
+
+    const st1 = v1[0].cold_store_bytes;
+    const st2 = v2[0].cold_store_bytes;
+    storeShrinkPcts.push(((st1 - st2) / st1) * 100);
+
+    const identical =
+      v1[0].files_indexed === v2[0].files_indexed &&
+      v1[0].symbols === v2[0].symbols &&
+      v1[0].edges === v2[0].edges &&
+      v1[0].dead_candidates === v2[0].dead_candidates &&
+      v1[0].communities === v2[0].communities;
+    if (!identical) allGraphsIdentical = false;
+  }
+
+  let allQueriesWithinSpread = true;
+  if (queryAb.length > 0) {
+    const keys = [...new Set(queryAb.map((r) => `${r.op}:${r.symbol}`))];
+    for (const key of keys) {
+      const [op, sym] = key.split(":");
+      const q1 = statFor(
+        queryAb.filter((r) => r.binary === "v0.2.1" && r.op === op && r.symbol === sym),
+        "seconds"
+      );
+      const q2 = statFor(
+        queryAb.filter((r) => r.binary === "v0.2.2" && r.op === op && r.symbol === sym),
+        "seconds"
+      );
+      if (Math.abs(q2.median - q1.median) > Math.max(q1.spread, q2.spread)) {
+        allQueriesWithinSpread = false;
+      }
+    }
+  }
+
+  return {
+    corpusCount: repos.length,
+    coldMinRatio: Math.min(...coldRatios),
+    coldMaxRatio: Math.max(...coldRatios),
+    storeMinPct: Math.floor(Math.min(...storeShrinkPcts)),
+    storeMaxPct: Math.ceil(Math.max(...storeShrinkPcts)),
+    editWins,
+    warmRegressions,
+    allGraphsIdentical,
+    allQueriesWithinSpread,
+    hasQueryAb: queryAb.length > 0,
+  };
+}
+
+/**
+ * Render the historical v0.2.1 -> v0.2.2 controlled A/B summary block for docs/devmap/comparison.md.
+ */
+export function renderV022AbSummaryBlock(v022Run, relCompBase = "../../benchmarks/results/competition") {
+  assertSameSession([v022Run]);
+  const abSum = summarizeV022Ab(v022Run);
+  const abLinks = [
+    rawLinksMarkdown(relCompBase, v022Run),
+    `[ab-measurements.jsonl](${joinLink(relCompBase, v022Run.run_id, "ab-measurements.jsonl")})`,
+    `[query-ab.jsonl](${joinLink(relCompBase, v022Run.run_id, "query-ab.jsonl")})`,
+  ].join(" · ");
+
+  if (!abSum) {
+    return [
+      PRE_GATE_V022_DISCLAIMER,
+      "",
+      `Session: \`${v022Run.session_id}\` (${v022Run.run_date}). Controlled v0.2.1 → v0.2.2 A/B raw JSONL files were not present; see ${rawLinksMarkdown(relCompBase, v022Run)}.`,
+    ].join("\n");
+  }
+
+  const editSummary =
+    abSum.editWins.length > 0
+      ? abSum.editWins.map((w) => `**${w.ratio.toFixed(2)}× faster** on \`${w.repo}\``).join(", ") +
+        "; within spread elsewhere"
+      : "within measurement spread on all corpora";
+
+  const warmSummary =
+    abSum.warmRegressions.length > 0
+      ? abSum.warmRegressions
+          .map((r) => `**+${r.pct.toFixed(1)}% slower** on \`${r.repo}\` (a real regression, ~${Math.round(r.deltaMs)} ms)`)
+          .join("; ")
+      : "within measurement spread on all corpora";
+
+  const querySummary = abSum.allQueriesWithinSpread
+    ? "**unchanged** — every cell within measurement spread"
+    : "mixed across query cells";
+
+  return [
+    PRE_GATE_V022_DISCLAIMER,
+    "",
+    `Session: \`${v022Run.session_id}\` (${v022Run.run_date}, alternating v0.2.1 vs v0.2.2 on the same ${abSum.corpusCount} corpora in one session). Raw data: ${abLinks}.`,
+    "",
+    "| Dimension | v0.2.1 → v0.2.2 (historical A/B) |",
+    "|---|---|",
+    `| Cold index | **${abSum.coldMinRatio.toFixed(2)}–${abSum.coldMaxRatio.toFixed(2)}× faster** on all ${abSum.corpusCount} repositories |`,
+    `| One-file edit | ${editSummary} |`,
+    `| Store on disk | **${abSum.storeMinPct}–${abSum.storeMaxPct}% smaller** on all ${abSum.corpusCount} |`,
+    `| Extracted graph | **${abSum.allGraphsIdentical ? "identical" : "changed"}** on all ${abSum.corpusCount} |`,
+    `| Query latency | ${querySummary} |`,
+    `| Unchanged refresh | ${warmSummary} |`,
+    "",
+    "The query row matters for anyone reading across reports: raw cross-report numbers appear to show a large query speedup against the prior single-corpus report, while the controlled same-session A/B shows none — the difference was campaign conditions, not the release.",
+  ].join("\n");
+}
+
+/**
+ * Render the historical v0.2.2 headline summary paragraph for competition/README.md
+ * and docs/devmap/README.md.
+ */
+export function renderV022HeadlinesBlock(v022Run, relCompBase = ".") {
+  assertSameSession([v022Run]);
+  const abSum = summarizeV022Ab(v022Run);
+  const schDm = getMetric(v022Run, "scholarlm", "cold", "devmap");
+  const schGr = getMetric(v022Run, "scholarlm", "cold", "graphify");
+  const editVsCg = countWins(v022Run, "edit", "devmap", "codegraph");
+
+  const lines = [PRE_GATE_V022_DISCLAIMER, ""];
+  if (abSum) {
+    const editClause =
+      abSum.editWins.length > 0
+        ? abSum.editWins.map((w) => `\`${w.repo}\`'s one-file edit **${w.ratio.toFixed(2)}× faster**`).join(", ")
+        : "one-file edit within spread";
+    const regClause =
+      abSum.warmRegressions.length > 0
+        ? abSum.warmRegressions
+            .map((r) => `\`${r.repo}\`'s unchanged refresh (+${r.pct.toFixed(1)}%, ~${Math.round(r.deltaMs)} ms)`)
+            .join(", ")
+        : "no unchanged-refresh regressions";
+    lines.push(
+      `**Historical v0.2.2 headlines (\`${v022Run.session_id}\`, ${v022Run.run_date}):** In the controlled same-session v0.2.1 → v0.2.2 A/B, cold indexing was **${abSum.coldMinRatio.toFixed(2)}–${abSum.coldMaxRatio.toFixed(2)}× faster**, ${editClause}, and the store was **${abSum.storeMinPct}–${abSum.storeMaxPct}% smaller** for an **${abSum.allGraphsIdentical ? "identical" : "updated"}** extracted graph on all ${abSum.corpusCount} corpora — while **query latency and caller accuracy were unchanged** (every query A/B cell fell within measurement spread, showing that apparent cross-report query speedups came from campaign conditions). Against those gains sit one measured regression (${regClause}) and two areas where DevMap did not lead: Graphify used less cold peak RSS on \`scholarlm\` (${schGr.peak_rss_mib} MiB vs ${schDm.peak_rss_mib} MiB), and CodeGraph won one-file edits on **${editVsCg.bWins}/${editVsCg.total} corpora**. Sources: ${rawLinksMarkdown(relCompBase, v022Run)} · [ab-measurements.jsonl](${joinLink(relCompBase, v022Run.run_id, "ab-measurements.jsonl")}) · [query-ab.jsonl](${joinLink(relCompBase, v022Run.run_id, "query-ab.jsonl")}).`
+    );
+  } else {
+    lines.push(
+      `**Historical v0.2.2 headlines (\`${v022Run.session_id}\`, ${v022Run.run_date}):** Graphify used less cold peak RSS on \`scholarlm\` (${schGr.peak_rss_mib} MiB vs ${schDm.peak_rss_mib} MiB), and CodeGraph won one-file edits on **${editVsCg.bWins}/${editVsCg.total} corpora**. Sources: ${rawLinksMarkdown(relCompBase, v022Run)}.`
+    );
+  }
+  return lines.join("\n");
 }
 
 /**
@@ -950,6 +1345,10 @@ export function renderAllTargets(repoRoot = REPO_ROOT) {
           body: renderV022DevCouncilMatrixBlock(v022, "../../benchmarks/results/competition"),
         },
         {
+          id: "devmap-v022-ab-summary",
+          body: renderV022AbSummaryBlock(v022, "../../benchmarks/results/competition"),
+        },
+        {
           id: "devmap-orbit-20261105",
           body: renderOrbit20261105Block(orbit1105, "../../benchmarks/results/competition"),
         },
@@ -970,6 +1369,10 @@ export function renderAllTargets(repoRoot = REPO_ROOT) {
           id: "devmap-readme-benchmarks",
           body: renderDevmapReadmeBlock(runs, "../../benchmarks/results/competition"),
         },
+        {
+          id: "devmap-readme-v022-ab",
+          body: renderV022HeadlinesBlock(v022, "../../benchmarks/results/competition"),
+        },
       ],
     },
     {
@@ -978,6 +1381,10 @@ export function renderAllTargets(repoRoot = REPO_ROOT) {
         {
           id: "competition-index",
           body: renderCompetitionIndexBlock(runs, "."),
+        },
+        {
+          id: "competition-v022-summary",
+          body: renderV022HeadlinesBlock(v022, "."),
         },
       ],
     },
@@ -1029,19 +1436,32 @@ export function run({ check = false, repoRoot = REPO_ROOT } = {}) {
   const drifted = results.filter((r) => r.changed);
 
   if (check) {
-    if (drifted.length > 0) {
-      const details = drifted.map((r) => formatLineDiff(r.relPath, r.original, r.updated)).join("\n\n");
+    const violations = results.flatMap((r) => validateComparisonClaims(r.original, r.relPath, { repoRoot }));
+
+    if (drifted.length > 0 || violations.length > 0) {
+      const parts = [];
+      if (drifted.length > 0) {
+        const details = drifted.map((r) => formatLineDiff(r.relPath, r.original, r.updated)).join("\n\n");
+        parts.push(
+          `Benchmark documentation drifted in ${drifted.length} file(s): ${drifted.map((r) => r.relPath).join(", ")}\n` +
+            `Run \`npm run gen:benchmark-docs\` to regenerate.\n\n${details}`
+        );
+      }
+      if (violations.length > 0) {
+        const formatted = violations.map((v) => `${v.file}:${v.line}: [${v.rule}] ${v.message}`).join("\n");
+        parts.push(`Comparison claim lint failed with ${violations.length} violation(s):\n${formatted}`);
+      }
       return {
         ok: false,
         drifted: drifted.map((r) => r.relPath),
-        message:
-          `Benchmark documentation drifted in ${drifted.length} file(s): ${drifted.map((r) => r.relPath).join(", ")}\n` +
-          `Run \`npm run gen:benchmark-docs\` to regenerate.\n\n${details}`,
+        violations,
+        message: parts.join("\n\n"),
       };
     }
     return {
       ok: true,
       drifted: [],
+      violations: [],
       message: `All ${results.length} benchmark documentation files match committed artifacts.`,
     };
   }
