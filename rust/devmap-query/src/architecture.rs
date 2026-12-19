@@ -5,9 +5,10 @@
 use std::collections::{BTreeMap, BTreeSet};
 
 use devmap_store::architecture::{
-    build_subsystem_summary, infer_layer, layer_rank, parent_subsystem_of, subsystem_depth,
-    subsystem_id_for_path, StoredArchitecture, StoredFileSubsystem, StoredLayer, StoredSubsystem,
-    StoredSubsystemEdge, MAX_SAMPLE_SUBSYSTEM_EDGES,
+    build_subsystem_summary, infer_layer, layer_rank, normalize_go_package_subsystem,
+    parent_subsystem_of, subsystem_depth, subsystem_id_for_path, StoredArchitecture,
+    StoredFileSubsystem, StoredLayer, StoredSubsystem, StoredSubsystemEdge,
+    MAX_SAMPLE_SUBSYSTEM_EDGES,
 };
 use devmap_store::{
     DeltaArchitectureOverrides, DeltaEdgeRecord, DeltaSymbolRecord, GenerationEdges,
@@ -304,8 +305,16 @@ pub fn merge_architecture_with_resolved_edges(
     }
 
     let structure = merge_architecture_structure(base, overrides);
+    let active_subs: BTreeSet<&str> = structure
+        .subsystems
+        .iter()
+        .map(|s| s.subsystem_id.as_str())
+        .collect();
     let mut edge_acc: BTreeMap<(String, String), (u32, BTreeSet<String>)> = BTreeMap::new();
     for id in 0..resolved_edges.len() as u32 {
+        if !devmap_analyze::is_architectural_edge_kind(resolved_edges.kind(id)) {
+            continue;
+        }
         let src_file = resolved_edges.source_file(id);
         let dst_file = resolved_edges.target_file(id);
         let Some(src_sub) = structure
@@ -315,11 +324,21 @@ pub fn merge_architecture_with_resolved_edges(
         else {
             continue;
         };
-        let Some(dst_sub) = structure
+        let dst_sub_owned;
+        let dst_sub = if let Some(sub) = structure
             .merged_files
             .get(dst_file)
             .map(|f| f.subsystem_id.as_str())
-        else {
+        {
+            sub
+        } else if let Some(go_sub) = normalize_go_package_subsystem(dst_file) {
+            if active_subs.contains(go_sub.as_str()) {
+                dst_sub_owned = go_sub;
+                dst_sub_owned.as_str()
+            } else {
+                continue;
+            }
+        } else {
             continue;
         };
         if src_sub == dst_sub {
@@ -920,5 +939,115 @@ mod tests {
             .edges
             .iter()
             .any(|e| e.target_subsystem == "core/domain"));
+    }
+
+    #[test]
+    fn merge_with_resolved_edges_normalizes_go_package_targets_and_excludes_references() {
+        use devmap_store::{GenerationEdges, StoredEdge};
+        use std::sync::Arc;
+
+        let base = StoredArchitecture {
+            generation_id: 1,
+            layers: vec![StoredLayer {
+                layer_name: "core".to_string(),
+                rank: 3,
+                subsystem_count: 2,
+                file_count: 2,
+            }],
+            subsystems: vec![
+                StoredSubsystem {
+                    subsystem_id: "backend/go_orchestrator/devcouncil".to_string(),
+                    name: "backend/go_orchestrator/devcouncil".to_string(),
+                    layer_name: "core".to_string(),
+                    parent_id: Some("backend/go_orchestrator".to_string()),
+                    depth: 2,
+                    summary: "devcouncil".to_string(),
+                    cohesion_score: 0.0,
+                    file_count: 1,
+                    symbol_count: 2,
+                    entry_points: Vec::new(),
+                },
+                StoredSubsystem {
+                    subsystem_id: "backend/go_orchestrator/policy".to_string(),
+                    name: "backend/go_orchestrator/policy".to_string(),
+                    layer_name: "core".to_string(),
+                    parent_id: Some("backend/go_orchestrator".to_string()),
+                    depth: 2,
+                    summary: "policy".to_string(),
+                    cohesion_score: 0.0,
+                    file_count: 1,
+                    symbol_count: 2,
+                    entry_points: Vec::new(),
+                },
+            ],
+            files: vec![
+                StoredFileSubsystem {
+                    file_path: "backend/go_orchestrator/devcouncil/main.go".to_string(),
+                    subsystem_id: "backend/go_orchestrator/devcouncil".to_string(),
+                    layer_name: "core".to_string(),
+                    is_entry_point: false,
+                },
+                StoredFileSubsystem {
+                    file_path: "backend/go_orchestrator/policy/eval.go".to_string(),
+                    subsystem_id: "backend/go_orchestrator/policy".to_string(),
+                    layer_name: "core".to_string(),
+                    is_entry_point: false,
+                },
+            ],
+            edges: Vec::new(),
+        };
+
+        let overrides = DeltaArchitectureOverrides {
+            file_subsystems: vec![DeltaFileSubsystemRecord {
+                path: "backend/go_orchestrator/devcouncil/main.go".to_string(),
+                subsystem_id: "backend/go_orchestrator/devcouncil".to_string(),
+                layer_name: "core".to_string(),
+                is_entry_point: false,
+                symbol_count: 3,
+            }],
+            subsystem_edges: Vec::new(),
+            tombstoned_paths: Vec::new(),
+            dirty_paths: vec!["backend/go_orchestrator/devcouncil/main.go".to_string()],
+        };
+
+        let resolved = GenerationEdges::build(
+            Arc::new(vec![
+                StoredEdge {
+                    source_file: "backend/go_orchestrator/devcouncil/main.go".to_string(),
+                    target_file: "package:backend/go_orchestrator/policy/policy".to_string(),
+                    source_symbol: "backend/go_orchestrator/devcouncil/main.go".to_string(),
+                    target_symbol: "package:backend/go_orchestrator/policy/policy".to_string(),
+                    edge_kind: "Imports".to_string(),
+                    confidence: 0.95,
+                    resolution: None,
+                },
+                StoredEdge {
+                    source_file: "backend/go_orchestrator/devcouncil/main.go".to_string(),
+                    target_file: "backend/go_orchestrator/policy/eval.go".to_string(),
+                    source_symbol: "backend/go_orchestrator/devcouncil/main.go::Run".to_string(),
+                    target_symbol: "backend/go_orchestrator/policy/eval.go::Eval".to_string(),
+                    edge_kind: "References".to_string(),
+                    confidence: 0.9,
+                    resolution: None,
+                },
+            ]),
+            None,
+        )
+        .expect("build generation edges");
+
+        let merged = merge_architecture_with_resolved_edges(base, &overrides, &resolved);
+        assert_eq!(merged.edges.len(), 1);
+        assert_eq!(
+            merged.edges[0].source_subsystem,
+            "backend/go_orchestrator/devcouncil"
+        );
+        assert_eq!(
+            merged.edges[0].target_subsystem,
+            "backend/go_orchestrator/policy"
+        );
+        assert_eq!(
+            merged.edges[0].edge_count, 1,
+            "Go package:* Imports should be counted and References excluded"
+        );
     }
 }

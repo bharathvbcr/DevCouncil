@@ -80,6 +80,19 @@ pub fn subsystem_id_for_path(path: &str) -> String {
     }
 }
 
+/// Normalize a synthetic Go `package:<dir>/<pkg>` edge target into its owning
+/// subsystem directory identifier, or return `None` for non-Go-package targets.
+pub fn normalize_go_package_subsystem(target_file: &str) -> Option<String> {
+    let go_dir = devmap_analyze::normalize_go_package_target(target_file)?;
+    let normalized = go_dir.replace('\\', "/");
+    let trimmed = normalized.trim_start_matches("./").trim_matches('/');
+    if trimmed.is_empty() || trimmed == "." {
+        Some(".".to_string())
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
 /// Immediate parent subsystem in the directory hierarchy, if any.
 pub fn parent_subsystem_of(subsystem_id: &str) -> Option<String> {
     if subsystem_id == "." || subsystem_id.is_empty() {
@@ -286,20 +299,34 @@ pub fn derive_generation_architecture(
             .then_with(|| a.layer_name.cmp(&b.layer_name))
     });
 
-    // Cross-subsystem edges from resolved edges.
+    // Cross-subsystem edges from resolved architectural edges (Imports, Calls,
+    // Implements, Extends, WiredTo — excluding References and containment noise).
     let mut edge_counts: BTreeMap<(String, String), (u32, BTreeSet<String>)> = BTreeMap::new();
     for edge in &resolution.edges {
+        if !devmap_analyze::is_architectural_edge_kind(edge.edge_kind) {
+            continue;
+        }
         let Some(src_sub) = file_to_subsystem.get(&edge.source_file) else {
             continue;
         };
-        let Some(dst_sub) = file_to_subsystem.get(&edge.target_file) else {
+        let dst_sub_owned;
+        let dst_sub = if let Some(sub) = file_to_subsystem.get(&edge.target_file) {
+            sub.as_str()
+        } else if let Some(go_sub) = normalize_go_package_subsystem(&edge.target_file) {
+            if sub_files.contains_key(&go_sub) {
+                dst_sub_owned = go_sub;
+                dst_sub_owned.as_str()
+            } else {
+                continue;
+            }
+        } else {
             continue;
         };
-        if src_sub == dst_sub {
+        if src_sub.as_str() == dst_sub {
             continue;
         }
         let entry = edge_counts
-            .entry((src_sub.clone(), dst_sub.clone()))
+            .entry((src_sub.clone(), dst_sub.to_string()))
             .or_insert_with(|| (0, BTreeSet::new()));
         entry.0 = entry.0.saturating_add(1);
         if entry.1.len() < MAX_SAMPLE_SUBSYSTEM_EDGES {
@@ -760,5 +787,135 @@ mod tests {
         assert_eq!(arch_after.generation_id, gen2);
         assert_eq!(arch_after.files.len(), 1);
         assert_eq!(arch_after.files[0].file_path, "api/handler.ts");
+    }
+
+    #[test]
+    fn derive_generation_architecture_normalizes_go_package_targets_and_excludes_references() {
+        use devmap_extract::model::{Confidence, EdgeKind};
+        use devmap_resolve::model::ResolvedEdge;
+
+        let extractions = vec![
+            extract_file(
+                "backend/go_orchestrator/devcouncil/main.go",
+                "package devcouncil\nfunc Run() {}\n",
+            ),
+            extract_file(
+                "backend/go_orchestrator/policy/eval.go",
+                "package policy\nfunc Eval() {}\n",
+            ),
+            extract_file(
+                "manvi/internal/runner/run.go",
+                "package runner\nfunc Exec() {}\n",
+            ),
+            extract_file(
+                "manvi/internal/store/db.go",
+                "package store\nfunc Save() {}\n",
+            ),
+        ];
+
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&extractions);
+        let mut resolution = resolver.resolve_all(&extractions).expect("resolve");
+        resolution.edges = vec![
+            // Synthetic Go package:* import (DevCouncil pattern) — must be recovered
+            ResolvedEdge {
+                source_symbol: "backend/go_orchestrator/devcouncil/main.go".to_string(),
+                source_file: "backend/go_orchestrator/devcouncil/main.go".to_string(),
+                target_symbol: "package:backend/go_orchestrator/policy/policy".to_string(),
+                target_file: "package:backend/go_orchestrator/policy/policy".to_string(),
+                edge_kind: EdgeKind::Imports,
+                confidence: Confidence(0.95),
+                resolution: None,
+                details: None,
+                evidence: None,
+                access_mode: None,
+            },
+            // Synthetic Go package:* import (Manvi pattern) — must be recovered
+            ResolvedEdge {
+                source_symbol: "manvi/internal/runner/run.go".to_string(),
+                source_file: "manvi/internal/runner/run.go".to_string(),
+                target_symbol: "package:manvi/internal/store/store".to_string(),
+                target_file: "package:manvi/internal/store/store".to_string(),
+                edge_kind: EdgeKind::Imports,
+                confidence: Confidence(0.95),
+                resolution: None,
+                details: None,
+                evidence: None,
+                access_mode: None,
+            },
+            // External/unindexed Go package:* target — must NOT leak
+            ResolvedEdge {
+                source_symbol: "manvi/internal/runner/run.go".to_string(),
+                source_file: "manvi/internal/runner/run.go".to_string(),
+                target_symbol: "package:external/missing/missing".to_string(),
+                target_file: "package:external/missing/missing".to_string(),
+                edge_kind: EdgeKind::Imports,
+                confidence: Confidence(0.95),
+                resolution: None,
+                details: None,
+                evidence: None,
+                access_mode: None,
+            },
+            // Structural Calls edge — must be counted
+            ResolvedEdge {
+                source_symbol: "backend/go_orchestrator/devcouncil/main.go::Run".to_string(),
+                source_file: "backend/go_orchestrator/devcouncil/main.go".to_string(),
+                target_symbol: "backend/go_orchestrator/policy/eval.go::Eval".to_string(),
+                target_file: "backend/go_orchestrator/policy/eval.go".to_string(),
+                edge_kind: EdgeKind::Calls,
+                confidence: Confidence(0.9),
+                resolution: None,
+                details: None,
+                evidence: None,
+                access_mode: None,
+            },
+            // References noise edge — must be excluded
+            ResolvedEdge {
+                source_symbol: "backend/go_orchestrator/devcouncil/main.go::Run".to_string(),
+                source_file: "backend/go_orchestrator/devcouncil/main.go".to_string(),
+                target_symbol: "backend/go_orchestrator/policy/eval.go::Eval".to_string(),
+                target_file: "backend/go_orchestrator/policy/eval.go".to_string(),
+                edge_kind: EdgeKind::References,
+                confidence: Confidence(0.9),
+                resolution: None,
+                details: None,
+                evidence: None,
+                access_mode: None,
+            },
+        ];
+        let analysis = analyze(&extractions, &resolution);
+
+        let arch = super::derive_generation_architecture(1, &extractions, &resolution, &analysis);
+
+        let dc_edge = arch
+            .edges
+            .iter()
+            .find(|e| {
+                e.source_subsystem == "backend/go_orchestrator/devcouncil"
+                    && e.target_subsystem == "backend/go_orchestrator/policy"
+            })
+            .expect("DevCouncil Go package:* import edge should be recovered");
+        assert_eq!(
+            dc_edge.edge_count, 2,
+            "expected 1 Go package:* Imports + 1 Calls, excluding References"
+        );
+
+        let manvi_edge = arch
+            .edges
+            .iter()
+            .find(|e| {
+                e.source_subsystem == "manvi/internal/runner"
+                    && e.target_subsystem == "manvi/internal/store"
+            })
+            .expect("Manvi Go package:* import edge should be recovered");
+        assert_eq!(manvi_edge.edge_count, 1);
+
+        assert!(
+            !arch
+                .edges
+                .iter()
+                .any(|e| e.target_subsystem == "external/missing"),
+            "unindexed external package:* target must not appear in subsystem edges"
+        );
     }
 }
