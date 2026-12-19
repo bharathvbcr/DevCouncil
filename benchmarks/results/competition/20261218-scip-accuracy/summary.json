@@ -1,0 +1,117 @@
+{
+  "mode": "accuracy",
+  "tools": [
+    "devmap"
+  ],
+  "skipped_tools": [
+    "codegraph",
+    "cbm",
+    "gitnexus",
+    "graphify",
+    "gortex",
+    "serena",
+    "aider",
+    "scip",
+    "codeql",
+    "semgrep"
+  ],
+  "repositories": [
+    "devcouncil"
+  ],
+  "cells": {
+    "devcouncil/devmap/cli": {
+      "status": "partially_unverified",
+      "symbols": 27,
+      "expected": 23,
+      "returned": 49,
+      "true_positives": 23,
+      "unverified_cells": 9,
+      "capped_answers": 0,
+      "precision": 0.46938775510204084,
+      "recall": 1.0,
+      "f1": 0.6388888888888888,
+      "by_stratum": {
+        "direct": {
+          "symbols": 26,
+          "expected": 21,
+          "returned": 46,
+          "true_positives": 21,
+          "precision": 0.45652173913043476,
+          "recall": 1.0,
+          "f1": 0.626865671641791,
+          "unverified_cells": 9,
+          "capped_answers": 0
+        },
+        "namesake": {
+          "symbols": 1,
+          "expected": 0,
+          "returned": 0,
+          "true_positives": 0,
+          "precision": null,
+          "recall": null,
+          "f1": null,
+          "unverified_cells": 1,
+          "capped_answers": 0
+        },
+        "interface": {
+          "symbols": 1,
+          "expected": 2,
+          "returned": 3,
+          "true_positives": 2,
+          "precision": 0.6666666666666666,
+          "recall": 1.0,
+          "f1": 0.8,
+          "unverified_cells": 0,
+          "capped_answers": 0
+        }
+      }
+    },
+    "devcouncil/devmap/mcp": {
+      "status": "partially_unverified",
+      "symbols": 27,
+      "expected": 23,
+      "returned": 49,
+      "true_positives": 23,
+      "unverified_cells": 9,
+      "capped_answers": 0,
+      "precision": 0.46938775510204084,
+      "recall": 1.0,
+      "f1": 0.6388888888888888,
+      "by_stratum": {
+        "direct": {
+          "symbols": 26,
+          "expected": 21,
+          "returned": 46,
+          "true_positives": 21,
+          "precision": 0.45652173913043476,
+          "recall": 1.0,
+          "f1": 0.626865671641791,
+          "unverified_cells": 9,
+          "capped_answers": 0
+        },
+        "namesake": {
+          "symbols": 1,
+          "expected": 0,
+          "returned": 0,
+          "true_positives": 0,
+          "precision": null,
+          "recall": null,
+          "f1": null,
+          "unverified_cells": 1,
+          "capped_answers": 0
+        },
+        "interface": {
+          "symbols": 1,
+          "expected": 2,
+          "returned": 3,
+          "true_positives": 2,
+          "precision": 0.6666666666666666,
+          "recall": 1.0,
+          "f1": 0.8,
+          "unverified_cells": 0,
+          "capped_answers": 0
+        }
+      }
+    }
+  }
+}

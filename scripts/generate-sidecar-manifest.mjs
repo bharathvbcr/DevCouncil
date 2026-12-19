@@ -195,8 +195,10 @@ export function buildSignedSidecarManifest(opts) {
       `unknown sidecar tool profile ${JSON.stringify(tool)} (expected one of: ${Object.keys(TOOL_PROFILES).join(", ")})`,
     );
   }
-  if (!/^v\d+\.\d+\.\d+$/.test(tag)) {
-    throw new Error(`release tag must be vMAJOR.MINOR.PATCH, got ${JSON.stringify(tag)}`);
+  if (!/^v\d+\.\d+\.\d+(?:-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/.test(tag)) {
+    throw new Error(
+      `release tag must be vMAJOR.MINOR.PATCH (with optional prerelease), got ${JSON.stringify(tag)}`,
+    );
   }
   const schemas = readSchemaVersions({ schemaFile, installScript });
   const baseUrl = (repoUrl || profile.defaultRepoUrl).replace(/\/+$/, "");

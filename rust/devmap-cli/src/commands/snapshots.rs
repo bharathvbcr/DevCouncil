@@ -1,4 +1,4 @@
-use devmap_query::{semantic_snapshots, Request};
+use devmap_query::{semantic_snapshots_from_store, Request};
 
 use crate::cli::Cli;
 use crate::output::{emit_json, open_for_read};
@@ -17,16 +17,15 @@ pub(crate) struct Args {
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let Args { file, budget } = args;
     let store = open_for_read(cli)?.require_plain()?;
-    let extractions = store.latest_extractions()?;
-    let resp = semantic_snapshots(
-        &extractions,
+    let resp = semantic_snapshots_from_store(
+        &store,
         Request {
             query: file.clone(),
             token_budget: *budget,
             min_confidence: 0.0,
             max_depth: 1,
         },
-    );
+    )?;
     emit_json(cli, &serde_json::to_value(&resp)?)?;
     Ok(())
 }
