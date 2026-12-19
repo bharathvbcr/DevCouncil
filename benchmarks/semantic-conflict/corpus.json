@@ -1,0 +1,514 @@
+{
+  "schema_version": 1,
+  "corpus_id": "devmap-semantic-conflict-v1",
+  "description": "Offline multi-language labeled merge-commit corpus (Rust, Go, TypeScript) where git merge-tree succeeds with zero textual conflicts. Positive cases fail post-merge behavior/tests due to behavioral interference; negative cases merge and pass cleanly.",
+  "cases": [
+    {
+      "id": "rust-pos-01-1hop-caller-callee",
+      "language": "rust",
+      "label": "semantic_conflict",
+      "category": "caller_callee_1hop",
+      "description": "Left changes compute_discount return convention from percentage to basis points; right adjusts apply_checkout assuming percentage return.",
+      "base_files": {
+        "src/pricing.rs": "pub fn compute_discount(tier: u32) -> u32 {\n    if tier > 2 { 10 } else { 5 }\n}\n",
+        "src/checkout.rs": "use crate::pricing::compute_discount;\n\npub fn apply_checkout(subtotal: u32, tier: u32) -> u32 {\n    let pct = compute_discount(tier);\n    subtotal - (subtotal * pct / 100)\n}\n"
+      },
+      "left_files": {
+        "src/pricing.rs": "pub fn compute_discount(tier: u32) -> u32 {\n    if tier > 2 { 1000 } else { 500 }\n}\n"
+      },
+      "right_files": {
+        "src/checkout.rs": "use crate::pricing::compute_discount;\n\npub fn apply_checkout(subtotal: u32, tier: u32) -> u32 {\n    let pct = compute_discount(tier);\n    let capped = pct.min(50);\n    subtotal - (subtotal * capped / 100)\n}\n"
+      }
+    },
+    {
+      "id": "rust-pos-02-2hop-caller-callee",
+      "language": "rust",
+      "label": "semantic_conflict",
+      "category": "caller_callee_2hop",
+      "description": "2-hop transitive interference: render_invoice -> format_subtotal -> normalize_cents. Left mutates normalize_cents to round up; right mutates render_invoice assuming floor semantics.",
+      "base_files": {
+        "src/cents.rs": "pub fn normalize_cents(raw: i64) -> i64 {\n    raw - (raw % 10)\n}\n",
+        "src/subtotal.rs": "use crate::cents::normalize_cents;\n\npub fn format_subtotal(raw: i64) -> i64 {\n    normalize_cents(raw)\n}\n",
+        "src/invoice.rs": "use crate::subtotal::format_subtotal;\n\npub fn render_invoice(raw: i64) -> i64 {\n    let sub = format_subtotal(raw);\n    sub\n}\n"
+      },
+      "left_files": {
+        "src/cents.rs": "pub fn normalize_cents(raw: i64) -> i64 {\n    ((raw + 9) / 10) * 10\n}\n"
+      },
+      "right_files": {
+        "src/invoice.rs": "use crate::subtotal::format_subtotal;\n\npub fn render_invoice(raw: i64) -> i64 {\n    let sub = format_subtotal(raw);\n    sub + (raw - sub)\n}\n"
+      }
+    },
+    {
+      "id": "rust-pos-03-shared-state-override",
+      "language": "rust",
+      "label": "semantic_conflict",
+      "category": "shared_state_override",
+      "description": "Two disjoint impl BillingConfig methods concurrently override self.tax_rate in non-overlapping hunks; post-merge integration tests observe clobbered rate.",
+      "base_files": {
+        "src/billing.rs": "pub struct BillingConfig {\n    pub tax_rate: u32,\n    pub region: u32,\n}\n\nimpl BillingConfig {\n    pub fn apply_eu_defaults(&mut self) {\n        self.region = 1;\n    }\n\n    pub fn apply_promo_override(&mut self) {\n        self.region = 2;\n    }\n}\n"
+      },
+      "left_files": {
+        "src/billing.rs": "pub struct BillingConfig {\n    pub tax_rate: u32,\n    pub region: u32,\n}\n\nimpl BillingConfig {\n    pub fn apply_eu_defaults(&mut self) {\n        self.region = 1;\n        self.tax_rate = 20;\n    }\n\n    pub fn apply_promo_override(&mut self) {\n        self.region = 2;\n    }\n}\n"
+      },
+      "right_files": {
+        "src/billing.rs": "pub struct BillingConfig {\n    pub tax_rate: u32,\n    pub region: u32,\n}\n\nimpl BillingConfig {\n    pub fn apply_eu_defaults(&mut self) {\n        self.region = 1;\n    }\n\n    pub fn apply_promo_override(&mut self) {\n        self.region = 2;\n        self.tax_rate = 0;\n    }\n}\n"
+      }
+    },
+    {
+      "id": "rust-pos-04-signature-drift",
+      "language": "rust",
+      "label": "semantic_conflict",
+      "category": "signature_contract_drift",
+      "description": "Left adds a mandatory currency parameter to calc_fee; right adds a new call site to calc_fee with the old 1-arg signature in a separate file.",
+      "base_files": {
+        "src/fees.rs": "pub fn calc_fee(amount: i64) -> i64 {\n    amount / 50\n}\n",
+        "src/payout.rs": "pub fn prepare_payout(amount: i64) -> i64 {\n    amount\n}\n"
+      },
+      "left_files": {
+        "src/fees.rs": "pub fn calc_fee(amount: i64, currency_bps: i64) -> i64 {\n    amount * currency_bps / 10000\n}\n"
+      },
+      "right_files": {
+        "src/payout.rs": "use crate::fees::calc_fee;\n\npub fn prepare_payout(amount: i64) -> i64 {\n    amount - calc_fee(amount)\n}\n"
+      }
+    },
+    {
+      "id": "rust-pos-05-new-caller-mutated-callee",
+      "language": "rust",
+      "label": "semantic_conflict",
+      "category": "caller_callee_new_call",
+      "description": "Left mutates parse_retry_ms to return seconds instead of milliseconds; right adds a brand-new caller in scheduler.rs calling parse_retry_ms expecting ms.",
+      "base_files": {
+        "src/retry.rs": "pub fn parse_retry_ms(raw: u64) -> u64 {\n    raw * 1000\n}\n",
+        "src/scheduler.rs": "pub fn next_tick(base: u64) -> u64 {\n    base + 50\n}\n"
+      },
+      "left_files": {
+        "src/retry.rs": "pub fn parse_retry_ms(raw: u64) -> u64 {\n    raw\n}\n"
+      },
+      "right_files": {
+        "src/scheduler.rs": "use crate::retry::parse_retry_ms;\n\npub fn next_tick(base: u64) -> u64 {\n    base + parse_retry_ms(5)\n}\n"
+      }
+    },
+    {
+      "id": "rust-neg-01-distinct-struct-field",
+      "language": "rust",
+      "label": "clean_merge",
+      "category": "hard_negative_non_aliasing_field",
+      "description": "Left mutates Order::status and right mutates Shipment::status in separate impl blocks. Distinct receiver types do not alias.",
+      "base_files": {
+        "src/order.rs": "pub struct Order { pub status: u32 }\nimpl Order {\n    pub fn mark_paid(&mut self) {\n        self.status = 1;\n    }\n}\n",
+        "src/shipment.rs": "pub struct Shipment { pub status: u32 }\nimpl Shipment {\n    pub fn mark_packed(&mut self) {\n        self.status = 1;\n    }\n}\n"
+      },
+      "left_files": {
+        "src/order.rs": "pub struct Order { pub status: u32 }\nimpl Order {\n    pub fn mark_paid(&mut self) {\n        self.status = 2;\n    }\n}\n"
+      },
+      "right_files": {
+        "src/shipment.rs": "pub struct Shipment { pub status: u32 }\nimpl Shipment {\n    pub fn mark_packed(&mut self) {\n        self.status = 3;\n    }\n}\n"
+      }
+    },
+    {
+      "id": "rust-neg-02-distinct-struct-timeout",
+      "language": "rust",
+      "label": "clean_merge",
+      "category": "hard_negative_non_aliasing_field",
+      "description": "Left mutates HttpClient::timeout and right mutates DbPool::timeout. Same field leaf name, distinct non-aliasing types.",
+      "base_files": {
+        "src/http.rs": "pub struct HttpClient { pub timeout: u64 }\nimpl HttpClient {\n    pub fn tune(&mut self) {\n        self.timeout = 100;\n    }\n}\n",
+        "src/db.rs": "pub struct DbPool { pub timeout: u64 }\nimpl DbPool {\n    pub fn tune(&mut self) {\n        self.timeout = 200;\n    }\n}\n"
+      },
+      "left_files": {
+        "src/http.rs": "pub struct HttpClient { pub timeout: u64 }\nimpl HttpClient {\n    pub fn tune(&mut self) {\n        self.timeout = 500;\n    }\n}\n"
+      },
+      "right_files": {
+        "src/db.rs": "pub struct DbPool { pub timeout: u64 }\nimpl DbPool {\n    pub fn tune(&mut self) {\n        self.timeout = 900;\n    }\n}\n"
+      }
+    },
+    {
+      "id": "rust-neg-03-local-var-same-name",
+      "language": "rust",
+      "label": "clean_merge",
+      "category": "hard_negative_local_var",
+      "description": "Left and right both reassign a local variable named total in unrelated functions.",
+      "base_files": {
+        "src/math_a.rs": "pub fn sum_a(x: i32) -> i32 {\n    let mut total = x;\n    total = total + 1;\n    total\n}\n",
+        "src/math_b.rs": "pub fn sum_b(y: i32) -> i32 {\n    let mut total = y;\n    total = total + 2;\n    total\n}\n"
+      },
+      "left_files": {
+        "src/math_a.rs": "pub fn sum_a(x: i32) -> i32 {\n    let mut total = x;\n    total = total + 10;\n    total\n}\n"
+      },
+      "right_files": {
+        "src/math_b.rs": "pub fn sum_b(y: i32) -> i32 {\n    let mut total = y;\n    total = total + 20;\n    total\n}\n"
+      }
+    },
+    {
+      "id": "rust-neg-04-disjoint-siblings",
+      "language": "rust",
+      "label": "clean_merge",
+      "category": "hard_negative_disjoint_siblings",
+      "description": "Left edits alpha and right edits beta in the same module with no call edge or shared state.",
+      "base_files": {
+        "src/utils.rs": "pub fn alpha(v: i32) -> i32 {\n    v + 1\n}\n\npub fn beta(v: i32) -> i32 {\n    v * 2\n}\n"
+      },
+      "left_files": {
+        "src/utils.rs": "pub fn alpha(v: i32) -> i32 {\n    v + 3\n}\n\npub fn beta(v: i32) -> i32 {\n    v * 2\n}\n"
+      },
+      "right_files": {
+        "src/utils.rs": "pub fn alpha(v: i32) -> i32 {\n    v + 1\n}\n\npub fn beta(v: i32) -> i32 {\n    v * 4\n}\n"
+      }
+    },
+    {
+      "id": "rust-neg-05-benign-2hop-logging",
+      "language": "rust",
+      "label": "clean_merge",
+      "category": "hard_negative_benign_2hop",
+      "description": "Benign 2-hop edit: top_handler -> mid_router -> leaf_check. Left adds a comment/trace in top_handler, right adjusts an internal buffer hint in leaf_check with identical semantics.",
+      "base_files": {
+        "src/leaf.rs": "pub fn leaf_check(n: usize) -> bool {\n    let _hint = 8usize;\n    n > 0\n}\n",
+        "src/mid.rs": "use crate::leaf::leaf_check;\n\npub fn mid_router(n: usize) -> bool {\n    leaf_check(n)\n}\n",
+        "src/top.rs": "use crate::mid::mid_router;\n\npub fn top_handler(n: usize) -> bool {\n    let ok = mid_router(n);\n    ok\n}\n"
+      },
+      "left_files": {
+        "src/top.rs": "use crate::mid::mid_router;\n\npub fn top_handler(n: usize) -> bool {\n    // trace entry\n    let ok = mid_router(n);\n    ok\n}\n"
+      },
+      "right_files": {
+        "src/leaf.rs": "pub fn leaf_check(n: usize) -> bool {\n    let _hint = 16usize;\n    n > 0\n}\n"
+      }
+    },
+    {
+      "id": "go-pos-01-1hop-caller-callee",
+      "language": "go",
+      "label": "semantic_conflict",
+      "category": "caller_callee_1hop",
+      "description": "Left changes ComputeTax to return inclusive total; right changes BuildReceipt assuming ComputeTax returns tax delta.",
+      "base_files": {
+        "tax.go": "package billing\n\nfunc ComputeTax(amount int) int {\n\treturn amount / 10\n}\n",
+        "receipt.go": "package billing\n\nfunc BuildReceipt(amount int) int {\n\ttax := ComputeTax(amount)\n\treturn amount + tax\n}\n"
+      },
+      "left_files": {
+        "tax.go": "package billing\n\nfunc ComputeTax(amount int) int {\n\treturn amount + amount/10\n}\n"
+      },
+      "right_files": {
+        "receipt.go": "package billing\n\nfunc BuildReceipt(amount int) int {\n\ttax := ComputeTax(amount)\n\tif tax < 0 {\n\t\treturn amount\n\t}\n\treturn amount + tax\n}\n"
+      }
+    },
+    {
+      "id": "go-pos-02-2hop-caller-callee",
+      "language": "go",
+      "label": "semantic_conflict",
+      "category": "caller_callee_2hop",
+      "description": "2-hop transitive interference: HandleRequest -> ResolveQuota -> BaseLimit. Left halves BaseLimit; right raises HandleRequest minimum assertion.",
+      "base_files": {
+        "limit.go": "package quota\n\nfunc BaseLimit(tier int) int {\n\treturn tier * 100\n}\n",
+        "resolve.go": "package quota\n\nfunc ResolveQuota(tier int) int {\n\treturn BaseLimit(tier)\n}\n",
+        "handler.go": "package quota\n\nfunc HandleRequest(tier int) int {\n\tq := ResolveQuota(tier)\n\treturn q\n}\n"
+      },
+      "left_files": {
+        "limit.go": "package quota\n\nfunc BaseLimit(tier int) int {\n\treturn tier * 50\n}\n"
+      },
+      "right_files": {
+        "handler.go": "package quota\n\nfunc HandleRequest(tier int) int {\n\tq := ResolveQuota(tier)\n\treturn q - 75\n}\n"
+      }
+    },
+    {
+      "id": "go-pos-03-shared-state-override",
+      "language": "go",
+      "label": "semantic_conflict",
+      "category": "shared_state_override",
+      "description": "Two methods on *ServerConfig concurrently override c.MaxConns in disjoint hunks.",
+      "base_files": {
+        "server.go": "package netcfg\n\ntype ServerConfig struct {\n\tMaxConns int\n\tMode     int\n}\n\nfunc (c *ServerConfig) ApplyProd() {\n\tc.Mode = 1\n}\n\nfunc (c *ServerConfig) ApplyBurst() {\n\tc.Mode = 2\n}\n"
+      },
+      "left_files": {
+        "server.go": "package netcfg\n\ntype ServerConfig struct {\n\tMaxConns int\n\tMode     int\n}\n\nfunc (c *ServerConfig) ApplyProd() {\n\tc.Mode = 1\n\tc.MaxConns = 64\n}\n\nfunc (c *ServerConfig) ApplyBurst() {\n\tc.Mode = 2\n}\n"
+      },
+      "right_files": {
+        "server.go": "package netcfg\n\ntype ServerConfig struct {\n\tMaxConns int\n\tMode     int\n}\n\nfunc (c *ServerConfig) ApplyProd() {\n\tc.Mode = 1\n}\n\nfunc (c *ServerConfig) ApplyBurst() {\n\tc.Mode = 2\n\tc.MaxConns = 512\n}\n"
+      }
+    },
+    {
+      "id": "go-pos-04-signature-drift",
+      "language": "go",
+      "label": "semantic_conflict",
+      "category": "signature_contract_drift",
+      "description": "Left changes FormatSlug(name string) to FormatSlug(name string, maxLen int); right adds a call to FormatSlug(raw) in routes.go.",
+      "base_files": {
+        "slug.go": "package web\n\nfunc FormatSlug(name string) string {\n\treturn name\n}\n",
+        "routes.go": "package web\n\nfunc BuildRoute(raw string) string {\n\treturn \"/\" + raw\n}\n"
+      },
+      "left_files": {
+        "slug.go": "package web\n\nfunc FormatSlug(name string, maxLen int) string {\n\tif len(name) > maxLen {\n\t\treturn name[:maxLen]\n\t}\n\treturn name\n}\n"
+      },
+      "right_files": {
+        "routes.go": "package web\n\nfunc BuildRoute(raw string) string {\n\treturn \"/\" + FormatSlug(raw)\n}\n"
+      }
+    },
+    {
+      "id": "go-pos-05-global-override-assignment",
+      "language": "go",
+      "label": "semantic_conflict",
+      "category": "shared_state_override",
+      "description": "Left and right concurrently override package-level global DefaultTimeout in two separate functions.",
+      "base_files": {
+        "config.go": "package client\n\nvar DefaultTimeout = 30\n\nfunc InitFast() int {\n\treturn 1\n}\n\nfunc InitSafe() int {\n\treturn 2\n}\n"
+      },
+      "left_files": {
+        "config.go": "package client\n\nvar DefaultTimeout = 30\n\nfunc InitFast() int {\n\tDefaultTimeout = 5\n\treturn 1\n}\n\nfunc InitSafe() int {\n\treturn 2\n}\n"
+      },
+      "right_files": {
+        "config.go": "package client\n\nvar DefaultTimeout = 30\n\nfunc InitFast() int {\n\treturn 1\n}\n\nfunc InitSafe() int {\n\tDefaultTimeout = 120\n\treturn 2\n}\n"
+      }
+    },
+    {
+      "id": "go-neg-01-distinct-struct-timeout",
+      "language": "go",
+      "label": "clean_merge",
+      "category": "hard_negative_non_aliasing_field",
+      "description": "Left mutates CacheConfig.Timeout and right mutates RetryPolicy.Timeout. Distinct receiver types do not alias.",
+      "base_files": {
+        "cache.go": "package cfg\n\ntype CacheConfig struct { Timeout int }\n\nfunc (c *CacheConfig) Reset() {\n\tc.Timeout = 10\n}\n",
+        "retry.go": "package cfg\n\ntype RetryPolicy struct { Timeout int }\n\nfunc (r *RetryPolicy) Reset() {\n\tr.Timeout = 10\n}\n"
+      },
+      "left_files": {
+        "cache.go": "package cfg\n\ntype CacheConfig struct { Timeout int }\n\nfunc (c *CacheConfig) Reset() {\n\tc.Timeout = 30\n}\n"
+      },
+      "right_files": {
+        "retry.go": "package cfg\n\ntype RetryPolicy struct { Timeout int }\n\nfunc (r *RetryPolicy) Reset() {\n\tr.Timeout = 60\n}\n"
+      }
+    },
+    {
+      "id": "go-neg-02-distinct-struct-limit",
+      "language": "go",
+      "label": "clean_merge",
+      "category": "hard_negative_non_aliasing_field",
+      "description": "Left mutates QueueOpts.Limit and right mutates PageOpts.Limit. Distinct receiver types do not alias.",
+      "base_files": {
+        "queue.go": "package opts\n\ntype QueueOpts struct { Limit int }\n\nfunc (q *QueueOpts) Tune() {\n\tq.Limit = 10\n}\n",
+        "page.go": "package opts\n\ntype PageOpts struct { Limit int }\n\nfunc (p *PageOpts) Tune() {\n\tp.Limit = 10\n}\n"
+      },
+      "left_files": {
+        "queue.go": "package opts\n\ntype QueueOpts struct { Limit int }\n\nfunc (q *QueueOpts) Tune() {\n\tq.Limit = 25\n}\n"
+      },
+      "right_files": {
+        "page.go": "package opts\n\ntype PageOpts struct { Limit int }\n\nfunc (p *PageOpts) Tune() {\n\tp.Limit = 50\n}\n"
+      }
+    },
+    {
+      "id": "go-neg-03-local-var-same-name",
+      "language": "go",
+      "label": "clean_merge",
+      "category": "hard_negative_local_var",
+      "description": "Left and right both reassign local variable count in independent functions.",
+      "base_files": {
+        "a.go": "package stats\n\nfunc CountA(n int) int {\n\tcount := n\n\tcount = count + 1\n\treturn count\n}\n",
+        "b.go": "package stats\n\nfunc CountB(n int) int {\n\tcount := n\n\tcount = count + 2\n\treturn count\n}\n"
+      },
+      "left_files": {
+        "a.go": "package stats\n\nfunc CountA(n int) int {\n\tcount := n\n\tcount = count + 5\n\treturn count\n}\n"
+      },
+      "right_files": {
+        "b.go": "package stats\n\nfunc CountB(n int) int {\n\tcount := n\n\tcount = count + 9\n\treturn count\n}\n"
+      }
+    },
+    {
+      "id": "go-neg-04-disjoint-siblings",
+      "language": "go",
+      "label": "clean_merge",
+      "category": "hard_negative_disjoint_siblings",
+      "description": "Left updates EncodeA and right updates EncodeB in the same file with no call edge or shared state.",
+      "base_files": {
+        "codec.go": "package codec\n\nfunc EncodeA(x int) int {\n\treturn x + 1\n}\n\nfunc EncodeB(x int) int {\n\treturn x + 2\n}\n"
+      },
+      "left_files": {
+        "codec.go": "package codec\n\nfunc EncodeA(x int) int {\n\treturn x + 10\n}\n\nfunc EncodeB(x int) int {\n\treturn x + 2\n}\n"
+      },
+      "right_files": {
+        "codec.go": "package codec\n\nfunc EncodeA(x int) int {\n\treturn x + 1\n}\n\nfunc EncodeB(x int) int {\n\treturn x + 20\n}\n"
+      }
+    },
+    {
+      "id": "go-neg-05-benign-comment-edit",
+      "language": "go",
+      "label": "clean_merge",
+      "category": "hard_negative_benign_comment",
+      "description": "Left adds a doc comment on ParseHeader; right adjusts an unrelated helper in another file.",
+      "base_files": {
+        "header.go": "package http\n\nfunc ParseHeader(raw string) string {\n\treturn raw\n}\n",
+        "footer.go": "package http\n\nfunc ParseFooter(raw string) string {\n\treturn raw\n}\n"
+      },
+      "left_files": {
+        "header.go": "package http\n\n// ParseHeader normalizes an HTTP header value.\nfunc ParseHeader(raw string) string {\n\treturn raw\n}\n"
+      },
+      "right_files": {
+        "footer.go": "package http\n\nfunc ParseFooter(raw string) string {\n\tif raw == \"\" {\n\t\treturn \"-\"\n\t}\n\treturn raw\n}\n"
+      }
+    },
+    {
+      "id": "ts-pos-01-1hop-caller-callee",
+      "language": "typescript",
+      "label": "semantic_conflict",
+      "category": "caller_callee_1hop",
+      "description": "Left changes normalizeScore to return 0..100 instead of 0..1; right updates rankItem assuming 0..1.",
+      "base_files": {
+        "src/score.ts": "export function normalizeScore(v: number): number {\n  return v / 100;\n}\n",
+        "src/rank.ts": "import { normalizeScore } from './score';\n\nexport function rankItem(v: number): number {\n  const s = normalizeScore(v);\n  return s * 10;\n}\n"
+      },
+      "left_files": {
+        "src/score.ts": "export function normalizeScore(v: number): number {\n  return v;\n}\n"
+      },
+      "right_files": {
+        "src/rank.ts": "import { normalizeScore } from './score';\n\nexport function rankItem(v: number): number {\n  const s = normalizeScore(v);\n  return Math.min(1, s) * 10;\n}\n"
+      }
+    },
+    {
+      "id": "ts-pos-02-2hop-caller-callee",
+      "language": "typescript",
+      "label": "semantic_conflict",
+      "category": "caller_callee_2hop",
+      "description": "2-hop transitive interference: renderBadge -> resolveThreshold -> baseThreshold. Left mutates baseThreshold; right mutates renderBadge.",
+      "base_files": {
+        "src/base.ts": "export function baseThreshold(): number {\n  return 10;\n}\n",
+        "src/threshold.ts": "import { baseThreshold } from './base';\n\nexport function resolveThreshold(): number {\n  return baseThreshold();\n}\n",
+        "src/badge.ts": "import { resolveThreshold } from './threshold';\n\nexport function renderBadge(v: number): boolean {\n  const t = resolveThreshold();\n  return v >= t;\n}\n"
+      },
+      "left_files": {
+        "src/base.ts": "export function baseThreshold(): number {\n  return 100;\n}\n"
+      },
+      "right_files": {
+        "src/badge.ts": "import { resolveThreshold } from './threshold';\n\nexport function renderBadge(v: number): boolean {\n  const t = resolveThreshold();\n  return v >= t + 5;\n}\n"
+      }
+    },
+    {
+      "id": "ts-pos-03-shared-state-override",
+      "language": "typescript",
+      "label": "semantic_conflict",
+      "category": "shared_state_override",
+      "description": "Two methods on class SessionStore concurrently override this.maxRetries in disjoint hunks.",
+      "base_files": {
+        "src/session.ts": "export class SessionStore {\n  maxRetries = 3;\n  tag = 'base';\n\n  enableStrict(): void {\n    this.tag = 'strict';\n  }\n\n  enableFast(): void {\n    this.tag = 'fast';\n  }\n}\n"
+      },
+      "left_files": {
+        "src/session.ts": "export class SessionStore {\n  maxRetries = 3;\n  tag = 'base';\n\n  enableStrict(): void {\n    this.tag = 'strict';\n    this.maxRetries = 1;\n  }\n\n  enableFast(): void {\n    this.tag = 'fast';\n  }\n}\n"
+      },
+      "right_files": {
+        "src/session.ts": "export class SessionStore {\n  maxRetries = 3;\n  tag = 'base';\n\n  enableStrict(): void {\n    this.tag = 'strict';\n  }\n\n  enableFast(): void {\n    this.tag = 'fast';\n    this.maxRetries = 8;\n  }\n}\n"
+      }
+    },
+    {
+      "id": "ts-pos-04-signature-drift",
+      "language": "typescript",
+      "label": "semantic_conflict",
+      "category": "signature_contract_drift",
+      "description": "Left changes formatCurrency(cents: number) to require a locale argument; right adds a call to formatCurrency(total) in summary.ts.",
+      "base_files": {
+        "src/currency.ts": "export function formatCurrency(cents: number): string {\n  return `$${(cents / 100).toFixed(2)}`;\n}\n",
+        "src/summary.ts": "export function buildSummary(total: number): string {\n  return String(total);\n}\n"
+      },
+      "left_files": {
+        "src/currency.ts": "export function formatCurrency(cents: number, locale: string): string {\n  return `${locale}:${(cents / 100).toFixed(2)}`;\n}\n"
+      },
+      "right_files": {
+        "src/summary.ts": "import { formatCurrency } from './currency';\n\nexport function buildSummary(total: number): string {\n  return formatCurrency(total);\n}\n"
+      }
+    },
+    {
+      "id": "ts-pos-05-implicit-wire-format-drift",
+      "language": "typescript",
+      "label": "semantic_conflict",
+      "category": "implicit_protocol_drift",
+      "description": "Subtle semantic conflict with no static call, signature, or shared-state edge: left changes JSON key name emitted in producer.ts while right parses the old key name in consumer.ts.",
+      "base_files": {
+        "src/producer.ts": "export function encodeEvent(id: string): string {\n  return JSON.stringify({ event_id: id });\n}\n",
+        "src/consumer.ts": "export function decodeEvent(raw: string): string {\n  const obj = JSON.parse(raw);\n  return obj.event_id ?? '';\n}\n"
+      },
+      "left_files": {
+        "src/producer.ts": "export function encodeEvent(id: string): string {\n  return JSON.stringify({ eventId: id });\n}\n"
+      },
+      "right_files": {
+        "src/consumer.ts": "export function decodeEvent(raw: string): string {\n  const obj = JSON.parse(raw);\n  if (!obj.event_id) throw new Error('missing');\n  return obj.event_id;\n}\n"
+      }
+    },
+    {
+      "id": "ts-neg-01-distinct-class-count",
+      "language": "typescript",
+      "label": "clean_merge",
+      "category": "hard_negative_non_aliasing_field",
+      "description": "Left mutates CartState.count and right mutates MetricsBatch.count in separate classes. Distinct receiver types do not alias.",
+      "base_files": {
+        "src/cart.ts": "export class CartState {\n  count = 0;\n  reset(): void {\n    this.count = 0;\n  }\n}\n",
+        "src/metrics.ts": "export class MetricsBatch {\n  count = 0;\n  reset(): void {\n    this.count = 0;\n  }\n}\n"
+      },
+      "left_files": {
+        "src/cart.ts": "export class CartState {\n  count = 0;\n  reset(): void {\n    this.count = 1;\n  }\n}\n"
+      },
+      "right_files": {
+        "src/metrics.ts": "export class MetricsBatch {\n  count = 0;\n  reset(): void {\n    this.count = 10;\n  }\n}\n"
+      }
+    },
+    {
+      "id": "ts-neg-02-distinct-class-status",
+      "language": "typescript",
+      "label": "clean_merge",
+      "category": "hard_negative_non_aliasing_field",
+      "description": "Left mutates JobRunner.status and right mutates UploadTask.status. Distinct classes do not alias.",
+      "base_files": {
+        "src/job.ts": "export class JobRunner {\n  status = 'idle';\n  finish(): void {\n    this.status = 'idle';\n  }\n}\n",
+        "src/upload.ts": "export class UploadTask {\n  status = 'idle';\n  finish(): void {\n    this.status = 'idle';\n  }\n}\n"
+      },
+      "left_files": {
+        "src/job.ts": "export class JobRunner {\n  status = 'idle';\n  finish(): void {\n    this.status = 'done';\n  }\n}\n"
+      },
+      "right_files": {
+        "src/upload.ts": "export class UploadTask {\n  status = 'idle';\n  finish(): void {\n    this.status = 'uploaded';\n  }\n}\n"
+      }
+    },
+    {
+      "id": "ts-neg-03-local-var-same-name",
+      "language": "typescript",
+      "label": "clean_merge",
+      "category": "hard_negative_local_var",
+      "description": "Left and right both reassign local variable acc in unrelated functions.",
+      "base_files": {
+        "src/calc_a.ts": "export function calcA(n: number): number {\n  let acc = n;\n  acc = acc + 1;\n  return acc;\n}\n",
+        "src/calc_b.ts": "export function calcB(n: number): number {\n  let acc = n;\n  acc = acc + 2;\n  return acc;\n}\n"
+      },
+      "left_files": {
+        "src/calc_a.ts": "export function calcA(n: number): number {\n  let acc = n;\n  acc = acc + 4;\n  return acc;\n}\n"
+      },
+      "right_files": {
+        "src/calc_b.ts": "export function calcB(n: number): number {\n  let acc = n;\n  acc = acc + 8;\n  return acc;\n}\n"
+      }
+    },
+    {
+      "id": "ts-neg-04-disjoint-siblings",
+      "language": "typescript",
+      "label": "clean_merge",
+      "category": "hard_negative_disjoint_siblings",
+      "description": "Left edits formatDate and right edits formatTime in the same module with no call edge or shared state.",
+      "base_files": {
+        "src/fmt.ts": "export function formatDate(d: number): string {\n  return `D${d}`;\n}\n\nexport function formatTime(t: number): string {\n  return `T${t}`;\n}\n"
+      },
+      "left_files": {
+        "src/fmt.ts": "export function formatDate(d: number): string {\n  return `DATE-${d}`;\n}\n\nexport function formatTime(t: number): string {\n  return `T${t}`;\n}\n"
+      },
+      "right_files": {
+        "src/fmt.ts": "export function formatDate(d: number): string {\n  return `D${d}`;\n}\n\nexport function formatTime(t: number): string {\n  return `TIME-${t}`;\n}\n"
+      }
+    },
+    {
+      "id": "ts-neg-05-benign-comment-edit",
+      "language": "typescript",
+      "label": "clean_merge",
+      "category": "hard_negative_benign_comment",
+      "description": "Left adds a comment in helperA; right adds an unrelated helperB in another file.",
+      "base_files": {
+        "src/helper_a.ts": "export function helperA(x: number): number {\n  return x + 1;\n}\n",
+        "src/helper_b.ts": "export function helperB(x: number): number {\n  return x * 2;\n}\n"
+      },
+      "left_files": {
+        "src/helper_a.ts": "// Increment input by one\nexport function helperA(x: number): number {\n  return x + 1;\n}\n"
+      },
+      "right_files": {
+        "src/helper_b.ts": "export function helperB(x: number): number {\n  return x * 3;\n}\n"
+      }
+    }
+  ]
+}

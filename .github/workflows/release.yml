@@ -543,8 +543,8 @@ jobs:
             ${{ steps.cargo-dist.outputs.paths }}
             ${{ env.BUILD_MANIFEST_NAME }}
   # Build standalone macOS + Linux bundles (`devcouncil_${TAG}_${OS}_${ARCH}.tar.gz`
-  # + `.sha256`) containing `devmap`, `dcverify`, `dcredact`, and `devcouncil`
-  # for action.yml and standalone consumers. Never restores Actions caches.
+  # + `.sha256`) containing `devmap`, `dcstore`, `dcverify`, `dcgrep`, `dcredact`,
+  # and `devcouncil` for action.yml and standalone consumers. Never restores Actions caches.
   build-standalone-bundles:
     name: build-standalone-bundles (${{ matrix.os }}/${{ matrix.arch }})
     permissions:
@@ -581,9 +581,9 @@ jobs:
           cache: false
       - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-gusset
-      - name: Build release devmap, dcverify, dcredact, and dc-parity
+      - name: Build release devmap, dcstore, dcverify, dcgrep, dcredact, and dc-parity
         working-directory: rust
-        run: cargo build --locked --release -p devmap-cli --bin devmap -p dc-verify --bin dcverify -p dc-redact-cli --bin dcredact -p dc-parity --bin dc-parity
+        run: cargo build --locked --release -p devmap-cli --bin devmap -p dc-store --bin dcstore -p dc-verify --bin dcverify -p dc-grep --bin dcgrep -p dc-redact-cli --bin dcredact -p dc-parity --bin dc-parity
       - name: Build devcouncil and package verified standalone tarball + sha256
         shell: bash
         env:
@@ -623,12 +623,14 @@ jobs:
 
           (cd backend/go_orchestrator && go build -o "${STAGE_DIR}/devcouncil" ./cmd/devcouncil)
           cp rust/target/release/devmap "${STAGE_DIR}/devmap"
+          cp rust/target/release/dcstore "${STAGE_DIR}/dcstore"
           cp rust/target/release/dcverify "${STAGE_DIR}/dcverify"
+          cp rust/target/release/dcgrep "${STAGE_DIR}/dcgrep"
           cp rust/target/release/dcredact "${STAGE_DIR}/dcredact"
-          chmod +x "${STAGE_DIR}/devcouncil" "${STAGE_DIR}/devmap" "${STAGE_DIR}/dcverify" "${STAGE_DIR}/dcredact"
+          chmod +x "${STAGE_DIR}/devcouncil" "${STAGE_DIR}/devmap" "${STAGE_DIR}/dcstore" "${STAGE_DIR}/dcverify" "${STAGE_DIR}/dcgrep" "${STAGE_DIR}/dcredact"
 
           ASSET="devcouncil_${RELEASE_TAG}_${BUNDLE_OS}_${BUNDLE_ARCH}.tar.gz"
-          tar -czf "${OUT_DIR}/${ASSET}" -C "${STAGE_DIR}" devcouncil devmap dcverify dcredact
+          tar -czf "${OUT_DIR}/${ASSET}" -C "${STAGE_DIR}" devcouncil devmap dcstore dcverify dcgrep dcredact
           (
             cd "$OUT_DIR"
             if command -v sha256sum >/dev/null 2>&1; then
@@ -651,7 +653,7 @@ jobs:
           path: rust/target/release/dc-parity
 
   # Download, checksum-verify, unpack into a clean directory, smoke-test all
-  # four binaries, and run dc-parity on each target OS before publishing.
+  # six binaries, and run dc-parity on each target OS before publishing.
   verify-standalone-bundles:
     name: verify-standalone-bundles (${{ matrix.os }}/${{ matrix.arch }})
     permissions:
@@ -727,7 +729,7 @@ jobs:
           UNPACK_DIR="$(mktemp -d "${RUNNER_TEMP}/standalone-unpack.XXXXXX")"
           tar -xzf "${BUNDLE_DIR}/${ASSET}" -C "$UNPACK_DIR"
 
-          for bin in devmap dcverify dcredact devcouncil; do
+          for bin in devmap dcstore dcverify dcgrep dcredact devcouncil; do
             if [ ! -x "${UNPACK_DIR}/${bin}" ]; then
               printf 'ERROR: unpacked archive is missing executable %s\n' "$bin" >&2
               exit 1
@@ -744,7 +746,10 @@ jobs:
               ;;
           esac
 
+          printf 'Unpacked dcstore: %s\n' "$("${UNPACK_DIR}/dcstore" --version)"
           printf 'Unpacked dcverify: %s\n' "$("${UNPACK_DIR}/dcverify" --version)"
+          "${UNPACK_DIR}/dcgrep" --help >/dev/null
+          printf 'Unpacked dcgrep: ok\n'
           printf 'Unpacked dcredact: %s\n' "$("${UNPACK_DIR}/dcredact" --version)"
           printf 'Unpacked devcouncil: %s\n' "$("${UNPACK_DIR}/devcouncil" --version)"
 
