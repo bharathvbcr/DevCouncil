@@ -195,7 +195,12 @@ use super::*;
 /// a dispatch candidate only for test callers in its own package directory.
 /// Stored Go edges and unresolved classes are stale. (Neither pull request
 /// bumped; their merges take 33.)
-pub const RESOLUTION_REUSE_EPOCH: &str = "33";
+/// 34: with no `go.mod` supplied, the resolver infers a synthetic root
+/// `GoModule` from shared intra-repository import prefixes (using only
+/// persisted extraction data, never `source_code`), so Go imports of local
+/// packages bind to them identically on cold and warm builds and stored Go
+/// edges and unresolved classes are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "34";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
