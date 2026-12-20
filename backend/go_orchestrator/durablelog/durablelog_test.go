@@ -297,6 +297,87 @@ func TestRedactCoversEveryFallbackScrubberShape(t *testing.T) {
 	}
 }
 
+func TestRedactAndStderrWriterScrubAllFallbackFamilies(t *testing.T) {
+	// Construct synthetic secrets dynamically so the test file carries no
+	// literal credential tokens.
+	googleOAuth := "ya29." + "a0AfH6SMC_" + strings.Repeat("AbCd1234", 4)
+	sendgridKey := "SG." + "aB12cD34eF56gH78iJ90kL" + "." + "mN12oP34qR56sT78uV90wX12yZ34aB56cD78eF90gH1"
+	pypiTok := "pypi-" + "AgEIcHlwaS5vcmc" + strings.Repeat("CjAxMjM0NTY3ODk", 5)
+	doTok := "dop_v1_" + strings.Repeat("0123456789abcdef", 4)
+	linearTok := "lin_api_" + strings.Repeat("AbCdEf0123456789", 2) + "abcdefgh"
+	groqKey := "gsk_" + strings.Repeat("AbCdEf0123456789", 3) + "abcd"
+	vaultTok := "hvs." + "CAESIJ" + strings.Repeat("AbCdEf0123456789", 2)
+	azureKey := strings.Repeat("AbCdEf0123456789+/aB", 4) + "abcdef=="
+	cookieSecret := "s3cr3tCookieVal99"
+	jwtAlgNone := "ey" + "JhbGciOiJub25lIn0." + "ey" + "JzdWIiOiIxMjM0NTY3ODkwIn0."
+
+	cases := []struct {
+		name   string
+		line   string
+		secret string
+	}{
+		{"cookie_header", "Cookie: session_id=" + cookieSecret + "; csrftoken=csrf98765", cookieSecret},
+		{"jwt_alg_none", "auth failed for " + jwtAlgNone + " on mcp", "eyJhbGciOiJub25lIn0"},
+		{"azure_account_key", "DefaultEndpointsProtocol=https;AccountName=demo;AccountKey=" + azureKey + ";EndpointSuffix=core.windows.net", azureKey},
+		{"google_oauth_ya29", "oauth failure " + googleOAuth, googleOAuth},
+		{"sendgrid_sg", "mail error " + sendgridKey, sendgridKey},
+		{"pypi_token", "publish error " + pypiTok, pypiTok},
+		{"digitalocean_dop_v1", "cloud error " + doTok, doTok},
+		{"linear_lin_api", "issue sync error " + linearTok, linearTok},
+		{"groq_gsk", "inference error " + groqKey, groqKey},
+		{"vault_hvs", "vault error " + vaultTok, vaultTok},
+	}
+
+	dir := t.TempDir()
+	l, err := Open(opts(dir, newClock(time.Now())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	stderrW := l.StderrWriter("mcp")
+
+	for _, tc := range cases {
+		t.Run("Redact/"+tc.name, func(t *testing.T) {
+			out := Redact(tc.line)
+			if strings.Contains(out, tc.secret) {
+				t.Errorf("Redact(%q) = %q still contains secret %q", tc.line, out, tc.secret)
+			}
+			if redact.ContainsFallbackSecret(out) {
+				t.Errorf("Redact(%q) = %q still matches fallback scrubber", tc.line, out)
+			}
+			if again := Redact(out); again != out {
+				t.Errorf("Redact is not idempotent on %q: got %q", out, again)
+			}
+		})
+		if _, err := stderrW.Write([]byte(tc.line + "\n")); err != nil {
+			t.Fatalf("StderrWriter.Write(%s): %v", tc.name, err)
+		}
+	}
+
+	closeLog(t, l)
+	persisted := read(t, filepath.Join(dir, "devcouncil.log"))
+	for _, tc := range cases {
+		if strings.Contains(persisted, tc.secret) {
+			t.Errorf("persisted devcouncil.log leaked %s secret %q:\n%s", tc.name, tc.secret, persisted)
+		}
+	}
+	if redact.ContainsFallbackSecret(persisted) {
+		t.Errorf("persisted devcouncil.log still matches fallback scrubber:\n%s", persisted)
+	}
+}
+
+func TestRedactFailsClosedOnScrubError(t *testing.T) {
+	orig := scrubSecrets
+	scrubSecrets = func(string) (string, error) {
+		return "", errors.New("fallback redaction did not converge: secret pattern still present")
+	}
+	t.Cleanup(func() { scrubSecrets = orig })
+
+	got := Redact("sensitive_secret=hunter2")
+	if got != redacted {
+		t.Fatalf("Redact on scrub error = %q, want %q", got, redacted)
+	}
+}
+
 func TestSymlinkedLiveFileIsRefused(t *testing.T) {
 	dir := t.TempDir()
 	target := filepath.Join(t.TempDir(), "victim")
