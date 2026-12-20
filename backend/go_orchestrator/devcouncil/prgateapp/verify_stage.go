@@ -11,6 +11,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
 const (
@@ -58,9 +59,12 @@ func (r VerifyReport) BlockingCount() int {
 }
 
 // runManviVerifyStage runs deterministic Manvi verification checks (`dcverify`
-// content gates + range/policy gates) against the ephemeral checkout strictly
-// AFTER installation credentials have been purged.
-func runManviVerifyStage(ctx context.Context, repoDir, baseSHA, headSHA, dcverifyBin string) VerifyReport {
+// content gates + range/policy gates) against the resolved `mergeBaseSHA..headSHA`
+// range in the ephemeral checkout strictly AFTER installation credentials have
+// been purged. It returns both the rendered VerifyReport and the underlying
+// verify.RangeResult + resolved mergeBaseSHA so Stage 3 (`devcouncil pr-gate`)
+// can reuse the precomputed result without invoking `dcverify` a second time.
+func runManviVerifyStage(ctx context.Context, repoDir, baseSHA, headSHA, dcverifyBin string) (VerifyReport, verify.RangeResult, string) {
 	report := VerifyReport{
 		BaseSHA:      baseSHA,
 		HeadSHA:      headSHA,
@@ -70,7 +74,24 @@ func runManviVerifyStage(ctx context.Context, repoDir, baseSHA, headSHA, dcverif
 		Degraded:     []string{},
 	}
 
-	state, gitErr := verify.CollectRangeState(ctx, repoDir, baseSHA, headSHA)
+	var (
+		mergeBaseSHA string
+		state        verify.RangeState
+		gitErr       error
+	)
+	git, gitSessErr := proc.NewGitSession(repoDir)
+	if gitSessErr != nil {
+		gitErr = gitSessErr
+	} else {
+		var mbErr error
+		mergeBaseSHA, mbErr = gitrev.MergeBaseSession(ctx, git, baseSHA, headSHA)
+		if mbErr != nil {
+			gitErr = fmt.Errorf("merge-base(%s, %s): %w", baseSHA, headSHA, mbErr)
+		} else {
+			state, gitErr = verify.CollectRangeState(ctx, repoDir, mergeBaseSHA, headSHA)
+		}
+	}
+
 	var rigorClient *dcverify.Client
 	if strings.TrimSpace(dcverifyBin) != "" {
 		rigorClient = dcverify.New(dcverifyBin, repoDir)
@@ -78,7 +99,7 @@ func runManviVerifyStage(ctx context.Context, repoDir, baseSHA, headSHA, dcverif
 
 	res := verify.RunRange(ctx, verify.RangeInput{
 		Root:     repoDir,
-		BaseSHA:  baseSHA,
+		BaseSHA:  mergeBaseSHA,
 		HeadSHA:  headSHA,
 		GateMode: "enforce",
 		State:    state,
@@ -144,7 +165,7 @@ func runManviVerifyStage(ctx context.Context, repoDir, baseSHA, headSHA, dcverif
 		report.Verdict = VerifyVerdictPassed
 		report.Passed = true
 	}
-	return report
+	return report, res, mergeBaseSHA
 }
 
 // deriveVerifyReportFromPRGate converts a prgate.Report into a VerifyReport
@@ -327,6 +348,19 @@ func buildDegradedVerifyCheckRun(headSHA, summary string) CheckRunRequest {
 		Output: CheckRunOutput{
 			Title:   "DevCouncil Verify: verification degraded (failing closed)",
 			Summary: summary,
+		},
+	}
+}
+
+func buildShortCircuitedVerifyCheckRun(headSHA string, dedup DedupReport) CheckRunRequest {
+	return CheckRunRequest{
+		Name:       VerifyCheckRunName,
+		HeadSHA:    headSHA,
+		Status:     "completed",
+		Conclusion: "failure", // NEVER neutral or success
+		Output: CheckRunOutput{
+			Title:   "DevCouncil Verify: skipped due to Stage 1 deduplication collision (failing closed)",
+			Summary: formatStage1ShortCircuitSummary("Manvi verification (`devcouncil/verify`)", dedup),
 		},
 	}
 }

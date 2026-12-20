@@ -44,6 +44,7 @@ func runPRGate(args []string) int {
   devcouncil pr-gate --base SHA [--head SHA] [--repo DIR | --project-root DIR]
                      [--mode enforce|advisory|off]
                      [--devmap BIN] [--dcverify BIN] [--dcredact BIN]
+                     [--precomputed-verify-json PATH]
                      [--format json|markdown|sarif|annotations]
                      [--json-out PATH] [--markdown-out PATH] [--sarif-out PATH]
                      [--annotations] [--build-index=true|false]
@@ -73,6 +74,7 @@ Exit codes:
 		devmapFlag               string
 		dcverifyFlag             string
 		dcredactFlag             string
+		precomputedVerifyJSON    string
 		allowLocalRedactFallback bool
 		formatFlag               string
 		jsonOut                  string
@@ -97,6 +99,7 @@ Exit codes:
 	fs.StringVar(&devmapFlag, "devmap", "", "devmap binary path (must be outside repository)")
 	fs.StringVar(&dcverifyFlag, "dcverify", "", "dcverify binary path (must be outside repository)")
 	fs.StringVar(&dcredactFlag, "dcredact", "", "dcredact binary path for fail-closed egress scrubbing (must be outside repository)")
+	fs.StringVar(&precomputedVerifyJSON, "precomputed-verify-json", "", "precomputed Stage 2 verify handoff JSON path (must be outside repository)")
 	fs.BoolVar(&allowLocalRedactFallback, "allow-local-redact-fallback", false, "explicit local-only override allowing pure-Go fallback scrubber when dcredact is absent")
 	fs.StringVar(&formatFlag, "format", "json", "stdout format: json, markdown, sarif, or annotations")
 	fs.StringVar(&jsonOut, "json-out", "", "write devcouncil.pr_gate/v1 JSON report to PATH")
@@ -200,6 +203,7 @@ Exit codes:
 		DevmapFlag:               devmapFlag,
 		DCVerifyFlag:             dcverifyFlag,
 		DCRedactFlag:             dcredactFlag,
+		PrecomputedVerifyJSON:    precomputedVerifyJSON,
 		AllowLocalRedactFallback: allowLocalRedactFallback,
 		Format:                   format,
 		JSONOut:                  jsonOut,

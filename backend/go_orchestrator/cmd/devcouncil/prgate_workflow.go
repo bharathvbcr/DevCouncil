@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/signal"
@@ -32,6 +35,7 @@ type prGateEvalOptions struct {
 	DevmapFlag               string
 	DCVerifyFlag             string
 	DCRedactFlag             string
+	PrecomputedVerifyJSON    string
 	AllowLocalRedactFallback bool
 	Format                   string
 	JSONOut                  string
@@ -146,34 +150,67 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 
 	var state verify.RangeState
 	var rangeGitErr error
-	if mbErr != nil {
-		rangeGitErr = fmt.Errorf("merge-base(%s, %s): %w", opts.BaseSHA, headSHA, mbErr)
+	var rangeRes verify.RangeResult
+	if strings.TrimSpace(opts.PrecomputedVerifyJSON) != "" {
+		if mbErr != nil {
+			console.Errorf("pr-gate: cannot validate --precomputed-verify-json: merge-base(%s, %s): %v\n", opts.BaseSHA, headSHA, mbErr)
+			return prgate.Report{Outcome: prgate.OutcomeError, ExitCode: prgate.ExitError}, prgate.ExitError
+		}
+		if opts.EnforceCoverage || strings.TrimSpace(opts.CoveragePath) != "" {
+			console.Errorf("pr-gate: --precomputed-verify-json cannot be combined with --coverage or --enforce-coverage\n")
+			return prgate.Report{Outcome: prgate.OutcomeError, ExitCode: prgate.ExitError}, prgate.ExitError
+		}
+		precomputed, loadErr := loadPrecomputedVerifyHandoff(
+			opts.Root,
+			opts.PrecomputedVerifyJSON,
+			opts.BaseSHA,
+			mergeBaseSHA,
+			headSHA,
+			opts.Mode,
+		)
+		if loadErr != nil {
+			console.Errorf("pr-gate: %v\n", loadErr)
+			return prgate.Report{Outcome: prgate.OutcomeError, ExitCode: prgate.ExitError}, prgate.ExitError
+		}
+		rangeRes = precomputed
+		state.Changed = append([]string(nil), rangeRes.ChangedFiles...)
+		if rangeRes.RigorError && (rangeRes.RigorErrorCode == verify.RangeErrGitError || rangeRes.RigorErrorCode == verify.RangeErrDirtyWorktree) {
+			detail := strings.TrimSpace(rangeRes.RigorErrorDetail)
+			if detail == "" {
+				detail = rangeRes.RigorErrorCode
+			}
+			rangeGitErr = errors.New(detail)
+		}
 	} else {
-		state, rangeGitErr = verify.CollectRangeState(ctx, opts.Root, mergeBaseSHA, headSHA)
-	}
+		if mbErr != nil {
+			rangeGitErr = fmt.Errorf("merge-base(%s, %s): %w", opts.BaseSHA, headSHA, mbErr)
+		} else {
+			state, rangeGitErr = verify.CollectRangeState(ctx, opts.Root, mergeBaseSHA, headSHA)
+		}
 
-	// Resolve dcverify strictly outside the repository under analysis.
-	rigorClient, dcverifyErr := resolvePRGateDCVerify(opts.Root, opts.DCVerifyFlag)
-	if dcverifyErr != nil {
-		// Pass nil client so verify.RunRange records dcverify_missing / error
-		// (fail closed, no AllowNoRigor).
-		rigorClient = nil
-	}
+		// Resolve dcverify strictly outside the repository under analysis.
+		rigorClient, dcverifyErr := resolvePRGateDCVerify(opts.Root, opts.DCVerifyFlag)
+		if dcverifyErr != nil {
+			// Pass nil client so verify.RunRange records dcverify_missing / error
+			// (fail closed, no AllowNoRigor).
+			rigorClient = nil
+		}
 
-	rangeRes := verify.RunRange(ctx, verify.RangeInput{
-		Root:             opts.Root,
-		BaseSHA:          mergeBaseSHA,
-		HeadSHA:          headSHA,
-		GateMode:         opts.Mode,
-		State:            state,
-		GitErr:           rangeGitErr,
-		Rigor:            rigorClient,
-		CoveragePath:     opts.CoveragePath,
-		EnforceCoverage:  opts.EnforceCoverage,
-		MinCoverageRatio: opts.MinCoverageRatio,
-	})
-	if dcverifyErr != nil && rangeRes.RigorError {
-		rangeRes.RigorErrorDetail = dcverifyErr.Error()
+		rangeRes = verify.RunRange(ctx, verify.RangeInput{
+			Root:             opts.Root,
+			BaseSHA:          mergeBaseSHA,
+			HeadSHA:          headSHA,
+			GateMode:         opts.Mode,
+			State:            state,
+			GitErr:           rangeGitErr,
+			Rigor:            rigorClient,
+			CoveragePath:     opts.CoveragePath,
+			EnforceCoverage:  opts.EnforceCoverage,
+			MinCoverageRatio: opts.MinCoverageRatio,
+		})
+		if dcverifyErr != nil && rangeRes.RigorError {
+			rangeRes.RigorErrorDetail = dcverifyErr.Error()
+		}
 	}
 
 	// Run DevMap build (if requested) + blast + breaking-check + diff-check + diagnostics + preview + shape-check on mergeBase..headSHA.
@@ -917,6 +954,130 @@ func resolveRealPath(p string) (string, error) {
 		return "", err
 	}
 	return filepath.Clean(resolved), nil
+}
+
+const maxPrecomputedVerifyBytes = 32 << 20 // 32 MiB
+
+func isPathWithinRoot(root, candidate string) bool {
+	rel, err := filepath.Rel(root, candidate)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
+}
+
+func ensurePathStrictlyOutsideRepo(root, candidate string) error {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return fmt.Errorf("resolve repository root %q: %w", root, err)
+	}
+	absRoot = filepath.Clean(absRoot)
+	absCand, err := filepath.Abs(candidate)
+	if err != nil {
+		return fmt.Errorf("resolve --precomputed-verify-json %q: %w", candidate, err)
+	}
+	absCand = filepath.Clean(absCand)
+	if isPathWithinRoot(absRoot, absCand) {
+		return fmt.Errorf("refusing --precomputed-verify-json %q inside repository under analysis", candidate)
+	}
+	resolvedRoot, rootErr := filepath.EvalSymlinks(absRoot)
+	if rootErr != nil {
+		resolvedRoot = absRoot
+	} else {
+		resolvedRoot = filepath.Clean(resolvedRoot)
+	}
+	if isPathWithinRoot(resolvedRoot, absCand) {
+		return fmt.Errorf("refusing --precomputed-verify-json %q inside repository under analysis", candidate)
+	}
+	if resolvedCand, candErr := filepath.EvalSymlinks(absCand); candErr == nil {
+		resolvedCand = filepath.Clean(resolvedCand)
+		if isPathWithinRoot(absRoot, resolvedCand) || isPathWithinRoot(resolvedRoot, resolvedCand) {
+			return fmt.Errorf("refusing --precomputed-verify-json %q inside repository under analysis", candidate)
+		}
+	}
+	return nil
+}
+
+func loadPrecomputedVerifyHandoff(
+	root string,
+	rawPath string,
+	wantBaseSHA string,
+	wantMergeBaseSHA string,
+	wantHeadSHA string,
+	wantGateMode string,
+) (verify.RangeResult, error) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return verify.RangeResult{}, errors.New("--precomputed-verify-json path is empty")
+	}
+	if err := ensurePathStrictlyOutsideRepo(root, trimmed); err != nil {
+		return verify.RangeResult{}, err
+	}
+	resolvedPath, err := resolveRealPath(trimmed)
+	if err != nil {
+		return verify.RangeResult{}, fmt.Errorf("resolve --precomputed-verify-json %q: %w", rawPath, err)
+	}
+	if err := ensurePathStrictlyOutsideRepo(root, resolvedPath); err != nil {
+		return verify.RangeResult{}, err
+	}
+	info, err := os.Stat(resolvedPath)
+	if err != nil {
+		return verify.RangeResult{}, fmt.Errorf("stat --precomputed-verify-json %q: %w", rawPath, err)
+	}
+	if info.IsDir() {
+		return verify.RangeResult{}, fmt.Errorf("refusing --precomputed-verify-json directory %q", rawPath)
+	}
+
+	f, err := os.Open(resolvedPath)
+	if err != nil {
+		return verify.RangeResult{}, fmt.Errorf("open --precomputed-verify-json %q: %w", rawPath, err)
+	}
+	defer f.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxPrecomputedVerifyBytes+1))
+	if err != nil {
+		return verify.RangeResult{}, fmt.Errorf("read --precomputed-verify-json %q: %w", rawPath, err)
+	}
+	if len(raw) > maxPrecomputedVerifyBytes {
+		return verify.RangeResult{}, fmt.Errorf("--precomputed-verify-json exceeds maximum allowed size (%d bytes)", maxPrecomputedVerifyBytes)
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var handoff verify.PrecomputedRangeHandoff
+	if err := dec.Decode(&handoff); err != nil {
+		return verify.RangeResult{}, fmt.Errorf("decode --precomputed-verify-json: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return verify.RangeResult{}, errors.New("decode --precomputed-verify-json: unexpected trailing JSON data")
+	}
+
+	if !gitrev.IsSHA40(handoff.BaseSHA) || handoff.BaseSHA != wantBaseSHA {
+		return verify.RangeResult{}, fmt.Errorf("--precomputed-verify-json base_sha mismatch: got %q, want %q", handoff.BaseSHA, wantBaseSHA)
+	}
+	if !gitrev.IsSHA40(handoff.MergeBaseSHA) || handoff.MergeBaseSHA != wantMergeBaseSHA {
+		return verify.RangeResult{}, fmt.Errorf("--precomputed-verify-json merge_base_sha mismatch: got %q, want %q", handoff.MergeBaseSHA, wantMergeBaseSHA)
+	}
+	if !gitrev.IsSHA40(handoff.HeadSHA) || handoff.HeadSHA != wantHeadSHA {
+		return verify.RangeResult{}, fmt.Errorf("--precomputed-verify-json head_sha mismatch: got %q, want %q", handoff.HeadSHA, wantHeadSHA)
+	}
+	if handoff.GateMode != wantGateMode {
+		return verify.RangeResult{}, fmt.Errorf("--precomputed-verify-json gate_mode mismatch: got %q, want %q", handoff.GateMode, wantGateMode)
+	}
+	if handoff.Result.BaseSHA != wantMergeBaseSHA {
+		return verify.RangeResult{}, fmt.Errorf("--precomputed-verify-json result.base_sha mismatch: got %q, want %q", handoff.Result.BaseSHA, wantMergeBaseSHA)
+	}
+	if handoff.Result.HeadSHA != wantHeadSHA {
+		return verify.RangeResult{}, fmt.Errorf("--precomputed-verify-json result.head_sha mismatch: got %q, want %q", handoff.Result.HeadSHA, wantHeadSHA)
+	}
+	if handoff.Result.GateMode != wantGateMode {
+		return verify.RangeResult{}, fmt.Errorf("--precomputed-verify-json result.gate_mode mismatch: got %q, want %q", handoff.Result.GateMode, wantGateMode)
+	}
+	if strings.TrimSpace(handoff.Result.Status) == "" {
+		return verify.RangeResult{}, errors.New("--precomputed-verify-json missing result.status")
+	}
+	return handoff.Result, nil
 }
 
 func ensureOutsideDirs(target string, forbiddenRoots []string) (string, error) {
