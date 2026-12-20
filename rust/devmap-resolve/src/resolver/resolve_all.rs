@@ -212,7 +212,12 @@ use super::*;
 /// (`evaluate_ts_fluent_chain`), and callable `$constructor(...)` factory
 /// bindings (extraction v145), so stored JS/TS edges and unresolved classes
 /// are stale.
-/// 38: Rust numeric tuple-struct field projections (`self.0`, `x.1`, against
+/// 38: with no `go.mod` supplied, the resolver infers a synthetic root
+/// `GoModule` from shared intra-repository import prefixes (using only
+/// persisted extraction data, never `source_code`), so Go imports of local
+/// packages bind to them identically on cold, warm, and snapshot-delta builds
+/// and stored Go edges and unresolved classes are stale.
+/// 39: Rust numeric tuple-struct field projections (`self.0`, `x.1`, against
 /// extraction v146), crate-scoped split-file `impl` lookup in `type_elsewhere`
 /// (parent module then same-crate before corpus-wide uniqueness, abstaining on
 /// intra-crate ambiguity), `UnresolvedClass::Builtin` classification for Rust
@@ -220,7 +225,7 @@ use super::*;
 /// exclusion for derived `Clone::clone`/`clone_from` and external crate types
 /// inherited via `use super::*` or Cargo external roots; stored Rust edges and
 /// unresolved classes are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "38";
+pub const RESOLUTION_REUSE_EPOCH: &str = "39";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

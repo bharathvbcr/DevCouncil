@@ -102,21 +102,25 @@ fn mcp_print_config_omits_db_by_default_and_uses_absolute_command() {
         json!("core"),
         "mcp --print-config must emit DEVMAP_MCP_TOOLS=core by default: {payload}"
     );
+}
 
-    let all_out = run(
+#[test]
+fn mcp_print_config_emits_all_when_tools_all_requested() {
+    let root = scratch("mcp-print-all");
+    let out = run(
         &root,
-        &["--json", "mcp", "--print-config", "--tools", "all"],
+        &["--json", "mcp", "--tools", "all", "--print-config"],
     );
     assert!(
-        all_out.status.success(),
+        out.status.success(),
         "{}",
-        String::from_utf8_lossy(&all_out.stderr)
+        String::from_utf8_lossy(&out.stderr)
     );
-    let all_payload = one_json(&all_out, "mcp --print-config --tools all");
+    let payload = one_json(&out, "mcp --tools all --print-config");
     assert_eq!(
-        all_payload["mcpServers"]["devmap"]["env"]["DEVMAP_MCP_TOOLS"],
+        payload["mcpServers"]["devmap"]["env"]["DEVMAP_MCP_TOOLS"],
         json!("all"),
-        "mcp --print-config --tools all must emit DEVMAP_MCP_TOOLS=all: {all_payload}"
+        "mcp --tools all --print-config must emit DEVMAP_MCP_TOOLS=all: {payload}"
     );
 }
 

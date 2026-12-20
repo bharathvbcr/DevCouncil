@@ -20,7 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use devmap_serve::mcp::{handle_line, StoreSlot};
+use devmap_serve::mcp::{handle_line, StoreSlot, ToolSet};
 use devmap_serve::repo_scope::{DamageKind, DamageStamp};
 use devmap_store::Store;
 use serde_json::{json, Value};
@@ -40,7 +40,15 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn plant_store(root: &Path) -> PathBuf {
-    plant_indexed_store(root)
+    let store = devmap_extract::paths::store_path(root);
+    std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+    let opened = Store::open(&store).expect("create store");
+    let resolution = devmap_resolve::Resolver::new().resolve_all(&[]).unwrap();
+    let analysis = devmap_analyze::analyze(&[], &resolution);
+    opened
+        .save_generation(&[], &resolution, &analysis)
+        .expect("seed generation");
+    store.canonicalize().unwrap()
 }
 
 /// A store holding one real generation, so `devmap_search` reads the
@@ -349,7 +357,7 @@ async fn a_store_first_opened_with_a_damaged_full_text_index_answers_everything_
 async fn damage_in_the_literal_sites_is_file_damage_and_not_index_damage() {
     let root = scratch("literals");
     let db = plant_literal_store(&root);
-    let slot = Arc::new(StoreSlot::new(&db).with_tool_set(devmap_serve::mcp::ToolSet::All));
+    let slot = Arc::new(StoreSlot::new(&db).with_tool_set(ToolSet::All));
     slot.get().expect("opens and caches the store");
     damage_payload_literals(&db);
 

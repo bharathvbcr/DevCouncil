@@ -2,7 +2,6 @@ package prgateapp
 
 import (
 	"context"
-	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -11,8 +10,6 @@ import (
 	"sync"
 	"testing"
 	"time"
-
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 )
 
 type recordingNotifier struct {
@@ -43,6 +40,31 @@ func writeSentinelBinary(t *testing.T, name, markerPath string) string {
 	script := fmt.Sprintf("#!/bin/sh\necho invoked >> %q\nexit 99\n", markerPath)
 	if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
 		t.Fatalf("write sentinel %s: %v", name, err)
+	}
+	return binPath
+}
+
+func writeStage34DevMapSentinel(t *testing.T, markerPath string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script sentinels require unix")
+	}
+	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, "devmap")
+	// Stage 1 (runLocalDedupWithDevMap) may invoke `devmap diff-fingerprint` on
+	// non-identical sibling diffs; fail only if Stage 3/4 subcommands (build,
+	// prgate-bundle, blast, merge-queue-plan, etc.) are invoked.
+	script := fmt.Sprintf(`#!/bin/sh
+for arg in "$@"; do
+  case "$arg" in
+    diff-fingerprint) exit 1 ;;
+  esac
+done
+echo invoked >> %q
+exit 99
+`, markerPath)
+	if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("write devmap sentinel: %v", err)
 	}
 	return binPath
 }
@@ -105,7 +127,7 @@ func TestCLIRunnerShortCircuitsOnStage1Collision(t *testing.T) {
 			runner := &CLIRunner{
 				DevCouncilBin: writeSentinelBinary(t, "devcouncil", devcouncilMarker),
 				DCVerifyBin:   writeSentinelBinary(t, "dcverify", dcverifyMarker),
-				DevMapBin:     writeSentinelBinary(t, "devmap", devmapMarker),
+				DevMapBin:     writeStage34DevMapSentinel(t, devmapMarker),
 				BuildIndex:    true,
 				Timeout:       30 * time.Second,
 			}
@@ -261,7 +283,7 @@ func TestServerProcessJobShortCircuitPublishesFailClosedChecksWithoutAutoFixInte
 	}
 }
 
-func TestCLIRunnerWritesPrecomputedVerifyHandoffOutsideRepo(t *testing.T) {
+func TestCLIRunnerInProcessUsesMergeBaseRangeAndSingleDCVerify(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("shell script fakes require unix")
 	}
@@ -283,46 +305,12 @@ func TestCLIRunnerWritesPrecomputedVerifyHandoffOutsideRepo(t *testing.T) {
 		t.Fatalf("write fake dcverify: %v", err)
 	}
 
-	capturedHandoff := filepath.Join(t.TempDir(), "captured-handoff.json")
-	capturedRepoDir := filepath.Join(t.TempDir(), "captured-repo-dir.txt")
-	capturedHandoffPath := filepath.Join(t.TempDir(), "captured-handoff-path.txt")
-	fakeDevCouncil := filepath.Join(t.TempDir(), "devcouncil")
-	devcouncilScript := fmt.Sprintf(`#!/bin/sh
-set -eu
-repo=""
-base=""
-head=""
-json_out=""
-precomputed=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --repo) repo="$2"; shift 2 ;;
-    --base) base="$2"; shift 2 ;;
-    --head) head="$2"; shift 2 ;;
-    --json-out) json_out="$2"; shift 2 ;;
-    --precomputed-verify-json) precomputed="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-if [ -z "$precomputed" ]; then
-  echo "missing --precomputed-verify-json" >&2
-  exit 11
-fi
-printf '%%s' "$repo" > %q
-printf '%%s' "$precomputed" > %q
-cp "$precomputed" %q
-mb="$(git -C "$repo" merge-base "$base" "$head")"
-cat > "$json_out" <<EOF
-{"schema":"devcouncil.pr_gate/v1","outcome":"success","exit_code":0,"mode":"enforce","base_sha":"$base","head_sha":"$head","merge_base_sha":"$mb"}
-EOF
-`, capturedRepoDir, capturedHandoffPath, capturedHandoff)
-	if err := os.WriteFile(fakeDevCouncil, []byte(devcouncilScript), 0o755); err != nil {
-		t.Fatalf("write fake devcouncil: %v", err)
-	}
-
+	devcouncilMarker := filepath.Join(t.TempDir(), "devcouncil.invoked")
 	runner := &CLIRunner{
-		DevCouncilBin: fakeDevCouncil,
+		DevCouncilBin: writeSentinelBinary(t, "devcouncil", devcouncilMarker),
 		DCVerifyBin:   fakeDCVerify,
+		DevMapBin:     writeFakeDevMap(t, ""),
+		BuildIndex:    false,
 		Timeout:       30 * time.Second,
 	}
 	suite, err := runner.RunSuite(context.Background(), RunRequest{
@@ -344,30 +332,15 @@ EOF
 	if !suite.Verify.Passed {
 		t.Fatalf("expected Verify.Passed=true, got %+v", suite.Verify)
 	}
-
-	// Verify handoff path was strictly outside checkout.repoDir.
-	repoDirBytes, _ := os.ReadFile(capturedRepoDir)
-	handoffPathBytes, _ := os.ReadFile(capturedHandoffPath)
-	if err := ensurePathOutside(string(repoDirBytes), string(handoffPathBytes)); err != nil {
-		t.Fatalf("handoff path must be outside repoDir: %v", err)
+	if suite.PRGate.BaseSHA != newBaseSHA || suite.PRGate.MergeBaseSHA != baseSHA || suite.PRGate.HeadSHA != headSHA {
+		t.Fatalf("unexpected PRGate range metadata: base=%s merge_base=%s head=%s (want base=%s merge_base=%s head=%s)",
+			suite.PRGate.BaseSHA, suite.PRGate.MergeBaseSHA, suite.PRGate.HeadSHA, newBaseSHA, baseSHA, headSHA)
 	}
-
-	raw, err := os.ReadFile(capturedHandoff)
-	if err != nil {
-		t.Fatalf("read captured handoff: %v", err)
+	if len(suite.Verify.ChangedFiles) != 1 || suite.Verify.ChangedFiles[0] != "app.go" {
+		t.Fatalf("expected merge-base range changed_files=[app.go] (not other.go from advanced main), got %v", suite.Verify.ChangedFiles)
 	}
-	var handoff verify.PrecomputedRangeHandoff
-	if err := json.Unmarshal(raw, &handoff); err != nil {
-		t.Fatalf("unmarshal handoff: %v", err)
-	}
-	if handoff.BaseSHA != newBaseSHA || handoff.MergeBaseSHA != baseSHA || handoff.HeadSHA != headSHA || handoff.GateMode != "enforce" {
-		t.Fatalf("unexpected handoff metadata: %+v (want base=%s merge_base=%s head=%s)", handoff, newBaseSHA, baseSHA, headSHA)
-	}
-	if handoff.Result.BaseSHA != baseSHA || handoff.Result.HeadSHA != headSHA || !handoff.Result.Passed {
-		t.Fatalf("unexpected handoff result: %+v", handoff.Result)
-	}
-	if len(handoff.Result.ChangedFiles) != 1 || handoff.Result.ChangedFiles[0] != "app.go" {
-		t.Fatalf("expected merge-base range changed_files=[app.go] (not other.go from advanced main), got %v", handoff.Result.ChangedFiles)
+	if _, statErr := os.Stat(devcouncilMarker); !os.IsNotExist(statErr) {
+		t.Fatalf("expected in-process pipeline to avoid spawning devcouncil subprocess")
 	}
 
 	countBytes, err := os.ReadFile(countFile)

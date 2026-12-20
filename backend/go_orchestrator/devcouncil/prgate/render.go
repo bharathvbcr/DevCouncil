@@ -283,7 +283,9 @@ func RenderMarkdown(r Report) string {
 	if r.MergeQueuePlan != nil {
 		b.WriteString("\n#### DevMap Merge Queue Plan\n\n")
 		fmt.Fprintf(&b, "- **Planner status:** `%s` (verified: `%t`)\n", safeWord(r.MergeQueuePlan.Status), r.MergeQueuePlan.Verified)
-		if r.MergeQueuePlan.Verified && r.MergeQueuePlan.Status != "degraded" {
+		if !r.MergeQueuePlan.Verified || r.MergeQueuePlan.Status == "degraded" {
+			b.WriteString("- **Fallback:** Failing closed because the DevMap merge-queue plan is unverified or degraded.\n")
+		} else {
 			formatTarget := func(t string) string {
 				if label, ok := r.MergeQueueLabels[t]; ok && strings.TrimSpace(label) != "" {
 					return safeWord(label)

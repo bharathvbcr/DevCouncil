@@ -13,47 +13,6 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
-// writeStage3IndexingFakeDevCouncil creates an executable shell script that
-// mimics Stage 3 (`devcouncil pr-gate --build-index=true`) by running
-// `devmap build .` inside `--repo` (which is checked out at `req.HeadSHA`)
-// before writing a valid prgate.Report JSON to `--json-out`.
-func writeStage3IndexingFakeDevCouncil(t *testing.T) string {
-	t.Helper()
-	binDir := t.TempDir()
-	binPath := filepath.Join(binDir, "devcouncil")
-	script := `#!/bin/sh
-set -eu
-repo=""
-base=""
-head=""
-json_out=""
-devmap_bin=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --repo) repo="$2"; shift 2 ;;
-    --base) base="$2"; shift 2 ;;
-    --head) head="$2"; shift 2 ;;
-    --json-out) json_out="$2"; shift 2 ;;
-    --devmap) devmap_bin="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-
-if [ -n "$devmap_bin" ]; then
-  (cd "$repo" && "$devmap_bin" build .) >/dev/null
-fi
-
-mb="$(git -C "$repo" merge-base "$base" "$head")"
-cat > "$json_out" <<EOF
-{"schema":"devcouncil.pr_gate/v1","outcome":"success","exit_code":0,"mode":"enforce","base_sha":"$base","head_sha":"$head","merge_base_sha":"$mb"}
-EOF
-`
-	if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
-		t.Fatalf("write stage3 fake devcouncil: %v", err)
-	}
-	return binPath
-}
-
 func setupShiftedOffsetMergeQueueFixture(t *testing.T) (fx *gitHTTPFixture, baseSHA, headSHA, sibConflictSHA, sibDisjointSHA string) {
 	t.Helper()
 	fx = newGitHTTPFixture(t, "")
@@ -106,10 +65,10 @@ func TestCLIRunnerStage4BuildsIsolatedBaseWorktreeWithoutClobberingHead(t *testi
 	fx, baseSHA, headSHA, sibConflictSHA, sibDisjointSHA := setupShiftedOffsetMergeQueueFixture(t)
 
 	runner := &CLIRunner{
-		DevCouncilBin: writeStage3IndexingFakeDevCouncil(t),
-		DevMapBin:     devmapBin,
-		BuildIndex:    true,
-		Timeout:       2 * time.Minute,
+		DevMapBin:   devmapBin,
+		DCVerifyBin: writeFakeDCVerify(t, ""),
+		BuildIndex:  true,
+		Timeout:     2 * time.Minute,
 	}
 
 	req := RunRequest{
@@ -267,9 +226,8 @@ func TestCLIRunnerStage4DegradesCleanlyOnWorktreeOrBuildFailure(t *testing.T) {
 	t.Run("base_worktree_creation_failure", func(t *testing.T) {
 		fx, baseSHA, headSHA, sibConflictSHA, _ := setupShiftedOffsetMergeQueueFixture(t)
 		runner := &CLIRunner{
-			DevCouncilBin: writeFakeDevCouncil(t),
-			DevMapBin:     "/nonexistent/devmap",
-			Timeout:       time.Minute,
+			DevMapBin: "/nonexistent/devmap",
+			Timeout:   time.Minute,
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
@@ -312,12 +270,38 @@ func TestCLIRunnerStage4DegradesCleanlyOnWorktreeOrBuildFailure(t *testing.T) {
 	t.Run("devmap_build_failure_does_not_fail_RunSuite", func(t *testing.T) {
 		fx, baseSHA, headSHA, sibConflictSHA, _ := setupShiftedOffsetMergeQueueFixture(t)
 
-		// Fake devmap binary: passes capability probe (`manifest --help`), fails `build`.
+		// Fake devmap binary: passes capability probe (`manifest --help`),
+		// succeeds on `prgate-bundle` (Stage 3 with BuildIndex=false), and
+		// fails `build` (Stage 4 base-worktree index build).
 		binDir := t.TempDir()
 		failingDevMap := filepath.Join(binDir, "devmap")
 		script := fmt.Sprintf(`#!/bin/sh
-if [ "$1" = "manifest" ] && [ "${2:-}" = "--help" ]; then
+subcmd=""
+is_help=0
+since="base"
+head="head"
+changed=""
+for arg in "$@"; do
+  case "$arg" in
+    --help) is_help=1 ;;
+    --since=*) since="${arg#--since=}" ;;
+    --head=*) head="${arg#--head=}" ;;
+    --changed-file=*)
+      f="${arg#--changed-file=}"
+      if [ -n "$changed" ]; then changed="$changed,"; fi
+      changed="$changed{\"path\":\"$f\",\"status\":{\"kind\":\"modified\"}}"
+      ;;
+    manifest|build|prgate-bundle) subcmd="$arg" ;;
+  esac
+done
+if [ "$subcmd" = "manifest" ] && [ "$is_help" = "1" ]; then
   echo "Usage: devmap manifest --graph-output <PATH>"
+  exit 0
+fi
+if [ "$subcmd" = "prgate-bundle" ]; then
+  cat <<EOF
+{"schema":"dc.prgate_bundle/v1","generation_id":1,"indexed_head":"$head","blast":{"change":"$since..$head","complete":true,"changed_files":[$changed],"seeds":[],"impacted":[],"tests":[],"unattributed":[],"unavailable":[]},"blast_error":null,"diff_check":{"change":"$since..$head","base_sha":"$since","head_sha":"$head","complete":true,"findings":[],"degraded":[]},"diff_check_error":null,"breaking_check":{"schema":"dc.breaking_check/v1","base_sha":"$since","head_sha":"$head","verdict":"pass","findings":[],"degraded":[],"cache_stats":{"extractor_mode":"ast"}},"breaking_check_error":null,"diagnostics":{"schema_version":1,"generation_id":1,"resolution":{},"dead":{"total":0,"items":[]},"unwired":{"total":0,"items":[]},"clones":{"groups":{"total":0,"items":[]}},"graph_intel":{"cycles":0,"hotspots_computed":true}},"diagnostics_error":null,"previews":[],"previews_error":null,"shape_check":null,"shape_check_error":null,"access_provenance":null,"access_provenance_error":null}
+EOF
   exit 0
 fi
 echo "simulated devmap build failure" >&2
@@ -328,10 +312,10 @@ exit 1
 		}
 
 		runner := &CLIRunner{
-			DevCouncilBin: writeFakeDevCouncil(t),
-			DevMapBin:     failingDevMap,
-			BuildIndex:    false,
-			Timeout:       time.Minute,
+			DCVerifyBin: writeFakeDCVerify(t, ""),
+			DevMapBin:   failingDevMap,
+			BuildIndex:  false,
+			Timeout:     time.Minute,
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
 		defer cancel()
@@ -372,6 +356,86 @@ exit 1
 	})
 }
 
+func TestCLIRunnerStage4NativeGitMergeTreeCatchesUnindexedSiblingConflicts(t *testing.T) {
+	devmapBin := testsupport.Devmap(t)
+	fx := newGitHTTPFixture(t, "")
+	fx.commitFile("src/lib.rs", "pub fn alpha() -> i32 { 1 }\n", "init src")
+	baseSHA := fx.commitFile("README.md", "# Demo\nversion: 0.1.0\n", "init readme")
+
+	// Primary PR edits src/lib.rs only (clean against both siblings).
+	runGit(t, fx.workDir, "checkout", "-b", "pr-primary", baseSHA)
+	headSHA := fx.commitFile("src/lib.rs", "pub fn alpha() -> i32 { 2 }\n", "primary edits lib")
+
+	// Sibling 1 edits README.md (unindexed).
+	runGit(t, fx.workDir, "checkout", "-b", "sib-doc-1", baseSHA)
+	sib1SHA := fx.commitFile("README.md", "# Demo\nversion: 0.2.0\n", "sib 1 edits readme")
+
+	// Sibling 2 edits the same line of README.md -> sibling-vs-sibling textual conflict!
+	runGit(t, fx.workDir, "checkout", "-b", "sib-doc-2", baseSHA)
+	sib2SHA := fx.commitFile("README.md", "# Demo\nversion: 0.3.0\n", "sib 2 edits readme")
+	fx.pushAll()
+
+	runner := &CLIRunner{
+		DevMapBin:   devmapBin,
+		DCVerifyBin: writeFakeDCVerify(t, ""),
+		BuildIndex:  true,
+		Timeout:     2 * time.Minute,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	res, err := runner.RunSuite(ctx, RunRequest{
+		Owner:      "acme",
+		Repo:       "demo",
+		CloneURL:   fx.cloneURL,
+		BaseRef:    "main",
+		BaseSHA:    baseSHA,
+		HeadSHA:    headSHA,
+		PullNumber: 40,
+		EventType:  "pull_request",
+		Siblings: []SiblingPR{
+			{Number: 41, BaseSHA: baseSHA, HeadSHA: sib1SHA},
+			{Number: 42, BaseSHA: baseSHA, HeadSHA: sib2SHA},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunSuite: %v", err)
+	}
+	plan := res.Dedup.MergeQueuePlan
+	if plan == nil {
+		t.Fatalf("expected non-nil Stage 4 MergeQueuePlan")
+	}
+	if plan.Status != "conflicts" || !plan.Verified {
+		t.Fatalf("expected verified conflicts plan, got status=%q verified=%v reason=%q", plan.Status, plan.Verified, plan.DegradedReason)
+	}
+	if len(plan.CompatibleBatches) != 2 {
+		t.Fatalf("expected conflicting siblings in 2 separate batches, got %+v", plan.CompatibleBatches)
+	}
+	var foundEdge bool
+	for _, edge := range plan.ConflictMatrix {
+		if (edge.TargetA == sib1SHA && edge.TargetB == sib2SHA) || (edge.TargetA == sib2SHA && edge.TargetB == sib1SHA) {
+			foundEdge = true
+			if !edge.GitMergeTreeConflict || edge.Relation != "git_merge_tree" {
+				t.Fatalf("expected git_merge_tree edge, got %+v", edge)
+			}
+			if len(edge.MergeTreePaths) != 1 || edge.MergeTreePaths[0] != "README.md" {
+				t.Fatalf("expected MergeTreePaths=[README.md], got %+v", edge.MergeTreePaths)
+			}
+		}
+	}
+	if !foundEdge {
+		t.Fatalf("expected sibling-vs-sibling merge-tree edge in ConflictMatrix: %+v", plan.ConflictMatrix)
+	}
+
+	// Verify Markdown check summary displays conflicted paths.
+	var md strings.Builder
+	renderMergeQueuePlanMarkdown(&md, plan, res.Dedup.MergeQueueLabels)
+	if !strings.Contains(md.String(), "`README.md`") || !strings.Contains(md.String(), "`git_merge_tree`") {
+		t.Fatalf("expected Markdown summary to display README.md and git_merge_tree:\n%s", md.String())
+	}
+}
+
 func TestCLIRunnerStage4ReceivesStage1MergeTreeConflictsAndSplitsBatches(t *testing.T) {
 	devmapBin := testsupport.Devmap(t)
 	fx := newGitHTTPFixture(t, "")
@@ -393,10 +457,9 @@ func TestCLIRunnerStage4ReceivesStage1MergeTreeConflictsAndSplitsBatches(t *test
 	fx.pushAll()
 
 	runner := &CLIRunner{
-		DevCouncilBin: writeStage3IndexingFakeDevCouncil(t),
-		DevMapBin:     devmapBin,
-		BuildIndex:    true,
-		Timeout:       2 * time.Minute,
+		DevMapBin:  devmapBin,
+		BuildIndex: true,
+		Timeout:    2 * time.Minute,
 	}
 
 	req := RunRequest{
@@ -416,15 +479,32 @@ func TestCLIRunnerStage4ReceivesStage1MergeTreeConflictsAndSplitsBatches(t *test
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 
-	res, err := runner.RunSuite(ctx, req)
+	// Prepare checkout and run Stage 1 dedup directly to capture the 3-way
+	// merge-tree conflict, then verify Stage 4 plumbs ExternalConflicts and
+	// splits batches (RunSuite itself short-circuits on Stage 1 blocking conflicts).
+	checkout, err := runner.prepareCheckout(ctx, req)
 	if err != nil {
-		t.Fatalf("RunSuite failed: %v", err)
+		t.Fatalf("prepareCheckout failed: %v", err)
 	}
-	if len(res.Dedup.Overlaps) != 1 || !res.Dedup.Overlaps[0].HasConflict {
-		t.Fatalf("expected Stage 1 textual conflict overlap, got %+v", res.Dedup.Overlaps)
+	defer checkout.cleanup()
+
+	dedupReport := runLocalDedupWithDevMap(
+		ctx,
+		checkout.repoDir,
+		checkout.noAuthGitEnv,
+		runner.DevMapBin,
+		req.BaseSHA,
+		req.HeadSHA,
+		req.BaseRef,
+		checkout.fetchedSiblings,
+		len(req.Siblings),
+		checkout.dedupDegraded,
+	)
+	if len(dedupReport.Overlaps) != 1 || !dedupReport.Overlaps[0].HasConflict {
+		t.Fatalf("expected Stage 1 textual conflict overlap, got %+v", dedupReport.Overlaps)
 	}
 
-	plan := res.Dedup.MergeQueuePlan
+	plan, _ := runner.runMergeQueuePlanStage(ctx, checkout, req, dedupReport)
 	if plan == nil {
 		t.Fatalf("expected Stage 4 MergeQueuePlan to be populated")
 	}

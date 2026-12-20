@@ -211,13 +211,13 @@ fn an_agent_host_can_speak_mcp_to_the_binary_over_a_pipe() {
     let tools = reply["result"]["tools"]
         .as_array()
         .unwrap_or_else(|| panic!("tools/list returned no tools array: {reply}"));
-    // Default `devmap mcp` serves the curated core tool set.
+    // Standalone `devmap mcp` defaults to the core profile from tools.v1.json.
     assert_eq!(
         tools.len(),
-        devmap_serve::mcp::CORE_TOOL_NAMES.len(),
-        "the pipe delivered {} tools against {} core published",
+        devmap_serve::mcp::core_tool_names().len(),
+        "default pipe delivered {} tools against {} core published",
         tools.len(),
-        devmap_serve::mcp::CORE_TOOL_NAMES.len()
+        devmap_serve::mcp::core_tool_names().len()
     );
     for tool in tools {
         let name = tool["name"].as_str().expect("every tool has a name");
@@ -233,7 +233,7 @@ fn an_agent_host_can_speak_mcp_to_the_binary_over_a_pipe() {
         );
     }
 
-    // Opting into `DEVMAP_MCP_TOOLS=all` still serves the full catalog.
+    // Opting into `--tools all` / `DEVMAP_MCP_TOOLS=all` delivers every tool.
     let mut all_server = Server::spawn(&db, &[("DEVMAP_MCP_TOOLS", "all")]);
     all_server.request(
         json!(1),
@@ -333,7 +333,7 @@ fn the_core_tool_set_lists_and_answers_only_the_core_tools() {
         .map(|tool| tool["name"].as_str().expect("named").to_string())
         .collect();
     listed.sort();
-    let mut core: Vec<String> = devmap_serve::mcp::CORE_TOOL_NAMES
+    let mut core: Vec<String> = devmap_serve::mcp::core_tool_names()
         .iter()
         .map(|name| name.to_string())
         .collect();
@@ -556,7 +556,7 @@ def compute_score(items, scale, offset):
             "arguments": {
                 "check": "clones",
                 "budget": 2000,
-                "kind": "exact",
+                "clone_kind": "exact",
                 "min_nodes": 1,
                 "path": "src/dup_a.py"
             }
