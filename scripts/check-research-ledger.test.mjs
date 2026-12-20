@@ -183,6 +183,105 @@ describe("DevCouncil check-research-ledger", () => {
     assert.equal(expectedStudyPathForFlag("DEVMAP_EXP_MY_TOPIC"), "docs/research/my-topic.md");
   });
 
+  it("rejects default-on Rust and Go DEVMAP_EXP_* env flags for active and iterate studies", () => {
+    const rustDirectTrue = detectDefaultOnEnvFlags(
+      'pub fn on() -> bool { std::env::var("DEVMAP_EXP_FAST_PATH").map(|v| v != "0").unwrap_or(true) }\n',
+      "rust/devmap-query/src/fast.rs",
+    );
+    assert.equal(rustDirectTrue.length, 1);
+    assert.equal(rustDirectTrue[0].flag, "DEVMAP_EXP_FAST_PATH");
+
+    const rustEnumDefault = detectDefaultOnEnvFlags(
+      [
+        'pub const EXP_FOO_ENV: &str = "DEVMAP_EXP_FOO";',
+        "#[derive(Default)]",
+        "pub enum FooMode { Off, #[default] Hybrid }",
+        "pub fn mode() -> FooMode {",
+        '    std::env::var(EXP_FOO_ENV).ok().map(|_| FooMode::Hybrid).unwrap_or(FooMode::Hybrid)',
+        "}",
+      ].join("\n"),
+      "rust/devmap-query/src/foo.rs",
+    );
+    assert.ok(rustEnumDefault.length >= 1);
+    assert.equal(rustEnumDefault[0].flag, "DEVMAP_EXP_FOO");
+
+    const rustUnwrapOrDefault = detectDefaultOnEnvFlags(
+      [
+        'pub const EXP_BAR_ENV: &str = "DEVMAP_EXP_BAR";',
+        "#[derive(Default)]",
+        "pub enum BarMode { Off, #[default] Enabled }",
+        "pub fn mode() -> BarMode {",
+        "    std::env::var(EXP_BAR_ENV).ok().map(|_| BarMode::Enabled).unwrap_or_default()",
+        "}",
+      ].join("\n"),
+      "rust/devmap-query/src/bar.rs",
+    );
+    assert.equal(rustUnwrapOrDefault.length, 1);
+    assert.equal(rustUnwrapOrDefault[0].flag, "DEVMAP_EXP_BAR");
+
+    const goNegated = detectDefaultOnEnvFlags(
+      'package p\nimport "os"\nfunc on() bool { return os.Getenv("DEVMAP_EXP_GO_OPT") != "0" }\n',
+      "backend/go_orchestrator/pkg/opt.go",
+    );
+    assert.equal(goNegated.length, 1);
+    assert.equal(goNegated[0].flag, "DEVMAP_EXP_GO_OPT");
+
+    const dir = makeFixture([
+      {
+        study_id: "foo-exp",
+        repository: "DevCouncil",
+        flag_name: "DEVMAP_EXP_FOO",
+        flag_kind: "env",
+        status: "active",
+        hypothesis_summary: "Active test study.",
+        owning_loop: "devmap-query",
+        study_path: "docs/research/foo-exp.md",
+      },
+      {
+        study_id: "go-opt",
+        repository: "DevCouncil",
+        flag_name: "DEVMAP_EXP_GO_OPT",
+        flag_kind: "env",
+        status: "iterate",
+        hypothesis_summary: "Iterate test study.",
+        owning_loop: "devcouncil-verify",
+        study_path: "docs/research/go-opt.md",
+      },
+    ]);
+    try {
+      writeFileSync(path.join(dir, "docs", "research", "foo-exp.md"), validStudyMarkdown("Foo"));
+      writeFileSync(path.join(dir, "docs", "research", "go-opt.md"), validStudyMarkdown("Go Opt"));
+      mkdirSync(path.join(dir, "rust", "devmap-query", "src"), { recursive: true });
+      writeFileSync(
+        path.join(dir, "rust", "devmap-query", "src", "foo.rs"),
+        'pub const EXP_FOO_ENV: &str = "DEVMAP_EXP_FOO";\npub fn on() -> bool { std::env::var(EXP_FOO_ENV).ok().map(|v| v != "0").unwrap_or(true) }\n',
+      );
+      mkdirSync(path.join(dir, "backend", "go_orchestrator", "pkg"), { recursive: true });
+      writeFileSync(
+        path.join(dir, "backend", "go_orchestrator", "pkg", "opt.go"),
+        'package pkg\nimport "os"\nfunc on() bool { return os.Getenv("DEVMAP_EXP_GO_OPT") != "0" }\n',
+      );
+
+      const res = checkResearchLedger(dir);
+      const joined = res.errors.join("\n");
+      assert.match(joined, /DEVMAP_EXP_FOO.*must default to off/);
+      assert.match(joined, /DEVMAP_EXP_GO_OPT.*must default to off/);
+
+      // Flip both to default-off -> passes cleanly.
+      writeFileSync(
+        path.join(dir, "rust", "devmap-query", "src", "foo.rs"),
+        'pub const EXP_FOO_ENV: &str = "DEVMAP_EXP_FOO";\npub fn on() -> bool { std::env::var(EXP_FOO_ENV).ok().is_some_and(|v| v == "1") }\n',
+      );
+      writeFileSync(
+        path.join(dir, "backend", "go_orchestrator", "pkg", "opt.go"),
+        'package pkg\nimport "os"\nfunc on() bool { return os.Getenv("DEVMAP_EXP_GO_OPT") == "1" }\n',
+      );
+      assert.deepEqual(checkResearchLedger(dir).errors, []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("rejects active Rust env flags whose enum #[default], empty parser branch, or unwrap_or fallback defaults to enabled", () => {
     const dir = makeFixture([
       {

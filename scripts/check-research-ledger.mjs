@@ -466,11 +466,19 @@ function extractBraceBody(src, openBraceIdx) {
  * Detect default-on experimental environment variable patterns in a Rust or Go
  * source file.
  * @param {string} sourceText
- * @param {"rust" | "go"} lang
+ * @param {string} langOrFile - `"rust"`, `"go"`, or a relative file path ending in `.rs`/`.go`
  * @param {string} [envPrefix]
- * @returns {Array<{ flag: string, reason: string }>}
+ * @returns {Array<{ flag: string, file: string, reason: string }>}
  */
-export function detectDefaultOnEnvFlags(sourceText, lang, envPrefix = ENV_PREFIX) {
+export function detectDefaultOnEnvFlags(sourceText, langOrFile, envPrefix = ENV_PREFIX) {
+  const lang =
+    langOrFile === "rust" || langOrFile.endsWith(".rs")
+      ? "rust"
+      : langOrFile === "go" || langOrFile.endsWith(".go")
+        ? "go"
+        : null;
+  if (!lang) return [];
+
   const escapedPrefix = envPrefix.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
   const envRe = new RegExp(`\\b(${escapedPrefix}[A-Z0-9_]+)\\b`, "g");
   let code = stripComments(sourceText, lang);
@@ -512,14 +520,14 @@ export function detectDefaultOnEnvFlags(sourceText, lang, envPrefix = ENV_PREFIX
     return null;
   };
 
-  /** @type {Array<{ flag: string, reason: string }>} */
+  /** @type {Array<{ flag: string, file: string, reason: string }>} */
   const violations = [];
   const seen = new Set();
   const pushViolation = (flag, reason) => {
     const key = `${flag}::${reason}`;
     if (!seen.has(key)) {
       seen.add(key);
-      violations.push({ flag, reason });
+      violations.push({ flag, file: langOrFile, reason });
     }
   };
 
@@ -536,7 +544,10 @@ export function detectDefaultOnEnvFlags(sourceText, lang, envPrefix = ENV_PREFIX
       const stmtEnd = after.indexOf(";");
       const stmt = stmtEnd >= 0 ? after.slice(0, stmtEnd) : after;
 
-      if (/\.(?:unwrap_or|map_or)\s*\(\s*true\b/.test(stmt) || /\.unwrap_or_else\s*\(\s*\|[^|]*\|\s*(?:\{\s*)?true\b/.test(stmt)) {
+      if (
+        /\.(?:unwrap_or|map_or)\s*\(\s*true\b/.test(stmt) ||
+        /\.(?:unwrap_or_else|map_or_else)\s*\(\s*\|[^|]*\|\s*(?:\{\s*)?true\b/.test(stmt)
+      ) {
         pushViolation(flag, "Rust env::var fallback defaults to true");
       }
       const truthyFallback = /\.(?:unwrap_or|unwrap_or_else|map_or)\s*\([^)]*"([^"]+)"/.exec(stmt);
@@ -756,9 +767,7 @@ export function scanExperimentalFlags(root, opts = {}) {
         for (const m of text.matchAll(envRe)) {
           flags.push({ flag: m[1], kind: "env", file: rel });
         }
-        for (const v of detectDefaultOnEnvFlags(text, "go", envPrefix)) {
-          defaultOnEnvViolations.push({ flag: v.flag, file: rel, reason: v.reason });
-        }
+        defaultOnEnvViolations.push(...detectDefaultOnEnvFlags(text, rel, envPrefix));
         continue;
       }
       if (base.endsWith(".rs")) {
@@ -770,9 +779,7 @@ export function scanExperimentalFlags(root, opts = {}) {
         for (const m of text.matchAll(RUST_CFG_EXP_RE)) {
           flags.push({ flag: m[1], kind: "cargo_feature", file: rel });
         }
-        for (const v of detectDefaultOnEnvFlags(text, "rust", envPrefix)) {
-          defaultOnEnvViolations.push({ flag: v.flag, file: rel, reason: v.reason });
-        }
+        defaultOnEnvViolations.push(...detectDefaultOnEnvFlags(text, rel, envPrefix));
       }
     }
   }
