@@ -54,14 +54,46 @@ pub use self::hits::{EVIDENCE_TEST_BUDGET_SHARE, EVIDENCE_TEST_DEPTH};
 use self::trace::shortest_path;
 pub(crate) use self::trace::PathSearch;
 use self::traversal::{
-    bare_callee_name, blast_radius_from_edges, component_note, compute_node_depths, family_of_path,
-    indexed_traversal_starts, indexed_traversal_starts_batch, indexed_traversed_edges, node_id_of,
-    reached_by, refuse_ambiguous_endpoint, sort_traversed_edges_by_hop_depth,
-    stratify_edges_by_depth, symbol_not_indexed_reason, BlastBand, BlastWalk, NamesakeRead,
-    AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS, EXPLORE_DEFINITION_OVERHEAD_TOKENS,
-    MAX_NEAR_MATCH_CANDIDATES, NO_TARGET_MATCHED_REASON, TRAVERSAL_MAX_NODES,
+    bare_callee_name, blast_radius_from_edges, blast_radius_from_edges_paginated, component_note,
+    compute_node_depths, family_of_path, indexed_traversal_starts, indexed_traversal_starts_batch,
+    indexed_traversed_edges, node_id_of, reached_by, refuse_ambiguous_endpoint,
+    sort_traversed_edges_by_hop_depth, stratify_edges_by_depth, symbol_not_indexed_reason,
+    BlastBand, BlastWalk, NamesakeRead, AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS,
+    EXPLORE_DEFINITION_OVERHEAD_TOKENS, MAX_NEAR_MATCH_CANDIDATES, NO_TARGET_MATCHED_REASON,
+    TRAVERSAL_MAX_NODES,
 };
-pub use self::traversal::{traversal_starts, traversed_resolution_edges};
+pub use self::traversal::{traversal_starts, traversed_resolution_edges, BLAST_LAYER_NODE_SAMPLE};
+
+fn validate_blast_cursor_bounds(cursor: Option<&BlastBandCursor>) -> anyhow::Result<()> {
+    let Some(cursor) = cursor else {
+        return Ok(());
+    };
+    if cursor.depth == 0 {
+        anyhow::bail!("blast pagination cursor depth must be at least 1");
+    }
+    if cursor.page_limit == Some(0) {
+        anyhow::bail!("blast pagination cursor page_limit must be at least 1");
+    }
+    Ok(())
+}
+
+fn validate_blast_cursor_generation(
+    cursor: Option<&BlastBandCursor>,
+    generation: Option<u32>,
+) -> anyhow::Result<()> {
+    let Some(expected_gen) = cursor.and_then(|c| c.generation_id) else {
+        return Ok(());
+    };
+    match generation {
+        Some(actual) if actual == expected_gen => Ok(()),
+        Some(actual) => anyhow::bail!(
+            "blast pagination cursor generation mismatch: cursor expects generation {expected_gen}, store is at generation {actual}"
+        ),
+        None => anyhow::bail!(
+            "blast pagination cursor generation mismatch: cursor expects generation {expected_gen}, store has no persisted generation"
+        ),
+    }
+}
 /// Tokens one edge costs in an answer's budget; public for callers that cut
 /// an edge list to a budget themselves (`impact --no-tests`).
 pub use self::traversal::{
@@ -1117,11 +1149,28 @@ impl<'a> StoreQueryEngine<'a> {
     /// remainder to the edges, as [`Self::affected_tests`] splits its own. A
     /// caller asking for 2,000 tokens is answered in 2,000.
     pub fn impact_layered(&self, req: Request<String>) -> anyhow::Result<LayeredImpact> {
+        self.impact_layered_with_cursor(req, None)
+    }
+
+    /// Paginated single-target inbound layered impact.
+    ///
+    /// When `cursor` is `Some`, resumes deterministically after
+    /// `(cursor.depth, cursor.after_symbol)` with up to `cursor.page_limit`
+    /// symbols per band (defaulting to `BLAST_LAYER_NODE_SAMPLE = 50`).
+    /// Fails closed if `cursor.depth == 0`, `cursor.page_limit == Some(0)`, or
+    /// `cursor.generation_id` does not match the store's current generation.
+    pub fn impact_layered_with_cursor(
+        &self,
+        req: Request<String>,
+        cursor: Option<&BlastBandCursor>,
+    ) -> anyhow::Result<LayeredImpact> {
         self.exit(|| {
             devmap_store::checked_min_confidence(req.min_confidence)?;
+            validate_blast_cursor_bounds(cursor)?;
             let layer_budget = req.token_budget / 2;
             let edge_budget = req.token_budget.saturating_sub(layer_budget);
             let Some((generation, index)) = self.generation_edges_with_id()? else {
+                validate_blast_cursor_generation(cursor, None)?;
                 let reason = "no persisted generation is available".to_string();
                 return Ok(LayeredImpact {
                     edges: unavailable_response(ResolutionAvailability::Unavailable {
@@ -1141,6 +1190,7 @@ impl<'a> StoreQueryEngine<'a> {
                     },
                 });
             };
+            validate_blast_cursor_generation(cursor, Some(generation))?;
             let direction = index.directed(true, req.min_confidence);
             let repo_root = self.latest_repo_root()?;
             let target = crate::path_norm::normalize_query_target(&req.query, repo_root.as_deref());
@@ -1156,6 +1206,7 @@ impl<'a> StoreQueryEngine<'a> {
                 None,
                 None,
                 Some(layer_budget),
+                cursor,
             )?;
             let added = self.attach_unresolved_namesakes(
                 generation,
@@ -1233,9 +1284,7 @@ impl<'a> StoreQueryEngine<'a> {
     ) -> anyhow::Result<LayeredImpact> {
         self.exit(|| {
             devmap_store::checked_min_confidence(min_confidence)?;
-            if let Some(0) = cursor.and_then(|c| c.page_limit) {
-                anyhow::bail!("blast pagination cursor page_limit must be at least 1");
-            }
+            validate_blast_cursor_bounds(cursor)?;
             let layer_budget = token_budget / 2;
             let edge_budget = token_budget.saturating_sub(layer_budget);
             let empty_layered = |reason: String| LayeredImpact {
@@ -1259,20 +1308,16 @@ impl<'a> StoreQueryEngine<'a> {
                 ));
             }
             let Some((generation, index)) = self.generation_edges_with_id()? else {
+                validate_blast_cursor_generation(cursor, None)?;
                 return Ok(empty_layered(
                     "no persisted generation is available".to_string(),
                 ));
             };
-            if let Some(expected_gen) = cursor.and_then(|c| c.generation_id) {
-                if expected_gen != generation {
-                    anyhow::bail!(
-                        "blast pagination cursor generation mismatch: cursor expects generation {expected_gen}, store is at generation {generation}"
-                    );
-                }
-            }
+            validate_blast_cursor_generation(cursor, Some(generation))?;
             let walk = self.blast_walk(&index, targets, max_depth, min_confidence)?;
             let seeds = walk.seeds.clone();
-            let mut blast_radius = walk.into_radius_paginated(layer_budget, cursor, Some(generation));
+            let mut blast_radius =
+                walk.into_radius_paginated(layer_budget, cursor, Some(generation));
             let mut edges = budget_take(Vec::<ResolvedEdge>::new(), edge_budget, |_| EDGE_TOKENS);
             edges.merge_honesty(blast_radius.layers.honesty.clone());
             let added = self.attach_unresolved_namesakes_for_starts(
@@ -2676,6 +2721,7 @@ path, or `file::symbol` for both `from` and `to`"
                 min_rung,
                 access_modes,
                 None,
+                None,
                 false,
                 summary.as_deref(),
                 None,
@@ -2750,6 +2796,7 @@ path, or `file::symbol` for both `from` and `to`"
             min_rung,
             access_modes,
             None,
+            None,
             true,
             summary,
             precomputed_starts,
@@ -2775,6 +2822,7 @@ path, or `file::symbol` for both `from` and `to`"
     /// nodes this answer's edge list does not contain. That is the right shape
     /// for `explore` and `affected`, which ask a wider question; it is the wrong
     /// shape for an answer whose other half is the edge list itself.
+    #[allow(clippy::too_many_arguments)]
     fn traverse_walked(
         &self,
         index: &GenerationEdges,
@@ -2783,6 +2831,7 @@ path, or `file::symbol` for both `from` and `to`"
         min_rung: Option<crate::rung::Rung>,
         access_modes: Option<&[devmap_resolve::model::AccessMode]>,
         band_budget: Option<u32>,
+        band_cursor: Option<&BlastBandCursor>,
     ) -> anyhow::Result<(Response<ResolvedEdge>, Option<BlastRadius>)> {
         let summary = self.generation_summary(index.generation())?;
         let (response, bands, _) = self.traverse_walked_inner(
@@ -2792,6 +2841,7 @@ path, or `file::symbol` for both `from` and `to`"
             min_rung,
             access_modes,
             band_budget,
+            band_cursor,
             false,
             summary.as_deref(),
             None,
@@ -2810,6 +2860,7 @@ path, or `file::symbol` for both `from` and `to`"
         min_rung: Option<crate::rung::Rung>,
         access_modes: Option<&[devmap_resolve::model::AccessMode]>,
         band_budget: Option<u32>,
+        band_cursor: Option<&BlastBandCursor>,
         defer_attribution: bool,
         summary: Option<&devmap_store::GenerationSummarySnapshot>,
         precomputed_starts: Option<Vec<(String, String)>>,
@@ -3124,8 +3175,16 @@ path, or `file::symbol` for both `from` and `to`"
             .reason()
             .filter(|_| call_blind.every_start_is_blind() && traversed.is_empty());
         let mut bands = band_budget.map(|budget| {
-            let mut radius =
-                blast_radius_from_edges(&start, &traversed, reverse, max_depth, budget, None);
+            let mut radius = blast_radius_from_edges_paginated(
+                &start,
+                &traversed,
+                reverse,
+                max_depth,
+                budget,
+                None,
+                band_cursor,
+                index.generation(),
+            );
             radius.layers.merge_honesty(honesty.clone());
             radius
         });
@@ -3304,6 +3363,30 @@ path, or `file::symbol` for both `from` and `to`"
         max_depth: usize,
         filter: Option<&crate::scope::NameQueryFilter>,
     ) -> anyhow::Result<ExploreReport> {
+        self.explore_filtered_with_cursor(
+            query,
+            limit,
+            token_budget,
+            min_confidence,
+            max_depth,
+            filter,
+            None,
+        )
+    }
+
+    /// [`Self::explore_filtered`] with deterministic pagination of
+    /// `blast_radius` depth bands via `cursor`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn explore_filtered_with_cursor(
+        &self,
+        query: &str,
+        limit: usize,
+        token_budget: u32,
+        min_confidence: f32,
+        max_depth: usize,
+        filter: Option<&crate::scope::NameQueryFilter>,
+        cursor: Option<&BlastBandCursor>,
+    ) -> anyhow::Result<ExploreReport> {
         self.exit(|| {
             self.read_composed(
                 || {
@@ -3314,6 +3397,7 @@ path, or `file::symbol` for both `from` and `to`"
                         min_confidence,
                         max_depth,
                         filter,
+                        cursor,
                     )
                 },
                 |report, note| {
@@ -3328,6 +3412,7 @@ path, or `file::symbol` for both `from` and `to`"
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn explore_once(
         &self,
         query: &str,
@@ -3336,11 +3421,17 @@ path, or `file::symbol` for both `from` and `to`"
         min_confidence: f32,
         max_depth: usize,
         filter: Option<&crate::scope::NameQueryFilter>,
+        cursor: Option<&BlastBandCursor>,
     ) -> anyhow::Result<ExploreReport> {
         // Refused here, before the empty-report shapes below can absorb it: a
         // threshold no comparison can evaluate is a bad request, not a
         // repository with nothing in it.
         devmap_store::checked_min_confidence(min_confidence)?;
+        validate_blast_cursor_bounds(cursor)?;
+        if cursor.and_then(|c| c.generation_id).is_some() {
+            let latest = self.store.latest_generation_id()?;
+            validate_blast_cursor_generation(cursor, latest)?;
+        }
         let budget = explore_budget(token_budget);
         let empty = |reason: String| ExploreReport {
             index_state: IndexState::Ready,
@@ -3461,8 +3552,10 @@ path, or `file::symbol` for both `from` and `to`"
         definitions.walk_incomplete = coverage_gap;
         self.cancel.check()?;
         let Some(index) = self.generation_edges()? else {
+            validate_blast_cursor_generation(cursor, None)?;
             return Ok(empty("no persisted generation is available".to_string()));
         };
+        validate_blast_cursor_generation(cursor, index.generation())?;
         let summary = self.generation_summary(index.generation())?;
         // Looked up only for the definitions that survived the budget, and left
         // `None` when the generation holds no row for the file — a definition
@@ -3583,7 +3676,7 @@ path, or `file::symbol` for both `from` and `to`"
                 summary.as_deref(),
                 Some(inbound_starts),
             )?
-            .into_radius(budget.blast_radius);
+            .into_radius_paginated(budget.blast_radius, cursor, index.generation());
         if definitions.hidden > 0 {
             qualify_response(&mut blast_radius.layers, &format!(
                 "this radius uses {} shown definition(s) of {} matches; omitted definitions may have additional callers",
@@ -3621,7 +3714,29 @@ path, or `file::symbol` for both `from` and `to`"
         max_depth: usize,
     ) -> anyhow::Result<AffectedTestsReport> {
         self.exit(|| {
-            self.affected_tests_inner(targets, token_budget, min_confidence, max_depth, None)
+            self.affected_tests_inner(targets, token_budget, min_confidence, max_depth, None, None)
+        })
+    }
+
+    /// [`Self::affected_tests`] with deterministic pagination of
+    /// `blast_radius` depth bands via `cursor`.
+    pub fn affected_tests_with_cursor(
+        &self,
+        targets: &[String],
+        token_budget: u32,
+        min_confidence: f32,
+        max_depth: usize,
+        cursor: Option<&BlastBandCursor>,
+    ) -> anyhow::Result<AffectedTestsReport> {
+        self.exit(|| {
+            self.affected_tests_inner(
+                targets,
+                token_budget,
+                min_confidence,
+                max_depth,
+                None,
+                cursor,
+            )
         })
     }
 
@@ -3643,6 +3758,7 @@ path, or `file::symbol` for both `from` and `to`"
                 min_confidence,
                 max_depth,
                 Some(test_symbols),
+                None,
             )
         })
     }
@@ -3657,8 +3773,10 @@ path, or `file::symbol` for both `from` and `to`"
         min_confidence: f32,
         max_depth: usize,
         preloaded_test_symbols: Option<&std::collections::HashSet<String>>,
+        cursor: Option<&BlastBandCursor>,
     ) -> anyhow::Result<AffectedTestsReport> {
         devmap_store::checked_min_confidence(min_confidence)?;
+        validate_blast_cursor_bounds(cursor)?;
         let layer_budget = token_budget / 2;
         let list_budget = token_budget.saturating_sub(layer_budget);
         let empty_report = |reason: String| AffectedTestsReport {
@@ -3679,11 +3797,14 @@ path, or `file::symbol` for both `from` and `to`"
                 next_cursor: None,
             },
         };
-        if self.store.latest_generation_id()?.is_none() {
+        let latest_gen = self.store.latest_generation_id()?;
+        if latest_gen.is_none() {
+            validate_blast_cursor_generation(cursor, None)?;
             return Ok(empty_report(
                 "no persisted generation is available".to_string(),
             ));
         }
+        validate_blast_cursor_generation(cursor, latest_gen)?;
         if targets.is_empty() {
             return Ok(empty_report(
                 "affected_tests requires at least one target".to_string(),
@@ -3698,10 +3819,12 @@ path, or `file::symbol` for both `from` and `to`"
         }
 
         let Some(index) = self.generation_edges()? else {
+            validate_blast_cursor_generation(cursor, None)?;
             return Ok(empty_report(
                 "no persisted generation is available".to_string(),
             ));
         };
+        validate_blast_cursor_generation(cursor, index.generation())?;
         let walk = self.blast_walk(&index, targets, max_depth, min_confidence)?;
         // A test is a symbol in a test file or one a test runner invokes, so a
         // `#[test] fn` beside the code it tests is named too; its file is the
@@ -3760,7 +3883,7 @@ path, or `file::symbol` for both `from` and `to`"
             recovery_action: None,
             targets: targets.to_vec(),
             tests: response,
-            blast_radius: walk.into_radius(layer_budget),
+            blast_radius: walk.into_radius_paginated(layer_budget, cursor, index.generation()),
         })
     }
 
