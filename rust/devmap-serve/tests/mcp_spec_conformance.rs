@@ -21,7 +21,7 @@ use std::sync::Arc;
 
 use devmap_serve::mcp::{
     codes, handle_line, oversized_result_refusal, serve_streams, structured_content_violation,
-    tool_specs, StoreSlot, MAX_IN_FLIGHT_REQUESTS, MODERN_PROTOCOL_VERSIONS, TOOL_NAMES,
+    tool_specs, StoreSlot, ToolSet, MAX_IN_FLIGHT_REQUESTS, MODERN_PROTOCOL_VERSIONS, TOOL_NAMES,
 };
 use devmap_store::Store;
 use serde_json::{json, Value};
@@ -47,7 +47,7 @@ fn corpus() -> Arc<StoreSlot> {
     store
         .save_generation(&extractions, &resolution, &analysis)
         .expect("generation");
-    Arc::new(StoreSlot::ready("in-memory", Arc::new(store)))
+    Arc::new(StoreSlot::ready("in-memory", Arc::new(store)).with_tool_set(ToolSet::All))
 }
 
 /// An Express route with middleware, unchanged across the two revisions, so the
@@ -155,7 +155,7 @@ fn git_corpus() -> Option<(Arc<StoreSlot>, String, tempdir::Dir)> {
     // every file refuses — loudly, but still without answering.
     store.restamp_latest_head(&head).ok()?;
     Some((
-        Arc::new(StoreSlot::ready("git-corpus", Arc::new(store))),
+        Arc::new(StoreSlot::ready("git-corpus", Arc::new(store)).with_tool_set(ToolSet::All)),
         base,
         dir,
     ))
@@ -567,6 +567,9 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
     // The workspace tools read a registry on disk, selected by `repo_path`.
     let workspace = workspace_fixture::Fixture::new("conformance")
         .expect("git is required for the workspace tools' fixture");
+    let workspace_store = Arc::new(
+        StoreSlot::resolving(None, workspace.app.clone(), None).with_tool_set(ToolSet::All),
+    );
     let app = workspace.app.display().to_string();
     let arguments: &[(&str, Value)] = &[
         ("devmap_status", json!({})),
@@ -656,24 +659,35 @@ async fn every_tool_result_conforms_to_the_output_schema_it_declared() {
     let git_store = git.as_ref().map(|(store, _, _)| store);
     let mut checked = 0usize;
     for (tool, args) in arguments.iter().chain(git_arguments.iter()) {
-        let target = match git_store {
-            Some(git_store)
-                if matches!(
-                    *tool,
-                    "devmap_suspects"
-                        | "devmap_blast"
-                        | "devmap_routes"
-                        | "devmap_api_impact"
-                        | "devmap_semantic_conflicts"
-                        | "devmap_merge_queue_plan"
-                        | "devmap_diff_check"
-                        | "devmap_breaking_check"
-                        | "devmap_shape_check"
-                ) =>
-            {
-                git_store
+        let target = if matches!(
+            *tool,
+            "devmap_workspace_search"
+                | "devmap_workspace_links"
+                | "devmap_federate_impact"
+                | "devmap_workspace_clones"
+                | "devmap_workspace_dead"
+        ) {
+            &workspace_store
+        } else {
+            match git_store {
+                Some(git_store)
+                    if matches!(
+                        *tool,
+                        "devmap_suspects"
+                            | "devmap_blast"
+                            | "devmap_routes"
+                            | "devmap_api_impact"
+                            | "devmap_semantic_conflicts"
+                            | "devmap_merge_queue_plan"
+                            | "devmap_diff_check"
+                            | "devmap_breaking_check"
+                            | "devmap_shape_check"
+                    ) =>
+                {
+                    git_store
+                }
+                _ => &store,
             }
-            _ => &store,
         };
         let frame = json!({
             "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -1488,7 +1502,7 @@ fn doc_drift_corpus() -> (Arc<StoreSlot>, tempdir::Dir) {
         )
         .expect("save");
     (
-        Arc::new(StoreSlot::ready("doc-drift-corpus", Arc::new(store))),
+        Arc::new(StoreSlot::ready("doc-drift-corpus", Arc::new(store)).with_tool_set(ToolSet::All)),
         dir,
     )
 }
@@ -1574,10 +1588,10 @@ async fn the_doc_drift_tool_reports_drift_over_mcp() {
         "{defaults}"
     );
 
-    let empty = Arc::new(StoreSlot::ready(
-        "empty",
-        Arc::new(Store::open_in_memory().expect("store")),
-    ));
+    let empty = Arc::new(
+        StoreSlot::ready("empty", Arc::new(Store::open_in_memory().expect("store")))
+            .with_tool_set(ToolSet::All),
+    );
     let unavailable = tool(&empty, "devmap_doc_drift", json!({})).await;
     let report = &unavailable["structuredContent"];
     assert_eq!(report["available"], false, "{unavailable}");

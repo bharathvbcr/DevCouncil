@@ -13,7 +13,7 @@ Lead with the CLI: `devmap <cmd> … --json --root <absolute repo path>` works i
 1. Run `devmap impact <target> --json` (MCP `devmap_impact`) on the exact symbol or file, or `devmap blast --since <rev> --json` (MCP `devmap_blast`) for the blast radius of recent git changes.
 2. Inspect direct callers first, then transitive paths. Explain what may change; a dependency does not by itself prove a break.
 3. Run `devmap affected <target> --json` (MCP `devmap_affected_tests`) to locate candidate tests and inspect their assertions. These are graph-reachable tests, not a coverage guarantee.
-4. Use `devmap preview <file> --json` (MCP `devmap_preview`; check `devmap preview --help` for installed syntax) to check proposed source when useful.
+4. Use `devmap preview --file <file> --content <path|->` (MCP `devmap_preview`; check `devmap preview --help` for installed syntax) to check proposed source when useful.
 5. Review `git diff` against the intended scope and run relevant tests plus required repository checks.
 
 Read `shown`, `total`, `truncated`, `walk_incomplete`, and `unresolved_namesakes`. Never turn an incomplete or unavailable answer into a zero-risk verdict. For capabilities not exposed by this host, state the gap and use source inspection or an available fallback; follow user and repository requirements.

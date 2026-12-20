@@ -112,39 +112,51 @@ type RangeInput struct {
 
 // RangeResult is the deterministic outcome of verifying a commit range.
 type RangeResult struct {
-	Status   string
-	Passed   bool
-	GateMode string
-	BaseSHA  string
-	HeadSHA  string
+	Status   string `json:"status"`
+	Passed   bool   `json:"passed"`
+	GateMode string `json:"gate_mode"`
+	BaseSHA  string `json:"base_sha"`
+	HeadSHA  string `json:"head_sha"`
 
-	DiffEmpty        bool
-	ChangedFiles     []string
-	UnscannedPaths   []string
-	SensitiveFiles   []string
-	DependencyFiles  []string
-	BinarySuppressed []string
-	BinaryPaths      []string
-	MovedGitlinks    []proc.GitlinkChange
+	DiffEmpty        bool                 `json:"diff_empty"`
+	ChangedFiles     []string             `json:"changed_files,omitempty"`
+	UnscannedPaths   []string             `json:"unscanned_paths,omitempty"`
+	SensitiveFiles   []string             `json:"sensitive_files,omitempty"`
+	DependencyFiles  []string             `json:"dependency_files,omitempty"`
+	BinarySuppressed []string             `json:"binary_suppressed,omitempty"`
+	BinaryPaths      []string             `json:"binary_paths,omitempty"`
+	MovedGitlinks    []proc.GitlinkChange `json:"moved_gitlinks,omitempty"`
 
-	Gaps             []Gap
-	BlockingGapCount int
-	HardSafetyCount  int
-	StubAllowedCount int
-	StubAllowed      []Gap
+	Gaps             []Gap `json:"gaps,omitempty"`
+	BlockingGapCount int   `json:"blocking_gap_count"`
+	HardSafetyCount  int   `json:"hard_safety_count"`
+	StubAllowedCount int   `json:"stub_allowed_count"`
+	StubAllowed      []Gap `json:"stub_allowed,omitempty"`
 
-	RigorApplied         []string
-	RigorError           bool
-	RigorErrorCode       string
-	RigorErrorDetail     string
-	StubASTNotApplicable bool
+	RigorApplied         []string `json:"rigor_applied,omitempty"`
+	RigorError           bool     `json:"rigor_error"`
+	RigorErrorCode       string   `json:"rigor_error_code,omitempty"`
+	RigorErrorDetail     string   `json:"rigor_error_detail,omitempty"`
+	StubASTNotApplicable bool     `json:"stub_ast_not_applicable"`
 
-	CoverageMeasured      bool
-	CoverageSkippedReason string
+	CoverageMeasured      bool   `json:"coverage_measured"`
+	CoverageSkippedReason string `json:"coverage_skipped_reason,omitempty"`
 
-	Degraded        []RangeDegraded
-	DegradedReasons []string
-	Checks          []CheckStatus
+	Degraded        []RangeDegraded `json:"degraded,omitempty"`
+	DegradedReasons []string        `json:"degraded_reasons,omitempty"`
+	Checks          []CheckStatus   `json:"checks,omitempty"`
+}
+
+// PrecomputedRangeHandoff is the validated handoff payload written by Stage 2
+// (`prgateapp`) outside the untrusted checkout and consumed by Stage 3
+// (`devcouncil pr-gate --precomputed-verify-json`) so `dcverify` is not
+// executed twice on the same commit range.
+type PrecomputedRangeHandoff struct {
+	BaseSHA      string      `json:"base_sha"`
+	MergeBaseSHA string      `json:"merge_base_sha"`
+	HeadSHA      string      `json:"head_sha"`
+	GateMode     string      `json:"gate_mode"`
+	Result       RangeResult `json:"result"`
 }
 
 // IsSensitivePRPath reports whether path controls gate policy, git diff

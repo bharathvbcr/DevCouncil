@@ -7,6 +7,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use devmap_query::api_routes::{api_impact, shape_check, ScanBudget};
+use devmap_query::StackedStore;
 use devmap_store::Store;
 
 use crate::model::RouteContractFinding;
@@ -22,8 +23,37 @@ pub fn evaluate_route_contracts(
         return Ok(Vec::new());
     }
     let graph = devmap_query::graph_core_for_store(store)?;
+    Ok(evaluate_route_contracts_over_graph(
+        repo_root,
+        &graph,
+        changed_files,
+    ))
+}
+
+/// Evaluate route response-shape mismatches and API impact over a [`StackedStore`].
+pub fn evaluate_route_contracts_stacked(
+    repo_root: &Path,
+    stacked: &StackedStore,
+    changed_files: &BTreeSet<String>,
+) -> anyhow::Result<Vec<RouteContractFinding>> {
+    if changed_files.is_empty() {
+        return Ok(Vec::new());
+    }
+    let graph = devmap_query::graph_core_for_stacked(stacked)?;
+    Ok(evaluate_route_contracts_over_graph(
+        repo_root,
+        &graph,
+        changed_files,
+    ))
+}
+
+fn evaluate_route_contracts_over_graph(
+    repo_root: &Path,
+    graph: &serde_json::Value,
+    changed_files: &BTreeSet<String>,
+) -> Vec<RouteContractFinding> {
     let budget = ScanBudget::default();
-    let checked = shape_check(repo_root, &graph, &budget, None);
+    let checked = shape_check(repo_root, graph, &budget, None);
 
     let mut findings = Vec::new();
     let checks = checked
@@ -59,7 +89,7 @@ pub fn evaluate_route_contracts(
             .unwrap_or(false);
 
         let route_id = format!("{verb} {route}");
-        let impact = api_impact(repo_root, &graph, &budget, &route_id);
+        let impact = api_impact(repo_root, graph, &budget, &route_id);
         let consumers = impact
             .get("consumers")
             .and_then(|v| v.as_array())
@@ -109,5 +139,5 @@ pub fn evaluate_route_contracts(
 
     findings
         .sort_by(|a, b| (!a.blocking, &a.route, &a.verb).cmp(&(!b.blocking, &b.route, &b.verb)));
-    Ok(findings)
+    findings
 }

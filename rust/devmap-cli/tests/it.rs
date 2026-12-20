@@ -139,6 +139,7 @@ mod relative_root_attack;
 mod repo_map_is_ranked_bounded_and_honest;
 mod repo_scope_hardening;
 mod resolution_rate_attack;
+mod root_hint_subcommands;
 mod schema_versions_manifest;
 mod secret_paths_stay_out_of_answers_and_artifacts;
 mod seed_stacked_collects_bases;

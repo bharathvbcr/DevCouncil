@@ -457,5 +457,64 @@ class AccuracyMetricsTest(unittest.TestCase):
             )
 
 
+    def test_missing_lsp_binary_exits_fail_closed(self) -> None:
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_devmap = root / "fake-devmap"
+            fake_devmap.write_text("#!/bin/sh\nexit 0\n")
+            fake_devmap.chmod(0o755)
+            fake_rg = root / "fake-rg"
+            fake_rg.write_text("#!/bin/sh\nexit 0\n")
+            fake_rg.chmod(0o755)
+
+            corpus_path = root / "corpus.json"
+            corpus_path.write_text(
+                json.dumps(
+                    {
+                        "repositories": [
+                            {
+                                "name": "sample-repo",
+                                "repo": "ext/sample-repo",
+                                "language": "rust",
+                                "pinned_commit": "0" * 40,
+                                "extensions": [".rs"],
+                                "lsp_server": "rust-analyzer",
+                            }
+                        ]
+                    }
+                )
+            )
+            cases_dir = root / "cases"
+            cases_dir.mkdir()
+            (cases_dir / "blast_cases.json").write_text("[]\n")
+            (cases_dir / "suspects_cases.json").write_text("[]\n")
+            out_dir = root / "out"
+
+            with (
+                mock.patch.object(ra.shutil, "which", return_value=str(fake_rg)),
+                mock.patch.object(ra, "resolve_lsp_binary", return_value=None),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    ra.main(
+                        [
+                            "--corpus",
+                            str(corpus_path),
+                            "--repos-dir",
+                            str(root),
+                            "--devmap",
+                            str(fake_devmap),
+                            "--cases-dir",
+                            str(cases_dir),
+                            "--out",
+                            str(out_dir),
+                        ]
+                    )
+            self.assertIn("LSP binary not found: rust-analyzer", str(ctx.exception))
+            self.assertFalse(out_dir.exists())
+
+
 if __name__ == "__main__":
     unittest.main()

@@ -11,11 +11,14 @@ pub mod protocol;
 pub mod repo_scope;
 pub mod root_resolve;
 pub mod session_log;
+pub mod warm_state;
 pub mod watcher;
 mod workspace_tools;
 
 pub use admission::{Admission, Admitted};
-pub use daemon::{default_ipc_path_for, Daemon, ShutdownSignals, DEFAULT_DRAIN_BATCH_LIMIT};
+pub use daemon::{
+    default_ipc_path_for, Daemon, DaemonBuildRequest, ShutdownSignals, DEFAULT_DRAIN_BATCH_LIMIT,
+};
 pub use mcp::{serve_stdio, tool_for_command, tool_specs, StoreSlot};
 pub use mcp_http::serve_http;
 pub use protocol::{
@@ -24,6 +27,7 @@ pub use protocol::{
     PROTOCOL_VERSION,
 };
 pub use root_resolve::{rebuild_required_reason, RootResolveInput};
+pub use warm_state::{WarmStateConfig, WarmWorkspaceCache, WarmWorkspaceStats};
 pub use watcher::start_file_watcher;
 
 /// Lock `mutex`, recovering it if an earlier holder panicked.

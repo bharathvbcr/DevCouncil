@@ -1,0 +1,554 @@
+//! Warm in-memory workspace state retained by `devmap-serve` across consecutive
+//! incremental builds and watcher drains.
+//!
+//! Retaining the latest committed generation's `Extraction` set, indexed
+//! `Resolver`, `ResolutionResult`, per-file resolution reuse blobs,
+//! `AnalysisSummary`, `GenerationArchitecture`, and `PrecomputedGraphIntel`
+//! avoids cold SQLite extraction deserialization, full resolver index rebuilds,
+//! and full-workspace graph analysis when only a small set of files changed.
+//!
+//! Memory usage is strictly bounded by [`WarmStateConfig::memory_cap_bytes`]
+//! (default 2 GiB, configurable via `DEVMAP_WARM_STATE_MAX_MB` or builder API)
+//! and entries are evicted automatically after [`WarmStateConfig::idle_timeout`]
+//! (default 300 s, configurable via `DEVMAP_WARM_STATE_IDLE_SECS` or builder API).
+
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
+use devmap_analyze::model::AnalysisSummary;
+use devmap_analyze::{PrecomputedGraphIntel, SymbolSizeRecord};
+use devmap_extract::{Extraction, ProjectManifests};
+use devmap_resolve::resolver::{ResolutionBudgetUsage, ReusedFileResolution};
+use devmap_resolve::{ResolutionResult, Resolver};
+use devmap_store::architecture::StoredArchitecture;
+
+/// Default hard cap on warm workspace state memory (2 GiB).
+pub const DEFAULT_WARM_STATE_MEMORY_CAP_BYTES: usize = 2 * 1024 * 1024 * 1024;
+/// Default idle eviction timeout for retained warm workspace state (5 minutes).
+pub const DEFAULT_WARM_STATE_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Configuration for [`WarmWorkspaceCache`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WarmStateConfig {
+    /// Hard upper bound on estimated retained heap bytes across all cached
+    /// workspaces. Setting this to `0` disables caching.
+    pub memory_cap_bytes: usize,
+    /// Evict cached workspace state after this much time without access.
+    /// Setting this to `Duration::ZERO` disables idle eviction.
+    pub idle_timeout: Duration,
+}
+
+impl Default for WarmStateConfig {
+    fn default() -> Self {
+        Self::from_env()
+    }
+}
+
+impl WarmStateConfig {
+    /// Read warm-state limits from `DEVMAP_WARM_STATE_MAX_MB` and
+    /// `DEVMAP_WARM_STATE_IDLE_SECS`, falling back to the defaults.
+    pub fn from_env() -> Self {
+        let memory_cap_bytes = std::env::var("DEVMAP_WARM_STATE_MAX_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<usize>().ok())
+            .map(|mb| mb.saturating_mul(1024 * 1024))
+            .unwrap_or(DEFAULT_WARM_STATE_MEMORY_CAP_BYTES);
+        let idle_timeout = std::env::var("DEVMAP_WARM_STATE_IDLE_SECS")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .map(Duration::from_secs)
+            .unwrap_or(DEFAULT_WARM_STATE_IDLE_TIMEOUT);
+        Self {
+            memory_cap_bytes,
+            idle_timeout,
+        }
+    }
+}
+
+/// Canonical identity of a cached warm workspace snapshot.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct WarmWorkspaceKey {
+    pub repo_root: PathBuf,
+    pub generation_id: u32,
+    pub package_manifest_fingerprint: String,
+}
+
+/// Complete warm state for one repository at a committed generation.
+pub struct WarmWorkspaceEntry {
+    pub key: WarmWorkspaceKey,
+    /// Sorted by `file_path`.
+    pub extractions: Vec<Extraction>,
+    /// Project manifests (`tsconfig.json`, `go.mod`, `Cargo.toml`, etc.)
+    /// indexed into `resolver`.
+    pub project_manifests: ProjectManifests,
+    /// Pre-indexed resolver matching `extractions`, `project_manifests`, and
+    /// `key.package_manifest_fingerprint`.
+    pub resolver: Resolver,
+    /// Complete resolution output for `key.generation_id`.
+    pub resolution: ResolutionResult,
+    /// Per-file reusable resolution blobs (avoids disk/SQLite reads on warm builds).
+    pub reused_files: BTreeMap<String, ReusedFileResolution>,
+    /// Budget usage from the generation that produced `reused_files`.
+    pub reuse_usage: Option<ResolutionBudgetUsage>,
+    /// Analysis summary for `key.generation_id`.
+    pub analysis: AnalysisSummary,
+    /// Derived architectural snapshot for `key.generation_id`.
+    pub architecture: StoredArchitecture,
+    /// Precomputed graph intelligence (god-node degrees + file coupling).
+    pub precomputed_intel: PrecomputedGraphIntel,
+    /// Live symbol size records for incremental graph intel updates.
+    pub symbol_sizes: Vec<SymbolSizeRecord>,
+    /// Conservative estimate of heap memory held by this entry.
+    pub estimated_bytes: usize,
+    /// Last time this entry was read or stored.
+    pub last_accessed: Instant,
+}
+
+impl WarmWorkspaceEntry {
+    /// Estimate the heap memory footprint of this entry in bytes.
+    pub fn estimate_bytes(
+        extractions: &[Extraction],
+        resolution: &ResolutionResult,
+        reused_files: &BTreeMap<String, ReusedFileResolution>,
+        analysis: &AnalysisSummary,
+        symbol_sizes: &[SymbolSizeRecord],
+    ) -> usize {
+        let mut bytes: usize = std::mem::size_of::<Self>();
+
+        // Extractions + resolver index (~2x extraction footprint).
+        let mut ext_bytes = extractions
+            .len()
+            .saturating_mul(std::mem::size_of::<Extraction>());
+        for ext in extractions {
+            ext_bytes = ext_bytes
+                .saturating_add(ext.file_path.len())
+                .saturating_add(ext.symbols.len().saturating_mul(224))
+                .saturating_add(ext.imports.len().saturating_mul(160))
+                .saturating_add(ext.exports.len().saturating_mul(128))
+                .saturating_add(ext.calls.len().saturating_mul(160))
+                .saturating_add(ext.references.len().saturating_mul(96))
+                .saturating_add(ext.routes.len().saturating_mul(160));
+        }
+        bytes = bytes.saturating_add(ext_bytes.saturating_mul(2));
+
+        // Resolution edges + unresolved references.
+        bytes = bytes
+            .saturating_add(resolution.edges.len().saturating_mul(256))
+            .saturating_add(resolution.unresolved.len().saturating_mul(192))
+            .saturating_add(resolution.receiver_types.len().saturating_mul(96))
+            .saturating_add(resolution.reexport_chains.len().saturating_mul(128));
+
+        // Reused per-file resolution blobs.
+        let reused_edges: usize = reused_files
+            .values()
+            .map(|r| r.edges.len().saturating_add(r.unresolved.len()))
+            .sum();
+        bytes = bytes
+            .saturating_add(reused_files.len().saturating_mul(128))
+            .saturating_add(reused_edges.saturating_mul(224));
+
+        // Analysis + symbol sizes map.
+        bytes = bytes
+            .saturating_add(analysis.dead_symbols.len().saturating_mul(192))
+            .saturating_add(analysis.communities.len().saturating_mul(256))
+            .saturating_add(symbol_sizes.len().saturating_mul(96));
+
+        bytes
+    }
+}
+
+/// Build [`SymbolSizeRecord`]s from extractions for [`devmap_analyze::compute_precomputed_intel`].
+pub fn build_symbol_sizes(extractions: &[Extraction]) -> Vec<SymbolSizeRecord> {
+    let total_symbols: usize = extractions.iter().map(|e| e.symbols.len()).sum();
+    let mut sizes = Vec::with_capacity(total_symbols);
+    for ext in extractions {
+        for sym in &ext.symbols {
+            if sym.kind == devmap_extract::model::SymbolKind::File {
+                continue;
+            }
+            sizes.push(SymbolSizeRecord {
+                file_path: ext.file_path.clone(),
+                symbol_name: sym.name.clone(),
+                qualified_name: sym.qualified_name.clone(),
+                kind: sym.kind,
+                span_start: sym.span.start_byte,
+                span_end: sym.span.end_byte,
+                is_exported: sym.is_exported,
+                body_nodes: sym.body_signature.map(|sig| sig.nodes),
+            });
+        }
+    }
+    sizes
+}
+
+/// Produce updated [`SymbolSizeRecord`]s for changed/deleted files while
+/// reusing untouched entries from `prev_symbol_sizes`.
+pub fn update_symbol_sizes(
+    prev_symbol_sizes: &[SymbolSizeRecord],
+    new_extractions: &[Extraction],
+    affected_files: &std::collections::BTreeSet<String>,
+    deleted_files: &std::collections::BTreeSet<String>,
+) -> Vec<SymbolSizeRecord> {
+    let mut sizes: Vec<SymbolSizeRecord> = prev_symbol_sizes
+        .iter()
+        .filter(|r| !affected_files.contains(&r.file_path) && !deleted_files.contains(&r.file_path))
+        .cloned()
+        .collect();
+    for ext in new_extractions {
+        if affected_files.contains(&ext.file_path) {
+            for sym in &ext.symbols {
+                if sym.kind == devmap_extract::model::SymbolKind::File {
+                    continue;
+                }
+                sizes.push(SymbolSizeRecord {
+                    file_path: ext.file_path.clone(),
+                    symbol_name: sym.name.clone(),
+                    qualified_name: sym.qualified_name.clone(),
+                    kind: sym.kind,
+                    span_start: sym.span.start_byte,
+                    span_end: sym.span.end_byte,
+                    is_exported: sym.is_exported,
+                    body_nodes: sym.body_signature.map(|sig| sig.nodes),
+                });
+            }
+        }
+    }
+    sizes
+}
+
+/// Return `true` when `old` and `new` have identical resolver-indexed inputs
+/// (symbols, imports, exports, references, wiring, language, parse outcome, etc.),
+/// allowing the warm [`Resolver`] index to be reused without calling
+/// `index_extractions`.
+pub fn extraction_index_inputs_unchanged(old: &Extraction, new: &Extraction) -> bool {
+    if old.file_path != new.file_path
+        || old.language != new.language
+        || old.engine != new.engine
+        || old.parse_outcome != new.parse_outcome
+        || old.go_package != new.go_package
+        || old.symbols.len() != new.symbols.len()
+        || old.imports.len() != new.imports.len()
+        || old.exports.len() != new.exports.len()
+        || old.routes.len() != new.routes.len()
+    {
+        return false;
+    }
+    for (a, b) in old.symbols.iter().zip(new.symbols.iter()) {
+        if a.name != b.name
+            || a.qualified_name != b.qualified_name
+            || a.kind != b.kind
+            || a.is_exported != b.is_exported
+            || a.is_test_scoped != b.is_test_scoped
+            || a.signature != b.signature
+            || a.parent_symbol != b.parent_symbol
+        {
+            return false;
+        }
+    }
+    let old_sig = serde_json::to_vec(&(
+        &old.imports,
+        &old.exports,
+        &old.wiring,
+        &old.go_interface_methods,
+        &old.routes,
+    ));
+    let new_sig = serde_json::to_vec(&(
+        &new.imports,
+        &new.exports,
+        &new.wiring,
+        &new.go_interface_methods,
+        &new.routes,
+    ));
+    matches!((old_sig, new_sig), (Ok(a), Ok(b)) if a == b)
+}
+
+/// Observable telemetry counters for [`WarmWorkspaceCache`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct WarmWorkspaceStats {
+    pub hits: u64,
+    pub misses: u64,
+    pub memory_cap_evictions: u64,
+    pub idle_evictions: u64,
+    pub incremental_analyses: u64,
+    pub full_fallbacks: u64,
+    pub entries: usize,
+    pub estimated_bytes: usize,
+}
+
+#[derive(Default)]
+struct CacheInner {
+    entries: HashMap<PathBuf, WarmWorkspaceEntry>,
+    total_bytes: usize,
+    hits: u64,
+    misses: u64,
+    memory_cap_evictions: u64,
+    idle_evictions: u64,
+    incremental_analyses: u64,
+    full_fallbacks: u64,
+}
+
+/// Thread-safe, memory-bounded, idle-evicting cache of warm workspace state
+/// keyed by canonical `repo_root`.
+pub struct WarmWorkspaceCache {
+    config: WarmStateConfig,
+    inner: Mutex<CacheInner>,
+}
+
+impl Default for WarmWorkspaceCache {
+    fn default() -> Self {
+        Self::new(WarmStateConfig::default())
+    }
+}
+
+impl WarmWorkspaceCache {
+    pub fn new(config: WarmStateConfig) -> Self {
+        Self {
+            config,
+            inner: Mutex::new(CacheInner::default()),
+        }
+    }
+
+    pub fn config(&self) -> WarmStateConfig {
+        self.config
+    }
+
+    /// Take the cached entry for `repo_root` if and only if its committed
+    /// `generation_id` matches and it has not expired.
+    ///
+    /// Taking ownership avoids cloning `Resolver` and `Vec<Extraction>` during
+    /// an incremental build; the caller calls [`Self::put`] with the updated
+    /// state after the new generation commits.
+    pub fn take_matching(
+        &self,
+        repo_root: &Path,
+        generation_id: u32,
+    ) -> Option<WarmWorkspaceEntry> {
+        let mut inner = crate::lock_recover(&self.inner);
+        Self::evict_idle_locked(&mut inner, self.config.idle_timeout);
+        let entry = inner.entries.remove(repo_root);
+        match entry {
+            Some(mut entry) => {
+                inner.total_bytes = inner.total_bytes.saturating_sub(entry.estimated_bytes);
+                if entry.key.generation_id == generation_id {
+                    inner.hits = inner.hits.saturating_add(1);
+                    entry.last_accessed = Instant::now();
+                    Some(entry)
+                } else {
+                    inner.misses = inner.misses.saturating_add(1);
+                    None
+                }
+            }
+            None => {
+                inner.misses = inner.misses.saturating_add(1);
+                None
+            }
+        }
+    }
+
+    /// Store an updated warm workspace entry, enforcing the configured memory
+    /// cap by evicting least-recently-used entries (or refusing to retain an
+    /// entry that individually exceeds the cap).
+    ///
+    /// Returns `true` if the entry was retained, or `false` if it exceeded
+    /// `memory_cap_bytes`.
+    pub fn put(&self, mut entry: WarmWorkspaceEntry) -> bool {
+        let mut inner = crate::lock_recover(&self.inner);
+        Self::evict_idle_locked(&mut inner, self.config.idle_timeout);
+
+        if let Some(prev) = inner.entries.remove(&entry.key.repo_root) {
+            inner.total_bytes = inner.total_bytes.saturating_sub(prev.estimated_bytes);
+        }
+
+        if self.config.memory_cap_bytes == 0 || entry.estimated_bytes > self.config.memory_cap_bytes
+        {
+            inner.memory_cap_evictions = inner.memory_cap_evictions.saturating_add(1);
+            return false;
+        }
+
+        while inner.total_bytes.saturating_add(entry.estimated_bytes) > self.config.memory_cap_bytes
+        {
+            let Some(oldest_key) = inner
+                .entries
+                .iter()
+                .min_by_key(|(_, e)| e.last_accessed)
+                .map(|(k, _)| k.clone())
+            else {
+                break;
+            };
+            if let Some(evicted) = inner.entries.remove(&oldest_key) {
+                inner.total_bytes = inner.total_bytes.saturating_sub(evicted.estimated_bytes);
+                inner.memory_cap_evictions = inner.memory_cap_evictions.saturating_add(1);
+            }
+        }
+
+        entry.last_accessed = Instant::now();
+        inner.total_bytes = inner.total_bytes.saturating_add(entry.estimated_bytes);
+        inner.entries.insert(entry.key.repo_root.clone(), entry);
+        true
+    }
+
+    /// Evict all entries whose idle duration has reached `idle_timeout`.
+    /// Returns the number of evicted entries.
+    pub fn evict_idle(&self) -> usize {
+        let mut inner = crate::lock_recover(&self.inner);
+        Self::evict_idle_locked(&mut inner, self.config.idle_timeout)
+    }
+
+    /// Drop any cached entry for `repo_root`.
+    pub fn invalidate(&self, repo_root: &Path) {
+        let mut inner = crate::lock_recover(&self.inner);
+        if let Some(prev) = inner.entries.remove(repo_root) {
+            inner.total_bytes = inner.total_bytes.saturating_sub(prev.estimated_bytes);
+        }
+    }
+
+    /// Drop all cached entries immediately.
+    pub fn clear(&self) {
+        let mut inner = crate::lock_recover(&self.inner);
+        inner.entries.clear();
+        inner.total_bytes = 0;
+    }
+
+    pub fn record_incremental_analysis(&self) {
+        let mut inner = crate::lock_recover(&self.inner);
+        inner.incremental_analyses = inner.incremental_analyses.saturating_add(1);
+    }
+
+    pub fn record_full_fallback(&self) {
+        let mut inner = crate::lock_recover(&self.inner);
+        inner.full_fallbacks = inner.full_fallbacks.saturating_add(1);
+    }
+
+    pub fn stats(&self) -> WarmWorkspaceStats {
+        let inner = crate::lock_recover(&self.inner);
+        WarmWorkspaceStats {
+            hits: inner.hits,
+            misses: inner.misses,
+            memory_cap_evictions: inner.memory_cap_evictions,
+            idle_evictions: inner.idle_evictions,
+            incremental_analyses: inner.incremental_analyses,
+            full_fallbacks: inner.full_fallbacks,
+            entries: inner.entries.len(),
+            estimated_bytes: inner.total_bytes,
+        }
+    }
+
+    fn evict_idle_locked(inner: &mut CacheInner, idle_timeout: Duration) -> usize {
+        if idle_timeout.is_zero() || inner.entries.is_empty() {
+            return 0;
+        }
+        let now = Instant::now();
+        let expired: Vec<PathBuf> = inner
+            .entries
+            .iter()
+            .filter(|(_, e)| now.saturating_duration_since(e.last_accessed) >= idle_timeout)
+            .map(|(k, _)| k.clone())
+            .collect();
+        let count = expired.len();
+        for key in expired {
+            if let Some(evicted) = inner.entries.remove(&key) {
+                inner.total_bytes = inner.total_bytes.saturating_sub(evicted.estimated_bytes);
+                inner.idle_evictions = inner.idle_evictions.saturating_add(1);
+            }
+        }
+        count
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use devmap_analyze::DiscoveryCoverage;
+
+    fn dummy_entry(root: &str, gen_id: u32, estimated_bytes: usize) -> WarmWorkspaceEntry {
+        let resolver = Resolver::new();
+        let resolution = ResolutionResult {
+            edges: Vec::new(),
+            receiver_types: BTreeMap::new(),
+            reexport_chains: BTreeMap::new(),
+            unresolved: Vec::new(),
+        };
+        let analysis = devmap_analyze::analyze_with_packages(
+            &[],
+            &resolution,
+            DiscoveryCoverage::none(),
+            None,
+        );
+        let architecture = devmap_store::architecture::derive_generation_architecture(
+            gen_id,
+            &[],
+            &resolution,
+            &analysis,
+        );
+        let live_files = std::collections::BTreeSet::new();
+        let precomputed_intel =
+            devmap_analyze::compute_precomputed_intel(&resolution.edges, &live_files, &[]);
+        WarmWorkspaceEntry {
+            key: WarmWorkspaceKey {
+                repo_root: PathBuf::from(root),
+                generation_id: gen_id,
+                package_manifest_fingerprint: "fp".to_string(),
+            },
+            extractions: Vec::new(),
+            project_manifests: ProjectManifests::default(),
+            resolver,
+            resolution,
+            reused_files: BTreeMap::new(),
+            reuse_usage: None,
+            analysis,
+            architecture,
+            precomputed_intel,
+            symbol_sizes: Vec::new(),
+            estimated_bytes,
+            last_accessed: Instant::now(),
+        }
+    }
+
+    #[test]
+    fn memory_cap_evicts_oversized_and_lru_entries() {
+        let cache = WarmWorkspaceCache::new(WarmStateConfig {
+            memory_cap_bytes: 1000,
+            idle_timeout: Duration::from_secs(60),
+        });
+        assert!(!cache.put(dummy_entry("/oversized", 1, 1500)));
+        assert_eq!(cache.stats().memory_cap_evictions, 1);
+        assert_eq!(cache.stats().entries, 0);
+
+        assert!(cache.put(dummy_entry("/repo_a", 1, 600)));
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(cache.put(dummy_entry("/repo_b", 1, 600)));
+        // repo_a should be evicted to keep total <= 1000.
+        assert_eq!(cache.stats().entries, 1);
+        assert_eq!(cache.stats().estimated_bytes, 600);
+        assert!(cache.take_matching(Path::new("/repo_a"), 1).is_none());
+        assert!(cache.take_matching(Path::new("/repo_b"), 1).is_some());
+    }
+
+    #[test]
+    fn idle_timeout_evicts_expired_entries() {
+        let cache = WarmWorkspaceCache::new(WarmStateConfig {
+            memory_cap_bytes: 10_000,
+            idle_timeout: Duration::from_millis(20),
+        });
+        assert!(cache.put(dummy_entry("/repo_idle", 7, 500)));
+        std::thread::sleep(Duration::from_millis(30));
+        assert_eq!(cache.evict_idle(), 1);
+        assert_eq!(cache.stats().idle_evictions, 1);
+        assert_eq!(cache.stats().entries, 0);
+        assert!(cache.take_matching(Path::new("/repo_idle"), 7).is_none());
+    }
+
+    #[test]
+    fn generation_mismatch_invalidates_entry() {
+        let cache = WarmWorkspaceCache::new(WarmStateConfig {
+            memory_cap_bytes: 10_000,
+            idle_timeout: Duration::from_secs(60),
+        });
+        assert!(cache.put(dummy_entry("/repo", 3, 500)));
+        assert!(cache.take_matching(Path::new("/repo"), 4).is_none());
+        assert_eq!(cache.stats().misses, 1);
+        assert_eq!(cache.stats().entries, 0);
+    }
+}

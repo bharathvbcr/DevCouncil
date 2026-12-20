@@ -1,0 +1,234 @@
+name: Consumer Compatibility Matrix
+
+on:
+  pull_request:
+    paths:
+      - 'rust/**'
+      - 'protocols/**'
+      - 'backend/go_orchestrator/dc/**'
+      - '.github/workflows/consumer-compat.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'rust/**'
+      - 'protocols/**'
+      - 'backend/go_orchestrator/dc/**'
+      - '.github/workflows/consumer-compat.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: consumer-compat-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  # Pinned consumer commits so unrelated downstream changes never mask
+  # producer regressions in DevCouncil. Bump explicitly when updating targets.
+  GITPULSE_REF: 20ffb14836eba08b2986c86a355992afbdccdcfb
+  JARVIS_REF: 8179a0d97299af9871ce50d3dcc794cf9b893480
+  MANVI_REF: f13549ef90d089d9c333ba54a99f6162f90e8cfb
+  CARGO_INCREMENTAL: '0'
+  CARGO_PROFILE_TEST_DEBUG: '0'
+
+jobs:
+  build-binaries:
+    name: Build DevCouncil Rust Binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout DevCouncil
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+
+      - name: Build devmap, dcverify, dcstore, and dcgrep once
+        run: |
+          cargo build --locked --manifest-path rust/Cargo.toml \
+            -p devmap-cli --bin devmap \
+            -p dc-verify --bin dcverify \
+            -p dc-store --bin dcstore \
+            -p dc-grep --bin dcgrep
+
+      - name: Stage binaries for consumer matrix
+        run: |
+          mkdir -p dist/dc-bins
+          cp rust/target/debug/devmap dist/dc-bins/devmap
+          cp rust/target/debug/dcverify dist/dc-bins/dcverify
+          cp rust/target/debug/dcstore dist/dc-bins/dcstore
+          cp rust/target/debug/dcgrep dist/dc-bins/dcgrep
+          chmod +x dist/dc-bins/*
+
+      - name: Upload compiled binaries
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
+        with:
+          name: devcouncil-consumer-compat-bins
+          path: dist/dc-bins
+          retention-days: 1
+
+  consumer-compat:
+    name: Live Compat (${{ matrix.consumer }})
+    needs: build-binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    permissions:
+      contents: read
+    strategy:
+      fail-fast: false
+      matrix:
+        consumer:
+          - gitpulse
+          - jarvis
+          - manvi
+    steps:
+      - name: Checkout DevCouncil (for shared actions and Go client)
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          path: devcouncil
+          persist-credentials: false
+
+      - name: Download DevCouncil binaries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: devcouncil-consumer-compat-bins
+          path: ${{ runner.temp }}/dc-bins
+
+      - name: Mark downloaded binaries executable
+        run: chmod +x "${{ runner.temp }}/dc-bins/"*
+
+      # ── GitPulse (dcgrep live contract) ───────────────────────────────────
+      - name: Checkout GitPulse (pinned, read-only)
+        if: matrix.consumer == 'gitpulse'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/GitPulse
+          ref: ${{ env.GITPULSE_REF }}
+          path: consumer
+          token: ${{ secrets.CONSUMER_READ_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Install Linux Tauri system libraries for GitPulse
+        if: matrix.consumer == 'gitpulse'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libwebkit2gtk-4.1-dev \
+            libgtk-3-dev \
+            libayatana-appindicator3-dev \
+            librsvg2-dev \
+            patchelf
+
+      - name: Setup Rust (GitPulse)
+        if: matrix.consumer == 'gitpulse'
+        uses: ./devcouncil/.github/actions/setup-rust
+
+      - name: Run GitPulse live dcgrep compatibility suite
+        if: matrix.consumer == 'gitpulse'
+        working-directory: consumer
+        env:
+          WAYLODE_DCGREP_BIN: ${{ runner.temp }}/dc-bins/dcgrep
+          WAYLODE_REQUIRE_LIVE_DCGREP: '1'
+        run: |
+          cargo test --manifest-path src-tauri/Cargo.toml --lib \
+            engine::dcgrep::tests::live_dcgrep_contract_entrypoint -- --nocapture
+
+      # ── Jarvis (jarvis serve workbench handshake) ─────────────────────────
+      - name: Checkout Jarvis (pinned, read-only)
+        if: matrix.consumer == 'jarvis'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/Jarvis
+          ref: ${{ env.JARVIS_REF }}
+          path: consumer
+          token: ${{ secrets.CONSUMER_READ_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Install Linux desktop libraries for Jarvis workbench
+        if: matrix.consumer == 'jarvis'
+        env:
+          DEBIAN_FRONTEND: noninteractive
+        run: |
+          sudo apt-get -o Acquire::Retries=3 update
+          sudo apt-get -o Acquire::Retries=3 install -y --no-install-recommends \
+            build-essential \
+            pkg-config \
+            libssl-dev \
+            libx11-dev \
+            libxi-dev \
+            libxcursor-dev \
+            libxrandr-dev \
+            libxinerama-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libegl1-mesa-dev
+
+      - name: Setup Go (Jarvis)
+        if: matrix.consumer == 'jarvis'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: consumer/go.mod
+
+      - name: Setup Rust (Jarvis)
+        if: matrix.consumer == 'jarvis'
+        uses: ./devcouncil/.github/actions/setup-rust
+
+      - name: Build jarvis backend binary
+        if: matrix.consumer == 'jarvis'
+        working-directory: consumer
+        env:
+          CGO_ENABLED: '0'
+        run: go build -o "${{ runner.temp }}/jarvis" ./cmd/jarvis
+
+      - name: Run Jarvis live workbench handshake suite
+        if: matrix.consumer == 'jarvis'
+        working-directory: consumer
+        env:
+          JARVIS_LIVE_COMPAT: '1'
+          JARVIS_TEST_BACKEND: ${{ runner.temp }}/jarvis
+          JARVIS_TEST_ROOT: ${{ github.workspace }}/consumer
+          PATH: ${{ runner.temp }}/dc-bins:${{ env.PATH }}
+        run: |
+          cargo test --manifest-path desktop/Cargo.toml -p jarvis-workbench --lib \
+            transport::tests::live_backend_handshake_entrypoint -- --nocapture
+
+      # ── Manvi (devmap, dcverify, dcstore, dcgrep live contract) ───────────
+      - name: Checkout Manvi (pinned, read-only)
+        if: matrix.consumer == 'manvi'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          repository: bharathvbcr/Manvi
+          ref: ${{ env.MANVI_REF }}
+          path: consumer
+          token: ${{ secrets.CONSUMER_READ_TOKEN || github.token }}
+          persist-credentials: false
+
+      - name: Setup Go (Manvi)
+        if: matrix.consumer == 'manvi'
+        uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
+        with:
+          go-version-file: consumer/manvi/go.mod
+
+      - name: Run Manvi live DevCouncil compatibility suite
+        if: matrix.consumer == 'manvi'
+        working-directory: consumer/manvi
+        env:
+          CGO_ENABLED: '0'
+          DEVCOUNCIL_TEST_NO_CARGO: '1'
+          MANVI_REQUIRE_LIVE_COMPAT: '1'
+          MANVI_MAP_BINARY: ${{ runner.temp }}/dc-bins/devmap
+          DCVERIFY_BIN: ${{ runner.temp }}/dc-bins/dcverify
+          DCSTORE_BIN: ${{ runner.temp }}/dc-bins/dcstore
+          DCGREP_BIN: ${{ runner.temp }}/dc-bins/dcgrep
+        run: |
+          gusset_ver="$(go list -m -f '{{.Version}}' github.com/bharathvbcr/gusset)"
+          go work init . ../../devcouncil/backend/go_orchestrator
+          go work edit -replace="github.com/bharathvbcr/gusset=github.com/bharathvbcr/gusset@${gusset_ver}"
+          trap 'rm -f go.work go.work.sum' EXIT
+          go test -v ./devcouncil \
+            -run 'TestLiveCompatEntrypoint|TestLiveDevmapBuildManifestStatusAndStackedSeed'

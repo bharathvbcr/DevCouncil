@@ -710,18 +710,23 @@ func rawResolution(raw json.RawMessage) bool {
 // HostContractVersion is the devmap status contract this build reads. It
 // mirrors devmap_query::contract::HOST_CONTRACT_VERSION, which moved from 1 to
 // 2 when status `source_freshness` became the 4-field object (fresh,
-// generation_id, reason, verified_age_ms), and from 2 to 3 when `access_result`
+// generation_id, reason, verified_age_ms), from 2 to 3 when `access_result`
 // and `writers_result` retyped `walk_incomplete` from boolean to nullable
 // string (`["string", "null"]`) and removed `items` and
-// `walk_incomplete_reason`.
-const HostContractVersion = 3
+// `walk_incomplete_reason`, and from 3 to 4 when `protocols/devmap/stdio.v4.json`
+// added `repo_map_result` and `lean_tcb_result` and unified `walk_incomplete`
+// across all `devmap --json` reports and `DevMapCompletenessEnvelope` v2.
+const (
+	HostContractVersion             = 4
+	MinSupportedHostContractVersion = 3
+)
 
 func validateAdvancedStatus(status *Status, kind QueryKind) error {
 	if status == nil {
 		return fmt.Errorf("devmap status is missing")
 	}
-	if status.HostContractVersion != HostContractVersion {
-		return fmt.Errorf("devmap host contract %d is unsupported; this build requires %d", status.HostContractVersion, HostContractVersion)
+	if status.HostContractVersion < MinSupportedHostContractVersion || status.HostContractVersion > HostContractVersion {
+		return fmt.Errorf("devmap host contract %d is unsupported; this build requires %d..=%d", status.HostContractVersion, MinSupportedHostContractVersion, HostContractVersion)
 	}
 	// The versioned host contract owns compatibility. Schema numbers and the
 	// relation string are diagnostics; treating exact equality as the contract

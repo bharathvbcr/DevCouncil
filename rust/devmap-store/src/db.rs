@@ -54,7 +54,66 @@ impl std::error::Error for StoreRefusal {}
 /// the first sets it up and the rest find it ready. Other processes still
 /// coordinate through SQLite's own locks, and everything after the open runs
 /// concurrently.
-static CONNECTION_SETUP: std::sync::Mutex<()> = std::sync::Mutex::new(());
+///
+/// There is one such lock per database file ([`connection_setup_for`]), not
+/// one per process: the livelock is between connections setting up the same
+/// file, and a setup can wait out [`Store::BUSY_TIMEOUT`] for another
+/// process's lock on its file. Under a single process-wide lock that wait held
+/// up every open of every other store in the process too, so a hook read
+/// bounded to 400 ms on one lane took five seconds because an unrelated
+/// store was busy. This map only hands the per-file locks out; it is held for
+/// the lookup, never across a setup.
+static CONNECTION_SETUP: std::sync::Mutex<
+    Option<std::collections::HashMap<std::path::PathBuf, std::sync::Arc<std::sync::Mutex<()>>>>,
+> = std::sync::Mutex::new(None);
+
+/// The setup lock for the database file at `path` (see [`CONNECTION_SETUP`]).
+/// Every spelling of one file maps to one lock.
+pub(crate) fn connection_setup_for(path: &std::path::Path) -> std::sync::Arc<std::sync::Mutex<()>> {
+    let key = connection_setup_key(path);
+    let mut locks = CONNECTION_SETUP
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner());
+    let locks = locks.get_or_insert_with(std::collections::HashMap::new);
+    // Drop the locks no connection holds or waits for, so the map stays the
+    // size of the opens in flight rather than of every store ever opened.
+    locks.retain(|_, lock| std::sync::Arc::strong_count(lock) > 1);
+    std::sync::Arc::clone(locks.entry(key).or_default())
+}
+
+/// The file's canonical path; for a file not yet created (a store being
+/// created), its canonical directory and its name.
+fn connection_setup_key(path: &std::path::Path) -> std::path::PathBuf {
+    if let Ok(canonical) = path.canonicalize() {
+        return canonical;
+    }
+    match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => {
+            let parent = if parent.as_os_str().is_empty() {
+                std::path::Path::new(".")
+            } else {
+                parent
+            };
+            parent
+                .canonicalize()
+                .map(|dir| dir.join(name))
+                .unwrap_or_else(|_| path.to_path_buf())
+        }
+        _ => path.to_path_buf(),
+    }
+}
+
+/// Whether some connection is inside its setup of the file at `path` now.
+#[cfg(test)]
+fn connection_setup_is_held_for(path: &std::path::Path) -> bool {
+    let key = connection_setup_key(path);
+    let lock = CONNECTION_SETUP
+        .lock()
+        .unwrap_or_else(|poison| poison.into_inner())
+        .as_ref()
+        .and_then(|locks| locks.get(&key).cloned());
+    lock.is_some_and(|lock| matches!(lock.try_lock(), Err(std::sync::TryLockError::WouldBlock)))
+}
 
 /// The writer locks this process holds, by lock-file path, and the thread that
 /// took each. An `flock` taken on a second descriptor conflicts with the
@@ -1026,6 +1085,14 @@ pub struct Store {
     /// Number of [`Store::latest_extraction_for_path`] decodes performed on
     /// this handle.
     latest_extraction_for_path_calls: std::sync::atomic::AtomicU64,
+    /// Diagnostics from the most recent `save_generation_*` call recording
+    /// which incremental persistence fast paths were taken.
+    last_persist_stats: Mutex<Option<PersistFastPathStats>>,
+    /// One-shot hint set by incremental builders (e.g. `devmap build`) when
+    /// the resolution reuse cache guarantees that unaffected files' edges and
+    /// unresolved calls are unchanged from the prior generation. Consumed and
+    /// reset by the next `save_generation_*` call.
+    trust_affected_resolution_scope: std::sync::atomic::AtomicBool,
     /// The latest generation's full edge set, kept for the life of that
     /// generation.
     ///
@@ -2438,6 +2505,36 @@ pub struct GenerationWriteOpts {
     /// Any `generation_id` set on the snapshot before the transaction is ignored;
     /// the store always stamps the committed `gen_id`.
     pub architecture: Option<crate::architecture::StoredArchitecture>,
+    /// Optional precomputed graph intelligence (god nodes, circular imports,
+    /// and per-file coupling) supplied by a warm daemon's incremental analysis
+    /// pass. When `None`, `save_generation_tx` computes it from scratch.
+    pub precomputed_intel: Option<devmap_analyze::PrecomputedGraphIntel>,
+}
+
+/// Diagnostics from the most recent `save_generation_*` call on a [`Store`],
+/// recording which incremental persistence fast paths were taken vs. fallen
+/// back to a full rebuild.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct PersistFastPathStats {
+    /// Edge and unresolved digests were computed only for affected/deleted files.
+    pub scoped_digests: bool,
+    /// `generation_edge_snapshots` was updated by patching the prior snapshot
+    /// (header-only or `patch_files`) instead of rebuilding `GenerationEdgesBuilder`.
+    pub edge_snapshot_patched: bool,
+    /// `generation_summary_snapshots` and `generation_scoped_attribution_buckets`
+    /// were carried forward from the prior generation.
+    pub summary_snapshot_carried: bool,
+    /// `generation_dead_symbols` rows were carried forward from the prior generation.
+    pub dead_symbols_carried: bool,
+    /// `generation_layers`, `generation_subsystems`, `generation_file_subsystems`,
+    /// and `generation_subsystem_edges` were carried forward from the prior generation.
+    pub architecture_carried: bool,
+    /// `generation_god_nodes`, `generation_import_cycles`, `generation_file_coupling`,
+    /// and `generation_intel_meta` were carried forward from the prior generation.
+    pub intel_carried: bool,
+    /// `generation_packages`, `generation_package_members`, and
+    /// `generation_package_deps` were carried forward from the prior generation.
+    pub packages_carried: bool,
 }
 
 /// What one generation write spent, charged to the relation that spent it.

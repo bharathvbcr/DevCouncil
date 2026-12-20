@@ -292,3 +292,298 @@ fn prgate_bundle_isolates_access_and_preview_timeouts_and_file_size_caps() {
         previews[0]
     );
 }
+
+#[test]
+fn prgate_bundle_stacked_matches_standalone_and_persists_breaking_cache() {
+    let stamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos();
+    let sandbox = std::env::temp_dir().join(format!(
+        "devmap-prgate-stacked-{}-{stamp}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&sandbox);
+    let main_repo = sandbox.join("main");
+    let wt_standalone = sandbox.join("wt-standalone");
+    let wt_stacked_1 = sandbox.join("wt-stacked-1");
+    let wt_stacked_2 = sandbox.join("wt-stacked-2");
+    let wt_stacked_3 = sandbox.join("wt-stacked-3");
+    let fake_home = sandbox.join("home");
+    fs::create_dir_all(&main_repo).unwrap();
+    fs::create_dir_all(&fake_home).unwrap();
+
+    let run_devmap_in = |dir: &Path, args: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_devmap"))
+            .current_dir(dir)
+            .env("HOME", &fake_home)
+            .env("DEVMAP_AUTOSPAWN", "0")
+            .args(["--progress", "never"])
+            .args(args)
+            .output()
+            .unwrap_or_else(|err| panic!("devmap {args:?} failed to launch: {err}"))
+    };
+
+    git(&main_repo, &["init", "-b", "main"]);
+    git(&main_repo, &["config", "user.email", "test@example.com"]);
+    git(&main_repo, &["config", "user.name", "Test User"]);
+    git(&main_repo, &["config", "commit.gpgsign", "false"]);
+    fs::write(main_repo.join(".gitignore"), ".devcouncil/\n").unwrap();
+
+    fs::create_dir_all(main_repo.join("pkg")).unwrap();
+    fs::write(
+        main_repo.join("pkg/lib.py"),
+        "def compute(a, b):\n    return a + b\n\ndef legacy():\n    return 1\n",
+    )
+    .unwrap();
+    fs::write(
+        main_repo.join("pkg/caller.py"),
+        "from pkg.lib import compute, legacy\n\ndef run():\n    return compute(1, 2) + legacy()\n",
+    )
+    .unwrap();
+    git(&main_repo, &["add", "-A"]);
+    git(&main_repo, &["commit", "-m", "base"]);
+    let base_sha = git(&main_repo, &["rev-parse", "HEAD"]).trim().to_string();
+
+    // Build warm base index in main_repo at base_sha.
+    let build_base = run_devmap_in(&main_repo, &["--json", "build", "."]);
+    assert!(
+        build_base.status.success(),
+        "base build failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&build_base.stdout),
+        String::from_utf8_lossy(&build_base.stderr)
+    );
+
+    // Create a PR commit on a separate worktree (leaving main_repo clean at base_sha).
+    git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_standalone.to_str().unwrap(),
+            &base_sha,
+        ],
+    );
+    fs::write(
+        wt_standalone.join("pkg/lib.py"),
+        "def compute(a, b, c):\n    return a + b + c\n",
+    )
+    .unwrap();
+    git(&wt_standalone, &["add", "-A"]);
+    git(
+        &wt_standalone,
+        &["commit", "-m", "break compute and remove legacy"],
+    );
+    let head_sha = git(&wt_standalone, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+
+    // Second PR commit modifying compute body again (same base file content, new head content).
+    git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_stacked_3.to_str().unwrap(),
+            &head_sha,
+        ],
+    );
+    fs::write(
+        wt_stacked_3.join("pkg/lib.py"),
+        "def compute(a, b, c):\n    return a + b + c + 10\n",
+    )
+    .unwrap();
+    git(&wt_stacked_3, &["add", "-A"]);
+    git(&wt_stacked_3, &["commit", "-m", "tweak compute body"]);
+    let head2_sha = git(&wt_stacked_3, &["rev-parse", "HEAD"])
+        .trim()
+        .to_string();
+
+    // 1. Standalone devmap build + prgate-bundle at head_sha.
+    let standalone_build = run_devmap_in(&wt_standalone, &["--json", "build", "."]);
+    assert!(
+        standalone_build.status.success(),
+        "standalone build failed: {}",
+        String::from_utf8_lossy(&standalone_build.stderr)
+    );
+    let standalone_out = run_devmap_in(
+        &wt_standalone,
+        &[
+            "--json",
+            "prgate-bundle",
+            "--since",
+            &base_sha,
+            "--head",
+            &head_sha,
+            "--changed-file",
+            "pkg/lib.py",
+        ],
+    );
+    assert!(
+        standalone_out.status.success(),
+        "standalone prgate-bundle failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&standalone_out.stdout),
+        String::from_utf8_lossy(&standalone_out.stderr)
+    );
+    let standalone_bundle = parse_single_json(&standalone_out.stdout);
+
+    // 2. Stacked worktree #1 at head_sha seeded from warm base_sha donor.
+    git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_stacked_1.to_str().unwrap(),
+            &head_sha,
+        ],
+    );
+    let seed1 = run_devmap_in(
+        &wt_stacked_1,
+        &[
+            "--json",
+            "seed",
+            "--stacked",
+            "--from",
+            main_repo.to_str().unwrap(),
+            ".",
+        ],
+    );
+    assert!(
+        seed1.status.success(),
+        "stacked seed 1 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&seed1.stdout),
+        String::from_utf8_lossy(&seed1.stderr)
+    );
+    let stacked1_out = run_devmap_in(
+        &wt_stacked_1,
+        &[
+            "--json",
+            "prgate-bundle",
+            "--since",
+            &base_sha,
+            "--head",
+            &head_sha,
+            "--changed-file",
+            "pkg/lib.py",
+        ],
+    );
+    assert!(
+        stacked1_out.status.success(),
+        "stacked prgate-bundle 1 failed:\nstdout={}\nstderr={}",
+        String::from_utf8_lossy(&stacked1_out.stdout),
+        String::from_utf8_lossy(&stacked1_out.stderr)
+    );
+    let stacked1_bundle = parse_single_json(&stacked1_out.stdout);
+
+    // Verify zero errors on diff-check and breaking-check, and identical findings.
+    assert!(
+        stacked1_bundle["diff_check_error"].is_null(),
+        "unexpected diff_check_error: {stacked1_bundle}"
+    );
+    assert!(
+        stacked1_bundle["breaking_check_error"].is_null(),
+        "unexpected breaking_check_error: {stacked1_bundle}"
+    );
+    assert_eq!(
+        stacked1_bundle["diff_check"]["complete"],
+        standalone_bundle["diff_check"]["complete"]
+    );
+    assert_eq!(
+        stacked1_bundle["diff_check"]["findings"], standalone_bundle["diff_check"]["findings"],
+        "stacked diff_check findings must match standalone"
+    );
+    assert_eq!(
+        stacked1_bundle["breaking_check"]["verdict"],
+        standalone_bundle["breaking_check"]["verdict"]
+    );
+    assert_eq!(
+        stacked1_bundle["breaking_check"]["findings"],
+        standalone_bundle["breaking_check"]["findings"],
+        "stacked breaking_check findings must match standalone"
+    );
+
+    // 3. Second ephemeral stacked worktree at head_sha hits breaking_range_verdict_cache.
+    git(
+        &main_repo,
+        &[
+            "worktree",
+            "add",
+            "--detach",
+            wt_stacked_2.to_str().unwrap(),
+            &head_sha,
+        ],
+    );
+    let seed2 = run_devmap_in(
+        &wt_stacked_2,
+        &[
+            "--json",
+            "seed",
+            "--stacked",
+            "--from",
+            main_repo.to_str().unwrap(),
+            ".",
+        ],
+    );
+    assert!(seed2.status.success());
+    let stacked2_out = run_devmap_in(
+        &wt_stacked_2,
+        &[
+            "--json",
+            "prgate-bundle",
+            "--since",
+            &base_sha,
+            "--head",
+            &head_sha,
+            "--changed-file",
+            "pkg/lib.py",
+        ],
+    );
+    assert!(stacked2_out.status.success());
+    let stacked2_bundle = parse_single_json(&stacked2_out.stdout);
+    assert_eq!(
+        stacked2_bundle["breaking_check"]["cache_stats"]["range_cache_hit"], true,
+        "expected cross-worktree breaking_range_verdict_cache hit: {stacked2_bundle}"
+    );
+
+    // 4. Third ephemeral stacked worktree at head2_sha hits breaking_file_decl_cache
+    //    for the unchanged base blob of pkg/lib.py.
+    let seed3 = run_devmap_in(
+        &wt_stacked_3,
+        &[
+            "--json",
+            "seed",
+            "--stacked",
+            "--from",
+            main_repo.to_str().unwrap(),
+            ".",
+        ],
+    );
+    assert!(seed3.status.success());
+    let stacked3_out = run_devmap_in(
+        &wt_stacked_3,
+        &[
+            "--json",
+            "prgate-bundle",
+            "--since",
+            &base_sha,
+            "--head",
+            &head2_sha,
+            "--changed-file",
+            "pkg/lib.py",
+        ],
+    );
+    assert!(stacked3_out.status.success());
+    let stacked3_bundle = parse_single_json(&stacked3_out.stdout);
+    assert!(
+        stacked3_bundle["breaking_check"]["cache_stats"]["file_cache_hits"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 1,
+        "expected cross-worktree breaking_file_decl_cache hit: {stacked3_bundle}"
+    );
+
+    let _ = fs::remove_dir_all(&sandbox);
+}

@@ -315,7 +315,7 @@ func Assemble(ctx context.Context, client DevMapClient, opts Options, diffRes de
 	)
 	mergedEnv := devmap.MergeCompletenessEnvelopes(completenessEnvelopes...)
 	slice.CompletenessEnvelope = mergedEnv
-	if mergedEnv.WalkIncomplete && opts.GrepSearcher != nil {
+	if mergedEnv.IsWalkIncomplete() && opts.GrepSearcher != nil {
 		queries := make([]string, 0, len(rankedSeeds))
 		for _, s := range rankedSeeds {
 			queries = append(queries, s.QualifiedName)

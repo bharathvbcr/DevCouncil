@@ -460,6 +460,7 @@ fn test_unresolved_call_reconciliation_across_batches() {
                     &ana2,
                 )),
                 verify_every_row: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -637,6 +638,7 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                     0, &all_e, &res, &ana,
                 )),
                 verify_every_row: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -670,6 +672,7 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                     0, &all_e, &res, &ana,
                 )),
                 verify_every_row: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -702,6 +705,7 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                     0, &all_e, &res, &ana,
                 )),
                 verify_every_row: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -734,6 +738,7 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                     0, &all_e, &res, &ana,
                 )),
                 verify_every_row: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -767,6 +772,7 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                     0, &all_e, &res, &ana,
                 )),
                 verify_every_row: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -800,6 +806,7 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                     0, &all_e, &res, &ana,
                 )),
                 verify_every_row: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -838,6 +845,7 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                     0, &all_e, &res, &ana,
                 )),
                 verify_every_row: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -888,6 +896,7 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                     0, &all_e, &res, &ana,
                 )),
                 verify_every_row: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -939,6 +948,7 @@ fn test_incremental_parse_failure_counter_lifecycle_oracle() {
                     0, &all_e, &res, &ana,
                 )),
                 verify_every_row: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1056,6 +1066,7 @@ fn test_fts5_multifile_carry_forward_and_deletion() {
                     0, &all_ext2, &res2, &ana2,
                 )),
                 verify_every_row: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1165,6 +1176,7 @@ fn test_unresolved_statement_cache_churn_across_sizes() {
                             &ana,
                         )),
                         verify_every_row: false,
+                        ..Default::default()
                     },
                 )
                 .unwrap()
@@ -1253,6 +1265,7 @@ fn test_parse_failure_fallback_when_prev_history_missing() {
                     0, &all_ext, &res2, &ana2,
                 )),
                 verify_every_row: false,
+                ..Default::default()
             },
         )
         .unwrap();
@@ -1403,6 +1416,7 @@ fn test_parse_failure_30_generation_fuzz_oracle() {
                         0, &all_ext, &res, &ana,
                     )),
                     verify_every_row: false,
+                    ..Default::default()
                 },
             )
             .unwrap();
