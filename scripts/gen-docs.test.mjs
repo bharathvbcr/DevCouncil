@@ -18,6 +18,7 @@ function copyFixtureTree(root) {
     "backend/go_orchestrator/dc/toolspecs.go",
     "rust/devmap-cli/src/cli.rs",
     "rust/devmap-serve/src/mcp.rs",
+    "protocols/devmap/tools.v1.json",
     "rust/devmap-store/src/schema.rs",
     "rust/devmap-extract/src/cache.rs",
     "docs/cli-reference.md",
@@ -54,7 +55,7 @@ test("committed DevCouncil docs match live code registries deterministically", (
   const reg = loadRegistry(REPO_ROOT);
   assert.equal(reg.goSubcommands.length, 29);
   assert.equal(reg.goToolSpecs.length, 9);
-  assert.equal(reg.devmapCommands.length, 68);
+  assert.equal(reg.devmapCommands.length, 69);
   assert.equal(reg.devmapMcpTools.length, 39);
   assert.equal(reg.schemas.storeSchema, 45);
 

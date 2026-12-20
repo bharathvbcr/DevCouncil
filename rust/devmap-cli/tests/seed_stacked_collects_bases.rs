@@ -102,8 +102,11 @@ fn common_git_dir(root: &Path) -> PathBuf {
 }
 
 fn bases_entries(common: &Path) -> Vec<String> {
-    let mut names: Vec<String> = fs::read_dir(common.join("devmap").join("bases"))
-        .unwrap()
+    let dir = common.join("devmap").join("bases");
+    let Ok(rd) = fs::read_dir(&dir) else {
+        return Vec::new();
+    };
+    let mut names: Vec<String> = rd
         .flatten()
         .map(|e| e.file_name().to_string_lossy().into_owned())
         .filter(|n| n != ".lock")
@@ -150,6 +153,15 @@ fn seed_stacked_collects_an_orphaned_donor_and_a_dead_stage_unless_told_not_to()
         ],
     );
     assert_eq!(donor_seed["mode"], "stacked", "{donor_seed}");
+    // On reflink-capable filesystems, `seed --stacked` publishes a shared
+    // cache entry under `<common_git_dir>/devmap/bases/`; on non-reflink
+    // filesystems it stages directly into the lane to avoid a duplicate copy.
+    // Publish explicitly when `bases/` was skipped so this test exercises
+    // orphaned-donor collection on both filesystem types.
+    let reflink_published = !bases_entries(&common).is_empty();
+    if !reflink_published {
+        devmap_query::stacked::publish_base_snapshot(&donor).unwrap();
+    }
     let donor_entries = bases_entries(&common);
     assert_eq!(donor_entries.len(), 1, "{donor_entries:?}");
 
@@ -174,22 +186,31 @@ fn seed_stacked_collects_an_orphaned_donor_and_a_dead_stage_unless_told_not_to()
     assert!(bases_entries(&common).contains(&donor_entries[0]));
 
     // The default seed collects the gone donor's entry and the dead stage,
-    // and keeps the entry it just admitted.
+    // and keeps the entry it just admitted (if reflink-published).
     let seeded = run_json(&lane3, &["--json", "seed", "--stacked"]);
     let gc = &seeded["bases_gc"];
     assert_eq!(gc["removed_orphaned_donors"], 1, "{seeded}");
     assert_eq!(gc["removed_stale_stages"], 1, "{seeded}");
     assert_eq!(gc["deferred"], 0, "{seeded}");
     assert_eq!(gc["failures"], Value::Array(Vec::new()), "{seeded}");
-    assert_eq!(
-        gc["retained_generations"],
-        serde_json::json!([seeded["generation_id"]]),
-        "{seeded}"
-    );
     assert!(!stage.exists());
     let left = bases_entries(&common);
-    assert_eq!(left.len(), 1, "{left:?}");
-    assert_ne!(left[0], donor_entries[0]);
+    if reflink_published {
+        assert_eq!(
+            gc["retained_generations"],
+            serde_json::json!([seeded["generation_id"]]),
+            "{seeded}"
+        );
+        assert_eq!(left.len(), 1, "{left:?}");
+        assert_ne!(left[0], donor_entries[0]);
+    } else {
+        assert_eq!(
+            gc["retained_generations"],
+            serde_json::json!([]),
+            "{seeded}"
+        );
+        assert!(left.is_empty(), "{left:?}");
+    }
 
     // Every lane still opens: the collected entry was nobody's base.
     for lane in [&lane1, &lane2, &lane3] {
@@ -209,12 +230,35 @@ fn seed_stacked_collects_an_orphaned_donor_and_a_dead_stage_unless_told_not_to()
         Value::Array(Vec::new()),
         "{explicit}"
     );
+    let expected_retained = if reflink_published { 1 } else { 0 };
     let text = run_devmap(&main, &["seed", "--gc-bases"]);
     assert!(text.status.success());
     let text = String::from_utf8_lossy(&text.stdout);
     assert!(
-        text.contains("removed=0 retained=1 orphaned_donors=0 stale_stages=0 deferred=0"),
+        text.contains(&format!(
+            "removed=0 retained={expected_retained} orphaned_donors=0 stale_stages=0 deferred=0"
+        )),
         "{text}"
+    );
+
+    // Explicit `--bases-max-bytes` flag is accepted and never evicts the sole
+    // live-donor base even when the budget is smaller than the entry.
+    if !reflink_published {
+        devmap_query::stacked::publish_base_snapshot(&main).unwrap();
+    }
+    let tight = run_json(
+        &main,
+        &["--json", "seed", "--gc-bases", "--bases-max-bytes", "1"],
+    );
+    assert_eq!(
+        tight["removed_generations"],
+        Value::Array(Vec::new()),
+        "{tight}"
+    );
+    assert_eq!(
+        tight["retained_generations"].as_array().map(|a| a.len()),
+        Some(1),
+        "{tight}"
     );
 
     remove_scratch(&base);

@@ -294,6 +294,12 @@ export function renderDevmapSkills(manifest) {
 
   const coreList = coreTools.map((n) => `\`${n}\``).join(", ");
 
+  const coreSet = new Set(coreTools);
+  const mcpRef = (entry) =>
+    coreSet.has(entry.name)
+      ? `MCP \`${entry.name}\``
+      : `CLI by default; MCP \`${entry.name}\` requires \`--tools all\``;
+
   // Include every curated row plus any additional core tool added to the manifest.
   const included = new Set();
   const rows = [];
@@ -304,7 +310,10 @@ export function renderDevmapSkills(manifest) {
       name === "devmap_preview"
         ? `\`${cliJson(entry)}\` (or \`devmap preview --help\` for installed syntax)`
         : `\`${cliJson(entry)}\``;
-    rows.push(`| ${question} | ${cliCol} | \`${entry.name}\` |`);
+    const mcpCol = coreSet.has(name)
+      ? `\`${entry.name}\``
+      : `CLI only by default (\`${entry.name}\` requires \`--tools all\`)`;
+    rows.push(`| ${question} | ${cliCol} | ${mcpCol} |`);
   }
   for (const name of coreTools) {
     if (included.has(name)) continue;
@@ -337,7 +346,7 @@ description: Use DevMap first for code navigation, callers, blast radius, traces
 
 ${COMPACT_PREFLIGHT}
 
-${SHARED_CLI_MCP_LEAD} The Dev Map plugin serves the ${coreTools.length} core MCP tools (${coreList}); use the CLI column for the rest.
+${SHARED_CLI_MCP_LEAD} Both standalone \`devmap mcp\` and the Dev Map plugin default to the ${coreTools.length} \`core\` MCP tools (${coreList}, \`DEVMAP_MCP_TOOLS=core\`); use the CLI column for the rest, or launch \`devmap mcp --tools all\` (\`DEVMAP_MCP_TOOLS=all\`) to expose all MCP tools.
 
 | Question | CLI | DevMap MCP, when available |
 |---|---|---|
@@ -382,12 +391,12 @@ ${COMPACT_PREFLIGHT}
 ${SHARED_CLI_MCP_LEAD}
 
 1. Reproduce the symptom with a bounded command or existing test and record the actual failure.
-2. Use \`${cliJson(tSearch)}\` (MCP \`${tSearch.name}\`) and \`${cliJson(tExplore)}\` (MCP \`${tExplore.name}\`) to locate suspect symbols and callers. When the symptom names a behaviour rather than a symbol, \`${cliJson(tAskEvidence)}\` (MCP \`${tAskEvidence.name}\`) returns the likely code with its source and the tests that reach it. For literal error text or config keys that are not symbols, run \`${cliJson(tLiterals)}\` (MCP \`${tLiterals.name}\`) before grepping source.
-3. Use \`${cliJson(tTrace)}\` (MCP \`${tTrace.name}\`) when the call chain is the question. Confirm execution through call sites, logs, or instrumentation.
+2. Use \`${cliJson(tSearch)}\` (${mcpRef(tSearch)}) and \`${cliJson(tExplore)}\` (${mcpRef(tExplore)}) to locate suspect symbols and callers. When the symptom names a behaviour rather than a symbol, \`${cliJson(tAskEvidence)}\` (${mcpRef(tAskEvidence)}) returns the likely code with its source and the tests that reach it. For literal error text or config keys that are not symbols, run \`${cliJson(tLiterals)}\` (${mcpRef(tLiterals)}) before grepping source.
+3. Use \`${cliJson(tTrace)}\` (${mcpRef(tTrace)}) when the call chain is the question. Confirm execution through call sites, logs, or instrumentation.
 4. Challenge the diagnosis, then add a regression that fails before the fix.
-5. Run \`${cliJson(tImpact)}\` (MCP \`${tImpact.name}\`) before editing and \`${cliJson(tAffected)}\` (MCP \`${tAffected.name}\`) for candidate tests; include the repository's required checks.
+5. Run \`${cliJson(tImpact)}\` (${mcpRef(tImpact)}) before editing and \`${cliJson(tAffected)}\` (${mcpRef(tAffected)}) for candidate tests; include the repository's required checks.
 
-For a recent regression, start with \`${cliJson(tSuspects)}\` (MCP \`${tSuspects.name}\`) and \`${cliJson(tBlast)}\` (MCP \`${tBlast.name}\`) before falling back to raw \`git diff\` and \`git log\`. Read \`shown\`, \`total\`, \`truncated\`, \`walk_incomplete\`, and \`unresolved_namesakes\`; an unresolved dynamic call or namesake is an evidence gap. If DevMap cannot answer a required question, state why and use source inspection or an available fallback. Explicit user and repository requirements take precedence.
+For a recent regression, start with \`${cliJson(tSuspects)}\` (${mcpRef(tSuspects)}) and \`${cliJson(tBlast)}\` (${mcpRef(tBlast)}) before falling back to raw \`git diff\` and \`git log\`. Read \`shown\`, \`total\`, \`truncated\`, \`walk_incomplete\`, and \`unresolved_namesakes\`; an unresolved dynamic call or namesake is an evidence gap. If DevMap cannot answer a required question, state why and use source inspection or an available fallback. Explicit user and repository requirements take precedence.
 `;
 
   const exploringSkill = `---
@@ -402,9 +411,9 @@ ${COMPACT_PREFLIGHT}
 
 ${SHARED_CLI_MCP_LEAD}
 
-1. When you know the behaviour but not the name, run \`${cliJson(tAskEvidence)}\` (MCP \`${tAskEvidence.name}\`): ranked files with their source, the call edges between the hits, and the tests that reach them. Read its source before opening the same files again.
-2. Run \`${cliJson(tExplore)}\` (MCP \`${tExplore.name}\`) for definitions, callers, callees, and blast radius, or \`${cliJson(tLiterals)}\` (MCP \`${tLiterals.name}\`) for literal strings and error keys.
-3. Use \`${cliJson(tTrace)}\` (MCP \`${tTrace.name}\`) for a specific entry-to-symbol path and \`${cliJson(tArchitecture)}\` (MCP \`${tArchitecture.name}\`) for subsystem boundaries.
+1. When you know the behaviour but not the name, run \`${cliJson(tAskEvidence)}\` (${mcpRef(tAskEvidence)}): ranked files with their source, the call edges between the hits, and the tests that reach them. Read its source before opening the same files again.
+2. Run \`${cliJson(tExplore)}\` (${mcpRef(tExplore)}) for definitions, callers, callees, and blast radius, or \`${cliJson(tLiterals)}\` (${mcpRef(tLiterals)}) for literal strings and error keys.
+3. Use \`${cliJson(tTrace)}\` (${mcpRef(tTrace)}) for a specific entry-to-symbol path and \`${cliJson(tArchitecture)}\` (${mcpRef(tArchitecture)}) for subsystem boundaries.
 4. Use the resolved map's subsystems, entry points, and critical files for ownership.
 5. Confirm the explanation against source and call sites. Graph paths describe static relationships, not proof that a path executed.
 
@@ -423,10 +432,10 @@ ${COMPACT_PREFLIGHT}
 
 ${SHARED_CLI_MCP_LEAD}
 
-1. Run \`${cliJson(tImpact)}\` (MCP \`${tImpact.name}\`) on the exact symbol or file, or \`${cliJson(tBlast)}\` (MCP \`${tBlast.name}\`) for the blast radius of recent git changes.
+1. Run \`${cliJson(tImpact)}\` (${mcpRef(tImpact)}) on the exact symbol or file, or \`${cliJson(tBlast)}\` (${mcpRef(tBlast)}) for the blast radius of recent git changes.
 2. Inspect direct callers first, then transitive paths. Explain what may change; a dependency does not by itself prove a break.
-3. Run \`${cliJson(tAffected)}\` (MCP \`${tAffected.name}\`) to locate candidate tests and inspect their assertions. These are graph-reachable tests, not a coverage guarantee.
-4. Use \`${cliJson(tPreview)}\` (MCP \`${tPreview.name}\`; check \`devmap preview --help\` for installed syntax) to check proposed source when useful.
+3. Run \`${cliJson(tAffected)}\` (${mcpRef(tAffected)}) to locate candidate tests and inspect their assertions. These are graph-reachable tests, not a coverage guarantee.
+4. Use \`${cliJson(tPreview)}\` (${mcpRef(tPreview)}; check \`devmap preview --help\` for installed syntax) to check proposed source when useful.
 5. Review \`git diff\` against the intended scope and run relevant tests plus required repository checks.
 
 Read \`shown\`, \`total\`, \`truncated\`, \`walk_incomplete\`, and \`unresolved_namesakes\`. Never turn an incomplete or unavailable answer into a zero-risk verdict. For capabilities not exposed by this host, state the gap and use source inspection or an available fallback; follow user and repository requirements.
@@ -444,11 +453,11 @@ ${COMPACT_PREFLIGHT}
 
 ${SHARED_CLI_MCP_LEAD}
 
-1. Explore and assess impact with \`${cliJson(tExplore)}\` (MCP \`${tExplore.name}\`) and \`${cliJson(tImpact)}\` (MCP \`${tImpact.name}\`).
-2. Find all references using \`${cliJson(tSearch)}\` (MCP \`${tSearch.name}\`), \`${cliJson(tLiterals)}\` (MCP \`${tLiterals.name}\`), and direct source inspection, including registries, generated bindings, and dynamic calls the graph may miss.
-3. Use \`${cliJson(tPreview)}\` (MCP \`${tPreview.name}\`) where supported, and check \`${cliJson(tDead)}\` (MCP \`${tDead.name}\`) / \`${cliJson(tClones)}\` (MCP \`${tClones.name}\`) when retiring or consolidating code. Do not invent a graph-coordinated rename command; use language tooling or a suitable available fallback when required.
+1. Explore and assess impact with \`${cliJson(tExplore)}\` (${mcpRef(tExplore)}) and \`${cliJson(tImpact)}\` (${mcpRef(tImpact)}).
+2. Find all references using \`${cliJson(tSearch)}\` (${mcpRef(tSearch)}), \`${cliJson(tLiterals)}\` (${mcpRef(tLiterals)}), and direct source inspection, including registries, generated bindings, and dynamic calls the graph may miss.
+3. Use \`${cliJson(tPreview)}\` (${mcpRef(tPreview)}) where supported, and check \`${cliJson(tDead)}\` (${mcpRef(tDead)}) / \`${cliJson(tClones)}\` (${mcpRef(tClones)}) when retiring or consolidating code. Do not invent a graph-coordinated rename command; use language tooling or a suitable available fallback when required.
 4. Inspect the resolved map's unwired candidates before adding a module, and verify its real callers after the edit.
-5. Review the complete diff and run candidate tests from \`${cliJson(tAffected)}\` (MCP \`${tAffected.name}\`) plus the repository's required checks.
+5. Review the complete diff and run candidate tests from \`${cliJson(tAffected)}\` (${mcpRef(tAffected)}) plus the repository's required checks.
 
 Read \`shown\`, \`total\`, \`truncated\`, \`walk_incomplete\`, and \`unresolved_namesakes\`; say which references remain unverified. Prefer DevMap where it answers the question and explain any fallback. Explicit user and repository requirements take precedence.
 `;
@@ -519,7 +528,7 @@ export function replacePythonList(pyText, varName, items, commentLine = null) {
   let out = pyText.replace(re, `${varName} = [\n${body}\n]`);
   if (commentLine) {
     out = out.replace(
-      /^# Full \d+-tool surface published by `devmap mcp` \(rust\/devmap-serve\/src\/mcp\.rs\)\.$/m,
+      /^# (?:Full|Core) \d+-tool .*?surface published by `devmap mcp` \(rust\/devmap-serve\/src\/mcp\.rs[^)]*\)\.$/m,
       commentLine,
     );
   }
@@ -612,7 +621,9 @@ export function renderDevcouncilSkill(existingMd, devcouncilTools) {
 export function plan(root = repoRoot) {
   const manifest = loadDevmapManifest(root);
   const devcouncilTools = loadDevcouncilToolNames(root);
-  const devmapTools = manifest.tools.map((t) => t.name);
+  const devmapCoreTools = manifest.tools
+    .filter((t) => Array.isArray(t.profiles) && t.profiles.includes("core"))
+    .map((t) => t.name);
 
   const templatePath = path.join(root, HOST_RULE_TEMPLATE_REL);
   if (!existsSync(templatePath)) {
@@ -650,7 +661,7 @@ export function plan(root = repoRoot) {
     relative: ANTIGRAVITY_MCP_JSON_REL,
     contents: renderAntigravityMcpJson(
       readFileSync(mcpJsonPath, "utf8"),
-      devmapTools,
+      devmapCoreTools,
       devcouncilTools,
     ),
   });
@@ -659,7 +670,7 @@ export function plan(root = repoRoot) {
   if (existsSync(mcpYamlPath)) {
     let yaml = readFileSync(mcpYamlPath, "utf8");
     yaml = replaceYamlServerTools(yaml, "devcouncil", devcouncilTools);
-    yaml = replaceYamlServerTools(yaml, "devmap", devmapTools);
+    yaml = replaceYamlServerTools(yaml, "devmap", devmapCoreTools);
     outputs.push({ relative: ANTIGRAVITY_MCP_YAML_REL, contents: yaml });
   }
 
@@ -670,8 +681,8 @@ export function plan(root = repoRoot) {
     py = replacePythonList(
       py,
       "DEVMAP_TOOLS",
-      devmapTools,
-      `# Full ${devmapTools.length}-tool surface published by \`devmap mcp\` (rust/devmap-serve/src/mcp.rs).`,
+      devmapCoreTools,
+      `# Core ${devmapCoreTools.length}-tool default surface published by \`devmap mcp\` (rust/devmap-serve/src/mcp.rs; pass \`--tools all\` or \`DEVMAP_MCP_TOOLS=all\` for all ${manifest.tools.length} tools).`,
     );
     outputs.push({ relative: ANTIGRAVITY_AGENT_CONFIG_PY_REL, contents: py });
   }
