@@ -300,50 +300,49 @@ func TestStage4ReusesCachedBaseSnapshotWithoutBuildAndStage3SeedsStandaloneStore
 		t.Fatalf("NewSnapshotCache: %v", err)
 	}
 
-	// Stage 3 fake devcouncil that:
-	//  - records whether devmap.sqlite was ALREADY seeded before Stage 3 ran,
-	//  - runs `devmap build .` (incremental when seeded),
-	//  - runs `devmap --json prgate-bundle --since <base> --head <head>` and
-	//    verifies diff_check and breaking_check both succeed on standalone store.
+	// Stage 3 is the in-process PR gate pipeline, which runs DevMap itself.
+	// Observe it through the devmap it is given:
+	//  - on a Stage 3 `build` (outside Stage 4's base worktree), record whether
+	//    devmap.sqlite was ALREADY seeded from the BaseSHA snapshot,
+	//  - keep the `prgate-bundle` output, so diff_check and breaking_check can be
+	//    checked against the standalone store.
 	seededMarker := filepath.Join(t.TempDir(), "stage3-seeded.log")
 	bundleOut := filepath.Join(t.TempDir(), "prgate-bundle.json")
-	stage3Bin := filepath.Join(t.TempDir(), "devcouncil-stage3")
+	stage3DevMap := filepath.Join(t.TempDir(), "devmap-stage3-observer")
 	stage3Script := fmt.Sprintf(`#!/bin/sh
-set -eu
-repo=""
-base=""
-head=""
-json_out=""
-devmap_bin=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --repo) repo="$2"; shift 2 ;;
-    --base) base="$2"; shift 2 ;;
-    --head) head="$2"; shift 2 ;;
-    --json-out) json_out="$2"; shift 2 ;;
-    --devmap) devmap_bin="$2"; shift 2 ;;
-    *) shift ;;
+sub=""
+for arg in "$@"; do
+  case "$arg" in
+    --*) ;;
+    *) sub="$arg"; break ;;
   esac
 done
-if [ -f "$repo/.devmap/codeintel/devmap.sqlite" ]; then
-  echo "seeded" >> %q
-else
-  echo "cold" >> %q
+case "$PWD" in
+  */base-worktree*) exec %q "$@" ;;
+esac
+if [ "$sub" = "build" ]; then
+  if [ -f "$PWD/.devmap/codeintel/devmap.sqlite" ]; then
+    echo "seeded" >> %q
+  else
+    echo "cold" >> %q
+  fi
 fi
-(cd "$repo" && "$devmap_bin" build .) >/dev/null
-mb="$(git -C "$repo" merge-base "$base" "$head")"
-(cd "$repo" && "$devmap_bin" --json prgate-bundle --since "$mb" --head "$head") > %q
-cat > "$json_out" <<EOF
-{"schema":"devcouncil.pr_gate/v1","outcome":"success","exit_code":0,"mode":"enforce","base_sha":"$base","head_sha":"$head","merge_base_sha":"$mb"}
-EOF
-`, seededMarker, seededMarker, bundleOut)
-	if err := os.WriteFile(stage3Bin, []byte(stage3Script), 0o755); err != nil {
-		t.Fatalf("write stage3Bin: %v", err)
+if [ "$sub" = "prgate-bundle" ]; then
+  out="$(%q "$@")"
+  rc=$?
+  printf '%%s\n' "$out" > %q
+  printf '%%s\n' "$out"
+  exit $rc
+fi
+exec %q "$@"
+`, wrappedDevMap, seededMarker, seededMarker, wrappedDevMap, bundleOut, wrappedDevMap)
+	if err := os.WriteFile(stage3DevMap, []byte(stage3Script), 0o755); err != nil {
+		t.Fatalf("write stage3 devmap observer: %v", err)
 	}
 
 	runner := &CLIRunner{
-		DevCouncilBin: stage3Bin,
-		DevMapBin:     wrappedDevMap,
+		DevMapBin:     stage3DevMap,
+		DCVerifyBin:   writeFakeDCVerify(t, ""),
 		BuildIndex:    true,
 		Timeout:       2 * time.Minute,
 		SnapshotCache: snapCache,

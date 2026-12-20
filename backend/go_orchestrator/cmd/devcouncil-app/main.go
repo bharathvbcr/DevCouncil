@@ -137,7 +137,7 @@ func run(args []string) int {
 	fs.StringVar(&cfg.privateKeyFile, "private-key-file", os.Getenv("DEVCOUNCIL_APP_PRIVATE_KEY_FILE"), "Path to GitHub App RSA private key PEM file")
 	fs.StringVar(&cfg.githubAPIBase, "github-api-base", envOr("DEVCOUNCIL_GITHUB_API_BASE", prgateapp.DefaultGitHubAPIBase), "GitHub REST API base URL")
 	fs.StringVar(&cfg.relayURL, "relay-url", os.Getenv("DEVCOUNCIL_RELAY_URL"), "GitPulse Relay base URL for private-repo entitlement enforcement")
-	fs.StringVar(&cfg.devcouncilBin, "devcouncil-bin", envOr("DEVCOUNCIL_BIN", "devcouncil"), "Path to pinned devcouncil binary")
+	fs.StringVar(&cfg.devcouncilBin, "devcouncil-bin", os.Getenv("DEVCOUNCIL_BIN"), "Deprecated (ignored): PR gate now executes in-process")
 	fs.StringVar(&cfg.devmapBin, "devmap-bin", os.Getenv("DEVMAP_BIN"), "Path to pinned devmap binary")
 	fs.StringVar(&cfg.dcverifyBin, "dcverify-bin", os.Getenv("DCVERIFY_BIN"), "Path to pinned dcverify binary")
 	fs.StringVar(&cfg.dcredactBin, "dcredact-bin", os.Getenv("DCREDACT_BIN"), "Optional path to pinned dcredact binary")

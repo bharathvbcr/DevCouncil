@@ -3,7 +3,6 @@ package prgateapp
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -16,7 +15,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
-	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate/pipeline"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
@@ -61,7 +60,7 @@ type RunRequest struct {
 	ToolVersion       string
 }
 
-// SuiteResult aggregates all three hosted PR Gate verification stages executed
+// SuiteResult aggregates all hosted PR Gate verification stages executed
 // against a single ephemeral checkout.
 type SuiteResult struct {
 	PRGate                prgate.Report
@@ -468,12 +467,8 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 // `git merge-base` succeeds — with hooks, fsmonitor, global/system gitconfig,
 // and file:// protocol disabled, strict allowlisted subprocess environment, and
 // credentials deleted immediately after the fetch loop before `git checkout`,
-// `git merge-tree`, `dcverify`, or `devcouncil pr-gate` runs.
+// `git merge-tree`, `dcverify`, or `devmap` runs.
 func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, error) {
-	if strings.TrimSpace(r.DevCouncilBin) == "" {
-		return SuiteResult{}, errors.New("devcouncil binary path is not configured")
-	}
-
 	timeout := r.Timeout
 	if timeout <= 0 {
 		timeout = 5 * time.Minute
@@ -515,10 +510,28 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 		checkout.dedupDegraded,
 	)
 
+	// Short-circuit immediately on Stage 1 blocking collisions (duplicate patch
+	// or 3-way merge conflict) without running dcverify, HeadSHA DevMap build,
+	// or Stage 4 base-worktree DevMap build.
 	if dedupReport.HasBlockingCollision() {
 		return SuiteResult{
-			Dedup:                 dedupReport,
 			ShortCircuitedByDedup: true,
+			Dedup:                 dedupReport,
+			PRGate: prgate.Report{
+				Schema:   prgate.SchemaVersion,
+				Outcome:  prgate.OutcomeFailure,
+				ExitCode: prgate.ExitFail,
+				Mode:     "enforce",
+				BaseSHA:  req.BaseSHA,
+				HeadSHA:  req.HeadSHA,
+			},
+			Verify: VerifyReport{
+				BaseSHA:  req.BaseSHA,
+				HeadSHA:  req.HeadSHA,
+				Verdict:  VerifyVerdictFailed,
+				Passed:   false,
+				Degraded: []string{"stage1_dedup_collision"},
+			},
 		}, nil
 	}
 
@@ -539,102 +552,49 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 		return result, nil
 	}
 
-	// Stage 2: Deterministic Manvi verification (`dcverify` + range/policy gates).
-	verifyReport, rangeRes, mergeBaseSHA := runManviVerifyStage(runCtx, checkout.repoDir, req.BaseSHA, req.HeadSHA, r.DCVerifyBin)
-
-	// Stage 3: Seed the ephemeral checkout from the read-only standalone BaseSHA
-	// snapshot cache (if available) so `devmap build` runs incrementally while
-	// keeping ReadStore::Plain compatibility with diff-check and breaking-check.
+	// Seed the ephemeral checkout from the read-only BaseSHA snapshot cache (if
+	// available) so the pipeline's `devmap build` runs incrementally.
 	if r.BuildIndex && r.SnapshotCache != nil {
 		_ = r.seedCheckoutFromBaseSnapshot(runCtx, checkout, req, checkout.repoDir)
 	}
 
-	// Stage 3: Existing `devcouncil pr-gate` static analysis + DevMap blast.
-	jsonOut := filepath.Join(checkout.workDir, "pr-gate.json")
-	args := []string{
-		"pr-gate",
-		"--repo", checkout.repoDir,
-		"--base", req.BaseSHA,
-		"--head", req.HeadSHA,
-		"--mode", "enforce",
-		"--format", "json",
-		"--json-out", jsonOut,
-		fmt.Sprintf("--build-index=%t", r.BuildIndex),
-		"--timeout", timeout.String(),
-	}
-	if gitrev.IsSHA40(mergeBaseSHA) {
-		precomputedPath := filepath.Join(checkout.workDir, "precomputed-verify.json")
-		handoffBytes, marshalErr := json.Marshal(verify.PrecomputedRangeHandoff{
-			BaseSHA:      req.BaseSHA,
-			MergeBaseSHA: mergeBaseSHA,
-			HeadSHA:      req.HeadSHA,
-			GateMode:     "enforce",
-			Result:       rangeRes,
-		})
-		if marshalErr != nil {
-			return SuiteResult{
-				Verify:    verifyReport,
-				Dedup:     dedupReport,
-				PRGateErr: fmt.Errorf("marshal precomputed verify handoff: %w", marshalErr),
-			}, nil
-		}
-		if writeErr := os.WriteFile(precomputedPath, handoffBytes, 0o600); writeErr != nil {
-			return SuiteResult{
-				Verify:    verifyReport,
-				Dedup:     dedupReport,
-				PRGateErr: fmt.Errorf("write precomputed verify handoff: %w", writeErr),
-			}, nil
-		}
-		args = append(args, "--precomputed-verify-json", precomputedPath)
-	}
-	if r.DevMapBin != "" {
-		args = append(args, "--devmap", r.DevMapBin)
-	}
-	if r.DCVerifyBin != "" {
-		args = append(args, "--dcverify", r.DCVerifyBin)
-	}
-	if r.DCRedactBin != "" {
-		args = append(args, "--dcredact", r.DCRedactBin)
-	}
-
-	cmd := exec.CommandContext(runCtx, r.DevCouncilBin, args...)
-	proc.ConfigureGroup(cmd)
-	cmd.WaitDelay = subprocessWaitDelay
-	cmd.Dir = checkout.workDir
-	cmd.Env = append(append([]string(nil), checkout.baseEnv...), "GOTOOLCHAIN=local")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	runErr, timedOut := proc.RunBounded(runCtx, cmd.Run)
+	// Stages 2 & 3 unified: Run the shared in-process PR gate pipeline once
+	// (`merge-base`, `verify.CollectRangeState`, `verify.RunRange` with
+	// `dcverify`, and DevMap build + `PRGateBundle`).
+	childEnv := append(append([]string(nil), checkout.baseEnv...), "GOTOOLCHAIN=local")
+	pipeRes := pipeline.Run(runCtx, pipeline.Options{
+		Root:             checkout.repoDir,
+		BaseSHA:          req.BaseSHA,
+		HeadSHA:          req.HeadSHA,
+		Mode:             "enforce",
+		DevMapBin:        r.DevMapBin,
+		DCVerifyBin:      r.DCVerifyBin,
+		DCRedactBin:      r.DCRedactBin,
+		BuildIndex:       r.BuildIndex,
+		Timeout:          timeout,
+		Env:              childEnv,
+		AccessProvenance: true,
+		CheckCollisions:  true,
+	})
 
 	result := SuiteResult{
-		Verify: verifyReport,
-		Dedup:  dedupReport,
+		Dedup: dedupReport,
 	}
-	// A run cut off at its deadline is not a verdict, whatever it left in
-	// --json-out: the report may be one the killed process was still writing.
-	if timedOut {
+	// A run cut off at its deadline is not a verdict.
+	if runCtx.Err() != nil {
 		result.PRGateErr = fmt.Errorf("devcouncil pr-gate did not finish within %s", timeout)
-		return result, nil
-	}
-
-	// `devcouncil pr-gate` exits 1 on findings and 2 on degraded/error while
-	// still emitting a valid JSON report to `--json-out`.
-	reportBytes, readErr := os.ReadFile(jsonOut)
-	if readErr != nil {
-		if runErr != nil {
-			result.PRGateErr = fmt.Errorf("devcouncil pr-gate execution failed: %w", runErr)
-		} else {
-			result.PRGateErr = fmt.Errorf("read pr-gate report: %w", readErr)
+		result.Verify = VerifyReport{
+			BaseSHA:  req.BaseSHA,
+			HeadSHA:  req.HeadSHA,
+			Verdict:  VerifyVerdictDegraded,
+			Passed:   false,
+			Degraded: []string{"timeout"},
 		}
 		return result, nil
 	}
-	var report prgate.Report
-	if err := json.Unmarshal(reportBytes, &report); err != nil {
-		result.PRGateErr = fmt.Errorf("decode pr-gate report: %w", err)
-		return result, nil
-	}
-	result.PRGate = report
+
+	result.PRGate = pipeRes.Report
+	result.Verify = deriveVerifyReportFromRange(req.BaseSHA, req.HeadSHA, pipeRes.Range, pipeRes.RangeGitErr)
 
 	// Stage 4: Advisory DevMap N-by-N merge-queue planning across target + fetched siblings.
 	if len(checkout.fetchedSiblings) > 0 {

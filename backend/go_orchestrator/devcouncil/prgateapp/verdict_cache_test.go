@@ -369,33 +369,9 @@ func TestCleanRebasePatchIDVerdictCacheHitAndOverlapFallback(t *testing.T) {
 
 	fx.pushAll()
 
-	// Counting fake devcouncil binary to observe how many times Stage 3 executes.
+	// Stage 3 is the in-process PR gate pipeline; a counting fake dcverify
+	// observes how many times it runs fresh.
 	countFile := filepath.Join(t.TempDir(), "stage3.count")
-	fakeDevCouncil := filepath.Join(t.TempDir(), "devcouncil")
-	script := `#!/bin/sh
-set -eu
-echo "1" >> ` + countFile + `
-repo=""
-base=""
-head=""
-json_out=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --repo) repo="$2"; shift 2 ;;
-    --base) base="$2"; shift 2 ;;
-    --head) head="$2"; shift 2 ;;
-    --json-out) json_out="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-mb="$(git -C "$repo" merge-base "$base" "$head")"
-cat > "$json_out" <<EOF
-{"schema":"devcouncil.pr_gate/v1","outcome":"success","exit_code":0,"mode":"enforce","base_sha":"$base","head_sha":"$head","merge_base_sha":"$mb"}
-EOF
-`
-	if err := os.WriteFile(fakeDevCouncil, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake devcouncil: %v", err)
-	}
 	readCount := func() int {
 		b, err := os.ReadFile(countFile)
 		if err != nil {
@@ -404,13 +380,14 @@ EOF
 		return len(strings.Fields(string(b)))
 	}
 
-	dcverifyBin := testsupport.DCVerify(t)
 	gh := &fakeGitHub{}
+	// A report without DevMap's blast analysis is degraded and never cached, so
+	// the pipeline gets a real devmap to produce cacheable verdicts.
 	cliRunner := &CLIRunner{
-		DevCouncilBin: fakeDevCouncil,
-		DCVerifyBin:   dcverifyBin,
-		BuildIndex:    false,
-		Timeout:       time.Minute,
+		DevMapBin:   testsupport.Devmap(t),
+		DCVerifyBin: writeFakeDCVerify(t, countFile),
+		BuildIndex:  true,
+		Timeout:     time.Minute,
 	}
 	srv := NewServer(ServerConfig{
 		WebhookSecret: testSecret,

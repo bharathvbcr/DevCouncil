@@ -479,8 +479,10 @@ func (s *Server) processJob(job prGateJob) {
 		dedupReq  CheckRunRequest
 	)
 
-	var runReport *prgate.Report
-	var shortCircuitedByDedup bool
+	var (
+		runReport      *prgate.Report
+		shortCircuited bool
+	)
 	commitKey := VerdictCommitKey{
 		InstallationID: job.installation.ID,
 		Owner:          job.owner,
@@ -540,10 +542,10 @@ func (s *Server) processJob(job prGateJob) {
 			if dedupErr != nil {
 				dedupReq = buildDegradedDedupCheckRun(job.headSHA, "PR Dedup evaluation failed to complete cleanly; failing closed")
 			} else if freshDedup.HasBlockingCollision() {
-				shortCircuitedByDedup = true
+				shortCircuited = true
 				runReport = nil
-				prGateReq = buildShortCircuitedPRGateCheckRun(job.headSHA, freshDedup)
-				verifyReq = buildShortCircuitedVerifyCheckRun(job.headSHA, freshDedup)
+				prGateReq = s.buildShortCircuitedPRGateCheckRun(ctx, job.headSHA, freshDedup)
+				verifyReq = s.buildShortCircuitedVerifyCheckRun(ctx, job.headSHA, freshDedup)
 				dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, freshDedup)
 			} else {
 				dedupReport = freshDedup
@@ -591,9 +593,9 @@ func (s *Server) processJob(job prGateJob) {
 				verifyReq = buildDegradedVerifyCheckRun(job.headSHA, "Manvi verification failed to complete cleanly; failing closed")
 				dedupReq = buildDegradedDedupCheckRun(job.headSHA, "PR Dedup evaluation failed to complete cleanly; failing closed")
 			} else if suite.ShortCircuitedByDedup {
-				shortCircuitedByDedup = true
-				prGateReq = buildShortCircuitedPRGateCheckRun(job.headSHA, suite.Dedup)
-				verifyReq = buildShortCircuitedVerifyCheckRun(job.headSHA, suite.Dedup)
+				shortCircuited = true
+				prGateReq = s.buildShortCircuitedPRGateCheckRun(ctx, job.headSHA, suite.Dedup)
+				verifyReq = s.buildShortCircuitedVerifyCheckRun(ctx, job.headSHA, suite.Dedup)
 				dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, suite.Dedup)
 			} else {
 				if suite.PRGateErr != nil {
@@ -660,11 +662,11 @@ func (s *Server) processJob(job prGateJob) {
 	}
 
 	// Structured auto-fix intent for failing pull_request Check Runs. Merge-group
-	// runs have no pull request branch to fix, and Stage 1 deduplication
-	// short-circuits have no prgate.Report findings to auto-fix, so neither
-	// emits an intent.
+	// runs have no pull request branch to fix, and Stage 1 dedup short-circuits
+	// require resolving the duplicate/conflicting PR rather than auto-fixing code,
+	// so neither emits an intent.
 	var intent *AutoFixIntent
-	if job.eventType == "pull_request" && prGateReq.Conclusion == "failure" && !shortCircuitedByDedup {
+	if !shortCircuited && job.eventType == "pull_request" && prGateReq.Conclusion == "failure" {
 		built := BuildAutoFixIntent(job, prGateReq, runReport, time.Now())
 		prGateReq.Output.Summary = AppendAutoFixIntentSummary(prGateReq.Output.Summary, built)
 		intent = &built
@@ -1031,45 +1033,57 @@ func buildDegradedCheckRun(headSHA, summary string) CheckRunRequest {
 	}
 }
 
-func buildShortCircuitedPRGateCheckRun(headSHA string, dedup DedupReport) CheckRunRequest {
+func (s *Server) buildShortCircuitedPRGateCheckRun(ctx context.Context, headSHA string, dedup DedupReport) CheckRunRequest {
+	summary := formatShortCircuitSummary("DevCouncil PR Gate", CheckRunName, headSHA, dedup)
+	scrubbed, err := s.cfg.Scrubber.Scrub(ctx, summary)
+	if err != nil {
+		return CheckRunRequest{
+			Name:       CheckRunName,
+			HeadSHA:    headSHA,
+			Status:     "completed",
+			Conclusion: "failure",
+			Output: CheckRunOutput{
+				Title:   "DevCouncil PR Gate: blocked by Stage 1 PR Dedup collision (failing closed)",
+				Summary: "PR Gate evaluation skipped due to a blocking Stage 1 PR Dedup collision; failing closed.",
+			},
+		}
+	}
 	return CheckRunRequest{
 		Name:       CheckRunName,
 		HeadSHA:    headSHA,
 		Status:     "completed",
 		Conclusion: "failure", // NEVER neutral or success
 		Output: CheckRunOutput{
-			Title:   "DevCouncil PR Gate: blocked by Stage 1 deduplication collision (failing closed)",
-			Summary: formatStage1ShortCircuitSummary("PR Gate (`devcouncil/pr-gate`)", dedup),
+			Title:   "DevCouncil PR Gate: blocked by Stage 1 PR Dedup collision",
+			Summary: enforceMaxSummaryBytes(scrubbed),
 		},
 	}
 }
 
-func formatStage1ShortCircuitSummary(stageLabel string, dedup DedupReport) string {
-	duplicates := 0
-	conflicts := 0
+func formatShortCircuitSummary(heading, checkName, headSHA string, dedup DedupReport) string {
+	var b strings.Builder
+	fmt.Fprintf(&b, "### %s\n\n", heading)
+	fmt.Fprintf(&b, "- **Outcome:** `failure` (`%s`, short-circuited by `%s`)\n", sanitizeCode(checkName), DedupCheckRunName)
+	if len(headSHA) >= 12 {
+		fmt.Fprintf(&b, "- **Commit:** `%s`\n", headSHA[:12])
+	}
+	var dupPRs, conflictPRs []string
 	for _, ov := range dedup.Overlaps {
 		if ov.DuplicatePatch {
-			duplicates++
+			dupPRs = append(dupPRs, fmt.Sprintf("#%d", ov.Number))
 		}
 		if ov.HasConflict {
-			conflicts++
+			conflictPRs = append(conflictPRs, fmt.Sprintf("#%d", ov.Number))
 		}
 	}
-	var reasons []string
-	if duplicates > 0 {
-		reasons = append(reasons, fmt.Sprintf("%d duplicate patch(es)", duplicates))
+	if len(dupPRs) > 0 {
+		fmt.Fprintf(&b, "- **Duplicate patch sibling PR(s):** %s\n", strings.Join(dupPRs, ", "))
 	}
-	if conflicts > 0 {
-		reasons = append(reasons, fmt.Sprintf("%d 3-way merge conflict(s)", conflicts))
+	if len(conflictPRs) > 0 {
+		fmt.Fprintf(&b, "- **3-way merge conflict sibling PR(s):** %s\n", strings.Join(conflictPRs, ", "))
 	}
-	reasonText := "a blocking collision"
-	if len(reasons) > 0 {
-		reasonText = strings.Join(reasons, " and ")
-	}
-	return fmt.Sprintf(
-		"Stage 1 (`%s`) detected %s with open sibling pull request(s) and short-circuited %s; failing closed. Resolve the collision reported in `%s` and re-run checks.",
-		DedupCheckRunName, reasonText, stageLabel, DedupCheckRunName,
-	)
+	fmt.Fprintf(&b, "\nVerification and DevMap indexing were skipped because Stage 1 (`%s`) detected a blocking collision. Resolve the collision and push a new commit to re-run all checks.\n", DedupCheckRunName)
+	return b.String()
 }
 
 func buildCheckTitle(scrubbed prgate.ScrubbedReport, conclusion string, isDegraded bool) string {
