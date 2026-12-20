@@ -261,6 +261,7 @@ func Run(ctx context.Context, opts Options) Result {
 		diffCheck     *devmap.DiffCheck
 		diffCheckErr  error
 		previews      []prgate.PreviewCheckResult
+		previewsErr   error
 		shapeCheck    *devmap.ShapeCheckReport
 		shapeCheckErr error
 		breaking      *devmap.BreakingCheckReport
@@ -327,6 +328,7 @@ func Run(ctx context.Context, opts Options) Result {
 					breaking, breakingErr = bundle.BreakingCheck, bundle.BreakingCheckErr
 					diag, diagErr = bundle.Diagnostics, bundle.DiagnosticsErr
 					shapeCheck, shapeCheckErr = bundle.ShapeCheck, bundle.ShapeCheckErr
+					previewsErr = bundle.PreviewsErr
 					if len(bundle.Previews) > 0 {
 						previews = make([]prgate.PreviewCheckResult, len(bundle.Previews))
 						for i, item := range bundle.Previews {
@@ -408,6 +410,7 @@ func Run(ctx context.Context, opts Options) Result {
 		DiffCheck:            diffCheck,
 		DiffCheckErr:         diffCheckErr,
 		Previews:             previews,
+		PreviewsErr:          previewsErr,
 		ShapeCheck:           shapeCheck,
 		ShapeCheckErr:        shapeCheckErr,
 		RepoMap:              repoMap,

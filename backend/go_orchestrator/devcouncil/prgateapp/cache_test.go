@@ -17,7 +17,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
@@ -677,6 +679,51 @@ func TestVerdictCacheBoundsTTLVersionSaltAndFailClosed(t *testing.T) {
 	putEntry(1, strings.Repeat("1", 40), "p1", "v1", prgate.OutcomeSuccess, 1)
 	if cache.Len() != 0 {
 		t.Fatalf("expected degraded outcome not to be cached, got len=%d", cache.Len())
+	}
+
+	// A report produced by prgate.Evaluate with an otherwise clean Range and Blast
+	// but a stage-level PreviewsErr must be classified as degraded and rejected
+	// from VerdictCache insertion.
+	cleanEvalInput := prgate.EvalInput{
+		Mode:         "enforce",
+		BaseSHA:      baseSHA,
+		HeadSHA:      strings.Repeat("9", 40),
+		MergeBaseSHA: baseSHA,
+		Range: verify.RangeResult{
+			Status:       "verified",
+			Passed:       true,
+			ChangedFiles: []string{"app.go"},
+		},
+		Blast: &devmap.Blast{
+			Change:   baseSHA + ".." + strings.Repeat("9", 40),
+			Complete: true,
+			ChangedFiles: []devmap.BlastChangedFile{
+				{Path: "app.go", Status: "modified"},
+			},
+			Seeds: []devmap.BlastSeed{
+				{FilePath: "app.go", QualifiedName: "app.Hello", StartLine: 1, EndLine: 3},
+			},
+		},
+	}
+	cleanRep := prgate.Evaluate(cleanEvalInput)
+	if isPRGateReportDegraded(cleanRep) {
+		t.Fatalf("expected clean baseline report not to be degraded, got outcome=%q degraded=%+v blast=%+v", cleanRep.Outcome, cleanRep.Degraded, cleanRep.Blast)
+	}
+	previewErrInput := cleanEvalInput
+	previewErrInput.PreviewsErr = fmt.Errorf("preview worker crashed")
+	previewErrRep := prgate.Evaluate(previewErrInput)
+	if !isPRGateReportDegraded(previewErrRep) {
+		t.Fatalf("expected isPRGateReportDegraded=true for PreviewsErr report, got false (outcome=%q degraded=%+v)", previewErrRep.Outcome, previewErrRep.Degraded)
+	}
+	if !isPRGateReportDegraded(previewErrRep) {
+		cache.Put(
+			VerdictCommitKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseSHA: baseSHA, HeadSHA: strings.Repeat("9", 40), ToolVersion: "v1"},
+			VerdictPatchKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseRef: "main", TargetPatchID: "p9", ToolVersion: "v1"},
+			CachedVerdict{PRGate: previewErrRep, BaseSHA: baseSHA, HeadSHA: strings.Repeat("9", 40)},
+		)
+	}
+	if cache.Len() != 0 {
+		t.Fatalf("expected PreviewsErr report not to enter VerdictCache, got len=%d", cache.Len())
 	}
 
 	// Store 2 valid entries, then a 3rd -> LRU evicts oldest (entry 2 after h1 is touched).

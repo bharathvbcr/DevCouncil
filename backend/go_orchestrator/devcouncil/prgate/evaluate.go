@@ -492,6 +492,15 @@ func Evaluate(in EvalInput) Report {
 			}
 		}
 	}
+	if in.PreviewsErr != nil {
+		if previewDegradedReason == "" {
+			previewDegradedReason = "preview_unavailable"
+		}
+		degraded = append(degraded, DegradedItem{
+			Code:    "preview_unavailable",
+			Message: FixedDegradedMessage("preview_unavailable"),
+		})
+	}
 	if in.PreviewSkippedCount > 0 && !previewSkippedRecorded {
 		if previewDegradedReason == "" {
 			previewDegradedReason = "preview_skipped_files"
@@ -690,7 +699,7 @@ func Evaluate(in EvalInput) Report {
 	notices = sortNoticeItems(notices)
 
 	gatesRun := append([]string(nil), in.Range.RigorApplied...)
-	if len(in.Previews) > 0 || in.PreviewSkippedCount > 0 {
+	if len(in.Previews) > 0 || in.PreviewSkippedCount > 0 || in.PreviewsErr != nil {
 		gatesRun = append(gatesRun, "devmap_preview")
 	}
 	if in.ShapeCheck != nil || in.ShapeCheckErr != nil {
@@ -1098,7 +1107,7 @@ func buildPRGateChecks(
 
 	// 2. devmap_preview
 	switch {
-	case len(in.Previews) == 0 && in.PreviewSkippedCount == 0:
+	case len(in.Previews) == 0 && in.PreviewSkippedCount == 0 && in.PreviewsErr == nil:
 		add("devmap_preview", verify.CheckStatusNotApplicable, "not_configured")
 	case previewDegradedReason != "":
 		add("devmap_preview", verify.CheckStatusNotRun, previewDegradedReason)
