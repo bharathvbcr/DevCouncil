@@ -25,6 +25,7 @@ pub(crate) mod dead;
 pub(crate) mod deps;
 pub(crate) mod diagnostics;
 pub(crate) mod diff_check;
+pub(crate) mod diff_fingerprint;
 pub(crate) mod doc_drift;
 pub(crate) mod doctor;
 pub(crate) mod explore;
@@ -130,6 +131,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::Suspects(args) => suspects::run(cli, args),
         Commands::Blast(args) => blast::run(cli, args),
         Commands::DiffCheck(args) => diff_check::run(cli, args),
+        Commands::DiffFingerprint(args) => diff_fingerprint::run(cli, args),
         Commands::SlicePr(args) => slice_pr::run(cli, args),
         Commands::Explore(args) => explore::run(cli, args),
         Commands::Literals(args) => literals::run(cli, args),

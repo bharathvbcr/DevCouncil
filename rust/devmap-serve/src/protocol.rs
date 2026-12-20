@@ -976,7 +976,7 @@ pub enum IpcCommand {
     WorkspaceClones {
         /// `exact`, `structural`, `near`, or absent for all.
         #[serde(default)]
-        kind: Option<String>,
+        clone_kind: Option<String>,
         #[serde(default)]
         min_nodes: u32,
         #[serde(default)]
@@ -1026,7 +1026,7 @@ pub enum IpcCommand {
         /// than silently ignored when it is anything else, so a typo cannot
         /// come back as a full report the caller reads as filtered.
         #[serde(default)]
-        kind: Option<String>,
+        clone_kind: Option<String>,
         #[serde(default)]
         min_nodes: u32,
         /// A repository-relative file or directory: only the groups holding a
@@ -1103,7 +1103,7 @@ pub enum IpcCommand {
         budget: u32,
         /// `god_nodes`, `circular_imports`, `hotspots`, or absent for all three.
         #[serde(default)]
-        kind: Option<String>,
+        section: Option<String>,
         /// Optional repository-relative file or directory prefix.
         #[serde(default)]
         path: Option<String>,
@@ -1117,9 +1117,12 @@ pub enum IpcCommand {
         check: String,
         #[serde(default = "default_budget")]
         budget: u32,
-        /// Clone-only filter: `exact`, `structural`, `near`, or absent for all.
+        /// Dead-symbols / snapshot filter: singular symbol kind (e.g. `function`, `struct`).
         #[serde(default)]
         kind: Option<String>,
+        /// Clone-only filter: `exact`, `structural`, `near`, or absent for all.
+        #[serde(default)]
+        clone_kind: Option<String>,
         /// Clone-only filter: ignore groups smaller than this AST node count.
         #[serde(default)]
         min_nodes: u32,
@@ -1180,6 +1183,10 @@ pub enum IpcCommand {
         limit: usize,
         #[serde(default = "default_merge_queue_max_targets")]
         max_targets: usize,
+        #[serde(default = "default_true")]
+        include_merge_tree: bool,
+        #[serde(default)]
+        external_conflicts: Vec<devmap_query::ExternalConflictPair>,
     },
     /// Static read/write access provenance for one target or a batch of up to 32 targets.
     Access {
@@ -1722,7 +1729,7 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             return Ok(());
         }
         IpcCommand::WorkspaceClones {
-            kind,
+            clone_kind,
             min_nodes: _,
             cross_repo_only: _,
             granularity,
@@ -1730,10 +1737,10 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             include_tests: _,
             limit,
         } => {
-            if let Some(raw) = kind.as_deref() {
+            if let Some(raw) = clone_kind.as_deref() {
                 if devmap_query::parse_clone_kind(raw).is_none() {
                     return Err(format!(
-                        "clone kind must be 'exact', 'structural', or 'near', got '{raw}'"
+                        "clone_kind must be 'exact', 'structural', or 'near', got '{raw}'"
                     ));
                 }
             }
@@ -2112,7 +2119,7 @@ trace or pass a symbol name, file path, or `file::symbol`"
         } => (file.as_str(), *budget, 1, Some(*min_confidence)),
         IpcCommand::Clones {
             budget,
-            kind,
+            clone_kind,
             path,
             paths,
             min_similarity,
@@ -2137,10 +2144,10 @@ trace or pass a symbol name, file path, or `file::symbol`"
             // added later must not be accepted here and then silently ignored
             // by the filter, which is how a caller ends up reading an
             // unfiltered report as a filtered one.
-            if let Some(kind) = kind {
-                if devmap_query::parse_clone_kind(kind).is_none() {
+            if let Some(clone_kind) = clone_kind {
+                if devmap_query::parse_clone_kind(clone_kind).is_none() {
                     return Err(format!(
-                        "clone kind must be 'exact', 'structural', or 'near', got '{kind}'"
+                        "clone_kind must be 'exact', 'structural', or 'near', got '{clone_kind}'"
                     ));
                 }
             }
@@ -2226,11 +2233,15 @@ trace or pass a symbol name, file path, or `file::symbol`"
             }
             (path.as_deref().unwrap_or(""), *budget, 1, None)
         }
-        IpcCommand::Intel { budget, kind, path } => {
-            if let Some(kind) = kind {
-                if devmap_query::parse_graph_intel_kind(kind).is_none() {
+        IpcCommand::Intel {
+            budget,
+            section,
+            path,
+        } => {
+            if let Some(section) = section {
+                if devmap_query::parse_graph_intel_kind(section).is_none() {
                     return Err(format!(
-                        "intel kind must be 'god_nodes', 'circular_imports', or 'hotspots', got '{kind}'"
+                        "intel section must be 'god_nodes', 'circular_imports', or 'hotspots', got '{section}'"
                     ));
                 }
             }
@@ -2245,6 +2256,7 @@ trace or pass a symbol name, file path, or `file::symbol`"
             check,
             budget,
             kind,
+            clone_kind,
             min_nodes,
             path,
             paths,
@@ -2258,235 +2270,254 @@ trace or pass a symbol name, file path, or `file::symbol`"
             since,
             delta,
             no_churn,
-        } => match check.as_str() {
-            "dead_symbols" => {
-                let mut rejected = Vec::new();
-                if *no_churn {
-                    rejected.push("no_churn");
-                }
-                if kind.is_some() {
-                    rejected.push("kind");
-                }
-                if *min_nodes > 0 {
-                    rejected.push("min_nodes");
-                }
-                if *include_tests {
-                    rejected.push("include_tests");
-                }
-                if *cross_file_only {
-                    rejected.push("cross_file_only");
-                }
-                // A clone-only value equal to its published default is the
-                // same request as omitting it, exactly as `include_tests: false`
-                // is; only a value that would change the clones panel is refused.
-                if min_similarity
-                    .is_some_and(|sim| sim != devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY)
-                {
-                    rejected.push("min_similarity");
-                }
-                if granularity.as_deref().is_some_and(|gran| gran != "symbols") {
-                    rejected.push("granularity");
-                }
-                if !rejected.is_empty() {
+        } => {
+            if let Some(raw) = kind.as_deref() {
+                if devmap_query::parse_clone_kind(raw).is_some() {
                     return Err(format!(
-                        "clone-only parameter{} ({}) cannot be used when check is 'dead_symbols'",
-                        if rejected.len() == 1 { "" } else { "s" },
-                        rejected.join(", ")
+                        "diagnostics `kind` filters symbol kinds (e.g. 'function', 'struct'); for clone type '{raw}', pass `clone_kind` instead"
                     ));
                 }
-                if *delta && since.is_none() {
-                    return Err("diagnostics `delta: true` requires `since`".to_string());
-                }
-                if let Some(rev) = since.as_deref() {
-                    if rev.trim().is_empty() {
-                        return Err("diagnostics `since` must not be empty".to_string());
+            }
+            match check.as_str() {
+                "dead_symbols" => {
+                    let mut rejected = Vec::new();
+                    if *no_churn {
+                        rejected.push("no_churn");
                     }
-                    if rev.len() > MAX_QUERY_BYTES {
+                    if clone_kind.is_some() {
+                        rejected.push("clone_kind");
+                    }
+                    if *min_nodes > 0 {
+                        rejected.push("min_nodes");
+                    }
+                    if *include_tests {
+                        rejected.push("include_tests");
+                    }
+                    if *cross_file_only {
+                        rejected.push("cross_file_only");
+                    }
+                    // A clone-only value equal to its published default is the
+                    // same request as omitting it, exactly as `include_tests: false`
+                    // is; only a value that would change the clones panel is refused.
+                    if min_similarity
+                        .is_some_and(|sim| sim != devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY)
+                    {
+                        rejected.push("min_similarity");
+                    }
+                    if granularity.as_deref().is_some_and(|gran| gran != "symbols") {
+                        rejected.push("granularity");
+                    }
+                    if !rejected.is_empty() {
                         return Err(format!(
-                            "diagnostics `since` exceeds {MAX_QUERY_BYTES} bytes"
+                            "clone-only parameter{} ({}) cannot be used when check is 'dead_symbols'",
+                            if rejected.len() == 1 { "" } else { "s" },
+                            rejected.join(", ")
                         ));
                     }
+                    if *delta && since.is_none() {
+                        return Err("diagnostics `delta: true` requires `since`".to_string());
+                    }
+                    if let Some(rev) = since.as_deref() {
+                        if rev.trim().is_empty() {
+                            return Err("diagnostics `since` must not be empty".to_string());
+                        }
+                        if rev.len() > MAX_QUERY_BYTES {
+                            return Err(format!(
+                                "diagnostics `since` exceeds {MAX_QUERY_BYTES} bytes"
+                            ));
+                        }
+                    }
+                    ("", *budget, 1, Some(*min_confidence))
                 }
-                ("", *budget, 1, Some(*min_confidence))
-            }
-            "graph_health" => {
-                let mut rejected = Vec::new();
-                if kind.is_some() {
-                    rejected.push("kind");
+                "graph_health" => {
+                    let mut rejected = Vec::new();
+                    if kind.is_some() {
+                        rejected.push("kind");
+                    }
+                    if clone_kind.is_some() {
+                        rejected.push("clone_kind");
+                    }
+                    if *min_nodes > 0 {
+                        rejected.push("min_nodes");
+                    }
+                    if path.is_some() {
+                        rejected.push("path");
+                    }
+                    if !paths.is_empty() {
+                        rejected.push("paths");
+                    }
+                    if !languages.is_empty() {
+                        rejected.push("languages");
+                    }
+                    if !kinds.is_empty() {
+                        rejected.push("kinds");
+                    }
+                    if *min_confidence > 0.0 {
+                        rejected.push("min_confidence");
+                    }
+                    if *include_tests {
+                        rejected.push("include_tests");
+                    }
+                    if *cross_file_only {
+                        rejected.push("cross_file_only");
+                    }
+                    // A clone-only value equal to its published default is the
+                    // same request as omitting it, exactly as `include_tests: false`
+                    // is; only a value that would change the clones panel is refused.
+                    if min_similarity
+                        .is_some_and(|sim| sim != devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY)
+                    {
+                        rejected.push("min_similarity");
+                    }
+                    if granularity.as_deref().is_some_and(|gran| gran != "symbols") {
+                        rejected.push("granularity");
+                    }
+                    if since.is_some() {
+                        rejected.push("since");
+                    }
+                    if *delta {
+                        rejected.push("delta");
+                    }
+                    if *no_churn {
+                        rejected.push("no_churn");
+                    }
+                    if !rejected.is_empty() {
+                        return Err(format!(
+                            "filter parameter{} ({}) cannot be used when check is 'graph_health'",
+                            if rejected.len() == 1 { "" } else { "s" },
+                            rejected.join(", ")
+                        ));
+                    }
+                    ("", *budget, 1, None)
                 }
-                if *min_nodes > 0 {
-                    rejected.push("min_nodes");
+                "clones" => {
+                    let mut rejected = Vec::new();
+                    if *no_churn {
+                        rejected.push("no_churn");
+                    }
+                    if !languages.is_empty() {
+                        rejected.push("languages");
+                    }
+                    if kind.is_some() {
+                        rejected.push("kind");
+                    }
+                    if !kinds.is_empty() {
+                        rejected.push("kinds");
+                    }
+                    if *min_confidence > 0.0 {
+                        rejected.push("min_confidence");
+                    }
+                    if !rejected.is_empty() {
+                        return Err(format!(
+                            "dead_symbols-only parameter{} ({}) cannot be used when check is 'clones'",
+                            if rejected.len() == 1 { "" } else { "s" },
+                            rejected.join(", ")
+                        ));
+                    }
+                    if *delta && since.is_none() {
+                        return Err("diagnostics `delta: true` requires `since`".to_string());
+                    }
+                    if let Some(rev) = since.as_deref() {
+                        if rev.trim().is_empty() {
+                            return Err("diagnostics `since` must not be empty".to_string());
+                        }
+                        if rev.len() > MAX_QUERY_BYTES {
+                            return Err(format!(
+                                "diagnostics `since` exceeds {MAX_QUERY_BYTES} bytes"
+                            ));
+                        }
+                    }
+                    if let Some(clone_kind) = clone_kind {
+                        if devmap_query::parse_clone_kind(clone_kind).is_none() {
+                            return Err(format!(
+                                "clone_kind must be 'exact', 'structural', or 'near', got '{clone_kind}'"
+                            ));
+                        }
+                    }
+                    if let Some(gran) = granularity {
+                        if devmap_query::parse_clone_granularity(gran).is_none() {
+                            return Err(format!(
+                                "clone granularity must be 'symbols', 'blocks', or 'all', got '{gran}'"
+                            ));
+                        }
+                    }
+                    if let Some(sim) = min_similarity {
+                        if !sim.is_finite() || *sim <= 0.0 || *sim > 1.0 {
+                            return Err(format!(
+                                "clone min_similarity must be a finite number in (0.0, 1.0], got '{sim}'"
+                            ));
+                        }
+                    }
+                    for p in path.iter().chain(paths.iter()) {
+                        if p.len() > MAX_QUERY_BYTES {
+                            return Err(format!(
+                                "diagnostics path exceeds {MAX_QUERY_BYTES} bytes"
+                            ));
+                        }
+                        if !std::path::Path::new(p).is_absolute() {
+                            devmap_query::clone_path_scope(p, None)?;
+                        }
+                    }
+                    (
+                        path.as_deref()
+                            .or_else(|| paths.first().map(String::as_str))
+                            .unwrap_or(""),
+                        *budget,
+                        1,
+                        None,
+                    )
                 }
-                if path.is_some() {
-                    rejected.push("path");
+                "snapshot" => {
+                    if *delta && since.is_none() {
+                        return Err("diagnostics `delta: true` requires `since`".to_string());
+                    }
+                    if let Some(rev) = since.as_deref() {
+                        if rev.trim().is_empty() {
+                            return Err("diagnostics `since` must not be empty".to_string());
+                        }
+                        if rev.len() > MAX_QUERY_BYTES {
+                            return Err(format!(
+                                "diagnostics `since` exceeds {MAX_QUERY_BYTES} bytes"
+                            ));
+                        }
+                    }
+                    if let Some(clone_kind) = clone_kind {
+                        if devmap_query::parse_clone_kind(clone_kind).is_none() {
+                            return Err(format!(
+                                "clone_kind must be 'exact', 'structural', or 'near', got '{clone_kind}'"
+                            ));
+                        }
+                    }
+                    if let Some(gran) = granularity {
+                        if devmap_query::parse_clone_granularity(gran).is_none() {
+                            return Err(format!(
+                                "clone granularity must be 'symbols', 'blocks', or 'all', got '{gran}'"
+                            ));
+                        }
+                    }
+                    if let Some(sim) = min_similarity {
+                        if !sim.is_finite() || *sim <= 0.0 || *sim > 1.0 {
+                            return Err(format!(
+                                "clone min_similarity must be a finite number in (0.0, 1.0], got '{sim}'"
+                            ));
+                        }
+                    }
+                    for p in path.iter().chain(paths.iter()) {
+                        if p.len() > MAX_QUERY_BYTES {
+                            return Err(format!(
+                                "diagnostics path exceeds {MAX_QUERY_BYTES} bytes"
+                            ));
+                        }
+                    }
+                    ("", *budget, 1, Some(*min_confidence))
                 }
-                if !paths.is_empty() {
-                    rejected.push("paths");
-                }
-                if !languages.is_empty() {
-                    rejected.push("languages");
-                }
-                if !kinds.is_empty() {
-                    rejected.push("kinds");
-                }
-                if *min_confidence > 0.0 {
-                    rejected.push("min_confidence");
-                }
-                if *include_tests {
-                    rejected.push("include_tests");
-                }
-                if *cross_file_only {
-                    rejected.push("cross_file_only");
-                }
-                // A clone-only value equal to its published default is the
-                // same request as omitting it, exactly as `include_tests: false`
-                // is; only a value that would change the clones panel is refused.
-                if min_similarity
-                    .is_some_and(|sim| sim != devmap_analyze::DEFAULT_NEAR_MIN_SIMILARITY)
-                {
-                    rejected.push("min_similarity");
-                }
-                if granularity.as_deref().is_some_and(|gran| gran != "symbols") {
-                    rejected.push("granularity");
-                }
-                if since.is_some() {
-                    rejected.push("since");
-                }
-                if *delta {
-                    rejected.push("delta");
-                }
-                if *no_churn {
-                    rejected.push("no_churn");
-                }
-                if !rejected.is_empty() {
+                other => {
                     return Err(format!(
-                        "filter parameter{} ({}) cannot be used when check is 'graph_health'",
-                        if rejected.len() == 1 { "" } else { "s" },
-                        rejected.join(", ")
-                    ));
-                }
-                ("", *budget, 1, None)
-            }
-            "clones" => {
-                let mut rejected = Vec::new();
-                if *no_churn {
-                    rejected.push("no_churn");
-                }
-                if !languages.is_empty() {
-                    rejected.push("languages");
-                }
-                if !kinds.is_empty() {
-                    rejected.push("kinds");
-                }
-                if *min_confidence > 0.0 {
-                    rejected.push("min_confidence");
-                }
-                if !rejected.is_empty() {
-                    return Err(format!(
-                        "dead_symbols-only parameter{} ({}) cannot be used when check is 'clones'",
-                        if rejected.len() == 1 { "" } else { "s" },
-                        rejected.join(", ")
-                    ));
-                }
-                if *delta && since.is_none() {
-                    return Err("diagnostics `delta: true` requires `since`".to_string());
-                }
-                if let Some(rev) = since.as_deref() {
-                    if rev.trim().is_empty() {
-                        return Err("diagnostics `since` must not be empty".to_string());
-                    }
-                    if rev.len() > MAX_QUERY_BYTES {
-                        return Err(format!(
-                            "diagnostics `since` exceeds {MAX_QUERY_BYTES} bytes"
-                        ));
-                    }
-                }
-                if let Some(kind) = kind {
-                    if devmap_query::parse_clone_kind(kind).is_none() {
-                        return Err(format!(
-                            "clone kind must be 'exact', 'structural', or 'near', got '{kind}'"
-                        ));
-                    }
-                }
-                if let Some(gran) = granularity {
-                    if devmap_query::parse_clone_granularity(gran).is_none() {
-                        return Err(format!(
-                            "clone granularity must be 'symbols', 'blocks', or 'all', got '{gran}'"
-                        ));
-                    }
-                }
-                if let Some(sim) = min_similarity {
-                    if !sim.is_finite() || *sim <= 0.0 || *sim > 1.0 {
-                        return Err(format!(
-                            "clone min_similarity must be a finite number in (0.0, 1.0], got '{sim}'"
-                        ));
-                    }
-                }
-                for p in path.iter().chain(paths.iter()) {
-                    if p.len() > MAX_QUERY_BYTES {
-                        return Err(format!("diagnostics path exceeds {MAX_QUERY_BYTES} bytes"));
-                    }
-                    if !std::path::Path::new(p).is_absolute() {
-                        devmap_query::clone_path_scope(p, None)?;
-                    }
-                }
-                (
-                    path.as_deref()
-                        .or_else(|| paths.first().map(String::as_str))
-                        .unwrap_or(""),
-                    *budget,
-                    1,
-                    None,
-                )
-            }
-            "snapshot" => {
-                if *delta && since.is_none() {
-                    return Err("diagnostics `delta: true` requires `since`".to_string());
-                }
-                if let Some(rev) = since.as_deref() {
-                    if rev.trim().is_empty() {
-                        return Err("diagnostics `since` must not be empty".to_string());
-                    }
-                    if rev.len() > MAX_QUERY_BYTES {
-                        return Err(format!(
-                            "diagnostics `since` exceeds {MAX_QUERY_BYTES} bytes"
-                        ));
-                    }
-                }
-                if let Some(kind) = kind {
-                    if devmap_query::parse_clone_kind(kind).is_none() {
-                        return Err(format!(
-                            "clone kind must be 'exact', 'structural', or 'near', got '{kind}'"
-                        ));
-                    }
-                }
-                if let Some(gran) = granularity {
-                    if devmap_query::parse_clone_granularity(gran).is_none() {
-                        return Err(format!(
-                            "clone granularity must be 'symbols', 'blocks', or 'all', got '{gran}'"
-                        ));
-                    }
-                }
-                if let Some(sim) = min_similarity {
-                    if !sim.is_finite() || *sim <= 0.0 || *sim > 1.0 {
-                        return Err(format!(
-                            "clone min_similarity must be a finite number in (0.0, 1.0], got '{sim}'"
-                        ));
-                    }
-                }
-                for p in path.iter().chain(paths.iter()) {
-                    if p.len() > MAX_QUERY_BYTES {
-                        return Err(format!("diagnostics path exceeds {MAX_QUERY_BYTES} bytes"));
-                    }
-                }
-                ("", *budget, 1, Some(*min_confidence))
-            }
-            other => {
-                return Err(format!(
                         "diagnostics check must be 'dead_symbols', 'clones', 'graph_health', or 'snapshot', got '{other}'"
                     ));
+                }
             }
-        },
+        }
         IpcCommand::SemanticConflicts {
             target_a,
             target_b,
@@ -2513,6 +2544,8 @@ trace or pass a symbol name, file path, or `file::symbol`"
             base_ref,
             limit,
             max_targets,
+            include_merge_tree: _,
+            external_conflicts,
         } => {
             devmap_query::contract::validate_merge_queue_plan_inputs(
                 targets,
@@ -2531,6 +2564,40 @@ trace or pass a symbol name, file path, or `file::symbol`"
                     return Err(format!(
                         "merge_queue_plan base_ref exceeds {MAX_QUERY_BYTES} bytes"
                     ));
+                }
+            }
+            const MAX_EXTERNAL_CONFLICT_PAIRS: usize = 1024;
+            const MAX_EXTERNAL_CONFLICT_PATHS_PER_PAIR: usize = 512;
+            if external_conflicts.len() > MAX_EXTERNAL_CONFLICT_PAIRS {
+                return Err(format!(
+                    "merge_queue_plan external_conflicts exceeds {MAX_EXTERNAL_CONFLICT_PAIRS} pairs"
+                ));
+            }
+            for (idx, pair) in external_conflicts.iter().enumerate() {
+                if pair.target_a.trim().is_empty() || pair.target_b.trim().is_empty() {
+                    return Err(format!(
+                        "merge_queue_plan external_conflicts[{idx}] has empty target_a or target_b"
+                    ));
+                }
+                if pair.target_a.len() > MAX_QUERY_BYTES
+                    || pair.target_b.len() > MAX_QUERY_BYTES
+                    || pair.source.len() > MAX_QUERY_BYTES
+                {
+                    return Err(format!(
+                        "merge_queue_plan external_conflicts[{idx}] field exceeds {MAX_QUERY_BYTES} bytes"
+                    ));
+                }
+                if pair.paths.len() > MAX_EXTERNAL_CONFLICT_PATHS_PER_PAIR {
+                    return Err(format!(
+                        "merge_queue_plan external_conflicts[{idx}] exceeds {MAX_EXTERNAL_CONFLICT_PATHS_PER_PAIR} paths"
+                    ));
+                }
+                for p in &pair.paths {
+                    if p.len() > MAX_QUERY_BYTES {
+                        return Err(format!(
+                            "merge_queue_plan external_conflicts[{idx}] path exceeds {MAX_QUERY_BYTES} bytes"
+                        ));
+                    }
                 }
             }
             ("", default_budget(), 1, None)
@@ -3120,7 +3187,20 @@ pub(crate) fn dispatch_with_stacked(
                 status.latest_generation,
                 degraded_reason.clone(),
             );
+            let is_fresh = daemon_index_is_fresh(&status, unapplied);
+            let repo_root_opt = store.latest_repo_root().ok().flatten();
+            let (index_state, recovery_action) = devmap_query::contract::status_index_health(
+                true,
+                schema_outdated,
+                status.latest_generation,
+                is_fresh,
+                search_index_damaged,
+                rebuild_required,
+                degraded_reason.as_deref(),
+                repo_root_opt.as_deref().map(std::path::Path::new),
+            );
             let mut payload = json!({
+                "index_state": index_state.as_str(),
                 "generation_id": status.latest_generation,
                 "pending_count": status.pending_count,
                 "node_count": status.node_count,
@@ -3129,7 +3209,7 @@ pub(crate) fn dispatch_with_stacked(
                 // about changed paths whose queue write the store refused, and
                 // a daemon that reported `index_is_fresh` alone reported an
                 // empty queue as a current index. See `UnappliedEdits`.
-                "is_fresh": daemon_index_is_fresh(&status, unapplied),
+                "is_fresh": is_fresh,
                 "schema_relation": "current",
                 "reader_ready": reader_ready,
                 "query_ready": query_ready,
@@ -3146,7 +3226,7 @@ pub(crate) fn dispatch_with_stacked(
                 // The commit this generation was built from, or `"unavailable"`
                 // when git could not say; `null` with no generation.
                 "head_sha": status.head_sha,
-                "search_index_damaged": store.search_index_damage()?.is_some(),
+                "search_index_damaged": search_index_damaged,
                 "delta": status.source_delta.as_ref().map(source_delta_json),
                 "quarantined_count": status.quarantined_count,
                 "quarantined_paths": status.quarantined_paths,
@@ -3185,6 +3265,9 @@ pub(crate) fn dispatch_with_stacked(
                     status.latest_generation,
                 ),
             });
+            if let (Some(obj), Some(action)) = (payload.as_object_mut(), recovery_action) {
+                obj.insert("recovery_action".into(), serde_json::to_value(action)?);
+            }
             if let (Some(obj), Some(path)) = (payload.as_object_mut(), store.path()) {
                 obj.insert("db_path".into(), json!(path.to_string_lossy()));
             }
@@ -3501,16 +3584,17 @@ pub(crate) fn dispatch_with_stacked(
             access_modes,
         } => {
             let modes = parsed_access_modes(&access_modes);
-            Ok(json!({
-                "neighbors": engine.neighbors_at_rung(
-                    &targets,
-                    budget,
-                    min_confidence,
-                    depth,
-                    parsed_min_rung(&min_rung),
-                    modes.as_deref(),
-                )?,
-            }))
+            let entries = engine.neighbors_at_rung(
+                &targets,
+                budget,
+                min_confidence,
+                depth,
+                parsed_min_rung(&min_rung),
+                modes.as_deref(),
+            )?;
+            Ok(serde_json::to_value(
+                devmap_query::NeighborsReport::from_entries(entries),
+            )?)
         }
         IpcCommand::Dead {
             budget,
@@ -3756,6 +3840,13 @@ pub(crate) fn dispatch_with_stacked(
             max_file_bytes,
             budget,
         } => {
+            if stacked.is_none() && store.latest_generation_id()?.is_none() {
+                let report = devmap_query::DiffCheckReport::unbuilt(
+                    &since,
+                    devmap_store::RecoveryAction::build_index(),
+                );
+                return Ok(serde_json::to_value(report)?);
+            }
             let root = route_scan_root(store, stacked)?;
             let options = devmap_query::DiffCheckOptions {
                 head,
@@ -3869,7 +3960,7 @@ pub(crate) fn dispatch_with_stacked(
         )?)?),
         IpcCommand::Clones {
             budget,
-            kind,
+            clone_kind,
             min_nodes,
             path,
             paths,
@@ -3881,7 +3972,7 @@ pub(crate) fn dispatch_with_stacked(
             since,
             delta,
         } => {
-            let wanted = kind.as_deref().and_then(devmap_query::parse_clone_kind);
+            let wanted = clone_kind.as_deref().and_then(devmap_query::parse_clone_kind);
             let gran = granularity
                 .as_deref()
                 .and_then(devmap_query::parse_clone_granularity)
@@ -3940,8 +4031,12 @@ pub(crate) fn dispatch_with_stacked(
             path.as_deref(),
             include_tests,
         )?)?),
-        IpcCommand::Intel { budget, kind, path } => {
-            let wanted = kind
+        IpcCommand::Intel {
+            budget,
+            section,
+            path,
+        } => {
+            let wanted = section
                 .as_deref()
                 .and_then(devmap_query::parse_graph_intel_kind);
             Ok(serde_json::to_value(engine.graph_intel(
@@ -3954,6 +4049,7 @@ pub(crate) fn dispatch_with_stacked(
             check,
             budget,
             kind,
+            clone_kind,
             min_nodes,
             path,
             paths,
@@ -3973,7 +4069,13 @@ pub(crate) fn dispatch_with_stacked(
                 if let Some(p) = path {
                     all_paths.push(p);
                 }
-                let filter = devmap_query::NameQueryFilter::new(&all_paths, &languages, &kinds)
+                let mut all_kinds = kinds;
+                if let Some(k) = kind {
+                    if !all_kinds.iter().any(|existing| existing == &k) {
+                        all_kinds.push(k);
+                    }
+                }
+                let filter = devmap_query::NameQueryFilter::new(&all_paths, &languages, &all_kinds)
                     .map_err(anyhow::Error::msg)?;
                 let options = devmap_query::DeadQueryOptions {
                     filter: filter.as_ref(),
@@ -3989,7 +4091,7 @@ pub(crate) fn dispatch_with_stacked(
                 Ok(payload)
             }
             "clones" => {
-                let wanted = kind.as_deref().and_then(devmap_query::parse_clone_kind);
+                let wanted = clone_kind.as_deref().and_then(devmap_query::parse_clone_kind);
                 let gran = granularity
                     .as_deref()
                     .and_then(devmap_query::parse_clone_granularity)
@@ -4025,7 +4127,14 @@ pub(crate) fn dispatch_with_stacked(
                 if let Some(p) = path {
                     all_paths.push(p);
                 }
-                let clone_kind = kind.as_deref().and_then(devmap_query::parse_clone_kind);
+                let mut all_kinds = kinds;
+                if let Some(k) = kind {
+                    if !all_kinds.iter().any(|existing| existing == &k) {
+                        all_kinds.push(k);
+                    }
+                }
+                let parsed_clone_kind =
+                    clone_kind.as_deref().and_then(devmap_query::parse_clone_kind);
                 let gran = granularity
                     .as_deref()
                     .and_then(devmap_query::parse_clone_granularity)
@@ -4036,9 +4145,9 @@ pub(crate) fn dispatch_with_stacked(
                     since: since.as_deref(),
                     delta,
                     languages: &languages,
-                    kinds: &kinds,
+                    kinds: &all_kinds,
                     min_confidence,
-                    clone_kind,
+                    clone_kind: parsed_clone_kind,
                     min_nodes,
                     include_tests,
                     cross_file_only,
@@ -4079,12 +4188,16 @@ pub(crate) fn dispatch_with_stacked(
             base_ref,
             limit,
             max_targets,
+            include_merge_tree,
+            external_conflicts,
         } => {
             let root = conflict_query_root(store, stacked)?;
             let opts = devmap_query::MergeQueuePlanOptions {
                 base_ref,
                 limit,
                 max_targets,
+                include_merge_tree,
+                external_conflicts,
                 ..Default::default()
             };
             let report = engine.merge_queue_plan(&root, &targets, &opts)?;
@@ -6933,17 +7046,18 @@ mod tests {
     #[test]
     fn clones_protocol_refuses_an_unknown_kind_rather_than_ignoring_it() {
         let good: IpcRequest = serde_json::from_str(
-            r#"{"version":1,"cmd":"clones","budget":2000,"kind":"structural"}"#,
+            r#"{"version":1,"cmd":"clones","budget":2000,"clone_kind":"structural"}"#,
         )
         .unwrap();
         assert!(validate_request(&good).is_ok());
 
         let bare: IpcRequest = serde_json::from_str(r#"{"version":1,"cmd":"clones"}"#).unwrap();
-        assert!(validate_request(&bare).is_ok(), "kind is optional");
+        assert!(validate_request(&bare).is_ok(), "clone_kind is optional");
 
-        let typo: IpcRequest =
-            serde_json::from_str(r#"{"version":1,"cmd":"clones","budget":2000,"kind":"exakt"}"#)
-                .unwrap();
+        let typo: IpcRequest = serde_json::from_str(
+            r#"{"version":1,"cmd":"clones","budget":2000,"clone_kind":"exakt"}"#,
+        )
+        .unwrap();
         let err = validate_request(&typo).unwrap_err();
         assert!(
             err.contains("exakt"),
@@ -8718,6 +8832,7 @@ mod workspace_socket_tests {
                     check: "graph_health".to_string(),
                     budget: small_budget,
                     kind: None,
+                    clone_kind: None,
                     min_nodes: 0,
                     path: None,
                     paths: Vec::new(),
@@ -8854,6 +8969,8 @@ mod workspace_socket_tests {
             base_ref: None,
             limit: 16,
             max_targets: 32,
+            include_merge_tree: true,
+            external_conflicts: Vec::new(),
         }))
         .is_err());
 
@@ -8864,11 +8981,97 @@ mod workspace_socket_tests {
                     base_ref: None,
                     limit,
                     max_targets,
+                    include_merge_tree: true,
+                    external_conflicts: Vec::new(),
                 }))
                 .is_err(),
                 "expected IPC merge_queue_plan to reject max_targets={max_targets}, limit={limit}"
             );
         }
+
+        // include_merge_tree defaults to true when omitted and accepts explicit false.
+        let default_cmd: IpcCommand = serde_json::from_value(serde_json::json!({
+            "cmd": "merge_queue_plan",
+            "targets": ["HEAD"]
+        }))
+        .expect("deserialize default MergeQueuePlan");
+        match default_cmd {
+            IpcCommand::MergeQueuePlan {
+                include_merge_tree, ..
+            } => assert!(
+                include_merge_tree,
+                "include_merge_tree must default to true"
+            ),
+            other => panic!("unexpected command: {other:?}"),
+        }
+        let disabled_cmd: IpcCommand = serde_json::from_value(serde_json::json!({
+            "cmd": "merge_queue_plan",
+            "targets": ["HEAD"],
+            "include_merge_tree": false
+        }))
+        .expect("deserialize disabled MergeQueuePlan");
+        match disabled_cmd {
+            IpcCommand::MergeQueuePlan {
+                include_merge_tree, ..
+            } => assert!(
+                !include_merge_tree,
+                "include_merge_tree=false must be respected"
+            ),
+            other => panic!("unexpected command: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn diagnostics_validates_kind_as_symbol_kind_and_clone_kind_as_clone_type() {
+        let mk_diag = |check: &str, kind: Option<&str>, clone_kind: Option<&str>| IpcRequest {
+            version: PROTOCOL_VERSION,
+            command: IpcCommand::Diagnostics {
+                check: check.to_string(),
+                budget: 2000,
+                clone_kind: clone_kind.map(str::to_string),
+                kind: kind.map(str::to_string),
+                min_nodes: 0,
+                path: None,
+                paths: Vec::new(),
+                languages: Vec::new(),
+                kinds: Vec::new(),
+                min_confidence: 0.0,
+                include_tests: false,
+                cross_file_only: false,
+                min_similarity: None,
+                granularity: None,
+                since: None,
+                delta: false,
+                no_churn: false,
+            },
+        };
+
+        // dead_symbols accepts symbol kind, rejects clone_kind and clone types in kind.
+        assert!(validate_request(&mk_diag("dead_symbols", Some("function"), None)).is_ok());
+        assert!(validate_request(&mk_diag("dead_symbols", None, Some("exact"))).is_err());
+        assert!(validate_request(&mk_diag("dead_symbols", Some("exact"), None)).is_err());
+
+        // clones accepts clone_kind, rejects clone types in kind (directing caller
+        // to `clone_kind`), rejects both together, and rejects symbol kinds in kind.
+        assert!(validate_request(&mk_diag("clones", None, Some("exact"))).is_ok());
+        let legacy_err = validate_request(&mk_diag("clones", Some("exact"), None))
+            .expect_err("legacy clone type in `kind` must be rejected");
+        assert!(
+            legacy_err.contains("clone_kind"),
+            "error should direct caller to clone_kind: {legacy_err}"
+        );
+        assert!(validate_request(&mk_diag("clones", Some("exact"), Some("near"))).is_err());
+        assert!(validate_request(&mk_diag("clones", Some("function"), None)).is_err());
+
+        // snapshot accepts both symbol kind and clone_kind, rejects clone type in kind.
+        assert!(
+            validate_request(&mk_diag("snapshot", Some("function"), Some("structural"))).is_ok()
+        );
+        assert!(validate_request(&mk_diag("snapshot", Some("exact"), None)).is_err());
+
+        // graph_health rejects both kind and clone_kind.
+        assert!(validate_request(&mk_diag("graph_health", Some("function"), None)).is_err());
+        assert!(validate_request(&mk_diag("graph_health", None, Some("exact"))).is_err());
     }
 
     #[test]
@@ -9082,5 +9285,70 @@ mod workspace_socket_tests {
                 "{tool} retry_guidance must mention `budget`: {guidance}"
             );
         }
+    }
+
+    #[test]
+    fn ipc_merge_queue_plan_external_conflicts_wire_compat_and_validation() {
+        // Omitting external_conflicts from JSON must deserialize cleanly (wire-compatible).
+        let legacy_json = json!({
+            "version": PROTOCOL_VERSION,
+            "cmd": "merge_queue_plan",
+            "targets": ["pr-a", "pr-b"]
+        });
+        let legacy_req: IpcRequest =
+            serde_json::from_value(legacy_json).expect("deserialize legacy MergeQueuePlan");
+        assert!(validate_request(&legacy_req).is_ok());
+        match legacy_req.command {
+            IpcCommand::MergeQueuePlan {
+                external_conflicts, ..
+            } => assert!(external_conflicts.is_empty()),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Supplying external_conflicts must deserialize with default source and pass validation.
+        let with_ext_json = json!({
+            "version": PROTOCOL_VERSION,
+            "cmd": "merge_queue_plan",
+            "targets": ["pr-a", "pr-b"],
+            "external_conflicts": [
+                {
+                    "target_a": "pr-a",
+                    "target_b": "pr-b",
+                    "paths": ["NOTES.txt"]
+                }
+            ]
+        });
+        let with_ext_req: IpcRequest = serde_json::from_value(with_ext_json)
+            .expect("deserialize MergeQueuePlan with external_conflicts");
+        assert!(validate_request(&with_ext_req).is_ok());
+        match with_ext_req.command {
+            IpcCommand::MergeQueuePlan {
+                external_conflicts, ..
+            } => {
+                assert_eq!(external_conflicts.len(), 1);
+                assert_eq!(external_conflicts[0].source, "git_merge_tree");
+                assert_eq!(external_conflicts[0].paths, vec!["NOTES.txt".to_string()]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Empty target_a/target_b must be rejected by validate_request.
+        let bad_req = IpcRequest {
+            version: PROTOCOL_VERSION,
+            command: IpcCommand::MergeQueuePlan {
+                targets: vec!["pr-a".into(), "pr-b".into()],
+                base_ref: None,
+                limit: 16,
+                max_targets: 32,
+                include_merge_tree: true,
+                external_conflicts: vec![devmap_query::ExternalConflictPair {
+                    target_a: "".into(),
+                    target_b: "pr-b".into(),
+                    source: "git_merge_tree".into(),
+                    paths: vec!["NOTES.txt".into()],
+                }],
+            },
+        };
+        assert!(validate_request(&bad_req).is_err());
     }
 }

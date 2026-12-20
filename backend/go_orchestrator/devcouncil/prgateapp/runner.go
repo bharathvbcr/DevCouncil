@@ -3,18 +3,19 @@ package prgateapp
 import (
 	"bytes"
 	"context"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate/pipeline"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
@@ -41,6 +42,7 @@ const (
 
 // RunRequest carries the validated PR or merge_group parameters handed to a gate Runner.
 type RunRequest struct {
+	InstallationID    int64
 	Owner             string
 	Repo              string
 	CloneURL          string
@@ -54,15 +56,18 @@ type RunRequest struct {
 	Siblings          []SiblingPR
 	InspectedSiblings int
 	DedupDegraded     []string
+	VerdictCache      *VerdictCache
+	ToolVersion       string
 }
 
-// SuiteResult aggregates all three hosted PR Gate verification stages executed
+// SuiteResult aggregates all hosted PR Gate verification stages executed
 // against a single ephemeral checkout.
 type SuiteResult struct {
-	PRGate    prgate.Report
-	PRGateErr error
-	Verify    VerifyReport
-	Dedup     DedupReport
+	PRGate                prgate.Report
+	PRGateErr             error
+	Verify                VerifyReport
+	Dedup                 DedupReport
+	ShortCircuitedByDedup bool
 }
 
 // Runner executes `devcouncil pr-gate` against a pull request and returns the
@@ -100,6 +105,28 @@ type SuiteRunner interface {
 	RunSuite(ctx context.Context, req RunRequest) (SuiteResult, error)
 }
 
+// DedupOnlyRunner executes only lightweight sibling overlap verification
+// (Stage 1 local patch-id/merge-tree and Stage 4 merge-queue planning when
+// siblings are present), skipping Stage 2 (Manvi verify) and Stage 3
+// (`devcouncil pr-gate`) on exact commit-pair verdict cache hits.
+type DedupOnlyRunner interface {
+	RunDedupOnly(ctx context.Context, req RunRequest) (DedupReport, error)
+}
+
+// ToolVersionProvider optionally exposes a deterministic tool version salt
+// used to invalidate cached verdicts across binary upgrades.
+type ToolVersionProvider interface {
+	ToolVersion() string
+}
+
+type cachedDevMapIdentity struct {
+	binPath       string
+	fileSize      int64
+	modTimeUnix   int64
+	binaryVersion string
+	schemaVersion int
+}
+
 // CLIRunner shallow-clones the PR head, base, and bounded overlapping sibling
 // commits into an ephemeral temporary directory (treating the checkout strictly
 // as untrusted data) and runs `devcouncil pr-gate`, Manvi `dcverify`, and
@@ -114,6 +141,10 @@ type CLIRunner struct {
 	InitialFetchDepth int
 	MaxFetchDepth     int
 	MaxDeepenAttempts int
+	SnapshotCache     *SnapshotCache
+
+	identityMu sync.Mutex
+	devmapID   *cachedDevMapIdentity
 }
 
 type ephemeralCheckout struct {
@@ -422,6 +453,9 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	if err != nil {
 		return prgate.Report{}, err
 	}
+	if res.ShortCircuitedByDedup {
+		return prgate.Report{}, errors.New("PR Gate evaluation short-circuited by Stage 1 deduplication collision")
+	}
 	if res.PRGateErr != nil {
 		return prgate.Report{}, res.PRGateErr
 	}
@@ -433,12 +467,8 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 // `git merge-base` succeeds — with hooks, fsmonitor, global/system gitconfig,
 // and file:// protocol disabled, strict allowlisted subprocess environment, and
 // credentials deleted immediately after the fetch loop before `git checkout`,
-// `git merge-tree`, `dcverify`, or `devcouncil pr-gate` runs.
+// `git merge-tree`, `dcverify`, or `devmap` runs.
 func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, error) {
-	if strings.TrimSpace(r.DevCouncilBin) == "" {
-		return SuiteResult{}, errors.New("devcouncil binary path is not configured")
-	}
-
 	timeout := r.Timeout
 	if timeout <= 0 {
 		timeout = 5 * time.Minute
@@ -471,83 +501,104 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 		runCtx,
 		checkout.repoDir,
 		checkout.noAuthGitEnv,
+		r.DevMapBin,
 		req.BaseSHA,
 		req.HeadSHA,
 		req.BaseRef,
 		checkout.fetchedSiblings,
 		inspectedCount,
 		checkout.dedupDegraded,
-		r.DevMapBin,
 	)
 
-	// Stage 2: Deterministic Manvi verification (`dcverify` + range/policy gates).
-	verifyReport := runManviVerifyStage(runCtx, checkout.repoDir, req.BaseSHA, req.HeadSHA, r.DCVerifyBin)
-
-	// Stage 3: Existing `devcouncil pr-gate` static analysis + DevMap blast.
-	jsonOut := filepath.Join(checkout.workDir, "pr-gate.json")
-	args := []string{
-		"pr-gate",
-		"--repo", checkout.repoDir,
-		"--base", req.BaseSHA,
-		"--head", req.HeadSHA,
-		"--mode", "enforce",
-		"--format", "json",
-		"--json-out", jsonOut,
-		fmt.Sprintf("--build-index=%t", r.BuildIndex),
-		"--timeout", timeout.String(),
-	}
-	if r.DevMapBin != "" {
-		args = append(args, "--devmap", r.DevMapBin)
-	}
-	if r.DCVerifyBin != "" {
-		args = append(args, "--dcverify", r.DCVerifyBin)
-	}
-	if r.DCRedactBin != "" {
-		args = append(args, "--dcredact", r.DCRedactBin)
-	}
-
-	cmd := exec.CommandContext(runCtx, r.DevCouncilBin, args...)
-	proc.ConfigureGroup(cmd)
-	cmd.WaitDelay = subprocessWaitDelay
-	cmd.Dir = checkout.workDir
-	cmd.Env = append(append([]string(nil), checkout.baseEnv...), "GOTOOLCHAIN=local")
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-	runErr, timedOut := proc.RunBounded(runCtx, cmd.Run)
-
-	result := SuiteResult{
-		Verify: verifyReport,
-		Dedup:  dedupReport,
-	}
-	// A run cut off at its deadline is not a verdict, whatever it left in
-	// --json-out: the report may be one the killed process was still writing.
-	if timedOut {
-		result.PRGateErr = fmt.Errorf("devcouncil pr-gate did not finish within %s", timeout)
-		return result, nil
+	// Short-circuit immediately on Stage 1 blocking collisions (duplicate patch
+	// or 3-way merge conflict) without running dcverify, HeadSHA DevMap build,
+	// or Stage 4 base-worktree DevMap build.
+	if dedupReport.HasBlockingCollision() {
+		return SuiteResult{
+			ShortCircuitedByDedup: true,
+			Dedup:                 dedupReport,
+			PRGate: prgate.Report{
+				Schema:   prgate.SchemaVersion,
+				Outcome:  prgate.OutcomeFailure,
+				ExitCode: prgate.ExitFail,
+				Mode:     "enforce",
+				BaseSHA:  req.BaseSHA,
+				HeadSHA:  req.HeadSHA,
+			},
+			Verify: VerifyReport{
+				BaseSHA:  req.BaseSHA,
+				HeadSHA:  req.HeadSHA,
+				Verdict:  VerifyVerdictFailed,
+				Passed:   false,
+				Degraded: []string{"stage1_dedup_collision"},
+			},
+		}, nil
 	}
 
-	// `devcouncil pr-gate` exits 1 on findings and 2 on degraded/error while
-	// still emitting a valid JSON report to `--json-out`.
-	reportBytes, readErr := os.ReadFile(jsonOut)
-	if readErr != nil {
-		if runErr != nil {
-			result.PRGateErr = fmt.Errorf("devcouncil pr-gate execution failed: %w", runErr)
-		} else {
-			result.PRGateErr = fmt.Errorf("read pr-gate report: %w", readErr)
+	// Clean-rebase verdict cache check by targetPatchID: reuse cached pr-gate
+	// and verify verdicts only when changed files have zero overlapping
+	// modifications between the cached BaseSHA and the new req.BaseSHA.
+	if cachedPRGate, cachedVerify, hit := r.tryPatchIDVerdictReuse(runCtx, checkout, req, dedupReport.TargetPatchID); hit {
+		result := SuiteResult{
+			PRGate: cachedPRGate,
+			Verify: cachedVerify,
+			Dedup:  dedupReport,
+		}
+		if len(checkout.fetchedSiblings) > 0 {
+			plan, labels := r.runMergeQueuePlanStage(runCtx, checkout, req, dedupReport)
+			result.Dedup.MergeQueuePlan = plan
+			result.Dedup.MergeQueueLabels = labels
 		}
 		return result, nil
 	}
-	var report prgate.Report
-	if err := json.Unmarshal(reportBytes, &report); err != nil {
-		result.PRGateErr = fmt.Errorf("decode pr-gate report: %w", err)
+
+	// Seed the ephemeral checkout from the read-only BaseSHA snapshot cache (if
+	// available) so the pipeline's `devmap build` runs incrementally.
+	if r.BuildIndex && r.SnapshotCache != nil {
+		_ = r.seedCheckoutFromBaseSnapshot(runCtx, checkout, req, checkout.repoDir)
+	}
+
+	// Stages 2 & 3 unified: Run the shared in-process PR gate pipeline once
+	// (`merge-base`, `verify.CollectRangeState`, `verify.RunRange` with
+	// `dcverify`, and DevMap build + `PRGateBundle`).
+	childEnv := append(append([]string(nil), checkout.baseEnv...), "GOTOOLCHAIN=local")
+	pipeRes := pipeline.Run(runCtx, pipeline.Options{
+		Root:             checkout.repoDir,
+		BaseSHA:          req.BaseSHA,
+		HeadSHA:          req.HeadSHA,
+		Mode:             "enforce",
+		DevMapBin:        r.DevMapBin,
+		DCVerifyBin:      r.DCVerifyBin,
+		DCRedactBin:      r.DCRedactBin,
+		BuildIndex:       r.BuildIndex,
+		Timeout:          timeout,
+		Env:              childEnv,
+		AccessProvenance: true,
+		CheckCollisions:  true,
+	})
+
+	result := SuiteResult{
+		Dedup: dedupReport,
+	}
+	// A run cut off at its deadline is not a verdict.
+	if runCtx.Err() != nil {
+		result.PRGateErr = fmt.Errorf("devcouncil pr-gate did not finish within %s", timeout)
+		result.Verify = VerifyReport{
+			BaseSHA:  req.BaseSHA,
+			HeadSHA:  req.HeadSHA,
+			Verdict:  VerifyVerdictDegraded,
+			Passed:   false,
+			Degraded: []string{"timeout"},
+		}
 		return result, nil
 	}
-	result.PRGate = report
+
+	result.PRGate = pipeRes.Report
+	result.Verify = deriveVerifyReportFromRange(req.BaseSHA, req.HeadSHA, pipeRes.Range, pipeRes.RangeGitErr)
 
 	// Stage 4: Advisory DevMap N-by-N merge-queue planning across target + fetched siblings.
 	if len(checkout.fetchedSiblings) > 0 {
-		plan, labels := r.runMergeQueuePlanStage(runCtx, checkout, req)
+		plan, labels := r.runMergeQueuePlanStage(runCtx, checkout, req, dedupReport)
 		result.Dedup.MergeQueuePlan = plan
 		result.Dedup.MergeQueueLabels = labels
 	}
@@ -558,6 +609,7 @@ func (r *CLIRunner) runMergeQueuePlanStage(
 	ctx context.Context,
 	checkout *ephemeralCheckout,
 	req RunRequest,
+	dedupReport DedupReport,
 ) (*devmap.MergeQueuePlanReport, map[string]string) {
 	labels := make(map[string]string, 1+len(checkout.fetchedSiblings))
 	targets := make([]string, 0, 1+len(checkout.fetchedSiblings))
@@ -580,6 +632,22 @@ func (r *CLIRunner) runMergeQueuePlanStage(
 			labels[sib.HeadSHA] = fmt.Sprintf("pr-%d", sib.Number)
 			targets = append(targets, sib.HeadSHA)
 		}
+	}
+
+	var externalConflicts []devmap.ExternalConflictPair
+	for _, ov := range dedupReport.Overlaps {
+		if !ov.HasConflict || ov.HeadSHA == "" || ov.HeadSHA == req.HeadSHA {
+			continue
+		}
+		if _, included := labels[ov.HeadSHA]; !included {
+			continue
+		}
+		externalConflicts = append(externalConflicts, devmap.ExternalConflictPair{
+			TargetA: req.HeadSHA,
+			TargetB: ov.HeadSHA,
+			Source:  "git_merge_tree",
+			Paths:   append([]string(nil), ov.ConflictPaths...),
+		})
 	}
 
 	if strings.TrimSpace(r.DevMapBin) == "" {
@@ -626,18 +694,54 @@ func (r *CLIRunner) runMergeQueuePlanStage(
 	client.Timeout = 30 * time.Second
 	client.Env = append(append([]string(nil), checkout.baseEnv...), "GOTOOLCHAIN=local")
 
-	if _, err := client.Build(ctx, defaultBaseIndexBuildTimeout); err != nil {
-		return &devmap.MergeQueuePlanReport{
-			Status:           "degraded",
-			Verified:         false,
-			DegradedReason:   "base worktree devmap index build failed; falling back to git merge-tree and FIFO ordering",
-			TargetsRequested: len(targets),
-		}, labels
+	// Try seeding base-worktree from the read-only standalone BaseSHA snapshot
+	// cache so Stage 4 skips its second cold `devmap build`.
+	snapshotKey, hasSnapshotKey := r.snapshotKeyForBase(ctx, checkout, req)
+	seeded := false
+	if hasSnapshotKey {
+		baseStoreDir := filepath.Dir(devmap.StorePath(baseWorktreeDir))
+		if ok, err := r.SnapshotCache.Restore(snapshotKey, baseStoreDir); err == nil && ok {
+			archivePath := filepath.Join(baseStoreDir, snapshotArchiveFileName)
+			if _, statErr := os.Stat(archivePath); statErr == nil {
+				// Rebind the portable snapshot archive to this ephemeral base-worktree
+				// so read-only queries (`status`, `merge-queue-plan`) accept the worktree
+				// without running `devmap build`.
+				_ = r.runDevMapCacheUnpack(ctx, baseWorktreeDir, checkout.baseEnv, archivePath)
+				_ = os.Remove(archivePath)
+			}
+			if st, stErr := client.Status(ctx); stErr == nil && st != nil && st.QueryReady && st.GenerationID > 0 && st.SchemaVersion > 0 && st.SchemaVersion == st.ExpectedSchemaVersion {
+				seeded = true
+			} else {
+				// Fail closed: remove questionable seeded store, evict corrupt
+				// entry from cache, and fall back to a cold build.
+				_ = forceRemoveAll(baseStoreDir)
+				r.SnapshotCache.Invalidate(snapshotKey)
+			}
+		}
+	}
+
+	if !seeded {
+		if _, err := client.Build(ctx, defaultBaseIndexBuildTimeout); err != nil {
+			return &devmap.MergeQueuePlanReport{
+				Status:           "degraded",
+				Verified:         false,
+				DegradedReason:   "base worktree devmap index build failed; falling back to git merge-tree and FIFO ordering",
+				TargetsRequested: len(targets),
+			}, labels
+		}
+		if hasSnapshotKey {
+			baseStoreDir := filepath.Dir(devmap.StorePath(baseWorktreeDir))
+			archivePath := filepath.Join(baseStoreDir, snapshotArchiveFileName)
+			_ = r.runDevMapCachePack(ctx, baseWorktreeDir, checkout.baseEnv, archivePath)
+			_ = r.SnapshotCache.Put(snapshotKey, baseStoreDir)
+			_ = os.Remove(archivePath)
+		}
 	}
 
 	plan, err := client.MergeQueuePlan(ctx, targets, devmap.MergeQueuePlanOptions{
-		BaseRef:    req.BaseSHA,
-		MaxTargets: 1 + MaxSiblingFetches,
+		BaseRef:           req.BaseSHA,
+		MaxTargets:        1 + MaxSiblingFetches,
+		ExternalConflicts: externalConflicts,
 	})
 	if err != nil {
 		return &devmap.MergeQueuePlanReport{
@@ -648,6 +752,288 @@ func (r *CLIRunner) runMergeQueuePlanStage(
 		}, labels
 	}
 	return plan, labels
+}
+
+// RunDedupOnly performs lightweight sibling overlap verification (Stage 1 local
+// patch-id/merge-tree + Stage 4 merge-queue planning when siblings exist) while
+// skipping Stage 2 (Manvi verify) and Stage 3 (`devcouncil pr-gate`).
+func (r *CLIRunner) RunDedupOnly(ctx context.Context, req RunRequest) (DedupReport, error) {
+	timeout := r.Timeout
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	runCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	checkout, err := r.prepareCheckout(runCtx, req)
+	if err != nil {
+		return DedupReport{}, err
+	}
+	defer checkout.cleanup()
+
+	if r.DevMapBin != "" {
+		if err := ensurePathOutside(checkout.repoDir, r.DevMapBin); err != nil {
+			return DedupReport{}, err
+		}
+	}
+
+	inspectedCount := req.InspectedSiblings
+	if inspectedCount < len(req.Siblings) {
+		inspectedCount = len(req.Siblings)
+	}
+	dedupReport := runLocalDedupWithDevMap(
+		runCtx,
+		checkout.repoDir,
+		checkout.noAuthGitEnv,
+		r.DevMapBin,
+		req.BaseSHA,
+		req.HeadSHA,
+		req.BaseRef,
+		checkout.fetchedSiblings,
+		inspectedCount,
+		checkout.dedupDegraded,
+	)
+
+	if len(checkout.fetchedSiblings) > 0 && !dedupReport.HasBlockingCollision() {
+		plan, labels := r.runMergeQueuePlanStage(runCtx, checkout, req, dedupReport)
+		dedupReport.MergeQueuePlan = plan
+		dedupReport.MergeQueueLabels = labels
+	}
+	return dedupReport, nil
+}
+
+// ToolVersion returns a deterministic version salt derived from the configured
+// tool binaries so binary upgrades invalidate cached verdicts cleanly.
+func (r *CLIRunner) ToolVersion() string {
+	var parts []string
+	for _, pair := range []struct {
+		name string
+		path string
+	}{
+		{"devcouncil", r.DevCouncilBin},
+		{"devmap", r.DevMapBin},
+		{"dcverify", r.DCVerifyBin},
+		{"dcredact", r.DCRedactBin},
+	} {
+		p := strings.TrimSpace(pair.path)
+		if p == "" {
+			continue
+		}
+		if info, err := os.Stat(p); err == nil && !info.IsDir() {
+			parts = append(parts, fmt.Sprintf("%s:%d:%d", pair.name, info.Size(), info.ModTime().UnixNano()))
+		} else {
+			parts = append(parts, fmt.Sprintf("%s:%s", pair.name, p))
+		}
+	}
+	if len(parts) == 0 {
+		return "clirunner-default"
+	}
+	return strings.Join(parts, "|")
+}
+
+func (r *CLIRunner) devmapIdentity(ctx context.Context, baseEnv []string, workDir string) (string, int, bool) {
+	bin := strings.TrimSpace(r.DevMapBin)
+	if bin == "" {
+		return "", 0, false
+	}
+	var fileSize, modTime int64
+	if info, err := os.Stat(bin); err == nil && !info.IsDir() {
+		fileSize = info.Size()
+		modTime = info.ModTime().UnixNano()
+	}
+
+	r.identityMu.Lock()
+	if r.devmapID != nil &&
+		r.devmapID.binPath == bin &&
+		r.devmapID.fileSize == fileSize &&
+		r.devmapID.modTimeUnix == modTime &&
+		r.devmapID.schemaVersion > 0 {
+		ver, schema := r.devmapID.binaryVersion, r.devmapID.schemaVersion
+		r.identityMu.Unlock()
+		return ver, schema, true
+	}
+	r.identityMu.Unlock()
+
+	probeDir := filepath.Join(workDir, "devmap-probe")
+	if err := os.MkdirAll(probeDir, 0o700); err != nil {
+		return "", 0, false
+	}
+	defer func() { _ = os.RemoveAll(probeDir) }()
+
+	client := devmap.New(bin, probeDir)
+	client.Timeout = 10 * time.Second
+	client.Env = append(append([]string(nil), baseEnv...), "GOTOOLCHAIN=local")
+	st, err := client.Status(ctx)
+	if err != nil || st == nil || st.ExpectedSchemaVersion <= 0 {
+		return "", 0, false
+	}
+	binVer := strings.TrimSpace(st.BinaryVersion)
+	if binVer == "" {
+		binVer = "unknown"
+	}
+
+	r.identityMu.Lock()
+	r.devmapID = &cachedDevMapIdentity{
+		binPath:       bin,
+		fileSize:      fileSize,
+		modTimeUnix:   modTime,
+		binaryVersion: binVer,
+		schemaVersion: st.ExpectedSchemaVersion,
+	}
+	r.identityMu.Unlock()
+	return binVer, st.ExpectedSchemaVersion, true
+}
+
+func (r *CLIRunner) snapshotKeyForBase(ctx context.Context, checkout *ephemeralCheckout, req RunRequest) (SnapshotKey, bool) {
+	if r.SnapshotCache == nil || checkout == nil || req.InstallationID <= 0 || !gitrev.IsSHA40(req.BaseSHA) {
+		return SnapshotKey{}, false
+	}
+	binVer, schemaVer, ok := r.devmapIdentity(ctx, checkout.baseEnv, checkout.workDir)
+	if !ok {
+		return SnapshotKey{}, false
+	}
+	key := SnapshotKey{
+		InstallationID: req.InstallationID,
+		Owner:          req.Owner,
+		Repo:           req.Repo,
+		BaseSHA:        req.BaseSHA,
+		DevMapVersion:  binVer,
+		SchemaVersion:  schemaVer,
+	}
+	if !key.valid() {
+		return SnapshotKey{}, false
+	}
+	return key, true
+}
+
+func (r *CLIRunner) seedCheckoutFromBaseSnapshot(ctx context.Context, checkout *ephemeralCheckout, req RunRequest, targetRoot string) bool {
+	key, ok := r.snapshotKeyForBase(ctx, checkout, req)
+	if !ok {
+		return false
+	}
+	dstStoreDir := filepath.Dir(devmap.StorePath(targetRoot))
+	seeded, err := r.SnapshotCache.Restore(key, dstStoreDir)
+	if err != nil || !seeded {
+		return false
+	}
+	// Remove portable archive copy from Stage 3 checkout so only standalone
+	// devmap.sqlite + sidecars remain before incremental `devmap build`.
+	_ = os.Remove(filepath.Join(dstStoreDir, snapshotArchiveFileName))
+	return true
+}
+
+func (r *CLIRunner) runDevMapCachePack(ctx context.Context, worktreeDir string, baseEnv []string, outPath string) error {
+	cmd := exec.CommandContext(ctx, r.DevMapBin, "--json", "cache", "pack", "--allow-plaintext", "--out", outPath)
+	proc.ConfigureGroup(cmd)
+	cmd.WaitDelay = subprocessWaitDelay
+	cmd.Dir = worktreeDir
+	cmd.Env = append(append([]string(nil), baseEnv...), "GOTOOLCHAIN=local")
+	err, timedOut := proc.RunBounded(ctx, cmd.Run)
+	if timedOut {
+		return errors.New("devmap cache pack timed out")
+	}
+	return err
+}
+
+func (r *CLIRunner) runDevMapCacheUnpack(ctx context.Context, worktreeDir string, baseEnv []string, inPath string) error {
+	cmd := exec.CommandContext(ctx, r.DevMapBin, "--json", "cache", "unpack", "--allow-plaintext", "--in", inPath)
+	proc.ConfigureGroup(cmd)
+	cmd.WaitDelay = subprocessWaitDelay
+	cmd.Dir = worktreeDir
+	cmd.Env = append(append([]string(nil), baseEnv...), "GOTOOLCHAIN=local")
+	err, timedOut := proc.RunBounded(ctx, cmd.Run)
+	if timedOut {
+		return errors.New("devmap cache unpack timed out")
+	}
+	return err
+}
+
+func (r *CLIRunner) tryPatchIDVerdictReuse(
+	ctx context.Context,
+	checkout *ephemeralCheckout,
+	req RunRequest,
+	targetPatchID string,
+) (prgate.Report, VerifyReport, bool) {
+	if req.VerdictCache == nil || targetPatchID == "" || strings.TrimSpace(req.BaseRef) == "" {
+		return prgate.Report{}, VerifyReport{}, false
+	}
+	toolVersion := strings.TrimSpace(req.ToolVersion)
+	if toolVersion == "" {
+		toolVersion = r.ToolVersion()
+	}
+	cached, ok := req.VerdictCache.GetByPatchID(VerdictPatchKey{
+		InstallationID: req.InstallationID,
+		Owner:          req.Owner,
+		Repo:           req.Repo,
+		BaseRef:        req.BaseRef,
+		TargetPatchID:  targetPatchID,
+		ToolVersion:    toolVersion,
+	})
+	if !ok || !gitrev.IsSHA40(cached.BaseSHA) || len(cached.ChangedFiles) == 0 {
+		return prgate.Report{}, VerifyReport{}, false
+	}
+
+	targetBase := req.BaseSHA
+	if mb, err := gitMergeBase(ctx, checkout.repoDir, checkout.noAuthGitEnv, req.BaseSHA, req.HeadSHA); err == nil {
+		targetBase = mb
+	}
+	targetFiles, err := gitDiffChangedPaths(ctx, checkout.repoDir, checkout.noAuthGitEnv, targetBase, req.HeadSHA)
+	if err != nil || len(targetFiles) == 0 {
+		return prgate.Report{}, VerifyReport{}, false
+	}
+	if !equalStringSlices(targetFiles, cached.ChangedFiles) {
+		return prgate.Report{}, VerifyReport{}, false
+	}
+
+	// Verify zero overlapping modifications between the cached BaseSHA and the
+	// new BaseSHA. Fail closed if git diff cannot inspect cached.BaseSHA..req.BaseSHA.
+	if !strings.EqualFold(cached.BaseSHA, req.BaseSHA) {
+		baseDiffFiles, diffErr := gitDiffChangedPaths(ctx, checkout.repoDir, checkout.noAuthGitEnv, cached.BaseSHA, req.BaseSHA)
+		if diffErr != nil {
+			return prgate.Report{}, VerifyReport{}, false
+		}
+		if hasStringIntersection(targetFiles, baseDiffFiles) {
+			return prgate.Report{}, VerifyReport{}, false
+		}
+	}
+
+	prGate := cached.PRGate
+	prGate.BaseSHA = req.BaseSHA
+	prGate.HeadSHA = req.HeadSHA
+	prGate.MergeBaseSHA = targetBase
+
+	verifyRep := cached.Verify
+	verifyRep.BaseSHA = req.BaseSHA
+	verifyRep.HeadSHA = req.HeadSHA
+	return prGate, verifyRep, true
+}
+
+func equalStringSlices(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func hasStringIntersection(a, b []string) bool {
+	if len(a) == 0 || len(b) == 0 {
+		return false
+	}
+	set := make(map[string]struct{}, len(a))
+	for _, s := range a {
+		set[s] = struct{}{}
+	}
+	for _, s := range b {
+		if _, ok := set[s]; ok {
+			return true
+		}
+	}
+	return false
 }
 
 // RunReviewSlice produces an InternalReviewSlice for metered agentic review

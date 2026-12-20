@@ -425,3 +425,301 @@ pub fn beta() -> i32 {
         "expected emit_text_footer warning in stacked text output:\n{text_stdout}"
     );
 }
+
+#[test]
+fn devmap_merge_queue_plan_cli_native_merge_tree_and_no_merge_tree_flag() {
+    let scratch = ScratchArea::new("native-merge-tree");
+    let repo = scratch.0.join("repo");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+
+    fs::write(repo.join("src/lib.rs"), "pub fn base() -> i32 { 1 }\n").unwrap();
+    fs::write(repo.join("README.md"), "# Project\nstatus: initial\n").unwrap();
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "init"]);
+
+    let bin = env!("CARGO_BIN_EXE_devmap");
+    let root_str = repo.to_str().unwrap();
+
+    let build = Command::new(bin)
+        .args(["--root", root_str, "build", "--json"])
+        .output()
+        .expect("run devmap build");
+    assert!(
+        build.status.success(),
+        "devmap build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // Two branches edit the same line in unindexed README.md.
+    run_git(&repo, &["checkout", "-b", "doc-a"]);
+    fs::write(repo.join("README.md"), "# Project\nstatus: branch-a\n").unwrap();
+    run_git(&repo, &["commit", "-am", "doc-a"]);
+
+    run_git(&repo, &["checkout", "main"]);
+    run_git(&repo, &["checkout", "-b", "doc-b"]);
+    fs::write(repo.join("README.md"), "# Project\nstatus: branch-b\n").unwrap();
+    run_git(&repo, &["commit", "-am", "doc-b"]);
+    run_git(&repo, &["checkout", "main"]);
+
+    // Default: native git merge-tree detects the textual conflict -> exit 1, 2 batches.
+    let with_mt = Command::new(bin)
+        .args([
+            "--root",
+            root_str,
+            "merge-queue-plan",
+            "doc-a",
+            "doc-b",
+            "--base-ref",
+            "main",
+            "--json",
+        ])
+        .output()
+        .expect("run merge-queue-plan with native merge-tree");
+    assert_eq!(
+        with_mt.status.code(),
+        Some(1),
+        "expected exit 1 for textual conflict, stdout={}, stderr={}",
+        String::from_utf8_lossy(&with_mt.stdout),
+        String::from_utf8_lossy(&with_mt.stderr)
+    );
+    let mt_json: serde_json::Value =
+        serde_json::from_slice(&with_mt.stdout).expect("parse mt json");
+    assert_eq!(mt_json["status"], "conflicts");
+    assert_eq!(mt_json["verified"], true);
+    assert_eq!(mt_json["compatible_batches"].as_array().unwrap().len(), 2);
+    let edge = &mt_json["conflict_matrix"][0];
+    assert_eq!(edge["relation"], "git_merge_tree");
+    assert_eq!(edge["git_merge_tree_conflict"], true);
+    assert_eq!(edge["merge_tree_paths"], serde_json::json!(["README.md"]));
+
+    // --no-merge-tree: skips native git merge-tree -> exit 0, 1 batch, diagnostic_note set.
+    let without_mt = Command::new(bin)
+        .args([
+            "--root",
+            root_str,
+            "merge-queue-plan",
+            "doc-a",
+            "doc-b",
+            "--base-ref",
+            "main",
+            "--no-merge-tree",
+            "--json",
+        ])
+        .output()
+        .expect("run merge-queue-plan --no-merge-tree");
+    assert_eq!(
+        without_mt.status.code(),
+        Some(0),
+        "expected exit 0 with --no-merge-tree, stdout={}, stderr={}",
+        String::from_utf8_lossy(&without_mt.stdout),
+        String::from_utf8_lossy(&without_mt.stderr)
+    );
+    let no_mt_json: serde_json::Value =
+        serde_json::from_slice(&without_mt.stdout).expect("parse no-mt json");
+    assert_eq!(no_mt_json["status"], "clean");
+    assert_eq!(no_mt_json["verified"], true);
+    assert_eq!(
+        no_mt_json["compatible_batches"].as_array().unwrap().len(),
+        1
+    );
+    assert!(no_mt_json["diagnostic_note"]
+        .as_str()
+        .is_some_and(|n| n.contains("disabled")));
+}
+
+#[test]
+fn devmap_merge_queue_plan_cli_external_conflicts_file_splits_batches_and_validates() {
+    let scratch = ScratchArea::new("ext-conflicts");
+    let repo = scratch.0.join("repo");
+    fs::create_dir_all(repo.join("src")).expect("mkdir src");
+
+    let base_src = "pub fn alpha() -> i32 { 1 }\npub fn beta() -> i32 { 2 }\n";
+    fs::write(repo.join("src/lib.rs"), base_src).expect("write base lib.rs");
+    fs::write(repo.join("NOTES.txt"), "line 1\nline 2\n").expect("write base NOTES.txt");
+
+    run_git(&repo, &["init", "-b", "main"]);
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "base"]);
+
+    // Two branches touching disjoint Rust symbols (so CSR alone reports clean),
+    // while both textually edit NOTES.txt.
+    run_git(&repo, &["checkout", "-b", "pr-a"]);
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn alpha() -> i32 { 10 }\npub fn beta() -> i32 { 2 }\n",
+    )
+    .expect("write pr-a lib.rs");
+    fs::write(repo.join("NOTES.txt"), "line 1 from A\nline 2\n").expect("write pr-a NOTES.txt");
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "pr-a"]);
+
+    run_git(&repo, &["checkout", "main"]);
+    run_git(&repo, &["checkout", "-b", "pr-b"]);
+    fs::write(
+        repo.join("src/lib.rs"),
+        "pub fn alpha() -> i32 { 1 }\npub fn beta() -> i32 { 20 }\n",
+    )
+    .expect("write pr-b lib.rs");
+    fs::write(repo.join("NOTES.txt"), "line 1 from B\nline 2\n").expect("write pr-b NOTES.txt");
+    run_git(&repo, &["add", "."]);
+    run_git(&repo, &["commit", "-m", "pr-b"]);
+
+    run_git(&repo, &["checkout", "main"]);
+
+    let bin = env!("CARGO_BIN_EXE_devmap");
+    let repo_str = repo.to_str().unwrap();
+    let build = Command::new(bin)
+        .current_dir(&repo)
+        .args(["build", repo_str])
+        .output()
+        .expect("run devmap build");
+    assert!(
+        build.status.success(),
+        "devmap build failed: {}",
+        String::from_utf8_lossy(&build.stderr)
+    );
+
+    // Without --external-conflicts-file (and with --no-merge-tree to isolate external conflicts):
+    // clean, single compatible batch.
+    let clean_out = Command::new(bin)
+        .current_dir(&repo)
+        .args([
+            "merge-queue-plan",
+            "--no-merge-tree",
+            "--json",
+            "pr-a",
+            "pr-b",
+        ])
+        .output()
+        .expect("run clean merge-queue-plan");
+    assert_eq!(
+        clean_out.status.code(),
+        Some(0),
+        "expected exit 0 without external conflicts, stdout={}, stderr={}",
+        String::from_utf8_lossy(&clean_out.stdout),
+        String::from_utf8_lossy(&clean_out.stderr)
+    );
+    let clean_report: serde_json::Value =
+        serde_json::from_slice(&clean_out.stdout).expect("parse clean report");
+    assert_eq!(clean_report["status"], "clean");
+    assert_eq!(
+        clean_report["compatible_batches"].as_array().unwrap().len(),
+        1
+    );
+
+    // With --external-conflicts-file (and --no-merge-tree): conflicts, git_merge_tree_conflict=true, split into 2 batches.
+    let ext_file = scratch.0.join("external_conflicts.json");
+    fs::write(
+        &ext_file,
+        serde_json::to_vec(&serde_json::json!([
+            {
+                "target_a": "pr-a",
+                "target_b": "pr-b",
+                "source": "git_merge_tree",
+                "paths": ["NOTES.txt"]
+            }
+        ]))
+        .unwrap(),
+    )
+    .expect("write external conflicts json");
+
+    let conflict_out = Command::new(bin)
+        .current_dir(&repo)
+        .args([
+            "merge-queue-plan",
+            "--no-merge-tree",
+            "--json",
+            "--external-conflicts-file",
+            ext_file.to_str().unwrap(),
+            "pr-a",
+            "pr-b",
+        ])
+        .output()
+        .expect("run merge-queue-plan with external conflicts");
+    assert_eq!(
+        conflict_out.status.code(),
+        Some(1),
+        "expected exit 1 with external conflicts, stdout={}, stderr={}",
+        String::from_utf8_lossy(&conflict_out.stdout),
+        String::from_utf8_lossy(&conflict_out.stderr)
+    );
+    let report: serde_json::Value =
+        serde_json::from_slice(&conflict_out.stdout).expect("parse conflict report");
+    assert_eq!(report["status"], "conflicts", "report={report}");
+    assert_eq!(report["verified"], true, "report={report}");
+    assert_eq!(report["has_conflicts"], true, "report={report}");
+    let matrix = report["conflict_matrix"]
+        .as_array()
+        .expect("conflict_matrix");
+    assert_eq!(matrix.len(), 1, "report={report}");
+    assert_eq!(
+        matrix[0]["git_merge_tree_conflict"], true,
+        "edge={}",
+        matrix[0]
+    );
+    assert_eq!(
+        matrix[0]["merge_tree_paths"],
+        serde_json::json!(["NOTES.txt"]),
+        "edge={}",
+        matrix[0]
+    );
+    let batches = report["compatible_batches"]
+        .as_array()
+        .expect("compatible_batches");
+    assert_eq!(
+        batches.len(),
+        2,
+        "conflicting targets must be split into 2 batches: {report}"
+    );
+
+    // Malformed JSON fails fast with a clear error.
+    let bad_json = scratch.0.join("bad.json");
+    fs::write(&bad_json, b"not valid json").expect("write bad json");
+    let bad_out = Command::new(bin)
+        .current_dir(&repo)
+        .args([
+            "merge-queue-plan",
+            "--json",
+            "--external-conflicts-file",
+            bad_json.to_str().unwrap(),
+            "pr-a",
+            "pr-b",
+        ])
+        .output()
+        .expect("run merge-queue-plan with malformed json");
+    assert!(
+        !bad_out.status.success(),
+        "expected non-zero exit for malformed JSON"
+    );
+    let bad_stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(
+        bad_stderr.contains("external-conflicts-file"),
+        "expected clear error mentioning --external-conflicts-file, got stderr={bad_stderr}"
+    );
+
+    // Oversized file (> 1 MiB) fails fast before parsing.
+    let big_file = scratch.0.join("oversized.json");
+    fs::write(&big_file, vec![b' '; 1024 * 1024 + 64]).expect("write oversized file");
+    let big_out = Command::new(bin)
+        .current_dir(&repo)
+        .args([
+            "merge-queue-plan",
+            "--json",
+            "--external-conflicts-file",
+            big_file.to_str().unwrap(),
+            "pr-a",
+            "pr-b",
+        ])
+        .output()
+        .expect("run merge-queue-plan with oversized file");
+    assert!(
+        !big_out.status.success(),
+        "expected non-zero exit for oversized file"
+    );
+    let big_stderr = String::from_utf8_lossy(&big_out.stderr);
+    assert!(
+        big_stderr.contains("exceeds maximum size"),
+        "expected clear size error, got stderr={big_stderr}"
+    );
+}

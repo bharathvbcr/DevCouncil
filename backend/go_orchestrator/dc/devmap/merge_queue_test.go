@@ -1,7 +1,11 @@
 package devmap
 
 import (
+	"context"
 	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -98,5 +102,107 @@ func TestDecodeMergeQueuePlan(t *testing.T) {
 
 	if _, err := DecodeMergeQueuePlan([]byte(`{"status":"bogus"}`)); err == nil {
 		t.Fatal("expected error for unknown merge-queue-plan status")
+	}
+}
+
+func TestMergeQueuePlanExternalConflictsTempFileAndCleanup(t *testing.T) {
+	repoDir := t.TempDir()
+	binDir := t.TempDir()
+	captureFile := filepath.Join(binDir, "captured.json")
+	capturePathFile := filepath.Join(binDir, "captured_path.txt")
+
+	// Fake devmap binary: passes capability probe, captures --external-conflicts-file path and content.
+	fakeDevmap := filepath.Join(binDir, "devmap")
+	script := `#!/bin/sh
+set -eu
+ext_file=""
+should_fail="${FAKE_DEVMAP_FAIL:-0}"
+for arg in "$@"; do
+  case "$arg" in
+    --external-conflicts-file=*) ext_file="${arg#--external-conflicts-file=}" ;;
+  esac
+done
+if [ -n "$ext_file" ]; then
+  printf '%s' "$ext_file" > "` + capturePathFile + `"
+  cp "$ext_file" "` + captureFile + `"
+fi
+if [ "$should_fail" = "1" ]; then
+  echo "simulated failure" >&2
+  exit 2
+fi
+cat <<'EOF'
+{"status":"conflicts","verified":true,"csr_graph_available":true,"has_conflicts":true,"targets_requested":2,"targets_analyzed":2,"truncated":false,"conflict_matrix":[{"target_a":"pr-a","target_b":"pr-b","relation":"git_merge_tree","direct_symbol_overlap":0,"path_add_add_collisions":0,"caller_callee_links":0,"git_merge_tree_conflict":true,"merge_tree_paths":["NOTES.txt"]}],"compatible_batches":[{"batch_index":0,"targets":["pr-a"],"max_risk_score":1,"total_risk_score":1},{"batch_index":1,"targets":["pr-b"],"max_risk_score":1,"total_risk_score":1}]}
+EOF
+`
+	if err := os.WriteFile(fakeDevmap, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake devmap: %v", err)
+	}
+
+	client := New(fakeDevmap, repoDir)
+	pairs := []ExternalConflictPair{
+		{
+			TargetA: "pr-a",
+			TargetB: "pr-b",
+			Source:  "git_merge_tree",
+			Paths:   []string{"NOTES.txt"},
+		},
+	}
+
+	// 1. Success path: file is written, passed via --external-conflicts-file, decoded, and removed.
+	rep, err := client.MergeQueuePlan(context.Background(), []string{"pr-a", "pr-b"}, MergeQueuePlanOptions{
+		ExternalConflicts: pairs,
+	})
+	if err != nil {
+		t.Fatalf("MergeQueuePlan failed: %v", err)
+	}
+	if rep.Status != "conflicts" || len(rep.ConflictMatrix) != 1 || !rep.ConflictMatrix[0].GitMergeTreeConflict {
+		t.Fatalf("unexpected report: %+v", rep)
+	}
+	extPathBytes, err := os.ReadFile(capturePathFile)
+	if err != nil {
+		t.Fatalf("expected --external-conflicts-file to be passed: %v", err)
+	}
+	extPath := strings.TrimSpace(string(extPathBytes))
+	if _, statErr := os.Stat(extPath); !os.IsNotExist(statErr) {
+		t.Fatalf("expected temp file %q to be removed on success, stat err=%v", extPath, statErr)
+	}
+	capturedBytes, err := os.ReadFile(captureFile)
+	if err != nil {
+		t.Fatalf("read captured payload: %v", err)
+	}
+	var decodedPairs []ExternalConflictPair
+	if err := json.Unmarshal(capturedBytes, &decodedPairs); err != nil {
+		t.Fatalf("unmarshal captured payload: %v", err)
+	}
+	if len(decodedPairs) != 1 || decodedPairs[0].TargetA != "pr-a" || decodedPairs[0].TargetB != "pr-b" {
+		t.Fatalf("unexpected captured pairs: %+v", decodedPairs)
+	}
+
+	// 2. Error path: temp file must still be removed when devmap fails.
+	_ = os.Remove(capturePathFile)
+	client.Env = append(os.Environ(), "FAKE_DEVMAP_FAIL=1")
+	if _, err := client.MergeQueuePlan(context.Background(), []string{"pr-a", "pr-b"}, MergeQueuePlanOptions{
+		ExternalConflicts: pairs,
+	}); err == nil {
+		t.Fatalf("expected error on failing devmap invocation")
+	}
+	extPathBytes2, err := os.ReadFile(capturePathFile)
+	if err != nil {
+		t.Fatalf("expected --external-conflicts-file to be passed before failure: %v", err)
+	}
+	extPath2 := strings.TrimSpace(string(extPathBytes2))
+	if _, statErr := os.Stat(extPath2); !os.IsNotExist(statErr) {
+		t.Fatalf("expected temp file %q to be removed on error, stat err=%v", extPath2, statErr)
+	}
+
+	// 3. Reject temp file inside repo checkout (simulated via TMPDIR inside repoDir).
+	t.Setenv("TMPDIR", repoDir)
+	if _, err := writeExternalConflictsTempFile(repoDir, pairs); err == nil {
+		t.Fatalf("expected error when TMPDIR resolves inside repo checkout")
+	}
+
+	// 4. Reject invalid target_a/target_b.
+	if _, err := writeExternalConflictsTempFile(repoDir, []ExternalConflictPair{{TargetA: "--bad", TargetB: "pr-b"}}); err == nil {
+		t.Fatalf("expected error for option-like target_a")
 	}
 }

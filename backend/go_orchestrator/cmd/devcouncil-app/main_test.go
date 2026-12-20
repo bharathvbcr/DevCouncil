@@ -63,3 +63,36 @@ func TestBuildServerLoadsKeyAndServesHealthz(t *testing.T) {
 		t.Fatalf("unexpected healthz payload: %+v", payload)
 	}
 }
+
+func TestBuildServerConfiguresSnapshotAndVerdictCaches(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(key),
+	})
+	keyPath := filepath.Join(t.TempDir(), "app.pem")
+	if err := os.WriteFile(keyPath, pemBytes, 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	t.Setenv("DEVCOUNCIL_WEBHOOK_SECRET", "whsec_cmd_cache_test")
+
+	cacheDir := filepath.Join(t.TempDir(), "snapshots-root")
+	srv, err := buildServerFromEnv(appConfig{
+		appID:                  "999",
+		privateKeyFile:         keyPath,
+		snapshotCacheDir:       cacheDir,
+		snapshotCacheMaxBytes:  64 << 20,
+		verdictCacheMaxEntries: 128,
+	})
+	if err != nil {
+		t.Fatalf("buildServerFromEnv with snapshot cache: %v", err)
+	}
+	defer srv.Shutdown(t.Context())
+
+	if info, err := os.Stat(filepath.Join(cacheDir, "snapshots")); err != nil || !info.IsDir() {
+		t.Fatalf("expected snapshot cache directory to be initialized, err=%v", err)
+	}
+}

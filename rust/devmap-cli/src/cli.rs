@@ -426,6 +426,16 @@ impl Cli {
                     "--max-json-bytes",
                 ],
             ),
+            Commands::DiffFingerprint(_) => spec(
+                "diff-fingerprint",
+                &[
+                    "--base",
+                    "--head",
+                    "--working-tree",
+                    "--extra-file",
+                    "--max-json-bytes",
+                ],
+            ),
             Commands::Intel(_) => spec(
                 "intel",
                 &["--budget", "--kind", "--path", "--max-json-bytes"],
@@ -884,6 +894,9 @@ pub(crate) enum Commands {
     Blast(commands::blast::Args),
     /// Range-level breaking-change check over `<since>..HEAD` in one store session.
     DiffCheck(commands::diff_check::Args),
+    /// Deterministic AST diff fingerprint over `<base>..<head>` (Type-1, Type-2, and MinHash sketch).
+    #[command(name = "diff-fingerprint")]
+    DiffFingerprint(commands::diff_fingerprint::Args),
     /// Budgeted pull-request context slice: diff hunks, touched symbol bodies,
     /// and distance-ranked callers and callees packed within a token cap.
     SlicePr(commands::slice_pr::Args),
@@ -1377,6 +1390,15 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             }
             Ok(())
         }
+        Commands::DiffFingerprint(commands::diff_fingerprint::Args { base, head, .. }) => {
+            if base.trim().is_empty() {
+                return Err("--base must name a revision".to_string());
+            }
+            if head.trim().is_empty() {
+                return Err("--head must name a revision".to_string());
+            }
+            Ok(())
+        }
         Commands::Blast(commands::blast::Args {
             since,
             at,
@@ -1762,6 +1784,7 @@ impl Commands {
             Commands::Suspects(_) => "suspects",
             Commands::Blast(_) => "blast",
             Commands::DiffCheck(_) => "diff_check",
+            Commands::DiffFingerprint(_) => "diff_fingerprint",
             Commands::SlicePr(_) => "slice_pr",
             Commands::Explore(_) => "explore",
             Commands::Literals(_) => "literals",

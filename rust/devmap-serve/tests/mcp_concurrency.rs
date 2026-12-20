@@ -19,7 +19,7 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use devmap_serve::mcp::StoreSlot;
+use devmap_serve::mcp::{StoreSlot, ToolSet};
 use devmap_store::Store;
 use serde_json::Value;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -269,7 +269,7 @@ fn file_backed_corpus(tag: &str, file_count: usize) -> (std::path::PathBuf, Arc<
 async fn pipelined_mcp_searches_do_not_stall_behind_devmap_ask() {
     let (dir, store) = file_backed_corpus("pipelined-ask", 40);
     let db_path = dir.join("devmap.sqlite");
-    let slot = Arc::new(StoreSlot::new(&db_path));
+    let slot = Arc::new(StoreSlot::new(&db_path).with_tool_set(ToolSet::All));
     // Warm the cached read-only store.
     let _ = slot.get().expect("warm cache");
 

@@ -7490,9 +7490,6 @@ fn extract_target_delta_for_modified(
     base_source: &str,
     target_source: &str,
     delta: &mut crate::overlay::TargetConflictDelta,
-) -> (
-    devmap_extract::model::Extraction,
-    devmap_extract::model::Extraction,
 ) {
     let base_ext = devmap_extract::extract_file(rel_path, base_source);
     let target_ext = devmap_extract::extract_file(rel_path, target_source);
@@ -7546,8 +7543,6 @@ fn extract_target_delta_for_modified(
                 });
         }
     }
-
-    (base_ext, target_ext)
 }
 
 fn candidate_names_for_stored_symbol(rel_path: &str, row: &StoredSymbol) -> Vec<String> {
@@ -7608,6 +7603,7 @@ fn insert_file_wide_nodes(
 }
 
 pub(crate) struct TargetDirtyCollection {
+    pub(crate) commit_sha: Option<String>,
     pub(crate) merge_base_sha: String,
     pub(crate) dirty: RoaringBitmap,
     pub(crate) node_symbols: HashMap<u32, crate::overlay::SemanticSymbolRef>,
@@ -7627,30 +7623,36 @@ pub(crate) fn collect_target_dirty_nodes(
     let is_worktree = target_path.is_dir();
     let git_dir = if is_worktree { target_path } else { repo_root };
 
-    let merge_base_sha = if is_worktree {
+    let (commit_sha, merge_base_sha) = if is_worktree {
         let mb_bytes =
             run_git_checked(git_dir, &["merge-base", base_ref, "HEAD"]).with_context(|| {
                 format!(
                     "failed to compute merge-base between {base_ref} and worktree HEAD at {target}"
                 )
             })?;
-        String::from_utf8(mb_bytes)
+        let mb = String::from_utf8(mb_bytes)
             .context("git merge-base returned non-UTF-8 output")?
             .trim()
-            .to_string()
+            .to_string();
+        (None, mb)
     } else {
         // Verify branch/rev exists before computing merge-base.
         let verify_spec = format!("{target}^{{commit}}");
-        run_git_checked(repo_root, &["rev-parse", "--verify", &verify_spec])
+        let sha_bytes = run_git_checked(repo_root, &["rev-parse", "--verify", &verify_spec])
             .with_context(|| format!("target revision or worktree not found: {target}"))?;
+        let resolved_sha = String::from_utf8(sha_bytes)
+            .context("git rev-parse returned non-UTF-8 output")?
+            .trim()
+            .to_string();
         let mb_bytes =
             run_git_checked(repo_root, &["merge-base", base_ref, target]).with_context(|| {
                 format!("failed to compute merge-base between {base_ref} and {target}")
             })?;
-        String::from_utf8(mb_bytes)
+        let mb = String::from_utf8(mb_bytes)
             .context("git merge-base returned non-UTF-8 output")?
             .trim()
-            .to_string()
+            .to_string();
+        (Some(resolved_sha), mb)
     };
 
     let mut delta_map: HashMap<String, ConflictDeltaKind> = HashMap::new();
@@ -7738,24 +7740,26 @@ pub(crate) fn collect_target_dirty_nodes(
             });
 
         #[cfg(feature = "parse")]
-        let modified_extractions = if let Some(target_source) =
-            read_target_file_text(git_dir, is_worktree, target, &rel_path)
-        {
+        let target_source_opt = read_target_file_text(git_dir, is_worktree, target, &rel_path);
+        #[cfg(not(feature = "parse"))]
+        let target_source_opt: Option<String> = None;
+
+        #[cfg(feature = "parse")]
+        if let Some(ref target_source) = target_source_opt {
             match base_source_opt.as_deref() {
-                Some(base_source) => Some(extract_target_delta_for_modified(
-                    &rel_path,
-                    base_source,
-                    &target_source,
-                    &mut delta,
-                )),
+                Some(base_source) => {
+                    extract_target_delta_for_modified(
+                        &rel_path,
+                        base_source,
+                        target_source,
+                        &mut delta,
+                    );
+                }
                 None => {
-                    extract_target_delta_for_added(&rel_path, &target_source, &mut delta);
-                    None
+                    extract_target_delta_for_added(&rel_path, target_source, &mut delta);
                 }
             }
-        } else {
-            None
-        };
+        }
 
         if rows.is_empty() {
             insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
@@ -7814,11 +7818,14 @@ pub(crate) fn collect_target_dirty_nodes(
             continue;
         };
 
-        #[cfg(feature = "parse")]
-        let touched = if let Some((base_ext, target_ext)) = modified_extractions.as_ref() {
-            crate::overlay::filter_semantically_dirty_symbols(touched, base_ext, target_ext)
-        } else {
-            touched
+        let touched = match target_source_opt.as_deref() {
+            Some(target_source) => crate::overlay::filter_semantically_unchanged_symbols(
+                &rel_path,
+                base_source,
+                target_source,
+                touched,
+            ),
+            None => touched,
         };
 
         for row in touched {
@@ -7839,6 +7846,7 @@ pub(crate) fn collect_target_dirty_nodes(
     }
 
     Ok(TargetDirtyCollection {
+        commit_sha,
         merge_base_sha,
         dirty,
         node_symbols,
@@ -15820,109 +15828,6 @@ pub fn beta() -> i32 {
         );
         assert!(report.direct_symbols.is_empty());
         assert!(report.caller_callee_links.is_empty());
-
-        let _ = remove_readonly_tree(&root);
-    }
-
-    #[cfg(feature = "parse")]
-    #[test]
-    fn collect_target_dirty_nodes_ignores_comment_and_whitespace_only_edits() {
-        let root = temp_repo_dir("sem-comment-immune");
-        let anchor = root.join("anchor");
-        fs::create_dir_all(anchor.join("src")).unwrap();
-        let base_src = "\
-pub fn weighted_sum(items: &[i64], factor: i64) -> i64 {
-    let mut total = 0i64;
-    for item in items {
-        if *item > 0 {
-            total += (*item) * factor;
-        } else {
-            total -= *item;
-        }
-    }
-    total
-}
-
-pub fn tiny_helper(x: i32) -> i32 {
-    x + 1
-}
-";
-        fs::write(anchor.join("src/shared.rs"), base_src).unwrap();
-        run_git_ok(&anchor, &["init", "-b", "main"]);
-        run_git_ok(&anchor, &["add", "."]);
-        run_git_ok(&anchor, &["commit", "-m", "init"]);
-        index_tree(&anchor, &["src/shared.rs"]);
-
-        let base_sha = String::from_utf8(run_git_checked(&anchor, &["rev-parse", "main"]).unwrap())
-            .unwrap()
-            .trim()
-            .to_string();
-
-        // Branch with comment-only + whitespace-only edits inside weighted_sum (>= 32 AST nodes).
-        run_git_ok(&anchor, &["checkout", "-b", "comment-only"]);
-        let comment_src = base_src.replace(
-            "    let mut total = 0i64;\n",
-            "    // Accumulate weighted sum.\n    let mut total = 0i64;\n\n",
-        );
-        fs::write(anchor.join("src/shared.rs"), &comment_src).unwrap();
-        run_git_ok(&anchor, &["commit", "-am", "comment and whitespace only"]);
-
-        // Branch with logic edit inside weighted_sum.
-        run_git_ok(&anchor, &["checkout", "main"]);
-        run_git_ok(&anchor, &["checkout", "-b", "logic-edit"]);
-        let logic_src = base_src.replace("let mut total = 0i64;", "let mut total = 1i64;");
-        fs::write(anchor.join("src/shared.rs"), &logic_src).unwrap();
-        run_git_ok(&anchor, &["commit", "-am", "logic edit"]);
-
-        // Branch with comment-only edit inside tiny_helper (< MIN_SIGNATURE_NODES) -> must stay dirty.
-        run_git_ok(&anchor, &["checkout", "main"]);
-        run_git_ok(&anchor, &["checkout", "-b", "tiny-comment"]);
-        let tiny_src = base_src.replace("    x + 1\n", "    // small fn comment\n    x + 1\n");
-        fs::write(anchor.join("src/shared.rs"), &tiny_src).unwrap();
-        run_git_ok(&anchor, &["commit", "-am", "tiny helper comment"]);
-        run_git_ok(&anchor, &["checkout", "main"]);
-
-        let store = Store::open(store_path(&anchor)).unwrap();
-        let csr_path = Store::csr_sidecar_path(&store_path(&anchor));
-        let reader = devmap_store::CsrGraphReader::open_mmap(&csr_path).unwrap();
-        let lookup = crate::overlay::CsrDigestLookup::from_reader(&reader);
-
-        let comment_dirty =
-            collect_target_dirty_nodes(&anchor, &store, &lookup, &base_sha, "comment-only")
-                .unwrap();
-        assert!(
-            comment_dirty.dirty.is_empty(),
-            "comment-only and whitespace-only edit inside indexed function must produce zero dirty nodes, got {:?}",
-            comment_dirty.dirty.to_vec()
-        );
-
-        let logic_dirty =
-            collect_target_dirty_nodes(&anchor, &store, &lookup, &base_sha, "logic-edit").unwrap();
-        assert!(
-            !logic_dirty.dirty.is_empty(),
-            "logic edit inside indexed function must still mark dirty nodes"
-        );
-
-        let tiny_dirty =
-            collect_target_dirty_nodes(&anchor, &store, &lookup, &base_sha, "tiny-comment")
-                .unwrap();
-        assert!(
-            !tiny_dirty.dirty.is_empty(),
-            "comment edit inside function below MIN_SIGNATURE_NODES must remain dirty (fail closed)"
-        );
-
-        // Also verify semantic_conflicts reports zero conflicts between comment-only and logic-edit.
-        let report = query_semantic_conflicts(
-            &anchor,
-            &store,
-            "comment-only",
-            "logic-edit",
-            Some("main"),
-            16,
-        )
-        .unwrap();
-        assert_eq!(report.direct_dirty_node_overlap, 0);
-        assert_eq!(report.has_conflicts, Some(false));
 
         let _ = remove_readonly_tree(&root);
     }

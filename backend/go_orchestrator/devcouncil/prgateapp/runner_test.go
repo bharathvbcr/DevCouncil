@@ -145,55 +145,120 @@ func runGit(t *testing.T, dir string, args ...string) string {
 	return strings.TrimSpace(string(out))
 }
 
-// writeFakeDevCouncil creates an executable shell script outside repoDir that:
+// writeFakeDCVerify creates an executable shell script outside repoDir that:
 //  1. verifies token and askpass.sh were purged from workDir before execution,
 //  2. verifies no partial-clone promisor remote is configured in the repo,
-//  3. runs `git merge-base <base> <head>` inside `--repo`,
-//  4. emits a valid prgate.Report JSON to `--json-out`.
+//  3. returns a clean dcverify schema v2 JSON reply.
+func writeFakeDCVerify(t *testing.T, counterPath string) string {
+	t.Helper()
+	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, "dcverify")
+	counterSnippet := ""
+	if counterPath != "" {
+		counterSnippet = fmt.Sprintf("printf 'x\\n' >> %q\n", counterPath)
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+set -eu
+%srepo=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --root) repo="$2"; shift 2 ;;
+    *) shift ;;
+  esac
+done
+if [ -n "$repo" ]; then
+  work_dir="$(dirname "$repo")"
+  if [ -e "$work_dir/token" ] || [ -e "$work_dir/askpass.sh" ]; then
+    echo "auth files were not purged before dcverify ran" >&2
+    exit 3
+  fi
+  if git -C "$repo" config --local --get-regexp 'promisor|partialclonefilter' >/dev/null 2>&1; then
+    echo "unexpected partial-clone promisor config found" >&2
+    exit 4
+  fi
+fi
+cat >/dev/null
+cat <<'EOF'
+{"ok":true,"schema_version":2,"files":0,"stub_ast_parsed_files":0,"runner_hijack_checked":true,"lean_tcb_checked":true,"in_scope":[],"orphans":[],"untouched_planned":[],"findings":[],"coverage_unmeasured":[],"coverage_gaps":[],"coverage_skipped_by_type":[],"coverage_warnings":[],"substance":{"added_lines":0,"substantive_lines":0,"trivial":0,"moved":0,"repeated":0,"generated":0,"judged":false,"low":false,"files":[]},"stub_ast_degraded":[],"binary_scan_degraded":[]}
+EOF
+`, counterSnippet)
+	if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake dcverify: %v", err)
+	}
+	return binPath
+}
+
+// writeFakeDevCouncil creates a deprecated stub executable for tests that still
+// populate CLIRunner.DevCouncilBin to verify backward compatibility.
 func writeFakeDevCouncil(t *testing.T) string {
 	t.Helper()
 	binDir := t.TempDir()
 	binPath := filepath.Join(binDir, "devcouncil")
-	script := `#!/bin/sh
-set -eu
-repo=""
-base=""
-head=""
-json_out=""
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --repo) repo="$2"; shift 2 ;;
-    --base) base="$2"; shift 2 ;;
-    --head) head="$2"; shift 2 ;;
-    --json-out) json_out="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-
-work_dir="$(dirname "$repo")"
-if [ -e "$work_dir/token" ] || [ -e "$work_dir/askpass.sh" ]; then
-  echo "auth files were not purged before devcouncil ran" >&2
-  exit 3
-fi
-
-if git -C "$repo" config --local --get-regexp 'promisor|partialclonefilter' >/dev/null 2>&1; then
-  echo "unexpected partial-clone promisor config found" >&2
-  exit 4
-fi
-
-mb="$(git -C "$repo" merge-base "$base" "$head")"
-cat > "$json_out" <<EOF
-{"schema":"devcouncil.pr_gate/v1","outcome":"success","exit_code":0,"mode":"enforce","base_sha":"$base","head_sha":"$head","merge_base_sha":"$mb"}
-EOF
-`
-	if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
+	if err := os.WriteFile(binPath, []byte("#!/bin/sh\necho 'devcouncil subprocess should not be spawned' >&2\nexit 99\n"), 0o755); err != nil {
 		t.Fatalf("write fake devcouncil: %v", err)
 	}
 	return binPath
 }
 
+// writeFakeDevMap creates an executable shell script outside repoDir that
+// passes capability probing, succeeds on `build`, and emits a clean
+// `dc.prgate_bundle/v1` JSON payload on `prgate-bundle`.
+func writeFakeDevMap(t *testing.T, counterPath string) string {
+	t.Helper()
+	binDir := t.TempDir()
+	binPath := filepath.Join(binDir, "devmap")
+	counterSnippet := ""
+	if counterPath != "" {
+		counterSnippet = fmt.Sprintf("printf '%%s\\n' \"$subcmd\" >> %q\n", counterPath)
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+set -eu
+subcmd=""
+is_help=0
+since="base"
+head="head"
+changed=""
+for arg in "$@"; do
+  case "$arg" in
+    --help) is_help=1 ;;
+    --since=*) since="${arg#--since=}" ;;
+    --head=*) head="${arg#--head=}" ;;
+    --changed-file=*)
+      f="${arg#--changed-file=}"
+      if [ -n "$changed" ]; then changed="$changed,"; fi
+      changed="$changed{\"path\":\"$f\",\"status\":{\"kind\":\"modified\"}}"
+      ;;
+    manifest|build|prgate-bundle) subcmd="$arg" ;;
+  esac
+done
+if [ "$subcmd" = "manifest" ] && [ "$is_help" = "1" ]; then
+  echo "Usage: devmap manifest --graph-output <PATH>"
+  exit 0
+fi
+%scase "$subcmd" in
+  build)
+    echo '{"ok":true}'
+    ;;
+  prgate-bundle)
+    cat <<EOF
+{"schema":"dc.prgate_bundle/v1","generation_id":1,"indexed_head":"$head","blast":{"change":"$since..$head","complete":true,"changed_files":[$changed],"seeds":[],"impacted":[],"tests":[],"unattributed":[],"unavailable":[]},"blast_error":null,"diff_check":{"change":"$since..$head","base_sha":"$since","head_sha":"$head","complete":true,"findings":[],"degraded":[]},"diff_check_error":null,"breaking_check":{"schema":"dc.breaking_check/v1","base_sha":"$since","head_sha":"$head","verdict":"pass","findings":[],"degraded":[],"cache_stats":{"extractor_mode":"ast"}},"breaking_check_error":null,"diagnostics":{"schema_version":1,"generation_id":1,"resolution":{},"dead":{"total":0,"items":[]},"unwired":{"total":0,"items":[]},"clones":{"groups":{"total":0,"items":[]}},"graph_intel":{"cycles":0,"hotspots_computed":true}},"diagnostics_error":null,"previews":[],"previews_error":null,"shape_check":null,"shape_check_error":null,"access_provenance":null,"access_provenance_error":null}
+EOF
+    ;;
+  *)
+    echo "unexpected devmap subcommand: $*" >&2
+    exit 1
+    ;;
+esac
+`, counterSnippet)
+	if err := os.WriteFile(binPath, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake devmap: %v", err)
+	}
+	return binPath
+}
+
 func TestCLIRunnerDeepenShallowFetchMergeBase(t *testing.T) {
-	fakeBin := writeFakeDevCouncil(t)
+	fakeDCVerify := writeFakeDCVerify(t, "")
+	fakeDevMap := writeFakeDevMap(t, "")
 
 	t.Run("single_commit_PR", func(t *testing.T) {
 		fx := newGitHTTPFixture(t, "")
@@ -202,7 +267,7 @@ func TestCLIRunnerDeepenShallowFetchMergeBase(t *testing.T) {
 		headSHA := fx.commitFile("feature.txt", "one\n", "single PR commit")
 		fx.pushAll()
 
-		runner := &CLIRunner{DevCouncilBin: fakeBin, Timeout: 30 * time.Second}
+		runner := &CLIRunner{DCVerifyBin: fakeDCVerify, DevMapBin: fakeDevMap, Timeout: 30 * time.Second}
 		rep, err := runner.Run(context.Background(), RunRequest{
 			Owner:    "acme",
 			Repo:     "widget",
@@ -231,7 +296,7 @@ func TestCLIRunnerDeepenShallowFetchMergeBase(t *testing.T) {
 		headSHA := fx.commitN(6, "feature")
 		fx.pushAll()
 
-		runner := &CLIRunner{DevCouncilBin: fakeBin, Timeout: 30 * time.Second}
+		runner := &CLIRunner{DCVerifyBin: fakeDCVerify, DevMapBin: fakeDevMap, Timeout: 30 * time.Second}
 		rep, err := runner.Run(context.Background(), RunRequest{
 			Owner:    "acme",
 			Repo:     "widget",
@@ -255,7 +320,7 @@ func TestCLIRunnerDeepenShallowFetchMergeBase(t *testing.T) {
 		baseSHA := fx.commitN(3, "main")
 		fx.pushAll()
 
-		runner := &CLIRunner{DevCouncilBin: fakeBin, Timeout: 30 * time.Second}
+		runner := &CLIRunner{DCVerifyBin: fakeDCVerify, DevMapBin: fakeDevMap, Timeout: 30 * time.Second}
 		rep, err := runner.Run(context.Background(), RunRequest{
 			Owner:    "acme",
 			Repo:     "widget",
@@ -283,7 +348,7 @@ func TestCLIRunnerDeepenShallowFetchMergeBase(t *testing.T) {
 		baseSHA := fx.commitN(8, "main")
 		fx.pushAll()
 
-		runner := &CLIRunner{DevCouncilBin: fakeBin, Timeout: 30 * time.Second}
+		runner := &CLIRunner{DCVerifyBin: fakeDCVerify, DevMapBin: fakeDevMap, Timeout: 30 * time.Second}
 		rep, err := runner.Run(context.Background(), RunRequest{
 			Owner:    "acme",
 			Repo:     "widget",
@@ -313,7 +378,7 @@ func TestCLIRunnerDeepenShallowFetchMergeBase(t *testing.T) {
 
 		// Uses default InitialFetchDepth (50): initial fetch cannot see ancestorSHA
 		// (65 commits behind head), so one --deepen=50 iteration is required.
-		runner := &CLIRunner{DevCouncilBin: fakeBin, Timeout: 30 * time.Second}
+		runner := &CLIRunner{DCVerifyBin: fakeDCVerify, DevMapBin: fakeDevMap, Timeout: 30 * time.Second}
 		rep, err := runner.Run(context.Background(), RunRequest{
 			Owner:    "acme",
 			Repo:     "widget",
@@ -341,7 +406,8 @@ func TestCLIRunnerDeepenShallowFetchMergeBase(t *testing.T) {
 		fx.pushAll()
 
 		runner := &CLIRunner{
-			DevCouncilBin:     fakeBin,
+			DCVerifyBin:       fakeDCVerify,
+			DevMapBin:         fakeDevMap,
 			Timeout:           30 * time.Second,
 			InitialFetchDepth: 2,
 			MaxFetchDepth:     1000,
@@ -378,7 +444,8 @@ func TestCLIRunnerDeepenShallowFetchMergeBase(t *testing.T) {
 		fx.pushAll()
 
 		runner := &CLIRunner{
-			DevCouncilBin:     fakeBin,
+			DCVerifyBin:       fakeDCVerify,
+			DevMapBin:         fakeDevMap,
 			Timeout:           30 * time.Second,
 			InitialFetchDepth: 2,
 			MaxFetchDepth:     6,
@@ -410,7 +477,8 @@ func TestCLIRunnerDeepenShallowFetchMergeBase(t *testing.T) {
 		fx.pushAll()
 
 		runner := &CLIRunner{
-			DevCouncilBin:     fakeBin,
+			DCVerifyBin:       fakeDCVerify,
+			DevMapBin:         fakeDevMap,
 			Timeout:           30 * time.Second,
 			InitialFetchDepth: 3,
 			MaxFetchDepth:     50,

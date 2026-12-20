@@ -5,7 +5,7 @@
 //! bitsets for fast dirty node invalidation fulfilling Milestone 3 (F38).
 
 use crate::model::{IndexState, RecoveryAction, SourceFreshness};
-use devmap_extract::model::{ExtractedSymbol, Extraction, ParseOutcome, SymbolKind};
+use devmap_extract::model::Extraction;
 use devmap_store::{CsrGraphReader, IncrementalDigestEngine, StoredSymbol};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -294,118 +294,100 @@ pub fn resolve_hunk_touched_symbols<'a>(
     Some(touched_indices.into_iter().map(|i| &symbols[i]).collect())
 }
 
-/// Minimum non-comment AST node count required before a symbol's body signature
-/// is trusted to mark a hunk-touched symbol clean. Matches
-/// `devmap_extract::clonesig::MIN_SIGNATURE_NODES`.
+/// Filters hunk-touched symbols by comparing base and target AST `declaration_hash`
+/// and `BodySignature.exact` (`nodes >= MIN_SIGNATURE_NODES`).
+///
+/// A symbol is excluded from the dirty set ONLY when:
+/// - both `base_source` and `target_source` parse cleanly with a tree-sitter grammar,
+/// - the symbol resolves uniquely in both extractions,
+/// - both sides carry a `declaration_hash` and they match, and
+/// - both sides carry a `BodySignature` with `nodes >= MIN_SIGNATURE_NODES` and
+///   identical `exact` hashes.
+///
+/// Symbols below `MIN_SIGNATURE_NODES`, unparsed/partial files, or ambiguous
+/// matches are never suppressed (fail closed).
 #[cfg(feature = "parse")]
-pub const OVERLAY_MIN_SIGNATURE_NODES: u32 = devmap_extract::clonesig::MIN_SIGNATURE_NODES;
-#[cfg(not(feature = "parse"))]
-pub const OVERLAY_MIN_SIGNATURE_NODES: u32 = 32;
-
-/// Returns `true` only when both `was` and `now` carry valid `declaration_hash`
-/// and `BodySignature.exact` hashes (with at least `OVERLAY_MIN_SIGNATURE_NODES`
-/// non-comment AST nodes) and both hashes match.
-///
-/// Mirrors the `declaration_hash` + `body_signature.exact` comparison pattern
-/// from `StoreQueryEngine::preview` (`engine.rs`), failing closed (`false`)
-/// whenever either side lacks a signature or falls below the node floor.
-pub fn symbol_unchanged_by_signature(was: &ExtractedSymbol, now: &ExtractedSymbol) -> bool {
-    let declaration_same = match (was.declaration_hash, now.declaration_hash) {
-        (Some(a), Some(b)) => a == b,
-        _ => false,
-    };
-    if !declaration_same {
-        return false;
-    }
-    match (was.body_signature, now.body_signature) {
-        (Some(a), Some(b)) => {
-            a.nodes >= OVERLAY_MIN_SIGNATURE_NODES
-                && b.nodes >= OVERLAY_MIN_SIGNATURE_NODES
-                && a.exact == b.exact
-        }
-        _ => false,
-    }
-}
-
-fn canonical_extracted_name(sym: &ExtractedSymbol) -> &str {
-    if sym.qualified_name.is_empty() {
-        sym.name.as_str()
-    } else {
-        sym.qualified_name.as_str()
-    }
-}
-
-fn canonical_stored_name(sym: &StoredSymbol) -> &str {
-    if sym.qualified_name.is_empty() {
-        sym.name.as_str()
-    } else {
-        sym.qualified_name.as_str()
-    }
-}
-
-/// Filters hunk-touched symbols using base vs. target `declaration_hash` and
-/// `BodySignature.exact` so comment-only and whitespace-only edits inside
-/// indexed functions do not mark symbols dirty.
-///
-/// Fails closed (keeps symbols dirty) whenever:
-/// - either extraction did not parse cleanly (`ParseOutcome::Parsed`),
-/// - a symbol is missing or ambiguous (duplicate qualified name) on either side,
-/// - either side lacks `declaration_hash` or `body_signature`,
-/// - either side's body has fewer than `OVERLAY_MIN_SIGNATURE_NODES` AST nodes, or
-/// - `declaration_hash` or `body_signature.exact` differs.
-pub fn filter_semantically_dirty_symbols<'a>(
+pub fn filter_semantically_unchanged_symbols<'a>(
+    rel_path: &str,
+    base_source: &str,
+    target_source: &str,
     touched: Vec<&'a StoredSymbol>,
-    base_ext: &Extraction,
-    target_ext: &Extraction,
 ) -> Vec<&'a StoredSymbol> {
-    if touched.is_empty() {
-        return touched;
-    }
-    if base_ext.parse_outcome != ParseOutcome::Clean
-        || target_ext.parse_outcome != ParseOutcome::Clean
-    {
+    use devmap_extract::clonesig::MIN_SIGNATURE_NODES;
+    use devmap_extract::model::{ExtractedSymbol, ExtractionEngine, ParseOutcome, SymbolKind};
+
+    if touched.is_empty() || !devmap_extract::is_indexable_source(rel_path) {
         return touched;
     }
 
-    // Track unique symbols per canonical name; `None` sentinel marks ambiguity
-    // (multiple symbols sharing the same name in one file), which fails closed.
-    let mut base_by_name: HashMap<&str, Option<&ExtractedSymbol>> = HashMap::new();
-    for sym in &base_ext.symbols {
-        if sym.kind == SymbolKind::File {
-            continue;
-        }
-        let key = canonical_extracted_name(sym);
-        base_by_name
-            .entry(key)
-            .and_modify(|slot| *slot = None)
-            .or_insert(Some(sym));
+    let base_ext = devmap_extract::extract_file(rel_path, base_source);
+    let target_ext = devmap_extract::extract_file(rel_path, target_source);
+    let both_clean = matches!(base_ext.parse_outcome, ParseOutcome::Clean)
+        && matches!(target_ext.parse_outcome, ParseOutcome::Clean)
+        && matches!(base_ext.engine, ExtractionEngine::TreeSitter { .. })
+        && matches!(target_ext.engine, ExtractionEngine::TreeSitter { .. });
+    if !both_clean {
+        return touched;
     }
 
-    let mut target_by_name: HashMap<&str, Option<&ExtractedSymbol>> = HashMap::new();
-    for sym in &target_ext.symbols {
-        if sym.kind == SymbolKind::File {
-            continue;
+    fn index_unique(symbols: &[ExtractedSymbol]) -> HashMap<String, Option<&ExtractedSymbol>> {
+        let mut map: HashMap<String, Option<&ExtractedSymbol>> = HashMap::new();
+        for sym in symbols.iter().filter(|s| s.kind != SymbolKind::File) {
+            let key = if sym.qualified_name.is_empty() {
+                sym.name.clone()
+            } else {
+                sym.qualified_name.clone()
+            };
+            map.entry(key)
+                .and_modify(|slot| *slot = None)
+                .or_insert(Some(sym));
         }
-        let key = canonical_extracted_name(sym);
-        target_by_name
-            .entry(key)
-            .and_modify(|slot| *slot = None)
-            .or_insert(Some(sym));
+        map
     }
+
+    let base_map = index_unique(&base_ext.symbols);
+    let target_map = index_unique(&target_ext.symbols);
 
     touched
         .into_iter()
         .filter(|row| {
-            let key = canonical_stored_name(row);
-            let Some(Some(was)) = base_by_name.get(key) else {
+            let key = if row.qualified_name.is_empty() {
+                row.name.as_str()
+            } else {
+                row.qualified_name.as_str()
+            };
+            let Some(Some(b_sym)) = base_map.get(key) else {
                 return true;
             };
-            let Some(Some(now)) = target_by_name.get(key) else {
+            let Some(Some(t_sym)) = target_map.get(key) else {
                 return true;
             };
-            !symbol_unchanged_by_signature(was, now)
+            let decl_matches = match (b_sym.declaration_hash, t_sym.declaration_hash) {
+                (Some(bd), Some(td)) => bd == td,
+                _ => false,
+            };
+            let body_matches = match (b_sym.body_signature, t_sym.body_signature) {
+                (Some(bb), Some(tb))
+                    if bb.nodes >= MIN_SIGNATURE_NODES && tb.nodes >= MIN_SIGNATURE_NODES =>
+                {
+                    bb.exact == tb.exact
+                }
+                _ => false,
+            };
+            !(decl_matches && body_matches)
         })
         .collect()
+}
+
+/// Without the `parse` feature, conservatively keep all hunk-touched symbols dirty.
+#[cfg(not(feature = "parse"))]
+pub fn filter_semantically_unchanged_symbols<'a>(
+    _rel_path: &str,
+    _base_source: &str,
+    _target_source: &str,
+    touched: Vec<&'a StoredSymbol>,
+) -> Vec<&'a StoredSymbol> {
+    touched
 }
 
 /// Scoped CSR digest lookup matching resolved symbols by `(file_path_hash, name_hash)`
@@ -1446,244 +1428,111 @@ mod tests {
         assert_eq!(overlay.delta_edges[0].kind, "calls");
     }
 
-    fn test_stored_symbol(name: &str) -> StoredSymbol {
-        StoredSymbol {
-            name: name.to_string(),
-            qualified_name: name.to_string(),
-            kind: "function".to_string(),
-            path: "src/lib.rs".to_string(),
-            span_start: 0,
-            span_end: 100,
-            is_exported: true,
-            content_hash: 0,
-        }
-    }
-
-    fn test_extracted_symbol(
-        name: &str,
-        decl_hash: Option<u64>,
-        body_exact: Option<(u64, u32)>,
-    ) -> ExtractedSymbol {
-        ExtractedSymbol {
-            name: name.to_string(),
-            qualified_name: name.to_string(),
-            kind: SymbolKind::Function,
-            span: devmap_extract::model::Span {
-                start_byte: 0,
-                end_byte: 100,
-            },
-            is_exported: true,
-            docstring: None,
-            signature: None,
-            parent_symbol: None,
-            body_signature: body_exact.map(|(exact, nodes)| devmap_extract::model::BodySignature {
-                exact,
-                structural: exact,
-                nodes,
-                sketch: None,
-            }),
-            declaration_hash: decl_hash,
-            return_type: None,
-            php_namespace: None,
-            is_test_scoped: false,
-        }
-    }
-
-    fn test_extraction(outcome: ParseOutcome, symbols: Vec<ExtractedSymbol>) -> Extraction {
-        let mut ext: Extraction = serde_json::from_value(serde_json::json!({
-            "file_path": "src/lib.rs",
-            "language": "rust",
-            "content_hash": 0u64,
-            "engine": "ConfigScanner",
-            "parse_outcome": "Clean",
-            "symbols": [],
-            "imports": [],
-            "calls": []
-        }))
-        .expect("minimal Extraction JSON deserializes");
-        ext.parse_outcome = outcome;
-        ext.symbols = symbols;
-        ext
-    }
-
-    #[test]
-    fn filter_semantically_dirty_symbols_marks_comment_only_clean_and_fails_closed() {
-        let row = test_stored_symbol("src/lib.rs::compute");
-
-        // Matching declaration_hash and BodySignature.exact with >= MIN_SIGNATURE_NODES -> clean.
-        let base_ok = test_extraction(
-            ParseOutcome::Clean,
-            vec![test_extracted_symbol(
-                "src/lib.rs::compute",
-                Some(111),
-                Some((222, OVERLAY_MIN_SIGNATURE_NODES)),
-            )],
-        );
-        let target_same = test_extraction(
-            ParseOutcome::Clean,
-            vec![test_extracted_symbol(
-                "src/lib.rs::compute",
-                Some(111),
-                Some((222, OVERLAY_MIN_SIGNATURE_NODES)),
-            )],
-        );
-        assert!(filter_semantically_dirty_symbols(vec![&row], &base_ok, &target_same).is_empty());
-
-        // Logic change (body_signature.exact differs) -> stays dirty.
-        let target_body_changed = test_extraction(
-            ParseOutcome::Clean,
-            vec![test_extracted_symbol(
-                "src/lib.rs::compute",
-                Some(111),
-                Some((999, OVERLAY_MIN_SIGNATURE_NODES)),
-            )],
-        );
-        assert_eq!(
-            filter_semantically_dirty_symbols(vec![&row], &base_ok, &target_body_changed).len(),
-            1
-        );
-
-        // Declaration change (declaration_hash differs) -> stays dirty.
-        let target_decl_changed = test_extraction(
-            ParseOutcome::Clean,
-            vec![test_extracted_symbol(
-                "src/lib.rs::compute",
-                Some(333),
-                Some((222, OVERLAY_MIN_SIGNATURE_NODES)),
-            )],
-        );
-        assert_eq!(
-            filter_semantically_dirty_symbols(vec![&row], &base_ok, &target_decl_changed).len(),
-            1
-        );
-
-        // Below MIN_SIGNATURE_NODES -> stays dirty even when hashes match.
-        let base_small = test_extraction(
-            ParseOutcome::Clean,
-            vec![test_extracted_symbol(
-                "src/lib.rs::compute",
-                Some(111),
-                Some((222, OVERLAY_MIN_SIGNATURE_NODES - 1)),
-            )],
-        );
-        let target_small = test_extraction(
-            ParseOutcome::Clean,
-            vec![test_extracted_symbol(
-                "src/lib.rs::compute",
-                Some(111),
-                Some((222, OVERLAY_MIN_SIGNATURE_NODES - 1)),
-            )],
-        );
-        assert_eq!(
-            filter_semantically_dirty_symbols(vec![&row], &base_small, &target_small).len(),
-            1
-        );
-
-        // Missing body_signature (None) -> stays dirty.
-        let base_none = test_extraction(
-            ParseOutcome::Clean,
-            vec![test_extracted_symbol(
-                "src/lib.rs::compute",
-                Some(111),
-                None,
-            )],
-        );
-        let target_none = test_extraction(
-            ParseOutcome::Clean,
-            vec![test_extracted_symbol(
-                "src/lib.rs::compute",
-                Some(111),
-                None,
-            )],
-        );
-        assert_eq!(
-            filter_semantically_dirty_symbols(vec![&row], &base_none, &target_none).len(),
-            1
-        );
-
-        // Unparsed / partial syntax error on target -> stays dirty.
-        let target_partial = test_extraction(
-            ParseOutcome::Partial {
-                error_ranges: Vec::new(),
-                nameless_ranges: Vec::new(),
-            },
-            vec![test_extracted_symbol(
-                "src/lib.rs::compute",
-                Some(111),
-                Some((222, OVERLAY_MIN_SIGNATURE_NODES)),
-            )],
-        );
-        assert_eq!(
-            filter_semantically_dirty_symbols(vec![&row], &base_ok, &target_partial).len(),
-            1
-        );
-    }
-
     #[cfg(feature = "parse")]
     #[test]
-    fn filter_semantically_dirty_symbols_real_parse_comment_and_whitespace_edits() {
-        let base_src = r#"pub fn process_items(items: &[i64], factor: i64) -> i64 {
-    let mut total = 0i64;
-    for item in items {
-        if *item > 0 {
-            total += (*item) * factor;
+    fn filter_semantically_unchanged_excludes_comment_only_edits_and_keeps_logic_or_small() {
+        let base_src = r#"
+pub fn big_fn(items: &[i64], factor: i64) -> i64 {
+    let mut total: i64 = 0;
+    for value in items {
+        if *value > 0 {
+            total += (*value) * factor;
         } else {
-            total -= *item;
+            total -= *value;
         }
+    }
+    if total > 1000 {
+        return 1000;
     }
     total
 }
-"#;
-        let comment_and_ws_src = r#"pub fn process_items(items: &[i64], factor: i64) -> i64 {
-    // Accumulate weighted sum across all positive items.
-    let mut total = 0i64;
 
-    for item in items {
-        /* handle positive vs non-positive entries */
-        if *item > 0 {
-            total += (*item) * factor;
-        } else {
-            total -= *item;
-        }
-    }
+pub fn tiny_fn(x: i64) -> i64 {
+    x + 1
+}
+"#;
+        let comment_only_target = r#"
+pub fn big_fn(items: &[i64], factor: i64) -> i64 {
+    // Pure comment and whitespace edit inside indexed function
+    let mut total: i64 = 0;
 
-    total
-}
-"#;
-        let logic_changed_src = r#"pub fn process_items(items: &[i64], factor: i64) -> i64 {
-    let mut total = 1i64;
-    for item in items {
-        if *item > 0 {
-            total += (*item) * factor;
+    for value in items {
+        if *value > 0 {
+            total += (*value) * factor;
         } else {
-            total -= *item;
+            total -= *value;
         }
+    }
+    if total > 1000 {
+        return 1000;
     }
     total
 }
+
+pub fn tiny_fn(x: i64) -> i64 {
+    // Comment in tiny function (< MIN_SIGNATURE_NODES)
+    x + 1
+}
 "#;
-        let base_ext = devmap_extract::extract_file("src/lib.rs", base_src);
-        let comment_ext = devmap_extract::extract_file("src/lib.rs", comment_and_ws_src);
-        let logic_ext = devmap_extract::extract_file("src/lib.rs", logic_changed_src);
-        let sym = base_ext
+        let logic_edit_target = base_src.replace("return 1000;", "return 2000;");
+
+        let ext = devmap_extract::extract_file("src/lib.rs", base_src);
+        let stored: Vec<StoredSymbol> = ext
             .symbols
             .iter()
-            .find(|s| s.name == "process_items")
-            .expect("process_items extracted");
-        assert!(
-            sym.body_signature.is_some(),
-            "test fixture must exceed MIN_SIGNATURE_NODES"
-        );
-        let row = test_stored_symbol(canonical_extracted_name(sym));
+            .filter(|s| s.kind != devmap_extract::model::SymbolKind::File)
+            .map(|s| StoredSymbol {
+                name: s.name.clone(),
+                qualified_name: s.qualified_name.clone(),
+                kind: format!("{:?}", s.kind),
+                path: "src/lib.rs".to_string(),
+                span_start: s.span.start_byte,
+                span_end: s.span.end_byte,
+                is_exported: s.is_exported,
+                content_hash: 0,
+            })
+            .collect();
+        let big_sym = stored.iter().find(|s| s.name == "big_fn").unwrap();
+        let tiny_sym = stored.iter().find(|s| s.name == "tiny_fn").unwrap();
 
+        // Pure comment/whitespace edit on big_fn -> excluded (zero dirty symbols).
+        let filtered_big = filter_semantically_unchanged_symbols(
+            "src/lib.rs",
+            base_src,
+            comment_only_target,
+            vec![big_sym],
+        );
         assert!(
-            filter_semantically_dirty_symbols(vec![&row], &base_ext, &comment_ext).is_empty(),
-            "comment-only and whitespace-only edit should mark symbol clean"
+            filtered_big.is_empty(),
+            "comment-only edit inside indexed function must produce zero dirty symbols"
         );
-        assert_eq!(
-            filter_semantically_dirty_symbols(vec![&row], &base_ext, &logic_ext).len(),
-            1,
-            "logic edit must keep symbol dirty"
+
+        // Small function (< MIN_SIGNATURE_NODES) -> never suppressed.
+        let filtered_tiny = filter_semantically_unchanged_symbols(
+            "src/lib.rs",
+            base_src,
+            comment_only_target,
+            vec![tiny_sym],
         );
+        assert_eq!(filtered_tiny.len(), 1);
+
+        // Logic edit on big_fn -> stays dirty.
+        let filtered_logic = filter_semantically_unchanged_symbols(
+            "src/lib.rs",
+            base_src,
+            &logic_edit_target,
+            vec![big_sym],
+        );
+        assert_eq!(filtered_logic.len(), 1);
+
+        // Parse error on target -> fails closed (keeps dirty).
+        let broken_target = "pub fn big_fn( { {{{{";
+        let filtered_broken = filter_semantically_unchanged_symbols(
+            "src/lib.rs",
+            base_src,
+            broken_target,
+            vec![big_sym],
+        );
+        assert_eq!(filtered_broken.len(), 1);
     }
 }

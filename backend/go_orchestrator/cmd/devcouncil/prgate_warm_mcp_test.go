@@ -17,6 +17,7 @@ import (
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate/pipeline"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
@@ -493,7 +494,7 @@ func TestPRGateWarmMCPMatchesColdCLIByteForByte(t *testing.T) {
 		} else {
 			// Cold baseline: each file evaluated by a fresh cold client without warm MCP.
 			for _, relPath := range changedPaths {
-				baseRes, baseErr := git.Run(ctx, prGatePreviewMaxFileBytes, "show", baseSHA+":"+relPath)
+				baseRes, baseErr := git.Run(ctx, pipeline.PreviewMaxFileBytes, "show", baseSHA+":"+relPath)
 				if baseErr != nil || baseRes.ExitCode != 0 {
 					t.Fatalf("git show failed: %v", baseErr)
 				}

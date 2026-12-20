@@ -84,6 +84,10 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
         Commands::Suspects(_) => ("Suspects", "Asking what could have caused this"),
         Commands::Blast(_) => ("Blast radius", "Following what this change reaches"),
         Commands::DiffCheck(_) => ("Diff check", "Checking commit range for breaking changes"),
+        Commands::DiffFingerprint(_) => (
+            "Diff fingerprint",
+            "Computing AST diff fingerprint over commit range",
+        ),
         Commands::SlicePr(_) => ("PR slice", "Packing budgeted review context"),
         Commands::ContextPack(_) => ("Context pack", "Packing graph-guided context"),
         Commands::Search(_) => ("Search", "Looking for the right thread"),

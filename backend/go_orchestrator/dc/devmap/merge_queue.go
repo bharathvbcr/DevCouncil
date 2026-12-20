@@ -6,15 +6,33 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
 
+const (
+	maxExternalConflictPairs     = 1024
+	maxExternalConflictJSONBytes = 1024 * 1024 // 1 MiB
+)
+
+// ExternalConflictPair represents a non-CSR conflict pair supplied by a caller
+// (e.g. a textual 3-way conflict detected by `git merge-tree`).
+type ExternalConflictPair struct {
+	TargetA string   `json:"target_a"`
+	TargetB string   `json:"target_b"`
+	Source  string   `json:"source,omitempty"`
+	Paths   []string `json:"paths,omitempty"`
+}
+
 // MergeQueuePlanOptions configures a `devmap merge-queue-plan` invocation.
 type MergeQueuePlanOptions struct {
-	BaseRef    string
-	Limit      int
-	MaxTargets int
+	BaseRef           string
+	Limit             int
+	MaxTargets        int
+	NoMergeTree       bool
+	ExternalConflicts []ExternalConflictPair
 }
 
 // MergeQueueSymbolRef identifies a symbol in a semantic conflict edge.
@@ -156,6 +174,17 @@ func (c *Client) MergeQueuePlan(
 	if opts.MaxTargets > 0 {
 		args = append(args, "--max-targets="+strconv.Itoa(opts.MaxTargets))
 	}
+	if opts.NoMergeTree {
+		args = append(args, "--no-merge-tree")
+	}
+	if len(opts.ExternalConflicts) > 0 {
+		extFile, err := writeExternalConflictsTempFile(c.Root, opts.ExternalConflicts)
+		if err != nil {
+			return nil, err
+		}
+		defer os.Remove(extFile)
+		args = append(args, "--external-conflicts-file="+extFile)
+	}
 	for _, t := range targets {
 		t = strings.TrimSpace(t)
 		if t == "" || strings.HasPrefix(t, "-") || strings.ContainsAny(t, "\x00\r\n") {
@@ -176,4 +205,79 @@ func (c *Client) MergeQueuePlan(
 		return nil, out.failure("merge-queue-plan")
 	}
 	return DecodeMergeQueuePlan(out.stdout)
+}
+
+func writeExternalConflictsTempFile(repoRoot string, pairs []ExternalConflictPair) (string, error) {
+	if len(pairs) > maxExternalConflictPairs {
+		return "", fmt.Errorf("merge-queue-plan external_conflicts exceeds maximum of %d pairs", maxExternalConflictPairs)
+	}
+	for i, p := range pairs {
+		a := strings.TrimSpace(p.TargetA)
+		b := strings.TrimSpace(p.TargetB)
+		if a == "" || strings.HasPrefix(a, "-") || strings.ContainsAny(a, "\x00\r\n") {
+			return "", fmt.Errorf("merge-queue-plan external_conflicts[%d].target_a invalid: %q", i, p.TargetA)
+		}
+		if b == "" || strings.HasPrefix(b, "-") || strings.ContainsAny(b, "\x00\r\n") {
+			return "", fmt.Errorf("merge-queue-plan external_conflicts[%d].target_b invalid: %q", i, p.TargetB)
+		}
+	}
+	payload, err := json.Marshal(pairs)
+	if err != nil {
+		return "", fmt.Errorf("marshal merge-queue-plan external conflicts: %w", err)
+	}
+	if len(payload) > maxExternalConflictJSONBytes {
+		return "", fmt.Errorf("merge-queue-plan external conflicts JSON exceeds %d bytes", maxExternalConflictJSONBytes)
+	}
+
+	tmp, err := os.CreateTemp("", "devmap-ext-conflicts-*.json")
+	if err != nil {
+		return "", fmt.Errorf("create external conflicts temp file: %w", err)
+	}
+	tmpPath := tmp.Name()
+	cleanup := func() {
+		_ = os.Remove(tmpPath)
+	}
+
+	if err := ensurePathOutsideRepo(repoRoot, tmpPath); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return "", err
+	}
+	if err := tmp.Chmod(0o600); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return "", fmt.Errorf("chmod external conflicts temp file: %w", err)
+	}
+	if _, err := tmp.Write(payload); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return "", fmt.Errorf("write external conflicts temp file: %w", err)
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return "", fmt.Errorf("close external conflicts temp file: %w", err)
+	}
+	return tmpPath, nil
+}
+
+func ensurePathOutsideRepo(repoRoot, candidate string) error {
+	if strings.TrimSpace(repoRoot) == "" {
+		return nil
+	}
+	resolvedRoot, err := filepath.EvalSymlinks(repoRoot)
+	if err != nil {
+		resolvedRoot = filepath.Clean(repoRoot)
+	}
+	resolvedCand, err := filepath.EvalSymlinks(candidate)
+	if err != nil {
+		resolvedCand = filepath.Clean(candidate)
+	}
+	rel, err := filepath.Rel(resolvedRoot, resolvedCand)
+	if err != nil {
+		return nil
+	}
+	if rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))) {
+		return fmt.Errorf("refusing external conflicts file %q inside repository checkout", candidate)
+	}
+	return nil
 }

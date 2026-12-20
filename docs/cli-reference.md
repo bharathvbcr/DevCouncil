@@ -507,6 +507,7 @@ Live `devmap` CLI subcommands (68 commands from `Cli::command()` in `rust/devmap
 | `devmap suspects` | — | Which commits since `--since` could have caused a symptom. |
 | `devmap blast` | — | What a change affects: the symbols, files, modules and tests downstream of the lines it touched. |
 | `devmap diff-check` | — | Range-level breaking-change check over `<since>..HEAD` in one store session. |
+| `devmap diff-fingerprint` | — | Deterministic AST diff fingerprint over `<base>..<head>` (Type-1, Type-2, and MinHash sketch). |
 | `devmap slice-pr` | — | Budgeted pull-request context slice: diff hunks, touched symbol bodies, and distance-ranked callers and callees packed within a token cap. |
 | `devmap explore` | — | Definitions matching a query, with source, callers, callees and a layered blast radius — the whole neighbourhood in one invocation. |
 | `devmap literals` | — | Where a string constant is written. |
