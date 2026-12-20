@@ -541,15 +541,35 @@ impl<'a> StoreQueryEngine<'a> {
             pin_verdict(before, v)
         };
         answer.stamp(&verdict);
-        if before.is_none() {
-            let recovery = self.index_recovery_action();
-            answer.stamp_index_health(IndexState::Unbuilt, Some(&recovery));
-        } else if verdict.fresh == Some(false) {
-            let recovery = self.index_recovery_action();
-            answer.stamp_index_health(IndexState::Stale, Some(&recovery));
+        let (state, recovery) = if before.is_none() {
+            (IndexState::Unbuilt, Some(self.index_recovery_action()))
         } else {
-            answer.stamp_index_health(IndexState::Ready, None);
-        }
+            let is_fresh = verdict.fresh != Some(false);
+            match self.store.store_health() {
+                Ok(health) => {
+                    let (state, default_rec) = crate::contract::status_index_health(
+                        true,
+                        false,
+                        health.generation_id,
+                        is_fresh,
+                        health.search_index_damage.is_some(),
+                        health.extraction_obsolete,
+                        health.degraded_reason.as_deref(),
+                        None,
+                    );
+                    let recovery = if state.is_ready() {
+                        None
+                    } else if health.search_index_damage.is_some() || health.extraction_obsolete {
+                        default_rec
+                    } else {
+                        Some(self.index_recovery_action())
+                    };
+                    (state, recovery)
+                }
+                Err(_) => (IndexState::Degraded, Some(self.index_recovery_action())),
+            }
+        };
+        answer.stamp_index_health(state, recovery.as_ref());
         Ok(answer)
     }
 
@@ -8511,6 +8531,135 @@ mod conflict_and_merge_queue_verdict_tests {
         assert!(mq_degraded.recovery_action.is_some());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn engine_exit_reports_degraded_for_damaged_fts_obsolete_extraction_and_resolver_mismatch() {
+        use crate::model::Request;
+
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        let make_built_store = |label: &str| {
+            let id = NEXT.fetch_add(1, Ordering::Relaxed);
+            let root = std::env::temp_dir().join(format!(
+                "devmap-engine-health-{label}-{}-{id}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&root);
+            let repo = root.join("repo");
+            std::fs::create_dir_all(repo.join("src")).unwrap();
+            std::fs::write(repo.join("src/lib.rs"), "pub fn alpha() -> i32 { 1 }\n").unwrap();
+            let db = repo.join(".devmap").join("devmap.sqlite");
+            std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+            let store = Store::open(&db).unwrap();
+            store.bind_repo_root(&repo.canonicalize().unwrap()).unwrap();
+            let exts = vec![devmap_extract::extract_file(
+                "src/lib.rs",
+                &std::fs::read_to_string(repo.join("src/lib.rs")).unwrap(),
+            )];
+            let mut resolver = devmap_resolve::Resolver::new();
+            resolver.index_extractions(&exts);
+            let res = resolver.resolve_all(&exts).unwrap();
+            let analysis = devmap_analyze::analyze(&exts, &res);
+            store.save_generation(&exts, &res, &analysis).unwrap();
+            let _ = store.status("test").unwrap();
+            (root, repo, db, store)
+        };
+
+        let req = || Request {
+            query: "alpha".to_string(),
+            token_budget: 2000,
+            min_confidence: 0.0,
+            max_depth: 1,
+        };
+
+        // 1. Unbuilt store preserves IndexState::Unbuilt.
+        let unbuilt = Store::open_in_memory().unwrap();
+        let unbuilt_ans = StoreQueryEngine::new(&unbuilt).search(req()).unwrap();
+        assert_eq!(unbuilt_ans.index_state, IndexState::Unbuilt);
+        assert!(unbuilt_ans.recovery_action.is_some());
+
+        // 2. Healthy fresh store reports Ready with no recovery_action and caches the health probe.
+        let (root_ok, repo_ok, db_ok, store_ok) = make_built_store("healthy");
+        let engine_ok = StoreQueryEngine::new(&store_ok);
+        let first = engine_ok.search(req()).unwrap();
+        assert_eq!(first.index_state, IndexState::Ready);
+        assert!(first.recovery_action.is_none());
+        let probes_after_first = store_ok.store_health_probe_calls();
+        assert_eq!(probes_after_first, 1);
+
+        let second = engine_ok.search(req()).unwrap();
+        assert_eq!(second.index_state, IndexState::Ready);
+        assert!(second.recovery_action.is_none());
+        assert_eq!(
+            store_ok.store_health_probe_calls(),
+            probes_after_first,
+            "repeated healthy queries against the same generation must reuse cached health verdict"
+        );
+
+        // Stale working tree on a healthy store preserves IndexState::Stale.
+        std::fs::write(repo_ok.join("src/lib.rs"), "pub fn alpha() -> i32 { 2 }\n").unwrap();
+        let _ = store_ok.status("test").unwrap();
+        let stale = engine_ok.search(req()).unwrap();
+        assert_eq!(stale.index_state, IndexState::Stale);
+        assert!(stale.recovery_action.is_some());
+        drop(engine_ok);
+        drop(store_ok);
+        let _ = std::fs::remove_dir_all(&root_ok);
+
+        // 3. Damaged FTS search index reports IndexState::Degraded with recovery_action.
+        let (root_fts, _repo_fts, db_fts, store_fts) = make_built_store("fts");
+        let raw = rusqlite::Connection::open(&db_fts).unwrap();
+        raw.execute("DELETE FROM nodes_fts", []).unwrap();
+        drop(raw);
+        let fts_ans = StoreQueryEngine::new(&store_fts).impact(req()).unwrap();
+        assert_eq!(
+            fts_ans.index_state,
+            IndexState::Degraded,
+            "damaged FTS index must report Degraded, not Ready"
+        );
+        assert!(fts_ans.recovery_action.is_some());
+        drop(store_fts);
+        let _ = std::fs::remove_dir_all(&root_fts);
+
+        // 4. Obsolete extraction payload reports IndexState::Degraded with recovery_action.
+        let (root_ext, _repo_ext, db_ext, store_ext) = make_built_store("obsolete-ext");
+        let raw = rusqlite::Connection::open(&db_ext).unwrap();
+        raw.execute(
+            "UPDATE file_payloads SET grammar_version = 'obsolete-0'",
+            [],
+        )
+        .unwrap();
+        drop(raw);
+        let ext_ans = StoreQueryEngine::new(&store_ext).search(req()).unwrap();
+        assert_eq!(
+            ext_ans.index_state,
+            IndexState::Degraded,
+            "obsolete extraction payload must report Degraded, not Ready"
+        );
+        assert!(ext_ans.recovery_action.is_some());
+        drop(store_ext);
+        let _ = std::fs::remove_dir_all(&root_ext);
+
+        // 5. Resolver stamp mismatch reports IndexState::Degraded with recovery_action.
+        let (root_res, _repo_res, db_res, store_res) = make_built_store("resolver-mismatch");
+        let raw = rusqlite::Connection::open(&db_res).unwrap();
+        raw.execute(
+            "UPDATE generations SET analysis_json = json_set(analysis_json, '$.resolver_epoch', '0')",
+            [],
+        )
+        .unwrap();
+        drop(raw);
+        let res_ans = StoreQueryEngine::new(&store_res).search(req()).unwrap();
+        assert_eq!(
+            res_ans.index_state,
+            IndexState::Degraded,
+            "resolver stamp mismatch must report Degraded, not Ready"
+        );
+        assert!(res_ans.recovery_action.is_some());
+        drop(store_res);
+        let _ = std::fs::remove_dir_all(&root_res);
+
+        let _ = db_ok;
     }
 
     #[test]

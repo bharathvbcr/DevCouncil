@@ -43,6 +43,7 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 DEFAULT_CORPUS = HERE / "pr_review_corpus" / "manifest.json"
 DEFAULT_CORPUS_V2 = HERE / "pr_review_corpus" / "v2" / "manifest.json"
+DEFAULT_CORPUS_V3 = HERE / "pr_review_corpus" / "v3" / "manifest.json"
 DEFAULT_OUT = HERE / "results" / "pr-review-latest"
 
 V1_LOCAL_ARMS = ("manvi_work_review_pr", "devcouncil_prgate", "devcouncil_dcverify")
@@ -79,6 +80,53 @@ _LAPPI_DEFECT_CLASS_OPTIONS = ["stub", "logic", "cosmetic", "clean"]
 _LAPPI_MAX_PAYLOAD_BYTES = 1_572_864
 _LAPPI_MAX_FILES_PER_RUN = 16
 _MEDIUM_MAJOR_CATEGORIES = {"style", "maintainability", "readability", "docs", "cleanup"}
+
+MIN_V3_REPO_FILES = 10
+FORBIDDEN_PACKAGER_AUTHORS = frozenset({"devcouncil corpus packager"})
+FORBIDDEN_PACKAGER_EMAILS = frozenset({"corpus-packager@devcouncil.local"})
+_LEAK_TOKEN_RE = re.compile(r"\bBUG\b")
+_LEAK_COMMENT_PHRASE_RE = re.compile(
+    r"\b("
+    r"injected\s+defect|intentional\s+bug|planted\s+(?:bug|defect)|"
+    r"seeded\s+(?:bug|defect)|synthetic\s+defect|ground[\s_-]*truth\s+defect"
+    r")\b",
+    re.IGNORECASE,
+)
+_COMMENT_EXTRACT_RE = re.compile(
+    r"(?:^\s*(?://|#|/\*|\*|--)\s*(?P<full>.+)$)|(?:\s+(?://|#)\s*(?P<inline>.+)$)"
+)
+_WORD_RE = re.compile(r"[a-zA-Z_][a-zA-Z0-9_]{3,}")
+_STOPWORDS = frozenset(
+    {
+        "about",
+        "after",
+        "before",
+        "from",
+        "have",
+        "into",
+        "more",
+        "over",
+        "return",
+        "returns",
+        "that",
+        "their",
+        "them",
+        "then",
+        "there",
+        "these",
+        "this",
+        "used",
+        "uses",
+        "using",
+        "when",
+        "where",
+        "which",
+        "while",
+        "will",
+        "with",
+        "without",
+    }
+)
 
 # ===========================================================================
 # Statistical estimators & failure classification
@@ -378,13 +426,154 @@ def unpack_bundle_worktree(
     return worktree_dir, diff_text
 
 
+def _extract_comment_text(line_text: str) -> str | None:
+    """Extract comment body from an added source line, or None if no comment is present."""
+    m = _COMMENT_EXTRACT_RE.search(line_text)
+    if not m:
+        return None
+    body = m.group("full") if m.group("full") is not None else m.group("inline")
+    if body is None:
+        return None
+    cleaned = body.strip().rstrip("*/").strip()
+    return cleaned or None
+
+
+def _significant_tokens(text: str) -> set[str]:
+    return {tok.lower() for tok in _WORD_RE.findall(text) if tok.lower() not in _STOPWORDS}
+
+
+def scan_diff_for_leakage(
+    diff_text: str,
+    ground_truth_defects: list[dict[str, Any]],
+) -> list[str]:
+    """Scan added unified-diff lines for leaked defect markers, BUG tokens, or rationale echoes."""
+    leaks: list[str] = []
+    gt_bug_classes: list[tuple[str, re.Pattern[str]]] = []
+    gt_rationale_tokens: list[tuple[str, set[str]]] = []
+    for defect in ground_truth_defects or []:
+        if not isinstance(defect, dict):
+            continue
+        bug_class = str(defect.get("bug_class") or "").strip()
+        if bug_class:
+            spaced = re.escape(bug_class.replace("_", " "))
+            raw = re.escape(bug_class)
+            gt_bug_classes.append((bug_class, re.compile(rf"\b(?:{raw}|{spaced})\b", re.IGNORECASE)))
+        rationale = str(defect.get("evidence_rationale") or "").strip()
+        if rationale:
+            toks = _significant_tokens(rationale)
+            if toks:
+                gt_rationale_tokens.append((str(defect.get("id") or "defect"), toks))
+
+    for fpath, lineno, line_text in parse_added_lines(diff_text):
+        if _LEAK_TOKEN_RE.search(line_text):
+            leaks.append(f"leaked BUG token in added line {fpath}:{lineno}")
+            continue
+
+        comment = _extract_comment_text(line_text)
+        if not comment:
+            continue
+
+        if _LEAK_COMMENT_PHRASE_RE.search(comment):
+            leaks.append(f"leaked defect comment marker at {fpath}:{lineno}")
+            continue
+
+        matched_gt = False
+        for bug_class, pat in gt_bug_classes:
+            if pat.search(comment):
+                leaks.append(f"leaked ground_truth bug_class ({bug_class}) in comment at {fpath}:{lineno}")
+                matched_gt = True
+                break
+        if matched_gt:
+            continue
+
+        comment_tokens = _significant_tokens(comment)
+        if not comment_tokens:
+            continue
+        for defect_id, rat_tokens in gt_rationale_tokens:
+            overlap = comment_tokens & rat_tokens
+            if len(overlap) >= 4 or (len(overlap) >= 3 and len(overlap) / len(comment_tokens) >= 0.5):
+                leaks.append(
+                    f"leaked ground_truth explanation ({defect_id}) in comment at {fpath}:{lineno}"
+                )
+                break
+
+    return leaks
+
+
+def _validate_v3_bundle(
+    cid: str,
+    bundle_abs: Path,
+    base_sha: str,
+    head_sha: str,
+    defects: list[dict[str, Any]],
+    min_files: int = MIN_V3_REPO_FILES,
+) -> list[str]:
+    """Enforce v3 provenance (non-packager author), multi-file repo tree, and anti-leak diff gates."""
+    errors: list[str] = []
+    env = _isolated_subprocess_env()
+    with tempfile.TemporaryDirectory(prefix=f"validate-v3-{cid}-") as td:
+        tmp_root = Path(td)
+        try:
+            worktree_dir, diff_text = unpack_bundle_worktree(
+                bundle_path=bundle_abs,
+                base_sha=base_sha,
+                head_sha=head_sha,
+                tmp_root=tmp_root,
+            )
+        except RuntimeError as exc:
+            return [f"{cid}: v3 bundle unpack failed: {exc}"]
+
+        # 1. Author/committer provenance check on base_sha and head_sha
+        for label, sha in (("base_sha", base_sha), ("head_sha", head_sha)):
+            proc = subprocess.run(
+                ["git", "-C", str(worktree_dir), "log", "-n", "1", "--format=%an%n%ae%n%cn%n%ce", sha],
+                capture_output=True,
+                text=True,
+                env=env,
+            )
+            if proc.returncode != 0:
+                errors.append(f"{cid}: failed to inspect commit identity for {label} ({sha}): {proc.stderr.strip()}")
+                continue
+            parts = [line.strip().lower() for line in proc.stdout.splitlines()]
+            while len(parts) < 4:
+                parts.append("")
+            an, ae, cn, ce = parts[:4]
+            if an in FORBIDDEN_PACKAGER_AUTHORS or cn in FORBIDDEN_PACKAGER_AUTHORS:
+                errors.append(f"{cid}: {label} has forbidden synthetic packager author/committer name")
+            if ae in FORBIDDEN_PACKAGER_EMAILS or ce in FORBIDDEN_PACKAGER_EMAILS:
+                errors.append(f"{cid}: {label} has forbidden synthetic packager author/committer email")
+
+        # 2. Multi-file repository tree threshold check
+        ls_proc = subprocess.run(
+            ["git", "-C", str(worktree_dir), "ls-files"],
+            capture_output=True,
+            text=True,
+            env=env,
+        )
+        if ls_proc.returncode != 0:
+            errors.append(f"{cid}: failed to list tracked files in unpacked worktree: {ls_proc.stderr.strip()}")
+        else:
+            tracked_files = [p for p in ls_proc.stdout.splitlines() if p.strip()]
+            if len(tracked_files) < min_files:
+                errors.append(
+                    f"{cid}: unpacked worktree has only {len(tracked_files)} tracked file(s); "
+                    f"v3 requires >= {min_files} files"
+                )
+
+        # 3. Anti-leak diff comment scan
+        for leak in scan_diff_for_leakage(diff_text, defects):
+            errors.append(f"{cid}: {leak}")
+
+    return errors
+
+
 def validate_corpus_manifest(manifest: dict[str, Any], corpus_dir: Path | None = None) -> list[str]:
-    """Validate versioned PR corpus manifest (v1 fixture or v2 git-bundle) and return errors."""
+    """Validate versioned PR corpus manifest (v1 fixture, v2 bundle, or v3 real-OSS bundle) and return errors."""
     errors: list[str] = []
     if not isinstance(manifest, dict):
         return ["manifest root must be a JSON object"]
     schema_version = manifest.get("schema_version")
-    if schema_version not in (1, 2):
+    if schema_version not in (1, 2, 3):
         errors.append(f"unsupported schema_version: {schema_version!r}")
         return errors
     if not isinstance(manifest.get("corpus_version"), str) or not manifest["corpus_version"].strip():
@@ -455,6 +644,24 @@ def validate_corpus_manifest(manifest: dict[str, Any], corpus_dir: Path | None =
                 ok, reason = verify_bundle_sha256(bundle_abs, bundle_sha)
                 if not ok:
                     errors.append(f"{cid}: bundle verification failed ({reason}): {bundle_abs}")
+                elif (
+                    schema_version == 3
+                    and isinstance(case.get("base_sha"), str)
+                    and SHA40_RE.match(case["base_sha"])
+                    and isinstance(case.get("head_sha"), str)
+                    and SHA40_RE.match(case["head_sha"])
+                    and case["base_sha"] != case["head_sha"]
+                ):
+                    raw_defects = case.get("ground_truth_defects")
+                    errors.extend(
+                        _validate_v3_bundle(
+                            cid=cid,
+                            bundle_abs=bundle_abs,
+                            base_sha=case["base_sha"],
+                            head_sha=case["head_sha"],
+                            defects=raw_defects if isinstance(raw_defects, list) else [],
+                        )
+                    )
 
         defects = case.get("ground_truth_defects")
         if not isinstance(defects, list):
@@ -1993,7 +2200,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--corpus",
         type=Path,
         default=None,
-        help="Path to corpus manifest.json (defaults to v2 bundle manifest in --mode live, v1 in fixture-replay)",
+        help="Path to corpus manifest.json (defaults to v3 real-OSS bundle manifest in --mode live, v1 in fixture-replay)",
     )
     parser.add_argument(
         "--arms",
@@ -2185,7 +2392,7 @@ def main(argv: list[str] | None = None) -> int:
         sys.stderr.write(f"error: --repeats must be >= 3 for repeated-run spread and bootstrap CIs (got {args.repeats})\n")
         return 2
 
-    default_corpus = DEFAULT_CORPUS_V2 if args.mode == "live" else DEFAULT_CORPUS
+    default_corpus = DEFAULT_CORPUS_V3 if args.mode == "live" else DEFAULT_CORPUS
     corpus_path = (args.corpus if args.corpus is not None else default_corpus).resolve()
     corpus_dir = corpus_path.parent
     manifest = json.loads(corpus_path.read_text(encoding="utf-8"))
@@ -2217,7 +2424,7 @@ def main(argv: list[str] | None = None) -> int:
                     worktree_dir: Path | None = None
                     diff_text = ""
 
-                    if schema_version == 2:
+                    if schema_version in (2, 3):
                         bundle_path = (corpus_dir / case["bundle_path"]).resolve()
                         ok, reason = verify_bundle_sha256(bundle_path, case["bundle_sha256"])
                         if not ok:
@@ -2242,7 +2449,7 @@ def main(argv: list[str] | None = None) -> int:
                     else:
                         bundle_error = (
                             "error:MissingBundle",
-                            "Live mode requires a v2 git-bundle corpus (schema_version=2)",
+                            "Live mode requires a v2 or v3 git-bundle corpus (schema_version in (2, 3))",
                         )
 
                     for arm in requested_arms:
@@ -2342,7 +2549,7 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     summary = {
-        "schema_version": 2 if schema_version == 2 else 1,
+        "schema_version": schema_version,
         "generated_at": dt.datetime.now(dt.timezone.utc).isoformat(),
         "corpus_version": manifest["corpus_version"],
         "corpus_cases": len(cases),

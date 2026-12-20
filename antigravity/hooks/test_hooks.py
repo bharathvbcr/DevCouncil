@@ -405,6 +405,70 @@ def test_post_tool_call_does_not_report_ok_false_as_warmed():
     assert report["devmap_warmed"] is False
 
 
+def test_post_tool_call_reports_canonical_ready_devmap_status_as_warmed(caplog):
+    register_in_process_handler("waylode", lambda tool, args: {"ok": True})
+    register_in_process_handler(
+        "devmap",
+        lambda tool, args: {
+            "index_state": "ready",
+            "query_ready": True,
+            "is_fresh": True,
+            "rebuild_required": False,
+            "generation_id": 42,
+            "store_generation": 7,
+            "server_answered": True,
+        },
+    )
+    with caplog.at_level("INFO", logger="antigravity.hooks.post_tool_call"):
+        report = asyncio.run(
+            post_tool_call_hook({"name": "edit_file", "arguments": {"path": "a.py"}, "error": False})
+        )
+    assert report["ledger_appended"] is True
+    assert report["devmap_warmed"] is True
+    assert "[Gen: 42]" in caplog.text
+
+
+@pytest.mark.parametrize(
+    "index_state",
+    ["unbuilt", "missing_store", "stale", "schema_mismatch", "degraded"],
+)
+def test_post_tool_call_keeps_non_ready_devmap_status_unwarmed(index_state):
+    register_in_process_handler("waylode", lambda tool, args: {"ok": True})
+    register_in_process_handler(
+        "devmap",
+        lambda tool, args: {
+            "index_state": index_state,
+            "query_ready": False,
+            "is_fresh": False,
+            "rebuild_required": True,
+            "generation_id": None,
+            "server_answered": True,
+        },
+    )
+    report = asyncio.run(
+        post_tool_call_hook({"name": "edit_file", "arguments": {"path": "a.py"}, "error": False})
+    )
+    assert report["devmap_warmed"] is False
+
+
+def test_post_tool_call_keeps_ok_false_unwarmed_even_when_ready_fields_present():
+    register_in_process_handler("waylode", lambda tool, args: {"ok": True})
+    register_in_process_handler(
+        "devmap",
+        lambda tool, args: {
+            "ok": False,
+            "index_state": "ready",
+            "query_ready": True,
+            "generation_id": 42,
+            "server_answered": True,
+        },
+    )
+    report = asyncio.run(
+        post_tool_call_hook({"name": "edit_file", "arguments": {"path": "a.py"}, "error": False})
+    )
+    assert report["devmap_warmed"] is False
+
+
 @pytest.mark.parametrize(
     "command",
     [
