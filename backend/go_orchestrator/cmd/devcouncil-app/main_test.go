@@ -162,4 +162,3 @@ func TestBuildServerManviReviewRequiresFailClosedConfig(t *testing.T) {
 	}
 	defer srv.Shutdown(t.Context())
 }
-
