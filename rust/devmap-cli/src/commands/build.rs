@@ -1122,22 +1122,71 @@ fn run_build(
                                                                 true,
                                                             );
                                                         }
+                                                        let mut narrowed_paths_set: std::collections::BTreeSet<String> =
+                                                            scanned_change
+                                                                .changed
+                                                                .iter()
+                                                                .cloned()
+                                                                .collect();
+                                                        narrowed_paths_set.extend(
+                                                            invalidated_paths.iter().cloned(),
+                                                        );
                                                         let prev_analysis_bundle = match analysis_state_res {
-                                                            Ok(prev_state) => Some((
-                                                                prev_state,
-                                                                analysis_extractions.clone(),
-                                                                devmap_resolve::ResolutionResult {
-                                                                    edges: res_edges.edges.clone(),
-                                                                    unresolved: res_edges
+                                                            Ok(prev_state)
+                                                                if deleted_paths.is_empty()
+                                                                    && prev_state.summary.total_files
+                                                                        == analysis_extractions.len() =>
+                                                            {
+                                                                let prev_affected_extractions: Vec<_> =
+                                                                    analysis_extractions
+                                                                        .iter()
+                                                                        .filter(|e| {
+                                                                            narrowed_paths_set
+                                                                                .contains(&e.file_path)
+                                                                        })
+                                                                        .cloned()
+                                                                        .collect();
+                                                                let prev_affected_edges: Vec<_> =
+                                                                    res_edges
+                                                                        .edges
+                                                                        .iter()
+                                                                        .filter(|e| {
+                                                                            narrowed_paths_set.contains(
+                                                                                &e.source_file,
+                                                                            ) || narrowed_paths_set
+                                                                                .contains(
+                                                                                    &e.target_file,
+                                                                                )
+                                                                        })
+                                                                        .cloned()
+                                                                        .collect();
+                                                                let prev_affected_unresolved: Vec<_> =
+                                                                    res_edges
                                                                         .unresolved
-                                                                        .clone(),
-                                                                    receiver_types:
-                                                                        std::collections::BTreeMap::new(),
-                                                                    reexport_chains:
-                                                                        std::collections::BTreeMap::new(),
-                                                                },
-                                                            )),
-                                                            Err(_) => None,
+                                                                        .iter()
+                                                                        .filter(|u| {
+                                                                            narrowed_paths_set
+                                                                                .contains(
+                                                                                    &u.source_file,
+                                                                                )
+                                                                        })
+                                                                        .cloned()
+                                                                        .collect();
+                                                                Some((
+                                                                    prev_state,
+                                                                    prev_affected_extractions,
+                                                                    devmap_resolve::ResolutionResult {
+                                                                        edges: prev_affected_edges,
+                                                                        unresolved:
+                                                                            prev_affected_unresolved,
+                                                                        receiver_types:
+                                                                            std::collections::BTreeMap::new(),
+                                                                        reexport_chains:
+                                                                            std::collections::BTreeMap::new(),
+                                                                    },
+                                                                ))
+                                                            }
+                                                            _ => None,
                                                         };
                                                         let journal_patch = if !should_compact {
                                                             Some(patch.for_journal())
@@ -1195,15 +1244,6 @@ fn run_build(
                                                             parse_failed_files_json(
                                                                 &analysis_extractions,
                                                             );
-                                                        let mut narrowed_paths_set: std::collections::BTreeSet<String> =
-                                                            scanned_change
-                                                                .changed
-                                                                .iter()
-                                                                .cloned()
-                                                                .collect();
-                                                        narrowed_paths_set.extend(
-                                                            invalidated_paths.iter().cloned(),
-                                                        );
                                                         let narrowed_paths: Vec<String> =
                                                             narrowed_paths_set
                                                                 .into_iter()

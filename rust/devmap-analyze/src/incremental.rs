@@ -777,7 +777,7 @@ pub fn analyze_incremental(input: IncrementalAnalysisInput<'_>) -> IncrementalAn
         return fallback_full(&input, IncrementalFallbackReason::BudgetGapPresent);
     }
     if !input.deleted_files.is_empty()
-        || input.prev_extractions.len() != input.new_extractions.len()
+        || input.prev_analysis.total_files != input.new_extractions.len()
     {
         return fallback_full(&input, IncrementalFallbackReason::FileUniverseChanged);
     }
