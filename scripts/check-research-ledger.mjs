@@ -12,7 +12,8 @@
  *      ledger entry and study file (and fails with the missing docs/research/<topic>.md
  *      path when unregistered).
  *   4. No Cargo `default` feature list enables any `exp-*` feature.
- *   5. No `adopt` or `drop` study leaves dangling experimental flags in code.
+ *   5. No `active`, `iterate`, or `proposed` experimental env flag defaults to enabled.
+ *   6. No `adopt` or `drop` study leaves dangling experimental flags in code.
  *
  * Exit codes: 0 holds · 1 contract violation · 2 check could not run.
  */
@@ -343,11 +344,181 @@ function walkTree(dir, opts = {}) {
 }
 
 /**
+ * Strip `//` line comments and Rust `#[cfg(test)]` trailing test blocks from source text
+ * so static flag-default inspection only examines production code.
+ * @param {string} text
+ * @param {boolean} isRust
+ * @returns {string}
+ */
+function stripNonProductionCode(text, isRust) {
+  let src = text;
+  if (isRust) {
+    const cfgTestIdx = src.search(/#\[cfg\(test\)\]/);
+    if (cfgTestIdx >= 0) {
+      src = src.slice(0, cfgTestIdx);
+    }
+  }
+  return src.replace(/\/\/[^\r\n]*/g, "");
+}
+
+const OFF_VARIANT_RE = /^(?:Off|Disabled|None|False|No|Unset)$/i;
+const TRUTHY_STR_RE = /^(?:1|true|yes|on|enabled|hybrid|full)$/i;
+const FALSY_STR_RE = /^(?:0|false|no|off|disabled)$/i;
+
+/**
+ * Inspect Rust or Go production source text for experimental environment flags
+ * (`envPrefix*`) that default to enabled when unset or empty.
+ * @param {string} text
+ * @param {string} relFile
+ * @param {string} [envPrefix]
+ * @returns {Array<{ flag: string, file: string, reason: string }>}
+ */
+export function detectDefaultOnEnvFlags(text, relFile, envPrefix = ENV_PREFIX) {
+  const isRust = relFile.endsWith(".rs");
+  const isGo = relFile.endsWith(".go");
+  if (!isRust && !isGo) return [];
+
+  const prod = stripNonProductionCode(text, isRust);
+  const envRe = new RegExp(`\\b(${envPrefix}[A-Z0-9_]+)\\b`, "g");
+
+  /** @type {Set<string>} */
+  const mentionedFlags = new Set();
+  for (const m of prod.matchAll(envRe)) {
+    mentionedFlags.add(m[1]);
+  }
+  if (mentionedFlags.size === 0) return [];
+
+  // Map constant identifiers to their underlying DEVMAP_EXP_* flag name.
+  /** @type {Map<string, string>} */
+  const constToFlag = new Map();
+  if (isRust) {
+    const rustConstRe = new RegExp(
+      `\\bconst\\s+([A-Z][A-Z0-9_]*)\\s*:\\s*&\\s*(?:'static\\s+)?str\\s*=\\s*"(${envPrefix}[A-Z0-9_]+)"`,
+      "g",
+    );
+    for (const m of prod.matchAll(rustConstRe)) {
+      constToFlag.set(m[1], m[2]);
+    }
+  } else if (isGo) {
+    const goConstRe = new RegExp(
+      `\\b([A-Za-z_][A-Za-z0-9_]*)\\s*(?:string\\s*)?=\\s*"(${envPrefix}[A-Z0-9_]+)"`,
+      "g",
+    );
+    for (const m of prod.matchAll(goConstRe)) {
+      constToFlag.set(m[1], m[2]);
+    }
+  }
+
+  /** @type {Array<{ flag: string, file: string, reason: string }>} */
+  const violations = [];
+  /** @type {Set<string>} */
+  const seen = new Set();
+  const record = (flag, reason) => {
+    const key = `${flag}:${reason}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      violations.push({ flag, file: relFile, reason });
+    }
+  };
+
+  if (isRust) {
+    // Check if the file has #[default] on a non-Off enum variant.
+    const defaultVariantMatch = /#\[default\]\s*(?:#\[[^\]]*\]\s*)*([A-Z][A-Za-z0-9_]*)\b/.exec(prod);
+    const nonOffDefaultVariant =
+      defaultVariantMatch && !OFF_VARIANT_RE.test(defaultVariantMatch[1])
+        ? defaultVariantMatch[1]
+        : null;
+
+    // Inspect each std::env::var / env::var / env::var_os call.
+    const varCallRe = /\b(?:std::)?env::(?:var|var_os)\s*\(\s*([^)]+)\)/g;
+    for (const m of prod.matchAll(varCallRe)) {
+      const rawArg = m[1].trim();
+      let flag = null;
+      const litMatch = new RegExp(`^"(${envPrefix}[A-Z0-9_]+)"$`).exec(rawArg);
+      if (litMatch) {
+        flag = litMatch[1];
+      } else if (constToFlag.has(rawArg)) {
+        flag = constToFlag.get(rawArg);
+      }
+      if (!flag) continue;
+
+      const afterStart = m.index + m[0].length;
+      const window = prod.slice(afterStart, afterStart + 450);
+      // Stop at the end of the enclosing function/item if earlier.
+      const expr = window.split(/\n\s*(?:pub\s+)?fn\s+/)[0];
+
+      if (/\.unwrap_or\s*\(\s*true\s*\)/.test(expr) || /\.unwrap_or_else\s*\([^)]*=>\s*true\s*\)/.test(expr)) {
+        record(flag, "Rust env lookup defaults to `true` when unset");
+        continue;
+      }
+      if (/\.map_or\s*\(\s*true\s*,/.test(expr) || /\.map_or_else\s*\(\s*\|\|\s*true\s*,/.test(expr)) {
+        record(flag, "Rust env lookup defaults to `true` via map_or/map_or_else");
+        continue;
+      }
+      const strDefault = /\.unwrap_or(?:_else)?\s*\([^)]*"([^"]+)"/.exec(expr);
+      if (strDefault && TRUTHY_STR_RE.test(strDefault[1])) {
+        record(flag, `Rust env lookup defaults to truthy value ${JSON.stringify(strDefault[1])}`);
+        continue;
+      }
+      const enumDefault = /\.unwrap_or\s*\(\s*(?:[A-Za-z_][A-Za-z0-9_]*::)+([A-Z][A-Za-z0-9_]*)\s*\)/.exec(expr);
+      if (enumDefault && !OFF_VARIANT_RE.test(enumDefault[1])) {
+        record(flag, `Rust env lookup defaults to enabled variant ${enumDefault[1]}`);
+        continue;
+      }
+      if (/\.unwrap_or_default\s*\(\s*\)/.test(expr) && nonOffDefaultVariant) {
+        record(flag, `Rust env lookup uses unwrap_or_default() with #[default] ${nonOffDefaultVariant}`);
+        continue;
+      }
+      const negOptOut = /!=\s*(?:Ok\s*\(\s*)?"([^"]+)"/.exec(expr);
+      if (negOptOut && FALSY_STR_RE.test(negOptOut[1])) {
+        record(flag, `Rust env lookup uses opt-out negation (!= ${JSON.stringify(negOptOut[1])})`);
+        continue;
+      }
+    }
+  } else if (isGo) {
+    // Inspect os.Getenv(...) and os.LookupEnv(...) calls.
+    const goEnvRe = /\bos\.(Getenv|LookupEnv)\s*\(\s*([^)]+)\)/g;
+    for (const m of prod.matchAll(goEnvRe)) {
+      const fnName = m[1];
+      const rawArg = m[2].trim();
+      let flag = null;
+      const litMatch = new RegExp(`^"(${envPrefix}[A-Z0-9_]+)"$`).exec(rawArg);
+      if (litMatch) {
+        flag = litMatch[1];
+      } else if (constToFlag.has(rawArg)) {
+        flag = constToFlag.get(rawArg);
+      }
+      if (!flag) continue;
+
+      const afterStart = m.index + m[0].length;
+      const window = prod.slice(afterStart, afterStart + 350);
+      const expr = window.split(/\nfunc\s+/)[0];
+
+      const negOptOut = /!=\s*"([^"]+)"/.exec(expr);
+      if (negOptOut && FALSY_STR_RE.test(negOptOut[1])) {
+        record(flag, `Go env lookup uses opt-out negation (!= ${JSON.stringify(negOptOut[1])})`);
+        continue;
+      }
+      if (fnName === "LookupEnv" && /!\s*[A-Za-z_][A-Za-z0-9_]*\s*\{[^}]*return\s+true\b/.test(expr)) {
+        record(flag, "Go os.LookupEnv returns true when env var is unset");
+        continue;
+      }
+      if (/==\s*""\s*\{[^}]*return\s+true\b/.test(expr)) {
+        record(flag, "Go env lookup returns true when env var is empty");
+        continue;
+      }
+    }
+  }
+
+  return violations;
+}
+
+/**
  * Scan Go sources, Rust sources, and Cargo.toml manifests under root for
  * experimental environment variables and Cargo `exp-*` features.
  * @param {string} root
  * @param {{ envPrefix?: string, scanRoots?: string[], followSymlinks?: boolean }} [opts]
- * @returns {{ flags: Array<{ flag: string, kind: "env" | "cargo_feature", file: string }>, defaultExpViolations: Array<{ feature: string, file: string }> }}
+ * @returns {{ flags: Array<{ flag: string, kind: "env" | "cargo_feature", file: string }>, defaultExpViolations: Array<{ feature: string, file: string }>, defaultOnEnvViolations: Array<{ flag: string, file: string, reason: string }> }}
  */
 export function scanExperimentalFlags(root, opts = {}) {
   const envPrefix = opts.envPrefix ?? ENV_PREFIX;
@@ -359,6 +530,8 @@ export function scanExperimentalFlags(root, opts = {}) {
   const flags = [];
   /** @type {Array<{ feature: string, file: string }>} */
   const defaultExpViolations = [];
+  /** @type {Array<{ flag: string, file: string, reason: string }>} */
+  const defaultOnEnvViolations = [];
 
   for (const relRoot of scanRoots) {
     const absRoot = path.join(root, relRoot);
@@ -391,6 +564,7 @@ export function scanExperimentalFlags(root, opts = {}) {
         for (const m of text.matchAll(envRe)) {
           flags.push({ flag: m[1], kind: "env", file: rel });
         }
+        defaultOnEnvViolations.push(...detectDefaultOnEnvFlags(text, rel, envPrefix));
         continue;
       }
       if (base.endsWith(".rs")) {
@@ -402,10 +576,11 @@ export function scanExperimentalFlags(root, opts = {}) {
         for (const m of text.matchAll(RUST_CFG_EXP_RE)) {
           flags.push({ flag: m[1], kind: "cargo_feature", file: rel });
         }
+        defaultOnEnvViolations.push(...detectDefaultOnEnvFlags(text, rel, envPrefix));
       }
     }
   }
-  return { flags, defaultExpViolations };
+  return { flags, defaultExpViolations, defaultOnEnvViolations };
 }
 
 /**
@@ -478,7 +653,7 @@ export function checkResearchLedger(root = DEFAULT_ROOT, opts = {}) {
     }
   }
 
-  const { flags, defaultExpViolations } = scanExperimentalFlags(root, {
+  const { flags, defaultExpViolations, defaultOnEnvViolations } = scanExperimentalFlags(root, {
     envPrefix,
     scanRoots,
     followSymlinks,
@@ -486,6 +661,15 @@ export function checkResearchLedger(root = DEFAULT_ROOT, opts = {}) {
 
   for (const v of defaultExpViolations) {
     errors.push(`${v.file}: Cargo default features must not enable experimental feature ${JSON.stringify(v.feature)}`);
+  }
+
+  for (const v of defaultOnEnvViolations) {
+    const entry = byFlag.get(v.flag);
+    if (entry && (entry.status === "active" || entry.status === "iterate" || entry.status === "proposed")) {
+      errors.push(
+        `${v.file}: experimental env flag ${JSON.stringify(v.flag)} for ${entry.status} study ${entry.study_id} must default to off (${v.reason})`,
+      );
+    }
   }
 
   const seenMissing = new Set();

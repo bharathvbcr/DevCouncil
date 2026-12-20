@@ -1,8 +1,12 @@
 # Offline Semantic Conflict Benchmark (`DEVMAP_EXP_SEMANTIC_CONFLICT`)
 
-Deterministic, zero-network benchmark evaluating static semantic-conflict prediction in `rust/devmap-query/src/merge_queue.rs` and `rust/devmap-query/src/semantic_conflict.rs` against a 30-case multi-language labeled merge-commit corpus (`corpus.json`: 10 Rust, 10 Go, 10 TypeScript).
+Deterministic, zero-network benchmark evaluating static semantic-conflict prediction in `rust/devmap-query/src/merge_queue.rs` against:
 
-Every corpus case merges cleanly under textual `git merge-tree --write-tree` (zero textual conflicts). Positive cases (`semantic_conflict`) represent behavioral interference across branches (caller-callee mutations, 2-hop transitive mutations, shared-state override assignments, signature/contract drift, and implicit wire-format drift); negative cases (`clean_merge`) include hard negatives (non-aliasing struct fields with identical leaf names, local variable reassignments, disjoint sibling functions, and benign comments/2-hop logging).
+1. `corpus.json` (`devmap-semantic-conflict-v1`): 30 synthetic multi-language labeled merge-commit cases (10 Rust, 10 Go, 10 TypeScript) preserved as an immutable Trial 1 baseline.
+2. `corpus_v2_historical.json` (`devmap-semantic-conflict-v2-historical`): 25 historical open-source merge commits mined from 6 pinned non-owner repositories across Rust (`serde-rs/json`), Go (`stretchr/testify`, `hashicorp/hcl`, `prometheus/client_golang`), and TypeScript (`immerjs/immer`, `gvergnaud/ts-pattern`) where `git merge-tree --write-tree` succeeds cleanly and test/compiler execution supplies ground-truth labels.
+3. `report_v2_historical.json`: reproducible 5-repeat release-build benchmark report comparing all five arms on `corpus_v2_historical.json` (`$0.00` spend).
+
+**Study outcome (`drop`)**: Trial 2 on `corpus_v2_historical.json` refuted `exp_hybrid` (`F1 gain = -0.0202 < +0.05`, `FPR delta = +16.66 pp > +15.0 pp`). See [`../../docs/research/semantic-conflict-prediction.md`](../../docs/research/semantic-conflict-prediction.md) for the full audit. Both corpora and the benchmark report are preserved for reproducibility and future baseline comparisons.
 
 ## Running
 
