@@ -317,7 +317,7 @@ pub fn load_analysis_state_snapshot(repo: &Path) -> Result<AnalysisStateSnapshot
     let path = delta_reuse_dir(repo).join(ANALYSIS_STATE_SIDECAR);
     let mut decoder = open_sidecar_zst_reader(&path)?;
     devmap_resolve::resolver::bincodec::verify_sidecar_header(&mut decoder, ANALYSIS_STATE_MAGIC)?;
-    devmap_resolve::resolver::bincodec::from_reader(decoder)
+    serde_json::from_reader(decoder)
         .map_err(|e| format!("analysis state sidecar decode failed: {e}"))
 }
 
@@ -343,7 +343,7 @@ pub fn persist_analysis_state_snapshot_borrowed(
     };
     write_sidecar_zst_atomic(&target, |enc| {
         devmap_resolve::resolver::bincodec::write_sidecar_header(enc, ANALYSIS_STATE_MAGIC)?;
-        devmap_resolve::resolver::bincodec::to_writer(enc, &borrowed).map_err(|e| e.to_string())
+        serde_json::to_writer(enc, &borrowed).map_err(|e| e.to_string())
     })
 }
 

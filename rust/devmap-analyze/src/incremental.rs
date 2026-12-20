@@ -1050,10 +1050,14 @@ pub fn analyze_incremental(input: IncrementalAnalysisInput<'_>) -> IncrementalAn
         r.exemption_reason.as_deref() == Some("only_dead_callers")
     };
     let mut new_direct: BTreeMap<String, Vec<crate::model::DeadSymbolReport>> = BTreeMap::new();
-    let mut new_peeled: Vec<crate::model::DeadSymbolReport> = Vec::new();
+    let mut new_peeled_by_file: BTreeMap<String, Vec<crate::model::DeadSymbolReport>> =
+        BTreeMap::new();
     for report in component_liveness.reports {
         if is_peeled(&report) {
-            new_peeled.push(report);
+            new_peeled_by_file
+                .entry(report.file_path.clone())
+                .or_default()
+                .push(report);
         } else {
             new_direct
                 .entry(report.file_path.clone())
@@ -1062,16 +1066,20 @@ pub fn analyze_incremental(input: IncrementalAnalysisInput<'_>) -> IncrementalAn
         }
     }
     let mut prev_direct: BTreeMap<String, Vec<crate::model::DeadSymbolReport>> = BTreeMap::new();
-    let mut prev_peeled: Vec<crate::model::DeadSymbolReport> = Vec::new();
+    let mut merged_peeled: Vec<crate::model::DeadSymbolReport> = Vec::new();
     for report in &input.prev_analysis.dead_symbols {
         if !component_files.contains(&report.file_path) {
             if is_peeled(report) {
-                prev_peeled.push(report.clone());
+                merged_peeled.push(report.clone());
             } else {
                 prev_direct
                     .entry(report.file_path.clone())
                     .or_default()
                     .push(report.clone());
+            }
+        } else if is_peeled(report) {
+            if let Some(rows) = new_peeled_by_file.remove(&report.file_path) {
+                merged_peeled.extend(rows);
             }
         }
     }
@@ -1083,8 +1091,12 @@ pub fn analyze_incremental(input: IncrementalAnalysisInput<'_>) -> IncrementalAn
             merged_dead.extend(rows);
         }
     }
-    merged_dead.extend(prev_peeled);
-    merged_dead.extend(new_peeled);
+    merged_dead.extend(merged_peeled);
+    for ext in input.new_extractions {
+        if let Some(rows) = new_peeled_by_file.remove(&ext.file_path) {
+            merged_dead.extend(rows);
+        }
+    }
 
     let mut summary = input.prev_analysis.clone();
     summary.total_files = input.new_extractions.len();
