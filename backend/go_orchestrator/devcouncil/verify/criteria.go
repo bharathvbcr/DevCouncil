@@ -70,9 +70,15 @@ var criterionExecutors = map[dc.VerificationMethod]criterionExecutor{
 // value: "no review was recorded" and "the reviews could not be read" are
 // different facts, and only the first is the agent's to fix.
 type ReviewEvidence struct {
-	// Subject is WorkingTreeSubject for the content under verification.
+	// Subject is WorkingTreeSubject ("tree-sha256:...") for the content under
+	// verification (always computed as the fail-closed whole-tree baseline).
 	Subject    string
 	SubjectErr error
+	// BlastSubject is the optional blast-cone-scoped AST subject
+	// ("blast-ast-sha256:...") computed by BlastASTSubject when a fresh DevMap
+	// index and complete blast coverage are available. Empty when unavailable
+	// or degraded (fail-closed fallback to WorkingTreeSubject).
+	BlastSubject string
 	// Recheck names the content again after the verification commands have
 	// run. Nil skips the recheck (a caller that runs none). A command that
 	// changes the tree — a generator, a formatter — would otherwise have its
@@ -115,11 +121,36 @@ func ReviewsNeeded(claimed []string, linked store.LinkedRequirements) []string {
 	return ids
 }
 
+// matchesSubject reports whether a stored review's SubjectHash matches either
+// the whole-tree WorkingTreeSubject ("tree-sha256:...") or the blast-cone-scoped
+// BlastASTSubject ("blast-ast-sha256:..."), preserving full backwards
+// compatibility with existing tree-sha256 review records.
+func (ev ReviewEvidence) matchesSubject(subjectHash string) bool {
+	if subjectHash == "" {
+		return false
+	}
+	if ev.Subject != "" && subjectHash == ev.Subject {
+		return true
+	}
+	if ev.BlastSubject != "" && subjectHash == ev.BlastSubject {
+		return true
+	}
+	return false
+}
+
 // LoadReviewEvidence names the content under verification and reads the
 // reviews of the given criteria. Failures are carried in the result.
 func LoadReviewEvidence(ctx context.Context, root string, client *store.Client, taskID string, criteria []string) ReviewEvidence {
 	ev := ReviewEvidence{Root: root, ByCriterion: make(map[string][]store.StoredReview, len(criteria))}
 	ev.Subject, ev.SubjectErr = WorkingTreeSubject(ctx, root)
+	if HasDevMapIndex(root) {
+		if dm := DevMapClient(root); dm != nil {
+			defer dm.Close()
+			if blastSubj, err := BlastASTSubject(ctx, root, "", dm); err == nil {
+				ev.BlastSubject = blastSubj
+			}
+		}
+	}
 	ev.Signers, ev.SignersErr = dc.LoadReviewSigners(root)
 	if client == nil {
 		ev.ReadErr = fmt.Errorf("store unavailable")
@@ -173,7 +204,7 @@ func judgeReview(taskID string, criterion dc.AcceptanceCriterion, ev ReviewEvide
 	reviews := ev.ByCriterion[acID]
 	var match *store.StoredReview
 	for i := range reviews {
-		if reviews[i].SubjectHash == ev.Subject {
+		if ev.matchesSubject(reviews[i].SubjectHash) {
 			match = &reviews[i]
 			break
 		}
@@ -285,7 +316,7 @@ func judgeTaskReview(taskID string, ev ReviewEvidence) (reasons []string, record
 	}
 	var match *store.StoredReview
 	for i := range candidates {
-		if candidates[i].SubjectHash == ev.Subject {
+		if ev.matchesSubject(candidates[i].SubjectHash) {
 			match = &candidates[i]
 			break
 		}

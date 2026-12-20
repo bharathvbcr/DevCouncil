@@ -480,6 +480,7 @@ func (s *Server) processJob(job prGateJob) {
 	)
 
 	var runReport *prgate.Report
+	var shortCircuitedByDedup bool
 	commitKey := VerdictCommitKey{
 		InstallationID: job.installation.ID,
 		Owner:          job.owner,
@@ -538,6 +539,12 @@ func (s *Server) processJob(job prGateJob) {
 			freshDedup, dedupErr := dedupRunner.RunDedupOnly(ctx, runReq)
 			if dedupErr != nil {
 				dedupReq = buildDegradedDedupCheckRun(job.headSHA, "PR Dedup evaluation failed to complete cleanly; failing closed")
+			} else if freshDedup.HasBlockingCollision() {
+				shortCircuitedByDedup = true
+				runReport = nil
+				prGateReq = buildShortCircuitedPRGateCheckRun(job.headSHA, freshDedup)
+				verifyReq = buildShortCircuitedVerifyCheckRun(job.headSHA, freshDedup)
+				dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, freshDedup)
 			} else {
 				dedupReport = freshDedup
 				dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, dedupReport)
@@ -583,6 +590,11 @@ func (s *Server) processJob(job prGateJob) {
 				prGateReq = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
 				verifyReq = buildDegradedVerifyCheckRun(job.headSHA, "Manvi verification failed to complete cleanly; failing closed")
 				dedupReq = buildDegradedDedupCheckRun(job.headSHA, "PR Dedup evaluation failed to complete cleanly; failing closed")
+			} else if suite.ShortCircuitedByDedup {
+				shortCircuitedByDedup = true
+				prGateReq = buildShortCircuitedPRGateCheckRun(job.headSHA, suite.Dedup)
+				verifyReq = buildShortCircuitedVerifyCheckRun(job.headSHA, suite.Dedup)
+				dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, suite.Dedup)
 			} else {
 				if suite.PRGateErr != nil {
 					prGateReq = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
@@ -648,9 +660,11 @@ func (s *Server) processJob(job prGateJob) {
 	}
 
 	// Structured auto-fix intent for failing pull_request Check Runs. Merge-group
-	// runs have no pull request branch to fix, so they never emit an intent.
+	// runs have no pull request branch to fix, and Stage 1 deduplication
+	// short-circuits have no prgate.Report findings to auto-fix, so neither
+	// emits an intent.
 	var intent *AutoFixIntent
-	if job.eventType == "pull_request" && prGateReq.Conclusion == "failure" {
+	if job.eventType == "pull_request" && prGateReq.Conclusion == "failure" && !shortCircuitedByDedup {
 		built := BuildAutoFixIntent(job, prGateReq, runReport, time.Now())
 		prGateReq.Output.Summary = AppendAutoFixIntentSummary(prGateReq.Output.Summary, built)
 		intent = &built
@@ -1015,6 +1029,47 @@ func buildDegradedCheckRun(headSHA, summary string) CheckRunRequest {
 			Summary: summary,
 		},
 	}
+}
+
+func buildShortCircuitedPRGateCheckRun(headSHA string, dedup DedupReport) CheckRunRequest {
+	return CheckRunRequest{
+		Name:       CheckRunName,
+		HeadSHA:    headSHA,
+		Status:     "completed",
+		Conclusion: "failure", // NEVER neutral or success
+		Output: CheckRunOutput{
+			Title:   "DevCouncil PR Gate: blocked by Stage 1 deduplication collision (failing closed)",
+			Summary: formatStage1ShortCircuitSummary("PR Gate (`devcouncil/pr-gate`)", dedup),
+		},
+	}
+}
+
+func formatStage1ShortCircuitSummary(stageLabel string, dedup DedupReport) string {
+	duplicates := 0
+	conflicts := 0
+	for _, ov := range dedup.Overlaps {
+		if ov.DuplicatePatch {
+			duplicates++
+		}
+		if ov.HasConflict {
+			conflicts++
+		}
+	}
+	var reasons []string
+	if duplicates > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d duplicate patch(es)", duplicates))
+	}
+	if conflicts > 0 {
+		reasons = append(reasons, fmt.Sprintf("%d 3-way merge conflict(s)", conflicts))
+	}
+	reasonText := "a blocking collision"
+	if len(reasons) > 0 {
+		reasonText = strings.Join(reasons, " and ")
+	}
+	return fmt.Sprintf(
+		"Stage 1 (`%s`) detected %s with open sibling pull request(s) and short-circuited %s; failing closed. Resolve the collision reported in `%s` and re-run checks.",
+		DedupCheckRunName, reasonText, stageLabel, DedupCheckRunName,
+	)
 }
 
 func buildCheckTitle(scrubbed prgate.ScrubbedReport, conclusion string, isDegraded bool) string {

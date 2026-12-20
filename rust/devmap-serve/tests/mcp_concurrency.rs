@@ -269,7 +269,7 @@ fn file_backed_corpus(tag: &str, file_count: usize) -> (std::path::PathBuf, Arc<
 async fn pipelined_mcp_searches_do_not_stall_behind_devmap_ask() {
     let (dir, store) = file_backed_corpus("pipelined-ask", 40);
     let db_path = dir.join("devmap.sqlite");
-    let slot = Arc::new(StoreSlot::new(&db_path));
+    let slot = Arc::new(StoreSlot::new(&db_path).with_tool_set(devmap_serve::mcp::ToolSet::All));
     // Warm the cached read-only store.
     let _ = slot.get().expect("warm cache");
 

@@ -133,7 +133,10 @@ fn fixture(label: &str) -> Fixture {
     store.restamp_latest_head(&head).expect("head");
     Fixture {
         base,
-        store: Arc::new(StoreSlot::ready("rev-injection", Arc::new(store))),
+        store: Arc::new(
+            StoreSlot::ready("rev-injection", Arc::new(store))
+                .with_tool_set(devmap_serve::mcp::ToolSet::All),
+        ),
         marker,
         precious,
     }

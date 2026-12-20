@@ -276,18 +276,20 @@ func TestStage4ReusesCachedBaseSnapshotWithoutBuildAndStage3SeedsStandaloneStore
 	fx, baseSHA, headSHA, sibConflictSHA, sibDisjointSHA := setupShiftedOffsetMergeQueueFixture(t)
 
 	// Create a second PR head on the SAME baseSHA to trigger a second Stage 4
-	// run and a Stage 3 run seeded from the cached BaseSHA snapshot.
+	// run and a Stage 3 run seeded from the cached BaseSHA snapshot. Edit only
+	// the top of alpha() so 3-way git merge-tree with sibConflictSHA (which
+	// edits the bottom of alpha()) merges cleanly and reaches Stage 4.
 	runGit(t, fx.workDir, "checkout", "-b", "pr-head-2", baseSHA)
-	head2Src := `pub fn alpha() -> i32 {
-    let x = 42;
-    x + 1
-}
-
-pub fn beta() -> i32 {
-    let y = 2;
-    y + 2
-}
-`
+	baseSharedBytes, err := os.ReadFile(filepath.Join(fx.workDir, "src/shared.rs"))
+	if err != nil {
+		t.Fatalf("read base src/shared.rs: %v", err)
+	}
+	head2Src := strings.Replace(
+		string(baseSharedBytes),
+		"    let a = 1;",
+		"    let a = 42;",
+		1,
+	)
 	headSHA2 := fx.commitFile("src/shared.rs", head2Src, "second pr on same base")
 	fx.pushAll()
 
@@ -481,7 +483,7 @@ EOF
 	}
 	defer checkout.cleanup()
 
-	stage4Plan, _ := runner.runMergeQueuePlanStage(ctx, checkout, req2)
+	stage4Plan, _ := runner.runMergeQueuePlanStage(ctx, checkout, req2, DedupReport{})
 	if stage4Plan == nil || !stage4Plan.Verified || stage4Plan.Status != "conflicts" {
 		t.Fatalf("Stage 4 cached snapshot plan = %+v, want verified conflicts", stage4Plan)
 	}
@@ -517,7 +519,7 @@ EOF
 		t.Fatalf("reset devmap log: %v", err)
 	}
 
-	recoveredPlan, _ := runner.runMergeQueuePlanStage(ctx, checkout, req2)
+	recoveredPlan, _ := runner.runMergeQueuePlanStage(ctx, checkout, req2, DedupReport{})
 	if recoveredPlan == nil || !recoveredPlan.Verified || recoveredPlan.Status != "conflicts" {
 		t.Fatalf("Stage 4 corrupt-snapshot recovery plan = %+v, want verified conflicts", recoveredPlan)
 	}
