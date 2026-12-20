@@ -108,6 +108,99 @@ impl Store {
             .is_some())
     }
 
+    /// O(1) hot-path readability probe across `nodes_fts`, `ask_fts` (when
+    /// present), and `ask_body_fts` (when present): verifies every expected
+    /// FTS5 shadow table exists in `sqlite_master` and probes `ask_fts` /
+    /// `ask_body_fts` with a single-row read (`LIMIT 1`), without running
+    /// 15-table `PRAGMA integrity_check` or `fts5vocab` full segment scans.
+    ///
+    /// Paired with the single-symbol `MATCH` probe on `nodes_fts` inside
+    /// `fts_health_locked`, this detects missing shadow tables, corrupted
+    /// `*_config` / root pages, and unreadable postings in O(1) time. Deeper
+    /// shadow-table B-tree and inverted-index segment verification remains on
+    /// [`Self::check_full_text_index_integrity`] (`devmap doctor`, `devmap
+    /// repair`, `Store::fts_verdict`, and `devmap status --deep`).
+    pub(super) fn check_full_text_index_readability(
+        conn: &rusqlite::Connection,
+    ) -> rusqlite::Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+
+        let is_corrupt = |error: &rusqlite::Error| {
+            error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt)
+        };
+
+        let has_ask_fts = Self::has_ask_fts(conn)?;
+        let has_ask_body_fts = Self::has_ask_body_fts(conn)?;
+
+        let mut required_tables: Vec<&str> = Vec::with_capacity(15);
+        required_tables.extend_from_slice(&Self::FTS_SHADOW_TABLES);
+        if has_ask_fts {
+            required_tables.extend_from_slice(&Self::ASK_FTS_SHADOW_TABLES);
+        }
+        if has_ask_body_fts {
+            required_tables.extend_from_slice(&Self::ASK_BODY_FTS_SHADOW_TABLES);
+        }
+
+        for table in required_tables {
+            let present = conn
+                .query_row(
+                    "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1",
+                    [table],
+                    |row| row.get::<_, i64>(0),
+                )
+                .optional()?;
+            if present.is_none() {
+                return Ok(Some(format!("`{table}` shadow table is missing")));
+            }
+            // O(1) root-page probe: reads at most the first page of the shadow
+            // table B-tree, catching smashed shadow-table root pages (such as
+            // `nodes_fts_docsize` or `nodes_fts_config`) without scanning the
+            // table or running `PRAGMA integrity_check`.
+            match conn
+                .query_row(&format!("SELECT 1 FROM \"{table}\" LIMIT 1"), [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .optional()
+            {
+                Ok(_) => {}
+                Err(error) if is_corrupt(&error) => {
+                    return Ok(Some(format!("`{table}` could not be read: {error}")));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+
+        if has_ask_fts {
+            match conn
+                .query_row("SELECT rowid FROM ask_fts LIMIT 1", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .optional()
+            {
+                Ok(_) => {}
+                Err(error) if is_corrupt(&error) => {
+                    return Ok(Some(format!("`ask_fts` could not be read: {error}")));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        if has_ask_body_fts {
+            match conn
+                .query_row("SELECT rowid FROM ask_body_fts LIMIT 1", [], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .optional()
+            {
+                Ok(_) => {}
+                Err(error) if is_corrupt(&error) => {
+                    return Ok(Some(format!("`ask_body_fts` could not be read: {error}")));
+                }
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(None)
+    }
+
     /// Deep, read-only integrity check of `nodes_fts` and all five shadow tables,
     /// and of `ask_fts` and its shadow tables when the schema has them.
     ///

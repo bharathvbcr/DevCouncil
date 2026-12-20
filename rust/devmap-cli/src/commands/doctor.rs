@@ -888,7 +888,7 @@ fn doctor_search_index_health(probe: &DoctorStoreProbe) -> (Option<bool>, Option
             if let Some(damage) = store.full_text_damage() {
                 return (Some(true), Some(damage.to_string()));
             }
-            match store.search_index_damage() {
+            match store.search_index_damage_deep() {
                 Ok(Some(reason)) => (Some(true), Some(reason)),
                 Ok(None) => (Some(false), None),
                 Err(error) if Store::sqlite_error_is_corrupt(&error) => (

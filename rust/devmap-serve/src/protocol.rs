@@ -3175,7 +3175,7 @@ pub(crate) fn dispatch_with_stacked(
                     })
                 }
             });
-            let search_index_damaged = store.search_index_damage()?.is_some();
+            let search_index_damaged = status.search_index_damaged;
             let schema_outdated = false;
             let rebuild_reason =
                 crate::rebuild_required_reason(degraded_reason.as_deref(), schema_outdated);

@@ -18,15 +18,20 @@ pub(crate) struct Args {
     /// returning only counts (`total`, `shown: 0`, `truncated`).
     #[arg(long)]
     pub(crate) summary: bool,
+    /// Run deep FTS5 shadow-table `PRAGMA integrity_check` and `fts5vocab`
+    /// segment scans in addition to the default O(1) readability probe.
+    #[arg(long)]
+    pub(crate) deep: bool,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let Args {
         auto_rebuild,
         summary,
+        deep,
     } = args;
     let no_freshness_walk = cli.freshness_walk_disabled();
-    if !*auto_rebuild {
+    if !*auto_rebuild && !*deep {
         if let DaemonQueryOutcome::Answered(serde_json::Value::Object(mut payload)) = try_query(
             cli,
             serde_json::json!({
@@ -112,6 +117,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                         &base_path,
                         *summary,
                         no_freshness_walk,
+                        *deep,
                     )?;
                     payload.insert("stacked".into(), serde_json::to_value(&st)?);
                     payload.insert("schema_outdated".into(), serde_json::json!(false));
@@ -419,7 +425,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         store.validate_repo_root(&cli.root_hint())?;
     }
     let mut payload =
-        store_status_fields_with_options(&store, &cli.db(), *summary, no_freshness_walk)?;
+        store_status_fields_with_options(&store, &cli.db(), *summary, no_freshness_walk, *deep)?;
     payload.insert("schema_outdated".into(), serde_json::json!(false));
     payload.insert("schema_version".into(), serde_json::json!(stored_schema));
     payload.insert(
@@ -446,6 +452,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                         &cli.db(),
                         *summary,
                         no_freshness_walk,
+                        *deep,
                     )?;
                     payload.insert("schema_outdated".into(), serde_json::json!(false));
                     payload.insert("schema_version".into(), serde_json::json!(stored_schema));
@@ -904,7 +911,7 @@ pub(crate) fn store_status_fields(
     store: &Store,
     db: &std::path::Path,
 ) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
-    store_status_fields_with_options(store, db, false, false)
+    store_status_fields_with_options(store, db, false, false, false)
 }
 
 pub(crate) fn store_status_fields_with_options(
@@ -912,11 +919,13 @@ pub(crate) fn store_status_fields_with_options(
     db: &std::path::Path,
     summary: bool,
     no_freshness_walk: bool,
+    deep: bool,
 ) -> anyhow::Result<serde_json::Map<String, serde_json::Value>> {
-    let status = if no_freshness_walk {
-        store.status_without_freshness_walk(&db.display().to_string())?
-    } else {
-        store.status(&db.display().to_string())?
+    let status = match (no_freshness_walk, deep) {
+        (true, true) => store.status_without_freshness_walk_deep(&db.display().to_string())?,
+        (true, false) => store.status_without_freshness_walk(&db.display().to_string())?,
+        (false, true) => store.status_deep(&db.display().to_string())?,
+        (false, false) => store.status(&db.display().to_string())?,
     };
     // K-A2: the graph's own degradation belongs in the answer a health check
     // reads.
@@ -1012,9 +1021,8 @@ pub(crate) fn store_status_fields_with_options(
         // not say, `null` with no generation. Same field as the daemon's.
         "head_sha": status.head_sha,
         // The structured half of the full-text clause in `degraded_reason`,
-        // from the probe `devmap build` runs: a reader must not parse prose to
-        // learn that `search` will fail.
-        "search_index_damaged": store.search_index_damage()?.is_some(),
+        // reused directly from `status_snapshot` so FTS5 probing never runs twice.
+        "search_index_damaged": status.search_index_damaged,
         "delta": status.source_delta.as_ref().map(devmap_serve::source_delta_json),
         "quarantined_count": status.quarantined_count,
         // K1(g): naming the stuck paths is what makes a degraded status

@@ -2826,7 +2826,19 @@ pub struct ScannedTreeHashesAndManifests {
 pub fn scan_tree_hashes_and_manifests(
     root: &Path,
 ) -> anyhow::Result<ScannedTreeHashesAndManifests> {
-    scan_tree_hashes_and_manifests_inner(root, None, None)
+    scan_tree_hashes_and_manifests_inner(root, None, None, None)
+}
+
+/// Progress-reporting single-pass source hash and project manifest traversal.
+///
+/// Streams each admitted source file to compute its content hash without
+/// retaining source bytes in memory while reporting per-file progress via
+/// `progress`.
+pub fn scan_tree_hashes_and_manifests_with_progress(
+    root: &Path,
+    progress: Option<&progress::FileProgress>,
+) -> anyhow::Result<ScannedTreeHashesAndManifests> {
+    scan_tree_hashes_and_manifests_inner(root, progress, None, None)
 }
 
 /// Cancellable single-pass source hash and project manifest traversal.
@@ -2834,7 +2846,7 @@ pub fn scan_tree_hashes_and_manifests_cancellable(
     root: &Path,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> anyhow::Result<ScannedTreeHashesAndManifests> {
-    scan_tree_hashes_and_manifests_inner(root, Some(cancel), None)
+    scan_tree_hashes_and_manifests_inner(root, None, Some(cancel), None)
 }
 
 /// Cancellable and byte-bounded single-pass source hash and project manifest
@@ -2844,15 +2856,63 @@ pub fn scan_tree_hashes_and_manifests_bounded(
     cancel: &std::sync::atomic::AtomicBool,
     max_source_bytes: u64,
 ) -> anyhow::Result<ScannedTreeHashesAndManifests> {
-    scan_tree_hashes_and_manifests_inner(root, Some(cancel), Some(max_source_bytes))
+    scan_tree_hashes_and_manifests_inner(root, None, Some(cancel), Some(max_source_bytes))
+}
+
+/// Materialize full source text for the paths already discovered by a hash-only
+/// scan, avoiding a second directory walk when a build falls back from the
+/// unchanged/delta path to full extraction.
+pub fn materialize_sources_from_hashes(
+    root: &Path,
+    scanned: ScannedTreeHashes,
+) -> anyhow::Result<ScannedTree> {
+    let ScannedTreeHashes { hashes, mut report } = scanned;
+    let read: Vec<Result<(String, String), (String, DiscoverySkipReason)>> = hashes
+        .into_par_iter()
+        .map(|(relative, _hash)| {
+            let absolute = root.join(&relative);
+            match read_source(&absolute) {
+                Ok(content) => Ok((relative, content)),
+                Err(error) => Err((
+                    relative,
+                    DiscoverySkipReason::Unreadable {
+                        reason: error.to_string(),
+                    },
+                )),
+            }
+        })
+        .collect();
+
+    let mut sources = Vec::with_capacity(read.len());
+    let mut yielded = Vec::with_capacity(read.len());
+    for outcome in read {
+        match outcome {
+            Ok((relative, content)) => {
+                yielded.push(relative.clone());
+                sources.push((relative, content));
+            }
+            Err(skip) => report.skipped_paths.push(skip),
+        }
+    }
+    sources.sort_by(|left, right| left.0.cmp(&right.0));
+    yielded.sort();
+    report.yielded_paths = yielded;
+    report
+        .skipped_paths
+        .sort_by(|left, right| left.0.cmp(&right.0));
+    Ok(ScannedTree { sources, report })
 }
 
 fn hash_candidates_parallel(
     candidates: Vec<(String, PathBuf)>,
     mut report: DiscoveryReport,
+    progress: Option<&progress::FileProgress>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     max_source_bytes: Option<u64>,
 ) -> anyhow::Result<ScannedTreeHashes> {
+    if let Some(progress) = progress {
+        progress.start(candidates.len());
+    }
     let cancelled = || cancel.is_some_and(|flag| flag.load(std::sync::atomic::Ordering::Relaxed));
     let bytes_read = std::sync::atomic::AtomicU64::new(0);
     let over_budget = || {
@@ -2872,7 +2932,7 @@ fn hash_candidates_parallel(
             }
             // Streamed through a fixed buffer: the same checks as
             // `read_source`, without ever holding the file's text.
-            match hash_source_streaming(&absolute) {
+            let result = match hash_source_streaming(&absolute) {
                 Ok((hash, bytes)) => {
                     bytes_read.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
                     Ok((relative, hash))
@@ -2883,7 +2943,11 @@ fn hash_candidates_parallel(
                         reason: error.to_string(),
                     },
                 )),
+            };
+            if let Some(progress) = progress {
+                progress.finish_file(false, result.is_err());
             }
+            result
         })
         .collect();
     if cancelled() {
@@ -2918,16 +2982,17 @@ fn scan_tree_hashes_inner(
     max_source_bytes: Option<u64>,
 ) -> anyhow::Result<ScannedTreeHashes> {
     let (candidates, report) = walk_candidates(root, cancel)?;
-    hash_candidates_parallel(candidates, report, cancel, max_source_bytes)
+    hash_candidates_parallel(candidates, report, None, cancel, max_source_bytes)
 }
 
 fn scan_tree_hashes_and_manifests_inner(
     root: &Path,
+    progress: Option<&progress::FileProgress>,
     cancel: Option<&std::sync::atomic::AtomicBool>,
     max_source_bytes: Option<u64>,
 ) -> anyhow::Result<ScannedTreeHashesAndManifests> {
     let (candidates, report, manifests) = walk_candidates_and_manifests(root, cancel)?;
-    let hashes = hash_candidates_parallel(candidates, report, cancel, max_source_bytes)?;
+    let hashes = hash_candidates_parallel(candidates, report, progress, cancel, max_source_bytes)?;
     Ok(ScannedTreeHashesAndManifests { hashes, manifests })
 }
 

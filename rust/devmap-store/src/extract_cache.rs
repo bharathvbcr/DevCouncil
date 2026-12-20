@@ -163,6 +163,81 @@ pub fn extract_selective_for_generation(
     Ok(extractions)
 }
 
+/// Read source bytes from disk ONLY for `target_paths` and extract them.
+///
+/// Counterpart of [`extract_selective_for_generation`] when the caller scanned
+/// the tree in hash-only mode (`ScannedTreeHashes`) and did not buffer full
+/// corpus bytes in memory.
+pub fn extract_selective_paths_for_generation(
+    store: &Store,
+    root: &Path,
+    target_paths: &std::collections::BTreeSet<String>,
+    progress: Option<&devmap_extract::progress::FileProgress>,
+    cancel: Option<&AtomicBool>,
+) -> anyhow::Result<Vec<Extraction>> {
+    let targets: Vec<&String> = target_paths.iter().collect();
+    if let Some(progress) = progress {
+        progress.start(targets.len());
+    }
+    let loaded: Vec<(String, String)> = targets
+        .par_iter()
+        .map(|rel_path| -> anyhow::Result<(String, String)> {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(anyhow::Error::new(devmap_extract::BuildCancelled));
+            }
+            let src =
+                devmap_extract::read_source(&root.join(rel_path.as_str())).map_err(|err| {
+                    anyhow::anyhow!("failed to read changed source {rel_path}: {err}")
+                })?;
+            Ok(((*rel_path).clone(), src))
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+
+    let mut extractions = loaded
+        .par_iter()
+        .map(|(path, src)| {
+            if cancel.is_some_and(|flag| flag.load(Ordering::Relaxed)) {
+                return Err(anyhow::Error::new(devmap_extract::BuildCancelled));
+            }
+            let result = extract_one_cached_with(
+                store,
+                path,
+                src,
+                CacheAdmission::AtGenerationCommit,
+                extract_file,
+            );
+            if let Some(progress) = progress {
+                let withheld = result
+                    .as_ref()
+                    .is_ok_and(|(extraction, _)| extraction.is_budget_refusal());
+                if !withheld {
+                    finish_extraction_progress(progress, &result);
+                }
+            }
+            result.map(|(extraction, _)| extraction)
+        })
+        .collect::<anyhow::Result<Vec<_>>>()?;
+    let files: Vec<devmap_extract::FileRef<'_>> = loaded
+        .iter()
+        .map(|(path, src)| devmap_extract::FileRef {
+            path: path.as_str(),
+            source: src.as_str(),
+        })
+        .collect();
+    let report = devmap_extract::retry_budget_refusals_observing(
+        &files,
+        &mut extractions,
+        progress,
+        devmap_extract::ParseBudgets::default(),
+        cancel,
+        &mut |_| {},
+    );
+    if report.was_cancelled() {
+        return Err(anyhow::Error::new(devmap_extract::BuildCancelled));
+    }
+    Ok(extractions)
+}
+
 /// Deserialize cached [`Extraction`] payloads from SQLite ONLY for `paths`
 /// using their known `content_hashes` (without requiring raw source text).
 ///

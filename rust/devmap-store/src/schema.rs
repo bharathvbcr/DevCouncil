@@ -2314,6 +2314,25 @@ CREATE TABLE IF NOT EXISTS seed_rebind (
 );
 "#;
 
+/// Compact per-generation analysis metadata (`status`, `resolver_epoch`,
+/// `resolution_rate`) persisted alongside `generations` so cold readers such as
+/// `devmap build` and `devmap status` can recover `AnalysisStatus`, resolver
+/// currency, and resolution rate without loading or parsing the multi-megabyte
+/// `generations.analysis_json` column.
+///
+/// Strictly additive without a `user_version` bump, matching
+/// [`READER_COMPAT_TABLE`] and [`SEED_REBIND_TABLE`]: older readers ignore it
+/// and older stores without a row fall back to `generations.analysis_json`.
+pub const GENERATION_ANALYSIS_META_TABLE: &str = r#"
+CREATE TABLE IF NOT EXISTS generation_analysis_meta (
+    generation_id        INTEGER PRIMARY KEY,
+    analysis_status_json TEXT NOT NULL,
+    resolver_epoch       TEXT,
+    resolution_rate_json TEXT,
+    analysis_json_bytes  INTEGER NOT NULL DEFAULT 0
+) WITHOUT ROWID;
+"#;
+
 /// The `user_version` the Python engine's `index.sqlite` carries — a database
 /// this kernel never wrote and cannot read. Named once, here, so the store's
 /// refusal and the CLI's `status` report the same number for the same file
@@ -2402,6 +2421,7 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
     SEED_REBIND_TABLE,
+    GENERATION_ANALYSIS_META_TABLE,
 ];
 
 /// The name in the body of a `CREATE [UNIQUE] INDEX [IF NOT EXISTS] <name> ...`

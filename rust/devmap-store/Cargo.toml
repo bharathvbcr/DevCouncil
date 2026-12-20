@@ -247,6 +247,10 @@ name = "v43_precomputed_intel"
 required-features = ["parse"]
 
 [[test]]
+name = "tiered_fts5_and_status_meta"
+required-features = ["parse"]
+
+[[test]]
 name = "symbol_sizes_excluding"
 required-features = ["parse"]
 

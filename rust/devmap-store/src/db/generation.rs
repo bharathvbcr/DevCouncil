@@ -273,6 +273,22 @@ fn unsigned_epoch(text: &str) -> Option<u64> {
     text.parse().ok()
 }
 
+fn resolver_stamp_from_epoch(stored: Option<&str>) -> ResolverStamp {
+    let Some(stored) = stored else {
+        return ResolverStamp::Unrecorded;
+    };
+    let current = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
+    if stored == current {
+        ResolverStamp::Current
+    } else {
+        match (unsigned_epoch(stored), unsigned_epoch(current)) {
+            (Some(stored), Some(current)) if stored < current => ResolverStamp::Older,
+            (Some(stored), Some(current)) if stored > current => ResolverStamp::Newer,
+            _ => ResolverStamp::Different,
+        }
+    }
+}
+
 struct ParsedAnalysisStatusFields {
     resolver_stamp: ResolverStamp,
     analysis_status: Option<AnalysisStatus>,
@@ -367,22 +383,7 @@ fn parse_analysis_status_fields(raw: &str) -> ParsedAnalysisStatusFields {
 
             let resolver_stamp = match (epoch_count, epoch_non_string, epoch_string) {
                 (0, _, _) => ResolverStamp::Unrecorded,
-                (1, false, Some(stored)) => {
-                    let current = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
-                    if stored == current {
-                        ResolverStamp::Current
-                    } else {
-                        match (unsigned_epoch(&stored), unsigned_epoch(current)) {
-                            (Some(stored), Some(current)) if stored < current => {
-                                ResolverStamp::Older
-                            }
-                            (Some(stored), Some(current)) if stored > current => {
-                                ResolverStamp::Newer
-                            }
-                            _ => ResolverStamp::Different,
-                        }
-                    }
-                }
+                (1, false, Some(stored)) => resolver_stamp_from_epoch(Some(stored.as_str())),
                 _ => ResolverStamp::Malformed,
             };
 
@@ -1655,6 +1656,7 @@ impl Store {
         generation: u32,
         node_count: usize,
         whole: bool,
+        deep: bool,
     ) -> Result<Option<String>> {
         if node_count == 0 {
             return Ok(None);
@@ -1705,19 +1707,23 @@ impl Store {
             None => None,
         };
 
-        // The whole check walks every symbol of the generation through the
-        // index, which on a large store is the bulk of a no-change build's work,
-        // so a caller on a hot path (`build`) opts out of it and leaves the
-        // partial-loss count to `status`.
-        // The MATCH above reads only one symbol's postings. Run the deeper
-        // targeted FTS5 integrity check across all five shadow tables (B-tree,
-        // cell payloads, overflow pages) and every `nodes_fts_data` segment
-        // block, and the same over `ask_fts` when the schema has it, so
-        // `status`, `build`, and `fts_verdict` never disagree about shadow page
-        // or non-structure block damage.
-        if let Some(detail) = Self::check_full_text_index_integrity(snapshot)? {
+        // Tiered FTS5 verification:
+        // - Deep mode (`devmap doctor`, `devmap status --deep`,
+        //   `search_index_damage_deep`) runs the full 15-shadow-table
+        //   `PRAGMA integrity_check` and 3-index `fts5vocab` segment scan.
+        // - Default hot paths (`build`, `status`, `search_index_damage`,
+        //   `search_index_unreadable`) run the O(1) readability probe
+        //   (shadow-table presence + single-row read on `ask_fts`/`ask_body_fts`
+        //   paired with the single-symbol `MATCH` above).
+        if deep {
+            if let Some(detail) = Self::check_full_text_index_integrity(snapshot)? {
+                return Ok(Some(fts_damage_reason(&format!(
+                    "the full-text index (`nodes_fts`) failed integrity verification: {detail}"
+                ))));
+            }
+        } else if let Some(detail) = Self::check_full_text_index_readability(snapshot)? {
             return Ok(Some(fts_damage_reason(&format!(
-                "the full-text index (`nodes_fts`) failed integrity verification: {detail}"
+                "the full-text index (`nodes_fts`) failed readability verification: {detail}"
             ))));
         }
         if !whole {
@@ -1785,25 +1791,30 @@ impl Store {
     /// nothing changed. The answer is the reason text, which already names the
     /// remedy; `None` is "no generation" or "the index is readable and whole".
     pub fn search_index_damage(&self) -> Result<Option<String>> {
-        self.search_index_damage_at(true)
+        self.search_index_damage_at(true, false)
+    }
+
+    /// Deep FTS5 integrity verification: runs the single-symbol `MATCH`,
+    /// 15-shadow-table `PRAGMA integrity_check`, 3-index `fts5vocab` segment
+    /// block scan, and whole-index reachability count.
+    ///
+    /// Used on diagnostic surfaces (`devmap doctor`, `devmap status --deep`)
+    /// rather than hot paths.
+    pub fn search_index_damage_deep(&self) -> Result<Option<String>> {
+        self.search_index_damage_at(true, true)
     }
 
     /// [`Self::search_index_damage`] without the whole-index count: only whether
-    /// the index can be read and finds the generation's own symbol.
+    /// the index can be read in O(1) (single-symbol `MATCH` plus shadow-table
+    /// presence across `nodes_fts`, `ask_fts`, and `ask_body_fts`).
     ///
-    /// For a caller on a hot path. `devmap build` asks this before it decides
-    /// nothing changed, and a no-change build is the common one; the count
-    /// behind [`Self::search_index_damage`] walks every symbol through the
-    /// index (measured: +15% instructions on an unchanged 1,893-file build).
-    /// Both depths read every shadow table of the index page by page, so
-    /// neither surface can miss a damaged page the other reports. What the cheap
-    /// depth leaves to `status` is the *logical* loss: rows missing from an
-    /// index that reads cleanly.
+    /// For a caller on a hot path (`devmap build`). Runs zero `PRAGMA
+    /// integrity_check` or `fts5vocab` scans.
     pub fn search_index_unreadable(&self) -> Result<Option<String>> {
-        self.search_index_damage_at(false)
+        self.search_index_damage_at(false, false)
     }
 
-    fn search_index_damage_at(&self, whole: bool) -> Result<Option<String>> {
+    fn search_index_damage_at(&self, whole: bool, deep: bool) -> Result<Option<String>> {
         let conn = lock_conn(&self.conn)?;
         let snapshot = conn.unchecked_transaction()?;
         let Some(generation) = Self::latest_generation_id_locked(&snapshot)? else {
@@ -1821,7 +1832,7 @@ impl Store {
                 |row| row.get::<_, i64>(0).map(|found| found as usize),
             )?
         };
-        self.fts_health_locked(&snapshot, generation, node_count, whole)
+        self.fts_health_locked(&snapshot, generation, node_count, whole, deep)
     }
 
     /// The latest generation's analysis **status**, without its summary.
@@ -1866,15 +1877,35 @@ impl Store {
                 }
             }
         }
-        let raw: Option<Option<String>> = snapshot
-            .query_row(
-                "SELECT analysis_json -> '$.status' FROM generations WHERE id = ?1",
-                params![generation],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(Some(json)) = raw else {
-            return Ok(None);
+        let fast_json: Option<String> = if Self::relation_is_table(
+            &snapshot,
+            "generation_analysis_meta",
+        )? {
+            snapshot
+                .query_row(
+                    "SELECT analysis_status_json FROM generation_analysis_meta WHERE generation_id = ?1",
+                    params![generation],
+                    |row| row.get(0),
+                )
+                .optional()?
+        } else {
+            None
+        };
+        let json = match fast_json {
+            Some(json) => json,
+            None => {
+                let raw: Option<Option<String>> = snapshot
+                    .query_row(
+                        "SELECT analysis_json -> '$.status' FROM generations WHERE id = ?1",
+                        params![generation],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(Some(json)) = raw else {
+                    return Ok(None);
+                };
+                json
+            }
         };
         let status: AnalysisStatus = serde_json::from_str(&json).map_err(|error| {
             refusal(format!(
@@ -1890,7 +1921,13 @@ impl Store {
     /// Inspect store health and verify its snapshot against the current tree.
     /// A quiet queue alone says nothing about edits made without a watcher.
     pub fn status(&self, db_path: &str) -> Result<StoreStatus> {
-        self.status_inner(db_path, None)
+        self.status_inner(db_path, None, false)
+    }
+
+    /// [`Self::status`] with deep FTS5 integrity verification (15 shadow-table
+    /// `PRAGMA integrity_check` calls and 3 `fts5vocab` segment scans).
+    pub fn status_deep(&self, db_path: &str) -> Result<StoreStatus> {
+        self.status_inner(db_path, None, true)
     }
 
     /// Snapshot-only status that reads SQLite state and analyzer currency
@@ -1899,7 +1936,13 @@ impl Store {
     /// Leaves `source_freshness` as `None` with an explicit opt-out reason so
     /// callers never mistake an unverified snapshot for a verified clean tree.
     pub fn status_without_freshness_walk(&self, db_path: &str) -> Result<StoreStatus> {
-        self.status_body(db_path, None, false)
+        self.status_body(db_path, None, false, false)
+    }
+
+    /// [`Self::status_without_freshness_walk`] with deep FTS5 integrity
+    /// verification (`--no-freshness-walk --deep`).
+    pub fn status_without_freshness_walk_deep(&self, db_path: &str) -> Result<StoreStatus> {
+        self.status_body(db_path, None, false, true)
     }
 
     /// [`Self::status`] whose tree walk stops when `cancel` is set.
@@ -1914,7 +1957,7 @@ impl Store {
         db_path: &str,
         cancel: &std::sync::atomic::AtomicBool,
     ) -> Result<StoreStatus> {
-        self.status_inner(db_path, Some(cancel))
+        self.status_inner(db_path, Some(cancel), false)
     }
 
     fn is_build_cancelled(error: &rusqlite::Error) -> bool {
@@ -1929,9 +1972,10 @@ impl Store {
         &self,
         db_path: &str,
         cancel: Option<&std::sync::atomic::AtomicBool>,
+        deep: bool,
     ) -> Result<StoreStatus> {
         let Some(cancel) = cancel else {
-            return self.status_body(db_path, None, true);
+            return self.status_body(db_path, None, true, deep);
         };
         let relay = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
             cancel.load(std::sync::atomic::Ordering::SeqCst),
@@ -1970,7 +2014,7 @@ impl Store {
                 handle,
             };
             let _waits = crate::db::WalkCancelScope::enter(relay);
-            self.status_body(db_path, Some(cancel), true)
+            self.status_body(db_path, Some(cancel), true, deep)
         })
     }
 
@@ -1979,8 +2023,9 @@ impl Store {
         db_path: &str,
         cancel: Option<&std::sync::atomic::AtomicBool>,
         verify_source: bool,
+        deep: bool,
     ) -> Result<StoreStatus> {
-        let mut status = self.status_snapshot(db_path)?;
+        let mut status = self.status_snapshot(db_path, deep)?;
         if let Some(generation) = status.latest_generation {
             if status.pending_count == 0 && status.degraded_reason.is_none() {
                 // The resolver stamp is the one the snapshot read, the same one
@@ -2733,7 +2778,7 @@ generation {latest}; run `devmap status` to re-verify",
         self.generation_counts_locked(&snapshot, generation)
     }
 
-    fn status_snapshot(&self, db_path: &str) -> Result<StoreStatus> {
+    fn status_snapshot(&self, db_path: &str, deep: bool) -> Result<StoreStatus> {
         #[cfg(test)]
         STATUS_SNAPSHOTS.with(|taken| taken.set(taken.get() + 1));
         let conn = lock_conn(&self.conn)?;
@@ -2808,9 +2853,12 @@ generation {latest}; run `devmap status` to re-verify",
         };
         // Inside the same snapshot as the node count it is compared against.
         let fts_reason = match latest {
-            Some(generation) => self.fts_health_locked(&snapshot, generation, node_count, true)?,
+            Some(generation) => {
+                self.fts_health_locked(&snapshot, generation, node_count, true, deep)?
+            }
             None => None,
         };
+        let search_index_damaged = fts_reason.is_some();
         let quarantine_reason = if quarantined_count > 0 {
             // Name the paths. See `StoreStatus::quarantined_paths`: the
             // count alone made a permanently degraded store undiagnosable
@@ -2915,6 +2963,7 @@ generation {latest}; run `devmap status` to re-verify",
             resolver_stamp,
             policy_rule_set,
             policy_stamp_current,
+            search_index_damaged,
         })
     }
 
@@ -2987,6 +3036,36 @@ generation {latest}; run `devmap status` to re-verify",
         generation: u32,
         stamp: ConnectionStamp,
     ) -> Result<ResolverStamp> {
+        if Self::relation_is_table(snapshot, "generation_analysis_meta")? {
+            let meta_row: Option<(String, Option<String>, Option<String>)> = snapshot
+                .query_row(
+                    "SELECT m.analysis_status_json, m.resolver_epoch, m.resolution_rate_json
+                       FROM generation_analysis_meta m
+                       JOIN generations g ON g.id = m.generation_id
+                      WHERE m.generation_id = ?1
+                        AND octet_length(g.analysis_json) = m.analysis_json_bytes",
+                    params![generation],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            if let Some((status_json, epoch, rate_json)) = meta_row {
+                if let Ok(status) = serde_json::from_str::<AnalysisStatus>(&status_json) {
+                    if let Ok(mut cache) = self.generation_analysis_status.lock() {
+                        *cache = Some((generation, status));
+                    }
+                }
+                let rate = match rate_json {
+                    Some(raw_rate) => {
+                        serde_json::from_str::<devmap_analyze::ResolutionRate>(&raw_rate).ok()
+                    }
+                    None => None,
+                };
+                if let Ok(mut checks) = self.generation_checks.lock() {
+                    checks.resolution_rate = Some(Keyed::new(generation, stamp, rate));
+                }
+                return Ok(resolver_stamp_from_epoch(epoch.as_deref()));
+            }
+        }
         let raw: Option<String> = snapshot
             .query_row(
                 "SELECT analysis_json FROM generations WHERE id = ?1",

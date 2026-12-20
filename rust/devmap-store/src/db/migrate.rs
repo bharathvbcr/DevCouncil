@@ -4,20 +4,21 @@ use super::{
 };
 use crate::schema::{
     declared_index_names, declared_index_statements, BUILD_HISTORY_TABLE, COVERAGE_GAPS_TABLE,
-    CREATE_SCHEMA_V3, CURRENT_SCHEMA_VERSION, MIGRATION_V10_TO_V11, MIGRATION_V11_TO_V12,
-    MIGRATION_V12_TO_V13, MIGRATION_V14_TO_V15, MIGRATION_V15_TO_V16, MIGRATION_V16_TO_V17,
-    MIGRATION_V17_TO_V18_BACKFILL_EDGES, MIGRATION_V17_TO_V18_BACKFILL_UNRESOLVED,
-    MIGRATION_V17_TO_V18_RENAME_EDGES, MIGRATION_V17_TO_V18_RENAME_UNRESOLVED,
-    MIGRATION_V18_TO_V19, MIGRATION_V19_TO_V20, MIGRATION_V20_TO_V21, MIGRATION_V21_TO_V22,
-    MIGRATION_V23_TO_V24, MIGRATION_V25_TO_V26, MIGRATION_V26_TO_V27, MIGRATION_V27_TO_V28,
-    MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30, MIGRATION_V30_TO_V31, MIGRATION_V31_TO_V32,
-    MIGRATION_V32_TO_V33, MIGRATION_V33_TO_V34, MIGRATION_V34_TO_V35, MIGRATION_V35_TO_V36,
-    MIGRATION_V36_TO_V37_TABLE, MIGRATION_V37_TO_V38, MIGRATION_V38_TO_V39, MIGRATION_V39_TO_V40,
-    MIGRATION_V39_TO_V40_BYTES_COLUMN, MIGRATION_V3_TO_V4, MIGRATION_V40_TO_V41,
-    MIGRATION_V41_TO_V42, MIGRATION_V42_TO_V43, MIGRATION_V43_TO_V44, MIGRATION_V44_TO_V45,
-    MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7,
-    MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION,
-    READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
+    CREATE_SCHEMA_V3, CURRENT_SCHEMA_VERSION, GENERATION_ANALYSIS_META_TABLE, MIGRATION_V10_TO_V11,
+    MIGRATION_V11_TO_V12, MIGRATION_V12_TO_V13, MIGRATION_V14_TO_V15, MIGRATION_V15_TO_V16,
+    MIGRATION_V16_TO_V17, MIGRATION_V17_TO_V18_BACKFILL_EDGES,
+    MIGRATION_V17_TO_V18_BACKFILL_UNRESOLVED, MIGRATION_V17_TO_V18_RENAME_EDGES,
+    MIGRATION_V17_TO_V18_RENAME_UNRESOLVED, MIGRATION_V18_TO_V19, MIGRATION_V19_TO_V20,
+    MIGRATION_V20_TO_V21, MIGRATION_V21_TO_V22, MIGRATION_V23_TO_V24, MIGRATION_V25_TO_V26,
+    MIGRATION_V26_TO_V27, MIGRATION_V27_TO_V28, MIGRATION_V28_TO_V29, MIGRATION_V29_TO_V30,
+    MIGRATION_V30_TO_V31, MIGRATION_V31_TO_V32, MIGRATION_V32_TO_V33, MIGRATION_V33_TO_V34,
+    MIGRATION_V34_TO_V35, MIGRATION_V35_TO_V36, MIGRATION_V36_TO_V37_TABLE, MIGRATION_V37_TO_V38,
+    MIGRATION_V38_TO_V39, MIGRATION_V39_TO_V40, MIGRATION_V39_TO_V40_BYTES_COLUMN,
+    MIGRATION_V3_TO_V4, MIGRATION_V40_TO_V41, MIGRATION_V41_TO_V42, MIGRATION_V42_TO_V43,
+    MIGRATION_V43_TO_V44, MIGRATION_V44_TO_V45, MIGRATION_V4_TO_V5,
+    MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8,
+    MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE,
+    SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -852,6 +853,13 @@ impl Store {
         Ok(())
     }
 
+    fn heal_generation_analysis_meta_table(conn: &Connection) -> Result<()> {
+        if !conn.is_readonly(rusqlite::MAIN_DB)? {
+            conn.execute_batch(GENERATION_ANALYSIS_META_TABLE)?;
+        }
+        Ok(())
+    }
+
     /// The raw, validated `seed_rebind` row (`None` when the table is absent or
     /// empty), whether or not it still describes the store.
     fn seed_rebind_row(conn: &Connection) -> Result<Option<String>> {
@@ -1298,6 +1306,7 @@ impl Store {
             Self::release_free_pages(tx)?;
             Self::stamp_reader_compat(tx)?;
             Self::heal_seed_rebind_table(tx)?;
+            Self::heal_generation_analysis_meta_table(tx)?;
             Self::validate_schema(tx)?;
             tx.execute(
                 &format!("PRAGMA user_version = {}", CURRENT_SCHEMA_VERSION),
@@ -1800,6 +1809,7 @@ impl Store {
         // later build of the same version added to the fresh schema.
         Self::heal_payload_digest(conn)?;
         Self::heal_seed_rebind_table(conn)?;
+        Self::heal_generation_analysis_meta_table(conn)?;
         // Whatever a same-version writer left unconverted stays so, and the
         // readers refuse it by name; only the migration refuses the store. The
         // list is not dropped: `Store::status` asks the same question of the

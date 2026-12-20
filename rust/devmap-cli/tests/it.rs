@@ -175,6 +175,7 @@ mod the_churn_window_is_an_artifact_input;
 mod the_cli_envelope_names_its_repository;
 mod the_map_reads_the_repository_inventory;
 mod the_workspace_registry_stays_with_the_repository;
+mod tiered_fts5_stream_hash_parity;
 mod tsconfig_path_mapping;
 mod unchanged_skip;
 mod unify_cli_footers_and_daemon_routing;

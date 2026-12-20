@@ -1526,7 +1526,25 @@ pub fn changed_file_state_from_scanned(
         .map(|(path, src)| (path.clone(), devmap_extract::source_identity(src)))
         .collect();
     let current_hashes: BTreeMap<String, u64> = hashed.into_iter().collect();
+    changed_file_state_from_hash_map(store, previous_hashes, current_hashes)
+}
 
+/// Compute [`ChangedFileState`] directly from a [`devmap_extract::ScannedTreeHashes`]
+/// without buffering source text or re-hashing the corpus.
+pub fn changed_file_state_from_hashes(
+    store: &Store,
+    scanned: &devmap_extract::ScannedTreeHashes,
+) -> anyhow::Result<(ChangedFileState, BTreeMap<String, u64>, Vec<String>)> {
+    let previous_hashes = store.latest_file_hashes()?;
+    let current_hashes: BTreeMap<String, u64> = scanned.hashes.iter().cloned().collect();
+    changed_file_state_from_hash_map(store, previous_hashes, current_hashes)
+}
+
+fn changed_file_state_from_hash_map(
+    store: &Store,
+    previous_hashes: BTreeMap<String, u64>,
+    current_hashes: BTreeMap<String, u64>,
+) -> anyhow::Result<(ChangedFileState, BTreeMap<String, u64>, Vec<String>)> {
     if previous_hashes.is_empty() || !store.latest_generation_payload_is_current()? {
         return Ok((
             ChangedFileState {

@@ -50,7 +50,7 @@ fn plan(conn: &Connection, sql: &str) -> Vec<String> {
 /// v41 (#417) the per-generation summary snapshot, v43 the scoped attribution
 /// buckets table, and v44 the four precomputed graph-intelligence summary
 /// tables.
-const PRUNED_PER_GENERATION: [&str; 17] = [
+const PRUNED_PER_GENERATION: [&str; 18] = [
     "generation_coverage_gaps",
     "generation_dead_symbols",
     "generation_edge_snapshots",
@@ -61,6 +61,7 @@ const PRUNED_PER_GENERATION: [&str; 17] = [
     "generation_import_cycles",
     "generation_file_coupling",
     "generation_status_summary",
+    "generation_analysis_meta",
     "generation_layers",
     "generation_subsystems",
     "generation_file_subsystems",
@@ -73,7 +74,7 @@ const PRUNED_PER_GENERATION: [&str; 17] = [
 /// What a generation *reads*, through the compatibility views and the
 /// per-generation tables: the rows a prune must leave whole for a retained
 /// generation and take from a pruned one.
-const READ_BY_GENERATION: [&str; 10] = [
+const READ_BY_GENERATION: [&str; 11] = [
     "nodes_fts_map",
     "generation_nodes",
     "generation_file_rows",
@@ -84,6 +85,7 @@ const READ_BY_GENERATION: [&str; 10] = [
     "generation_edge_snapshots",
     "generation_summary_snapshots",
     "generation_status_summary",
+    "generation_analysis_meta",
 ];
 
 /// The statements that retire one payload with the rows derived from it, each of

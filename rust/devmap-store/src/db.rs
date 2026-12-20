@@ -1688,6 +1688,10 @@ pub struct StoreStatus {
     /// Whether the recorded policy rule-set stamp matches the current
     /// `DEVMAP_INDEX_EXCLUDES` policy. `None` when no generation or no stamp.
     pub policy_stamp_current: Option<bool>,
+    /// Whether the FTS5 health probe run inside `status_snapshot` detected
+    /// damage. Exposed so CLI and MCP status surfaces reuse the snapshot's
+    /// verdict without running FTS5 probing a second time.
+    pub search_index_damaged: bool,
 }
 
 impl StoreStatus {
@@ -3349,7 +3353,8 @@ struct StoredPayload<'a> {
 /// Only the relation gate's test reads this list, so it exists only in test
 /// builds; a release build would otherwise warn that it is never used.
 #[cfg(test)]
-pub(crate) const OPTIONAL_RELATIONS: &[&str] = &["reader_compat", "seed_rebind"];
+pub(crate) const OPTIONAL_RELATIONS: &[&str] =
+    &["reader_compat", "seed_rebind", "generation_analysis_meta"];
 
 /// Serialise `ExtractedRoute::middleware` into the JSON array shape that
 /// `code_graph.rs` and `api_routes.rs` consume, or `None` when no middleware

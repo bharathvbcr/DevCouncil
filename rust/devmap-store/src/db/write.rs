@@ -1442,6 +1442,28 @@ impl Store {
         let gen_id = u32::try_from(tx.last_insert_rowid()).map_err(|_| {
             refusal("generation ID space exhausted; cannot represent another generation")
         })?;
+        if Self::relation_is_table(&tx, "generation_analysis_meta")? {
+            let analysis_status_json =
+                serde_json::to_string(&analysis.status).map_err(|error| {
+                    refusal(format!("analysis status serialization failed: {error}"))
+                })?;
+            let resolution_rate_json =
+                serde_json::to_string(&analysis.resolution_rate).map_err(|error| {
+                    refusal(format!("resolution rate serialization failed: {error}"))
+                })?;
+            tx.execute(
+                "INSERT OR REPLACE INTO generation_analysis_meta
+                 (generation_id, analysis_status_json, resolver_epoch, resolution_rate_json, analysis_json_bytes)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                params![
+                    gen_id,
+                    analysis_status_json,
+                    devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH,
+                    resolution_rate_json,
+                    i64::try_from(analysis_json.len()).unwrap_or(i64::MAX),
+                ],
+            )?;
+        }
         Self::clear_seed_rebind_and_normalize_generations(&tx, repo_root.as_deref())?;
 
         let prev_gen: Option<u32> = tx

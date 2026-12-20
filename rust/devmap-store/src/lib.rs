@@ -69,8 +69,8 @@ pub use edge_index::{
 #[cfg(feature = "parse")]
 pub use extract_cache::{
     extract_scanned_cached, extract_scanned_cached_with_progress, extract_scanned_for_generation,
-    extract_selective_for_generation, extract_tree_cached, extract_tree_cached_with_report,
-    load_cached_extractions_by_hash,
+    extract_selective_for_generation, extract_selective_paths_for_generation, extract_tree_cached,
+    extract_tree_cached_with_report, load_cached_extractions_by_hash,
 };
 pub use index_state::{IndexError, IndexState, RecoveryAction};
 pub use schema::*;
