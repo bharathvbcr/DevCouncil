@@ -681,6 +681,16 @@ impl Resolver {
                     shape,
                     cta,
                 )
+                .or_else(|| {
+                    (family == LangFamily::JsTs && shape.contains('.')).then(|| {
+                        self.evaluate_ts_fluent_chain(
+                            file,
+                            binding.scope.as_deref().or(scope),
+                            shape,
+                            None,
+                        )
+                    })?
+                })
             }) {
                 return Some(from_factory);
             }
@@ -2523,7 +2533,15 @@ impl Resolver {
             }
 
             // 2. Check if member is a method on base_type
-            return self.method_return_nominal_type(family, file, scope, &base_type, member);
+            if let Some(ty) =
+                self.method_return_nominal_type(family, file, scope, &base_type, member)
+            {
+                return Some(ty);
+            }
+            if family == LangFamily::JsTs {
+                return self.evaluate_ts_fluent_chain(file, scope, chain, binding);
+            }
+            return None;
         }
 
         // Namespace-rooted TypeScript factory chain: `z.string().regex(...)` or
@@ -2534,8 +2552,20 @@ impl Resolver {
                 self.resolve_factory_callee(family, file, scope, &format!("{prefix}.{member}"))
             {
                 if let Some(written) = self.return_types.get(&(callee_file, callee)) {
-                    return Self::admissible_nominal_type_for(Some(family), written.trim());
+                    if let Some(ty) =
+                        Self::admissible_nominal_type_for(Some(family), written.trim())
+                    {
+                        return Some(ty);
+                    }
                 }
+            }
+        }
+
+        // Multi-step TypeScript fluent chain fallback (`z.string().min().max()`,
+        // `z.core.string().min()`, `z.object().nullable().refine()`).
+        if family == LangFamily::JsTs {
+            if let Some(ty) = self.evaluate_ts_fluent_chain(file, scope, chain, binding) {
+                return Some(ty);
             }
         }
 
@@ -2657,6 +2687,244 @@ impl Resolver {
             nominal = bare_base.to_string();
         }
         Some(nominal)
+    }
+
+    /// Fluent-chain-only variant of [`Self::method_return_nominal_type`] for
+    /// TypeScript builder methods whose written return type is `this` or an
+    /// indexed parameterized nominal type (`ZodNullable<this>`,
+    /// `ZodFunction<Args, Out>`).
+    fn ts_fluent_method_return_nominal_type(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        base_type: &str,
+        method: &str,
+    ) -> Option<String> {
+        if let Some(nominal) =
+            self.method_return_nominal_type(LangFamily::JsTs, file, scope, base_type, method)
+        {
+            return Some(nominal);
+        }
+        let bare_base = base_type.rsplit("::").next().unwrap_or(base_type);
+        let key = (LangFamily::JsTs, bare_base.to_string(), method.to_string());
+        let (callee_file, callee) = if let Some(hits) = self.type_methods.get(&key) {
+            match hits.as_slice() {
+                [(target_file, target_sym)] => (target_file.clone(), target_sym.clone()),
+                _ => return None,
+            }
+        } else if let Some((found_file, found, _)) =
+            self.inherited_method(LangFamily::JsTs, bare_base, method)
+        {
+            (found_file, found)
+        } else {
+            return None;
+        };
+        let written = self.return_types.get(&(callee_file, callee))?.trim();
+        self.ts_admissible_nominal_return_type(written, Some(bare_base))
+    }
+
+    /// Maximum segments evaluated in a single TypeScript fluent expression
+    /// chain (`z.string().min().max().regex()`).
+    const TS_FLUENT_CHAIN_MAX_STEPS: usize = 32;
+
+    /// Builtin / standard-library TypeScript container and utility generics
+    /// whose outer name must never be treated as a user nominal builder type.
+    const TS_NON_NOMINAL_GENERICS: &'static [&'static str] = &[
+        "Array",
+        "ReadonlyArray",
+        "Set",
+        "ReadonlySet",
+        "Map",
+        "ReadonlyMap",
+        "WeakMap",
+        "WeakSet",
+        "Promise",
+        "PromiseLike",
+        "Record",
+        "Partial",
+        "Required",
+        "Readonly",
+        "Pick",
+        "Omit",
+        "Exclude",
+        "Extract",
+        "NonNullable",
+        "ReturnType",
+        "Parameters",
+        "InstanceType",
+        "Awaited",
+        "Iterable",
+        "AsyncIterable",
+        "Iterator",
+        "Generator",
+        "AsyncGenerator",
+    ];
+
+    /// Extracts an admissible TypeScript nominal type from a written return
+    /// type, handling `this` builder propagation, transparent TS wrappers
+    /// (`T | null`, `Readonly<T>`), and indexed parameterized nominal types
+    /// (`ZodNullable<this>`, `ZodObject<T>`, `ZodFunction<Args, Out>`) while
+    /// refusing builtin container/utility generics (`Promise<T>`, `Array<T>`,
+    /// `Map<K, V>`).
+    pub(super) fn ts_admissible_nominal_return_type(
+        &self,
+        written: &str,
+        current_base: Option<&str>,
+    ) -> Option<String> {
+        let trimmed = written.trim();
+        if trimmed == "this" {
+            return current_base.map(str::to_string);
+        }
+        if let Some(nominal) = Self::admissible_nominal_type_for(Some(LangFamily::JsTs), trimmed) {
+            return Some(nominal);
+        }
+        let s = Self::strip_type_prefixes(trimmed);
+        let s = Self::normalize_ts_nominal_wrappers(s)?;
+        let open = s.find('<')?;
+        if !s.ends_with('>') || s.contains('*') {
+            return None;
+        }
+        let mut depth = 0usize;
+        for (idx, ch) in s[open..].char_indices() {
+            match ch {
+                '<' => depth += 1,
+                '>' => {
+                    depth = depth.checked_sub(1)?;
+                    if depth == 0 && open + idx + 1 != s.len() {
+                        return None;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if depth != 0 {
+            return None;
+        }
+        let outer = s[..open].trim();
+        let bare = outer.rsplit('.').next()?.trim();
+        if !Self::is_plain_ident(bare) || Self::TS_NON_NOMINAL_GENERICS.contains(&bare) {
+            return None;
+        }
+        let indexed_nominal = self.symbol_index.get(bare).is_some_and(|hits| {
+            hits.iter().any(|(_, kind, fam, _)| {
+                *fam == LangFamily::JsTs
+                    && matches!(kind, SymbolKind::Class | SymbolKind::Interface)
+            })
+        });
+        indexed_nominal.then(|| bare.to_string())
+    }
+
+    /// Evaluates a TypeScript fluent expression chain of arbitrary bounded
+    /// length (`z.string().min().max()`, `z.core.string().min()`,
+    /// `z.object().nullable().refine()`, `z.function().input()`, or
+    /// value-rooted `schema.min().max()`), enforcing a nominal type check at
+    /// every step and abstaining immediately when any step lacks nominal
+    /// return-type evidence.
+    pub(super) fn evaluate_ts_fluent_chain(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        chain: &str,
+        binding: Option<&devmap_extract::model::LocalBinding>,
+    ) -> Option<String> {
+        let mut segments: Vec<(&str, bool)> = Vec::new();
+        for raw in chain.split('.') {
+            let (name, is_call) = match Self::called_receiver(raw) {
+                Some(callee) => (callee, true),
+                None => (raw, false),
+            };
+            if !Self::is_plain_ident(name) {
+                return None;
+            }
+            segments.push((name, is_call));
+            if segments.len() > Self::TS_FLUENT_CHAIN_MAX_STEPS {
+                return None;
+            }
+        }
+        if segments.len() < 2 {
+            return None;
+        }
+
+        let root_name = segments[0].0;
+        let root_shadowed = binding.is_some_and(|b| b.name == root_name)
+            || scope.is_some_and(|s| self.scope_shadows(LangFamily::JsTs, file, s, root_name));
+
+        // 1. Determine the starting nominal type and the first remaining step.
+        let mut start: Option<(String, usize)> = None;
+
+        // 1a. Value-rooted chain (`this.builder.step`, `schema.min.max`).
+        if Self::receiver_is_self(root_name) {
+            if let Some(owner) = scope.and_then(|s| self.declaring_type_of(file, s)) {
+                start = Some((owner.to_string(), 1));
+            }
+        } else if let Some(base_ty) = self.receiver_type_for(
+            file,
+            scope,
+            root_name,
+            binding.filter(|b| b.name == root_name),
+        ) {
+            start = Some((base_ty, 1));
+        }
+
+        // 1b. Namespace-rooted factory call (`z.string()`, `z.core.string()`):
+        // walk 1+ namespace segments over `ts_export_graph` to locate the
+        // factory function and seed the chain with its nominal return type.
+        if start.is_none() && !root_shadowed {
+            for ns_len in 1..segments.len() {
+                if segments[..ns_len].iter().any(|(_, is_call)| *is_call) {
+                    break;
+                }
+                let ns_prefix: String = segments[..ns_len]
+                    .iter()
+                    .map(|(seg, _)| *seg)
+                    .collect::<Vec<_>>()
+                    .join(".");
+                let factory_name = segments[ns_len].0;
+                if let Some((callee_file, callee)) = self.ts_export_graph_resolve_receiver_member(
+                    file,
+                    scope,
+                    &ns_prefix,
+                    factory_name,
+                ) {
+                    if let Some(written) = self.return_types.get(&(callee_file, callee)) {
+                        if let Some(ty) =
+                            self.ts_admissible_nominal_return_type(written.trim(), None)
+                        {
+                            start = Some((ty, ns_len + 1));
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 1c. Bare imported or same-file factory root (`string().min().max()`).
+        if start.is_none() && !root_shadowed {
+            if let Some((callee_file, callee)) =
+                self.resolve_factory_callee(LangFamily::JsTs, file, scope, root_name)
+            {
+                if let Some(written) = self.return_types.get(&(callee_file, callee)) {
+                    if let Some(ty) = self.ts_admissible_nominal_return_type(written.trim(), None) {
+                        start = Some((ty, 1));
+                    }
+                }
+            }
+        }
+
+        let (mut current, next_idx) = start?;
+
+        // 2. Propagate nominal types across every remaining fluent step.
+        for &(member, is_call) in &segments[next_idx..] {
+            if !is_call {
+                if let Some(field_ty) = self.field_type_through(file, scope, &current, member) {
+                    current = field_ty;
+                    continue;
+                }
+            }
+            current = self.ts_fluent_method_return_nominal_type(file, scope, &current, member)?;
+        }
+
+        Some(current)
     }
 
     /// `root.field` or `root->field` with exactly one hop of plain identifiers

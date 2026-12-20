@@ -1119,6 +1119,11 @@ pub enum IpcCommand {
         budget: u32,
         /// Clone-only filter: `exact`, `structural`, `near`, or absent for all.
         #[serde(default)]
+        clone_kind: Option<String>,
+        /// Dead-symbols / snapshot singular symbol kind alias (also accepted as
+        /// a deprecated clone-kind fallback on `check: "clones"` when
+        /// `clone_kind` is absent).
+        #[serde(default)]
         kind: Option<String>,
         /// Clone-only filter: ignore groups smaller than this AST node count.
         #[serde(default)]
@@ -1180,6 +1185,8 @@ pub enum IpcCommand {
         limit: usize,
         #[serde(default = "default_merge_queue_max_targets")]
         max_targets: usize,
+        #[serde(default)]
+        external_conflicts: Vec<devmap_query::ExternalConflictPair>,
     },
     /// Static read/write access provenance for one target or a batch of up to 32 targets.
     Access {
@@ -2244,6 +2251,7 @@ trace or pass a symbol name, file path, or `file::symbol`"
         IpcCommand::Diagnostics {
             check,
             budget,
+            clone_kind,
             kind,
             min_nodes,
             path,
@@ -2264,8 +2272,8 @@ trace or pass a symbol name, file path, or `file::symbol`"
                 if *no_churn {
                     rejected.push("no_churn");
                 }
-                if kind.is_some() {
-                    rejected.push("kind");
+                if clone_kind.is_some() {
+                    rejected.push("clone_kind");
                 }
                 if *min_nodes > 0 {
                     rejected.push("min_nodes");
@@ -2294,6 +2302,13 @@ trace or pass a symbol name, file path, or `file::symbol`"
                         rejected.join(", ")
                     ));
                 }
+                if let Some(k) = kind.as_deref() {
+                    if devmap_query::parse_clone_kind(k).is_some() {
+                        return Err(format!(
+                            "kind '{k}' is a clone kind and cannot be used when check is 'dead_symbols'; pass a symbol kind (e.g. 'function', 'struct', 'method')"
+                        ));
+                    }
+                }
                 if *delta && since.is_none() {
                     return Err("diagnostics `delta: true` requires `since`".to_string());
                 }
@@ -2311,6 +2326,9 @@ trace or pass a symbol name, file path, or `file::symbol`"
             }
             "graph_health" => {
                 let mut rejected = Vec::new();
+                if clone_kind.is_some() {
+                    rejected.push("clone_kind");
+                }
                 if kind.is_some() {
                     rejected.push("kind");
                 }
@@ -2368,6 +2386,12 @@ trace or pass a symbol name, file path, or `file::symbol`"
                 ("", *budget, 1, None)
             }
             "clones" => {
+                if kind.is_some() && clone_kind.is_some() {
+                    return Err(
+                        "cannot pass both `kind` and `clone_kind` when check is 'clones'; use `clone_kind`"
+                            .to_string(),
+                    );
+                }
                 let mut rejected = Vec::new();
                 if *no_churn {
                     rejected.push("no_churn");
@@ -2380,6 +2404,11 @@ trace or pass a symbol name, file path, or `file::symbol`"
                 }
                 if *min_confidence > 0.0 {
                     rejected.push("min_confidence");
+                }
+                if let Some(k) = kind.as_deref() {
+                    if devmap_query::parse_clone_kind(k).is_none() {
+                        rejected.push("kind");
+                    }
                 }
                 if !rejected.is_empty() {
                     return Err(format!(
@@ -2401,10 +2430,10 @@ trace or pass a symbol name, file path, or `file::symbol`"
                         ));
                     }
                 }
-                if let Some(kind) = kind {
-                    if devmap_query::parse_clone_kind(kind).is_none() {
+                if let Some(ck) = clone_kind.as_deref() {
+                    if devmap_query::parse_clone_kind(ck).is_none() {
                         return Err(format!(
-                            "clone kind must be 'exact', 'structural', or 'near', got '{kind}'"
+                            "clone_kind must be 'exact', 'structural', or 'near', got '{ck}'"
                         ));
                     }
                 }
@@ -2453,10 +2482,17 @@ trace or pass a symbol name, file path, or `file::symbol`"
                         ));
                     }
                 }
-                if let Some(kind) = kind {
-                    if devmap_query::parse_clone_kind(kind).is_none() {
+                if let Some(ck) = clone_kind.as_deref() {
+                    if devmap_query::parse_clone_kind(ck).is_none() {
                         return Err(format!(
-                            "clone kind must be 'exact', 'structural', or 'near', got '{kind}'"
+                            "clone_kind must be 'exact', 'structural', or 'near', got '{ck}'"
+                        ));
+                    }
+                }
+                if let Some(k) = kind.as_deref() {
+                    if devmap_query::parse_clone_kind(k).is_some() {
+                        return Err(format!(
+                            "kind '{k}' is a clone kind; use `clone_kind` for clones and `kind` for a symbol kind when check is 'snapshot'"
                         ));
                     }
                 }
@@ -2513,6 +2549,7 @@ trace or pass a symbol name, file path, or `file::symbol`"
             base_ref,
             limit,
             max_targets,
+            external_conflicts,
         } => {
             devmap_query::contract::validate_merge_queue_plan_inputs(
                 targets,
@@ -2531,6 +2568,40 @@ trace or pass a symbol name, file path, or `file::symbol`"
                     return Err(format!(
                         "merge_queue_plan base_ref exceeds {MAX_QUERY_BYTES} bytes"
                     ));
+                }
+            }
+            const MAX_EXTERNAL_CONFLICT_PAIRS: usize = 1024;
+            const MAX_EXTERNAL_CONFLICT_PATHS_PER_PAIR: usize = 512;
+            if external_conflicts.len() > MAX_EXTERNAL_CONFLICT_PAIRS {
+                return Err(format!(
+                    "merge_queue_plan external_conflicts exceeds {MAX_EXTERNAL_CONFLICT_PAIRS} pairs"
+                ));
+            }
+            for (idx, pair) in external_conflicts.iter().enumerate() {
+                if pair.target_a.trim().is_empty() || pair.target_b.trim().is_empty() {
+                    return Err(format!(
+                        "merge_queue_plan external_conflicts[{idx}] has empty target_a or target_b"
+                    ));
+                }
+                if pair.target_a.len() > MAX_QUERY_BYTES
+                    || pair.target_b.len() > MAX_QUERY_BYTES
+                    || pair.source.len() > MAX_QUERY_BYTES
+                {
+                    return Err(format!(
+                        "merge_queue_plan external_conflicts[{idx}] field exceeds {MAX_QUERY_BYTES} bytes"
+                    ));
+                }
+                if pair.paths.len() > MAX_EXTERNAL_CONFLICT_PATHS_PER_PAIR {
+                    return Err(format!(
+                        "merge_queue_plan external_conflicts[{idx}] exceeds {MAX_EXTERNAL_CONFLICT_PATHS_PER_PAIR} paths"
+                    ));
+                }
+                for p in &pair.paths {
+                    if p.len() > MAX_QUERY_BYTES {
+                        return Err(format!(
+                            "merge_queue_plan external_conflicts[{idx}] path exceeds {MAX_QUERY_BYTES} bytes"
+                        ));
+                    }
                 }
             }
             ("", default_budget(), 1, None)
@@ -3953,6 +4024,7 @@ pub(crate) fn dispatch_with_stacked(
         IpcCommand::Diagnostics {
             check,
             budget,
+            clone_kind,
             kind,
             min_nodes,
             path,
@@ -3973,7 +4045,13 @@ pub(crate) fn dispatch_with_stacked(
                 if let Some(p) = path {
                     all_paths.push(p);
                 }
-                let filter = devmap_query::NameQueryFilter::new(&all_paths, &languages, &kinds)
+                let mut all_kinds = kinds;
+                if let Some(k) = kind {
+                    if !all_kinds.iter().any(|existing| existing == &k) {
+                        all_kinds.push(k);
+                    }
+                }
+                let filter = devmap_query::NameQueryFilter::new(&all_paths, &languages, &all_kinds)
                     .map_err(anyhow::Error::msg)?;
                 let options = devmap_query::DeadQueryOptions {
                     filter: filter.as_ref(),
@@ -3989,7 +4067,10 @@ pub(crate) fn dispatch_with_stacked(
                 Ok(payload)
             }
             "clones" => {
-                let wanted = kind.as_deref().and_then(devmap_query::parse_clone_kind);
+                let wanted = clone_kind
+                    .as_deref()
+                    .or(kind.as_deref())
+                    .and_then(devmap_query::parse_clone_kind);
                 let gran = granularity
                     .as_deref()
                     .and_then(devmap_query::parse_clone_granularity)
@@ -4025,7 +4106,13 @@ pub(crate) fn dispatch_with_stacked(
                 if let Some(p) = path {
                     all_paths.push(p);
                 }
-                let clone_kind = kind.as_deref().and_then(devmap_query::parse_clone_kind);
+                let mut all_kinds = kinds;
+                if let Some(k) = kind {
+                    if !all_kinds.iter().any(|existing| existing == &k) {
+                        all_kinds.push(k);
+                    }
+                }
+                let clone_kind = clone_kind.as_deref().and_then(devmap_query::parse_clone_kind);
                 let gran = granularity
                     .as_deref()
                     .and_then(devmap_query::parse_clone_granularity)
@@ -4036,7 +4123,7 @@ pub(crate) fn dispatch_with_stacked(
                     since: since.as_deref(),
                     delta,
                     languages: &languages,
-                    kinds: &kinds,
+                    kinds: &all_kinds,
                     min_confidence,
                     clone_kind,
                     min_nodes,
@@ -4079,12 +4166,14 @@ pub(crate) fn dispatch_with_stacked(
             base_ref,
             limit,
             max_targets,
+            external_conflicts,
         } => {
             let root = conflict_query_root(store, stacked)?;
             let opts = devmap_query::MergeQueuePlanOptions {
                 base_ref,
                 limit,
                 max_targets,
+                external_conflicts,
                 ..Default::default()
             };
             let report = engine.merge_queue_plan(&root, &targets, &opts)?;
@@ -8717,6 +8806,7 @@ mod workspace_socket_tests {
                 command: IpcCommand::Diagnostics {
                     check: "graph_health".to_string(),
                     budget: small_budget,
+                    clone_kind: None,
                     kind: None,
                     min_nodes: 0,
                     path: None,
@@ -8854,6 +8944,7 @@ mod workspace_socket_tests {
             base_ref: None,
             limit: 16,
             max_targets: 32,
+            external_conflicts: Vec::new(),
         }))
         .is_err());
 
@@ -8864,11 +8955,60 @@ mod workspace_socket_tests {
                     base_ref: None,
                     limit,
                     max_targets,
+                    external_conflicts: Vec::new(),
                 }))
                 .is_err(),
                 "expected IPC merge_queue_plan to reject max_targets={max_targets}, limit={limit}"
             );
         }
+    }
+
+    #[test]
+    fn diagnostics_validates_kind_as_symbol_kind_and_clone_kind_as_clone_type() {
+        let mk_diag = |check: &str, kind: Option<&str>, clone_kind: Option<&str>| IpcRequest {
+            version: PROTOCOL_VERSION,
+            command: IpcCommand::Diagnostics {
+                check: check.to_string(),
+                budget: 2000,
+                clone_kind: clone_kind.map(str::to_string),
+                kind: kind.map(str::to_string),
+                min_nodes: 0,
+                path: None,
+                paths: Vec::new(),
+                languages: Vec::new(),
+                kinds: Vec::new(),
+                min_confidence: 0.0,
+                include_tests: false,
+                cross_file_only: false,
+                min_similarity: None,
+                granularity: None,
+                since: None,
+                delta: false,
+                no_churn: false,
+            },
+        };
+
+        // dead_symbols accepts symbol kind, rejects clone_kind and clone types in kind.
+        assert!(validate_request(&mk_diag("dead_symbols", Some("function"), None)).is_ok());
+        assert!(validate_request(&mk_diag("dead_symbols", None, Some("exact"))).is_err());
+        assert!(validate_request(&mk_diag("dead_symbols", Some("exact"), None)).is_err());
+
+        // clones accepts clone_kind, accepts deprecated clone type in kind when clone_kind absent,
+        // rejects both together, and rejects symbol kinds in kind.
+        assert!(validate_request(&mk_diag("clones", None, Some("exact"))).is_ok());
+        assert!(validate_request(&mk_diag("clones", Some("exact"), None)).is_ok());
+        assert!(validate_request(&mk_diag("clones", Some("exact"), Some("near"))).is_err());
+        assert!(validate_request(&mk_diag("clones", Some("function"), None)).is_err());
+
+        // snapshot accepts both symbol kind and clone_kind, rejects clone type in kind.
+        assert!(
+            validate_request(&mk_diag("snapshot", Some("function"), Some("structural"))).is_ok()
+        );
+        assert!(validate_request(&mk_diag("snapshot", Some("exact"), None)).is_err());
+
+        // graph_health rejects both kind and clone_kind.
+        assert!(validate_request(&mk_diag("graph_health", Some("function"), None)).is_err());
+        assert!(validate_request(&mk_diag("graph_health", None, Some("exact"))).is_err());
     }
 
     #[test]
@@ -9082,5 +9222,69 @@ mod workspace_socket_tests {
                 "{tool} retry_guidance must mention `budget`: {guidance}"
             );
         }
+    }
+
+    #[test]
+    fn ipc_merge_queue_plan_external_conflicts_wire_compat_and_validation() {
+        // Omitting external_conflicts from JSON must deserialize cleanly (wire-compatible).
+        let legacy_json = json!({
+            "version": PROTOCOL_VERSION,
+            "cmd": "merge_queue_plan",
+            "targets": ["pr-a", "pr-b"]
+        });
+        let legacy_req: IpcRequest =
+            serde_json::from_value(legacy_json).expect("deserialize legacy MergeQueuePlan");
+        assert!(validate_request(&legacy_req).is_ok());
+        match legacy_req.command {
+            IpcCommand::MergeQueuePlan {
+                external_conflicts, ..
+            } => assert!(external_conflicts.is_empty()),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Supplying external_conflicts must deserialize with default source and pass validation.
+        let with_ext_json = json!({
+            "version": PROTOCOL_VERSION,
+            "cmd": "merge_queue_plan",
+            "targets": ["pr-a", "pr-b"],
+            "external_conflicts": [
+                {
+                    "target_a": "pr-a",
+                    "target_b": "pr-b",
+                    "paths": ["NOTES.txt"]
+                }
+            ]
+        });
+        let with_ext_req: IpcRequest = serde_json::from_value(with_ext_json)
+            .expect("deserialize MergeQueuePlan with external_conflicts");
+        assert!(validate_request(&with_ext_req).is_ok());
+        match with_ext_req.command {
+            IpcCommand::MergeQueuePlan {
+                external_conflicts, ..
+            } => {
+                assert_eq!(external_conflicts.len(), 1);
+                assert_eq!(external_conflicts[0].source, "git_merge_tree");
+                assert_eq!(external_conflicts[0].paths, vec!["NOTES.txt".to_string()]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Empty target_a/target_b must be rejected by validate_request.
+        let bad_req = IpcRequest {
+            version: PROTOCOL_VERSION,
+            command: IpcCommand::MergeQueuePlan {
+                targets: vec!["pr-a".into(), "pr-b".into()],
+                base_ref: None,
+                limit: 16,
+                max_targets: 32,
+                external_conflicts: vec![devmap_query::ExternalConflictPair {
+                    target_a: "".into(),
+                    target_b: "pr-b".into(),
+                    source: "git_merge_tree".into(),
+                    paths: vec!["NOTES.txt".into()],
+                }],
+            },
+        };
+        assert!(validate_request(&bad_req).is_err());
     }
 }

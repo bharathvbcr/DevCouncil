@@ -207,12 +207,17 @@ use super::*;
 /// 36: JS/TS value-position string-literal receivers (`"..."`, `'...'`,
 /// `` `...` ``) classify as `UnresolvedClass::Builtin` strictly by receiver
 /// literal syntax, so stored JS/TS unresolved classes are stale.
-/// 37: with no `go.mod` supplied, the resolver infers a synthetic root
+/// 37: Unified TypeScript module export graph (`ts_export_graph`), multi-hop
+/// namespace path-walking, multi-step TypeScript fluent expression evaluator
+/// (`evaluate_ts_fluent_chain`), and callable `$constructor(...)` factory
+/// bindings (extraction v145), so stored JS/TS edges and unresolved classes
+/// are stale.
+/// 38: with no `go.mod` supplied, the resolver infers a synthetic root
 /// `GoModule` from shared intra-repository import prefixes (using only
 /// persisted extraction data, never `source_code`), so Go imports of local
 /// packages bind to them identically on cold, warm, and snapshot-delta builds
 /// and stored Go edges and unresolved classes are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "37";
+pub const RESOLUTION_REUSE_EPOCH: &str = "38";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -2465,10 +2470,11 @@ impl Resolver {
                     )
                 {
                     {
+                        let recv_scope = read_scope(call.caller_symbol.as_deref(), &call.span);
                         if let Some((target_f, imported)) = self.import_binding_for_site(
                             family,
                             &ext.file_path,
-                            read_scope(call.caller_symbol.as_deref(), &call.span).as_deref(),
+                            recv_scope.as_deref(),
                             &recv,
                             Site::of(call.span.start_byte),
                         ) {
@@ -2576,6 +2582,26 @@ impl Resolver {
                                         "the receiver is an imported value whose type is not known"
                                             .to_string(),
                                 }));
+                            }
+                        }
+                        if resolution.is_none() && family == LangFamily::JsTs && recv.contains('.')
+                        {
+                            let root = Self::path_root(&recv);
+                            if ext.local_binding_at(call.span.start_byte, root).is_none() {
+                                if let Some((resolved_file, resolved_sym)) = self
+                                    .ts_export_graph_resolve_receiver_member(
+                                        &ext.file_path,
+                                        recv_scope.as_deref(),
+                                        &recv,
+                                        &method,
+                                    )
+                                {
+                                    resolution = Some(Arc::new(Resolution::ImportScoped {
+                                        target_symbol: resolved_sym,
+                                        target_file: resolved_file,
+                                        imported_from: recv.clone(),
+                                    }));
+                                }
                             }
                         }
                     }
