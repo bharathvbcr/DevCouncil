@@ -609,15 +609,15 @@ func (s *Server) processJob(job prGateJob) {
 				dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, suite.Dedup)
 
 				if suite.PRGateErr == nil && !isPRGateReportDegraded(suite.PRGate) && isVerifyReportCacheable(suite.Verify) {
-					patchKey := VerdictPatchKey{
+					treeKey := VerdictTreeKey{
 						InstallationID: job.installation.ID,
 						Owner:          job.owner,
 						Repo:           job.repoName,
-						BaseRef:        job.baseRef,
-						TargetPatchID:  suite.Dedup.TargetPatchID,
+						BaseTreeSHA:    suite.BaseTreeSHA,
+						HeadTreeSHA:    suite.HeadTreeSHA,
 						ToolVersion:    s.toolVersion,
 					}
-					s.verdicts.Put(commitKey, patchKey, CachedVerdict{
+					s.verdicts.Put(commitKey, treeKey, CachedVerdict{
 						PRGate:             suite.PRGate,
 						Verify:             suite.Verify,
 						Dedup:              suite.Dedup,
@@ -647,7 +647,7 @@ func (s *Server) processJob(job prGateJob) {
 			dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, fallbackDedup)
 
 			if runErr == nil && !isPRGateReportDegraded(report) && isVerifyReportCacheable(derivedVerify) {
-				s.verdicts.Put(commitKey, VerdictPatchKey{}, CachedVerdict{
+				s.verdicts.Put(commitKey, VerdictTreeKey{}, CachedVerdict{
 					PRGate:             report,
 					Verify:             derivedVerify,
 					Dedup:              fallbackDedup,

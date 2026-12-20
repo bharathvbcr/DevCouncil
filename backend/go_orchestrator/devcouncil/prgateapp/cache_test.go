@@ -289,7 +289,7 @@ func TestWarmBaseCorruptionRecoveryFallsBackClosed(t *testing.T) {
 	}
 }
 
-func TestVerdictCacheCleanRebasePatchIDReuseAndOverlapInvalidation(t *testing.T) {
+func TestVerdictCacheTreeSHAReuseAndRebaseInvalidation(t *testing.T) {
 	fx := newGitHTTPFixture(t, "")
 	base1 := fx.commitFile("src/feature.rs", "pub fn calc() -> i32 {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n    let e = 5;\n    a + b + c + d + e\n}\n", "base1")
 	_ = fx.commitFile("docs/readme.md", "hello\n", "base1 docs")
@@ -299,11 +299,16 @@ func TestVerdictCacheCleanRebasePatchIDReuseAndOverlapInvalidation(t *testing.T)
 	runGit(t, fx.workDir, "checkout", "-b", "pr-v1", base1)
 	head1 := fx.commitFile("src/feature.rs", "pub fn calc() -> i32 {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n    let e = 50;\n    a + b + c + d + e\n}\n", "pr change e=50")
 
+	// Metadata-only amend on base1 (different HeadSHA, identical BaseTreeSHA and HeadTreeSHA).
+	runGit(t, fx.workDir, "checkout", "-b", "pr-v1-amend", head1)
+	runGit(t, fx.workDir, "commit", "--amend", "-m", "pr change e=50 (amended message)")
+	headAmend := runGit(t, fx.workDir, "rev-parse", "HEAD")
+
 	// Advance main to base2 touching ONLY an unrelated file (docs/readme.md).
 	runGit(t, fx.workDir, "checkout", "main")
 	base2 := fx.commitFile("docs/readme.md", "hello updated\n", "base2 unrelated docs")
 
-	// Clean rebase of PR onto base2 (identical git patch-id --stable).
+	// Clean rebase of PR onto base2 (different BaseTreeSHA and HeadTreeSHA).
 	runGit(t, fx.workDir, "checkout", "-b", "pr-v2", base2)
 	runGit(t, fx.workDir, "cherry-pick", head1)
 	head2 := runGit(t, fx.workDir, "rev-parse", "HEAD")
@@ -312,7 +317,7 @@ func TestVerdictCacheCleanRebasePatchIDReuseAndOverlapInvalidation(t *testing.T)
 	runGit(t, fx.workDir, "checkout", "main")
 	base3 := fx.commitFile("src/feature.rs", "pub fn calc() -> i32 {\n    let a = 100;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n    let e = 5;\n    a + b + c + d + e\n}\n", "base3 overlapping feature.rs")
 
-	// Rebase PR onto base3 (clean cherry-pick, identical patch-id, but overlapping base file changed!).
+	// Rebase PR onto base3 (different BaseTreeSHA and HeadTreeSHA).
 	runGit(t, fx.workDir, "checkout", "-b", "pr-v3", base3)
 	runGit(t, fx.workDir, "cherry-pick", head1)
 	head3 := runGit(t, fx.workDir, "rev-parse", "HEAD")
@@ -362,6 +367,9 @@ func TestVerdictCacheCleanRebasePatchIDReuseAndOverlapInvalidation(t *testing.T)
 	if res1.Dedup.TargetPatchID == "" {
 		t.Fatalf("expected non-empty TargetPatchID")
 	}
+	if res1.BaseTreeSHA == "" || res1.HeadTreeSHA == "" {
+		t.Fatalf("expected resolved tree SHAs, got base=%q head=%q", res1.BaseTreeSHA, res1.HeadTreeSHA)
+	}
 	if calls := countLinesMatching(t, devmapLog, "prgate-bundle"); calls != 1 {
 		t.Fatalf("expected 1 Stage 3 prgate-bundle invocation after run #1, got %d", calls)
 	}
@@ -375,12 +383,12 @@ func TestVerdictCacheCleanRebasePatchIDReuseAndOverlapInvalidation(t *testing.T)
 			HeadSHA:        head1,
 			ToolVersion:    toolVer,
 		},
-		VerdictPatchKey{
+		VerdictTreeKey{
 			InstallationID: 3003,
 			Owner:          "acme",
 			Repo:           "rebase-demo",
-			BaseRef:        "main",
-			TargetPatchID:  res1.Dedup.TargetPatchID,
+			BaseTreeSHA:    res1.BaseTreeSHA,
+			HeadTreeSHA:    res1.HeadTreeSHA,
 			ToolVersion:    toolVer,
 		},
 		CachedVerdict{
@@ -394,8 +402,30 @@ func TestVerdictCacheCleanRebasePatchIDReuseAndOverlapInvalidation(t *testing.T)
 		},
 	)
 
-	// Run 2: clean rebase (base2, head2) where base1..base2 only touched docs/readme.md
-	// -> patch-ID cache HIT, Stage 3 NOT invoked (count stays 1).
+	// Run 2: metadata-only amend (base1, headAmend) -> identical tree SHAs ->
+	// tree-SHA cache HIT, Stage 3 NOT invoked (count stays 1).
+	resAmend, err := runner.RunSuite(context.Background(), RunRequest{
+		InstallationID: 3003,
+		Owner:          "acme",
+		Repo:           "rebase-demo",
+		CloneURL:       fx.cloneURL,
+		BaseRef:        "main",
+		BaseSHA:        base1,
+		HeadSHA:        headAmend,
+		PullNumber:     30,
+		EventType:      "pull_request",
+		VerdictCache:   verdicts,
+		ToolVersion:    toolVer,
+	})
+	if err != nil || resAmend.PRGateErr != nil {
+		t.Fatalf("RunSuite #2 (amend) failed: err=%v prgateErr=%v", err, resAmend.PRGateErr)
+	}
+	if calls := countLinesMatching(t, devmapLog, "prgate-bundle"); calls != 1 {
+		t.Fatalf("expected metadata-only amend tree-SHA cache hit to skip Stage 3, got %d invocations", calls)
+	}
+
+	// Run 3: rebase onto base2 where base1..base2 touched docs/readme.md ->
+	// BaseTreeSHA changed -> MUST miss tree-SHA cache and re-run Stage 3 (count becomes 2).
 	res2, err := runner.RunSuite(context.Background(), RunRequest{
 		InstallationID: 3003,
 		Owner:          "acme",
@@ -410,17 +440,17 @@ func TestVerdictCacheCleanRebasePatchIDReuseAndOverlapInvalidation(t *testing.T)
 		ToolVersion:    toolVer,
 	})
 	if err != nil || res2.PRGateErr != nil {
-		t.Fatalf("RunSuite #2 failed: err=%v prgateErr=%v", err, res2.PRGateErr)
+		t.Fatalf("RunSuite #3 (base2) failed: err=%v prgateErr=%v", err, res2.PRGateErr)
 	}
 	if res2.Dedup.TargetPatchID != res1.Dedup.TargetPatchID {
 		t.Fatalf("expected identical patch-id on clean rebase: %q vs %q", res2.Dedup.TargetPatchID, res1.Dedup.TargetPatchID)
 	}
-	if calls := countLinesMatching(t, devmapLog, "prgate-bundle"); calls != 1 {
-		t.Fatalf("expected clean-rebase patch-ID cache hit to skip Stage 3, got %d invocations", calls)
+	if calls := countLinesMatching(t, devmapLog, "prgate-bundle"); calls != 2 {
+		t.Fatalf("expected base-tree drift on rebase to miss verdict cache (want 2 Stage 3 invocations), got %d", calls)
 	}
 
-	// Run 3: rebase onto base3 where base2..base3 modified src/feature.rs (overlapping!)
-	// -> must MISS patch-ID cache and re-run Stage 3 (count becomes 2).
+	// Run 4: rebase onto base3 where base2..base3 modified src/feature.rs ->
+	// BaseTreeSHA changed -> MUST miss tree-SHA cache and re-run Stage 3 (count becomes 3).
 	res3, err := runner.RunSuite(context.Background(), RunRequest{
 		InstallationID: 3003,
 		Owner:          "acme",
@@ -435,10 +465,10 @@ func TestVerdictCacheCleanRebasePatchIDReuseAndOverlapInvalidation(t *testing.T)
 		ToolVersion:    toolVer,
 	})
 	if err != nil || res3.PRGateErr != nil {
-		t.Fatalf("RunSuite #3 failed: err=%v prgateErr=%v", err, res3.PRGateErr)
+		t.Fatalf("RunSuite #4 (base3) failed: err=%v prgateErr=%v", err, res3.PRGateErr)
 	}
-	if calls := countLinesMatching(t, devmapLog, "prgate-bundle"); calls != 2 {
-		t.Fatalf("expected overlapping base change to invalidate patch-ID reuse (want 2 Stage 3 invocations), got %d", calls)
+	if calls := countLinesMatching(t, devmapLog, "prgate-bundle"); calls != 3 {
+		t.Fatalf("expected overlapping base change to miss tree-SHA cache (want 3 Stage 3 invocations), got %d", calls)
 	}
 }
 
@@ -639,7 +669,8 @@ func TestVerdictCacheBoundsTTLVersionSaltAndFailClosed(t *testing.T) {
 	cache.now = func() time.Time { return now }
 
 	baseSHA := strings.Repeat("a", 40)
-	putEntry := func(inst int64, head, patch, ver, outcome string, degraded int) {
+	baseTree := strings.Repeat("b", 40)
+	putEntry := func(inst int64, head, headTree, ver, outcome string, degraded int) {
 		ck := VerdictCommitKey{
 			InstallationID: inst,
 			Owner:          "acme",
@@ -648,12 +679,12 @@ func TestVerdictCacheBoundsTTLVersionSaltAndFailClosed(t *testing.T) {
 			HeadSHA:        head,
 			ToolVersion:    ver,
 		}
-		pk := VerdictPatchKey{
+		tk := VerdictTreeKey{
 			InstallationID: inst,
 			Owner:          "acme",
 			Repo:           "demo",
-			BaseRef:        "main",
-			TargetPatchID:  patch,
+			BaseTreeSHA:    baseTree,
+			HeadTreeSHA:    headTree,
 			ToolVersion:    ver,
 		}
 		rep := prgate.Report{Outcome: outcome}
@@ -661,7 +692,7 @@ func TestVerdictCacheBoundsTTLVersionSaltAndFailClosed(t *testing.T) {
 		if isPRGateReportDegraded(rep) {
 			return
 		}
-		cache.Put(ck, pk, CachedVerdict{
+		cache.Put(ck, tk, CachedVerdict{
 			PRGate:  rep,
 			Verify:  VerifyReport{BaseSHA: baseSHA, HeadSHA: head, Passed: true},
 			BaseSHA: baseSHA,
@@ -670,11 +701,11 @@ func TestVerdictCacheBoundsTTLVersionSaltAndFailClosed(t *testing.T) {
 	}
 
 	// Degraded / error outcomes must NEVER be cached.
-	putEntry(1, strings.Repeat("1", 40), "p1", "v1", prgate.OutcomeError, 0)
+	putEntry(1, strings.Repeat("1", 40), strings.Repeat("c", 40), "v1", prgate.OutcomeError, 0)
 	if cache.Len() != 0 {
 		t.Fatalf("expected error outcome not to be cached, got len=%d", cache.Len())
 	}
-	putEntry(1, strings.Repeat("1", 40), "p1", "v1", prgate.OutcomeSuccess, 1)
+	putEntry(1, strings.Repeat("1", 40), strings.Repeat("c", 40), "v1", prgate.OutcomeSuccess, 1)
 	if cache.Len() != 0 {
 		t.Fatalf("expected degraded outcome not to be cached, got len=%d", cache.Len())
 	}
@@ -683,13 +714,16 @@ func TestVerdictCacheBoundsTTLVersionSaltAndFailClosed(t *testing.T) {
 	h1 := strings.Repeat("1", 40)
 	h2 := strings.Repeat("2", 40)
 	h3 := strings.Repeat("3", 40)
-	putEntry(1, h1, "p1", "v1", prgate.OutcomeSuccess, 0)
-	putEntry(1, h2, "p2", "v1", prgate.OutcomeSuccess, 0)
+	t1 := strings.Repeat("d", 40)
+	t2 := strings.Repeat("e", 40)
+	t3 := strings.Repeat("f", 40)
+	putEntry(1, h1, t1, "v1", prgate.OutcomeSuccess, 0)
+	putEntry(1, h2, t2, "v1", prgate.OutcomeSuccess, 0)
 	// Touch h1 so h2 becomes LRU.
 	if _, ok := cache.GetByCommit(VerdictCommitKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseSHA: baseSHA, HeadSHA: h1, ToolVersion: "v1"}); !ok {
 		t.Fatalf("expected h1 hit")
 	}
-	putEntry(1, h3, "p3", "v1", prgate.OutcomeSuccess, 0)
+	putEntry(1, h3, t3, "v1", prgate.OutcomeSuccess, 0)
 	if cache.Len() != 2 {
 		t.Fatalf("expected bounded len=2, got %d", cache.Len())
 	}
@@ -700,13 +734,16 @@ func TestVerdictCacheBoundsTTLVersionSaltAndFailClosed(t *testing.T) {
 	if _, ok := cache.GetByCommit(VerdictCommitKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseSHA: baseSHA, HeadSHA: h1, ToolVersion: "v2"}); ok {
 		t.Fatalf("expected version salt mismatch to miss")
 	}
+	if _, ok := cache.GetByTree(VerdictTreeKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseTreeSHA: baseTree, HeadTreeSHA: t1, ToolVersion: "v2"}); ok {
+		t.Fatalf("expected tree key version salt mismatch to miss")
+	}
 	// TTL expiration.
 	now = now.Add(11 * time.Minute)
 	if _, ok := cache.GetByCommit(VerdictCommitKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseSHA: baseSHA, HeadSHA: h1, ToolVersion: "v1"}); ok {
 		t.Fatalf("expected expired entry to miss")
 	}
-	if _, ok := cache.GetByPatchID(VerdictPatchKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseRef: "main", TargetPatchID: "p3", ToolVersion: "v1"}); ok {
-		t.Fatalf("expected expired patch-id entry to miss")
+	if _, ok := cache.GetByTree(VerdictTreeKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseTreeSHA: baseTree, HeadTreeSHA: t3, ToolVersion: "v1"}); ok {
+		t.Fatalf("expected expired tree-SHA entry to miss")
 	}
 }
 
@@ -912,5 +949,322 @@ func TestRestartRecoveryCleansLegacyBasesPrunesWorktreesAndBoundsSnapshotCache(t
 	}
 	if restartedSnap.Len() != 1 {
 		t.Fatalf("expected restarted SnapshotCache to evict down to 1 entry, got %d", restartedSnap.Len())
+	}
+}
+
+func TestVerdictCacheMissesOnDisjointBaseCallerAndPolicyEdits(t *testing.T) {
+	fx := newGitHTTPFixture(t, "")
+	_ = fx.commitFile("lib.py", "def compute(x):\n    return x + 1\n", "base lib.py")
+	_ = fx.commitFile("caller.py", "from lib import compute\n\ndef run():\n    return compute(1)\n", "base caller.py")
+	_ = fx.commitFile(".devcouncil.yaml", "version: 1\n", "base policy")
+	base1 := runGit(t, fx.workDir, "rev-parse", "HEAD")
+
+	// PR branch edits lib.py on base1.
+	runGit(t, fx.workDir, "checkout", "-b", "pr-v1", base1)
+	head1 := fx.commitFile("lib.py", "def compute(x, y=0):\n    return x + y + 1\n", "pr edits lib.py")
+
+	// Base2 edits a disjoint caller file (caller.py).
+	runGit(t, fx.workDir, "checkout", "main")
+	base2 := fx.commitFile("caller.py", "from lib import compute\n\ndef run():\n    return compute(1, 2)\n", "base2 edits caller.py")
+	runGit(t, fx.workDir, "checkout", "-b", "pr-v2", base2)
+	runGit(t, fx.workDir, "cherry-pick", head1)
+	head2 := runGit(t, fx.workDir, "rev-parse", "HEAD")
+
+	// Base3 edits a disjoint policy file (.devcouncil.yaml).
+	runGit(t, fx.workDir, "checkout", "main")
+	base3 := fx.commitFile(".devcouncil.yaml", "version: 1\nstrict: true\n", "base3 edits policy")
+	runGit(t, fx.workDir, "checkout", "-b", "pr-v3", base3)
+	runGit(t, fx.workDir, "cherry-pick", head1)
+	head3 := runGit(t, fx.workDir, "rev-parse", "HEAD")
+
+	fx.pushAll()
+
+	verifyLog := filepath.Join(t.TempDir(), "dcverify.count")
+	devmapLog := filepath.Join(t.TempDir(), "devmap.log")
+	devmapWrapper := writeWarmCacheCountingDevMapWrapper(t, testsupport.Devmap(t), devmapLog, "")
+
+	gh := &fakeGitHub{}
+	cliRunner := &CLIRunner{
+		DevMapBin:   devmapWrapper,
+		DCVerifyBin: writeFakeDCVerify(t, verifyLog),
+		BuildIndex:  true,
+		Timeout:     2 * time.Minute,
+	}
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        cliRunner,
+		ToolVersion:   "test-tree-cache-v1",
+	})
+	defer srv.Shutdown(context.Background())
+
+	repo := RepositoryBody{
+		ID:         801,
+		Name:       "caller-drift",
+		FullName:   "acme/caller-drift",
+		Visibility: "public",
+		CloneURL:   fx.cloneURL,
+		Owner:      AccountOwner{ID: 100, Login: "acme"},
+	}
+
+	readVerifyCount := func() int {
+		b, err := os.ReadFile(verifyLog)
+		if err != nil {
+			return 0
+		}
+		return len(strings.Fields(string(b)))
+	}
+
+	// Run 1: initial PR on (base1, head1).
+	rec := sendSignedWebhook(t, srv.Handler(), "pull_request", "drift-1", PullRequestEvent{
+		Action:       "opened",
+		Number:       1,
+		PullRequest:  PullRequestBody{Number: 1, Base: GitCommitRef{SHA: base1, Ref: "main"}, Head: GitCommitRef{SHA: head1}},
+		Repository:   repo,
+		Installation: InstallationRef{ID: 901},
+	})
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("run 1 status = %d", rec.Code)
+	}
+	if err := srv.WaitIdle(context.Background()); err != nil {
+		t.Fatalf("WaitIdle 1: %v", err)
+	}
+	if got := readVerifyCount(); got != 1 {
+		t.Fatalf("run 1 Stage 2 count = %d, want 1", got)
+	}
+	if got := countLinesMatching(t, devmapLog, "prgate-bundle"); got != 1 {
+		t.Fatalf("run 1 Stage 3 count = %d, want 1", got)
+	}
+
+	// Run 2: rebased onto base2 (disjoint caller.py edit) -> MUST miss verdict cache.
+	rec = sendSignedWebhook(t, srv.Handler(), "pull_request", "drift-2", PullRequestEvent{
+		Action:       "synchronize",
+		Number:       1,
+		PullRequest:  PullRequestBody{Number: 1, Base: GitCommitRef{SHA: base2, Ref: "main"}, Head: GitCommitRef{SHA: head2}},
+		Repository:   repo,
+		Installation: InstallationRef{ID: 901},
+	})
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("run 2 status = %d", rec.Code)
+	}
+	if err := srv.WaitIdle(context.Background()); err != nil {
+		t.Fatalf("WaitIdle 2: %v", err)
+	}
+	if got := readVerifyCount(); got != 2 {
+		t.Fatalf("disjoint caller.py base edit must miss verdict cache: Stage 2 count = %d, want 2", got)
+	}
+	if got := countLinesMatching(t, devmapLog, "prgate-bundle"); got != 2 {
+		t.Fatalf("disjoint caller.py base edit must miss verdict cache: Stage 3 count = %d, want 2", got)
+	}
+
+	// Run 3: rebased onto base3 (disjoint .devcouncil.yaml edit) -> MUST miss verdict cache.
+	rec = sendSignedWebhook(t, srv.Handler(), "pull_request", "drift-3", PullRequestEvent{
+		Action:       "synchronize",
+		Number:       1,
+		PullRequest:  PullRequestBody{Number: 1, Base: GitCommitRef{SHA: base3, Ref: "main"}, Head: GitCommitRef{SHA: head3}},
+		Repository:   repo,
+		Installation: InstallationRef{ID: 901},
+	})
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("run 3 status = %d", rec.Code)
+	}
+	if err := srv.WaitIdle(context.Background()); err != nil {
+		t.Fatalf("WaitIdle 3: %v", err)
+	}
+	if got := readVerifyCount(); got != 3 {
+		t.Fatalf("disjoint .devcouncil.yaml base edit must miss verdict cache: Stage 2 count = %d, want 3", got)
+	}
+	if got := countLinesMatching(t, devmapLog, "prgate-bundle"); got != 3 {
+		t.Fatalf("disjoint .devcouncil.yaml base edit must miss verdict cache: Stage 3 count = %d, want 3", got)
+	}
+}
+
+func TestVerdictCacheMissesOnPythonIndentationEdit(t *testing.T) {
+	fx := newGitHTTPFixture(t, "")
+	base1 := fx.commitFile("auth.py", "def allow(is_admin):\n    if is_admin:\n        return False\n    return False\n", "base auth.py")
+
+	// PR head1: properly indented return True inside if is_admin.
+	runGit(t, fx.workDir, "checkout", "-b", "pr-auth", base1)
+	head1 := fx.commitFile("auth.py", "def allow(is_admin):\n    if is_admin:\n        return True\n    return False\n", "allow admin")
+
+	// PR head2 on the SAME base1: dedents return True (whitespace-only diff vs head1,
+	// identical git patch-id --stable against base1!).
+	runGit(t, fx.workDir, "checkout", "-b", "pr-auth-dedent", base1)
+	head2 := fx.commitFile("auth.py", "def allow(is_admin):\n    if is_admin:\n    return True\n    return False\n", "dedent return True")
+
+	fx.pushAll()
+
+	verifyLog := filepath.Join(t.TempDir(), "dcverify.count")
+	devmapLog := filepath.Join(t.TempDir(), "devmap.log")
+	devmapWrapper := writeWarmCacheCountingDevMapWrapper(t, testsupport.Devmap(t), devmapLog, "")
+
+	gh := &fakeGitHub{}
+	cliRunner := &CLIRunner{
+		DevMapBin:   devmapWrapper,
+		DCVerifyBin: writeFakeDCVerify(t, verifyLog),
+		BuildIndex:  true,
+		Timeout:     2 * time.Minute,
+	}
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        cliRunner,
+		ToolVersion:   "test-tree-cache-v1",
+	})
+	defer srv.Shutdown(context.Background())
+
+	repo := RepositoryBody{
+		ID:         802,
+		Name:       "py-indent",
+		FullName:   "acme/py-indent",
+		Visibility: "public",
+		CloneURL:   fx.cloneURL,
+		Owner:      AccountOwner{ID: 100, Login: "acme"},
+	}
+
+	readVerifyCount := func() int {
+		b, err := os.ReadFile(verifyLog)
+		if err != nil {
+			return 0
+		}
+		return len(strings.Fields(string(b)))
+	}
+
+	// Run 1: initial PR on (base1, head1).
+	rec := sendSignedWebhook(t, srv.Handler(), "pull_request", "indent-1", PullRequestEvent{
+		Action:       "opened",
+		Number:       2,
+		PullRequest:  PullRequestBody{Number: 2, Base: GitCommitRef{SHA: base1, Ref: "main"}, Head: GitCommitRef{SHA: head1}},
+		Repository:   repo,
+		Installation: InstallationRef{ID: 902},
+	})
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("run 1 status = %d", rec.Code)
+	}
+	if err := srv.WaitIdle(context.Background()); err != nil {
+		t.Fatalf("WaitIdle 1: %v", err)
+	}
+	if got := readVerifyCount(); got != 1 {
+		t.Fatalf("run 1 Stage 2 count = %d, want 1", got)
+	}
+	if got := countLinesMatching(t, devmapLog, "prgate-bundle"); got != 1 {
+		t.Fatalf("run 1 Stage 3 count = %d, want 1", got)
+	}
+
+	// Run 2: indentation-only edit on same base -> MUST miss verdict cache.
+	rec = sendSignedWebhook(t, srv.Handler(), "pull_request", "indent-2", PullRequestEvent{
+		Action:       "synchronize",
+		Number:       2,
+		PullRequest:  PullRequestBody{Number: 2, Base: GitCommitRef{SHA: base1, Ref: "main"}, Head: GitCommitRef{SHA: head2}},
+		Repository:   repo,
+		Installation: InstallationRef{ID: 902},
+	})
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("run 2 status = %d", rec.Code)
+	}
+	if err := srv.WaitIdle(context.Background()); err != nil {
+		t.Fatalf("WaitIdle 2: %v", err)
+	}
+	if got := readVerifyCount(); got != 2 {
+		t.Fatalf("Python indentation edit must miss verdict cache: Stage 2 count = %d, want 2", got)
+	}
+	if got := countLinesMatching(t, devmapLog, "prgate-bundle"); got != 2 {
+		t.Fatalf("Python indentation edit must miss verdict cache: Stage 3 count = %d, want 2", got)
+	}
+}
+
+func TestVerdictCacheHitsOnMetadataOnlyCommitAmend(t *testing.T) {
+	fx := newGitHTTPFixture(t, "")
+	base1 := fx.commitFile("auth.py", "def allow(is_admin):\n    return False\n", "base auth.py")
+
+	runGit(t, fx.workDir, "checkout", "-b", "pr-amend", base1)
+	head1 := fx.commitFile("auth.py", "def allow(is_admin):\n    return bool(is_admin)\n", "original commit message")
+
+	// Amend commit message only: different HeadSHA, identical BaseTreeSHA and HeadTreeSHA.
+	runGit(t, fx.workDir, "checkout", "-b", "pr-amend-v2", head1)
+	runGit(t, fx.workDir, "commit", "--amend", "-m", "amended commit message only")
+	head2 := runGit(t, fx.workDir, "rev-parse", "HEAD")
+	if head1 == head2 {
+		t.Fatalf("expected amended commit to produce a new HeadSHA")
+	}
+
+	fx.pushAll()
+
+	verifyLog := filepath.Join(t.TempDir(), "dcverify.count")
+	devmapLog := filepath.Join(t.TempDir(), "devmap.log")
+	devmapWrapper := writeWarmCacheCountingDevMapWrapper(t, testsupport.Devmap(t), devmapLog, "")
+
+	gh := &fakeGitHub{}
+	cliRunner := &CLIRunner{
+		DevMapBin:   devmapWrapper,
+		DCVerifyBin: writeFakeDCVerify(t, verifyLog),
+		BuildIndex:  true,
+		Timeout:     2 * time.Minute,
+	}
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        cliRunner,
+		ToolVersion:   "test-tree-cache-v1",
+	})
+	defer srv.Shutdown(context.Background())
+
+	repo := RepositoryBody{
+		ID:         803,
+		Name:       "amend-demo",
+		FullName:   "acme/amend-demo",
+		Visibility: "public",
+		CloneURL:   fx.cloneURL,
+		Owner:      AccountOwner{ID: 100, Login: "acme"},
+	}
+
+	readVerifyCount := func() int {
+		b, err := os.ReadFile(verifyLog)
+		if err != nil {
+			return 0
+		}
+		return len(strings.Fields(string(b)))
+	}
+
+	// Run 1: initial PR on (base1, head1).
+	rec := sendSignedWebhook(t, srv.Handler(), "pull_request", "amend-1", PullRequestEvent{
+		Action:       "opened",
+		Number:       3,
+		PullRequest:  PullRequestBody{Number: 3, Base: GitCommitRef{SHA: base1, Ref: "main"}, Head: GitCommitRef{SHA: head1}},
+		Repository:   repo,
+		Installation: InstallationRef{ID: 903},
+	})
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("run 1 status = %d", rec.Code)
+	}
+	if err := srv.WaitIdle(context.Background()); err != nil {
+		t.Fatalf("WaitIdle 1: %v", err)
+	}
+	if got := readVerifyCount(); got != 1 {
+		t.Fatalf("run 1 Stage 2 count = %d, want 1", got)
+	}
+	if got := countLinesMatching(t, devmapLog, "prgate-bundle"); got != 1 {
+		t.Fatalf("run 1 Stage 3 count = %d, want 1", got)
+	}
+
+	// Run 2: metadata-only commit amend -> MUST hit tree-SHA verdict cache and skip Stage 2 & Stage 3.
+	rec = sendSignedWebhook(t, srv.Handler(), "pull_request", "amend-2", PullRequestEvent{
+		Action:       "synchronize",
+		Number:       3,
+		PullRequest:  PullRequestBody{Number: 3, Base: GitCommitRef{SHA: base1, Ref: "main"}, Head: GitCommitRef{SHA: head2}},
+		Repository:   repo,
+		Installation: InstallationRef{ID: 903},
+	})
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("run 2 status = %d", rec.Code)
+	}
+	if err := srv.WaitIdle(context.Background()); err != nil {
+		t.Fatalf("WaitIdle 2: %v", err)
+	}
+	if got := readVerifyCount(); got != 1 {
+		t.Fatalf("metadata-only commit amend must hit verdict cache: Stage 2 count = %d, want 1", got)
+	}
+	if got := countLinesMatching(t, devmapLog, "prgate-bundle"); got != 1 {
+		t.Fatalf("metadata-only commit amend must hit verdict cache: Stage 3 count = %d, want 1", got)
 	}
 }

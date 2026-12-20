@@ -243,7 +243,7 @@ func TestVerdictCacheTenantIsolationAndBounds(t *testing.T) {
 	cache.now = func() time.Time { return now }
 
 	k1 := VerdictCommitKey{InstallationID: 100, Owner: "acme", Repo: "app", BaseSHA: testBaseSHA, HeadSHA: testHeadSHA, ToolVersion: "v1"}
-	p1 := VerdictPatchKey{InstallationID: 100, Owner: "acme", Repo: "app", BaseRef: "main", TargetPatchID: "patch-1", ToolVersion: "v1"}
+	t1 := VerdictTreeKey{InstallationID: 100, Owner: "acme", Repo: "app", BaseTreeSHA: strings.Repeat("a", 40), HeadTreeSHA: strings.Repeat("b", 40), ToolVersion: "v1"}
 	v1 := CachedVerdict{
 		PRGate:       prgate.Report{Outcome: prgate.OutcomeSuccess, BaseSHA: testBaseSHA, HeadSHA: testHeadSHA},
 		Verify:       VerifyReport{Verdict: VerifyVerdictPassed, Passed: true, ChangedFiles: []string{"a.go"}},
@@ -251,7 +251,7 @@ func TestVerdictCacheTenantIsolationAndBounds(t *testing.T) {
 		HeadSHA:      testHeadSHA,
 		ChangedFiles: []string{"a.go"},
 	}
-	cache.Put(k1, p1, v1)
+	cache.Put(k1, t1, v1)
 
 	// Different installationID must NOT see tenant 100's verdict.
 	otherTenant := k1
@@ -259,10 +259,10 @@ func TestVerdictCacheTenantIsolationAndBounds(t *testing.T) {
 	if _, ok := cache.GetByCommit(otherTenant); ok {
 		t.Fatalf("cross-installation commit cache leak")
 	}
-	otherPatch := p1
-	otherPatch.InstallationID = 200
-	if _, ok := cache.GetByPatchID(otherPatch); ok {
-		t.Fatalf("cross-installation patch cache leak")
+	otherTree := t1
+	otherTree.InstallationID = 200
+	if _, ok := cache.GetByTree(otherTree); ok {
+		t.Fatalf("cross-installation tree cache leak")
 	}
 
 	// Different toolVersion must NOT hit.
@@ -271,18 +271,30 @@ func TestVerdictCacheTenantIsolationAndBounds(t *testing.T) {
 	if _, ok := cache.GetByCommit(otherTool); ok {
 		t.Fatalf("toolVersion mismatch must not hit verdict cache")
 	}
+	otherTreeTool := t1
+	otherTreeTool.ToolVersion = "v2"
+	if _, ok := cache.GetByTree(otherTreeTool); ok {
+		t.Fatalf("toolVersion mismatch must not hit tree verdict cache")
+	}
+
+	// Missing tree SHA must fail closed.
+	invalidTree := t1
+	invalidTree.HeadTreeSHA = ""
+	if _, ok := cache.GetByTree(invalidTree); ok {
+		t.Fatalf("empty HeadTreeSHA must fail closed")
+	}
 
 	// Bounded LRU eviction with maxEntries = 2.
 	k2 := k1
 	k2.HeadSHA = "3333333333333333333333333333333333333333"
 	k3 := k1
 	k3.HeadSHA = "4444444444444444444444444444444444444444"
-	cache.Put(k2, VerdictPatchKey{}, v1)
+	cache.Put(k2, VerdictTreeKey{}, v1)
 	// Touch k1 so k2 becomes LRU.
 	if _, ok := cache.GetByCommit(k1); !ok {
 		t.Fatalf("expected k1 hit")
 	}
-	cache.Put(k3, VerdictPatchKey{}, v1)
+	cache.Put(k3, VerdictTreeKey{}, v1)
 	if cache.Len() != 2 {
 		t.Fatalf("cache.Len() = %d, want 2", cache.Len())
 	}
@@ -298,8 +310,8 @@ func TestVerdictCacheTenantIsolationAndBounds(t *testing.T) {
 	if _, ok := cache.GetByCommit(k1); ok {
 		t.Fatalf("expected expired entry k1 to miss")
 	}
-	if _, ok := cache.GetByPatchID(p1); ok {
-		t.Fatalf("expected expired patch entry p1 to miss")
+	if _, ok := cache.GetByTree(t1); ok {
+		t.Fatalf("expected expired tree entry t1 to miss")
 	}
 }
 
@@ -338,7 +350,7 @@ func TestVerdictCacheDoesNotCacheDegradedResults(t *testing.T) {
 	}
 }
 
-func TestCleanRebasePatchIDVerdictCacheHitAndOverlapFallback(t *testing.T) {
+func TestTreeSHAVerdictCacheHitOnAmendAndRebaseFallback(t *testing.T) {
 	fx := newGitHTTPFixture(t, "")
 	baseShared := "pub fn alpha() -> i32 { 1 }\n\n// line 1\n// line 2\n// line 3\n// line 4\n// line 5\n\npub fn beta() -> i32 { 0 }\n"
 	_ = fx.commitFile("src/shared.rs", baseShared, "base 1")
@@ -349,20 +361,25 @@ func TestCleanRebasePatchIDVerdictCacheHitAndOverlapFallback(t *testing.T) {
 	runGit(t, fx.workDir, "checkout", "-b", "pr-1", base1)
 	head1 := fx.commitFile("src/shared.rs", strings.Replace(baseShared, "alpha() -> i32 { 1 }", "alpha() -> i32 { 2 }", 1), "pr edits alpha")
 
+	// Metadata-only amend of pr-1 on base1 (identical base & head trees).
+	runGit(t, fx.workDir, "checkout", "-b", "pr-1-amend", head1)
+	runGit(t, fx.workDir, "commit", "--amend", "-m", "pr edits alpha (amended message)")
+	headAmend := runGit(t, fx.workDir, "rev-parse", "HEAD")
+
 	// Advance main to base2 editing ONLY src/other.rs (disjoint from PR's src/shared.rs).
 	runGit(t, fx.workDir, "checkout", "main")
 	base2 := fx.commitFile("src/other.rs", "pub fn other() -> i32 { 42 }\n", "main edits unrelated other.rs")
 
-	// Cleanly rebase pr-1 onto base2 -> head2 has identical git patch-id --stable.
+	// Rebase pr-1 onto base2 -> BaseTreeSHA changed, so tree-SHA cache must miss.
 	runGit(t, fx.workDir, "checkout", "-b", "pr-1-rebased-clean", base2)
 	runGit(t, fx.workDir, "cherry-pick", head1)
 	head2 := runGit(t, fx.workDir, "rev-parse", "HEAD")
 
-	// Advance main to base3 editing beta() in src/shared.rs (overlapping file, non-conflicting hunk).
+	// Advance main to base3 editing beta() in src/shared.rs.
 	runGit(t, fx.workDir, "checkout", "main")
 	base3 := fx.commitFile("src/shared.rs", strings.Replace(baseShared, "beta() -> i32 { 0 }", "beta() -> i32 { 9 }", 1), "main edits shared.rs")
 
-	// Rebase pr-1 onto base3 -> head3 has identical patch-id, but base1..base3 modified src/shared.rs!
+	// Rebase pr-1 onto base3 -> BaseTreeSHA changed, so tree-SHA cache must miss.
 	runGit(t, fx.workDir, "checkout", "-b", "pr-1-rebased-overlap", base3)
 	runGit(t, fx.workDir, "cherry-pick", head1)
 	head3 := runGit(t, fx.workDir, "rev-parse", "HEAD")
@@ -406,7 +423,7 @@ func TestCleanRebasePatchIDVerdictCacheHitAndOverlapFallback(t *testing.T) {
 		Owner:      AccountOwner{ID: 100, Login: "acme"},
 	}
 
-	// 1. Initial PR run on (base1, head1) -> cold run, Stage 3 runs once.
+	// 1. Initial PR run on (base1, head1) -> cold run, Stage 2/3 runs once.
 	rec := sendSignedWebhook(t, srv.Handler(), "pull_request", "rebase-1", PullRequestEvent{
 		Action:       "opened",
 		Number:       1,
@@ -421,10 +438,28 @@ func TestCleanRebasePatchIDVerdictCacheHitAndOverlapFallback(t *testing.T) {
 		t.Fatalf("WaitIdle 1: %v", err)
 	}
 	if got := readCount(); got != 1 {
-		t.Fatalf("after initial run: Stage 3 count = %d, want 1", got)
+		t.Fatalf("after initial run: Stage 2/3 count = %d, want 1", got)
 	}
 
-	// 2. Clean rebase onto base2 (disjoint base diff) -> targetPatchID hit! Stage 3 skipped!
+	// 2. Metadata-only amend on base1 -> tree-SHA hit! Stage 2/3 skipped!
+	rec = sendSignedWebhook(t, srv.Handler(), "pull_request", "rebase-amend", PullRequestEvent{
+		Action:       "synchronize",
+		Number:       1,
+		PullRequest:  PullRequestBody{Number: 1, Base: GitCommitRef{SHA: base1, Ref: "main"}, Head: GitCommitRef{SHA: headAmend}},
+		Repository:   repo,
+		Installation: InstallationRef{ID: 888},
+	})
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("run amend status = %d", rec.Code)
+	}
+	if err := srv.WaitIdle(context.Background()); err != nil {
+		t.Fatalf("WaitIdle amend: %v", err)
+	}
+	if got := readCount(); got != 1 {
+		t.Fatalf("after metadata-only amend: Stage 2/3 count = %d, want 1 (cached verdict reused)", got)
+	}
+
+	// 3. Rebase onto base2 (disjoint base diff) -> BaseTreeSHA changed, MUST fall through to fresh run!
 	rec = sendSignedWebhook(t, srv.Handler(), "pull_request", "rebase-2", PullRequestEvent{
 		Action:       "synchronize",
 		Number:       1,
@@ -438,11 +473,11 @@ func TestCleanRebasePatchIDVerdictCacheHitAndOverlapFallback(t *testing.T) {
 	if err := srv.WaitIdle(context.Background()); err != nil {
 		t.Fatalf("WaitIdle 2: %v", err)
 	}
-	if got := readCount(); got != 1 {
-		t.Fatalf("after clean disjoint rebase: Stage 3 count = %d, want 1 (cached verdict reused)", got)
+	if got := readCount(); got != 2 {
+		t.Fatalf("after disjoint base rebase: Stage 2/3 count = %d, want 2 (fallback to fresh run)", got)
 	}
 
-	// 3. Rebase onto base3 (overlapping modification to src/shared.rs) -> MUST fall through to fresh run!
+	// 4. Rebase onto base3 (overlapping modification to src/shared.rs) -> MUST fall through to fresh run!
 	rec = sendSignedWebhook(t, srv.Handler(), "pull_request", "rebase-3", PullRequestEvent{
 		Action:       "synchronize",
 		Number:       1,
@@ -456,7 +491,7 @@ func TestCleanRebasePatchIDVerdictCacheHitAndOverlapFallback(t *testing.T) {
 	if err := srv.WaitIdle(context.Background()); err != nil {
 		t.Fatalf("WaitIdle 3: %v", err)
 	}
-	if got := readCount(); got != 2 {
-		t.Fatalf("after overlapping rebase: Stage 3 count = %d, want 2 (fallback to fresh run)", got)
+	if got := readCount(); got != 3 {
+		t.Fatalf("after overlapping rebase: Stage 2/3 count = %d, want 3 (fallback to fresh run)", got)
 	}
 }

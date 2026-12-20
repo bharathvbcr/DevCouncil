@@ -67,6 +67,8 @@ type SuiteResult struct {
 	PRGateErr             error
 	Verify                VerifyReport
 	Dedup                 DedupReport
+	BaseTreeSHA           string
+	HeadTreeSHA           string
 	ShortCircuitedByDedup bool
 }
 
@@ -771,14 +773,26 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 		}, nil
 	}
 
-	// Clean-rebase verdict cache check by targetPatchID: reuse cached pr-gate
-	// and verify verdicts only when changed files have zero overlapping
-	// modifications between the cached BaseSHA and the new req.BaseSHA.
-	if cachedPRGate, cachedVerify, hit := r.tryPatchIDVerdictReuse(runCtx, checkout, req, dedupReport.TargetPatchID); hit {
+	// Resolve exact Git tree hashes for base and head commits before Stage 2
+	// and Stage 3. Fail closed (skip tree-SHA reuse) if either tree hash cannot
+	// be resolved.
+	baseTreeSHA, baseTreeErr := resolveCommitTreeSHA(runCtx, checkout.repoDir, checkout.noAuthGitEnv, req.BaseSHA)
+	headTreeSHA, headTreeErr := resolveCommitTreeSHA(runCtx, checkout.repoDir, checkout.noAuthGitEnv, req.HeadSHA)
+	if baseTreeErr != nil || headTreeErr != nil {
+		baseTreeSHA = ""
+		headTreeSHA = ""
+	}
+
+	// Exact tree-pair verdict cache check: reuse cached pr-gate and verify
+	// verdicts only when both BaseTreeSHA and HeadTreeSHA match (e.g.
+	// metadata-only commit rewrites such as `git commit --amend`).
+	if cachedPRGate, cachedVerify, hit := r.tryTreeSHAVerdictReuse(runCtx, checkout, req, baseTreeSHA, headTreeSHA); hit {
 		result := SuiteResult{
-			PRGate: cachedPRGate,
-			Verify: cachedVerify,
-			Dedup:  dedupReport,
+			PRGate:      cachedPRGate,
+			Verify:      cachedVerify,
+			Dedup:       dedupReport,
+			BaseTreeSHA: baseTreeSHA,
+			HeadTreeSHA: headTreeSHA,
 		}
 		if len(checkout.fetchedSiblings) > 0 {
 			plan, labels := r.runMergeQueuePlanStage(runCtx, checkout, req, dedupReport)
@@ -814,7 +828,9 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 	})
 
 	result := SuiteResult{
-		Dedup: dedupReport,
+		Dedup:       dedupReport,
+		BaseTreeSHA: baseTreeSHA,
+		HeadTreeSHA: headTreeSHA,
 	}
 	// A run cut off at its deadline is not a verdict.
 	if runCtx.Err() != nil {
@@ -1183,53 +1199,50 @@ func (r *CLIRunner) runDevMapCacheUnpack(ctx context.Context, worktreeDir string
 	return err
 }
 
-func (r *CLIRunner) tryPatchIDVerdictReuse(
+func resolveCommitTreeSHA(ctx context.Context, repoDir string, env []string, commitSHA string) (string, error) {
+	if !gitrev.IsSHA40(commitSHA) {
+		return "", errors.New("invalid commit SHA")
+	}
+	treeSHA, err := runHardenedGit(ctx, repoDir, env, "rev-parse", "--verify", commitSHA+"^{tree}")
+	if err != nil {
+		return "", err
+	}
+	treeSHA = strings.ToLower(strings.TrimSpace(treeSHA))
+	if !gitrev.IsSHA40(treeSHA) {
+		return "", fmt.Errorf("git rev-parse returned invalid tree SHA %q", treeSHA)
+	}
+	return treeSHA, nil
+}
+
+func (r *CLIRunner) tryTreeSHAVerdictReuse(
 	ctx context.Context,
 	checkout *ephemeralCheckout,
 	req RunRequest,
-	targetPatchID string,
+	baseTreeSHA string,
+	headTreeSHA string,
 ) (prgate.Report, VerifyReport, bool) {
-	if req.VerdictCache == nil || targetPatchID == "" || strings.TrimSpace(req.BaseRef) == "" {
+	if req.VerdictCache == nil || !gitrev.IsSHA40(baseTreeSHA) || !gitrev.IsSHA40(headTreeSHA) {
 		return prgate.Report{}, VerifyReport{}, false
 	}
 	toolVersion := strings.TrimSpace(req.ToolVersion)
 	if toolVersion == "" {
 		toolVersion = r.ToolVersion()
 	}
-	cached, ok := req.VerdictCache.GetByPatchID(VerdictPatchKey{
+	cached, ok := req.VerdictCache.GetByTree(VerdictTreeKey{
 		InstallationID: req.InstallationID,
 		Owner:          req.Owner,
 		Repo:           req.Repo,
-		BaseRef:        req.BaseRef,
-		TargetPatchID:  targetPatchID,
+		BaseTreeSHA:    baseTreeSHA,
+		HeadTreeSHA:    headTreeSHA,
 		ToolVersion:    toolVersion,
 	})
-	if !ok || !gitrev.IsSHA40(cached.BaseSHA) || len(cached.ChangedFiles) == 0 {
+	if !ok {
 		return prgate.Report{}, VerifyReport{}, false
 	}
 
 	targetBase := req.BaseSHA
 	if mb, err := gitMergeBase(ctx, checkout.repoDir, checkout.noAuthGitEnv, req.BaseSHA, req.HeadSHA); err == nil {
 		targetBase = mb
-	}
-	targetFiles, err := gitDiffChangedPaths(ctx, checkout.repoDir, checkout.noAuthGitEnv, targetBase, req.HeadSHA)
-	if err != nil || len(targetFiles) == 0 {
-		return prgate.Report{}, VerifyReport{}, false
-	}
-	if !equalStringSlices(targetFiles, cached.ChangedFiles) {
-		return prgate.Report{}, VerifyReport{}, false
-	}
-
-	// Verify zero overlapping modifications between the cached BaseSHA and the
-	// new BaseSHA. Fail closed if git diff cannot inspect cached.BaseSHA..req.BaseSHA.
-	if !strings.EqualFold(cached.BaseSHA, req.BaseSHA) {
-		baseDiffFiles, diffErr := gitDiffChangedPaths(ctx, checkout.repoDir, checkout.noAuthGitEnv, cached.BaseSHA, req.BaseSHA)
-		if diffErr != nil {
-			return prgate.Report{}, VerifyReport{}, false
-		}
-		if hasStringIntersection(targetFiles, baseDiffFiles) {
-			return prgate.Report{}, VerifyReport{}, false
-		}
 	}
 
 	prGate := cached.PRGate
@@ -1241,34 +1254,6 @@ func (r *CLIRunner) tryPatchIDVerdictReuse(
 	verifyRep.BaseSHA = req.BaseSHA
 	verifyRep.HeadSHA = req.HeadSHA
 	return prGate, verifyRep, true
-}
-
-func equalStringSlices(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	for i := range a {
-		if a[i] != b[i] {
-			return false
-		}
-	}
-	return true
-}
-
-func hasStringIntersection(a, b []string) bool {
-	if len(a) == 0 || len(b) == 0 {
-		return false
-	}
-	set := make(map[string]struct{}, len(a))
-	for _, s := range a {
-		set[s] = struct{}{}
-	}
-	for _, s := range b {
-		if _, ok := set[s]; ok {
-			return true
-		}
-	}
-	return false
 }
 
 // RunReviewSlice produces an InternalReviewSlice for metered agentic review

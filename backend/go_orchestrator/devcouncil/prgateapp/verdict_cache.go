@@ -49,37 +49,37 @@ func (k VerdictCommitKey) valid() bool {
 		k.BaseSHA != "" && k.HeadSHA != "" && k.ToolVersion != ""
 }
 
-// VerdictPatchKey uniquely identifies a deterministic verdict by canonical
-// `git patch-id --stable` on a target base branch, strictly partitioned by
-// tenant (installationID, owner, repo) and salted with toolVersion.
-type VerdictPatchKey struct {
+// VerdictTreeKey uniquely identifies a deterministic verdict by exact Git
+// (baseTreeSHA, headTreeSHA) tree hashes, strictly partitioned by tenant
+// (installationID, owner, repo) and salted with toolVersion.
+type VerdictTreeKey struct {
 	InstallationID int64
 	Owner          string
 	Repo           string
-	BaseRef        string
-	TargetPatchID  string
+	BaseTreeSHA    string
+	HeadTreeSHA    string
 	ToolVersion    string
 }
 
-func (k VerdictPatchKey) normalize() VerdictPatchKey {
-	return VerdictPatchKey{
+func (k VerdictTreeKey) normalize() VerdictTreeKey {
+	return VerdictTreeKey{
 		InstallationID: k.InstallationID,
 		Owner:          strings.ToLower(strings.TrimSpace(k.Owner)),
 		Repo:           strings.ToLower(strings.TrimSpace(k.Repo)),
-		BaseRef:        strings.TrimSpace(k.BaseRef),
-		TargetPatchID:  strings.ToLower(strings.TrimSpace(k.TargetPatchID)),
+		BaseTreeSHA:    strings.ToLower(strings.TrimSpace(k.BaseTreeSHA)),
+		HeadTreeSHA:    strings.ToLower(strings.TrimSpace(k.HeadTreeSHA)),
 		ToolVersion:    strings.TrimSpace(k.ToolVersion),
 	}
 }
 
-func (k VerdictPatchKey) valid() bool {
+func (k VerdictTreeKey) valid() bool {
 	return k.InstallationID > 0 && k.Owner != "" && k.Repo != "" &&
-		k.BaseRef != "" && k.TargetPatchID != "" && k.ToolVersion != ""
+		k.BaseTreeSHA != "" && k.HeadTreeSHA != "" && k.ToolVersion != ""
 }
 
 // CachedVerdict holds deterministic, non-degraded PR Gate and Verify reports
 // (plus optional non-degraded Dedup metadata) for reuse on reopens, merge_group
-// transitions, and clean rebases.
+// transitions, and metadata-only commit rewrites with identical base and head trees.
 //
 // Privacy invariant: CachedVerdict NEVER stores InternalReviewSlice source
 // context or private diff hunks.
@@ -108,8 +108,8 @@ func cloneCachedVerdict(v CachedVerdict) CachedVerdict {
 
 type verdictEntry struct {
 	commitKey VerdictCommitKey
-	patchKey  VerdictPatchKey
-	hasPatch  bool
+	treeKey   VerdictTreeKey
+	hasTree   bool
 	verdict   CachedVerdict
 	expiresAt time.Time
 	elem      *list.Element
@@ -123,7 +123,7 @@ type VerdictCache struct {
 	maxEntries int
 	now        func() time.Time
 	byCommit   map[VerdictCommitKey]*verdictEntry
-	byPatch    map[VerdictPatchKey]*verdictEntry
+	byTree     map[VerdictTreeKey]*verdictEntry
 	lru        *list.List // front = most recently used
 }
 
@@ -141,7 +141,7 @@ func NewVerdictCache(ttl time.Duration, maxEntries int) *VerdictCache {
 		maxEntries: maxEntries,
 		now:        time.Now,
 		byCommit:   make(map[VerdictCommitKey]*verdictEntry),
-		byPatch:    make(map[VerdictPatchKey]*verdictEntry),
+		byTree:     make(map[VerdictTreeKey]*verdictEntry),
 		lru:        list.New(),
 	}
 }
@@ -173,9 +173,9 @@ func (c *VerdictCache) GetByCommit(key VerdictCommitKey) (CachedVerdict, bool) {
 	return cloneCachedVerdict(entry.verdict), true
 }
 
-// GetByPatchID returns a cloned CachedVerdict for a (baseRef, targetPatchID)
-// entry if present and unexpired.
-func (c *VerdictCache) GetByPatchID(key VerdictPatchKey) (CachedVerdict, bool) {
+// GetByTree returns a cloned CachedVerdict for an exact (baseTreeSHA,
+// headTreeSHA) tree pair if present and unexpired.
+func (c *VerdictCache) GetByTree(key VerdictTreeKey) (CachedVerdict, bool) {
 	if c == nil {
 		return CachedVerdict{}, false
 	}
@@ -188,7 +188,7 @@ func (c *VerdictCache) GetByPatchID(key VerdictPatchKey) (CachedVerdict, bool) {
 	defer c.mu.Unlock()
 
 	now := c.now()
-	entry, ok := c.byPatch[k]
+	entry, ok := c.byTree[k]
 	if !ok {
 		return CachedVerdict{}, false
 	}
@@ -201,9 +201,9 @@ func (c *VerdictCache) GetByPatchID(key VerdictPatchKey) (CachedVerdict, bool) {
 }
 
 // Put stores a deterministic verdict indexed by commitKey and optionally by
-// patchKey (when patchKey is valid). Existing entries for commitKey are
+// treeKey (when treeKey is valid). Existing entries for commitKey are
 // replaced cleanly.
-func (c *VerdictCache) Put(commitKey VerdictCommitKey, patchKey VerdictPatchKey, verdict CachedVerdict) {
+func (c *VerdictCache) Put(commitKey VerdictCommitKey, treeKey VerdictTreeKey, verdict CachedVerdict) {
 	if c == nil {
 		return
 	}
@@ -211,8 +211,8 @@ func (c *VerdictCache) Put(commitKey VerdictCommitKey, patchKey VerdictPatchKey,
 	if !ck.valid() {
 		return
 	}
-	pk := patchKey.normalize()
-	hasPatch := pk.valid()
+	tk := treeKey.normalize()
+	hasTree := tk.valid()
 
 	cloned := cloneCachedVerdict(verdict)
 	if len(cloned.ChangedFiles) > 0 {
@@ -231,15 +231,15 @@ func (c *VerdictCache) Put(commitKey VerdictCommitKey, patchKey VerdictPatchKey,
 
 	entry := &verdictEntry{
 		commitKey: ck,
-		patchKey:  pk,
-		hasPatch:  hasPatch,
+		treeKey:   tk,
+		hasTree:   hasTree,
 		verdict:   cloned,
 		expiresAt: now.Add(c.ttl),
 	}
 	entry.elem = c.lru.PushFront(entry)
 	c.byCommit[ck] = entry
-	if hasPatch {
-		c.byPatch[pk] = entry
+	if hasTree {
+		c.byTree[tk] = entry
 	}
 
 	for c.lru.Len() > c.maxEntries {
@@ -304,9 +304,9 @@ func (c *VerdictCache) removeEntryLocked(entry *verdictEntry) {
 		entry.elem = nil
 	}
 	delete(c.byCommit, entry.commitKey)
-	if entry.hasPatch {
-		if cur, ok := c.byPatch[entry.patchKey]; ok && cur == entry {
-			delete(c.byPatch, entry.patchKey)
+	if entry.hasTree {
+		if cur, ok := c.byTree[entry.treeKey]; ok && cur == entry {
+			delete(c.byTree, entry.treeKey)
 		}
 	}
 }
