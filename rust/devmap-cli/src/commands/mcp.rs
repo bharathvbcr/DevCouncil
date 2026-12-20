@@ -36,8 +36,8 @@ pub(crate) struct Args {
     #[arg(long)]
     pub(crate) print_config: bool,
 
-    /// Which tools to serve: `core` (the default, the 11 navigation and
-    /// diagnostic tools plus `devmap_status`) or `all` (every `devmap_*` tool).
+    /// Which tools to serve: `core` (the default, matching
+    /// `protocols/devmap/tools.v1.json`) or `all` (every `devmap_*` tool).
     ///
     /// A host that defers tool schemas still puts every tool's name in each
     /// session's prompt, so a smaller set is a smaller prompt. Pass `--tools all`
@@ -160,25 +160,36 @@ mod tests {
     use super::*;
     use clap::Parser;
 
-    #[derive(clap::Parser)]
-    struct TestCli {
-        #[command(flatten)]
-        args: Args,
-    }
-
     #[test]
-    fn mcp_args_default_tools_to_core() {
-        // Parse without --tools; when DEVMAP_MCP_TOOLS is unset the default must be Core.
-        let parsed = TestCli::try_parse_from(["devmap-mcp"]).expect("parse default mcp args");
-        if std::env::var_os("DEVMAP_MCP_TOOLS").is_none() {
-            assert_eq!(parsed.args.tools, Tools::Core);
+    fn mcp_command_defaults_to_core_toolset() {
+        let parsed = crate::cli::Cli::try_parse_from(["devmap", "mcp"]).expect("parse devmap mcp");
+        match parsed.command {
+            crate::cli::Commands::Mcp(args) => {
+                if std::env::var_os("DEVMAP_MCP_TOOLS").is_none() {
+                    assert_eq!(args.tools, Tools::Core);
+                    assert_eq!(
+                        devmap_serve::mcp::ToolSet::from(args.tools),
+                        devmap_serve::mcp::ToolSet::Core
+                    );
+                }
+            }
+            _ => panic!("expected Mcp subcommand"),
         }
     }
 
     #[test]
-    fn mcp_args_accepts_explicit_tools_all() {
-        let parsed =
-            TestCli::try_parse_from(["devmap-mcp", "--tools", "all"]).expect("parse --tools all");
-        assert_eq!(parsed.args.tools, Tools::All);
+    fn mcp_command_accepts_explicit_tools_all() {
+        let parsed = crate::cli::Cli::try_parse_from(["devmap", "mcp", "--tools", "all"])
+            .expect("parse devmap mcp --tools all");
+        match parsed.command {
+            crate::cli::Commands::Mcp(args) => {
+                assert_eq!(args.tools, Tools::All);
+                assert_eq!(
+                    devmap_serve::mcp::ToolSet::from(args.tools),
+                    devmap_serve::mcp::ToolSet::All
+                );
+            }
+            _ => panic!("expected Mcp subcommand"),
+        }
     }
 }

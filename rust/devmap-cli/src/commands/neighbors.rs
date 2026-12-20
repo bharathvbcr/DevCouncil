@@ -55,7 +55,8 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         parsed_modes.as_deref(),
     )?;
     if cli.json {
-        store.emit_answer(cli, serde_json::json!({ "neighbors": answers }))?;
+        let report = devmap_query::NeighborsReport::from_entries(answers);
+        store.emit_answer(cli, serde_json::to_value(report)?)?;
     } else {
         let mut any_available = answers.is_empty();
         for entry in &answers {

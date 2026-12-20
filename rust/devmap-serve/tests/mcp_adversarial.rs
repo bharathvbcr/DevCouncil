@@ -6,7 +6,7 @@
 
 use std::sync::Arc;
 
-use devmap_serve::mcp::{handle_line, serve_streams, tool_specs, StoreSlot};
+use devmap_serve::mcp::{handle_line, serve_streams, tool_specs, StoreSlot, ToolSet};
 use devmap_store::Store;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -45,10 +45,7 @@ fn corpus_store() -> Arc<Store> {
 }
 
 fn corpus() -> Arc<StoreSlot> {
-    Arc::new(
-        StoreSlot::ready("in-memory", corpus_store())
-            .with_tool_set(devmap_serve::mcp::ToolSet::All),
-    )
+    Arc::new(StoreSlot::ready("in-memory", corpus_store()).with_tool_set(ToolSet::All))
 }
 
 /// Removes every `verified_age_ms`: the moment a verdict was read differs
@@ -354,7 +351,9 @@ async fn every_published_default_is_the_default_that_is_applied() {
     // `repo_path`, so each default is compared over real repositories.
     let workspace = workspace_fixture::Fixture::new("defaults")
         .expect("git is required for the workspace tools' fixture");
-    let workspace_store = Arc::new(StoreSlot::resolving(None, workspace.app.clone(), None));
+    let workspace_store = Arc::new(
+        StoreSlot::resolving(None, workspace.app.clone(), None).with_tool_set(ToolSet::All),
+    );
     let app = workspace.app.display().to_string();
     let mut checked = 0usize;
 
@@ -527,10 +526,8 @@ async fn defect_a_directory_at_the_db_path_is_reported_as_an_unbuilt_index() {
 #[tokio::test]
 async fn the_two_transports_answer_the_same_question_identically() {
     let raw = corpus_store();
-    let slot = Arc::new(
-        StoreSlot::ready("in-memory", Arc::clone(&raw))
-            .with_tool_set(devmap_serve::mcp::ToolSet::All),
-    );
+    let slot =
+        Arc::new(StoreSlot::ready("in-memory", Arc::clone(&raw)).with_tool_set(ToolSet::All));
 
     let cases: Vec<(&str, Value, Value)> = vec![
         ("devmap_status", json!({}), json!({"cmd": "status"})),
@@ -583,20 +580,12 @@ async fn the_two_transports_answer_the_same_question_identically() {
         let envelope = socket_request(Arc::clone(&raw), ipc.clone()).await;
         assert_eq!(envelope["ok"], json!(true), "{tool} failed over the socket");
         let mut mcp_body = mcp["result"]["structuredContent"].clone();
-        let mut socket_body = envelope["result"].clone();
         if let Some(object) = mcp_body.as_object_mut() {
             object.remove("repository");
             object.remove("candidate_roots");
             object.remove("ambiguous");
-            // MCP synthesizes top-level index_state and recovery_action on
-            // tools whose raw IPC payload omits them.
-            if socket_body.get("index_state").is_none() {
-                object.remove("index_state");
-            }
-            if socket_body.get("recovery_action").is_none() {
-                object.remove("recovery_action");
-            }
         }
+        let mut socket_body = envelope["result"].clone();
         // The age is when each transport read the verdict, not what it says.
         strip_verified_age(&mut mcp_body);
         strip_verified_age(&mut socket_body);
@@ -800,7 +789,7 @@ async fn unbroken_a_store_that_appears_mid_session_is_picked_up() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).unwrap();
     let db = dir.join("devmap.sqlite");
-    let slot = Arc::new(StoreSlot::new(&db).with_tool_set(devmap_serve::mcp::ToolSet::All));
+    let slot = Arc::new(StoreSlot::new(&db));
 
     let before = call(&slot, "devmap_status", json!({})).await;
     assert_eq!(before["result"]["isError"], json!(true));
