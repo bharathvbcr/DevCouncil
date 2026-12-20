@@ -310,3 +310,119 @@ func TestLinuxKernelBwrapRuntimeEnforcement(t *testing.T) {
 		t.Fatalf("expected non-zero exit code for 'false | cat' under live Linux bwrap, got %+v", pipedOut)
 	}
 }
+
+func installBwrapShim(t *testing.T) {
+	t.Helper()
+	binDir := t.TempDir()
+	shimPath := filepath.Join(binDir, "bwrap")
+	const shimScript = `#!/bin/sh
+while [ "$#" -gt 0 ]; do
+	if [ "$1" = "--" ]; then
+		shift
+		break
+	fi
+	shift
+done
+exec "$@"
+`
+	if err := os.WriteFile(shimPath, []byte(shimScript), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	origPath := os.Getenv("PATH")
+	if origPath != "" {
+		t.Setenv("PATH", binDir+string(os.PathListSeparator)+origPath)
+	} else {
+		t.Setenv("PATH", binDir)
+	}
+}
+
+// TestBwrapROForwardsConfiguredCommandTimeout verifies that verify.Run forwards
+// VerificationConfig.Execution.CommandTimeoutSeconds into the read-only bwrap
+// sandbox runner when RunCommand is nil.
+func TestBwrapROForwardsConfiguredCommandTimeout(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("bwrap PATH shim timeout regression test runs only on linux")
+	}
+	installBwrapShim(t)
+
+	ctx := context.Background()
+	repo := t.TempDir()
+	impl := filepath.Join(repo, "impl.go")
+	if err := os.WriteFile(impl, []byte("package p\nfunc Add(a, b int) int { return a + b }\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	task := &store.Task{
+		ID:         "T-BWRAP-TIMEOUT",
+		Difficulty: "medium",
+		PlannedFiles: []dc.PlannedFile{
+			{Path: "impl.go", AllowedChange: dc.ChangeModify},
+		},
+		ExpectedTests: []string{"sleep 2"},
+	}
+
+	start := time.Now()
+	gaps, _ := verify.Run(ctx, verify.Input{
+		Root:         repo,
+		Task:         task,
+		GateMode:     "enforce",
+		AllowNoRigor: true,
+		WorkPresent:  true,
+		ChangedFiles: []string{"impl.go"},
+		Sandbox:      verify.SandboxBwrapRO,
+		RunCommand:   nil,
+		VerificationConfig: verify.VerificationConfig{
+			Execution: verify.ExecutionConfig{
+				CommandTimeoutSeconds: 1,
+			},
+		},
+	})
+	elapsed := time.Since(start)
+
+	if elapsed >= 2*time.Second {
+		t.Fatalf("expected bwrap-ro command timeout to stop 'sleep 2' under 2s, took %v (gaps=%+v)", elapsed, gaps)
+	}
+
+	foundTimeoutGap := false
+	for _, g := range gaps {
+		if g.GapType == "test_failed" && g.Blocking && strings.Contains(g.ID, "TIMEOUT") && strings.Contains(g.Description, "deadline of 1s reached") {
+			foundTimeoutGap = true
+			break
+		}
+	}
+	if !foundTimeoutGap {
+		t.Fatalf("expected blocking test_failed timeout gap for 'sleep 2' with 1s command_timeout, got %+v", gaps)
+	}
+}
+
+// TestRunSandboxedCommandWithEnvAndTimeout directly verifies that a positive
+// timeout stops a long command and that a zero timeout falls back to the
+// default CommandTimeout rather than immediately expiring.
+func TestRunSandboxedCommandWithEnvAndTimeout(t *testing.T) {
+	if runtime.GOOS != "linux" {
+		t.Skip("bwrap PATH shim timeout unit test runs only on linux")
+	}
+	installBwrapShim(t)
+
+	ctx := context.Background()
+	repo := t.TempDir()
+
+	// Positive timeout stops a long-running command promptly.
+	shortRunner := verify.RunSandboxedCommandWithEnvAndTimeout(ctx, repo, verify.EnvPolicy{}, 250*time.Millisecond)
+	start := time.Now()
+	timedOut := shortRunner("sleep 2")
+	elapsed := time.Since(start)
+	if !timedOut.TimedOut || timedOut.ExitCode != -1 {
+		t.Fatalf("expected TimedOut=true ExitCode=-1 for positive timeout, got %+v", timedOut)
+	}
+	if elapsed >= 1500*time.Millisecond {
+		t.Fatalf("expected positive timeout to stop 'sleep 2' well under 1.5s, took %v", elapsed)
+	}
+
+	// Zero timeout falls back to CommandTimeout (30m) and lets normal commands succeed.
+	defaultRunner := verify.RunSandboxedCommandWithEnvAndTimeout(ctx, repo, verify.EnvPolicy{}, 0)
+	okOut := defaultRunner("printf 'ZERO_TIMEOUT_FALLBACK_OK'")
+	if okOut.TimedOut || okOut.ExitCode != 0 || !strings.Contains(okOut.Stdout, "ZERO_TIMEOUT_FALLBACK_OK") {
+		t.Fatalf("expected zero timeout to fall back to CommandTimeout and succeed, got %+v", okOut)
+	}
+}
