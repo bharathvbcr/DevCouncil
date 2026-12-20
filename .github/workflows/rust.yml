@@ -26,6 +26,9 @@ on:
       # devmap-cli depends on it for `devmap breaking-check`; the workspace
       # test run below covers it, so a change to it has to start this job.
       - "rust/dc-breaking-check/**"
+      # dc-compat is included in the workspace test run below (its dev-deps
+      # exercise the devmap-* crates), so a change to it has to start this job.
+      - "rust/dc-compat/**"
       # dc-redact, dc-glob and dc-evidence are dependencies of devmap-extract (and
       # of devmap-resolve, devmap-query and devmap-cli), but this job excludes
       # them from its own test run. Without these paths a change to one of them
@@ -70,6 +73,9 @@ on:
       # devmap-cli depends on it for `devmap breaking-check`; the workspace
       # test run below covers it, so a change to it has to start this job.
       - "rust/dc-breaking-check/**"
+      # dc-compat is included in the workspace test run below (its dev-deps
+      # exercise the devmap-* crates), so a change to it has to start this job.
+      - "rust/dc-compat/**"
       # dc-redact, dc-glob and dc-evidence are dependencies of devmap-extract (and
       # of devmap-resolve, devmap-query and devmap-cli), but this job excludes
       # them from its own test run. Without these paths a change to one of them
