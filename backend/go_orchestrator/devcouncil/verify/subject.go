@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -15,11 +16,17 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
 // SubjectPrefix marks a subject hash computed by WorkingTreeSubject.
 const SubjectPrefix = "tree-sha256:"
+
+// BlastASTSubjectPrefix marks a blast-cone-scoped AST subject hash computed by
+// BlastASTSubject. Uses only lowercase letters, digits, ':' and '-' so it
+// satisfies dc.ValidSubjectHash without schema migration.
+const BlastASTSubjectPrefix = "blast-ast-sha256:"
 
 // subjectBound bounds the whole computation. Naming a working tree reads
 // every file, so it is given longer than one git read.
@@ -829,4 +836,311 @@ func readSmall(p string, limit int64) ([]byte, error) {
 		return nil, fmt.Errorf("over %d bytes", limit)
 	}
 	return body, nil
+}
+
+// BlastASTSubject computes a blast-cone-scoped AST subject hash
+// ("blast-ast-sha256:<hex>" or "blast-ast-sha256:<hex>-x<rules>") over:
+//   - changed symbols' declaration_hash and BodySignature.exact,
+//   - 1-hop devmap blast caller/callee cone symbol signatures,
+//   - raw SHA-256 byte digests for non-AST or non-comment unattributed changed files, and
+//   - excludeRulesDigest.
+//
+// It fails closed (returning a non-nil error so callers fall back to
+// WorkingTreeSubject) whenever the devmap client is nil, the index is missing
+// or stale, devmap blast reports Unavailable, any non-comment Unattributed
+// range cannot be hashed from disk, or AST extraction is incomplete.
+func BlastASTSubject(ctx context.Context, root string, baseRef string, dm *devmap.Client) (string, error) {
+	if dm == nil {
+		return "", errors.New("devmap client unavailable for blast AST subject")
+	}
+	if !HasDevMapIndex(root) {
+		return "", errors.New("devmap index absent for blast AST subject")
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, subjectBound)
+	defer cancel()
+
+	status, err := dm.Status(ctx)
+	if err != nil {
+		return "", fmt.Errorf("devmap status failed: %w", err)
+	}
+	if status == nil || !status.IsFresh || !status.QueryReady || status.DegradedReason != nil {
+		return "", errors.New("devmap index is stale or not query-ready")
+	}
+
+	git, err := proc.NewGitSession(root)
+	if err != nil {
+		return "", err
+	}
+	resolvedBase := strings.TrimSpace(baseRef)
+	if resolvedBase == "" {
+		resolvedBase, err = resolveBlastBaseRef(ctx, git)
+		if err != nil {
+			return "", err
+		}
+	}
+
+	blast, err := dm.Blast(ctx, resolvedBase)
+	if err != nil {
+		return "", fmt.Errorf("devmap blast failed: %w", err)
+	}
+	if blast == nil {
+		return "", errors.New("devmap blast returned nil")
+	}
+	if len(blast.Unavailable) > 0 {
+		return "", fmt.Errorf("devmap blast reported %d unavailable coverage gap(s)", len(blast.Unavailable))
+	}
+
+	// Collect non-comment unattributed files that must be hashed by raw bytes.
+	unattributedRawPaths := make(map[string]struct{})
+	for _, u := range blast.Unattributed {
+		if u.Reason == "outside_every_symbol" && (u.NonSymbolKind == "comment" || u.NonSymbolKind == "whitespace") {
+			continue
+		}
+		if u.Reason == "basis_mismatch" || u.Reason == "content_unavailable" || strings.TrimSpace(u.Path) == "" {
+			return "", fmt.Errorf("devmap blast unattributed fail-closed (%s: %s)", u.Reason, u.Path)
+		}
+		unattributedRawPaths[u.Path] = struct{}{}
+	}
+
+	// Collect 1-hop caller/callee cone symbols and files.
+	type coneKey struct {
+		path string
+		name string
+	}
+	coneSet := make(map[coneKey]struct{})
+	extraFileSet := make(map[string]struct{})
+	for _, imp := range blast.Impacted {
+		if imp.Distance != 1 {
+			continue
+		}
+		if strings.TrimSpace(imp.FilePath) == "" || strings.TrimSpace(imp.QualifiedName) == "" {
+			return "", errors.New("devmap blast 1-hop impacted symbol missing path or name")
+		}
+		coneSet[coneKey{path: imp.FilePath, name: imp.QualifiedName}] = struct{}{}
+		extraFileSet[imp.FilePath] = struct{}{}
+	}
+
+	// Also query 1-hop callees for seeds when within neighbor batch limit.
+	if len(blast.Seeds) > 0 && len(blast.Seeds) <= devMapMaxNeighborBatch {
+		seedTargets := make([]string, 0, len(blast.Seeds))
+		for _, s := range blast.Seeds {
+			if s.QualifiedName != "" {
+				seedTargets = append(seedTargets, s.QualifiedName)
+			}
+		}
+		if len(seedTargets) > 0 {
+			if neigh, nErr := dm.Neighbors(ctx, 1, seedTargets...); nErr == nil {
+				for _, entry := range neigh.Items {
+					for _, dep := range entry.Callees.Items {
+						if dep.TargetFile != "" && dep.TargetSymbol != "" {
+							coneSet[coneKey{path: dep.TargetFile, name: dep.TargetSymbol}] = struct{}{}
+							extraFileSet[dep.TargetFile] = struct{}{}
+						}
+					}
+				}
+			}
+		}
+	}
+
+	extraFiles := make([]string, 0, len(extraFileSet))
+	for p := range extraFileSet {
+		extraFiles = append(extraFiles, p)
+	}
+	sort.Strings(extraFiles)
+
+	fp, err := dm.WorkingTreeDiffFingerprint(ctx, resolvedBase, extraFiles)
+	if err != nil {
+		return "", fmt.Errorf("devmap diff-fingerprint failed: %w", err)
+	}
+	if fp == nil || !fp.Complete {
+		return "", errors.New("devmap diff-fingerprint incomplete or degraded")
+	}
+	if len(fp.Symbols) == 0 && len(fp.ChangedFiles) == 0 {
+		return "", errors.New("devmap diff-fingerprint found no changed files or symbols")
+	}
+
+	// Index extracted symbols for 1-hop cone verification.
+	sigIndex := make(map[coneKey]devmap.SymbolSignatureEntry, len(fp.ExtraSymbols)+len(fp.Symbols))
+	for _, es := range fp.ExtraSymbols {
+		sigIndex[coneKey{path: es.Path, name: es.QualifiedName}] = es
+	}
+	for _, cs := range fp.Symbols {
+		if _, exists := sigIndex[coneKey{path: cs.Path, name: cs.QualifiedName}]; !exists {
+			sigIndex[coneKey{path: cs.Path, name: cs.QualifiedName}] = devmap.SymbolSignatureEntry{
+				Path:            cs.Path,
+				QualifiedName:   cs.QualifiedName,
+				Kind:            cs.Kind,
+				DeclarationHash: cs.AfterDeclarationHash,
+				Body:            cs.AfterBody,
+				SourceSHA256:    cs.AfterSourceSHA256,
+			}
+		}
+	}
+
+	h := sha256.New()
+	h.Write([]byte("blast-ast-v1\x00"))
+
+	// 1. Changed symbols' declaration_hash and BodySignature.exact (or source hash for tiny bodies).
+	syms := append([]devmap.DiffSymbolFingerprint(nil), fp.Symbols...)
+	sort.Slice(syms, func(i, j int) bool {
+		if syms[i].Path != syms[j].Path {
+			return syms[i].Path < syms[j].Path
+		}
+		if syms[i].QualifiedName != syms[j].QualifiedName {
+			return syms[i].QualifiedName < syms[j].QualifiedName
+		}
+		return syms[i].ChangeKind < syms[j].ChangeKind
+	})
+	var buf [8]byte
+	for _, s := range syms {
+		h.Write([]byte("changed\x00"))
+		h.Write([]byte(s.Path))
+		h.Write([]byte{0})
+		h.Write([]byte(s.QualifiedName))
+		h.Write([]byte{0})
+		h.Write([]byte(s.Kind))
+		h.Write([]byte{0})
+		h.Write([]byte(s.ChangeKind))
+		h.Write([]byte{0})
+		var decl uint64
+		if s.AfterDeclarationHash != nil {
+			decl = *s.AfterDeclarationHash
+		}
+		binary.LittleEndian.PutUint64(buf[:], decl)
+		h.Write(buf[:])
+		var exact uint64
+		if s.AfterBody != nil {
+			exact = s.AfterBody.Exact
+		}
+		binary.LittleEndian.PutUint64(buf[:], exact)
+		h.Write(buf[:])
+		if s.AfterBody == nil {
+			if s.ChangeKind != "removed" && s.AfterSourceSHA256 == "" {
+				return "", fmt.Errorf("changed symbol %s:%s lacks both body signature and source digest", s.Path, s.QualifiedName)
+			}
+			h.Write([]byte(s.AfterSourceSHA256))
+			h.Write([]byte{0})
+		}
+	}
+
+	// 2. 1-hop blast cone caller/callee signatures.
+	coneKeys := make([]coneKey, 0, len(coneSet))
+	for k := range coneSet {
+		coneKeys = append(coneKeys, k)
+	}
+	sort.Slice(coneKeys, func(i, j int) bool {
+		if coneKeys[i].path != coneKeys[j].path {
+			return coneKeys[i].path < coneKeys[j].path
+		}
+		return coneKeys[i].name < coneKeys[j].name
+	})
+	for _, k := range coneKeys {
+		entry, ok := sigIndex[k]
+		if !ok {
+			return "", fmt.Errorf("1-hop blast cone symbol %s:%s could not be extracted", k.path, k.name)
+		}
+		h.Write([]byte("cone\x00"))
+		h.Write([]byte(entry.Path))
+		h.Write([]byte{0})
+		h.Write([]byte(entry.QualifiedName))
+		h.Write([]byte{0})
+		var decl uint64
+		if entry.DeclarationHash != nil {
+			decl = *entry.DeclarationHash
+		}
+		binary.LittleEndian.PutUint64(buf[:], decl)
+		h.Write(buf[:])
+		var exact uint64
+		if entry.Body != nil {
+			exact = entry.Body.Exact
+		}
+		binary.LittleEndian.PutUint64(buf[:], exact)
+		h.Write(buf[:])
+		if entry.Body == nil {
+			if entry.SourceSHA256 == "" {
+				return "", fmt.Errorf("1-hop blast cone symbol %s:%s lacks both body signature and source digest", k.path, k.name)
+			}
+			h.Write([]byte(entry.SourceSHA256))
+			h.Write([]byte{0})
+		}
+	}
+
+	// 3. Raw byte digests for non-AST changed files and non-comment unattributed files.
+	rawDigests := make(map[string]string)
+	for _, f := range fp.ChangedFiles {
+		if !f.IsASTParsed || f.Status == "deleted" {
+			if f.RawSHA256 == "" {
+				return "", fmt.Errorf("non-AST changed file %s missing raw digest", f.Path)
+			}
+			rawDigests[f.Path] = f.Status + ":" + f.RawSHA256
+		}
+	}
+	for p := range unattributedRawPaths {
+		if _, exists := rawDigests[p]; exists {
+			continue
+		}
+		full := filepath.Join(root, filepath.FromSlash(p))
+		data, readErr := os.ReadFile(full)
+		if readErr != nil {
+			if errors.Is(readErr, os.ErrNotExist) {
+				rawDigests[p] = "deleted:deleted"
+				continue
+			}
+			return "", fmt.Errorf("reading unattributed file %s: %w", p, readErr)
+		}
+		sum := sha256.Sum256(data)
+		rawDigests[p] = "raw:" + hex.EncodeToString(sum[:])
+	}
+	rawPaths := make([]string, 0, len(rawDigests))
+	for p := range rawDigests {
+		rawPaths = append(rawPaths, p)
+	}
+	sort.Strings(rawPaths)
+	for _, p := range rawPaths {
+		h.Write([]byte("raw\x00"))
+		h.Write([]byte(p))
+		h.Write([]byte{0})
+		h.Write([]byte(rawDigests[p]))
+		h.Write([]byte{0})
+	}
+
+	// 4. Exclude rules digest (matches WorkingTreeSubject).
+	rules, err := excludeRulesDigest(ctx, git, root)
+	if err != nil {
+		return "", err
+	}
+
+	digest := hex.EncodeToString(h.Sum(nil))
+	if rules != "" {
+		return BlastASTSubjectPrefix + digest + "-x" + rules, nil
+	}
+	return BlastASTSubjectPrefix + digest, nil
+}
+
+func resolveBlastBaseRef(ctx context.Context, git *proc.GitSession) (string, error) {
+	headBytes, err := runGit(ctx, git, 1<<10, "rev-parse", "--verify", "HEAD")
+	if err != nil {
+		return "", fmt.Errorf("resolving HEAD for blast AST subject: %w", err)
+	}
+	headSHA := strings.TrimSpace(string(headBytes))
+
+	for _, candidate := range []string{"main", "master", "origin/main", "origin/master"} {
+		out, mbErr := runGit(ctx, git, 1<<10, "merge-base", candidate, "HEAD")
+		if mbErr != nil {
+			continue
+		}
+		mb := strings.TrimSpace(string(out))
+		if mb != "" && mb != headSHA {
+			return mb, nil
+		}
+	}
+
+	parentOut, pErr := runGit(ctx, git, 1<<10, "rev-parse", "--verify", "HEAD~1")
+	if pErr == nil {
+		if parent := strings.TrimSpace(string(parentOut)); parent != "" {
+			return parent, nil
+		}
+	}
+	return "", errors.New("could not resolve base revision for blast AST subject")
 }

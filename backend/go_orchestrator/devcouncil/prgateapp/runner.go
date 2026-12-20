@@ -472,10 +472,11 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 	if inspectedCount < len(req.Siblings) {
 		inspectedCount = len(req.Siblings)
 	}
-	dedupReport := runLocalDedup(
+	dedupReport := runLocalDedupWithDevMap(
 		runCtx,
 		checkout.repoDir,
 		checkout.noAuthGitEnv,
+		r.DevMapBin,
 		req.BaseSHA,
 		req.HeadSHA,
 		req.BaseRef,
