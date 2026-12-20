@@ -745,3 +745,147 @@ func TestRepoCacheManagerTenantIsolationAndLRUEviction(t *testing.T) {
 		t.Fatalf("expected LRU evicted tenant dir %q to be removed from disk", filepath.Dir(dir1))
 	}
 }
+
+func TestRepoCacheManagerStartupRecoveryByteBudgetAndWorktreePrune(t *testing.T) {
+	// Set up a real source git repository with 3 commits so we can attach real
+	// git worktrees under mirror.git and verify mirror.git/worktrees/ pruning.
+	srcRepo := t.TempDir()
+	runGit(t, srcRepo, "init", "-b", "main")
+	runGit(t, srcRepo, "config", "user.name", "Test")
+	runGit(t, srcRepo, "config", "user.email", "test@example.com")
+
+	commit := func(name, content string) string {
+		if err := os.WriteFile(filepath.Join(srcRepo, name), []byte(content), 0o644); err != nil {
+			t.Fatalf("write %s: %v", name, err)
+		}
+		runGit(t, srcRepo, "add", ".")
+		runGit(t, srcRepo, "commit", "-m", "commit "+name)
+		return runGit(t, srcRepo, "rev-parse", "HEAD")
+	}
+	shaOldVer := commit("a.txt", "v1\n")
+	shaOlder := commit("b.txt", "v2\n")
+	shaNewer := commit("c.txt", "v3\n")
+
+	cacheRoot := t.TempDir()
+	t.Cleanup(func() { removeAllWritable(cacheRoot) })
+
+	tenantKey := repoTenantKey(42, "acme", "gitpulse")
+	repoDir := filepath.Join(cacheRoot, "repos", tenantKey)
+	mirrorDir := filepath.Join(repoDir, "mirror.git")
+	if err := os.MkdirAll(repoDir, 0o700); err != nil {
+		t.Fatalf("mkdir repoDir: %v", err)
+	}
+	runGit(t, repoDir, "clone", "--bare", srcRepo, mirrorDir)
+
+	oldVerHash := versionSaltHash("devmap 1.0.0")
+	newVerHash := versionSaltHash("devmap 2.0.0")
+
+	attachSnapshot := func(verHash, sha string, payloadBytes int, modTime time.Time) string {
+		snapDir := filepath.Join(repoDir, "bases", verHash, sha)
+		if err := os.MkdirAll(filepath.Dir(snapDir), 0o700); err != nil {
+			t.Fatalf("mkdir verDir: %v", err)
+		}
+		runGit(t, mirrorDir, "worktree", "add", "--detach", "--force", snapDir, sha)
+		blobPath := filepath.Join(snapDir, "devmap.sqlite")
+		if err := os.WriteFile(blobPath, bytes.Repeat([]byte("x"), payloadBytes), 0o444); err != nil {
+			t.Fatalf("write payload: %v", err)
+		}
+		if err := os.Chtimes(snapDir, modTime, modTime); err != nil {
+			t.Fatalf("chtimes %s: %v", snapDir, err)
+		}
+		return snapDir
+	}
+
+	baseTime := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
+	oldVerSnap := attachSnapshot(oldVerHash, shaOldVer, 64<<10, baseTime)
+	olderSnap := attachSnapshot(newVerHash, shaOlder, 64<<10, baseTime.Add(1*time.Minute))
+	newerSnap := attachSnapshot(newVerHash, shaNewer, 64<<10, baseTime.Add(2*time.Minute))
+
+	// Add malformed directories that startup recovery must clean up.
+	malformedTenant := filepath.Join(cacheRoot, "repos", "not-a-valid-tenant-key")
+	malformedBase := filepath.Join(repoDir, "bases", newVerHash, "not-a-sha40")
+	for _, dir := range []string{malformedTenant, malformedBase} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatalf("mkdir malformed %s: %v", dir, err)
+		}
+	}
+
+	// Verify 3 worktree registrations exist before restart.
+	wtEntriesBefore, err := os.ReadDir(filepath.Join(mirrorDir, "worktrees"))
+	if err != nil {
+		t.Fatalf("readdir worktrees before restart: %v", err)
+	}
+	if len(wtEntriesBefore) != 3 {
+		t.Fatalf("expected 3 registered worktrees before restart, got %d", len(wtEntriesBefore))
+	}
+
+	// Restart RepoCacheManager with ToolVersion="devmap 2.0.0" and MaxCacheBytes
+	// sized to fit only 1 of the two 64 KiB snapshots (e.g. 90 KiB).
+	const budgetBytes int64 = 90 << 10
+	mgr, err := NewRepoCacheManager(RepoCacheConfig{
+		CacheRoot:        cacheRoot,
+		MaxMirrors:       4,
+		MaxBaseSnapshots: 128,
+		MaxCacheBytes:    budgetBytes,
+		ToolVersion:      "devmap 2.0.0",
+	})
+	if err != nil {
+		t.Fatalf("NewRepoCacheManager restart: %v", err)
+	}
+
+	// Stale version directory and malformed directories must be gone.
+	for _, removed := range []string{oldVerSnap, filepath.Dir(oldVerSnap), malformedTenant, malformedBase} {
+		if _, err := os.Stat(removed); !os.IsNotExist(err) {
+			t.Fatalf("expected %q to be removed on startup recovery, stat err=%v", removed, err)
+		}
+	}
+
+	// Byte budget LRU eviction must have removed olderSnap and kept newerSnap.
+	if _, err := os.Stat(olderSnap); !os.IsNotExist(err) {
+		t.Fatalf("expected older snapshot %q to be evicted by MaxCacheBytes, stat err=%v", olderSnap, err)
+	}
+	if _, err := os.Stat(newerSnap); err != nil {
+		t.Fatalf("expected newer snapshot %q to survive startup recovery: %v", newerSnap, err)
+	}
+	if mgr.MirrorCount() != 1 {
+		t.Fatalf("expected 1 recovered mirror, got %d", mgr.MirrorCount())
+	}
+	if mgr.BaseSnapshotCount() != 1 {
+		t.Fatalf("expected 1 surviving snapshot after byte-budget eviction, got %d", mgr.BaseSnapshotCount())
+	}
+	if got := mgr.BaseSnapshotBytes(); got <= 0 || got > budgetBytes {
+		t.Fatalf("expected BaseSnapshotBytes in (0, %d], got %d", budgetBytes, got)
+	}
+
+	// mirror.git/worktrees/ must have zero stale registrations (only newerSnap).
+	wtEntriesAfter, err := os.ReadDir(filepath.Join(mirrorDir, "worktrees"))
+	if err != nil {
+		t.Fatalf("readdir worktrees after restart: %v", err)
+	}
+	if len(wtEntriesAfter) != 1 {
+		t.Fatalf("expected exactly 1 live worktree registration after pruning, got %d", len(wtEntriesAfter))
+	}
+
+	// Restart again with a tiny budget (1 byte) so even newerSnap is evicted,
+	// confirming zero stale registrations remain under mirror.git/worktrees/.
+	mgr2, err := NewRepoCacheManager(RepoCacheConfig{
+		CacheRoot:        cacheRoot,
+		MaxMirrors:       4,
+		MaxBaseSnapshots: 128,
+		MaxCacheBytes:    1,
+		ToolVersion:      "devmap 2.0.0",
+	})
+	if err != nil {
+		t.Fatalf("NewRepoCacheManager tiny budget: %v", err)
+	}
+	if mgr2.BaseSnapshotCount() != 0 || mgr2.BaseSnapshotBytes() != 0 {
+		t.Fatalf("expected 0 snapshots/bytes after tiny-budget eviction, got count=%d bytes=%d", mgr2.BaseSnapshotCount(), mgr2.BaseSnapshotBytes())
+	}
+	wtEntriesFinal, err := os.ReadDir(filepath.Join(mirrorDir, "worktrees"))
+	if err != nil && !os.IsNotExist(err) {
+		t.Fatalf("readdir worktrees after final eviction: %v", err)
+	}
+	if len(wtEntriesFinal) != 0 {
+		t.Fatalf("expected 0 stale worktree registrations after full eviction, got %d", len(wtEntriesFinal))
+	}
+}
