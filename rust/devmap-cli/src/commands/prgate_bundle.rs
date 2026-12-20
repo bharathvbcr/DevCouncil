@@ -322,24 +322,39 @@ fn run_diff_check_stage(
 
 /// Open a durable writable breaking-check cache store for `read_store`.
 ///
-/// - For `ReadStore::Stacked`, opens `<common_git_dir>/devmap/breaking-cache.sqlite`
-///   so consecutive ephemeral worktrees attached to the same repository mirror
-///   share `breaking_file_decl_cache` and `breaking_range_verdict_cache` without
-///   mutating immutable `0444` base snapshots or contending on donor writer locks.
-/// - For `ReadStore::Plain`, opens `store.path()` read-write when writable.
+/// - For `ReadStore::Stacked`, or for `ReadStore::Plain` inside a linked git
+///   worktree (e.g. an ephemeral PR-gate worktree attached to a warm bare mirror),
+///   opens `<common_git_dir>/devmap/breaking-cache.sqlite` so consecutive
+///   ephemeral worktrees attached to the same repository mirror share
+///   `breaking_file_decl_cache` and `breaking_range_verdict_cache` without
+///   mutating immutable `0444` base snapshots or losing cached verdicts when
+///   ephemeral worktrees are cleaned up.
+/// - For `ReadStore::Plain` in a standalone checkout, opens `store.path()`
+///   read-write when writable.
 ///
 /// Fails open to `None` (read-only cache lookup) if the directory or SQLite
 /// file is unwritable or schema-incompatible.
-pub(crate) fn open_breaking_cache_store(read_store: &ReadStore) -> Option<devmap_store::Store> {
+pub(crate) fn open_breaking_cache_store(
+    read_store: &ReadStore,
+    root: &Path,
+) -> Option<devmap_store::Store> {
+    let open_shared = |worktree_root: &Path| -> Option<devmap_store::Store> {
+        let common = devmap_extract::paths::registered_common_git_dir(worktree_root)?;
+        let cache_dir = common.join("devmap");
+        std::fs::create_dir_all(&cache_dir).ok()?;
+        let cache_path = cache_dir.join("breaking-cache.sqlite");
+        devmap_store::Store::open(&cache_path).ok()
+    };
     match read_store {
-        ReadStore::Plain(store) => store.path().and_then(|p| devmap_store::Store::open(p).ok()),
-        ReadStore::Stacked(stacked) => {
-            let common = devmap_extract::paths::registered_common_git_dir(stacked.worktree_root())?;
-            let cache_dir = common.join("devmap");
-            std::fs::create_dir_all(&cache_dir).ok()?;
-            let cache_path = cache_dir.join("breaking-cache.sqlite");
-            devmap_store::Store::open(&cache_path).ok()
+        ReadStore::Plain(store) => {
+            if root.join(".git").is_file() {
+                if let Some(shared) = open_shared(root) {
+                    return Some(shared);
+                }
+            }
+            store.path().and_then(|p| devmap_store::Store::open(p).ok())
         }
+        ReadStore::Stacked(stacked) => open_shared(stacked.worktree_root()),
     }
 }
 
@@ -356,7 +371,7 @@ fn run_breaking_check_stage(
         include_routes: true,
         expected_schema_version: devmap_store::CURRENT_SCHEMA_VERSION,
     };
-    let cache_store = open_breaking_cache_store(read_store);
+    let cache_store = open_breaking_cache_store(read_store, root);
     let report = match read_store {
         ReadStore::Plain(store) => dc_breaking_check::check_range_with_cache(
             root,

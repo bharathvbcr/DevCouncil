@@ -142,8 +142,8 @@ type CLIRunner struct {
 	InitialFetchDepth int
 	MaxFetchDepth     int
 	MaxDeepenAttempts int
-	// Cache enables persistent per-repository warm git mirrors, stacked delta
-	// stores for Stage 3, and warm BaseSHA store reuse for Stage 4.
+	// Cache enables persistent per-repository warm bare git mirrors.
+	// BaseSHA DevMap stores are cached separately by SnapshotCache.
 	Cache         *RepoCacheManager
 	SnapshotCache *SnapshotCache
 
@@ -161,22 +161,14 @@ type ephemeralCheckout struct {
 	fetchedSiblings []SiblingPR
 	dedupDegraded   []string
 
-	// Warm mirror & stacked-store state (nil/empty in legacy ephemeral mode).
-	lease         *repoLease
-	mirrorDir     string
-	warmBaseDir   string
-	releaseBase   func()
-	stackedSeeded bool
-	toolVersion   string
+	// Warm mirror state (nil/empty in legacy ephemeral mode).
+	lease     *repoLease
+	mirrorDir string
 }
 
 func (c *ephemeralCheckout) cleanup() {
 	if c == nil {
 		return
-	}
-	if c.releaseBase != nil {
-		c.releaseBase()
-		c.releaseBase = nil
 	}
 	if c.lease != nil && c.mirrorDir != "" && c.repoDir != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -221,18 +213,7 @@ func runHardenedGit(ctx context.Context, dir string, env []string, args ...strin
 	return strings.TrimSpace(stdout.String()), nil
 }
 
-func (r *CLIRunner) resolveToolVersion(ctx context.Context, env []string) string {
-	if r.Cache != nil {
-		return r.Cache.ResolveToolVersion(ctx, r.DevMapBin, env)
-	}
-	return (*RepoCacheManager)(nil).ResolveToolVersion(ctx, r.DevMapBin, env)
-}
-
 func (r *CLIRunner) prepareCheckout(runCtx context.Context, req RunRequest) (*ephemeralCheckout, error) {
-	return r.prepareCheckoutWithOptions(runCtx, req, false)
-}
-
-func (r *CLIRunner) prepareCheckoutWithOptions(runCtx context.Context, req RunRequest, seedStacked bool) (*ephemeralCheckout, error) {
 	if !gitrev.IsSHA40(req.BaseSHA) || !gitrev.IsSHA40(req.HeadSHA) {
 		return nil, errors.New("invalid base or head commit SHA")
 	}
@@ -249,10 +230,8 @@ func (r *CLIRunner) prepareCheckoutWithOptions(runCtx context.Context, req RunRe
 	}
 	cleanupOnErr := true
 	var (
-		lease       *repoLease
-		mirrorDir   string
-		warmBaseDir string
-		releaseBase func()
+		lease     *repoLease
+		mirrorDir string
 	)
 	repoDir := filepath.Join(workDir, "repo")
 	homeDir := filepath.Join(workDir, "home")
@@ -269,9 +248,6 @@ func (r *CLIRunner) prepareCheckoutWithOptions(runCtx context.Context, req RunRe
 
 	defer func() {
 		if cleanupOnErr {
-			if releaseBase != nil {
-				releaseBase()
-			}
 			if lease != nil {
 				if mirrorDir != "" {
 					cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
@@ -384,41 +360,6 @@ func (r *CLIRunner) prepareCheckoutWithOptions(runCtx context.Context, req RunRe
 		return nil, fmt.Errorf("checkout HEAD mismatch: got %s, expected %s", actualHead, req.HeadSHA)
 	}
 
-	var toolVersion string
-	if r.Cache != nil {
-		toolVersion = r.resolveToolVersion(runCtx, baseEnv)
-	}
-	stackedSeeded := false
-	if r.Cache != nil && lease != nil && seedStacked && r.BuildIndex && strings.TrimSpace(r.DevMapBin) != "" {
-		if ensurePathOutside(repoDir, r.DevMapBin) == nil {
-			wbDir, relBase, _, baseErr := r.Cache.EnsureBaseSnapshot(
-				runCtx, lease, req.BaseSHA, r.DevMapBin, toolVersion,
-				baseEnv, noAuthGitEnv, defaultBaseIndexBuildTimeout,
-			)
-			if baseErr == nil {
-				seedClient := devmap.New(r.DevMapBin, repoDir)
-				seedClient.Timeout = defaultBaseIndexBuildTimeout
-				seedClient.Env = append(append([]string(nil), baseEnv...), "GOTOOLCHAIN=local")
-				if _, seedErr := seedClient.Seed(runCtx, devmap.SeedOptions{
-					From:    wbDir,
-					Stacked: true,
-					Timeout: defaultBaseIndexBuildTimeout,
-				}); seedErr == nil {
-					warmBaseDir = wbDir
-					releaseBase = relBase
-					stackedSeeded = true
-				} else {
-					// Fail closed on stacked seed error: discard potentially corrupt
-					// base snapshot, remove any partial stacked dir in repoDir, and
-					// let Stage 3 run a clean standalone build.
-					relBase()
-					r.Cache.DiscardBaseSnapshot(lease, toolVersion, req.BaseSHA, noAuthGitEnv)
-					_ = os.RemoveAll(filepath.Join(repoDir, ".devmap"))
-				}
-			}
-		}
-	}
-
 	cleanupOnErr = false
 	return &ephemeralCheckout{
 		workDir:         workDir,
@@ -429,10 +370,6 @@ func (r *CLIRunner) prepareCheckoutWithOptions(runCtx context.Context, req RunRe
 		dedupDegraded:   dedupDegraded,
 		lease:           lease,
 		mirrorDir:       mirrorDir,
-		warmBaseDir:     warmBaseDir,
-		releaseBase:     releaseBase,
-		stackedSeeded:   stackedSeeded,
-		toolVersion:     toolVersion,
 	}, nil
 }
 
@@ -775,7 +712,7 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	checkout, err := r.prepareCheckoutWithOptions(runCtx, req, true)
+	checkout, err := r.prepareCheckout(runCtx, req)
 	if err != nil {
 		return SuiteResult{}, err
 	}
@@ -851,19 +788,15 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 		return result, nil
 	}
 
-	// Seed the ephemeral checkout from the read-only BaseSHA snapshot cache (if
-	// available and not already seeded via a warm stacked delta store) so the
-	// pipeline's `devmap build` runs incrementally.
-	if r.BuildIndex && !checkout.stackedSeeded && r.SnapshotCache != nil {
+	// Seed the ephemeral checkout from the read-only BaseSHA snapshot cache
+	// (if available) so the pipeline's `devmap build` runs incrementally.
+	if r.BuildIndex && r.SnapshotCache != nil {
 		_ = r.seedCheckoutFromBaseSnapshot(runCtx, checkout, req, checkout.repoDir)
 	}
 
 	// Stages 2 & 3 unified: Run the shared in-process PR gate pipeline once
 	// (`merge-base`, `verify.CollectRangeState`, `verify.RunRange` with
 	// `dcverify`, and DevMap build + `PRGateBundle`).
-	// When the job worktree was already seeded with a Glean-style stacked delta
-	// store backed by the warm BaseSHA snapshot, skip `devmap build` inside
-	// Stage 3 so only the changed files in the delta store are queried.
 	childEnv := append(append([]string(nil), checkout.baseEnv...), "GOTOOLCHAIN=local")
 	pipeRes := pipeline.Run(runCtx, pipeline.Options{
 		Root:             checkout.repoDir,
@@ -873,7 +806,7 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 		DevMapBin:        r.DevMapBin,
 		DCVerifyBin:      r.DCVerifyBin,
 		DCRedactBin:      r.DCRedactBin,
-		BuildIndex:       r.BuildIndex && !checkout.stackedSeeded,
+		BuildIndex:       r.BuildIndex,
 		Timeout:          timeout,
 		Env:              childEnv,
 		AccessProvenance: true,
@@ -970,95 +903,73 @@ func (r *CLIRunner) runMergeQueuePlanStage(
 		}, labels
 	}
 
-	// Fast path: reuse the warm BaseSHA DevMap snapshot directly without creating
-	// a second `base-worktree` or running a cold `devmap build`.
-	baseWorktreeDir := checkout.warmBaseDir
-	var releaseOnDemand func()
-	if baseWorktreeDir == "" && r.Cache != nil && checkout.lease != nil {
-		if wbDir, rel, _, err := r.Cache.EnsureBaseSnapshot(
-			ctx, checkout.lease, req.BaseSHA, r.DevMapBin, checkout.toolVersion,
-			checkout.baseEnv, checkout.noAuthGitEnv, defaultBaseIndexBuildTimeout,
-		); err == nil {
-			baseWorktreeDir = wbDir
-			releaseOnDemand = rel
-		}
+	// Create an isolated detached worktree at `req.BaseSHA` inside
+	// `checkout.workDir` (deleted automatically by `checkout.cleanup()`),
+	// restoring its BaseSHA DevMap store from SnapshotCache when available.
+	baseWorktreeDir := filepath.Join(checkout.workDir, "base-worktree")
+	if _, err := runHardenedGit(ctx, checkout.repoDir, checkout.noAuthGitEnv, "worktree", "add", "--detach", "--force", baseWorktreeDir, req.BaseSHA); err != nil {
+		return &devmap.MergeQueuePlanReport{
+			Status:           "degraded",
+			Verified:         false,
+			DegradedReason:   "base worktree setup failed; falling back to git merge-tree and FIFO ordering",
+			TargetsRequested: len(targets),
+		}, labels
 	}
-	if releaseOnDemand != nil {
-		defer releaseOnDemand()
-	}
-
-	usedWarmBase := baseWorktreeDir != ""
-	if !usedWarmBase {
-		// Legacy / fallback path: create an isolated detached worktree at
-		// `req.BaseSHA` inside `checkout.workDir` (deleted automatically by
-		// `checkout.cleanup()`) and build a per-worktree base-commit DevMap store.
-		baseWorktreeDir = filepath.Join(checkout.workDir, "base-worktree")
-		if _, err := runHardenedGit(ctx, checkout.repoDir, checkout.noAuthGitEnv, "worktree", "add", "--detach", "--force", baseWorktreeDir, req.BaseSHA); err != nil {
-			return &devmap.MergeQueuePlanReport{
-				Status:           "degraded",
-				Verified:         false,
-				DegradedReason:   "base worktree setup failed; falling back to git merge-tree and FIFO ordering",
-				TargetsRequested: len(targets),
-			}, labels
-		}
-		actualBase, err := runHardenedGit(ctx, baseWorktreeDir, checkout.noAuthGitEnv, "rev-parse", "HEAD")
-		if err != nil || actualBase != req.BaseSHA {
-			return &devmap.MergeQueuePlanReport{
-				Status:           "degraded",
-				Verified:         false,
-				DegradedReason:   "base worktree HEAD verification failed; falling back to git merge-tree and FIFO ordering",
-				TargetsRequested: len(targets),
-			}, labels
-		}
+	actualBase, err := runHardenedGit(ctx, baseWorktreeDir, checkout.noAuthGitEnv, "rev-parse", "HEAD")
+	if err != nil || actualBase != req.BaseSHA {
+		return &devmap.MergeQueuePlanReport{
+			Status:           "degraded",
+			Verified:         false,
+			DegradedReason:   "base worktree HEAD verification failed; falling back to git merge-tree and FIFO ordering",
+			TargetsRequested: len(targets),
+		}, labels
 	}
 
 	client := devmap.New(r.DevMapBin, baseWorktreeDir)
 	client.Timeout = 30 * time.Second
 	client.Env = append(append([]string(nil), checkout.baseEnv...), "GOTOOLCHAIN=local")
 
-	if !usedWarmBase {
-		// Try seeding base-worktree from the read-only standalone BaseSHA snapshot
-		// cache so Stage 4 skips its second cold `devmap build`.
-		snapshotKey, hasSnapshotKey := r.snapshotKeyForBase(ctx, checkout, req)
-		seeded := false
-		if hasSnapshotKey {
-			baseStoreDir := filepath.Dir(devmap.StorePath(baseWorktreeDir))
-			if ok, err := r.SnapshotCache.Restore(snapshotKey, baseStoreDir); err == nil && ok {
-				archivePath := filepath.Join(baseStoreDir, snapshotArchiveFileName)
-				if _, statErr := os.Stat(archivePath); statErr == nil {
-					// Rebind the portable snapshot archive to this ephemeral base-worktree
-					// so read-only queries (`status`, `merge-queue-plan`) accept the worktree
-					// without running `devmap build`.
-					_ = r.runDevMapCacheUnpack(ctx, baseWorktreeDir, checkout.baseEnv, archivePath)
-					_ = os.Remove(archivePath)
-				}
-				if st, stErr := client.Status(ctx); stErr == nil && st != nil && st.QueryReady && st.GenerationID > 0 && st.SchemaVersion > 0 && st.SchemaVersion == st.ExpectedSchemaVersion {
-					seeded = true
-				} else {
-					// Fail closed: remove questionable seeded store, evict corrupt
-					// entry from cache, and fall back to a cold build.
-					_ = forceRemoveAll(baseStoreDir)
-					r.SnapshotCache.Invalidate(snapshotKey)
-				}
-			}
-		}
-
-		if !seeded {
-			if _, err := client.Build(ctx, defaultBaseIndexBuildTimeout); err != nil {
-				return &devmap.MergeQueuePlanReport{
-					Status:           "degraded",
-					Verified:         false,
-					DegradedReason:   "base worktree devmap index build failed; falling back to git merge-tree and FIFO ordering",
-					TargetsRequested: len(targets),
-				}, labels
-			}
-			if hasSnapshotKey {
-				baseStoreDir := filepath.Dir(devmap.StorePath(baseWorktreeDir))
-				archivePath := filepath.Join(baseStoreDir, snapshotArchiveFileName)
-				_ = r.runDevMapCachePack(ctx, baseWorktreeDir, checkout.baseEnv, archivePath)
-				_ = r.SnapshotCache.Put(snapshotKey, baseStoreDir)
+	// Try seeding base-worktree from the read-only standalone BaseSHA snapshot
+	// cache so Stage 4 skips its second cold `devmap build`.
+	snapshotKey, hasSnapshotKey := r.snapshotKeyForBase(ctx, checkout, req)
+	seeded := false
+	if hasSnapshotKey {
+		baseStoreDir := filepath.Dir(devmap.StorePath(baseWorktreeDir))
+		if ok, err := r.SnapshotCache.Restore(snapshotKey, baseStoreDir); err == nil && ok {
+			archivePath := filepath.Join(baseStoreDir, snapshotArchiveFileName)
+			if _, statErr := os.Stat(archivePath); statErr == nil {
+				// Rebind the portable snapshot archive to this ephemeral base-worktree
+				// so read-only queries (`status`, `merge-queue-plan`) accept the worktree
+				// without running `devmap build`.
+				_ = r.runDevMapCacheUnpack(ctx, baseWorktreeDir, checkout.baseEnv, archivePath)
 				_ = os.Remove(archivePath)
 			}
+			if st, stErr := client.Status(ctx); stErr == nil && st != nil && st.QueryReady && st.GenerationID > 0 && st.SchemaVersion > 0 && st.SchemaVersion == st.ExpectedSchemaVersion {
+				seeded = true
+			} else {
+				// Fail closed: remove questionable seeded store, evict corrupt
+				// entry from cache, and fall back to a cold build.
+				_ = forceRemoveAll(baseStoreDir)
+				r.SnapshotCache.Invalidate(snapshotKey)
+			}
+		}
+	}
+
+	if !seeded {
+		if _, err := client.Build(ctx, defaultBaseIndexBuildTimeout); err != nil {
+			return &devmap.MergeQueuePlanReport{
+				Status:           "degraded",
+				Verified:         false,
+				DegradedReason:   "base worktree devmap index build failed; falling back to git merge-tree and FIFO ordering",
+				TargetsRequested: len(targets),
+			}, labels
+		}
+		if hasSnapshotKey {
+			baseStoreDir := filepath.Dir(devmap.StorePath(baseWorktreeDir))
+			archivePath := filepath.Join(baseStoreDir, snapshotArchiveFileName)
+			_ = r.runDevMapCachePack(ctx, baseWorktreeDir, checkout.baseEnv, archivePath)
+			_ = r.SnapshotCache.Put(snapshotKey, baseStoreDir)
+			_ = os.Remove(archivePath)
 		}
 	}
 
@@ -1376,7 +1287,7 @@ func (r *CLIRunner) RunReviewSlice(ctx context.Context, req RunRequest, opts dev
 	runCtx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
-	checkout, err := r.prepareCheckoutWithOptions(runCtx, req, false)
+	checkout, err := r.prepareCheckout(runCtx, req)
 	if err != nil {
 		return InternalReviewSlice{}, err
 	}

@@ -105,7 +105,8 @@ def _build_peer_registry() -> dict[str, PeerSpec]:
             ),
             build_cmd=lambda a, cold: [
                 a.binary, "cli", "index_repository", "--repo-path", str(a.root),
-                "--name", a.project, "--mode", "full", "--persistence", "false",
+                "--name", a.project, "--mode", "full",
+                "--persistence", "true" if a.cbm_persistence else "false",
             ],
             search_cmd=lambda a, q: [
                 a.binary, "cli", "search_graph", "--project", a.project,
@@ -852,6 +853,35 @@ def qualify_search(
         return {"status": "unverified", "error": str(exc)}
 
 
+def measure_directory_bytes(path: Path) -> int:
+    """Return total on-disk bytes for all regular files under `path` (0 if absent)."""
+    if not path.exists():
+        return 0
+    if path.is_file():
+        return path.stat().st_size
+    total = 0
+    for entry in path.rglob("*"):
+        try:
+            if entry.is_file() and not entry.is_symlink():
+                total += entry.stat().st_size
+        except OSError:
+            continue
+    return total
+
+
+def measure_cbm_store_bytes(root: Path, state: Path) -> dict[str, int]:
+    """Measure on-disk store size for codebase-memory-mcp (cache dir + repo artifact)."""
+    cache_dir = state / "cbm"
+    repo_store_dir = root / ".codebase-memory"
+    cache_bytes = measure_directory_bytes(cache_dir)
+    repo_artifact_bytes = measure_directory_bytes(repo_store_dir)
+    return {
+        "cache_dir_bytes": cache_bytes,
+        "repo_artifact_bytes": repo_artifact_bytes,
+        "total_bytes": cache_bytes + repo_artifact_bytes,
+    }
+
+
 class Adapter:
     def __init__(
         self,
@@ -862,10 +892,12 @@ class Adapter:
         project: str,
         *,
         custom_spec: dict | None = None,
+        cbm_persistence: bool = False,
     ):
         self.tool, self.binary, self.root, self.state, self.project = tool, binary, root, state, project
         self.db = state / "devmap.sqlite"
         self.custom_spec = custom_spec
+        self.cbm_persistence = cbm_persistence
         if custom_spec is not None:
             self.spec: PeerSpec | None = None
             self.capabilities = PeerCapabilities(
@@ -1606,8 +1638,10 @@ def edit_latency(args: argparse.Namespace, config: dict, out: Path, recorder: Re
             run(["git", "add", "--", *sorted({Path(p).parts[0] for p in ground_truth.sources(args.seed)})], cwd=root)
             baselines[key] = manifest(root)
             save(state / "source-manifest.json", baselines[key])
+            cbm_persistence = bool(getattr(args, "cbm_persistence", False) or config.get("cbm_persistence", False))
             env = bench_env(state)
-            adapter = Adapter(tool, binary_paths[key], root, state, prefix, custom_spec=custom_peers.get(key))
+            adapter = Adapter(tool, binary_paths[key], root, state, prefix,
+                              custom_spec=custom_peers.get(key), cbm_persistence=cbm_persistence)
             if tool == "devmap":
                 paths = recorder.command(prefix + "-paths", [adapter.binary, "--json", "paths", str(root)], root, env)
                 locations = recorder.read(paths)
@@ -1618,6 +1652,12 @@ def edit_latency(args: argparse.Namespace, config: dict, out: Path, recorder: Re
             if not cold["ok"]:
                 cold_failed.append(key)
                 continue
+            if tool == "cbm" and cbm_persistence:
+                store_bytes = measure_cbm_store_bytes(root, state)
+                save(state / "cbm-store-size.json", store_bytes)
+                cold["store_size_bytes"] = store_bytes["total_bytes"]
+                cold["store_size_detail"] = store_bytes
+                report.setdefault("store_sizes", {})[prefix] = store_bytes
             caller_results.append(caller_check(recorder, adapter, key, env, planted))
             adapters[key], envs[key] = adapter, env
         if set(baselines) != set(names) or len({json.dumps(b) for b in baselines.values()}) != 1:
@@ -1767,8 +1807,10 @@ def accuracy_mode(args: argparse.Namespace, config: dict, out: Path, recorder: R
                 raise BenchError(f"corpus bytes differ across tool clones: {name}")
             corpus_baseline = baseline
             save(state / "source-manifest.json", baseline)
+            cbm_persistence = bool(getattr(args, "cbm_persistence", False) or config.get("cbm_persistence", False))
             env = bench_env(state, tool)
-            adapter = Adapter(tool, binary_paths[tool], root, state, prefix, custom_spec=custom_peers.get(tool))
+            adapter = Adapter(tool, binary_paths[tool], root, state, prefix,
+                              custom_spec=custom_peers.get(tool), cbm_persistence=cbm_persistence)
             caps = adapter.capabilities
 
             with source_guard(root, baseline, state):
@@ -1805,6 +1847,12 @@ def accuracy_mode(args: argparse.Namespace, config: dict, out: Path, recorder: R
                     summary_rows[f"{name}/{tool}/cli"] = {k: v for k, v in cli_score.items() if k != "per_symbol"}
                     summary_rows[f"{name}/{tool}/mcp"] = {k: v for k, v in mcp_score.items() if k != "per_symbol"}
                     continue
+                if tool == "cbm" and cbm_persistence:
+                    cbm_store = measure_cbm_store_bytes(root, state)
+                    save(state / "cbm-store-size.json", cbm_store)
+                    cold["store_size_bytes"] = cbm_store["total_bytes"]
+                    cold["store_size_detail"] = cbm_store
+                    repo_entry.setdefault("store_sizes", {})[tool] = cbm_store
 
                 # 1. CLI callers pass (gated by capability)
                 if not caps.cli_callers:
@@ -1974,8 +2022,10 @@ def latency_mode(
             run(["git", "add", "--", *sorted({Path(p).parts[0] for p in ground_truth.sources(args.seed)})], cwd=root)
             baselines[key] = manifest(root)
             save(state / "source-manifest.json", baselines[key])
+            cbm_persistence = bool(getattr(args, "cbm_persistence", False) or config.get("cbm_persistence", False))
             env = bench_env(state, tool)
-            adapter = Adapter(tool, binary_paths[key], root, state, prefix, custom_spec=custom_peers.get(key))
+            adapter = Adapter(tool, binary_paths[key], root, state, prefix,
+                              custom_spec=custom_peers.get(key), cbm_persistence=cbm_persistence)
             if tool == "devmap":
                 paths = recorder.command(prefix + "-paths", [adapter.binary, "--json", "paths", str(root)], root, env)
                 locations = recorder.read(paths)
@@ -1987,6 +2037,12 @@ def latency_mode(
             if not cold["ok"]:
                 cold_failed.append(key)
                 continue
+            if tool == "cbm" and cbm_persistence:
+                store_bytes = measure_cbm_store_bytes(root, state)
+                save(state / "cbm-store-size.json", store_bytes)
+                cold["store_size_bytes"] = store_bytes["total_bytes"]
+                cold["store_size_detail"] = store_bytes
+                report.setdefault("store_sizes", {})[prefix] = store_bytes
             adapters[key], envs[key] = adapter, env
 
         if set(baselines) != set(names) or len({json.dumps(b) for b in baselines.values()}) != 1:
@@ -2154,6 +2210,8 @@ def latency_mode(
         "load_gate": load_gate_summary,
         "collect_instructions": collect_instructions,
     }
+    if report.get("store_sizes"):
+        summary_payload["store_sizes"] = report["store_sizes"]
     report["summary"] = summary_payload
     save(out / "samples.json", samples)
     save(out / "aa-samples.json", aa_samples)
@@ -2193,6 +2251,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         help="latency: collect retired user-space instructions via perf stat when available")
     parser.add_argument("--seed", type=int, default=20261007,
                         help="seed for bootstrap resampling and ground-truth edit probe")
+    parser.add_argument("--cbm-persistence", action="store_true", default=False,
+                        help="enable codebase-memory-mcp persistent store (--persistence true) and record on-disk store_size_bytes")
     args = parser.parse_args(raw)
     if subcommand_mode is not None:
         args.mode = subcommand_mode
@@ -2220,7 +2280,9 @@ def main(argv: list[str] | None = None) -> int:
     identities = {tool: binary_identity(config[tool]) for tool in configured_tools}
     save(out / "binaries.json", identities)
     checks: list[dict] = []
+    store_sizes: dict[str, dict[str, int]] = {}
     corpus_manifests: dict[str, list[dict]] = {}
+    cbm_persistence = bool(getattr(args, "cbm_persistence", False) or config.get("cbm_persistence", False))
     for repo in config["repositories"]:
         name = repo["name"]
         if not re.fullmatch(r"[a-z0-9_-]{1,40}", name):
@@ -2250,7 +2312,7 @@ def main(argv: list[str] | None = None) -> int:
                 run(["git", "add", "--", "audit_cases"], cwd=root)
                 save(state / "fixture-manifest.json", manifest(root))
                 env = bench_env(state, tool)
-                adapter = Adapter(tool, config[tool], root, state, prefix)
+                adapter = Adapter(tool, config[tool], root, state, prefix, cbm_persistence=cbm_persistence)
                 if tool == "devmap":
                     paths = recorder.command(prefix + "-paths", [adapter.binary, "--json", "paths", str(root)], root, env)
                     locations = recorder.read(paths)
@@ -2261,6 +2323,12 @@ def main(argv: list[str] | None = None) -> int:
                 if not cold["ok"]:
                     checks.append({"cell": prefix, "status": "index_failed"})
                     continue
+                if tool == "cbm" and cbm_persistence:
+                    cbm_store = measure_cbm_store_bytes(root, state)
+                    save(state / "cbm-store-size.json", cbm_store)
+                    cold["store_size_bytes"] = cbm_store["total_bytes"]
+                    cold["store_size_detail"] = cbm_store
+                    store_sizes[prefix] = cbm_store
                 for iteration in range(args.repeat):
                     recorder.command(prefix + "-warm", adapter.build(), root, env)
                 for langfile in fixture_sources():
@@ -2375,12 +2443,16 @@ def main(argv: list[str] | None = None) -> int:
     final_identities = {tool: binary_identity(config[tool]) for tool in configured_tools}
     save(out / "binaries-after.json", final_identities)
     changed = [tool for tool in configured_tools if identities[tool]["sha256"] != final_identities[tool]["sha256"]]
+    if store_sizes:
+        save(out / "store-sizes.json", store_sizes)
     save(out / "coverage.json", {"repositories": len(config["repositories"]), "tools": list(configured_tools),
         "languages": len(fixture_sources()), "samples": len(recorder.records),
         "failed_invocations": sum(not r["ok"] for r in recorder.records),
         "invalid_or_incomplete_answers": sum(r.get("semantic_status") in ("incorrect", "incomplete", "unverified") for r in recorder.records),
         "binary_changes": changed, "provenance_valid": not changed,
         "source_preservation_valid": True,
+        "cbm_persistence": cbm_persistence,
+        "store_sizes": store_sizes,
         "limitations": ["One cold sample per corpus/tool; do not rank cold medians.",
             "Native payloads differ; projected definitions are the comparison contract.",
             "Synthetic direct-function cases do not estimate repository-wide recall.",

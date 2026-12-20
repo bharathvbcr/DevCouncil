@@ -140,6 +140,7 @@ def package_from_source_repo(
     out_bundle: Path,
     max_bundle_bytes: int = DEFAULT_MAX_BUNDLE_BYTES,
     force_snapshot: bool = False,
+    forbid_snapshot: bool = False,
 ) -> dict[str, Any]:
     """Package (base_ref, head_ref) from a local or remote git repo into a verified bundle.
 
@@ -174,6 +175,11 @@ def package_from_source_repo(
         # Try direct standalone bundle first unless snapshot mode is requested or shallow
         is_shallow = (work / ".git" / "shallow").is_file()
         used_snapshot = force_snapshot or is_shallow
+        if forbid_snapshot and used_snapshot:
+            raise RuntimeError(
+                "Source repository is shallow or snapshot mode requested while forbid_snapshot=True; "
+                "refusing synthetic 2-commit snapshot fallback"
+            )
         base_sha = upstream_base
         head_sha = upstream_head
 
@@ -185,6 +191,11 @@ def package_from_source_repo(
             if candidate.stat().st_size <= max_bundle_bytes:
                 shutil.copy2(candidate, out_bundle)
                 _verify_bundle_standalone(out_bundle, base_sha, head_sha)
+            elif forbid_snapshot:
+                raise RuntimeError(
+                    f"Direct bundle exceeds max_bundle_bytes ({candidate.stat().st_size} > {max_bundle_bytes}) "
+                    "and forbid_snapshot=True; refusing synthetic 2-commit snapshot fallback"
+                )
             else:
                 used_snapshot = True
 
@@ -247,6 +258,11 @@ def build_manifest_from_spec(spec_path: Path, out_dir: Path, max_bundle_bytes: i
     manifest_cases: list[dict[str, Any]] = []
     for case_spec in spec["cases"]:
         cid = case_spec["id"]
+        if case_spec.get("is_public_oss") is True:
+            raise ValueError(
+                f"{cid}: synthetic 2-commit build_manifest_from_spec cannot claim is_public_oss=true; "
+                "use package_from_source_repo against a real pinned OSS repository"
+            )
         bundle_rel = f"bundles/{cid}.bundle"
         bundle_abs = out_dir / bundle_rel
         base_sha, head_sha = _create_two_commit_bundle(
@@ -267,7 +283,7 @@ def build_manifest_from_spec(spec_path: Path, out_dir: Path, max_bundle_bytes: i
             "repository": case_spec["repository"],
             "repo_url": case_spec["repo_url"],
             "license": case_spec["license"],
-            "is_public_oss": True,
+            "is_public_oss": False,
             "bundle_path": bundle_rel,
             "bundle_sha256": sha256_file(bundle_abs),
             "bundle_size_bytes": size_bytes,
@@ -311,6 +327,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     b.add_argument("--out", type=Path, required=True, help="Output .bundle path")
     b.add_argument("--max-bundle-bytes", type=int, default=DEFAULT_MAX_BUNDLE_BYTES)
     b.add_argument("--snapshot", action="store_true", help="Force minimal 2-commit snapshot bundle")
+    b.add_argument(
+        "--no-snapshot",
+        action="store_true",
+        help="Fail instead of falling back to a synthetic 2-commit snapshot bundle",
+    )
 
     m = sub.add_parser("build-manifest", help="Build a versioned v2 manifest and bundles from a JSON spec")
     m.add_argument("--spec", type=Path, required=True, help="Input corpus spec JSON")
@@ -330,6 +351,7 @@ def main(argv: list[str] | None = None) -> int:
             out_bundle=args.out,
             max_bundle_bytes=args.max_bundle_bytes,
             force_snapshot=args.snapshot,
+            forbid_snapshot=args.no_snapshot,
         )
         print(json.dumps(meta, indent=2))
         return 0

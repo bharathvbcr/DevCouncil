@@ -44,11 +44,14 @@ A2A_TOOLS = (
 )
 OLD_A2A_TOOLS = tuple(name.replace("waylode_", "gitpulse_", 1) for name in A2A_TOOLS)
 
+_DEVMAP_MANIFEST = json.loads(
+    (REPO_ROOT / "protocols" / "devmap" / "tools.v1.json").read_text()
+)
+EXPECTED_ALL_DEVMAP_TOOLS = [entry["name"] for entry in _DEVMAP_MANIFEST["tools"]]
 EXPECTED_DEVMAP_TOOLS = [
     entry["name"]
-    for entry in json.loads(
-        (REPO_ROOT / "protocols" / "devmap" / "tools.v1.json").read_text()
-    )["tools"]
+    for entry in _DEVMAP_MANIFEST["tools"]
+    if "core" in entry.get("profiles", [])
 ]
 
 
@@ -111,8 +114,7 @@ def test_all_devmap_tools_and_devcouncil_tools_synced_across_manifests():
     yaml_text = (config_dir / "mcp_config.yaml").read_text()
 
     assert DEVMAP_TOOLS == EXPECTED_DEVMAP_TOOLS
-    assert len(DEVMAP_TOOLS) == len(EXPECTED_DEVMAP_TOOLS)
-    assert len(DEVMAP_TOOLS) >= 32
+    assert len(DEVMAP_TOOLS) == 11
     assert json_cfg["mcpServers"]["devmap"]["tools"] == EXPECTED_DEVMAP_TOOLS
     assert _yaml_server_tools(yaml_text, "devmap") == EXPECTED_DEVMAP_TOOLS
 
@@ -124,6 +126,26 @@ def test_all_devmap_tools_and_devcouncil_tools_synced_across_manifests():
     cfg = create_unified_antigravity_config(workspace_root=str(REPO_ROOT))
     assert cfg.get_server("devmap").enabled_tools == EXPECTED_DEVMAP_TOOLS
     assert cfg.get_server("devcouncil").enabled_tools == DEVCOUNCIL_TOOLS
+
+
+def test_antigravity_mcp_config_declares_only_core_tools_without_tools_all():
+    config_dir = Path(__file__).resolve().parent
+    json_cfg = json.loads((config_dir / "mcp_config.json").read_text())
+    devmap_cfg = json_cfg["mcpServers"]["devmap"]
+    args = devmap_cfg.get("args", [])
+    env = devmap_cfg.get("env", {})
+
+    has_tools_all = (
+        any(args[i : i + 2] == ["--tools", "all"] for i in range(len(args) - 1))
+        or "--tools=all" in args
+        or env.get("DEVMAP_MCP_TOOLS") == "all"
+    )
+    if has_tools_all:
+        assert devmap_cfg["tools"] == EXPECTED_ALL_DEVMAP_TOOLS
+    else:
+        assert devmap_cfg["tools"] == EXPECTED_DEVMAP_TOOLS
+        non_core = [t for t in devmap_cfg["tools"] if t not in EXPECTED_DEVMAP_TOOLS]
+        assert non_core == [], f"default launch must not declare non-core tools: {non_core}"
 
 
 def test_server_commands_and_env_are_valid_across_manifests():
@@ -399,6 +421,14 @@ def test_devmap_http_uses_modern_jsonrpc_and_required_headers(monkeypatch):
     clear_in_process_handlers()
     captured: dict = {}
 
+    canonical_status = {
+        "index_state": "ready",
+        "query_ready": True,
+        "is_fresh": True,
+        "rebuild_required": False,
+        "generation_id": 42,
+    }
+
     class Handler(BaseHTTPRequestHandler):
         def do_POST(self):
             length = int(self.headers.get("Content-Length", "0"))
@@ -411,7 +441,7 @@ def test_devmap_http_uses_modern_jsonrpc_and_required_headers(monkeypatch):
                 "id": 1,
                 "result": {
                     "isError": False,
-                    "content": [{"type": "text", "text": json.dumps({"ok": True, "store_generation": 42})}],
+                    "content": [{"type": "text", "text": json.dumps(canonical_status)}],
                 },
             }
             out = json.dumps(reply).encode("utf-8")
@@ -437,7 +467,7 @@ def test_devmap_http_uses_modern_jsonrpc_and_required_headers(monkeypatch):
         thread.join(timeout=2)
         srv.server_close()
 
-    assert res == {"ok": True, "store_generation": 42}
+    assert res == {**canonical_status, "server_answered": True}
     assert captured["path"] == "/mcp"
     assert captured["headers"]["mcp-protocol-version"] == "2026-07-28"
     assert captured["headers"]["mcp-method"] == "tools/call"
@@ -448,6 +478,24 @@ def test_devmap_http_uses_modern_jsonrpc_and_required_headers(monkeypatch):
         captured["body"]["params"]["_meta"]["io.modelcontextprotocol/protocolVersion"]
         == "2026-07-28"
     )
+
+
+def test_stdio_canonical_devmap_status_reply_without_ok_is_returned_answered(monkeypatch):
+    clear_in_process_handlers()
+    monkeypatch.setenv("DEVMAP_DISABLE_HTTP", "1")
+    canonical_status = {
+        "index_state": "ready",
+        "query_ready": True,
+        "is_fresh": True,
+        "rebuild_required": False,
+        "generation_id": 42,
+    }
+    cmd = _fake_server(canonical_status)
+    monkeypatch.setattr(mcp_bridge, "_resolve_binary_command", lambda server_name: cmd)
+    res = asyncio.run(call_mcp_tool("devmap", "devmap_status", {"repo_path": str(REPO_ROOT)}))
+    assert res == {**canonical_status, "server_answered": True}
+    assert res.get("ok") is not False
+    assert res.get("status") != "error"
 
 
 def test_resolve_binary_command_prefers_waylode_mcp_and_honors_env_and_local_bin(monkeypatch, tmp_path):

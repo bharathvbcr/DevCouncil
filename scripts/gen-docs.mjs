@@ -163,11 +163,11 @@ export function parseRustCliCommands(src) {
 }
 
 /**
- * Parse `const TOOLS: &[ToolDef]` from `rust/devmap-serve/src/mcp.rs` and the
- * `core` profile from `protocols/devmap/tools.v1.json` (falling back to
- * `pub const CORE_TOOL_NAMES` in `mcp.rs` if present).
+ * Parse `const TOOLS: &[ToolDef]` from `rust/devmap-serve/src/mcp.rs` and
+ * resolve the `core` tool profile from `pub const CORE_TOOL_NAMES` (legacy)
+ * or `protocols/devmap/tools.v1.json` (canonical manifest).
  */
-export function parseDevmapMcpTools(src, toolsManifestSrc = null) {
+export function parseDevmapMcpTools(src, toolsManifestJson = null) {
   const toolsMatch = src.match(/const\s+TOOLS:\s*&\[ToolDef\]\s*=\s*&\[([\s\S]*?)\n\];/);
   if (!toolsMatch) {
     throw new Error("Could not locate `const TOOLS: &[ToolDef]` in mcp.rs");
@@ -178,18 +178,20 @@ export function parseDevmapMcpTools(src, toolsManifestSrc = null) {
     for (const cm of coreMatch[1].matchAll(/"([^"]+)"/g)) {
       coreSet.add(cm[1]);
     }
-  } else if (toolsManifestSrc) {
-    const manifest = JSON.parse(toolsManifestSrc);
-    for (const entry of manifest.tools ?? []) {
-      if (Array.isArray(entry.profiles) && entry.profiles.includes("core") && typeof entry.name === "string") {
+  } else if (toolsManifestJson != null) {
+    const manifest = JSON.parse(toolsManifestJson);
+    if (!Array.isArray(manifest.tools)) {
+      throw new Error("Expected `tools` array in protocols/devmap/tools.v1.json");
+    }
+    for (const entry of manifest.tools) {
+      if (Array.isArray(entry.profiles) && entry.profiles.includes("core")) {
         coreSet.add(entry.name);
       }
     }
-    if (coreSet.size === 0) {
-      throw new Error("Could not locate any `core` tools in protocols/devmap/tools.v1.json");
-    }
   } else {
-    throw new Error("Could not locate `pub const CORE_TOOL_NAMES` in mcp.rs or `protocols/devmap/tools.v1.json`");
+    throw new Error(
+      "Could not locate `pub const CORE_TOOL_NAMES` in mcp.rs and no tools.v1.json manifest was provided",
+    );
   }
 
   const categoryLabels = {
@@ -250,7 +252,7 @@ export function loadRegistry(root = REPO_ROOT) {
   const rustCli = readUtf8(path.join(root, "rust/devmap-cli/src/cli.rs"));
   const rustMcp = readUtf8(path.join(root, "rust/devmap-serve/src/mcp.rs"));
   const toolsManifestPath = path.join(root, "protocols/devmap/tools.v1.json");
-  const toolsManifest = fs.existsSync(toolsManifestPath) ? readUtf8(toolsManifestPath) : null;
+  const toolsManifestJson = fs.existsSync(toolsManifestPath) ? readUtf8(toolsManifestPath) : null;
   const rustSchema = readUtf8(path.join(root, "rust/devmap-store/src/schema.rs"));
   const rustCache = readUtf8(path.join(root, "rust/devmap-extract/src/cache.rs"));
 
@@ -260,7 +262,7 @@ export function loadRegistry(root = REPO_ROOT) {
   const devmapCommands = parseRustCliCommands(rustCli);
   const { tools: devmapMcpTools, coreCount: devmapCoreCount } = parseDevmapMcpTools(
     rustMcp,
-    toolsManifest,
+    toolsManifestJson,
   );
   const schemas = parseSchemaVersions(rustSchema, rustCache);
 
