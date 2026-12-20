@@ -4,6 +4,12 @@ Versioned public open-source PR corpus for benchmarking automated PR reviewers
 (`Manvi work.review.pr`, `DevCouncil prgate`, `DevCouncil dcverify`, and
 commercial PR review agents on public forks).
 
+## Corpus Versions
+
+- **`v1` (`manifest.json` + `fixtures/`) — Frozen legacy corpus**: Unified diff fixtures across Go, Rust, TypeScript, Python, and Java used by deterministic fixture-replay regression tests. Do not edit, delete, or overwrite.
+- **`v2` (`v2/manifest.json` + `v2/bundles/`) — Frozen legacy corpus**: Earlier 2-file synthetic git bundles retained read-only for backward compatibility with historical test references. Do not edit, delete, or overwrite.
+- **`v3` (`v3/manifest.json` + `v3/bundles/`) — Active real-OSS corpus**: 15 SHA-256 verified full-repository offline git bundles across Rust, Go, TypeScript, Swift, and Python (`historical`, `injected`, and `clean_control` per language) packaged from pinned permissive public OSS repositories via `benchmarks/package_pr_corpus.py` (`package_from_source_repo`) and enforced by `schema_version: 3` provenance, minimum file-count, and anti-leak diff comment gates.
+
 ## Coverage
 
 - **Languages**: Go, Rust, TypeScript, Python, Java (5 languages).
