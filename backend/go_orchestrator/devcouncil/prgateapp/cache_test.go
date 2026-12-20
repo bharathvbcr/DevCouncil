@@ -745,3 +745,140 @@ func TestRepoCacheManagerTenantIsolationAndLRUEviction(t *testing.T) {
 		t.Fatalf("expected LRU evicted tenant dir %q to be removed from disk", filepath.Dir(dir1))
 	}
 }
+
+func TestRepoCacheManagerRestartJanitorCleansStaleVersionEnforcesByteCapAndPrunesWorktrees(t *testing.T) {
+	// Set up a real bare mirror with detached git worktrees under two versionSaltHash
+	// directories (an older tool version and the new upgraded tool version).
+	srcRepo := t.TempDir()
+	runGit(t, srcRepo, "init", "-b", "main")
+	runGit(t, srcRepo, "config", "user.email", "test@example.com")
+	runGit(t, srcRepo, "config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(srcRepo, "a.txt"), []byte("v1\n"), 0o600); err != nil {
+		t.Fatalf("write a.txt: %v", err)
+	}
+	runGit(t, srcRepo, "add", "-A")
+	runGit(t, srcRepo, "commit", "-m", "c1")
+	sha1 := runGit(t, srcRepo, "rev-parse", "HEAD")
+
+	if err := os.WriteFile(filepath.Join(srcRepo, "a.txt"), []byte("v2\n"), 0o600); err != nil {
+		t.Fatalf("write a.txt v2: %v", err)
+	}
+	runGit(t, srcRepo, "add", "-A")
+	runGit(t, srcRepo, "commit", "-m", "c2")
+	sha2 := runGit(t, srcRepo, "rev-parse", "HEAD")
+
+	if err := os.WriteFile(filepath.Join(srcRepo, "a.txt"), []byte("v3\n"), 0o600); err != nil {
+		t.Fatalf("write a.txt v3: %v", err)
+	}
+	runGit(t, srcRepo, "add", "-A")
+	runGit(t, srcRepo, "commit", "-m", "c3")
+	sha3 := runGit(t, srcRepo, "rev-parse", "HEAD")
+
+	cacheRoot := t.TempDir()
+	t.Cleanup(func() { removeAllWritable(cacheRoot) })
+
+	tenantKey := repoTenantKey(777, "acme", "janitor-demo")
+	repoDir := filepath.Join(cacheRoot, "repos", tenantKey)
+	mirrorDir := filepath.Join(repoDir, "mirror.git")
+	if err := os.MkdirAll(repoDir, 0o700); err != nil {
+		t.Fatalf("mkdir repoDir: %v", err)
+	}
+	runGit(t, repoDir, "clone", "--bare", srcRepo, mirrorDir)
+
+	oldVerHash := versionSaltHash("devmap v1.0.0")
+	newVerHash := versionSaltHash("devmap v2.0.0")
+
+	staleSnapDir := filepath.Join(repoDir, "bases", oldVerHash, sha1)
+	oldCurSnapDir := filepath.Join(repoDir, "bases", newVerHash, sha2)
+	newCurSnapDir := filepath.Join(repoDir, "bases", newVerHash, sha3)
+
+	// Attach real git worktrees for all three snapshots so mirror.git/worktrees/
+	// records them, and also simulate a crashed ephemeral worktree whose dir is gone.
+	for _, item := range []struct {
+		dir string
+		sha string
+	}{
+		{staleSnapDir, sha1},
+		{oldCurSnapDir, sha2},
+		{newCurSnapDir, sha3},
+	} {
+		if err := os.MkdirAll(filepath.Dir(item.dir), 0o700); err != nil {
+			t.Fatalf("mkdir parent: %v", err)
+		}
+		runGit(t, mirrorDir, "worktree", "add", "--detach", "--force", item.dir, item.sha)
+	}
+	ghostDir := filepath.Join(t.TempDir(), "ghost-ephemeral")
+	runGit(t, mirrorDir, "worktree", "add", "--detach", "--force", ghostDir, sha1)
+	if err := os.RemoveAll(ghostDir); err != nil {
+		t.Fatalf("remove ghost dir: %v", err)
+	}
+
+	// Write sizeable payload files (64 KiB each) into the snapshots so the two
+	// current-version snapshots together exceed the configured MaxBytes budget.
+	payload := bytes.Repeat([]byte("X"), 64*1024)
+	for _, dir := range []string{staleSnapDir, oldCurSnapDir, newCurSnapDir} {
+		if err := os.WriteFile(filepath.Join(dir, "devmap.sqlite"), payload, 0o600); err != nil {
+			t.Fatalf("write payload in %s: %v", dir, err)
+		}
+	}
+	// Make oldCurSnapDir older than newCurSnapDir so byte-budget LRU evicts oldCurSnapDir first.
+	tOld := time.Now().Add(-2 * time.Hour)
+	tNew := time.Now().Add(-1 * time.Minute)
+	if err := os.Chtimes(oldCurSnapDir, tOld, tOld); err != nil {
+		t.Fatalf("chtimes oldCurSnapDir: %v", err)
+	}
+	if err := os.Chtimes(newCurSnapDir, tNew, tNew); err != nil {
+		t.Fatalf("chtimes newCurSnapDir: %v", err)
+	}
+
+	mirrorOverhead := repoDirNonBasesBytes(repoDir)
+	oneSnapBytes := dirSizeBytes(newCurSnapDir)
+	// Budget allows the mirror + 1 snapshot, but NOT 2 snapshots.
+	maxBytes := mirrorOverhead + oneSnapBytes + 8*1024
+
+	// Restart RepoCacheManager with the upgraded ToolVersion and strict MaxBytes.
+	mgr, err := NewRepoCacheManager(RepoCacheConfig{
+		CacheRoot:        cacheRoot,
+		MaxMirrors:       8,
+		MaxBaseSnapshots: 128, // high count cap so eviction must come from MaxBytes
+		MaxBytes:         maxBytes,
+		ToolVersion:      "devmap v2.0.0",
+	})
+	if err != nil {
+		t.Fatalf("NewRepoCacheManager restart: %v", err)
+	}
+
+	// 1. Stale versionSaltHash directory must be completely removed.
+	if _, err := os.Stat(filepath.Join(repoDir, "bases", oldVerHash)); !os.IsNotExist(err) {
+		t.Fatalf("expected stale versionSaltHash dir to be removed on restart, stat err=%v", err)
+	}
+
+	// 2. Byte budget must evict the older current-version snapshot (sha2) while
+	//    keeping the newest one (sha3) and staying at or below MaxBytes.
+	if _, err := os.Stat(oldCurSnapDir); !os.IsNotExist(err) {
+		t.Fatalf("expected older snapshot %s to be evicted under MaxBytes=%d, stat err=%v", oldCurSnapDir, maxBytes, err)
+	}
+	if _, err := os.Stat(newCurSnapDir); err != nil {
+		t.Fatalf("expected newest snapshot %s to be retained within MaxBytes=%d, stat err=%v", newCurSnapDir, maxBytes, err)
+	}
+	if mgr.BaseSnapshotCount() != 1 {
+		t.Fatalf("expected exactly 1 tracked base snapshot after restart janitor, got %d", mgr.BaseSnapshotCount())
+	}
+	if got := mgr.TotalBytes(); got > maxBytes {
+		t.Fatalf("expected TotalBytes (%d) <= MaxBytes (%d)", got, maxBytes)
+	}
+
+	// 3. Every stale worktree entry in mirror.git/worktrees/ must be pruned
+	//    (only the 1 surviving worktree for newCurSnapDir should remain).
+	wtEntries, err := os.ReadDir(filepath.Join(mirrorDir, "worktrees"))
+	if err != nil {
+		t.Fatalf("read mirror.git/worktrees: %v", err)
+	}
+	if len(wtEntries) != 1 {
+		names := make([]string, 0, len(wtEntries))
+		for _, e := range wtEntries {
+			names = append(names, e.Name())
+		}
+		t.Fatalf("expected exactly 1 live git worktree entry after pruning, got %d (%v)", len(wtEntries), names)
+	}
+}

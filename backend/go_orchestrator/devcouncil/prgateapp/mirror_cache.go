@@ -25,6 +25,11 @@ const (
 	DefaultMaxCachedMirrors = 64
 	// DefaultMaxBaseSnapshots caps the total number of warm BaseSHA DevMap stores kept on disk.
 	DefaultMaxBaseSnapshots = 128
+	// DefaultCacheMaxBytes caps the total on-disk footprint of RepoCacheManager
+	// (mirrors + warm BaseSHA snapshots) across restarts and upgrades (16 GiB).
+	DefaultCacheMaxBytes int64 = 16 << 30
+	// DefaultCacheJanitorInterval is the default period between background cache janitor sweeps.
+	DefaultCacheJanitorInterval = 5 * time.Minute
 )
 
 // ErrCorruptBaseSnapshot indicates a cached base snapshot failed validation
@@ -38,6 +43,9 @@ type RepoCacheConfig struct {
 	CacheRoot        string
 	MaxMirrors       int
 	MaxBaseSnapshots int
+	// MaxBytes caps total on-disk bytes across all mirrors and base snapshots.
+	// When <= 0, DefaultCacheMaxBytes is used.
+	MaxBytes int64
 	// ToolVersion salts base snapshot directories with binary version + DevMap
 	// schema version so upgrades automatically invalidate stale snapshots.
 	// When empty, ResolveToolVersion probes `devmap --version`.
@@ -51,6 +59,7 @@ type mirrorEntry struct {
 	mu        sync.Mutex // serializes mutating git ops on mirror.git
 	pins      int
 	lastUsed  time.Time
+	sizeBytes int64 // bytes under repoDir excluding bases/
 }
 
 type baseSnapshotEntry struct {
@@ -63,6 +72,7 @@ type baseSnapshotEntry struct {
 	buildMu     sync.Mutex // serializes initial build/validation for this snapshot
 	pins        int
 	lastUsed    time.Time
+	sizeBytes   int64
 }
 
 // RepoCacheManager manages bounded, tenant-isolated warm git mirrors and warm
@@ -71,6 +81,7 @@ type RepoCacheManager struct {
 	root             string
 	maxMirrors       int
 	maxBaseSnapshots int
+	maxBytes         int64
 	toolVersion      string
 
 	mu        sync.Mutex
@@ -82,7 +93,10 @@ type RepoCacheManager struct {
 	probedVersion map[string]string // devmapBin -> version string
 }
 
-// NewRepoCacheManager constructs a RepoCacheManager rooted at cfg.CacheRoot.
+// NewRepoCacheManager constructs a RepoCacheManager rooted at cfg.CacheRoot
+// and runs an initial startup scan to recover existing on-disk mirrors and
+// snapshots, remove stale tool-version directories, prune stale git worktrees,
+// and enforce count and byte budgets.
 func NewRepoCacheManager(cfg RepoCacheConfig) (*RepoCacheManager, error) {
 	root := strings.TrimSpace(cfg.CacheRoot)
 	if root == "" {
@@ -103,16 +117,23 @@ func NewRepoCacheManager(cfg RepoCacheConfig) (*RepoCacheManager, error) {
 	if maxSnapshots <= 0 {
 		maxSnapshots = DefaultMaxBaseSnapshots
 	}
-	return &RepoCacheManager{
+	maxBytes := cfg.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultCacheMaxBytes
+	}
+	mgr := &RepoCacheManager{
 		root:             absRoot,
 		maxMirrors:       maxMirrors,
 		maxBaseSnapshots: maxSnapshots,
+		maxBytes:         maxBytes,
 		toolVersion:      strings.TrimSpace(cfg.ToolVersion),
 		now:              time.Now,
 		mirrors:          make(map[string]*mirrorEntry),
 		snapshots:        make(map[string]*baseSnapshotEntry),
 		probedVersion:    make(map[string]string),
-	}, nil
+	}
+	mgr.RunJanitor(context.Background())
+	return mgr, nil
 }
 
 // Root returns the absolute cache root directory.
@@ -141,6 +162,199 @@ func (m *RepoCacheManager) BaseSnapshotCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.snapshots)
+}
+
+// TotalBytes returns the currently tracked on-disk bytes across all mirrors
+// and base snapshots.
+func (m *RepoCacheManager) TotalBytes() int64 {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.totalBytesLocked()
+}
+
+// MaxBytes returns the configured byte ceiling for this cache manager.
+func (m *RepoCacheManager) MaxBytes() int64 {
+	if m == nil {
+		return 0
+	}
+	return m.maxBytes
+}
+
+func (m *RepoCacheManager) totalBytesLocked() int64 {
+	var total int64
+	for _, e := range m.mirrors {
+		total += e.sizeBytes
+	}
+	for _, s := range m.snapshots {
+		total += s.sizeBytes
+	}
+	return total
+}
+
+// StartJanitor launches a background goroutine that periodically runs
+// RunJanitor until ctx is canceled.
+func (m *RepoCacheManager) StartJanitor(ctx context.Context, interval time.Duration) {
+	if m == nil || ctx == nil {
+		return
+	}
+	if interval <= 0 {
+		interval = DefaultCacheJanitorInterval
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				m.RunJanitor(ctx)
+			}
+		}
+	}()
+}
+
+// RunJanitor scans CacheRoot/repos/ to discover on-disk mirrors and snapshots
+// (including entries created before a restart), removes stale versionSaltHash
+// directories when ToolVersion is known, enforces count and byte budgets, and
+// prunes stale git worktrees from every mirror.git.
+func (m *RepoCacheManager) RunJanitor(ctx context.Context) {
+	if m == nil {
+		return
+	}
+	reposDir := filepath.Join(m.root, "repos")
+	tenantDirs, err := os.ReadDir(reposDir)
+	if err != nil {
+		return
+	}
+
+	activeVerHash := ""
+	if m.toolVersion != "" {
+		activeVerHash = versionSaltHash(m.toolVersion)
+	}
+
+	var dirsToRemove []string
+	var mirrorsToPrune []*mirrorEntry
+
+	for _, td := range tenantDirs {
+		if !td.IsDir() {
+			continue
+		}
+		tenantKey := td.Name()
+		repoDir := filepath.Join(reposDir, tenantKey)
+		mirrorDir := filepath.Join(repoDir, "mirror.git")
+
+		m.mu.Lock()
+		entry, ok := m.mirrors[tenantKey]
+		if !ok {
+			lastUsed := dirModTime(repoDir, m.now())
+			entry = &mirrorEntry{
+				tenantKey: tenantKey,
+				repoDir:   repoDir,
+				mirrorDir: mirrorDir,
+				lastUsed:  lastUsed,
+			}
+			m.mirrors[tenantKey] = entry
+		}
+		m.mu.Unlock()
+
+		// Recompute non-bases size (mirror.git + breaking cache sidecars).
+		mirrorBytes := repoDirNonBasesBytes(repoDir)
+		m.mu.Lock()
+		entry.sizeBytes = mirrorBytes
+		m.mu.Unlock()
+
+		// Scan bases/<verHash>/<baseSHA>.
+		basesDir := filepath.Join(repoDir, "bases")
+		verDirs, verErr := os.ReadDir(basesDir)
+		if verErr == nil {
+			for _, vd := range verDirs {
+				verPath := filepath.Join(basesDir, vd.Name())
+				if !vd.IsDir() {
+					dirsToRemove = append(dirsToRemove, verPath)
+					continue
+				}
+				verHash := vd.Name()
+				if activeVerHash != "" && verHash != activeVerHash {
+					m.mu.Lock()
+					pinned := m.hasPinnedSnapshotInVersionLocked(tenantKey, verHash)
+					if !pinned {
+						for k, s := range m.snapshots {
+							if s.tenantKey == tenantKey && s.versionHash == verHash {
+								delete(m.snapshots, k)
+							}
+						}
+					}
+					m.mu.Unlock()
+					if !pinned {
+						dirsToRemove = append(dirsToRemove, verPath)
+						continue
+					}
+				}
+				shaDirs, shaErr := os.ReadDir(verPath)
+				if shaErr != nil {
+					continue
+				}
+				for _, sd := range shaDirs {
+					snapPath := filepath.Join(verPath, sd.Name())
+					if !sd.IsDir() {
+						dirsToRemove = append(dirsToRemove, snapPath)
+						continue
+					}
+					baseSHA := sd.Name()
+					snapKey := fmt.Sprintf("%s\x00%s\x00%s", tenantKey, verHash, baseSHA)
+					snapBytes := dirSizeBytes(snapPath)
+					snapLastUsed := dirModTime(snapPath, m.now())
+
+					m.mu.Lock()
+					if existing, exists := m.snapshots[snapKey]; exists {
+						existing.sizeBytes = snapBytes
+					} else {
+						m.snapshots[snapKey] = &baseSnapshotEntry{
+							key:         snapKey,
+							tenantKey:   tenantKey,
+							versionHash: verHash,
+							baseSHA:     baseSHA,
+							dir:         snapPath,
+							mirrorDir:   mirrorDir,
+							lastUsed:    snapLastUsed,
+							sizeBytes:   snapBytes,
+						}
+					}
+					m.mu.Unlock()
+				}
+			}
+		}
+
+		if info, statErr := os.Stat(mirrorDir); statErr == nil && info.IsDir() {
+			mirrorsToPrune = append(mirrorsToPrune, entry)
+		}
+	}
+
+	for _, p := range dirsToRemove {
+		removeAllWritable(p)
+	}
+
+	m.mu.Lock()
+	evictedSnaps := m.evictSnapshotsLocked()
+	evictedMirrors := m.evictMirrorsLocked()
+	m.mu.Unlock()
+
+	m.cleanupEvictedSnapshots(evictedSnaps)
+	m.cleanupEvictedMirrors(evictedMirrors)
+
+	// Prune stale git worktrees on all surviving mirrors.
+	pruned := make(map[string]struct{}, len(mirrorsToPrune))
+	for _, entry := range mirrorsToPrune {
+		if _, seen := pruned[entry.mirrorDir]; seen {
+			continue
+		}
+		pruned[entry.mirrorDir] = struct{}{}
+		pruneMirrorWorktrees(ctx, entry)
+	}
 }
 
 // repoTenantKey computes a collision-resistant, path-safe tenant partition key
@@ -222,13 +436,18 @@ func (l *repoLease) Release() {
 	if l == nil || l.mgr == nil || l.entry == nil {
 		return
 	}
+	mirrorBytes := repoDirNonBasesBytes(l.entry.repoDir)
 	l.mgr.mu.Lock()
 	if l.entry.pins > 0 {
 		l.entry.pins--
 	}
 	l.entry.lastUsed = l.mgr.now()
-	l.mgr.evictMirrorsLocked()
+	l.entry.sizeBytes = mirrorBytes
+	evictedSnaps := l.mgr.evictSnapshotsLocked()
+	evictedMirrors := l.mgr.evictMirrorsLocked()
 	l.mgr.mu.Unlock()
+	l.mgr.cleanupEvictedSnapshots(evictedSnaps)
+	l.mgr.cleanupEvictedMirrors(evictedMirrors)
 	l.entry = nil
 }
 
@@ -257,8 +476,11 @@ func (m *RepoCacheManager) AcquireRepo(installationID int64, owner, repo string)
 	}
 	entry.pins++
 	entry.lastUsed = m.now()
-	m.evictMirrorsLocked()
+	evictedSnaps := m.evictSnapshotsLocked()
+	evictedMirrors := m.evictMirrorsLocked()
 	m.mu.Unlock()
+	m.cleanupEvictedSnapshots(evictedSnaps)
+	m.cleanupEvictedMirrors(evictedMirrors)
 
 	return &repoLease{mgr: m, entry: entry}, nil
 }
@@ -338,9 +560,16 @@ func (m *RepoCacheManager) EnsureBaseSnapshot(
 			snap.pins--
 		}
 		snap.lastUsed = m.now()
-		m.evictSnapshotsLocked()
+		evictedSnaps := m.evictSnapshotsLocked()
+		evictedMirrors := m.evictMirrorsLocked()
 		m.mu.Unlock()
+		m.cleanupEvictedSnapshots(evictedSnaps)
+		m.cleanupEvictedMirrors(evictedMirrors)
 	}
+
+	// Sweep any stale tool-version snapshot directories for this tenant so
+	// dynamic ToolVersion upgrades reclaim old versionSaltHash dirs too.
+	m.sweepStaleVersionDirs(ctx, lease.entry, verHash)
 
 	snap.buildMu.Lock()
 	defer snap.buildMu.Unlock()
@@ -348,10 +577,15 @@ func (m *RepoCacheManager) EnsureBaseSnapshot(
 	// Check if a cached snapshot already exists on disk.
 	if _, statErr := os.Stat(snapDir); statErr == nil {
 		if err := validateWarmBaseSnapshot(ctx, snapDir, baseSHA, devmapBin, baseEnv, noAuthGitEnv); err == nil {
+			snapBytes := dirSizeBytes(snapDir)
 			m.mu.Lock()
+			snap.sizeBytes = snapBytes
 			snap.lastUsed = m.now()
-			m.evictSnapshotsLocked()
+			evictedSnaps := m.evictSnapshotsLocked()
+			evictedMirrors := m.evictMirrorsLocked()
 			m.mu.Unlock()
+			m.cleanupEvictedSnapshots(evictedSnaps)
+			m.cleanupEvictedMirrors(evictedMirrors)
 			return snapDir, unpin, false, nil
 		}
 		// Cached snapshot is corrupt, locked, or missing its store: discard it
@@ -401,10 +635,15 @@ func (m *RepoCacheManager) EnsureBaseSnapshot(
 		return "", func() {}, false, fmt.Errorf("warm base snapshot validation failed: %w", valErr)
 	}
 
+	snapBytes := dirSizeBytes(snapDir)
 	m.mu.Lock()
+	snap.sizeBytes = snapBytes
 	snap.lastUsed = m.now()
-	m.evictSnapshotsLocked()
+	evictedSnaps := m.evictSnapshotsLocked()
+	evictedMirrors := m.evictMirrorsLocked()
 	m.mu.Unlock()
+	m.cleanupEvictedSnapshots(evictedSnaps)
+	m.cleanupEvictedMirrors(evictedMirrors)
 	return snapDir, unpin, true, nil
 }
 
@@ -476,9 +715,46 @@ func validateWarmBaseSnapshot(
 	return nil
 }
 
-func (m *RepoCacheManager) evictSnapshotsLocked() {
-	if len(m.snapshots) <= m.maxBaseSnapshots {
+func (m *RepoCacheManager) sweepStaleVersionDirs(ctx context.Context, entry *mirrorEntry, activeVerHash string) {
+	if entry == nil || activeVerHash == "" {
 		return
+	}
+	basesDir := filepath.Join(entry.repoDir, "bases")
+	verDirs, err := os.ReadDir(basesDir)
+	if err != nil {
+		return
+	}
+	removedAny := false
+	for _, vd := range verDirs {
+		if !vd.IsDir() || vd.Name() == activeVerHash {
+			continue
+		}
+		staleVer := vd.Name()
+		m.mu.Lock()
+		pinned := m.hasPinnedSnapshotInVersionLocked(entry.tenantKey, staleVer)
+		if !pinned {
+			for k, s := range m.snapshots {
+				if s.tenantKey == entry.tenantKey && s.versionHash == staleVer {
+					delete(m.snapshots, k)
+				}
+			}
+		}
+		m.mu.Unlock()
+		if !pinned {
+			removeAllWritable(filepath.Join(basesDir, staleVer))
+			removedAny = true
+		}
+	}
+	if removedAny {
+		pruneMirrorWorktrees(ctx, entry)
+	}
+}
+
+func (m *RepoCacheManager) evictSnapshotsLocked() []*baseSnapshotEntry {
+	overCount := len(m.snapshots) > m.maxBaseSnapshots
+	overBytes := m.maxBytes > 0 && m.totalBytesLocked() > m.maxBytes
+	if !overCount && !overBytes {
+		return nil
 	}
 	type cand struct {
 		key      string
@@ -494,18 +770,22 @@ func (m *RepoCacheManager) evictSnapshotsLocked() {
 	sort.Slice(cands, func(i, j int) bool {
 		return cands[i].lastUsed.Before(cands[j].lastUsed)
 	})
+	var evicted []*baseSnapshotEntry
 	for _, c := range cands {
-		if len(m.snapshots) <= m.maxBaseSnapshots {
+		if len(m.snapshots) <= m.maxBaseSnapshots && (m.maxBytes <= 0 || m.totalBytesLocked() <= m.maxBytes) {
 			break
 		}
 		delete(m.snapshots, c.key)
-		removeAllWritable(c.snap.dir)
+		evicted = append(evicted, c.snap)
 	}
+	return evicted
 }
 
-func (m *RepoCacheManager) evictMirrorsLocked() {
-	if len(m.mirrors) <= m.maxMirrors {
-		return
+func (m *RepoCacheManager) evictMirrorsLocked() []*mirrorEntry {
+	overCount := len(m.mirrors) > m.maxMirrors
+	overBytes := m.maxBytes > 0 && m.totalBytesLocked() > m.maxBytes
+	if !overCount && !overBytes {
+		return nil
 	}
 	type cand struct {
 		key      string
@@ -521,8 +801,9 @@ func (m *RepoCacheManager) evictMirrorsLocked() {
 	sort.Slice(cands, func(i, j int) bool {
 		return cands[i].lastUsed.Before(cands[j].lastUsed)
 	})
+	var evicted []*mirrorEntry
 	for _, c := range cands {
-		if len(m.mirrors) <= m.maxMirrors {
+		if len(m.mirrors) <= m.maxMirrors && (m.maxBytes <= 0 || m.totalBytesLocked() <= m.maxBytes) {
 			break
 		}
 		delete(m.mirrors, c.key)
@@ -531,8 +812,62 @@ func (m *RepoCacheManager) evictMirrorsLocked() {
 				delete(m.snapshots, sk)
 			}
 		}
-		removeAllWritable(c.entry.repoDir)
+		evicted = append(evicted, c.entry)
 	}
+	return evicted
+}
+
+func (m *RepoCacheManager) cleanupEvictedSnapshots(evicted []*baseSnapshotEntry) {
+	if len(evicted) == 0 {
+		return
+	}
+	affectedTenants := make(map[string]string) // tenantKey -> mirrorDir
+	for _, snap := range evicted {
+		removeAllWritable(snap.dir)
+		// Remove empty version directory parent if no snapshots remain under it.
+		if verDir := filepath.Dir(snap.dir); verDir != "" {
+			if entries, err := os.ReadDir(verDir); err == nil && len(entries) == 0 {
+				_ = os.Remove(verDir)
+			}
+		}
+		if snap.mirrorDir != "" {
+			affectedTenants[snap.tenantKey] = snap.mirrorDir
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	for tenantKey, mirrorDir := range affectedTenants {
+		m.mu.Lock()
+		entry := m.mirrors[tenantKey]
+		m.mu.Unlock()
+		if entry != nil {
+			pruneMirrorWorktrees(ctx, entry)
+		} else if info, err := os.Stat(mirrorDir); err == nil && info.IsDir() {
+			_, _ = runHardenedGit(ctx, mirrorDir, nil, "worktree", "prune")
+		}
+	}
+}
+
+func (m *RepoCacheManager) cleanupEvictedMirrors(evicted []*mirrorEntry) {
+	for _, entry := range evicted {
+		entry.mu.Lock()
+		removeAllWritable(entry.repoDir)
+		entry.mu.Unlock()
+	}
+}
+
+func pruneMirrorWorktrees(ctx context.Context, entry *mirrorEntry) {
+	if entry == nil || entry.mirrorDir == "" {
+		return
+	}
+	pruneCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	if info, err := os.Stat(entry.mirrorDir); err != nil || !info.IsDir() {
+		return
+	}
+	_, _ = runHardenedGit(pruneCtx, entry.mirrorDir, nil, "worktree", "prune")
 }
 
 func (m *RepoCacheManager) hasPinnedSnapshotLocked(tenantKey string) bool {
@@ -542,6 +877,57 @@ func (m *RepoCacheManager) hasPinnedSnapshotLocked(tenantKey string) bool {
 		}
 	}
 	return false
+}
+
+func (m *RepoCacheManager) hasPinnedSnapshotInVersionLocked(tenantKey, versionHash string) bool {
+	for _, snap := range m.snapshots {
+		if snap.tenantKey == tenantKey && snap.versionHash == versionHash && snap.pins > 0 {
+			return true
+		}
+	}
+	return false
+}
+
+func dirModTime(path string, fallback time.Time) time.Time {
+	if info, err := os.Stat(path); err == nil {
+		return info.ModTime()
+	}
+	return fallback
+}
+
+// dirSizeBytes sums the sizes of regular files under root without following symlinks.
+func dirSizeBytes(root string) int64 {
+	var total int64
+	_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info == nil {
+			return nil
+		}
+		if info.Mode().IsRegular() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
+}
+
+// repoDirNonBasesBytes sums the sizes of regular files under repoDir excluding
+// the bases/ subdirectory (which is accounted per baseSnapshotEntry).
+func repoDirNonBasesBytes(repoDir string) int64 {
+	basesDir := filepath.Join(repoDir, "bases")
+	var total int64
+	_ = filepath.Walk(repoDir, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info == nil {
+			return nil
+		}
+		if path == basesDir && info.IsDir() {
+			return filepath.SkipDir
+		}
+		if info.Mode().IsRegular() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
 }
 
 // removeAllWritable restores owner write bits before os.RemoveAll so read-only
