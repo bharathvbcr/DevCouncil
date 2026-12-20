@@ -19,7 +19,7 @@ CodeGraph shipped smaller stores. Read the
 [full historical benchmark report](../../benchmarks/results/competition/20260914-v0.2.2/REPORT.md)
 for the method, the failures, and the limits before quoting any historical
 figure. For the broader, versioned, source-cited capability comparison of
-DevMap against 10 code-intelligence and local code-graph peers across 8 dimensions,
+DevMap against 10 code-intelligence and local code-graph peers across 9 dimensions,
 see the [DevMap parity matrix](../parity/devmap.md) or the generated coverage
 summary below.
 
@@ -37,21 +37,21 @@ caveats, and limits before quoting any figure.
 ## 10-Peer Parity Coverage
 
 <!-- BEGIN GENERATED: devmap-parity-overview -->
-Source of truth: [`docs/parity/devmap.json`](../parity/devmap.json) (updated 2026-12-18) · **Coverage:** 50/88 total cells verified · 42/80 competitor cells verified. Full grouped matrices and citations: [DevMap Parity Matrix](../parity/devmap.md) · [Verified Citations](../parity/devmap.md#verified-citations).
+Source of truth: [`docs/parity/devmap.json`](../parity/devmap.json) (updated 2026-12-20) · **Coverage:** 68/99 total cells verified · 59/90 competitor cells verified · **Stale (>90d):** 29 cells ([Stale Cells](../parity/devmap.md#stale-cells)) · **Unverified paths:** 10 `accuracy_harness`, 21 `competition_bench` ([Unverified Cells](../parity/devmap.md#unverified-cells)). Full grouped matrices and citations: [DevMap Parity Matrix](../parity/devmap.md) · [Verified Citations](../parity/devmap.md#verified-citations).
 
-| Tool | Peer group | Verified cells | Pinned versions | Source types |
-| --- | --- | ---: | --- | --- |
-| **DevMap** | `internal` | 8/8 | `0.2.2`, `0.2.5` | `reproduced_run`, `public_doc` |
-| Sourcegraph/SCIP | `code_intelligence` | 3/8 | `v0.10.0` | `public_doc` |
-| GitHub CodeQL | `code_intelligence` | 3/8 | `v2.27.7` | `public_doc` |
-| Semgrep | `code_intelligence` | 3/8 | `v1.190.0` | `public_doc` |
-| Aider repo-map | `code_intelligence` | 3/8 | `v0.86.0` | `public_doc` |
-| Serena | `code_intelligence` | 3/8 | `v2.1.0` | `public_doc` |
-| CodeGraph | `local_graph` | 6/8 | `1.6.0` | `reproduced_run` |
-| codebase-memory-mcp | `local_graph` | 4/8 | `0.10.8` | `reproduced_run` |
-| Graphify | `local_graph` | 6/8 | `0.9.59` | `reproduced_run` |
-| GitNexus | `local_graph` | 6/8 | `1.6.9` | `reproduced_run` |
-| Gortex | `local_graph` | 5/8 | `0.64.3` | `reproduced_run` |
+| Tool | Peer group | Verified cells | Stale cells | Pinned versions | Source types |
+| --- | --- | ---: | ---: | --- | --- |
+| **DevMap** | `internal` | 9/9 | 2 | `0.2.2`, `0.2.5` | `reproduced_run`, `public_doc` |
+| Sourcegraph/SCIP | `code_intelligence` | 4/9 | 0 | `v0.10.0` | `public_doc` |
+| GitHub CodeQL | `code_intelligence` | 4/9 | 0 | `v2.27.7` | `public_doc` |
+| Semgrep | `code_intelligence` | 4/9 | 0 | `v1.190.0` | `public_doc` |
+| Aider repo-map | `code_intelligence` | 4/9 | 0 | `v0.86.0` | `public_doc` |
+| Serena | `code_intelligence` | 4/9 | 0 | `v2.1.0` | `public_doc` |
+| CodeGraph | `local_graph` | 8/9 | 6 | `1.6.0`, `v1.6.0` | `reproduced_run`, `public_doc` |
+| codebase-memory-mcp | `local_graph` | 7/9 | 4 | `0.10.8`, `v0.10.8` | `reproduced_run`, `public_doc` |
+| Graphify | `local_graph` | 8/9 | 6 | `0.9.59` | `reproduced_run`, `public_doc` |
+| GitNexus | `local_graph` | 8/9 | 6 | `1.6.9` | `reproduced_run`, `public_doc` |
+| Gortex | `local_graph` | 8/9 | 5 | `0.64.3`, `v0.64.3` | `reproduced_run`, `public_doc` |
 <!-- END GENERATED: devmap-parity-overview -->
 
 ## Latest session: DevMap 0.2.5 vs Orbit (2026-11-05)

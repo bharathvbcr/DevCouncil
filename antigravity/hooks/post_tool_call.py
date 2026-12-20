@@ -80,10 +80,21 @@ async def post_tool_call_hook(data: Any) -> Dict[str, Any]:
             devmap_res = await call_mcp_tool(
                 "devmap", "devmap_status", {"repo_path": state.repo_path}
             )
-            warmed = isinstance(devmap_res, dict) and devmap_res.get("ok") is True
+            warmed = (
+                isinstance(devmap_res, dict)
+                and devmap_res.get("ok") is not False
+                and (
+                    devmap_res.get("query_ready") is True
+                    or devmap_res.get("index_state") == "ready"
+                )
+            )
             audit_record["devmap_warmed"] = warmed
             if warmed:
-                gen = devmap_res.get("store_generation", devmap_res.get("generation_id", "latest"))
+                gen = devmap_res.get("generation_id")
+                if gen is None:
+                    gen = devmap_res.get("store_generation")
+                if gen is None:
+                    gen = "latest"
                 logger.info(
                     "Triggered DevMap incremental CAS index warm for %s [Gen: %s]",
                     state.repo_path,

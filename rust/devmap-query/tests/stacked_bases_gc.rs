@@ -23,8 +23,8 @@ use devmap_extract::paths::{registered_common_git_dir, store_path};
 use devmap_query::stacked::{
     base_generation_dir, bases_root_dir, gc_bases_best_effort, gc_bases_with_policy,
     gc_unused_bases, gc_unused_bases_waiting, provision_stacked_worktree,
-    provision_stacked_worktree_with_gc, BaseKey, BaseManifest, GcBasesPolicy, GcBasesReport,
-    StackedStore, BASES_LOCK_WAIT, STACK_FORMAT_VERSION,
+    provision_stacked_worktree_with_gc, publish_base_snapshot, BaseKey, BaseManifest,
+    GcBasesPolicy, GcBasesReport, StackedStore, BASES_LOCK_WAIT, STACK_FORMAT_VERSION,
 };
 use devmap_resolve::model::ResolutionResult;
 use devmap_store::schema::CURRENT_SCHEMA_VERSION;
@@ -691,6 +691,8 @@ fn provisioning_collects_an_orphaned_donor_and_its_lanes_still_open() {
     let common = registered_common_git_dir(&main).unwrap();
 
     let donor_lease = provision_stacked_worktree(&donor, &lane_from_donor).unwrap();
+    let _ = publish_base_snapshot(&donor).unwrap();
+    let _ = publish_base_snapshot(&main).unwrap();
     let dead_stage = stage_dir(&common, &stage_key(&main, 8), dead_pid(), now_unix_ms());
     write_stage(&dead_stage, 64);
     git(
@@ -754,6 +756,7 @@ fn concurrent_provisioning_and_collection_never_fail_a_provision_or_strand_a_lan
     let main = init_git_repo(&tmp.path().join("main"));
     index_checkout(&main);
     let common = registered_common_git_dir(&main).unwrap();
+    let _ = publish_base_snapshot(&main).unwrap();
     let lanes: Vec<PathBuf> = (0..4)
         .map(|i| add_lane(&main, tmp.path(), &format!("lane-{i}")))
         .collect();

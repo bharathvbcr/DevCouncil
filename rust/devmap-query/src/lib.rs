@@ -59,7 +59,6 @@ pub mod stat_memo;
 
 pub mod ask;
 pub mod semantic;
-pub mod semantic_conflict;
 pub mod viz;
 pub mod workspace;
 pub mod workspace_answer;
@@ -183,21 +182,12 @@ pub use map_preview::{
     FileAttribution,
 };
 pub use merge_queue::{
-    plan_merge_queue, plan_merge_queue_from_targets,
-    plan_merge_queue_from_targets_with_experiments, CompatibleBatch, ExternalConflictPair,
+    plan_merge_queue, plan_merge_queue_from_targets, CompatibleBatch, ExternalConflictPair,
     MergeQueueConflictEdge, MergeQueuePlanOptions, MergeQueuePlanReport, MergeQueueTargetRisk,
     PrecollectedMergeTarget, DEFAULT_MERGE_QUEUE_BUDGET_MS, DEFAULT_MERGE_QUEUE_DIAGNOSTICS_LIMIT,
     DEFAULT_MERGE_QUEUE_MAX_TARGETS, MAX_MERGE_QUEUE_TARGETS,
 };
 pub use model::*;
-pub use semantic_conflict::{
-    analyze_pair_semantic_interference, collect_target_semantic_summary,
-    parse_semantic_conflict_mode, semantic_conflict_mode, ExtractedCallSite,
-    PairInterferenceResult, SemanticConflictMode, SemanticInterferenceFinding,
-    SemanticInterferenceKind, SignatureDriftRecord, StateWriteRecord, TargetSemanticSummary,
-    EXP_SEMANTIC_CONFLICT_ENV, MAX_SEMANTIC_FILES_PER_TARGET, MAX_SEMANTIC_FILE_BYTES,
-    MAX_TWO_HOP_EXPANSIONS_PER_PAIR,
-};
 pub use snapshots::{
     semantic_snapshot_for_file, semantic_snapshots, semantic_snapshots_from_store, SemanticSnapshot,
 };

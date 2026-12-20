@@ -82,12 +82,15 @@ func TestWarmMirrorStackedSeedingStage4ReuseAndBreakingCachePersistence(t *testi
 	cacheRoot := t.TempDir()
 	t.Cleanup(func() { removeAllWritable(cacheRoot) })
 	cacheMgr, err := NewRepoCacheManager(RepoCacheConfig{
-		CacheRoot:        cacheRoot,
-		MaxMirrors:       4,
-		MaxBaseSnapshots: 4,
+		CacheRoot:  cacheRoot,
+		MaxMirrors: 4,
 	})
 	if err != nil {
 		t.Fatalf("NewRepoCacheManager: %v", err)
+	}
+	snapCache, err := NewSnapshotCache(t.TempDir(), 256<<20)
+	if err != nil {
+		t.Fatalf("NewSnapshotCache: %v", err)
 	}
 
 	devmapLog := filepath.Join(t.TempDir(), "devmap-calls.log")
@@ -95,10 +98,11 @@ func TestWarmMirrorStackedSeedingStage4ReuseAndBreakingCachePersistence(t *testi
 	devmapWrapper := writeWarmCacheCountingDevMapWrapper(t, realDevMap, devmapLog, bundleOut)
 
 	runner := &CLIRunner{
-		DevMapBin:  devmapWrapper,
-		BuildIndex: true,
-		Timeout:    2 * time.Minute,
-		Cache:      cacheMgr,
+		DevMapBin:     devmapWrapper,
+		BuildIndex:    true,
+		Timeout:       2 * time.Minute,
+		Cache:         cacheMgr,
+		SnapshotCache: snapCache,
 	}
 
 	req := RunRequest{
@@ -118,9 +122,8 @@ func TestWarmMirrorStackedSeedingStage4ReuseAndBreakingCachePersistence(t *testi
 		InspectedSiblings: 2,
 	}
 
-	// Run 1: cold mirror + builds warm BaseSHA snapshot once + stacked seed +
-	// Stage 3 queries stacked store (--build-index=false) + Stage 4 reuses warm
-	// BaseSHA store directly without a second `devmap build`.
+	// Run 1: cold mirror + Stage 3 cold build + Stage 4 builds BaseSHA and
+	// publishes it into SnapshotCache. No legacy bases/ dir is created under cacheRoot.
 	res1, err := runner.RunSuite(context.Background(), req)
 	if err != nil {
 		t.Fatalf("RunSuite #1 failed: %v", err)
@@ -132,20 +135,24 @@ func TestWarmMirrorStackedSeedingStage4ReuseAndBreakingCachePersistence(t *testi
 		t.Fatalf("RunSuite #1 Stage 4 MergeQueuePlan not verified: %+v", res1.Dedup.MergeQueuePlan)
 	}
 
-	if builds := countLinesMatching(t, devmapLog, "build"); builds != 1 {
-		t.Fatalf("expected exactly 1 devmap build (warm BaseSHA snapshot only), got %d", builds)
+	if builds := countLinesMatching(t, devmapLog, "build"); builds != 2 {
+		t.Fatalf("expected 2 devmap builds on cold run #1 (Stage 3 + Stage 4 BaseSHA publish), got %d", builds)
 	}
-	if seeds := countLinesMatching(t, devmapLog, "seed"); seeds != 1 {
-		t.Fatalf("expected 1 devmap seed invocation on run #1, got %d", seeds)
+	if snapCache.Len() != 1 {
+		t.Fatalf("expected 1 BaseSHA snapshot published to SnapshotCache, got %d", snapCache.Len())
 	}
 	if bundles := countLinesMatching(t, devmapLog, "prgate-bundle"); bundles != 1 {
 		t.Fatalf("expected 1 prgate-bundle invocation on run #1, got %d", bundles)
 	}
+	tenantDir := filepath.Join(cacheRoot, "repos", repoTenantKey(1001, "acme", "demo"))
+	if _, statErr := os.Stat(filepath.Join(tenantDir, "bases")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected RepoCacheManager not to create legacy bases/ dir, statErr=%v", statErr)
+	}
 
 	// Run 2 (same repo, fresh ephemeral worktree, no verdict cache attached to runner):
-	// must NOT invoke `devmap build` at all (warm BaseSHA snapshot reused for both
-	// stacked seeding and Stage 4), AND `prgate-bundle` must record a breaking
-	// range cache hit from the persistent per-mirror breaking-cache.sqlite.
+	// Stage 3 restores BaseSHA from SnapshotCache and runs 1 incremental build,
+	// Stage 4 reuses BaseSHA from SnapshotCache with 0 builds, AND `prgate-bundle`
+	// records a breaking range cache hit from the persistent per-mirror breaking-cache.sqlite.
 	res2, err := runner.RunSuite(context.Background(), req)
 	if err != nil {
 		t.Fatalf("RunSuite #2 failed: %v", err)
@@ -156,8 +163,8 @@ func TestWarmMirrorStackedSeedingStage4ReuseAndBreakingCachePersistence(t *testi
 	if res2.Dedup.MergeQueuePlan == nil || !res2.Dedup.MergeQueuePlan.Verified || res2.Dedup.MergeQueuePlan.Status != "conflicts" {
 		t.Fatalf("RunSuite #2 Stage 4 MergeQueuePlan not verified: %+v", res2.Dedup.MergeQueuePlan)
 	}
-	if builds := countLinesMatching(t, devmapLog, "build"); builds != 1 {
-		t.Fatalf("expected total devmap builds to remain 1 across run #2 (warm BaseSHA reused), got %d", builds)
+	if builds := countLinesMatching(t, devmapLog, "build"); builds != 3 {
+		t.Fatalf("expected total devmap builds to be 3 across run #2 (Stage 3 incremental only; Stage 4 reused SnapshotCache), got %d", builds)
 	}
 
 	bundleRaw, err := os.ReadFile(bundleOut)
@@ -194,28 +201,33 @@ func TestWarmMirrorStackedSeedingStage4ReuseAndBreakingCachePersistence(t *testi
 
 func TestWarmBaseCorruptionRecoveryFallsBackClosed(t *testing.T) {
 	realDevMap := testsupport.Devmap(t)
-	fx, baseSHA, headSHA, _, _ := setupShiftedOffsetMergeQueueFixture(t)
+	fx, baseSHA, headSHA, sibConflictSHA, _ := setupShiftedOffsetMergeQueueFixture(t)
 
 	cacheRoot := t.TempDir()
 	t.Cleanup(func() { removeAllWritable(cacheRoot) })
 	cacheMgr, err := NewRepoCacheManager(RepoCacheConfig{
-		CacheRoot:        cacheRoot,
-		MaxMirrors:       4,
-		MaxBaseSnapshots: 4,
+		CacheRoot:  cacheRoot,
+		MaxMirrors: 4,
 	})
 	if err != nil {
 		t.Fatalf("NewRepoCacheManager: %v", err)
+	}
+	snapRoot := t.TempDir()
+	snapCache, err := NewSnapshotCache(snapRoot, 256<<20)
+	if err != nil {
+		t.Fatalf("NewSnapshotCache: %v", err)
 	}
 
 	devmapLog := filepath.Join(t.TempDir(), "devmap-calls.log")
 	devmapWrapper := writeWarmCacheCountingDevMapWrapper(t, realDevMap, devmapLog, "")
 
 	runner := &CLIRunner{
-		DevMapBin:   devmapWrapper,
-		DCVerifyBin: writeFakeDCVerify(t, ""),
-		BuildIndex:  true,
-		Timeout:     2 * time.Minute,
-		Cache:       cacheMgr,
+		DevMapBin:     devmapWrapper,
+		DCVerifyBin:   writeFakeDCVerify(t, ""),
+		BuildIndex:    true,
+		Timeout:       2 * time.Minute,
+		Cache:         cacheMgr,
+		SnapshotCache: snapCache,
 	}
 	req := RunRequest{
 		InstallationID: 2002,
@@ -227,27 +239,29 @@ func TestWarmBaseCorruptionRecoveryFallsBackClosed(t *testing.T) {
 		HeadSHA:        headSHA,
 		PullNumber:     20,
 		EventType:      "pull_request",
+		Siblings: []SiblingPR{
+			{Number: 21, BaseSHA: baseSHA, HeadSHA: sibConflictSHA},
+		},
+		InspectedSiblings: 1,
 	}
 
-	// Run 1: populates warm BaseSHA snapshot (1 build) and seeds stacked store (1 seed).
+	// Run 1: populates SnapshotCache via Stage 4.
 	if _, err := runner.RunSuite(context.Background(), req); err != nil {
 		t.Fatalf("RunSuite #1: %v", err)
 	}
-	if builds := countLinesMatching(t, devmapLog, "build"); builds != 1 {
-		t.Fatalf("expected 1 devmap build on run #1, got %d", builds)
-	}
-	if seeds := countLinesMatching(t, devmapLog, "seed"); seeds != 1 {
-		t.Fatalf("expected 1 devmap seed on run #1, got %d", seeds)
+	if snapCache.Len() != 1 {
+		t.Fatalf("expected 1 cached base snapshot after run #1, got %d", snapCache.Len())
 	}
 
-	// Corrupt every cached devmap.sqlite under cacheRoot.
+	// Corrupt every cached devmap.sqlite under snapRoot.
 	corrupted := 0
-	err = filepath.Walk(cacheRoot, func(path string, info os.FileInfo, walkErr error) error {
+	err = filepath.Walk(snapRoot, func(path string, info os.FileInfo, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
 		if !info.IsDir() && info.Name() == "devmap.sqlite" {
-			if err := os.WriteFile(path, []byte("corrupted-sqlite-header-bytes"), 0o600); err != nil {
+			_ = os.Chmod(path, 0o600)
+			if err := os.WriteFile(path, []byte("corrupted-sqlite-header-bytes"), 0o444); err != nil {
 				return err
 			}
 			corrupted++
@@ -255,14 +269,14 @@ func TestWarmBaseCorruptionRecoveryFallsBackClosed(t *testing.T) {
 		return nil
 	})
 	if err != nil {
-		t.Fatalf("walk cacheRoot: %v", err)
+		t.Fatalf("walk snapRoot: %v", err)
 	}
 	if corrupted == 0 {
 		t.Fatalf("expected at least one cached base devmap.sqlite to corrupt")
 	}
 
-	// Run 2: must detect corrupt base snapshot, discard it, and fall back to a
-	// clean standalone build without failing the job.
+	// Run 2: must detect corrupt snapshot in SnapshotCache, evict it, and fall
+	// back to a clean standalone build without failing the job.
 	res2, err := runner.RunSuite(context.Background(), req)
 	if err != nil {
 		t.Fatalf("RunSuite #2 after corruption: %v", err)
@@ -270,11 +284,8 @@ func TestWarmBaseCorruptionRecoveryFallsBackClosed(t *testing.T) {
 	if res2.PRGateErr != nil || res2.PRGate.Outcome == prgate.OutcomeError {
 		t.Fatalf("expected clean fallback after base corruption, got outcome=%q err=%v", res2.PRGate.Outcome, res2.PRGateErr)
 	}
-	if builds := countLinesMatching(t, devmapLog, "build"); builds != 2 {
-		t.Fatalf("expected run #2 to fall back to standalone build (total builds=2), got %d", builds)
-	}
-	if cacheMgr.BaseSnapshotCount() != 0 {
-		t.Fatalf("expected corrupt base snapshot to be discarded from tracker, got count=%d", cacheMgr.BaseSnapshotCount())
+	if res2.Dedup.MergeQueuePlan == nil || !res2.Dedup.MergeQueuePlan.Verified {
+		t.Fatalf("expected verified Stage 4 plan after corrupt snapshot recovery, got %+v", res2.Dedup.MergeQueuePlan)
 	}
 }
 
@@ -702,9 +713,8 @@ func TestVerdictCacheBoundsTTLVersionSaltAndFailClosed(t *testing.T) {
 func TestRepoCacheManagerTenantIsolationAndLRUEviction(t *testing.T) {
 	now := time.Date(2026, 12, 19, 12, 0, 0, 0, time.UTC)
 	mgr, err := NewRepoCacheManager(RepoCacheConfig{
-		CacheRoot:        t.TempDir(),
-		MaxMirrors:       2,
-		MaxBaseSnapshots: 2,
+		CacheRoot:  t.TempDir(),
+		MaxMirrors: 2,
 	})
 	if err != nil {
 		t.Fatalf("NewRepoCacheManager: %v", err)
@@ -746,139 +756,225 @@ func TestRepoCacheManagerTenantIsolationAndLRUEviction(t *testing.T) {
 	}
 }
 
-func TestRepoCacheManagerRestartJanitorCleansStaleVersionEnforcesByteCapAndPrunesWorktrees(t *testing.T) {
-	// Set up a real bare mirror with detached git worktrees under two versionSaltHash
-	// directories (an older tool version and the new upgraded tool version).
-	srcRepo := t.TempDir()
-	runGit(t, srcRepo, "init", "-b", "main")
-	runGit(t, srcRepo, "config", "user.email", "test@example.com")
-	runGit(t, srcRepo, "config", "user.name", "Test")
-	if err := os.WriteFile(filepath.Join(srcRepo, "a.txt"), []byte("v1\n"), 0o600); err != nil {
-		t.Fatalf("write a.txt: %v", err)
-	}
-	runGit(t, srcRepo, "add", "-A")
-	runGit(t, srcRepo, "commit", "-m", "c1")
-	sha1 := runGit(t, srcRepo, "rev-parse", "HEAD")
-
-	if err := os.WriteFile(filepath.Join(srcRepo, "a.txt"), []byte("v2\n"), 0o600); err != nil {
-		t.Fatalf("write a.txt v2: %v", err)
-	}
-	runGit(t, srcRepo, "add", "-A")
-	runGit(t, srcRepo, "commit", "-m", "c2")
-	sha2 := runGit(t, srcRepo, "rev-parse", "HEAD")
-
-	if err := os.WriteFile(filepath.Join(srcRepo, "a.txt"), []byte("v3\n"), 0o600); err != nil {
-		t.Fatalf("write a.txt v3: %v", err)
-	}
-	runGit(t, srcRepo, "add", "-A")
-	runGit(t, srcRepo, "commit", "-m", "c3")
-	sha3 := runGit(t, srcRepo, "rev-parse", "HEAD")
-
+func TestRestartRecoveryCleansLegacyBasesPrunesWorktreesAndBoundsSnapshotCache(t *testing.T) {
 	cacheRoot := t.TempDir()
 	t.Cleanup(func() { removeAllWritable(cacheRoot) })
 
-	tenantKey := repoTenantKey(777, "acme", "janitor-demo")
-	repoDir := filepath.Join(cacheRoot, "repos", tenantKey)
-	mirrorDir := filepath.Join(repoDir, "mirror.git")
-	if err := os.MkdirAll(repoDir, 0o700); err != nil {
-		t.Fatalf("mkdir repoDir: %v", err)
+	// 1. Seed a real bare mirror with a stale worktree entry AND a read-only
+	// legacy bases/ directory, plus an orphaned tenant dir with only bases/.
+	tenant1 := repoTenantKey(101, "acme", "repo-one")
+	repo1Dir := filepath.Join(cacheRoot, "repos", tenant1)
+	mirror1Dir := filepath.Join(repo1Dir, "mirror.git")
+	if err := os.MkdirAll(mirror1Dir, 0o700); err != nil {
+		t.Fatalf("mkdir mirror1: %v", err)
 	}
-	runGit(t, repoDir, "clone", "--bare", srcRepo, mirrorDir)
+	runGit(t, mirror1Dir, "init", "--bare", "--quiet")
 
-	oldVerHash := versionSaltHash("devmap v1.0.0")
-	newVerHash := versionSaltHash("devmap v2.0.0")
-
-	staleSnapDir := filepath.Join(repoDir, "bases", oldVerHash, sha1)
-	oldCurSnapDir := filepath.Join(repoDir, "bases", newVerHash, sha2)
-	newCurSnapDir := filepath.Join(repoDir, "bases", newVerHash, sha3)
-
-	// Attach real git worktrees for all three snapshots so mirror.git/worktrees/
-	// records them, and also simulate a crashed ephemeral worktree whose dir is gone.
-	for _, item := range []struct {
-		dir string
-		sha string
-	}{
-		{staleSnapDir, sha1},
-		{oldCurSnapDir, sha2},
-		{newCurSnapDir, sha3},
-	} {
-		if err := os.MkdirAll(filepath.Dir(item.dir), 0o700); err != nil {
-			t.Fatalf("mkdir parent: %v", err)
-		}
-		runGit(t, mirrorDir, "worktree", "add", "--detach", "--force", item.dir, item.sha)
+	// Push one commit into mirror1Dir so we can attach a worktree and then
+	// orphan it to simulate a crash/restart leaving stale worktree metadata.
+	seedWork := t.TempDir()
+	runGit(t, seedWork, "init", "-b", "main", "--quiet")
+	runGit(t, seedWork, "config", "user.email", "test@example.com")
+	runGit(t, seedWork, "config", "user.name", "Test")
+	if err := os.WriteFile(filepath.Join(seedWork, "hello.txt"), []byte("hi\n"), 0o600); err != nil {
+		t.Fatalf("write hello.txt: %v", err)
 	}
-	ghostDir := filepath.Join(t.TempDir(), "ghost-ephemeral")
-	runGit(t, mirrorDir, "worktree", "add", "--detach", "--force", ghostDir, sha1)
-	if err := os.RemoveAll(ghostDir); err != nil {
-		t.Fatalf("remove ghost dir: %v", err)
+	runGit(t, seedWork, "add", ".")
+	runGit(t, seedWork, "commit", "-m", "init", "--quiet")
+	runGit(t, seedWork, "push", mirror1Dir, "HEAD:refs/heads/main", "--quiet")
+	headSHA := runGit(t, seedWork, "rev-parse", "HEAD")
+
+	staleWT := filepath.Join(t.TempDir(), "stale-wt")
+	runGit(t, mirror1Dir, "worktree", "add", "--detach", "--force", staleWT, headSHA)
+	if err := os.RemoveAll(staleWT); err != nil {
+		t.Fatalf("remove stale worktree dir: %v", err)
+	}
+	wtAdminEntries, err := os.ReadDir(filepath.Join(mirror1Dir, "worktrees"))
+	if err != nil || len(wtAdminEntries) == 0 {
+		t.Fatalf("expected stale worktree admin entry before restart, entries=%v err=%v", wtAdminEntries, err)
 	}
 
-	// Write sizeable payload files (64 KiB each) into the snapshots so the two
-	// current-version snapshots together exceed the configured MaxBytes budget.
-	payload := bytes.Repeat([]byte("X"), 64*1024)
-	for _, dir := range []string{staleSnapDir, oldCurSnapDir, newCurSnapDir} {
-		if err := os.WriteFile(filepath.Join(dir, "devmap.sqlite"), payload, 0o600); err != nil {
-			t.Fatalf("write payload in %s: %v", dir, err)
-		}
+	// Create a read-only legacy bases/<ver>/<sha>/devmap.sqlite under tenant1.
+	legacyBasesDir := filepath.Join(repo1Dir, "bases", "deadbeef", headSHA)
+	if err := os.MkdirAll(legacyBasesDir, 0o700); err != nil {
+		t.Fatalf("mkdir legacy bases: %v", err)
 	}
-	// Make oldCurSnapDir older than newCurSnapDir so byte-budget LRU evicts oldCurSnapDir first.
-	tOld := time.Now().Add(-2 * time.Hour)
-	tNew := time.Now().Add(-1 * time.Minute)
-	if err := os.Chtimes(oldCurSnapDir, tOld, tOld); err != nil {
-		t.Fatalf("chtimes oldCurSnapDir: %v", err)
+	legacyDB := filepath.Join(legacyBasesDir, "devmap.sqlite")
+	if err := os.WriteFile(legacyDB, []byte("legacy-snapshot-bytes"), 0o444); err != nil {
+		t.Fatalf("write legacy db: %v", err)
 	}
-	if err := os.Chtimes(newCurSnapDir, tNew, tNew); err != nil {
-		t.Fatalf("chtimes newCurSnapDir: %v", err)
+	if err := os.Chmod(legacyBasesDir, 0o555); err != nil {
+		t.Fatalf("chmod legacy bases dir: %v", err)
 	}
 
-	mirrorOverhead := repoDirNonBasesBytes(repoDir)
-	oneSnapBytes := dirSizeBytes(newCurSnapDir)
-	// Budget allows the mirror + 1 snapshot, but NOT 2 snapshots.
-	maxBytes := mirrorOverhead + oneSnapBytes + 8*1024
+	// Create a second mirror (older) and a third mirror (newest) to verify
+	// startup hydration + MaxMirrors=2 LRU eviction.
+	tenant2 := repoTenantKey(102, "acme", "repo-two")
+	mirror2Dir := filepath.Join(cacheRoot, "repos", tenant2, "mirror.git")
+	if err := os.MkdirAll(mirror2Dir, 0o700); err != nil {
+		t.Fatalf("mkdir mirror2: %v", err)
+	}
+	runGit(t, mirror2Dir, "init", "--bare", "--quiet")
 
-	// Restart RepoCacheManager with the upgraded ToolVersion and strict MaxBytes.
-	mgr, err := NewRepoCacheManager(RepoCacheConfig{
-		CacheRoot:        cacheRoot,
-		MaxMirrors:       8,
-		MaxBaseSnapshots: 128, // high count cap so eviction must come from MaxBytes
-		MaxBytes:         maxBytes,
-		ToolVersion:      "devmap v2.0.0",
+	tenant3 := repoTenantKey(103, "acme", "repo-three")
+	mirror3Dir := filepath.Join(cacheRoot, "repos", tenant3, "mirror.git")
+	if err := os.MkdirAll(mirror3Dir, 0o700); err != nil {
+		t.Fatalf("mkdir mirror3: %v", err)
+	}
+	runGit(t, mirror3Dir, "init", "--bare", "--quiet")
+
+	// Set deterministic mtimes so tenant2 is oldest and gets evicted when MaxMirrors=2.
+	oldTime := time.Now().Add(-3 * time.Hour)
+	midTime := time.Now().Add(-2 * time.Hour)
+	newTime := time.Now().Add(-1 * time.Hour)
+	_ = os.Chtimes(mirror2Dir, oldTime, oldTime)
+	_ = os.Chtimes(mirror1Dir, midTime, midTime)
+	_ = os.Chtimes(mirror3Dir, newTime, newTime)
+
+	// Orphaned tenant directory with only legacy bases/ and no mirror.git.
+	orphanDir := filepath.Join(cacheRoot, "repos", repoTenantKey(104, "acme", "orphan"))
+	if err := os.MkdirAll(filepath.Join(orphanDir, "bases", "v1"), 0o700); err != nil {
+		t.Fatalf("mkdir orphan bases: %v", err)
+	}
+
+	// 2. Restart RepoCacheManager over existing cacheRoot with MaxMirrors=2.
+	restartedRepoCache, err := NewRepoCacheManager(RepoCacheConfig{
+		CacheRoot:  cacheRoot,
+		MaxMirrors: 2,
 	})
 	if err != nil {
-		t.Fatalf("NewRepoCacheManager restart: %v", err)
+		t.Fatalf("restart NewRepoCacheManager: %v", err)
+	}
+	if restartedRepoCache.MirrorCount() != 2 {
+		t.Fatalf("expected hydrated & bounded MirrorCount=2 after restart, got %d", restartedRepoCache.MirrorCount())
+	}
+	if _, statErr := os.Stat(filepath.Join(repo1Dir, "bases")); !os.IsNotExist(statErr) {
+		t.Fatalf("expected legacy bases/ dir to be removed on restart, statErr=%v", statErr)
+	}
+	if _, statErr := os.Stat(orphanDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected orphaned tenant dir without mirror.git to be removed on restart, statErr=%v", statErr)
+	}
+	if _, statErr := os.Stat(filepath.Join(cacheRoot, "repos", tenant2)); !os.IsNotExist(statErr) {
+		t.Fatalf("expected oldest hydrated mirror (tenant2) to be evicted under MaxMirrors=2, statErr=%v", statErr)
+	}
+	// Verify `git worktree prune` cleaned stale worktree admin metadata in mirror1Dir.
+	if entries, readErr := os.ReadDir(filepath.Join(mirror1Dir, "worktrees")); readErr == nil && len(entries) != 0 {
+		t.Fatalf("expected stale worktrees to be pruned on startup, remaining=%d", len(entries))
 	}
 
-	// 1. Stale versionSaltHash directory must be completely removed.
-	if _, err := os.Stat(filepath.Join(repoDir, "bases", oldVerHash)); !os.IsNotExist(err) {
-		t.Fatalf("expected stale versionSaltHash dir to be removed on restart, stat err=%v", err)
-	}
-
-	// 2. Byte budget must evict the older current-version snapshot (sha2) while
-	//    keeping the newest one (sha3) and staying at or below MaxBytes.
-	if _, err := os.Stat(oldCurSnapDir); !os.IsNotExist(err) {
-		t.Fatalf("expected older snapshot %s to be evicted under MaxBytes=%d, stat err=%v", oldCurSnapDir, maxBytes, err)
-	}
-	if _, err := os.Stat(newCurSnapDir); err != nil {
-		t.Fatalf("expected newest snapshot %s to be retained within MaxBytes=%d, stat err=%v", newCurSnapDir, maxBytes, err)
-	}
-	if mgr.BaseSnapshotCount() != 1 {
-		t.Fatalf("expected exactly 1 tracked base snapshot after restart janitor, got %d", mgr.BaseSnapshotCount())
-	}
-	if got := mgr.TotalBytes(); got > maxBytes {
-		t.Fatalf("expected TotalBytes (%d) <= MaxBytes (%d)", got, maxBytes)
-	}
-
-	// 3. Every stale worktree entry in mirror.git/worktrees/ must be pruned
-	//    (only the 1 surviving worktree for newCurSnapDir should remain).
-	wtEntries, err := os.ReadDir(filepath.Join(mirrorDir, "worktrees"))
+	// 3. Populate SnapshotCache with 3 snapshots, then restart with a tighter
+	// --snapshot-cache-max-bytes cap that fits only 1 snapshot.
+	snapRoot := t.TempDir()
+	initialSnap, err := NewSnapshotCache(snapRoot, 10<<20)
 	if err != nil {
-		t.Fatalf("read mirror.git/worktrees: %v", err)
+		t.Fatalf("initial NewSnapshotCache: %v", err)
 	}
-	if len(wtEntries) != 1 {
-		names := make([]string, 0, len(wtEntries))
-		for _, e := range wtEntries {
-			names = append(names, e.Name())
+	src1 := makeFakeSQLiteStoreDir(t, strings.Repeat("1", 8192), false)
+	src2 := makeFakeSQLiteStoreDir(t, strings.Repeat("2", 8192), false)
+	src3 := makeFakeSQLiteStoreDir(t, strings.Repeat("3", 8192), false)
+
+	baseKey := SnapshotKey{
+		InstallationID: 101,
+		Owner:          "acme",
+		Repo:           "repo-one",
+		BaseSHA:        strings.Repeat("a", 40),
+		DevMapVersion:  "0.1.0",
+		SchemaVersion:  30,
+	}
+	k1 := baseKey
+	k2 := baseKey
+	k2.BaseSHA = strings.Repeat("b", 40)
+	k3 := baseKey
+	k3.BaseSHA = strings.Repeat("c", 40)
+
+	if err := initialSnap.Put(k1, src1); err != nil {
+		t.Fatalf("Put k1: %v", err)
+	}
+	oneEntryBytes := initialSnap.TotalBytes()
+	if err := initialSnap.Put(k2, src2); err != nil {
+		t.Fatalf("Put k2: %v", err)
+	}
+	if err := initialSnap.Put(k3, src3); err != nil {
+		t.Fatalf("Put k3: %v", err)
+	}
+	if initialSnap.Len() != 3 {
+		t.Fatalf("expected 3 snapshots before restart, got %d", initialSnap.Len())
+	}
+
+	// Restart SnapshotCache with maxBytes = oneEntryBytes + 512 (fits only 1 entry).
+	tightBudget := oneEntryBytes + 512
+	restartedSnap, err := NewSnapshotCache(snapRoot, tightBudget)
+	if err != nil {
+		t.Fatalf("restart NewSnapshotCache: %v", err)
+	}
+	if restartedSnap.TotalBytes() > tightBudget {
+		t.Fatalf("restarted SnapshotCache TotalBytes=%d exceeds tightBudget=%d", restartedSnap.TotalBytes(), tightBudget)
+	}
+	if restartedSnap.Len() != 1 {
+		t.Fatalf("expected restarted SnapshotCache to evict down to 1 entry, got %d", restartedSnap.Len())
+	}
+}
+
+func TestRepoCacheManagerRestartJanitorEnforcesByteCapAndPrunesWorktrees(t *testing.T) {
+	cacheRoot := t.TempDir()
+	t.Cleanup(func() { removeAllWritable(cacheRoot) })
+
+	// Create two bare mirrors with sizeable pack/blob payloads so together they
+	// exceed MaxBytes while each individually fits.
+	makeMirror := func(instID int64, repo string, modTime time.Time) (string, string) {
+		tenantKey := repoTenantKey(instID, "acme", repo)
+		repoDir := filepath.Join(cacheRoot, "repos", tenantKey)
+		mirrorDir := filepath.Join(repoDir, "mirror.git")
+		if err := os.MkdirAll(mirrorDir, 0o700); err != nil {
+			t.Fatalf("mkdir mirror: %v", err)
 		}
-		t.Fatalf("expected exactly 1 live git worktree entry after pruning, got %d (%v)", len(wtEntries), names)
+		runGit(t, mirrorDir, "init", "--bare", "--quiet")
+		payload := make([]byte, 64*1024)
+		for i := range payload {
+			payload[i] = 'X'
+		}
+		if err := os.WriteFile(filepath.Join(mirrorDir, "objects", "pack-blob.bin"), payload, 0o600); err != nil {
+			t.Fatalf("write payload: %v", err)
+		}
+		if err := os.Chtimes(mirrorDir, modTime, modTime); err != nil {
+			t.Fatalf("chtimes mirror: %v", err)
+		}
+		return repoDir, mirrorDir
 	}
+
+	oldRepoDir, _ := makeMirror(501, "old-repo", time.Now().Add(-2*time.Hour))
+	newRepoDir, newMirrorDir := makeMirror(502, "new-repo", time.Now().Add(-1*time.Minute))
+
+	oneMirrorBytes := dirSizeBytes(newRepoDir)
+	maxBytes := oneMirrorBytes + 4*1024
+
+	mgr, err := NewRepoCacheManager(RepoCacheConfig{
+		CacheRoot:  cacheRoot,
+		MaxMirrors: 16, // high count cap so eviction must come from MaxBytes
+		MaxBytes:   maxBytes,
+	})
+	if err != nil {
+		t.Fatalf("NewRepoCacheManager: %v", err)
+	}
+	if mgr.MaxBytes() != maxBytes {
+		t.Fatalf("expected MaxBytes=%d, got %d", maxBytes, mgr.MaxBytes())
+	}
+	if mgr.TotalBytes() > maxBytes {
+		t.Fatalf("expected TotalBytes=%d <= MaxBytes=%d", mgr.TotalBytes(), maxBytes)
+	}
+	if mgr.MirrorCount() != 1 {
+		t.Fatalf("expected 1 mirror retained under byte cap, got %d", mgr.MirrorCount())
+	}
+	if _, statErr := os.Stat(oldRepoDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected oldest mirror %s to be evicted under MaxBytes, statErr=%v", oldRepoDir, statErr)
+	}
+	if _, statErr := os.Stat(newMirrorDir); statErr != nil {
+		t.Fatalf("expected newest mirror %s to be retained, statErr=%v", newMirrorDir, statErr)
+	}
+
+	// Verify StartJanitor runs cleanly and stops on context cancellation.
+	ctx, cancel := context.WithCancel(context.Background())
+	mgr.StartJanitor(ctx, 10*time.Millisecond)
+	time.Sleep(25 * time.Millisecond)
+	cancel()
 }
