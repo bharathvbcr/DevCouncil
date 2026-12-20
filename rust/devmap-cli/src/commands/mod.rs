@@ -61,6 +61,7 @@ pub(crate) mod semantic_conflicts;
 pub(crate) mod serve;
 pub(crate) mod session_report;
 pub(crate) mod shape_check;
+pub(crate) mod signatures;
 pub(crate) mod skeleton;
 pub(crate) mod skills;
 pub(crate) mod slice_pr;
@@ -165,6 +166,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::Pdg(args) => pdg::run(cli, args),
         Commands::Cypher(args) => cypher::run(cli, args),
         Commands::Ast(args) => ast::run(cli, args),
+        Commands::Signatures(args) => signatures::run(cli, args),
         Commands::Export(args) => export::run(cli, args),
         Commands::Routes(args) => routes::run(cli, args),
         Commands::ShapeCheck(args) => shape_check::run(cli, args),

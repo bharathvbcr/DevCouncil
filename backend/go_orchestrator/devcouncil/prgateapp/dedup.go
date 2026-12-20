@@ -3,7 +3,11 @@ package prgateapp
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"fmt"
+	"go/parser"
+	"go/scanner"
+	"go/token"
 	"os/exec"
 	"sort"
 	"strings"
@@ -204,8 +208,8 @@ func runLocalDedupWithDevMap(
 		report.Degraded = append(report.Degraded, "target_patch_id_failed")
 	}
 
-	targetFiles, err := gitDiffChangedPaths(ctx, repoDir, noAuthGitEnv, targetBase, headSHA)
-	if err != nil {
+	targetFiles, targetFilesErr := gitDiffChangedPaths(ctx, repoDir, noAuthGitEnv, targetBase, headSHA)
+	if targetFilesErr != nil {
 		report.Degraded = append(report.Degraded, "target_diff_paths_failed")
 	}
 	targetFileSet := make(map[string]struct{}, len(targetFiles))
@@ -253,7 +257,8 @@ func runLocalDedupWithDevMap(
 				overlapSet[p] = struct{}{}
 			}
 		}
-		if sibFiles, err := gitDiffChangedPaths(ctx, repoDir, noAuthGitEnv, sibBase, sib.HeadSHA); err == nil {
+		sibFiles, sibFilesErr := gitDiffChangedPaths(ctx, repoDir, noAuthGitEnv, sibBase, sib.HeadSHA)
+		if sibFilesErr == nil {
 			for _, p := range sibFiles {
 				if _, ok := targetFileSet[p]; ok && gitrev.CheckRepoPath(p) == nil {
 					overlapSet[p] = struct{}{}
@@ -320,6 +325,22 @@ func runLocalDedupWithDevMap(
 			}
 		}
 
+		// Stage 2 fallback: without a DevMap fingerprint for the target, sibling
+		// PRs that change exactly the same Go files are compared by their
+		// comment- and whitespace-immune Go token streams (Type-1 only). Any
+		// non-Go file, parse error or path mismatch fails closed to no match.
+		if !ov.DuplicatePatch && targetFP == nil && targetFilesErr == nil && sibFilesErr == nil &&
+			len(targetFiles) > 0 && sameStringSet(targetFiles, sibFiles) &&
+			goType1DuplicatePRs(ctx, repoDir, noAuthGitEnv, headSHA, sib.HeadSHA, targetFiles) {
+			// Every file is byte-equal or Go-token-equal, the same guarantee
+			// DevMap's Type-1 match gives before it allows a safe auto-close.
+			ov.ASTMatchKind = string(devmap.DiffMatchType1Exact)
+			ov.Type1ASTDuplicate = true
+			ov.SimilarityScore = 1.0
+			ov.SafeAutoClose = true
+			ov.DuplicatePatch = true
+		}
+
 		// Quarantined 3-way merge-tree check against the common ancestor of
 		// headSHA and sib.HeadSHA (no index or working tree mutation).
 		commonBase, commonErr := gitMergeBase(ctx, repoDir, noAuthGitEnv, headSHA, sib.HeadSHA)
@@ -342,6 +363,95 @@ func runLocalDedupWithDevMap(
 
 	report.Degraded = dedupAndSortStrings(report.Degraded)
 	return report
+}
+
+// sameStringSet reports whether a and b hold the same strings, ignoring order.
+func sameStringSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	set := make(map[string]int, len(a))
+	for _, p := range a {
+		set[p]++
+	}
+	for _, p := range b {
+		if set[p] == 0 {
+			return false
+		}
+		set[p]--
+	}
+	return true
+}
+
+// goType1DuplicatePRs reports whether headA and headB differ only by comments
+// or whitespace in every listed path. Only .go files can match by tokens; any
+// other differing file, a parse error, or a path present on one side only
+// fails closed. Type-2 renames and Type-3 near clones are never matched here.
+func goType1DuplicatePRs(ctx context.Context, repoDir string, env []string, headA, headB string, paths []string) bool {
+	for _, p := range paths {
+		blobA, existsA, errA := gitShowBlob(ctx, repoDir, env, headA, p)
+		blobB, existsB, errB := gitShowBlob(ctx, repoDir, env, headB, p)
+		if errA != nil || errB != nil || existsA != existsB {
+			return false
+		}
+		if !existsA || bytes.Equal(blobA, blobB) {
+			continue
+		}
+		if !strings.HasSuffix(strings.ToLower(p), ".go") {
+			return false
+		}
+		normA, okA := canonicalGoType1AST(p, blobA)
+		normB, okB := canonicalGoType1AST(p, blobB)
+		if !okA || !okB || !bytes.Equal(normA, normB) {
+			return false
+		}
+	}
+	return true
+}
+
+// gitShowBlob returns the bytes of relPath at rev, and whether it exists there.
+func gitShowBlob(ctx context.Context, repoDir string, env []string, rev, relPath string) ([]byte, bool, error) {
+	spec := rev + ":" + relPath
+	if _, err := runHardenedGitBytes(ctx, repoDir, env, nil, "cat-file", "-e", spec); err != nil {
+		// Distinguish an absent path from other git errors by checking the revision.
+		if _, revErr := runHardenedGitBytes(ctx, repoDir, env, nil, "rev-parse", "--verify", rev+"^{commit}"); revErr != nil {
+			return nil, false, revErr
+		}
+		return nil, false, nil
+	}
+	blob, err := runHardenedGitBytes(ctx, repoDir, env, nil, "show", spec)
+	if err != nil {
+		return nil, false, err
+	}
+	return blob, true, nil
+}
+
+// canonicalGoType1AST verifies valid Go syntax via go/parser and hashes the
+// comment-immune, whitespace-immune Type-1 token stream (every keyword,
+// operator, identifier and literal is kept).
+func canonicalGoType1AST(filename string, src []byte) ([]byte, bool) {
+	if _, err := parser.ParseFile(token.NewFileSet(), filename, src, 0); err != nil {
+		return nil, false
+	}
+	sf := token.NewFileSet().AddFile(filename, -1, len(src))
+	var s scanner.Scanner
+	var scanErr bool
+	s.Init(sf, src, func(_ token.Position, _ string) { scanErr = true }, 0)
+	h := sha256.New()
+	for {
+		_, tok, lit := s.Scan()
+		if tok == token.EOF {
+			break
+		}
+		if tok == token.COMMENT {
+			continue
+		}
+		fmt.Fprintf(h, "%d\x00%s\n", tok, lit)
+	}
+	if scanErr {
+		return nil, false
+	}
+	return h.Sum(nil), true
 }
 
 func gitMergeBase(ctx context.Context, repoDir string, env []string, revA, revB string) (string, error) {

@@ -502,6 +502,7 @@ Live `devmap` CLI subcommands (68 commands from `Cli::command()` in `rust/devmap
 | `devmap trace` | — | Call graph reachable from a symbol, or a path between two symbols. |
 | `devmap dead` | `dead-symbols` | Dead-symbol candidates with per-row confidence — not one flat delete list. |
 | `devmap skeleton` | — | Definitions in one file as signature plus span — never the body. |
+| `devmap signatures` | — | Extract stateless comment-immune AST declaration and exact body signatures for files. |
 | `devmap repo-map` | — | Token-budgeted, PageRank-ranked whole-repository symbol map. |
 | `devmap suspects` | — | Which commits since `--since` could have caused a symptom. |
 | `devmap blast` | — | What a change affects: the symbols, files, modules and tests downstream of the lines it touched. |
