@@ -11,17 +11,20 @@ from __future__ import annotations
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import statistics
 import subprocess
 import sys
 import tempfile
 import time
+from typing import Callable
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from lsp_client import query_lsp_references, resolve_lsp_binary
@@ -54,7 +57,18 @@ def offline_env() -> dict[str, str]:
     }
 
 
-def run_cmd(cmd: list[str], cwd: Path | None = None, timeout: float = 60.0) -> subprocess.CompletedProcess[str]:
+def run_cmd(
+    cmd: list[str],
+    cwd: Path | None = None,
+    timeout: float = 60.0,
+    extra_env: dict[str, str] | None = None,
+) -> subprocess.CompletedProcess[str]:
+    env = offline_env()
+    if extra_env:
+        # Preserve offline guardrails even if extra_env sets cache/state paths.
+        for k, v in extra_env.items():
+            if k not in ("GIT_TERMINAL_PROMPT", "GIT_CONFIG_GLOBAL", "GOPROXY", "CARGO_NET_OFFLINE", "NO_PROXY"):
+                env[k] = v
     return subprocess.run(
         cmd,
         cwd=str(cwd) if cwd else None,
@@ -62,7 +76,7 @@ def run_cmd(cmd: list[str], cwd: Path | None = None, timeout: float = 60.0) -> s
         text=True,
         encoding="utf-8",
         errors="replace",
-        env=offline_env(),
+        env=env,
         timeout=timeout,
     )
 
@@ -268,6 +282,10 @@ def aggregate_blast_arm(rows: list[dict], arm: str) -> dict:
         ok_n = sum(1 for r in rows if r[arm].get("ok"))
         out["lsp_ok_count"] = ok_n
         out["lsp_ok_rate"] = round(ok_n / n, 4)
+    elif arm.startswith("peer_"):
+        ok_n = sum(1 for r in rows if r[arm].get("ok"))
+        out["ok_count"] = ok_n
+        out["ok_rate"] = round(ok_n / n, 4)
     return out
 
 
@@ -361,6 +379,345 @@ def evaluate_verdicts(blast_summary: dict, suspects_summary: dict) -> dict:
             "criterion": "devmap_suspects.hit_at_5 > git_blame_recency.hit_at_5",
             "reasons": suspects_reasons,
         },
+    }
+
+
+@dataclass(frozen=True)
+class PeerBlastAdapter:
+    """Declarative offline adapter for evaluating a parity peer on blast-radius cases."""
+
+    name: str
+    arm: str
+    label: str
+    peer_group: str
+    default_binary: str
+    aliases: tuple[str, ...]
+    build_cmd: Callable[[Path, Path, Path, str], list[str] | None]
+    query_cmd: Callable[[Path, Path, Path, str, str, str], list[str]]
+    env_overrides: Callable[[Path], dict[str, str]]
+    version_args: tuple[str, ...] = ("--version",)
+
+
+def _build_peer_adapter_registry() -> dict[str, PeerBlastAdapter]:
+    adapters = [
+        PeerBlastAdapter(
+            name="codegraph",
+            arm="peer_codegraph",
+            label="CodeGraph",
+            peer_group="local_graph",
+            default_binary="codegraph",
+            aliases=(),
+            build_cmd=lambda b, wt, st, proj: [str(b), "init", str(wt), "--yes"],
+            query_cmd=lambda b, wt, st, proj, sym, df: [
+                str(b), "callers", sym, "--path", str(wt), "--limit", "1000", "--json",
+            ],
+            env_overrides=lambda st: {"XDG_CACHE_HOME": str(st / "cache"), "CODEGRAPH_MCP_TOOLS": "search,callers"},
+        ),
+        PeerBlastAdapter(
+            name="codebase-memory-mcp",
+            arm="peer_codebase_memory_mcp",
+            label="codebase-memory-mcp",
+            peer_group="local_graph",
+            default_binary="codebase-memory-mcp",
+            aliases=("cbm",),
+            build_cmd=lambda b, wt, st, proj: [
+                str(b), "cli", "index_repository", "--repo-path", str(wt),
+                "--name", proj, "--mode", "full", "--persistence", "false",
+            ],
+            query_cmd=lambda b, wt, st, proj, sym, df: [
+                str(b), "cli", "trace_call_path", "--project", proj,
+                "--function-name", sym, "--direction", "inbound", "--depth", "1", "--format", "json",
+            ],
+            env_overrides=lambda st: {"CBM_CACHE_DIR": str(st / "cbm")},
+        ),
+        PeerBlastAdapter(
+            name="graphify",
+            arm="peer_graphify",
+            label="Graphify",
+            peer_group="local_graph",
+            default_binary="graphify",
+            aliases=(),
+            build_cmd=lambda b, wt, st, proj: [str(b), "extract", str(wt), "--code-only", "--no-cluster"],
+            query_cmd=lambda b, wt, st, proj, sym, df: [
+                str(b), "affected", sym, "--relation", "calls", "--depth", "1",
+                "--graph", str(wt / "graphify-out" / "graph.json"),
+            ],
+            env_overrides=lambda st: {"GRAPHIFY_HOME": str(st / "graphify"), "GRAPHIFY_QUERY_LOG_DISABLE": "1"},
+        ),
+        PeerBlastAdapter(
+            name="gitnexus",
+            arm="peer_gitnexus",
+            label="GitNexus",
+            peer_group="local_graph",
+            default_binary="gitnexus",
+            aliases=(),
+            build_cmd=lambda b, wt, st, proj: [str(b), "analyze", str(wt), "--index-only", "--name", proj],
+            query_cmd=lambda b, wt, st, proj, sym, df: [
+                str(b), "context", sym, "-r", str(wt), "-l", "1000", "--content",
+            ],
+            env_overrides=lambda st: {"GITNEXUS_HOME": str(st / "gitnexus-home")},
+        ),
+        PeerBlastAdapter(
+            name="gortex",
+            arm="peer_gortex",
+            label="Gortex",
+            peer_group="local_graph",
+            default_binary="gortex",
+            aliases=(),
+            build_cmd=lambda b, wt, st, proj: [str(b), "call", "reindex_repository", "--arg", f"path={wt}"],
+            query_cmd=lambda b, wt, st, proj, sym, df: [
+                str(b), "query", "callers", sym, "--index", str(wt),
+                "--format", "json", "--depth", "1", "--limit", "1000",
+            ],
+            env_overrides=lambda st: {"GORTEX_HOME": str(st / "gortex")},
+            version_args=("version",),
+        ),
+        PeerBlastAdapter(
+            name="sourcegraph-scip",
+            arm="peer_sourcegraph_scip",
+            label="Sourcegraph/SCIP",
+            peer_group="code_intelligence",
+            default_binary="scip",
+            aliases=("scip",),
+            build_cmd=lambda b, wt, st, proj: [str(b), "index", str(wt), "--output", str(st / "index.scip")],
+            query_cmd=lambda b, wt, st, proj, sym, df: [
+                str(b), "callers", sym, "--index", str(st / "index.scip"), "--json",
+            ],
+            env_overrides=lambda st: {"SCIP_CACHE_DIR": str(st / "scip")},
+        ),
+        PeerBlastAdapter(
+            name="github-codeql",
+            arm="peer_github_codeql",
+            label="GitHub CodeQL",
+            peer_group="code_intelligence",
+            default_binary="codeql",
+            aliases=("codeql",),
+            build_cmd=lambda b, wt, st, proj: [
+                str(b), "database", "create", str(st / "codeql-db"),
+                "--source-root", str(wt), "--overwrite",
+            ],
+            query_cmd=lambda b, wt, st, proj, sym, df: [
+                str(b), "query", "run", "--database", str(st / "codeql-db"),
+                "--format", "json", "--callers", sym,
+            ],
+            env_overrides=lambda st: {"CODEQL_HOME": str(st / "codeql")},
+            version_args=("version",),
+        ),
+        PeerBlastAdapter(
+            name="semgrep",
+            arm="peer_semgrep",
+            label="Semgrep",
+            peer_group="code_intelligence",
+            default_binary="semgrep",
+            aliases=(),
+            build_cmd=lambda b, wt, st, proj: None,
+            query_cmd=lambda b, wt, st, proj, sym, df: [
+                str(b), "scan", "--json", "--metrics", "off", "--pattern", f"{sym}(...)", str(wt),
+            ],
+            env_overrides=lambda st: {
+                "SEMGREP_SEND_METRICS": "off",
+                "SEMGREP_VERSION_CACHE_PATH": str(st / "semgrep" / "version"),
+            },
+        ),
+        PeerBlastAdapter(
+            name="aider-repo-map",
+            arm="peer_aider_repo_map",
+            label="Aider repo-map",
+            peer_group="code_intelligence",
+            default_binary="aider",
+            aliases=("aider",),
+            build_cmd=lambda b, wt, st, proj: None,
+            query_cmd=lambda b, wt, st, proj, sym, df: [
+                str(b), "--repo-map", "--root", str(wt), "--query", sym, "--json",
+            ],
+            env_overrides=lambda st: {"AIDER_CACHE_DIR": str(st / "aider")},
+        ),
+        PeerBlastAdapter(
+            name="serena",
+            arm="peer_serena",
+            label="Serena",
+            peer_group="code_intelligence",
+            default_binary="serena",
+            aliases=(),
+            build_cmd=lambda b, wt, st, proj: [str(b), "index", str(wt)],
+            query_cmd=lambda b, wt, st, proj, sym, df: [
+                str(b), "find-referencing-symbols", "--project", str(wt), "--symbol", sym, "--json",
+            ],
+            env_overrides=lambda st: {"SERENA_HOME": str(st / "serena")},
+        ),
+    ]
+    return {a.name: a for a in adapters}
+
+
+PEER_ADAPTER_REGISTRY: dict[str, PeerBlastAdapter] = _build_peer_adapter_registry()
+PEER_ADAPTER_ALIASES: dict[str, str] = {
+    alias: adapter.name
+    for adapter in PEER_ADAPTER_REGISTRY.values()
+    for alias in (adapter.name, *adapter.aliases)
+}
+
+
+def parse_peer_adapters(raw_specs: list[str] | None) -> list[tuple[PeerBlastAdapter, Path]]:
+    """Parse --peer-adapters specs ('name' or 'name=/path/to/bin', comma-separated or repeated)."""
+    if not raw_specs:
+        return []
+    resolved: list[tuple[PeerBlastAdapter, Path]] = []
+    seen: set[str] = set()
+    tokens: list[str] = []
+    for item in raw_specs:
+        for part in item.split(","):
+            tok = part.strip()
+            if tok:
+                tokens.append(tok)
+
+    for token in tokens:
+        if "=" in token:
+            raw_name, raw_path = token.split("=", 1)
+            raw_name = raw_name.strip()
+            raw_path = raw_path.strip()
+        else:
+            raw_name, raw_path = token, ""
+
+        canonical = PEER_ADAPTER_ALIASES.get(raw_name.lower())
+        if canonical is None:
+            valid = ", ".join(sorted(PEER_ADAPTER_REGISTRY))
+            raise SystemExit(f"unknown peer adapter: {raw_name!r} (valid: {valid})")
+        if canonical in seen:
+            raise SystemExit(f"duplicate peer adapter specified: {canonical!r}")
+        seen.add(canonical)
+        adapter = PEER_ADAPTER_REGISTRY[canonical]
+
+        if raw_path:
+            bin_path = Path(raw_path).resolve()
+            if not bin_path.is_file():
+                raise SystemExit(f"peer adapter binary not found for {canonical}: {bin_path}")
+        else:
+            found = shutil.which(adapter.default_binary)
+            if not found:
+                raise SystemExit(f"peer adapter binary not found on PATH for {canonical}: {adapter.default_binary}")
+            bin_path = Path(found).resolve()
+        resolved.append((adapter, bin_path))
+    return resolved
+
+
+def probe_binary_version(binary: Path, version_args: tuple[str, ...] = ("--version",)) -> str:
+    """Best-effort offline version banner probe for manifest provenance."""
+    try:
+        proc = run_cmd([str(binary), *version_args], timeout=5.0)
+        text = (proc.stdout or proc.stderr or "").strip()
+        if text:
+            return text.splitlines()[0].strip()[:200]
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return "unknown"
+
+
+def _normalize_peer_path(raw_path: str, worktree: Path) -> str | None:
+    cleaned = raw_path.strip()
+    if not cleaned:
+        return None
+    # Strip trailing :line or :line:col suffixes if present
+    cleaned = re.sub(r":\d+(?::\d+)?$", "", cleaned)
+    p = Path(cleaned)
+    wt_resolved = worktree.resolve()
+    if p.is_absolute():
+        try:
+            rel = p.resolve().relative_to(wt_resolved).as_posix()
+        except ValueError:
+            return None
+    else:
+        rel = cleaned.replace("\\", "/").lstrip("./")
+    if not rel or rel.startswith("../") or rel == "..":
+        return None
+    return rel
+
+
+def _collect_paths_from_json(obj: object, out: set[str], worktree: Path) -> None:
+    if isinstance(obj, list):
+        for item in obj:
+            if isinstance(item, str):
+                norm = _normalize_peer_path(item, worktree)
+                if norm:
+                    out.add(norm)
+            else:
+                _collect_paths_from_json(item, out, worktree)
+    elif isinstance(obj, dict):
+        for key in ("file", "file_path", "source_file", "filepath", "path", "caller_file"):
+            val = obj.get(key)
+            if isinstance(val, str):
+                norm = _normalize_peer_path(val, worktree)
+                if norm:
+                    out.add(norm)
+        for key in ("files", "callers", "results", "items", "matches", "nodes", "edges", "impacted", "paths", "groups", "data"):
+            if key in obj:
+                _collect_paths_from_json(obj[key], out, worktree)
+
+
+def extract_peer_caller_files(stdout: str, worktree: Path, def_file: str) -> list[str]:
+    """Extract normalized repo-relative caller file paths from peer JSON or text output."""
+    text = stdout.strip()
+    if not text:
+        return []
+    candidates: set[str] = set()
+    parsed_json = False
+    try:
+        payload = json.loads(text)
+        _collect_paths_from_json(payload, candidates, worktree)
+        parsed_json = True
+    except json.JSONDecodeError:
+        pass
+
+    if not parsed_json:
+        for line in text.splitlines():
+            stripped = line.strip()
+            if not stripped:
+                continue
+            norm = _normalize_peer_path(stripped.split()[0], worktree)
+            if norm and (worktree / norm).is_file():
+                candidates.add(norm)
+
+    return sorted(f for f in candidates if f != def_file)
+
+
+def run_peer_blast_adapter(
+    adapter: PeerBlastAdapter,
+    binary: Path,
+    worktree: Path,
+    state_dir: Path,
+    project_name: str,
+    symbol: str,
+    def_file: str,
+    *,
+    timeout: float = 120.0,
+) -> dict:
+    """Execute one peer adapter caller/blast query inside offline_env()."""
+    state_dir.mkdir(parents=True, exist_ok=True)
+    extra_env = adapter.env_overrides(state_dir)
+    cmd = adapter.query_cmd(binary, worktree, state_dir, project_name, symbol, def_file)
+    t0 = time.perf_counter()
+    try:
+        proc = run_cmd(cmd, cwd=worktree, timeout=timeout, extra_env=extra_env)
+        wall = time.perf_counter() - t0
+    except subprocess.TimeoutExpired:
+        return {
+            "ok": False,
+            "error": f"timeout after {timeout}s",
+            "files": [],
+            "wall_s": time.perf_counter() - t0,
+        }
+    if proc.returncode != 0:
+        return {
+            "ok": False,
+            "error": (proc.stderr or proc.stdout or f"exit {proc.returncode}").strip()[-300:],
+            "files": [],
+            "wall_s": wall,
+        }
+    files = extract_peer_caller_files(proc.stdout, worktree, def_file)
+    return {
+        "ok": True,
+        "error": None,
+        "files": files,
+        "wall_s": wall,
     }
 
 
@@ -662,7 +1019,7 @@ def render_report(summary: dict) -> str:
         "| Arm | Cases | Micro Precision | Micro Recall | Micro F1 | Macro Recall | `walk_incomplete` | `complete: false` | `seeds_capped` | `change_unattributed` | Median Wall (s) | Wall Spread (min / IQR / max) |",
         "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ])
-    for label, key in [
+    arm_rows: list[tuple[str, str]] = [
         ("`devmap impact` (qualified-first)", "devmap_impact"),
         ("`devmap impact` (legacy bare-first)", "devmap_impact_legacy"),
         ("`devmap impact` (+ `unresolved_namesakes`)", "devmap_impact_with_namesakes"),
@@ -670,7 +1027,16 @@ def render_report(summary: dict) -> str:
         ("`devmap blast` (`--at def_file:line`)", "devmap_blast_at"),
         ("`rg` (literal)", "rg"),
         ("LSP (`references`)", "lsp"),
-    ]:
+    ]
+    peer_arms_in_summary: list[tuple[str, str]] = []
+    for arm_key in sorted(blast["overall"].keys()):
+        if arm_key.startswith("peer_"):
+            adapter_match = next((a for a in PEER_ADAPTER_REGISTRY.values() if a.arm == arm_key), None)
+            label = f"{adapter_match.label} (`{adapter_match.name}`)" if adapter_match else f"`{arm_key}`"
+            arm_rows.append((label, arm_key))
+            peer_arms_in_summary.append((label, arm_key))
+
+    for label, key in arm_rows:
         m = blast["overall"].get(key)
         if not m:
             continue
@@ -715,6 +1081,28 @@ def render_report(summary: dict) -> str:
             f"{rgm['micro_recall']:.1%} / {rgm['micro_precision']:.1%} | "
             f"{lspm['micro_recall']:.1%} / {lspm['micro_precision']:.1%} ({lspm['lsp_ok_rate']:.0%}) |"
         )
+
+    if peer_arms_in_summary:
+        lines.extend([
+            "",
+            "### Peer Adapter Blast-Radius Breakdown",
+            "",
+            "| Repo (Language) | " + " | ".join(f"{lbl} Recall / Prec (ok%)" for lbl, _ in peer_arms_in_summary) + " |",
+            "|---|" + "|".join("---" for _ in peer_arms_in_summary) + "|",
+        ])
+        for repo_meta in prov["repositories"]:
+            rname = repo_meta["name"]
+            rm = blast["by_repo"].get(rname, {})
+            if not rm or rm.get("devmap_impact", {}).get("cases", 0) == 0:
+                continue
+            cols = []
+            for _, arm_key in peer_arms_in_summary:
+                pm = rm.get(arm_key)
+                if pm and pm.get("cases", 0) > 0:
+                    cols.append(f"{pm['micro_recall']:.1%} / {pm['micro_precision']:.1%} ({pm.get('ok_rate', 0.0):.0%})")
+                else:
+                    cols.append("—")
+            lines.append(f"| `{repo_meta['repo']}` ({repo_meta['language']}) | " + " | ".join(cols) + " |")
 
     lines.extend([
         "",
@@ -855,9 +1243,23 @@ def main(argv: list[str] | None = None) -> int:
         default=3,
         help="Number of timed repetitions per case arm (default: 3)",
     )
+    parser.add_argument(
+        "--peer-adapters",
+        action="append",
+        default=[],
+        help="Optional competitor peer adapter(s) to evaluate offline (name or name=/path/to/bin; comma-separated or repeatable)",
+    )
+    parser.add_argument(
+        "--peer-timeout",
+        type=float,
+        default=120.0,
+        help="Timeout in seconds for each peer adapter build/query invocation (default: 120.0)",
+    )
     args = parser.parse_args(argv)
     if args.repeats < 1:
         raise SystemExit("--repeats must be >= 1")
+
+    peer_adapters = parse_peer_adapters(args.peer_adapters)
 
     corpus = json.loads(args.corpus.read_text())
     for repo_meta in corpus["repositories"]:
@@ -879,12 +1281,28 @@ def main(argv: list[str] | None = None) -> int:
             raise SystemExit(f"LSP binary not found: {srv}")
         lsp_bins[srv] = b
 
-    binaries_prov = {
-        "devmap": {"path": str(devmap_bin), "sha256": sha256_file(devmap_bin)},
+    binaries_prov: dict[str, dict[str, str]] = {
+        "devmap": {
+            "path": str(devmap_bin),
+            "sha256": sha256_file(devmap_bin),
+            "version": probe_binary_version(devmap_bin),
+        },
         "rg": {"path": rg_bin, "sha256": sha256_file(Path(rg_bin))},
     }
     for srv, bpath in lsp_bins.items():
         binaries_prov[srv] = {"path": bpath, "sha256": sha256_file(Path(bpath))}
+
+    manifest_tools: dict[str, dict[str, str]] = {
+        "devmap": {"label": "DevMap", "version": binaries_prov["devmap"]["version"]},
+    }
+    for adapter, bin_path in peer_adapters:
+        version_str = probe_binary_version(bin_path, adapter.version_args)
+        binaries_prov[adapter.name] = {
+            "path": str(bin_path),
+            "sha256": sha256_file(bin_path),
+            "version": version_str,
+        }
+        manifest_tools[adapter.name] = {"label": adapter.label, "version": version_str}
 
     blast_cases = json.loads((args.cases_dir / "blast_cases.json").read_text())
     suspects_cases = json.loads((args.cases_dir / "suspects_cases.json").read_text())
@@ -971,6 +1389,50 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 lsp_files = {f for f in lsp_res["files"] if f != case["def_file"]}
 
+                peer_results: dict[str, dict] = {}
+                for adapter, bin_path in peer_adapters:
+                    peer_state = scratch_root / f"peer-{adapter.name}-{rname}-{idx}"
+                    if peer_state.exists():
+                        shutil.rmtree(peer_state, ignore_errors=True)
+                    peer_state.mkdir(parents=True, exist_ok=True)
+                    peer_proj = f"{rname}-{adapter.name}-{idx}"
+                    build_argv = adapter.build_cmd(bin_path, wt, peer_state, peer_proj)
+                    build_ok = True
+                    build_err: str | None = None
+                    if build_argv is not None:
+                        try:
+                            bp = run_cmd(
+                                build_argv,
+                                cwd=wt,
+                                timeout=args.peer_timeout,
+                                extra_env=adapter.env_overrides(peer_state),
+                            )
+                            if bp.returncode != 0:
+                                build_ok = False
+                                build_err = (bp.stderr or bp.stdout or f"build exit {bp.returncode}").strip()[-300:]
+                        except subprocess.TimeoutExpired:
+                            build_ok = False
+                            build_err = f"build timeout after {args.peer_timeout}s"
+
+                    if build_ok:
+                        p_res = run_repeated(
+                            lambda a=adapter, b=bin_path, st=peer_state, pr=peer_proj: run_peer_blast_adapter(
+                                a, b, wt, st, pr, case["symbol"], case["def_file"], timeout=args.peer_timeout
+                            ),
+                            args.repeats,
+                        )
+                    else:
+                        p_res = {
+                            "ok": False,
+                            "error": build_err,
+                            "files": [],
+                            **compute_wall_stats([]),
+                        }
+                    peer_results[adapter.arm] = {
+                        **compute_prf(set(p_res["files"]), gt),
+                        **p_res,
+                    }
+
                 ensure_clean_checkout(wt, case["commit"])
                 db_commit.unlink(missing_ok=True)
                 build_c = run_cmd([str(devmap_bin), "--db", str(db_commit), "--progress", "never", "build", "--full", str(wt)])
@@ -1023,6 +1485,7 @@ def main(argv: list[str] | None = None) -> int:
                         "wall_max_s": lsp_res["wall_max_s"],
                         "wall_iqr_s": lsp_res["wall_iqr_s"],
                     },
+                    **peer_results,
                 })
                 if idx % 10 == 0 or idx == len(r_blast):
                     print(f"[{rname} blast] {idx}/{len(r_blast)} completed", file=sys.stderr, flush=True)
@@ -1112,6 +1575,9 @@ def main(argv: list[str] | None = None) -> int:
     # Verify binary hashes did not change during run
     if sha256_file(devmap_bin) != binaries_prov["devmap"]["sha256"]:
         raise SystemExit("devmap binary changed during benchmark; results invalid")
+    for adapter, bin_path in peer_adapters:
+        if sha256_file(bin_path) != binaries_prov[adapter.name]["sha256"]:
+            raise SystemExit(f"{adapter.name} binary changed during benchmark; results invalid")
 
     blast_arms = (
         "devmap_impact",
@@ -1121,6 +1587,7 @@ def main(argv: list[str] | None = None) -> int:
         "devmap_blast_at",
         "rg",
         "lsp",
+        *(adapter.arm for adapter, _ in peer_adapters),
     )
     blast_overall = {
         arm: aggregate_blast_arm(blast_rows, arm)
@@ -1153,13 +1620,17 @@ def main(argv: list[str] | None = None) -> int:
 
     verdicts = evaluate_verdicts(blast_overall, suspects_overall)
 
+    now_utc = datetime.now(timezone.utc)
     summary = {
         "schema_version": 1,
         "run_id": run_id,
+        "run_date": now_utc.strftime("%Y-%m-%d"),
+        "tools": manifest_tools,
         "provenance": {
-            "timestamp_utc": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "timestamp_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "repeats": args.repeats,
             "offline_measurement": True,
+            "peer_adapters": [adapter.name for adapter, _ in peer_adapters],
             "excluded_owner_repos": sorted(EXCLUDED_OWNER_REPOS),
             "binaries": binaries_prov,
             "repositories": corpus["repositories"],

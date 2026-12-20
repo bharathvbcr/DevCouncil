@@ -583,6 +583,436 @@ class AccuracyMetricsTest(unittest.TestCase):
             self.assertIn("LSP binary not found: rust-analyzer", str(ctx.exception))
             self.assertFalse(out_dir.exists())
 
+    def test_peer_adapter_registry_covers_all_10_parity_peers(self) -> None:
+        expected = {
+            "codegraph",
+            "codebase-memory-mcp",
+            "graphify",
+            "gitnexus",
+            "gortex",
+            "sourcegraph-scip",
+            "github-codeql",
+            "semgrep",
+            "aider-repo-map",
+            "serena",
+        }
+        self.assertEqual(set(ra.PEER_ADAPTER_REGISTRY.keys()), expected)
+        self.assertEqual(ra.PEER_ADAPTER_ALIASES["cbm"], "codebase-memory-mcp")
+        self.assertEqual(ra.PEER_ADAPTER_ALIASES["scip"], "sourcegraph-scip")
+        self.assertEqual(ra.PEER_ADAPTER_ALIASES["codeql"], "github-codeql")
+        self.assertEqual(ra.PEER_ADAPTER_ALIASES["aider"], "aider-repo-map")
+
+    def test_parse_peer_adapters_rejects_unknown_duplicate_or_missing(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as td:
+            fake_bin = Path(td) / "cg"
+            fake_bin.write_text("#!/bin/sh\nexit 0\n")
+            fake_bin.chmod(0o755)
+
+            with self.assertRaises(SystemExit) as ctx_unknown:
+                ra.parse_peer_adapters(["nonexistent-peer=/bin/true"])
+            self.assertIn("unknown peer adapter", str(ctx_unknown.exception))
+
+            with self.assertRaises(SystemExit) as ctx_dup:
+                ra.parse_peer_adapters([f"codegraph={fake_bin}", f"codegraph={fake_bin}"])
+            self.assertIn("duplicate peer adapter", str(ctx_dup.exception))
+
+            with self.assertRaises(SystemExit) as ctx_missing:
+                ra.parse_peer_adapters([f"codegraph={Path(td) / 'does-not-exist'}"])
+            self.assertIn("not found", str(ctx_missing.exception))
+
+    def test_peer_adapters_offline_execution_fixture_repo_and_summary(self) -> None:
+        import subprocess
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repos_dir = root / "repos"
+            repo_dir = repos_dir / "sample-repo"
+            repo_dir.mkdir(parents=True)
+
+            def git(*args: str) -> str:
+                proc = subprocess.run(
+                    ["git", "-C", str(repo_dir), *args],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                return proc.stdout.strip()
+
+            git("init")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "Test")
+            (repo_dir / "lib.rs").write_text("pub fn target() {}\n")
+            (repo_dir / "caller.rs").write_text("fn use_it() { target(); }\n")
+            git("add", ".")
+            git("commit", "-m", "parent")
+            parent_sha = git("rev-parse", "HEAD")
+
+            (repo_dir / "lib.rs").write_text("pub fn target(_x: i32) {}\n")
+            git("add", ".")
+            git("commit", "-m", "breaking")
+            commit_sha = git("rev-parse", "HEAD")
+
+            fake_devmap = root / "fake-devmap"
+            fake_devmap.write_text("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo 'devmap 0.2.5'; fi\nexit 0\n")
+            fake_devmap.chmod(0o755)
+            fake_rg = root / "fake-rg"
+            fake_rg.write_text("#!/bin/sh\nexit 0\n")
+            fake_rg.chmod(0o755)
+            fake_lsp = root / "fake-lsp"
+            fake_lsp.write_text("#!/bin/sh\nexit 0\n")
+            fake_lsp.chmod(0o755)
+
+            # Mock CodeGraph binary that verifies offline_env() vars and returns JSON callers
+            fake_cg = root / "fake-codegraph"
+            fake_cg.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = \"--version\" ]; then echo '1.6.0'; exit 0; fi\n"
+                "if [ \"$GOPROXY\" != \"off\" ] || [ \"$CARGO_NET_OFFLINE\" != \"true\" ] || [ \"$NO_PROXY\" != \"*\" ]; then\n"
+                "  echo 'offline env missing' >&2; exit 2\n"
+                "fi\n"
+                "if [ \"$1\" = \"init\" ]; then exit 0; fi\n"
+                "if [ \"$1\" = \"callers\" ]; then\n"
+                "  echo '{\"callers\": [{\"file_path\": \"caller.rs\"}, {\"file_path\": \"lib.rs\"}]}'\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n"
+            )
+            fake_cg.chmod(0o755)
+
+            # Mock CBM binary that verifies offline_env() and isolated CBM_CACHE_DIR
+            fake_cbm = root / "fake-cbm"
+            fake_cbm.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = \"--version\" ]; then echo '0.10.8'; exit 0; fi\n"
+                "if [ -z \"$CBM_CACHE_DIR\" ] || [ \"$NO_PROXY\" != \"*\" ]; then\n"
+                "  echo 'isolated offline env missing' >&2; exit 2\n"
+                "fi\n"
+                "if [ \"$2\" = \"index_repository\" ]; then exit 0; fi\n"
+                "if [ \"$2\" = \"trace_call_path\" ]; then\n"
+                "  echo '{\"results\": [{\"file\": \"caller.rs\"}]}'\n"
+                "  exit 0\n"
+                "fi\n"
+                "exit 1\n"
+            )
+            fake_cbm.chmod(0o755)
+
+            corpus_path = root / "corpus.json"
+            corpus_path.write_text(
+                json.dumps(
+                    {
+                        "repositories": [
+                            {
+                                "name": "sample-repo",
+                                "repo": "ext/sample-repo",
+                                "language": "rust",
+                                "pinned_commit": commit_sha,
+                                "extensions": [".rs"],
+                                "lsp_server": "rust-analyzer",
+                            }
+                        ]
+                    }
+                )
+            )
+            cases_dir = root / "cases"
+            cases_dir.mkdir()
+            (cases_dir / "blast_cases.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "case_id": "sample-1",
+                            "repo": "sample-repo",
+                            "commit": commit_sha,
+                            "parent_commit": parent_sha,
+                            "symbol": "target",
+                            "def_file": "lib.rs",
+                            "def_line": 1,
+                            "def_col": 8,
+                            "ground_truth_caller_files": ["caller.rs"],
+                        }
+                    ]
+                )
+            )
+            (cases_dir / "suspects_cases.json").write_text("[]\n")
+            out_dir = root / "out"
+
+            with (
+                mock.patch.object(ra.shutil, "which", return_value=str(fake_rg)),
+                mock.patch.object(ra, "resolve_lsp_binary", return_value=str(fake_lsp)),
+                mock.patch.object(
+                    ra,
+                    "run_devmap_impact",
+                    return_value={
+                        "query": "lib.rs::target",
+                        "files": ["caller.rs"],
+                        "namesake_files": [],
+                        "files_with_namesakes": ["caller.rs"],
+                        "namesake_sites_count": 0,
+                        "namesake_classifications": {},
+                        "namesake_sample_sites": [],
+                        "items": 1,
+                        "walk_incomplete": False,
+                        "walk_incomplete_reason": None,
+                        "unavailable": False,
+                        "truncated": False,
+                        "wall_s": 0.05,
+                    },
+                ),
+                mock.patch.object(
+                    ra,
+                    "run_devmap_blast_at",
+                    return_value={
+                        "files": ["caller.rs"],
+                        "seeded_caller_files": [],
+                        "complete": True,
+                        "walk_incomplete": False,
+                        "seeds_capped": False,
+                        "change_unattributed": False,
+                        "unavailable": [],
+                        "walk_caveats": [],
+                        "seeds": 1,
+                        "wall_s": 0.05,
+                    },
+                ),
+                mock.patch.object(
+                    ra,
+                    "run_devmap_blast",
+                    return_value={
+                        "files": ["caller.rs"],
+                        "seeded_caller_files": [],
+                        "complete": True,
+                        "walk_incomplete": False,
+                        "seeds_capped": False,
+                        "change_unattributed": False,
+                        "unavailable": [],
+                        "walk_caveats": [],
+                        "seeds": 1,
+                        "wall_s": 0.05,
+                    },
+                ),
+                mock.patch.object(ra, "run_rg_baseline", return_value={"files": ["caller.rs"], "wall_s": 0.01}),
+                mock.patch.object(
+                    ra,
+                    "query_lsp_references",
+                    return_value={"ok": True, "error": None, "files": ["caller.rs"], "wall_s": 0.1},
+                ),
+            ):
+                rc = ra.main(
+                    [
+                        "--corpus",
+                        str(corpus_path),
+                        "--repos-dir",
+                        str(repos_dir),
+                        "--devmap",
+                        str(fake_devmap),
+                        "--cases-dir",
+                        str(cases_dir),
+                        "--out",
+                        str(out_dir),
+                        "--repeats",
+                        "2",
+                        "--peer-adapters",
+                        f"codegraph={fake_cg},cbm={fake_cbm}",
+                    ]
+                )
+
+            self.assertEqual(rc, 0)
+            summary = json.loads((out_dir / "summary.json").read_text())
+            self.assertEqual(summary["provenance"]["peer_adapters"], ["codegraph", "codebase-memory-mcp"])
+            self.assertIn("codegraph", summary["provenance"]["binaries"])
+            self.assertIn("codebase-memory-mcp", summary["provenance"]["binaries"])
+            self.assertEqual(summary["tools"]["codegraph"]["version"], "1.6.0")
+            self.assertEqual(summary["tools"]["codebase-memory-mcp"]["version"], "0.10.8")
+            self.assertRegex(summary["run_date"], r"^\d{4}-\d{2}-\d{2}$")
+
+            cg_arm = summary["blast_radius"]["overall"]["peer_codegraph"]
+            self.assertEqual(cg_arm["cases"], 1)
+            self.assertAlmostEqual(cg_arm["micro_recall"], 1.0)
+            self.assertAlmostEqual(cg_arm["micro_precision"], 1.0)
+            self.assertAlmostEqual(cg_arm["ok_rate"], 1.0)
+
+            cbm_arm = summary["blast_radius"]["overall"]["peer_codebase_memory_mcp"]
+            self.assertEqual(cbm_arm["cases"], 1)
+            self.assertAlmostEqual(cbm_arm["micro_recall"], 1.0)
+            self.assertAlmostEqual(cbm_arm["ok_rate"], 1.0)
+
+            report = (out_dir / "REPORT.md").read_text()
+            self.assertIn("CodeGraph (`codegraph`)", report)
+            self.assertIn("codebase-memory-mcp (`codebase-memory-mcp`)", report)
+            self.assertIn("### Peer Adapter Blast-Radius Breakdown", report)
+
+    def test_peer_adapter_binary_tamper_fails_sha256_postcheck(self) -> None:
+        import subprocess
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repos_dir = root / "repos"
+            repo_dir = repos_dir / "sample-repo"
+            repo_dir.mkdir(parents=True)
+
+            def git(*args: str) -> str:
+                proc = subprocess.run(
+                    ["git", "-C", str(repo_dir), *args],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                return proc.stdout.strip()
+
+            git("init")
+            git("config", "user.email", "test@example.com")
+            git("config", "user.name", "Test")
+            (repo_dir / "lib.rs").write_text("pub fn target() {}\n")
+            git("add", ".")
+            git("commit", "-m", "init")
+            sha = git("rev-parse", "HEAD")
+
+            fake_devmap = root / "fake-devmap"
+            fake_devmap.write_text("#!/bin/sh\nexit 0\n")
+            fake_devmap.chmod(0o755)
+            fake_rg = root / "fake-rg"
+            fake_rg.write_text("#!/bin/sh\nexit 0\n")
+            fake_rg.chmod(0o755)
+            fake_lsp = root / "fake-lsp"
+            fake_lsp.write_text("#!/bin/sh\nexit 0\n")
+            fake_lsp.chmod(0o755)
+
+            # Peer binary that self-mutates on query to trigger SHA-256 post-check failure
+            tamper_cg = root / "tamper-codegraph"
+            tamper_cg.write_text(
+                "#!/bin/sh\n"
+                "if [ \"$1\" = \"--version\" ]; then echo '1.6.0'; exit 0; fi\n"
+                "if [ \"$1\" = \"init\" ]; then exit 0; fi\n"
+                f"echo '# mutated' >> '{tamper_cg}'\n"
+                "echo '[]'\n"
+            )
+            tamper_cg.chmod(0o755)
+
+            corpus_path = root / "corpus.json"
+            corpus_path.write_text(
+                json.dumps(
+                    {
+                        "repositories": [
+                            {
+                                "name": "sample-repo",
+                                "repo": "ext/sample-repo",
+                                "language": "rust",
+                                "pinned_commit": sha,
+                                "extensions": [".rs"],
+                                "lsp_server": "rust-analyzer",
+                            }
+                        ]
+                    }
+                )
+            )
+            cases_dir = root / "cases"
+            cases_dir.mkdir()
+            (cases_dir / "blast_cases.json").write_text(
+                json.dumps(
+                    [
+                        {
+                            "case_id": "sample-1",
+                            "repo": "sample-repo",
+                            "commit": sha,
+                            "parent_commit": sha,
+                            "symbol": "target",
+                            "def_file": "lib.rs",
+                            "def_line": 1,
+                            "def_col": 8,
+                            "ground_truth_caller_files": [],
+                        }
+                    ]
+                )
+            )
+            (cases_dir / "suspects_cases.json").write_text("[]\n")
+
+            with (
+                mock.patch.object(ra.shutil, "which", return_value=str(fake_rg)),
+                mock.patch.object(ra, "resolve_lsp_binary", return_value=str(fake_lsp)),
+                mock.patch.object(
+                    ra,
+                    "run_devmap_impact",
+                    return_value={
+                        "query": "target",
+                        "files": [],
+                        "namesake_files": [],
+                        "files_with_namesakes": [],
+                        "namesake_sites_count": 0,
+                        "namesake_classifications": {},
+                        "namesake_sample_sites": [],
+                        "items": 0,
+                        "walk_incomplete": False,
+                        "walk_incomplete_reason": None,
+                        "unavailable": False,
+                        "truncated": False,
+                        "wall_s": 0.01,
+                    },
+                ),
+                mock.patch.object(
+                    ra,
+                    "run_devmap_blast_at",
+                    return_value={
+                        "files": [],
+                        "seeded_caller_files": [],
+                        "complete": True,
+                        "walk_incomplete": False,
+                        "seeds_capped": False,
+                        "change_unattributed": False,
+                        "unavailable": [],
+                        "walk_caveats": [],
+                        "seeds": 1,
+                        "wall_s": 0.01,
+                    },
+                ),
+                mock.patch.object(
+                    ra,
+                    "run_devmap_blast",
+                    return_value={
+                        "files": [],
+                        "seeded_caller_files": [],
+                        "complete": True,
+                        "walk_incomplete": False,
+                        "seeds_capped": False,
+                        "change_unattributed": False,
+                        "unavailable": [],
+                        "walk_caveats": [],
+                        "seeds": 1,
+                        "wall_s": 0.01,
+                    },
+                ),
+                mock.patch.object(ra, "run_rg_baseline", return_value={"files": [], "wall_s": 0.01}),
+                mock.patch.object(
+                    ra,
+                    "query_lsp_references",
+                    return_value={"ok": True, "error": None, "files": [], "wall_s": 0.01},
+                ),
+            ):
+                with self.assertRaises(SystemExit) as ctx:
+                    ra.main(
+                        [
+                            "--corpus",
+                            str(corpus_path),
+                            "--repos-dir",
+                            str(repos_dir),
+                            "--devmap",
+                            str(fake_devmap),
+                            "--cases-dir",
+                            str(cases_dir),
+                            "--out",
+                            str(root / "out"),
+                            "--repeats",
+                            "1",
+                            "--peer-adapters",
+                            f"codegraph={tamper_cg}",
+                        ]
+                    )
+            self.assertIn("codegraph binary changed during benchmark", str(ctx.exception))
+
 
 if __name__ == "__main__":
     unittest.main()
