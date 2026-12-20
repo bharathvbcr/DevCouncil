@@ -25,7 +25,14 @@ export const MARKDOWN_PATH = path.join(REPO_ROOT, "docs", "parity", "devmap.md")
 export const COMPARISON_PATH = path.join(REPO_ROOT, "docs", "devmap", "comparison.md");
 export const PARITY_OVERVIEW_BLOCK_ID = "devmap-parity-overview";
 
-export const SCHEMA_VERSION = 3;
+export const SCHEMA_VERSION = 4;
+export const DEFAULT_STALENESS_DAYS = 90;
+export const VERIFICATION_PATHS = [
+  "public_doc",
+  "accuracy_harness",
+  "competition_bench",
+  "not_applicable",
+];
 
 export const REQUIRED_INTERNAL_TOOLS = [
   "devmap",
@@ -65,12 +72,14 @@ export const REQUIRED_DIMENSIONS = [
   "store_size",
   "mcp_tool_coverage",
   "install_footprint",
+  "embeddability",
 ];
 
 const VALID_CATEGORIES = new Set(["internal", "competitor"]);
 const VALID_PEER_GROUPS = new Set(PEER_GROUPS);
 const VALID_STATUSES = new Set(["verified", "unverified"]);
 const VALID_SOURCE_TYPES = new Set(["public_doc", "reproduced_run"]);
+const VALID_VERIFICATION_PATHS = new Set(VERIFICATION_PATHS);
 const ISO_DATE_RE = /^(\d{4})-(\d{2})-(\d{2})$/;
 const SEMVER_OR_TAG_RE =
   /^(?:[a-z0-9][a-z0-9._-]*-)?v?\d+\.\d+(?:\.\d+)?(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/i;
@@ -98,6 +107,101 @@ export function isValidIsoDate(value) {
     dt.getUTCMonth() === month - 1 &&
     dt.getUTCDate() === day
   );
+}
+
+/**
+ * Computes whole UTC days elapsed from `fromIsoDate` to `toIsoDate`.
+ * Returns null if either argument is not a valid ISO calendar date.
+ * @param {string} fromIsoDate
+ * @param {string} toIsoDate
+ * @returns {number | null}
+ */
+export function ageInDays(fromIsoDate, toIsoDate) {
+  if (!isValidIsoDate(fromIsoDate) || !isValidIsoDate(toIsoDate)) {
+    return null;
+  }
+  const fromMatch = ISO_DATE_RE.exec(fromIsoDate);
+  const toMatch = ISO_DATE_RE.exec(toIsoDate);
+  const fromMs = Date.UTC(Number(fromMatch[1]), Number(fromMatch[2]) - 1, Number(fromMatch[3]));
+  const toMs = Date.UTC(Number(toMatch[1]), Number(toMatch[2]) - 1, Number(toMatch[3]));
+  return Math.floor((toMs - fromMs) / 86_400_000);
+}
+
+/**
+ * Finds verified cells whose verified_date is older than maxAgeDays relative to asOfDate.
+ * @param {Record<string, any>} data
+ * @param {{ maxAgeDays?: number, asOfDate?: string }} [options]
+ * @returns {Array<{
+ *   tool_id: string,
+ *   tool_name: string,
+ *   dimension_id: string,
+ *   dimension_name: string,
+ *   pinned_version: string,
+ *   verified_date: string,
+ *   age_days: number,
+ *   max_age_days: number,
+ *   cell: Record<string, any>,
+ * }>}
+ */
+export function findStaleCells(data, options = {}) {
+  const maxAgeDays = options.maxAgeDays ?? DEFAULT_STALENESS_DAYS;
+  const asOfDate = options.asOfDate ?? data?.updated_date;
+  if (typeof maxAgeDays !== "number" || !Number.isFinite(maxAgeDays) || maxAgeDays < 0) {
+    return [];
+  }
+  if (!isValidIsoDate(asOfDate) || !data || !Array.isArray(data.cells)) {
+    return [];
+  }
+
+  const toolNames = new Map(
+    Array.isArray(data.tools) ? data.tools.map((t) => [t.id, t.name ?? t.id]) : []
+  );
+  const dimNames = new Map(
+    Array.isArray(data.dimensions) ? data.dimensions.map((d) => [d.id, d.name ?? d.id]) : []
+  );
+
+  const stale = [];
+  for (const cell of data.cells) {
+    if (!cell || cell.status !== "verified" || !isValidIsoDate(cell.verified_date)) {
+      continue;
+    }
+    const age = ageInDays(cell.verified_date, asOfDate);
+    if (age !== null && age > maxAgeDays) {
+      stale.push({
+        tool_id: cell.tool_id,
+        tool_name: toolNames.get(cell.tool_id) ?? cell.tool_id,
+        dimension_id: cell.dimension_id,
+        dimension_name: dimNames.get(cell.dimension_id) ?? cell.dimension_id,
+        pinned_version: cell.pinned_version ?? "",
+        verified_date: cell.verified_date,
+        age_days: age,
+        max_age_days: maxAgeDays,
+        cell,
+      });
+    }
+  }
+  return stale;
+}
+
+/**
+ * Summarizes unverified cells by verification_path.
+ * @param {Record<string, any>} data
+ * @returns {{ total: number, byPath: Record<string, number> }}
+ */
+export function computeUnverifiedSummary(data) {
+  const byPath = {};
+  let total = 0;
+  if (!data || !Array.isArray(data.cells)) {
+    return { total, byPath };
+  }
+  for (const cell of data.cells) {
+    if (cell && cell.status === "unverified") {
+      total++;
+      const vp = typeof cell.verification_path === "string" ? cell.verification_path : "unknown";
+      byPath[vp] = (byPath[vp] ?? 0) + 1;
+    }
+  }
+  return { total, byPath };
 }
 
 /**
@@ -295,12 +399,21 @@ function findManifestTool(manifest, toolId, toolName) {
  * Validates the parsed devmap.json structure and all cell invariants.
  *
  * @param {unknown} data
- * @param {{ repoRoot?: string | null }} [options]
+ * @param {{ repoRoot?: string | null, maxAgeDays?: number, asOfDate?: string, failOnStale?: boolean }} [options]
  * @returns {string[]} list of validation error messages (empty when valid)
  */
 export function validateParityMatrix(data, options = {}) {
   const repoRoot = options.repoRoot === undefined ? REPO_ROOT : options.repoRoot;
+  const maxAgeDays = options.maxAgeDays ?? DEFAULT_STALENESS_DAYS;
+  const failOnStale = Boolean(options.failOnStale);
   const errors = [];
+
+  if (typeof maxAgeDays !== "number" || !Number.isFinite(maxAgeDays) || maxAgeDays < 0) {
+    errors.push(`options: "maxAgeDays" must be a non-negative finite number, got ${JSON.stringify(maxAgeDays)}`);
+  }
+  if (options.asOfDate !== undefined && !isValidIsoDate(options.asOfDate)) {
+    errors.push(`options: "asOfDate" must be a valid YYYY-MM-DD date, got ${JSON.stringify(options.asOfDate)}`);
+  }
 
   if (typeof data !== "object" || data === null || Array.isArray(data)) {
     return ["root document must be a JSON object"];
@@ -478,6 +591,14 @@ export function validateParityMatrix(data, options = {}) {
         if (c.manifest_ref !== undefined) {
           errors.push(`${prefix}: unverified cell must not declare "manifest_ref"`);
         }
+        if (typeof c.verification_path !== "string" || !VALID_VERIFICATION_PATHS.has(c.verification_path)) {
+          errors.push(
+            `${prefix}: unverified cell is missing or has invalid "verification_path" (expected one of ${VERIFICATION_PATHS.join(", ")}, got ${JSON.stringify(c.verification_path)})`
+          );
+        }
+        if (typeof c.blocker_reason !== "string" || c.blocker_reason.trim().length === 0) {
+          errors.push(`${prefix}: unverified cell is missing required non-empty "blocker_reason"`);
+        }
         continue;
       }
 
@@ -549,7 +670,7 @@ export function validateParityMatrix(data, options = {}) {
     }
   }
 
-  // Verify complete matrix coverage (80 competitor cells, 88 total cells)
+  // Verify complete matrix coverage (90 competitor cells, 99 total cells)
   let competitorCellCount = 0;
   let totalCellCount = 0;
   for (const [toolId, tool] of toolMap.entries()) {
@@ -576,6 +697,16 @@ export function validateParityMatrix(data, options = {}) {
   }
   if (errors.length === 0 && totalCellCount !== expectedTotalCells) {
     errors.push(`expected ${expectedTotalCells} total cells, found ${totalCellCount}`);
+  }
+
+  if (failOnStale) {
+    const asOfDate = options.asOfDate ?? (typeof doc.updated_date === "string" ? doc.updated_date : undefined);
+    const staleCells = findStaleCells(doc, { maxAgeDays, asOfDate });
+    for (const s of staleCells) {
+      errors.push(
+        `cell [${s.tool_name} (${s.tool_id}) × ${s.dimension_name} (${s.dimension_id})]: stale "verified_date" ${s.verified_date} (${s.age_days} days old > ${s.max_age_days}-day limit as of ${asOfDate})`
+      );
+    }
   }
 
   return errors;
@@ -640,9 +771,10 @@ function computeCoverageStats(data) {
  * @param {Array<Record<string, any>>} tools
  * @param {Array<Record<string, any>>} dimensions
  * @param {Map<string, Record<string, any>>} cellLookup
+ * @param {Set<string>} staleKeySet
  * @returns {string[]}
  */
-function renderGroupTable(tools, dimensions, cellLookup) {
+function renderGroupTable(tools, dimensions, cellLookup, staleKeySet) {
   const lines = [];
   const headerCells = ["Dimension", ...tools.map((t) => escapeCell(t.name))];
   lines.push(`| ${headerCells.join(" | ")} |`);
@@ -651,14 +783,17 @@ function renderGroupTable(tools, dimensions, cellLookup) {
   for (const dim of dimensions) {
     const row = [`**${escapeCell(dim.name)}**`];
     for (const tool of tools) {
-      const cell = cellLookup.get(`${tool.id}::${dim.id}`);
+      const key = `${tool.id}::${dim.id}`;
+      const cell = cellLookup.get(key);
       if (!cell || cell.status !== "verified") {
-        row.push("`unverified`");
+        const vp = cell && typeof cell.verification_path === "string" ? ` (\`${escapeCell(cell.verification_path)}\`)` : "";
+        row.push(`\`unverified\`${vp}`);
       } else {
         const { href } = formatSourceLink(cell.source_ref);
         const summary = escapeCell(cell.summary);
         const version = escapeCell(cell.pinned_version);
-        row.push(`${summary} ([${version}, ${cell.verified_date}](${href}))`);
+        const staleTag = staleKeySet.has(key) ? " *(stale)*" : "";
+        row.push(`${summary} ([${version}, ${cell.verified_date}](${href}))${staleTag}`);
       }
     }
     lines.push(`| ${row.join(" | ")} |`);
@@ -667,34 +802,63 @@ function renderGroupTable(tools, dimensions, cellLookup) {
 }
 
 /**
+ * Formats an unverified path breakdown string (e.g. "10 `accuracy_harness`, 21 `competition_bench`").
+ * @param {Record<string, number>} byPath
+ * @returns {string}
+ */
+function formatUnverifiedBreakdown(byPath) {
+  const parts = [];
+  for (const vp of VERIFICATION_PATHS) {
+    if (byPath[vp]) {
+      parts.push(`${byPath[vp]} \`${vp}\``);
+    }
+  }
+  for (const [vp, count] of Object.entries(byPath)) {
+    if (!VALID_VERIFICATION_PATHS.has(vp) && count > 0) {
+      parts.push(`${count} \`${vp}\``);
+    }
+  }
+  return parts.length > 0 ? parts.join(", ") : "none";
+}
+
+/**
  * Deterministically renders docs/parity/devmap.md from a validated devmap.json object.
  *
  * @param {Record<string, any>} data
+ * @param {{ maxAgeDays?: number, asOfDate?: string }} [options]
  * @returns {string}
  */
-export function renderParityMatrixMarkdown(data) {
+export function renderParityMatrixMarkdown(data, options = {}) {
+  const maxAgeDays = options.maxAgeDays ?? DEFAULT_STALENESS_DAYS;
+  const asOfDate = options.asOfDate ?? data.updated_date;
   const cellLookup = new Map();
   for (const cell of data.cells) {
     cellLookup.set(`${cell.tool_id}::${cell.dimension_id}`, cell);
   }
 
   const { totalVerified, totalCells, competitorVerified, competitorTotal } = computeCoverageStats(data);
+  const staleCells = findStaleCells(data, { maxAgeDays, asOfDate });
+  const staleKeySet = new Set(staleCells.map((s) => `${s.tool_id}::${s.dimension_id}`));
+  const unverifiedSummary = computeUnverifiedSummary(data);
   const internalTools = data.tools.filter((t) => t.category === "internal");
+  const dimCount = data.dimensions.length;
 
   const lines = [
     "<!-- Generated by scripts/check-parity-matrix.mjs from docs/parity/devmap.json. DO NOT EDIT DIRECTLY. -->",
     "",
     "# DevMap Parity Matrix",
     "",
-    "Versioned, source-cited capability parity matrix comparing **DevMap** against 10 peers (5 code-intelligence tools and 5 local code-graph tools) across 8 capability dimensions. PR review parity is tracked separately in [`docs/parity/pr-review.md`](pr-review.md).",
+    `Versioned, source-cited capability parity matrix comparing **DevMap** against ${REQUIRED_COMPETITORS.length} peers (5 code-intelligence tools and 5 local code-graph tools) across ${dimCount} capability dimensions. PR review parity is tracked separately in [\`docs/parity/pr-review.md\`](pr-review.md).`,
     "",
     "- **Source data:** [`docs/parity/devmap.json`](devmap.json)",
     `- **Last updated:** ${data.updated_date}`,
     `- **Coverage:** ${totalVerified}/${totalCells} total cells verified · ${competitorVerified}/${competitorTotal} competitor cells verified`,
+    `- **Unverified breakdown:** ${unverifiedSummary.total} unverified (${formatUnverifiedBreakdown(unverifiedSummary.byPath)})`,
+    `- **Staleness policy:** ${maxAgeDays} days (as of ${asOfDate}: ${staleCells.length} stale cell${staleCells.length === 1 ? "" : "s"})`,
     "- **Regenerate:** `npm run gen:parity-matrix`",
     "- **Validate in CI:** `npm run check:parity-matrix`",
     "",
-    "Every cell without a pinned version, ISO verification date (`YYYY-MM-DD`), and dated public source or reproduced benchmark run is explicitly marked `unverified`.",
+    "Every cell without a pinned version, ISO verification date (`YYYY-MM-DD`), and dated public source or reproduced benchmark run is explicitly marked `unverified` with a tracked `verification_path` and `blocker_reason`.",
     "",
     "## Parity Matrix",
   ];
@@ -704,7 +868,49 @@ export function renderParityMatrixMarkdown(data) {
     lines.push("");
     lines.push(`### ${PEER_GROUP_LABELS[group]}`);
     lines.push("");
-    lines.push(...renderGroupTable([...internalTools, ...groupPeers], data.dimensions, cellLookup));
+    lines.push(...renderGroupTable([...internalTools, ...groupPeers], data.dimensions, cellLookup, staleKeySet));
+  }
+
+  if (staleCells.length > 0) {
+    lines.push("");
+    lines.push("## Stale Cells");
+    lines.push("");
+    lines.push(
+      `The following ${staleCells.length} verified cell${staleCells.length === 1 ? "" : "s"} exceed the ${maxAgeDays}-day staleness threshold as of \`${asOfDate}\` and should be re-verified:`
+    );
+    lines.push("");
+    lines.push("| Tool | Dimension | Pinned version | Verified date | Age (days) |");
+    lines.push("| --- | --- | --- | --- | ---: |");
+    for (const s of staleCells) {
+      lines.push(
+        `| ${escapeCell(s.tool_name)} | ${escapeCell(s.dimension_name)} | \`${escapeCell(s.pinned_version)}\` | ${s.verified_date} | ${s.age_days} |`
+      );
+    }
+  }
+
+  const unverifiedCells = [];
+  for (const tool of data.tools) {
+    for (const dim of data.dimensions) {
+      const cell = cellLookup.get(`${tool.id}::${dim.id}`);
+      if (cell && cell.status === "unverified") {
+        unverifiedCells.push({ tool, dim, cell });
+      }
+    }
+  }
+
+  lines.push("");
+  lines.push("## Unverified Cells");
+  lines.push("");
+  if (unverifiedCells.length === 0) {
+    lines.push("All parity cells are verified.");
+  } else {
+    lines.push("| Tool | Dimension | Verification path | Blocker reason |");
+    lines.push("| --- | --- | --- | --- |");
+    for (const { tool, dim, cell } of unverifiedCells) {
+      lines.push(
+        `| ${escapeCell(tool.name)} | ${escapeCell(dim.name)} | \`${escapeCell(cell.verification_path)}\` | ${escapeCell(cell.blocker_reason)} |`
+      );
+    }
   }
 
   lines.push("");
@@ -728,8 +934,9 @@ export function renderParityMatrixMarkdown(data) {
     lines.push("| --- | --- | --- | --- | --- | --- |");
     for (const { tool, dim, cell } of verifiedCells) {
       const { label, href } = formatSourceLink(cell.source_ref);
+      const staleNote = staleKeySet.has(`${tool.id}::${dim.id}`) ? " *(stale)*" : "";
       lines.push(
-        `| ${escapeCell(tool.name)} | ${escapeCell(dim.name)} | \`${escapeCell(cell.pinned_version)}\` | ${cell.verified_date} | \`${cell.source_type}\` | [${escapeCell(label)}](${href}) |`
+        `| ${escapeCell(tool.name)} | ${escapeCell(dim.name)} | \`${escapeCell(cell.pinned_version)}\` | ${cell.verified_date}${staleNote} | \`${cell.source_type}\` | [${escapeCell(label)}](${href}) |`
       );
     }
   }
@@ -738,12 +945,14 @@ export function renderParityMatrixMarkdown(data) {
   lines.push("## Updating This Matrix");
   lines.push("");
   lines.push(
-    '1. Edit `docs/parity/devmap.json` and update the target cell with `status: "verified"`, `summary`, `pinned_version` (semver, release tag, or 7–40 char hex commit hash), `verified_date` (`YYYY-MM-DD`), `source_type` (`public_doc` or `reproduced_run`), `source_ref` (HTTPS URL or repo-relative benchmark/doc path), and optional `manifest_ref` (repo-relative `summary.json` for `reproduced_run` cells).'
+    '1. Edit `docs/parity/devmap.json` and update the target cell with `status: "verified"`, `summary`, `pinned_version` (semver, release tag, or 7–40 char hex commit hash), `verified_date` (`YYYY-MM-DD`), `source_type` (`public_doc` or `reproduced_run`), `source_ref` (HTTPS URL or repo-relative benchmark/doc path), and optional `manifest_ref` (repo-relative `summary.json` for `reproduced_run` cells). Any `unverified` cell must declare `verification_path` (`public_doc`, `accuracy_harness`, `competition_bench`, or `not_applicable`) and a non-empty `blocker_reason`.'
   );
   lines.push(
     "2. Run `npm run gen:parity-matrix` to regenerate `docs/parity/devmap.md` and the `devmap-parity-overview` block in `docs/devmap/comparison.md`."
   );
-  lines.push("3. Run `npm run check:parity-matrix` to verify schema compliance, manifest provenance, and zero Markdown drift.");
+  lines.push(
+    "3. Run `npm run check:parity-matrix` to verify schema compliance, manifest provenance, staleness warnings, and zero Markdown drift (pass `--fail-on-stale` to enforce the 90-day freshness threshold strictly)."
+  );
   lines.push("");
 
   return lines.join("\n");
@@ -753,22 +962,41 @@ export function renderParityMatrixMarkdown(data) {
  * Deterministically renders the `devmap-parity-overview` block for docs/devmap/comparison.md.
  *
  * @param {Record<string, any>} data
+ * @param {{ maxAgeDays?: number, asOfDate?: string }} [options]
  * @returns {string}
  */
-export function renderComparisonParityOverviewBlock(data) {
+export function renderComparisonParityOverviewBlock(data, options = {}) {
+  const maxAgeDays = options.maxAgeDays ?? DEFAULT_STALENESS_DAYS;
+  const asOfDate = options.asOfDate ?? data.updated_date;
   const { totalVerified, totalCells, competitorVerified, competitorTotal } = computeCoverageStats(data);
+  const staleCells = findStaleCells(data, { maxAgeDays, asOfDate });
+  const staleByTool = new Map();
+  for (const s of staleCells) {
+    staleByTool.set(s.tool_id, (staleByTool.get(s.tool_id) ?? 0) + 1);
+  }
+  const unverifiedSummary = computeUnverifiedSummary(data);
   const dimCount = data.dimensions.length;
 
+  const staleNotice =
+    staleCells.length > 0
+      ? ` · **Stale (>${maxAgeDays}d):** ${staleCells.length} cell${staleCells.length === 1 ? "" : "s"} ([Stale Cells](../parity/devmap.md#stale-cells))`
+      : ` · **Stale (>${maxAgeDays}d):** 0`;
+  const unverifiedNotice =
+    unverifiedSummary.total > 0
+      ? ` · **Unverified paths:** ${formatUnverifiedBreakdown(unverifiedSummary.byPath)} ([Unverified Cells](../parity/devmap.md#unverified-cells))`
+      : "";
+
   const lines = [
-    `Source of truth: [\`docs/parity/devmap.json\`](../parity/devmap.json) (updated ${data.updated_date}) · **Coverage:** ${totalVerified}/${totalCells} total cells verified · ${competitorVerified}/${competitorTotal} competitor cells verified. Full grouped matrices and citations: [DevMap Parity Matrix](../parity/devmap.md) · [Verified Citations](../parity/devmap.md#verified-citations).`,
+    `Source of truth: [\`docs/parity/devmap.json\`](../parity/devmap.json) (updated ${data.updated_date}) · **Coverage:** ${totalVerified}/${totalCells} total cells verified · ${competitorVerified}/${competitorTotal} competitor cells verified${staleNotice}${unverifiedNotice}. Full grouped matrices and citations: [DevMap Parity Matrix](../parity/devmap.md) · [Verified Citations](../parity/devmap.md#verified-citations).`,
     "",
-    "| Tool | Peer group | Verified cells | Pinned versions | Source types |",
-    "| --- | --- | ---: | --- | --- |",
+    "| Tool | Peer group | Verified cells | Stale cells | Pinned versions | Source types |",
+    "| --- | --- | ---: | ---: | --- | --- |",
   ];
 
   for (const tool of data.tools) {
     const toolCells = data.cells.filter((c) => c.tool_id === tool.id);
     const verified = toolCells.filter((c) => c.status === "verified");
+    const staleCount = staleByTool.get(tool.id) ?? 0;
     const versions = [...new Set(verified.map((c) => c.pinned_version))];
     const sourceTypes = [...new Set(verified.map((c) => c.source_type))];
     const groupLabel = tool.category === "internal" ? "`internal`" : `\`${tool.peer_group}\``;
@@ -777,7 +1005,7 @@ export function renderComparisonParityOverviewBlock(data) {
     const nameCell = tool.category === "internal" ? `**${escapeCell(tool.name)}**` : escapeCell(tool.name);
 
     lines.push(
-      `| ${nameCell} | ${groupLabel} | ${verified.length}/${dimCount} | ${versionText} | ${sourceTypeText} |`
+      `| ${nameCell} | ${groupLabel} | ${verified.length}/${dimCount} | ${staleCount} | ${versionText} | ${sourceTypeText} |`
     );
   }
 
@@ -787,8 +1015,25 @@ export function renderComparisonParityOverviewBlock(data) {
 /**
  * Runs validation and either generates or checks the rendered Markdown files.
  *
- * @param {{ dataPath?: string, markdownPath?: string, comparisonPath?: string | null, repoRoot?: string | null, check?: boolean }} [options]
- * @returns {{ ok: boolean, errors: string[], drifted: boolean, rendered?: string, comparisonRendered?: string }}
+ * @param {{
+ *   dataPath?: string,
+ *   markdownPath?: string,
+ *   comparisonPath?: string | null,
+ *   repoRoot?: string | null,
+ *   check?: boolean,
+ *   maxAgeDays?: number,
+ *   asOfDate?: string,
+ *   failOnStale?: boolean,
+ * }} [options]
+ * @returns {{
+ *   ok: boolean,
+ *   errors: string[],
+ *   warnings: string[],
+ *   staleCells: Array<Record<string, any>>,
+ *   drifted: boolean,
+ *   rendered?: string,
+ *   comparisonRendered?: string,
+ * }}
  */
 export function runParityMatrix(options = {}) {
   const dataPath = options.dataPath ?? DATA_PATH;
@@ -801,9 +1046,12 @@ export function runParityMatrix(options = {}) {
         : null;
   const repoRoot = options.repoRoot === undefined ? REPO_ROOT : options.repoRoot;
   const check = Boolean(options.check);
+  const maxAgeDays = options.maxAgeDays ?? DEFAULT_STALENESS_DAYS;
+  const asOfDate = options.asOfDate;
+  const failOnStale = Boolean(options.failOnStale);
 
   if (!fs.existsSync(dataPath)) {
-    return { ok: false, errors: [`parity matrix data file not found: ${dataPath}`], drifted: false };
+    return { ok: false, errors: [`parity matrix data file not found: ${dataPath}`], warnings: [], staleCells: [], drifted: false };
   }
 
   let parsed;
@@ -813,16 +1061,25 @@ export function runParityMatrix(options = {}) {
     return {
       ok: false,
       errors: [`failed to parse JSON in ${dataPath}: ${err instanceof Error ? err.message : String(err)}`],
+      warnings: [],
+      staleCells: [],
       drifted: false,
     };
   }
 
-  const errors = validateParityMatrix(parsed, { repoRoot });
+  const effectiveAsOf = asOfDate ?? parsed.updated_date;
+  const staleCells = findStaleCells(parsed, { maxAgeDays, asOfDate: effectiveAsOf });
+  const warnings = staleCells.map(
+    (s) =>
+      `cell [${s.tool_name} (${s.tool_id}) × ${s.dimension_name} (${s.dimension_id})]: stale verified_date ${s.verified_date} (${s.age_days} days old > ${s.max_age_days}-day limit as of ${effectiveAsOf})`
+  );
+
+  const errors = validateParityMatrix(parsed, { repoRoot, maxAgeDays, asOfDate, failOnStale });
   if (errors.length > 0) {
-    return { ok: false, errors, drifted: false };
+    return { ok: false, errors, warnings, staleCells, drifted: false };
   }
 
-  const rendered = renderParityMatrixMarkdown(parsed);
+  const rendered = renderParityMatrixMarkdown(parsed, { maxAgeDays, asOfDate: effectiveAsOf });
   let comparisonOriginal = null;
   let comparisonUpdated = null;
 
@@ -831,12 +1088,14 @@ export function runParityMatrix(options = {}) {
       return {
         ok: false,
         errors: [`comparison Markdown file not found: ${comparisonPath}`],
+        warnings,
+        staleCells,
         drifted: false,
         rendered,
       };
     }
     comparisonOriginal = fs.readFileSync(comparisonPath, "utf8");
-    const overviewBlock = renderComparisonParityOverviewBlock(parsed);
+    const overviewBlock = renderComparisonParityOverviewBlock(parsed, { maxAgeDays, asOfDate: effectiveAsOf });
     try {
       comparisonUpdated = replaceGeneratedBlock(
         comparisonOriginal,
@@ -849,6 +1108,8 @@ export function runParityMatrix(options = {}) {
         errors: [
           `failed to update "${PARITY_OVERVIEW_BLOCK_ID}" block in ${comparisonPath}: ${err instanceof Error ? err.message : String(err)}`,
         ],
+        warnings,
+        staleCells,
         drifted: false,
         rendered,
       };
@@ -872,6 +1133,8 @@ export function runParityMatrix(options = {}) {
       return {
         ok: false,
         errors: driftErrors,
+        warnings,
+        staleCells,
         drifted: true,
         rendered,
         comparisonRendered: comparisonUpdated ?? undefined,
@@ -880,6 +1143,8 @@ export function runParityMatrix(options = {}) {
     return {
       ok: true,
       errors: [],
+      warnings,
+      staleCells,
       drifted: false,
       rendered,
       comparisonRendered: comparisonUpdated ?? undefined,
@@ -893,29 +1158,82 @@ export function runParityMatrix(options = {}) {
   return {
     ok: true,
     errors: [],
+    warnings,
+    staleCells,
     drifted: false,
     rendered,
     comparisonRendered: comparisonUpdated ?? undefined,
   };
 }
 
-function main() {
-  const args = process.argv.slice(2);
-  const check = args.includes("--check");
-  const unknownArgs = args.filter((arg) => arg !== "--check");
+/**
+ * Parses CLI arguments for check-parity-matrix.mjs.
+ * @param {string[]} args
+ * @returns {{ check: boolean, failOnStale: boolean, maxAgeDays: number, asOfDate: string | undefined }}
+ */
+function parseCliArgs(args) {
+  let check = false;
+  let failOnStale = false;
+  let maxAgeDays = DEFAULT_STALENESS_DAYS;
+  let asOfDate;
+  const unknownArgs = [];
+
+  for (let i = 0; i < args.length; i++) {
+    const arg = args[i];
+    if (arg === "--check") {
+      check = true;
+    } else if (arg === "--fail-on-stale") {
+      failOnStale = true;
+    } else if (arg === "--max-age-days" || arg.startsWith("--max-age-days=")) {
+      const raw = arg.includes("=") ? arg.slice("--max-age-days=".length) : args[++i];
+      const parsedNum = Number(raw);
+      if (raw === undefined || raw === "" || !Number.isInteger(parsedNum) || parsedNum < 0) {
+        console.error(`Invalid value for --max-age-days: ${JSON.stringify(raw)} (expected non-negative integer)`);
+        process.exit(2);
+      }
+      maxAgeDays = parsedNum;
+    } else if (arg === "--as-of" || arg.startsWith("--as-of=")) {
+      const raw = arg.includes("=") ? arg.slice("--as-of=".length) : args[++i];
+      if (!isValidIsoDate(raw)) {
+        console.error(`Invalid value for --as-of: ${JSON.stringify(raw)} (expected YYYY-MM-DD)`);
+        process.exit(2);
+      }
+      asOfDate = raw;
+    } else {
+      unknownArgs.push(arg);
+    }
+  }
+
   if (unknownArgs.length > 0) {
     console.error(`Unknown argument(s): ${unknownArgs.join(", ")}`);
-    console.error("Usage: node scripts/check-parity-matrix.mjs [--check]");
+    console.error(
+      "Usage: node scripts/check-parity-matrix.mjs [--check] [--fail-on-stale] [--max-age-days N] [--as-of YYYY-MM-DD]"
+    );
     process.exit(2);
   }
 
-  const result = runParityMatrix({ check });
+  return { check, failOnStale, maxAgeDays, asOfDate };
+}
+
+function main() {
+  const { check, failOnStale, maxAgeDays, asOfDate } = parseCliArgs(process.argv.slice(2));
+
+  const result = runParityMatrix({ check, failOnStale, maxAgeDays, asOfDate });
   if (!result.ok) {
     console.error("Parity matrix validation failed:");
     for (const err of result.errors) {
       console.error(`  - ${err}`);
     }
     process.exit(1);
+  }
+
+  if (result.warnings.length > 0) {
+    console.warn(
+      `Parity matrix staleness warning (${result.warnings.length} cell${result.warnings.length === 1 ? "" : "s"} older than ${maxAgeDays} days):`
+    );
+    for (const warn of result.warnings) {
+      console.warn(`  - ${warn}`);
+    }
   }
 
   if (check) {

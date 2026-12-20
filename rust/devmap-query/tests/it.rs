@@ -177,6 +177,8 @@ mod snapshot_budget;
 mod source_read_security;
 #[cfg(feature = "parse")]
 mod stacked_bases_gc;
+#[cfg(feature = "parse")]
+mod stacked_non_reflink_direct_staging;
 mod stat_memo_spawns_are_test_only;
 #[cfg(feature = "parse")]
 mod stateful_stacked_store;

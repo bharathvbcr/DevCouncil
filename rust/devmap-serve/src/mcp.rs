@@ -5626,8 +5626,8 @@ async fn call_tool(
         if let Some(cli_command) = cli_command_for_tool(&name) {
             return Ok(tool_error(format!(
                 "tool '{name}' is not served by this server because it is running in core mode \
-(DEVMAP_MCP_TOOLS=core). Run `{cli_command}` via the `devmap` CLI instead, or use standalone \
-`devmap mcp` with the full tool set."
+(DEVMAP_MCP_TOOLS=core). Run `{cli_command}` via the `devmap` CLI instead, or launch \
+`devmap mcp --tools all` (`DEVMAP_MCP_TOOLS=all`) to expose all MCP tools."
             )));
         }
     }
@@ -6768,28 +6768,35 @@ fn derive_store_fallback_health(
     let CheckedOutTarget::Store(engine, attr) = target else {
         return None;
     };
-    let latest_gen = engine.latest_generation_id().ok().flatten();
-    if latest_gen.is_none() {
-        return Some(StoreHealthVerdict {
-            index_state: devmap_store::IndexState::Unbuilt,
-            recovery_action: Some(devmap_store::RecoveryAction::for_repo_root(&attr.root)),
-        });
-    }
+    let health = match engine.store_health() {
+        Ok(health) => health,
+        Err(_) => {
+            return Some(StoreHealthVerdict {
+                index_state: devmap_store::IndexState::Degraded,
+                recovery_action: Some(devmap_store::RecoveryAction::for_repo_root(&attr.root)),
+            });
+        }
+    };
     let payload_stale = obj
         .get("source_freshness")
         .and_then(|sf| sf.get("fresh"))
         .and_then(Value::as_bool)
         == Some(false);
     let store_stale = !payload_stale && engine.query_source_freshness().fresh == Some(false);
-    if payload_stale || store_stale {
-        return Some(StoreHealthVerdict {
-            index_state: devmap_store::IndexState::Stale,
-            recovery_action: Some(devmap_store::RecoveryAction::for_repo_root(&attr.root)),
-        });
-    }
+    let is_fresh = !(payload_stale || store_stale);
+    let (index_state, recovery_action) = devmap_query::contract::status_index_health(
+        true,
+        false,
+        health.generation_id,
+        is_fresh,
+        health.search_index_damage.is_some(),
+        health.extraction_obsolete,
+        health.degraded_reason.as_deref(),
+        Some(&attr.root),
+    );
     Some(StoreHealthVerdict {
-        index_state: devmap_store::IndexState::Ready,
-        recovery_action: None,
+        index_state,
+        recovery_action,
     })
 }
 
@@ -9266,6 +9273,125 @@ mod cache_open_stat_and_poison_tests {
     }
 
     #[test]
+    fn derive_store_fallback_health_reports_degraded_for_damaged_fts_obsolete_extraction_and_resolver_mismatch(
+    ) {
+        let payload = json!({ "ok": true });
+        let make_target = |db: &std::path::Path, root: &std::path::Path| {
+            let slot = StoreSlot::new(db);
+            let store = slot.get().expect("checkout store");
+            let lease = crate::repo_scope::StoreLease::detached(store);
+            let attr = super::RepositoryRef {
+                root: root.to_path_buf(),
+                store: Some(db.to_path_buf()),
+                resolved_from: "test",
+            };
+            super::CheckedOutTarget::Store(lease, attr)
+        };
+
+        // 1. Healthy fresh store reports Ready with no recovery_action and reuses cache.
+        let scratch_ok = scratch("fallback-health-ok");
+        let root_ok = scratch_ok.0.canonicalize().unwrap();
+        let db_ok = build_generations(&root_ok, 1);
+        let target_ok = make_target(&db_ok, &root_ok);
+        let verdict1 = super::derive_store_fallback_health(&target_ok, &payload).unwrap();
+        assert_eq!(verdict1.index_state, devmap_store::IndexState::Ready);
+        assert!(verdict1.recovery_action.is_none());
+        let probes_after_first = match &target_ok {
+            super::CheckedOutTarget::Store(lease, _) => lease.store_health_probe_calls(),
+            super::CheckedOutTarget::WorkspaceOnly(_) => unreachable!(),
+        };
+        assert_eq!(probes_after_first, 1);
+        let verdict2 = super::derive_store_fallback_health(&target_ok, &payload).unwrap();
+        assert_eq!(verdict2.index_state, devmap_store::IndexState::Ready);
+        let probes_after_second = match &target_ok {
+            super::CheckedOutTarget::Store(lease, _) => lease.store_health_probe_calls(),
+            super::CheckedOutTarget::WorkspaceOnly(_) => unreachable!(),
+        };
+        assert_eq!(
+            probes_after_second, probes_after_first,
+            "repeated MCP fallback health checks on unchanged generation must hit cache"
+        );
+
+        // Stale payload on healthy store preserves IndexState::Stale.
+        let stale_payload = json!({ "source_freshness": { "fresh": false } });
+        let stale_verdict =
+            super::derive_store_fallback_health(&target_ok, &stale_payload).unwrap();
+        assert_eq!(stale_verdict.index_state, devmap_store::IndexState::Stale);
+        assert!(stale_verdict.recovery_action.is_some());
+
+        // 2. Unbuilt store preserves IndexState::Unbuilt.
+        let scratch_unbuilt = scratch("fallback-health-unbuilt");
+        let root_unbuilt = scratch_unbuilt.0.canonicalize().unwrap();
+        let db_unbuilt = root_unbuilt.join(".devmap").join("devmap.sqlite");
+        std::fs::create_dir_all(db_unbuilt.parent().unwrap()).unwrap();
+        let _ = devmap_store::Store::open(&db_unbuilt).unwrap();
+        let target_unbuilt = make_target(&db_unbuilt, &root_unbuilt);
+        let unbuilt_verdict =
+            super::derive_store_fallback_health(&target_unbuilt, &payload).unwrap();
+        assert_eq!(
+            unbuilt_verdict.index_state,
+            devmap_store::IndexState::Unbuilt
+        );
+        assert!(unbuilt_verdict.recovery_action.is_some());
+
+        // 3. Damaged FTS index reports IndexState::Degraded with recovery_action.
+        let scratch_fts = scratch("fallback-health-fts");
+        let root_fts = scratch_fts.0.canonicalize().unwrap();
+        let db_fts = build_generations(&root_fts, 1);
+        let raw = rusqlite::Connection::open(&db_fts).unwrap();
+        raw.execute("DELETE FROM nodes_fts", []).unwrap();
+        drop(raw);
+        let target_fts = make_target(&db_fts, &root_fts);
+        let fts_verdict = super::derive_store_fallback_health(&target_fts, &payload).unwrap();
+        assert_eq!(
+            fts_verdict.index_state,
+            devmap_store::IndexState::Degraded,
+            "damaged FTS index must report Degraded in MCP fallback health"
+        );
+        assert!(fts_verdict.recovery_action.is_some());
+
+        // 4. Obsolete extraction payload reports IndexState::Degraded with recovery_action.
+        let scratch_ext = scratch("fallback-health-ext");
+        let root_ext = scratch_ext.0.canonicalize().unwrap();
+        let db_ext = build_generations(&root_ext, 1);
+        let raw = rusqlite::Connection::open(&db_ext).unwrap();
+        raw.execute(
+            "UPDATE file_payloads SET grammar_version = 'obsolete-0'",
+            [],
+        )
+        .unwrap();
+        drop(raw);
+        let target_ext = make_target(&db_ext, &root_ext);
+        let ext_verdict = super::derive_store_fallback_health(&target_ext, &payload).unwrap();
+        assert_eq!(
+            ext_verdict.index_state,
+            devmap_store::IndexState::Degraded,
+            "obsolete extraction payload must report Degraded in MCP fallback health"
+        );
+        assert!(ext_verdict.recovery_action.is_some());
+
+        // 5. Resolver stamp mismatch reports IndexState::Degraded with recovery_action.
+        let scratch_res = scratch("fallback-health-resolver");
+        let root_res = scratch_res.0.canonicalize().unwrap();
+        let db_res = build_generations(&root_res, 1);
+        let raw = rusqlite::Connection::open(&db_res).unwrap();
+        raw.execute(
+            "UPDATE generations SET analysis_json = json_set(analysis_json, '$.resolver_epoch', '0')",
+            [],
+        )
+        .unwrap();
+        drop(raw);
+        let target_res = make_target(&db_res, &root_res);
+        let res_verdict = super::derive_store_fallback_health(&target_res, &payload).unwrap();
+        assert_eq!(
+            res_verdict.index_state,
+            devmap_store::IndexState::Degraded,
+            "resolver stamp mismatch must report Degraded in MCP fallback health"
+        );
+        assert!(res_verdict.recovery_action.is_some());
+    }
+
+    #[test]
     fn output_schemas_publish_index_state_and_recovery_action() {
         let mut checked = Vec::new();
         for (name, cmd) in super::TOOLS
@@ -10480,6 +10606,14 @@ mod cache_open_stat_and_poison_tests {
             assert!(
                 text.contains("DEVMAP_MCP_TOOLS=core"),
                 "{tool_name} error must mention DEVMAP_MCP_TOOLS=core: {text}"
+            );
+            assert!(
+                text.contains("--tools all") && text.contains("DEVMAP_MCP_TOOLS=all"),
+                "{tool_name} error must name `--tools all` and `DEVMAP_MCP_TOOLS=all`: {text}"
+            );
+            assert!(
+                !text.contains("use standalone `devmap mcp` with the full tool set"),
+                "{tool_name} error must not recommend bare standalone `devmap mcp`: {text}"
             );
         }
 

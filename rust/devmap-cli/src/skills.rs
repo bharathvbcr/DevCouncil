@@ -29,7 +29,12 @@ pub const RECEIPT_REL: &str = ".devcouncil-skills.json";
 const LOCK_REL: &str = ".devcouncil-skills.lock";
 
 /// Default destinations when the caller names none.
-pub const DEFAULT_DESTINATIONS: &[&str] = &[".claude/skills", ".cursor/skills", ".agents/skills"];
+pub const DEFAULT_DESTINATIONS: &[&str] = &[
+    ".claude/skills",
+    ".cursor/skills",
+    ".agents/skills",
+    ".opencode/skills",
+];
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SkillInstallPlan {
@@ -1828,5 +1833,18 @@ mod tests {
             report.notes
         );
         fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn default_destinations_cover_every_host_skill_destination() {
+        for host in crate::integrate::Host::all() {
+            for dest in host.skill_destinations() {
+                assert!(
+                    DEFAULT_DESTINATIONS.contains(dest),
+                    "DEFAULT_DESTINATIONS is missing `{dest}` required by host `{}`",
+                    host.as_str()
+                );
+            }
+        }
     }
 }
