@@ -181,8 +181,8 @@ fn status_for(code: i64) -> StatusCode {
 /// read, no service, no store handle.
 fn shed_response() -> Vec<u8> {
     let body = serde_json::to_vec(&rpc_error_body(
-        Value::Null,
-        -32000,
+        None,
+        INTERNAL_ERROR,
         format!(
             "this server is already serving its ceiling of \
 {MAX_CONCURRENT_HTTP_CONNECTIONS} concurrent connections and shed this one; \
@@ -424,7 +424,8 @@ fn json_response(status: StatusCode, body: &Value) -> Response<Full<Bytes>> {
         // Serializing a Value we just built cannot fail in practice; if it
         // somehow does, a fixed valid error body is better than a panic that
         // drops the connection with no explanation.
-        br#"{"jsonrpc":"2.0","id":null,"error":{"code":-32603,"message":"response serialization failed"}}"#.to_vec()
+        br#"{"jsonrpc":"2.0","error":{"code":-32603,"message":"response serialization failed"}}"#
+            .to_vec()
     });
     Response::builder()
         .status(status)
@@ -472,12 +473,24 @@ fn refusal_method(method: &str) -> String {
     shown
 }
 
-fn rpc_error_body(id: Value, code: i64, message: impl Into<String>) -> Value {
-    json!({
-        "jsonrpc": "2.0",
-        "id": id,
-        "error": {"code": code, "message": message.into()}
-    })
+fn rpc_error_body(id: Option<Value>, code: i64, message: impl Into<String>) -> Value {
+    debug_assert!(
+        !crate::mcp::codes::is_reserved_and_undefined(code),
+        "code {code} is in the range the MCP specification reserves for itself and is not \
+one of the codes it defines"
+    );
+    let error = json!({"code": code, "message": message.into()});
+    match id {
+        Some(id) => json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "error": error
+        }),
+        None => json!({
+            "jsonrpc": "2.0",
+            "error": error
+        }),
+    }
 }
 
 /// Refuse a request whose `Origin` names a site.
@@ -827,7 +840,7 @@ impl MirroredHeaders {
         let mismatch = |message: String| {
             Some((
                 StatusCode::BAD_REQUEST,
-                rpc_error_body(id.clone(), HEADER_MISMATCH, message),
+                rpc_error_body(Some(id.clone()), HEADER_MISMATCH, message),
             ))
         };
 
@@ -914,7 +927,7 @@ async fn handle_request(
         return Ok(json_response(
             StatusCode::FORBIDDEN,
             &rpc_error_body(
-                Value::Null,
+                None,
                 INVALID_REQUEST,
                 "cross-origin requests are refused: this endpoint serves a private code index \
 and has no browser client",
@@ -926,7 +939,7 @@ and has no browser client",
         return Ok(json_response(
             StatusCode::FORBIDDEN,
             &rpc_error_body(
-                Value::Null,
+                None,
                 INVALID_REQUEST,
                 "this listener is on loopback and the request named a routable host: nothing \
 can legitimately reach 127.0.0.1 under a public name, so this is a rebound request",
@@ -955,7 +968,7 @@ can legitimately reach 127.0.0.1 under a public name, so this is a rebound reque
         // `Allow` because RFC 9110 §15.5.6 makes it a MUST on a 405, and because
         // without it a client that got here has to guess.
         let body = rpc_error_body(
-            Value::Null,
+            None,
             INVALID_REQUEST,
             "this endpoint speaks the MCP 2026-07-28 single-exchange transport: one \
 JSON-RPC request per POST. It has no SSE stream and no session.",
@@ -971,7 +984,7 @@ JSON-RPC request per POST. It has no SSE stream and no session.",
         return Ok(json_response(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
             &rpc_error_body(
-                Value::Null,
+                None,
                 INVALID_REQUEST,
                 format!(
                     "this endpoint reads only {JSON_MEDIA_TYPE}. Requiring it is also what \
@@ -985,7 +998,7 @@ forces a browser to preflight, and the preflight is refused."
         return Ok(json_response(
             StatusCode::NOT_ACCEPTABLE,
             &rpc_error_body(
-                Value::Null,
+                None,
                 INVALID_REQUEST,
                 format!(
                     "this endpoint answers with {JSON_MEDIA_TYPE} and has no SSE stream; the \
@@ -1002,15 +1015,15 @@ request's Accept header excludes it."
         Ok(Err((status, message))) => {
             return Ok(json_response(
                 status,
-                &rpc_error_body(Value::Null, INVALID_REQUEST, message),
+                &rpc_error_body(None, INVALID_REQUEST, message),
             ))
         }
         Err(_) => {
             return Ok(json_response(
                 StatusCode::REQUEST_TIMEOUT,
                 &rpc_error_body(
-                    Value::Null,
-                    -32600,
+                    None,
+                    INVALID_REQUEST,
                     format!(
                         "the request body was still incomplete after {}s and the exchange \
 was abandoned",
@@ -1026,11 +1039,7 @@ was abandoned",
         Err(err) => {
             return Ok(json_response(
                 StatusCode::BAD_REQUEST,
-                &rpc_error_body(
-                    Value::Null,
-                    PARSE_ERROR,
-                    format!("body is not valid UTF-8: {err}"),
-                ),
+                &rpc_error_body(None, PARSE_ERROR, format!("body is not valid UTF-8: {err}")),
             ))
         }
     };
@@ -1040,7 +1049,7 @@ was abandoned",
         Err(err) => {
             return Ok(json_response(
                 StatusCode::BAD_REQUEST,
-                &rpc_error_body(Value::Null, PARSE_ERROR, err.to_string()),
+                &rpc_error_body(None, PARSE_ERROR, err.to_string()),
             ))
         }
     };
@@ -1054,7 +1063,7 @@ was abandoned",
         return Ok(json_response(
             StatusCode::BAD_REQUEST,
             &rpc_error_body(
-                Value::Null,
+                None,
                 INVALID_REQUEST,
                 if parsed.is_array() {
                     "a batch is not a valid body for this transport: the MCP 2026-07-28 \
@@ -1074,8 +1083,7 @@ request per POST."
     //
     // Presence, not value: a body with no `id` member is a notification, and a
     // notification is answered `202` with nothing in it.
-    let is_request = parsed.get("id").is_some();
-    let id = parsed.get("id").cloned().unwrap_or(Value::Null);
+    let id = parsed.get("id").cloned();
 
     // The same narrowing stdio applies, for the same reason and in the same
     // words: "Requests MUST include a string or integer ID. Unlike base
@@ -1084,8 +1092,8 @@ request per POST."
     // body is addressed to — so this layer is where an unusable one has to be
     // caught. The offending value is echoed so the client can still resolve the
     // call, exactly as on stdio.
-    if is_request {
-        if let Some(fault) = crate::mcp::id_fault(&id) {
+    if let Some(ref req_id) = id {
+        if let Some(fault) = crate::mcp::id_fault(req_id) {
             return Ok(json_response(
                 StatusCode::BAD_REQUEST,
                 &rpc_error_body(
@@ -1120,8 +1128,8 @@ one is {fault}. The request was not run."
     // for notification POSTs are not defined by this revision", and the `_meta`
     // protocol fields are specified for *client requests* — a notification that
     // carried neither would be refused for a rule that was never written.
-    if is_request {
-        if let Some((status, body)) = headers.check(&parsed, &id, &method) {
+    if let Some(ref req_id) = id {
+        if let Some((status, body)) = headers.check(&parsed, req_id, &method) {
             return Ok(json_response(status, &body));
         }
     }
@@ -1134,21 +1142,19 @@ one is {fault}. The request was not run."
     // notifications still go through `handle_method` and are answered `202`.
     // Security: this narrows what a loopback client can execute. It does not
     // change origin or host checks, and it does not admit any new caller.
-    if !is_request && !is_accepted_notification(&method) {
+    if id.is_none() && !is_accepted_notification(&method) {
         let shown = refusal_method(&method);
         return Ok(json_response(
             StatusCode::BAD_REQUEST,
-            &json!({
-                "jsonrpc": "2.0",
-                "error": {
-                    "code": INVALID_REQUEST,
-                    "message": format!(
-                        "'{shown}' was not run: a body with no id is a notification, and the only \
+            &rpc_error_body(
+                None,
+                INVALID_REQUEST,
+                format!(
+                    "'{shown}' was not run: a body with no id is a notification, and the only \
             notifications this server accepts are notifications/initialized, \
             notifications/roots/list_changed, and notifications/cancelled"
-                    )
-                }
-            }),
+                ),
+            ),
         ));
     }
 
@@ -1175,10 +1181,10 @@ one is {fault}. The request was not run."
         }
     };
 
-    match (outcome, is_request) {
+    match (outcome, id) {
         // "If the server accepts it, the server MUST return HTTP status code
         // 202 Accepted with no body."
-        (Ok(_), false) => Ok(accepted()),
+        (Ok(_), None) => Ok(accepted()),
         // No cache hint is written here. `tools/list` and `server/discover`
         // carry their own `ttlMs`/`cacheScope` out of the shared dispatcher,
         // where they are required fields of `ListToolsResult` and
@@ -1187,7 +1193,7 @@ one is {fault}. The request was not run."
         // `discover_result` had already written — a second owner writing the
         // same field, which is one edit away from two owners writing different
         // ones.
-        (Ok(result), true) => Ok(json_response(
+        (Ok(result), Some(id)) => Ok(json_response(
             StatusCode::OK,
             &json!({"jsonrpc": "2.0", "id": id, "result": result}),
         )),
@@ -1195,14 +1201,7 @@ one is {fault}. The request was not run."
         // code. The HTTP response body MAY comprise a JSON-RPC error response
         // that has no `id`." An unknown notification method is the case: 202
         // would claim this server acted on something it discarded.
-        (Err(err), false) => Ok(json_response(
-            status_for(err.code()),
-            &with_error_data(
-                json!({"jsonrpc": "2.0", "error": {"code": err.code(), "message": err.message()}}),
-                &err,
-            ),
-        )),
-        (Err(err), true) => Ok(json_response(
+        (Err(err), id) => Ok(json_response(
             status_for(err.code()),
             &with_error_data(rpc_error_body(id, err.code(), err.message()), &err),
         )),
