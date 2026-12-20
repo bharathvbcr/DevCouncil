@@ -875,3 +875,35 @@ fn c_and_cpp_local_declarations_are_typed_in_their_functions_scope() {
         );
     }
 }
+
+#[test]
+fn rust_tuple_struct_extracts_numeric_fields_and_skips_enum_variants() {
+    let source = "\
+struct Newtype(Inner);
+struct Pair(pub u32, #[allow(dead_code)] pub(crate) Arc<Engine>);
+enum Event {
+    Wrapped(Inner),
+}
+";
+    let fields = field_types("a.rs", source);
+    assert!(
+        fields.contains(&(
+            "Inner".to_string(),
+            "0".to_string(),
+            "a.rs::Newtype".to_string(),
+        )),
+        "expected tuple struct field 0 typed as Inner on a.rs::Newtype, got {fields:?}"
+    );
+    assert!(
+        fields.contains(&(
+            "Engine".to_string(),
+            "1".to_string(),
+            "a.rs::Pair".to_string(),
+        )),
+        "expected tuple struct field 1 typed as Engine on a.rs::Pair (preserving index after primitive field 0), got {fields:?}"
+    );
+    assert!(
+        !fields.iter().any(|(_, _, owner)| owner == "a.rs::Event"),
+        "enum tuple variant must not emit fields on the enum, got {fields:?}"
+    );
+}

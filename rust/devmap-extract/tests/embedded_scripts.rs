@@ -1198,8 +1198,9 @@ fn the_cache_identity_covers_the_embedded_grammars() {
         // v143 adds Extraction::structural_shapes (factory return shapes, local initializers, structural type aliases, JSX context providers) and destructured call local initializers.
         // v144 populates Extraction::dynamic_dispatch for Python getattr(receiver, name)(...) sites.
         // v145 classifies JS/TS $constructor(...) / *.$constructor(...) factory bindings as callable Function declarations.
+        // v146 extracts Rust tuple-struct positional fields ("0", "1", ...) from ordered_field_declaration_list on struct_item nodes (skipping enum_variant tuple fields).
         EXTRACTION_SCHEMA_VERSION,
-        "145",
+        "146",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );
