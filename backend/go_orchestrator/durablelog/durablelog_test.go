@@ -2,6 +2,7 @@ package durablelog
 
 import (
 	"context"
+	"encoding/base64"
 	"errors"
 	"io/fs"
 	"log/slog"
@@ -274,26 +275,208 @@ func TestRedactShapes(t *testing.T) {
 	if got := Redact("plain message, 12 files processed"); got != "plain message, 12 files processed" {
 		t.Errorf("clean text changed: %q", got)
 	}
+	// Inputs beyond 64 KiB are truncated before scanning and remain idempotent.
+	oversize := strings.Repeat("a", maxRedactInput+128)
+	trunc := Redact(oversize)
+	if !strings.HasSuffix(trunc, "…[truncated]") || len(trunc) != maxRedactInput+len("…[truncated]") {
+		t.Errorf("oversize input len=%d suffix=%q", len(trunc), trunc[max(0, len(trunc)-20):])
+	}
+	if Redact(trunc) != trunc {
+		t.Errorf("Redact is not idempotent on truncated input")
+	}
 }
 
 // Redact stands alone so that other repositories can import this package
 // without the verifier stack. This test keeps it from drifting behind the
 // repository's fail-closed token scrubber.
 func TestRedactCoversEveryFallbackScrubberShape(t *testing.T) {
-	for _, s := range []string{
-		"AKIAABCDEFGHIJKLMNOP", "github_pat_abcdefghijklmnopqrstuvwxyz", "ghp_abcdefghijklmnopqrstuvwxyz",
-		"sk-ant-abcdefghijklmnopqrst", "sk-proj-abcdefghijklmnopqrst", "sk-or-v1-abcdefghijklmnopqrstuvwxyz", "sk-abcdefghijklmnopqrstuvwx",
-		"sk_live_abcdefghijkl", "whsec_abcdefghijklmnopqrstu", "AIzaabcdefghijklmnopqrstuvwxyz0123456", "GOCSPX-abcdefghijklmnopqrstuv",
-		"glpat-abcdefghijklmnopqrstuv", "xoxb-abcdefghijklmnopqrstuvw", "npm_abcdefghijklmnopqrstuvwxyz0123456", "hf_abcdefghijklmnopqrstuvwxyz",
-		"-----BEGIN PRIVATE KEY-----",
-	} {
-		in := "value " + s
-		if !redact.ContainsFallbackSecret(in) {
-			t.Fatalf("test sample %q is not a fallback secret", s)
+	b64 := base64.RawURLEncoding.EncodeToString
+	jwtStd := b64([]byte(`{"alg":"HS256"}`)) + "." + b64([]byte(`{"sub":"1234567890"}`)) + ".SynthSig0123456789ab"
+	jwtLeadWs := b64([]byte(` {"alg":"HS256"}`)) + "." + b64([]byte(` {"sub":"1234567890"}`)) + ".SynthSig0123456789ab"
+	jwtWs := b64([]byte(`{ "alg": "HS256" }`)) + "." + b64([]byte(`{"0":"admin"}`)) + ".SynthSig0123456789ab"
+	jwtPad := b64([]byte(`{"alg":"RS256","kid":"1"}`)) + "==." + b64([]byte(`{"sub":"1234567890"}`)) + ".SynthSig0123456789ab=="
+	jwtAlgNone := b64([]byte(`{"alg":"none"}`)) + "." + b64([]byte(`{"sub":"1234567890"}`)) + "."
+	jweStd := b64([]byte(`{"alg":"RSA-OAEP","enc":"A256GCM"}`)) + "." +
+		strings.Repeat("OKOawDo13gRp2oja", 4) + "." +
+		"48V1_ALb6US04U3b." +
+		strings.Repeat("5eym8TW_c8SuK0lt", 4) + "." +
+		"XFBoMYUZodetZdvTiFvSkQ"
+	jweDir := b64([]byte(`{"alg":"dir","enc":"A256GCM"}`)) + ".." +
+		"48V1_ALb6US04U3b." +
+		strings.Repeat("5eym8TW_c8SuK0lt", 4) + "." +
+		"XFBoMYUZodetZdvTiFvSkQ"
+
+	pemHdr := "-----BEGIN " + "PRIVATE KEY-----"
+	pemEnd := "-----END " + "PRIVATE KEY-----"
+	pemBlock := "-----BEGIN " + "RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtestbody\n-----END " + "RSA PRIVATE KEY-----"
+	pemPartial := "-----BEGIN… (27 chars)\nMIIEpAIBAAKCAQEApartialbody\n" + pemEnd
+
+	cases := []struct {
+		name string
+		in   string
+	}{
+		// PEM private keys
+		{"pem_block", "cert:\n" + pemBlock + "\ndone"},
+		{"pem_partial_block", pemPartial},
+		{"pem_header", "value " + pemHdr},
+		{"pem_footer", "value " + pemEnd},
+		// AWS access keys (including A3T)
+		{"aws_akia", "value " + "AKIA" + "ABCDEFGHIJKLMNOP"},
+		{"aws_a3t", "value " + "A3T0" + "ABCDEFGHIJKLMNOP"},
+		// GitHub
+		{"github_pat", "value " + "github_pat_" + strings.Repeat("a", 26)},
+		{"github_token", "value " + "ghp_" + strings.Repeat("a", 26)},
+		// OpenAI / Anthropic / OpenRouter
+		{"anthropic_key", "value " + "sk-ant-" + strings.Repeat("a", 20)},
+		{"openai_scoped", "value " + "sk-proj-" + strings.Repeat("a", 20)},
+		{"openrouter_key", "value " + "sk-or-v1-" + strings.Repeat("a", 26)},
+		{"openai_key", "value " + "sk-" + strings.Repeat("a", 24)},
+		// Stripe
+		{"stripe_key", "value " + "sk_live_" + strings.Repeat("a", 12)},
+		{"stripe_webhook", "value " + "whsec_" + strings.Repeat("a", 21)},
+		// Google
+		{"google_api_key", "value " + "AIza" + strings.Repeat("a", 30)},
+		{"google_oauth_ya29", "value " + "ya29." + "a0AfH6SMC_" + strings.Repeat("AbCd1234", 4)},
+		{"google_oauth_secret", "value " + "GOCSPX-" + strings.Repeat("a", 22)},
+		// GitLab & Slack
+		{"gitlab_pat", "value " + "glpat-" + strings.Repeat("a", 22)},
+		{"slack_token", "value " + "xoxb-" + strings.Repeat("a", 23)},
+		// SendGrid, npm, PyPI
+		{"sendgrid_key", "value " + "SG." + strings.Repeat("aB12", 5) + "." + strings.Repeat("cD34", 6)},
+		{"npm_token", "value " + "npm_" + strings.Repeat("a", 33)},
+		{"pypi_token", "value " + "pypi-" + "AgEIcHlwaS5vcmc" + strings.Repeat("CjAxMjM0", 4)},
+		// DigitalOcean, Linear, Groq, Vault, HuggingFace
+		{"digitalocean_dop", "value " + "dop_v1_" + strings.Repeat("0123456789abcdef", 4)},
+		{"digitalocean_doo", "value " + "doo_v1_" + strings.Repeat("0123456789abcdef", 4)},
+		{"digitalocean_dor", "value " + "dor_v1_" + strings.Repeat("0123456789abcdef", 4)},
+		{"linear_api", "value " + "lin_api_" + strings.Repeat("AbCdEf01", 4)},
+		{"linear_oauth", "value " + "lin_oauth_" + strings.Repeat("AbCdEf01", 4)},
+		{"groq_key", "value " + "gsk_" + strings.Repeat("AbCdEf01", 5)},
+		{"vault_hvs", "value " + "hvs." + "CAESIJ" + strings.Repeat("AbCdEf01", 4)},
+		{"vault_hvb", "value " + "hvb." + "AAAAAQ" + strings.Repeat("AbCdEf01", 4)},
+		{"vault_hvr", "value " + "hvr." + "AAAAAQ" + strings.Repeat("AbCdEf01", 4)},
+		{"huggingface_token", "value " + "hf_" + strings.Repeat("a", 26)},
+		// Azure AccountKey
+		{"azure_account_key", "DefaultEndpointsProtocol=https;AccountName=demo;AccountKey=" + strings.Repeat("AbCdEf0123456789+/aB", 2) + "abcdef==;EndpointSuffix=core.windows.net"},
+		// JWT & JWE
+		{"jwt_standard", "auth=" + jwtStd},
+		{"jwt_leading_whitespace", "auth=" + jwtLeadWs},
+		{"jwt_whitespace_padded", "auth=" + jwtWs},
+		{"jwt_padded", "auth=" + jwtPad},
+		{"jwt_alg_none", "auth=" + jwtAlgNone},
+		{"jwe_5_part", "jwe=" + jweStd},
+		{"jwe_direct", "jwe=" + jweDir},
+		// Contextual rules
+		{"url_credentials", "postgres://appuser:S3cr3tDbP4ss99!@db.internal:5432/prod"},
+		{"authorization_bearer", "Authorization: Bearer opaque_bearer_secret_token_987654"},
+		{"authorization_digest", "Authorization: Digest opaque_digest_secret_987654"},
+		{"cookie_inline", "Cookie: session_id=s3cr3tCookieVal99; csrftoken=csrf98765"},
+		{"set_cookie_inline", "Set-Cookie: session_id=s3cr3tCookieVal99; HttpOnly; Secure"},
+		{"cookie_json", `{"Cookie": "session_id=s3cr3tCookieVal99; csrftoken=csrf98765"}`},
+		{"set_cookie_json", `{"Set-Cookie": "session_id=s3cr3tCookieVal99; Path=/"}`},
+		{"cli_flag_quoted", `psql --password="CliSecretPass77!" --dbname=app`},
+		{"cli_flag_unquoted", `psql --password=CliSecretPass77! --dbname=app`},
+		{"cli_flag_oauth2_bearer", `curl --oauth2-bearer=OAuthSecretVal99 https://api.example.com`},
+		{"cli_flag_spaced", `psql --password CliSecretPass77! --dbname=app`},
+		{"assign_quoted", `{"passphrase": "SuperSecretPass42!"}`},
+		{"assign_unquoted", "signing_key=SuperSecretSign42! host=localhost"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !redact.ContainsFallbackSecret(tc.in) {
+				t.Fatalf("test sample %q is not detected by redact.ContainsFallbackSecret", tc.in)
+			}
+			got := Redact(tc.in)
+			if redact.ContainsFallbackSecret(got) {
+				t.Errorf("Redact(%q) = %q still matches the fallback scrubber", tc.in, got)
+			}
+			if again := Redact(got); again != got {
+				t.Errorf("Redact is not idempotent on %q: first=%q second=%q", tc.in, got, again)
+			}
+		})
+	}
+}
+
+func TestRedactAndStderrWriterPersistAllFallbackSecretFamilies(t *testing.T) {
+	b64 := base64.RawURLEncoding.EncodeToString
+	googleOAuth := "ya29." + "a0AfH6SMC_" + strings.Repeat("AbCd1234", 4)
+	sendgridKey := "SG." + strings.Repeat("aB12cD34eF56gH78iJ90", 1) + "." + strings.Repeat("mN12oP34qR56sT78uV90", 1)
+	pypiTok := "pypi-" + "AgEIcHlwaS5vcmc" + strings.Repeat("CjAxMjM0NTY3ODk", 3)
+	doTok := "dop_v1_" + strings.Repeat("0123456789abcdef", 4)
+	linearTok := "lin_api_" + strings.Repeat("AbCdEf0123456789", 2) + "abcdefgh"
+	groqKey := "gsk_" + strings.Repeat("AbCdEf0123456789", 3) + "abcd"
+	vaultTok := "hvs." + "CAESIJ" + strings.Repeat("AbCdEf0123456789", 2)
+	azureKey := strings.Repeat("AbCdEf0123456789+/aB", 2) + "abcdef=="
+	awsA3T := "A3T0" + "IOSFODNN7EXAMPLE"
+	cookieSecret := "s3cr3tCookieVal99"
+	setCookieSecret := "s3cr3tSetCookie88"
+	jwtAlgNoneHdr := b64([]byte(`{"alg":"none"}`))
+	jwtAlgNone := jwtAlgNoneHdr + "." + b64([]byte(`{"sub":"1234567890"}`)) + "."
+	jwtLeadWsHdr := b64([]byte(` {"alg":"HS256"}`))
+	jwtLeadWs := jwtLeadWsHdr + "." + b64([]byte(` {"sub":"1234567890"}`)) + ".SynthSig0123456789ab"
+	jweTag := "XFBoMYUZodetZdvTiFvSkQ"
+	jwe5Part := b64([]byte(`{"alg":"RSA-OAEP","enc":"A256GCM"}`)) + "." +
+		strings.Repeat("OKOawDo13gRp2oja", 4) + "." +
+		"48V1_ALb6US04U3b." +
+		strings.Repeat("5eym8TW_c8SuK0lt", 4) + "." +
+		jweTag
+
+	cases := []struct {
+		name   string
+		line   string
+		secret string
+	}{
+		{"google_oauth_ya29", "upstream failed with " + googleOAuth, googleOAuth},
+		{"sendgrid_sg", "mail error " + sendgridKey, sendgridKey},
+		{"pypi_token", "publish error " + pypiTok, pypiTok},
+		{"digitalocean_dop_v1", "cloud error " + doTok, doTok},
+		{"linear_lin_api", "tracker error " + linearTok, linearTok},
+		{"groq_gsk", "llm error " + groqKey, groqKey},
+		{"vault_hvs", "kms error " + vaultTok, vaultTok},
+		{"aws_a3t", "sts error " + awsA3T, awsA3T},
+		{"azure_account_key", "conn=DefaultEndpointsProtocol=https;AccountName=demo;AccountKey=" + azureKey + ";EndpointSuffix=core.windows.net", azureKey},
+		{"cookie_inline", "Cookie: session_id=" + cookieSecret + "; csrftoken=csrf98765", cookieSecret},
+		{"set_cookie_inline", "Set-Cookie: sid=" + setCookieSecret + "; HttpOnly", setCookieSecret},
+		{"cookie_json", `{"Cookie": "session_id=` + cookieSecret + `"}`, cookieSecret},
+		{"jwt_alg_none", "bearerless " + jwtAlgNone, jwtAlgNoneHdr},
+		{"jwt_leading_ws", "padded " + jwtLeadWs, jwtLeadWsHdr},
+		{"jwe_5_part", "encrypted " + jwe5Part, jweTag},
+	}
+
+	dir := t.TempDir()
+	l, err := Open(opts(dir, newClock(time.Now())))
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := l.StderrWriter("mcp-stderr")
+	for _, tc := range cases {
+		// Direct Redact check + idempotency.
+		got := Redact(tc.line)
+		if strings.Contains(got, tc.secret) {
+			t.Errorf("%s: Redact(%q) = %q still contains secret %q", tc.name, tc.line, got, tc.secret)
 		}
-		if redact.ContainsFallbackSecret(Redact(in)) {
-			t.Errorf("Redact(%q) = %q still matches the fallback scrubber", in, Redact(in))
+		if redact.ContainsFallbackSecret(got) {
+			t.Errorf("%s: Redact(%q) = %q still matches fallback scrubber", tc.name, tc.line, got)
 		}
+		if Redact(got) != got {
+			t.Errorf("%s: Redact is not idempotent: %q", tc.name, got)
+		}
+		// Write through StderrWriter to verify disk persistence path.
+		if _, err := w.Write([]byte(tc.line + "\n")); err != nil {
+			t.Fatalf("%s: StderrWriter.Write: %v", tc.name, err)
+		}
+	}
+	closeLog(t, l)
+
+	persisted := read(t, filepath.Join(dir, "devcouncil.log"))
+	for _, tc := range cases {
+		if strings.Contains(persisted, tc.secret) {
+			t.Errorf("%s: persisted devcouncil.log leaked secret %q", tc.name, tc.secret)
+		}
+	}
+	if redact.ContainsFallbackSecret(persisted) {
+		t.Errorf("persisted devcouncil.log still matches fallback scrubber:\n%s", persisted)
 	}
 }
 
