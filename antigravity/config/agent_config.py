@@ -119,47 +119,19 @@ DEVCOUNCIL_TOOLS = [
     "devcouncil_policy_check_command",
 ]
 
-# Full 39-tool surface published by `devmap mcp` (rust/devmap-serve/src/mcp.rs).
+# Core 11-tool default surface published by `devmap mcp` (rust/devmap-serve/src/mcp.rs; pass `--tools all` or `DEVMAP_MCP_TOOLS=all` for all 39 tools).
 DEVMAP_TOOLS = [
     "devmap_status",
     "devmap_search",
-    "devmap_ask",
     "devmap_ask_evidence",
-    "devmap_dependencies",
     "devmap_impact",
     "devmap_trace",
-    "devmap_neighbors",
     "devmap_dead_symbols",
-    "devmap_skeleton",
     "devmap_clones",
-    "devmap_bloat",
-    "devmap_intel",
     "devmap_diagnostics",
-    "devmap_preview",
     "devmap_explore",
-    "devmap_literals",
-    "devmap_doc_drift",
-    "devmap_arch_check",
     "devmap_affected_tests",
-    "devmap_suspects",
-    "devmap_blast",
-    "devmap_routes",
-    "devmap_api_impact",
-    "devmap_cypher",
-    "devmap_workspace_search",
-    "devmap_workspace_links",
-    "devmap_federate_impact",
     "devmap_architecture",
-    "devmap_semantic_conflicts",
-    "devmap_merge_queue_plan",
-    "devmap_workspace_clones",
-    "devmap_workspace_dead",
-    "devmap_access",
-    "devmap_writers",
-    "devmap_diff_check",
-    "devmap_breaking_check",
-    "devmap_shape_check",
-    "devmap_repo_map",
 ]
 
 # Waylode is the new name of GitPulse. The server lists ``waylode_<x>`` and keeps

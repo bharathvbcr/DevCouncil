@@ -5626,8 +5626,8 @@ async fn call_tool(
         if let Some(cli_command) = cli_command_for_tool(&name) {
             return Ok(tool_error(format!(
                 "tool '{name}' is not served by this server because it is running in core mode \
-(DEVMAP_MCP_TOOLS=core). Run `{cli_command}` via the `devmap` CLI instead, or use standalone \
-`devmap mcp` with the full tool set."
+(DEVMAP_MCP_TOOLS=core). Run `{cli_command}` via the `devmap` CLI instead, or launch \
+`devmap mcp --tools all` (`DEVMAP_MCP_TOOLS=all`) to expose all MCP tools."
             )));
         }
     }
@@ -10606,6 +10606,14 @@ mod cache_open_stat_and_poison_tests {
             assert!(
                 text.contains("DEVMAP_MCP_TOOLS=core"),
                 "{tool_name} error must mention DEVMAP_MCP_TOOLS=core: {text}"
+            );
+            assert!(
+                text.contains("--tools all") && text.contains("DEVMAP_MCP_TOOLS=all"),
+                "{tool_name} error must name `--tools all` and `DEVMAP_MCP_TOOLS=all`: {text}"
+            );
+            assert!(
+                !text.contains("use standalone `devmap mcp` with the full tool set"),
+                "{tool_name} error must not recommend bare standalone `devmap mcp`: {text}"
             );
         }
 
