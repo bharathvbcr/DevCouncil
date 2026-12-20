@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"path"
 	"path/filepath"
 	"strings"
 	"sync"
@@ -67,6 +68,7 @@ type SuiteResult struct {
 	PRGateErr             error
 	Verify                VerifyReport
 	Dedup                 DedupReport
+	ExactDiffDigest       string
 	ShortCircuitedByDedup bool
 }
 
@@ -771,14 +773,26 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 		}, nil
 	}
 
-	// Clean-rebase verdict cache check by targetPatchID: reuse cached pr-gate
-	// and verify verdicts only when changed files have zero overlapping
-	// modifications between the cached BaseSHA and the new req.BaseSHA.
-	if cachedPRGate, cachedVerify, hit := r.tryPatchIDVerdictReuse(runCtx, checkout, req, dedupReport.TargetPatchID); hit {
+	// Compute exact, whitespace-sensitive diff digest for clean-rebase verdict
+	// cache lookup and storage. Fail closed (leave empty) if merge-base or diff
+	// fails.
+	var exactDiffDigest string
+	if mb, mbErr := gitMergeBase(runCtx, checkout.repoDir, checkout.noAuthGitEnv, req.BaseSHA, req.HeadSHA); mbErr == nil {
+		if digest, digestErr := computeExactDiffDigest(runCtx, checkout.repoDir, checkout.noAuthGitEnv, mb, req.HeadSHA); digestErr == nil {
+			exactDiffDigest = digest
+		}
+	}
+
+	// Clean-rebase verdict cache check by exactDiffDigest: reuse cached pr-gate
+	// and verify verdicts only when the exact raw diff matches, changed files
+	// match, and every base-branch edit is in the strict non-code allowlist with
+	// zero overlap against targetFiles.
+	if cachedPRGate, cachedVerify, hit := r.tryPatchIDVerdictReuse(runCtx, checkout, req, exactDiffDigest); hit {
 		result := SuiteResult{
-			PRGate: cachedPRGate,
-			Verify: cachedVerify,
-			Dedup:  dedupReport,
+			PRGate:          cachedPRGate,
+			Verify:          cachedVerify,
+			Dedup:           dedupReport,
+			ExactDiffDigest: exactDiffDigest,
 		}
 		if len(checkout.fetchedSiblings) > 0 {
 			plan, labels := r.runMergeQueuePlanStage(runCtx, checkout, req, dedupReport)
@@ -814,7 +828,8 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 	})
 
 	result := SuiteResult{
-		Dedup: dedupReport,
+		Dedup:           dedupReport,
+		ExactDiffDigest: exactDiffDigest,
 	}
 	// A run cut off at its deadline is not a verdict.
 	if runCtx.Err() != nil {
@@ -1187,9 +1202,9 @@ func (r *CLIRunner) tryPatchIDVerdictReuse(
 	ctx context.Context,
 	checkout *ephemeralCheckout,
 	req RunRequest,
-	targetPatchID string,
+	exactDiffDigest string,
 ) (prgate.Report, VerifyReport, bool) {
-	if req.VerdictCache == nil || targetPatchID == "" || strings.TrimSpace(req.BaseRef) == "" {
+	if req.VerdictCache == nil || exactDiffDigest == "" || strings.TrimSpace(req.BaseRef) == "" {
 		return prgate.Report{}, VerifyReport{}, false
 	}
 	toolVersion := strings.TrimSpace(req.ToolVersion)
@@ -1197,22 +1212,22 @@ func (r *CLIRunner) tryPatchIDVerdictReuse(
 		toolVersion = r.ToolVersion()
 	}
 	cached, ok := req.VerdictCache.GetByPatchID(VerdictPatchKey{
-		InstallationID: req.InstallationID,
-		Owner:          req.Owner,
-		Repo:           req.Repo,
-		BaseRef:        req.BaseRef,
-		TargetPatchID:  targetPatchID,
-		ToolVersion:    toolVersion,
+		InstallationID:  req.InstallationID,
+		Owner:           req.Owner,
+		Repo:            req.Repo,
+		BaseRef:         req.BaseRef,
+		ExactDiffDigest: exactDiffDigest,
+		ToolVersion:     toolVersion,
 	})
 	if !ok || !gitrev.IsSHA40(cached.BaseSHA) || len(cached.ChangedFiles) == 0 {
 		return prgate.Report{}, VerifyReport{}, false
 	}
 
-	targetBase := req.BaseSHA
-	if mb, err := gitMergeBase(ctx, checkout.repoDir, checkout.noAuthGitEnv, req.BaseSHA, req.HeadSHA); err == nil {
-		targetBase = mb
+	targetBase, err := gitMergeBase(ctx, checkout.repoDir, checkout.noAuthGitEnv, req.BaseSHA, req.HeadSHA)
+	if err != nil {
+		return prgate.Report{}, VerifyReport{}, false
 	}
-	targetFiles, err := gitDiffChangedPaths(ctx, checkout.repoDir, checkout.noAuthGitEnv, targetBase, req.HeadSHA)
+	targetFiles, err := gitDiffChangedPathsStrict(ctx, checkout.repoDir, checkout.noAuthGitEnv, targetBase, req.HeadSHA)
 	if err != nil || len(targetFiles) == 0 {
 		return prgate.Report{}, VerifyReport{}, false
 	}
@@ -1220,14 +1235,17 @@ func (r *CLIRunner) tryPatchIDVerdictReuse(
 		return prgate.Report{}, VerifyReport{}, false
 	}
 
-	// Verify zero overlapping modifications between the cached BaseSHA and the
-	// new BaseSHA. Fail closed if git diff cannot inspect cached.BaseSHA..req.BaseSHA.
+	// Verify that every base-branch change between cached.BaseSHA and req.BaseSHA
+	// is strictly in the non-code documentation allowlist with zero overlap
+	// against targetFiles. Fail closed on any git error, unverified empty diff,
+	// or non-allowlisted path.
 	if !strings.EqualFold(cached.BaseSHA, req.BaseSHA) {
-		baseDiffFiles, diffErr := gitDiffChangedPaths(ctx, checkout.repoDir, checkout.noAuthGitEnv, cached.BaseSHA, req.BaseSHA)
-		if diffErr != nil {
+		if !verifySafeNonCodeBaseRange(ctx, checkout, cached.BaseSHA, req.BaseSHA, targetFiles) {
 			return prgate.Report{}, VerifyReport{}, false
 		}
-		if hasStringIntersection(targetFiles, baseDiffFiles) {
+	}
+	if gitrev.IsSHA40(cached.PRGate.MergeBaseSHA) && !strings.EqualFold(cached.PRGate.MergeBaseSHA, targetBase) {
+		if !verifySafeNonCodeBaseRange(ctx, checkout, cached.PRGate.MergeBaseSHA, targetBase, targetFiles) {
 			return prgate.Report{}, VerifyReport{}, false
 		}
 	}
@@ -1241,6 +1259,101 @@ func (r *CLIRunner) tryPatchIDVerdictReuse(
 	verifyRep.BaseSHA = req.BaseSHA
 	verifyRep.HeadSHA = req.HeadSHA
 	return prGate, verifyRep, true
+}
+
+func verifySafeNonCodeBaseRange(
+	ctx context.Context,
+	checkout *ephemeralCheckout,
+	fromSHA string,
+	toSHA string,
+	targetFiles []string,
+) bool {
+	baseDiffFiles, diffErr := gitDiffChangedPathsStrict(ctx, checkout.repoDir, checkout.noAuthGitEnv, fromSHA, toSHA)
+	if diffErr != nil {
+		return false
+	}
+	if len(baseDiffFiles) == 0 {
+		// Fail closed on an empty base diff across distinct commits unless both
+		// commits are verified to point to the exact same tree object.
+		fromTree, errFrom := gitTreeSHA(ctx, checkout.repoDir, checkout.noAuthGitEnv, fromSHA)
+		toTree, errTo := gitTreeSHA(ctx, checkout.repoDir, checkout.noAuthGitEnv, toSHA)
+		if errFrom != nil || errTo != nil || !strings.EqualFold(fromTree, toTree) {
+			return false
+		}
+		return true
+	}
+	for _, p := range baseDiffFiles {
+		if !isSafeNonCodeBasePath(p) {
+			return false
+		}
+	}
+	if hasStringIntersection(targetFiles, baseDiffFiles) {
+		return false
+	}
+	return true
+}
+
+// isSafeNonCodeBasePath implements a strict allowlist for base-branch files
+// whose modification cannot invalidate a cached PR verdict. Unknown file types,
+// hidden/config directories, policy files, CI workflows, build manifests,
+// lockfiles, and source files all fail closed (return false).
+func isSafeNonCodeBasePath(p string) bool {
+	if p == "" || strings.TrimSpace(p) != p || strings.Contains(p, "\\") {
+		return false
+	}
+	if gitrev.CheckRepoPath(p) != nil {
+		return false
+	}
+	segments := strings.Split(p, "/")
+	for _, seg := range segments {
+		if seg == "" || strings.HasPrefix(seg, ".") {
+			return false
+		}
+	}
+
+	baseLower := strings.ToLower(segments[len(segments)-1])
+	ext := strings.ToLower(path.Ext(baseLower))
+	switch ext {
+	case ".md", ".markdown", ".rst", ".txt":
+	default:
+		return false
+	}
+
+	// Never allow build manifests, dependency lists, or agent/policy markdown
+	// files even if they share a .txt or .md extension.
+	if ext == ".txt" {
+		if baseLower == "cmakelists.txt" ||
+			strings.Contains(baseLower, "requirements") ||
+			strings.Contains(baseLower, "constraints") {
+			return false
+		}
+	}
+	switch baseLower {
+	case "agents.md", "claude.md", "skill.md", "gemini.md", "copilot.md",
+		"security.md", "governance.md", "constitution.md":
+		return false
+	}
+
+	// Allow plain documentation files under top-level docs/ or doc/.
+	if len(segments) >= 2 {
+		topLower := strings.ToLower(segments[0])
+		if topLower == "docs" || topLower == "doc" {
+			return true
+		}
+		return false
+	}
+
+	// Allow standard root-level repository documentation files only.
+	switch baseLower {
+	case "readme.md", "readme.markdown", "readme.rst", "readme.txt",
+		"changelog.md", "changelog.txt", "changes.md", "history.md",
+		"contributing.md", "code_of_conduct.md", "support.md",
+		"notice.md", "notice.txt", "license.md", "license.txt",
+		"authors.md", "authors.txt":
+		return true
+	default:
+		return false
+	}
 }
 
 func equalStringSlices(a, b []string) bool {

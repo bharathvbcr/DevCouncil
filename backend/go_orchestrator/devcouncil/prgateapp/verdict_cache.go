@@ -49,32 +49,33 @@ func (k VerdictCommitKey) valid() bool {
 		k.BaseSHA != "" && k.HeadSHA != "" && k.ToolVersion != ""
 }
 
-// VerdictPatchKey uniquely identifies a deterministic verdict by canonical
-// `git patch-id --stable` on a target base branch, strictly partitioned by
-// tenant (installationID, owner, repo) and salted with toolVersion.
+// VerdictPatchKey uniquely identifies a deterministic verdict by the exact
+// SHA-256 digest of the raw `git diff --no-ext-diff --no-textconv --binary`
+// output on a target base branch, strictly partitioned by tenant
+// (installationID, owner, repo) and salted with toolVersion.
 type VerdictPatchKey struct {
-	InstallationID int64
-	Owner          string
-	Repo           string
-	BaseRef        string
-	TargetPatchID  string
-	ToolVersion    string
+	InstallationID  int64
+	Owner           string
+	Repo            string
+	BaseRef         string
+	ExactDiffDigest string
+	ToolVersion     string
 }
 
 func (k VerdictPatchKey) normalize() VerdictPatchKey {
 	return VerdictPatchKey{
-		InstallationID: k.InstallationID,
-		Owner:          strings.ToLower(strings.TrimSpace(k.Owner)),
-		Repo:           strings.ToLower(strings.TrimSpace(k.Repo)),
-		BaseRef:        strings.TrimSpace(k.BaseRef),
-		TargetPatchID:  strings.ToLower(strings.TrimSpace(k.TargetPatchID)),
-		ToolVersion:    strings.TrimSpace(k.ToolVersion),
+		InstallationID:  k.InstallationID,
+		Owner:           strings.ToLower(strings.TrimSpace(k.Owner)),
+		Repo:            strings.ToLower(strings.TrimSpace(k.Repo)),
+		BaseRef:         strings.TrimSpace(k.BaseRef),
+		ExactDiffDigest: strings.ToLower(strings.TrimSpace(k.ExactDiffDigest)),
+		ToolVersion:     strings.TrimSpace(k.ToolVersion),
 	}
 }
 
 func (k VerdictPatchKey) valid() bool {
 	return k.InstallationID > 0 && k.Owner != "" && k.Repo != "" &&
-		k.BaseRef != "" && k.TargetPatchID != "" && k.ToolVersion != ""
+		k.BaseRef != "" && k.ExactDiffDigest != "" && k.ToolVersion != ""
 }
 
 // CachedVerdict holds deterministic, non-degraded PR Gate and Verify reports

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"go/parser"
 	"go/scanner"
@@ -482,6 +483,54 @@ func computeGitPatchID(ctx context.Context, repoDir string, env []string, baseSH
 		return "", nil
 	}
 	return fields[0], nil
+}
+
+// computeExactDiffDigest hashes the exact, whitespace-sensitive raw output of
+// hardened `git diff --no-ext-diff --no-textconv --binary <baseSHA> <headSHA>`
+// with SHA-256. Any whitespace, indentation, line-number, or binary change
+// produces a distinct digest.
+func computeExactDiffDigest(ctx context.Context, repoDir string, env []string, baseSHA, headSHA string) (string, error) {
+	diffBytes, err := runHardenedGitBytes(ctx, repoDir, env, nil, "diff", "--no-ext-diff", "--no-textconv", "--binary", baseSHA, headSHA)
+	if err != nil {
+		return "", err
+	}
+	if len(diffBytes) == 0 {
+		return "", nil
+	}
+	sum := sha256.Sum256(diffBytes)
+	return hex.EncodeToString(sum[:]), nil
+}
+
+func gitDiffChangedPathsStrict(ctx context.Context, repoDir string, env []string, baseSHA, headSHA string) ([]string, error) {
+	outBytes, err := runHardenedGitBytes(ctx, repoDir, env, nil, "diff", "--name-only", "-z", "--no-renames", baseSHA, headSHA)
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, raw := range bytes.Split(outBytes, []byte{0}) {
+		if len(raw) == 0 {
+			continue
+		}
+		p := string(raw)
+		if err := gitrev.CheckRepoPath(p); err != nil {
+			return nil, fmt.Errorf("unsafe diff path %q: %w", p, err)
+		}
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	return paths, nil
+}
+
+func gitTreeSHA(ctx context.Context, repoDir string, env []string, rev string) (string, error) {
+	outBytes, err := runHardenedGitBytes(ctx, repoDir, env, nil, "rev-parse", rev+"^{tree}")
+	if err != nil {
+		return "", err
+	}
+	tree := strings.TrimSpace(string(outBytes))
+	if !gitrev.IsSHA40(tree) {
+		return "", fmt.Errorf("git rev-parse %s^{tree} returned invalid SHA %q", rev, tree)
+	}
+	return tree, nil
 }
 
 func gitDiffChangedPaths(ctx context.Context, repoDir string, env []string, baseSHA, headSHA string) ([]string, error) {

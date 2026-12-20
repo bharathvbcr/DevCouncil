@@ -243,7 +243,7 @@ func TestVerdictCacheTenantIsolationAndBounds(t *testing.T) {
 	cache.now = func() time.Time { return now }
 
 	k1 := VerdictCommitKey{InstallationID: 100, Owner: "acme", Repo: "app", BaseSHA: testBaseSHA, HeadSHA: testHeadSHA, ToolVersion: "v1"}
-	p1 := VerdictPatchKey{InstallationID: 100, Owner: "acme", Repo: "app", BaseRef: "main", TargetPatchID: "patch-1", ToolVersion: "v1"}
+	p1 := VerdictPatchKey{InstallationID: 100, Owner: "acme", Repo: "app", BaseRef: "main", ExactDiffDigest: "digest-1", ToolVersion: "v1"}
 	v1 := CachedVerdict{
 		PRGate:       prgate.Report{Outcome: prgate.OutcomeSuccess, BaseSHA: testBaseSHA, HeadSHA: testHeadSHA},
 		Verify:       VerifyReport{Verdict: VerifyVerdictPassed, Passed: true, ChangedFiles: []string{"a.go"}},
@@ -342,16 +342,16 @@ func TestCleanRebasePatchIDVerdictCacheHitAndOverlapFallback(t *testing.T) {
 	fx := newGitHTTPFixture(t, "")
 	baseShared := "pub fn alpha() -> i32 { 1 }\n\n// line 1\n// line 2\n// line 3\n// line 4\n// line 5\n\npub fn beta() -> i32 { 0 }\n"
 	_ = fx.commitFile("src/shared.rs", baseShared, "base 1")
-	_ = fx.commitFile("src/other.rs", "pub fn other() -> i32 { 0 }\n", "add other")
+	_ = fx.commitFile("docs/readme.md", "# Shared\n", "add docs")
 	base1 := runGit(t, fx.workDir, "rev-parse", "HEAD")
 
 	// PR branch edits alpha() in src/shared.rs on top of base1.
 	runGit(t, fx.workDir, "checkout", "-b", "pr-1", base1)
 	head1 := fx.commitFile("src/shared.rs", strings.Replace(baseShared, "alpha() -> i32 { 1 }", "alpha() -> i32 { 2 }", 1), "pr edits alpha")
 
-	// Advance main to base2 editing ONLY src/other.rs (disjoint from PR's src/shared.rs).
+	// Advance main to base2 editing ONLY docs/readme.md (allowlisted non-code doc).
 	runGit(t, fx.workDir, "checkout", "main")
-	base2 := fx.commitFile("src/other.rs", "pub fn other() -> i32 { 42 }\n", "main edits unrelated other.rs")
+	base2 := fx.commitFile("docs/readme.md", "# Shared\nUpdated documentation.\n", "main edits unrelated docs")
 
 	// Cleanly rebase pr-1 onto base2 -> head2 has identical git patch-id --stable.
 	runGit(t, fx.workDir, "checkout", "-b", "pr-1-rebased-clean", base2)

@@ -610,12 +610,12 @@ func (s *Server) processJob(job prGateJob) {
 
 				if suite.PRGateErr == nil && !isPRGateReportDegraded(suite.PRGate) && isVerifyReportCacheable(suite.Verify) {
 					patchKey := VerdictPatchKey{
-						InstallationID: job.installation.ID,
-						Owner:          job.owner,
-						Repo:           job.repoName,
-						BaseRef:        job.baseRef,
-						TargetPatchID:  suite.Dedup.TargetPatchID,
-						ToolVersion:    s.toolVersion,
+						InstallationID:  job.installation.ID,
+						Owner:           job.owner,
+						Repo:            job.repoName,
+						BaseRef:         job.baseRef,
+						ExactDiffDigest: suite.ExactDiffDigest,
+						ToolVersion:     s.toolVersion,
 					}
 					s.verdicts.Put(commitKey, patchKey, CachedVerdict{
 						PRGate:             suite.PRGate,
