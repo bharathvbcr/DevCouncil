@@ -41,6 +41,7 @@ pub const RESOLVER_INDEX_SIDECAR: &str = "resolver-index.bin.zst";
 pub const RESOLUTION_META_SIDECAR: &str = "resolution-meta.bin.zst";
 pub const RESOLUTION_STATE_SIDECAR: &str = "resolution-state.bin.zst";
 pub const ANALYSIS_EXTRACTIONS_SIDECAR: &str = "analysis-extractions.bin.zst";
+pub const ANALYSIS_STATE_SIDECAR: &str = "analysis-state.bin.zst";
 pub const DELTA_JOURNAL_PREFIX: &str = "delta-journal-";
 pub const DELTA_JOURNAL_SUFFIX: &str = ".bin.zst";
 /// Maximum number of appended delta journal frames before compacting back into
@@ -54,6 +55,7 @@ pub const SIDECAR_STAMP_FILE: &str = "sidecar-stamp.json";
 /// Fast zstd compression level for generation-bound delta sidecars.
 const SIDECAR_ZSTD_LEVEL: i32 = 1;
 const DELTA_JOURNAL_MAGIC: &[u8; 8] = b"DMJRNL01";
+const ANALYSIS_STATE_MAGIC: &[u8; 8] = b"DMANST01";
 
 fn delta_reuse_dir_name() -> String {
     format!(
@@ -288,6 +290,61 @@ pub fn clear_delta_journal_frames(repo: &Path) -> Result<(), String> {
         }
     }
     Ok(())
+}
+
+/// Compact previous-generation analysis and architecture state persisted
+/// alongside delta sidecars so standalone CLI builds can run
+/// `devmap_analyze::analyze_incremental` and
+/// `derive_generation_architecture_incremental`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnalysisStateSnapshot {
+    pub summary: devmap_analyze::AnalysisSummary,
+    pub architecture: crate::architecture::StoredArchitecture,
+    pub package_manifests_sha256: String,
+}
+
+/// Deterministic SHA-256 fingerprint of a [`devmap_extract::PackageManifestSet`].
+pub fn package_manifests_fingerprint(
+    manifests: &devmap_extract::PackageManifestSet,
+) -> Result<String, String> {
+    let bytes =
+        serde_json::to_vec(manifests).map_err(|e| format!("encode package manifests: {e}"))?;
+    Ok(sha256_hex(&bytes))
+}
+
+/// Stream-load [`AnalysisStateSnapshot`] from `delta_reuse_dir(repo)`.
+pub fn load_analysis_state_snapshot(repo: &Path) -> Result<AnalysisStateSnapshot, String> {
+    let path = delta_reuse_dir(repo).join(ANALYSIS_STATE_SIDECAR);
+    let mut decoder = open_sidecar_zst_reader(&path)?;
+    devmap_resolve::resolver::bincodec::verify_sidecar_header(&mut decoder, ANALYSIS_STATE_MAGIC)?;
+    devmap_resolve::resolver::bincodec::from_reader(decoder)
+        .map_err(|e| format!("analysis state sidecar decode failed: {e}"))
+}
+
+/// Stream-persist [`AnalysisStateSnapshot`] from borrowed references without
+/// cloning `AnalysisSummary` or `StoredArchitecture`.
+pub fn persist_analysis_state_snapshot_borrowed(
+    repo: &Path,
+    summary: &devmap_analyze::AnalysisSummary,
+    architecture: &crate::architecture::StoredArchitecture,
+    package_manifests_sha256: &str,
+) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct Borrowed<'a> {
+        summary: &'a devmap_analyze::AnalysisSummary,
+        architecture: &'a crate::architecture::StoredArchitecture,
+        package_manifests_sha256: &'a str,
+    }
+    let target = delta_reuse_dir(repo).join(ANALYSIS_STATE_SIDECAR);
+    let borrowed = Borrowed {
+        summary,
+        architecture,
+        package_manifests_sha256,
+    };
+    write_sidecar_zst_atomic(&target, |enc| {
+        devmap_resolve::resolver::bincodec::write_sidecar_header(enc, ANALYSIS_STATE_MAGIC)?;
+        devmap_resolve::resolver::bincodec::to_writer(enc, &borrowed).map_err(|e| e.to_string())
+    })
 }
 
 /// Apply changed and deleted extractions to a slimmed `analysis_extractions`

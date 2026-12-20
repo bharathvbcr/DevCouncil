@@ -7,14 +7,15 @@ use devmap_store::reuse_cache::{
     append_delta_journal_frame, apply_extractions_delta_to_analysis, apply_reused_lsp_blobs,
     changed_file_state, changed_file_state_from_scanned, check_delta_sidecars_eligible,
     clear_delta_journal_frames, finalize_delta_sidecars, finalize_delta_sidecars_incremental,
-    load_analysis_extractions_snapshot, load_delta_journal_frames, load_resolution_edges_snapshot,
-    load_resolution_meta_snapshot, load_resolution_reuse, load_resolver_snapshot,
-    persist_analysis_extractions_snapshot, persist_analysis_extractions_snapshot_streaming,
+    load_analysis_extractions_snapshot, load_analysis_state_snapshot, load_delta_journal_frames,
+    load_resolution_edges_snapshot, load_resolution_meta_snapshot, load_resolution_reuse,
+    load_resolver_snapshot, package_manifests_fingerprint, persist_analysis_extractions_snapshot,
+    persist_analysis_extractions_snapshot_streaming, persist_analysis_state_snapshot_borrowed,
     persist_lsp_reuse, persist_resolution_edges_snapshot,
     persist_resolution_edges_snapshot_borrowed, persist_resolution_meta_snapshot,
     persist_resolution_meta_snapshot_borrowed, persist_resolution_reuse, persist_resolver_snapshot,
-    previous_resolution_disabled_rung, reuse_must_fall_back, unbind_reuse_cache, LoadedReuse,
-    DELTA_JOURNAL_MAX_BYTES, DELTA_JOURNAL_MAX_FRAMES,
+    previous_resolution_disabled_rung, reuse_must_fall_back, unbind_reuse_cache,
+    AnalysisStateSnapshot, LoadedReuse, DELTA_JOURNAL_MAX_BYTES, DELTA_JOURNAL_MAX_FRAMES,
 };
 use devmap_store::{current_git_head, GenerationWriteOpts, Store, GENERATION_RETENTION};
 
@@ -908,6 +909,11 @@ fn run_build(
         narrowed_paths: Vec<String>,
         delta_journal_frames: usize,
         delta_sidecars_persisted: bool,
+        prev_analysis_bundle: Option<(
+            AnalysisStateSnapshot,
+            Vec<devmap_extract::Extraction>,
+            devmap_resolve::ResolutionResult,
+        )>,
     }
 
     let mut delta_output: Option<DeltaFastPathOutput> = None;
@@ -1074,13 +1080,16 @@ fn run_build(
                                                 drop(res_meta);
                                                 drop(delta_resolver);
 
-                                                let (edges_res, extractions_res) =
+                                                let (edges_res, extractions_res, analysis_state_res) =
                                                     std::thread::scope(|s| {
                                                         let e_handle = s.spawn(|| {
                                                             load_resolution_edges_snapshot(path)
                                                         });
                                                         let a_handle = s.spawn(|| {
                                                             load_analysis_extractions_snapshot(path)
+                                                        });
+                                                        let s_handle = s.spawn(|| {
+                                                            load_analysis_state_snapshot(path)
                                                         });
                                                         (
                                                             e_handle.join().unwrap_or_else(|_| {
@@ -1089,6 +1098,10 @@ fn run_build(
                                                             }),
                                                             a_handle.join().unwrap_or_else(|_| {
                                                                 Err("extractions load panicked"
+                                                                    .to_string())
+                                                            }),
+                                                            s_handle.join().unwrap_or_else(|_| {
+                                                                Err("analysis state load panicked"
                                                                     .to_string())
                                                             }),
                                                         )
@@ -1109,6 +1122,23 @@ fn run_build(
                                                                 &frame.deleted_paths,
                                                             );
                                                         }
+                                                        let prev_analysis_bundle = match analysis_state_res {
+                                                            Ok(prev_state) => Some((
+                                                                prev_state,
+                                                                analysis_extractions.clone(),
+                                                                devmap_resolve::ResolutionResult {
+                                                                    edges: res_edges.edges.clone(),
+                                                                    unresolved: res_edges
+                                                                        .unresolved
+                                                                        .clone(),
+                                                                    receiver_types:
+                                                                        std::collections::BTreeMap::new(),
+                                                                    reexport_chains:
+                                                                        std::collections::BTreeMap::new(),
+                                                                },
+                                                            )),
+                                                            Err(_) => None,
+                                                        };
                                                         let journal_patch = if !should_compact {
                                                             Some(patch.for_journal())
                                                         } else {
@@ -1189,6 +1219,7 @@ fn run_build(
                                                             narrowed_paths,
                                                             delta_journal_frames,
                                                             delta_sidecars_persisted,
+                                                            prev_analysis_bundle,
                                                         });
                                                     }
                                                     (Err(err), _) => {
@@ -1266,6 +1297,7 @@ fn run_build(
         all_blobs_match_binding,
         delta_journal_frames,
         delta_sidecars_persisted,
+        prev_analysis_bundle,
     ) = if let Some(delta) = delta_output {
         drop(scanned);
         drop(manifests);
@@ -1309,6 +1341,7 @@ fn run_build(
             true,
             delta.delta_journal_frames,
             delta.delta_sidecars_persisted,
+            delta.prev_analysis_bundle,
         )
     } else {
         // Only now, with the tree known to have moved, is extraction worth
@@ -1577,6 +1610,7 @@ fn run_build(
             all_blobs_match_binding,
             0,
             false,
+            None,
         )
     };
     progress.stage(
@@ -1595,21 +1629,7 @@ fn run_build(
     // a later `devmap manifest` reading the store inherits it rather
     // than recomputing a clean answer. The inventory is the one taken
     // beside the scan, manifests included.
-    let mut analysis = devmap_analyze::analyze_with_packages(
-        &extractions,
-        &resolution,
-        discovery_inventory.coverage(),
-        Some(&package_manifests),
-    );
-    // What the resolver knows about its own run and the analysis cannot see: a
-    // rung switched off (`DEVMAP_DISABLE_RUNG`) makes a measurement, not a map,
-    // and Rust files that carry payloads from before the scope facts abstain.
-    // The persisted status says so, so neither can pass as a complete store.
-    if let Some(reason) = resolver_degraded_reason {
-        progress.display.diagnostic(format_args!("{reason}"));
-        analysis.qualify(&reason);
-    }
-
+    let current_pkg_fp = package_manifests_fingerprint(&package_manifests).ok();
     let narrowed_affected: Vec<String> = if delta_index_used {
         delta_narrowed_paths
     } else if !*full
@@ -1624,12 +1644,82 @@ fn run_build(
     } else {
         Vec::new()
     };
-    let architecture = devmap_store::architecture::derive_generation_architecture(
-        0,
-        &extractions,
-        &resolution,
-        &analysis,
-    );
+
+    let (analysis, architecture, analysis_incremental) = if let Some((
+        prev_state,
+        prev_extractions,
+        prev_resolution,
+    )) = prev_analysis_bundle
+    {
+        let manifest_changed =
+            current_pkg_fp.as_deref() != Some(prev_state.package_manifests_sha256.as_str());
+        let affected_set: std::collections::BTreeSet<String> =
+            narrowed_affected.iter().cloned().collect();
+        let deleted_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        let inc = devmap_analyze::analyze_incremental(devmap_analyze::IncrementalAnalysisInput {
+            prev_extractions: &prev_extractions,
+            prev_resolution: &prev_resolution,
+            prev_analysis: &prev_state.summary,
+            new_extractions: &extractions,
+            new_resolution: &resolution,
+            discovery: discovery_inventory.coverage(),
+            packages: Some(&package_manifests),
+            affected_files: &affected_set,
+            deleted_files: &deleted_set,
+            full: false,
+            manifest_changed,
+        });
+        let mut summary = inc.summary;
+        if let Some(reason) = resolver_degraded_reason {
+            progress.display.diagnostic(format_args!("{reason}"));
+            summary.qualify(&reason);
+        }
+        let architecture = devmap_store::architecture::derive_generation_architecture_incremental(
+            0,
+            &prev_state.architecture,
+            &prev_extractions,
+            &extractions,
+            &prev_resolution,
+            &resolution,
+            &summary,
+            &affected_set,
+            &deleted_set,
+            inc.communities_changed || manifest_changed,
+        );
+        drop(prev_extractions);
+        drop(prev_resolution);
+        drop(prev_state);
+        (summary, architecture, inc.incremental)
+    } else {
+        let mut analysis = devmap_analyze::analyze_with_packages(
+            &extractions,
+            &resolution,
+            discovery_inventory.coverage(),
+            Some(&package_manifests),
+        );
+        // What the resolver knows about its own run and the analysis cannot see: a
+        // rung switched off (`DEVMAP_DISABLE_RUNG`) makes a measurement, not a map,
+        // and Rust files that carry payloads from before the scope facts abstain.
+        // The persisted status says so, so neither can pass as a complete store.
+        if let Some(reason) = resolver_degraded_reason {
+            progress.display.diagnostic(format_args!("{reason}"));
+            analysis.qualify(&reason);
+        }
+        let architecture = devmap_store::architecture::derive_generation_architecture(
+            0,
+            &extractions,
+            &resolution,
+            &analysis,
+        );
+        (analysis, architecture, false)
+    };
+
+    if !disabled_rung && !*lsp && budget_gaps.is_empty() {
+        if let Some(pkg_fp) = current_pkg_fp.as_deref() {
+            let _ =
+                persist_analysis_state_snapshot_borrowed(path, &analysis, &architecture, pkg_fp);
+        }
+    }
     let explicit_affected = split_csv(affected_flag);
     let trust_affected_resolution_scope = !*full
         && !full_resolve
@@ -1907,6 +1997,7 @@ fn run_build(
                 "files_resolved": files_resolved,
                 "delta_index_used": delta_index_used,
                 "delta_journal_frames": delta_journal_frames,
+                "analysis_incremental": analysis_incremental,
                 // Its own number, never folded into the parse-failure
                 // count: a refused file is fixed by making it smaller or
                 // readable, a parse failure by a grammar, and an operator
