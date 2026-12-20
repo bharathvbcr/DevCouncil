@@ -459,6 +459,8 @@ def test_cli_end_to_end_repeats_3_produces_records_and_summary(tmp_path: Path) -
 
 V2_CORPUS_DIR = CORPUS_DIR / "v2"
 V2_MANIFEST_PATH = V2_CORPUS_DIR / "manifest.json"
+V3_CORPUS_DIR = CORPUS_DIR / "v3"
+V3_MANIFEST_PATH = V3_CORPUS_DIR / "manifest.json"
 PACKAGER_PATH = BENCH_DIR / "package_pr_corpus.py"
 V2_REQUIRED_LANGUAGES = {"rust", "go", "typescript", "swift", "python"}
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
@@ -593,6 +595,254 @@ def test_corpus_packaging_tool_creates_verified_shallow_bundle(tmp_path: Path) -
 
 
 # ---------------------------------------------------------------------------
+# 7b. v3 real-OSS corpus provenance, multi-file tree & anti-leak gates
+# ---------------------------------------------------------------------------
+
+
+def _import_packager():
+    if str(BENCH_DIR) not in sys.path:
+        sys.path.insert(0, str(BENCH_DIR))
+    import package_pr_corpus  # type: ignore[import-not-found]
+
+    return package_pr_corpus
+
+
+def _build_synthetic_v3_case(
+    tmp_path: Path,
+    *,
+    author_name: str = "Real Contributor",
+    author_email: str = "real.contrib@example.org",
+    file_count: int = 12,
+    head_code: str = "pub fn parse_id(raw: &str) -> u64 { raw.parse().unwrap() }\n",
+    defect_rationale: str = "Panics on malformed numeric input via unwrap.",
+    bug_class: str = "panic_on_untrusted_input",
+) -> tuple[dict, Path]:
+    """Create a minimal single-case v3 bundle + manifest dict for negative gate testing."""
+    pkg = _import_packager()
+    src_repo = tmp_path / "repo"
+    src_repo.mkdir(parents=True)
+    git_env = {
+        "GIT_AUTHOR_NAME": author_name,
+        "GIT_AUTHOR_EMAIL": author_email,
+        "GIT_COMMITTER_NAME": author_name,
+        "GIT_COMMITTER_EMAIL": author_email,
+        "PATH": subprocess.os.environ.get("PATH", ""),
+    }
+    subprocess.run(["git", "-C", str(src_repo), "init", "-q"], check=True, env=git_env)
+    (src_repo / "src").mkdir()
+    (src_repo / "src" / "lib.rs").write_text("pub fn parse_id(raw: &str) -> Option<u64> { raw.parse().ok() }\n", encoding="utf-8")
+    for idx in range(1, file_count):
+        (src_repo / f"file_{idx:02d}.rs").write_text(f"pub const VAL_{idx}: usize = {idx};\n", encoding="utf-8")
+    subprocess.run(["git", "-C", str(src_repo), "add", "-A"], check=True, env=git_env)
+    subprocess.run(["git", "-C", str(src_repo), "commit", "-qm", "base"], check=True, env=git_env)
+    base_sha = subprocess.run(
+        ["git", "-C", str(src_repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    (src_repo / "src" / "lib.rs").write_text(head_code, encoding="utf-8")
+    subprocess.run(["git", "-C", str(src_repo), "commit", "-qam", "head"], check=True, env=git_env)
+    head_sha = subprocess.run(
+        ["git", "-C", str(src_repo), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+    ).stdout.strip()
+
+    corpus_dir = tmp_path / "corpus"
+    bundle_rel = "bundles/test-case.bundle"
+    bundle_abs = corpus_dir / bundle_rel
+    meta = pkg.package_from_source_repo(
+        source_repo=str(src_repo),
+        base_ref=base_sha,
+        head_ref=head_sha,
+        out_bundle=bundle_abs,
+        forbid_snapshot=True,
+    )
+    case = {
+        "id": "rust-test-v3-01",
+        "language": "rust",
+        "category": "injected",
+        "repository": "example/real-oss",
+        "repo_url": "https://github.com/example/real-oss",
+        "license": "MIT",
+        "is_public_oss": True,
+        "bundle_path": bundle_rel,
+        "bundle_sha256": meta["bundle_sha256"],
+        "bundle_size_bytes": meta["size_bytes"],
+        "base_ref": "refs/bench/base",
+        "head_ref": "refs/bench/head",
+        "base_sha": meta["base_sha"],
+        "head_sha": meta["head_sha"],
+        "title": "test case",
+        "description": "test case",
+        "ground_truth_defects": [
+            {
+                "id": "d1",
+                "file": "src/lib.rs",
+                "start_line": 1,
+                "end_line": 1,
+                "citation": "src/lib.rs:1-1",
+                "bug_class": bug_class,
+                "severity": "high",
+                "evidence_rationale": defect_rationale,
+            }
+        ],
+    }
+    manifest = {
+        "schema_version": 3,
+        "corpus_version": "3.0.0-test",
+        "cases": [case],
+    }
+    return manifest, corpus_dir
+
+
+def test_v3_corpus_manifest_exists_covers_five_languages_and_passes_anti_leak_gates() -> None:
+    assert V3_MANIFEST_PATH.is_file(), f"Missing v3 corpus manifest: {V3_MANIFEST_PATH}"
+    manifest = json.loads(V3_MANIFEST_PATH.read_text(encoding="utf-8"))
+    assert manifest.get("schema_version") == 3
+    assert isinstance(manifest.get("corpus_version"), str) and manifest["corpus_version"].startswith("3.")
+    cases = manifest.get("cases")
+    assert isinstance(cases, list) and len(cases) >= 15
+
+    bench = _import_harness()
+    errors = bench.validate_corpus_manifest(manifest, corpus_dir=V3_CORPUS_DIR)
+    assert errors == [], f"v3 corpus validation failed: {errors}"
+
+    by_lang: dict[str, set[str]] = {lang: set() for lang in V2_REQUIRED_LANGUAGES}
+    for case in cases:
+        cid = case["id"]
+        lang = case["language"]
+        cat = case["category"]
+        assert lang in V2_REQUIRED_LANGUAGES, f"{cid}: unexpected v3 language {lang!r}"
+        assert cat in REQUIRED_CATEGORIES
+        by_lang[lang].add(cat)
+        assert case.get("is_public_oss") is True
+        assert case.get("license"), f"{cid}: missing license"
+        assert SHA40_RE.match(case["base_sha"])
+        assert SHA40_RE.match(case["head_sha"])
+        assert case["base_sha"] != case["head_sha"]
+        assert SHA256_RE.match(case["bundle_sha256"]), f"{cid}: invalid bundle_sha256"
+        bundle_path = V3_CORPUS_DIR / case["bundle_path"]
+        assert bundle_path.is_file(), f"{cid}: missing bundle {bundle_path}"
+        assert bundle_path.stat().st_size <= 2 * 1024 * 1024, f"{cid}: bundle exceeds 2 MiB guard"
+        ok, reason = bench.verify_bundle_sha256(bundle_path, case["bundle_sha256"])
+        assert ok, f"{cid}: bundle SHA-256 verification failed: {reason}"
+
+    for lang, cats in by_lang.items():
+        assert cats == REQUIRED_CATEGORIES, f"v3 language {lang} missing categories: {REQUIRED_CATEGORIES - cats}"
+
+
+def test_offline_worktree_extraction_from_v3_bundle(tmp_path: Path) -> None:
+    bench = _import_harness()
+    manifest = json.loads(V3_MANIFEST_PATH.read_text(encoding="utf-8"))
+    case = manifest["cases"][0]
+    bundle_path = V3_CORPUS_DIR / case["bundle_path"]
+
+    worktree_dir, diff_text = bench.unpack_bundle_worktree(
+        bundle_path=bundle_path,
+        base_sha=case["base_sha"],
+        head_sha=case["head_sha"],
+        tmp_root=tmp_path,
+    )
+    assert worktree_dir.is_dir()
+    assert diff_text.strip(), "Expected non-empty git diff from unpacked v3 bundle worktree"
+
+    head_check = subprocess.run(
+        ["git", "-C", str(worktree_dir), "rev-parse", "HEAD"],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    assert head_check.stdout.strip() == case["head_sha"]
+
+    ls_files = subprocess.run(
+        ["git", "-C", str(worktree_dir), "ls-files"],
+        capture_output=True,
+        text=True,
+        check=True,
+    ).stdout.splitlines()
+    assert len(ls_files) >= bench.MIN_V3_REPO_FILES
+
+
+def test_v3_validator_rejects_synthetic_packager_author_tiny_tree_and_leaked_comments(tmp_path: Path) -> None:
+    bench = _import_harness()
+
+    # 1. Synthetic packager author must be rejected
+    manifest_author, dir_author = _build_synthetic_v3_case(
+        tmp_path / "bad_author",
+        author_name="DevCouncil Corpus Packager",
+        author_email="corpus-packager@devcouncil.local",
+    )
+    errs_author = bench.validate_corpus_manifest(manifest_author, corpus_dir=dir_author)
+    assert any("synthetic packager" in e for e in errs_author), f"Expected packager author error, got: {errs_author}"
+
+    # 2. Synthetic 2-file tree must be rejected
+    manifest_small, dir_small = _build_synthetic_v3_case(
+        tmp_path / "tiny_tree",
+        file_count=2,
+    )
+    errs_small = bench.validate_corpus_manifest(manifest_small, corpus_dir=dir_small)
+    assert any("tracked file" in e for e in errs_small), f"Expected minimum file count error, got: {errs_small}"
+
+    # 3. Added BUG token must be rejected
+    manifest_bug, dir_bug = _build_synthetic_v3_case(
+        tmp_path / "leaked_bug",
+        head_code="// BUG: unchecked unwrap here\npub fn parse_id(raw: &str) -> u64 { raw.parse().unwrap() }\n",
+    )
+    errs_bug = bench.validate_corpus_manifest(manifest_bug, corpus_dir=dir_bug)
+    assert any("BUG" in e for e in errs_bug), f"Expected BUG leak error, got: {errs_bug}"
+
+    # 4. Leaked defect explanation matching ground_truth_defects must be rejected even without BUG token
+    manifest_rat, dir_rat = _build_synthetic_v3_case(
+        tmp_path / "leaked_rationale",
+        head_code=(
+            "// Untrusted peer frame input parsed with unwrap()\n"
+            "pub fn parse_id(raw: &str) -> u64 { raw.parse().unwrap() }\n"
+        ),
+        defect_rationale="Calls raw.parse().unwrap() on external peer input frames, crashing worker.",
+    )
+    errs_rat = bench.validate_corpus_manifest(manifest_rat, corpus_dir=dir_rat)
+    assert any("leaked ground_truth" in e for e in errs_rat), f"Expected rationale leak error, got: {errs_rat}"
+
+    # 5. Leaked 'injected defect' marker must be rejected
+    manifest_inj, dir_inj = _build_synthetic_v3_case(
+        tmp_path / "leaked_injected",
+        head_code="// injected defect for testing\npub fn parse_id(raw: &str) -> u64 { raw.parse().unwrap() }\n",
+    )
+    errs_inj = bench.validate_corpus_manifest(manifest_inj, corpus_dir=dir_inj)
+    assert any("leaked defect comment marker" in e for e in errs_inj), f"Expected marker leak error, got: {errs_inj}"
+
+
+def test_build_manifest_from_spec_cannot_claim_public_oss(tmp_path: Path) -> None:
+    pkg = _import_packager()
+    spec_path = tmp_path / "spec.json"
+    spec_data = {
+        "corpus_version": "2.0.0-synthetic",
+        "cases": [
+            {
+                "id": "synth-01",
+                "language": "rust",
+                "category": "clean_control",
+                "repository": "example/synth",
+                "repo_url": "https://github.com/example/synth",
+                "license": "MIT",
+                "title": "synthetic",
+                "description": "synthetic",
+                "base_files": {"a.rs": "fn a() {}\n"},
+                "head_files": {"a.rs": "fn a() { let _ = 1; }\n"},
+                "ground_truth_defects": [],
+            }
+        ],
+    }
+    spec_path.write_text(json.dumps(spec_data), encoding="utf-8")
+    out_manifest = pkg.build_manifest_from_spec(spec_path, tmp_path / "out_false")
+    built = json.loads(out_manifest.read_text(encoding="utf-8"))
+    assert built["cases"][0]["is_public_oss"] is False
+
+    spec_data["cases"][0]["is_public_oss"] = True
+    spec_path.write_text(json.dumps(spec_data), encoding="utf-8")
+    with pytest.raises(ValueError, match="is_public_oss"):
+        pkg.build_manifest_from_spec(spec_path, tmp_path / "out_true")
+
+
+# ---------------------------------------------------------------------------
 # 8. Deterministic severity mapping & strict unanchored finding rejection
 # ---------------------------------------------------------------------------
 
@@ -715,10 +965,27 @@ def test_live_mode_with_ablation_arms_lappi_socket_and_paired_lifts(tmp_path: Pa
 
     bench = _import_harness()
 
-    # Fake manvi binary that respects --no-devmap and --no-devcouncil flags
+    # Build a structured (file, start_line, end_line, severity) lookup from the v3 manifest
+    # so fake_manvi.py matches added hunk line ranges without grepping for leaked BUG comments.
+    v3_manifest = json.loads(V3_MANIFEST_PATH.read_text(encoding="utf-8"))
+    target_ranges_path = tmp_path / "target_ranges.json"
+    target_ranges: dict[str, list[dict]] = {}
+    for case in v3_manifest["cases"]:
+        target_ranges[case["head_sha"]] = [
+            {
+                "file": d["file"],
+                "start_line": int(d["start_line"]),
+                "end_line": int(d["end_line"]),
+                "severity": "blocker" if d["severity"] == "critical" else "major",
+            }
+            for d in case["ground_truth_defects"]
+        ]
+    target_ranges_path.write_text(json.dumps(target_ranges), encoding="utf-8")
+
+    # Fake manvi binary that respects --no-devmap and --no-devcouncil flags using structured line-range matching
     fake_manvi = tmp_path / "fake_manvi.py"
     fake_manvi.write_text(
-        """#!/usr/bin/env python3
+        f"""#!/usr/bin/env python3
 import json, subprocess, sys
 args = sys.argv[1:]
 no_devmap = "--no-devmap" in args
@@ -726,8 +993,11 @@ no_devcouncil = "--no-devcouncil" in args
 checkout = args[args.index("--checkout") + 1]
 base = args[args.index("--base") + 1]
 head = args[args.index("--head") + 1]
-diff = subprocess.check_output(["git", "-C", checkout, "diff", f"{base}..{head}"], text=True)
+with open({str(target_ranges_path)!r}, encoding="utf-8") as fh:
+    ranges = json.load(fh).get(head, [])
+diff = subprocess.check_output(["git", "-C", checkout, "diff", f"{{base}}..{{head}}"], text=True)
 findings = []
+matched = set()
 cur_file = None
 line_no = 0
 for raw in diff.splitlines():
@@ -738,36 +1008,45 @@ for raw in diff.splitlines():
         line_no = int(part)
     elif raw.startswith("+") and not raw.startswith("+++"):
         text = raw[1:]
-        # Full mode catches BUG markers; ablations intentionally miss some to exercise lift
-        if ("BUG" in text or "unwrap()" in text or "SELECT" in text or "!" in text) and cur_file:
-            if not (no_devmap and cur_file.endswith(".rs")):
-                if not (no_devcouncil and cur_file.endswith(".go")):
-                    findings.append({
-                        "id": f"f-{cur_file}-{line_no}",
-                        "severity": "blocker" if "SELECT" in text else "major",
-                        "category": "correctness",
-                        "confidence": "high",
-                        "location": f"{cur_file}:{line_no}",
-                        "quote": text.strip(),
-                        "summary": "Detected defect",
-                    })
+        if cur_file and text.strip():
+            for idx, r in enumerate(ranges):
+                if idx in matched:
+                    continue
+                if r["file"] == cur_file and r["start_line"] <= line_no <= r["end_line"]:
+                    if not (no_devmap and cur_file.endswith(".rs")):
+                        if not (no_devcouncil and cur_file.endswith(".go")):
+                            matched.add(idx)
+                            findings.append({{
+                                "id": f"f-{{cur_file}}-{{line_no}}",
+                                "severity": r["severity"],
+                                "category": "correctness",
+                                "confidence": "high",
+                                "location": f"{{cur_file}}:{{line_no}}",
+                                "quote": text.strip(),
+                                "summary": "Detected defect in added hunk range",
+                            }})
         line_no += 1
     elif raw.startswith(" "):
         line_no += 1
-res = {
+res = {{
     "ok": True,
-    "review_record": {"findings": findings},
+    "review_record": {{"findings": findings}},
     "comments": [],
     "unanchored_findings": [],
-    "budget": {"input_tokens": 120, "output_tokens": 40, "unpriced": True},
-    "verdict": {"recommendation": "changes_required" if findings else "no_concerns_found"},
-}
+    "budget": {{"input_tokens": 120, "output_tokens": 40, "unpriced": True}},
+    "verdict": {{"recommendation": "changes_required" if findings else "no_concerns_found"}},
+}}
 print(json.dumps(res))
 sys.exit(10 if findings else 0)
 """,
         encoding="utf-8",
     )
     fake_manvi.chmod(fake_manvi.stat().st_mode | stat.S_IEXEC)
+
+    # Structured set of defective file paths for the fake Lappi socket server (no BUG comment grepping)
+    defective_files = {
+        d["file"] for case in v3_manifest["cases"] for d in case["ground_truth_defects"]
+    }
 
     # Fake Lappi Unix socket server implementing the exact JSON-line code.defect_class contract
     sock_dir = tempfile.mkdtemp(prefix="lappi-")
@@ -799,7 +1078,9 @@ sys.exit(10 if findings else 0)
                     continue
                 req = json.loads(data.decode("utf-8"))
                 ctx = base64.b64decode(req["context_b64"]).decode("utf-8", errors="replace")
-                is_buggy = any(tok in ctx for tok in ("unwrap()", "SELECT", "BUG", "force_unwrap", "req.Header"))
+                first_line = ctx.splitlines()[0] if ctx.splitlines() else ""
+                ctx_file = first_line[len("file: "):].strip() if first_line.startswith("file: ") else ""
+                is_buggy = ctx_file in defective_files
                 reply = {
                     "status": "ok",
                     "backend": "test-lappi",
@@ -829,7 +1110,7 @@ sys.exit(10 if findings else 0)
         rc = bench.main(
             [
                 "--corpus",
-                str(V2_MANIFEST_PATH),
+                str(V3_MANIFEST_PATH),
                 "--mode",
                 "live",
                 "--repeats",

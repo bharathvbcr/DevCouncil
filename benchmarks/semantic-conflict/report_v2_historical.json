@@ -1,0 +1,1639 @@
+{
+  "corpus_id": "devmap-semantic-conflict-v2-historical",
+  "cases_total": 25,
+  "repeats": 5,
+  "devmap_bin": "/app/DevCouncil/rust/target/release/devmap",
+  "arms": {
+    "git_merge_tree": {
+      "overall": {
+        "n": 25,
+        "tp": 0,
+        "fp": 0,
+        "tn": 24,
+        "fn": 1,
+        "precision": 0.0,
+        "recall": 0.0,
+        "f1": 0.0,
+        "fpr": 0.0,
+        "timeout_rate": 0.0,
+        "degraded_count": 0,
+        "median_latency_ms": 4.52,
+        "p95_latency_ms": 6.64,
+        "repeated_median_latency_ms": 4.43,
+        "latency_noise_floor_mad_ms": 0.07,
+        "repeat_medians_ms": [
+          5.38,
+          4.36,
+          4.38,
+          4.43,
+          4.52
+        ]
+      },
+      "by_language": {
+        "go": {
+          "n": 9,
+          "tp": 0,
+          "fp": 0,
+          "tn": 8,
+          "fn": 1,
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "fpr": 0.0,
+          "timeout_rate": 0.0,
+          "degraded_count": 0,
+          "median_latency_ms": 4.66,
+          "p95_latency_ms": 7.09
+        },
+        "rust": {
+          "n": 8,
+          "tp": 0,
+          "fp": 0,
+          "tn": 8,
+          "fn": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "fpr": 0.0,
+          "timeout_rate": 0.0,
+          "degraded_count": 0,
+          "median_latency_ms": 4.39,
+          "p95_latency_ms": 6.5
+        },
+        "typescript": {
+          "n": 8,
+          "tp": 0,
+          "fp": 0,
+          "tn": 8,
+          "fn": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "fpr": 0.0,
+          "timeout_rate": 0.0,
+          "degraded_count": 0,
+          "median_latency_ms": 5.36,
+          "p95_latency_ms": 5.79
+        }
+      },
+      "per_case": [
+        {
+          "id": "oss-rust-serde-json-779ce6ec35",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 4.34
+        },
+        {
+          "id": "oss-rust-serde-json-8af71cc0d7",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 4.44
+        },
+        {
+          "id": "oss-rust-serde-json-80a5406cce",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 4.27
+        },
+        {
+          "id": "oss-rust-serde-json-447170bd38",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 4.51
+        },
+        {
+          "id": "oss-rust-serde-json-ec190d6dfd",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 4.3
+        },
+        {
+          "id": "oss-rust-serde-json-8be664752f",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 6.5
+        },
+        {
+          "id": "oss-rust-serde-json-84abbdb613",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 4.26
+        },
+        {
+          "id": "oss-rust-serde-json-96576bad53",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 6.64
+        },
+        {
+          "id": "oss-go-testify-959dbdacf1",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 7.2
+        },
+        {
+          "id": "oss-go-testify-b5a0821dcb",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 7.09
+        },
+        {
+          "id": "oss-go-hcl-d3e7bdf00f",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 4.2
+        },
+        {
+          "id": "oss-go-hcl-966bba9a2f",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 4.33
+        },
+        {
+          "id": "oss-go-hcl-3464b27a5e",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 4.16
+        },
+        {
+          "id": "oss-go-hcl-6bf1a67a93",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 4.66
+        },
+        {
+          "id": "oss-go-client-golang-ed651d34a6",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 4.19
+        },
+        {
+          "id": "oss-go-client-golang-646f00f741",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 5.45
+        },
+        {
+          "id": "oss-go-client-golang-be83395b5a",
+          "language": "go",
+          "label": "semantic_conflict",
+          "category": "historical_oss_semantic_conflict",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 5.14
+        },
+        {
+          "id": "oss-typescript-immer-ac0ce7b0eb",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 5.94
+        },
+        {
+          "id": "oss-typescript-immer-257a0eebf9",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 4.52
+        },
+        {
+          "id": "oss-typescript-immer-c0660586cb",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 4.12
+        },
+        {
+          "id": "oss-typescript-immer-df2fca2296",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 5.01
+        },
+        {
+          "id": "oss-typescript-ts-pattern-05e20b6698",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 5.75
+        },
+        {
+          "id": "oss-typescript-ts-pattern-b0de6e09d0",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 5.79
+        },
+        {
+          "id": "oss-typescript-ts-pattern-745648d7c6",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 5.71
+        },
+        {
+          "id": "oss-typescript-ts-pattern-0165347472",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 4.18
+        }
+      ]
+    },
+    "baseline": {
+      "overall": {
+        "n": 25,
+        "tp": 1,
+        "fp": 16,
+        "tn": 8,
+        "fn": 0,
+        "precision": 0.0588,
+        "recall": 1.0,
+        "f1": 0.1111,
+        "fpr": 0.6667,
+        "timeout_rate": 0.0,
+        "degraded_count": 0,
+        "median_latency_ms": 803.07,
+        "p95_latency_ms": 1469.78,
+        "repeated_median_latency_ms": 787.99,
+        "latency_noise_floor_mad_ms": 4.23,
+        "repeat_medians_ms": [
+          783.76,
+          779.12,
+          787.99,
+          789.93,
+          803.07
+        ]
+      },
+      "by_language": {
+        "go": {
+          "n": 9,
+          "tp": 1,
+          "fp": 7,
+          "tn": 1,
+          "fn": 0,
+          "precision": 0.125,
+          "recall": 1.0,
+          "f1": 0.2222,
+          "fpr": 0.875,
+          "timeout_rate": 0.0,
+          "degraded_count": 0,
+          "median_latency_ms": 962.7,
+          "p95_latency_ms": 1711.76
+        },
+        "rust": {
+          "n": 8,
+          "tp": 0,
+          "fp": 4,
+          "tn": 4,
+          "fn": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "fpr": 0.5,
+          "timeout_rate": 0.0,
+          "degraded_count": 0,
+          "median_latency_ms": 1000.4,
+          "p95_latency_ms": 1279.22
+        },
+        "typescript": {
+          "n": 8,
+          "tp": 0,
+          "fp": 5,
+          "tn": 3,
+          "fn": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "fpr": 0.625,
+          "timeout_rate": 0.0,
+          "degraded_count": 0,
+          "median_latency_ms": 639.32,
+          "p95_latency_ms": 803.07
+        }
+      },
+      "per_case": [
+        {
+          "id": "oss-rust-serde-json-779ce6ec35",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 1089.39
+        },
+        {
+          "id": "oss-rust-serde-json-8af71cc0d7",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 1469.78
+        },
+        {
+          "id": "oss-rust-serde-json-80a5406cce",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 1279.22
+        },
+        {
+          "id": "oss-rust-serde-json-447170bd38",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 996.5
+        },
+        {
+          "id": "oss-rust-serde-json-ec190d6dfd",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 806.59
+        },
+        {
+          "id": "oss-rust-serde-json-8be664752f",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 1004.3
+        },
+        {
+          "id": "oss-rust-serde-json-84abbdb613",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 627.86
+        },
+        {
+          "id": "oss-rust-serde-json-96576bad53",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 717.35
+        },
+        {
+          "id": "oss-go-testify-959dbdacf1",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 1443.05
+        },
+        {
+          "id": "oss-go-testify-b5a0821dcb",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 1198.76
+        },
+        {
+          "id": "oss-go-hcl-d3e7bdf00f",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 1711.76
+        },
+        {
+          "id": "oss-go-hcl-966bba9a2f",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 256.28
+        },
+        {
+          "id": "oss-go-hcl-3464b27a5e",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 332.66
+        },
+        {
+          "id": "oss-go-hcl-6bf1a67a93",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 271.15
+        },
+        {
+          "id": "oss-go-client-golang-ed651d34a6",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 2090.19
+        },
+        {
+          "id": "oss-go-client-golang-646f00f741",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 962.7
+        },
+        {
+          "id": "oss-go-client-golang-be83395b5a",
+          "language": "go",
+          "label": "semantic_conflict",
+          "category": "historical_oss_semantic_conflict",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 781.22
+        },
+        {
+          "id": "oss-typescript-immer-ac0ce7b0eb",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 830.76
+        },
+        {
+          "id": "oss-typescript-immer-257a0eebf9",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 445.02
+        },
+        {
+          "id": "oss-typescript-immer-c0660586cb",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 247.0
+        },
+        {
+          "id": "oss-typescript-immer-df2fca2296",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 317.85
+        },
+        {
+          "id": "oss-typescript-ts-pattern-05e20b6698",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 784.02
+        },
+        {
+          "id": "oss-typescript-ts-pattern-b0de6e09d0",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 797.99
+        },
+        {
+          "id": "oss-typescript-ts-pattern-745648d7c6",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 803.07
+        },
+        {
+          "id": "oss-typescript-ts-pattern-0165347472",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 494.61
+        }
+      ]
+    },
+    "exp_callgraph": {
+      "overall": {
+        "n": 25,
+        "tp": 1,
+        "fp": 20,
+        "tn": 4,
+        "fn": 0,
+        "precision": 0.0476,
+        "recall": 1.0,
+        "f1": 0.0909,
+        "fpr": 0.8333,
+        "timeout_rate": 0.0,
+        "degraded_count": 0,
+        "median_latency_ms": 1102.47,
+        "p95_latency_ms": 2203.24,
+        "repeated_median_latency_ms": 1112.78,
+        "latency_noise_floor_mad_ms": 3.18,
+        "repeat_medians_ms": [
+          1136.83,
+          1110.36,
+          1112.78,
+          1115.97,
+          1102.47
+        ]
+      },
+      "by_language": {
+        "go": {
+          "n": 9,
+          "tp": 1,
+          "fp": 7,
+          "tn": 1,
+          "fn": 0,
+          "precision": 0.125,
+          "recall": 1.0,
+          "f1": 0.2222,
+          "fpr": 0.875,
+          "timeout_rate": 0.0,
+          "degraded_count": 0,
+          "median_latency_ms": 1090.21,
+          "p95_latency_ms": 2294.49
+        },
+        "rust": {
+          "n": 8,
+          "tp": 0,
+          "fp": 7,
+          "tn": 1,
+          "fn": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "fpr": 0.875,
+          "timeout_rate": 0.0,
+          "degraded_count": 0,
+          "median_latency_ms": 1556.36,
+          "p95_latency_ms": 1692.24
+        },
+        "typescript": {
+          "n": 8,
+          "tp": 0,
+          "fp": 6,
+          "tn": 2,
+          "fn": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "fpr": 0.75,
+          "timeout_rate": 0.0,
+          "degraded_count": 0,
+          "median_latency_ms": 885.84,
+          "p95_latency_ms": 1111.97
+        }
+      },
+      "per_case": [
+        {
+          "id": "oss-rust-serde-json-779ce6ec35",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "semantic_interference",
+          "timed_out": false,
+          "latency_ms": 1535.58
+        },
+        {
+          "id": "oss-rust-serde-json-8af71cc0d7",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "semantic_interference",
+          "timed_out": false,
+          "latency_ms": 2118.25
+        },
+        {
+          "id": "oss-rust-serde-json-80a5406cce",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 1577.14
+        },
+        {
+          "id": "oss-rust-serde-json-447170bd38",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 1692.24
+        },
+        {
+          "id": "oss-rust-serde-json-ec190d6dfd",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 1245.34
+        },
+        {
+          "id": "oss-rust-serde-json-8be664752f",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 1675.13
+        },
+        {
+          "id": "oss-rust-serde-json-84abbdb613",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 993.61
+        },
+        {
+          "id": "oss-rust-serde-json-96576bad53",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "semantic_interference",
+          "timed_out": false,
+          "latency_ms": 1056.12
+        },
+        {
+          "id": "oss-go-testify-959dbdacf1",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 2203.24
+        },
+        {
+          "id": "oss-go-testify-b5a0821dcb",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 1754.86
+        },
+        {
+          "id": "oss-go-hcl-d3e7bdf00f",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 2746.31
+        },
+        {
+          "id": "oss-go-hcl-966bba9a2f",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 348.0
+        },
+        {
+          "id": "oss-go-hcl-3464b27a5e",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 495.03
+        },
+        {
+          "id": "oss-go-hcl-6bf1a67a93",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 390.01
+        },
+        {
+          "id": "oss-go-client-golang-ed651d34a6",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 2294.49
+        },
+        {
+          "id": "oss-go-client-golang-646f00f741",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 785.57
+        },
+        {
+          "id": "oss-go-client-golang-be83395b5a",
+          "language": "go",
+          "label": "semantic_conflict",
+          "category": "historical_oss_semantic_conflict",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 1090.21
+        },
+        {
+          "id": "oss-typescript-immer-ac0ce7b0eb",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 1236.41
+        },
+        {
+          "id": "oss-typescript-immer-257a0eebf9",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 675.63
+        },
+        {
+          "id": "oss-typescript-immer-c0660586cb",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 359.5
+        },
+        {
+          "id": "oss-typescript-immer-df2fca2296",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "semantic_interference",
+          "timed_out": false,
+          "latency_ms": 416.05
+        },
+        {
+          "id": "oss-typescript-ts-pattern-05e20b6698",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 1092.85
+        },
+        {
+          "id": "oss-typescript-ts-pattern-b0de6e09d0",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 1111.97
+        },
+        {
+          "id": "oss-typescript-ts-pattern-745648d7c6",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 1102.47
+        },
+        {
+          "id": "oss-typescript-ts-pattern-0165347472",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 678.82
+        }
+      ]
+    },
+    "exp_alias": {
+      "overall": {
+        "n": 25,
+        "tp": 1,
+        "fp": 16,
+        "tn": 8,
+        "fn": 0,
+        "precision": 0.0588,
+        "recall": 1.0,
+        "f1": 0.1111,
+        "fpr": 0.6667,
+        "timeout_rate": 0.0,
+        "degraded_count": 0,
+        "median_latency_ms": 1114.97,
+        "p95_latency_ms": 2277.99,
+        "repeated_median_latency_ms": 1114.97,
+        "latency_noise_floor_mad_ms": 7.81,
+        "repeat_medians_ms": [
+          1122.78,
+          1104.24,
+          1106.52,
+          1120.43,
+          1114.97
+        ]
+      },
+      "by_language": {
+        "go": {
+          "n": 9,
+          "tp": 1,
+          "fp": 7,
+          "tn": 1,
+          "fn": 0,
+          "precision": 0.125,
+          "recall": 1.0,
+          "f1": 0.2222,
+          "fpr": 0.875,
+          "timeout_rate": 0.0,
+          "degraded_count": 0,
+          "median_latency_ms": 1117.74,
+          "p95_latency_ms": 2341.76
+        },
+        "rust": {
+          "n": 8,
+          "tp": 0,
+          "fp": 4,
+          "tn": 4,
+          "fn": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "fpr": 0.5,
+          "timeout_rate": 0.0,
+          "degraded_count": 0,
+          "median_latency_ms": 1585.92,
+          "p95_latency_ms": 1696.3
+        },
+        "typescript": {
+          "n": 8,
+          "tp": 0,
+          "fp": 5,
+          "tn": 3,
+          "fn": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "fpr": 0.625,
+          "timeout_rate": 0.0,
+          "degraded_count": 0,
+          "median_latency_ms": 899.55,
+          "p95_latency_ms": 1114.97
+        }
+      },
+      "per_case": [
+        {
+          "id": "oss-rust-serde-json-779ce6ec35",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 1565.93
+        },
+        {
+          "id": "oss-rust-serde-json-8af71cc0d7",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 2168.14
+        },
+        {
+          "id": "oss-rust-serde-json-80a5406cce",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 1605.9
+        },
+        {
+          "id": "oss-rust-serde-json-447170bd38",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 1696.3
+        },
+        {
+          "id": "oss-rust-serde-json-ec190d6dfd",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 1284.76
+        },
+        {
+          "id": "oss-rust-serde-json-8be664752f",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 1680.59
+        },
+        {
+          "id": "oss-rust-serde-json-84abbdb613",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 1005.94
+        },
+        {
+          "id": "oss-rust-serde-json-96576bad53",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 1075.91
+        },
+        {
+          "id": "oss-go-testify-959dbdacf1",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 2277.99
+        },
+        {
+          "id": "oss-go-testify-b5a0821dcb",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 1764.97
+        },
+        {
+          "id": "oss-go-hcl-d3e7bdf00f",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 2708.45
+        },
+        {
+          "id": "oss-go-hcl-966bba9a2f",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 380.08
+        },
+        {
+          "id": "oss-go-hcl-3464b27a5e",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 534.03
+        },
+        {
+          "id": "oss-go-hcl-6bf1a67a93",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 404.48
+        },
+        {
+          "id": "oss-go-client-golang-ed651d34a6",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 2341.76
+        },
+        {
+          "id": "oss-go-client-golang-646f00f741",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 783.57
+        },
+        {
+          "id": "oss-go-client-golang-be83395b5a",
+          "language": "go",
+          "label": "semantic_conflict",
+          "category": "historical_oss_semantic_conflict",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 1117.74
+        },
+        {
+          "id": "oss-typescript-immer-ac0ce7b0eb",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 1263.19
+        },
+        {
+          "id": "oss-typescript-immer-257a0eebf9",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 678.35
+        },
+        {
+          "id": "oss-typescript-immer-c0660586cb",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 361.33
+        },
+        {
+          "id": "oss-typescript-immer-df2fca2296",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 417.99
+        },
+        {
+          "id": "oss-typescript-ts-pattern-05e20b6698",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 1114.97
+        },
+        {
+          "id": "oss-typescript-ts-pattern-b0de6e09d0",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 1112.35
+        },
+        {
+          "id": "oss-typescript-ts-pattern-745648d7c6",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 1112.55
+        },
+        {
+          "id": "oss-typescript-ts-pattern-0165347472",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 686.75
+        }
+      ]
+    },
+    "exp_hybrid": {
+      "overall": {
+        "n": 25,
+        "tp": 1,
+        "fp": 20,
+        "tn": 4,
+        "fn": 0,
+        "precision": 0.0476,
+        "recall": 1.0,
+        "f1": 0.0909,
+        "fpr": 0.8333,
+        "timeout_rate": 0.0,
+        "degraded_count": 0,
+        "median_latency_ms": 1127.86,
+        "p95_latency_ms": 2189.14,
+        "repeated_median_latency_ms": 1127.86,
+        "latency_noise_floor_mad_ms": 8.49,
+        "repeat_medians_ms": [
+          1113.13,
+          1136.7,
+          1126.45,
+          1136.35,
+          1127.86
+        ]
+      },
+      "by_language": {
+        "go": {
+          "n": 9,
+          "tp": 1,
+          "fp": 7,
+          "tn": 1,
+          "fn": 0,
+          "precision": 0.125,
+          "recall": 1.0,
+          "f1": 0.2222,
+          "fpr": 0.875,
+          "timeout_rate": 0.0,
+          "degraded_count": 0,
+          "median_latency_ms": 1102.4,
+          "p95_latency_ms": 2284.21
+        },
+        "rust": {
+          "n": 8,
+          "tp": 0,
+          "fp": 7,
+          "tn": 1,
+          "fn": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "fpr": 0.875,
+          "timeout_rate": 0.0,
+          "degraded_count": 0,
+          "median_latency_ms": 1592.37,
+          "p95_latency_ms": 1690.0
+        },
+        "typescript": {
+          "n": 8,
+          "tp": 0,
+          "fp": 6,
+          "tn": 2,
+          "fn": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "f1": 0.0,
+          "fpr": 0.75,
+          "timeout_rate": 0.0,
+          "degraded_count": 0,
+          "median_latency_ms": 899.23,
+          "p95_latency_ms": 1154.38
+        }
+      },
+      "per_case": [
+        {
+          "id": "oss-rust-serde-json-779ce6ec35",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "semantic_interference",
+          "timed_out": false,
+          "latency_ms": 1582.5
+        },
+        {
+          "id": "oss-rust-serde-json-8af71cc0d7",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "semantic_interference",
+          "timed_out": false,
+          "latency_ms": 2115.02
+        },
+        {
+          "id": "oss-rust-serde-json-80a5406cce",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 1602.23
+        },
+        {
+          "id": "oss-rust-serde-json-447170bd38",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 1676.56
+        },
+        {
+          "id": "oss-rust-serde-json-ec190d6dfd",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 1259.5
+        },
+        {
+          "id": "oss-rust-serde-json-8be664752f",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 1690.0
+        },
+        {
+          "id": "oss-rust-serde-json-84abbdb613",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 1030.25
+        },
+        {
+          "id": "oss-rust-serde-json-96576bad53",
+          "language": "rust",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "semantic_interference",
+          "timed_out": false,
+          "latency_ms": 1058.0
+        },
+        {
+          "id": "oss-go-testify-959dbdacf1",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 2189.14
+        },
+        {
+          "id": "oss-go-testify-b5a0821dcb",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 1769.44
+        },
+        {
+          "id": "oss-go-hcl-d3e7bdf00f",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 2732.95
+        },
+        {
+          "id": "oss-go-hcl-966bba9a2f",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 355.66
+        },
+        {
+          "id": "oss-go-hcl-3464b27a5e",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 511.8
+        },
+        {
+          "id": "oss-go-hcl-6bf1a67a93",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 398.26
+        },
+        {
+          "id": "oss-go-client-golang-ed651d34a6",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 2284.21
+        },
+        {
+          "id": "oss-go-client-golang-646f00f741",
+          "language": "go",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 835.48
+        },
+        {
+          "id": "oss-go-client-golang-be83395b5a",
+          "language": "go",
+          "label": "semantic_conflict",
+          "category": "historical_oss_semantic_conflict",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 1102.4
+        },
+        {
+          "id": "oss-typescript-immer-ac0ce7b0eb",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "same_csr_node",
+          "timed_out": false,
+          "latency_ms": 1245.82
+        },
+        {
+          "id": "oss-typescript-immer-257a0eebf9",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 663.12
+        },
+        {
+          "id": "oss-typescript-immer-c0660586cb",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 357.42
+        },
+        {
+          "id": "oss-typescript-immer-df2fca2296",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "semantic_interference",
+          "timed_out": false,
+          "latency_ms": 429.68
+        },
+        {
+          "id": "oss-typescript-ts-pattern-05e20b6698",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 1154.38
+        },
+        {
+          "id": "oss-typescript-ts-pattern-b0de6e09d0",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 1124.76
+        },
+        {
+          "id": "oss-typescript-ts-pattern-745648d7c6",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": true,
+          "relation": "caller_callee_1hop",
+          "timed_out": false,
+          "latency_ms": 1127.86
+        },
+        {
+          "id": "oss-typescript-ts-pattern-0165347472",
+          "language": "typescript",
+          "label": "clean_merge",
+          "category": "historical_oss_clean_merge",
+          "predicted_conflict": false,
+          "relation": null,
+          "timed_out": false,
+          "latency_ms": 673.69
+        }
+      ]
+    }
+  },
+  "deltas": {
+    "hybrid_vs_baseline_f1": -0.0202,
+    "hybrid_vs_baseline_fpr_pp": 16.66,
+    "hybrid_vs_callgraph_fpr_pp": 0.0,
+    "alias_vs_callgraph_recall_delta": 0.0
+  }
+}
