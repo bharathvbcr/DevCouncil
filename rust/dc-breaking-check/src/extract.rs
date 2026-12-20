@@ -75,23 +75,48 @@ pub fn extract_file_decls(
     content: &str,
     use_cache: bool,
 ) -> (Vec<CachedSymbolDecl>, bool) {
+    extract_file_decls_with_cache(store, None, file_path, content, use_cache)
+}
+
+/// Extract declaration snapshots for `(file_path, content)`, reading/writing
+/// `breaking_file_decl_cache` against an optional durable `cache_store` (falling
+/// back to `primary_store` on read when `cache_store` misses).
+pub fn extract_file_decls_with_cache(
+    primary_store: &Store,
+    cache_store: Option<&Store>,
+    file_path: &str,
+    content: &str,
+    use_cache: bool,
+) -> (Vec<CachedSymbolDecl>, bool) {
     let sha = content_sha256(content);
     let mode = active_extractor_mode();
 
     if use_cache {
-        // Prefer a cached treesitter entry when available (allows a grammar-free
-        // embedder to reuse exact AST declarations cached by `devmap`).
-        if mode != MODE_TREESITTER {
-            if let Ok(Some(raw)) = store.get_breaking_file_decls(file_path, &sha, MODE_TREESITTER) {
-                if let Ok(parsed) = serde_json::from_str::<Vec<CachedSymbolDecl>>(&raw) {
-                    return (parsed, true);
+        let lookup = |s: &Store| -> Option<Vec<CachedSymbolDecl>> {
+            // Prefer a cached treesitter entry when available (allows a grammar-free
+            // embedder to reuse exact AST declarations cached by `devmap`).
+            if mode != MODE_TREESITTER {
+                if let Ok(Some(raw)) = s.get_breaking_file_decls(file_path, &sha, MODE_TREESITTER) {
+                    if let Ok(parsed) = serde_json::from_str::<Vec<CachedSymbolDecl>>(&raw) {
+                        return Some(parsed);
+                    }
                 }
             }
-        }
-        if let Ok(Some(raw)) = store.get_breaking_file_decls(file_path, &sha, mode) {
-            if let Ok(parsed) = serde_json::from_str::<Vec<CachedSymbolDecl>>(&raw) {
+            if let Ok(Some(raw)) = s.get_breaking_file_decls(file_path, &sha, mode) {
+                if let Ok(parsed) = serde_json::from_str::<Vec<CachedSymbolDecl>>(&raw) {
+                    return Some(parsed);
+                }
+            }
+            None
+        };
+
+        if let Some(cache) = cache_store {
+            if let Some(parsed) = lookup(cache) {
                 return (parsed, true);
             }
+        }
+        if let Some(parsed) = lookup(primary_store) {
+            return (parsed, true);
         }
     }
 
@@ -99,7 +124,8 @@ pub fn extract_file_decls(
 
     if use_cache {
         if let Ok(serialized) = serde_json::to_string(&decls) {
-            let _ = store.put_breaking_file_decls(file_path, &sha, mode, &serialized);
+            let target = cache_store.unwrap_or(primary_store);
+            let _ = target.put_breaking_file_decls(file_path, &sha, mode, &serialized);
         }
     }
 

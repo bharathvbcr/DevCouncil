@@ -5,13 +5,13 @@ use std::path::PathBuf;
 
 use anyhow::bail;
 use dc_breaking_check::{
-    check_range, BreakingCheckOptions, BreakingCheckReport, BreakingVerdict,
-    DEFAULT_MIN_CONFIDENCE, DEFAULT_TRANSITIVE_DEPTH,
+    BreakingCheckOptions, BreakingCheckReport, BreakingVerdict, DEFAULT_MIN_CONFIDENCE,
+    DEFAULT_TRANSITIVE_DEPTH,
 };
 
 use crate::cli::{default_root_hint, root_parser, Cli};
-use crate::commands::routes::repo_root_for;
-use crate::output::{emit_store_answer, open_for_read};
+use crate::commands::prgate_bundle::open_breaking_cache_store;
+use crate::output::{open_for_read, ReadStore};
 
 #[derive(clap::Args)]
 #[group(id = "BreakingCheck")]
@@ -46,16 +46,8 @@ pub(crate) struct Args {
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
-    let store_path = cli.db();
-    // Open read-write when caching is enabled so cache misses populate SQLite;
-    // fall back to read-only if the store is not writable.
-    let store = if !args.no_cache {
-        devmap_store::Store::open(&store_path)
-            .or_else(|_| open_for_read(cli).and_then(|s| s.require_plain()))?
-    } else {
-        open_for_read(cli)?.require_plain()?
-    };
-    let root = repo_root_for(&store, &args.path)?;
+    let read_store = open_for_read(cli)?;
+    let root = read_store.repo_root(&args.path)?;
     let opts = BreakingCheckOptions {
         min_confidence: args.min_confidence,
         max_transitive_depth: args.max_depth,
@@ -64,7 +56,30 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         expected_schema_version: devmap_store::CURRENT_SCHEMA_VERSION,
     };
 
-    let report = check_range(&root, &store, &args.base, &args.head, &opts);
+    let cache_store = if !args.no_cache {
+        open_breaking_cache_store(&read_store)
+    } else {
+        None
+    };
+
+    let report = match &read_store {
+        ReadStore::Plain(store) => dc_breaking_check::check_range_with_cache(
+            &root,
+            store,
+            cache_store.as_ref(),
+            &args.base,
+            &args.head,
+            &opts,
+        ),
+        ReadStore::Stacked(stacked) => dc_breaking_check::check_range_stacked_with_cache(
+            &root,
+            stacked,
+            cache_store.as_ref(),
+            &args.base,
+            &args.head,
+            &opts,
+        ),
+    };
 
     if args.debug_cache || cli.verbose {
         eprintln!(
@@ -79,9 +94,10 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     }
 
     if cli.json {
-        emit_store_answer(cli, &store, serde_json::to_value(&report)?)?;
+        read_store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
         report_human(&report);
+        read_store.warn_incomplete()?;
     }
 
     if args.strict && report.verdict != BreakingVerdict::Pass {

@@ -1,8 +1,7 @@
 use anyhow::bail;
 
 use crate::cli::Cli;
-use crate::commands::routes::repo_root_for;
-use crate::output::{emit_store_answer, open_for_read};
+use crate::output::{open_for_read, ReadStore};
 
 #[derive(clap::Args)]
 #[group(id = "DiffCheck")]
@@ -36,8 +35,8 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         max_file_bytes,
         strict,
     } = args;
-    let store = open_for_read(cli)?.require_plain()?;
-    let root = repo_root_for(&store, &cli.root_hint())?;
+    let read_store = open_for_read(cli)?;
+    let root = read_store.repo_root(&cli.root_hint())?;
     let options = devmap_query::DiffCheckOptions {
         head: head.clone(),
         min_confidence: *min_confidence,
@@ -45,11 +44,17 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         max_route_file_bytes: *max_file_bytes,
         ..devmap_query::DiffCheckOptions::default()
     };
-    let report = devmap_query::diff_check_store(&store, &root, since, &options)?;
+    let report = match &read_store {
+        ReadStore::Plain(store) => devmap_query::diff_check_store(store, &root, since, &options)?,
+        ReadStore::Stacked(stacked) => {
+            devmap_query::diff_check_stacked(stacked, &root, since, &options)?
+        }
+    };
     if cli.json {
-        emit_store_answer(cli, &store, serde_json::to_value(&report)?)?;
+        read_store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
         emit_diff_check(&report);
+        read_store.warn_incomplete()?;
     }
 
     if *strict && (!report.findings.is_empty() || !report.complete || !report.degraded.is_empty()) {

@@ -207,7 +207,6 @@ func runLocalDedupWithDevMap(
 	if patchIDErr != nil {
 		report.Degraded = append(report.Degraded, "target_patch_id_failed")
 	}
-
 	targetFiles, targetFilesErr := gitDiffChangedPaths(ctx, repoDir, noAuthGitEnv, targetBase, headSHA)
 	if targetFilesErr != nil {
 		report.Degraded = append(report.Degraded, "target_diff_paths_failed")

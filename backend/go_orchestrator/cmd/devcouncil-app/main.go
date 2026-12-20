@@ -40,6 +40,9 @@ type appConfig struct {
 	workers                int
 	queueCapacity          int
 	rateLimitPerMinute     int
+	cacheDir               string
+	maxCachedRepos         int
+	maxBaseSnapshots       int
 	snapshotCacheDir       string
 	snapshotCacheMaxBytes  int64
 	verdictCacheMaxEntries int
@@ -94,6 +97,19 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		scrubber = &redact.Scrubber{Client: redact.New(bin), RequireBinary: true}
 	}
 
+	var repoCache *prgateapp.RepoCacheManager
+	if dir := strings.TrimSpace(cfg.cacheDir); dir != "" {
+		var cacheErr error
+		repoCache, cacheErr = prgateapp.NewRepoCacheManager(prgateapp.RepoCacheConfig{
+			CacheRoot:        dir,
+			MaxMirrors:       cfg.maxCachedRepos,
+			MaxBaseSnapshots: cfg.maxBaseSnapshots,
+		})
+		if cacheErr != nil {
+			return nil, fmt.Errorf("configure --cache-dir %q: %w", dir, cacheErr)
+		}
+	}
+
 	var snapshotCache *prgateapp.SnapshotCache
 	if dir := strings.TrimSpace(cfg.snapshotCacheDir); dir != "" {
 		sc, err := prgateapp.NewSnapshotCache(dir, cfg.snapshotCacheMaxBytes)
@@ -112,6 +128,7 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		DCRedactBin:   cfg.dcredactBin,
 		BuildIndex:    cfg.buildIndex,
 		Timeout:       cfg.gateTimeout,
+		Cache:         repoCache,
 		SnapshotCache: snapshotCache,
 	}
 
@@ -146,6 +163,9 @@ func run(args []string) int {
 	fs.IntVar(&cfg.workers, "workers", prgateapp.DefaultWorkerCount, "Bounded concurrent PR Gate worker count")
 	fs.IntVar(&cfg.queueCapacity, "queue-capacity", prgateapp.DefaultQueueCapacity, "Bounded pending webhook queue capacity")
 	fs.IntVar(&cfg.rateLimitPerMinute, "rate-limit-per-minute", prgateapp.DefaultRateLimitPerMinute, "Per-installation/repo webhook rate limit per minute")
+	fs.StringVar(&cfg.cacheDir, "cache-dir", os.Getenv("DEVCOUNCIL_APP_CACHE_DIR"), "Persistent cache root directory for warm per-repo git mirrors and BaseSHA DevMap stores")
+	fs.IntVar(&cfg.maxCachedRepos, "max-cached-repos", prgateapp.DefaultMaxCachedMirrors, "Maximum warm per-repository git mirrors retained under --cache-dir (LRU)")
+	fs.IntVar(&cfg.maxBaseSnapshots, "max-base-snapshots", prgateapp.DefaultMaxBaseSnapshots, "Maximum warm BaseSHA DevMap snapshots retained under --cache-dir (LRU)")
 	fs.StringVar(&cfg.snapshotCacheDir, "snapshot-cache-dir", os.Getenv("DEVCOUNCIL_SNAPSHOT_CACHE_DIR"), "Optional directory for read-only standalone BaseSHA devmap.sqlite snapshot cache")
 	fs.Int64Var(&cfg.snapshotCacheMaxBytes, "snapshot-cache-max-bytes", envInt64Or("DEVCOUNCIL_SNAPSHOT_CACHE_MAX_BYTES", prgateapp.DefaultSnapshotCacheMaxBytes), "Maximum disk budget in bytes for the BaseSHA snapshot LRU cache")
 	fs.IntVar(&cfg.verdictCacheMaxEntries, "verdict-cache-max-entries", envIntOr("DEVCOUNCIL_VERDICT_CACHE_MAX_ENTRIES", prgateapp.DefaultVerdictMaxEntries), "Maximum entries in the in-memory PR Gate verdict cache")
