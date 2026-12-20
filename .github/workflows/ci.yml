@@ -198,7 +198,7 @@ jobs:
           rust/target/release/devmap --db "${RUNNER_TEMP}/mcp-latency.sqlite" --progress never build "${RUNNER_TEMP}/mcp-latency-src" >/dev/null
           "${RUNNER_TEMP}/mcp-conformance" \
             --latency-transcript protocols/mcp/latency.v1.json \
-            -- rust/target/release/devmap --db "${RUNNER_TEMP}/mcp-latency.sqlite" mcp
+            -- rust/target/release/devmap --db "${RUNNER_TEMP}/mcp-latency.sqlite" mcp --tools all
 
   prgate-regression-gate:
     name: PR Gate Corpus Regression Gate

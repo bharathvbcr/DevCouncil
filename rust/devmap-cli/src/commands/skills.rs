@@ -26,8 +26,8 @@ pub(crate) enum SkillsAction {
         project_root: PathBuf,
         /// Skill layout root, relative to the project (repeatable).
         ///
-        /// Defaults to `.claude/skills`, `.cursor/skills`, and `.agents/skills`
-        /// when omitted.
+        /// Defaults to `.claude/skills`, `.cursor/skills`, `.agents/skills`,
+        /// and `.opencode/skills` when omitted.
         #[arg(long = "destination")]
         destinations: Vec<String>,
         /// List differing paths without writing.
