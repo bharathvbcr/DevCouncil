@@ -57,7 +57,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     };
 
     let cache_store = if !args.no_cache {
-        open_breaking_cache_store(&read_store)
+        open_breaking_cache_store(&read_store, &root)
     } else {
         None
     };
