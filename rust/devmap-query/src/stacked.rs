@@ -7740,19 +7740,23 @@ pub(crate) fn collect_target_dirty_nodes(
             });
 
         #[cfg(feature = "parse")]
-        if let Some(target_source) = read_target_file_text(git_dir, is_worktree, target, &rel_path)
-        {
+        let target_source_opt = read_target_file_text(git_dir, is_worktree, target, &rel_path);
+        #[cfg(not(feature = "parse"))]
+        let target_source_opt: Option<String> = None;
+
+        #[cfg(feature = "parse")]
+        if let Some(ref target_source) = target_source_opt {
             match base_source_opt.as_deref() {
                 Some(base_source) => {
                     extract_target_delta_for_modified(
                         &rel_path,
                         base_source,
-                        &target_source,
+                        target_source,
                         &mut delta,
                     );
                 }
                 None => {
-                    extract_target_delta_for_added(&rel_path, &target_source, &mut delta);
+                    extract_target_delta_for_added(&rel_path, target_source, &mut delta);
                 }
             }
         }
@@ -7812,6 +7816,16 @@ pub(crate) fn collect_target_dirty_nodes(
         else {
             insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
             continue;
+        };
+
+        let touched = match target_source_opt.as_deref() {
+            Some(target_source) => crate::overlay::filter_semantically_unchanged_symbols(
+                &rel_path,
+                base_source,
+                target_source,
+                touched,
+            ),
+            None => touched,
         };
 
         for row in touched {

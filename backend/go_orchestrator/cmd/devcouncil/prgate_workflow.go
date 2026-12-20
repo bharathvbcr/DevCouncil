@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
+	"io"
 	"math"
 	"os"
 	"os/signal"
@@ -32,6 +35,7 @@ type prGateEvalOptions struct {
 	DevmapFlag               string
 	DCVerifyFlag             string
 	DCRedactFlag             string
+	PrecomputedVerifyJSON    string
 	AllowLocalRedactFallback bool
 	Format                   string
 	JSONOut                  string
@@ -58,10 +62,12 @@ type prGateEvalOptions struct {
 	// refs/notes/waylode-claims on local remote-tracking heads.
 	CheckCollisions bool
 
-	// MergeQueue enables opt-in DevMap N-by-N merge-queue planning (including
-	// native git merge-tree conflict checks) across HeadSHA and Siblings.
+	// MergeTree enables opt-in 1-by-N target-vs-sibling `git merge-tree` checks.
+	MergeTree bool
+	// MergeQueue enables opt-in `devmap merge-queue-plan` across head and siblings.
 	MergeQueue bool
-	Siblings   []string
+	// Siblings lists optional sibling refs/SHAs for MergeTree and MergeQueue.
+	Siblings []string
 }
 
 func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.Report, int) {
@@ -151,34 +157,67 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 
 	var state verify.RangeState
 	var rangeGitErr error
-	if mbErr != nil {
-		rangeGitErr = fmt.Errorf("merge-base(%s, %s): %w", opts.BaseSHA, headSHA, mbErr)
+	var rangeRes verify.RangeResult
+	if strings.TrimSpace(opts.PrecomputedVerifyJSON) != "" {
+		if mbErr != nil {
+			console.Errorf("pr-gate: cannot validate --precomputed-verify-json: merge-base(%s, %s): %v\n", opts.BaseSHA, headSHA, mbErr)
+			return prgate.Report{Outcome: prgate.OutcomeError, ExitCode: prgate.ExitError}, prgate.ExitError
+		}
+		if opts.EnforceCoverage || strings.TrimSpace(opts.CoveragePath) != "" {
+			console.Errorf("pr-gate: --precomputed-verify-json cannot be combined with --coverage or --enforce-coverage\n")
+			return prgate.Report{Outcome: prgate.OutcomeError, ExitCode: prgate.ExitError}, prgate.ExitError
+		}
+		precomputed, loadErr := loadPrecomputedVerifyHandoff(
+			opts.Root,
+			opts.PrecomputedVerifyJSON,
+			opts.BaseSHA,
+			mergeBaseSHA,
+			headSHA,
+			opts.Mode,
+		)
+		if loadErr != nil {
+			console.Errorf("pr-gate: %v\n", loadErr)
+			return prgate.Report{Outcome: prgate.OutcomeError, ExitCode: prgate.ExitError}, prgate.ExitError
+		}
+		rangeRes = precomputed
+		state.Changed = append([]string(nil), rangeRes.ChangedFiles...)
+		if rangeRes.RigorError && (rangeRes.RigorErrorCode == verify.RangeErrGitError || rangeRes.RigorErrorCode == verify.RangeErrDirtyWorktree) {
+			detail := strings.TrimSpace(rangeRes.RigorErrorDetail)
+			if detail == "" {
+				detail = rangeRes.RigorErrorCode
+			}
+			rangeGitErr = errors.New(detail)
+		}
 	} else {
-		state, rangeGitErr = verify.CollectRangeState(ctx, opts.Root, mergeBaseSHA, headSHA)
-	}
+		if mbErr != nil {
+			rangeGitErr = fmt.Errorf("merge-base(%s, %s): %w", opts.BaseSHA, headSHA, mbErr)
+		} else {
+			state, rangeGitErr = verify.CollectRangeState(ctx, opts.Root, mergeBaseSHA, headSHA)
+		}
 
-	// Resolve dcverify strictly outside the repository under analysis.
-	rigorClient, dcverifyErr := resolvePRGateDCVerify(opts.Root, opts.DCVerifyFlag)
-	if dcverifyErr != nil {
-		// Pass nil client so verify.RunRange records dcverify_missing / error
-		// (fail closed, no AllowNoRigor).
-		rigorClient = nil
-	}
+		// Resolve dcverify strictly outside the repository under analysis.
+		rigorClient, dcverifyErr := resolvePRGateDCVerify(opts.Root, opts.DCVerifyFlag)
+		if dcverifyErr != nil {
+			// Pass nil client so verify.RunRange records dcverify_missing / error
+			// (fail closed, no AllowNoRigor).
+			rigorClient = nil
+		}
 
-	rangeRes := verify.RunRange(ctx, verify.RangeInput{
-		Root:             opts.Root,
-		BaseSHA:          mergeBaseSHA,
-		HeadSHA:          headSHA,
-		GateMode:         opts.Mode,
-		State:            state,
-		GitErr:           rangeGitErr,
-		Rigor:            rigorClient,
-		CoveragePath:     opts.CoveragePath,
-		EnforceCoverage:  opts.EnforceCoverage,
-		MinCoverageRatio: opts.MinCoverageRatio,
-	})
-	if dcverifyErr != nil && rangeRes.RigorError {
-		rangeRes.RigorErrorDetail = dcverifyErr.Error()
+		rangeRes = verify.RunRange(ctx, verify.RangeInput{
+			Root:             opts.Root,
+			BaseSHA:          mergeBaseSHA,
+			HeadSHA:          headSHA,
+			GateMode:         opts.Mode,
+			State:            state,
+			GitErr:           rangeGitErr,
+			Rigor:            rigorClient,
+			CoveragePath:     opts.CoveragePath,
+			EnforceCoverage:  opts.EnforceCoverage,
+			MinCoverageRatio: opts.MinCoverageRatio,
+		})
+		if dcverifyErr != nil && rangeRes.RigorError {
+			rangeRes.RigorErrorDetail = dcverifyErr.Error()
+		}
 	}
 
 	// Run DevMap build (if requested) + blast + breaking-check + diff-check + diagnostics + preview + shape-check on mergeBase..headSHA.
@@ -194,10 +233,8 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 		breakingErr   error
 	)
 	var (
-		diag           *devmap.Diagnostics
-		diagErr        error
-		mergeQueuePlan *devmap.MergeQueuePlanReport
-		mergeQueueErr  error
+		diag    *devmap.Diagnostics
+		diagErr error
 	)
 	var accessSummary *prgate.AccessProvenanceSummary
 	if rangeGitErr != nil {
@@ -311,14 +348,39 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 					diagErr = blastErr
 				}
 			}
-			if opts.MergeQueue && len(opts.Siblings) > 0 {
-				mergeQueuePlan, mergeQueueErr = runPRGateMergeQueuePlan(
-					gateCtx,
+		}
+	}
+
+	var (
+		mergeTreeSummary        *prgate.MergeTreeSummary
+		mergeQueuePlan          *devmap.MergeQueuePlanReport
+		mergeQueueLabels        map[string]string
+		mergeQueueErr           error
+		mergeQueueExternalScope string
+	)
+	if (opts.MergeTree || opts.MergeQueue) && len(opts.Siblings) > 0 && rangeGitErr == nil {
+		var externalConflicts []devmap.ExternalConflictPair
+		var resolvedSibs []resolvedSiblingRef
+		mergeTreeSummary, externalConflicts, resolvedSibs = runStandaloneMergeTree(ctx, opts.Root, git, headSHA, opts.Siblings, opts.MergeTree)
+		if opts.MergeTree {
+			mergeQueueExternalScope = "target_vs_siblings"
+		}
+		if opts.MergeQueue {
+			dmBin, dmErr := resolvePRGateDevmap(opts.Root, opts.DevmapFlag)
+			if dmErr != nil {
+				mergeQueueErr = dmErr
+			} else {
+				mqCtx, mqCancel := context.WithTimeout(ctx, opts.Timeout)
+				defer mqCancel()
+				mergeQueuePlan, mergeQueueLabels, mergeQueueErr = runStandaloneMergeQueuePlan(
+					mqCtx,
+					opts.Root,
 					git,
 					dmBin,
 					mergeBaseSHA,
 					headSHA,
-					opts.Siblings,
+					resolvedSibs,
+					externalConflicts,
 					opts.Timeout,
 				)
 			}
@@ -334,29 +396,32 @@ func evaluateAndEmitPRGate(ctx context.Context, opts prGateEvalOptions) (prgate.
 	repoMap, _ := repomap.LoadForRoot(opts.Root)
 
 	rep := prgate.Evaluate(prgate.EvalInput{
-		Mode:                 opts.Mode,
-		BaseSHA:              opts.BaseSHA,
-		HeadSHA:              headSHA,
-		MergeBaseSHA:         mergeBaseSHA,
-		Range:                rangeRes,
-		Blast:                blast,
-		BlastErr:             blastErr,
-		DiffCheck:            diffCheck,
-		DiffCheckErr:         diffCheckErr,
-		Previews:             previews,
-		ShapeCheck:           shapeCheck,
-		ShapeCheckErr:        shapeCheckErr,
-		RepoMap:              repoMap,
-		Diagnostics:          diag,
-		DiagnosticsErr:       diagErr,
-		Breaking:             breaking,
-		BreakingErr:          breakingErr,
-		AccessProvenance:     accessSummary,
-		StrictUnattributed:   opts.StrictUnattributed,
-		FullSuiteVerifiedSHA: opts.FullSuiteVerifiedSHA,
-		Collisions:           collisions,
-		MergeQueuePlan:       mergeQueuePlan,
-		MergeQueuePlanErr:    mergeQueueErr,
+		Mode:                    opts.Mode,
+		BaseSHA:                 opts.BaseSHA,
+		HeadSHA:                 headSHA,
+		MergeBaseSHA:            mergeBaseSHA,
+		Range:                   rangeRes,
+		Blast:                   blast,
+		BlastErr:                blastErr,
+		DiffCheck:               diffCheck,
+		DiffCheckErr:            diffCheckErr,
+		Previews:                previews,
+		ShapeCheck:              shapeCheck,
+		ShapeCheckErr:           shapeCheckErr,
+		RepoMap:                 repoMap,
+		Diagnostics:             diag,
+		DiagnosticsErr:          diagErr,
+		Breaking:                breaking,
+		BreakingErr:             breakingErr,
+		AccessProvenance:        accessSummary,
+		StrictUnattributed:      opts.StrictUnattributed,
+		FullSuiteVerifiedSHA:    opts.FullSuiteVerifiedSHA,
+		Collisions:              collisions,
+		MergeTree:               mergeTreeSummary,
+		MergeQueuePlan:          mergeQueuePlan,
+		MergeQueueLabels:        mergeQueueLabels,
+		MergeQueueErr:           mergeQueueErr,
+		MergeQueueExternalScope: mergeQueueExternalScope,
 	})
 
 	if err := emitPRGateOutputs(ctx, rep, scrubber, opts.Format, opts.EmitAnnotations, opts.JSONOut, opts.MarkdownOut, opts.SARIFOut, os.Stdout, os.Stderr); err != nil {
@@ -409,9 +474,11 @@ func runPRGateAction(args []string) int {
 		prHeadRepoIDFlag       string
 		prNumberFlag           string
 		githubAPIBase          string
+		deferExitCode          bool
+		mergeTreeFlag          string
 		mergeQueueFlag         string
 		siblingsFlag           string
-		deferExitCode          bool
+		siblingFlags           stringSliceFlag
 	)
 
 	fs.StringVar(&modeFlag, "mode", "enforce", "gate mode: enforce, advisory, or off")
@@ -441,9 +508,11 @@ func runPRGateAction(args []string) int {
 	fs.StringVar(&prHeadRepoIDFlag, "pr-head-repo-id", "", "numeric pull_request.head.repo.id")
 	fs.StringVar(&prNumberFlag, "pr-number", "", "numeric pull_request.number")
 	fs.StringVar(&githubAPIBase, "github-api-base", os.Getenv("GITHUB_API_URL"), "GitHub REST API base URL")
-	fs.StringVar(&mergeQueueFlag, "merge-queue", "false", "enable opt-in DevMap merge-queue planning with native git merge-tree checks (true|false)")
-	fs.StringVar(&siblingsFlag, "siblings", "", "optional comma- or newline-separated sibling branch refs or SHAs for merge-queue planning")
 	fs.BoolVar(&deferExitCode, "defer-exit-code", false, "exit 0 after writing exit_code to GITHUB_OUTPUT so subsequent action steps run")
+	fs.StringVar(&mergeTreeFlag, "merge-tree", "false", "run hardened 3-way git merge-tree checks against sibling refs (true|false)")
+	fs.StringVar(&mergeQueueFlag, "merge-queue", "false", "run devmap merge-queue-plan across head and sibling refs (true|false)")
+	fs.StringVar(&siblingsFlag, "siblings", "", "optional comma- or newline-separated sibling commit SHAs or git refs")
+	fs.Var(&siblingFlags, "sibling", "sibling commit SHA or git ref for merge-tree and merge-queue (repeatable)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -512,16 +581,23 @@ func runPRGateAction(args []string) int {
 		emitWorkflowError("devcouncil pr-gate: post-status must be true or false")
 		return prgate.ExitUsage
 	}
+	mergeTree, err := parseStrictBool(mergeTreeFlag)
+	if err != nil {
+		emitWorkflowError("devcouncil pr-gate: merge-tree must be true or false")
+		return prgate.ExitUsage
+	}
 	mergeQueue, err := parseStrictBool(mergeQueueFlag)
 	if err != nil {
 		emitWorkflowError("devcouncil pr-gate: merge-queue must be true or false")
 		return prgate.ExitUsage
 	}
-	actionSiblings := splitSiblingRefs(siblingsFlag)
-	for _, sib := range actionSiblings {
-		if err := validateSiblingRef(sib); err != nil {
-			emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: invalid sibling %q: %v", sib, err))
-			return prgate.ExitUsage
+	siblings := parseSiblingRefs(siblingsFlag, siblingFlags)
+	if mode != "off" {
+		for _, sib := range siblings {
+			if !gitrev.IsRefToken(sib) {
+				emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: invalid sibling ref %q", sib))
+				return prgate.ExitUsage
+			}
 		}
 	}
 
@@ -677,10 +753,11 @@ func runPRGateAction(args []string) int {
 		FullSuiteVerifiedSHA: fullSuiteVerifiedFlag,
 		// Same default as `pr-gate --check-collisions`.
 		CheckCollisions:  true,
+		MergeTree:        mergeTree,
+		MergeQueue:       mergeQueue,
+		Siblings:         siblings,
 		EnforceCoverage:  enforceCoverage,
 		MinCoverageRatio: minCoverageRatio,
-		MergeQueue:       mergeQueue,
-		Siblings:         actionSiblings,
 	})
 
 	outcome := rep.Outcome
@@ -955,6 +1032,130 @@ func resolveRealPath(p string) (string, error) {
 		return "", err
 	}
 	return filepath.Clean(resolved), nil
+}
+
+const maxPrecomputedVerifyBytes = 32 << 20 // 32 MiB
+
+func isPathWithinRoot(root, candidate string) bool {
+	rel, err := filepath.Rel(root, candidate)
+	if err != nil {
+		return false
+	}
+	return rel == "." || (rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator)))
+}
+
+func ensurePathStrictlyOutsideRepo(root, candidate string) error {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return fmt.Errorf("resolve repository root %q: %w", root, err)
+	}
+	absRoot = filepath.Clean(absRoot)
+	absCand, err := filepath.Abs(candidate)
+	if err != nil {
+		return fmt.Errorf("resolve --precomputed-verify-json %q: %w", candidate, err)
+	}
+	absCand = filepath.Clean(absCand)
+	if isPathWithinRoot(absRoot, absCand) {
+		return fmt.Errorf("refusing --precomputed-verify-json %q inside repository under analysis", candidate)
+	}
+	resolvedRoot, rootErr := filepath.EvalSymlinks(absRoot)
+	if rootErr != nil {
+		resolvedRoot = absRoot
+	} else {
+		resolvedRoot = filepath.Clean(resolvedRoot)
+	}
+	if isPathWithinRoot(resolvedRoot, absCand) {
+		return fmt.Errorf("refusing --precomputed-verify-json %q inside repository under analysis", candidate)
+	}
+	if resolvedCand, candErr := filepath.EvalSymlinks(absCand); candErr == nil {
+		resolvedCand = filepath.Clean(resolvedCand)
+		if isPathWithinRoot(absRoot, resolvedCand) || isPathWithinRoot(resolvedRoot, resolvedCand) {
+			return fmt.Errorf("refusing --precomputed-verify-json %q inside repository under analysis", candidate)
+		}
+	}
+	return nil
+}
+
+func loadPrecomputedVerifyHandoff(
+	root string,
+	rawPath string,
+	wantBaseSHA string,
+	wantMergeBaseSHA string,
+	wantHeadSHA string,
+	wantGateMode string,
+) (verify.RangeResult, error) {
+	trimmed := strings.TrimSpace(rawPath)
+	if trimmed == "" {
+		return verify.RangeResult{}, errors.New("--precomputed-verify-json path is empty")
+	}
+	if err := ensurePathStrictlyOutsideRepo(root, trimmed); err != nil {
+		return verify.RangeResult{}, err
+	}
+	resolvedPath, err := resolveRealPath(trimmed)
+	if err != nil {
+		return verify.RangeResult{}, fmt.Errorf("resolve --precomputed-verify-json %q: %w", rawPath, err)
+	}
+	if err := ensurePathStrictlyOutsideRepo(root, resolvedPath); err != nil {
+		return verify.RangeResult{}, err
+	}
+	info, err := os.Stat(resolvedPath)
+	if err != nil {
+		return verify.RangeResult{}, fmt.Errorf("stat --precomputed-verify-json %q: %w", rawPath, err)
+	}
+	if info.IsDir() {
+		return verify.RangeResult{}, fmt.Errorf("refusing --precomputed-verify-json directory %q", rawPath)
+	}
+
+	f, err := os.Open(resolvedPath)
+	if err != nil {
+		return verify.RangeResult{}, fmt.Errorf("open --precomputed-verify-json %q: %w", rawPath, err)
+	}
+	defer f.Close()
+
+	raw, err := io.ReadAll(io.LimitReader(f, maxPrecomputedVerifyBytes+1))
+	if err != nil {
+		return verify.RangeResult{}, fmt.Errorf("read --precomputed-verify-json %q: %w", rawPath, err)
+	}
+	if len(raw) > maxPrecomputedVerifyBytes {
+		return verify.RangeResult{}, fmt.Errorf("--precomputed-verify-json exceeds maximum allowed size (%d bytes)", maxPrecomputedVerifyBytes)
+	}
+
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.DisallowUnknownFields()
+	var handoff verify.PrecomputedRangeHandoff
+	if err := dec.Decode(&handoff); err != nil {
+		return verify.RangeResult{}, fmt.Errorf("decode --precomputed-verify-json: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return verify.RangeResult{}, errors.New("decode --precomputed-verify-json: unexpected trailing JSON data")
+	}
+
+	if !gitrev.IsSHA40(handoff.BaseSHA) || handoff.BaseSHA != wantBaseSHA {
+		return verify.RangeResult{}, fmt.Errorf("--precomputed-verify-json base_sha mismatch: got %q, want %q", handoff.BaseSHA, wantBaseSHA)
+	}
+	if !gitrev.IsSHA40(handoff.MergeBaseSHA) || handoff.MergeBaseSHA != wantMergeBaseSHA {
+		return verify.RangeResult{}, fmt.Errorf("--precomputed-verify-json merge_base_sha mismatch: got %q, want %q", handoff.MergeBaseSHA, wantMergeBaseSHA)
+	}
+	if !gitrev.IsSHA40(handoff.HeadSHA) || handoff.HeadSHA != wantHeadSHA {
+		return verify.RangeResult{}, fmt.Errorf("--precomputed-verify-json head_sha mismatch: got %q, want %q", handoff.HeadSHA, wantHeadSHA)
+	}
+	if handoff.GateMode != wantGateMode {
+		return verify.RangeResult{}, fmt.Errorf("--precomputed-verify-json gate_mode mismatch: got %q, want %q", handoff.GateMode, wantGateMode)
+	}
+	if handoff.Result.BaseSHA != wantMergeBaseSHA {
+		return verify.RangeResult{}, fmt.Errorf("--precomputed-verify-json result.base_sha mismatch: got %q, want %q", handoff.Result.BaseSHA, wantMergeBaseSHA)
+	}
+	if handoff.Result.HeadSHA != wantHeadSHA {
+		return verify.RangeResult{}, fmt.Errorf("--precomputed-verify-json result.head_sha mismatch: got %q, want %q", handoff.Result.HeadSHA, wantHeadSHA)
+	}
+	if handoff.Result.GateMode != wantGateMode {
+		return verify.RangeResult{}, fmt.Errorf("--precomputed-verify-json result.gate_mode mismatch: got %q, want %q", handoff.Result.GateMode, wantGateMode)
+	}
+	if strings.TrimSpace(handoff.Result.Status) == "" {
+		return verify.RangeResult{}, errors.New("--precomputed-verify-json missing result.status")
+	}
+	return handoff.Result, nil
 }
 
 func ensureOutsideDirs(target string, forbiddenRoots []string) (string, error) {

@@ -85,10 +85,10 @@ func TestEvaluateAndRenderMergeQueuePlanConflictsAndPaths(t *testing.T) {
 		t.Fatalf("expected 2 compatible batches in decoded JSON, got %+v", decoded.MergeQueuePlan)
 	}
 
-	// Verify Markdown includes Merge Queue Plan, conflicted paths, and batches.
+	// Verify Markdown includes DevMap Merge Queue Plan, conflicted paths, and batches.
 	md := RenderMarkdown(rep)
 	for _, want := range []string{
-		"#### Merge Queue Plan",
+		"#### DevMap Merge Queue Plan",
 		"Recommended Merge Order",
 		"Conflict Matrix",
 		"`git_merge_tree`",
@@ -124,7 +124,7 @@ func TestEvaluateMergeQueuePlanDegradedFailsClosed(t *testing.T) {
 
 	t.Run("planner error", func(t *testing.T) {
 		in := minimalCleanEvalInput()
-		in.MergeQueuePlanErr = errors.New("devmap merge-queue-plan unavailable")
+		in.MergeQueueErr = errors.New("devmap merge-queue-plan unavailable")
 		rep := Evaluate(in)
 		if rep.Outcome != OutcomeError || rep.ExitCode != ExitError {
 			t.Fatalf("expected fail-closed error outcome for merge-queue error, got outcome=%s exit=%d", rep.Outcome, rep.ExitCode)

@@ -44,13 +44,14 @@ func runPRGate(args []string) int {
   devcouncil pr-gate --base SHA [--head SHA] [--repo DIR | --project-root DIR]
                      [--mode enforce|advisory|off]
                      [--devmap BIN] [--dcverify BIN] [--dcredact BIN]
+                     [--precomputed-verify-json PATH]
                      [--format json|markdown|sarif|annotations]
                      [--json-out PATH] [--markdown-out PATH] [--sarif-out PATH]
                      [--annotations] [--build-index=true|false]
                      [--access-provenance=true|false]
                      [--strict-unattributed] [--full-suite-verified SHA]
                      [--check-collisions=true|false]
-                     [--merge-queue] [--sibling REF ...]
+                     [--merge-tree] [--merge-queue] [--sibling REF]...
                      [--coverage PATH] [--enforce-coverage] [--min-coverage-ratio RATIO]
                      [--timeout 5m]
   devcouncil pr-gate action [flags]
@@ -74,6 +75,7 @@ Exit codes:
 		devmapFlag               string
 		dcverifyFlag             string
 		dcredactFlag             string
+		precomputedVerifyJSON    string
 		allowLocalRedactFallback bool
 		formatFlag               string
 		jsonOut                  string
@@ -85,11 +87,12 @@ Exit codes:
 		strictUnattributed       bool
 		fullSuiteVerifiedFlag    string
 		checkCollisions          bool
+		mergeTree                bool
+		mergeQueue               bool
+		siblingFlags             stringSliceFlag
 		coveragePath             string
 		enforceCoverage          bool
 		minCoverageRatio         float64
-		mergeQueue               bool
-		siblings                 stringListFlag
 		timeout                  time.Duration
 	)
 	fs.StringVar(&baseFlag, "base", "", "base commit SHA (40-hex)")
@@ -100,6 +103,7 @@ Exit codes:
 	fs.StringVar(&devmapFlag, "devmap", "", "devmap binary path (must be outside repository)")
 	fs.StringVar(&dcverifyFlag, "dcverify", "", "dcverify binary path (must be outside repository)")
 	fs.StringVar(&dcredactFlag, "dcredact", "", "dcredact binary path for fail-closed egress scrubbing (must be outside repository)")
+	fs.StringVar(&precomputedVerifyJSON, "precomputed-verify-json", "", "precomputed Stage 2 verify handoff JSON path (must be outside repository)")
 	fs.BoolVar(&allowLocalRedactFallback, "allow-local-redact-fallback", false, "explicit local-only override allowing pure-Go fallback scrubber when dcredact is absent")
 	fs.StringVar(&formatFlag, "format", "json", "stdout format: json, markdown, sarif, or annotations")
 	fs.StringVar(&jsonOut, "json-out", "", "write devcouncil.pr_gate/v1 JSON report to PATH")
@@ -110,12 +114,13 @@ Exit codes:
 	fs.BoolVar(&accessProvenance, "access-provenance", true, "run advisory DevMap access-provenance adapter for blast seeds")
 	fs.BoolVar(&strictUnattributed, "strict-unattributed", false, "promote outside_every_symbol blast notices to degraded checks")
 	fs.BoolVar(&checkCollisions, "check-collisions", true, "check current PR devmap blast Seeds against refs/notes/waylode-claims on active remote branches")
+	fs.BoolVar(&mergeTree, "merge-tree", false, "run hardened 3-way git merge-tree conflict checks against each --sibling ref")
+	fs.BoolVar(&mergeQueue, "merge-queue", false, "run devmap merge-queue-plan across --head and --sibling refs, incorporating --merge-tree conflicts")
+	fs.Var(&siblingFlags, "sibling", "sibling commit SHA or git ref for --merge-tree and --merge-queue (repeatable)")
 	fs.StringVar(&fullSuiteVerifiedFlag, "full-suite-verified", "", "trusted CI 40-hex commit SHA verified by full test suite fallback (must match head SHA; never read from PR tree)")
 	fs.StringVar(&coveragePath, "coverage", "", "optional coverage profile path")
 	fs.BoolVar(&enforceCoverage, "enforce-coverage", false, "require diff coverage measurement and block on uncovered added lines (never read from PR tree)")
 	fs.Float64Var(&minCoverageRatio, "min-coverage-ratio", 0.0, "minimum added-line coverage ratio in [0.0, 1.0] when --enforce-coverage is set")
-	fs.BoolVar(&mergeQueue, "merge-queue", false, "run opt-in DevMap N-by-N merge-queue planning with native git merge-tree checks against --sibling targets")
-	fs.Var(&siblings, "sibling", "sibling branch ref or commit SHA for --merge-queue planning (repeatable or comma-separated)")
 	fs.DurationVar(&timeout, "timeout", 5*time.Minute, "timeout for devmap build and blast")
 
 	if err := fs.Parse(args); err != nil {
@@ -195,9 +200,9 @@ Exit codes:
 			console.Errorf("pr-gate: --full-suite-verified must be a 40-character lowercase hex commit SHA (got %q)\n", fullSuiteVerifiedFlag)
 			return prgate.ExitUsage
 		}
-		for _, sib := range siblings {
-			if err := validateSiblingRef(sib); err != nil {
-				console.Errorf("pr-gate: invalid --sibling %q: %v\n", sib, err)
+		for _, sib := range siblingFlags {
+			if !gitrev.IsRefToken(sib) {
+				console.Errorf("pr-gate: invalid --sibling ref %q\n", sib)
 				return prgate.ExitUsage
 			}
 		}
@@ -211,6 +216,7 @@ Exit codes:
 		DevmapFlag:               devmapFlag,
 		DCVerifyFlag:             dcverifyFlag,
 		DCRedactFlag:             dcredactFlag,
+		PrecomputedVerifyJSON:    precomputedVerifyJSON,
 		AllowLocalRedactFallback: allowLocalRedactFallback,
 		Format:                   format,
 		JSONOut:                  jsonOut,
@@ -224,122 +230,13 @@ Exit codes:
 		StrictUnattributed:       strictUnattributed,
 		FullSuiteVerifiedSHA:     fullSuiteVerifiedFlag,
 		CheckCollisions:          checkCollisions,
+		MergeTree:                mergeTree,
+		MergeQueue:               mergeQueue,
+		Siblings:                 []string(siblingFlags),
 		EnforceCoverage:          enforceCoverage,
 		MinCoverageRatio:         minCoverageRatio,
-		MergeQueue:               mergeQueue,
-		Siblings:                 []string(siblings),
 	})
 	return exitCode
-}
-
-type stringListFlag []string
-
-func (s *stringListFlag) String() string {
-	return strings.Join(*s, ",")
-}
-
-func (s *stringListFlag) Set(val string) error {
-	for _, part := range splitSiblingRefs(val) {
-		*s = append(*s, part)
-	}
-	return nil
-}
-
-func splitSiblingRefs(raw string) []string {
-	var out []string
-	for _, line := range strings.Split(strings.ReplaceAll(raw, "\r\n", "\n"), "\n") {
-		for _, part := range strings.Split(line, ",") {
-			trimmed := strings.TrimSpace(part)
-			if trimmed != "" {
-				out = append(out, trimmed)
-			}
-		}
-	}
-	return out
-}
-
-func validateSiblingRef(ref string) error {
-	trimmed := strings.TrimSpace(ref)
-	if trimmed == "" {
-		return errors.New("sibling ref must not be empty")
-	}
-	if strings.HasPrefix(trimmed, "-") {
-		return errors.New("sibling ref must not start with '-'")
-	}
-	if strings.ContainsAny(trimmed, "\x00\r\n \t") {
-		return errors.New("sibling ref contains invalid whitespace or control character")
-	}
-	return nil
-}
-
-const maxPRGateMergeQueueTargets = 32
-
-func runPRGateMergeQueuePlan(
-	ctx context.Context,
-	git *proc.GitSession,
-	dmBin string,
-	mergeBaseSHA string,
-	headSHA string,
-	siblings []string,
-	timeout time.Duration,
-) (*devmap.MergeQueuePlanReport, error) {
-	if !gitrev.IsSHA40(mergeBaseSHA) {
-		return nil, fmt.Errorf("merge-queue-plan requires valid 40-hex merge-base SHA (got %q)", mergeBaseSHA)
-	}
-	seen := map[string]struct{}{headSHA: {}}
-	targets := make([]string, 0, 1+len(siblings))
-	targets = append(targets, headSHA)
-	for _, raw := range siblings {
-		if len(targets) >= maxPRGateMergeQueueTargets {
-			break
-		}
-		sib := strings.TrimSpace(raw)
-		if sib == "" {
-			continue
-		}
-		if _, dup := seen[sib]; dup {
-			continue
-		}
-		seen[sib] = struct{}{}
-		targets = append(targets, sib)
-	}
-	if len(targets) < 2 {
-		return nil, nil
-	}
-
-	tmpParent, err := os.MkdirTemp("", "devcouncil-prgate-mq-*")
-	if err != nil {
-		return nil, fmt.Errorf("create merge-queue temp dir: %w", err)
-	}
-	defer func() { _ = os.RemoveAll(tmpParent) }()
-
-	baseWT := filepath.Join(tmpParent, "base-worktree")
-	wtRes, wtErr := git.Run(ctx, 64*1024, "worktree", "add", "--detach", "--force", baseWT, mergeBaseSHA)
-	if wtErr != nil || wtRes.ExitCode != 0 {
-		if wtErr == nil {
-			wtErr = fmt.Errorf("git worktree add exited %d", wtRes.ExitCode)
-		}
-		return nil, fmt.Errorf("create base worktree for merge-queue-plan: %w", wtErr)
-	}
-	defer func() {
-		cleanupCtx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-		defer cancel()
-		_, _ = git.Run(cleanupCtx, 64*1024, "worktree", "remove", "--force", baseWT)
-	}()
-
-	dmBase := devmap.New(dmBin, baseWT)
-	if timeout > 0 {
-		dmBase.Timeout = timeout
-	}
-	defer dmBase.Close()
-
-	if _, err := dmBase.Build(ctx, timeout); err != nil {
-		return nil, fmt.Errorf("devmap build base worktree: %w", err)
-	}
-	return dmBase.MergeQueuePlan(ctx, targets, devmap.MergeQueuePlanOptions{
-		BaseRef:    mergeBaseSHA,
-		MaxTargets: len(targets),
-	})
 }
 
 const (

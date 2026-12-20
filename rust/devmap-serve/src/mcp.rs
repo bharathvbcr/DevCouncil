@@ -226,7 +226,7 @@ untracked registry lists, or call through an unpinned server.",
             unusable_mcp_roots: Mutex::new(0),
             roots_list_seq: Mutex::new(0),
             started_as: crate::binary_identity::executable_identity(),
-            tool_set: ToolSet::All,
+            tool_set: ToolSet::default(),
             workspace_tools_on_pin: false,
             #[cfg(test)]
             stat_probes: AtomicUsize::new(0),
@@ -266,7 +266,7 @@ untracked registry lists, or call through an unpinned server.",
             unusable_mcp_roots: Mutex::new(0),
             roots_list_seq: Mutex::new(0),
             started_as: crate::binary_identity::executable_identity(),
-            tool_set: ToolSet::All,
+            tool_set: ToolSet::default(),
             workspace_tools_on_pin: false,
             #[cfg(test)]
             stat_probes: AtomicUsize::new(0),
@@ -301,7 +301,7 @@ untracked registry lists, or call through an unpinned server.",
             unusable_mcp_roots: Mutex::new(0),
             roots_list_seq: Mutex::new(0),
             started_as: crate::binary_identity::executable_identity(),
-            tool_set: ToolSet::All,
+            tool_set: ToolSet::default(),
             workspace_tools_on_pin: false,
             #[cfg(test)]
             stat_probes: AtomicUsize::new(0),
@@ -2043,16 +2043,16 @@ pub const TOOL_NAMES: &[&str] = &{
 /// Claude Code 2.1.332 (benchmarks/agenttokens, PREREG.md "MCP and skills
 /// trim"): the 21 tools of that build cost 339 prompt tokens more than these
 /// 7, in every session, whether or not a tool was called. The three
-/// workspace tools have joined the full set since. The Dev Map plugin serves
-/// [`ToolSet::Core`]; `devmap mcp` serves [`ToolSet::All`] unless told
-/// otherwise, so a host registered any other way is unchanged.
+/// workspace tools have joined the full set since. Standalone `devmap mcp`
+/// and the Dev Map plugin both default to [`ToolSet::Core`]; pass `--tools all`
+/// or set `DEVMAP_MCP_TOOLS=all` to serve [`ToolSet::All`].
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum ToolSet {
     /// Every tool in [`TOOL_NAMES`].
-    #[default]
     All,
     /// [`CORE_TOOL_NAMES`]: the navigation questions the agent guide names,
     /// plus status for an index that answers nothing.
+    #[default]
     Core,
 }
 
@@ -2810,7 +2810,7 @@ Filter by subsystem prefix, layer name, hierarchy depth, and token budget.",
 filtered clones, `code_graph.json` health panels (`god_nodes`, `circular_imports`, `hotspots`, \
 and provenance flags), or a unified diff-scoped `snapshot`. Select one \
 check via `check`. Supports full dead-symbol filters (`path`/`paths`, `language`/`languages`, \
-`kinds`, `min_confidence`), full clone filters (`kind`, `min_nodes`, `path`/`paths`, \
+`kind`/`kinds`, `min_confidence`), full clone filters (`clone_kind`, `min_nodes`, `path`/`paths`, \
 `include_tests`, `cross_file_only`, `min_similarity`, `granularity`), `no_churn` (for `snapshot`), \
 and baseline delta comparison (`since`, `delta`). Always pass `repo_path`.",
             json!({
@@ -2819,8 +2819,10 @@ and baseline delta comparison (`since`, `delta`). Always pass `repo_path`.",
                     "check": {"type": "string", "enum": ["dead_symbols", "clones", "graph_health", "snapshot"],
                         "description": "Which diagnostic check to run: `dead_symbols`, `clones`, `graph_health`, or unified `snapshot`."},
                     "budget": budget_prop(2000),
-                    "kind": {"type": "string", "enum": ["exact", "structural", "near"],
+                    "clone_kind": {"type": "string", "enum": ["exact", "structural", "near"],
                         "description": "Clone-only filter: restrict to one clone kind. Rejected unless `check` is `clones` or `snapshot`."},
+                    "kind": singular_kind_prop(
+                        "Dead-symbols / snapshot filter: one symbol kind (`function`, `struct`, `method`). Same as a single entry of `kinds`. On `check: \"clones\"`, a deprecated fallback accepts a clone kind (`exact`, `structural`, `near`) when `clone_kind` is omitted."),
                     "min_nodes": {"type": "integer", "minimum": 1,
                         "description": "Clone-only filter: ignore groups whose members are smaller than this AST node count. Rejected unless `check` is `clones` or `snapshot`."},
                     "path": {"type": "string", "minLength": 1, "maxLength": 4096,
@@ -4593,7 +4595,42 @@ Candidate list to verify, not a delete list.",
         }),
         other => unreachable!("command tag {other} has no output schema"),
     };
-    with_wire_budget_output(with_repository_output(schema))
+    with_wire_budget_output(with_repository_output(with_index_health_output(schema)))
+}
+
+fn with_index_health_output(mut schema: Value) -> Value {
+    let Some(object) = schema.as_object_mut() else {
+        return schema;
+    };
+    if let Some(properties) = object.get_mut("properties").and_then(Value::as_object_mut) {
+        properties
+            .entry("index_state".to_string())
+            .or_insert_with(|| {
+                json!({
+                    "type": "string",
+                    "description": "Machine-readable index health state: `ready`, `missing_store`, `unbuilt`, `stale`, `schema_mismatch`, or `degraded`."
+                })
+            });
+        properties
+            .entry("recovery_action".to_string())
+            .or_insert_with(|| {
+                json!({
+                    "type": "object",
+                    "description": "Structured recovery command (`command`, `summary`) when `index_state` is not `ready`; omitted on healthy `ready` answers."
+                })
+            });
+    }
+    match object.get_mut("required").and_then(Value::as_array_mut) {
+        Some(required) => {
+            if !required.iter().any(|v| v.as_str() == Some("index_state")) {
+                required.insert(0, json!("index_state"));
+            }
+        }
+        None => {
+            object.insert("required".to_string(), json!(["index_state"]));
+        }
+    }
+    schema
 }
 
 fn with_wire_budget_output(mut schema: Value) -> Value {
@@ -4987,6 +5024,30 @@ pub fn to_ipc_command_with_experimental(
     // `targets: []` is the one that actually lies: it produced
     // `{"neighbors": []}` with `isError: false` and no incompleteness marker —
     // indistinguishable from "these symbols have no callers or callees".
+    // Scoped deprecated fallback for `devmap_diagnostics` with `check: "clones"`:
+    // before `kind` is validated against `SYMBOL_KIND_LABELS`, rewrite a clone
+    // type (`exact`, `structural`, `near`) in `kind` to `clone_kind` when
+    // `clone_kind` is omitted, and reject calls that pass both.
+    if cmd == "diagnostics" && object.get("check").and_then(Value::as_str) == Some("clones") {
+        let has_kind = object.get("kind").is_some_and(|v| !v.is_null());
+        let has_clone_kind = object.get("clone_kind").is_some_and(|v| !v.is_null());
+        if has_kind && has_clone_kind {
+            return Err(RpcError::tool_input(
+                codes::INVALID_PARAMS,
+                "cannot pass both `kind` and `clone_kind` when check is 'clones'; use `clone_kind`",
+            ));
+        }
+        if has_kind && !has_clone_kind {
+            if let Some(kind_str) = object.get("kind").and_then(Value::as_str) {
+                if devmap_query::parse_clone_kind(kind_str).is_some() {
+                    if let Some(kind_val) = object.remove("kind") {
+                        object.insert("clone_kind".to_string(), kind_val);
+                    }
+                }
+            }
+        }
+    }
+
     if let Some(properties) = schema.get("properties").and_then(Value::as_object) {
         for (key, value) in object.iter() {
             let Some(rules) = properties.get(key).or_else(|| {
@@ -5025,6 +5086,7 @@ pub fn to_ipc_command_with_experimental(
     } else if cmd == "diagnostics" {
         if let Err(reason) = fold_one_alias(&mut object, "path", "paths")
             .and_then(|()| fold_one_alias(&mut object, "language", "languages"))
+            .and_then(|()| fold_one_alias(&mut object, "kind", "kinds"))
         {
             return Err(RpcError::tool_input(codes::INVALID_PARAMS, reason));
         }
@@ -5621,7 +5683,10 @@ async fn call_tool(
 
     let latency_ms = || started.elapsed().as_millis() as u64;
     match outcome {
-        Ok(Ok(Ok(value))) => {
+        Ok(Ok(Ok(DispatchPayload {
+            value,
+            store_health,
+        }))) => {
             crate::session_log::append_query(
                 &log_path,
                 session_id,
@@ -5644,6 +5709,7 @@ async fn call_tool(
                 &workspace_candidates,
                 repo_path.is_some(),
                 store.tool_set(),
+                store_health,
                 explicit_budget_tokens,
             ))
         }
@@ -6046,9 +6112,27 @@ async fn recover_from_full_text_damage(
     }
 }
 
+/// Fallback index health derived from the checked-out store for tools whose
+/// underlying query struct does not carry `index_state`.
+#[derive(Debug)]
+struct StoreHealthVerdict {
+    index_state: devmap_store::IndexState,
+    recovery_action: Option<devmap_store::RecoveryAction>,
+}
+
+/// Output of a blocking dispatch task: the JSON payload plus an optional
+/// store-derived health verdict for non-verdict tools.
+#[derive(Debug)]
+struct DispatchPayload {
+    value: Value,
+    store_health: Option<StoreHealthVerdict>,
+}
+
 /// What one engine run yields: the timeout, the task, then the query itself.
-type DispatchOutcome =
-    Result<Result<anyhow::Result<Value>, tokio::task::JoinError>, tokio::time::error::Elapsed>;
+type DispatchOutcome = Result<
+    Result<anyhow::Result<DispatchPayload>, tokio::task::JoinError>,
+    tokio::time::error::Elapsed,
+>;
 
 /// Commands that run graph-ranking queries over the call graph.
 ///
@@ -6098,7 +6182,18 @@ async fn run_dispatch(
         // The lease (when store-backed) moves into the worker so it returns to
         // the pool when the blocking task finishes, including on panic unwind.
         let target = target;
-        dispatch_with_stacked_overlay(&target, &lanes, request, &worker_cancel, &unapplied)
+        let is_status = matches!(request.command, IpcCommand::Status { .. });
+        let value =
+            dispatch_with_stacked_overlay(&target, &lanes, request, &worker_cancel, &unapplied)?;
+        let store_health = if is_status {
+            None
+        } else {
+            derive_store_fallback_health(&target, &value)
+        };
+        Ok(DispatchPayload {
+            value,
+            store_health,
+        })
     };
     let handle = if heavy {
         if let Some(rt) = heavy_blocking_runtime() {
@@ -6367,6 +6462,7 @@ fn tool_success(
         repo_path_provided,
         tool_set,
         None,
+        None,
     )
 }
 
@@ -6379,6 +6475,7 @@ fn tool_success_with_workspaces(
     workspace_candidates: &[PathBuf],
     repo_path_provided: bool,
     tool_set: ToolSet,
+    store_health: Option<StoreHealthVerdict>,
     explicit_budget_tokens: Option<u32>,
 ) -> Value {
     if let Some(object) = value.as_object_mut() {
@@ -6406,6 +6503,9 @@ fn tool_success_with_workspaces(
             object.insert("ambiguous".into(), json!(ambiguous));
         }
     }
+    // Synthesize top-level `index_state` and `recovery_action` for composite
+    // and non-verdict tools before error promotion and outputSchema validation.
+    synthesize_index_health(name, &mut value, attribution, store_health);
     // Normalize recovery hints against the active MCP profile before wire
     // budgeting and outputSchema validation so `content[0].text` and
     // `structuredContent` stay identical and schema-valid.
@@ -6464,6 +6564,264 @@ argument — the call itself was well-formed."
         return tool_error(refusal);
     }
     result
+}
+
+/// Severity rank for hoisting the worst nested `index_state` across composite
+/// tool envelopes (`schema_mismatch` > `missing_store` > `unbuilt` >
+/// `degraded` > `stale` > `ready`).
+fn index_state_severity(state: &str) -> Option<(u8, devmap_store::IndexState)> {
+    match state {
+        "ready" => Some((0, devmap_store::IndexState::Ready)),
+        "stale" => Some((1, devmap_store::IndexState::Stale)),
+        "degraded" => Some((2, devmap_store::IndexState::Degraded)),
+        "unbuilt" => Some((3, devmap_store::IndexState::Unbuilt)),
+        "missing_store" => Some((4, devmap_store::IndexState::MissingStore)),
+        "schema_mismatch" => Some((5, devmap_store::IndexState::SchemaMismatch)),
+        _ => None,
+    }
+}
+
+/// Find the worst nested `index_state` (and its `recovery_action`, if any) in
+/// child objects up to depth 4, excluding the top-level object itself.
+fn worst_nested_index_health(value: &Value) -> Option<(devmap_store::IndexState, Option<Value>)> {
+    const MAX_DEPTH: usize = 4;
+
+    fn walk(
+        value: &Value,
+        depth: usize,
+        best: &mut Option<(u8, devmap_store::IndexState, Option<Value>)>,
+    ) {
+        match value {
+            Value::Object(map) => {
+                if depth > 0 {
+                    if let Some(raw) = map.get("index_state").and_then(Value::as_str) {
+                        if let Some((rank, state)) = index_state_severity(raw) {
+                            let recovery = map
+                                .get("recovery_action")
+                                .filter(|v| v.is_object())
+                                .cloned();
+                            let replace = match best {
+                                None => true,
+                                Some((best_rank, _, best_recovery)) => {
+                                    rank > *best_rank
+                                        || (rank == *best_rank
+                                            && best_recovery.is_none()
+                                            && recovery.is_some())
+                                }
+                            };
+                            if replace {
+                                *best = Some((rank, state, recovery));
+                            }
+                        }
+                    }
+                }
+                if depth >= MAX_DEPTH {
+                    return;
+                }
+                for child in map.values() {
+                    walk(child, depth + 1, best);
+                }
+            }
+            Value::Array(items) => {
+                if depth >= MAX_DEPTH {
+                    return;
+                }
+                for child in items {
+                    walk(child, depth + 1, best);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    let mut best = None;
+    walk(value, 0, &mut best);
+    best.map(|(_, state, recovery)| (state, recovery))
+}
+
+/// Derive a fallback health verdict from the checked-out store for tools whose
+/// payload omits both top-level and nested `index_state`.
+fn derive_store_fallback_health(
+    target: &CheckedOutTarget,
+    value: &Value,
+) -> Option<StoreHealthVerdict> {
+    let obj = value.as_object()?;
+    if obj.get("index_state").and_then(Value::as_str).is_some() {
+        return None;
+    }
+    if worst_nested_index_health(value).is_some() {
+        return None;
+    }
+    let CheckedOutTarget::Store(engine, attr) = target else {
+        return None;
+    };
+    let latest_gen = engine.latest_generation_id().ok().flatten();
+    if latest_gen.is_none() {
+        return Some(StoreHealthVerdict {
+            index_state: devmap_store::IndexState::Unbuilt,
+            recovery_action: Some(devmap_store::RecoveryAction::for_repo_root(&attr.root)),
+        });
+    }
+    let payload_stale = obj
+        .get("source_freshness")
+        .and_then(|sf| sf.get("fresh"))
+        .and_then(Value::as_bool)
+        == Some(false);
+    let store_stale = !payload_stale && engine.query_source_freshness().fresh == Some(false);
+    if payload_stale || store_stale {
+        return Some(StoreHealthVerdict {
+            index_state: devmap_store::IndexState::Stale,
+            recovery_action: Some(devmap_store::RecoveryAction::for_repo_root(&attr.root)),
+        });
+    }
+    Some(StoreHealthVerdict {
+        index_state: devmap_store::IndexState::Ready,
+        recovery_action: None,
+    })
+}
+
+/// Derive top-level index health from a `devmap_status` payload.
+fn status_payload_index_health(
+    object: &serde_json::Map<String, Value>,
+    root: &Path,
+) -> (
+    devmap_store::IndexState,
+    Option<devmap_store::RecoveryAction>,
+) {
+    if object.get("schema_outdated").and_then(Value::as_bool) == Some(true) {
+        let found = object
+            .get("schema_version")
+            .and_then(Value::as_i64)
+            .map(|v| v as i32);
+        let expected = object
+            .get("expected_schema_version")
+            .and_then(Value::as_i64)
+            .map(|v| v as i32);
+        let recovery = match (found, expected) {
+            (Some(f), Some(e)) if f > e => devmap_store::RecoveryAction::upgrade_devmap(f, e),
+            (Some(f), Some(e)) => devmap_store::RecoveryAction::migrate_store(f, e),
+            _ => devmap_store::RecoveryAction::for_repo_root(root),
+        };
+        return (devmap_store::IndexState::SchemaMismatch, Some(recovery));
+    }
+    if object.get("generation_id").is_none_or(Value::is_null) {
+        return (
+            devmap_store::IndexState::Unbuilt,
+            Some(devmap_store::RecoveryAction::for_repo_root(root)),
+        );
+    }
+    if object
+        .get("degraded_reason")
+        .and_then(Value::as_str)
+        .is_some()
+        || object.get("query_ready").and_then(Value::as_bool) == Some(false)
+    {
+        return (
+            devmap_store::IndexState::Degraded,
+            Some(devmap_store::RecoveryAction::for_repo_root(root)),
+        );
+    }
+    if object.get("is_fresh").and_then(Value::as_bool) == Some(false)
+        || object
+            .get("source_freshness")
+            .and_then(|sf| sf.get("fresh"))
+            .and_then(Value::as_bool)
+            == Some(false)
+    {
+        return (
+            devmap_store::IndexState::Stale,
+            Some(devmap_store::RecoveryAction::for_repo_root(root)),
+        );
+    }
+    (devmap_store::IndexState::Ready, None)
+}
+
+/// Ensure every MCP tool response carries top-level `index_state` and (when
+/// non-ready) `recovery_action` before `value_has_error_index_state` runs.
+fn synthesize_index_health(
+    name: &str,
+    value: &mut Value,
+    attribution: &RepositoryRef,
+    store_health: Option<StoreHealthVerdict>,
+) {
+    let Some(object) = value.as_object() else {
+        return;
+    };
+    if object.get("index_state").and_then(Value::as_str).is_some() {
+        return;
+    }
+
+    let (state, recovery_value): (devmap_store::IndexState, Option<Value>) =
+        if let Some((nested_state, nested_recovery)) = worst_nested_index_health(value) {
+            let recovery = if nested_state.is_ready() {
+                None
+            } else {
+                nested_recovery.or_else(|| {
+                    serde_json::to_value(devmap_store::RecoveryAction::for_repo_root(
+                        &attribution.root,
+                    ))
+                    .ok()
+                })
+            };
+            (nested_state, recovery)
+        } else if name == "devmap_status" {
+            let (s, r) = status_payload_index_health(object, &attribution.root);
+            (s, r.and_then(|rec| serde_json::to_value(rec).ok()))
+        } else if let Some(verdict) = store_health {
+            let recovery = if verdict.index_state.is_ready() {
+                None
+            } else {
+                verdict
+                    .recovery_action
+                    .or_else(|| {
+                        Some(devmap_store::RecoveryAction::for_repo_root(
+                            &attribution.root,
+                        ))
+                    })
+                    .and_then(|rec| serde_json::to_value(rec).ok())
+            };
+            (verdict.index_state, recovery)
+        } else if object
+            .get("unavailable")
+            .and_then(Value::as_array)
+            .is_some_and(|rows| !rows.is_empty())
+        {
+            (
+                devmap_store::IndexState::Degraded,
+                serde_json::to_value(devmap_store::RecoveryAction::for_repo_root(
+                    &attribution.root,
+                ))
+                .ok(),
+            )
+        } else if object
+            .get("stale")
+            .and_then(Value::as_array)
+            .is_some_and(|rows| !rows.is_empty())
+            || object
+                .get("source_freshness")
+                .and_then(|sf| sf.get("fresh"))
+                .and_then(Value::as_bool)
+                == Some(false)
+        {
+            (
+                devmap_store::IndexState::Stale,
+                serde_json::to_value(devmap_store::RecoveryAction::for_repo_root(
+                    &attribution.root,
+                ))
+                .ok(),
+            )
+        } else {
+            (devmap_store::IndexState::Ready, None)
+        };
+
+    if let Some(object) = value.as_object_mut() {
+        object.insert("index_state".into(), json!(state.as_str()));
+        if !state.is_ready() {
+            if let Some(rec) = recovery_value {
+                object.entry("recovery_action".to_string()).or_insert(rec);
+            }
+        }
+    }
 }
 
 /// Whether `value` (or any nested query envelope up to depth 4) carries an
@@ -8796,72 +9154,52 @@ mod cache_open_stat_and_poison_tests {
 
     #[test]
     fn output_schemas_publish_index_state_and_recovery_action() {
-        // Composite single-repo tools whose `index_state` and `recovery_action`
-        // live inside nested `Response<T>` envelopes rather than top-level keys.
-        const NESTED_ENVELOPE_TOOLS: &[&str] = &[
-            "ask_evidence",
-            "neighbors",
-            "clones",
-            "bloat",
-            "intel",
-            "preview",
-            "explore",
-            "affected",
-        ];
-        // Non-StoreVerdict single-repo tools (status reports store readiness
-        // directly; architecture/routes/api_impact/cypher/suspects/blast use
-        // dedicated availability/complete contracts; diff_check, breaking_check
-        // and shape_check report git-range/scan completeness through
-        // `complete`, `degraded` and `scan` instead).
-        const NON_VERDICT_SINGLE_REPO_TOOLS: &[&str] = &[
-            "status",
-            "architecture",
-            "routes",
-            "api_impact",
-            "cypher",
-            "suspects",
-            "blast",
-            "diff_check",
-            "breaking_check",
-            "shape_check",
-        ];
-
         let mut checked = Vec::new();
-        for tool in super::TOOLS
+        for (name, cmd) in super::TOOLS
             .iter()
-            .filter(|t| t.category != super::ToolCategory::Workspace)
+            .map(|t| (t.name, t.cmd))
+            .chain(std::iter::once(super::EXP_CONTEXT_PACK_TOOL))
         {
-            if NESTED_ENVELOPE_TOOLS.contains(&tool.cmd)
-                || NON_VERDICT_SINGLE_REPO_TOOLS.contains(&tool.cmd)
-            {
-                continue;
-            }
-            let schema = super::describe_output(tool.cmd);
+            let schema = super::describe_output(cmd);
             let props = schema["properties"]
                 .as_object()
                 .expect("output schema must have properties object");
+            let required = schema["required"]
+                .as_array()
+                .expect("output schema must have required array");
             assert!(
                 props.contains_key("index_state"),
-                "{} ({}) outputSchema must include index_state",
-                tool.name,
-                tool.cmd
+                "{name} ({cmd}) outputSchema must include index_state"
+            );
+            assert!(
+                required.iter().any(|v| v.as_str() == Some("index_state")),
+                "{name} ({cmd}) outputSchema must require index_state"
             );
             assert!(
                 props.contains_key("recovery_action"),
-                "{} ({}) outputSchema must include recovery_action",
-                tool.name,
-                tool.cmd
+                "{name} ({cmd}) outputSchema must include recovery_action"
             );
-            checked.push(tool.cmd);
+            assert!(
+                !required
+                    .iter()
+                    .any(|v| v.as_str() == Some("recovery_action")),
+                "{name} ({cmd}) outputSchema must keep recovery_action optional"
+            );
+            checked.push(cmd);
         }
 
+        assert_eq!(
+            checked.len(),
+            super::TOOLS.len() + 1,
+            "every single MCP tool (including experimental context_pack) must be verified"
+        );
         assert!(
             checked.contains(&"semantic_conflicts"),
-            "semantic_conflicts must be covered by single-repo outputSchema check"
+            "semantic_conflicts must be covered by outputSchema check"
         );
         assert!(
             checked.contains(&"merge_queue_plan"),
-            "merge_queue_plan must be covered by single-repo outputSchema check"
+            "merge_queue_plan must be covered by outputSchema check"
         );
 
         let attribution = json!({
@@ -8963,14 +9301,19 @@ mod cache_open_stat_and_poison_tests {
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
         // Open an empty store with 0 persisted generations (unbuilt).
         let _store = devmap_store::Store::open(&db).unwrap();
-        let slot = Arc::new(StoreSlot::new(&db));
+        let slot = Arc::new(StoreSlot::new(&db).with_tool_set(super::ToolSet::All));
 
-        // Status intentionally reports store health without failing closed.
+        // Status also reports unified top-level index_state='unbuilt' and promotes isError: true.
         let status_reply = call_status(&slot).await.expect("status reply");
         assert_eq!(
             status_reply["result"]["isError"],
-            json!(false),
-            "devmap_status must stay isError: false on unbuilt store: {status_reply}"
+            json!(true),
+            "devmap_status must promote isError: true on unbuilt store: {status_reply}"
+        );
+        assert_eq!(
+            status_reply["result"]["structuredContent"]["index_state"],
+            json!("unbuilt"),
+            "devmap_status must report index_state='unbuilt' on unbuilt store: {status_reply}"
         );
 
         let cases: [(&str, Value); 7] = [
@@ -9043,7 +9386,7 @@ mod cache_open_stat_and_poison_tests {
         let db = root.join(".devmap").join("devmap.sqlite");
         std::fs::create_dir_all(db.parent().unwrap()).unwrap();
         let _store = devmap_store::Store::open(&db).unwrap();
-        let slot = Arc::new(StoreSlot::new(&db));
+        let slot = Arc::new(StoreSlot::new(&db).with_tool_set(super::ToolSet::All));
 
         let cases: [(&str, Value); 2] = [
             (
@@ -9171,6 +9514,7 @@ mod cache_open_stat_and_poison_tests {
             &[],
             true,
             super::ToolSet::All,
+            None,
             Some(50_000),
         );
         assert_eq!(explicit_res["isError"], json!(false), "{explicit_res}");
@@ -9544,6 +9888,7 @@ mod cache_open_stat_and_poison_tests {
                 &[],
                 true,
                 super::ToolSet::All,
+                None,
                 Some(500),
             );
             assert_eq!(
@@ -9672,7 +10017,7 @@ mod cache_open_stat_and_poison_tests {
             assert_eq!(changed, 1);
         }
 
-        let slot = Arc::new(StoreSlot::new(&db));
+        let slot = Arc::new(StoreSlot::new(&db).with_tool_set(super::ToolSet::All));
         let key = StoreSlot::damage_key(&db);
 
         // 1. Trigger `devmap_search` through full MCP tool dispatch.
@@ -10376,7 +10721,7 @@ pub fn entry() -> i32 {
         )
         .unwrap();
 
-        let slot = Arc::new(StoreSlot::new(&db_path));
+        let slot = Arc::new(StoreSlot::new(&db_path).with_tool_set(super::ToolSet::All));
 
         // 1. tools/list advertises devmap_semantic_conflicts
         let list_frame = json!({
@@ -11783,5 +12128,176 @@ def handle_request(token):
             json!({"target_a": "main", "target_b": "HEAD", "limit": 128})
         )
         .is_ok());
+    }
+
+    #[tokio::test]
+    async fn default_tool_set_is_core_and_lists_eleven_core_tools() {
+        assert_eq!(super::ToolSet::default(), super::ToolSet::Core);
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-default-tool-set-core-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = dir.join(".devmap/devmap.sqlite");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let _store = devmap_store::Store::open(&db).unwrap();
+        let slot = std::sync::Arc::new(super::StoreSlot::new(&db));
+        assert_eq!(slot.tool_set(), super::ToolSet::Core);
+
+        let parsed = super::handle_line(&slot, r#"{"jsonrpc":"2.0","id":1,"method":"tools/list"}"#)
+            .await
+            .expect("tools/list reply");
+        let mut listed: Vec<&str> = parsed["result"]["tools"]
+            .as_array()
+            .expect("tools array")
+            .iter()
+            .map(|t| t["name"].as_str().expect("tool name"))
+            .collect();
+        listed.sort();
+        let mut expected: Vec<&str> = super::CORE_TOOL_NAMES.to_vec();
+        expected.sort();
+        assert_eq!(listed, expected);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diagnostics_kind_is_symbol_kind_and_clone_kind_filters_clones() {
+        let validate_tool_call =
+            |tool: &str, args: Value| -> Result<crate::protocol::IpcCommand, String> {
+                let cmd = super::to_ipc_command(tool, Some(&args))
+                    .map_err(|err| err.message().to_string())?;
+                let req = crate::protocol::IpcRequest {
+                    version: crate::protocol::PROTOCOL_VERSION,
+                    command: cmd,
+                };
+                crate::protocol::validate_request(&req)?;
+                Ok(req.command)
+            };
+
+        // dead_symbols accepts symbol kind in `kind` and folds it into `kinds`.
+        let cmd = validate_tool_call(
+            "devmap_diagnostics",
+            json!({"check": "dead_symbols", "kind": "function"}),
+        )
+        .expect("dead_symbols with kind=function must succeed");
+        assert!(matches!(
+            cmd,
+            crate::protocol::IpcCommand::Diagnostics { ref kinds, .. } if kinds == &vec!["function".to_string()]
+        ));
+
+        // dead_symbols rejects `clone_kind` and rejects clone types in `kind`.
+        assert!(validate_tool_call(
+            "devmap_diagnostics",
+            json!({"check": "dead_symbols", "clone_kind": "exact"})
+        )
+        .is_err());
+        assert!(validate_tool_call(
+            "devmap_diagnostics",
+            json!({"check": "dead_symbols", "kind": "exact"})
+        )
+        .is_err());
+
+        // clones accepts `clone_kind`, accepts deprecated `kind` fallback when `clone_kind` is omitted,
+        // and rejects passing both or passing a symbol kind.
+        let cmd = validate_tool_call(
+            "devmap_diagnostics",
+            json!({"check": "clones", "clone_kind": "exact"}),
+        )
+        .expect("clones with clone_kind=exact must succeed");
+        assert!(matches!(
+            cmd,
+            crate::protocol::IpcCommand::Diagnostics { ref clone_kind, .. } if clone_kind.as_deref() == Some("exact")
+        ));
+
+        let cmd = validate_tool_call(
+            "devmap_diagnostics",
+            json!({"check": "clones", "kind": "exact"}),
+        )
+        .expect("clones deprecated kind=exact fallback must succeed");
+        assert!(matches!(
+            cmd,
+            crate::protocol::IpcCommand::Diagnostics { ref clone_kind, .. } if clone_kind.as_deref() == Some("exact")
+        ));
+
+        assert!(validate_tool_call(
+            "devmap_diagnostics",
+            json!({"check": "clones", "kind": "exact", "clone_kind": "near"})
+        )
+        .is_err());
+        assert!(validate_tool_call(
+            "devmap_diagnostics",
+            json!({"check": "clones", "kind": "function"})
+        )
+        .is_err());
+
+        // snapshot accepts both symbol kind in `kind` and clone type in `clone_kind`,
+        // and rejects clone types in `kind`.
+        let cmd = validate_tool_call(
+            "devmap_diagnostics",
+            json!({"check": "snapshot", "kind": "function", "clone_kind": "structural"}),
+        )
+        .expect("snapshot with kind=function and clone_kind=structural must succeed");
+        assert!(matches!(
+            cmd,
+            crate::protocol::IpcCommand::Diagnostics { ref kinds, ref clone_kind, .. }
+            if kinds == &vec!["function".to_string()] && clone_kind.as_deref() == Some("structural")
+        ));
+        assert!(validate_tool_call(
+            "devmap_diagnostics",
+            json!({"check": "snapshot", "kind": "exact"})
+        )
+        .is_err());
+    }
+
+    #[tokio::test]
+    async fn unbuilt_store_synthesizes_index_state_and_is_error_for_previously_exempt_tools() {
+        let dir = std::env::temp_dir().join(format!(
+            "devmap-unbuilt-exempt-tools-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let db = dir.join(".devmap/devmap.sqlite");
+        std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+        let _store = devmap_store::Store::open(&db).unwrap();
+        let slot = std::sync::Arc::new(super::StoreSlot::new(&db));
+
+        let calls = [
+            ("devmap_status", json!({})),
+            ("devmap_architecture", json!({})),
+            ("devmap_explore", json!({"query": "main"})),
+            ("devmap_clones", json!({})),
+        ];
+
+        for (tool, args) in calls {
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": tool,
+                    "arguments": args
+                }
+            });
+            let parsed = super::handle_line(&slot, &frame.to_string())
+                .await
+                .unwrap_or_else(|| panic!("{tool} returned no reply"));
+            let result = &parsed["result"];
+            assert_eq!(
+                result["isError"],
+                json!(true),
+                "{tool} on unbuilt store must promote isError to true: {parsed}"
+            );
+            let sc = &result["structuredContent"];
+            assert_eq!(
+                sc["index_state"],
+                json!("unbuilt"),
+                "{tool} on unbuilt store must synthesize top-level index_state='unbuilt': {sc}"
+            );
+            assert!(
+                sc["recovery_action"].is_object() && sc["recovery_action"]["command"].is_string(),
+                "{tool} on unbuilt store must include non-null recovery_action: {sc}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

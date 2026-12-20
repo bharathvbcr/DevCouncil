@@ -58,8 +58,13 @@ func setupShiftedOffsetMergeQueueFixture(t *testing.T) (fx *gitHTTPFixture, base
 	t.Helper()
 	fx = newGitHTTPFixture(t, "")
 	baseSrc := `pub fn alpha() -> i32 {
-    let x = 1;
-    x + 1
+    let a = 1;
+    let b = 2;
+    let c = 3;
+    let d = 4;
+    let e = 5;
+    let x = 6;
+    a + b + c + d + e + x
 }
 
 pub fn beta() -> i32 {
@@ -69,20 +74,22 @@ pub fn beta() -> i32 {
 `
 	baseSHA = fx.commitFile("src/shared.rs", baseSrc, "base commit")
 
-	// PR head expands alpha()'s body (shifting beta()'s byte offsets relative to base)
-	// without touching beta().
+	// PR head expands the top of alpha()'s body (shifting beta()'s byte offsets
+	// relative to base) while leaving the bottom of alpha() untouched so 3-way
+	// git merge-tree merges cleanly and Stage 4 detects the semantic conflict.
 	runGit(t, fx.workDir, "checkout", "-b", "pr-head", baseSHA)
 	headSrc := strings.Replace(
 		baseSrc,
-		"    let x = 1;\n    x + 1",
-		"    let pad_a = 100;\n    let pad_b = 200;\n    let pad_c = pad_a + pad_b;\n    let x = 10;\n    x + pad_c",
+		"    let a = 1;",
+		"    let pad_a = 100;\n    let pad_b = 200;\n    let pad_c = pad_a + pad_b;\n    let a = 10 + pad_c;",
 		1,
 	)
 	headSHA = fx.commitFile("src/shared.rs", headSrc, "pr head shifts offsets and edits alpha")
 
-	// Sibling PR 1 edits alpha() from base -> direct symbol conflict with PR head.
+	// Sibling PR 1 edits the bottom of alpha() from base -> clean 3-way textual
+	// merge with PR head, direct symbol conflict on alpha() in Stage 4.
 	runGit(t, fx.workDir, "checkout", "-b", "sib-conflict", baseSHA)
-	sibConflictSrc := strings.Replace(baseSrc, "let x = 1;", "let x = 99;", 1)
+	sibConflictSrc := strings.Replace(baseSrc, "let x = 6;", "let x = 99;", 1)
 	sibConflictSHA = fx.commitFile("src/shared.rs", sibConflictSrc, "sibling edits alpha")
 
 	// Sibling PR 2 edits only beta() from base -> disjoint from PR head and sibling 1.
@@ -192,7 +199,7 @@ func TestCLIRunnerStage4BuildsIsolatedBaseWorktreeWithoutClobberingHead(t *testi
 		t.Fatalf("stat head devmap store %q before Stage 4: %v", headStatusBefore.DBPath, err)
 	}
 
-	stage4Plan, _ := runner.runMergeQueuePlanStage(ctx, checkout, req)
+	stage4Plan, _ := runner.runMergeQueuePlanStage(ctx, checkout, req, DedupReport{})
 	if stage4Plan == nil || stage4Plan.Status != "conflicts" || !stage4Plan.Verified {
 		checkout.cleanup()
 		t.Fatalf("expected verified Stage 4 plan, got %+v", stage4Plan)
@@ -287,7 +294,7 @@ func TestCLIRunnerStage4DegradesCleanlyOnWorktreeOrBuildFailure(t *testing.T) {
 		// Pass a valid-format 40-hex SHA that does not exist in the repo so `git worktree add` fails.
 		badReq := req
 		badReq.BaseSHA = strings.Repeat("0", 40)
-		plan, _ := runner.runMergeQueuePlanStage(ctx, checkout, badReq)
+		plan, _ := runner.runMergeQueuePlanStage(ctx, checkout, badReq, DedupReport{})
 		if plan == nil {
 			t.Fatalf("expected degraded MergeQueuePlanReport, got nil")
 		}
@@ -442,5 +449,81 @@ func TestCLIRunnerStage4NativeGitMergeTreeCatchesUnindexedSiblingConflicts(t *te
 	renderMergeQueuePlanMarkdown(&md, plan, res.Dedup.MergeQueueLabels)
 	if !strings.Contains(md.String(), "`README.md`") || !strings.Contains(md.String(), "`git_merge_tree`") {
 		t.Fatalf("expected Markdown summary to display README.md and git_merge_tree:\n%s", md.String())
+	}
+}
+
+func TestCLIRunnerStage4ReceivesStage1MergeTreeConflictsAndSplitsBatches(t *testing.T) {
+	devmapBin := testsupport.Devmap(t)
+	fx := newGitHTTPFixture(t, "")
+
+	fx.commitFile("src/alpha.rs", "pub fn alpha() -> i32 { 1 }\n", "base alpha.rs")
+	fx.commitFile("src/beta.rs", "pub fn beta() -> i32 { 2 }\n", "base beta.rs")
+	baseSHA := fx.commitFile("NOTES.txt", "line 1\nline 2\n", "base NOTES.txt")
+
+	// Target PR edits alpha() and NOTES.txt line 1.
+	runGit(t, fx.workDir, "checkout", "-b", "pr-head", baseSHA)
+	fx.commitFile("src/alpha.rs", "pub fn alpha() -> i32 { 10 }\n", "head edits alpha")
+	headSHA := fx.commitFile("NOTES.txt", "line 1 from head\nline 2\n", "head edits NOTES.txt")
+
+	// Sibling PR edits beta() (disjoint CSR symbol!) and NOTES.txt line 1 (textual git merge-tree conflict!).
+	runGit(t, fx.workDir, "checkout", "-b", "sib-textual", baseSHA)
+	fx.commitFile("src/beta.rs", "pub fn beta() -> i32 { 20 }\n", "sib edits beta")
+	sibSHA := fx.commitFile("NOTES.txt", "line 1 from sibling\nline 2\n", "sib edits NOTES.txt")
+
+	fx.pushAll()
+
+	runner := &CLIRunner{
+		DevCouncilBin: writeStage3IndexingFakeDevCouncil(t),
+		DevMapBin:     devmapBin,
+		BuildIndex:    true,
+		Timeout:       2 * time.Minute,
+	}
+
+	req := RunRequest{
+		Owner:      "acme",
+		Repo:       "demo",
+		CloneURL:   fx.cloneURL,
+		BaseRef:    "main",
+		BaseSHA:    baseSHA,
+		HeadSHA:    headSHA,
+		PullNumber: 50,
+		EventType:  "pull_request",
+		Siblings: []SiblingPR{
+			{Number: 51, BaseSHA: baseSHA, HeadSHA: sibSHA},
+		},
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	res, err := runner.RunSuite(ctx, req)
+	if err != nil {
+		t.Fatalf("RunSuite failed: %v", err)
+	}
+	if len(res.Dedup.Overlaps) != 1 || !res.Dedup.Overlaps[0].HasConflict {
+		t.Fatalf("expected Stage 1 textual conflict overlap, got %+v", res.Dedup.Overlaps)
+	}
+
+	plan := res.Dedup.MergeQueuePlan
+	if plan == nil {
+		t.Fatalf("expected Stage 4 MergeQueuePlan to be populated")
+	}
+	if plan.Status != "conflicts" || !plan.Verified {
+		t.Fatalf("expected verified conflicts plan, got status=%q verified=%v reason=%q", plan.Status, plan.Verified, plan.DegradedReason)
+	}
+	if len(plan.CompatibleBatches) != 2 {
+		t.Fatalf("expected conflicting PRs in 2 separate compatible batches, got %+v", plan.CompatibleBatches)
+	}
+	foundMergeTreeEdge := false
+	for _, edge := range plan.ConflictMatrix {
+		if edge.GitMergeTreeConflict {
+			foundMergeTreeEdge = true
+			if len(edge.MergeTreePaths) != 1 || edge.MergeTreePaths[0] != "NOTES.txt" {
+				t.Fatalf("expected merge_tree_paths=[NOTES.txt], got %v", edge.MergeTreePaths)
+			}
+		}
+	}
+	if !foundMergeTreeEdge {
+		t.Fatalf("expected git_merge_tree_conflict=true edge in conflict_matrix, got %+v", plan.ConflictMatrix)
 	}
 }
