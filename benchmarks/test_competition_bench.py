@@ -16,7 +16,7 @@ from competition_bench import (
     ARMS, Adapter, BenchError, MCP, Recorder, TOOLS, accuracy_mode, bench_env,
     bootstrap_median_ci, callers_projection, check_host_load,
     classify_latency_difference, compute_noise_floor, counterbalanced_orders,
-    fixture_sources, latency_mode, load_scip_manifest, parse_args,
+    fixture_sources, latency_mode, load_scip_manifest, measure_cbm_store_bytes, parse_args,
     parse_perf_instructions, qualify_search, run_rounds,
     score_stratified_callers, search_projection, source_guard, stop,
     summarize_latency, validate_custom_peers,
@@ -1511,6 +1511,117 @@ class LocalPeersAdapterAndProjectionTests(unittest.TestCase):
             binaries = json.loads((out_dir / "binaries.json").read_text())
             self.assertIn("gitnexus", binaries)
             self.assertIn("aider", binaries)
+
+
+class CbmPersistenceTests(unittest.TestCase):
+    def test_cbm_adapter_persistence_flag(self):
+        root = Path("/tmp/demo-repo")
+        state = Path("/tmp/demo-state")
+        default_adapter = Adapter("cbm", "/usr/bin/cbm", root, state, "proj")
+        self.assertFalse(default_adapter.cbm_persistence)
+        default_cmd = default_adapter.build(True)
+        self.assertIn("--persistence", default_cmd)
+        self.assertEqual(default_cmd[default_cmd.index("--persistence") + 1], "false")
+
+        persist_adapter = Adapter("cbm", "/usr/bin/cbm", root, state, "proj", cbm_persistence=True)
+        self.assertTrue(persist_adapter.cbm_persistence)
+        persist_cmd = persist_adapter.build(True)
+        self.assertIn("--persistence", persist_cmd)
+        self.assertEqual(persist_cmd[persist_cmd.index("--persistence") + 1], "true")
+
+    def test_parse_args_cbm_persistence_flag(self):
+        default_args = parse_args(["--config", "c.json", "--out", "o"])
+        self.assertFalse(default_args.cbm_persistence)
+
+        enabled_args = parse_args(["--config", "c.json", "--out", "o", "--cbm-persistence"])
+        self.assertTrue(enabled_args.cbm_persistence)
+
+        lat_args = parse_args(["latency", "--config", "c.json", "--out", "o", "--cbm-persistence"])
+        self.assertTrue(lat_args.cbm_persistence)
+
+    def test_measure_cbm_store_bytes_sums_cache_and_repo_artifact(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            base = Path(tmp)
+            root = base / "repo"
+            state = base / "state"
+            root.mkdir()
+            state.mkdir()
+
+            empty = measure_cbm_store_bytes(root, state)
+            self.assertEqual(empty, {"cache_dir_bytes": 0, "repo_artifact_bytes": 0, "total_bytes": 0})
+
+            cache_dir = state / "cbm"
+            cache_dir.mkdir(parents=True)
+            (cache_dir / "index.db").write_bytes(b"a" * 120)
+
+            repo_store = root / ".codebase-memory"
+            repo_store.mkdir(parents=True)
+            (repo_store / "graph.db.zst").write_bytes(b"b" * 380)
+
+            measured = measure_cbm_store_bytes(root, state)
+            self.assertEqual(measured["cache_dir_bytes"], 120)
+            self.assertEqual(measured["repo_artifact_bytes"], 380)
+            self.assertEqual(measured["total_bytes"], 500)
+
+    def test_latency_mode_records_cbm_store_size_with_persistence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            repo = root / "demo-repo"
+            repo.mkdir()
+            (repo / "hello.py").write_text("def hello():\n    return 1\n")
+            subprocess.run(["git", "init", "-q"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+            subprocess.run(["git", "config", "user.name", "Test"], cwd=repo, check=True)
+            subprocess.run(["git", "add", "."], cwd=repo, check=True)
+            subprocess.run(["git", "commit", "-q", "-m", "init"], cwd=repo, check=True)
+            commit = subprocess.run(
+                ["git", "rev-parse", "HEAD"], cwd=repo, check=True, text=True, capture_output=True
+            ).stdout.strip()
+
+            cbm_stub = root / "cbm-stub"
+            cbm_stub.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args and args[0] == '--version':\n"
+                "    print('codebase-memory-mcp 0.6.1')\n"
+                "elif len(args) >= 2 and args[0] == 'cli' and args[1] == 'index_repository':\n"
+                "    p_idx = args.index('--persistence')\n"
+                "    if args[p_idx + 1] != 'true':\n"
+                "        sys.exit(2)\n"
+                "    repo_path = pathlib.Path(args[args.index('--repo-path') + 1])\n"
+                "    store = repo_path / '.codebase-memory'\n"
+                "    store.mkdir(parents=True, exist_ok=True)\n"
+                "    (store / 'graph.db.zst').write_bytes(b'z' * 256)\n"
+                "    cache = pathlib.Path(os.environ['CBM_CACHE_DIR'])\n"
+                "    cache.mkdir(parents=True, exist_ok=True)\n"
+                "    (cache / 'proj.db').write_bytes(b'c' * 64)\n"
+                "    print(json.dumps({'ok': True}))\n"
+                "elif len(args) >= 2 and args[0] == 'cli' and args[1] == 'search_graph':\n"
+                "    pat = args[args.index('--name-pattern') + 1].strip('^$').replace('\\\\', '')\n"
+                "    p = pathlib.Path('gt_python/m0.py')\n"
+                "    rows = [{'file_path': 'gt_python/m0.py', 'name': pat}] if p.exists() and pat in p.read_text() else []\n"
+                "    print(json.dumps({'results': rows, 'total': len(rows)}))\n"
+            )
+            cbm_stub.chmod(cbm_stub.stat().st_mode | stat.S_IEXEC)
+
+            cfg = {
+                "cbm": str(cbm_stub),
+                "repositories": [{"name": "demo", "path": str(repo), "revision": commit}],
+            }
+            out_dir = root / "out-cbm"
+            out_dir.mkdir()
+            args = parse_args(["--mode", "latency", "--config", "c.json", "--out", str(out_dir),
+                               "--repeat", "2", "--aa-rounds", "2", "--max-load", "50.0", "--cbm-persistence"])
+            latency_mode(args, cfg, out_dir, Recorder(out_dir), load_fn=lambda: (0.2, 0.2, 0.2))
+            summary = json.loads((out_dir / "summary.json").read_text())
+            self.assertIn("store_sizes", summary)
+            self.assertEqual(summary["store_sizes"]["demo-cbm"]["repo_artifact_bytes"], 256)
+            self.assertEqual(summary["store_sizes"]["demo-cbm"]["cache_dir_bytes"], 64)
+            self.assertEqual(summary["store_sizes"]["demo-cbm"]["total_bytes"], 320)
+            size_file = out_dir / "demo-cbm" / "cbm-store-size.json"
+            self.assertTrue(size_file.exists())
+            self.assertEqual(json.loads(size_file.read_text())["total_bytes"], 320)
 
 
 if __name__ == "__main__":

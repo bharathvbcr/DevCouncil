@@ -113,7 +113,7 @@ impl Host {
         <Self as clap::ValueEnum>::value_variants()
     }
 
-    fn skill_destinations(self) -> &'static [&'static str] {
+    pub(crate) fn skill_destinations(self) -> &'static [&'static str] {
         match self {
             Self::Cursor => &[".cursor/skills"],
             Self::Claude => &[".claude/skills"],
