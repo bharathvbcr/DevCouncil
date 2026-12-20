@@ -1185,6 +1185,8 @@ pub enum IpcCommand {
         limit: usize,
         #[serde(default = "default_merge_queue_max_targets")]
         max_targets: usize,
+        #[serde(default)]
+        external_conflicts: Vec<devmap_query::ExternalConflictPair>,
     },
     /// Static read/write access provenance for one target or a batch of up to 32 targets.
     Access {
@@ -2547,6 +2549,7 @@ trace or pass a symbol name, file path, or `file::symbol`"
             base_ref,
             limit,
             max_targets,
+            external_conflicts,
         } => {
             devmap_query::contract::validate_merge_queue_plan_inputs(
                 targets,
@@ -2565,6 +2568,40 @@ trace or pass a symbol name, file path, or `file::symbol`"
                     return Err(format!(
                         "merge_queue_plan base_ref exceeds {MAX_QUERY_BYTES} bytes"
                     ));
+                }
+            }
+            const MAX_EXTERNAL_CONFLICT_PAIRS: usize = 1024;
+            const MAX_EXTERNAL_CONFLICT_PATHS_PER_PAIR: usize = 512;
+            if external_conflicts.len() > MAX_EXTERNAL_CONFLICT_PAIRS {
+                return Err(format!(
+                    "merge_queue_plan external_conflicts exceeds {MAX_EXTERNAL_CONFLICT_PAIRS} pairs"
+                ));
+            }
+            for (idx, pair) in external_conflicts.iter().enumerate() {
+                if pair.target_a.trim().is_empty() || pair.target_b.trim().is_empty() {
+                    return Err(format!(
+                        "merge_queue_plan external_conflicts[{idx}] has empty target_a or target_b"
+                    ));
+                }
+                if pair.target_a.len() > MAX_QUERY_BYTES
+                    || pair.target_b.len() > MAX_QUERY_BYTES
+                    || pair.source.len() > MAX_QUERY_BYTES
+                {
+                    return Err(format!(
+                        "merge_queue_plan external_conflicts[{idx}] field exceeds {MAX_QUERY_BYTES} bytes"
+                    ));
+                }
+                if pair.paths.len() > MAX_EXTERNAL_CONFLICT_PATHS_PER_PAIR {
+                    return Err(format!(
+                        "merge_queue_plan external_conflicts[{idx}] exceeds {MAX_EXTERNAL_CONFLICT_PATHS_PER_PAIR} paths"
+                    ));
+                }
+                for p in &pair.paths {
+                    if p.len() > MAX_QUERY_BYTES {
+                        return Err(format!(
+                            "merge_queue_plan external_conflicts[{idx}] path exceeds {MAX_QUERY_BYTES} bytes"
+                        ));
+                    }
                 }
             }
             ("", default_budget(), 1, None)
@@ -4129,12 +4166,14 @@ pub(crate) fn dispatch_with_stacked(
             base_ref,
             limit,
             max_targets,
+            external_conflicts,
         } => {
             let root = conflict_query_root(store, stacked)?;
             let opts = devmap_query::MergeQueuePlanOptions {
                 base_ref,
                 limit,
                 max_targets,
+                external_conflicts,
                 ..Default::default()
             };
             let report = engine.merge_queue_plan(&root, &targets, &opts)?;
@@ -8905,6 +8944,7 @@ mod workspace_socket_tests {
             base_ref: None,
             limit: 16,
             max_targets: 32,
+            external_conflicts: Vec::new(),
         }))
         .is_err());
 
@@ -8915,6 +8955,7 @@ mod workspace_socket_tests {
                     base_ref: None,
                     limit,
                     max_targets,
+                    external_conflicts: Vec::new(),
                 }))
                 .is_err(),
                 "expected IPC merge_queue_plan to reject max_targets={max_targets}, limit={limit}"
@@ -9181,5 +9222,69 @@ mod workspace_socket_tests {
                 "{tool} retry_guidance must mention `budget`: {guidance}"
             );
         }
+    }
+
+    #[test]
+    fn ipc_merge_queue_plan_external_conflicts_wire_compat_and_validation() {
+        // Omitting external_conflicts from JSON must deserialize cleanly (wire-compatible).
+        let legacy_json = json!({
+            "version": PROTOCOL_VERSION,
+            "cmd": "merge_queue_plan",
+            "targets": ["pr-a", "pr-b"]
+        });
+        let legacy_req: IpcRequest =
+            serde_json::from_value(legacy_json).expect("deserialize legacy MergeQueuePlan");
+        assert!(validate_request(&legacy_req).is_ok());
+        match legacy_req.command {
+            IpcCommand::MergeQueuePlan {
+                external_conflicts, ..
+            } => assert!(external_conflicts.is_empty()),
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Supplying external_conflicts must deserialize with default source and pass validation.
+        let with_ext_json = json!({
+            "version": PROTOCOL_VERSION,
+            "cmd": "merge_queue_plan",
+            "targets": ["pr-a", "pr-b"],
+            "external_conflicts": [
+                {
+                    "target_a": "pr-a",
+                    "target_b": "pr-b",
+                    "paths": ["NOTES.txt"]
+                }
+            ]
+        });
+        let with_ext_req: IpcRequest = serde_json::from_value(with_ext_json)
+            .expect("deserialize MergeQueuePlan with external_conflicts");
+        assert!(validate_request(&with_ext_req).is_ok());
+        match with_ext_req.command {
+            IpcCommand::MergeQueuePlan {
+                external_conflicts, ..
+            } => {
+                assert_eq!(external_conflicts.len(), 1);
+                assert_eq!(external_conflicts[0].source, "git_merge_tree");
+                assert_eq!(external_conflicts[0].paths, vec!["NOTES.txt".to_string()]);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // Empty target_a/target_b must be rejected by validate_request.
+        let bad_req = IpcRequest {
+            version: PROTOCOL_VERSION,
+            command: IpcCommand::MergeQueuePlan {
+                targets: vec!["pr-a".into(), "pr-b".into()],
+                base_ref: None,
+                limit: 16,
+                max_targets: 32,
+                external_conflicts: vec![devmap_query::ExternalConflictPair {
+                    target_a: "".into(),
+                    target_b: "pr-b".into(),
+                    source: "git_merge_tree".into(),
+                    paths: vec!["NOTES.txt".into()],
+                }],
+            },
+        };
+        assert!(validate_request(&bad_req).is_err());
     }
 }
