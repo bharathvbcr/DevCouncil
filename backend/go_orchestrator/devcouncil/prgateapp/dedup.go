@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha256"
+	"encoding/hex"
 	"fmt"
 	"go/parser"
 	"go/scanner"
@@ -482,6 +483,23 @@ func computeGitPatchID(ctx context.Context, repoDir string, env []string, baseSH
 		return "", nil
 	}
 	return fields[0], nil
+}
+
+// computeExactDiffDigest computes an exact, whitespace-sensitive SHA-256 digest
+// of hardened `git diff --no-ext-diff --no-textconv --binary <baseSHA> <headSHA>`.
+// Unlike computeGitPatchID (which uses whitespace-blind `git patch-id --stable`
+// for Stage 1 duplicate PR detection), any whitespace, indentation, or hunk
+// change produces a distinct digest for verdict cache keying.
+func computeExactDiffDigest(ctx context.Context, repoDir string, env []string, baseSHA, headSHA string) (string, error) {
+	diffBytes, err := runHardenedGitBytes(ctx, repoDir, env, nil, "diff", "--no-ext-diff", "--no-textconv", "--binary", baseSHA, headSHA)
+	if err != nil {
+		return "", err
+	}
+	if len(diffBytes) == 0 {
+		return "", nil
+	}
+	sum := sha256.Sum256(diffBytes)
+	return hex.EncodeToString(sum[:]), nil
 }
 
 func gitDiffChangedPaths(ctx context.Context, repoDir string, env []string, baseSHA, headSHA string) ([]string, error) {

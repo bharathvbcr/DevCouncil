@@ -98,6 +98,7 @@ type Result struct {
 	Range        verify.RangeResult
 	RangeGitErr  error
 	Report       prgate.Report
+	Blast        *devmap.Blast
 }
 
 // Run executes the full PR gate verification and DevMap blast pipeline once
@@ -431,6 +432,7 @@ func Run(ctx context.Context, opts Options) Result {
 		Range:        rangeRes,
 		RangeGitErr:  rangeGitErr,
 		Report:       rep,
+		Blast:        blast,
 	}
 }
 

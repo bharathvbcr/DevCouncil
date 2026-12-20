@@ -243,14 +243,40 @@ func TestVerdictCacheTenantIsolationAndBounds(t *testing.T) {
 	cache.now = func() time.Time { return now }
 
 	k1 := VerdictCommitKey{InstallationID: 100, Owner: "acme", Repo: "app", BaseSHA: testBaseSHA, HeadSHA: testHeadSHA, ToolVersion: "v1"}
-	p1 := VerdictPatchKey{InstallationID: 100, Owner: "acme", Repo: "app", BaseRef: "main", TargetPatchID: "patch-1", ToolVersion: "v1"}
+	p1 := VerdictPatchKey{InstallationID: 100, Owner: "acme", Repo: "app", BaseRef: "main", DiffDigest: "digest-1", ToolVersion: "v1"}
 	v1 := CachedVerdict{
-		PRGate:       prgate.Report{Outcome: prgate.OutcomeSuccess, BaseSHA: testBaseSHA, HeadSHA: testHeadSHA},
-		Verify:       VerifyReport{Verdict: VerifyVerdictPassed, Passed: true, ChangedFiles: []string{"a.go"}},
-		BaseSHA:      testBaseSHA,
-		HeadSHA:      testHeadSHA,
-		ChangedFiles: []string{"a.go"},
+		PRGate:         prgate.Report{Outcome: prgate.OutcomeSuccess, BaseSHA: testBaseSHA, HeadSHA: testHeadSHA, Blast: prgate.BlastQualification{Complete: true}},
+		Verify:         VerifyReport{Verdict: VerifyVerdictPassed, Passed: true, ChangedFiles: []string{"a.go"}},
+		BaseSHA:        testBaseSHA,
+		HeadSHA:        testHeadSHA,
+		ChangedFiles:   []string{"a.go"},
+		BlastComplete:  true,
+		ImpactedFiles:  []string{"b.go", "a_test.go"},
+		TouchedSymbols: []string{"a.go::Foo"},
 	}
+	cache.Put(k1, p1, v1)
+	if got, ok := cache.GetByPatchID(p1); !ok || !got.BlastComplete || len(got.ImpactedFiles) != 2 || len(got.TouchedSymbols) != 1 {
+		t.Fatalf("expected complete blast metadata to be retained in CachedVerdict, got ok=%t verdict=%+v", ok, got)
+	}
+
+	// Incomplete Blast must NOT retain ImpactedFiles or TouchedSymbols.
+	kIncomplete := VerdictCommitKey{InstallationID: 100, Owner: "acme", Repo: "app", BaseSHA: testBaseSHA, HeadSHA: "5555555555555555555555555555555555555555", ToolVersion: "v1"}
+	cache.Put(kIncomplete, VerdictPatchKey{}, CachedVerdict{
+		PRGate:         prgate.Report{Outcome: prgate.OutcomeSuccess, BaseSHA: testBaseSHA, HeadSHA: kIncomplete.HeadSHA, Blast: prgate.BlastQualification{Complete: false}},
+		Verify:         VerifyReport{Verdict: VerifyVerdictPassed, Passed: true, ChangedFiles: []string{"a.go"}},
+		BaseSHA:        testBaseSHA,
+		HeadSHA:        kIncomplete.HeadSHA,
+		ChangedFiles:   []string{"a.go"},
+		BlastComplete:  true,
+		ImpactedFiles:  []string{"b.go"},
+		TouchedSymbols: []string{"a.go::Foo"},
+	})
+	if got, ok := cache.GetByCommit(kIncomplete); !ok || got.BlastComplete || len(got.ImpactedFiles) != 0 || len(got.TouchedSymbols) != 0 {
+		t.Fatalf("expected incomplete blast to clear BlastComplete/ImpactedFiles/TouchedSymbols, got ok=%t verdict=%+v", ok, got)
+	}
+	// Reset cache to test bounded LRU eviction with maxEntries = 2 cleanly.
+	cache = NewVerdictCache(time.Hour, 2)
+	cache.now = func() time.Time { return now }
 	cache.Put(k1, p1, v1)
 
 	// Different installationID must NOT see tenant 100's verdict.
@@ -381,14 +407,20 @@ func TestCleanRebasePatchIDVerdictCacheHitAndOverlapFallback(t *testing.T) {
 	}
 
 	gh := &fakeGitHub{}
+	snapCache, err := NewSnapshotCache(t.TempDir(), 256<<20)
+	if err != nil {
+		t.Fatalf("NewSnapshotCache: %v", err)
+	}
 	// A report without DevMap's blast analysis is degraded and never cached, so
 	// the pipeline gets a real devmap to produce cacheable verdicts.
 	cliRunner := &CLIRunner{
-		DevMapBin:   testsupport.Devmap(t),
-		DCVerifyBin: writeFakeDCVerify(t, countFile),
-		BuildIndex:  true,
-		Timeout:     time.Minute,
+		DevMapBin:     testsupport.Devmap(t),
+		DCVerifyBin:   writeFakeDCVerify(t, countFile),
+		BuildIndex:    true,
+		Timeout:       time.Minute,
+		SnapshotCache: snapCache,
 	}
+	publishBaseSnapshotForTest(t, cliRunner, fx.workDir, base2, 888, "acme", "rebase-demo")
 	srv := NewServer(ServerConfig{
 		WebhookSecret: testSecret,
 		GitHub:        gh,
