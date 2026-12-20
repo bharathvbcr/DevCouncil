@@ -1280,12 +1280,27 @@ fn collect_hook_commands(value: &serde_json::Value, out: &mut Vec<String>) {
     }
 }
 
-/// Split a shell command string into words the way a POSIX shell would for
-/// quoting: single quotes are literal, double quotes allow backslash escapes,
-/// a backslash outside quotes escapes the next character, and unquoted `;|&()`
-/// and whitespace separate words. Expansion is not performed: `$VAR` stays
-/// text, which is what lets the caller see it.
+/// Split a shell command string into words for the current platform's shell
+/// quoting rules.
 fn shell_words(command: &str) -> Vec<String> {
+    #[cfg(windows)]
+    {
+        shell_words_with(command, true)
+    }
+    #[cfg(not(windows))]
+    {
+        shell_words_with(command, false)
+    }
+}
+
+/// Split a shell command string into words: on Unix (`windows == false`),
+/// single quotes are literal, double quotes allow POSIX backslash escapes, and
+/// a backslash outside quotes escapes the next character; on Windows
+/// (`windows == true`), backslashes are literal path separators both inside
+/// `"..."` and outside quotes so `cmd.exe` double-quoted paths (including UNC
+/// paths) are never corrupted. Expansion is not performed: `$VAR` stays text,
+/// which is what lets the caller see it.
+fn shell_words_with(command: &str, windows: bool) -> Vec<String> {
     let mut words = Vec::new();
     let mut current = String::new();
     let mut in_word = false;
@@ -1306,7 +1321,7 @@ fn shell_words(command: &str) -> Vec<String> {
                 while let Some(q) = chars.next() {
                     match q {
                         '"' => break,
-                        '\\' => {
+                        '\\' if !windows => {
                             if let Some(next) = chars.next() {
                                 if !matches!(next, '"' | '\\' | '$' | '`') {
                                     current.push('\\');
@@ -1318,7 +1333,7 @@ fn shell_words(command: &str) -> Vec<String> {
                     }
                 }
             }
-            '\\' => {
+            '\\' if !windows => {
                 in_word = true;
                 if let Some(next) = chars.next() {
                     current.push(next);
@@ -3145,6 +3160,26 @@ mod tests {
         assert!(pieces.contains(&"./devmap"), "{pieces:?}");
         assert!(word_references_devmap("DEVMAP.PS1") && word_references_devmap("./devmap.cmd"));
         assert!(!word_references_devmap("devmapper") && !word_references_devmap("devmap.txt"));
+    }
+
+    #[test]
+    fn shell_words_windows_preserves_backslashes_in_double_quoted_paths() {
+        assert_eq!(
+            shell_words_with(r#""C:\Users\R&D\bin\devmap.exe" hook session-start"#, true),
+            [r"C:\Users\R&D\bin\devmap.exe", "hook", "session-start"]
+        );
+        assert_eq!(
+            shell_words_with(r#""\\server\share\devmap.exe" hook session-start"#, true),
+            [r"\\server\share\devmap.exe", "hook", "session-start"]
+        );
+        assert_eq!(
+            shell_words_with(r#""C:\$dir\devmap.exe" hook session-start"#, true),
+            [r"C:\$dir\devmap.exe", "hook", "session-start"]
+        );
+        assert_eq!(
+            shell_words_with(r#""C:\Program Files\devmap\devmap.exe" hook stop"#, true),
+            [r"C:\Program Files\devmap\devmap.exe", "hook", "stop"]
+        );
     }
 
     #[test]

@@ -3983,9 +3983,53 @@ pub(crate) fn shell_single_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-/// Single-quote an executable path for a host shell command, or refuse a
-/// path single quotes cannot hold.
+/// Quote an executable path for a host shell command on the current platform,
+/// or refuse a path that the platform shell cannot hold safely.
+///
+/// Dispatches via `#[cfg(windows)]` to [`shell_quote_hook_executable_with`]:
+/// Unix uses POSIX single quotes; Windows uses validated `cmd.exe` double
+/// quotes.
 pub(crate) fn shell_quote_hook_executable(text: &str) -> anyhow::Result<String> {
+    #[cfg(windows)]
+    {
+        shell_quote_hook_executable_with(text, true)
+    }
+    #[cfg(not(windows))]
+    {
+        shell_quote_hook_executable_with(text, false)
+    }
+}
+
+/// [`shell_quote_hook_executable`] parameterized on the target platform so
+/// both Unix and Windows quoting rules are unit-tested on every OS.
+pub(crate) fn shell_quote_hook_executable_with(
+    text: &str,
+    windows: bool,
+) -> anyhow::Result<String> {
+    if windows {
+        if text.bytes().any(|byte| matches!(byte, b'\n' | b'\r' | 0)) {
+            bail!(
+                "the devmap executable path contains a newline, carriage return, or NUL \
+                 which cmd.exe cannot safely quote in a double-quoted shell command; \
+                 install devmap at another path or pass --binary"
+            );
+        }
+        if text.contains('"') {
+            bail!(
+                "the devmap executable path contains a double quote (`\"`) \
+                 which cmd.exe cannot safely quote in a double-quoted shell command; \
+                 install devmap at another path or pass --binary"
+            );
+        }
+        if text.contains('%') {
+            bail!(
+                "the devmap executable path contains `%`, which cmd.exe expands inside \
+                 double quotes and cannot safely quote; \
+                 install devmap at another path or pass --binary"
+            );
+        }
+        return Ok(format!("\"{text}\""));
+    }
     if text.bytes().any(|byte| matches!(byte, b'\n' | b'\r' | 0)) {
         bail!(
             "the devmap executable path contains a newline, carriage return, or NUL \
@@ -4744,6 +4788,74 @@ mod tests {
         assert_eq!(shell_single_quote("a'b"), "'a'\\''b'");
         assert_eq!(shell_single_quote("$(touch x)"), "'$(touch x)'");
         assert_eq!(shell_single_quote("`touch x`"), "'`touch x`'");
+    }
+
+    #[test]
+    fn shell_quote_hook_executable_windows_double_quotes_metacharacters() {
+        assert_eq!(
+            shell_quote_hook_executable_with(r"C:\Users\R&D\bin\devmap.exe", true).unwrap(),
+            r#""C:\Users\R&D\bin\devmap.exe""#
+        );
+        for path in [
+            r"C:\Program Files\DevMap\devmap.exe",
+            r"C:\Users\a&b|c^d<e>f(g)'h\devmap.exe",
+            r"\\server\share\R&D\devmap.exe",
+        ] {
+            assert_eq!(
+                shell_quote_hook_executable_with(path, true).unwrap(),
+                format!("\"{path}\""),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_quote_hook_executable_windows_refuses_unsafe_characters() {
+        for (path, expected) in [
+            (r"C:\Users\%TEMP%\devmap.exe", "%"),
+            (r#"C:\Users\a"b\devmap.exe"#, "double quote"),
+            ("C:\\Users\\a\nb\\devmap.exe", "newline"),
+            ("C:\\Users\\a\rb\\devmap.exe", "carriage return"),
+            ("C:\\Users\\a\0b\\devmap.exe", "NUL"),
+        ] {
+            let err = shell_quote_hook_executable_with(path, true)
+                .expect_err(&format!("must refuse {path:?}"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains(expected) && msg.contains("cmd.exe") && msg.contains("--binary"),
+                "{path:?} -> {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_quote_hook_executable_unix_keeps_single_quoting() {
+        assert_eq!(
+            shell_quote_hook_executable_with("/opt/it's/R&D/devmap", false).unwrap(),
+            "'/opt/it'\\''s/R&D/devmap'"
+        );
+        assert_eq!(
+            shell_quote_hook_executable_with("/opt/%VAR%/\"q\"/devmap", false).unwrap(),
+            "'/opt/%VAR%/\"q\"/devmap'"
+        );
+        for path in ["/tmp/a\nb/devmap", "/tmp/a\rb/devmap", "/tmp/a\0b/devmap"] {
+            assert!(
+                shell_quote_hook_executable_with(path, false).is_err(),
+                "must refuse {path:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn shell_command_uses_platform_hook_quoting() {
+        let exe = if cfg!(windows) {
+            PathBuf::from(r"C:\Users\R&D\bin\devmap.exe")
+        } else {
+            PathBuf::from("/opt/R&D/bin/devmap")
+        };
+        let cmd = shell_command(&exe, HookEvent::SessionStart).unwrap();
+        let expected_quote = shell_quote_hook_executable(exe.to_str().unwrap()).unwrap();
+        assert_eq!(cmd, format!("{expected_quote} hook session-start"));
     }
 
     #[cfg(unix)]

@@ -4145,9 +4145,9 @@ fn generated_hooks(document: &Value) -> bool {
 /// True for `<exe> hook <event>`, where `<exe>` is what DevMap writes or wrote
 /// for its own binary: a quoted absolute path to an executable named `devmap`,
 /// or the bare name `devmap` ([`claude::plugin_command`] emits it when `devmap`
-/// on `PATH` is this binary). `'…'` is the form written now
-/// (`shell_single_quote`, with `'\''` for an apostrophe), `"…"` an earlier
-/// release's. The event must be one DevMap installs a handler for. `dev hook
+/// on `PATH` is this binary). `'…'` is the Unix form (`shell_single_quote`,
+/// with `'\''` for an apostrophe), `"…"` is the Windows form (`cmd.exe`
+/// double quotes) and an earlier release's. The event must be one DevMap installs a handler for. `dev hook
 /// pre-tool-use` and `npx husky hook stop` are other tools' hooks.
 fn is_devmap_hook_command(command: &str) -> bool {
     let Some((executable, tail)) = split_quoted_word(command) else {
@@ -4581,10 +4581,12 @@ mod plugin_asset_tests {
             ["command"]
             .as_str()
             .unwrap();
-        assert!(
-            command.starts_with(&format!("'{DRIVE}/opt/it'\\''s/devmap' hook ")),
-            "{command}"
-        );
+        let expected_prefix = if cfg!(windows) {
+            format!("\"{DRIVE}/opt/it's/devmap\" hook ")
+        } else {
+            format!("'{DRIVE}/opt/it'\\''s/devmap' hook ")
+        };
+        assert!(command.starts_with(&expected_prefix), "{command}");
         assert!(generated_hooks(&hooks), "{hooks}");
         assert!(!is_devmap_hook_command("'/opt/it'\\''s/other' hook stop"));
     }
@@ -4602,10 +4604,28 @@ mod plugin_asset_tests {
         assert!(is_devmap_hook_command(&format!(
             "'{DRIVE}/opt/devmap.exe' hook session-start"
         )));
+        assert!(is_devmap_hook_command(&format!(
+            "\"{DRIVE}/opt/R&D/devmap.exe\" hook session-start"
+        )));
+        assert_eq!(
+            split_quoted_word(r#""C:\Users\R&D\bin\devmap.exe" hook session-start"#),
+            Some((
+                r"C:\Users\R&D\bin\devmap.exe".to_string(),
+                " hook session-start"
+            ))
+        );
         #[cfg(windows)]
-        assert!(is_devmap_hook_command(
-            "'C:\\x\\devmap.exe' hook session-start"
-        ));
+        {
+            assert!(is_devmap_hook_command(
+                "'C:\\x\\devmap.exe' hook session-start"
+            ));
+            assert!(is_devmap_hook_command(
+                r#""C:\x\devmap.exe" hook session-start"#
+            ));
+            assert!(is_devmap_hook_command(
+                r#""C:\Users\R&D\devmap.exe" hook session-start"#
+            ));
+        }
     }
 }
 

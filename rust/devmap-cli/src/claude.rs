@@ -1684,9 +1684,23 @@ pub fn reachable_command(
     }
 }
 
-/// One shell-form hook command: `'<abs>' hook <event>`.
+/// One shell-form hook command: `'<abs>' hook <event>` on Unix,
+/// `"<abs>" hook <event>` on Windows.
 fn hook_shell_command(exe_text: &str, event: &str) -> anyhow::Result<String> {
-    let quoted = crate::hook::shell_quote_hook_executable(exe_text)?;
+    #[cfg(windows)]
+    {
+        hook_shell_command_with(exe_text, event, true)
+    }
+    #[cfg(not(windows))]
+    {
+        hook_shell_command_with(exe_text, event, false)
+    }
+}
+
+/// [`hook_shell_command`] parameterized on the target platform so Windows and
+/// Unix hook command emission are unit-tested on every OS.
+fn hook_shell_command_with(exe_text: &str, event: &str, windows: bool) -> anyhow::Result<String> {
+    let quoted = crate::hook::shell_quote_hook_executable_with(exe_text, windows)?;
     Ok(format!("{quoted} hook {event}"))
 }
 
@@ -1695,11 +1709,11 @@ fn hook_shell_command(exe_text: &str, event: &str) -> anyhow::Result<String> {
 /// `subcommands` is the parser's own list; a missing `hook` subcommand is
 /// refused rather than written.
 ///
-/// Shell-form only: `"command": "'<abs>' hook <event>"`. The executable is
-/// single-quoted so a shell does not expand `$(...)` or backticks in the
-/// path. No `args`, no `async`, no `${CLAUDE_PROJECT_DIR}` — Cursor drops
-/// args, Codex ignores async, and root selection happens inside the hook
-/// from stdin.
+/// Shell-form only: `"command": "'<abs>' hook <event>"` on Unix or
+/// `"command": "\"<abs>\" hook <event>"` on Windows. The executable is quoted
+/// for the host shell so metacharacters in the path stay literal. No `args`,
+/// no `async`, no `${CLAUDE_PROJECT_DIR}` — Cursor drops args, Codex ignores
+/// async, and root selection happens inside the hook from stdin.
 pub fn hooks_block(executable: &Path, subcommands: &[String]) -> anyhow::Result<Value> {
     hooks_block_without(executable, subcommands, &[])
 }
@@ -4122,9 +4136,10 @@ mod tests {
             .filter(|entry| entry["matcher"] == "Shell")
             .collect();
         assert_eq!(shell.len(), 1, "{entries:?}");
+        let expected_exe = crate::hook::shell_quote_hook_executable(exe.to_str().unwrap()).unwrap();
         assert_eq!(
             shell[0]["command"],
-            format!("'{}' hook post-tool-use", exe.display())
+            format!("{expected_exe} hook post-tool-use")
         );
         assert!(doc["hooks"].get("afterShellExecution").is_none());
     }
@@ -4279,6 +4294,132 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&dir);
         let _ = std::fs::remove_file(&marker);
+    }
+
+    /// On Windows, hosts run shell-form hook commands through `cmd.exe /C`.
+    /// Single quotes are literal to `cmd.exe` and leave `&`, `|`, `<`, `>`
+    /// unquoted; double quotes keep them literal. The marker is the proof.
+    #[cfg(windows)]
+    #[test]
+    fn hooks_block_double_quotes_windows_metacharacters_under_cmd_exe() {
+        use std::os::windows::process::CommandExt;
+
+        let marker = std::env::temp_dir().join(format!(
+            "devmap-win-hook-quote-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let _ = std::fs::remove_file(&marker);
+        let dir = marker.with_extension("dir");
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let marker_str = marker.to_str().expect("temp path is UTF-8");
+        let paths = [
+            format!(r"C:\tmp\R&type nul>{marker_str}&rem\devmap.exe"),
+            format!(r"C:\tmp\a|type nul>{marker_str}&rem\devmap.exe"),
+            format!(r"C:\tmp\my bin\a^b<c>d(e)'f&type nul>{marker_str}&rem\devmap.exe"),
+        ];
+        for path in &paths {
+            let exe = Path::new(path);
+            let block = hooks_block(exe, &["hook".to_string()]).expect("claude hooks emit");
+            let codex = codex_hooks_block(exe, &["hook".to_string()]).expect("codex hooks emit");
+            let cursor = cursor_hooks_document(exe).expect("cursor hooks emit");
+
+            let mut commands = Vec::new();
+            for doc in [&block, &codex] {
+                for groups in doc["hooks"].as_object().unwrap().values() {
+                    for group in groups.as_array().unwrap() {
+                        for handler in group["hooks"].as_array().unwrap() {
+                            commands.push(handler["command"].as_str().unwrap().to_string());
+                        }
+                    }
+                }
+            }
+            for entries in cursor["hooks"].as_object().unwrap().values() {
+                for entry in entries.as_array().unwrap() {
+                    commands.push(entry["command"].as_str().unwrap().to_string());
+                }
+            }
+            assert!(!commands.is_empty(), "emitters produced no commands");
+
+            for command in &commands {
+                assert!(
+                    command.starts_with('"'),
+                    "Windows executable must be double-quoted: {command}"
+                );
+                let status = std::process::Command::new("cmd.exe")
+                    .arg("/D")
+                    .arg("/C")
+                    .raw_arg(command)
+                    .current_dir(&dir)
+                    .stdin(std::process::Stdio::null())
+                    .stdout(std::process::Stdio::null())
+                    .stderr(std::process::Stdio::null())
+                    .status()
+                    .expect("cmd.exe runs");
+                assert!(
+                    !marker.exists(),
+                    "cmd.exe executed injected metacharacters ({status}) from {path:?}: {command}"
+                );
+            }
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+        let _ = std::fs::remove_file(&marker);
+    }
+
+    #[test]
+    fn hook_shell_command_windows_quotes_metacharacters_and_refuses_unsafe_chars() {
+        for path in [
+            r"C:\Users\R&D\bin\devmap.exe",
+            r"C:\Program Files\DevMap\devmap.exe",
+            r"C:\Users\a&b|c^d<e>f(g)'h\devmap.exe",
+        ] {
+            let cmd = hook_shell_command_with(path, "session-start", true).unwrap();
+            assert_eq!(cmd, format!("\"{path}\" hook session-start"), "{path}");
+        }
+        for (path, expected) in [
+            (r"C:\Users\%VAR%\devmap.exe", "%"),
+            (r#"C:\Users\bad"dir\devmap.exe"#, "double quote"),
+            ("C:\\Users\\a\nb\\devmap.exe", "newline"),
+            ("C:\\Users\\a\rb\\devmap.exe", "carriage return"),
+            ("C:\\Users\\a\0b\\devmap.exe", "NUL"),
+        ] {
+            let err = hook_shell_command_with(path, "session-start", true)
+                .expect_err(&format!("must refuse {path:?}"));
+            let msg = err.to_string();
+            assert!(
+                msg.contains(expected) && msg.contains("cmd.exe"),
+                "{path:?} -> {msg}"
+            );
+        }
+    }
+
+    #[test]
+    fn hooks_emitters_all_use_platform_hook_quoting() {
+        let exe = absolute_fixture("/Users/R&D/bin/devmap.exe");
+        let expected_quote =
+            crate::hook::shell_quote_hook_executable(exe.to_str().unwrap()).unwrap();
+        let claude_block = hooks_block(&exe, &["hook".to_string()]).unwrap();
+        let codex_block = codex_hooks_block(&exe, &["hook".to_string()]).unwrap();
+        let cursor_doc = cursor_hooks_document(&exe).unwrap();
+
+        let claude_cmd = claude_block["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        let codex_cmd = codex_block["hooks"]["SessionStart"][0]["hooks"][0]["command"]
+            .as_str()
+            .unwrap();
+        let cursor_cmd = cursor_doc["hooks"]["sessionStart"][0]["command"]
+            .as_str()
+            .unwrap();
+
+        let expected = format!("{expected_quote} hook session-start");
+        assert_eq!(claude_cmd, expected);
+        assert_eq!(codex_cmd, expected);
+        assert_eq!(cursor_cmd, expected);
     }
 
     #[test]
@@ -4796,7 +4937,14 @@ mod tests {
         assert!(judge_command_word("~/devmap", None, None).is_err());
         assert!(command_word_defect("'$CLAUDE_PROJECT_DIR'/devmap hook x").is_some());
         assert!(command_word_defect(&format!("'{usr_bin}' hook x")).is_none());
+        assert!(command_word_defect(&format!("\"{usr_bin}\" hook x")).is_none());
         assert!(command_word_defect("devmap hook x").is_some());
+        assert_eq!(
+            command_executable_word(r#""C:\Users\R&D\devmap.exe" hook session-start"#),
+            r"C:\Users\R&D\devmap.exe"
+        );
+        #[cfg(windows)]
+        assert!(command_word_defect(r#""C:\Users\R&D\devmap.exe" hook session-start"#).is_none());
     }
 
     #[test]
