@@ -1,0 +1,466 @@
+[
+  {
+    "round": 0,
+    "position": 0,
+    "arm": "a",
+    "cold_wall_s": 167.113,
+    "cold_peak_rss_mib": 5472.6,
+    "resolver_sidecar_bytes": 62184674,
+    "cold_query_ms": 3128.68,
+    "inc2_wall_s": 35.24,
+    "inc2_peak_rss_mib": 2499.07,
+    "inc2_query_ms": 2160.77,
+    "cold_counts": {
+      "files": 5112,
+      "symbols": 153824,
+      "edges": 581009,
+      "unresolved_calls": 1183744
+    },
+    "inc2_counts": {
+      "files": 5112,
+      "symbols": 153825,
+      "edges": 581010,
+      "unresolved_calls": 1183744
+    },
+    "cold_queries": {
+      "status": {
+        "counts": null,
+        "index_state": "ready"
+      },
+      "search": {
+        "shown": 28,
+        "hidden": 2095,
+        "top5": [
+          "apps/mobile/src/client/noiseRelayTransport.ts::RelayHttpError.status",
+          "apps/mobile/src/protocol/types.ts::SubagentSummary.status",
+          "apps/mobile/src/protocol/types.ts::SteeringConfirmResp.status",
+          "harness/FrameRate.ts::PhaseResult.status",
+          "harness/devmapPanelFixture.ts::PanelScenario.status"
+        ]
+      }
+    },
+    "inc2_queries": {
+      "status": {
+        "counts": null,
+        "index_state": "ready"
+      },
+      "search": {
+        "shown": 28,
+        "hidden": 2096,
+        "top5": [
+          "apps/mobile/src/client/noiseRelayTransport.ts::RelayHttpError.status",
+          "apps/mobile/src/protocol/types.ts::SubagentSummary.status",
+          "apps/mobile/src/protocol/types.ts::SteeringConfirmResp.status",
+          "harness/FrameRate.ts::PhaseResult.status",
+          "harness/devmapPanelFixture.ts::PanelScenario.status"
+        ]
+      }
+    }
+  },
+  {
+    "round": 0,
+    "position": 1,
+    "arm": "b",
+    "cold_wall_s": 169.095,
+    "cold_peak_rss_mib": 5439.58,
+    "resolver_sidecar_bytes": 59440466,
+    "cold_query_ms": 3746.55,
+    "inc2_wall_s": 34.87,
+    "inc2_peak_rss_mib": 2496.27,
+    "inc2_query_ms": 2088.85,
+    "cold_counts": {
+      "files": 5112,
+      "symbols": 153824,
+      "edges": 581009,
+      "unresolved_calls": 1183744
+    },
+    "inc2_counts": {
+      "files": 5112,
+      "symbols": 153825,
+      "edges": 581010,
+      "unresolved_calls": 1183744
+    },
+    "cold_queries": {
+      "status": {
+        "counts": null,
+        "index_state": "ready"
+      },
+      "search": {
+        "shown": 28,
+        "hidden": 2095,
+        "top5": [
+          "apps/mobile/src/client/noiseRelayTransport.ts::RelayHttpError.status",
+          "apps/mobile/src/protocol/types.ts::SubagentSummary.status",
+          "apps/mobile/src/protocol/types.ts::SteeringConfirmResp.status",
+          "harness/FrameRate.ts::PhaseResult.status",
+          "harness/devmapPanelFixture.ts::PanelScenario.status"
+        ]
+      }
+    },
+    "inc2_queries": {
+      "status": {
+        "counts": null,
+        "index_state": "ready"
+      },
+      "search": {
+        "shown": 28,
+        "hidden": 2096,
+        "top5": [
+          "apps/mobile/src/client/noiseRelayTransport.ts::RelayHttpError.status",
+          "apps/mobile/src/protocol/types.ts::SubagentSummary.status",
+          "apps/mobile/src/protocol/types.ts::SteeringConfirmResp.status",
+          "harness/FrameRate.ts::PhaseResult.status",
+          "harness/devmapPanelFixture.ts::PanelScenario.status"
+        ]
+      }
+    }
+  },
+  {
+    "round": 1,
+    "position": 0,
+    "arm": "b",
+    "cold_wall_s": 177.6,
+    "cold_peak_rss_mib": 5443.79,
+    "resolver_sidecar_bytes": 59440456,
+    "cold_query_ms": 3534.28,
+    "inc2_wall_s": 34.162,
+    "inc2_peak_rss_mib": 2497.79,
+    "inc2_query_ms": 2071.25,
+    "cold_counts": {
+      "files": 5112,
+      "symbols": 153824,
+      "edges": 581009,
+      "unresolved_calls": 1183744
+    },
+    "inc2_counts": {
+      "files": 5112,
+      "symbols": 153825,
+      "edges": 581010,
+      "unresolved_calls": 1183744
+    },
+    "cold_queries": {
+      "status": {
+        "counts": null,
+        "index_state": "ready"
+      },
+      "search": {
+        "shown": 28,
+        "hidden": 2095,
+        "top5": [
+          "apps/mobile/src/client/noiseRelayTransport.ts::RelayHttpError.status",
+          "apps/mobile/src/protocol/types.ts::SubagentSummary.status",
+          "apps/mobile/src/protocol/types.ts::SteeringConfirmResp.status",
+          "harness/FrameRate.ts::PhaseResult.status",
+          "harness/devmapPanelFixture.ts::PanelScenario.status"
+        ]
+      }
+    },
+    "inc2_queries": {
+      "status": {
+        "counts": null,
+        "index_state": "ready"
+      },
+      "search": {
+        "shown": 28,
+        "hidden": 2096,
+        "top5": [
+          "apps/mobile/src/client/noiseRelayTransport.ts::RelayHttpError.status",
+          "apps/mobile/src/protocol/types.ts::SubagentSummary.status",
+          "apps/mobile/src/protocol/types.ts::SteeringConfirmResp.status",
+          "harness/FrameRate.ts::PhaseResult.status",
+          "harness/devmapPanelFixture.ts::PanelScenario.status"
+        ]
+      }
+    }
+  },
+  {
+    "round": 1,
+    "position": 1,
+    "arm": "a",
+    "cold_wall_s": 172.613,
+    "cold_peak_rss_mib": 5474.44,
+    "resolver_sidecar_bytes": 62184815,
+    "cold_query_ms": 3846.57,
+    "inc2_wall_s": 36.946,
+    "inc2_peak_rss_mib": 2501.0,
+    "inc2_query_ms": 2042.09,
+    "cold_counts": {
+      "files": 5112,
+      "symbols": 153824,
+      "edges": 581009,
+      "unresolved_calls": 1183744
+    },
+    "inc2_counts": {
+      "files": 5112,
+      "symbols": 153825,
+      "edges": 581010,
+      "unresolved_calls": 1183744
+    },
+    "cold_queries": {
+      "status": {
+        "counts": null,
+        "index_state": "ready"
+      },
+      "search": {
+        "shown": 28,
+        "hidden": 2095,
+        "top5": [
+          "apps/mobile/src/client/noiseRelayTransport.ts::RelayHttpError.status",
+          "apps/mobile/src/protocol/types.ts::SubagentSummary.status",
+          "apps/mobile/src/protocol/types.ts::SteeringConfirmResp.status",
+          "harness/FrameRate.ts::PhaseResult.status",
+          "harness/devmapPanelFixture.ts::PanelScenario.status"
+        ]
+      }
+    },
+    "inc2_queries": {
+      "status": {
+        "counts": null,
+        "index_state": "ready"
+      },
+      "search": {
+        "shown": 28,
+        "hidden": 2096,
+        "top5": [
+          "apps/mobile/src/client/noiseRelayTransport.ts::RelayHttpError.status",
+          "apps/mobile/src/protocol/types.ts::SubagentSummary.status",
+          "apps/mobile/src/protocol/types.ts::SteeringConfirmResp.status",
+          "harness/FrameRate.ts::PhaseResult.status",
+          "harness/devmapPanelFixture.ts::PanelScenario.status"
+        ]
+      }
+    }
+  },
+  {
+    "round": 2,
+    "position": 0,
+    "arm": "b",
+    "cold_wall_s": 170.664,
+    "cold_peak_rss_mib": 5443.11,
+    "resolver_sidecar_bytes": 59440383,
+    "cold_query_ms": 2988.35,
+    "inc2_wall_s": 33.807,
+    "inc2_peak_rss_mib": 2499.14,
+    "inc2_query_ms": 2065.4,
+    "cold_counts": {
+      "files": 5112,
+      "symbols": 153824,
+      "edges": 581009,
+      "unresolved_calls": 1183744
+    },
+    "inc2_counts": {
+      "files": 5112,
+      "symbols": 153825,
+      "edges": 581010,
+      "unresolved_calls": 1183744
+    },
+    "cold_queries": {
+      "status": {
+        "counts": null,
+        "index_state": "ready"
+      },
+      "search": {
+        "shown": 28,
+        "hidden": 2095,
+        "top5": [
+          "apps/mobile/src/client/noiseRelayTransport.ts::RelayHttpError.status",
+          "apps/mobile/src/protocol/types.ts::SubagentSummary.status",
+          "apps/mobile/src/protocol/types.ts::SteeringConfirmResp.status",
+          "harness/FrameRate.ts::PhaseResult.status",
+          "harness/devmapPanelFixture.ts::PanelScenario.status"
+        ]
+      }
+    },
+    "inc2_queries": {
+      "status": {
+        "counts": null,
+        "index_state": "ready"
+      },
+      "search": {
+        "shown": 28,
+        "hidden": 2096,
+        "top5": [
+          "apps/mobile/src/client/noiseRelayTransport.ts::RelayHttpError.status",
+          "apps/mobile/src/protocol/types.ts::SubagentSummary.status",
+          "apps/mobile/src/protocol/types.ts::SteeringConfirmResp.status",
+          "harness/FrameRate.ts::PhaseResult.status",
+          "harness/devmapPanelFixture.ts::PanelScenario.status"
+        ]
+      }
+    }
+  },
+  {
+    "round": 2,
+    "position": 1,
+    "arm": "a",
+    "cold_wall_s": 179.083,
+    "cold_peak_rss_mib": 5475.58,
+    "resolver_sidecar_bytes": 62184761,
+    "cold_query_ms": 2553.98,
+    "inc2_wall_s": 32.518,
+    "inc2_peak_rss_mib": 2497.91,
+    "inc2_query_ms": 2065.69,
+    "cold_counts": {
+      "files": 5112,
+      "symbols": 153824,
+      "edges": 581009,
+      "unresolved_calls": 1183744
+    },
+    "inc2_counts": {
+      "files": 5112,
+      "symbols": 153825,
+      "edges": 581010,
+      "unresolved_calls": 1183744
+    },
+    "cold_queries": {
+      "status": {
+        "counts": null,
+        "index_state": "ready"
+      },
+      "search": {
+        "shown": 28,
+        "hidden": 2095,
+        "top5": [
+          "apps/mobile/src/client/noiseRelayTransport.ts::RelayHttpError.status",
+          "apps/mobile/src/protocol/types.ts::SubagentSummary.status",
+          "apps/mobile/src/protocol/types.ts::SteeringConfirmResp.status",
+          "harness/FrameRate.ts::PhaseResult.status",
+          "harness/devmapPanelFixture.ts::PanelScenario.status"
+        ]
+      }
+    },
+    "inc2_queries": {
+      "status": {
+        "counts": null,
+        "index_state": "ready"
+      },
+      "search": {
+        "shown": 28,
+        "hidden": 2096,
+        "top5": [
+          "apps/mobile/src/client/noiseRelayTransport.ts::RelayHttpError.status",
+          "apps/mobile/src/protocol/types.ts::SubagentSummary.status",
+          "apps/mobile/src/protocol/types.ts::SteeringConfirmResp.status",
+          "harness/FrameRate.ts::PhaseResult.status",
+          "harness/devmapPanelFixture.ts::PanelScenario.status"
+        ]
+      }
+    }
+  },
+  {
+    "round": 3,
+    "position": 0,
+    "arm": "a",
+    "cold_wall_s": 173.002,
+    "cold_peak_rss_mib": 5472.87,
+    "resolver_sidecar_bytes": 62184687,
+    "cold_query_ms": 3631.21,
+    "inc2_wall_s": 33.03,
+    "inc2_peak_rss_mib": 2498.96,
+    "inc2_query_ms": 2057.82,
+    "cold_counts": {
+      "files": 5112,
+      "symbols": 153824,
+      "edges": 581009,
+      "unresolved_calls": 1183744
+    },
+    "inc2_counts": {
+      "files": 5112,
+      "symbols": 153825,
+      "edges": 581010,
+      "unresolved_calls": 1183744
+    },
+    "cold_queries": {
+      "status": {
+        "counts": null,
+        "index_state": "ready"
+      },
+      "search": {
+        "shown": 28,
+        "hidden": 2095,
+        "top5": [
+          "apps/mobile/src/client/noiseRelayTransport.ts::RelayHttpError.status",
+          "apps/mobile/src/protocol/types.ts::SubagentSummary.status",
+          "apps/mobile/src/protocol/types.ts::SteeringConfirmResp.status",
+          "harness/FrameRate.ts::PhaseResult.status",
+          "harness/devmapPanelFixture.ts::PanelScenario.status"
+        ]
+      }
+    },
+    "inc2_queries": {
+      "status": {
+        "counts": null,
+        "index_state": "ready"
+      },
+      "search": {
+        "shown": 28,
+        "hidden": 2096,
+        "top5": [
+          "apps/mobile/src/client/noiseRelayTransport.ts::RelayHttpError.status",
+          "apps/mobile/src/protocol/types.ts::SubagentSummary.status",
+          "apps/mobile/src/protocol/types.ts::SteeringConfirmResp.status",
+          "harness/FrameRate.ts::PhaseResult.status",
+          "harness/devmapPanelFixture.ts::PanelScenario.status"
+        ]
+      }
+    }
+  },
+  {
+    "round": 3,
+    "position": 1,
+    "arm": "b",
+    "cold_wall_s": 170.095,
+    "cold_peak_rss_mib": 5441.02,
+    "resolver_sidecar_bytes": 59440444,
+    "cold_query_ms": 4501.57,
+    "inc2_wall_s": 33.998,
+    "inc2_peak_rss_mib": 2497.27,
+    "inc2_query_ms": 2057.19,
+    "cold_counts": {
+      "files": 5112,
+      "symbols": 153824,
+      "edges": 581009,
+      "unresolved_calls": 1183744
+    },
+    "inc2_counts": {
+      "files": 5112,
+      "symbols": 153825,
+      "edges": 581010,
+      "unresolved_calls": 1183744
+    },
+    "cold_queries": {
+      "status": {
+        "counts": null,
+        "index_state": "ready"
+      },
+      "search": {
+        "shown": 28,
+        "hidden": 2095,
+        "top5": [
+          "apps/mobile/src/client/noiseRelayTransport.ts::RelayHttpError.status",
+          "apps/mobile/src/protocol/types.ts::SubagentSummary.status",
+          "apps/mobile/src/protocol/types.ts::SteeringConfirmResp.status",
+          "harness/FrameRate.ts::PhaseResult.status",
+          "harness/devmapPanelFixture.ts::PanelScenario.status"
+        ]
+      }
+    },
+    "inc2_queries": {
+      "status": {
+        "counts": null,
+        "index_state": "ready"
+      },
+      "search": {
+        "shown": 28,
+        "hidden": 2096,
+        "top5": [
+          "apps/mobile/src/client/noiseRelayTransport.ts::RelayHttpError.status",
+          "apps/mobile/src/protocol/types.ts::SubagentSummary.status",
+          "apps/mobile/src/protocol/types.ts::SteeringConfirmResp.status",
+          "harness/FrameRate.ts::PhaseResult.status",
+          "harness/devmapPanelFixture.ts::PanelScenario.status"
+        ]
+      }
+    }
+  }
+]

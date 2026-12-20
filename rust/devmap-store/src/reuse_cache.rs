@@ -1513,12 +1513,20 @@ pub fn changed_file_state(
 /// Compute [`ChangedFileState`] directly from a [`devmap_extract::ScannedTree`]
 /// without deserializing cached extractions from SQLite.
 ///
-/// Also returns `(current_hashes, deleted_paths)` so the delta path can look up
-/// invalidated files by content hash even after `scanned.sources` is dropped.
+/// Also returns `(current_hashes, previous_changed_hashes, deleted_paths)` so
+/// the delta path can look up both invalidated files (by current content hash)
+/// and changed files' prior cached extractions (by previous content hash) even
+/// after `scanned.sources` is dropped.
+#[allow(clippy::type_complexity)]
 pub fn changed_file_state_from_scanned(
     store: &Store,
     scanned: &devmap_extract::ScannedTree,
-) -> anyhow::Result<(ChangedFileState, BTreeMap<String, u64>, Vec<String>)> {
+) -> anyhow::Result<(
+    ChangedFileState,
+    BTreeMap<String, u64>,
+    BTreeMap<String, u64>,
+    Vec<String>,
+)> {
     let previous_hashes = store.latest_file_hashes()?;
     let hashed: Vec<(String, u64)> = scanned
         .sources
@@ -1535,6 +1543,7 @@ pub fn changed_file_state_from_scanned(
                 can_narrow_write: false,
             },
             current_hashes,
+            BTreeMap::new(),
             Vec::new(),
         ));
     }
@@ -1567,6 +1576,11 @@ pub fn changed_file_state_from_scanned(
         }
     }
 
+    let previous_changed_hashes: BTreeMap<String, u64> = changed
+        .iter()
+        .filter_map(|path| previous_hashes.get(path).map(|&h| (path.clone(), h)))
+        .collect();
+
     Ok((
         ChangedFileState {
             changed,
@@ -1574,6 +1588,7 @@ pub fn changed_file_state_from_scanned(
             can_narrow_write: same_file_set,
         },
         current_hashes,
+        previous_changed_hashes,
         deleted_paths,
     ))
 }
