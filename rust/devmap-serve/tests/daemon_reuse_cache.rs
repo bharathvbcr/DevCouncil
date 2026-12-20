@@ -1,16 +1,18 @@
-//! Daemon resolution-reuse sharing tests.
+//! Daemon delta-sidecar sharing tests.
 //!
-//! Pins that `Daemon::drain_pending_batch` shares the per-file resolution reuse
-//! cache with `devmap-cli` via `devmap_store::reuse_cache`:
+//! Pins that `Daemon::drain_pending_batch` shares the 2-file delta sidecars
+//! (`resolver-index.bin.zst`, `resolution-meta.bin.zst`) with `devmap-cli` via
+//! `devmap_store::reuse_cache`, with zero `resolution-reuse-*` directories:
 //!
-//! 1. An initial drain writes per-file reuse blobs and binds `generation.json`
-//!    to the newly committed generation.
-//! 2. A subsequent drain after editing a single unrelated file reuses the
-//!    cached blobs for unchanged files, updates `generation.json` to the new
-//!    generation, and leaves the store with the exact same edges as a fresh
-//!    cold drain.
-//! 3. After a daemon drain, `devmap_store::reuse_cache::load_resolution_reuse`
-//!    sees a bound cache ready for the next CLI build or daemon drain.
+//! 1. An initial drain writes the 2-file delta sidecar set and binds
+//!    `generation.json` + `sidecar-stamp.json` + `budget.json` to the newly
+//!    committed generation.
+//! 2. A subsequent cold daemon drain after editing a single unrelated file
+//!    reuses the delta sidecars + SQLite edges, updates `generation.json` to
+//!    the new generation, and leaves the store with the exact same edges as a
+//!    fresh cold drain.
+//! 3. After a daemon drain, `devmap_store::reuse_cache::check_delta_sidecars_eligible`
+//!    sees a bound delta sidecar cache ready for the next CLI build or daemon drain.
 
 use std::collections::BTreeSet;
 use std::fs;
@@ -18,10 +20,11 @@ use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use devmap_resolve::{ResolutionLimits, Resolver};
+use devmap_resolve::ResolutionLimits;
 use devmap_serve::Daemon;
 use devmap_store::reuse_cache::{
-    check_reuse_binding, load_resolution_reuse, reuse_binding_path, reuse_dir, ChangedFileState,
+    check_delta_sidecars_eligible, check_reuse_binding, delta_reuse_dir, reuse_binding_path,
+    BUDGET_RECEIPT_FILE, RESOLUTION_META_SIDECAR, RESOLVER_INDEX_SIDECAR, SIDECAR_STAMP_FILE,
 };
 use devmap_store::Store;
 
@@ -98,18 +101,55 @@ fn daemon_drain_persists_and_reuses_resolution_cache_across_incremental_edits() 
 
     let store = fixture.store();
     let gen1 = store.latest_generation_id().unwrap().unwrap();
-    let cache_dir = reuse_dir(&fixture.root);
+    let cache_dir = delta_reuse_dir(&fixture.root);
     assert!(
         reuse_binding_path(&cache_dir).exists(),
-        "initial daemon drain must bind generation.json in the reuse cache"
+        "initial daemon drain must bind generation.json in the delta reuse cache"
     );
     assert!(
         check_reuse_binding(&cache_dir, &store).is_ok(),
-        "reuse cache must be bound to the committed generation after initial drain: {:?}",
+        "delta reuse cache must be bound to the committed generation after initial drain: {:?}",
         check_reuse_binding(&cache_dir, &store)
     );
+    assert!(
+        check_delta_sidecars_eligible(&fixture.root, &store, &ResolutionLimits::default()).is_ok(),
+        "delta sidecars must be eligible after initial drain: {:?}",
+        check_delta_sidecars_eligible(&fixture.root, &store, &ResolutionLimits::default())
+    );
+    let actual_files: BTreeSet<String> = fs::read_dir(&cache_dir)
+        .unwrap()
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    let expected_files: BTreeSet<String> = [
+        RESOLVER_INDEX_SIDECAR,
+        RESOLUTION_META_SIDECAR,
+        BUDGET_RECEIPT_FILE,
+        SIDECAR_STAMP_FILE,
+        "generation.json",
+    ]
+    .into_iter()
+    .map(str::to_string)
+    .collect();
+    assert_eq!(
+        actual_files, expected_files,
+        "delta reuse dir must contain only the 2 sidecars plus metadata"
+    );
+    let state_dir = devmap_extract::paths::state_dir(&fixture.root);
+    let has_legacy_reuse_dir = fs::read_dir(&state_dir)
+        .unwrap()
+        .filter_map(Result::ok)
+        .any(|entry| {
+            entry
+                .file_name()
+                .to_str()
+                .is_some_and(|name| name.starts_with("resolution-reuse-"))
+        });
+    assert!(
+        !has_legacy_reuse_dir,
+        "daemon drain must not create any legacy resolution-reuse-* directory"
+    );
 
-    // Edit an unrelated file and drain again.
+    // Edit an unrelated file and drain again with a fresh cold Daemon.
     fs::write(fixture.root.join("z.py"), "def z():\n    return 2\n").unwrap();
     fixture.enqueue("z.py");
     assert_eq!(fixture.daemon().drain_pending_batch().unwrap(), 1);
@@ -118,44 +158,13 @@ fn daemon_drain_persists_and_reuses_resolution_cache_across_incremental_edits() 
     assert!(gen2 > gen1, "second drain must commit a new generation");
     assert!(
         check_reuse_binding(&cache_dir, &store).is_ok(),
-        "reuse cache must be rebound to the new generation after incremental drain: {:?}",
+        "delta reuse cache must be rebound to the new generation after incremental drain: {:?}",
         check_reuse_binding(&cache_dir, &store)
     );
-
-    // A subsequent CLI build / daemon drain loading the reuse cache when
-    // `z.py` is affected must find the other 3 unchanged files warm in the cache.
-    let extractions = store.latest_extractions().unwrap();
-    // Cached blobs are also validated against the recorded resolver index
-    // dependencies, so the check needs the indexes this tree builds.
-    let mut resolver = Resolver::new();
-    resolver.index_extractions(&extractions);
-    let change_state = ChangedFileState {
-        changed: BTreeSet::from(["z.py".to_string()]),
-        can_reuse: true,
-        can_narrow_write: true,
-    };
-    let loaded = load_resolution_reuse(
-        &fixture.root,
-        &store,
-        &resolver,
-        &extractions,
-        Some(&change_state),
-        false,
-        false,
-        false,
-        &ResolutionLimits::default(),
-    )
-    .unwrap();
-    assert_eq!(
-        loaded.files.len(),
-        3,
-        "all 3 unaffected files must be warm in the reuse cache after daemon drain, diagnostics: {:?}",
-        loaded.diagnostics
-    );
     assert!(
-        loaded.diagnostics.is_empty(),
-        "unexpected reuse diagnostics after daemon drain: {:?}",
-        loaded.diagnostics
+        check_delta_sidecars_eligible(&fixture.root, &store, &ResolutionLimits::default()).is_ok(),
+        "delta sidecars must remain eligible for the next CLI build or daemon drain: {:?}",
+        check_delta_sidecars_eligible(&fixture.root, &store, &ResolutionLimits::default())
     );
 
     // Graph parity: compare against a fresh cold daemon drain of the exact same tree.
@@ -168,7 +177,7 @@ fn daemon_drain_persists_and_reuses_resolution_cache_across_incremental_edits() 
     assert_eq!(
         store.latest_edges_for_test().unwrap(),
         cold.store().latest_edges_for_test().unwrap(),
-        "incremental daemon drain with reuse must produce identical edges to a cold drain"
+        "incremental daemon drain with delta sidecars must produce identical edges to a cold drain"
     );
 }
 

@@ -3845,11 +3845,11 @@ impl Extraction {
             .collect()
     }
 
-    /// Slim projection of an [`Extraction`] for the persisted analysis cache
-    /// (`analysis-extractions.bin.zst`). Retains every field consumed by
-    /// `devmap-analyze` and generation-carry verification while stripping heavy
-    /// resolver-only side tables (`source_code`, `literals`, `local_bindings`,
-    /// language-specific fact blobs, seam sites, etc.).
+    /// Slim projection of an [`Extraction`] for the persisted analysis cache.
+    /// Retains every field consumed by `devmap-analyze` and generation-carry
+    /// verification while stripping heavy resolver-only side tables
+    /// (`source_code`, `literals`, `local_bindings`, language-specific fact
+    /// blobs, seam sites, etc.).
     pub fn for_analysis_cache(&self) -> Self {
         Self {
             file_path: self.file_path.clone(),
@@ -3916,6 +3916,112 @@ impl Extraction {
             embedded_assets: Vec::new(),
             http_client_calls: Vec::new(),
         }
+    }
+
+    /// Deserialize a full `file_payloads.extraction_json` directly into the
+    /// slim [`Self::for_analysis_cache`] projection, skipping all heavy
+    /// resolver-only JSON fields without allocating them.
+    pub fn from_json_for_analysis_cache(json: &str) -> Result<Self, serde_json::Error> {
+        #[derive(Deserialize)]
+        struct SlimExtractionWire {
+            file_path: String,
+            language: String,
+            content_hash: u64,
+            #[serde(default = "default_extraction_engine")]
+            engine: ExtractionEngine,
+            parse_outcome: ParseOutcome,
+            symbols: Vec<ExtractedSymbol>,
+            imports: Vec<ExtractedImport>,
+            calls: Vec<ExtractedCall>,
+            #[serde(default)]
+            exports: Vec<ExtractedExport>,
+            #[serde(default)]
+            references: Vec<ExtractedReference>,
+            #[serde(default)]
+            diagnostics: Vec<String>,
+            #[serde(default)]
+            routes: Vec<ExtractedRoute>,
+            #[serde(default)]
+            wiring: Vec<WiringAnnotation>,
+            #[serde(default)]
+            go_package: Option<String>,
+            #[serde(default)]
+            jvm_package: Option<String>,
+            #[serde(default)]
+            go_build_constrained: bool,
+            #[serde(default)]
+            go_interface_methods: Vec<GoInterfaceMethod>,
+            #[serde(default)]
+            go_method_params: Vec<GoMethodParams>,
+            #[serde(default)]
+            clone_blocks: Vec<ExtractedCloneBlock>,
+        }
+        let wire: SlimExtractionWire = serde_json::from_str(json)?;
+        Ok(Self {
+            file_path: wire.file_path,
+            language: wire.language,
+            content_hash: wire.content_hash,
+            engine: wire.engine,
+            parse_outcome: wire.parse_outcome,
+            symbols: wire.symbols,
+            imports: wire.imports,
+            calls: wire.calls,
+            exports: wire.exports,
+            references: wire.references,
+            diagnostics: wire.diagnostics,
+            routes: wire.routes,
+            wiring: wire.wiring,
+            go_package: wire.go_package,
+            jvm_package: wire.jvm_package,
+            scope_receivers: Vec::new(),
+            kotlin_lambda_spans: Vec::new(),
+            kotlin_fn_facts: Vec::new(),
+            kotlin_call_type_args: Vec::new(),
+            cpp_template_fn_facts: Vec::new(),
+            cpp_call_type_args: Vec::new(),
+            svelte_store_payloads: Vec::new(),
+            swift_type_aliases: Vec::new(),
+            go_build_constrained: wire.go_build_constrained,
+            go_interface_methods: wire.go_interface_methods,
+            go_method_params: wire.go_method_params,
+            go_member_names: None,
+            go_facts: None,
+            scope_locals: Vec::new(),
+            rust_inline_modules: Vec::new(),
+            rust_scope_facts: None,
+            rust_deref_targets: Vec::new(),
+            rust_blanket_impl_params: Vec::new(),
+            rust_implicit_calls: Vec::new(),
+            rust_try_conversions: Vec::new(),
+            local_bindings: Vec::new(),
+            source_code: None,
+            literals: Vec::new(),
+            js_objects: Vec::new(),
+            structural_shapes: Vec::new(),
+            jvm_decls: Vec::new(),
+            package_scopes: Vec::new(),
+            local_extents: Vec::new(),
+            decl_gaps: Vec::new(),
+            recovered_decl_ranges: Vec::new(),
+            dynamic_dispatch: Vec::new(),
+            tu_private_statics: Vec::new(),
+            java_facts: None,
+            cpp_usings: Vec::new(),
+            cpp_namespace_scopes: Vec::new(),
+            cpp_using_extracted: false,
+            csharp_usings: Vec::new(),
+            csharp_namespace_scopes: Vec::new(),
+            csharp_using_extracted: false,
+            py_facts: None,
+            csharp_project_root: None,
+            php_uses: Vec::new(),
+            php_namespace_scopes: Vec::new(),
+            clone_blocks: wire.clone_blocks,
+            process_invocations: Vec::new(),
+            go_binary_hints: Vec::new(),
+            embedded_assets: Vec::new(),
+            http_client_calls: Vec::new(),
+        })
     }
 
     /// Payload stored in `generation_files.extraction_json` and the extract

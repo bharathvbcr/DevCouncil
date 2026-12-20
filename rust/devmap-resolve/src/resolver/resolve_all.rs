@@ -4586,7 +4586,7 @@ fn merge_sorted_unresolved(
 /// Sorts `resolve_pass`'s edges into emission order. The one call production
 /// makes, so the tests in `parallel_sort_tests` exercise it rather than a copy:
 /// a switch to an unstable sort here is what they catch.
-pub(super) fn sort_edges(edges: &mut [ResolvedEdge]) {
+pub fn sort_edges(edges: &mut [ResolvedEdge]) {
     edges.par_sort_by(edge_order);
 }
 

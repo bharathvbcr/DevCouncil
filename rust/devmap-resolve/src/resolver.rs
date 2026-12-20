@@ -1702,7 +1702,7 @@ mod index;
 
 mod resolve_all;
 pub use resolve_all::{
-    resolution_reuse_dir_name, DeltaResolutionPatch, ResolutionBudgetUsage,
+    resolution_reuse_dir_name, sort_edges, DeltaResolutionPatch, ResolutionBudgetUsage,
     ResolutionEdgesSnapshot, ResolutionMetaSnapshot, ResolutionStateSnapshot, ResolveReuse,
     ReuseBudgetReceipt, ReusedFileResolution, RESOLUTION_REUSE_EPOCH, RESOLUTION_REUSE_FORMAT,
 };

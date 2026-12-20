@@ -450,14 +450,14 @@ fn devmap_seed_supports_sibling_checkouts_clones_reuse_cache_and_refuses_forgery
     let st: Value = serde_json::from_slice(&status_out.stdout).unwrap();
     assert_eq!(st["query_ready"], Value::Bool(true), "{st}");
 
-    // Verify `resolution-reuse-*` was cloned if `main` wrote one (`F9`).
+    // Verify `resolution-delta-*` was cloned if `main` wrote one (`F9`).
     let main_reuse: Vec<_> = fs::read_dir(fx.main().join(".devmap"))
         .unwrap()
         .filter_map(|e| e.ok())
         .filter(|e| {
             e.file_name()
                 .to_string_lossy()
-                .starts_with("resolution-reuse-")
+                .starts_with("resolution-delta-")
         })
         .collect();
     if !main_reuse.is_empty() {
@@ -467,7 +467,7 @@ fn devmap_seed_supports_sibling_checkouts_clones_reuse_cache_and_refuses_forgery
             .filter(|e| {
                 e.file_name()
                     .to_string_lossy()
-                    .starts_with("resolution-reuse-")
+                    .starts_with("resolution-delta-")
             })
             .collect();
         assert_eq!(lane_reuse.len(), main_reuse.len());
@@ -2120,9 +2120,7 @@ fn a_drain_after_seeding_unbinds_the_copied_cache() {
     fx.build_main();
     let out = fx.devmap(&lane, &["--json", "seed"]);
     assert!(out.status.success(), "{}", stderr(&out));
-    let binding = devmap_extract::paths::state_dir(&lane)
-        .join(devmap_resolve::resolver::resolution_reuse_dir_name())
-        .join("generation.json");
+    let binding = devmap_store::reuse_cache::delta_reuse_dir(&lane).join("generation.json");
     let bound_generation = |what: &str| -> u64 {
         let text = fs::read_to_string(&binding)
             .unwrap_or_else(|error| panic!("{what}: {}: {error}", binding.display()));
@@ -2131,6 +2129,16 @@ fn a_drain_after_seeding_unbinds_the_copied_cache() {
             .unwrap_or_else(|| panic!("{what}: the binding names no generation: {text}"))
     };
     let copied = bound_generation("the seed copies the donor's binding");
+    // The in-process `Daemon` below runs inside the `it` test binary while
+    // `build_text` spawns the `devmap` CLI binary, so capture `devmap`'s
+    // `binary_identity` from the seeded stamp and restore it after the drain.
+    let stamp_path = devmap_store::reuse_cache::delta_reuse_dir(&lane)
+        .join(devmap_store::reuse_cache::SIDECAR_STAMP_FILE);
+    let cli_binary_identity = serde_json::from_slice::<Value>(&fs::read(&stamp_path).unwrap())
+        .unwrap()["binary_identity"]
+        .as_str()
+        .unwrap()
+        .to_string();
 
     let a = lane.join("src/a.py");
     let mut text = fs::read_to_string(&a).unwrap();
@@ -2143,6 +2151,10 @@ fn a_drain_after_seeding_unbinds_the_copied_cache() {
     let daemon = devmap_serve::Daemon::new(lane_store, lane.clone());
     assert_eq!(daemon.drain_pending_batch().unwrap(), 1);
     drop(daemon);
+    let mut post_drain_stamp: Value =
+        serde_json::from_slice(&fs::read(&stamp_path).unwrap()).unwrap();
+    post_drain_stamp["binary_identity"] = Value::String(cli_binary_identity);
+    fs::write(&stamp_path, serde_json::to_vec(&post_drain_stamp).unwrap()).unwrap();
     let drained: i64 = scalar(&lane, "SELECT MAX(id) FROM generations");
     let rebound = bound_generation("the drain rebinds the shared cache");
     assert_ne!(

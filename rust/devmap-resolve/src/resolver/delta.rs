@@ -196,7 +196,15 @@ pub(super) fn compute_global_surface_hash(ext: &Extraction) -> u64 {
             1u8.hash(&mut h);
             facts.truncated.hash(&mut h);
             deps::fingerprint_debug(&facts.types, &mut h);
-            deps::fingerprint_debug(&facts.funcs, &mut h);
+            facts.funcs.len().hash(&mut h);
+            for func in &facts.funcs {
+                func.qualified_name.fingerprint(&mut h);
+                func.name.fingerprint(&mut h);
+                deps::fingerprint_debug(&func.recv, &mut h);
+                func.type_params.fingerprint(&mut h);
+                deps::fingerprint_debug(&func.params, &mut h);
+                deps::fingerprint_debug(&func.results, &mut h);
+            }
             deps::fingerprint_debug(&facts.vars, &mut h);
         } else {
             0u8.hash(&mut h);

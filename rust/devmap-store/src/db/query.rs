@@ -946,6 +946,292 @@ impl Store {
         Ok(Some(extractions))
     }
 
+    /// Reconstruct slim [`Extraction::for_analysis_cache`] records for every
+    /// file in the latest generation EXCEPT those in `exclude_paths`, reading
+    /// `file_payloads.extraction_json` directly from SQLite.
+    ///
+    /// Decodes zstd JSON frames in bounded Rayon batches directly into the
+    /// slim projection (via [`Extraction::from_json_for_analysis_cache`]),
+    /// skipping heavy resolver-only fields without allocating them and
+    /// dropping compressed frame buffers after each batch to minimize peak RSS.
+    pub fn latest_analysis_extractions_excluding(
+        &self,
+        exclude_paths: &BTreeSet<String>,
+    ) -> Result<Vec<Extraction>> {
+        use rayon::prelude::*;
+
+        const BATCH_SIZE: usize = 128;
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, gen)) = Self::latest_snapshot(&conn)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT f.extraction_json, p.path
+             FROM generation_files f
+             JOIN paths p ON p.id = f.file_id
+             WHERE f.generation_id = ?1
+             ORDER BY p.path",
+        )?;
+        let mut rows = stmt.query(params![gen])?;
+        let mut extractions = Vec::new();
+        let mut batch: Vec<(crate::payload_codec::StoredDocument, String)> =
+            Vec::with_capacity(BATCH_SIZE);
+
+        let decode_batch = |batch: &mut Vec<(crate::payload_codec::StoredDocument, String)>,
+                            out: &mut Vec<Extraction>|
+         -> Result<()> {
+            if batch.is_empty() {
+                return Ok(());
+            }
+            let drained: Vec<_> = std::mem::take(batch);
+            let decoded: Result<Vec<Extraction>> = drained
+                .into_par_iter()
+                .map(|(doc, path)| {
+                    let json = doc.into_json(&path)?;
+                    Extraction::from_json_for_analysis_cache(&json).map_err(|error| {
+                        refusal(format!("stored extraction for {path} is invalid: {error}"))
+                    })
+                })
+                .collect();
+            let decoded = decoded?;
+            super::record_extraction_json_decodes(decoded.len());
+            out.extend(decoded);
+            Ok(())
+        };
+
+        while let Some(row) = rows.next()? {
+            let path: String = row.get(1)?;
+            if exclude_paths.contains(&path) {
+                continue;
+            }
+            let doc = crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, &path)?;
+            batch.push((doc, path));
+            if batch.len() >= BATCH_SIZE {
+                decode_batch(&mut batch, &mut extractions)?;
+            }
+        }
+        decode_batch(&mut batch, &mut extractions)?;
+        Ok(extractions)
+    }
+
+    /// Fast integrity fingerprint of the live `edge_rows` and `unresolved_rows`
+    /// tables (`COUNT(*)` and `SUM(id)` where `valid_to IS NULL`) so delta
+    /// sidecar eligibility detects external table edits or dropped rows.
+    pub fn live_resolution_integrity_stamp(&self) -> Result<(i64, i64, i64, i64)> {
+        let conn = self.conn.lock().expect("store mutex poisoned");
+        let (edge_count, edge_id_sum): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(edge_id), 0) FROM edge_rows WHERE valid_to IS NULL",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let (unresolved_count, unresolved_id_sum): (i64, i64) = conn.query_row(
+            "SELECT COUNT(*), COALESCE(SUM(unresolved_id), 0) FROM unresolved_rows WHERE valid_to IS NULL",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        Ok((edge_count, edge_id_sum, unresolved_count, unresolved_id_sum))
+    }
+
+    /// Reconstruct the latest generation's [`devmap_resolve::resolver::ResolutionEdgesSnapshot`]
+    /// (`edges` and `unresolved`) directly from SQLite (`edge_rows`, `unresolved_rows`,
+    /// `unresolved_texts`, and `paths`), excluding any rows whose `source_file` is in
+    /// `exclude_source_files` (and excluding `EdgeKind::WiredTo` edges, which delta
+    /// resolution recomputes from `seam_state`).
+    ///
+    /// Edges are returned sorted in resolver emission order via
+    /// [`devmap_resolve::resolver::sort_edges`], and unresolved references preserve their
+    /// stored `unresolved_id` emission order, so [`ResolutionEdgesSnapshot::apply_delta`]
+    /// merges the delta patch in O(N + M) time with exact field parity.
+    #[cfg(feature = "parse")]
+    pub fn load_resolution_edges_snapshot_excluding(
+        &self,
+        exclude_source_files: &BTreeSet<String>,
+    ) -> Result<devmap_resolve::resolver::ResolutionEdgesSnapshot> {
+        use devmap_extract::model::{Confidence, EdgeKind};
+        use devmap_resolve::model::{
+            Evidence, Resolution, ResolutionKind, ResolutionSource, ResolvedEdge, UnresolvedClass,
+            UnresolvedKind, UnresolvedReference,
+        };
+        use std::sync::Arc;
+
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, _gen)) = Self::latest_snapshot(&conn)? else {
+            return Err(refusal("no committed generation in store"));
+        };
+
+        // Pre-load `paths` (id -> path) once so edge and unresolved scans do
+        // O(1) integer lookups instead of SQLite JOINs per row.
+        let mut path_by_id: HashMap<i64, String> = HashMap::new();
+        let mut excluded_file_ids: HashSet<i64> = HashSet::new();
+        {
+            let mut stmt = snapshot.prepare("SELECT id, path FROM paths")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                let path: String = row.get(1)?;
+                if exclude_source_files.contains(&path) {
+                    excluded_file_ids.insert(id);
+                }
+                path_by_id.insert(id, path);
+            }
+        }
+
+        // Load live edges excluding `exclude_source_files` and `WiredTo`.
+        let mut edges: Vec<ResolvedEdge> = Vec::new();
+        {
+            let mut stmt = snapshot.prepare(
+                "SELECT source_file_id, target_file_id, source_symbol, target_symbol,
+                        edge_kind, confidence, resolution, candidate_total
+                   FROM edge_rows
+                  WHERE valid_to IS NULL",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let src_id: i64 = row.get(0)?;
+                if excluded_file_ids.contains(&src_id) {
+                    continue;
+                }
+                let kind_str: String = row.get(4)?;
+                if kind_str == "WiredTo" {
+                    continue;
+                }
+                let edge_kind = crate::edge_index::edge_kind_from_stored(&kind_str)
+                    .map_err(|e| refusal(e.to_string()))?;
+                if edge_kind == EdgeKind::WiredTo {
+                    continue;
+                }
+                let tgt_id: i64 = row.get(1)?;
+                let source_file = path_by_id
+                    .get(&src_id)
+                    .ok_or_else(|| refusal(format!("missing path for source_file_id {src_id}")))?
+                    .clone();
+                let target_file = path_by_id
+                    .get(&tgt_id)
+                    .ok_or_else(|| refusal(format!("missing path for target_file_id {tgt_id}")))?
+                    .clone();
+                let source_symbol: String = row.get(2)?;
+                let target_symbol: String = row.get(3)?;
+                let confidence = Confidence(row.get::<_, f64>(5)? as f32);
+                let res_label: Option<String> = row.get(6)?;
+                let candidate_total: Option<i64> = row.get(7)?;
+
+                let label = res_label.ok_or_else(|| {
+                    refusal(format!(
+                        "edge_rows row ({source_file} -> {target_file}) missing resolution label"
+                    ))
+                })?;
+                let res_kind = ResolutionKind::from_label(&label)
+                    .ok_or_else(|| refusal(format!("unknown resolution kind {label:?}")))?;
+                let resolution = reconstruct_edge_resolution(
+                    res_kind,
+                    candidate_total,
+                    &target_symbol,
+                    &target_file,
+                );
+                edges.push(ResolvedEdge {
+                    source_file,
+                    target_file,
+                    source_symbol,
+                    target_symbol,
+                    edge_kind,
+                    confidence,
+                    resolution: Some(resolution),
+                    evidence: Some(Evidence {
+                        kind: res_kind,
+                        source: ResolutionSource::Stored,
+                    }),
+                    details: None,
+                    access_mode: None,
+                });
+            }
+        }
+        devmap_resolve::resolver::sort_edges(&mut edges);
+
+        // Pre-load `unresolved_texts` (id -> text) once and parse each distinct
+        // reason/classification string lazily on first use so rows sharing a
+        // `reason_id` also share the same `Arc<Resolution>`.
+        let mut texts_by_id: HashMap<i64, String> = HashMap::new();
+        {
+            let mut stmt = snapshot.prepare("SELECT id, text FROM unresolved_texts")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                texts_by_id.insert(row.get(0)?, row.get(1)?);
+            }
+        }
+        let mut parsed_reasons: HashMap<i64, (UnresolvedKind, Arc<Resolution>)> = HashMap::new();
+        let mut parsed_classes: HashMap<i64, UnresolvedClass> = HashMap::new();
+
+        let mut unresolved: Vec<UnresolvedReference> = Vec::new();
+        {
+            let mut stmt = snapshot.prepare(
+                "SELECT source_file_id, source_symbol, callee_name,
+                        reason_id, classification_id, receiver
+                   FROM unresolved_rows
+                  WHERE valid_to IS NULL
+                  ORDER BY unresolved_id",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let src_id: i64 = row.get(0)?;
+                if excluded_file_ids.contains(&src_id) {
+                    continue;
+                }
+                let source_file = path_by_id
+                    .get(&src_id)
+                    .ok_or_else(|| {
+                        refusal(format!(
+                            "missing path for unresolved source_file_id {src_id}"
+                        ))
+                    })?
+                    .clone();
+                let source_symbol: String = row.get(1)?;
+                let callee_name: String = row.get(2)?;
+                let reason_id: i64 = row.get(3)?;
+                let class_id: i64 = row.get(4)?;
+                let receiver: Option<String> = row.get(5)?;
+
+                let (kind, resolution) = match parsed_reasons.get(&reason_id) {
+                    Some((k, r)) => (*k, Arc::clone(r)),
+                    None => {
+                        let text = texts_by_id.get(&reason_id).ok_or_else(|| {
+                            refusal(format!("missing unresolved_texts row for id {reason_id}"))
+                        })?;
+                        let parsed = parse_stored_unresolved_resolution(text).map_err(refusal)?;
+                        let kind = infer_unresolved_kind(&parsed);
+                        let arc = Arc::new(parsed);
+                        parsed_reasons.insert(reason_id, (kind, Arc::clone(&arc)));
+                        (kind, arc)
+                    }
+                };
+                let class = match parsed_classes.get(&class_id) {
+                    Some(c) => c.clone(),
+                    None => {
+                        let text = texts_by_id.get(&class_id).ok_or_else(|| {
+                            refusal(format!(
+                                "missing unresolved_texts row for class_id {class_id}"
+                            ))
+                        })?;
+                        let parsed = parse_stored_unresolved_class(text).map_err(refusal)?;
+                        parsed_classes.insert(class_id, parsed.clone());
+                        parsed
+                    }
+                };
+                unresolved.push(UnresolvedReference {
+                    source_file,
+                    source_symbol,
+                    callee_name,
+                    kind,
+                    resolution,
+                    class,
+                    receiver,
+                    site: None,
+                });
+            }
+        }
+
+        Ok(devmap_resolve::resolver::ResolutionEdgesSnapshot { edges, unresolved })
+    }
+
     /// Stream every stored [`Extraction`] of the latest generation one row at a
     /// time via `visit`, stopping early when `stop` returns `true`.
     ///
@@ -6787,4 +7073,439 @@ fn ascii_prefix_upper_bound(prefix: &str) -> Option<String> {
     }
     *last += 1;
     String::from_utf8(bytes).ok()
+}
+
+#[cfg(feature = "parse")]
+fn reconstruct_edge_resolution(
+    kind: devmap_resolve::model::ResolutionKind,
+    candidate_total: Option<i64>,
+    target_symbol: &str,
+    target_file: &str,
+) -> std::sync::Arc<devmap_resolve::model::Resolution> {
+    use devmap_resolve::model::{LangFamily, Resolution, ResolutionKind};
+    use std::sync::Arc;
+
+    let res = match kind {
+        ResolutionKind::SameFile => Resolution::SameFile {
+            target_symbol: target_symbol.to_string(),
+            target_file: target_file.to_string(),
+        },
+        ResolutionKind::SamePackage => Resolution::SamePackage {
+            target_symbol: target_symbol.to_string(),
+            target_file: target_file.to_string(),
+            package_name: String::new(),
+        },
+        ResolutionKind::ImportScoped => Resolution::ImportScoped {
+            target_symbol: target_symbol.to_string(),
+            target_file: target_file.to_string(),
+            imported_from: String::new(),
+        },
+        ResolutionKind::ReceiverType => Resolution::ReceiverType {
+            target_symbol: target_symbol.to_string(),
+            target_file: target_file.to_string(),
+            receiver_type: String::new(),
+        },
+        ResolutionKind::LanguageServer => Resolution::LanguageServer {
+            target_symbol: target_symbol.to_string(),
+            target_file: target_file.to_string(),
+            server: String::new(),
+            server_version: String::new(),
+        },
+        ResolutionKind::UniqueGlobal => Resolution::UniqueGlobal {
+            target_symbol: target_symbol.to_string(),
+            target_file: target_file.to_string(),
+            family: LangFamily::Generic,
+        },
+        ResolutionKind::AmbiguousGlobal => {
+            let count = candidate_total
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(2);
+            Resolution::AmbiguousGlobal {
+                candidates: vec![(String::new(), String::new()); count].into(),
+                family: LangFamily::Generic,
+            }
+        }
+        ResolutionKind::LanguageServerDispatch => {
+            let count = candidate_total
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(2);
+            Resolution::LanguageServerDispatch {
+                candidates: vec![(String::new(), String::new()); count].into(),
+                server: String::new(),
+                server_version: String::new(),
+            }
+        }
+        ResolutionKind::Dispatch => {
+            let count = candidate_total
+                .and_then(|n| usize::try_from(n).ok())
+                .unwrap_or(1);
+            Resolution::Dispatch {
+                candidates: vec![(String::new(), String::new()); count].into(),
+                via_file: String::new(),
+                via_symbol: String::new(),
+            }
+        }
+        ResolutionKind::Unresolved => Resolution::Unresolved {
+            reason: String::new(),
+        },
+        ResolutionKind::Structural => Resolution::Structural {
+            target_symbol: target_symbol.to_string(),
+            target_file: target_file.to_string(),
+        },
+    };
+    Arc::new(res)
+}
+
+#[cfg(feature = "parse")]
+fn infer_unresolved_kind(
+    resolution: &devmap_resolve::model::Resolution,
+) -> devmap_resolve::model::UnresolvedKind {
+    use devmap_resolve::model::{Resolution, UnresolvedKind};
+    match resolution {
+        Resolution::Unresolved { reason } => {
+            if reason.starts_with("relative import ") {
+                UnresolvedKind::Import
+            } else if reason.starts_with("route ") {
+                UnresolvedKind::Route
+            } else if reason.starts_with("no resolution rung matched ")
+                && reason.contains(" reference ")
+            {
+                UnresolvedKind::Reference
+            } else {
+                UnresolvedKind::Call
+            }
+        }
+        _ => UnresolvedKind::Call,
+    }
+}
+
+#[cfg(feature = "parse")]
+fn parse_stored_unresolved_class(
+    label: &str,
+) -> std::result::Result<devmap_resolve::model::UnresolvedClass, String> {
+    use devmap_resolve::model::UnresolvedClass;
+    match label {
+        "builtin" => Ok(UnresolvedClass::Builtin),
+        "host_global" => Ok(UnresolvedClass::HostGlobal {
+            environment: String::new(),
+        }),
+        "local_binding" => Ok(UnresolvedClass::LocalBinding),
+        "external" => Ok(UnresolvedClass::External {
+            module: String::new(),
+        }),
+        "uninferred_receiver" => Ok(UnresolvedClass::UninferredReceiver),
+        "unresolved_member" => Ok(UnresolvedClass::UnresolvedMember),
+        "no_namesake" => Ok(UnresolvedClass::NoNamesake),
+        "module_path" => Ok(UnresolvedClass::ModulePath),
+        "unresolved" => Ok(UnresolvedClass::Unresolved),
+        other => Err(format!("unknown unresolved classification {other:?}")),
+    }
+}
+
+#[cfg(feature = "parse")]
+fn parse_rust_debug_string(input: &str) -> std::result::Result<(String, &str), String> {
+    let rest = input
+        .strip_prefix('"')
+        .ok_or_else(|| format!("expected opening quote in {input:?}"))?;
+    let mut out = String::new();
+    let mut chars = rest.char_indices();
+    while let Some((idx, ch)) = chars.next() {
+        match ch {
+            '"' => return Ok((out, &rest[idx + 1..])),
+            '\\' => {
+                let (_, esc) = chars
+                    .next()
+                    .ok_or_else(|| "unterminated escape in debug string".to_string())?;
+                match esc {
+                    '\\' => out.push('\\'),
+                    '"' => out.push('"'),
+                    '\'' => out.push('\''),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '0' => out.push('\0'),
+                    'u' => {
+                        let (_, open) = chars
+                            .next()
+                            .ok_or_else(|| "unterminated \\u escape".to_string())?;
+                        if open != '{' {
+                            return Err(format!("expected '{{' after \\u, got {open:?}"));
+                        }
+                        let mut hex = String::new();
+                        let mut closed = false;
+                        for (_, h) in chars.by_ref() {
+                            if h == '}' {
+                                closed = true;
+                                break;
+                            }
+                            hex.push(h);
+                        }
+                        if !closed {
+                            return Err("unterminated \\u{...} escape".to_string());
+                        }
+                        let code = u32::from_str_radix(&hex, 16)
+                            .map_err(|e| format!("invalid hex in \\u{{{hex}}}: {e}"))?;
+                        let decoded = char::from_u32(code)
+                            .ok_or_else(|| format!("invalid unicode scalar 0x{hex}"))?;
+                        out.push(decoded);
+                    }
+                    other => return Err(format!("unsupported debug escape \\{other}")),
+                }
+            }
+            other => out.push(other),
+        }
+    }
+    Err("unterminated debug string".to_string())
+}
+
+#[cfg(feature = "parse")]
+type DebugCandidates = std::sync::Arc<[(String, String)]>;
+
+#[cfg(feature = "parse")]
+fn parse_debug_candidates(input: &str) -> std::result::Result<(DebugCandidates, &str), String> {
+    let mut rest = input
+        .strip_prefix('[')
+        .ok_or_else(|| format!("expected '[' for candidates in {input:?}"))?;
+    let mut pairs: Vec<(String, String)> = Vec::new();
+    if let Some(after) = rest.strip_prefix(']') {
+        return Ok((pairs.into(), after));
+    }
+    loop {
+        rest = rest
+            .strip_prefix('(')
+            .ok_or_else(|| format!("expected '(' in candidate list at {rest:?}"))?;
+        let (file, after_file) = parse_rust_debug_string(rest)?;
+        rest = after_file
+            .strip_prefix(", ")
+            .ok_or_else(|| format!("expected ', ' in candidate tuple at {after_file:?}"))?;
+        let (sym, after_sym) = parse_rust_debug_string(rest)?;
+        rest = after_sym
+            .strip_prefix(')')
+            .ok_or_else(|| format!("expected ')' in candidate tuple at {after_sym:?}"))?;
+        pairs.push((file, sym));
+        if let Some(after) = rest.strip_prefix(", ") {
+            rest = after;
+        } else if let Some(after) = rest.strip_prefix(']') {
+            return Ok((pairs.into(), after));
+        } else {
+            return Err(format!(
+                "expected ', ' or ']' in candidate list at {rest:?}"
+            ));
+        }
+    }
+}
+
+#[cfg(feature = "parse")]
+fn parse_lang_family_debug(
+    name: &str,
+) -> std::result::Result<devmap_resolve::model::LangFamily, String> {
+    use devmap_resolve::model::LangFamily;
+    match name {
+        "Python" => Ok(LangFamily::Python),
+        "JsTs" => Ok(LangFamily::JsTs),
+        "Go" => Ok(LangFamily::Go),
+        "Rust" => Ok(LangFamily::Rust),
+        "CStyle" => Ok(LangFamily::CStyle),
+        "Java" => Ok(LangFamily::Java),
+        "CSharp" => Ok(LangFamily::CSharp),
+        "Swift" => Ok(LangFamily::Swift),
+        "Kotlin" => Ok(LangFamily::Kotlin),
+        "Ruby" => Ok(LangFamily::Ruby),
+        "Php" => Ok(LangFamily::Php),
+        "Scala" => Ok(LangFamily::Scala),
+        "Lua" => Ok(LangFamily::Lua),
+        "R" => Ok(LangFamily::R),
+        "Dart" => Ok(LangFamily::Dart),
+        "Erlang" => Ok(LangFamily::Erlang),
+        "Nix" => Ok(LangFamily::Nix),
+        "Pascal" => Ok(LangFamily::Pascal),
+        "Shell" => Ok(LangFamily::Shell),
+        "Solidity" => Ok(LangFamily::Solidity),
+        "Sql" => Ok(LangFamily::Sql),
+        "Hcl" => Ok(LangFamily::Hcl),
+        "Protobuf" => Ok(LangFamily::Protobuf),
+        "Powershell" => Ok(LangFamily::Powershell),
+        "Generic" => Ok(LangFamily::Generic),
+        other => Err(format!("unknown LangFamily debug name {other:?}")),
+    }
+}
+
+/// Parse a `unresolved_texts.text` reason string back into the exact
+/// [`devmap_resolve::model::Resolution`] variant written by `save_generation`.
+#[cfg(feature = "parse")]
+fn parse_stored_unresolved_resolution(
+    text: &str,
+) -> std::result::Result<devmap_resolve::model::Resolution, String> {
+    use devmap_resolve::model::Resolution;
+
+    if let Some(rest) = text.strip_prefix("Unresolved { reason: ") {
+        let (reason, tail) = parse_rust_debug_string(rest)?;
+        if tail == " }" {
+            return Ok(Resolution::Unresolved { reason });
+        }
+        return Err(format!("unexpected trailing bytes in Unresolved: {tail:?}"));
+    }
+    if let Some(rest) = text.strip_prefix("AmbiguousGlobal { candidates: ") {
+        let (candidates, tail) = parse_debug_candidates(rest)?;
+        let fam_str = tail
+            .strip_prefix(", family: ")
+            .and_then(|s| s.strip_suffix(" }"))
+            .ok_or_else(|| format!("malformed AmbiguousGlobal tail: {tail:?}"))?;
+        let family = parse_lang_family_debug(fam_str)?;
+        return Ok(Resolution::AmbiguousGlobal { candidates, family });
+    }
+    if let Some(rest) = text.strip_prefix("CappedGlobal { candidates: ") {
+        let (candidates, tail) = parse_debug_candidates(rest)?;
+        let tail = tail
+            .strip_prefix(", total: ")
+            .ok_or_else(|| format!("malformed CappedGlobal total: {tail:?}"))?;
+        let (total, tail) = if let Some(after) = tail.strip_prefix("None") {
+            (None, after)
+        } else if let Some(after) = tail.strip_prefix("Some(") {
+            let end = after
+                .find(')')
+                .ok_or_else(|| format!("unterminated Some(...) in CappedGlobal: {after:?}"))?;
+            let n = after[..end]
+                .parse::<usize>()
+                .map_err(|e| format!("invalid total in CappedGlobal: {e}"))?;
+            (Some(n), &after[end + 1..])
+        } else {
+            return Err(format!("unexpected total in CappedGlobal: {tail:?}"));
+        };
+        let tail = tail
+            .strip_prefix(", limit: ")
+            .ok_or_else(|| format!("malformed CappedGlobal limit: {tail:?}"))?;
+        let (limit, tail) = parse_rust_debug_string(tail)?;
+        let fam_str = tail
+            .strip_prefix(", family: ")
+            .and_then(|s| s.strip_suffix(" }"))
+            .ok_or_else(|| format!("malformed CappedGlobal family tail: {tail:?}"))?;
+        let family = parse_lang_family_debug(fam_str)?;
+        return Ok(Resolution::CappedGlobal {
+            candidates,
+            total,
+            limit: std::sync::Arc::from(limit),
+            family,
+        });
+    }
+    if let Some(rest) = text.strip_prefix("Dispatch { candidates: ") {
+        let (candidates, tail) = parse_debug_candidates(rest)?;
+        let tail = tail
+            .strip_prefix(", via_file: ")
+            .ok_or_else(|| format!("malformed Dispatch via_file: {tail:?}"))?;
+        let (via_file, tail) = parse_rust_debug_string(tail)?;
+        let tail = tail
+            .strip_prefix(", via_symbol: ")
+            .ok_or_else(|| format!("malformed Dispatch via_symbol: {tail:?}"))?;
+        let (via_symbol, tail) = parse_rust_debug_string(tail)?;
+        if tail == " }" {
+            return Ok(Resolution::Dispatch {
+                candidates,
+                via_file,
+                via_symbol,
+            });
+        }
+        return Err(format!("unexpected trailing bytes in Dispatch: {tail:?}"));
+    }
+    if let Some(rest) = text.strip_prefix("LanguageServerDispatch { candidates: ") {
+        let (candidates, tail) = parse_debug_candidates(rest)?;
+        let tail = tail
+            .strip_prefix(", server: ")
+            .ok_or_else(|| format!("malformed LanguageServerDispatch server: {tail:?}"))?;
+        let (server, tail) = parse_rust_debug_string(tail)?;
+        let tail = tail
+            .strip_prefix(", server_version: ")
+            .ok_or_else(|| format!("malformed LanguageServerDispatch server_version: {tail:?}"))?;
+        let (server_version, tail) = parse_rust_debug_string(tail)?;
+        if tail == " }" {
+            return Ok(Resolution::LanguageServerDispatch {
+                candidates,
+                server,
+                server_version,
+            });
+        }
+        return Err(format!(
+            "unexpected trailing bytes in LanguageServerDispatch: {tail:?}"
+        ));
+    }
+    Err(format!(
+        "unsupported stored unresolved resolution text: {text:?}"
+    ))
+}
+
+#[cfg(all(test, feature = "parse"))]
+mod sqlite_reconstruction_tests {
+    use super::*;
+    use devmap_resolve::model::{LangFamily, Resolution};
+    use std::sync::Arc;
+
+    #[test]
+    fn stored_unresolved_resolution_round_trips_all_variants() {
+        let samples = vec![
+            Resolution::Unresolved {
+                reason: "simple reason".to_string(),
+            },
+            Resolution::Unresolved {
+                reason: "quoted \"name\", backslash \\ and\nnewline\t\0unicode \u{1F680}"
+                    .to_string(),
+            },
+            Resolution::AmbiguousGlobal {
+                candidates: Arc::from(vec![
+                    ("src/a.ts".to_string(), "src/a.ts::foo".to_string()),
+                    ("src/b.ts".to_string(), "src/b.ts::foo".to_string()),
+                ]),
+                family: LangFamily::JsTs,
+            },
+            Resolution::CappedGlobal {
+                candidates: Arc::from(vec![("pkg/x.go".to_string(), "pkg/x.go::Run".to_string())]),
+                total: Some(42),
+                limit: Arc::from("candidate_visits"),
+                family: LangFamily::Go,
+            },
+            Resolution::CappedGlobal {
+                candidates: Arc::from(Vec::<(String, String)>::new()),
+                total: None,
+                limit: Arc::from("ambiguity_evidence_bytes"),
+                family: LangFamily::Rust,
+            },
+            Resolution::Dispatch {
+                candidates: Arc::from(vec![
+                    ("src/a.rs".to_string(), "src/a.rs::A.run".to_string()),
+                    ("src/b.rs".to_string(), "src/b.rs::B.run".to_string()),
+                ]),
+                via_file: "src/iface.rs".to_string(),
+                via_symbol: "src/iface.rs::Runner.run".to_string(),
+            },
+            Resolution::LanguageServerDispatch {
+                candidates: Arc::from(vec![(
+                    "src/impl.ts".to_string(),
+                    "src/impl.ts::Impl.handle".to_string(),
+                )]),
+                server: "typescript-language-server".to_string(),
+                server_version: "4.3.3".to_string(),
+            },
+        ];
+        for sample in samples {
+            let formatted = format!("{sample:?}");
+            let parsed = parse_stored_unresolved_resolution(&formatted)
+                .unwrap_or_else(|e| panic!("failed to parse {formatted}: {e}"));
+            assert_eq!(parsed, sample);
+            assert_eq!(format!("{parsed:?}"), formatted);
+        }
+    }
+
+    #[test]
+    fn from_json_for_analysis_cache_matches_for_analysis_cache() {
+        let ext = devmap_extract::extract_file(
+            "src/sample.ts",
+            "import { x } from './dep';\nexport function run(a: number) { const k = 'secret'; return x(a) + k.length; }\n",
+        );
+        let json = serde_json::to_string(&ext).unwrap();
+        let slim_from_json = Extraction::from_json_for_analysis_cache(&json).unwrap();
+        let slim_from_mem = ext.for_analysis_cache();
+        assert_eq!(
+            serde_json::to_value(&slim_from_json).unwrap(),
+            serde_json::to_value(&slim_from_mem).unwrap()
+        );
+    }
 }
