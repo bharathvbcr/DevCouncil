@@ -1069,7 +1069,10 @@ fn save_repo_generation(store: &Store, repo: &stateful_fuzz::MicroRepo) -> u64 {
 fn build_repo_store(repo: &stateful_fuzz::MicroRepo) -> (Arc<Store>, Arc<StoreSlot>, u64) {
     let store = Arc::new(Store::open_in_memory().expect("in-memory store"));
     let generation_id = save_repo_generation(&store, repo);
-    let slot = Arc::new(StoreSlot::ready("in-memory", Arc::clone(&store)));
+    let slot = Arc::new(
+        StoreSlot::ready("in-memory", Arc::clone(&store))
+            .with_tool_set(devmap_serve::mcp::ToolSet::All),
+    );
     (store, slot, generation_id)
 }
 

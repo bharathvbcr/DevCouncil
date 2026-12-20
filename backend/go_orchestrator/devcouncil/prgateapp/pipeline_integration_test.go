@@ -13,7 +13,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -258,18 +257,6 @@ func (r *stubShortCircuitSuiteRunner) Run(_ context.Context, _ RunRequest) (prga
 
 func (r *stubShortCircuitSuiteRunner) RunSuite(_ context.Context, _ RunRequest) (SuiteResult, error) {
 	return r.suite, nil
-}
-
-type recordingNotifier struct {
-	mu      sync.Mutex
-	intents []AutoFixIntent
-}
-
-func (n *recordingNotifier) NotifyAutoFixIntent(_ context.Context, intent AutoFixIntent) error {
-	n.mu.Lock()
-	defer n.mu.Unlock()
-	n.intents = append(n.intents, intent)
-	return nil
 }
 
 func signTestWebhook(secret string, body []byte) string {

@@ -11,6 +11,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
 const (
@@ -58,10 +59,29 @@ func (r VerifyReport) BlockingCount() int {
 }
 
 // runManviVerifyStage runs deterministic Manvi verification checks (`dcverify`
-// content gates + range/policy gates) against the ephemeral checkout strictly
-// AFTER installation credentials have been purged.
-func runManviVerifyStage(ctx context.Context, repoDir, baseSHA, headSHA, dcverifyBin string) VerifyReport {
-	state, gitErr := verify.CollectRangeState(ctx, repoDir, baseSHA, headSHA)
+// content gates + range/policy gates) against the resolved `mergeBaseSHA..headSHA`
+// range in the ephemeral checkout strictly AFTER installation credentials have
+// been purged. Retained for unit test compatibility; production CLIRunner runs
+// verification once in-process via devcouncil/prgate/pipeline.
+func runManviVerifyStage(ctx context.Context, repoDir, baseSHA, headSHA, dcverifyBin string) (VerifyReport, verify.RangeResult, string) {
+	var (
+		mergeBaseSHA string
+		state        verify.RangeState
+		gitErr       error
+	)
+	git, gitSessErr := proc.NewGitSession(repoDir)
+	if gitSessErr != nil {
+		gitErr = gitSessErr
+	} else {
+		var mbErr error
+		mergeBaseSHA, mbErr = gitrev.MergeBaseSession(ctx, git, baseSHA, headSHA)
+		if mbErr != nil {
+			gitErr = fmt.Errorf("merge-base(%s, %s): %w", baseSHA, headSHA, mbErr)
+		} else {
+			state, gitErr = verify.CollectRangeState(ctx, repoDir, mergeBaseSHA, headSHA)
+		}
+	}
+
 	var rigorClient *dcverify.Client
 	if strings.TrimSpace(dcverifyBin) != "" {
 		rigorClient = dcverify.New(dcverifyBin, repoDir)
@@ -69,14 +89,14 @@ func runManviVerifyStage(ctx context.Context, repoDir, baseSHA, headSHA, dcverif
 
 	res := verify.RunRange(ctx, verify.RangeInput{
 		Root:     repoDir,
-		BaseSHA:  baseSHA,
+		BaseSHA:  mergeBaseSHA,
 		HeadSHA:  headSHA,
 		GateMode: "enforce",
 		State:    state,
 		GitErr:   gitErr,
 		Rigor:    rigorClient,
 	})
-	return deriveVerifyReportFromRange(baseSHA, headSHA, res, gitErr)
+	return deriveVerifyReportFromRange(baseSHA, headSHA, res, gitErr), res, mergeBaseSHA
 }
 
 // deriveVerifyReportFromRange converts a single-pass verify.RangeResult from

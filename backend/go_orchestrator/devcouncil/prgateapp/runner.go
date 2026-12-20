@@ -423,6 +423,9 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	if err != nil {
 		return prgate.Report{}, err
 	}
+	if res.ShortCircuitedByDedup {
+		return prgate.Report{}, errors.New("PR Gate evaluation short-circuited by Stage 1 deduplication collision")
+	}
 	if res.PRGateErr != nil {
 		return prgate.Report{}, res.PRGateErr
 	}
@@ -464,10 +467,11 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 	if inspectedCount < len(req.Siblings) {
 		inspectedCount = len(req.Siblings)
 	}
-	dedupReport := runLocalDedup(
+	dedupReport := runLocalDedupWithDevMap(
 		runCtx,
 		checkout.repoDir,
 		checkout.noAuthGitEnv,
+		r.DevMapBin,
 		req.BaseSHA,
 		req.HeadSHA,
 		req.BaseRef,
@@ -541,7 +545,7 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 
 	// Stage 4: Advisory DevMap N-by-N merge-queue planning across target + fetched siblings.
 	if len(checkout.fetchedSiblings) > 0 {
-		plan, labels := r.runMergeQueuePlanStage(runCtx, checkout, req)
+		plan, labels := r.runMergeQueuePlanStage(runCtx, checkout, req, dedupReport)
 		result.Dedup.MergeQueuePlan = plan
 		result.Dedup.MergeQueueLabels = labels
 	}
@@ -552,6 +556,7 @@ func (r *CLIRunner) runMergeQueuePlanStage(
 	ctx context.Context,
 	checkout *ephemeralCheckout,
 	req RunRequest,
+	dedupReport DedupReport,
 ) (*devmap.MergeQueuePlanReport, map[string]string) {
 	labels := make(map[string]string, 1+len(checkout.fetchedSiblings))
 	targets := make([]string, 0, 1+len(checkout.fetchedSiblings))
@@ -574,6 +579,22 @@ func (r *CLIRunner) runMergeQueuePlanStage(
 			labels[sib.HeadSHA] = fmt.Sprintf("pr-%d", sib.Number)
 			targets = append(targets, sib.HeadSHA)
 		}
+	}
+
+	var externalConflicts []devmap.ExternalConflictPair
+	for _, ov := range dedupReport.Overlaps {
+		if !ov.HasConflict || ov.HeadSHA == "" || ov.HeadSHA == req.HeadSHA {
+			continue
+		}
+		if _, included := labels[ov.HeadSHA]; !included {
+			continue
+		}
+		externalConflicts = append(externalConflicts, devmap.ExternalConflictPair{
+			TargetA: req.HeadSHA,
+			TargetB: ov.HeadSHA,
+			Source:  "git_merge_tree",
+			Paths:   append([]string(nil), ov.ConflictPaths...),
+		})
 	}
 
 	if strings.TrimSpace(r.DevMapBin) == "" {
@@ -630,8 +651,9 @@ func (r *CLIRunner) runMergeQueuePlanStage(
 	}
 
 	plan, err := client.MergeQueuePlan(ctx, targets, devmap.MergeQueuePlanOptions{
-		BaseRef:    req.BaseSHA,
-		MaxTargets: 1 + MaxSiblingFetches,
+		BaseRef:           req.BaseSHA,
+		MaxTargets:        1 + MaxSiblingFetches,
+		ExternalConflicts: externalConflicts,
 	})
 	if err != nil {
 		return &devmap.MergeQueuePlanReport{

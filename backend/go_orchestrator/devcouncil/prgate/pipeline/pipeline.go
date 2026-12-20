@@ -76,6 +76,18 @@ type Options struct {
 	StrictUnattributed   bool
 	FullSuiteVerifiedSHA string
 	CheckCollisions      bool
+
+	// PrecomputedRange, when non-nil, supplies an already-validated
+	// verify.RangeResult (e.g. from CLI `--precomputed-verify-json`) so Run
+	// skips CollectRangeState and dcverify while still running DevMap analysis
+	// and prgate.Evaluate.
+	PrecomputedRange *verify.RangeResult
+
+	// ExtraEval, when non-nil, is invoked just before prgate.Evaluate with the
+	// resolved git session, mergeBaseSHA, headSHA, and rangeGitErr so CLI
+	// callers can attach optional standalone inputs (such as --merge-tree and
+	// --merge-queue results).
+	ExtraEval func(ctx context.Context, git *proc.GitSession, mergeBaseSHA, headSHA string, rangeGitErr error, in *prgate.EvalInput)
 }
 
 // Result holds the single-pass verification range result and final evaluated
@@ -191,41 +203,54 @@ func Run(ctx context.Context, opts Options) Result {
 
 	var state verify.RangeState
 	var rangeGitErr error
-	if mbErr != nil {
-		rangeGitErr = fmt.Errorf("merge-base(%s, %s): %w", opts.BaseSHA, headSHA, mbErr)
-	} else {
-		state, rangeGitErr = verify.CollectRangeState(runCtx, opts.Root, mergeBaseSHA, headSHA)
-	}
-
-	// Resolve dcverify strictly outside the repository under analysis.
-	rigorClient, dcverifyErr := ResolveDCVerify(opts.Root, opts.DCVerifyBin)
-	if dcverifyErr != nil {
-		// Pass nil client so verify.RunRange records dcverify_missing / error
-		// (fail closed, no AllowNoRigor).
-		rigorClient = nil
-	} else {
-		if opts.Timeout > 0 {
-			rigorClient.Timeout = opts.Timeout
+	var rangeRes verify.RangeResult
+	if opts.PrecomputedRange != nil {
+		rangeRes = *opts.PrecomputedRange
+		state.Changed = append([]string(nil), rangeRes.ChangedFiles...)
+		if rangeRes.RigorError && (rangeRes.RigorErrorCode == verify.RangeErrGitError || rangeRes.RigorErrorCode == verify.RangeErrDirtyWorktree) {
+			detail := strings.TrimSpace(rangeRes.RigorErrorDetail)
+			if detail == "" {
+				detail = rangeRes.RigorErrorCode
+			}
+			rangeGitErr = errors.New(detail)
 		}
-		if opts.Env != nil {
-			rigorClient.Runner = boundedDCVerifyRunner(opts.Env)
+	} else {
+		if mbErr != nil {
+			rangeGitErr = fmt.Errorf("merge-base(%s, %s): %w", opts.BaseSHA, headSHA, mbErr)
+		} else {
+			state, rangeGitErr = verify.CollectRangeState(runCtx, opts.Root, mergeBaseSHA, headSHA)
 		}
-	}
 
-	rangeRes := verify.RunRange(runCtx, verify.RangeInput{
-		Root:             opts.Root,
-		BaseSHA:          mergeBaseSHA,
-		HeadSHA:          headSHA,
-		GateMode:         mode,
-		State:            state,
-		GitErr:           rangeGitErr,
-		Rigor:            rigorClient,
-		CoveragePath:     opts.CoveragePath,
-		EnforceCoverage:  opts.EnforceCoverage,
-		MinCoverageRatio: opts.MinCoverageRatio,
-	})
-	if dcverifyErr != nil && rangeRes.RigorError {
-		rangeRes.RigorErrorDetail = dcverifyErr.Error()
+		// Resolve dcverify strictly outside the repository under analysis.
+		rigorClient, dcverifyErr := ResolveDCVerify(opts.Root, opts.DCVerifyBin)
+		if dcverifyErr != nil {
+			// Pass nil client so verify.RunRange records dcverify_missing / error
+			// (fail closed, no AllowNoRigor).
+			rigorClient = nil
+		} else {
+			if opts.Timeout > 0 {
+				rigorClient.Timeout = opts.Timeout
+			}
+			if opts.Env != nil {
+				rigorClient.Runner = boundedDCVerifyRunner(opts.Env)
+			}
+		}
+
+		rangeRes = verify.RunRange(runCtx, verify.RangeInput{
+			Root:             opts.Root,
+			BaseSHA:          mergeBaseSHA,
+			HeadSHA:          headSHA,
+			GateMode:         mode,
+			State:            state,
+			GitErr:           rangeGitErr,
+			Rigor:            rigorClient,
+			CoveragePath:     opts.CoveragePath,
+			EnforceCoverage:  opts.EnforceCoverage,
+			MinCoverageRatio: opts.MinCoverageRatio,
+		})
+		if dcverifyErr != nil && rangeRes.RigorError {
+			rangeRes.RigorErrorDetail = dcverifyErr.Error()
+		}
 	}
 
 	// Run DevMap build (if requested) + blast + breaking-check + diff-check +
@@ -372,7 +397,7 @@ func Run(ctx context.Context, opts Options) Result {
 
 	repoMap, _ := repomap.LoadForRoot(opts.Root)
 
-	rep := prgate.Evaluate(prgate.EvalInput{
+	evalIn := prgate.EvalInput{
 		Mode:                 mode,
 		BaseSHA:              opts.BaseSHA,
 		HeadSHA:              headSHA,
@@ -394,7 +419,11 @@ func Run(ctx context.Context, opts Options) Result {
 		StrictUnattributed:   opts.StrictUnattributed,
 		FullSuiteVerifiedSHA: opts.FullSuiteVerifiedSHA,
 		Collisions:           collisions,
-	})
+	}
+	if opts.ExtraEval != nil {
+		opts.ExtraEval(runCtx, git, mergeBaseSHA, headSHA, rangeGitErr, &evalIn)
+	}
+	rep := prgate.Evaluate(evalIn)
 
 	return Result{
 		MergeBaseSHA: mergeBaseSHA,

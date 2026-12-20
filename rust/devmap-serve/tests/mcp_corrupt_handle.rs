@@ -40,10 +40,7 @@ fn scratch(name: &str) -> PathBuf {
 }
 
 fn plant_store(root: &Path) -> PathBuf {
-    let store = devmap_extract::paths::store_path(root);
-    std::fs::create_dir_all(store.parent().unwrap()).unwrap();
-    let _ = Store::open(&store).expect("create store");
-    store.canonicalize().unwrap()
+    plant_indexed_store(root)
 }
 
 /// A store holding one real generation, so `devmap_search` reads the
@@ -352,7 +349,7 @@ async fn a_store_first_opened_with_a_damaged_full_text_index_answers_everything_
 async fn damage_in_the_literal_sites_is_file_damage_and_not_index_damage() {
     let root = scratch("literals");
     let db = plant_literal_store(&root);
-    let slot = Arc::new(StoreSlot::new(&db));
+    let slot = Arc::new(StoreSlot::new(&db).with_tool_set(devmap_serve::mcp::ToolSet::All));
     slot.get().expect("opens and caches the store");
     damage_payload_literals(&db);
 
