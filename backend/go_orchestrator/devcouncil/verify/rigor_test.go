@@ -175,7 +175,8 @@ func TestRigorFindingsRouteToRepairActions(t *testing.T) {
 // The AST checks' gates reach the gap vocabulary: an unwaived allow-stub is
 // reclassified as a blocking stub_detected gap routed to fix_code, a validly
 // waived allow-stub becomes a non-blocking stub_declared gap routed to review,
-// and the two test-rigor checks become advisory gaps routed to add_test.
+// and the two test-rigor checks become blocking gaps in enforce mode routed to
+// NextActions under add_test.
 func TestStubFamilyGatesBecomeTheirGaps(t *testing.T) {
 	in := withRigor(t, "TASK-AST", "enforce")
 	in.Task.PlannedFiles = []dc.PlannedFile{{Path: "src/t.rs", AllowedChange: dc.ChangeCreate}}
@@ -205,22 +206,22 @@ new file mode 100644
 		t.Errorf("an unwaived allow-stub still produced %d stub_declared gaps", n)
 	}
 	result := verify.ToMCP("TASK-AST", gaps, meta)
-	routed := map[string]string{}
-	for _, a := range append(result.NextActions, result.AdvisoryActions...) {
-		routed[a.GapType] = a.Category
+	nextRouted := map[string]string{}
+	for _, a := range result.NextActions {
+		nextRouted[a.GapType] = a.Category
 	}
 	for gapType, category := range map[string]string{
 		"skipped_test": "add_test", "assert_free_test": "add_test",
 	} {
-		if len(byType[gapType]) != 1 || byType[gapType][0].Blocking {
-			t.Errorf("%s gaps = %+v, want exactly one non-blocking", gapType, byType[gapType])
+		if len(byType[gapType]) != 1 || !byType[gapType][0].Blocking {
+			t.Errorf("%s gaps = %+v, want exactly one blocking", gapType, byType[gapType])
 		}
-		if routed[gapType] != category {
-			t.Errorf("%s routed to %q, want %q", gapType, routed[gapType], category)
+		if nextRouted[gapType] != category {
+			t.Errorf("%s routed in NextActions to %q, want %q", gapType, nextRouted[gapType], category)
 		}
 	}
-	if routed["stub_detected"] != "fix_code" {
-		t.Errorf("stub_detected routed to %q, want %q", routed["stub_detected"], "fix_code")
+	if nextRouted["stub_detected"] != "fix_code" {
+		t.Errorf("stub_detected routed in NextActions to %q, want %q", nextRouted["stub_detected"], "fix_code")
 	}
 
 	// With a valid out-of-band signed waiver, the same allow-stub emits a
@@ -739,5 +740,185 @@ func TestEffortHeuristicsMinAddedLinesPerPlannedFile(t *testing.T) {
 	easyGaps, _ := verify.Run(context.Background(), makeInput("easy"))
 	if easyLow := gapsByType(easyGaps)["low_substance"]; len(easyLow) != 0 {
 		t.Fatalf("easy task with effort_heuristics=hard should emit no threshold gap, got %+v", easyLow)
+	}
+}
+
+func TestTestRigorGapsBlockEnforceAndDemoteAdvisory(t *testing.T) {
+	cases := []struct {
+		name        string
+		path        string
+		wantGapType string
+		diff        string
+	}{
+		{
+			name:        "rust_skipped_test",
+			path:        "src/t_test.rs",
+			wantGapType: "skipped_test",
+			diff: `diff --git a/src/t_test.rs b/src/t_test.rs
+new file mode 100644
+--- /dev/null
++++ b/src/t_test.rs
+@@ -0,0 +1,5 @@
++#[test]
++#[ignore]
++fn later() {
++    assert_eq!(1 + 1, 2);
++}
+`,
+		},
+		{
+			name:        "rust_assert_free_test",
+			path:        "src/t_test.rs",
+			wantGapType: "assert_free_test",
+			diff: `diff --git a/src/t_test.rs b/src/t_test.rs
+new file mode 100644
+--- /dev/null
++++ b/src/t_test.rs
+@@ -0,0 +1,5 @@
++#[test]
++fn hollow() {
++    let total = 1 + 1;
++    let _ = total;
++}
+`,
+		},
+		{
+			name:        "go_skipped_test",
+			path:        "pkg/route_test.go",
+			wantGapType: "skipped_test",
+			diff: `diff --git a/pkg/route_test.go b/pkg/route_test.go
+new file mode 100644
+--- /dev/null
++++ b/pkg/route_test.go
+@@ -0,0 +1,10 @@
++package pkg
++
++import "testing"
++
++func TestRoute(t *testing.T) {
++	t.Skip("flaky")
++	if 1 != 1 {
++		t.Fatal("unreachable")
++	}
++}
+`,
+		},
+		{
+			name:        "go_assert_free_test",
+			path:        "pkg/route_test.go",
+			wantGapType: "assert_free_test",
+			diff: `diff --git a/pkg/route_test.go b/pkg/route_test.go
+new file mode 100644
+--- /dev/null
++++ b/pkg/route_test.go
+@@ -0,0 +1,8 @@
++package pkg
++
++import "testing"
++
++func TestHollow(t *testing.T) {
++	total := 1 + 1
++	_ = total
++}
+`,
+		},
+		{
+			name:        "python_skipped_test",
+			path:        "tests/test_sync.py",
+			wantGapType: "skipped_test",
+			diff: `diff --git a/tests/test_sync.py b/tests/test_sync.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_sync.py
+@@ -0,0 +1,6 @@
++import pytest
++
++
++@pytest.mark.skip(reason="later")
++def test_sync():
++    assert 1 + 1 == 2
+`,
+		},
+		{
+			name:        "python_assert_free_test",
+			path:        "tests/test_sync.py",
+			wantGapType: "assert_free_test",
+			diff: `diff --git a/tests/test_sync.py b/tests/test_sync.py
+new file mode 100644
+--- /dev/null
++++ b/tests/test_sync.py
+@@ -0,0 +1,3 @@
++def test_hollow():
++    total = 1 + 1
++    return total
+`,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			makeIn := func(mode string) verify.Input {
+				in := withRigor(t, "TASK-RIGOR-"+tc.name, mode)
+				in.Task.PlannedFiles = []dc.PlannedFile{{Path: tc.path, AllowedChange: dc.ChangeCreate}}
+				in.Task.ExpectedTests = []string{"go test ./..."}
+				in.ChangedFiles = []string{tc.path}
+				in.DiffContent = tc.diff
+				in.RunCommand = func(string) verify.CommandOutcome {
+					return verify.CommandOutcome{ExitCode: 0, Stdout: "ok  \texample.com/p\t0.01s\n", OutputCaptured: true}
+				}
+				return in
+			}
+
+			// Enforce mode must block and route to NextActions under add_test.
+			enforceGaps, enforceMeta := verify.Run(context.Background(), makeIn("enforce"))
+			enforceRes := verify.ToMCP("TASK-RIGOR-"+tc.name, enforceGaps, enforceMeta)
+			if enforceRes.Status != "blocked" || enforceRes.Passed {
+				t.Errorf("enforce: got status=%q passed=%v, want blocked/false (gaps=%+v)",
+					enforceRes.Status, enforceRes.Passed, enforceGaps)
+			}
+			got := gapsByType(enforceGaps)[tc.wantGapType]
+			if len(got) != 1 || !got[0].Blocking {
+				t.Errorf("enforce: %s gaps = %+v, want exactly one blocking gap", tc.wantGapType, got)
+			}
+			foundNext := false
+			for _, a := range enforceRes.NextActions {
+				if a.GapType == tc.wantGapType && a.Category == "add_test" {
+					foundNext = true
+					break
+				}
+			}
+			if !foundNext {
+				t.Errorf("enforce: expected %s in NextActions with category add_test, got next=%+v advisory=%+v",
+					tc.wantGapType, enforceRes.NextActions, enforceRes.AdvisoryActions)
+			}
+
+			// Advisory and warn modes must demote the gap and verify clean (not degraded).
+			for _, mode := range []string{"advisory", "warn"} {
+				advGaps, advMeta := verify.Run(context.Background(), makeIn(mode))
+				advRes := verify.ToMCP("TASK-RIGOR-"+tc.name, advGaps, advMeta)
+				if advRes.Status != "verified" || !advRes.Passed {
+					t.Errorf("%s: got status=%q passed=%v degraded=%v, want verified/true",
+						mode, advRes.Status, advRes.Passed, advRes.DegradedReasons)
+				}
+				if len(advRes.BlockingGaps) != 0 {
+					t.Errorf("%s: expected no blocking gaps after demotion, got %+v", mode, advRes.BlockingGaps)
+				}
+				demoted := gapsByType(verify.DemoteForMode(advGaps, mode))[tc.wantGapType]
+				if len(demoted) != 1 || demoted[0].Blocking {
+					t.Errorf("%s: demoted %s gaps = %+v, want one non-blocking gap", mode, tc.wantGapType, demoted)
+				}
+				foundAdvisory := false
+				for _, a := range advRes.AdvisoryActions {
+					if a.GapType == tc.wantGapType && a.Category == "add_test" {
+						foundAdvisory = true
+						break
+					}
+				}
+				if !foundAdvisory {
+					t.Errorf("%s: expected %s in AdvisoryActions with category add_test, got next=%+v advisory=%+v",
+						mode, tc.wantGapType, advRes.NextActions, advRes.AdvisoryActions)
+				}
+			}
+		})
 	}
 }
