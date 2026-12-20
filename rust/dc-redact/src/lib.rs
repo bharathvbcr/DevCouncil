@@ -1200,6 +1200,59 @@ const SECRET_PATTERNS: &[SecretPattern] = &[
         min_len: 36,
         body: Body::Shape(databricks_body),
     },
+    // HashiCorp Vault tokens: `hvs.` (service), `hvb.` (batch), and `hvr.`
+    // (recovery) followed by at least 20 URL-safe characters, matching the Go
+    // fallback redactor (`hv[sbr]\.[A-Za-z0-9_-]{20,}`).
+    SecretPattern {
+        name: "hashicorp vault service token",
+        prefix: "hvs.",
+        min_len: 24,
+        body: Body::UrlSafe,
+    },
+    SecretPattern {
+        name: "hashicorp vault batch token",
+        prefix: "hvb.",
+        min_len: 24,
+        body: Body::UrlSafe,
+    },
+    SecretPattern {
+        name: "hashicorp vault recovery token",
+        prefix: "hvr.",
+        min_len: 24,
+        body: Body::UrlSafe,
+    },
+    // PlanetScale service tokens: `pscale_tkn_` followed by a URL-safe body
+    // of at least 32 characters (standard tokens are 43 characters).
+    SecretPattern {
+        name: "planetscale service token",
+        prefix: "pscale_tkn_",
+        min_len: 43,
+        body: Body::UrlSafe,
+    },
+    // Doppler service tokens: `dp.st.<env>.<token>` where `<env>` is a
+    // non-empty slug and `<token>` is at least 40 ASCII alphanumeric chars.
+    SecretPattern {
+        name: "doppler service token",
+        prefix: "dp.st.",
+        min_len: 48,
+        body: Body::Shape(doppler_service_token_body),
+    },
+    // Mailgun API keys: `key-` followed by an exact 32-character hexadecimal
+    // body so kebab-case identifiers such as `key-config-handler` never match.
+    SecretPattern {
+        name: "mailgun api key",
+        prefix: "key-",
+        min_len: 36,
+        body: Body::Shape(exact_32_hex),
+    },
+    // Twilio API keys: `SK` followed by an exact 32-character hexadecimal body
+    // so short uppercase constants such as `SK_TEST_VALUE` never match.
+    SecretPattern {
+        name: "twilio api key",
+        prefix: "SK",
+        min_len: 34,
+        body: Body::Shape(exact_32_hex),
+    },
     SecretPattern {
         name: "private key block",
         prefix: "-----BEGIN",
@@ -1236,6 +1289,28 @@ fn databricks_body(body: &str) -> bool {
         _ => body,
     };
     hex.len() >= 32 && hex.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+/// Doppler service token body after `dp.st.`: `<env>.<token>` where `<env>` is
+/// a non-empty alphanumeric/hyphen/underscore slug starting with an
+/// alphanumeric byte and `<token>` is at least 40 ASCII alphanumeric chars.
+fn doppler_service_token_body(body: &str) -> bool {
+    let Some((env, token)) = body.split_once('.') else {
+        return false;
+    };
+    !env.is_empty()
+        && env.len() <= 64
+        && env.as_bytes()[0].is_ascii_alphanumeric()
+        && env
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        && token.len() >= 40
+        && token.bytes().all(|b| b.is_ascii_alphanumeric())
+}
+
+/// Exact 32-character ASCII hexadecimal body (Mailgun `key-`, Twilio `SK`).
+fn exact_32_hex(body: &str) -> bool {
+    body.len() == 32 && body.bytes().all(|b| b.is_ascii_hexdigit())
 }
 
 /// Stripe's body: base64's alphabet — letters and digits for Stripe's own
@@ -1310,6 +1385,16 @@ const CONTEXT_PATTERNS: &[ContextPattern] = &[
         name: "json web token",
         keep: 3,
         spans: jwt_spans,
+    },
+    ContextPattern {
+        name: "discord bot token",
+        keep: 0,
+        spans: discord_bot_token_spans,
+    },
+    ContextPattern {
+        name: "telegram bot token",
+        keep: 0,
+        spans: telegram_bot_token_spans,
     },
     ContextPattern {
         name: "http authorization credential",
@@ -1885,6 +1970,187 @@ fn join_quoted_literals(line: &str) -> Option<Joined> {
     Some(Joined { shadow, cuts })
 }
 
+/// One contiguous segment mapping between a shadow-decoded line and the
+/// original line.
+struct DecodeMapEntry {
+    shadow_start: usize,
+    shadow_end: usize,
+    orig_start: usize,
+    orig_end: usize,
+    /// `true` when `shadow[shadow_start..shadow_end]` is a 1:1 copy of
+    /// `orig[orig_start..orig_end]`; `false` when it is the decoded output of
+    /// a single `%XX` or `\uXXXX` escape sequence.
+    literal: bool,
+}
+
+/// A line with URL percent-escapes (`%XX`) and JSON Unicode escapes (`\uXXXX`)
+/// decoded into a shadow copy, together with exact byte-offset mapping back to
+/// the original line.
+struct Decoded {
+    shadow: String,
+    map: Vec<DecodeMapEntry>,
+}
+
+impl Decoded {
+    /// Maps a shadow byte span back to exact UTF-8 byte offsets in the
+    /// original line. Returns `None` for an empty or out-of-bounds span.
+    fn orig_range(&self, span: &std::ops::Range<usize>) -> Option<std::ops::Range<usize>> {
+        if span.start >= span.end || span.end > self.shadow.len() {
+            return None;
+        }
+        let first_idx = self.map.partition_point(|m| m.shadow_end <= span.start);
+        let first = self.map.get(first_idx)?;
+        let orig_start = if first.literal {
+            first.orig_start + (span.start - first.shadow_start)
+        } else {
+            first.orig_start
+        };
+        let last_byte = span.end - 1;
+        let last_idx = self.map.partition_point(|m| m.shadow_end <= last_byte);
+        let last = self.map.get(last_idx)?;
+        let orig_end = if last.literal {
+            last.orig_start + (span.end - last.shadow_start)
+        } else {
+            last.orig_end
+        };
+        (orig_start < orig_end).then_some(orig_start..orig_end)
+    }
+
+    /// The decoded text corresponding to original line byte range `a..b`.
+    fn decoded_text(&self, a: usize, b: usize) -> String {
+        let mut out = String::new();
+        let idx = self.map.partition_point(|m| m.orig_end <= a);
+        for entry in &self.map[idx..] {
+            if entry.orig_start >= b {
+                break;
+            }
+            if entry.literal {
+                let lo = a.max(entry.orig_start);
+                let hi = b.min(entry.orig_end);
+                if lo < hi {
+                    let s = entry.shadow_start + (lo - entry.orig_start);
+                    let e = entry.shadow_start + (hi - entry.orig_start);
+                    out.push_str(&self.shadow[s..e]);
+                }
+            } else {
+                out.push_str(&self.shadow[entry.shadow_start..entry.shadow_end]);
+            }
+        }
+        out
+    }
+}
+
+fn hex_nibble(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn hex_byte(hi: u8, lo: u8) -> Option<u8> {
+    Some((hex_nibble(hi)? << 4) | hex_nibble(lo)?)
+}
+
+fn hex_u16(bytes: &[u8]) -> Option<u16> {
+    if bytes.len() < 4 {
+        return None;
+    }
+    let a = hex_nibble(bytes[0])? as u16;
+    let b = hex_nibble(bytes[1])? as u16;
+    let c = hex_nibble(bytes[2])? as u16;
+    let d = hex_nibble(bytes[3])? as u16;
+    Some((a << 12) | (b << 8) | (c << 4) | d)
+}
+
+/// Decodes single-layer URL percent-escapes (`%XX` for ASCII bytes) and JSON
+/// Unicode escapes (`\uXXXX`, including UTF-16 surrogate pairs) into a shadow
+/// line with exact byte-offset mapping back to `line`.
+///
+/// Gated on a fast byte scan for `%` or `\u`, and allocates lazily only when
+/// at least one valid escape is decoded, so ordinary lines incur no allocation
+/// or extra scan work.
+fn decode_escapes(line: &str) -> Option<Decoded> {
+    let bytes = line.as_bytes();
+    if !bytes.contains(&b'%') && !bytes.windows(2).any(|w| w == b"\\u") {
+        return None;
+    }
+    let mut shadow: Option<String> = None;
+    let mut map: Vec<DecodeMapEntry> = Vec::new();
+    let mut lit_start = 0usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        let decoded_escape: Option<(char, usize)> = if bytes[i] == b'%' && i + 2 < bytes.len() {
+            hex_byte(bytes[i + 1], bytes[i + 2])
+                .filter(|&v| v < 0x80)
+                .map(|v| (v as char, 3))
+        } else if bytes[i] == b'\\' && i + 5 < bytes.len() && bytes[i + 1] == b'u' {
+            hex_u16(&bytes[i + 2..i + 6]).and_then(|unit| {
+                if (0xD800..=0xDBFF).contains(&unit) {
+                    // High surrogate: decode only if followed by a valid low surrogate `\uXXXX`.
+                    if i + 11 < bytes.len() && bytes[i + 6] == b'\\' && bytes[i + 7] == b'u' {
+                        let low = hex_u16(&bytes[i + 8..i + 12])?;
+                        if (0xDC00..=0xDFFF).contains(&low) {
+                            let cp =
+                                0x10000 + (((unit as u32 - 0xD800) << 10) | (low as u32 - 0xDC00));
+                            return char::from_u32(cp).map(|ch| (ch, 12));
+                        }
+                    }
+                    None
+                } else {
+                    char::from_u32(unit as u32).map(|ch| (ch, 6))
+                }
+            })
+        } else {
+            None
+        };
+
+        if let Some((ch, orig_len)) = decoded_escape {
+            let buf = shadow.get_or_insert_with(|| String::with_capacity(line.len()));
+            if lit_start < i {
+                let s_start = buf.len();
+                buf.push_str(&line[lit_start..i]);
+                map.push(DecodeMapEntry {
+                    shadow_start: s_start,
+                    shadow_end: buf.len(),
+                    orig_start: lit_start,
+                    orig_end: i,
+                    literal: true,
+                });
+            }
+            let s_start = buf.len();
+            buf.push(ch);
+            map.push(DecodeMapEntry {
+                shadow_start: s_start,
+                shadow_end: buf.len(),
+                orig_start: i,
+                orig_end: i + orig_len,
+                literal: false,
+            });
+            i += orig_len;
+            lit_start = i;
+        } else {
+            i += 1;
+        }
+    }
+
+    let mut buf = shadow?;
+    if lit_start < line.len() {
+        let s_start = buf.len();
+        buf.push_str(&line[lit_start..]);
+        map.push(DecodeMapEntry {
+            shadow_start: s_start,
+            shadow_end: buf.len(),
+            orig_start: lit_start,
+            orig_end: line.len(),
+            literal: true,
+        });
+    }
+    Some(Decoded { shadow: buf, map })
+}
+
 /// Every credential on `line`, from both tables, as (name, span, bytes kept).
 ///
 /// Spans refer to `line` as passed. A joined shadow is a different line; only
@@ -2065,6 +2331,117 @@ fn jwt_in_run(
             spans.push(header.start..e2);
         }
     }
+}
+
+/// Discord bot tokens: three dot-separated base64url segments where the first
+/// segment decodes to a numeric snowflake ID (10..=20 ASCII digits), the
+/// second is exactly 6 base64url characters, and the third is at least 27
+/// base64url characters. Scanned in linear time like [`jwt_spans`].
+fn discord_bot_token_spans(
+    line: &str,
+    boundary: &dyn Fn(usize) -> bool,
+    _options: ScanOptions,
+) -> Vec<std::ops::Range<usize>> {
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut at = 0;
+    while at < bytes.len() {
+        if !is_jwt_run_byte(bytes[at]) {
+            at += 1;
+            continue;
+        }
+        let end = jwt_run_end(bytes, at);
+        let run = &line[at..end];
+        if run.contains('.') {
+            let mut segs: Vec<(usize, usize)> = Vec::new();
+            let mut seg_start = at;
+            for (offset, b) in run.bytes().enumerate() {
+                if b == b'.' {
+                    segs.push((seg_start, at + offset));
+                    seg_start = at + offset + 1;
+                }
+            }
+            segs.push((seg_start, end));
+            if segs.len() >= 3 {
+                for i in 0..=segs.len() - 3 {
+                    let (s0, e0) = segs[i];
+                    let (s1, e1) = segs[i + 1];
+                    let (s2, e2) = segs[i + 2];
+                    if e1 - s1 != 6 || e2 - s2 < 27 {
+                        continue;
+                    }
+                    let seg0_len = e0 - s0;
+                    if !(14..=32).contains(&seg0_len) {
+                        continue;
+                    }
+                    if !(starts_a_token(line, s0) || boundary(s0)) {
+                        continue;
+                    }
+                    if !line[s1..e1].bytes().all(is_jwt_b64url_byte)
+                        || !line[s2..e2].bytes().all(is_jwt_b64url_byte)
+                    {
+                        continue;
+                    }
+                    if let Some(decoded) = decode_base64url(&line[s0..e0])
+                        && (10..=20).contains(&decoded.len())
+                        && decoded.iter().all(u8::is_ascii_digit)
+                    {
+                        spans.push(s0..e2);
+                    }
+                }
+            }
+        }
+        at = end;
+    }
+    spans
+}
+
+/// Telegram bot tokens: 8 to 10 ASCII digits, `:AA`, and exact 33 URL-safe
+/// base64 characters. Also recognises tokens preceded by `bot` in Bot API URLs
+/// (`/bot<token>/...`). Scanned in linear time via `match_indices(":AA")`.
+fn telegram_bot_token_spans(
+    line: &str,
+    boundary: &dyn Fn(usize) -> bool,
+    _options: ScanOptions,
+) -> Vec<std::ops::Range<usize>> {
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    for (colon_at, _) in line.match_indices(":AA") {
+        let body_start = colon_at + 3;
+        let end = body_start + 33;
+        if end > bytes.len() {
+            continue;
+        }
+        if !bytes[body_start..end]
+            .iter()
+            .all(|&b| is_jwt_b64url_byte(b))
+        {
+            continue;
+        }
+        if bytes.get(end).is_some_and(|&b| is_jwt_b64url_byte(b)) {
+            continue;
+        }
+        let mut digit_start = colon_at;
+        while digit_start > 0 && bytes[digit_start - 1].is_ascii_digit() {
+            digit_start -= 1;
+            if colon_at - digit_start > 10 {
+                break;
+            }
+        }
+        let digit_len = colon_at - digit_start;
+        if !(8..=10).contains(&digit_len) {
+            continue;
+        }
+        let at_boundary = starts_a_token(line, digit_start)
+            || boundary(digit_start)
+            || (digit_start >= 3
+                && bytes[digit_start - 3..digit_start].eq_ignore_ascii_case(b"bot")
+                && (starts_a_token(line, digit_start - 3) || boundary(digit_start - 3)));
+        if at_boundary {
+            spans.push(digit_start..end);
+        }
+    }
+    spans
 }
 
 struct JwtHeader {
@@ -3939,6 +4316,14 @@ pub fn find_secret_with_options(line: &str, options: ScanOptions) -> Option<Secr
             redacted: redact(&line[span], keep),
         });
     }
+    if let Some(decoded) = decode_escapes(line)
+        && let Some((name, span, keep)) = detections_at(&decoded.shadow, &|_| false, options).next()
+    {
+        return Some(SecretMatch {
+            name,
+            redacted: redact(&decoded.shadow[span], keep),
+        });
+    }
     // Nothing on the original line. A secret split across literals exists
     // only in the joined copy, and only when the match itself crosses.
     let joined = join_quoted_literals(line)?;
@@ -4088,13 +4473,45 @@ fn redact_line(line: &str, options: ScanOptions, mut tally: Option<&mut Tally>) 
 /// merged span's marker is rendered from the whole merged text, so a line
 /// with no join comes out byte for byte as it always did.
 fn redact_pass(text: &str, options: ScanOptions, mut tally: Option<&mut Tally>) -> String {
-    // (span in `text`, bytes kept, found on the joined copy)
-    let mut hits: Vec<(std::ops::Range<usize>, usize, bool)> = Vec::new();
+    #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+    enum HitSource {
+        Raw,
+        Decoded,
+        Joined,
+    }
+
+    // (span in `text`, bytes kept, which representation produced the hit)
+    let mut hits: Vec<(std::ops::Range<usize>, usize, HitSource)> = Vec::new();
     for (name, span, keep) in detections(text, options) {
         if let Some(tally) = tally.as_deref_mut() {
             tally.kinds.insert(name);
         }
-        hits.push((span, keep, false));
+        hits.push((span, keep, HitSource::Raw));
+    }
+    let decoded = decode_escapes(text);
+    if let Some(decoded) = &decoded {
+        for (name, span, keep) in detections_at(&decoded.shadow, &|_| false, options) {
+            if let Some(tally) = tally.as_deref_mut() {
+                tally.kinds.insert(name);
+            }
+            match decoded.orig_range(&span) {
+                Some(orig)
+                    if orig.end <= text.len()
+                        && text.is_char_boundary(orig.start)
+                        && text.is_char_boundary(orig.end) =>
+                {
+                    hits.push((orig, keep, HitSource::Decoded));
+                }
+                // A decoded span that cannot map cleanly back to the line is
+                // still a credential: fail closed to full-line redaction.
+                _ => {
+                    if let Some(tally) = tally {
+                        tally.spans += 1;
+                    }
+                    return redact(text, 0);
+                }
+            }
+        }
     }
     let joined = join_quoted_literals(text);
     if let Some(joined) = &joined {
@@ -4107,7 +4524,7 @@ fn redact_pass(text: &str, options: ScanOptions, mut tally: Option<&mut Tally>) 
                 tally.kinds.insert(name);
             }
             match joined.orig_range(&span) {
-                Some(orig) if orig.end <= text.len() => hits.push((orig, keep, true)),
+                Some(orig) if orig.end <= text.len() => hits.push((orig, keep, HitSource::Joined)),
                 // A span that cannot be placed on the line is still a
                 // credential: redact the line whole rather than leave it.
                 _ => {
@@ -4125,30 +4542,33 @@ fn redact_pass(text: &str, options: ScanOptions, mut tally: Option<&mut Tally>) 
     // The prefix is chosen before the length: a vendor key and a context match
     // that start together merge into the longer span, and that span still
     // shows the vendor's prefix, which says what leaked and nothing more.
-    hits.sort_by_key(|(span, keep, _)| {
+    hits.sort_by_key(|(span, keep, source)| {
         (
             span.start,
             std::cmp::Reverse(*keep),
             std::cmp::Reverse(span.end),
+            *source,
         )
     });
-    let mut merged: Vec<(std::ops::Range<usize>, usize, bool)> = Vec::new();
-    for (span, keep, on_copy) in hits {
-        if let Some((previous, _, previous_on_copy)) = merged.last_mut()
+    let mut merged: Vec<(std::ops::Range<usize>, usize, HitSource)> = Vec::new();
+    for (span, keep, source) in hits {
+        if let Some((previous, _, previous_source)) = merged.last_mut()
             && span.start < previous.end
         {
             previous.end = previous.end.max(span.end);
-            *previous_on_copy |= on_copy;
+            if source == HitSource::Joined {
+                *previous_source = HitSource::Joined;
+            }
             continue;
         }
-        merged.push((span, keep, on_copy));
+        merged.push((span, keep, source));
     }
     if let Some(tally) = tally {
         tally.spans += merged.len();
     }
     let mut out = String::with_capacity(text.len());
     let mut copied = 0;
-    for (span, keep, on_copy) in merged {
+    for (span, keep, source) in merged {
         // Widened, never narrowed, to character boundaries: a bad span may
         // redact too much of a line, and cannot leave part of one in the clear.
         let mut start = span.start.min(text.len());
@@ -4161,9 +4581,22 @@ fn redact_pass(text: &str, options: ScanOptions, mut tally: Option<&mut Tally>) 
         }
         let start = start.max(copied);
         out.push_str(&text[copied..start]);
-        match &joined {
-            Some(joined) if on_copy => out.push_str(&redact(&joined.joined_text(start, end), keep)),
-            _ => out.push_str(&redact(&text[start..end], keep)),
+        match source {
+            HitSource::Joined => {
+                if let Some(joined) = &joined {
+                    out.push_str(&redact(&joined.joined_text(start, end), keep));
+                } else {
+                    out.push_str(&redact(&text[start..end], keep));
+                }
+            }
+            HitSource::Decoded => {
+                if let Some(decoded) = &decoded {
+                    out.push_str(&redact(&decoded.decoded_text(start, end), keep));
+                } else {
+                    out.push_str(&redact(&text[start..end], keep));
+                }
+            }
+            HitSource::Raw => out.push_str(&redact(&text[start..end], keep)),
         }
         copied = end;
     }
@@ -4183,6 +4616,11 @@ pub fn contains_secret(text: &str) -> bool {
 pub fn contains_secret_with_options(text: &str, options: ScanOptions) -> bool {
     text.lines().any(|line| {
         detections(line, options).next().is_some()
+            || decode_escapes(line).is_some_and(|decoded| {
+                detections_at(&decoded.shadow, &|_| false, options)
+                    .next()
+                    .is_some()
+            })
             || join_quoted_literals(line).is_some_and(|joined| {
                 let boundary = |p: usize| joined.is_piece_start(p);
                 detections_at(&joined.shadow, &boundary, options)
@@ -4193,7 +4631,10 @@ pub fn contains_secret_with_options(text: &str, options: ScanOptions) -> bool {
 
 /// redact keeps the identifying prefix and hides the rest.
 fn redact(token: &str, keep: usize) -> String {
-    let keep = keep.min(token.len());
+    let mut keep = keep.min(token.len());
+    while keep > 0 && !token.is_char_boundary(keep) {
+        keep -= 1;
+    }
     format!("{}… ({} chars)", &token[..keep], token.len())
 }
 

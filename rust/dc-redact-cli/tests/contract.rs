@@ -388,3 +388,92 @@ fn redacts_json_escaped_inline_and_multiline_header_line_pem_keys() {
     assert!(!out3.contains(rsa_end), "leaked footer: {out3}");
     assert!(out3.ends_with("\nafter\n"), "{out3}");
 }
+
+#[test]
+fn redacts_encoded_and_seven_vendor_token_families() {
+    let openai_body = "AbCdEf1234567890GhIjKl1234567890MnOpQr";
+    let gh_body = "Fx7Qa9Lm2Zt4Wc8Rk3Vn6Yb1Hd5Gj0PsFx7Q";
+    let vault_body = "CAESIJ9kLm2Np4Qr6St8Uv0Wx2Yz";
+    let pscale_body = "AbCdEf1234567890_GhIjKl1234567890-MnOpQrSt";
+    let doppler_secret = "Ab1Cd2Ef3Gh4Ij5Kl6Mn7Op8Qr9St0Uv1Wx2Yz3Ab4";
+    let mailgun_hex = "0123456789abcdef0123456789abcdef";
+    let twilio_hex = "abcdef0123456789abcdef0123456789";
+    let discord_sig = "AbCdEfGhIjKlMnOpQrStUvWxYz0123456789_-";
+    let telegram_secret = "HdqTcvCH1vGWJxfSeofSAs0K5PALDsaw9";
+
+    let cases = [
+        (
+            "url-encoded openai",
+            format!(
+                "https://api.example.invalid/?k={}%2D{}%2D{openai_body}",
+                "sk", "proj"
+            ),
+            openai_body,
+        ),
+        (
+            "json unicode-escaped github",
+            format!(r#"{{"detail":"{}\u005f{gh_body}"}}"#, "ghp"),
+            gh_body,
+        ),
+        (
+            "vault",
+            format!("v={}{vault_body}", concat!("hv", "s.")),
+            vault_body,
+        ),
+        (
+            "planetscale",
+            format!("p={}{pscale_body}", concat!("pscale_", "tkn_")),
+            pscale_body,
+        ),
+        (
+            "doppler",
+            format!("d={}prd.{doppler_secret}", concat!("dp.", "st.")),
+            doppler_secret,
+        ),
+        (
+            "mailgun",
+            format!("m={}{mailgun_hex}", concat!("ke", "y-")),
+            mailgun_hex,
+        ),
+        (
+            "twilio",
+            format!("t={}{twilio_hex}", concat!("S", "K")),
+            twilio_hex,
+        ),
+        (
+            "discord",
+            format!(
+                "b={}{}.{}.{}",
+                "MTIzNDU2Nzg5", "MDEyMzQ1Njc4", "Gh1Jk2", discord_sig
+            ),
+            discord_sig,
+        ),
+        (
+            "telegram",
+            format!("g={}{}{telegram_secret}", "123456789", ":AA"),
+            telegram_secret,
+        ),
+    ];
+
+    for (label, input, secret_body) in cases {
+        let res = run(&["redact"], &request(&input));
+        assert_eq!(res.code, Some(0), "{label}: stderr={}", res.stderr);
+        assert_eq!(res.json["ok"], true, "{label}: {}", res.stdout);
+        assert_eq!(res.json["redaction_ran"], true, "{label}: {}", res.stdout);
+        assert!(
+            res.json["redacted_spans"].as_u64().unwrap_or(0) >= 1,
+            "{label}: expected redacted_spans >= 1, got {}",
+            res.stdout
+        );
+        assert!(
+            !res.json["kinds"].as_array().is_none_or(Vec::is_empty),
+            "{label}: expected non-empty kinds, got {}",
+            res.stdout
+        );
+        let out = res.json["text"].as_str().expect("text");
+        assert!(
+            !out.contains(secret_body),
+            "{label}: secret body leaked: {out:?}"
+        );
+    }
+}
