@@ -84,6 +84,10 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
         Commands::Suspects(_) => ("Suspects", "Asking what could have caused this"),
         Commands::Blast(_) => ("Blast radius", "Following what this change reaches"),
         Commands::DiffCheck(_) => ("Diff check", "Checking commit range for breaking changes"),
+        Commands::DiffFingerprint(_) => (
+            "Diff fingerprint",
+            "Computing AST diff fingerprint over commit range",
+        ),
         Commands::SlicePr(_) => ("PR slice", "Packing budgeted review context"),
         Commands::ContextPack(_) => ("Context pack", "Packing graph-guided context"),
         Commands::Search(_) => ("Search", "Looking for the right thread"),
@@ -127,6 +131,7 @@ fn profile(command: &Commands) -> Option<(&'static str, &'static str)> {
         Commands::Pdg(_) => ("Data flow", "Following the data"),
         Commands::Cypher(_) => ("Graph query", "Asking the graph"),
         Commands::Ast(_) => ("Syntax", "Reading the structure"),
+        Commands::Signatures(_) => ("Signatures", "Hashing symbol declarations and bodies"),
         Commands::Export(_) => ("Graph export", "Packing the graph"),
         Commands::Routes(_) => ("Routes", "Following the routes"),
         Commands::ShapeCheck(_) => ("Shape check", "Checking the fit"),

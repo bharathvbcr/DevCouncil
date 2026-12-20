@@ -39,6 +39,15 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     Ok(())
 }
 
+fn edge_truncation_line(report: &ArchitectureReport) -> Option<String> {
+    report.edges_truncated.then(|| {
+        format!(
+            "edges shown {} of {} ({} hidden); raise {WIDEN_BUDGET} to show more",
+            report.edges_shown, report.edges_total, report.edges_hidden,
+        )
+    })
+}
+
 fn emit_architecture(
     report: &ArchitectureReport,
     verbose: bool,
@@ -92,15 +101,51 @@ fn emit_architecture(
             );
         }
     }
-    emit_truncation(
-        report.shown,
-        report.hidden,
-        report.total,
-        report.truncated,
-        Some(WIDEN_BUDGET),
-    );
-    emit_text_footer(
-        &TextFooter::freshness_and_lane(Some(&report.source_freshness), Some(store)),
-        verbose,
-    )
+    if report.hidden > 0 {
+        emit_truncation(
+            report.shown,
+            report.hidden,
+            report.total,
+            true,
+            Some(WIDEN_BUDGET),
+        );
+    }
+    if let Some(line) = edge_truncation_line(report) {
+        outln!("{line}");
+    }
+    let mut footer = TextFooter::freshness_and_lane(Some(&report.source_freshness), Some(store));
+    if !report.honesty.is_empty() {
+        footer.honesty = Some(report.honesty.clone());
+    }
+    emit_text_footer(&footer, verbose)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn edge_truncation_line_emits_notice_even_when_all_subsystems_fit() {
+        let mut report = ArchitectureReport::unavailable("unused");
+        report.resolution = ResolutionAvailability::Available;
+        report.shown = 4;
+        report.hidden = 0;
+        report.total = 4;
+        report.edges_shown = 2;
+        report.edges_hidden = 18;
+        report.edges_total = 20;
+        report.edges_truncated = true;
+        report.truncated = true;
+
+        let line = edge_truncation_line(&report)
+            .expect("edge truncation notice must be emitted when edges_truncated is true");
+        assert!(
+            line.contains("2 of 20") && line.contains("18 hidden") && line.contains("--budget"),
+            "unexpected edge truncation line: {line}"
+        );
+
+        report.edges_hidden = 0;
+        report.edges_truncated = false;
+        assert!(edge_truncation_line(&report).is_none());
+    }
 }

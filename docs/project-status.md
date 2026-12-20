@@ -10,9 +10,9 @@ availability; it does not certify every platform, editor session or release.
 <!-- BEGIN GENERATED: project-status-surfaces -->
 | Surface | Live Registry Count / Version | Source of Truth |
 |---|---|---|
-| DevMap CLI subcommands | 67 subcommands | `rust/devmap-cli/src/cli.rs` (`Cli::command()`) |
+| DevMap CLI subcommands | 68 subcommands | `rust/devmap-cli/src/cli.rs` (`Cli::command()`) |
 | DevMap MCP server | 39 tools (11 core) | `rust/devmap-serve/src/mcp.rs` (`TOOLS`, `CORE_TOOL_NAMES`) |
-| DevMap SQLite store | Schema 45 (reader floor 30), extraction schema 143 | `rust/devmap-store/src/schema.rs` (`CURRENT_SCHEMA_VERSION`) |
+| DevMap SQLite store | Schema 45 (reader floor 30), extraction schema 146 | `rust/devmap-store/src/schema.rs` (`CURRENT_SCHEMA_VERSION`) |
 | Go host CLI | 29 subcommands | `backend/go_orchestrator/cmd/devcouncil/main.go` (`commands`) |
 | Go host MCP server | 9 tools | `backend/go_orchestrator/dc/toolspecs.go` (`SharedToolSpecs()`) |
 <!-- END GENERATED: project-status-surfaces -->

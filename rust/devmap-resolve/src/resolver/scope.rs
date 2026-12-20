@@ -495,13 +495,77 @@ impl Resolver {
                 .external_module_roots
                 .get(caller_file)
                 .is_some_and(|roots| roots.contains(root))
+                || self
+                    .rust_cargo_external_roots
+                    .get(caller_file)
+                    .is_some_and(|roots| roots.contains(root))
             {
                 return true;
             }
         }
-        self.external_imports
+        if self
+            .external_imports
             .get(caller_file)
             .is_some_and(|imports| imports.contains_key(type_name))
+        {
+            return true;
+        }
+        if self
+            .import_bindings
+            .get(caller_file)
+            .is_some_and(|bindings| bindings.contains_key(type_name))
+        {
+            return false;
+        }
+        // A split-file child module writing `use super::*;` inherits its parent
+        // module's external imports (e.g. `use tree_sitter::{Node, Tree};` in
+        // `treesitter.rs` used from `treesitter/calls.rs`).
+        let mut current = vec![caller_file.to_string()];
+        for _ in 0..4 {
+            let mut next = Vec::new();
+            for file in &current {
+                let has_super_glob = self
+                    .rust_site_scope
+                    .get(file)
+                    .is_some_and(|scope| scope.visible_globs(0).contains(&"super"));
+                if !has_super_glob {
+                    continue;
+                }
+                for parent in self.rust_module_graph.parent_files_of(file) {
+                    let parent_declares_local =
+                        self.symbol_index.get(type_name).into_iter().flatten().any(
+                            |(path, kind, candidate_family, _)| {
+                                path == &parent
+                                    && LangFamily::Rust.admits(*candidate_family)
+                                    && matches!(
+                                        kind,
+                                        SymbolKind::Class
+                                            | SymbolKind::Struct
+                                            | SymbolKind::Enum
+                                            | SymbolKind::Interface
+                                            | SymbolKind::Trait
+                                    )
+                            },
+                        );
+                    if parent_declares_local {
+                        return false;
+                    }
+                    if self
+                        .external_imports
+                        .get(&parent)
+                        .is_some_and(|imports| imports.contains_key(type_name))
+                    {
+                        return true;
+                    }
+                    next.push(parent);
+                }
+            }
+            if next.is_empty() {
+                break;
+            }
+            current = next;
+        }
+        false
     }
 
     /// The indexed type declares no member of this name on itself, on any
@@ -738,5 +802,51 @@ impl Resolver {
                 .is_some_and(|m| target_modules.iter().any(|tm| tm == m))
         });
         !imported
+    }
+
+    /// Shared `UniqueGlobal` scope guard across calls, references, and route
+    /// bindings.
+    ///
+    /// - Python has no implicit cross-file globals: an unimported bare name
+    ///   never reaches a declaration in another file, so `UniqueGlobal` must
+    ///   abstain whenever `target_file != ext.file_path`.
+    /// - Swift declarations in another module are unreachable without sharing
+    ///   or importing that module (`swift_module_is_out_of_scope`). For bare
+    ///   Swift sites (`check_swift_bare_scope`), nested types and methods are
+    ///   additionally restricted to their declaring type / subtype hierarchy
+    ///   (`swift_nested_type_is_out_of_scope`, `swift_method_is_out_of_scope`).
+    pub(super) fn unique_global_is_out_of_scope(
+        &self,
+        ext: &Extraction,
+        family: LangFamily,
+        caller: Option<&str>,
+        target_file: &str,
+        target_identity: &str,
+        check_swift_bare_scope: bool,
+    ) -> bool {
+        if family == LangFamily::Python && target_file != ext.file_path {
+            return true;
+        }
+        if family == LangFamily::Swift {
+            if self.swift_module_is_out_of_scope(ext, target_file) {
+                return true;
+            }
+            if check_swift_bare_scope
+                && (self.swift_nested_type_is_out_of_scope(
+                    &ext.file_path,
+                    caller,
+                    target_file,
+                    target_identity,
+                ) || self.swift_method_is_out_of_scope(
+                    &ext.file_path,
+                    caller,
+                    target_file,
+                    target_identity,
+                ))
+            {
+                return true;
+            }
+        }
+        false
     }
 }

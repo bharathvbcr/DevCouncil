@@ -117,22 +117,10 @@ impl Host {
         match self {
             Self::Cursor => &[".cursor/skills"],
             Self::Claude => &[".claude/skills"],
-            // Antigravity reads the same `.agents` tree Codex does, so the
-            // skills a Codex integration already installed are the skills it
-            // sees; writing them twice would be the same bytes.
-            Self::Codex | Self::Antigravity => &[".agents/skills"],
-            // Neither host documents a project skill directory. Writing one on
-            // a guess would leave files no host reads.
-            Self::OpenCode | Self::Warp => &[],
+            // Antigravity and Warp read the same `.agents/skills` tree Codex does.
+            Self::Codex | Self::Antigravity | Self::Warp => &[".agents/skills"],
+            Self::OpenCode => &[".opencode/skills"],
         }
-    }
-
-    fn registers_global_mcp(self) -> bool {
-        matches!(self, Self::Cursor | Self::Claude | Self::Antigravity)
-    }
-
-    fn registers_codex_mcp(self) -> bool {
-        matches!(self, Self::Codex)
     }
 }
 
@@ -395,64 +383,32 @@ pub fn integrate_user_scope(
         let exe = executable.ok_or_else(|| {
             anyhow!("internal error: devmap executable is required when --servers-only is unset")
         })?;
-        match host {
-            Host::Claude => {
-                let install = claude::claude_plugin_install(&home);
-                let plugin_registration = claude_plugin_registration(&install);
-                if plugin_registration.is_none() {
-                    for error in install.record_error.iter().chain(&install.load_error) {
-                        report.notes.push(format!(
-                            "claude: could not tell whether the Dev Map plugin registers devmap \
-                             ({error}); the user-scope entry was managed as if it does not"
-                        ));
-                    }
+        let plugin_registration = if host == Host::Claude {
+            let install = claude::claude_plugin_install(&home);
+            let registration = claude_plugin_registration(&install);
+            if registration.is_none() {
+                for error in install.record_error.iter().chain(&install.load_error) {
+                    report.notes.push(format!(
+                        "claude: could not tell whether the Dev Map plugin registers devmap \
+                         ({error}); the user-scope entry was managed as if it does not"
+                    ));
                 }
-                let outcome = match &plugin_registration {
-                    Some(plugin_mcp) => retire_beside_plugin(
-                        &user_path,
-                        plugin_mcp,
-                        "user-scope",
-                        None,
-                        false,
-                        dry_run || check,
-                    )?,
-                    None => merge_global_mcp(&user_path, exe, dry_run || check)?,
-                };
-                report.global_mcp.push(outcome);
             }
-            Host::Cursor | Host::Antigravity => {
-                report
-                    .global_mcp
-                    .push(merge_global_mcp(&user_path, exe, dry_run || check)?);
-            }
-            Host::Codex => {
-                report
-                    .global_mcp
-                    .push(merge_codex_mcp(&user_path, exe, dry_run || check)?);
-            }
-            Host::OpenCode => {
-                let standard = claude::mcp_entry(exe, None, None)?;
-                let command = standard
-                    .get("command")
-                    .and_then(Value::as_str)
-                    .ok_or_else(|| anyhow!("mcp entry has no command"))?;
-                let args = standard
-                    .get("args")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                    .cloned();
-                let entry = argv_entry(command, args, None);
-                report.global_mcp.push(merge_user_json_server(
-                    &user_path,
-                    &user_doc,
-                    MCP_SERVER_NAME,
-                    entry,
-                    dry_run || check,
-                )?);
-            }
-            Host::Warp => unreachable!("Warp refused above"),
-        }
+            registration
+        } else {
+            None
+        };
+        let outcome = merge_user_scope_devmap_doc(
+            host,
+            &user_path,
+            &user_doc,
+            exe,
+            None,
+            plugin_registration.as_deref(),
+            false,
+            dry_run || check,
+        )?;
+        report.global_mcp.push(outcome);
     }
 
     for spec in servers {
@@ -620,6 +576,52 @@ fn integrate_into(
             }
         }
         report.skills_withheld = Some(plugin_skills);
+    } else if host == Host::Codex && retire_duplicates {
+        // Codex's self-contained `.codex-plugin/skills/` ships the same 5 skills;
+        // when `--retire-duplicates` is requested, skip writing `.agents/skills`
+        // and retire any receipt-verified unmodified copies there.
+        let retire_report =
+            skills::retire_plugin_skills(&root, host.skill_destinations(), dry_run || check)?;
+        if !retire_report.retired.is_empty() {
+            let names: Vec<String> = retire_report
+                .retired
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            if dry_run || check {
+                report.skills_differing.extend(retire_report.retired);
+                report.notes.push(format!(
+                    "codex: would retire {} duplicate project skill file(s) beside \
+                     .codex-plugin/skills: {}",
+                    names.len(),
+                    names.join(", ")
+                ));
+            } else {
+                report.skills_retired = retire_report.retired;
+                report.notes.push(format!(
+                    "codex: retired {} duplicate project skill file(s) beside \
+                     .codex-plugin/skills: {}",
+                    names.len(),
+                    names.join(", ")
+                ));
+            }
+        }
+        if !retire_report.kept.is_empty() {
+            let kept_names: Vec<String> = retire_report
+                .kept
+                .iter()
+                .map(|p| p.display().to_string())
+                .collect();
+            report.notes.push(format!(
+                "codex: {} duplicate project skill file(s) beside .codex-plugin/skills are \
+                 locally modified or unowned (not matching .devcouncil-skills.json) and were \
+                 left unchanged by --retire-duplicates: {}",
+                kept_names.len(),
+                kept_names.join(", ")
+            ));
+            report.skills_duplicate = retire_report.kept;
+        }
+        report.skills_withheld = Some(root.join(".codex-plugin").join("skills"));
     } else {
         let skill_report =
             skills::install_devmap_skills(&root, host.skill_destinations(), dry_run, check)?;
@@ -652,32 +654,25 @@ fn integrate_into(
         None => None,
     };
 
-    if scope != IntegrateScope::Project && host.registers_global_mcp() {
-        let claude_root = (host == Host::Claude).then_some(root.as_path());
-        for path in global_mcp_paths(host)? {
-            let outcome = match &plugin_registration {
-                Some(plugin_mcp) => retire_beside_plugin(
-                    &path,
-                    plugin_mcp,
-                    "user-scope",
-                    claude_root,
-                    retire_duplicates,
-                    dry_run || check,
-                )?,
-                None => {
-                    merge_global_mcp_for_project(&path, executable, claude_root, dry_run || check)?
-                }
-            };
+    if scope != IntegrateScope::Project {
+        let home = dirs_home()?;
+        if let Some((user_path, user_doc)) = host.user_document(&home) {
+            let claude_root = (host == Host::Claude).then_some(root.as_path());
+            let outcome = merge_user_scope_devmap_doc(
+                host,
+                &user_path,
+                &user_doc,
+                executable,
+                claude_root,
+                plugin_registration.as_deref(),
+                retire_duplicates,
+                dry_run || check,
+            )?;
             report.global_mcp.push(outcome);
         }
     }
 
-    if host.registers_codex_mcp() {
-        if scope != IntegrateScope::Project {
-            let path = dirs_home()?.join(".codex").join("config.toml");
-            let outcome = merge_codex_mcp(&path, executable, dry_run || check)?;
-            report.global_mcp.push(outcome);
-        }
+    if host == Host::Codex {
         report.notes.push(
             "Codex hooks require trust via `/hooks` after install (hash-based; \
              regenerating hooks re-requires trust)"
@@ -687,15 +682,14 @@ fn integrate_into(
 
     // Hosts whose project document this module owns end-to-end. Cursor and
     // Claude are handled by the `mcpServers` merge further down, which also
-    // reaches their user-level files; these three have no user-level document.
+    // reaches their user-level files.
     if let Some(outcome) = merge_host_mcp(host, &root, executable, dry_run || check)? {
         report.project_mcp.push(outcome);
     }
 
     // OpenCode has no hooks document: it loads an ES module named in
-    // `opencode.json`. Antigravity and Warp are absent here on purpose —
-    // neither documents a project hook mechanism, and a handler written on a
-    // guess is a file the host never calls.
+    // `opencode.json`. Warp is absent here on purpose — it documents no
+    // project hook mechanism.
     if host == Host::OpenCode {
         report
             .hooks
@@ -709,6 +703,61 @@ fn integrate_into(
     }
 
     let mut plugin_kept = false;
+    if host == Host::Antigravity {
+        let project_sidecar = root
+            .join(".agents")
+            .join("sidecars")
+            .join("devmap")
+            .join("sidecar.json");
+        let project_assets = write_antigravity_sidecar_manifest(
+            &project_sidecar,
+            executable,
+            dry_run || check,
+            force,
+        )?;
+        plugin_kept |= !project_assets.kept.is_empty();
+        report.kept.extend(project_assets.kept.iter().cloned());
+        report.hooks.extend(project_assets.outcomes);
+        for path in &project_assets.kept {
+            report.notes.push(format!(
+                "antigravity: {} was not generated by DevMap and was left unchanged; \
+                 --force saves it beside itself and replaces it",
+                path.display()
+            ));
+        }
+
+        if scope != IntegrateScope::Project {
+            let home = dirs_home()?;
+            let user_sidecar = home
+                .join(".gemini")
+                .join("antigravity")
+                .join("sidecars")
+                .join("devmap")
+                .join("sidecar.json");
+            let user_assets = write_antigravity_sidecar_manifest(
+                &user_sidecar,
+                executable,
+                dry_run || check,
+                force,
+            )?;
+            plugin_kept |= !user_assets.kept.is_empty();
+            report.kept.extend(user_assets.kept.iter().cloned());
+            report.hooks.extend(user_assets.outcomes);
+            for path in &user_assets.kept {
+                report.notes.push(format!(
+                    "antigravity: {} was not generated by DevMap and was left unchanged; \
+                     --force saves it beside itself and replaces it",
+                    path.display()
+                ));
+            }
+
+            let user_skills = sync_antigravity_user_skills(&home, dry_run, check)?;
+            report.skills_written.extend(user_skills.written);
+            report.skills_differing.extend(user_skills.differing);
+            skills_check_ok &= user_skills.check_ok;
+        }
+    }
+
     if host == Host::Codex {
         let plugin_dir = root.join(".codex-plugin");
         let hooks_dir = root.join("hooks");
@@ -719,7 +768,7 @@ fn integrate_into(
             dry_run || check,
             force,
         )?;
-        plugin_kept = !assets.kept.is_empty();
+        plugin_kept |= !assets.kept.is_empty();
         report.kept.extend(assets.kept.iter().cloned());
         report.hooks.extend(assets.outcomes);
         // The Go host records an outcome's note as "unchanged"; report.notes is
@@ -730,6 +779,14 @@ fn integrate_into(
                  Codex plugin is not installed; --force saves it beside itself and replaces it",
                 path.display()
             ));
+        }
+        if !retire_duplicates && assets.kept.is_empty() {
+            report.notes.push(
+                "codex: .codex-plugin/skills ships the bundled plugin skills beside \
+                 .agents/skills; pass --retire-duplicates to retire unmodified .agents/skills \
+                 copies if Codex lists duplicate skills"
+                    .into(),
+            );
         }
     }
 
@@ -786,16 +843,49 @@ fn integrate_into(
     Ok(())
 }
 
-fn global_mcp_paths(host: Host) -> anyhow::Result<Vec<PathBuf>> {
-    let home = dirs_home()?;
-    Ok(match host {
-        Host::Cursor => vec![home.join(".cursor").join("mcp.json")],
-        Host::Claude => vec![claude::claude_global_config(&home)],
-        Host::Antigravity => vec![home.join(".gemini").join("config").join("mcp_config.json")],
-        // Codex uses its TOML path via `merge_codex_mcp`; OpenCode user-level
-        // config is managed under `--scope user`; Warp is project-only.
-        Host::Codex | Host::OpenCode | Host::Warp => Vec::new(),
-    })
+#[allow(clippy::too_many_arguments)]
+fn merge_user_scope_devmap_doc(
+    host: Host,
+    user_path: &Path,
+    user_doc: &HostMcpDoc,
+    executable: &Path,
+    claude_root: Option<&Path>,
+    plugin_registration: Option<&Path>,
+    retire_duplicates: bool,
+    read_only: bool,
+) -> anyhow::Result<McpMergeOutcome> {
+    match host {
+        Host::Claude => match plugin_registration {
+            Some(plugin_mcp) => retire_beside_plugin(
+                user_path,
+                plugin_mcp,
+                "user-scope",
+                claude_root,
+                retire_duplicates,
+                read_only,
+            ),
+            None => merge_global_mcp_for_project(user_path, executable, claude_root, read_only),
+        },
+        Host::Cursor => merge_global_mcp(user_path, executable, read_only),
+        Host::Antigravity => merge_antigravity_global_mcp(user_path, executable, read_only),
+        Host::Codex => merge_codex_mcp(user_path, executable, read_only),
+        Host::OpenCode => {
+            let standard = claude::mcp_entry(executable, None, None)?;
+            let command = standard
+                .get("command")
+                .and_then(Value::as_str)
+                .ok_or_else(|| anyhow!("mcp entry has no command"))?;
+            let args = standard
+                .get("args")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .cloned();
+            let entry = argv_entry(command, args, None);
+            merge_user_json_server(user_path, user_doc, MCP_SERVER_NAME, entry, read_only)
+        }
+        Host::Warp => unreachable!("Host::Warp has no user_document"),
+    }
 }
 
 /// One per-project `mcpServers` document the merge inspects.
@@ -846,6 +936,13 @@ pub(crate) enum DocFormat {
 /// The shapes are load-bearing: Antigravity nests servers under `mcpServers`,
 /// OpenCode under `mcp` with argv-array entries, Warp's file *is* the server
 /// map, and Codex is TOML under `mcp_servers`.
+/// Default localhost Streamable HTTP endpoint served by the Antigravity
+/// DevMap sidecar (`antigravity/sidecars/devmap/sidecar.json`).
+pub const ANTIGRAVITY_MCP_URL: &str = "http://127.0.0.1:9095/mcp";
+
+const ANTIGRAVITY_SIDECAR_SPEC: &str =
+    include_str!("../../../antigravity/sidecars/devmap/sidecar.json");
+
 pub(crate) struct HostMcpDoc {
     /// Path relative to the repository root.
     pub(crate) rel: &'static str,
@@ -865,6 +962,9 @@ pub(crate) struct HostMcpDoc {
     /// Claude carry it through [`offer_project_mcp`], which also withholds it
     /// beside the enabled plugin, and Codex in the user-level config.
     carries_devmap: bool,
+    /// Streamable HTTP endpoint URL for hosts backed by a local HTTP sidecar
+    /// with stdio fallback (Antigravity).
+    http_endpoint: Option<&'static str>,
 }
 
 impl Host {
@@ -878,6 +978,7 @@ impl Host {
             argv_form: false,
             accepts_cwd: false,
             carries_devmap: false,
+            http_endpoint: None,
         };
         match self {
             Self::Cursor => json(".cursor/mcp.json", Some("mcpServers")),
@@ -892,6 +993,7 @@ impl Host {
             Self::Antigravity => HostMcpDoc {
                 accepts_cwd: true,
                 carries_devmap: true,
+                http_endpoint: Some(ANTIGRAVITY_MCP_URL),
                 ..json(".agents/mcp_config.json", Some("mcpServers"))
             },
             Self::OpenCode => HostMcpDoc {
@@ -925,6 +1027,7 @@ impl Host {
             argv_form: false,
             accepts_cwd: false,
             carries_devmap: false,
+            http_endpoint: None,
         };
         match self {
             Self::Cursor => Some((
@@ -947,6 +1050,7 @@ impl Host {
                 home.join(".gemini").join("config").join("mcp_config.json"),
                 HostMcpDoc {
                     accepts_cwd: true,
+                    http_endpoint: Some(ANTIGRAVITY_MCP_URL),
                     ..json("~/.gemini/config/mcp_config.json", Some("mcpServers"))
                 },
             )),
@@ -1085,7 +1189,10 @@ fn read_project_doc(path: &Path) -> anyhow::Result<Option<String>> {
 
 /// The devmap entry in this host's spelling.
 fn host_mcp_entry(doc: &HostMcpDoc, executable: &Path, root: &Path) -> anyhow::Result<Value> {
-    let standard = claude::mcp_entry_with_root(executable, root, None)?;
+    let mut standard = claude::mcp_entry_with_root(executable, root, None)?;
+    if let Some(url) = doc.http_endpoint {
+        attach_http_with_stdio_fallback(&mut standard, url)?;
+    }
     if !doc.argv_form {
         return Ok(standard);
     }
@@ -1103,6 +1210,16 @@ fn host_mcp_entry(doc: &HostMcpDoc, executable: &Path, root: &Path) -> anyhow::R
         .flatten()
         .cloned();
     Ok(argv_entry(command, args, None))
+}
+
+fn attach_http_with_stdio_fallback(entry: &mut Value, url: &str) -> anyhow::Result<()> {
+    let object = entry
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("mcp entry is not a JSON object"))?;
+    object.insert("url".into(), json!(url));
+    object.insert("transport".into(), json!("http"));
+    object.insert("fallback_transport".into(), json!("stdio"));
+    Ok(())
 }
 
 /// OpenCode's entry: one argv array, a declared local type, and its own name
@@ -2805,7 +2922,16 @@ fn is_our_plugin_ref(entry: &str, ours: &str) -> bool {
     normalize(entry) == normalize(ours)
 }
 
+#[cfg(test)]
+std::thread_local! {
+    static TEST_HOME_OVERRIDE: std::cell::RefCell<Option<PathBuf>> = const { std::cell::RefCell::new(None) };
+}
+
 fn dirs_home() -> anyhow::Result<PathBuf> {
+    #[cfg(test)]
+    if let Some(home) = TEST_HOME_OVERRIDE.with(|cell| cell.borrow().clone()) {
+        return Ok(home);
+    }
     std::env::var_os("HOME")
         .map(PathBuf::from)
         .ok_or_else(|| anyhow!("HOME is unset; cannot register global MCP"))
@@ -2821,6 +2947,18 @@ pub fn merge_global_mcp(
     merge_global_mcp_for_project(path, executable, None, read_only)
 }
 
+/// Merge Antigravity's HTTP-with-stdio-fallback `devmap` entry into its global
+/// `~/.gemini/config/mcp_config.json`.
+fn merge_antigravity_global_mcp(
+    path: &Path,
+    executable: &Path,
+    read_only: bool,
+) -> anyhow::Result<McpMergeOutcome> {
+    let mut entry = claude::mcp_entry(executable, None, None)?;
+    attach_http_with_stdio_fallback(&mut entry, ANTIGRAVITY_MCP_URL)?;
+    merge_global_mcp_entry(path, entry, None, read_only)
+}
+
 /// Merge `devmap mcp` (no `--db`) into a global host config without clobbering
 /// unrelated servers, and when `project_root` is supplied (Claude Code), also
 /// update owned local-scope `projects.<root>.mcpServers.devmap` entries (such
@@ -2833,6 +2971,15 @@ pub fn merge_global_mcp_for_project(
     read_only: bool,
 ) -> anyhow::Result<McpMergeOutcome> {
     let entry = claude::mcp_entry(executable, None, None)?;
+    merge_global_mcp_entry(path, entry, project_root, read_only)
+}
+
+fn merge_global_mcp_entry(
+    path: &Path,
+    entry: Value,
+    project_root: Option<&Path>,
+    read_only: bool,
+) -> anyhow::Result<McpMergeOutcome> {
     let mut document = read_json_object(path)?;
     let mut removed_stale_db = false;
     let mut top_changed = false;
@@ -3565,8 +3712,28 @@ pub fn write_codex_plugin_assets(
     let manifest_path = plugin_dir.join("plugin.json");
     let hooks = claude::codex_hooks_block(executable, &["hook".to_string()])?;
     let hooks_path = plugin_dir.join("hooks").join("hooks.json");
+    let mcp = claude::plugin_mcp_config(executable, Path::new(""))?;
+    let mcp_path = plugin_dir.join(".mcp.json");
 
-    for target in [&manifest_path, &hooks_path] {
+    let skill_targets: Vec<(PathBuf, &str, String)> = claude::PLUGIN_SKILLS
+        .iter()
+        .map(|(name, body)| {
+            let mut text = (*body).to_string();
+            if !text.ends_with('\n') {
+                text.push('\n');
+            }
+            (
+                plugin_dir.join("skills").join(name).join("SKILL.md"),
+                *name,
+                text,
+            )
+        })
+        .collect();
+
+    for target in [&manifest_path, &hooks_path, &mcp_path]
+        .into_iter()
+        .chain(skill_targets.iter().map(|(path, _, _)| path))
+    {
         devmap_extract::safe_fs::preflight_write(target).with_context(|| {
             format!(
                 "refusing to write through {}; move it aside to let DevMap write its own",
@@ -3575,7 +3742,7 @@ pub fn write_codex_plugin_assets(
         })?;
     }
     type Generated = fn(&Value) -> bool;
-    let documents: [(&PathBuf, &Value, &str, Generated); 2] = [
+    let documents: [(&PathBuf, &Value, &str, Generated); 3] = [
         (
             &manifest_path,
             &manifest,
@@ -3587,6 +3754,12 @@ pub fn write_codex_plugin_assets(
             &hooks,
             "wrote .codex-plugin/hooks/hooks.json",
             generated_hooks,
+        ),
+        (
+            &mcp_path,
+            &mcp,
+            "wrote .codex-plugin/.mcp.json",
+            generated_plugin_mcp,
         ),
     ];
     for (path, value, note, generated) in documents {
@@ -3667,7 +3840,250 @@ pub fn write_codex_plugin_assets(
             note,
         });
     }
+
+    for (path, name, expected) in &skill_targets {
+        let mut replaced: Option<Vec<u8>> = None;
+        match read_host_config(path) {
+            Ok(existing) if existing == *expected => continue,
+            Ok(existing) => {
+                if !generated_plugin_skill(name, &existing) {
+                    if !force {
+                        assets.kept.push(path.clone());
+                        assets.outcomes.push(McpMergeOutcome {
+                            path: path.clone(),
+                            changed: false,
+                            removed_stale_db: false,
+                            needs_attention: false,
+                            note: format!(
+                                "{} present but not generated by DevMap; left unchanged, so DevMap's \
+                                 Codex plugin is not installed (--force saves it beside itself and \
+                                 replaces it)",
+                                path.display()
+                            ),
+                        });
+                        continue;
+                    }
+                    devmap_extract::safe_fs::inspect_regular(path).map_err(|err| {
+                        anyhow!(
+                            "{}: {err}; --force replaces only a regular file, so move it aside",
+                            path.display()
+                        )
+                    })?;
+                    replaced = Some(existing.into_bytes());
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                bail!(
+                    "{}: {err}; not replacing a document this installer could not read \
+                     (move it aside to let DevMap write its own)",
+                    path.display()
+                );
+            }
+        }
+        let base_note = format!("wrote .codex-plugin/skills/{name}/SKILL.md");
+        let note = match (&replaced, read_only) {
+            (None, _) => base_note,
+            (Some(_), true) => format!(
+                "would back up {0} to {0}.devcouncil-backup-<id> and replace it",
+                path.display()
+            ),
+            (Some(previous), false) => {
+                let saved = backup_beside(path, previous)
+                    .with_context(|| format!("backing up {}", path.display()))?;
+                if let Err(err) = devmap_query::write_atomic(path, expected.as_bytes()) {
+                    let _ = fs::remove_file(&saved);
+                    return Err(err.into());
+                }
+                format!(
+                    "{base_note}; the previous file is saved as {}",
+                    saved.display()
+                )
+            }
+        };
+        if replaced.is_none() && !read_only {
+            devmap_query::write_atomic(path, expected.as_bytes())?;
+        }
+        assets.outcomes.push(McpMergeOutcome {
+            path: path.clone(),
+            changed: true,
+            removed_stale_db: false,
+            needs_attention: false,
+            note,
+        });
+    }
+
     Ok(assets)
+}
+
+/// True when `document` is a `{"mcpServers": {"devmap": <owned>}}` plugin MCP
+/// config generated by DevMap.
+fn generated_plugin_mcp(document: &Value) -> bool {
+    let Some(object) = document.as_object() else {
+        return false;
+    };
+    if object.len() != 1 {
+        return false;
+    }
+    let Some(servers) = object.get("mcpServers").and_then(Value::as_object) else {
+        return false;
+    };
+    servers.len() == 1
+        && servers
+            .get(MCP_SERVER_NAME)
+            .is_some_and(is_owned_devmap_entry)
+}
+
+/// True when `existing` looks like a DevMap-generated `SKILL.md` for `name`.
+fn generated_plugin_skill(name: &str, existing: &str) -> bool {
+    let normalized = existing.replace("\r\n", "\n");
+    normalized.starts_with(&format!("---\nname: {name}\n"))
+        && normalized.contains("devmap gap-record")
+}
+
+/// Render the Antigravity DevMap sidecar manifest from
+/// `antigravity/sidecars/devmap/sidecar.json` with `command` set to the
+/// validated executable path.
+fn antigravity_sidecar_document(executable: &Path) -> anyhow::Result<Value> {
+    let mut doc: Value = serde_json::from_str(ANTIGRAVITY_SIDECAR_SPEC)
+        .context("parsing embedded antigravity/sidecars/devmap/sidecar.json")?;
+    let exe_str = executable.to_str().ok_or_else(|| {
+        anyhow!(
+            "executable path is not valid UTF-8: {}",
+            executable.display()
+        )
+    })?;
+    let object = doc
+        .as_object_mut()
+        .ok_or_else(|| anyhow!("antigravity sidecar spec is not a JSON object"))?;
+    object.insert("command".into(), json!(exe_str));
+    Ok(doc)
+}
+
+fn generated_antigravity_sidecar(document: &Value) -> bool {
+    let Some(object) = document.as_object() else {
+        return false;
+    };
+    object.get("display_name").and_then(Value::as_str) == Some("DevMap Code Graph Explorer")
+        && object
+            .get("args")
+            .and_then(Value::as_array)
+            .is_some_and(|args| args.iter().any(|a| a.as_str() == Some("mcp")))
+}
+
+fn write_antigravity_sidecar_manifest(
+    path: &Path,
+    executable: &Path,
+    read_only: bool,
+    force: bool,
+) -> anyhow::Result<PluginAssets> {
+    let mut assets = PluginAssets::default();
+    let doc = antigravity_sidecar_document(executable)?;
+    let pretty = {
+        let mut text = serde_json::to_string_pretty(&doc)?;
+        text.push('\n');
+        text
+    };
+    let mut replaced: Option<Vec<u8>> = None;
+    match read_host_config(path) {
+        Ok(existing) if existing == pretty => return Ok(assets),
+        Ok(existing) => {
+            let ours = serde_json::from_str::<Value>(&existing)
+                .map(|document| generated_antigravity_sidecar(&document))
+                .unwrap_or(false);
+            if !ours {
+                if !force {
+                    assets.kept.push(path.to_path_buf());
+                    assets.outcomes.push(McpMergeOutcome {
+                        path: path.to_path_buf(),
+                        changed: false,
+                        removed_stale_db: false,
+                        needs_attention: false,
+                        note: format!(
+                            "{} present but not generated by DevMap; left unchanged \
+                             (--force saves it beside itself and replaces it)",
+                            path.display()
+                        ),
+                    });
+                    return Ok(assets);
+                }
+                devmap_extract::safe_fs::inspect_regular(path).map_err(|err| {
+                    anyhow!(
+                        "{}: {err}; --force replaces only a regular file, so move it aside",
+                        path.display()
+                    )
+                })?;
+                replaced = Some(existing.into_bytes());
+            }
+        }
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => {
+            bail!(
+                "{}: {err}; not replacing a document this installer could not read \
+                 (move it aside to let DevMap write its own)",
+                path.display()
+            );
+        }
+    }
+    let base_note = format!("wrote {}", path.display());
+    let note = match (&replaced, read_only) {
+        (None, _) => base_note,
+        (Some(_), true) => format!(
+            "would back up {0} to {0}.devcouncil-backup-<id> and replace it",
+            path.display()
+        ),
+        (Some(previous), false) => {
+            let saved = backup_beside(path, previous)
+                .with_context(|| format!("backing up {}", path.display()))?;
+            if let Err(err) = write_json_pretty(path, &doc) {
+                let _ = fs::remove_file(&saved);
+                return Err(err);
+            }
+            format!(
+                "{base_note}; the previous file is saved as {}",
+                saved.display()
+            )
+        }
+    };
+    if replaced.is_none() && !read_only {
+        write_json_pretty(path, &doc)?;
+    }
+    assets.outcomes.push(McpMergeOutcome {
+        path: path.to_path_buf(),
+        changed: true,
+        removed_stale_db: false,
+        needs_attention: false,
+        note,
+    });
+    Ok(assets)
+}
+
+/// Sync the 5 embedded DevMap skills into `~/.gemini/antigravity/skills`.
+fn sync_antigravity_user_skills(
+    home: &Path,
+    dry_run: bool,
+    check: bool,
+) -> anyhow::Result<skills::SkillInstallReport> {
+    let antigravity_dir = home.join(".gemini").join("antigravity");
+    if !antigravity_dir.exists() {
+        if dry_run || check {
+            let differing: Vec<PathBuf> = claude::PLUGIN_SKILLS
+                .iter()
+                .map(|(name, _)| antigravity_dir.join("skills").join(name).join("SKILL.md"))
+                .collect();
+            return Ok(skills::SkillInstallReport {
+                check_ok: false,
+                matched: differing.len(),
+                differing,
+                written: Vec::new(),
+                receipt: antigravity_dir.join(skills::RECEIPT_REL),
+                notes: Vec::new(),
+            });
+        }
+        fs::create_dir_all(&antigravity_dir)
+            .with_context(|| format!("creating {}", antigravity_dir.display()))?;
+    }
+    skills::install_devmap_skills(&antigravity_dir, &["skills"], dry_run, check)
 }
 
 /// True when `document` has the shape [`claude::codex_plugin_manifest`] emits,
@@ -5278,8 +5694,8 @@ command = \"x\"\n";
             (Host::Claude, &[".claude/skills"][..]),
             (Host::Codex, &[".agents/skills"][..]),
             (Host::Antigravity, &[".agents/skills"][..]),
-            (Host::OpenCode, &[][..]),
-            (Host::Warp, &[][..]),
+            (Host::OpenCode, &[".opencode/skills"][..]),
+            (Host::Warp, &[".agents/skills"][..]),
         ] {
             assert_eq!(host.skill_destinations(), want, "{host:?}");
             for dest in host.skill_destinations() {
@@ -6531,5 +6947,389 @@ command = \"/opt/theirs\"\n";
         assert!(note.unwrap().contains("left in place"));
 
         fs::remove_dir_all(&base).ok();
+    }
+
+    fn with_test_home<T>(home: &Path, f: impl FnOnce() -> T) -> T {
+        struct Reset(Option<PathBuf>);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                TEST_HOME_OVERRIDE.with(|cell| {
+                    *cell.borrow_mut() = self.0.take();
+                });
+            }
+        }
+        let previous =
+            TEST_HOME_OVERRIDE.with(|cell| cell.borrow_mut().replace(home.to_path_buf()));
+        let _guard = Reset(previous);
+        f()
+    }
+
+    #[test]
+    fn codex_plugin_manifest_paths_all_resolve_inside_plugin_dir() {
+        let dir = scratch("codex-manifest-paths");
+        let plugin = dir.join(".codex-plugin");
+        let hooks = dir.join("hooks");
+        let exe = fixture_exe("/opt/devmap/bin/devmap");
+        write_codex_plugin_assets(&plugin, &hooks, &exe, false, false).unwrap();
+
+        let manifest: Value =
+            serde_json::from_str(&fs::read_to_string(plugin.join("plugin.json")).unwrap()).unwrap();
+        assert_eq!(manifest["hooks"].as_str(), Some("./hooks/hooks.json"));
+        assert_eq!(manifest["mcpServers"].as_str(), Some("./.mcp.json"));
+        assert_eq!(manifest["skills"].as_str(), Some("./skills"));
+
+        for field in ["hooks", "mcpServers", "skills"] {
+            let rel = manifest
+                .get(field)
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("missing `{field}` in plugin.json: {manifest}"));
+            assert!(
+                !rel.starts_with('/') && !rel.contains(".."),
+                "{field}: expected relative path inside .codex-plugin/, got {rel:?}"
+            );
+            let resolved = plugin.join(rel);
+            assert!(
+                resolved.exists(),
+                ".codex-plugin/plugin.json field `{field}` points to `{rel}`, which does not exist at {}",
+                resolved.display()
+            );
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn codex_plugin_assets_writes_mcp_json_and_all_five_skills_with_ownership_checks() {
+        let dir = scratch("codex-bundle-complete");
+        let plugin = dir.join(".codex-plugin");
+        let hooks = dir.join("hooks");
+        let exe = fixture_exe("/opt/devmap/bin/devmap");
+
+        let assets = write_codex_plugin_assets(&plugin, &hooks, &exe, false, false).unwrap();
+        assert!(assets.kept.is_empty(), "{:?}", assets.kept);
+        assert!(plugin.join("plugin.json").is_file());
+        assert!(plugin.join("hooks").join("hooks.json").is_file());
+        assert!(plugin.join(".mcp.json").is_file());
+
+        let mcp_doc = read(&plugin.join(".mcp.json"));
+        assert_eq!(
+            mcp_doc["mcpServers"]["devmap"]["args"],
+            json!(["mcp"]),
+            "{mcp_doc}"
+        );
+        assert_eq!(
+            mcp_doc["mcpServers"]["devmap"]["env"]["DEVMAP_MCP_TOOLS"],
+            json!("core"),
+            "{mcp_doc}"
+        );
+
+        for (name, _) in crate::claude::PLUGIN_SKILLS {
+            let skill_path = plugin.join("skills").join(name).join("SKILL.md");
+            assert!(
+                skill_path.is_file(),
+                "missing bundled skill {}",
+                skill_path.display()
+            );
+        }
+
+        // Second run is a no-op.
+        let again = write_codex_plugin_assets(&plugin, &hooks, &exe, true, false).unwrap();
+        assert!(again.outcomes.is_empty(), "{:?}", again.outcomes);
+        assert!(again.kept.is_empty(), "{:?}", again.kept);
+
+        // Foreign .mcp.json and skill file are kept untouched without --force.
+        let foreign_mcp =
+            "{\n  \"mcpServers\": {\n    \"other\": {\"command\": \"/bin/true\"}\n  }\n}\n";
+        let foreign_skill = "# Custom user skill\n";
+        fs::write(plugin.join(".mcp.json"), foreign_mcp).unwrap();
+        let devmap_skill = plugin.join("skills").join("devmap").join("SKILL.md");
+        fs::write(&devmap_skill, foreign_skill).unwrap();
+
+        let kept_run = write_codex_plugin_assets(&plugin, &hooks, &exe, false, false).unwrap();
+        assert_eq!(kept_run.kept.len(), 2, "{:?}", kept_run.kept);
+        assert_eq!(
+            fs::read_to_string(plugin.join(".mcp.json")).unwrap(),
+            foreign_mcp
+        );
+        assert_eq!(fs::read_to_string(&devmap_skill).unwrap(), foreign_skill);
+
+        // --force backs up and replaces both foreign files.
+        let forced = write_codex_plugin_assets(&plugin, &hooks, &exe, false, true).unwrap();
+        assert!(forced.kept.is_empty(), "{:?}", forced.kept);
+        let replaced_mcp = read(&plugin.join(".mcp.json"));
+        assert!(replaced_mcp["mcpServers"].get("devmap").is_some());
+        assert!(fs::read_to_string(&devmap_skill)
+            .unwrap()
+            .contains("name: devmap"));
+
+        fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn opencode_scope_all_writes_user_config_and_opencode_and_warp_install_skills() {
+        let home = scratch("oc-warp-home");
+        let oc_root = scratch("oc-scope-all-root");
+        let warp_root = scratch("warp-skills-root");
+        let exe = fixture_exe("/opt/devmap/bin/devmap");
+        let map = empty_map();
+
+        // Pre-seed user config with an unrelated key and server to verify merge preserves them.
+        let user_cfg = home.join(".config").join("opencode").join("opencode.json");
+        fs::create_dir_all(user_cfg.parent().unwrap()).unwrap();
+        fs::write(
+            &user_cfg,
+            serde_json::to_string_pretty(&json!({
+                "theme": "solarized",
+                "mcp": {
+                    "other": { "type": "local", "command": ["/usr/bin/other"] }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        with_test_home(&home, || {
+            let oc_report = integrate_with_scope(
+                Host::OpenCode,
+                IntegrateScope::All,
+                &oc_root,
+                &exe,
+                &map,
+                "m",
+                "g",
+                "s",
+                &[],
+                false,
+                false,
+                devmap_query::guides::HandWrittenGuides::Preserve,
+                false,
+                false,
+            )
+            .unwrap();
+            assert!(oc_report.kept.is_empty(), "{oc_report:?}");
+
+            assert!(
+                user_cfg.is_file(),
+                "IntegrateScope::All must write ~/.config/opencode/opencode.json"
+            );
+            let user_doc = read(&user_cfg);
+            assert_eq!(user_doc["theme"], "solarized");
+            assert!(
+                user_doc["mcp"].get("other").is_some(),
+                "existing user MCP server must survive: {user_doc}"
+            );
+            assert_eq!(
+                user_doc["mcp"]["devmap"]["type"],
+                json!("local"),
+                "{user_doc}"
+            );
+            let argv = user_doc["mcp"]["devmap"]["command"]
+                .as_array()
+                .expect("opencode user command argv");
+            assert_eq!(
+                argv.last().and_then(Value::as_str),
+                Some("mcp"),
+                "{user_doc}"
+            );
+
+            for (name, _) in crate::claude::PLUGIN_SKILLS {
+                assert!(
+                    oc_root
+                        .join(".opencode")
+                        .join("skills")
+                        .join(name)
+                        .join("SKILL.md")
+                        .is_file(),
+                    "OpenCode missing .opencode/skills/{name}/SKILL.md"
+                );
+            }
+
+            let oc_check = integrate_with_scope(
+                Host::OpenCode,
+                IntegrateScope::All,
+                &oc_root,
+                &exe,
+                &map,
+                "m",
+                "g",
+                "s",
+                &[],
+                false,
+                true,
+                devmap_query::guides::HandWrittenGuides::Preserve,
+                false,
+                false,
+            )
+            .unwrap();
+            assert!(oc_check.check_ok, "OpenCode check drifted: {oc_check:?}");
+
+            let warp_report = integrate_with_scope(
+                Host::Warp,
+                IntegrateScope::All,
+                &warp_root,
+                &exe,
+                &map,
+                "m",
+                "g",
+                "s",
+                &[],
+                false,
+                false,
+                devmap_query::guides::HandWrittenGuides::Preserve,
+                false,
+                false,
+            )
+            .unwrap();
+            assert!(warp_report.kept.is_empty(), "{warp_report:?}");
+            for (name, _) in crate::claude::PLUGIN_SKILLS {
+                assert!(
+                    warp_root
+                        .join(".agents")
+                        .join("skills")
+                        .join(name)
+                        .join("SKILL.md")
+                        .is_file(),
+                    "Warp missing .agents/skills/{name}/SKILL.md"
+                );
+            }
+            let warp_check = integrate_with_scope(
+                Host::Warp,
+                IntegrateScope::All,
+                &warp_root,
+                &exe,
+                &map,
+                "m",
+                "g",
+                "s",
+                &[],
+                false,
+                true,
+                devmap_query::guides::HandWrittenGuides::Preserve,
+                false,
+                false,
+            )
+            .unwrap();
+            assert!(warp_check.check_ok, "Warp check drifted: {warp_check:?}");
+        });
+
+        fs::remove_dir_all(&home).ok();
+        fs::remove_dir_all(&oc_root).ok();
+        fs::remove_dir_all(&warp_root).ok();
+    }
+
+    #[test]
+    fn antigravity_integrate_writes_http_with_stdio_fallback_sidecar_and_user_skills() {
+        let home = scratch("agy-sidecar-home");
+        let root = scratch("agy-sidecar-root");
+        let exe = fixture_exe("/opt/devmap/bin/devmap");
+        let map = empty_map();
+
+        with_test_home(&home, || {
+            let report = integrate_with_scope(
+                Host::Antigravity,
+                IntegrateScope::All,
+                &root,
+                &exe,
+                &map,
+                "m",
+                "g",
+                "s",
+                &[],
+                false,
+                false,
+                devmap_query::guides::HandWrittenGuides::Preserve,
+                false,
+                false,
+            )
+            .unwrap();
+            assert!(report.kept.is_empty(), "{report:?}");
+
+            // Both project and global MCP configs use HTTP on port 9095 with stdio fallback.
+            for mcp_path in [
+                root.join(".agents").join("mcp_config.json"),
+                home.join(".gemini").join("config").join("mcp_config.json"),
+            ] {
+                let doc = read(&mcp_path);
+                let entry = &doc["mcpServers"]["devmap"];
+                assert_eq!(entry["url"], json!("http://127.0.0.1:9095/mcp"), "{doc}");
+                assert_eq!(entry["transport"], json!("http"), "{doc}");
+                assert_eq!(entry["fallback_transport"], json!("stdio"), "{doc}");
+            }
+
+            // Sidecar manifests are installed for port 9095 and /map_preview.html.
+            for sidecar_path in [
+                root.join(".agents")
+                    .join("sidecars")
+                    .join("devmap")
+                    .join("sidecar.json"),
+                home.join(".gemini")
+                    .join("antigravity")
+                    .join("sidecars")
+                    .join("devmap")
+                    .join("sidecar.json"),
+            ] {
+                assert!(
+                    sidecar_path.is_file(),
+                    "missing sidecar manifest at {}",
+                    sidecar_path.display()
+                );
+                let sidecar = read(&sidecar_path);
+                assert_eq!(
+                    sidecar["args"],
+                    json!(["mcp", "--http", "127.0.0.1:9095"]),
+                    "{sidecar}"
+                );
+                assert_eq!(sidecar["has_web_ui"], json!(true), "{sidecar}");
+                assert_eq!(
+                    sidecar["ui_config"]["views"][0]["path"],
+                    json!("/map_preview.html"),
+                    "{sidecar}"
+                );
+            }
+
+            // Both project .agents/skills and user ~/.gemini/antigravity/skills receive all 5 skills.
+            for (name, _) in crate::claude::PLUGIN_SKILLS {
+                assert!(
+                    root.join(".agents")
+                        .join("skills")
+                        .join(name)
+                        .join("SKILL.md")
+                        .is_file(),
+                    "missing project skill {name}"
+                );
+                assert!(
+                    home.join(".gemini")
+                        .join("antigravity")
+                        .join("skills")
+                        .join(name)
+                        .join("SKILL.md")
+                        .is_file(),
+                    "missing user skill ~/.gemini/antigravity/skills/{name}/SKILL.md"
+                );
+            }
+
+            // Re-running with --check reports clean.
+            let check = integrate_with_scope(
+                Host::Antigravity,
+                IntegrateScope::All,
+                &root,
+                &exe,
+                &map,
+                "m",
+                "g",
+                "s",
+                &[],
+                false,
+                true,
+                devmap_query::guides::HandWrittenGuides::Preserve,
+                false,
+                false,
+            )
+            .unwrap();
+            assert!(check.check_ok, "Antigravity check drifted: {check:?}");
+        });
+
+        fs::remove_dir_all(&home).ok();
+        fs::remove_dir_all(&root).ok();
     }
 }

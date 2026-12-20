@@ -25,6 +25,7 @@ pub(crate) mod dead;
 pub(crate) mod deps;
 pub(crate) mod diagnostics;
 pub(crate) mod diff_check;
+pub(crate) mod diff_fingerprint;
 pub(crate) mod doc_drift;
 pub(crate) mod doctor;
 pub(crate) mod explore;
@@ -60,6 +61,7 @@ pub(crate) mod semantic_conflicts;
 pub(crate) mod serve;
 pub(crate) mod session_report;
 pub(crate) mod shape_check;
+pub(crate) mod signatures;
 pub(crate) mod skeleton;
 pub(crate) mod skills;
 pub(crate) mod slice_pr;
@@ -129,6 +131,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::Suspects(args) => suspects::run(cli, args),
         Commands::Blast(args) => blast::run(cli, args),
         Commands::DiffCheck(args) => diff_check::run(cli, args),
+        Commands::DiffFingerprint(args) => diff_fingerprint::run(cli, args),
         Commands::SlicePr(args) => slice_pr::run(cli, args),
         Commands::Explore(args) => explore::run(cli, args),
         Commands::Literals(args) => literals::run(cli, args),
@@ -163,6 +166,7 @@ async fn dispatch(cli: &Cli, progress: Option<&ProgressReporter>) -> anyhow::Res
         Commands::Pdg(args) => pdg::run(cli, args),
         Commands::Cypher(args) => cypher::run(cli, args),
         Commands::Ast(args) => ast::run(cli, args),
+        Commands::Signatures(args) => signatures::run(cli, args),
         Commands::Export(args) => export::run(cli, args),
         Commands::Routes(args) => routes::run(cli, args),
         Commands::ShapeCheck(args) => shape_check::run(cli, args),

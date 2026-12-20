@@ -22,6 +22,7 @@ pub mod contract;
 pub mod cypher;
 pub mod delta;
 pub mod diff_check;
+pub mod diff_fingerprint;
 pub mod digest;
 pub mod doc_drift;
 pub mod engine;
@@ -113,8 +114,19 @@ pub use context_pack::{
 };
 pub use devmap_analyze::SubsystemGranularity;
 pub use diff_check::{
-    diff_check_store, is_diff_check_eligible, DiffCheckDegraded, DiffCheckFinding,
-    DiffCheckFindingKind, DiffCheckOptions, DiffCheckReport,
+    diff_check_stacked, diff_check_store, is_diff_check_eligible, DiffCheckDegraded,
+    DiffCheckFinding, DiffCheckFindingKind, DiffCheckOptions, DiffCheckReport,
+};
+pub use diff_fingerprint::{
+    compare_diff_fingerprints, sketch_jaccard, DiffFileFingerprint, DiffFingerprint,
+    DiffFingerprintComparison, DiffMatchKind, DiffSymbolChangeKind, DiffSymbolFingerprint,
+    SymbolSignatureEntry, DEFAULT_TYPE3_JACCARD_THRESHOLD, DIFF_FINGERPRINT_MIN_NODES,
+    DIFF_FINGERPRINT_SCHEMA_VERSION,
+};
+#[cfg(feature = "parse")]
+pub use diff_fingerprint::{
+    compute_diff_fingerprint, compute_diff_fingerprint_with_extra,
+    compute_working_tree_diff_fingerprint, extract_file_symbol_signatures,
 };
 pub use doc_drift::{DocDriftFinding, DocDriftReport, DriftKind};
 pub use engine::{
@@ -186,7 +198,9 @@ pub use semantic_conflict::{
     EXP_SEMANTIC_CONFLICT_ENV, MAX_SEMANTIC_FILES_PER_TARGET, MAX_SEMANTIC_FILE_BYTES,
     MAX_TWO_HOP_EXPANSIONS_PER_PAIR,
 };
-pub use snapshots::{semantic_snapshot_for_file, semantic_snapshots, SemanticSnapshot};
+pub use snapshots::{
+    semantic_snapshot_for_file, semantic_snapshots, semantic_snapshots_from_store, SemanticSnapshot,
+};
 pub use stacked::{
     base_generation_dir, bases_root_dir, gc_bases_best_effort, gc_bases_with_policy,
     gc_unused_bases, gc_unused_bases_waiting, legacy_base_store_anchor_root,

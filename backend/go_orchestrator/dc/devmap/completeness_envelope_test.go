@@ -98,7 +98,7 @@ func TestStorePathsAndStackedWorktreeDetection(t *testing.T) {
 
 func TestCompletenessEnvelopeFromBlastFailClosed(t *testing.T) {
 	clean := CompletenessEnvelopeFromBlast(&Blast{Complete: true})
-	if !clean.Complete || clean.WalkIncomplete || clean.Truncated || clean.Stale || len(clean.DegradedReasons) != 0 {
+	if !clean.Complete || clean.IsWalkIncomplete() || clean.Truncated || clean.Stale || len(clean.DegradedReasons) != 0 {
 		t.Fatalf("clean blast envelope = %+v, want complete=true", clean)
 	}
 	if clean.SchemaVersion != CompletenessEnvelopeSchemaVersion {
@@ -172,8 +172,8 @@ func TestCompletenessEnvelopeFromBlastFailClosed(t *testing.T) {
 			if env.Complete {
 				t.Fatalf("expected Complete=false, got %+v", env)
 			}
-			if env.WalkIncomplete != tc.wantWalkInc {
-				t.Fatalf("WalkIncomplete = %v, want %v (env=%+v)", env.WalkIncomplete, tc.wantWalkInc, env)
+			if env.IsWalkIncomplete() != tc.wantWalkInc {
+				t.Fatalf("WalkIncomplete = %v, want %v (env=%+v)", env.IsWalkIncomplete(), tc.wantWalkInc, env)
 			}
 			if env.Truncated != tc.wantTruncated {
 				t.Fatalf("Truncated = %v, want %v (env=%+v)", env.Truncated, tc.wantTruncated, env)
@@ -195,7 +195,7 @@ func TestCompletenessEnvelopeFromAdvancedExploreFlags(t *testing.T) {
 		"blast_radius": {"layers": {"items": [], "resolution": "Available", "shown": 0, "total": 0, "hidden": 0, "truncated": false}}
 	}`)
 	clean := CompletenessEnvelopeFromAdvancedResult(AdvancedResult{Data: cleanPayload, Index: healthy})
-	if !clean.Complete || clean.WalkIncomplete || clean.Truncated || clean.Stale {
+	if !clean.Complete || clean.IsWalkIncomplete() || clean.Truncated || clean.Stale {
 		t.Fatalf("clean explore envelope = %+v, want complete=true", clean)
 	}
 
@@ -268,8 +268,8 @@ func TestCompletenessEnvelopeFromAdvancedExploreFlags(t *testing.T) {
 			if env.Complete {
 				t.Fatalf("expected Complete=false, got %+v", env)
 			}
-			if env.WalkIncomplete != tc.wantWalkInc {
-				t.Fatalf("WalkIncomplete = %v, want %v (%+v)", env.WalkIncomplete, tc.wantWalkInc, env)
+			if env.IsWalkIncomplete() != tc.wantWalkInc {
+				t.Fatalf("WalkIncomplete = %v, want %v (%+v)", env.IsWalkIncomplete(), tc.wantWalkInc, env)
 			}
 			if env.Truncated != tc.wantTruncated {
 				t.Fatalf("Truncated = %v, want %v (%+v)", env.Truncated, tc.wantTruncated, env)
@@ -283,7 +283,7 @@ func TestCompletenessEnvelopeFromAdvancedExploreFlags(t *testing.T) {
 
 func TestCompletenessEnvelopeFromDiagnosticsAndObservationFacts(t *testing.T) {
 	errEnv := CompletenessEnvelopeFromDiagnostics(nil, errors.New("boom"))
-	if errEnv.Complete || !errEnv.WalkIncomplete {
+	if errEnv.Complete || !errEnv.IsWalkIncomplete() {
 		t.Fatalf("error diagnostics envelope = %+v, want incomplete", errEnv)
 	}
 
@@ -304,7 +304,7 @@ func TestCompletenessEnvelopeFromDiagnosticsAndObservationFacts(t *testing.T) {
 		GraphIntel:    DiagnosticsGraphIntel{HotspotsComputed: false},
 	}
 	degEnv := CompletenessEnvelopeFromDiagnostics(degradedDiag, nil)
-	if degEnv.Complete || !degEnv.WalkIncomplete || !degEnv.Truncated {
+	if degEnv.Complete || !degEnv.IsWalkIncomplete() || !degEnv.Truncated {
 		t.Fatalf("degraded diagnostics envelope = %+v, want walk_incomplete+truncated", degEnv)
 	}
 
@@ -315,8 +315,8 @@ func TestCompletenessEnvelopeFromDiagnosticsAndObservationFacts(t *testing.T) {
 	if facts[FactCompletenessComplete] != false {
 		t.Fatalf("fact complete = %v, want false", facts[FactCompletenessComplete])
 	}
-	if facts[FactCompletenessWalkIncomplete] != true {
-		t.Fatalf("fact walk_incomplete = %v, want true", facts[FactCompletenessWalkIncomplete])
+	if got, ok := facts[FactCompletenessWalkIncomplete].(string); !ok || got == "" {
+		t.Fatalf("fact walk_incomplete = %#v, want non-empty string", facts[FactCompletenessWalkIncomplete])
 	}
 	if facts[FactCompletenessTruncated] != true {
 		t.Fatalf("fact truncated = %v, want true", facts[FactCompletenessTruncated])
@@ -364,9 +364,9 @@ func TestAnnotateLexicalFallbackBoundedAndRedactsSecrets(t *testing.T) {
 	// Incomplete walk invokes bounded dcgrep fallback, filters secret paths,
 	// caps hits, tags StrengthDerived, and never mutates the envelope.
 	incEnv := DevMapCompletenessEnvelope{
-		SchemaVersion:   1,
+		SchemaVersion:   CompletenessEnvelopeSchemaVersion,
 		Complete:        false,
-		WalkIncomplete:  true,
+		WalkIncomplete:  WalkIncompleteReason("blast_impact_incomplete"),
 		DegradedReasons: []string{"blast_impact_incomplete"},
 	}
 	hits := AnnotateLexicalFallback(context.Background(), searcher, incEnv, []string{"pkg/auth.go::VerifyToken"}, LexicalFallbackOptions{
@@ -384,7 +384,7 @@ func TestAnnotateLexicalFallbackBoundedAndRedactsSecrets(t *testing.T) {
 			t.Fatalf("secret path leaked in lexical fallback: %+v", h)
 		}
 	}
-	if incEnv.Complete || !incEnv.WalkIncomplete {
+	if incEnv.Complete || !incEnv.IsWalkIncomplete() {
 		t.Fatalf("envelope was mutated by lexical fallback: %+v", incEnv)
 	}
 
@@ -399,4 +399,75 @@ func TestAnnotateLexicalFallbackBoundedAndRedactsSecrets(t *testing.T) {
 	if len(timedOutHits) != 0 {
 		t.Fatalf("expected 0 hits on timeout, got %+v", timedOutHits)
 	}
+}
+
+func TestCompletenessEnvelopeV1ReplayAndV2Validation(t *testing.T) {
+	t.Run("v1_bool_true_replays", func(t *testing.T) {
+		raw := []byte(`{"schema_version":1,"complete":false,"walk_incomplete":true,"degraded_reasons":["depth_cap"]}`)
+		var env DevMapCompletenessEnvelope
+		if err := json.Unmarshal(raw, &env); err != nil {
+			t.Fatalf("v1 unmarshal failed: %v", err)
+		}
+		if env.SchemaVersion != 1 || env.Complete || !env.IsWalkIncomplete() {
+			t.Fatalf("unexpected v1 envelope: %+v", env)
+		}
+		if got := *env.WalkIncomplete; got != "walk_incomplete" {
+			t.Fatalf("WalkIncomplete reason = %q, want %q", got, "walk_incomplete")
+		}
+	})
+
+	t.Run("v1_bool_false_replays", func(t *testing.T) {
+		raw := []byte(`{"schema_version":1,"complete":true,"walk_incomplete":false}`)
+		var env DevMapCompletenessEnvelope
+		if err := json.Unmarshal(raw, &env); err != nil {
+			t.Fatalf("v1 unmarshal failed: %v", err)
+		}
+		if env.SchemaVersion != 1 || !env.Complete || env.IsWalkIncomplete() {
+			t.Fatalf("unexpected v1 clean envelope: %+v", env)
+		}
+	})
+
+	t.Run("v2_nullable_string_roundtrip", func(t *testing.T) {
+		orig := DevMapCompletenessEnvelope{
+			SchemaVersion:   CompletenessEnvelopeSchemaVersion,
+			Complete:        false,
+			WalkIncomplete:  WalkIncompleteReason("budget_exhausted"),
+			DegradedReasons: []string{"budget_exhausted"},
+		}
+		data, err := json.Marshal(orig)
+		if err != nil {
+			t.Fatalf("v2 marshal failed: %v", err)
+		}
+		var decoded DevMapCompletenessEnvelope
+		if err := json.Unmarshal(data, &decoded); err != nil {
+			t.Fatalf("v2 unmarshal failed: %v", err)
+		}
+		if !decoded.IsWalkIncomplete() || *decoded.WalkIncomplete != "budget_exhausted" {
+			t.Fatalf("unexpected decoded v2 envelope: %+v", decoded)
+		}
+
+		clean := DevMapCompletenessEnvelope{
+			SchemaVersion: CompletenessEnvelopeSchemaVersion,
+			Complete:      true,
+		}
+		cleanData, err := json.Marshal(clean)
+		if err != nil {
+			t.Fatalf("v2 clean marshal failed: %v", err)
+		}
+		var cleanDecoded DevMapCompletenessEnvelope
+		if err := json.Unmarshal(cleanData, &cleanDecoded); err != nil {
+			t.Fatalf("v2 clean unmarshal failed: %v", err)
+		}
+		if cleanDecoded.IsWalkIncomplete() || !cleanDecoded.Complete {
+			t.Fatalf("unexpected decoded v2 clean envelope: %+v", cleanDecoded)
+		}
+	})
+
+	t.Run("v2_rejects_boolean_walk_incomplete", func(t *testing.T) {
+		raw := []byte(`{"schema_version":2,"complete":false,"walk_incomplete":true}`)
+		var env DevMapCompletenessEnvelope
+		if err := json.Unmarshal(raw, &env); err == nil {
+			t.Fatalf("expected error for v2 boolean walk_incomplete, got %+v", env)
+		}
+	})
 }

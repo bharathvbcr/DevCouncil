@@ -3,8 +3,11 @@ package prgateapp
 import (
 	"bytes"
 	"context"
-	"errors"
+	"crypto/sha256"
 	"fmt"
+	"go/parser"
+	"go/scanner"
+	"go/token"
 	"os/exec"
 	"sort"
 	"strings"
@@ -39,13 +42,19 @@ type SiblingPR struct {
 // SiblingOverlap records the deduplication and 3-way merge collision findings
 // for one sibling pull request relative to the target PR or merge_group.
 type SiblingOverlap struct {
-	Number           int      `json:"number"`
-	HeadSHA          string   `json:"head_sha"`
-	DuplicatePatch   bool     `json:"duplicate_patch"`
-	PatchID          string   `json:"patch_id,omitempty"`
-	OverlappingPaths []string `json:"overlapping_paths,omitempty"`
-	HasConflict      bool     `json:"has_conflict"`
-	ConflictPaths    []string `json:"conflict_paths,omitempty"`
+	Number               int      `json:"number"`
+	HeadSHA              string   `json:"head_sha"`
+	DuplicatePatch       bool     `json:"duplicate_patch"`
+	PatchID              string   `json:"patch_id,omitempty"`
+	ASTMatchKind         string   `json:"ast_match_kind,omitempty"`
+	Type1ASTDuplicate    bool     `json:"type1_ast_duplicate,omitempty"`
+	Type2StructuralMatch bool     `json:"type2_structural_match,omitempty"`
+	Type3NearClone       bool     `json:"type3_near_clone,omitempty"`
+	SimilarityScore      float64  `json:"similarity_score,omitempty"`
+	SafeAutoClose        bool     `json:"safe_auto_close,omitempty"`
+	OverlappingPaths     []string `json:"overlapping_paths,omitempty"`
+	HasConflict          bool     `json:"has_conflict"`
+	ConflictPaths        []string `json:"conflict_paths,omitempty"`
 }
 
 // DedupReport summarizes pre-CI deduplication and merge collision checks.
@@ -54,6 +63,8 @@ type DedupReport struct {
 	BaseSHA           string                       `json:"base_sha"`
 	HeadSHA           string                       `json:"head_sha"`
 	TargetPatchID     string                       `json:"target_patch_id,omitempty"`
+	TargetType1Hash   string                       `json:"target_type1_hash,omitempty"`
+	TargetType2Hash   string                       `json:"target_type2_hash,omitempty"`
 	InspectedSiblings int                          `json:"inspected_siblings"`
 	FetchedSiblings   int                          `json:"fetched_siblings"`
 	Overlaps          []SiblingOverlap             `json:"overlaps,omitempty"`
@@ -63,8 +74,10 @@ type DedupReport struct {
 }
 
 // HasBlockingCollision reports whether the dedup report detected a duplicate
-// patch, a 3-way merge conflict with any open sibling pull request, or a
-// blocking/unverified DevMap Stage 4 merge-queue plan.
+// patch (exact patch-id or safe Type-1 AST duplicate), a 3-way merge conflict
+// with any open sibling pull request, or a blocking/unverified DevMap Stage 4
+// merge-queue plan. Type-2 structural matches and Type-3 MinHash near-clones
+// are advisory only and do not trigger auto-close or blocking collision.
 func (r DedupReport) HasBlockingCollision() bool {
 	for _, ov := range r.Overlaps {
 		if ov.DuplicatePatch || ov.HasConflict {
@@ -136,6 +149,35 @@ func runLocalDedup(
 	inspectedCount int,
 	initialDegraded []string,
 ) DedupReport {
+	return runLocalDedupWithDevMap(
+		ctx,
+		repoDir,
+		noAuthGitEnv,
+		"",
+		baseSHA,
+		headSHA,
+		baseRef,
+		fetchedSiblings,
+		inspectedCount,
+		initialDegraded,
+	)
+}
+
+// runLocalDedupWithDevMap runs 2-stage PR deduplication strictly locally:
+// Stage 1 runs fast `git patch-id --stable` matching; Stage 2 invokes
+// `devmap diff-fingerprint --json` on non-matching sibling PRs when devmapBin
+// is provided, recording Type-1 exact AST matches, Type-2 structural matches,
+// and Type-3 MinHash Jaccard near-clones.
+func runLocalDedupWithDevMap(
+	ctx context.Context,
+	repoDir string,
+	noAuthGitEnv []string,
+	devmapBin string,
+	baseSHA, headSHA, baseRef string,
+	fetchedSiblings []SiblingPR,
+	inspectedCount int,
+	initialDegraded []string,
+) DedupReport {
 	report := DedupReport{
 		BaseRef:           baseRef,
 		BaseSHA:           baseSHA,
@@ -147,30 +189,40 @@ func runLocalDedup(
 		report.Degraded = append(report.Degraded, initialDegraded...)
 	}
 
-	if len(fetchedSiblings) == 0 {
-		report.Degraded = dedupAndSortStrings(report.Degraded)
-		return report
-	}
-
 	targetBase := baseSHA
 	if mb, err := gitMergeBase(ctx, repoDir, noAuthGitEnv, baseSHA, headSHA); err == nil {
 		targetBase = mb
 	}
 
-	targetPatchID, err := computeGitPatchID(ctx, repoDir, noAuthGitEnv, targetBase, headSHA)
-	if err != nil {
-		report.Degraded = append(report.Degraded, "target_patch_id_failed")
-	} else {
+	targetPatchID, patchIDErr := computeGitPatchID(ctx, repoDir, noAuthGitEnv, targetBase, headSHA)
+	if patchIDErr == nil {
 		report.TargetPatchID = targetPatchID
 	}
 
-	targetFiles, err := gitDiffChangedPaths(ctx, repoDir, noAuthGitEnv, targetBase, headSHA)
-	if err != nil {
+	if len(fetchedSiblings) == 0 {
+		report.Degraded = dedupAndSortStrings(report.Degraded)
+		return report
+	}
+
+	if patchIDErr != nil {
+		report.Degraded = append(report.Degraded, "target_patch_id_failed")
+	}
+	targetFiles, targetFilesErr := gitDiffChangedPaths(ctx, repoDir, noAuthGitEnv, targetBase, headSHA)
+	if targetFilesErr != nil {
 		report.Degraded = append(report.Degraded, "target_diff_paths_failed")
 	}
 	targetFileSet := make(map[string]struct{}, len(targetFiles))
 	for _, p := range targetFiles {
 		targetFileSet[p] = struct{}{}
+	}
+
+	var (
+		dmClient         *devmap.Client
+		targetFP         *devmap.DiffFingerprint
+		targetFPComputed bool
+	)
+	if strings.TrimSpace(devmapBin) != "" {
+		dmClient = devmap.New(devmapBin, repoDir)
 	}
 
 	// Deterministic order by PR number ascending.
@@ -204,7 +256,8 @@ func runLocalDedup(
 				overlapSet[p] = struct{}{}
 			}
 		}
-		if sibFiles, err := gitDiffChangedPaths(ctx, repoDir, noAuthGitEnv, sibBase, sib.HeadSHA); err == nil {
+		sibFiles, sibFilesErr := gitDiffChangedPaths(ctx, repoDir, noAuthGitEnv, sibBase, sib.HeadSHA)
+		if sibFilesErr == nil {
 			for _, p := range sibFiles {
 				if _, ok := targetFileSet[p]; ok && gitrev.CheckRepoPath(p) == nil {
 					overlapSet[p] = struct{}{}
@@ -221,7 +274,7 @@ func runLocalDedup(
 			sort.Strings(ov.OverlappingPaths)
 		}
 
-		// Compute canonical patch-id for the sibling relative to its resolved merge-base.
+		// Stage 1: Compute canonical patch-id for the sibling relative to its resolved merge-base.
 		sibPatchID, patchErr := computeGitPatchID(ctx, repoDir, noAuthGitEnv, sibBase, sib.HeadSHA)
 		if patchErr != nil {
 			report.Degraded = append(report.Degraded, fmt.Sprintf("sibling_patch_id_failed_pr_%d", sib.Number))
@@ -229,7 +282,62 @@ func runLocalDedup(
 			ov.PatchID = sibPatchID
 			if targetPatchID != "" && sibPatchID != "" && targetPatchID == sibPatchID {
 				ov.DuplicatePatch = true
+				ov.SafeAutoClose = true
+				ov.SimilarityScore = 1.0
 			}
+		}
+
+		// Stage 2: AST diff-fingerprint comparison on non-matching patch-ids or overlapping paths.
+		if !ov.DuplicatePatch && dmClient != nil && (len(ov.OverlappingPaths) > 0 || targetPatchID != sibPatchID) {
+			if !targetFPComputed {
+				targetFPComputed = true
+				if fp, fpErr := dmClient.DiffFingerprint(ctx, targetBase, headSHA); fpErr == nil {
+					targetFP = fp
+					report.TargetType1Hash = fp.Type1Hash
+					report.TargetType2Hash = fp.Type2Hash
+				}
+			}
+			if targetFP != nil {
+				if sibFP, sibErr := dmClient.DiffFingerprint(ctx, sibBase, sib.HeadSHA); sibErr == nil {
+					cmp := devmap.CompareDiffFingerprints(targetFP, sibFP, devmap.DefaultType3JaccardThreshold)
+					switch cmp.MatchKind {
+					case devmap.DiffMatchType1Exact:
+						ov.ASTMatchKind = string(cmp.MatchKind)
+						ov.Type1ASTDuplicate = true
+						ov.SimilarityScore = cmp.SketchJaccard
+						ov.SafeAutoClose = cmp.SafeAutoClose
+						if cmp.SafeAutoClose {
+							ov.DuplicatePatch = true
+						}
+					case devmap.DiffMatchType2Structural:
+						ov.ASTMatchKind = string(cmp.MatchKind)
+						ov.Type2StructuralMatch = true
+						ov.SimilarityScore = cmp.SketchJaccard
+						ov.SafeAutoClose = false
+					case devmap.DiffMatchType3NearClone:
+						ov.ASTMatchKind = string(cmp.MatchKind)
+						ov.Type3NearClone = true
+						ov.SimilarityScore = cmp.SketchJaccard
+						ov.SafeAutoClose = false
+					}
+				}
+			}
+		}
+
+		// Stage 2 fallback: without a DevMap fingerprint for the target, sibling
+		// PRs that change exactly the same Go files are compared by their
+		// comment- and whitespace-immune Go token streams (Type-1 only). Any
+		// non-Go file, parse error or path mismatch fails closed to no match.
+		if !ov.DuplicatePatch && targetFP == nil && targetFilesErr == nil && sibFilesErr == nil &&
+			len(targetFiles) > 0 && sameStringSet(targetFiles, sibFiles) &&
+			goType1DuplicatePRs(ctx, repoDir, noAuthGitEnv, headSHA, sib.HeadSHA, targetFiles) {
+			// Every file is byte-equal or Go-token-equal, the same guarantee
+			// DevMap's Type-1 match gives before it allows a safe auto-close.
+			ov.ASTMatchKind = string(devmap.DiffMatchType1Exact)
+			ov.Type1ASTDuplicate = true
+			ov.SimilarityScore = 1.0
+			ov.SafeAutoClose = true
+			ov.DuplicatePatch = true
 		}
 
 		// Quarantined 3-way merge-tree check against the common ancestor of
@@ -247,13 +355,102 @@ func runLocalDedup(
 			}
 		}
 
-		if ov.DuplicatePatch || ov.HasConflict || len(ov.OverlappingPaths) > 0 {
+		if ov.DuplicatePatch || ov.Type1ASTDuplicate || ov.Type2StructuralMatch || ov.Type3NearClone || ov.HasConflict || len(ov.OverlappingPaths) > 0 {
 			report.Overlaps = append(report.Overlaps, ov)
 		}
 	}
 
 	report.Degraded = dedupAndSortStrings(report.Degraded)
 	return report
+}
+
+// sameStringSet reports whether a and b hold the same strings, ignoring order.
+func sameStringSet(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	set := make(map[string]int, len(a))
+	for _, p := range a {
+		set[p]++
+	}
+	for _, p := range b {
+		if set[p] == 0 {
+			return false
+		}
+		set[p]--
+	}
+	return true
+}
+
+// goType1DuplicatePRs reports whether headA and headB differ only by comments
+// or whitespace in every listed path. Only .go files can match by tokens; any
+// other differing file, a parse error, or a path present on one side only
+// fails closed. Type-2 renames and Type-3 near clones are never matched here.
+func goType1DuplicatePRs(ctx context.Context, repoDir string, env []string, headA, headB string, paths []string) bool {
+	for _, p := range paths {
+		blobA, existsA, errA := gitShowBlob(ctx, repoDir, env, headA, p)
+		blobB, existsB, errB := gitShowBlob(ctx, repoDir, env, headB, p)
+		if errA != nil || errB != nil || existsA != existsB {
+			return false
+		}
+		if !existsA || bytes.Equal(blobA, blobB) {
+			continue
+		}
+		if !strings.HasSuffix(strings.ToLower(p), ".go") {
+			return false
+		}
+		normA, okA := canonicalGoType1AST(p, blobA)
+		normB, okB := canonicalGoType1AST(p, blobB)
+		if !okA || !okB || !bytes.Equal(normA, normB) {
+			return false
+		}
+	}
+	return true
+}
+
+// gitShowBlob returns the bytes of relPath at rev, and whether it exists there.
+func gitShowBlob(ctx context.Context, repoDir string, env []string, rev, relPath string) ([]byte, bool, error) {
+	spec := rev + ":" + relPath
+	if _, err := runHardenedGitBytes(ctx, repoDir, env, nil, "cat-file", "-e", spec); err != nil {
+		// Distinguish an absent path from other git errors by checking the revision.
+		if _, revErr := runHardenedGitBytes(ctx, repoDir, env, nil, "rev-parse", "--verify", rev+"^{commit}"); revErr != nil {
+			return nil, false, revErr
+		}
+		return nil, false, nil
+	}
+	blob, err := runHardenedGitBytes(ctx, repoDir, env, nil, "show", spec)
+	if err != nil {
+		return nil, false, err
+	}
+	return blob, true, nil
+}
+
+// canonicalGoType1AST verifies valid Go syntax via go/parser and hashes the
+// comment-immune, whitespace-immune Type-1 token stream (every keyword,
+// operator, identifier and literal is kept).
+func canonicalGoType1AST(filename string, src []byte) ([]byte, bool) {
+	if _, err := parser.ParseFile(token.NewFileSet(), filename, src, 0); err != nil {
+		return nil, false
+	}
+	sf := token.NewFileSet().AddFile(filename, -1, len(src))
+	var s scanner.Scanner
+	var scanErr bool
+	s.Init(sf, src, func(_ token.Position, _ string) { scanErr = true }, 0)
+	h := sha256.New()
+	for {
+		_, tok, lit := s.Scan()
+		if tok == token.EOF {
+			break
+		}
+		if tok == token.COMMENT {
+			continue
+		}
+		fmt.Fprintf(h, "%d\x00%s\n", tok, lit)
+	}
+	if scanErr {
+		return nil, false
+	}
+	return h.Sum(nil), true
 }
 
 func gitMergeBase(ctx context.Context, repoDir string, env []string, revA, revB string) (string, error) {
@@ -309,63 +506,11 @@ func gitDiffChangedPaths(ctx context.Context, repoDir string, env []string, base
 // gitMergeTreeCheck runs `git merge-tree --write-tree --name-only --merge-base=<base> <headA> <headB>`.
 // Exit 0 means clean merge; exit 1 means 3-way conflict (conflicted paths are extracted safely).
 func gitMergeTreeCheck(ctx context.Context, repoDir string, env []string, baseSHA, headA, headB string) (bool, []string, error) {
-	hardened := []string{
-		"-c", "core.hooksPath=/dev/null",
-		"-c", "core.fsmonitor=false",
-		"-c", "protocol.file.allow=never",
-		"-c", "submodule.recurse=false",
-		"-c", "core.quotePath=false",
-		"merge-tree", "--write-tree", "--name-only",
-		"--merge-base=" + baseSHA,
-		headA, headB,
-	}
-	cmd := exec.CommandContext(ctx, "git", hardened...)
-	proc.ConfigureGroup(cmd)
-	cmd.WaitDelay = subprocessWaitDelay
-	cmd.Dir = repoDir
-	cmd.Env = env
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	err, timedOut := proc.RunBounded(ctx, cmd.Run)
-	if timedOut {
-		return false, nil, errors.New("git merge-tree timed out")
-	}
-	if err == nil {
-		return false, nil, nil
-	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-		paths := parseMergeTreeConflictPaths(stdout.String())
-		return true, paths, nil
-	}
-	return false, nil, fmt.Errorf("git merge-tree failed: %w", err)
+	return gitrev.MergeTreeCheck(ctx, repoDir, env, baseSHA, headA, headB)
 }
 
 func parseMergeTreeConflictPaths(stdout string) []string {
-	lines := strings.Split(strings.ReplaceAll(stdout, "\r\n", "\n"), "\n")
-	if len(lines) <= 1 {
-		return nil
-	}
-	seen := make(map[string]struct{})
-	var paths []string
-	// Line 0 is the resulting tree OID; subsequent lines until the first blank
-	// line are the conflicted repository paths emitted by `--name-only`.
-	for _, line := range lines[1:] {
-		if strings.TrimSpace(line) == "" {
-			break
-		}
-		if gitrev.CheckRepoPath(line) != nil {
-			continue
-		}
-		if _, dup := seen[line]; !dup {
-			seen[line] = struct{}{}
-			paths = append(paths, line)
-		}
-	}
-	sort.Strings(paths)
-	return paths
+	return gitrev.ParseMergeTreeConflictPaths(stdout)
 }
 
 func runHardenedGitBytes(ctx context.Context, repoDir string, env []string, stdin []byte, args ...string) ([]byte, error) {
@@ -461,11 +606,20 @@ func (s *Server) buildDedupCheckRun(ctx context.Context, headSHA string, report 
 
 	if len(report.Overlaps) > 0 {
 		b.WriteString("\n#### Overlapping / Conflicting Sibling Pull Requests\n\n")
-		b.WriteString("| Sibling PR | Duplicate Patch | 3-Way Conflict | Paths |\n| --- | --- | --- | --- |\n")
+		b.WriteString("| Sibling PR | Duplicate Patch | AST Similarity | 3-Way Conflict | Paths |\n| --- | --- | --- | --- | --- |\n")
 		for _, ov := range report.Overlaps {
 			dupStr := "no"
 			if ov.DuplicatePatch {
 				dupStr = "yes"
+			}
+			astStr := "-"
+			switch {
+			case ov.Type1ASTDuplicate:
+				astStr = fmt.Sprintf("type1_exact (%.2f)", ov.SimilarityScore)
+			case ov.Type2StructuralMatch:
+				astStr = fmt.Sprintf("type2_structural (%.2f, advisory)", ov.SimilarityScore)
+			case ov.Type3NearClone:
+				astStr = fmt.Sprintf("type3_near_clone (%.2f, advisory)", ov.SimilarityScore)
 			}
 			confStr := "no"
 			if ov.HasConflict {
@@ -487,7 +641,7 @@ func (s *Server) buildDedupCheckRun(ctx context.Context, headSHA string, report 
 			if len(escaped) > 0 {
 				pathCell = strings.Join(escaped, ", ")
 			}
-			fmt.Fprintf(&b, "| #%d | %s | %s | %s |\n", ov.Number, dupStr, confStr, pathCell)
+			fmt.Fprintf(&b, "| #%d | %s | %s | %s | %s |\n", ov.Number, dupStr, astStr, confStr, pathCell)
 		}
 	}
 
@@ -668,18 +822,40 @@ func renderMergeQueuePlanMarkdown(b *strings.Builder, plan *devmap.MergeQueuePla
 
 	if len(plan.ConflictMatrix) > 0 {
 		b.WriteString("\n**Semantic Conflict Matrix**\n\n")
-		b.WriteString("| Pair | Relation | Direct | Add/Add | 1-Hop |\n| --- | --- | --- | --- | --- |\n")
+		b.WriteString("| Pair | Relation | Direct | Add/Add | 1-Hop | Merge-Tree |\n| --- | --- | --- | --- | --- | --- |\n")
+		hasMergeTreeEdge := false
 		for _, edge := range plan.ConflictMatrix {
+			mtCell := "no"
+			if edge.GitMergeTreeConflict {
+				hasMergeTreeEdge = true
+				if len(edge.MergeTreePaths) > 0 {
+					var escaped []string
+					for i, p := range edge.MergeTreePaths {
+						if i >= 5 {
+							escaped = append(escaped, fmt.Sprintf("(+%d more)", len(edge.MergeTreePaths)-i))
+							break
+						}
+						escaped = append(escaped, prgate.EscapeMarkdownPath(p))
+					}
+					mtCell = "yes (" + strings.Join(escaped, ", ") + ")"
+				} else {
+					mtCell = "yes"
+				}
+			}
 			fmt.Fprintf(
 				b,
-				"| `%s` <-> `%s` | `%s` | %d | %d | %d |\n",
+				"| `%s` <-> `%s` | `%s` | %d | %d | %d | %s |\n",
 				formatMergeQueueTarget(edge.TargetA, labels),
 				formatMergeQueueTarget(edge.TargetB, labels),
 				sanitizeCode(edge.Relation),
 				edge.DirectSymbolOverlap,
 				edge.PathAddAddCollisions,
 				edge.CallerCalleeLinks,
+				mtCell,
 			)
+		}
+		if hasMergeTreeEdge {
+			b.WriteString("\n_Note: External `git merge-tree` conflicts reflect 1-by-N target-vs-sibling checks from Stage 1; sibling-vs-sibling textual conflicts require N-by-N `git merge-tree` checks._\n")
 		}
 	}
 

@@ -1269,6 +1269,16 @@ impl Resolver {
             }
         }
 
+        // JS/TS string-literal receivers (`"x".repeat(4)`, `'a,b'.split(',')`,
+        // `` `hi ${name}`.trim() ``): classified strictly by receiver literal
+        // syntax, never by `callee_name`.
+        if family == LangFamily::JsTs
+            && matches!(position, UsePosition::Value { .. })
+            && Self::is_jsts_string_literal_receiver(receiver)
+        {
+            return UnresolvedClass::Builtin;
+        }
+
         // Rust call-result and chained receivers returning `Result`, `Option`,
         // or another `RUST_PRELUDE_TYPES` member from a resolved repo-local
         // declaration (e.g. `Store::open(&p).unwrap()`, `resolver.resolve_all(&e).unwrap()`,
@@ -1285,6 +1295,15 @@ impl Resolver {
                     return UnresolvedClass::Builtin;
                 }
             }
+        }
+
+        // Rust string and numeric literal receivers (`"abc".to_string()`,
+        // `r#"raw"#.trim()`, `b"bytes".len()`, `42u32.checked_add(1)`,
+        // `3.14f64.abs()`): repo-local extension traits and blanket impls
+        // already ran in rung 1a, so an unresolved call on a literal is a
+        // builtin primitive method, not an uninferred receiver.
+        if family == LangFamily::Rust && Self::is_rust_literal_receiver(receiver) {
+            return UnresolvedClass::Builtin;
         }
 
         // No symbol of this family carries the member's name, so there is no
@@ -1305,6 +1324,74 @@ impl Resolver {
         UnresolvedClass::UninferredReceiver
     }
 
+    /// Whether a Rust receiver expression is a string or numeric literal
+    /// (e.g. `"abc"`, `r#"raw"#`, `b"bytes"`, `42u32`, `3.14f64`, `0xff_usize`).
+    ///
+    /// Rejects chained expressions (`"abc".trim`), ranges (`0..10`), and
+    /// arithmetic (`1 + 2`) so only direct literal receivers classify as
+    /// `UnresolvedClass::Builtin`.
+    pub(super) fn is_rust_literal_receiver(receiver: &str) -> bool {
+        let text = receiver.trim();
+        if text.is_empty() {
+            return false;
+        }
+        // String / byte-string / c-string literals (normal and raw, including
+        // long literals truncated with `...` or `…` by `bound_receiver_text`).
+        let truncated = text.ends_with("...") || text.ends_with('…');
+        if (text.starts_with('"') || text.starts_with("b\"") || text.starts_with("c\""))
+            && (text.ends_with('"') || truncated)
+        {
+            return true;
+        }
+        if (text.starts_with("r\"") || text.starts_with("br\"") || text.starts_with("cr\""))
+            && (text.ends_with('"') || truncated)
+        {
+            return true;
+        }
+        if (text.starts_with("r#") || text.starts_with("br#") || text.starts_with("cr#"))
+            && (text.ends_with('#') || truncated)
+        {
+            return true;
+        }
+        // Numeric literals: must start with an ASCII digit and contain only
+        // valid Rust integer/float literal characters plus optional suffix.
+        if !text.starts_with(|ch: char| ch.is_ascii_digit()) || text.contains("..") {
+            return false;
+        }
+        const SUFFIXES: &[&str] = &[
+            "isize", "usize", "i128", "u128", "i64", "u64", "i32", "u32", "i16", "u16", "i8", "u8",
+            "f64", "f32",
+        ];
+        let core = SUFFIXES
+            .iter()
+            .find_map(|suffix| text.strip_suffix(suffix))
+            .unwrap_or(text);
+        if core.is_empty() {
+            return false;
+        }
+        if let Some(hex) = core.strip_prefix("0x").or_else(|| core.strip_prefix("0X")) {
+            return !hex.is_empty() && hex.bytes().all(|b| b.is_ascii_hexdigit() || b == b'_');
+        }
+        if let Some(oct) = core.strip_prefix("0o").or_else(|| core.strip_prefix("0O")) {
+            return !oct.is_empty() && oct.bytes().all(|b| (b'0'..=b'7').contains(&b) || b == b'_');
+        }
+        if let Some(bin) = core.strip_prefix("0b").or_else(|| core.strip_prefix("0B")) {
+            return !bin.is_empty() && bin.bytes().all(|b| matches!(b, b'0' | b'1' | b'_'));
+        }
+        let mut dots = 0usize;
+        for b in core.bytes() {
+            if b == b'.' {
+                dots += 1;
+                if dots > 1 {
+                    return false;
+                }
+            } else if !(b.is_ascii_digit() || matches!(b, b'_' | b'e' | b'E' | b'+' | b'-')) {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Whether a receiver expression is a dotted run of plain identifiers.
     ///
     /// The `.` twin of [`Self::receiver_is_module_path`], and it exists for the
@@ -1322,6 +1409,96 @@ impl Resolver {
                         .chars()
                         .all(|character| character.is_ascii_alphanumeric() || character == '_')
             })
+    }
+
+    /// Whether `receiver` is a single JS/TS string literal (`"..."`, `'...'`,
+    /// or `` `...` ``), including long single literals truncated with `\u{2026}`
+    /// by `bound_receiver_text`.
+    ///
+    /// Rejects compound expressions that merely start with a string literal
+    /// (such as `"x".repeat` or `"a" === "b"`) by requiring the matching
+    /// unescaped closing delimiter to appear at the very end of `receiver`.
+    fn is_jsts_string_literal_receiver(receiver: &str) -> bool {
+        let mut chars = receiver.chars().peekable();
+        let Some(open) = chars.next() else {
+            return false;
+        };
+        match open {
+            '"' | '\'' => {
+                let mut escaped = false;
+                let mut saw_body = false;
+                let mut last_char = None;
+                while let Some(ch) = chars.next() {
+                    last_char = Some(ch);
+                    if escaped {
+                        escaped = false;
+                        saw_body = true;
+                        continue;
+                    }
+                    if ch == '\\' {
+                        escaped = true;
+                        saw_body = true;
+                        continue;
+                    }
+                    if ch == open {
+                        return chars.peek().is_none();
+                    }
+                    saw_body = true;
+                }
+                saw_body && last_char == Some('\u{2026}')
+            }
+            '`' => {
+                let mut escaped = false;
+                let mut interp_depth: usize = 0;
+                let mut inner_quote: Option<char> = None;
+                let mut saw_body = false;
+                let mut last_char = None;
+                while let Some(ch) = chars.next() {
+                    last_char = Some(ch);
+                    if interp_depth == 0 {
+                        if escaped {
+                            escaped = false;
+                            saw_body = true;
+                            continue;
+                        }
+                        if ch == '\\' {
+                            escaped = true;
+                            saw_body = true;
+                            continue;
+                        }
+                        if ch == '$' && chars.peek() == Some(&'{') {
+                            let _ = chars.next();
+                            interp_depth = 1;
+                            saw_body = true;
+                            continue;
+                        }
+                        if ch == '`' {
+                            return chars.peek().is_none();
+                        }
+                        saw_body = true;
+                    } else if let Some(q) = inner_quote {
+                        if escaped {
+                            escaped = false;
+                        } else if ch == '\\' {
+                            escaped = true;
+                        } else if ch == q {
+                            inner_quote = None;
+                        }
+                        saw_body = true;
+                    } else {
+                        match ch {
+                            '\'' | '"' => inner_quote = Some(ch),
+                            '{' => interp_depth += 1,
+                            '}' => interp_depth -= 1,
+                            _ => {}
+                        }
+                        saw_body = true;
+                    }
+                }
+                saw_body && last_char == Some('\u{2026}')
+            }
+            _ => false,
+        }
     }
 
     /// Whether a Rust chained receiver expression is a clean chain rooted at a

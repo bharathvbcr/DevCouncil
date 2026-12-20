@@ -35,7 +35,7 @@ pub(crate) struct Args {
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     let Args {
-        path,
+        path: _,
         expect_head,
         expect_indexed_hash,
         expect_content_fingerprint,
@@ -43,6 +43,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         no_cache_write,
         inventory,
     } = args;
+    let path = &cli.root_hint();
     let limits: InventoryLimits = (*inventory).into();
     let listing = freshness::inventory(path, limits);
     let mut digests = match &listing.source {

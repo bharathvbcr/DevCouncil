@@ -48,6 +48,22 @@ SIG_PATTERNS: dict[str, list[re.Pattern[str]]] = {
         re.compile(r"^\s*(?:export\s+)?(?:interface|type)\s+([a-zA-Z_][a-zA-Z0-9_]*)\b"),
         re.compile(r"^\s*(?:public\s+|private\s+|protected\s+)?(?:static\s+)?(?:async\s+)?([a-zA-Z_][a-zA-Z0-9_]*)\s*\([^)]*\)\s*(?::\s*[^={]+)?\{"),
     ],
+    "python": [
+        re.compile(r"^\s*(?:async\s+)?def\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\("),
+        re.compile(r"^\s*class\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*[\(:]"),
+    ],
+    "swift": [
+        re.compile(r"^\s*(?:(?:public|internal|private|fileprivate|open|static|class|override|mutating|nonmutating|final)\s+)*func\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*[<(]"),
+    ],
+    "kotlin": [
+        re.compile(r"^\s*(?:(?:public|internal|private|protected|override|open|final|abstract|suspend|inline|operator|infix|tailrec)\s+)*fun\s+(?:<[^>]+>\s*)?(?:[a-zA-Z0-9_<>?.,\s]+\.)?([a-zA-Z_][a-zA-Z0-9_]*)\s*[<(]"),
+    ],
+    "c": [
+        re.compile(r"^(?:static\s+|inline\s+|extern\s+|const\s+|unsigned\s+|signed\s+|struct\s+|enum\s+|LZ4LIB_API\s+|LZ4FLIB_API\s+|LZ4LIB_STATIC_API\s+)*[a-zA-Z_][a-zA-Z0-9_*\s]*\b([a-zA-Z_][a-zA-Z0-9_]*)\s*\("),
+    ],
+    "java": [
+        re.compile(r"^\s*(?:(?:public|protected|private|static|final|abstract|synchronized|native|default)\s+)+(?:<[^>]+>\s*)?[a-zA-Z_][a-zA-Z0-9_<>\[\].,?\s]*\s+([a-zA-Z_][a-zA-Z0-9_]*)\s*\("),
+    ],
 }
 
 FIX_RE = re.compile(
@@ -87,6 +103,16 @@ def is_test_file(path: str, language: str) -> bool:
         return ".test." in lower or ".spec." in lower or "/__tests__/" in lower or "/tests/" in lower
     if language == "rust":
         return lower.startswith("tests/") or "/tests/" in lower
+    if language == "python":
+        return lower.startswith("tests/") or "/tests/" in lower or "/test_" in lower or lower.startswith("test_")
+    if language == "swift":
+        return lower.startswith("tests/") or "/tests/" in lower or lower.endswith("tests.swift")
+    if language == "kotlin":
+        return "/src/test/" in lower or lower.endswith("test.kt") or lower.endswith("tests.kt")
+    if language == "c":
+        return lower.startswith("tests/") or "/tests/" in lower or "test" in Path(lower).name
+    if language == "java":
+        return "/src/test/" in lower or lower.endswith("test.java") or lower.endswith("tests.java")
     return False
 
 

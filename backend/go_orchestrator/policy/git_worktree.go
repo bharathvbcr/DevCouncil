@@ -1,15 +1,85 @@
 package policy
 
 import (
+	"context"
 	"io"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"runtime"
+	"strconv"
 	"strings"
+	"sync"
+	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
 
-const maxGitMetadataBytes = 4096
+const (
+	maxGitMetadataBytes      = 4096
+	maxRelocationClimbDepth  = 4
+	worktreeRepairTimeout    = 10 * time.Second
+	minRelativePathsGitMajor = 2
+	minRelativePathsGitMinor = 48
+)
+
+var (
+	gitRelativePathsOnce sync.Once
+	gitRelativePathsOK   bool
+)
+
+func parseGitVersion(line string) (major, minor, patch int, ok bool) {
+	trimmed := strings.TrimSpace(line)
+	rest, found := strings.CutPrefix(trimmed, "git version ")
+	if !found {
+		return 0, 0, 0, false
+	}
+	fields := strings.FieldsFunc(rest, func(r rune) bool {
+		return r < '0' || r > '9'
+	})
+	if len(fields) == 0 {
+		return 0, 0, 0, false
+	}
+	maj, err := strconv.Atoi(fields[0])
+	if err != nil {
+		return 0, 0, 0, false
+	}
+	min := 0
+	if len(fields) >= 2 {
+		min, err = strconv.Atoi(fields[1])
+		if err != nil {
+			return 0, 0, 0, false
+		}
+	}
+	pat := 0
+	if len(fields) >= 3 {
+		pat, err = strconv.Atoi(fields[2])
+		if err != nil {
+			return 0, 0, 0, false
+		}
+	}
+	return maj, min, pat, true
+}
+
+func versionSupportsRelativeWorktreePaths(major, minor int) bool {
+	return major > minRelativePathsGitMajor || (major == minRelativePathsGitMajor && minor >= minRelativePathsGitMinor)
+}
+
+func gitSupportsRelativeWorktreePaths() bool {
+	gitRelativePathsOnce.Do(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		out, err := exec.CommandContext(ctx, "git", "--version").Output()
+		if err != nil {
+			return
+		}
+		maj, min, _, ok := parseGitVersion(string(out))
+		if ok && versionSupportsRelativeWorktreePaths(maj, min) {
+			gitRelativePathsOK = true
+		}
+	})
+	return gitRelativePathsOK
+}
 
 type gitWorktreeIdentity struct {
 	checkout  string
@@ -41,6 +111,11 @@ func SameRegisteredWorktree(baseRoot, candidate string) (string, bool) {
 		candPath = filepath.Join(baseID.checkout, candPath)
 	}
 	candID, ok := resolveWorktreeIdentity(candPath)
+	if !ok {
+		if tryRepairRelocatedWorktree(candPath, baseID.commonDir) {
+			candID, ok = resolveWorktreeIdentity(candPath)
+		}
+	}
 	if !ok || candID.commonDir != baseID.commonDir {
 		return "", false
 	}
@@ -48,6 +123,10 @@ func SameRegisteredWorktree(baseRoot, candidate string) (string, bool) {
 }
 
 func resolveWorktreeIdentity(dir string) (gitWorktreeIdentity, bool) {
+	return resolveWorktreeIdentityInternal(dir, true)
+}
+
+func resolveWorktreeIdentityInternal(dir string, allowRepair bool) (gitWorktreeIdentity, bool) {
 	checkout, err := safefile.ResolvePath(dir)
 	if err != nil {
 		return gitWorktreeIdentity{}, false
@@ -88,6 +167,9 @@ func resolveWorktreeIdentity(dir string) (gitWorktreeIdentity, bool) {
 		}
 		resolved, err := safefile.ResolvePath(targetPath)
 		if err != nil {
+			if allowRepair && tryRepairRelocatedWorktree(checkout, "") {
+				return resolveWorktreeIdentityInternal(checkout, false)
+			}
 			return gitWorktreeIdentity{}, false
 		}
 		gitDir = resolved
@@ -134,6 +216,248 @@ func resolveWorktreeIdentity(dir string) (gitWorktreeIdentity, bool) {
 		return gitWorktreeIdentity{}, false
 	}
 	return id, true
+}
+
+// extractStaleWorktreeAdmin splits a stale absolute gitdir pointer of the form
+// `<oldCommon>/worktrees/<name>` into (`oldCommon`, `name`). Fails closed on
+// relative paths, missing `worktrees` segment, or unsafe names.
+func extractStaleWorktreeAdmin(rawTarget string) (oldCommon, wtName string, ok bool) {
+	trimmed := strings.TrimRight(rawTarget, "\r\n")
+	if trimmed == "" {
+		return "", "", false
+	}
+	for _, r := range trimmed {
+		if r < 0x20 || r == 0x7f {
+			return "", "", false
+		}
+	}
+	cleaned := filepath.Clean(filepath.FromSlash(normalizeSlashes(trimmed)))
+	if !filepath.IsAbs(cleaned) {
+		return "", "", false
+	}
+	name := filepath.Base(cleaned)
+	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, `/\`) {
+		return "", "", false
+	}
+	wtParent := filepath.Dir(cleaned)
+	if filepath.Base(wtParent) != "worktrees" {
+		return "", "", false
+	}
+	common := filepath.Dir(wtParent)
+	if common == "" || common == wtParent {
+		return "", "", false
+	}
+	return common, name, true
+}
+
+func relClimbDepth(rel string) int {
+	if rel == "." {
+		return 0
+	}
+	parts := strings.Split(filepath.ToSlash(rel), "/")
+	depth := 0
+	for _, p := range parts {
+		if p == ".." {
+			depth++
+		}
+	}
+	return depth
+}
+
+// verifyRelocationBoundary confirms that `candidateCommon` holds a valid
+// worktree registry entry `<candidateCommon>/worktrees/<wtName>` whose stale
+// back-pointer matches the exact relative geometry between `oldCommon` and
+// `checkout`, proving both moved together within a bounded root.
+func verifyRelocationBoundary(checkout, oldCommon, wtName, candidateCommon string) bool {
+	commonCanon, err := safefile.ResolvePath(candidateCommon)
+	if err != nil {
+		return false
+	}
+	objInfo, err := os.Stat(filepath.Join(commonCanon, "objects"))
+	if err != nil || !objInfo.IsDir() {
+		return false
+	}
+	adminDir := filepath.Join(commonCanon, "worktrees", wtName)
+	adminInfo, err := os.Lstat(adminDir)
+	if err != nil || !adminInfo.IsDir() || safefile.IsReparsePoint(adminInfo) {
+		return false
+	}
+	headInfo, err := os.Lstat(filepath.Join(adminDir, "HEAD"))
+	if err != nil || !headInfo.Mode().IsRegular() {
+		return false
+	}
+	commonPtr := filepath.Join(adminDir, "commondir")
+	rawCommon, ok := readBoundedRegularFile(commonPtr, maxGitMetadataBytes)
+	if !ok {
+		return false
+	}
+	resolvedCommonTarget, ok := resolveMetadataTarget(adminDir, rawCommon)
+	if !ok {
+		return false
+	}
+	resolvedCommon, err := safefile.ResolvePath(resolvedCommonTarget)
+	if err != nil || resolvedCommon != commonCanon {
+		return false
+	}
+
+	backRaw, ok := readBoundedRegularFile(filepath.Join(adminDir, "gitdir"), maxGitMetadataBytes)
+	if !ok {
+		return false
+	}
+	backTrimmed := strings.TrimRight(backRaw, "\r\n")
+	if backTrimmed == "" {
+		return false
+	}
+	backPath := filepath.Clean(filepath.FromSlash(normalizeSlashes(backTrimmed)))
+	if filepath.Base(backPath) != ".git" {
+		return false
+	}
+	if !filepath.IsAbs(backPath) {
+		resolvedBack, err := safefile.ResolvePath(filepath.Dir(filepath.Join(adminDir, backPath)))
+		return err == nil && resolvedBack == checkout
+	}
+	// Stale absolute back-pointer must not point at an existing live checkout elsewhere.
+	if _, statErr := os.Lstat(backPath); statErr == nil || !os.IsNotExist(statErr) {
+		return false
+	}
+	oldCheckout := filepath.Dir(backPath)
+	oldRel, err := filepath.Rel(oldCommon, oldCheckout)
+	if err != nil {
+		return false
+	}
+	newRel, err := filepath.Rel(commonCanon, checkout)
+	if err != nil {
+		return false
+	}
+	if filepath.Clean(oldRel) != filepath.Clean(newRel) {
+		return false
+	}
+	return relClimbDepth(newRel) <= maxRelocationClimbDepth
+}
+
+func discoverCandidateCommonDirs(checkout, oldCommon, wtName string) []string {
+	var candidates []string
+	seen := make(map[string]struct{})
+	add := func(p string) {
+		if p == "" {
+			return
+		}
+		if _, exists := seen[p]; exists {
+			return
+		}
+		if info, err := os.Lstat(filepath.Join(p, "worktrees", wtName)); err == nil && info.IsDir() && !safefile.IsReparsePoint(info) {
+			seen[p] = struct{}{}
+			candidates = append(candidates, p)
+		}
+	}
+
+	// 1. Check ancestors of checkout (covers nested layouts like .gitpulse/worktrees/<name>, .claude/worktrees/<name>).
+	cur := checkout
+	for depth := 0; depth < maxRelocationClimbDepth; depth++ {
+		parent := filepath.Dir(cur)
+		if parent == cur {
+			break
+		}
+		add(filepath.Join(parent, ".git"))
+		// 2. Check sibling repo matching the old primary directory name (covers sibling layouts like ../repo/.git).
+		oldPrimaryName := ""
+		if filepath.Base(oldCommon) == ".git" {
+			oldPrimaryName = filepath.Base(filepath.Dir(oldCommon))
+		} else {
+			oldPrimaryName = filepath.Base(oldCommon)
+		}
+		if oldPrimaryName != "" && oldPrimaryName != "." && oldPrimaryName != ".." {
+			if filepath.Base(oldCommon) == ".git" {
+				add(filepath.Join(parent, oldPrimaryName, ".git"))
+			} else {
+				add(filepath.Join(parent, oldPrimaryName))
+			}
+		}
+		cur = parent
+	}
+	return candidates
+}
+
+// tryRepairRelocatedWorktree runs a bounded, fail-closed `git worktree repair`
+// preflight when `candPath` has a stale missing absolute `gitdir:` pointer
+// belonging to a relocated repository family.
+func tryRepairRelocatedWorktree(candPath, knownCommonDir string) bool {
+	checkout, err := safefile.ResolvePath(candPath)
+	if err != nil {
+		return false
+	}
+	info, err := os.Stat(checkout)
+	if err != nil || !info.IsDir() {
+		return false
+	}
+	dotgit := filepath.Join(checkout, ".git")
+	dotInfo, err := os.Lstat(dotgit)
+	if err != nil || !dotInfo.Mode().IsRegular() || safefile.IsReparsePoint(dotInfo) {
+		return false
+	}
+	raw, ok := readBoundedRegularFile(dotgit, maxGitMetadataBytes)
+	if !ok {
+		return false
+	}
+	targetRaw, hasPrefix := strings.CutPrefix(raw, "gitdir: ")
+	if !hasPrefix {
+		return false
+	}
+	oldCommon, wtName, ok := extractStaleWorktreeAdmin(targetRaw)
+	if !ok {
+		return false
+	}
+	// Only repair when the existing absolute pointer target is actually missing.
+	staleTarget := filepath.Clean(filepath.FromSlash(normalizeSlashes(strings.TrimRight(targetRaw, "\r\n"))))
+	if _, statErr := os.Lstat(staleTarget); statErr == nil || !os.IsNotExist(statErr) {
+		return false
+	}
+
+	var commonDirs []string
+	if knownCommonDir != "" {
+		commonDirs = []string{knownCommonDir}
+	} else {
+		commonDirs = discoverCandidateCommonDirs(checkout, oldCommon, wtName)
+	}
+
+	var matchedCommon string
+	for _, candCommon := range commonDirs {
+		if verifyRelocationBoundary(checkout, oldCommon, wtName, candCommon) {
+			matchedCommon = candCommon
+			break
+		}
+	}
+	if matchedCommon == "" {
+		return false
+	}
+
+	primaryDir := matchedCommon
+	if filepath.Base(matchedCommon) == ".git" {
+		primaryDir = filepath.Dir(matchedCommon)
+	}
+
+	args := []string{"-C", primaryDir, "-c", "core.hooksPath=/dev/null", "worktree", "repair"}
+	if gitSupportsRelativeWorktreePaths() {
+		args = append(args, "--relative-paths")
+	}
+	args = append(args, checkout)
+
+	ctx, cancel := context.WithTimeout(context.Background(), worktreeRepairTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "git", args...)
+	emptyCfg := "/dev/null"
+	if runtime.GOOS == "windows" {
+		emptyCfg = "NUL"
+	}
+	cmd.Env = append(os.Environ(),
+		"GIT_CONFIG_NOSYSTEM=1",
+		"GIT_CONFIG_GLOBAL="+emptyCfg,
+		"GIT_TERMINAL_PROMPT=0",
+	)
+	if err := cmd.Run(); err != nil {
+		return false
+	}
+	return true
 }
 
 // isRegisteredMember enforces bidirectional verification between the common Git

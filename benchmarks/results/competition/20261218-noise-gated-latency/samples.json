@@ -1,0 +1,226 @@
+[
+  {
+    "arm": "devmap",
+    "scenario": "edit",
+    "round": 0,
+    "position": 0,
+    "wall_ms": 378.39035199976934,
+    "verified": true,
+    "loadavg": [
+      1.8583984375,
+      1.7158203125,
+      1.4169921875
+    ],
+    "measurement_id": 36
+  },
+  {
+    "arm": "devmap",
+    "scenario": "restore",
+    "round": 0,
+    "position": 0,
+    "wall_ms": 373.5105450004994,
+    "verified": true,
+    "loadavg": [
+      1.8583984375,
+      1.7158203125,
+      1.4169921875
+    ],
+    "measurement_id": 38
+  },
+  {
+    "arm": "devmap_b",
+    "scenario": "edit",
+    "round": 0,
+    "position": 1,
+    "wall_ms": 348.5152590001235,
+    "verified": true,
+    "loadavg": [
+      1.8583984375,
+      1.7158203125,
+      1.4169921875
+    ],
+    "measurement_id": 40
+  },
+  {
+    "arm": "devmap_b",
+    "scenario": "restore",
+    "round": 0,
+    "position": 1,
+    "wall_ms": 340.03317799943034,
+    "verified": true,
+    "loadavg": [
+      1.8583984375,
+      1.7158203125,
+      1.4169921875
+    ],
+    "measurement_id": 42
+  },
+  {
+    "arm": "devmap_b",
+    "scenario": "edit",
+    "round": 1,
+    "position": 0,
+    "wall_ms": 360.2408579999974,
+    "verified": true,
+    "loadavg": [
+      1.8583984375,
+      1.7158203125,
+      1.4169921875
+    ],
+    "measurement_id": 44
+  },
+  {
+    "arm": "devmap_b",
+    "scenario": "restore",
+    "round": 1,
+    "position": 0,
+    "wall_ms": 329.6060590000707,
+    "verified": true,
+    "loadavg": [
+      1.8583984375,
+      1.7158203125,
+      1.4169921875
+    ],
+    "measurement_id": 46
+  },
+  {
+    "arm": "devmap",
+    "scenario": "edit",
+    "round": 1,
+    "position": 1,
+    "wall_ms": 356.4418490004755,
+    "verified": true,
+    "loadavg": [
+      1.9501953125,
+      1.7373046875,
+      1.42578125
+    ],
+    "measurement_id": 48
+  },
+  {
+    "arm": "devmap",
+    "scenario": "restore",
+    "round": 1,
+    "position": 1,
+    "wall_ms": 331.85738300016965,
+    "verified": true,
+    "loadavg": [
+      1.9501953125,
+      1.7373046875,
+      1.42578125
+    ],
+    "measurement_id": 50
+  },
+  {
+    "arm": "devmap_b",
+    "scenario": "edit",
+    "round": 2,
+    "position": 0,
+    "wall_ms": 367.74879099993996,
+    "verified": true,
+    "loadavg": [
+      1.9501953125,
+      1.7373046875,
+      1.42578125
+    ],
+    "measurement_id": 52
+  },
+  {
+    "arm": "devmap_b",
+    "scenario": "restore",
+    "round": 2,
+    "position": 0,
+    "wall_ms": 334.559752000132,
+    "verified": true,
+    "loadavg": [
+      1.9501953125,
+      1.7373046875,
+      1.42578125
+    ],
+    "measurement_id": 54
+  },
+  {
+    "arm": "devmap",
+    "scenario": "edit",
+    "round": 2,
+    "position": 1,
+    "wall_ms": 383.04498399975273,
+    "verified": true,
+    "loadavg": [
+      1.9501953125,
+      1.7373046875,
+      1.42578125
+    ],
+    "measurement_id": 56
+  },
+  {
+    "arm": "devmap",
+    "scenario": "restore",
+    "round": 2,
+    "position": 1,
+    "wall_ms": 336.68496799964487,
+    "verified": true,
+    "loadavg": [
+      1.9501953125,
+      1.7373046875,
+      1.42578125
+    ],
+    "measurement_id": 58
+  },
+  {
+    "arm": "devmap",
+    "scenario": "edit",
+    "round": 3,
+    "position": 0,
+    "wall_ms": 358.04105100032757,
+    "verified": true,
+    "loadavg": [
+      1.9501953125,
+      1.7373046875,
+      1.42578125
+    ],
+    "measurement_id": 60
+  },
+  {
+    "arm": "devmap",
+    "scenario": "restore",
+    "round": 3,
+    "position": 0,
+    "wall_ms": 376.1015709997082,
+    "verified": true,
+    "loadavg": [
+      1.9501953125,
+      1.7373046875,
+      1.42578125
+    ],
+    "measurement_id": 62
+  },
+  {
+    "arm": "devmap_b",
+    "scenario": "edit",
+    "round": 3,
+    "position": 1,
+    "wall_ms": 363.94370299967704,
+    "verified": true,
+    "loadavg": [
+      1.9501953125,
+      1.7373046875,
+      1.42578125
+    ],
+    "measurement_id": 64
+  },
+  {
+    "arm": "devmap_b",
+    "scenario": "restore",
+    "round": 3,
+    "position": 1,
+    "wall_ms": 361.7113380005321,
+    "verified": true,
+    "loadavg": [
+      1.9501953125,
+      1.7373046875,
+      1.42578125
+    ],
+    "measurement_id": 66
+  }
+]

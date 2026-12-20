@@ -6,6 +6,9 @@ impl Resolver {
     /// `index_extractions` pass (see `go_modules_fresh`).
     pub fn index_go_modules(&mut self, modules: &[GoModule]) {
         self.go_modules.replace(modules.to_vec());
+        if !modules.is_empty() {
+            self.synthetic_go_module_prefix = None;
+        }
         self.go_modules_fresh = true;
         if self.fingerprints_built {
             self.go_modules
@@ -85,6 +88,8 @@ impl Resolver {
                 .write_debug_fingerprint(&mut self.bucket_fingerprints);
             self.composer_manifests
                 .write_debug_fingerprint(&mut self.bucket_fingerprints);
+            self.contracts
+                .write_debug_fingerprint(&mut self.bucket_fingerprints);
             self.ts_projects
                 .write_debug_fingerprint(&mut self.bucket_fingerprints);
             self.ts_workspaces
@@ -92,6 +97,7 @@ impl Resolver {
             self.csharp_projects
                 .write_debug_fingerprint(&mut self.bucket_fingerprints);
         }
+        self.manifests_fingerprint = self.compute_current_manifests_fingerprint();
     }
 
     pub(super) fn dir_depth(dir: &str) -> usize {

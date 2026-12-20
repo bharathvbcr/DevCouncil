@@ -7603,6 +7603,7 @@ fn insert_file_wide_nodes(
 }
 
 pub(crate) struct TargetDirtyCollection {
+    pub(crate) commit_sha: Option<String>,
     pub(crate) merge_base_sha: String,
     pub(crate) dirty: RoaringBitmap,
     pub(crate) node_symbols: HashMap<u32, crate::overlay::SemanticSymbolRef>,
@@ -7622,30 +7623,36 @@ pub(crate) fn collect_target_dirty_nodes(
     let is_worktree = target_path.is_dir();
     let git_dir = if is_worktree { target_path } else { repo_root };
 
-    let merge_base_sha = if is_worktree {
+    let (commit_sha, merge_base_sha) = if is_worktree {
         let mb_bytes =
             run_git_checked(git_dir, &["merge-base", base_ref, "HEAD"]).with_context(|| {
                 format!(
                     "failed to compute merge-base between {base_ref} and worktree HEAD at {target}"
                 )
             })?;
-        String::from_utf8(mb_bytes)
+        let mb = String::from_utf8(mb_bytes)
             .context("git merge-base returned non-UTF-8 output")?
             .trim()
-            .to_string()
+            .to_string();
+        (None, mb)
     } else {
         // Verify branch/rev exists before computing merge-base.
         let verify_spec = format!("{target}^{{commit}}");
-        run_git_checked(repo_root, &["rev-parse", "--verify", &verify_spec])
+        let sha_bytes = run_git_checked(repo_root, &["rev-parse", "--verify", &verify_spec])
             .with_context(|| format!("target revision or worktree not found: {target}"))?;
+        let resolved_sha = String::from_utf8(sha_bytes)
+            .context("git rev-parse returned non-UTF-8 output")?
+            .trim()
+            .to_string();
         let mb_bytes =
             run_git_checked(repo_root, &["merge-base", base_ref, target]).with_context(|| {
                 format!("failed to compute merge-base between {base_ref} and {target}")
             })?;
-        String::from_utf8(mb_bytes)
+        let mb = String::from_utf8(mb_bytes)
             .context("git merge-base returned non-UTF-8 output")?
             .trim()
-            .to_string()
+            .to_string();
+        (Some(resolved_sha), mb)
     };
 
     let mut delta_map: HashMap<String, ConflictDeltaKind> = HashMap::new();
@@ -7733,19 +7740,23 @@ pub(crate) fn collect_target_dirty_nodes(
             });
 
         #[cfg(feature = "parse")]
-        if let Some(target_source) = read_target_file_text(git_dir, is_worktree, target, &rel_path)
-        {
+        let target_source_opt = read_target_file_text(git_dir, is_worktree, target, &rel_path);
+        #[cfg(not(feature = "parse"))]
+        let target_source_opt: Option<String> = None;
+
+        #[cfg(feature = "parse")]
+        if let Some(ref target_source) = target_source_opt {
             match base_source_opt.as_deref() {
                 Some(base_source) => {
                     extract_target_delta_for_modified(
                         &rel_path,
                         base_source,
-                        &target_source,
+                        target_source,
                         &mut delta,
                     );
                 }
                 None => {
-                    extract_target_delta_for_added(&rel_path, &target_source, &mut delta);
+                    extract_target_delta_for_added(&rel_path, target_source, &mut delta);
                 }
             }
         }
@@ -7807,6 +7818,16 @@ pub(crate) fn collect_target_dirty_nodes(
             continue;
         };
 
+        let touched = match target_source_opt.as_deref() {
+            Some(target_source) => crate::overlay::filter_semantically_unchanged_symbols(
+                &rel_path,
+                base_source,
+                target_source,
+                touched,
+            ),
+            None => touched,
+        };
+
         for row in touched {
             let candidates = candidate_names_for_stored_symbol(&rel_path, row);
             let sym_ref = crate::overlay::SemanticSymbolRef {
@@ -7825,6 +7846,7 @@ pub(crate) fn collect_target_dirty_nodes(
     }
 
     Ok(TargetDirtyCollection {
+        commit_sha,
         merge_base_sha,
         dirty,
         node_symbols,
@@ -11181,8 +11203,10 @@ mod tests {
         let wt = lane.canonicalize().unwrap();
         let delta_path = stack_delta_path(&wt);
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let committed = Arc::new(std::sync::atomic::AtomicU64::new(0));
         let writer = {
             let stop = Arc::clone(&stop);
+            let committed = Arc::clone(&committed);
             std::thread::spawn(move || {
                 let delta = DeltaStore::open(&delta_path).unwrap();
                 let mut commits = 0u64;
@@ -11195,14 +11219,33 @@ mod tests {
                         )
                         .unwrap();
                     commits += 1;
+                    committed.store(commits, std::sync::atomic::Ordering::SeqCst);
                 }
                 commits
             })
         };
+        // The reads go on for at least three seconds and until the writer has
+        // committed more than ten times, so on a loaded host, where the writer
+        // can manage fewer commits than that in three seconds, the opens still
+        // race that many commits instead of the fixture failing. The deadline
+        // only bounds a writer that never gets there.
+        let min_commits = 11u64;
+        let deadline = std::time::Duration::from_secs(120);
         let mut worst = std::time::Duration::ZERO;
         let began = std::time::Instant::now();
         let (mut opens, mut reads, mut busy) = (0u32, 0u32, 0u32);
-        while began.elapsed() < std::time::Duration::from_secs(3) {
+        while began.elapsed() < std::time::Duration::from_secs(3)
+            || committed.load(std::sync::atomic::Ordering::SeqCst) < min_commits
+        {
+            if began.elapsed() > deadline || writer.is_finished() {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                let outcome = writer.join();
+                panic!(
+                    "fixture: the writer committed {} of {min_commits} times in {:?}; writer: {outcome:?}",
+                    committed.load(std::sync::atomic::Ordering::SeqCst),
+                    began.elapsed()
+                );
+            }
             let t = std::time::Instant::now();
             match StackedStore::open_within(&lane, HOOK_READ_BUDGET) {
                 Ok(s) => {
@@ -15206,6 +15249,39 @@ mod tests {
     }
 
     #[cfg(feature = "parse")]
+    fn subsystem_signature(
+        report: &crate::ArchitectureReport,
+    ) -> Vec<(String, Option<String>, u32, String, u32, u32)> {
+        let mut sig: Vec<(String, Option<String>, u32, String, u32, u32)> = report
+            .subsystems
+            .iter()
+            .map(|s| {
+                (
+                    s.subsystem_id.clone(),
+                    s.parent_id.clone(),
+                    s.depth,
+                    s.layer.clone(),
+                    s.file_count,
+                    s.symbol_count,
+                )
+            })
+            .collect();
+        sig.sort();
+        sig
+    }
+
+    #[cfg(feature = "parse")]
+    fn layer_signature(report: &crate::ArchitectureReport) -> Vec<(String, i32, u32, u32)> {
+        let mut sig: Vec<(String, i32, u32, u32)> = report
+            .layers
+            .iter()
+            .map(|l| (l.layer.clone(), l.rank, l.subsystem_count, l.file_count))
+            .collect();
+        sig.sort();
+        sig
+    }
+
+    #[cfg(feature = "parse")]
     #[test]
     fn stacked_architecture_matches_full_build_for_rust_go_and_typescript() {
         // 1. Rust: dirty edit adds `use crate::store::fetch_row;` + `use std::collections::HashMap;`
@@ -15270,6 +15346,16 @@ mod tests {
                 edge_signature(&live),
                 edge_signature(&full),
                 "Rust live vs full edges mismatch.\nlive={live:#?}\nfull={full:#?}"
+            );
+            assert_eq!(
+                subsystem_signature(&live),
+                subsystem_signature(&full),
+                "Rust live vs full subsystems mismatch.\nlive={live:#?}\nfull={full:#?}"
+            );
+            assert_eq!(
+                layer_signature(&live),
+                layer_signature(&full),
+                "Rust live vs full layers mismatch.\nlive={live:#?}\nfull={full:#?}"
             );
             assert!(
                 live.edges
@@ -15344,6 +15430,16 @@ mod tests {
                 edge_signature(&full),
                 "Go live vs full edges mismatch.\nlive={live:#?}\nfull={full:#?}"
             );
+            assert_eq!(
+                subsystem_signature(&live),
+                subsystem_signature(&full),
+                "Go live vs full subsystems mismatch.\nlive={live:#?}\nfull={full:#?}"
+            );
+            assert_eq!(
+                layer_signature(&live),
+                layer_signature(&full),
+                "Go live vs full layers mismatch.\nlive={live:#?}\nfull={full:#?}"
+            );
             assert!(
                 live.edges.iter().any(|e| {
                     e.source_subsystem == "api" && e.target_subsystem == "internal/store"
@@ -15416,6 +15512,16 @@ mod tests {
                 edge_signature(&full),
                 "TS live vs full edges mismatch.\nlive={live:#?}\nfull={full:#?}"
             );
+            assert_eq!(
+                subsystem_signature(&live),
+                subsystem_signature(&full),
+                "TS live vs full subsystems mismatch.\nlive={live:#?}\nfull={full:#?}"
+            );
+            assert_eq!(
+                layer_signature(&live),
+                layer_signature(&full),
+                "TS live vs full layers mismatch.\nlive={live:#?}\nfull={full:#?}"
+            );
             assert!(
                 !live
                     .edges
@@ -15425,6 +15531,143 @@ mod tests {
             );
             let _ = remove_readonly_tree(&root);
         }
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn stacked_architecture_materialized_ancestors_match_cold_build_across_add_promote_demote_delete(
+    ) {
+        let root = temp_repo_dir("arch-parity-ancestors");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("api")).unwrap();
+        fs::write(
+            anchor.join("api/handler.ts"),
+            "export function handle(): number { return 1; }\n",
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["api/handler.ts"]);
+
+        let lane = add_lane(&anchor, &root, "lane-ancestors");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+
+        let assert_parity = |label: &str, tracked: &[&str]| {
+            let mut stacked = StackedStore::open(&lane).unwrap();
+            stacked.sync_worktree().unwrap();
+            let live = crate::StoreQueryEngine::new(&stacked.base)
+                .with_stacked(Some(&stacked))
+                .architecture(&crate::ArchitectureQuery {
+                    budget: 50_000,
+                    ..Default::default()
+                })
+                .expect("live architecture");
+            let full = full_build_architecture_report(&lane, tracked);
+            assert_eq!(
+                subsystem_signature(&live),
+                subsystem_signature(&full),
+                "{label}: stacked vs cold subsystems mismatch.\nlive={live:#?}\nfull={full:#?}"
+            );
+            assert_eq!(
+                layer_signature(&live),
+                layer_signature(&full),
+                "{label}: stacked vs cold layers mismatch.\nlive={live:#?}\nfull={full:#?}"
+            );
+            assert_eq!(
+                edge_signature(&live),
+                edge_signature(&full),
+                "{label}: stacked vs cold edges mismatch.\nlive={live:#?}\nfull={full:#?}"
+            );
+            let ids: BTreeSet<&str> = live
+                .subsystems
+                .iter()
+                .map(|s| s.subsystem_id.as_str())
+                .collect();
+            for sub in &live.subsystems {
+                if let Some(ref parent) = sub.parent_id {
+                    assert!(
+                        ids.contains(parent.as_str()),
+                        "{label}: dangling parent_id `{parent}` for `{}`",
+                        sub.subsystem_id
+                    );
+                }
+            }
+            live
+        };
+
+        // 1. Add a deeply nested file in the lane: stacked must materialize
+        //    empty ancestors `pkg` and `pkg/deep`, matching a cold build.
+        fs::create_dir_all(lane.join("pkg/deep/leaf")).unwrap();
+        fs::write(
+            lane.join("pkg/deep/leaf/mod.ts"),
+            "export function leaf(): number { return 7; }\n",
+        )
+        .unwrap();
+        let after_add = assert_parity("deep-add", &["api/handler.ts", "pkg/deep/leaf/mod.ts"]);
+        assert!(
+            after_add
+                .subsystems
+                .iter()
+                .any(|s| s.subsystem_id == "pkg" && s.file_count == 0),
+            "expected materialized empty ancestor `pkg`"
+        );
+        assert!(
+            after_add
+                .subsystems
+                .iter()
+                .any(|s| s.subsystem_id == "pkg/deep" && s.file_count == 0),
+            "expected materialized empty ancestor `pkg/deep`"
+        );
+
+        // 2. Promote empty ancestor `pkg` to a non-empty subsystem with a test file
+        //    so its inferred layer changes (`other` -> `tests`), matching a cold build.
+        fs::write(
+            lane.join("pkg/helper.test.ts"),
+            "export function testHelper(): boolean { return true; }\n",
+        )
+        .unwrap();
+        let after_promote = assert_parity(
+            "promote-ancestor",
+            &[
+                "api/handler.ts",
+                "pkg/helper.test.ts",
+                "pkg/deep/leaf/mod.ts",
+            ],
+        );
+        let pkg_promoted = after_promote
+            .subsystems
+            .iter()
+            .find(|s| s.subsystem_id == "pkg")
+            .expect("pkg");
+        assert_eq!(pkg_promoted.file_count, 1);
+        assert_eq!(pkg_promoted.layer, "tests");
+
+        // 3. Demote `pkg` back to an empty ancestor by deleting `pkg/helper.test.ts`
+        //    while `pkg/deep/leaf/mod.ts` remains: layer must revert to `core`.
+        fs::remove_file(lane.join("pkg/helper.test.ts")).unwrap();
+        let after_demote = assert_parity(
+            "demote-ancestor",
+            &["api/handler.ts", "pkg/deep/leaf/mod.ts"],
+        );
+        let pkg_demoted = after_demote
+            .subsystems
+            .iter()
+            .find(|s| s.subsystem_id == "pkg")
+            .expect("pkg");
+        assert_eq!(pkg_demoted.file_count, 0);
+        assert_eq!(pkg_demoted.layer, "core");
+
+        // 4. Delete the last nested file: orphan empty ancestors `pkg/deep` and `pkg`
+        //    must be pruned identically to a cold build.
+        fs::remove_file(lane.join("pkg/deep/leaf/mod.ts")).unwrap();
+        let after_delete = assert_parity("delete-last-nested", &["api/handler.ts"]);
+        assert!(!after_delete
+            .subsystems
+            .iter()
+            .any(|s| s.subsystem_id.starts_with("pkg")));
+
+        let _ = remove_readonly_tree(&root);
     }
 
     #[cfg(feature = "parse")]

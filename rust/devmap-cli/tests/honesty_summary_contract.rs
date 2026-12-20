@@ -12,6 +12,14 @@ fn run(root: &Path, args: &[std::ffi::OsString]) -> (String, String, bool) {
     let out = Command::new(devmap())
         .args(args)
         .current_dir(root)
+        // These tests are about how caveats are graded, not about the lazy
+        // freshness walk. Its 30 ms CLI default is wall-clock and cancels when
+        // the host does not schedule the walk in time, which adds a
+        // "freshness unverified" `warning:` to an otherwise clean answer.
+        // The walk ends as soon as it has compared the tree; this ceiling only
+        // bounds a walk that never finishes. `cli_lazy_freshness_walk` covers
+        // the 30 ms default and its cancellation.
+        .env("DEVMAP_CLI_FRESHNESS_BUDGET_MS", "120000")
         .output()
         .unwrap_or_else(|error| panic!("devmap {args:?}: {error}"));
     (

@@ -1,0 +1,35 @@
+[package]
+name = "dc-compat"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Canonical binary compatibility verifier for DevCouncil, GitPulse, Manvi, and Jarvis"
+
+[lints]
+workspace = true
+
+[[bin]]
+name = "dc-compat"
+path = "src/main.rs"
+
+[dependencies]
+dc-proc = { path = "../dc-proc" }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+
+[dev-dependencies]
+dc-evidence = { path = "../dc-evidence" }
+dc-grep = { path = "../dc-grep" }
+dc-store = { path = "../dc-store" }
+dc-verify = { path = "../dc-verify" }
+devmap-extract = { path = "../devmap-extract", default-features = false }
+devmap-query = { path = "../devmap-query", default-features = false }
+devmap-resolve = { path = "../devmap-resolve", default-features = false }
+devmap-store = { path = "../devmap-store", default-features = false }
+
+[package.metadata.dist]
+dist = false

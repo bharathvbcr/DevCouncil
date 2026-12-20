@@ -2518,3 +2518,1633 @@ fn go_package_rename_reresolves_all_and_body_edit_reuses_cache() {
     let _ = std::fs::remove_dir_all(&root);
     let _ = std::fs::remove_dir_all(&cold_scratch);
 }
+
+#[test]
+fn incremental_carry_forward_matches_cold_across_all_query_operations() {
+    fn build_json(
+        root: &std::path::Path,
+        db: &std::path::Path,
+        extra: &[&str],
+    ) -> serde_json::Value {
+        let mut cmd = Command::new(devmap());
+        cmd.arg("build")
+            .arg(".")
+            .arg("--db")
+            .arg(db)
+            .arg("--json")
+            .arg("--progress")
+            .arg("never");
+        for arg in extra {
+            cmd.arg(arg);
+        }
+        let out = cmd.current_dir(root).output().expect("devmap build --json");
+        assert!(
+            out.status.success(),
+            "build failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("valid build json")
+    }
+
+    fn normalize_json(
+        v: &mut serde_json::Value,
+        replace_from: Option<&str>,
+        replace_to: Option<&str>,
+    ) {
+        match v {
+            serde_json::Value::Object(map) => {
+                for (k, val) in map.iter_mut() {
+                    if k == "generation" || k == "generation_id" {
+                        *val = serde_json::json!(0);
+                    } else {
+                        normalize_json(val, replace_from, replace_to);
+                    }
+                }
+            }
+            serde_json::Value::Array(arr) => {
+                for item in arr.iter_mut() {
+                    normalize_json(item, replace_from, replace_to);
+                }
+            }
+            serde_json::Value::String(s) => {
+                if let (Some(from), Some(to)) = (replace_from, replace_to) {
+                    if s.contains(from) {
+                        *s = s.replace(from, to);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn copy_sources(from: &std::path::Path, to: &std::path::Path) {
+        let _ = std::fs::remove_dir_all(to);
+        std::fs::create_dir_all(to).unwrap();
+        for entry in std::fs::read_dir(from).unwrap() {
+            let entry = entry.unwrap();
+            let name = entry.file_name();
+            let name_s = name.to_string_lossy();
+            if name_s.starts_with('.') {
+                continue;
+            }
+            let src_p = entry.path();
+            let dst_p = to.join(&name);
+            if src_p.is_dir() {
+                copy_sources(&src_p, &dst_p);
+            } else {
+                std::fs::copy(&src_p, &dst_p).unwrap();
+            }
+        }
+    }
+
+    fn query_all_17(
+        db: &std::path::Path,
+        replace_from: Option<&str>,
+        replace_to: Option<&str>,
+    ) -> std::collections::BTreeMap<&'static str, serde_json::Value> {
+        let store = devmap_store::Store::open(db).expect("open store");
+        let engine = devmap_query::StoreQueryEngine::new(&store);
+        let req = |q: &str| devmap_query::Request {
+            query: q.to_string(),
+            token_budget: 20_000,
+            min_confidence: 0.0,
+            max_depth: 3,
+        };
+        let mut results: std::collections::BTreeMap<&'static str, serde_json::Value> =
+            std::collections::BTreeMap::new();
+        results.insert(
+            "search",
+            serde_json::to_value(engine.search(req("caller")).expect("search")).unwrap(),
+        );
+        results.insert(
+            "dependencies",
+            serde_json::to_value(engine.dependencies(req("hub")).expect("dependencies")).unwrap(),
+        );
+        results.insert(
+            "impact",
+            serde_json::to_value(engine.impact(req("leaf_0")).expect("impact")).unwrap(),
+        );
+        results.insert(
+            "impact_layered",
+            serde_json::to_value(
+                engine
+                    .impact_layered(req("leaf_0"))
+                    .expect("impact_layered"),
+            )
+            .unwrap(),
+        );
+        results.insert(
+            "neighbors",
+            serde_json::to_value(
+                engine
+                    .neighbors(&["hub".to_string(), "leaf_0".to_string()], 20_000, 0.0, 2)
+                    .expect("neighbors"),
+            )
+            .unwrap(),
+        );
+        results.insert(
+            "trace",
+            serde_json::to_value(engine.trace(req("hub")).expect("trace")).unwrap(),
+        );
+        results.insert(
+            "explore",
+            serde_json::to_value(
+                engine
+                    .explore("caller_0", 10, 20_000, 0.0, 2)
+                    .expect("explore"),
+            )
+            .unwrap(),
+        );
+        results.insert(
+            "affected_tests",
+            serde_json::to_value(
+                engine
+                    .affected_tests(&["leaf_0".to_string()], 20_000, 0.0, 3)
+                    .expect("affected_tests"),
+            )
+            .unwrap(),
+        );
+        results.insert(
+            "dead_symbols",
+            serde_json::to_value(engine.dead_symbols(20_000).expect("dead_symbols")).unwrap(),
+        );
+        results.insert(
+            "architecture",
+            serde_json::to_value(
+                engine
+                    .architecture(&devmap_query::architecture::ArchitectureQuery {
+                        subsystem: None,
+                        layer: None,
+                        depth: None,
+                        budget: 20_000,
+                    })
+                    .expect("architecture"),
+            )
+            .unwrap(),
+        );
+        results.insert(
+            "clones",
+            serde_json::to_value(engine.clones(20_000, None, 1, None).expect("clones")).unwrap(),
+        );
+        results.insert(
+            "bloat",
+            serde_json::to_value(
+                engine
+                    .bloat(20_000, Some(1), Some(1), None, true)
+                    .expect("bloat"),
+            )
+            .unwrap(),
+        );
+        results.insert(
+            "graph_intel",
+            serde_json::to_value(engine.graph_intel(20_000, None, None).expect("graph_intel"))
+                .unwrap(),
+        );
+        results.insert(
+            "diagnostics",
+            serde_json::to_value(engine.diagnostics(20_000, &[], false).expect("diagnostics"))
+                .unwrap(),
+        );
+        results.insert(
+            "skeleton",
+            serde_json::to_value(engine.skeleton("src/hub.py", 20_000).expect("skeleton")).unwrap(),
+        );
+        results.insert(
+            "package_manifests",
+            serde_json::to_value(engine.package_manifests().expect("package_manifests")).unwrap(),
+        );
+        results.insert(
+            "symbol_accesses",
+            serde_json::to_value(
+                engine
+                    .symbol_accesses(
+                        "hub",
+                        devmap_query::access::AccessQueryOptions {
+                            min_confidence: 0.0,
+                            max_hydrated_files: 32,
+                            mode_filter: None,
+                        },
+                    )
+                    .expect("symbol_accesses"),
+            )
+            .unwrap(),
+        );
+        for val in results.values_mut() {
+            normalize_json(val, replace_from, replace_to);
+        }
+        results
+    }
+
+    let root = scratch("carry-forward-17-ops");
+    let cold1_root = scratch("carry-forward-17-ops-cold1");
+    let src = root.join("src");
+    let tests = root.join("tests");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&tests).unwrap();
+    std::fs::write(
+        root.join("package.json"),
+        r#"{"name":"demo-pkg","version":"1.0.0","dependencies":{}}"#,
+    )
+    .unwrap();
+    for i in 0..12 {
+        std::fs::write(
+            src.join(format!("mod_{i}.py")),
+            format!(
+                "def leaf_{i}(x):\n    y = x + {i}\n    return y * 2\n\n\
+                 def caller_{i}(x):\n    return leaf_{i}(x)\n\n\
+                 def unused_{i}():\n    return {i}\n"
+            ),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        src.join("hub.py"),
+        "from mod_0 import caller_0\nfrom mod_1 import caller_1\n\n\
+         def hub(x):\n    return caller_0(x) + caller_1(x)\n\n\
+         def main():\n    return hub(1)\n\n\
+         if __name__ == \"__main__\":\n    main()\n",
+    )
+    .unwrap();
+    std::fs::write(
+        tests.join("test_hub.py"),
+        "from hub import hub\n\n\
+         def test_hub_runs():\n    assert hub(1) >= 0\n",
+    )
+    .unwrap();
+
+    let inc_db = root.join(".inc.sqlite");
+    let root_canon = root.canonicalize().unwrap().to_string_lossy().into_owned();
+
+    // 1. Cold build: fast path must NOT trigger.
+    let cold0 = build_json(&root, &inc_db, &["--full"]);
+    let fp0 = &cold0["persist_fast_path"];
+    assert_eq!(
+        fp0["scoped_digests"],
+        serde_json::json!(false),
+        "cold build must not scope digests: {fp0}"
+    );
+    assert_eq!(
+        fp0["edge_snapshot_patched"],
+        serde_json::json!(false),
+        "cold build must not patch edge snapshot: {fp0}"
+    );
+
+    // 2. inc1: trailing comment edit on mod_10.py (edges, spans, and evidence bytes unchanged -> full carry-forward).
+    std::fs::write(
+        src.join("mod_10.py"),
+        "def leaf_10(x):\n    y = x + 10\n    return y * 2\n\n\
+         def caller_10(x):\n    return leaf_10(x)\n\n\
+         def unused_10():\n    return 10\n\n\
+         # trailing comment change\n",
+    )
+    .unwrap();
+    let inc1 = build_json(&root, &inc_db, &[]);
+    let fp1 = &inc1["persist_fast_path"];
+    assert_eq!(
+        fp1["scoped_digests"],
+        serde_json::json!(true),
+        "inc1 must take scoped digest fast path: {fp1}"
+    );
+    assert_eq!(
+        fp1["edge_snapshot_patched"],
+        serde_json::json!(true),
+        "inc1 must reuse/patch edge snapshot: {fp1}"
+    );
+    assert_eq!(
+        fp1["dead_symbols_carried"],
+        serde_json::json!(true),
+        "inc1 must carry dead symbols: {fp1}"
+    );
+    assert_eq!(
+        fp1["architecture_carried"],
+        serde_json::json!(true),
+        "inc1 must carry architecture: {fp1}"
+    );
+    assert_eq!(
+        fp1["summary_snapshot_carried"],
+        serde_json::json!(true),
+        "inc1 must carry summary snapshot: {fp1}"
+    );
+    assert_eq!(
+        fp1["intel_carried"],
+        serde_json::json!(true),
+        "inc1 must carry graph intel: {fp1}"
+    );
+    assert_eq!(
+        fp1["packages_carried"],
+        serde_json::json!(true),
+        "inc1 must carry packages: {fp1}"
+    );
+
+    // Verify all 17 devmap-query operations match a clean cold build on the same tree.
+    copy_sources(&root, &cold1_root);
+    let cold_db_1 = cold1_root.join(".cold1.sqlite");
+    let _ = build_json(&cold1_root, &cold_db_1, &["--full"]);
+    let cold1_canon = cold1_root
+        .canonicalize()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let inc1_q = query_all_17(&inc_db, None, None);
+    let cold1_q = query_all_17(&cold_db_1, Some(&cold1_canon), Some(&root_canon));
+    for (op, inc_val) in &inc1_q {
+        assert_eq!(
+            inc_val, &cold1_q[op],
+            "inc1 (full carry-forward) disagreed with cold --full on query operation `{op}`"
+        );
+    }
+
+    // Helper to compare all 17 devmap-query operations against an isolated cold `--full` build.
+    let assert_all_17_match_cold = |label: &str| {
+        let cold_root = scratch(&format!("carry-forward-17-ops-{label}"));
+        copy_sources(&root, &cold_root);
+        let cold_db = cold_root.join(format!(".{label}.sqlite"));
+        let _ = build_json(&cold_root, &cold_db, &["--full"]);
+        let cold_canon = cold_root
+            .canonicalize()
+            .unwrap()
+            .to_string_lossy()
+            .into_owned();
+        let inc_q = query_all_17(&inc_db, None, None);
+        let cold_q = query_all_17(&cold_db, Some(&cold_canon), Some(&root_canon));
+        for (op, inc_val) in &inc_q {
+            assert_eq!(
+                inc_val, &cold_q[op],
+                "{label} disagreed with cold --full on query operation `{op}`"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&cold_root);
+        inc_q
+    };
+
+    // Helper to check whether a symbol name appears in the `dead_symbols` JSON output.
+    let dead_contains = |q: &std::collections::BTreeMap<&'static str, serde_json::Value>,
+                         file: &str,
+                         sym: &str|
+     -> bool {
+        q["dead_symbols"]["items"].as_array().is_some_and(|arr| {
+            arr.iter()
+                .any(|entry| entry["file_path"] == file && entry["symbol_name"] == sym)
+        })
+    };
+
+    // 3. inc2: edge-modifying edit on mod_11.py (adds a cross-file call -> delta edge snapshot patch).
+    std::fs::write(
+        src.join("mod_11.py"),
+        "from mod_0 import leaf_0\n\n\
+         def leaf_11(x):\n    y = x + 11\n    return y * 2\n\n\
+         def caller_11(x):\n    return leaf_11(x) + leaf_0(x)\n\n\
+         def unused_11():\n    return 11\n",
+    )
+    .unwrap();
+    let inc2 = build_json(&root, &inc_db, &[]);
+    let fp2 = &inc2["persist_fast_path"];
+    assert_eq!(
+        fp2["scoped_digests"],
+        serde_json::json!(true),
+        "inc2 must take scoped digest fast path: {fp2}"
+    );
+    assert_eq!(
+        fp2["edge_snapshot_patched"],
+        serde_json::json!(true),
+        "inc2 must patch edge snapshot incrementally: {fp2}"
+    );
+    assert_eq!(
+        fp2["packages_carried"],
+        serde_json::json!(true),
+        "inc2 must carry packages: {fp2}"
+    );
+
+    // Verify all 17 devmap-query operations match a clean cold build on the inc2 tree.
+    let inc2_q = assert_all_17_match_cold("inc2");
+    assert!(
+        dead_contains(&inc2_q, "src/mod_2.py", "unused_2"),
+        "precondition: src/mod_2.py::unused_2 must start dead before inc3"
+    );
+
+    // 4. inc3: symbol in an UNCHANGED file (`src/mod_2.py::unused_2`) transitions dead -> alive
+    //    when live caller `src/mod_1.py::caller_1` (called by `hub.py`) starts calling it.
+    std::fs::write(
+        src.join("mod_1.py"),
+        "from mod_2 import unused_2\n\n\
+         def leaf_1(x):\n    y = x + 1\n    return y * 2\n\n\
+         def caller_1(x):\n    return leaf_1(x) + unused_2()\n\n\
+         def unused_1():\n    return 1\n",
+    )
+    .unwrap();
+    let inc3 = build_json(&root, &inc_db, &[]);
+    let fp3 = &inc3["persist_fast_path"];
+    assert_eq!(
+        fp3["scoped_digests"],
+        serde_json::json!(true),
+        "inc3 (dead->alive in unchanged file) must take scoped digest fast path: {fp3}"
+    );
+    assert_eq!(
+        fp3["edge_snapshot_patched"],
+        serde_json::json!(true),
+        "inc3 (dead->alive in unchanged file) must patch edge snapshot: {fp3}"
+    );
+    assert_eq!(
+        fp3["dead_symbols_carried"],
+        serde_json::json!(false),
+        "inc3 must NOT carry dead symbols when edges changed: {fp3}"
+    );
+    let inc3_q = assert_all_17_match_cold("inc3-dead-to-alive");
+    assert!(
+        !dead_contains(&inc3_q, "src/mod_2.py", "unused_2"),
+        "src/mod_2.py::unused_2 (unchanged file) must become alive in inc3"
+    );
+
+    // 5. inc4: symbol in the same UNCHANGED file (`src/mod_2.py::unused_2`) transitions alive -> dead
+    //    when `src/mod_1.py::caller_1` removes the call.
+    std::fs::write(
+        src.join("mod_1.py"),
+        "def leaf_1(x):\n    y = x + 1\n    return y * 2\n\n\
+         def caller_1(x):\n    return leaf_1(x)\n\n\
+         def unused_1():\n    return 1\n",
+    )
+    .unwrap();
+    let inc4 = build_json(&root, &inc_db, &[]);
+    let fp4 = &inc4["persist_fast_path"];
+    assert_eq!(
+        fp4["scoped_digests"],
+        serde_json::json!(true),
+        "inc4 (alive->dead in unchanged file) must take scoped digest fast path: {fp4}"
+    );
+    assert_eq!(
+        fp4["edge_snapshot_patched"],
+        serde_json::json!(true),
+        "inc4 (alive->dead in unchanged file) must patch edge snapshot: {fp4}"
+    );
+    assert_eq!(
+        fp4["dead_symbols_carried"],
+        serde_json::json!(false),
+        "inc4 must NOT carry dead symbols when edges changed: {fp4}"
+    );
+    let inc4_q = assert_all_17_match_cold("inc4-alive-to-dead");
+    assert!(
+        dead_contains(&inc4_q, "src/mod_2.py", "unused_2"),
+        "src/mod_2.py::unused_2 (unchanged file) must return to dead in inc4"
+    );
+
+    // 6. inc5: file added (`src/added_mod.py`) with cross-file call + new dead symbol.
+    std::fs::write(
+        src.join("added_mod.py"),
+        "from mod_0 import leaf_0\n\n\
+         def added_leaf(x):\n    return leaf_0(x) + 100\n\n\
+         def added_unused():\n    return 999\n",
+    )
+    .unwrap();
+    let inc5 = build_json(&root, &inc_db, &[]);
+    let fp5 = &inc5["persist_fast_path"];
+    assert_eq!(
+        fp5["dead_symbols_carried"],
+        serde_json::json!(false),
+        "inc5 (file added) must not carry dead symbols: {fp5}"
+    );
+    assert_eq!(
+        fp5["architecture_carried"],
+        serde_json::json!(false),
+        "inc5 (file added) must not carry architecture: {fp5}"
+    );
+    assert_eq!(
+        fp5["summary_snapshot_carried"],
+        serde_json::json!(false),
+        "inc5 (file added) must not carry summary snapshot: {fp5}"
+    );
+    assert_eq!(
+        fp5["intel_carried"],
+        serde_json::json!(false),
+        "inc5 (file added) must not carry graph intel: {fp5}"
+    );
+    assert_eq!(
+        fp5["packages_carried"],
+        serde_json::json!(false),
+        "inc5 (file added -> full_rewrite) must not carry packages: {fp5}"
+    );
+    let inc5_q = assert_all_17_match_cold("inc5-file-added");
+    assert!(
+        dead_contains(&inc5_q, "src/added_mod.py", "added_unused"),
+        "newly added file's dead symbol must appear in dead_symbols"
+    );
+
+    // 7. inc6: follow-up comment edit on the newly added file must resume full carry-forward.
+    std::fs::write(
+        src.join("added_mod.py"),
+        "from mod_0 import leaf_0\n\n\
+         def added_leaf(x):\n    return leaf_0(x) + 100\n\n\
+         def added_unused():\n    return 999\n\n\
+         # comment edit on added file\n",
+    )
+    .unwrap();
+    let inc6 = build_json(&root, &inc_db, &[]);
+    let fp6 = &inc6["persist_fast_path"];
+    assert_eq!(
+        fp6["scoped_digests"],
+        serde_json::json!(true),
+        "inc6 (follow-up after add) must resume scoped digests: {fp6}"
+    );
+    assert_eq!(
+        fp6["edge_snapshot_patched"],
+        serde_json::json!(true),
+        "inc6 (follow-up after add) must resume edge snapshot patching: {fp6}"
+    );
+    assert_eq!(
+        fp6["dead_symbols_carried"],
+        serde_json::json!(true),
+        "inc6 (follow-up after add) must resume dead symbol carry-forward: {fp6}"
+    );
+    assert_all_17_match_cold("inc6-after-add");
+
+    // 8. inc7: file deleted (`src/added_mod.py` and `src/mod_8.py`).
+    std::fs::remove_file(src.join("added_mod.py")).unwrap();
+    std::fs::remove_file(src.join("mod_8.py")).unwrap();
+    let inc7 = build_json(&root, &inc_db, &[]);
+    let fp7 = &inc7["persist_fast_path"];
+    assert_eq!(
+        fp7["dead_symbols_carried"],
+        serde_json::json!(false),
+        "inc7 (file deleted) must not carry dead symbols: {fp7}"
+    );
+    assert_eq!(
+        fp7["architecture_carried"],
+        serde_json::json!(false),
+        "inc7 (file deleted) must not carry architecture: {fp7}"
+    );
+    assert_eq!(
+        fp7["summary_snapshot_carried"],
+        serde_json::json!(false),
+        "inc7 (file deleted) must not carry summary snapshot: {fp7}"
+    );
+    assert_eq!(
+        fp7["intel_carried"],
+        serde_json::json!(false),
+        "inc7 (file deleted) must not carry graph intel: {fp7}"
+    );
+    assert_eq!(
+        fp7["packages_carried"],
+        serde_json::json!(false),
+        "inc7 (file deleted -> full_rewrite) must not carry packages: {fp7}"
+    );
+    let inc7_q = assert_all_17_match_cold("inc7-file-deleted");
+    assert!(
+        !dead_contains(&inc7_q, "src/added_mod.py", "added_unused"),
+        "deleted file src/added_mod.py must be absent from dead_symbols"
+    );
+    assert!(
+        !dead_contains(&inc7_q, "src/mod_8.py", "unused_8"),
+        "deleted file src/mod_8.py must be absent from dead_symbols"
+    );
+
+    // 8b. inc7b: explicit `--deleted` removal of `src/mod_6.py` (exercises non-empty `deleted_paths`
+    //     with `scope_by_digest = true` and `patch_files` `deleted_refs`).
+    std::fs::remove_file(src.join("mod_6.py")).unwrap();
+    let inc7b = build_json(&root, &inc_db, &["--deleted", "src/mod_6.py"]);
+    let fp7b = &inc7b["persist_fast_path"];
+    assert_eq!(
+        fp7b["dead_symbols_carried"],
+        serde_json::json!(false),
+        "inc7b (--deleted) must not carry dead symbols: {fp7b}"
+    );
+    assert_eq!(
+        fp7b["architecture_carried"],
+        serde_json::json!(false),
+        "inc7b (--deleted) must not carry architecture: {fp7b}"
+    );
+    assert_eq!(
+        fp7b["summary_snapshot_carried"],
+        serde_json::json!(false),
+        "inc7b (--deleted) must not carry summary snapshot: {fp7b}"
+    );
+    assert_eq!(
+        fp7b["intel_carried"],
+        serde_json::json!(false),
+        "inc7b (--deleted) must not carry graph intel: {fp7b}"
+    );
+    let inc7b_q = assert_all_17_match_cold("inc7b-explicit-deleted");
+    assert!(
+        !dead_contains(&inc7b_q, "src/mod_6.py", "unused_6"),
+        "explicitly deleted file src/mod_6.py must be absent from dead_symbols"
+    );
+
+    // 9. inc8: follow-up comment edit after deletion must resume full carry-forward cleanly.
+    std::fs::write(
+        src.join("mod_7.py"),
+        "def leaf_7(x):\n    y = x + 7\n    return y * 2\n\n\
+         def caller_7(x):\n    return leaf_7(x)\n\n\
+         def unused_7():\n    return 7\n\n\
+         # comment edit after deletion\n",
+    )
+    .unwrap();
+    let inc8 = build_json(&root, &inc_db, &[]);
+    let fp8 = &inc8["persist_fast_path"];
+    assert_eq!(
+        fp8["scoped_digests"],
+        serde_json::json!(true),
+        "inc8 (follow-up after delete) must resume scoped digests: {fp8}"
+    );
+    assert_eq!(
+        fp8["edge_snapshot_patched"],
+        serde_json::json!(true),
+        "inc8 (follow-up after delete) must resume edge snapshot patching: {fp8}"
+    );
+    assert_eq!(
+        fp8["dead_symbols_carried"],
+        serde_json::json!(true),
+        "inc8 (follow-up after delete) must resume dead symbol carry-forward: {fp8}"
+    );
+    assert_all_17_match_cold("inc8-after-delete");
+
+    // 10. --verify-rows must force fallback to full-generation write.
+    std::fs::write(
+        src.join("mod_9.py"),
+        "def leaf_9(x):\n    # verify fallback\n    y = x + 9\n    return y * 2\n\n\
+         def caller_9(x):\n    return leaf_9(x)\n\n\
+         def unused_9():\n    return 9\n",
+    )
+    .unwrap();
+    let verified = build_json(&root, &inc_db, &["--verify-rows"]);
+    let fp_v = &verified["persist_fast_path"];
+    assert_eq!(
+        fp_v["scoped_digests"],
+        serde_json::json!(false),
+        "--verify-rows must disable scoped digests: {fp_v}"
+    );
+    assert_eq!(
+        fp_v["edge_snapshot_patched"],
+        serde_json::json!(false),
+        "--verify-rows must disable edge snapshot patching: {fp_v}"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+    let _ = std::fs::remove_dir_all(&cold1_root);
+}
+
+#[test]
+fn tampered_reuse_blob_disables_scoped_digests_even_when_mtime_predates_binding() {
+    let root = scratch("tampered-blob-sha256-mtime-backdated");
+    write_independent_tree(&root);
+    build_text(&root);
+
+    // Record the original mtime of the blob before tampering.
+    let blob = blob_for(&root, "src/mod_2.py");
+    let orig_mtime = std::fs::metadata(&blob)
+        .unwrap()
+        .modified()
+        .expect("blob mtime");
+
+    // Tamper with an unchanged file's reuse blob (keeping edge count identical)
+    // and backdate its mtime to predating/matching the binding mtime.
+    let mut value = read_blob(&blob);
+    let edge = value["edges"]
+        .as_array_mut()
+        .and_then(|edges| edges.iter_mut().find(|edge| edge["edge_kind"] == "Calls"))
+        .expect("mod_2 holds a call edge");
+    edge["target_symbol"] = serde_json::json!("src/mod_2.py::tampered_with_backdated_mtime");
+    write_blob(&blob, &value);
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(&blob)
+        .unwrap()
+        .set_modified(orig_mtime)
+        .unwrap();
+
+    // Edit an unrelated module and run an incremental build.
+    edit_last_module(&root);
+    let json = build_json(&root);
+    assert_eq!(
+        json["persist_fast_path"]["scoped_digests"],
+        serde_json::json!(false),
+        "SHA-256 mismatch against generation.json must disable scoped_digests even when mtime <= binding mtime: {}",
+        json["persist_fast_path"]
+    );
+    assert!(
+        graph(&root)
+            .iter()
+            .any(|row| row.contains("tampered_with_backdated_mtime")),
+        "fallback to full digest comparison must pick up the modified edge from the reuse blob"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// End-to-end warm-daemon CLI build routing and full-query parity test:
+/// starts a live `devmap serve` daemon, routes `cold`, `inc1`, and `inc2`
+/// builds over IPC (`DEVMAP_IPC_PATH`), then compares all 17 `devmap-query`
+/// `StoreQueryEngine` methods against a fresh cold `--full --no-daemon` build
+/// on the exact same working tree.
+#[cfg(unix)]
+#[test]
+fn warm_daemon_incremental_build_matches_cold_full_across_all_query_methods() {
+    use devmap_query::{Request, StoreQueryEngine};
+    use std::time::{Duration, Instant};
+
+    let base = scratch("warm-daemon-17-queries");
+    let root = base.join("repo");
+    let src = root.join("src");
+    let tests_dir = root.join("tests");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&tests_dir).unwrap();
+
+    std::fs::write(
+        root.join("pyproject.toml"),
+        "[project]\nname = \"parity-demo\"\nversion = \"0.1.0\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("core.py"),
+        "def compute(x):\n    return x + 1\n\n\ndef unused_core():\n    return 0\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("service.py"),
+        "from core import compute\n\n\ndef run_service(v):\n    return compute(v) * 2\n",
+    )
+    .unwrap();
+    std::fs::write(src.join("leaf_a.py"), "def alpha():\n    return 10\n").unwrap();
+    std::fs::write(src.join("leaf_b.py"), "def beta():\n    return 20\n").unwrap();
+    std::fs::write(
+        tests_dir.join("test_service.py"),
+        "from service import run_service\n\n\ndef test_run_service():\n    assert run_service(2) == 6\n",
+    )
+    .unwrap();
+
+    let warm_db = base.join("warm.sqlite");
+    let cold_db = base.join("cold.sqlite");
+    let sock = base.join("warm.sock");
+
+    // Start live `devmap serve --allow-ipc-build` bound to `warm_db` and `sock`.
+    let mut daemon = Command::new(devmap())
+        .args([
+            "serve",
+            root.to_str().unwrap(),
+            "--db",
+            warm_db.to_str().unwrap(),
+            "--socket",
+            sock.to_str().unwrap(),
+            "--allow-ipc-build",
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn devmap serve");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sock.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(sock.exists(), "daemon socket did not appear at {sock:?}");
+
+    let run_warm_build = |extra: &[&str]| -> serde_json::Value {
+        let mut cmd = Command::new(devmap());
+        cmd.args([
+            "build",
+            root.to_str().unwrap(),
+            "--db",
+            warm_db.to_str().unwrap(),
+            "--json",
+            "--progress",
+            "never",
+        ]);
+        cmd.args(extra);
+        cmd.env("DEVMAP_IPC_PATH", &sock);
+        let out = cmd.output().expect("warm devmap build");
+        assert!(
+            out.status.success(),
+            "warm build failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        serde_json::from_slice(&out.stdout).expect("parse warm build json")
+    };
+
+    // 1. Cold full build through daemon primes the warm cache.
+    let b0 = run_warm_build(&["--full"]);
+    assert_eq!(b0["warm_daemon"], serde_json::json!(true));
+
+    // 2. inc1: local edit to leaf_a.py.
+    std::fs::write(
+        src.join("leaf_a.py"),
+        "def alpha():\n    return 11\n# inc1 edit\n",
+    )
+    .unwrap();
+    let b1 = run_warm_build(&[]);
+    assert_eq!(b1["warm_daemon"], serde_json::json!(true));
+    assert_eq!(b1["warm_cache_hit"], serde_json::json!(true));
+
+    // 3. inc2: local edit to leaf_b.py (steady-state incremental analysis).
+    std::fs::write(
+        src.join("leaf_b.py"),
+        "def beta():\n    return 22\n# inc2 edit\n",
+    )
+    .unwrap();
+    let b2 = run_warm_build(&[]);
+    assert_eq!(b2["warm_daemon"], serde_json::json!(true));
+    assert_eq!(b2["warm_cache_hit"], serde_json::json!(true));
+    assert_eq!(b2["incremental_analysis"], serde_json::json!(true));
+
+    // Stop daemon cleanly.
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+
+    // 4. Fresh cold --full --no-daemon build of the exact same tree.
+    let cold_out = Command::new(devmap())
+        .args([
+            "build",
+            root.to_str().unwrap(),
+            "--db",
+            cold_db.to_str().unwrap(),
+            "--full",
+            "--no-daemon",
+            "--json",
+            "--progress",
+            "never",
+        ])
+        .output()
+        .expect("cold devmap build");
+    assert!(
+        cold_out.status.success(),
+        "cold build failed: {}",
+        String::from_utf8_lossy(&cold_out.stderr)
+    );
+
+    // 5. Compare all 17 devmap-query methods between warm_db and cold_db.
+    let warm_store = devmap_store::Store::open_read_only(&warm_db).unwrap();
+    let cold_store = devmap_store::Store::open_read_only(&cold_db).unwrap();
+    let warm_q = StoreQueryEngine::new(&warm_store);
+    let cold_q = StoreQueryEngine::new(&cold_store);
+
+    fn normalize(mut v: serde_json::Value) -> serde_json::Value {
+        fn strip(val: &mut serde_json::Value) {
+            match val {
+                serde_json::Value::Object(map) => {
+                    map.remove("generation_id");
+                    map.remove("built_at");
+                    map.remove("build_ms");
+                    for child in map.values_mut() {
+                        strip(child);
+                    }
+                }
+                serde_json::Value::Array(arr) => {
+                    for child in arr.iter_mut() {
+                        strip(child);
+                    }
+                }
+                _ => {}
+            }
+        }
+        strip(&mut v);
+        v
+    }
+
+    let check = |name: &str, w: serde_json::Value, c: serde_json::Value| {
+        assert_eq!(
+            normalize(w),
+            normalize(c),
+            "warm daemon vs cold full parity mismatch on query method `{name}`"
+        );
+    };
+
+    let req = |q: &str| Request {
+        query: q.to_string(),
+        token_budget: 2000,
+        min_confidence: 0.0,
+        max_depth: 3,
+    };
+
+    // 1. search
+    check(
+        "search",
+        serde_json::to_value(warm_q.search(req("compute")).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.search(req("compute")).unwrap()).unwrap(),
+    );
+    // 2. dependencies
+    check(
+        "dependencies",
+        serde_json::to_value(warm_q.dependencies(req("run_service")).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.dependencies(req("run_service")).unwrap()).unwrap(),
+    );
+    // 3. impact
+    check(
+        "impact",
+        serde_json::to_value(warm_q.impact(req("compute")).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.impact(req("compute")).unwrap()).unwrap(),
+    );
+    // 4. impact_layered
+    check(
+        "impact_layered",
+        serde_json::to_value(warm_q.impact_layered(req("compute")).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.impact_layered(req("compute")).unwrap()).unwrap(),
+    );
+    // 5. neighbors
+    let targets = vec!["compute".to_string()];
+    check(
+        "neighbors",
+        serde_json::to_value(warm_q.neighbors(&targets, 2000, 0.0, 2).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.neighbors(&targets, 2000, 0.0, 2).unwrap()).unwrap(),
+    );
+    // 6. trace
+    check(
+        "trace",
+        serde_json::to_value(warm_q.trace(req("run_service -> compute")).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.trace(req("run_service -> compute")).unwrap()).unwrap(),
+    );
+    // 7. explore
+    check(
+        "explore",
+        serde_json::to_value(warm_q.explore("compute", 10, 2000, 0.0, 2).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.explore("compute", 10, 2000, 0.0, 2).unwrap()).unwrap(),
+    );
+    // 8. affected_tests
+    check(
+        "affected_tests",
+        serde_json::to_value(warm_q.affected_tests(&targets, 2000, 0.0, 4).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.affected_tests(&targets, 2000, 0.0, 4).unwrap()).unwrap(),
+    );
+    // 9. dead_symbols
+    check(
+        "dead_symbols",
+        serde_json::to_value(warm_q.dead_symbols(2000).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.dead_symbols(2000).unwrap()).unwrap(),
+    );
+    // 10. architecture
+    let arch_q = devmap_query::architecture::ArchitectureQuery::default();
+    check(
+        "architecture",
+        serde_json::to_value(warm_q.architecture(&arch_q).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.architecture(&arch_q).unwrap()).unwrap(),
+    );
+    // 11. clones
+    check(
+        "clones",
+        serde_json::to_value(warm_q.clones(2000, None, 1, None).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.clones(2000, None, 1, None).unwrap()).unwrap(),
+    );
+    // 12. bloat
+    check(
+        "bloat",
+        serde_json::to_value(warm_q.bloat(2000, None, None, None, true).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.bloat(2000, None, None, None, true).unwrap()).unwrap(),
+    );
+    // 13. graph_intel
+    check(
+        "graph_intel",
+        serde_json::to_value(warm_q.graph_intel(2000, None, None).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.graph_intel(2000, None, None).unwrap()).unwrap(),
+    );
+    // 14. diagnostics
+    check(
+        "diagnostics",
+        serde_json::to_value(warm_q.diagnostics(2000, &[], false).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.diagnostics(2000, &[], false).unwrap()).unwrap(),
+    );
+    // 15. skeleton
+    check(
+        "skeleton",
+        serde_json::to_value(warm_q.skeleton("src/core.py", 2000).unwrap()).unwrap(),
+        serde_json::to_value(cold_q.skeleton("src/core.py", 2000).unwrap()).unwrap(),
+    );
+    // 16. package_manifests
+    check(
+        "package_manifests",
+        serde_json::to_value(warm_q.package_manifests().unwrap()).unwrap(),
+        serde_json::to_value(cold_q.package_manifests().unwrap()).unwrap(),
+    );
+    // 17. symbol_accesses
+    let acc_opts = devmap_query::access::AccessQueryOptions::default();
+    check(
+        "symbol_accesses",
+        serde_json::to_value(
+            warm_q
+                .symbol_accesses("run_service", acc_opts.clone())
+                .unwrap(),
+        )
+        .unwrap(),
+        serde_json::to_value(cold_q.symbol_accesses("run_service", acc_opts).unwrap()).unwrap(),
+    );
+
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+/// Security regression test: a default `devmap serve` (without `--allow-ipc-build`)
+/// must reject `IpcCommand::Build` on the socket with `build_disabled`, report
+/// `ipc_build_enabled: false` in `handshake`, and cause `devmap build` to fall
+/// back cleanly to local execution instead of triggering a daemon-side write.
+#[cfg(unix)]
+#[test]
+fn default_daemon_rejects_ipc_build_and_cli_falls_back_locally() {
+    use std::io::{BufRead, BufReader, Write};
+    use std::os::unix::net::UnixStream;
+    use std::time::{Duration, Instant};
+
+    let base = scratch("default-daemon-ipc-build-disabled");
+    let root = base.join("repo");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(src.join("mod.py"), "def hello():\n    return 1\n").unwrap();
+
+    let db = base.join("store.sqlite");
+    let sock = base.join("default.sock");
+
+    // Start default `devmap serve` (no `--allow-ipc-build`).
+    let mut daemon = Command::new(devmap())
+        .args([
+            "serve",
+            root.to_str().unwrap(),
+            "--db",
+            db.to_str().unwrap(),
+            "--socket",
+            sock.to_str().unwrap(),
+        ])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .spawn()
+        .expect("spawn default devmap serve");
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while !sock.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(sock.exists(), "daemon socket did not appear at {sock:?}");
+
+    let send_raw = |payload: serde_json::Value| -> serde_json::Value {
+        let mut stream = UnixStream::connect(&sock).expect("connect to daemon socket");
+        stream
+            .set_read_timeout(Some(Duration::from_secs(5)))
+            .unwrap();
+        let mut bytes = serde_json::to_vec(&payload).unwrap();
+        bytes.push(b'\n');
+        stream.write_all(&bytes).unwrap();
+        let _ = stream.shutdown(std::net::Shutdown::Write);
+        let mut line = String::new();
+        BufReader::new(stream).read_line(&mut line).unwrap();
+        serde_json::from_str(&line).expect("parse daemon json reply")
+    };
+
+    // 1. Handshake reports `ipc_build_enabled: false` and a non-null `store_path`.
+    let hs = send_raw(serde_json::json!({
+        "version": 1,
+        "cmd": "handshake",
+    }));
+    assert_eq!(hs["ok"], serde_json::json!(true), "handshake reply: {hs}");
+    assert_eq!(
+        hs["result"]["ipc_build_enabled"],
+        serde_json::json!(false),
+        "default daemon must report ipc_build_enabled=false: {hs}"
+    );
+    assert!(
+        hs["result"]["store_path"].is_string(),
+        "default daemon must report non-null store_path: {hs}"
+    );
+
+    // 2. Direct `IpcCommand::Build` on the socket is rejected with `build_disabled`.
+    let build_reply = send_raw(serde_json::json!({
+        "version": 1,
+        "cmd": "build",
+        "full": false,
+    }));
+    assert_eq!(
+        build_reply["ok"],
+        serde_json::json!(false),
+        "default daemon must reject IpcCommand::Build: {build_reply}"
+    );
+    assert_eq!(
+        build_reply["error"]["code"],
+        serde_json::json!("build_disabled"),
+        "expected build_disabled error code: {build_reply}"
+    );
+
+    // 3. `devmap build` with `DEVMAP_IPC_PATH` pointing to the default daemon
+    //    falls back locally instead of executing inside the daemon.
+    let out = Command::new(devmap())
+        .args([
+            "build",
+            root.to_str().unwrap(),
+            "--db",
+            db.to_str().unwrap(),
+            "--json",
+            "--progress",
+            "never",
+        ])
+        .env("DEVMAP_IPC_PATH", &sock)
+        .output()
+        .expect("run devmap build");
+    assert!(
+        out.status.success(),
+        "local fallback build failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let parsed: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("parse fallback build json");
+    assert_ne!(
+        parsed.get("warm_daemon"),
+        Some(&serde_json::json!(true)),
+        "build must not route through a default daemon without --allow-ipc-build: {parsed}"
+    );
+
+    let _ = daemon.kill();
+    let _ = daemon.wait();
+    let _ = std::fs::remove_dir_all(&base);
+}
+
+fn unresolved_rows(root: &std::path::Path) -> Vec<String> {
+    let store = devmap_store::Store::open(db_path(root)).unwrap();
+    let mut rows: Vec<String> = store
+        .latest_unresolved(10_000)
+        .unwrap()
+        .into_iter()
+        .map(|(file, sym, target)| format!("{file}::{sym} -> {target}"))
+        .collect();
+    rows.sort();
+    rows
+}
+
+fn node_rows(root: &std::path::Path) -> Vec<String> {
+    let store = devmap_store::Store::open(db_path(root)).unwrap();
+    let mut rows: Vec<String> = store
+        .latest_extractions()
+        .unwrap()
+        .into_iter()
+        .flat_map(|ext| {
+            let path = ext.file_path;
+            ext.symbols.into_iter().map(move |sym| {
+                format!(
+                    "{}::{} [{:?}] {}-{}",
+                    path, sym.name, sym.kind, sym.span.start_byte, sym.span.end_byte
+                )
+            })
+        })
+        .collect();
+    rows.sort();
+    rows
+}
+
+fn run_query_json(root: &std::path::Path, args: &[&str]) -> serde_json::Value {
+    let mut cmd = Command::new(devmap());
+    cmd.arg("--json").args(args).current_dir(root);
+    let out = cmd.output().expect("devmap query");
+    assert!(
+        out.status.success(),
+        "devmap {:?} failed: {}",
+        args,
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let mut val: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("devmap query emitted valid JSON");
+    // Strip path/generation envelope fields that differ between two scratch roots.
+    if let Some(obj) = val.as_object_mut() {
+        obj.remove("repository");
+        obj.remove("source_freshness");
+        obj.remove("repo_root");
+        obj.remove("db_path");
+        obj.remove("generation");
+        obj.remove("generation_id");
+        if let Some(un) = obj
+            .get_mut("unresolved_namesakes")
+            .and_then(|v| v.as_object_mut())
+        {
+            un.remove("generation_id");
+        }
+    }
+    val
+}
+
+fn assert_full_build_and_query_parity_with_cold(inc_root: &std::path::Path, label: &str) {
+    let cold_root = scratch(&format!("{label}-cold"));
+    let _ = std::fs::remove_dir_all(&cold_root);
+    copy_tree(inc_root, &cold_root);
+    let cold_out = build_json(&cold_root);
+    assert_eq!(
+        cold_out["delta_index_used"].as_bool(),
+        Some(false),
+        "{label}: cold build must not use delta sidecars"
+    );
+
+    assert_eq!(
+        node_rows(inc_root),
+        node_rows(&cold_root),
+        "{label}: nodes mismatch between delta-incremental and cold build"
+    );
+    assert_eq!(
+        graph(inc_root),
+        graph(&cold_root),
+        "{label}: resolved edges mismatch between delta-incremental and cold build"
+    );
+    assert_eq!(
+        unresolved_rows(inc_root),
+        unresolved_rows(&cold_root),
+        "{label}: unresolved references mismatch between delta-incremental and cold build"
+    );
+    assert_eq!(
+        analysis(inc_root),
+        analysis(&cold_root),
+        "{label}: analysis summary mismatch between delta-incremental and cold build"
+    );
+    assert_eq!(
+        dead(inc_root),
+        dead(&cold_root),
+        "{label}: dead symbols mismatch between delta-incremental and cold build"
+    );
+
+    // Compare real CLI query surfaces end-to-end.
+    for query_args in [
+        &["search", "compute"][..],
+        &["deps", "src/consumer.ts"][..],
+        &["impact", "compute"][..],
+        &["dead"][..],
+    ] {
+        assert_eq!(
+            run_query_json(inc_root, query_args),
+            run_query_json(&cold_root, query_args),
+            "{label}: CLI query {:?} diverged between delta-incremental and cold build",
+            query_args
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&cold_root);
+}
+
+/// End-to-end build-level parity test proving that incremental `devmap build`
+/// runs which actually read the persisted delta sidecars (`delta_index_used: true`)
+/// across TypeScript, Rust, Go, and Python edits (both body-local and
+/// symbol/call-mutating edits, chained across `inc1` -> `inc2`) produce the
+/// exact same store tables and CLI query answers as a fresh cold rebuild.
+#[test]
+fn persisted_delta_sidecars_multi_language_incremental_build_matches_cold_rebuild() {
+    let root = scratch("delta-sidecar-parity");
+    let src = root.join("src");
+    let pkg = root.join("pkg");
+    let cmd = root.join("cmd");
+    let py = root.join("py");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::create_dir_all(&pkg).unwrap();
+    std::fs::create_dir_all(&cmd).unwrap();
+    std::fs::create_dir_all(&py).unwrap();
+
+    // TypeScript files
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 1; }\n\
+         export function auxiliary(x: number): number { return x * 2; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("consumer.ts"),
+        "import { compute, auxiliary } from './math';\n\
+         export function runTs(n: number): number { return compute(n); }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("filler.ts"),
+        "export function fillerTs(): number { return 42; }\n",
+    )
+    .unwrap();
+
+    // Rust files
+    std::fs::write(src.join("lib.rs"), "pub mod helper;\npub mod caller;\n").unwrap();
+    std::fs::write(
+        src.join("helper.rs"),
+        "pub fn rs_compute(v: i32) -> i32 { v + 1 }\n\
+         pub fn rs_extra(v: i32) -> i32 { v * 3 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("caller.rs"),
+        "use crate::helper::{rs_compute, rs_extra};\n\
+         pub fn run_rs(v: i32) -> i32 { rs_compute(v) }\n",
+    )
+    .unwrap();
+
+    // Go files
+    std::fs::write(
+        root.join("go.mod"),
+        "module example.com/parity\n\ngo 1.22\n",
+    )
+    .unwrap();
+    std::fs::write(
+        pkg.join("calc.go"),
+        "package pkg\n\nfunc Compute(x int) int { return x + 1 }\nfunc Extra(x int) int { return x * 2 }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cmd.join("main.go"),
+        "package main\n\nimport \"example.com/parity/pkg\"\n\nfunc main() { _ = pkg.Compute(5) }\n",
+    )
+    .unwrap();
+
+    // Python files
+    std::fs::write(
+        py.join("calc.py"),
+        "def py_compute(x):\n    return x + 1\n\ndef py_extra(x):\n    return x * 2\n",
+    )
+    .unwrap();
+    std::fs::write(
+        py.join("app.py"),
+        "from calc import py_compute, py_extra\n\ndef run_py(x):\n    return py_compute(x)\n",
+    )
+    .unwrap();
+
+    // 1. Cold build writes all 4 persisted delta sidecars + stamp under the
+    //    schema-and-epoch-keyed directory.
+    let cold_build = build_json(&root);
+    assert_eq!(
+        cold_build["delta_index_used"].as_bool(),
+        Some(false),
+        "initial cold build cannot use delta sidecars: {cold_build}"
+    );
+    let delta_dir = devmap_store::reuse_cache::delta_reuse_dir(&root);
+    let dir_name = delta_dir.file_name().unwrap().to_str().unwrap();
+    assert!(
+        dir_name.contains(devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH)
+            && dir_name.contains(devmap_extract::cache::EXTRACTION_SCHEMA_VERSION),
+        "delta sidecar dir name must embed both RESOLUTION_REUSE_EPOCH and EXTRACTION_SCHEMA_VERSION: {dir_name}"
+    );
+    for sidecar in [
+        devmap_store::reuse_cache::RESOLVER_INDEX_SIDECAR,
+        devmap_store::reuse_cache::RESOLUTION_META_SIDECAR,
+        devmap_store::reuse_cache::RESOLUTION_STATE_SIDECAR,
+        devmap_store::reuse_cache::ANALYSIS_EXTRACTIONS_SIDECAR,
+        devmap_store::reuse_cache::SIDECAR_STAMP_FILE,
+    ] {
+        assert!(
+            delta_dir.join(sidecar).is_file(),
+            "cold build must persist {sidecar} in {}",
+            delta_dir.display()
+        );
+    }
+
+    // 2. inc1: multi-language edits changing cross-file call edges and dead
+    //    symbols across TS, Rust, Go, and Python while preserving global surfaces.
+    std::fs::write(
+        src.join("consumer.ts"),
+        "import { compute, auxiliary } from './math';\n\
+         export function runTs(n: number): number {\n\
+           const a = compute(n);\n\
+           return auxiliary(a);\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("caller.rs"),
+        "use crate::helper::{rs_compute, rs_extra};\n\
+         pub fn run_rs(v: i32) -> i32 {\n\
+             let a = rs_compute(v);\n\
+             rs_extra(a)\n\
+         }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cmd.join("main.go"),
+        "package main\n\nimport \"example.com/parity/pkg\"\n\nfunc main() { _ = pkg.Extra(123) }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        py.join("app.py"),
+        "from calc import py_compute, py_extra\n\n\
+         def run_py(x):\n    y = py_compute(x)\n    return py_extra(y)\n",
+    )
+    .unwrap();
+
+    let inc1 = build_json(&root);
+    assert_eq!(
+        inc1["delta_index_used"].as_bool(),
+        Some(true),
+        "inc1 must activate the persisted delta sidecar fast path: {inc1}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "delta-sidecar-inc1");
+
+    // 3. inc2: chained edit on top of inc1-updated sidecars (adding a new
+    //    non-exported TS helper, adding a new Python symbol + cross-function
+    //    call, and editing a Rust body) must still activate delta sidecars and
+    //    match a cold rebuild identically.
+    std::fs::write(
+        src.join("filler.ts"),
+        "function fillerTsHelper(): number { return 40 + 2; }\n\
+         export function fillerTs(): number {\n  return fillerTsHelper();\n}\n",
+    )
+    .unwrap();
+    std::fs::write(
+        py.join("calc.py"),
+        "def py_compute(x):\n    return x + 10\n\n\
+         def py_extra(x):\n    return x * 2\n\n\
+         def py_bonus(x):\n    return py_compute(x)\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("helper.rs"),
+        "pub fn rs_compute(v: i32) -> i32 {\n    let doubled = v + 1;\n    doubled\n}\n\
+         pub fn rs_extra(v: i32) -> i32 { v * 3 }\n",
+    )
+    .unwrap();
+
+    let inc2 = build_json(&root);
+    assert_eq!(
+        inc2["delta_index_used"].as_bool(),
+        Some(true),
+        "inc2 must activate the persisted delta sidecar fast path: {inc2}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "delta-sidecar-inc2");
+
+    // 4. inc3: adding a new JS/TS export mutates the global export surface,
+    //    cleanly falling back to full indexing while preserving exact cold parity.
+    std::fs::write(
+        src.join("filler.ts"),
+        "function fillerTsHelper(): number { return 40 + 2; }\n\
+         export function fillerTs(): number {\n  return fillerTsHelper();\n}\n\
+         export function fillerTsExported(): number { return fillerTs(); }\n",
+    )
+    .unwrap();
+    let inc3 = build_json(&root);
+    assert_eq!(
+        inc3["delta_index_used"].as_bool(),
+        Some(false),
+        "inc3 export surface change must cleanly fall back to full index: {inc3}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "delta-sidecar-inc3");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Persisted delta sidecars must be invalidated whenever the extraction schema
+/// version, stored generation payload identity, or binary identity changes, and
+/// older `resolution-delta-*` directories must be pruned automatically.
+#[test]
+fn delta_sidecars_are_invalidated_on_extraction_schema_and_binary_stamp_mismatch() {
+    let root = scratch("delta-sidecar-invalidation");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 1; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("consumer.ts"),
+        "import { compute } from './math';\nexport function run(x: number): number { return compute(x); }\n",
+    )
+    .unwrap();
+
+    build_json(&root);
+    let delta_dir = devmap_store::reuse_cache::delta_reuse_dir(&root);
+    let stamp_path = delta_dir.join(devmap_store::reuse_cache::SIDECAR_STAMP_FILE);
+    assert!(
+        stamp_path.is_file(),
+        "cold build must write sidecar-stamp.json"
+    );
+
+    // 1. Stale directory from an older EXTRACTION_SCHEMA_VERSION is removed on build.
+    let stale_dir = devmap_extract::paths::state_dir(&root).join(format!(
+        "resolution-delta-{}-ext0-zst1",
+        devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH
+    ));
+    std::fs::create_dir_all(&stale_dir).unwrap();
+    std::fs::write(stale_dir.join("stale.bin.zst"), b"stale").unwrap();
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 2; }\n",
+    )
+    .unwrap();
+    let after_stale = build_json(&root);
+    assert_eq!(
+        after_stale["delta_index_used"].as_bool(),
+        Some(true),
+        "current schema sidecar dir remains valid while stale dir is pruned: {after_stale}"
+    );
+    assert!(
+        !stale_dir.exists(),
+        "stale resolution-delta-*-ext0-zst1 directory must be pruned"
+    );
+
+    // 2. Tampering extraction_schema_version in sidecar-stamp.json invalidates delta path.
+    let mut stamp: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&stamp_path).unwrap()).unwrap();
+    stamp["extraction_schema_version"] = serde_json::json!("0");
+    std::fs::write(&stamp_path, serde_json::to_vec(&stamp).unwrap()).unwrap();
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 3; }\n",
+    )
+    .unwrap();
+    let schema_mismatch = build_json(&root);
+    assert_eq!(
+        schema_mismatch["delta_index_used"].as_bool(),
+        Some(false),
+        "extraction_schema_version mismatch in sidecar-stamp.json must invalidate delta path: {schema_mismatch}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "delta-invalidated-schema");
+
+    // 3. Tampering binary_identity in sidecar-stamp.json invalidates delta path,
+    //    and the rebuild re-stamps it so the following edit re-activates delta.
+    let mut stamp: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&stamp_path).unwrap()).unwrap();
+    stamp["binary_identity"] = serde_json::json!("0:0:0:0");
+    std::fs::write(&stamp_path, serde_json::to_vec(&stamp).unwrap()).unwrap();
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 4; }\n",
+    )
+    .unwrap();
+    let binary_mismatch = build_json(&root);
+    assert_eq!(
+        binary_mismatch["delta_index_used"].as_bool(),
+        Some(false),
+        "binary_identity mismatch in sidecar-stamp.json must invalidate delta path: {binary_mismatch}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "delta-invalidated-binary");
+
+    // Subsequent edit with the freshly rewritten stamp activates delta again.
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 5; }\n",
+    )
+    .unwrap();
+    let recovered = build_json(&root);
+    assert_eq!(
+        recovered["delta_index_used"].as_bool(),
+        Some(true),
+        "after full fallback rewrites sidecars, subsequent edit must reactivate delta: {recovered}"
+    );
+
+    // 4. Aging stored generation payloads to an older EXTRACTION_SCHEMA_VERSION
+    //    must invalidate delta sidecars and rebuild cleanly.
+    age_stored_payloads(&root, Some("0.0.0:extract-v1"));
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 6; }\n",
+    )
+    .unwrap();
+    let aged_store = build_json(&root);
+    assert_eq!(
+        aged_store["delta_index_used"].as_bool(),
+        Some(false),
+        "aged extraction schema in store must invalidate delta path: {aged_store}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "delta-invalidated-aged-store");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Corrupt or header-mismatched sidecars (`resolver-index.bin.zst` and
+/// `analysis-extractions.bin.zst`) must cause a clean fallback to full build
+/// with exact cold-build parity.
+#[test]
+fn corrupt_or_header_mismatched_delta_sidecar_falls_back_cleanly_and_matches_cold() {
+    let root = scratch("delta-sidecar-corrupt");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 1; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("consumer.ts"),
+        "import { compute } from './math';\nexport function run(x: number): number { return compute(x); }\n",
+    )
+    .unwrap();
+
+    build_json(&root);
+    let delta_dir = devmap_store::reuse_cache::delta_reuse_dir(&root);
+
+    // Corrupt resolver-index.bin.zst with a mismatched header.
+    let bad_frame = zstd::stream::encode_all(&b"DMRSLV01\x01\x00\x00\x00\x01\x000"[..], 1).unwrap();
+    std::fs::write(
+        delta_dir.join(devmap_store::reuse_cache::RESOLVER_INDEX_SIDECAR),
+        &bad_frame,
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 2; }\n",
+    )
+    .unwrap();
+    let fallback1 = build_json(&root);
+    assert_eq!(
+        fallback1["delta_index_used"].as_bool(),
+        Some(false),
+        "header-mismatched resolver-index sidecar must fall back cleanly: {fallback1}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "delta-corrupt-resolver");
+
+    // Corrupt analysis-extractions.bin.zst with a mismatched header.
+    let bad_analysis =
+        zstd::stream::encode_all(&b"DMEXAN01\x01\x00\x00\x00\x01\x000"[..], 1).unwrap();
+    std::fs::write(
+        delta_dir.join(devmap_store::reuse_cache::ANALYSIS_EXTRACTIONS_SIDECAR),
+        &bad_analysis,
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 3; }\n",
+    )
+    .unwrap();
+    let fallback2 = build_json(&root);
+    assert_eq!(
+        fallback2["delta_index_used"].as_bool(),
+        Some(false),
+        "header-mismatched analysis-extractions sidecar must fall back cleanly: {fallback2}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "delta-corrupt-analysis");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

@@ -12,7 +12,10 @@ pub mod git;
 pub mod model;
 pub mod routes;
 
-pub use engine::{check_buffers, check_range, diff_declarations};
+pub use engine::{
+    check_buffers, check_range, check_range_stacked, check_range_stacked_with_cache,
+    check_range_with_cache, diff_declarations,
+};
 pub use extract::active_extractor_mode;
 pub use model::{
     BreakingCheckOptions, BreakingCheckReport, BreakingFinding, BreakingFindingKind,
