@@ -1720,6 +1720,7 @@ fn run_build(
                 persist_analysis_state_snapshot_borrowed(path, &analysis, &architecture, pkg_fp);
         }
     }
+    let narrowed_affected_len = narrowed_affected.len();
     let explicit_affected = split_csv(affected_flag);
     let trust_affected_resolution_scope = !*full
         && !full_resolve
@@ -1865,20 +1866,27 @@ fn run_build(
     // Every generation carries a full carry-forward copy of the
     // repository. Without this the store grows by O(repository size)
     // per build forever (SC1) — the daemon and the CLI both commit
-    // generations, so both must bound retention. Reclaim afterwards:
-    // deleting rows returns pages to the freelist, not to the
-    // filesystem, so a pruned database otherwise never shrinks.
-    progress.timed("persist:prune_generations", || {
-        let pinned_owned = devmap_store::resolve_base_branch_head_shas(path);
-        let pinned_refs: Vec<&str> = pinned_owned.iter().map(String::as_str).collect();
-        store.prune_generations_keeping(GENERATION_RETENTION, &pinned_refs)
-    })?;
-    // After the generations go, drop cached extractions none of the
-    // survivors reference (SC7). Order matters: this reads
-    // generation_files, so it must see the pruned set.
-    progress.timed("persist:prune_extractions", || {
-        store.prune_extraction_cache()
-    })?;
+    // generations, so both must bound retention. On narrow delta builds
+    // below `DELTA_PRUNE_HIGH_WATER`, defer pruning and vacuum (unless
+    // freelist already exceeds threshold) so 1-file edits skip unnecessary
+    // maintenance passes while keeping total store size strictly bounded.
+    let skip_delta_maintenance = delta_index_used
+        && narrowed_affected_len > 0
+        && narrowed_affected_len * 2 < extractions.len()
+        && store.generation_count()? <= devmap_store::DELTA_PRUNE_HIGH_WATER;
+    if !skip_delta_maintenance {
+        progress.timed("persist:prune_generations", || {
+            let pinned_owned = devmap_store::resolve_base_branch_head_shas(path);
+            let pinned_refs: Vec<&str> = pinned_owned.iter().map(String::as_str).collect();
+            store.prune_generations_keeping(GENERATION_RETENTION, &pinned_refs)
+        })?;
+        // After the generations go, drop cached extractions none of the
+        // survivors reference (SC7). Order matters: this reads
+        // generation_files, so it must see the pruned set.
+        progress.timed("persist:prune_extractions", || {
+            store.prune_extraction_cache()
+        })?;
+    }
 
     // K1(e): the generation is committed, so the queued requests to
     // re-read the files it covers are answered. Leaving them queued made
@@ -1903,7 +1911,11 @@ fn run_build(
             retired.len()
         ));
     }
-    let vacuum = progress.timed("persist:vacuum", || store.vacuum_if_needed())?;
+    let vacuum = if !skip_delta_maintenance || store.freelist_needs_vacuum_without_checkpoint()? {
+        Some(progress.timed("persist:vacuum", || store.vacuum_if_needed())?)
+    } else {
+        None
+    };
     // The history row was written inside the save transaction, before the
     // commit and the prunes above. Close its `build_ms` over the whole locked
     // build. The value already stored is a true lower bound, so a failure here
@@ -1917,15 +1929,21 @@ fn run_build(
     // decline and a reclaim-that-reclaimed-nothing both take ~0 ms and
     // leave the same file behind, so the duration alone cannot tell a
     // healthy store from one growing without bound.
-    if vacuum
-        .checkpoint
-        .is_none_or(|checkpoint| checkpoint.busy != 0)
-    {
-        progress
-            .display
-            .diagnostic(format_args!("reclaim: {}", reclaim_note(&vacuum)));
+    if let Some(vacuum) = vacuum {
+        if vacuum
+            .checkpoint
+            .is_none_or(|checkpoint| checkpoint.busy != 0)
+        {
+            progress
+                .display
+                .diagnostic(format_args!("reclaim: {}", reclaim_note(&vacuum)));
+        } else {
+            progress.note(format_args!("reclaim: {}", reclaim_note(&vacuum)));
+        }
     } else {
-        progress.note(format_args!("reclaim: {}", reclaim_note(&vacuum)));
+        progress.note(format_args!(
+            "reclaim: deferred on narrow delta build (under retention and freelist thresholds)"
+        ));
     }
 
     // SC18: report the tiers separately. One undifferentiated count
