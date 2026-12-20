@@ -372,6 +372,86 @@ exit 1
 	})
 }
 
+func TestCLIRunnerStage4NativeGitMergeTreeCatchesUnindexedSiblingConflicts(t *testing.T) {
+	devmapBin := testsupport.Devmap(t)
+	fx := newGitHTTPFixture(t, "")
+	fx.commitFile("src/lib.rs", "pub fn alpha() -> i32 { 1 }\n", "init src")
+	baseSHA := fx.commitFile("README.md", "# Demo\nversion: 0.1.0\n", "init readme")
+
+	// Primary PR edits src/lib.rs only (clean against both siblings).
+	runGit(t, fx.workDir, "checkout", "-b", "pr-primary", baseSHA)
+	headSHA := fx.commitFile("src/lib.rs", "pub fn alpha() -> i32 { 2 }\n", "primary edits lib")
+
+	// Sibling 1 edits README.md (unindexed).
+	runGit(t, fx.workDir, "checkout", "-b", "sib-doc-1", baseSHA)
+	sib1SHA := fx.commitFile("README.md", "# Demo\nversion: 0.2.0\n", "sib 1 edits readme")
+
+	// Sibling 2 edits the same line of README.md -> sibling-vs-sibling textual conflict!
+	runGit(t, fx.workDir, "checkout", "-b", "sib-doc-2", baseSHA)
+	sib2SHA := fx.commitFile("README.md", "# Demo\nversion: 0.3.0\n", "sib 2 edits readme")
+	fx.pushAll()
+
+	runner := &CLIRunner{
+		DevCouncilBin: writeStage3IndexingFakeDevCouncil(t),
+		DevMapBin:     devmapBin,
+		BuildIndex:    true,
+		Timeout:       2 * time.Minute,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	res, err := runner.RunSuite(ctx, RunRequest{
+		Owner:      "acme",
+		Repo:       "demo",
+		CloneURL:   fx.cloneURL,
+		BaseRef:    "main",
+		BaseSHA:    baseSHA,
+		HeadSHA:    headSHA,
+		PullNumber: 40,
+		EventType:  "pull_request",
+		Siblings: []SiblingPR{
+			{Number: 41, BaseSHA: baseSHA, HeadSHA: sib1SHA},
+			{Number: 42, BaseSHA: baseSHA, HeadSHA: sib2SHA},
+		},
+	})
+	if err != nil {
+		t.Fatalf("RunSuite: %v", err)
+	}
+	plan := res.Dedup.MergeQueuePlan
+	if plan == nil {
+		t.Fatalf("expected non-nil Stage 4 MergeQueuePlan")
+	}
+	if plan.Status != "conflicts" || !plan.Verified {
+		t.Fatalf("expected verified conflicts plan, got status=%q verified=%v reason=%q", plan.Status, plan.Verified, plan.DegradedReason)
+	}
+	if len(plan.CompatibleBatches) != 2 {
+		t.Fatalf("expected conflicting siblings in 2 separate batches, got %+v", plan.CompatibleBatches)
+	}
+	var foundEdge bool
+	for _, edge := range plan.ConflictMatrix {
+		if (edge.TargetA == sib1SHA && edge.TargetB == sib2SHA) || (edge.TargetA == sib2SHA && edge.TargetB == sib1SHA) {
+			foundEdge = true
+			if !edge.GitMergeTreeConflict || edge.Relation != "git_merge_tree" {
+				t.Fatalf("expected git_merge_tree edge, got %+v", edge)
+			}
+			if len(edge.MergeTreePaths) != 1 || edge.MergeTreePaths[0] != "README.md" {
+				t.Fatalf("expected MergeTreePaths=[README.md], got %+v", edge.MergeTreePaths)
+			}
+		}
+	}
+	if !foundEdge {
+		t.Fatalf("expected sibling-vs-sibling merge-tree edge in ConflictMatrix: %+v", plan.ConflictMatrix)
+	}
+
+	// Verify Markdown check summary displays conflicted paths.
+	var md strings.Builder
+	renderMergeQueuePlanMarkdown(&md, plan, res.Dedup.MergeQueueLabels)
+	if !strings.Contains(md.String(), "`README.md`") || !strings.Contains(md.String(), "`git_merge_tree`") {
+		t.Fatalf("expected Markdown summary to display README.md and git_merge_tree:\n%s", md.String())
+	}
+}
+
 func TestCLIRunnerStage4ReceivesStage1MergeTreeConflictsAndSplitsBatches(t *testing.T) {
 	devmapBin := testsupport.Devmap(t)
 	fx := newGitHTTPFixture(t, "")
