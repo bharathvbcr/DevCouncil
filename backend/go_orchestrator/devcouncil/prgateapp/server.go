@@ -37,6 +37,8 @@ type ServerConfig struct {
 	Notifier           RelayNotifier
 	Scrubber           *redact.Scrubber
 	Deliveries         *DeliveryCache
+	Verdicts           *VerdictCache
+	ToolVersion        string
 	RateLimiter        *KeyedRateLimiter
 	WorkerCount        int
 	QueueCapacity      int
@@ -64,10 +66,12 @@ type prGateJob struct {
 // Server serves GitHub App webhooks and runs PR Gate analyses asynchronously on
 // a bounded worker pool so webhook responses always beat GitHub's 10s timeout.
 type Server struct {
-	cfg        ServerConfig
-	deliveries *DeliveryCache
-	limiter    *KeyedRateLimiter
-	jobTimeout time.Duration
+	cfg         ServerConfig
+	deliveries  *DeliveryCache
+	verdicts    *VerdictCache
+	toolVersion string
+	limiter     *KeyedRateLimiter
+	jobTimeout  time.Duration
 
 	mu       sync.RWMutex
 	closed   bool
@@ -84,6 +88,19 @@ func NewServer(cfg ServerConfig) *Server {
 	deliveries := cfg.Deliveries
 	if deliveries == nil {
 		deliveries = NewDeliveryCache(DefaultDeliveryTTL, DefaultDeliveryMaxEntries)
+	}
+	verdicts := cfg.Verdicts
+	if verdicts == nil {
+		verdicts = NewVerdictCache(DefaultVerdictTTL, DefaultVerdictMaxEntries)
+	}
+	toolVersion := strings.TrimSpace(cfg.ToolVersion)
+	if toolVersion == "" {
+		if provider, ok := cfg.Runner.(ToolVersionProvider); ok {
+			toolVersion = strings.TrimSpace(provider.ToolVersion())
+		}
+	}
+	if toolVersion == "" {
+		toolVersion = "default"
 	}
 	limiter := cfg.RateLimiter
 	if limiter == nil {
@@ -125,13 +142,15 @@ func NewServer(cfg ServerConfig) *Server {
 
 	baseCtx, cancel := context.WithCancel(context.Background())
 	s := &Server{
-		cfg:        cfg,
-		deliveries: deliveries,
-		limiter:    limiter,
-		jobTimeout: jobTimeout,
-		jobs:       make(chan prGateJob, queueCap),
-		baseCtx:    baseCtx,
-		cancel:     cancel,
+		cfg:         cfg,
+		deliveries:  deliveries,
+		verdicts:    verdicts,
+		toolVersion: toolVersion,
+		limiter:     limiter,
+		jobTimeout:  jobTimeout,
+		jobs:        make(chan prGateJob, queueCap),
+		baseCtx:     baseCtx,
+		cancel:      cancel,
 	}
 	for i := 0; i < workers; i++ {
 		s.wg.Add(1)
@@ -452,6 +471,7 @@ func (s *Server) processJob(job prGateJob) {
 	// the ephemeral checkout so CLIRunner can fetch overlapping sibling SHAs
 	// before purging installation credentials.
 	siblings, inspectedCount, dedupDegraded := s.discoverSiblingPRs(ctx, installToken, job)
+	siblingFP := siblingSetFingerprint(siblings, inspectedCount, dedupDegraded, job.eventType, job.pullNumber)
 
 	var (
 		prGateReq CheckRunRequest
@@ -461,7 +481,82 @@ func (s *Server) processJob(job prGateJob) {
 
 	var runReport *prgate.Report
 	var shortCircuitedByDedup bool
-	if s.cfg.Runner == nil {
+	commitKey := VerdictCommitKey{
+		InstallationID: job.installation.ID,
+		Owner:          job.owner,
+		Repo:           job.repoName,
+		BaseSHA:        job.baseSHA,
+		HeadSHA:        job.headSHA,
+		ToolVersion:    s.toolVersion,
+	}
+
+	if cached, hit := s.verdicts.GetByCommit(commitKey); hit {
+		// Exact (baseSHA, headSHA) verdict hit: skip Stage 2 and Stage 3.
+		prGateCopy := cached.PRGate
+		runReport = &prGateCopy
+		prGateReq = s.buildReportCheckRun(ctx, job.headSHA, cached.PRGate)
+		verifyReq = s.buildVerifyCheckRun(ctx, job.headSHA, cached.Verify)
+
+		var dedupReport DedupReport
+		if cached.DedupValid && cached.SiblingFingerprint == siblingFP {
+			dedupReport = cached.Dedup
+			dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, dedupReport)
+		} else if len(siblings) == 0 {
+			dedupReport = DedupReport{
+				BaseRef:           job.baseRef,
+				BaseSHA:           job.baseSHA,
+				HeadSHA:           job.headSHA,
+				TargetPatchID:     cached.Dedup.TargetPatchID,
+				InspectedSiblings: inspectedCount,
+				FetchedSiblings:   0,
+				Degraded:          dedupDegraded,
+			}
+			dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, dedupReport)
+			s.verdicts.UpdateDedup(commitKey, dedupReport, isDedupReportCacheable(dedupReport), siblingFP)
+		} else if dedupRunner, ok := s.cfg.Runner.(DedupOnlyRunner); ok {
+			cloneURL := strings.TrimSpace(job.repository.CloneURL)
+			if cloneURL == "" {
+				cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
+			}
+			runReq := RunRequest{
+				InstallationID:    job.installation.ID,
+				Owner:             job.owner,
+				Repo:              job.repoName,
+				CloneURL:          cloneURL,
+				InstallToken:      installToken,
+				BaseRef:           job.baseRef,
+				BaseSHA:           job.baseSHA,
+				HeadSHA:           job.headSHA,
+				PullNumber:        job.pullNumber,
+				EventType:         job.eventType,
+				Private:           !job.repository.IsPublic(),
+				Siblings:          siblings,
+				InspectedSiblings: inspectedCount,
+				DedupDegraded:     dedupDegraded,
+				VerdictCache:      s.verdicts,
+				ToolVersion:       s.toolVersion,
+			}
+			freshDedup, dedupErr := dedupRunner.RunDedupOnly(ctx, runReq)
+			if dedupErr != nil {
+				dedupReq = buildDegradedDedupCheckRun(job.headSHA, "PR Dedup evaluation failed to complete cleanly; failing closed")
+			} else if freshDedup.HasBlockingCollision() {
+				shortCircuitedByDedup = true
+				runReport = nil
+				prGateReq = buildShortCircuitedPRGateCheckRun(job.headSHA, freshDedup)
+				verifyReq = buildShortCircuitedVerifyCheckRun(job.headSHA, freshDedup)
+				dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, freshDedup)
+			} else {
+				dedupReport = freshDedup
+				dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, dedupReport)
+				s.verdicts.UpdateDedup(commitKey, dedupReport, isDedupReportCacheable(dedupReport), siblingFP)
+			}
+		} else {
+			dedupReport = buildFallbackDedupReport(job, siblings, inspectedCount, dedupDegraded)
+			dedupReport.TargetPatchID = cached.Dedup.TargetPatchID
+			dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, dedupReport)
+			s.verdicts.UpdateDedup(commitKey, dedupReport, isDedupReportCacheable(dedupReport), siblingFP)
+		}
+	} else if s.cfg.Runner == nil {
 		prGateReq = buildDegradedCheckRun(job.headSHA, "DevCouncil PR Gate runner is not configured")
 		verifyReq = buildDegradedVerifyCheckRun(job.headSHA, "DevCouncil Manvi verification runner is not configured")
 		dedupReq = buildDegradedDedupCheckRun(job.headSHA, "DevCouncil PR Dedup runner is not configured")
@@ -471,6 +566,7 @@ func (s *Server) processJob(job prGateJob) {
 			cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
 		}
 		runReq := RunRequest{
+			InstallationID:    job.installation.ID,
 			Owner:             job.owner,
 			Repo:              job.repoName,
 			CloneURL:          cloneURL,
@@ -484,6 +580,8 @@ func (s *Server) processJob(job prGateJob) {
 			Siblings:          siblings,
 			InspectedSiblings: inspectedCount,
 			DedupDegraded:     dedupDegraded,
+			VerdictCache:      s.verdicts,
+			ToolVersion:       s.toolVersion,
 		}
 
 		if suiteRunner, ok := s.cfg.Runner.(SuiteRunner); ok {
@@ -507,9 +605,31 @@ func (s *Server) processJob(job prGateJob) {
 				}
 				verifyReq = s.buildVerifyCheckRun(ctx, job.headSHA, suite.Verify)
 				dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, suite.Dedup)
+
+				if suite.PRGateErr == nil && !isPRGateReportDegraded(suite.PRGate) && isVerifyReportCacheable(suite.Verify) {
+					patchKey := VerdictPatchKey{
+						InstallationID: job.installation.ID,
+						Owner:          job.owner,
+						Repo:           job.repoName,
+						BaseRef:        job.baseRef,
+						TargetPatchID:  suite.Dedup.TargetPatchID,
+						ToolVersion:    s.toolVersion,
+					}
+					s.verdicts.Put(commitKey, patchKey, CachedVerdict{
+						PRGate:             suite.PRGate,
+						Verify:             suite.Verify,
+						Dedup:              suite.Dedup,
+						DedupValid:         isDedupReportCacheable(suite.Dedup),
+						BaseSHA:            job.baseSHA,
+						HeadSHA:            job.headSHA,
+						ChangedFiles:       suite.Verify.ChangedFiles,
+						SiblingFingerprint: siblingFP,
+					})
+				}
 			}
 		} else {
 			report, runErr := s.cfg.Runner.Run(ctx, runReq)
+			var derivedVerify VerifyReport
 			if runErr != nil {
 				prGateReq = buildDegradedCheckRun(job.headSHA, "PR Gate evaluation failed to complete cleanly; failing closed")
 				verifyReq = buildDegradedVerifyCheckRun(job.headSHA, "Manvi verification failed to complete cleanly; failing closed")
@@ -517,26 +637,25 @@ func (s *Server) processJob(job prGateJob) {
 				reportCopy := report
 				runReport = &reportCopy
 				prGateReq = s.buildReportCheckRun(ctx, job.headSHA, report)
-				verifyReq = s.buildVerifyCheckRun(ctx, job.headSHA, deriveVerifyReportFromPRGate(job.baseSHA, job.headSHA, report))
+				derivedVerify = deriveVerifyReportFromPRGate(job.baseSHA, job.headSHA, report)
+				verifyReq = s.buildVerifyCheckRun(ctx, job.headSHA, derivedVerify)
 			}
 			// Fallback API-level dedup report when legacy Runner is injected.
-			fallbackDedup := DedupReport{
-				BaseRef:           job.baseRef,
-				BaseSHA:           job.baseSHA,
-				HeadSHA:           job.headSHA,
-				InspectedSiblings: inspectedCount,
-				Degraded:          dedupDegraded,
-			}
-			for _, sib := range siblings {
-				if len(sib.OverlappingPaths) > 0 {
-					fallbackDedup.Overlaps = append(fallbackDedup.Overlaps, SiblingOverlap{
-						Number:           sib.Number,
-						HeadSHA:          sib.HeadSHA,
-						OverlappingPaths: sib.OverlappingPaths,
-					})
-				}
-			}
+			fallbackDedup := buildFallbackDedupReport(job, siblings, inspectedCount, dedupDegraded)
 			dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, fallbackDedup)
+
+			if runErr == nil && !isPRGateReportDegraded(report) && isVerifyReportCacheable(derivedVerify) {
+				s.verdicts.Put(commitKey, VerdictPatchKey{}, CachedVerdict{
+					PRGate:             report,
+					Verify:             derivedVerify,
+					Dedup:              fallbackDedup,
+					DedupValid:         isDedupReportCacheable(fallbackDedup),
+					BaseSHA:            job.baseSHA,
+					HeadSHA:            job.headSHA,
+					ChangedFiles:       derivedVerify.ChangedFiles,
+					SiblingFingerprint: siblingFP,
+				})
+			}
 		}
 	}
 
@@ -562,6 +681,26 @@ func (s *Server) processJob(job prGateJob) {
 		_ = s.cfg.Notifier.NotifyAutoFixIntent(notifyCtx, *intent)
 		notifyCancel()
 	}
+}
+
+func buildFallbackDedupReport(job prGateJob, siblings []SiblingPR, inspectedCount int, dedupDegraded []string) DedupReport {
+	fallbackDedup := DedupReport{
+		BaseRef:           job.baseRef,
+		BaseSHA:           job.baseSHA,
+		HeadSHA:           job.headSHA,
+		InspectedSiblings: inspectedCount,
+		Degraded:          dedupDegraded,
+	}
+	for _, sib := range siblings {
+		if len(sib.OverlappingPaths) > 0 {
+			fallbackDedup.Overlaps = append(fallbackDedup.Overlaps, SiblingOverlap{
+				Number:           sib.Number,
+				HeadSHA:          sib.HeadSHA,
+				OverlappingPaths: sib.OverlappingPaths,
+			})
+		}
+	}
+	return fallbackDedup
 }
 
 func (s *Server) discoverSiblingPRs(ctx context.Context, token string, job prGateJob) ([]SiblingPR, int, []string) {
