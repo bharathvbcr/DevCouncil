@@ -37,11 +37,12 @@ pub(crate) struct Args {
     pub(crate) print_config: bool,
 
     /// Which tools to serve: `core` (the default, matching
-    /// `protocols/devmap/tools.v1.json`) or `all` for the full tool catalog.
+    /// `protocols/devmap/tools.v1.json`) or `all` (every `devmap_*` tool).
     ///
     /// A host that defers tool schemas still puts every tool's name in each
-    /// session's prompt, so a smaller set is a smaller prompt. The `devmap`
-    /// CLI answers every question either way.
+    /// session's prompt, so a smaller set is a smaller prompt. Pass `--tools all`
+    /// or set `DEVMAP_MCP_TOOLS=all` to serve all tools; the `devmap` CLI answers
+    /// every question either way.
     #[arg(long, value_enum, env = "DEVMAP_MCP_TOOLS", default_value_t = Tools::Core)]
     pub(crate) tools: Tools,
 
@@ -164,10 +165,28 @@ mod tests {
         let parsed = crate::cli::Cli::try_parse_from(["devmap", "mcp"]).expect("parse devmap mcp");
         match parsed.command {
             crate::cli::Commands::Mcp(args) => {
-                assert_eq!(args.tools, Tools::Core);
+                if std::env::var_os("DEVMAP_MCP_TOOLS").is_none() {
+                    assert_eq!(args.tools, Tools::Core);
+                    assert_eq!(
+                        devmap_serve::mcp::ToolSet::from(args.tools),
+                        devmap_serve::mcp::ToolSet::Core
+                    );
+                }
+            }
+            _ => panic!("expected Mcp subcommand"),
+        }
+    }
+
+    #[test]
+    fn mcp_command_accepts_explicit_tools_all() {
+        let parsed = crate::cli::Cli::try_parse_from(["devmap", "mcp", "--tools", "all"])
+            .expect("parse devmap mcp --tools all");
+        match parsed.command {
+            crate::cli::Commands::Mcp(args) => {
+                assert_eq!(args.tools, Tools::All);
                 assert_eq!(
                     devmap_serve::mcp::ToolSet::from(args.tools),
-                    devmap_serve::mcp::ToolSet::Core
+                    devmap_serve::mcp::ToolSet::All
                 );
             }
             _ => panic!("expected Mcp subcommand"),

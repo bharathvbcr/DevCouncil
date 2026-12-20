@@ -394,7 +394,7 @@ func TestRunManviVerifyStageFailsClosedWithoutDCVerify(t *testing.T) {
 	gitExec("commit", "-am", "add hello")
 	headSHA := gitExec("rev-parse", "HEAD")
 
-	rep := runManviVerifyStage(context.Background(), repoDir, baseSHA, headSHA, "")
+	rep, _, _ := runManviVerifyStage(context.Background(), repoDir, baseSHA, headSHA, "")
 	if rep.Passed {
 		t.Fatalf("expected fail-closed non-pass when dcverify is unconfigured, got %+v", rep)
 	}

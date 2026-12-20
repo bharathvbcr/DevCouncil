@@ -243,20 +243,20 @@ fn an_agent_host_can_speak_mcp_to_the_binary_over_a_pipe() {
             "capabilities": {},
             "clientInfo": {"name": "devmap-e2e-all", "version": "0"}
         }),
-        "initialize all",
+        "initialize (all)",
     );
-    let all_reply = all_server.request(json!(2), "tools/list", json!({}), "tools/list all");
+    let all_reply = all_server.request(json!(2), "tools/list", json!({}), "tools/list (all)");
     let all_tools = all_reply["result"]["tools"]
         .as_array()
-        .unwrap_or_else(|| panic!("tools/list returned no tools array: {all_reply}"));
+        .unwrap_or_else(|| panic!("tools/list (all) returned no tools array: {all_reply}"));
     assert_eq!(
         all_tools.len(),
         devmap_serve::mcp::TOOL_NAMES.len(),
-        "all-mode pipe delivered {} tools against {} published",
+        "the pipe with DEVMAP_MCP_TOOLS=all delivered {} tools against {} published",
         all_tools.len(),
         devmap_serve::mcp::TOOL_NAMES.len()
     );
-    drop(all_server);
+    all_server.shutdown();
 
     // --- tools/call, with no index behind it ------------------------------
     //

@@ -4,6 +4,17 @@
 
 use crate::cli::Cli;
 use crate::output::{emit_text_footer, open_for_read, ReadStore, TextFooter};
+use std::io::Read;
+use std::path::{Path, PathBuf};
+
+/// Hard ceiling on `--external-conflicts-file` size (1 MiB).
+const MAX_EXTERNAL_CONFLICTS_FILE_BYTES: u64 = 1024 * 1024;
+/// Hard ceiling on external conflict pairs accepted in one call.
+const MAX_EXTERNAL_CONFLICT_PAIRS: usize = 1024;
+/// Hard ceiling on conflicted paths per external conflict pair.
+const MAX_EXTERNAL_CONFLICT_PATHS_PER_PAIR: usize = 512;
+/// Hard ceiling on individual target/source/path byte length.
+const MAX_EXTERNAL_CONFLICT_FIELD_BYTES: usize = 4096;
 
 /// Sentinel error carrying a structured non-zero exit code (`1` for conflicts,
 /// `2` for degraded) after the report has already been emitted to stdout.
@@ -38,12 +49,118 @@ pub(crate) struct Args {
     /// Maximum targets analyzed in one call (capped at 32).
     #[arg(long, default_value_t = devmap_query::DEFAULT_MERGE_QUEUE_MAX_TARGETS)]
     pub(crate) max_targets: usize,
+    /// Optional path to a JSON array of ExternalConflictPair objects (e.g. from
+    /// `git merge-tree`) to merge into the conflict matrix and compatible batches.
+    #[arg(long)]
+    pub(crate) external_conflicts_file: Option<PathBuf>,
     /// Exit 0 instead of 2 when the plan is degraded (e.g. missing CSR sidecar).
     #[arg(long, default_value_t = false)]
     pub(crate) allow_degraded: bool,
 }
 
+fn load_external_conflicts_file(
+    path: &Path,
+) -> anyhow::Result<Vec<devmap_query::ExternalConflictPair>> {
+    let meta = std::fs::metadata(path).map_err(|err| {
+        anyhow::anyhow!(
+            "failed to stat --external-conflicts-file '{}': {err}",
+            path.display()
+        )
+    })?;
+    if !meta.is_file() {
+        anyhow::bail!(
+            "--external-conflicts-file '{}' must be a regular file",
+            path.display()
+        );
+    }
+    if meta.len() > MAX_EXTERNAL_CONFLICTS_FILE_BYTES {
+        anyhow::bail!(
+            "--external-conflicts-file '{}' exceeds maximum size of {} bytes",
+            path.display(),
+            MAX_EXTERNAL_CONFLICTS_FILE_BYTES
+        );
+    }
+
+    let file = std::fs::File::open(path).map_err(|err| {
+        anyhow::anyhow!(
+            "failed to open --external-conflicts-file '{}': {err}",
+            path.display()
+        )
+    })?;
+    let mut raw = Vec::with_capacity(meta.len().min(MAX_EXTERNAL_CONFLICTS_FILE_BYTES) as usize);
+    file.take(MAX_EXTERNAL_CONFLICTS_FILE_BYTES + 1)
+        .read_to_end(&mut raw)
+        .map_err(|err| {
+            anyhow::anyhow!(
+                "failed to read --external-conflicts-file '{}': {err}",
+                path.display()
+            )
+        })?;
+    if raw.len() as u64 > MAX_EXTERNAL_CONFLICTS_FILE_BYTES {
+        anyhow::bail!(
+            "--external-conflicts-file '{}' exceeds maximum size of {} bytes",
+            path.display(),
+            MAX_EXTERNAL_CONFLICTS_FILE_BYTES
+        );
+    }
+
+    let pairs: Vec<devmap_query::ExternalConflictPair> =
+        serde_json::from_slice(&raw).map_err(|err| {
+            anyhow::anyhow!(
+                "invalid JSON in --external-conflicts-file '{}': expected JSON array of external conflict pairs: {err}",
+                path.display()
+            )
+        })?;
+
+    if pairs.len() > MAX_EXTERNAL_CONFLICT_PAIRS {
+        anyhow::bail!(
+            "--external-conflicts-file '{}' contains {} pairs (max {})",
+            path.display(),
+            pairs.len(),
+            MAX_EXTERNAL_CONFLICT_PAIRS
+        );
+    }
+    for (idx, pair) in pairs.iter().enumerate() {
+        if pair.target_a.trim().is_empty() || pair.target_b.trim().is_empty() {
+            anyhow::bail!(
+                "--external-conflicts-file '{}' entry {idx} has empty target_a or target_b",
+                path.display()
+            );
+        }
+        if pair.target_a.len() > MAX_EXTERNAL_CONFLICT_FIELD_BYTES
+            || pair.target_b.len() > MAX_EXTERNAL_CONFLICT_FIELD_BYTES
+            || pair.source.len() > MAX_EXTERNAL_CONFLICT_FIELD_BYTES
+        {
+            anyhow::bail!(
+                "--external-conflicts-file '{}' entry {idx} exceeds {MAX_EXTERNAL_CONFLICT_FIELD_BYTES}-byte field limit",
+                path.display()
+            );
+        }
+        if pair.paths.len() > MAX_EXTERNAL_CONFLICT_PATHS_PER_PAIR {
+            anyhow::bail!(
+                "--external-conflicts-file '{}' entry {idx} has {} paths (max {MAX_EXTERNAL_CONFLICT_PATHS_PER_PAIR})",
+                path.display(),
+                pair.paths.len()
+            );
+        }
+        for p in &pair.paths {
+            if p.len() > MAX_EXTERNAL_CONFLICT_FIELD_BYTES {
+                anyhow::bail!(
+                    "--external-conflicts-file '{}' entry {idx} contains a path exceeding {MAX_EXTERNAL_CONFLICT_FIELD_BYTES} bytes",
+                    path.display()
+                );
+            }
+        }
+    }
+
+    Ok(pairs)
+}
+
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
+    let external_conflicts = match &args.external_conflicts_file {
+        Some(path) => load_external_conflicts_file(path)?,
+        None => Vec::new(),
+    };
     let opened = open_for_read(cli)?;
     let (store, stacked) = match &opened {
         ReadStore::Plain(s) => (s.as_ref(), None),
@@ -54,6 +171,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         base_ref: args.base_ref.clone(),
         limit: args.limit,
         max_targets: args.max_targets,
+        external_conflicts,
         ..Default::default()
     };
     let engine = devmap_query::StoreQueryEngine::new(store).with_stacked(stacked);

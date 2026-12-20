@@ -1249,7 +1249,11 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// `getattr(receiver, name)(...)` sites (string literals, `"prefix" + expr`,
 /// `f"prefix{expr}"`, and unbounded dynamic names). A v143 Python payload
 /// leaves `dynamic_dispatch` empty.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "144";
+/// v145 classifies JS/TS `$constructor(...)` / `*.$constructor(...)` factory
+/// bindings as callable `SymbolKind::Function` declarations rather than unknown
+/// local variable bindings. A v144 payload emits them as `Variable` / local
+/// bindings, causing same-file calls to hit `local_binding_miss`.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "145";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

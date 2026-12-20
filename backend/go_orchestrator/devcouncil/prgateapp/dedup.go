@@ -3,7 +3,6 @@ package prgateapp
 import (
 	"bytes"
 	"context"
-	"errors"
 	"fmt"
 	"os/exec"
 	"sort"
@@ -309,63 +308,11 @@ func gitDiffChangedPaths(ctx context.Context, repoDir string, env []string, base
 // gitMergeTreeCheck runs `git merge-tree --write-tree --name-only --merge-base=<base> <headA> <headB>`.
 // Exit 0 means clean merge; exit 1 means 3-way conflict (conflicted paths are extracted safely).
 func gitMergeTreeCheck(ctx context.Context, repoDir string, env []string, baseSHA, headA, headB string) (bool, []string, error) {
-	hardened := []string{
-		"-c", "core.hooksPath=/dev/null",
-		"-c", "core.fsmonitor=false",
-		"-c", "protocol.file.allow=never",
-		"-c", "submodule.recurse=false",
-		"-c", "core.quotePath=false",
-		"merge-tree", "--write-tree", "--name-only",
-		"--merge-base=" + baseSHA,
-		headA, headB,
-	}
-	cmd := exec.CommandContext(ctx, "git", hardened...)
-	proc.ConfigureGroup(cmd)
-	cmd.WaitDelay = subprocessWaitDelay
-	cmd.Dir = repoDir
-	cmd.Env = env
-	var stdout, stderr bytes.Buffer
-	cmd.Stdout = &stdout
-	cmd.Stderr = &stderr
-
-	err, timedOut := proc.RunBounded(ctx, cmd.Run)
-	if timedOut {
-		return false, nil, errors.New("git merge-tree timed out")
-	}
-	if err == nil {
-		return false, nil, nil
-	}
-	var exitErr *exec.ExitError
-	if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
-		paths := parseMergeTreeConflictPaths(stdout.String())
-		return true, paths, nil
-	}
-	return false, nil, fmt.Errorf("git merge-tree failed: %w", err)
+	return gitrev.MergeTreeCheck(ctx, repoDir, env, baseSHA, headA, headB)
 }
 
 func parseMergeTreeConflictPaths(stdout string) []string {
-	lines := strings.Split(strings.ReplaceAll(stdout, "\r\n", "\n"), "\n")
-	if len(lines) <= 1 {
-		return nil
-	}
-	seen := make(map[string]struct{})
-	var paths []string
-	// Line 0 is the resulting tree OID; subsequent lines until the first blank
-	// line are the conflicted repository paths emitted by `--name-only`.
-	for _, line := range lines[1:] {
-		if strings.TrimSpace(line) == "" {
-			break
-		}
-		if gitrev.CheckRepoPath(line) != nil {
-			continue
-		}
-		if _, dup := seen[line]; !dup {
-			seen[line] = struct{}{}
-			paths = append(paths, line)
-		}
-	}
-	sort.Strings(paths)
-	return paths
+	return gitrev.ParseMergeTreeConflictPaths(stdout)
 }
 
 func runHardenedGitBytes(ctx context.Context, repoDir string, env []string, stdin []byte, args ...string) ([]byte, error) {
@@ -668,18 +615,40 @@ func renderMergeQueuePlanMarkdown(b *strings.Builder, plan *devmap.MergeQueuePla
 
 	if len(plan.ConflictMatrix) > 0 {
 		b.WriteString("\n**Semantic Conflict Matrix**\n\n")
-		b.WriteString("| Pair | Relation | Direct | Add/Add | 1-Hop |\n| --- | --- | --- | --- | --- |\n")
+		b.WriteString("| Pair | Relation | Direct | Add/Add | 1-Hop | Merge-Tree |\n| --- | --- | --- | --- | --- | --- |\n")
+		hasMergeTreeEdge := false
 		for _, edge := range plan.ConflictMatrix {
+			mtCell := "no"
+			if edge.GitMergeTreeConflict {
+				hasMergeTreeEdge = true
+				if len(edge.MergeTreePaths) > 0 {
+					var escaped []string
+					for i, p := range edge.MergeTreePaths {
+						if i >= 5 {
+							escaped = append(escaped, fmt.Sprintf("(+%d more)", len(edge.MergeTreePaths)-i))
+							break
+						}
+						escaped = append(escaped, prgate.EscapeMarkdownPath(p))
+					}
+					mtCell = "yes (" + strings.Join(escaped, ", ") + ")"
+				} else {
+					mtCell = "yes"
+				}
+			}
 			fmt.Fprintf(
 				b,
-				"| `%s` <-> `%s` | `%s` | %d | %d | %d |\n",
+				"| `%s` <-> `%s` | `%s` | %d | %d | %d | %s |\n",
 				formatMergeQueueTarget(edge.TargetA, labels),
 				formatMergeQueueTarget(edge.TargetB, labels),
 				sanitizeCode(edge.Relation),
 				edge.DirectSymbolOverlap,
 				edge.PathAddAddCollisions,
 				edge.CallerCalleeLinks,
+				mtCell,
 			)
+		}
+		if hasMergeTreeEdge {
+			b.WriteString("\n_Note: External `git merge-tree` conflicts reflect 1-by-N target-vs-sibling checks from Stage 1; sibling-vs-sibling textual conflicts require N-by-N `git merge-tree` checks._\n")
 		}
 	}
 
