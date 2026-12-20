@@ -927,6 +927,20 @@ async fn http_connections_past_the_ceiling_are_shed_with_a_retry_after() {
                 text.contains("ceiling"),
                 "a shed connection must be told why, naming the bound: {text}"
             );
+            let (_, body_str) = text
+                .split_once("\r\n\r\n")
+                .expect("a 503 shed response must have a JSON body");
+            let body: serde_json::Value = serde_json::from_str(body_str)
+                .unwrap_or_else(|err| panic!("503 shed body was not JSON ({err}): {body_str}"));
+            assert_eq!(
+                body["error"]["code"],
+                serde_json::json!(-32603),
+                "a 503 shed response must use INTERNAL_ERROR (-32603): {body}"
+            );
+            assert!(
+                body.get("id").is_none(),
+                "a 503 shed response has no request id and must omit 'id': {body}"
+            );
         }
     }
 
