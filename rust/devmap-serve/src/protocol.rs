@@ -1119,6 +1119,11 @@ pub enum IpcCommand {
         budget: u32,
         /// Clone-only filter: `exact`, `structural`, `near`, or absent for all.
         #[serde(default)]
+        clone_kind: Option<String>,
+        /// Dead-symbols / snapshot singular symbol kind alias (also accepted as
+        /// a deprecated clone-kind fallback on `check: "clones"` when
+        /// `clone_kind` is absent).
+        #[serde(default)]
         kind: Option<String>,
         /// Clone-only filter: ignore groups smaller than this AST node count.
         #[serde(default)]
@@ -2244,6 +2249,7 @@ trace or pass a symbol name, file path, or `file::symbol`"
         IpcCommand::Diagnostics {
             check,
             budget,
+            clone_kind,
             kind,
             min_nodes,
             path,
@@ -2264,8 +2270,8 @@ trace or pass a symbol name, file path, or `file::symbol`"
                 if *no_churn {
                     rejected.push("no_churn");
                 }
-                if kind.is_some() {
-                    rejected.push("kind");
+                if clone_kind.is_some() {
+                    rejected.push("clone_kind");
                 }
                 if *min_nodes > 0 {
                     rejected.push("min_nodes");
@@ -2294,6 +2300,13 @@ trace or pass a symbol name, file path, or `file::symbol`"
                         rejected.join(", ")
                     ));
                 }
+                if let Some(k) = kind.as_deref() {
+                    if devmap_query::parse_clone_kind(k).is_some() {
+                        return Err(format!(
+                            "kind '{k}' is a clone kind and cannot be used when check is 'dead_symbols'; pass a symbol kind (e.g. 'function', 'struct', 'method')"
+                        ));
+                    }
+                }
                 if *delta && since.is_none() {
                     return Err("diagnostics `delta: true` requires `since`".to_string());
                 }
@@ -2311,6 +2324,9 @@ trace or pass a symbol name, file path, or `file::symbol`"
             }
             "graph_health" => {
                 let mut rejected = Vec::new();
+                if clone_kind.is_some() {
+                    rejected.push("clone_kind");
+                }
                 if kind.is_some() {
                     rejected.push("kind");
                 }
@@ -2368,6 +2384,12 @@ trace or pass a symbol name, file path, or `file::symbol`"
                 ("", *budget, 1, None)
             }
             "clones" => {
+                if kind.is_some() && clone_kind.is_some() {
+                    return Err(
+                        "cannot pass both `kind` and `clone_kind` when check is 'clones'; use `clone_kind`"
+                            .to_string(),
+                    );
+                }
                 let mut rejected = Vec::new();
                 if *no_churn {
                     rejected.push("no_churn");
@@ -2380,6 +2402,11 @@ trace or pass a symbol name, file path, or `file::symbol`"
                 }
                 if *min_confidence > 0.0 {
                     rejected.push("min_confidence");
+                }
+                if let Some(k) = kind.as_deref() {
+                    if devmap_query::parse_clone_kind(k).is_none() {
+                        rejected.push("kind");
+                    }
                 }
                 if !rejected.is_empty() {
                     return Err(format!(
@@ -2401,10 +2428,10 @@ trace or pass a symbol name, file path, or `file::symbol`"
                         ));
                     }
                 }
-                if let Some(kind) = kind {
-                    if devmap_query::parse_clone_kind(kind).is_none() {
+                if let Some(ck) = clone_kind.as_deref() {
+                    if devmap_query::parse_clone_kind(ck).is_none() {
                         return Err(format!(
-                            "clone kind must be 'exact', 'structural', or 'near', got '{kind}'"
+                            "clone_kind must be 'exact', 'structural', or 'near', got '{ck}'"
                         ));
                     }
                 }
@@ -2453,10 +2480,17 @@ trace or pass a symbol name, file path, or `file::symbol`"
                         ));
                     }
                 }
-                if let Some(kind) = kind {
-                    if devmap_query::parse_clone_kind(kind).is_none() {
+                if let Some(ck) = clone_kind.as_deref() {
+                    if devmap_query::parse_clone_kind(ck).is_none() {
                         return Err(format!(
-                            "clone kind must be 'exact', 'structural', or 'near', got '{kind}'"
+                            "clone_kind must be 'exact', 'structural', or 'near', got '{ck}'"
+                        ));
+                    }
+                }
+                if let Some(k) = kind.as_deref() {
+                    if devmap_query::parse_clone_kind(k).is_some() {
+                        return Err(format!(
+                            "kind '{k}' is a clone kind; use `clone_kind` for clones and `kind` for a symbol kind when check is 'snapshot'"
                         ));
                     }
                 }
@@ -3953,6 +3987,7 @@ pub(crate) fn dispatch_with_stacked(
         IpcCommand::Diagnostics {
             check,
             budget,
+            clone_kind,
             kind,
             min_nodes,
             path,
@@ -3973,7 +4008,13 @@ pub(crate) fn dispatch_with_stacked(
                 if let Some(p) = path {
                     all_paths.push(p);
                 }
-                let filter = devmap_query::NameQueryFilter::new(&all_paths, &languages, &kinds)
+                let mut all_kinds = kinds;
+                if let Some(k) = kind {
+                    if !all_kinds.iter().any(|existing| existing == &k) {
+                        all_kinds.push(k);
+                    }
+                }
+                let filter = devmap_query::NameQueryFilter::new(&all_paths, &languages, &all_kinds)
                     .map_err(anyhow::Error::msg)?;
                 let options = devmap_query::DeadQueryOptions {
                     filter: filter.as_ref(),
@@ -3989,7 +4030,10 @@ pub(crate) fn dispatch_with_stacked(
                 Ok(payload)
             }
             "clones" => {
-                let wanted = kind.as_deref().and_then(devmap_query::parse_clone_kind);
+                let wanted = clone_kind
+                    .as_deref()
+                    .or(kind.as_deref())
+                    .and_then(devmap_query::parse_clone_kind);
                 let gran = granularity
                     .as_deref()
                     .and_then(devmap_query::parse_clone_granularity)
@@ -4025,7 +4069,13 @@ pub(crate) fn dispatch_with_stacked(
                 if let Some(p) = path {
                     all_paths.push(p);
                 }
-                let clone_kind = kind.as_deref().and_then(devmap_query::parse_clone_kind);
+                let mut all_kinds = kinds;
+                if let Some(k) = kind {
+                    if !all_kinds.iter().any(|existing| existing == &k) {
+                        all_kinds.push(k);
+                    }
+                }
+                let clone_kind = clone_kind.as_deref().and_then(devmap_query::parse_clone_kind);
                 let gran = granularity
                     .as_deref()
                     .and_then(devmap_query::parse_clone_granularity)
@@ -4036,7 +4086,7 @@ pub(crate) fn dispatch_with_stacked(
                     since: since.as_deref(),
                     delta,
                     languages: &languages,
-                    kinds: &kinds,
+                    kinds: &all_kinds,
                     min_confidence,
                     clone_kind,
                     min_nodes,
@@ -8717,6 +8767,7 @@ mod workspace_socket_tests {
                 command: IpcCommand::Diagnostics {
                     check: "graph_health".to_string(),
                     budget: small_budget,
+                    clone_kind: None,
                     kind: None,
                     min_nodes: 0,
                     path: None,
@@ -8869,6 +8920,54 @@ mod workspace_socket_tests {
                 "expected IPC merge_queue_plan to reject max_targets={max_targets}, limit={limit}"
             );
         }
+    }
+
+    #[test]
+    fn diagnostics_validates_kind_as_symbol_kind_and_clone_kind_as_clone_type() {
+        let mk_diag = |check: &str, kind: Option<&str>, clone_kind: Option<&str>| IpcRequest {
+            version: PROTOCOL_VERSION,
+            command: IpcCommand::Diagnostics {
+                check: check.to_string(),
+                budget: 2000,
+                clone_kind: clone_kind.map(str::to_string),
+                kind: kind.map(str::to_string),
+                min_nodes: 0,
+                path: None,
+                paths: Vec::new(),
+                languages: Vec::new(),
+                kinds: Vec::new(),
+                min_confidence: 0.0,
+                include_tests: false,
+                cross_file_only: false,
+                min_similarity: None,
+                granularity: None,
+                since: None,
+                delta: false,
+                no_churn: false,
+            },
+        };
+
+        // dead_symbols accepts symbol kind, rejects clone_kind and clone types in kind.
+        assert!(validate_request(&mk_diag("dead_symbols", Some("function"), None)).is_ok());
+        assert!(validate_request(&mk_diag("dead_symbols", None, Some("exact"))).is_err());
+        assert!(validate_request(&mk_diag("dead_symbols", Some("exact"), None)).is_err());
+
+        // clones accepts clone_kind, accepts deprecated clone type in kind when clone_kind absent,
+        // rejects both together, and rejects symbol kinds in kind.
+        assert!(validate_request(&mk_diag("clones", None, Some("exact"))).is_ok());
+        assert!(validate_request(&mk_diag("clones", Some("exact"), None)).is_ok());
+        assert!(validate_request(&mk_diag("clones", Some("exact"), Some("near"))).is_err());
+        assert!(validate_request(&mk_diag("clones", Some("function"), None)).is_err());
+
+        // snapshot accepts both symbol kind and clone_kind, rejects clone type in kind.
+        assert!(
+            validate_request(&mk_diag("snapshot", Some("function"), Some("structural"))).is_ok()
+        );
+        assert!(validate_request(&mk_diag("snapshot", Some("exact"), None)).is_err());
+
+        // graph_health rejects both kind and clone_kind.
+        assert!(validate_request(&mk_diag("graph_health", Some("function"), None)).is_err());
+        assert!(validate_request(&mk_diag("graph_health", None, Some("exact"))).is_err());
     }
 
     #[test]

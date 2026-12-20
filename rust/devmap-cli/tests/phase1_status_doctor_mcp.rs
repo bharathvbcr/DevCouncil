@@ -97,6 +97,27 @@ fn mcp_print_config_omits_db_by_default_and_uses_absolute_command() {
         Path::new(command).is_absolute(),
         "must write an absolute path: {command}"
     );
+    assert_eq!(
+        payload["mcpServers"]["devmap"]["env"]["DEVMAP_MCP_TOOLS"],
+        json!("core"),
+        "mcp --print-config must emit DEVMAP_MCP_TOOLS=core by default: {payload}"
+    );
+
+    let all_out = run(
+        &root,
+        &["--json", "mcp", "--print-config", "--tools", "all"],
+    );
+    assert!(
+        all_out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&all_out.stderr)
+    );
+    let all_payload = one_json(&all_out, "mcp --print-config --tools all");
+    assert_eq!(
+        all_payload["mcpServers"]["devmap"]["env"]["DEVMAP_MCP_TOOLS"],
+        json!("all"),
+        "mcp --print-config --tools all must emit DEVMAP_MCP_TOOLS=all: {all_payload}"
+    );
 }
 
 #[test]
