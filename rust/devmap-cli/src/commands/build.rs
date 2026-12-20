@@ -1119,6 +1119,7 @@ fn run_build(
                                                                 &mut analysis_extractions,
                                                                 &frame.changed_extractions,
                                                                 &frame.deleted_paths,
+                                                                true,
                                                             );
                                                         }
                                                         let prev_analysis_bundle = match analysis_state_res {
@@ -1149,6 +1150,7 @@ fn run_build(
                                                             &mut analysis_extractions,
                                                             &changed_extractions,
                                                             &deleted_paths,
+                                                            false,
                                                         );
 
                                                         let (

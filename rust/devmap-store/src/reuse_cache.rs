@@ -111,13 +111,20 @@ pub fn delta_reuse_dir(repo: &Path) -> PathBuf {
     devmap_extract::paths::state_dir(repo).join(delta_reuse_dir_name())
 }
 
+/// Maximum number of `.json.zst` blobs in `reuse_dir(repo)` for which delta
+/// builds still run full per-blob metadata validation (< 1 ms) to catch
+/// in-place file overwrites that do not bump the parent directory's mtime.
+/// Larger repositories rely on the O(1) generation-bound directory metadata
+/// check and fall back to full validation on mismatch.
+const SMALL_REUSE_DIR_FULL_CHECK_LIMIT: usize = 256;
+
 /// Generation-bound directory metadata stamp for `reuse_dir(repo)`, paired with
 /// the full per-blob fingerprint from the last full reuse write.
 ///
 /// Delta builds verify `(generation_id, created_at_bits)` and `stat(reuse_dir)`
 /// in O(1) instead of `stat()`-ing thousands of `.json.zst` blobs on every edit,
 /// falling back to full [`reuse_blobs_fingerprint`] validation only when
-/// directory metadata mismatches.
+/// directory metadata mismatches (or for small repos with <= 256 blobs).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReuseDirStamp {
@@ -126,6 +133,7 @@ struct ReuseDirStamp {
     dir_mtime_ns: u128,
     dir_ino: u64,
     dir_ctime_ns: i64,
+    blob_count: usize,
     blobs_fingerprint: String,
 }
 
@@ -347,12 +355,17 @@ pub fn persist_analysis_state_snapshot_borrowed(
     })
 }
 
-/// Apply changed and deleted extractions to a slimmed `analysis_extractions`
-/// slice in place.
+/// Apply changed and deleted extractions to `analysis_extractions` in place.
+///
+/// Pass `slim_changed = true` when replaying historical delta journal frames
+/// (whose full payloads are already stored in SQLite) and `slim_changed = false`
+/// when applying the current build's changed files so `save_generation_*`
+/// persists full extraction payloads to SQLite.
 pub fn apply_extractions_delta_to_analysis(
     analysis_extractions: &mut Vec<Extraction>,
     changed_extractions: &[Extraction],
     deleted_paths: &[String],
+    slim_changed: bool,
 ) {
     if !deleted_paths.is_empty() {
         let deleted: BTreeSet<&str> = deleted_paths.iter().map(String::as_str).collect();
@@ -363,7 +376,14 @@ pub fn apply_extractions_delta_to_analysis(
     }
     let mut changed_by_path: std::collections::HashMap<&str, Extraction> = changed_extractions
         .iter()
-        .map(|ext| (ext.file_path.as_str(), ext.for_analysis_cache()))
+        .map(|ext| {
+            let entry = if slim_changed {
+                ext.for_analysis_cache()
+            } else {
+                ext.clone()
+            };
+            (ext.file_path.as_str(), entry)
+        })
         .collect();
     for slot in analysis_extractions.iter_mut() {
         if let Some(updated) = changed_by_path.remove(slot.file_path.as_str()) {
@@ -381,7 +401,7 @@ pub fn apply_extractions_delta_to_analysis(
 /// (metadata-only: filename, byte length, modification time, and Unix inode/ctime).
 /// If any `.json.zst` blob is externally deleted, corrupted, or tampered with,
 /// the fingerprint mismatches and the delta path falls back to per-file reuse.
-fn reuse_blobs_fingerprint(dir: &Path) -> Result<String, String> {
+fn reuse_blobs_fingerprint(dir: &Path) -> Result<(String, usize), String> {
     let entries =
         std::fs::read_dir(dir).map_err(|e| format!("read reuse dir {}: {e}", dir.display()))?;
     let mut records: Vec<(String, u64, u128, u64, i64)> = Vec::new();
@@ -423,7 +443,7 @@ fn reuse_blobs_fingerprint(dir: &Path) -> Result<String, String> {
         hasher.update(ino.to_le_bytes());
         hasher.update(ctime_ns.to_le_bytes());
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok((format!("{:x}", hasher.finalize()), records.len()))
 }
 
 const ANALYSIS_EXTRACTIONS_MAGIC: &[u8; 8] = b"DMEXAN01";
@@ -557,12 +577,14 @@ pub fn check_delta_sidecars_eligible(
         return Err("reuse directory stamp generation mismatch".to_string());
     }
     let (dir_mtime_ns, dir_ino, dir_ctime_ns) = dir_metadata_tuple(&dir)?;
-    if dir_mtime_ns != saved_dir_stamp.dir_mtime_ns
+    let dir_metadata_changed = dir_mtime_ns != saved_dir_stamp.dir_mtime_ns
         || dir_ino != saved_dir_stamp.dir_ino
-        || dir_ctime_ns != saved_dir_stamp.dir_ctime_ns
-    {
-        // Directory metadata changed externally; fall back to full per-blob validation.
-        let current_fp = reuse_blobs_fingerprint(&dir)?;
+        || dir_ctime_ns != saved_dir_stamp.dir_ctime_ns;
+    if dir_metadata_changed || saved_dir_stamp.blob_count <= SMALL_REUSE_DIR_FULL_CHECK_LIMIT {
+        // Directory metadata changed externally or the repo is small enough
+        // that full per-blob validation costs < 1 ms (catching in-place
+        // overwrites that do not bump the parent directory's mtime).
+        let (current_fp, _) = reuse_blobs_fingerprint(&dir)?;
         if saved_dir_stamp.blobs_fingerprint != current_fp {
             return Err("reuse cache blobs changed externally".to_string());
         }
@@ -766,15 +788,15 @@ fn finalize_delta_sidecars_inner(
     let delta_dir = delta_reuse_dir(repo);
     std::fs::create_dir_all(&delta_dir)
         .map_err(|e| format!("could not create {}: {e}", delta_dir.display()))?;
-    let blobs_fingerprint = if recompute_blobs_fingerprint {
+    let (blobs_fingerprint, blob_count) = if recompute_blobs_fingerprint {
         reuse_blobs_fingerprint(&dir)?
     } else {
         let prior = std::fs::read(delta_dir.join(BLOBS_FINGERPRINT_FILE))
             .ok()
             .and_then(|bytes| serde_json::from_slice::<ReuseDirStamp>(&bytes).ok())
-            .map(|stamp| stamp.blobs_fingerprint);
+            .map(|stamp| (stamp.blobs_fingerprint, stamp.blob_count));
         match prior {
-            Some(fp) => fp,
+            Some(pair) => pair,
             None => reuse_blobs_fingerprint(&dir)?,
         }
     };
@@ -802,6 +824,7 @@ fn finalize_delta_sidecars_inner(
         dir_mtime_ns,
         dir_ino,
         dir_ctime_ns,
+        blob_count,
         blobs_fingerprint,
     };
     let dir_stamp_bytes = serde_json::to_vec(&dir_stamp)
