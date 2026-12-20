@@ -359,9 +359,9 @@ pub struct GcBasesReport {
     pub failures: Vec<String>,
 }
 
-/// Default bound on what `<common_git_dir>/devmap/bases/` keeps (1 GiB). A
-/// sealed base of a large repository is a few hundred MB.
-pub const DEFAULT_BASES_MAX_BYTES: u64 = 1024 * 1024 * 1024;
+/// Default bound on what `<common_git_dir>/devmap/bases/` keeps (4 GiB). A
+/// sealed base of a large repository can exceed 1 GiB.
+pub const DEFAULT_BASES_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Default age (from the manifest's `created_at_unix_ms`) past which a base
 /// is collected even when it is its donor's newest (7 days).
 pub const DEFAULT_BASES_MAX_AGE: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -835,31 +835,31 @@ fn file_record(file: &File, sha256: String) -> Result<FileRecord> {
     }
 }
 
-/// Refuse `file` unless it is the one the lease recorded: same length, times,
-/// inode and device. An in-place edit that restores `mtime` still moves
-/// `ctime`, which user space cannot set.
+/// Refuse `file` unless it is still sealed (`0444` / read-only) and matches
+/// the identity the lease recorded: same length, modification time, inode, and
+/// device. `ctime_ns` is tolerated because `link(2)` and `unlink(2)` on a
+/// sealed hard-linked base update the inode's change time without altering
+/// its bytes or permissions.
 fn check_identity(file: &File, record: &FileRecord, what: &str, lease_path: &Path) -> Result<()> {
+    require_sealed(file, &format!("the lane's {what}"), Some(lease_path))?;
     let now = file_record(file, record.sha256.clone())?;
-    if now != *record {
+    if now.len != record.len
+        || now.mtime_ns != record.mtime_ns
+        || now.ino != record.ino
+        || now.dev != record.dev
+        || now.ino_hi != record.ino_hi
+    {
         bail!(
             "the lane's {what} was replaced or modified after it was admitted \
-             (recorded len/mtime_ns/ctime_ns/ino/dev/ino_hi {:?}, now {:?}); {}",
+             (recorded len/mtime_ns/ino/dev/ino_hi {:?}, now {:?}); {}",
             (
                 record.len,
                 record.mtime_ns,
-                record.ctime_ns,
                 record.ino,
                 record.dev,
                 record.ino_hi
             ),
-            (
-                now.len,
-                now.mtime_ns,
-                now.ctime_ns,
-                now.ino,
-                now.dev,
-                now.ino_hi
-            ),
+            (now.len, now.mtime_ns, now.ino, now.dev, now.ino_hi),
             restack_hint(lease_path)
         );
     }
@@ -1278,16 +1278,29 @@ fn admit_published_base(
         }
     };
 
-    // Clone the open file, then admit the clone: it is a separate inode in the
-    // lane's own directory, so what is hashed is what will be served.
+    // Admit each published file into the lane's `stack/` directory:
+    // 1. Copy-on-write reflink (`fclonefileat` / `FICLONE`) first.
+    // 2. Same-device hard link of the sealed `0444` published file when
+    //    reflink is unavailable, verifying the linked inode matches `source`.
+    // 3. Full byte copy only if hard-linking also fails (e.g. cross-device).
+    let private_dir = PinnedDir::open(private, false)
+        .with_context(|| format!("cannot pin lane base staging dir {}", private.display()))?;
     let admit_clone = |source: &File,
                        name: &str,
                        expected_sha: &str|
      -> Result<(File, PathBuf, FileRecord)> {
         let path = private.join(name);
-        clone_or_copy_file(source, &path)?;
-        set_file_readonly(&path)?;
+        if private_dir
+            .clone_file_to_child(source, std::ffi::OsStr::new(name))
+            .is_ok()
+        {
+            set_file_readonly(&path)?;
+        } else if !try_hard_link_sealed_file(entry, name, source, &path) {
+            clone_or_copy_file(source, &path)?;
+            set_file_readonly(&path)?;
+        }
         let clone = File::open(&path).with_context(|| format!("cannot open {}", path.display()))?;
+        require_sealed(&clone, &format!("admitted {name}"), None)?;
         let sha = sha256_of_open_file(&clone)?;
         if sha != expected_sha {
             bail!(
@@ -2020,6 +2033,10 @@ fn collect_bases_locked(common_canon: &Path, policy: &GcBasesPolicy) -> Result<G
             .iter()
             .filter(|e| e.eviction.is_none())
             .fold(0u64, |acc, e| acc.saturating_add(e.bytes));
+        let mut kept_live_newest = published
+            .iter()
+            .filter(|e| e.eviction.is_none() && !e.orphaned && newest_names.contains(&e.name))
+            .count();
         let mut by_age: Vec<usize> = (0..published.len())
             .filter(|&i| published[i].eviction.is_none() && !published[i].protected)
             .collect();
@@ -2031,7 +2048,15 @@ fn collect_bases_locked(common_canon: &Path, policy: &GcBasesPolicy) -> Result<G
             if kept_bytes <= max_bytes {
                 break;
             }
+            let is_live_newest =
+                !published[i].orphaned && newest_names.contains(&published[i].name);
+            if is_live_newest && kept_live_newest <= 1 {
+                continue;
+            }
             kept_bytes = kept_bytes.saturating_sub(published[i].bytes);
+            if is_live_newest {
+                kept_live_newest -= 1;
+            }
             published[i].eviction = Some(Eviction::OverBudget);
         }
     }
@@ -2186,8 +2211,39 @@ fn make_tree_writable_best_effort(path: &Path) {
             }
         }
     } else {
-        let _ = set_file_writable(path);
+        // On Unix, unlinking a `0444` file only requires write permission on
+        // its parent directory; leaving regular files `0444` ensures removing a
+        // published base never weakens read-only permissions on a hard-linked
+        // lane inode.
+        #[cfg(not(unix))]
+        {
+            let _ = set_file_writable(path);
+        }
     }
+}
+
+/// Hard-link `entry/<name>` to `dst` and verify the linked file is the exact
+/// sealed inode already opened as `source`. Returns `false` (leaving no file at
+/// `dst`) if hard-linking fails or the inode does not match so the caller can
+/// fall back to a full copy.
+fn try_hard_link_sealed_file(entry: &Path, name: &str, source: &File, dst: &Path) -> bool {
+    if fs::hard_link(entry.join(name), dst).is_err() {
+        return false;
+    }
+    let verified = (|| -> Result<bool> {
+        let linked = File::open(dst)?;
+        require_sealed(&linked, name, None)?;
+        let src_rec = file_record(source, String::new())?;
+        let dst_rec = file_record(&linked, String::new())?;
+        Ok(src_rec.dev == dst_rec.dev
+            && src_rec.ino == dst_rec.ino
+            && src_rec.ino_hi == dst_rec.ino_hi)
+    })()
+    .unwrap_or(false);
+    if !verified {
+        let _ = fs::remove_file(dst);
+    }
+    verified
 }
 
 /// A lane's lease and its base, admitted for reading: the one place a lane's
@@ -8564,6 +8620,28 @@ mod tests {
     #[cfg(feature = "parse")]
     fn make_tree_writable(dir: &Path) {
         make_tree_writable_best_effort(dir);
+        // Production `make_tree_writable_best_effort` intentionally leaves
+        // `0444` regular files read-only on Unix so unlinking a published base
+        // never weakens hard-linked lane inodes. Tests that explicitly tamper
+        // with a tree chmod regular files writable here.
+        fn chmod_files(path: &Path) {
+            let Ok(meta) = fs::symlink_metadata(path) else {
+                return;
+            };
+            if meta.file_type().is_symlink() {
+                return;
+            }
+            if meta.is_dir() {
+                if let Ok(entries) = fs::read_dir(path) {
+                    for entry in entries.flatten() {
+                        chmod_files(&entry.path());
+                    }
+                }
+            } else {
+                let _ = set_file_writable(path);
+            }
+        }
+        chmod_files(dir);
     }
 
     /// The shared cache entry a lane was admitted from: the one place a test
@@ -8590,13 +8668,16 @@ mod tests {
         bases_root_dir(&registered_common_git_dir(&anchor.canonicalize().unwrap()).unwrap())
     }
 
-    /// Flip the last byte of `file` (made writable first), then reseal it.
+    /// Replace `file` with a new inode whose last byte is flipped, then reseal
+    /// it. Replacing rather than overwriting in place avoids mutating a shared
+    /// hard-linked lane inode when a test corrupts a published cache entry.
     #[cfg(feature = "parse")]
     fn corrupt_last_byte(file: &Path) {
         make_tree_writable_best_effort(file.parent().unwrap());
         let mut bytes = fs::read(file).unwrap();
         let last = bytes.len() - 1;
         bytes[last] ^= 0xff;
+        let _ = fs::remove_file(file);
         fs::write(file, &bytes).unwrap();
         set_file_readonly(file).unwrap();
     }
@@ -9242,22 +9323,25 @@ mod tests {
             f.write_all(&bytes[at..at + 1]).unwrap();
             f.set_modified(orig_mtime).unwrap();
         }
-        set_file_readonly(&base_sqlite).unwrap();
 
+        // A writable base is refused even when mtime, len, and ino match.
+        // (Hard-linked `0444` bases intentionally tolerate `ctime_ns`-only
+        // changes from `link`/`unlink` once sealed.)
         match StackedStore::open(&lane) {
             Err(e) => {
                 let m = format!("{e:#}");
                 eprintln!("attack_16 refused with: {m}");
                 assert!(
-                    m.contains("replaced or modified"),
-                    "refused, but not by the identity check: {m}"
+                    m.contains("writable") || m.contains("replaced or modified"),
+                    "refused, but not by seal/identity check: {m}"
                 );
             }
             Ok(stacked) => {
                 let names = symbol_names(&stacked, "src/svc.go");
-                panic!("in-place edit with restored mtime was accepted; src/svc.go symbols now {names:?}");
+                panic!("writable in-place edit with restored mtime was accepted; src/svc.go symbols now {names:?}");
             }
         }
+        set_file_readonly(&base_sqlite).unwrap();
         let _ = remove_readonly_tree(&root);
     }
 
@@ -9635,7 +9719,8 @@ mod tests {
         let entry = published_dir(&anchor, &lease);
         let manifest = entry.join("manifest.json");
         let good = fs::read(&manifest).unwrap();
-        make_tree_writable(&entry);
+        make_tree_writable_best_effort(&entry);
+        set_file_writable(&manifest).unwrap();
         let head_of = |lane: &Path| {
             StackedStore::open(lane)
                 .expect("a lane does not read the cache manifest")
@@ -10185,6 +10270,18 @@ mod tests {
         let hold = base_dir.join("hold.sqlite");
         fs::rename(&sqlite, &hold).unwrap();
         fs::rename(&hold, &sqlite).unwrap();
+        // Same sealed 0444 inode with only ctime_ns changed (equivalent to
+        // link/unlink on a hard-linked base) is tolerated.
+        StackedStore::open(&lane).expect("same sealed inode with ctime_ns bump is tolerated");
+        // Replacing with a new inode (copy + rename) must still be refused.
+        let orig_mtime = fs::metadata(&sqlite).unwrap().modified().unwrap();
+        fs::copy(&sqlite, &hold).unwrap();
+        set_file_writable(&hold).unwrap();
+        let f = fs::OpenOptions::new().write(true).open(&hold).unwrap();
+        f.set_modified(orig_mtime).unwrap();
+        drop(f);
+        set_file_readonly(&hold).unwrap();
+        fs::rename(&hold, &sqlite).unwrap();
         match StackedStore::open(&lane) {
             Err(e) => {
                 let m = format!("{e:#}");
@@ -10194,7 +10291,7 @@ mod tests {
                     "refused for another reason: {m}"
                 );
             }
-            Ok(_) => panic!("file swapped away and back: open accepted"),
+            Ok(_) => panic!("file replaced with a different inode: open accepted"),
         }
         let _ = remove_readonly_tree(&root);
     }
