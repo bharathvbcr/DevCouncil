@@ -384,3 +384,130 @@ func TestRedirectWritesInRootSeparatesSiblingGitWritesFromCallerRedirects(t *tes
 		t.Fatalf("SiblingWrites[0].Deletes = %v; want [old.go]", delSet.SiblingWrites[0].Deletes)
 	}
 }
+
+func TestParseGitVersionAndRelativePathsSupport(t *testing.T) {
+	cases := []struct {
+		line     string
+		wantOK   bool
+		wantSupp bool
+	}{
+		{"git version 2.47.9", true, false},
+		{"git version 2.48.0", true, true},
+		{"git version 2.48.0 (Apple Git-155)", true, true},
+		{"git version 2.56.1.windows.1", true, true},
+		{"git version 3.0.0", true, true},
+		{"hub version 2.50.0", false, false},
+		{"", false, false},
+	}
+	for _, tc := range cases {
+		maj, min, _, ok := parseGitVersion(tc.line)
+		if ok != tc.wantOK {
+			t.Errorf("parseGitVersion(%q) ok=%v; want %v", tc.line, ok, tc.wantOK)
+			continue
+		}
+		if ok && versionSupportsRelativeWorktreePaths(maj, min) != tc.wantSupp {
+			t.Errorf("versionSupportsRelativeWorktreePaths(%q) = %v; want %v", tc.line, !tc.wantSupp, tc.wantSupp)
+		}
+	}
+}
+
+func TestRelocatedLegacyWorktreeRepairsBoundedAndRejectsForgedPointers(t *testing.T) {
+	outer := t.TempDir()
+	oldParent := filepath.Join(outer, "old-mount")
+	newParent := filepath.Join(outer, "new-mount")
+	oldMain := filepath.Join(oldParent, "repo")
+	oldWt := filepath.Join(oldParent, "wt-legacy")
+	if err := os.MkdirAll(oldMain, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	runGit := func(dir string, args ...string) {
+		t.Helper()
+		cmd := exec.Command("git", append([]string{"-C", dir}, args...)...)
+		cmd.Env = append(os.Environ(),
+			"GIT_AUTHOR_NAME=Test",
+			"GIT_AUTHOR_EMAIL=test@example.com",
+			"GIT_COMMITTER_NAME=Test",
+			"GIT_COMMITTER_EMAIL=test@example.com",
+		)
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git -C %s %v failed: %v\n%s", dir, args, err, out)
+		}
+	}
+
+	runGit(oldMain, "init", "-b", "main")
+	if err := os.WriteFile(filepath.Join(oldMain, "README.md"), []byte("hello\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(oldMain, "add", "README.md")
+	runGit(oldMain, "commit", "-m", "init")
+	// Create worktree WITHOUT --relative-paths (simulating legacy pre-2.48 worktree).
+	runGit(oldMain, "worktree", "add", "--no-relative-paths", "-b", "feat-legacy", oldWt)
+
+	beforeDotGit, err := os.ReadFile(filepath.Join(oldWt, ".git"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(beforeDotGit), oldParent) {
+		t.Fatalf("expected legacy absolute gitdir pointer containing %q, got %q", oldParent, string(beforeDotGit))
+	}
+
+	// Relocate entire parent directory to a new mount path.
+	if err := os.Rename(oldParent, newParent); err != nil {
+		t.Fatal(err)
+	}
+	newMain := filepath.Join(newParent, "repo")
+	newWt := filepath.Join(newParent, "wt-legacy")
+
+	// 1. Forged worktree outside the relocated boundary pointing at stale oldMain admin must be REJECTED.
+	forgedWt := filepath.Join(outer, "forged-outside")
+	if err := os.MkdirAll(forgedWt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(forgedWt, ".git"), beforeDotGit, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := SameRegisteredWorktree(newMain, forgedWt); ok {
+		t.Fatalf("forged outside worktree must be rejected, got %q", got)
+	}
+
+	// 2. Symlinked .git pointing to stale worktree's .git must be REJECTED.
+	symlinkWt := filepath.Join(newParent, "symlink-wt")
+	if err := os.MkdirAll(symlinkWt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(newWt, ".git"), filepath.Join(symlinkWt, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	if got, ok := SameRegisteredWorktree(newMain, symlinkWt); ok {
+		t.Fatalf("symlinked .git worktree must be rejected, got %q", got)
+	}
+
+	// 3. Genuine relocated legacy worktree succeeds via bounded repair.
+	got, ok := SameRegisteredWorktree(newMain, newWt)
+	if !ok {
+		t.Fatalf("expected relocated legacy worktree %q to succeed via bounded repair", newWt)
+	}
+	if !sameWorktreePath(got, newWt) {
+		t.Fatalf("SameRegisteredWorktree = %q; want %q", got, newWt)
+	}
+
+	// Verify pointers were repaired (relative when Git >= 2.48).
+	afterDotGit, err := os.ReadFile(filepath.Join(newWt, ".git"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(afterDotGit), oldParent) {
+		t.Fatalf("expected stale pointer to be repaired, still got %q", string(afterDotGit))
+	}
+	if gitSupportsRelativeWorktreePaths() {
+		rawTarget := strings.TrimSpace(strings.TrimPrefix(string(afterDotGit), "gitdir: "))
+		if filepath.IsAbs(rawTarget) {
+			t.Fatalf("expected relative gitdir pointer after repair on Git >= 2.48, got %q", rawTarget)
+		}
+	}
+
+	// Verify git status works inside the repaired worktree.
+	runGit(newWt, "status", "--short")
+}

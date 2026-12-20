@@ -15,6 +15,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
@@ -60,10 +61,11 @@ type RunRequest struct {
 // SuiteResult aggregates all three hosted PR Gate verification stages executed
 // against a single ephemeral checkout.
 type SuiteResult struct {
-	PRGate    prgate.Report
-	PRGateErr error
-	Verify    VerifyReport
-	Dedup     DedupReport
+	PRGate                prgate.Report
+	PRGateErr             error
+	Verify                VerifyReport
+	Dedup                 DedupReport
+	ShortCircuitedByDedup bool
 }
 
 // Runner executes `devcouncil pr-gate` against a pull request and returns the
@@ -368,7 +370,10 @@ func (r *CLIRunner) prepareCheckoutWithOptions(runCtx context.Context, req RunRe
 		return nil, fmt.Errorf("checkout HEAD mismatch: got %s, expected %s", actualHead, req.HeadSHA)
 	}
 
-	toolVersion := r.resolveToolVersion(runCtx, baseEnv)
+	var toolVersion string
+	if r.Cache != nil || r.Verdicts != nil {
+		toolVersion = r.resolveToolVersion(runCtx, baseEnv)
+	}
 	stackedSeeded := false
 	if r.Cache != nil && lease != nil && seedStacked && r.BuildIndex && strings.TrimSpace(r.DevMapBin) != "" {
 		if ensurePathOutside(repoDir, r.DevMapBin) == nil {
@@ -733,6 +738,9 @@ func (r *CLIRunner) Run(ctx context.Context, req RunRequest) (prgate.Report, err
 	if err != nil {
 		return prgate.Report{}, err
 	}
+	if res.ShortCircuitedByDedup {
+		return prgate.Report{}, errors.New("PR Gate evaluation short-circuited by Stage 1 deduplication collision")
+	}
 	if res.PRGateErr != nil {
 		return prgate.Report{}, res.PRGateErr
 	}
@@ -778,10 +786,11 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 	if inspectedCount < len(req.Siblings) {
 		inspectedCount = len(req.Siblings)
 	}
-	dedupReport := runLocalDedup(
+	dedupReport := runLocalDedupWithDevMap(
 		runCtx,
 		checkout.repoDir,
 		checkout.noAuthGitEnv,
+		r.DevMapBin,
 		req.BaseSHA,
 		req.HeadSHA,
 		req.BaseRef,
@@ -789,6 +798,13 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 		inspectedCount,
 		checkout.dedupDegraded,
 	)
+
+	if dedupReport.HasBlockingCollision() {
+		return SuiteResult{
+			Dedup:                 dedupReport,
+			ShortCircuitedByDedup: true,
+		}, nil
+	}
 
 	// Clean-rebase verdict cache lookup by git patch-id --stable:
 	// when the patch-id matches a non-expired verdict for the same tenant + baseRef + toolVersion
@@ -811,7 +827,7 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 				Dedup:  dedupReport,
 			}
 			if len(checkout.fetchedSiblings) > 0 {
-				plan, labels := r.runMergeQueuePlanStage(runCtx, checkout, req)
+				plan, labels := r.runMergeQueuePlanStage(runCtx, checkout, req, dedupReport)
 				result.Dedup.MergeQueuePlan = plan
 				result.Dedup.MergeQueueLabels = labels
 			}
@@ -836,7 +852,7 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 	}
 
 	// Stage 2: Deterministic Manvi verification (`dcverify` + range/policy gates).
-	verifyReport := runManviVerifyStage(runCtx, checkout.repoDir, req.BaseSHA, req.HeadSHA, r.DCVerifyBin)
+	verifyReport, rangeRes, mergeBaseSHA := runManviVerifyStage(runCtx, checkout.repoDir, req.BaseSHA, req.HeadSHA, r.DCVerifyBin)
 
 	// Stage 3: Existing `devcouncil pr-gate` static analysis + DevMap blast.
 	// When the job worktree was already seeded with a Glean-style stacked delta
@@ -854,6 +870,31 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 		"--json-out", jsonOut,
 		fmt.Sprintf("--build-index=%t", buildIndex),
 		"--timeout", timeout.String(),
+	}
+	if gitrev.IsSHA40(mergeBaseSHA) {
+		precomputedPath := filepath.Join(checkout.workDir, "precomputed-verify.json")
+		handoffBytes, marshalErr := json.Marshal(verify.PrecomputedRangeHandoff{
+			BaseSHA:      req.BaseSHA,
+			MergeBaseSHA: mergeBaseSHA,
+			HeadSHA:      req.HeadSHA,
+			GateMode:     "enforce",
+			Result:       rangeRes,
+		})
+		if marshalErr != nil {
+			return SuiteResult{
+				Verify:    verifyReport,
+				Dedup:     dedupReport,
+				PRGateErr: fmt.Errorf("marshal precomputed verify handoff: %w", marshalErr),
+			}, nil
+		}
+		if writeErr := os.WriteFile(precomputedPath, handoffBytes, 0o600); writeErr != nil {
+			return SuiteResult{
+				Verify:    verifyReport,
+				Dedup:     dedupReport,
+				PRGateErr: fmt.Errorf("write precomputed verify handoff: %w", writeErr),
+			}, nil
+		}
+		args = append(args, "--precomputed-verify-json", precomputedPath)
 	}
 	if r.DevMapBin != "" {
 		args = append(args, "--devmap", r.DevMapBin)
@@ -923,7 +964,7 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 
 	// Stage 4: Advisory DevMap N-by-N merge-queue planning across target + fetched siblings.
 	if len(checkout.fetchedSiblings) > 0 {
-		plan, labels := r.runMergeQueuePlanStage(runCtx, checkout, req)
+		plan, labels := r.runMergeQueuePlanStage(runCtx, checkout, req, dedupReport)
 		result.Dedup.MergeQueuePlan = plan
 		result.Dedup.MergeQueueLabels = labels
 	}
@@ -957,10 +998,11 @@ func (r *CLIRunner) RunDedupOnly(ctx context.Context, req RunRequest) (DedupRepo
 	if inspectedCount < len(req.Siblings) {
 		inspectedCount = len(req.Siblings)
 	}
-	dedupReport := runLocalDedup(
+	dedupReport := runLocalDedupWithDevMap(
 		runCtx,
 		checkout.repoDir,
 		checkout.noAuthGitEnv,
+		r.DevMapBin,
 		req.BaseSHA,
 		req.HeadSHA,
 		req.BaseRef,
@@ -968,8 +1010,8 @@ func (r *CLIRunner) RunDedupOnly(ctx context.Context, req RunRequest) (DedupRepo
 		inspectedCount,
 		checkout.dedupDegraded,
 	)
-	if len(checkout.fetchedSiblings) > 0 {
-		plan, labels := r.runMergeQueuePlanStage(runCtx, checkout, req)
+	if !dedupReport.HasBlockingCollision() && len(checkout.fetchedSiblings) > 0 {
+		plan, labels := r.runMergeQueuePlanStage(runCtx, checkout, req, dedupReport)
 		dedupReport.MergeQueuePlan = plan
 		dedupReport.MergeQueueLabels = labels
 	}
@@ -1044,6 +1086,7 @@ func (r *CLIRunner) runMergeQueuePlanStage(
 	ctx context.Context,
 	checkout *ephemeralCheckout,
 	req RunRequest,
+	dedupReport DedupReport,
 ) (*devmap.MergeQueuePlanReport, map[string]string) {
 	labels := make(map[string]string, 1+len(checkout.fetchedSiblings))
 	targets := make([]string, 0, 1+len(checkout.fetchedSiblings))
@@ -1066,6 +1109,22 @@ func (r *CLIRunner) runMergeQueuePlanStage(
 			labels[sib.HeadSHA] = fmt.Sprintf("pr-%d", sib.Number)
 			targets = append(targets, sib.HeadSHA)
 		}
+	}
+
+	var externalConflicts []devmap.ExternalConflictPair
+	for _, ov := range dedupReport.Overlaps {
+		if !ov.HasConflict || ov.HeadSHA == "" || ov.HeadSHA == req.HeadSHA {
+			continue
+		}
+		if _, included := labels[ov.HeadSHA]; !included {
+			continue
+		}
+		externalConflicts = append(externalConflicts, devmap.ExternalConflictPair{
+			TargetA: req.HeadSHA,
+			TargetB: ov.HeadSHA,
+			Source:  "git_merge_tree",
+			Paths:   append([]string(nil), ov.ConflictPaths...),
+		})
 	}
 
 	if strings.TrimSpace(r.DevMapBin) == "" {
@@ -1143,8 +1202,9 @@ func (r *CLIRunner) runMergeQueuePlanStage(
 	}
 
 	plan, err := client.MergeQueuePlan(ctx, targets, devmap.MergeQueuePlanOptions{
-		BaseRef:    req.BaseSHA,
-		MaxTargets: 1 + MaxSiblingFetches,
+		BaseRef:           req.BaseSHA,
+		MaxTargets:        1 + MaxSiblingFetches,
+		ExternalConflicts: externalConflicts,
 	})
 	if err != nil {
 		return &devmap.MergeQueuePlanReport{
