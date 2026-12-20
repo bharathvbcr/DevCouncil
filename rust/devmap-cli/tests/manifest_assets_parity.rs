@@ -106,10 +106,21 @@ fn debugging_and_impact_skills_route_literals_regressions_and_namesakes() {
 }
 
 #[test]
-fn antigravity_mcp_config_lists_every_manifest_devmap_tool() {
+fn antigravity_mcp_config_declares_only_core_tools_when_default_launch_omits_tools_all() {
     let root = repo_root();
     let manifest = load_manifest(&root);
-    let expected: Vec<&str> = manifest["tools"]
+    let core_tools: Vec<&str> = manifest["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter(|t| {
+            t["profiles"]
+                .as_array()
+                .is_some_and(|ps| ps.iter().any(|p| p.as_str() == Some("core")))
+        })
+        .map(|t| t["name"].as_str().expect("tool name"))
+        .collect();
+    let all_tools: Vec<&str> = manifest["tools"]
         .as_array()
         .expect("tools array")
         .iter()
@@ -120,17 +131,133 @@ fn antigravity_mcp_config_lists_every_manifest_devmap_tool() {
         .expect("read antigravity/config/mcp_config.json");
     let cfg: Value =
         serde_json::from_str(&cfg_raw).expect("parse antigravity/config/mcp_config.json");
-    let actual: Vec<&str> = cfg["mcpServers"]["devmap"]["tools"]
+    let devmap_cfg = &cfg["mcpServers"]["devmap"];
+    let args: Vec<&str> = devmap_cfg["args"]
+        .as_array()
+        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let has_tools_all_arg = args.windows(2).any(|w| w[0] == "--tools" && w[1] == "all")
+        || args.iter().any(|a| *a == "--tools=all");
+    let has_tools_all_env = devmap_cfg["env"]["DEVMAP_MCP_TOOLS"].as_str() == Some("all");
+
+    let actual: Vec<&str> = devmap_cfg["tools"]
         .as_array()
         .expect("mcpServers.devmap.tools array")
         .iter()
         .map(|v| v.as_str().expect("tool string"))
         .collect();
 
-    assert_eq!(
-        actual, expected,
-        "antigravity/config/mcp_config.json devmap.tools drifted from protocols/devmap/tools.v1.json"
+    if has_tools_all_arg || has_tools_all_env {
+        assert_eq!(
+            actual, all_tools,
+            "antigravity/config/mcp_config.json with --tools all must list all manifest tools"
+        );
+    } else {
+        assert_eq!(
+            actual, core_tools,
+            "antigravity/config/mcp_config.json launches default `devmap mcp` without `--tools all` \
+             or `DEVMAP_MCP_TOOLS=all`, so it must declare only the 11 `core` tools"
+        );
+    }
+}
+
+#[test]
+fn devmap_skill_and_claude_subagents_qualify_non_core_mcp_tools() {
+    let root = repo_root();
+    let manifest = load_manifest(&root);
+    let core_tools: std::collections::HashSet<&str> = manifest["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .filter(|t| {
+            t["profiles"]
+                .as_array()
+                .is_some_and(|ps| ps.iter().any(|p| p.as_str() == Some("core")))
+        })
+        .map(|t| t["name"].as_str().expect("tool name"))
+        .collect();
+    let non_core_tools: Vec<&str> = manifest["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .map(|t| t["name"].as_str().expect("tool name"))
+        .filter(|name| !core_tools.contains(name))
+        .collect();
+
+    // 1. rust/devmap-cli/skills/devmap/SKILL.md:
+    //    - Must attribute the 11-tool default to standalone `devmap mcp` as well as the plugin.
+    //    - Every table row naming a non-core MCP tool must carry a CLI or `--tools all` qualifier.
+    let skill = std::fs::read_to_string(root.join("rust/devmap-cli/skills/devmap/SKILL.md"))
+        .expect("read devmap/SKILL.md");
+    assert!(
+        skill.contains("Both standalone `devmap mcp` and the Dev Map plugin default to the 11 `core` MCP tools"),
+        "devmap/SKILL.md must attribute the 11-tool core default to standalone `devmap mcp` as well as the plugin"
     );
+    for line in skill.lines() {
+        if !line.starts_with('|') {
+            continue;
+        }
+        let cols: Vec<&str> = line.split('|').collect();
+        if cols.len() < 4 {
+            continue;
+        }
+        let mcp_col = cols[3];
+        for tool in &non_core_tools {
+            if mcp_col.contains(&format!("`{tool}`")) {
+                assert!(
+                    mcp_col.contains("CLI") || mcp_col.contains("--tools all"),
+                    "devmap/SKILL.md MCP column advertises non-core `{tool}` without a CLI or `--tools all` qualifier: {line}"
+                );
+            }
+        }
+    }
+
+    // 2. .claude/agents/devcouncil-*.md:
+    //    - YAML frontmatter `tools:` allowlist must not grant unserved non-core `devmap_*` tools.
+    //    - Any non-core `devmap_*` tool mentioned in the body must appear on a line with a CLI
+    //      or `--tools all` / `DEVMAP_MCP_TOOLS=all` qualifier.
+    for agent in [
+        "devcouncil-implementer.md",
+        "devcouncil-verifier.md",
+        "devcouncil-reviewer.md",
+    ] {
+        let rel = format!(".claude/agents/{agent}");
+        let content = std::fs::read_to_string(root.join(&rel)).expect("read subagent prompt");
+        let rest = content
+            .strip_prefix("---\n")
+            .expect("YAML frontmatter opening");
+        let (frontmatter, body) = rest
+            .split_once("\n---\n")
+            .expect("YAML frontmatter closing");
+
+        let granted_tools: std::collections::HashSet<&str> = frontmatter
+            .split(|c: char| c == ',' || c.is_whitespace())
+            .filter(|tok| !tok.is_empty())
+            .collect();
+        for tool in &non_core_tools {
+            let suffix = format!("__{tool}");
+            let matched = granted_tools
+                .iter()
+                .find(|tok| **tok == *tool || tok.ends_with(&suffix));
+            assert!(
+                matched.is_none(),
+                "{rel} frontmatter allowlists unserved non-core MCP tool `{tool}` via `{}`",
+                matched.unwrap()
+            );
+        }
+        for line in body.lines() {
+            for tool in &non_core_tools {
+                if line.contains(&format!("`{tool}`")) {
+                    assert!(
+                        line.contains("--tools all")
+                            || line.contains("DEVMAP_MCP_TOOLS=all")
+                            || line.contains("CLI"),
+                        "{rel} mentions non-core MCP tool `{tool}` without a CLI or `--tools all` qualifier:\n{line}"
+                    );
+                }
+            }
+        }
+    }
 }
 
 #[test]
