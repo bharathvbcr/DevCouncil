@@ -50,9 +50,10 @@ impl SeedMethod {
     }
 }
 
-/// The sidecars that follow a store: its CSR graph and the artifact stamp the
-/// manifest writes beside it. Each describes the one store it sits beside.
-pub const STORE_SIDECARS: [&str; 2] = [".csr", ".artifacts.json"];
+/// The sidecars that follow a store: its CSR graph, the artifact stamp the
+/// manifest writes beside it, and the FTS5 integrity watermark metadata token.
+/// Each describes the one store it sits beside.
+pub const STORE_SIDECARS: [&str; 3] = [".csr", ".artifacts.json", ".fts-watermark"];
 
 /// The SQLite files that follow a store while it is open or after a crash.
 /// A left-over one is replayed into whatever store is next placed beside it.

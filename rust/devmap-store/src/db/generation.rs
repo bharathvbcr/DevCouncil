@@ -1069,6 +1069,22 @@ impl Store {
         self.refuse_if_read_only()?;
         validate_head_sha(head_sha)?;
         let mut conn = lock_conn(&self.conn)?;
+        let current_head: Option<String> = conn
+            .query_row(
+                "SELECT head_sha FROM generations ORDER BY id DESC LIMIT 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(current_head) = current_head else {
+            return Err(refusal(
+                "no generation to restamp: nothing has been indexed yet — run `devmap build`",
+            ));
+        };
+        let needs_rebind_clear = normalize_seed_rebind && Self::seed_rebind_row(&conn)?.is_some();
+        if current_head == head_sha && !needs_rebind_clear {
+            return Ok(());
+        }
         let tx = conn.transaction_with_behavior(Self::GENERATION_TX_BEHAVIOR)?;
         let changed = tx.execute(
             "UPDATE generations SET head_sha = ?1
@@ -1159,7 +1175,7 @@ impl Store {
                 return Ok(*current);
             }
         }
-        let current = Self::payload_is_current_locked(&conn)?;
+        let current = self.payload_is_current_locked(&conn)?;
         if let (Some(generation), Ok(mut checks)) = (generation, self.generation_checks.lock()) {
             checks.payload_current = Some(Keyed::new(generation, stamp, current));
         }
@@ -1171,19 +1187,63 @@ impl Store {
     /// that wrote its edges are both the ones running now. The cache above may
     /// key it by generation: the resolver stamp is read from that generation's
     /// row and the epoch it is compared with is compiled in.
-    fn payload_is_current_locked(conn: &rusqlite::Connection) -> Result<bool> {
+    fn payload_is_current_locked(&self, conn: &rusqlite::Connection) -> Result<bool> {
         Ok(Self::extraction_is_current_on(conn)?
-            && Self::resolver_stamp_on(conn)? == ResolverStamp::Current)
+            && self.resolver_stamp_on(conn)? == ResolverStamp::Current)
     }
 
     /// How the resolver stamp in the latest generation relates to this
     /// binary's `RESOLUTION_REUSE_EPOCH`. Read-only; see [`ResolverStamp`].
     pub fn latest_generation_resolver_stamp(&self) -> Result<ResolverStamp> {
         let conn = lock_conn(&self.conn)?;
-        Self::resolver_stamp_on(&conn)
+        self.resolver_stamp_on(&conn)
     }
 
-    fn resolver_stamp_on(conn: &rusqlite::Connection) -> Result<ResolverStamp> {
+    /// Whether `generation_analysis_meta` can be trusted for `generation` without
+    /// re-parsing `generations.analysis_json`.
+    ///
+    /// Returns `true` for in-memory stores (no external SQLite writers) and for
+    /// file-backed stores whose FTS5 integrity watermark still matches `generation`
+    /// and the current on-disk file/WAL state (proving no external SQLite write
+    /// has mutated `generations.analysis_json` since the last verified commit).
+    fn analysis_meta_trusted(&self, conn: &rusqlite::Connection, generation: u32) -> Result<bool> {
+        if self.db_path.is_none() {
+            return Ok(true);
+        }
+        Self::fts_watermark_matches(conn, self.db_path.as_deref(), generation, false)
+    }
+
+    fn classify_resolver_epoch(stored: &str) -> ResolverStamp {
+        let current = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
+        if stored == current {
+            ResolverStamp::Current
+        } else {
+            match (unsigned_epoch(stored), unsigned_epoch(current)) {
+                (Some(stored), Some(current)) if stored < current => ResolverStamp::Older,
+                (Some(stored), Some(current)) if stored > current => ResolverStamp::Newer,
+                _ => ResolverStamp::Different,
+            }
+        }
+    }
+
+    fn resolver_stamp_on(&self, conn: &rusqlite::Connection) -> Result<ResolverStamp> {
+        if Self::relation_is_table(conn, "generation_analysis_meta")? {
+            if let Some(generation) = Self::latest_generation_id_locked(conn)? {
+                if self.analysis_meta_trusted(conn, generation)? {
+                    let meta_epoch: Option<String> = conn
+                        .query_row(
+                            "SELECT resolver_epoch FROM generation_analysis_meta
+                              WHERE generation_id = ?1",
+                            params![generation],
+                            |row| row.get(0),
+                        )
+                        .optional()?;
+                    if let Some(stored) = meta_epoch {
+                        return Ok(Self::classify_resolver_epoch(&stored));
+                    }
+                }
+            }
+        }
         // `json_each` lists a duplicated key once per occurrence, so the count
         // sees what `json_extract` would silently resolve. Only a bounded prefix
         // of a text stamp is fetched: a hostile stamp must cost no more to read
@@ -1655,15 +1715,18 @@ impl Store {
         generation: u32,
         node_count: usize,
         whole: bool,
-    ) -> Result<Option<String>> {
+    ) -> Result<(Option<String>, bool)> {
         if node_count == 0 {
-            return Ok(None);
+            return Ok((None, false));
         }
-        let unreadable = |error: rusqlite::Error| -> Result<Option<String>> {
+        let unreadable = |error: rusqlite::Error| -> Result<(Option<String>, bool)> {
             if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt) {
-                Ok(Some(fts_damage_reason(&format!(
-                    "the full-text index (`nodes_fts`) could not be read: {error}"
-                ))))
+                Ok((
+                    Some(fts_damage_reason(&format!(
+                        "the full-text index (`nodes_fts`) could not be read: {error}"
+                    ))),
+                    false,
+                ))
             } else {
                 Err(error)
             }
@@ -1705,28 +1768,48 @@ impl Store {
             None => None,
         };
 
-        // The whole check walks every symbol of the generation through the
-        // index, which on a large store is the bulk of a no-change build's work,
-        // so a caller on a hot path (`build`) opts out of it and leaves the
-        // partial-loss count to `status`.
-        // The MATCH above reads only one symbol's postings. Run the deeper
-        // targeted FTS5 integrity check across all five shadow tables (B-tree,
-        // cell payloads, overflow pages) and every `nodes_fts_data` segment
-        // block, and the same over `ask_fts` when the schema has it, so
-        // `status`, `build`, and `fts_verdict` never disagree about shadow page
-        // or non-structure block damage.
-        if let Some(detail) = Self::check_full_text_index_integrity(snapshot)? {
-            return Ok(Some(fts_damage_reason(&format!(
-                "the full-text index (`nodes_fts`) failed integrity verification: {detail}"
-            ))));
+        // Fast path: when the generation-scoped FTS5 integrity watermark
+        // matches the current SQLite file header + WAL/file state, skip the
+        // 15-table PRAGMA integrity_check and 3-index fts5vocab deep scan (and
+        // the whole-generation reachable count when `whole_verified` is set),
+        // relying on the O(1) MATCH readability probe above.
+        if Self::fts_watermark_matches(snapshot, self.db_path.as_deref(), generation, whole)? {
+            return match (&probe, probe_hits) {
+                (Some(name), Some(0)) => Ok((
+                    Some(fts_damage_reason(&format!(
+                        "the full-text index holds generation {generation}'s rows but finds none \
+                         of them: a search for its symbol {name:?} matched nothing"
+                    ))),
+                    false,
+                )),
+                _ => Ok((None, false)),
+            };
         }
+
+        // Watermark absent or invalidated: run the full deep targeted FTS5
+        // integrity check across all shadow tables (B-tree, cell payloads,
+        // overflow pages) and every segment block via `fts5vocab`.
+        self.fts_deep_check_calls
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Some(detail) = Self::check_full_text_index_integrity(snapshot)? {
+            return Ok((
+                Some(fts_damage_reason(&format!(
+                    "the full-text index (`nodes_fts`) failed integrity verification: {detail}"
+                ))),
+                false,
+            ));
+        }
+        let can_refresh_watermark = !self.read_only && self.db_path.is_some();
         if !whole {
             return match (&probe, probe_hits) {
-                (Some(name), Some(0)) => Ok(Some(fts_damage_reason(&format!(
-                    "the full-text index holds generation {generation}'s rows but finds none \
-                     of them: a search for its symbol {name:?} matched nothing"
-                )))),
-                _ => Ok(None),
+                (Some(name), Some(0)) => Ok((
+                    Some(fts_damage_reason(&format!(
+                        "the full-text index holds generation {generation}'s rows but finds none \
+                         of them: a search for its symbol {name:?} matched nothing"
+                    ))),
+                    false,
+                )),
+                _ => Ok((None, can_refresh_watermark)),
             };
         }
         let memo = self
@@ -1761,19 +1844,25 @@ impl Store {
             }
         };
         if reachable < node_count {
-            return Ok(Some(fts_damage_reason(&format!(
-                "the full-text index reaches {reachable} of {node_count} symbols of \
-                 generation {generation}, so searches answer with a subset and report it \
-                 as the whole"
-            ))));
+            return Ok((
+                Some(fts_damage_reason(&format!(
+                    "the full-text index reaches {reachable} of {node_count} symbols of \
+                     generation {generation}, so searches answer with a subset and report it \
+                     as the whole"
+                ))),
+                false,
+            ));
         }
         if let (Some(name), Some(0)) = (&probe, probe_hits) {
-            return Ok(Some(fts_damage_reason(&format!(
-                "the full-text index holds generation {generation}'s rows but finds none \
-                 of them: a search for its symbol {name:?} matched nothing"
-            ))));
+            return Ok((
+                Some(fts_damage_reason(&format!(
+                    "the full-text index holds generation {generation}'s rows but finds none \
+                     of them: a search for its symbol {name:?} matched nothing"
+                ))),
+                false,
+            ));
         }
-        Ok(None)
+        Ok((None, can_refresh_watermark))
     }
 
     /// Why the latest generation's search index cannot be trusted, if it cannot:
@@ -1805,23 +1894,37 @@ impl Store {
 
     fn search_index_damage_at(&self, whole: bool) -> Result<Option<String>> {
         let conn = lock_conn(&self.conn)?;
-        let snapshot = conn.unchecked_transaction()?;
-        let Some(generation) = Self::latest_generation_id_locked(&snapshot)? else {
-            return Ok(None);
+        let (generation, result, needs_refresh) = {
+            let snapshot = conn.unchecked_transaction()?;
+            let Some(generation) = Self::latest_generation_id_locked(&snapshot)? else {
+                return Ok(None);
+            };
+            // The whole check compares against the symbol count; the readable probe
+            // only needs to know whether there is a symbol to look for, which a
+            // single index probe answers without counting every row.
+            let node_count = if whole {
+                self.generation_counts_locked(&snapshot, generation)?.0
+            } else {
+                snapshot.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM generation_nodes WHERE generation_id = ?1)",
+                    params![generation],
+                    |row| row.get::<_, i64>(0).map(|found| found as usize),
+                )?
+            };
+            let (result, needs_refresh) =
+                self.fts_health_locked(&snapshot, generation, node_count, whole)?;
+            (generation, result, needs_refresh)
         };
-        // The whole check compares against the symbol count; the readable probe
-        // only needs to know whether there is a symbol to look for, which a
-        // single index probe answers without counting every row.
-        let node_count = if whole {
-            self.generation_counts_locked(&snapshot, generation)?.0
-        } else {
-            snapshot.query_row(
-                "SELECT EXISTS(SELECT 1 FROM generation_nodes WHERE generation_id = ?1)",
-                params![generation],
-                |row| row.get::<_, i64>(0).map(|found| found as usize),
-            )?
-        };
-        self.fts_health_locked(&snapshot, generation, node_count, whole)
+        if needs_refresh && !self.read_only {
+            if Self::relation_is_table(&conn, "generation_analysis_meta").unwrap_or(false) {
+                let _ = conn.execute(
+                    "DELETE FROM generation_analysis_meta WHERE generation_id = ?1",
+                    params![generation],
+                );
+            }
+            let _ = Self::record_fts_watermark(&conn, self.db_path.as_deref(), generation, whole);
+        }
+        Ok(result)
     }
 
     /// The latest generation's analysis **status**, without its summary.
@@ -1866,15 +1969,35 @@ impl Store {
                 }
             }
         }
-        let raw: Option<Option<String>> = snapshot
-            .query_row(
-                "SELECT analysis_json -> '$.status' FROM generations WHERE id = ?1",
-                params![generation],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let Some(Some(json)) = raw else {
-            return Ok(None);
+        let meta_json: Option<String> =
+            if Self::relation_is_table(&snapshot, "generation_analysis_meta")?
+                && self.analysis_meta_trusted(&snapshot, generation)?
+            {
+                snapshot
+                    .query_row(
+                        "SELECT status_json FROM generation_analysis_meta WHERE generation_id = ?1",
+                        params![generation],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+            } else {
+                None
+            };
+        let json = match meta_json {
+            Some(json) => json,
+            None => {
+                let raw: Option<Option<String>> = snapshot
+                    .query_row(
+                        "SELECT analysis_json -> '$.status' FROM generations WHERE id = ?1",
+                        params![generation],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let Some(Some(json)) = raw else {
+                    return Ok(None);
+                };
+                json
+            }
         };
         let status: AnalysisStatus = serde_json::from_str(&json).map_err(|error| {
             refusal(format!(
@@ -2502,7 +2625,7 @@ generation {latest}; run `devmap status` to re-verify",
                     .to_string(),
             ));
         }
-        Ok(Some(Self::resolver_stamp_on(&conn)?.reason().to_string()))
+        Ok(Some(self.resolver_stamp_on(&conn)?.reason().to_string()))
     }
 
     pub(super) fn clear_source_freshness_cache(&self) {
@@ -2807,10 +2930,11 @@ generation {latest}; run `devmap status` to re-verify",
             None => CoverageGaps::default(),
         };
         // Inside the same snapshot as the node count it is compared against.
-        let fts_reason = match latest {
+        let (fts_reason, fts_needs_watermark_refresh) = match latest {
             Some(generation) => self.fts_health_locked(&snapshot, generation, node_count, true)?,
-            None => None,
+            None => (None, false),
         };
+        let search_index_damaged = fts_reason.is_some();
         let quarantine_reason = if quarantined_count > 0 {
             // Name the paths. See `StoreStatus::quarantined_paths`: the
             // count alone made a permanently degraded store undiagnosable
@@ -2890,7 +3014,7 @@ generation {latest}; run `devmap status` to re-verify",
         let policy_stamp_current = policy_rule_set
             .as_deref()
             .map(|stamp| stamp == devmap_extract::PathPolicy::from_env().rule_set_stamp());
-        Ok(StoreStatus {
+        let status = StoreStatus {
             db_path: db_path.to_string(),
             latest_generation: latest,
             pending_count,
@@ -2915,7 +3039,22 @@ generation {latest}; run `devmap status` to re-verify",
             resolver_stamp,
             policy_rule_set,
             policy_stamp_current,
-        })
+            search_index_damaged,
+        };
+        drop(snapshot);
+        if fts_needs_watermark_refresh && !self.read_only {
+            if let Some(generation) = latest {
+                if Self::relation_is_table(&conn, "generation_analysis_meta").unwrap_or(false) {
+                    let _ = conn.execute(
+                        "DELETE FROM generation_analysis_meta WHERE generation_id = ?1",
+                        params![generation],
+                    );
+                }
+                let _ =
+                    Self::record_fts_watermark(&conn, self.db_path.as_deref(), generation, true);
+            }
+        }
+        Ok(status)
     }
 
     /// [`Self::payload_encoding_reason_locked`], with a clean answer held.
@@ -2987,6 +3126,38 @@ generation {latest}; run `devmap status` to re-verify",
         generation: u32,
         stamp: ConnectionStamp,
     ) -> Result<ResolverStamp> {
+        if Self::relation_is_table(snapshot, "generation_analysis_meta")?
+            && self.analysis_meta_trusted(snapshot, generation)?
+        {
+            let meta_row: Option<(String, String, Option<String>)> = snapshot
+                .query_row(
+                    "SELECT status_json, resolver_epoch, resolution_rate_json
+                       FROM generation_analysis_meta
+                      WHERE generation_id = ?1",
+                    params![generation],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            if let Some((status_json, resolver_epoch, rate_json)) = meta_row {
+                if let Ok(status) = serde_json::from_str::<AnalysisStatus>(&status_json) {
+                    if let Ok(mut cache) = self.generation_analysis_status.lock() {
+                        *cache = Some((generation, status));
+                    }
+                }
+                let rate = match rate_json {
+                    None => Ok(None),
+                    Some(raw) => {
+                        serde_json::from_str::<devmap_analyze::ResolutionRate>(&raw).map(Some)
+                    }
+                };
+                if let Ok(rate) = rate {
+                    if let Ok(mut checks) = self.generation_checks.lock() {
+                        checks.resolution_rate = Some(Keyed::new(generation, stamp, rate));
+                    }
+                }
+                return Ok(Self::classify_resolver_epoch(&resolver_epoch));
+            }
+        }
         let raw: Option<String> = snapshot
             .query_row(
                 "SELECT analysis_json FROM generations WHERE id = ?1",
@@ -3525,15 +3696,33 @@ generation {latest}; run `devmap status` to re-verify",
                 return Ok(rate.clone());
             }
         }
-        let raw: Option<String> = snapshot
-            .query_row(
-                "SELECT json_extract(analysis_json, '$.resolution_rate')
-                 FROM generations WHERE id = ?1",
-                params![generation],
-                |row| row.get(0),
-            )
-            .optional()?
-            .flatten();
+        let meta_row: Option<Option<String>> =
+            if Self::relation_is_table(&snapshot, "generation_analysis_meta")?
+                && self.analysis_meta_trusted(&snapshot, generation)?
+            {
+                snapshot
+                    .query_row(
+                        "SELECT resolution_rate_json FROM generation_analysis_meta
+                          WHERE generation_id = ?1",
+                        params![generation],
+                        |row| row.get(0),
+                    )
+                    .optional()?
+            } else {
+                None
+            };
+        let raw: Option<String> = match meta_row {
+            Some(rate_json) => rate_json,
+            None => snapshot
+                .query_row(
+                    "SELECT json_extract(analysis_json, '$.resolution_rate')
+                     FROM generations WHERE id = ?1",
+                    params![generation],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .flatten(),
+        };
         let rate = match raw {
             None => None,
             Some(raw) => serde_json::from_str::<devmap_analyze::ResolutionRate>(&raw)
