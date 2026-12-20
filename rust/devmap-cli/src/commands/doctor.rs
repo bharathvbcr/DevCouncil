@@ -151,49 +151,49 @@ const WARNING_DIAGNOSTIC_SPECS: &[WarningDiagnosticSpec] = &[
         code: "binary_skew",
         severity: "warning",
         category: "host",
-        remedy: None,
+        remedy: Some("devmap integrate <host>"),
     },
     WarningDiagnosticSpec {
         field: "missing_binary_warning",
         code: "missing_binary",
         severity: "warning",
         category: "host",
-        remedy: Some("devmap integrate"),
+        remedy: Some("devmap integrate <host>"),
     },
     WarningDiagnosticSpec {
         field: "host_command_defect_warning",
         code: "host_command_defect",
         severity: "warning",
         category: "host",
-        remedy: Some("devmap integrate"),
+        remedy: Some("devmap integrate <host>"),
     },
     WarningDiagnosticSpec {
         field: "duplicate_mcp_registration_warning",
         code: "duplicate_mcp_registration",
         severity: "error",
         category: "host",
-        remedy: Some("devcouncil integrate claude --apply --retire-duplicates"),
+        remedy: Some("devmap integrate claude --retire-duplicates"),
     },
     WarningDiagnosticSpec {
         field: "duplicate_skills_warning",
         code: "duplicate_skills",
         severity: "error",
         category: "skills",
-        remedy: Some("devcouncil integrate claude --apply --retire-duplicates"),
+        remedy: Some("devmap integrate claude --retire-duplicates"),
     },
     WarningDiagnosticSpec {
         field: "stray_state_warning",
         code: "stray_state",
         severity: "warning",
         category: "store",
-        remedy: None,
+        remedy: Some("Confirm the stray state directory is not a repository, then delete it"),
     },
     WarningDiagnosticSpec {
         field: "skills_receipt_warning",
         code: "skills_receipt",
         severity: "warning",
         category: "skills",
-        remedy: Some("devmap skills install"),
+        remedy: Some("devmap skills install --refresh"),
     },
     WarningDiagnosticSpec {
         field: "plugin_warning",
@@ -214,56 +214,68 @@ const WARNING_DIAGNOSTIC_SPECS: &[WarningDiagnosticSpec] = &[
         code: "profile_hooks",
         severity: "warning",
         category: "hooks",
-        remedy: Some("devmap integrate"),
+        remedy: Some("devmap integrate claude"),
     },
     WarningDiagnosticSpec {
         field: "post_tool_use_matcher_warning",
         code: "post_tool_use_matcher",
         severity: "warning",
         category: "hooks",
-        remedy: Some("devmap integrate"),
+        remedy: Some("devmap integrate claude"),
     },
     WarningDiagnosticSpec {
         field: "stale_server_warning",
         code: "stale_server",
         severity: "warning",
         category: "host",
-        remedy: None,
+        remedy: Some("Restart stale hosts/daemons so they pick up the current binary"),
     },
     WarningDiagnosticSpec {
         field: "hooks_marker_dir_warning",
         code: "hooks_marker_dir",
         severity: "warning",
         category: "hooks",
-        remedy: None,
+        remedy: Some(
+            "Make the hooks marker directory a real directory, not a symlink or path through one",
+        ),
     },
     WarningDiagnosticSpec {
         field: "session_log_warning",
         code: "session_log",
         severity: "warning",
         category: "telemetry",
-        remedy: None,
+        remedy: Some("devmap session-report"),
     },
     WarningDiagnosticSpec {
         field: "session_telemetry_warning",
         code: "session_telemetry",
         severity: "warning",
         category: "telemetry",
-        remedy: None,
+        remedy: Some(
+            "Verify Claude hooks (`devmap integrate claude`) and ensure agents use `devmap_*` MCP \
+             tools or `devmap` CLI queries",
+        ),
     },
     WarningDiagnosticSpec {
         field: "session_attribution_warning",
         code: "session_attribution",
         severity: "warning",
         category: "telemetry",
-        remedy: None,
+        remedy: Some(
+            "Start a session from a host that exports CLAUDE_SESSION_ID (triggering MCP \
+             initialize or SessionStart), or remove UserPromptSubmit on hosts without session \
+             attribution",
+        ),
     },
     WarningDiagnosticSpec {
         field: "agent_tools_warning",
         code: "agent_tools",
         severity: "warning",
         category: "agents",
-        remedy: None,
+        remedy: Some(
+            "Append `mcp__plugin_devmap_devmap, mcp__devmap` to each flagged agent's `tools:` \
+             line, or add `disallowedTools:` if deliberate",
+        ),
     },
 ];
 
@@ -587,8 +599,9 @@ fn devmap_skills_remedy(devmap_differing: &[String], claude_plugin_enabled: bool
             .filter(|dest| *dest != ".claude/skills")
             .collect();
         if non_claude.is_empty() {
-            "run `devmap integrate` (the enabled Claude plugin already ships DevMap skills; pass \
-             explicit non-Claude `--destination` flags to refresh other hosts)"
+            "run `devmap integrate <host>` or `devmap skills install --refresh` (the enabled \
+             Claude plugin already ships DevMap skills; pass explicit non-Claude `--destination` \
+             flags to refresh other hosts)"
                 .to_string()
         } else {
             let flags = non_claude
@@ -597,8 +610,9 @@ fn devmap_skills_remedy(devmap_differing: &[String], claude_plugin_enabled: bool
                 .collect::<Vec<_>>()
                 .join(" ");
             format!(
-                "run `devmap integrate` or `devmap skills install {flags}` to refresh non-Claude \
-                 skills without duplicating the enabled Claude plugin"
+                "run `devmap integrate <host>`, `devmap skills install --refresh`, or `devmap \
+                 skills install {flags}` to refresh non-Claude skills without duplicating the \
+                 enabled Claude plugin"
             )
         }
     } else if !destinations.is_empty()
@@ -613,7 +627,7 @@ fn devmap_skills_remedy(devmap_differing: &[String], claude_plugin_enabled: bool
             .join(" ");
         format!("run `devmap skills install {flags}` to refresh them")
     } else {
-        "run `devmap skills install` to refresh them".to_string()
+        "run `devmap skills install --refresh` to refresh them".to_string()
     }
 }
 
@@ -1481,5 +1495,132 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    fn assert_devmap_command_parses(cmd: &str, context: &str) {
+        use clap::Parser;
+
+        if cmd.contains("<host>") {
+            for host in crate::integrate::Host::all() {
+                let concrete = cmd.replace("<host>", host.as_str());
+                let argv: Vec<&str> = concrete.split_whitespace().collect();
+                assert!(
+                    Cli::try_parse_from(&argv).is_ok(),
+                    "{context}: command `{concrete}` failed to parse: {:?}",
+                    Cli::try_parse_from(&argv).err()
+                );
+            }
+        } else {
+            let argv: Vec<&str> = cmd.split_whitespace().collect();
+            assert!(
+                Cli::try_parse_from(&argv).is_ok(),
+                "{context}: command `{cmd}` failed to parse: {:?}",
+                Cli::try_parse_from(&argv).err()
+            );
+        }
+    }
+
+    fn backtick_devmap_commands(text: &str) -> Vec<&str> {
+        let mut cmds = Vec::new();
+        let mut rest = text;
+        while let Some((_, after_open)) = rest.split_once('`') {
+            let Some((inside, after_close)) = after_open.split_once('`') else {
+                break;
+            };
+            if inside.starts_with("devmap ") {
+                cmds.push(inside);
+            }
+            rest = after_close;
+        }
+        cmds
+    }
+
+    #[test]
+    fn warning_diagnostic_specs_have_valid_actionable_remedies() {
+        for spec in WARNING_DIAGNOSTIC_SPECS {
+            let remedy = spec
+                .remedy
+                .unwrap_or_else(|| panic!("spec `{}` is missing a remedy", spec.code));
+            assert!(
+                !remedy.trim().is_empty(),
+                "spec `{}` has an empty remedy",
+                spec.code
+            );
+            assert!(
+                !remedy.to_ascii_lowercase().contains("devcouncil"),
+                "spec `{}` remedy must not invoke devcouncil: {remedy}",
+                spec.code
+            );
+            assert!(
+                remedy != "devmap integrate" && !remedy.contains("`devmap integrate`"),
+                "spec `{}` remedy must not emit bare `devmap integrate`: {remedy}",
+                spec.code
+            );
+            assert!(
+                remedy != "devmap skills install" && !remedy.contains("`devmap skills install`"),
+                "spec `{}` remedy must not emit bare `devmap skills install`: {remedy}",
+                spec.code
+            );
+            if remedy.starts_with("devmap ") {
+                assert_devmap_command_parses(remedy, spec.code);
+            }
+            for cmd in backtick_devmap_commands(remedy) {
+                assert_devmap_command_parses(cmd, spec.code);
+            }
+        }
+    }
+
+    #[test]
+    fn devmap_skills_remedy_never_emits_bare_integrate_or_bare_skills_install() {
+        let cases: &[(&str, &[&str], bool)] = &[
+            (
+                "claude_only_with_plugin",
+                &[".claude/skills/devmap/SKILL.md"],
+                true,
+            ),
+            (
+                "non_claude_with_plugin",
+                &[
+                    ".claude/skills/devmap/SKILL.md",
+                    ".cursor/skills/devmap/SKILL.md",
+                ],
+                true,
+            ),
+            (
+                "custom_dest_without_plugin",
+                &["custom/skills/devmap/SKILL.md"],
+                false,
+            ),
+            (
+                "default_cursor_without_plugin",
+                &[".cursor/skills/devmap/SKILL.md"],
+                false,
+            ),
+            (
+                "default_opencode_without_plugin",
+                &[".opencode/skills/devmap/SKILL.md"],
+                false,
+            ),
+        ];
+        for (name, paths, plugin_enabled) in cases {
+            let owned: Vec<String> = paths.iter().map(|s| (*s).to_string()).collect();
+            let remedy = devmap_skills_remedy(&owned, *plugin_enabled);
+            assert!(
+                !remedy.contains("`devmap integrate`"),
+                "{name}: remedy emitted bare `devmap integrate`: {remedy}"
+            );
+            assert!(
+                !remedy.contains("`devmap skills install`"),
+                "{name}: remedy emitted bare `devmap skills install`: {remedy}"
+            );
+            let cmds = backtick_devmap_commands(&remedy);
+            assert!(
+                !cmds.is_empty(),
+                "{name}: remedy should include at least one devmap command: {remedy}"
+            );
+            for cmd in cmds {
+                assert_devmap_command_parses(cmd, name);
+            }
+        }
     }
 }

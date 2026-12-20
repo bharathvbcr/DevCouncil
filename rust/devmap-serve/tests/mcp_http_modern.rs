@@ -1356,6 +1356,196 @@ async fn no_response_carries_a_code_the_specification_reserves() {
     );
 }
 
+async fn exchange_bytes(address: &str, raw: &[u8]) -> (u16, String, String) {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let mut stream = tokio::net::TcpStream::connect(address)
+        .await
+        .expect("connect");
+    stream.write_all(raw).await.expect("write");
+    stream.flush().await.expect("flush");
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).await.expect("read");
+    let text = String::from_utf8_lossy(&response).to_string();
+
+    let status: u16 = text
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse().ok())
+        .unwrap_or_else(|| panic!("no status line in response: {text}"));
+    match text.split_once("\r\n\r\n") {
+        Some((head, body)) => (status, head.to_string(), body.to_string()),
+        None => (status, text, String::new()),
+    }
+}
+
+/// Overload shedding must use an allowed JSON-RPC error code (`-32603`) and
+/// omit `"id"` because no request was parsed on the shed connection.
+#[tokio::test]
+async fn overload_shedding_uses_internal_error_and_omits_id() {
+    use tokio::io::AsyncWriteExt;
+
+    let admission = devmap_serve::Admission::new(1);
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let address = listener.local_addr().expect("addr").to_string();
+    tokio::spawn(devmap_serve::mcp_http::serve_http_on_with_admission(
+        corpus(),
+        listener,
+        admission.clone(),
+    ));
+
+    // Occupy the single permit with an incomplete POST so the server holds the
+    // connection open waiting for the remaining body bytes.
+    let mut holder = tokio::net::TcpStream::connect(&address)
+        .await
+        .expect("connect holder");
+    holder
+        .write_all(
+            b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+              Content-Length: 100\r\n\r\n{",
+        )
+        .await
+        .expect("write holder");
+    holder.flush().await.expect("flush holder");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    while admission.peak() < 1 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "holder connection was never admitted"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+
+    let (status, head, body) = exchange(
+        &address,
+        &post(r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#),
+    )
+    .await;
+    drop(holder);
+
+    assert_eq!(
+        status, 503,
+        "expected 503 shed response, got {status}: {body}"
+    );
+    assert!(
+        head.to_ascii_lowercase().contains("retry-after:"),
+        "shed response must carry Retry-After: {head}"
+    );
+    let parsed: Value = serde_json::from_str(&body)
+        .unwrap_or_else(|err| panic!("shed body was not JSON ({err}): {body}"));
+    assert_eq!(
+        parsed["error"]["code"],
+        json!(-32603),
+        "shed response must use INTERNAL_ERROR (-32603), not a retired code: {parsed}"
+    );
+    assert!(
+        parsed.get("id").is_none(),
+        "shed response has no request id and must omit 'id': {parsed}"
+    );
+}
+
+/// Pre-parse HTTP refusals and malformed notifications have no request ID and
+/// must emit an allowed JSON-RPC error code with `"id"` omitted rather than
+/// `"id": null`.
+#[tokio::test]
+async fn pre_parse_and_notification_errors_use_allowed_codes_and_omit_id() {
+    let address = start().await;
+    let allowed = [-32700, -32600, -32601, -32602, -32603, -32020, -32022];
+
+    let ping = r#"{"jsonrpc":"2.0","id":1,"method":"ping"}"#;
+    let cases: Vec<(&str, u16, Vec<u8>)> = vec![
+        (
+            "cross-origin",
+            403,
+            format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\nOrigin: https://evil.example\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ping}",
+                ping.len()
+            )
+            .into_bytes(),
+        ),
+        (
+            "rebound-host",
+            403,
+            format!(
+                "POST / HTTP/1.1\r\nHost: evil.example\r\n\
+                 Content-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ping}",
+                ping.len()
+            )
+            .into_bytes(),
+        ),
+        (
+            "wrong-method",
+            405,
+            b"GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n".to_vec(),
+        ),
+        (
+            "wrong-media-type",
+            415,
+            format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: text/plain\r\n\
+                 Content-Length: {}\r\nConnection: close\r\n\r\n{ping}",
+                ping.len()
+            )
+            .into_bytes(),
+        ),
+        (
+            "unacceptable-accept",
+            406,
+            format!(
+                "POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+                 Accept: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{ping}",
+                ping.len()
+            )
+            .into_bytes(),
+        ),
+        (
+            "invalid-utf8",
+            400,
+            {
+                let mut req = b"POST / HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+                    Accept: application/json\r\nContent-Length: 2\r\nConnection: close\r\n\r\n"
+                    .to_vec();
+                req.extend_from_slice(&[0xff, 0xfe]);
+                req
+            },
+        ),
+        ("invalid-json", 400, post("{not json").into_bytes()),
+        ("batch-array", 400, post("[]").into_bytes()),
+        (
+            "notification-bad-jsonrpc",
+            400,
+            raw_post(r#"{"jsonrpc":"1.0","method":"notifications/initialized"}"#, &[]).into_bytes(),
+        ),
+        (
+            "notification-missing-method",
+            400,
+            raw_post(r#"{"jsonrpc":"2.0"}"#, &[]).into_bytes(),
+        ),
+    ];
+
+    for (label, expected_status, raw) in cases {
+        let (status, _, body) = exchange_bytes(&address, &raw).await;
+        assert_eq!(
+            status, expected_status,
+            "{label}: expected HTTP {expected_status}, got {status}: {body}"
+        );
+        let parsed: Value = serde_json::from_str(&body)
+            .unwrap_or_else(|err| panic!("{label}: body was not JSON ({err}): {body}"));
+        let code = parsed["error"]["code"]
+            .as_i64()
+            .unwrap_or_else(|| panic!("{label}: missing error.code in {parsed}"));
+        assert!(
+            allowed.contains(&code),
+            "{label}: disallowed error code {code} in {parsed}"
+        );
+        assert!(
+            parsed.get("id").is_none(),
+            "{label}: error without a request id must omit 'id', got {parsed}"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // `serve_http`: the entry point that binds
 // ---------------------------------------------------------------------------

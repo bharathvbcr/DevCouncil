@@ -264,7 +264,7 @@ def _parse_jsonrpc_tool_reply(msg: Dict[str, Any]) -> Dict[str, Any]:
                         "ok": False,
                         "server_answered": True,
                     }
-                return parsed_text
+                return {**parsed_text, "server_answered": True}
         except json.JSONDecodeError:
             return {"ok": True, "output": text}
     return {"ok": True, **result}
