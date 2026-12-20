@@ -8,13 +8,17 @@ import * as parity from "./check-parity-matrix.mjs";
 
 const {
   DATA_PATH,
+  DEFAULT_STALENESS_DAYS,
   MARKDOWN_PATH,
   REPO_ROOT,
   REQUIRED_COMPETITORS,
   REQUIRED_DIMENSIONS,
   REQUIRED_INTERNAL_TOOLS,
   SCHEMA_VERSION,
+  VERIFICATION_PATHS,
+  ageInDays,
   escapeCell,
+  findStaleCells,
   isValidIsoDate,
   renderParityMatrixMarkdown,
   runParityMatrix,
@@ -27,10 +31,12 @@ function cloneCheckedIn() {
   return structuredClone(checkedInData);
 }
 
-test("checked-in docs/parity/devmap.json passes schema v3 and 80-competitor-cell validation", () => {
-  assert.equal(SCHEMA_VERSION, 3);
-  assert.equal(checkedInData.schema_version, 3);
+test("checked-in docs/parity/devmap.json passes schema v4 and 90-competitor-cell validation", () => {
+  assert.equal(SCHEMA_VERSION, 4);
+  assert.equal(checkedInData.schema_version, 4);
   assert.equal(REQUIRED_COMPETITORS.length, 10);
+  assert.ok(REQUIRED_DIMENSIONS.includes("embeddability"), 'expected "embeddability" in REQUIRED_DIMENSIONS');
+  assert.equal(REQUIRED_DIMENSIONS.length, 9);
   const errors = validateParityMatrix(checkedInData, { repoRoot: REPO_ROOT });
   assert.deepEqual(errors, []);
 
@@ -54,13 +60,33 @@ test("checked-in docs/parity/devmap.json passes schema v3 and 80-competitor-cell
   const selfCells = checkedInData.cells.filter(
     (c) => REQUIRED_INTERNAL_TOOLS.includes(c.tool_id) && REQUIRED_DIMENSIONS.includes(c.dimension_id)
   );
-  assert.equal(selfCells.length, 8);
+  assert.equal(selfCells.length, 9);
 
   const competitorCells = checkedInData.cells.filter(
     (c) => REQUIRED_COMPETITORS.includes(c.tool_id) && REQUIRED_DIMENSIONS.includes(c.dimension_id)
   );
-  assert.equal(competitorCells.length, 80);
-  assert.equal(checkedInData.cells.length, 88);
+  assert.equal(competitorCells.length, 90);
+  assert.equal(checkedInData.cells.length, 99);
+
+  // All 11 embeddability cells and 7 doc-backed local_graph cells must be verified
+  const embedCells = checkedInData.cells.filter((c) => c.dimension_id === "embeddability");
+  assert.equal(embedCells.length, 11);
+  assert.ok(embedCells.every((c) => c.status === "verified"), "all 11 embeddability cells must be verified");
+
+  const docLocalGraphPairs = [
+    ["codegraph", "mcp_tool_coverage"],
+    ["codebase-memory-mcp", "mcp_tool_coverage"],
+    ["codebase-memory-mcp", "install_footprint"],
+    ["graphify", "mcp_tool_coverage"],
+    ["gitnexus", "mcp_tool_coverage"],
+    ["gortex", "mcp_tool_coverage"],
+    ["gortex", "install_footprint"],
+  ];
+  for (const [toolId, dimId] of docLocalGraphPairs) {
+    const cell = checkedInData.cells.find((c) => c.tool_id === toolId && c.dimension_id === dimId);
+    assert.ok(cell, `expected cell ${toolId} x ${dimId}`);
+    assert.equal(cell.status, "verified", `expected ${toolId} x ${dimId} to be verified`);
+  }
 });
 
 test("checked-in docs/parity/devmap.md and docs/devmap/comparison.md match rendered output with zero drift", () => {
@@ -398,10 +424,15 @@ test("renderer outputs grouped peer tables and detects drift in both devmap.md a
 
     const md = fs.readFileSync(tmpMd, "utf8");
     assert.ok(md.includes("`unverified`"));
+    assert.ok(md.includes("**Embeddability**"));
     assert.ok(md.includes("### Code Intelligence Peers"));
     assert.ok(md.includes("### Local Code-Graph Peers"));
     assert.ok(md.includes("| Dimension | DevMap | Sourcegraph/SCIP | GitHub CodeQL | Semgrep | Aider repo-map | Serena |"));
     assert.ok(md.includes("| Dimension | DevMap | CodeGraph | codebase-memory-mcp | Graphify | GitNexus | Gortex |"));
+    assert.ok(md.includes("## Stale Cells"));
+    assert.ok(md.includes("## Unverified Cells"));
+    assert.ok(md.includes("`accuracy_harness`"));
+    assert.ok(md.includes("`competition_bench`"));
     assert.ok(md.includes("## Verified Citations"));
     assert.ok(md.includes("../../benchmarks/results/competition/20261105-orbit/REPORT.md"));
 
@@ -410,6 +441,8 @@ test("renderer outputs grouped peer tables and detects drift in both devmap.md a
     assert.ok(!comp.includes("stale overview"), "devmap-parity-overview block must be updated");
     assert.ok(comp.includes("Sourcegraph/SCIP"));
     assert.ok(comp.includes("CodeGraph"));
+    assert.ok(comp.includes("Stale (>90d):"));
+    assert.ok(comp.includes("Unverified paths:"));
     assert.ok(comp.includes("../parity/devmap.md#verified-citations"));
 
     const cleanCheck = runParityMatrix({
@@ -463,4 +496,103 @@ test("CLI --check exits 0 on checked-in files", () => {
 test("escapeCell escapes a backslash before the pipe it would otherwise cancel", () => {
   assert.equal(escapeCell("a\\|b"), "a\\\\\\|b");
   assert.equal(escapeCell(" x\ny "), "x y");
+});
+
+test("validation rejects unverified cells missing or with invalid verification_path or blocker_reason", () => {
+  const data = cloneCheckedIn();
+  const c1 = data.cells.find(
+    (c) => c.tool_id === "sourcegraph-scip" && c.dimension_id === "impact_affected_test_recall"
+  );
+  assert.equal(c1.status, "unverified");
+  delete c1.verification_path;
+
+  const c2 = data.cells.find(
+    (c) => c.tool_id === "github-codeql" && c.dimension_id === "impact_affected_test_recall"
+  );
+  c2.verification_path = "manual_guess";
+
+  const c3 = data.cells.find(
+    (c) => c.tool_id === "semgrep" && c.dimension_id === "impact_affected_test_recall"
+  );
+  c3.blocker_reason = "   ";
+
+  const errors = validateParityMatrix(data, { repoRoot: REPO_ROOT });
+  assert.ok(
+    errors.some((e) => e.includes("Sourcegraph/SCIP") && e.includes("verification_path")),
+    `expected missing verification_path error, got: ${errors.join("; ")}`
+  );
+  assert.ok(
+    errors.some((e) => e.includes("GitHub CodeQL") && e.includes("verification_path") && e.includes("manual_guess")),
+    `expected invalid verification_path error, got: ${errors.join("; ")}`
+  );
+  assert.ok(
+    errors.some((e) => e.includes("Semgrep") && e.includes("blocker_reason")),
+    `expected empty blocker_reason error, got: ${errors.join("; ")}`
+  );
+  assert.deepEqual(VERIFICATION_PATHS, ["public_doc", "accuracy_harness", "competition_bench", "not_applicable"]);
+});
+
+test("validation rejects missing embeddability dimension or missing embeddability cell", () => {
+  const missingDim = cloneCheckedIn();
+  missingDim.dimensions = missingDim.dimensions.filter((d) => d.id !== "embeddability");
+  missingDim.cells = missingDim.cells.filter((c) => c.dimension_id !== "embeddability");
+  const dimErrs = validateParityMatrix(missingDim, { repoRoot: REPO_ROOT });
+  assert.ok(
+    dimErrs.some((e) => e.includes('missing required dimension "embeddability"')),
+    `expected missing embeddability dimension error, got: ${dimErrs.join("; ")}`
+  );
+
+  const missingCell = cloneCheckedIn();
+  missingCell.cells = missingCell.cells.filter(
+    (c) => !(c.tool_id === "devmap" && c.dimension_id === "embeddability")
+  );
+  const cellErrs = validateParityMatrix(missingCell, { repoRoot: REPO_ROOT });
+  assert.ok(
+    cellErrs.some((e) => e.includes("DevMap") && e.includes("Embeddability")),
+    `expected missing DevMap embeddability cell error, got: ${cellErrs.join("; ")}`
+  );
+});
+
+test("staleness check flags 29 cells from 2026-09-14 at 90-day policy and supports warning vs fail-on-stale", () => {
+  assert.equal(DEFAULT_STALENESS_DAYS, 90);
+  assert.equal(ageInDays("2026-09-14", "2026-12-20"), 97);
+  assert.equal(ageInDays("2026-12-20", "2026-12-20"), 0);
+
+  const stale = findStaleCells(checkedInData, { maxAgeDays: 90, asOfDate: "2026-12-20" });
+  assert.equal(stale.length, 29);
+  assert.ok(stale.every((s) => s.verified_date === "2026-09-14" && s.age_days === 97));
+
+  // Wider threshold clears staleness
+  assert.equal(findStaleCells(checkedInData, { maxAgeDays: 120, asOfDate: "2026-12-20" }).length, 0);
+
+  // Default validation does not fail on stale cells
+  assert.deepEqual(validateParityMatrix(checkedInData, { repoRoot: REPO_ROOT }), []);
+
+  // Opt-in failOnStale reports all 29 stale cells as errors
+  const strictErrs = validateParityMatrix(checkedInData, {
+    repoRoot: REPO_ROOT,
+    failOnStale: true,
+    maxAgeDays: 90,
+    asOfDate: "2026-12-20",
+  });
+  assert.equal(strictErrs.length, 29);
+  assert.ok(strictErrs.every((e) => e.includes('stale "verified_date" 2026-09-14')));
+
+  // runParityMatrix returns warnings without failing by default
+  const res = runParityMatrix({ check: true });
+  assert.equal(res.ok, true);
+  assert.equal(res.staleCells.length, 29);
+  assert.equal(res.warnings.length, 29);
+
+  // CLI --check --fail-on-stale exits non-zero
+  assert.throws(
+    () => {
+      execFileSync(
+        process.execPath,
+        [path.join(REPO_ROOT, "scripts", "check-parity-matrix.mjs"), "--check", "--fail-on-stale"],
+        { encoding: "utf8", stdio: "pipe" }
+      );
+    },
+    (err) => err.status === 1 && String(err.stderr).includes('stale "verified_date" 2026-09-14')
+  );
 });
