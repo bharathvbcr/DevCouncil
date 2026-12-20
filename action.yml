@@ -63,6 +63,18 @@ inputs:
     description: "Whether to run `devmap build` before `devmap blast`"
     required: false
     default: "true"
+  merge-tree:
+    description: "Run hardened 3-way git merge-tree conflict checks against sibling refs (true|false; opt-in)"
+    required: false
+    default: "false"
+  merge-queue:
+    description: "Run DevMap merge-queue-plan across PR head and sibling refs, incorporating merge-tree conflicts (true|false; opt-in)"
+    required: false
+    default: "false"
+  siblings:
+    description: "Optional newline- or comma-separated sibling commit SHAs or git refs for merge-tree and merge-queue checks"
+    required: false
+    default: ""
   timeout:
     description: "Timeout for DevMap build and blast (Go duration, e.g. 5m)"
     required: false
@@ -248,6 +260,9 @@ runs:
         BASE_SHA: ${{ inputs.base-sha }}
         HEAD_SHA: ${{ inputs.head-sha }}
         BUILD_INDEX: ${{ inputs.build-index }}
+        MERGE_TREE: ${{ inputs.merge-tree }}
+        MERGE_QUEUE: ${{ inputs.merge-queue }}
+        SIBLINGS: ${{ inputs.siblings }}
         TIMEOUT: ${{ inputs.timeout }}
         POST_COMMENT: ${{ inputs.post-comment }}
         POST_STATUS: ${{ inputs.post-status }}
@@ -283,6 +298,9 @@ runs:
           --base "$BASE_SHA" \
           --head "$HEAD_SHA" \
           --build-index "$BUILD_INDEX" \
+          --merge-tree "$MERGE_TREE" \
+          --merge-queue "$MERGE_QUEUE" \
+          --siblings "$SIBLINGS" \
           --timeout "$TIMEOUT" \
           --post-comment "$POST_COMMENT" \
           --post-status "$POST_STATUS" \

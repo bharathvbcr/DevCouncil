@@ -45,14 +45,18 @@ fn corpus() -> Arc<StoreSlot> {
     store
         .save_generation(&extractions, &resolution, &analysis)
         .expect("generation");
-    Arc::new(StoreSlot::ready("in-memory", Arc::new(store)))
+    Arc::new(
+        StoreSlot::ready("in-memory", Arc::new(store))
+            .with_tool_set(devmap_serve::mcp::ToolSet::All),
+    )
 }
 
 /// A slot pointing at a path where no index exists and none will appear.
 fn absent_index() -> Arc<StoreSlot> {
-    Arc::new(StoreSlot::new(
-        std::env::temp_dir().join("devmap-mcp-no-such-index/devmap.sqlite"),
-    ))
+    Arc::new(
+        StoreSlot::new(std::env::temp_dir().join("devmap-mcp-no-such-index/devmap.sqlite"))
+            .with_tool_set(devmap_serve::mcp::ToolSet::All),
+    )
 }
 
 async fn call(store: &Arc<StoreSlot>, tool: &str, arguments: Value) -> Value {
@@ -885,7 +889,10 @@ fn mixed_rung_corpus() -> Arc<StoreSlot> {
     store
         .save_generation(&extractions, &resolution, &analysis)
         .expect("generation");
-    Arc::new(StoreSlot::ready("in-memory", Arc::new(store)))
+    Arc::new(
+        StoreSlot::ready("in-memory", Arc::new(store))
+            .with_tool_set(devmap_serve::mcp::ToolSet::All),
+    )
 }
 
 /// How many speculative (`LanguageServerDispatch`) edges an answer carries, wherever they sit in it.
@@ -1083,9 +1090,10 @@ async fn a_scope_that_cannot_be_honoured_is_a_tool_error() {
 
 #[tokio::test]
 async fn initialize_and_discover_return_grouped_routing_guide_without_gap_directive() {
-    let all_slot = Arc::new(StoreSlot::new(std::path::PathBuf::from(
-        "/tmp/nonexistent-all.sqlite",
-    )));
+    let all_slot = Arc::new(
+        StoreSlot::new(std::path::PathBuf::from("/tmp/nonexistent-all.sqlite"))
+            .with_tool_set(ToolSet::All),
+    );
     let core_slot = Arc::new(
         StoreSlot::new(std::path::PathBuf::from("/tmp/nonexistent-core.sqlite"))
             .with_tool_set(ToolSet::Core),
@@ -1384,7 +1392,10 @@ async fn devmap_skeleton_surfaces_walk_incomplete_on_broken_file_and_omits_on_cl
     store
         .save_generation(&extractions, &resolution, &analysis)
         .expect("generation");
-    let slot = Arc::new(StoreSlot::ready("in-memory", Arc::new(store)));
+    let slot = Arc::new(
+        StoreSlot::ready("in-memory", Arc::new(store))
+            .with_tool_set(devmap_serve::mcp::ToolSet::All),
+    );
 
     let broken_reply = call(&slot, "devmap_skeleton", json!({"file": "broken.rs"})).await;
     assert_eq!(
