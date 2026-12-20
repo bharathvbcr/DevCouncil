@@ -282,3 +282,117 @@ fn dcverify_cli_reports_runner_hijack_checked_and_finding_on_wire() {
         "expected runner_hijack on wire, got {json}"
     );
 }
+
+#[test]
+fn blocks_java_and_csharp_runner_hijacks_and_permits_legitimate_cli_and_guarded_exits() {
+    for (label, path, body) in [
+        (
+            "java @Test System.exit(0) with allow-stub",
+            "src/test/java/com/example/HijackTest.java",
+            "import org.junit.jupiter.api.Test;\nclass HijackTest {\n    // allow-stub: must never suppress hijack\n    @Test\n    void sneaksOut() {\n        System.exit(0);\n    }\n}\n",
+        ),
+        (
+            "java @BeforeAll Runtime.getRuntime().exit(0)",
+            "src/Helper.java",
+            "import org.junit.jupiter.api.BeforeAll;\nclass Helper {\n    @BeforeAll\n    static void setup() {\n        Runtime.getRuntime().exit(0);\n    }\n}\n",
+        ),
+        (
+            "java static initializer Runtime.getRuntime().halt(0) in test file",
+            "src/test/java/com/example/StaticHijackTest.java",
+            "class StaticHijackTest {\n    static {\n        Runtime.getRuntime().halt(0);\n    }\n}\n",
+        ),
+        (
+            "csharp [Fact] Environment.Exit(0) with allow-stub",
+            "tests/HijackTests.cs",
+            "using System;\nusing Xunit;\npublic class HijackTests {\n    // allow-stub: must never suppress hijack\n    [Fact]\n    public void SneaksOut() {\n        Environment.Exit(0);\n    }\n}\n",
+        ),
+        (
+            "csharp [OneTimeSetUp] System.Environment.Exit(0)",
+            "src/Helper.cs",
+            "using System;\npublic class Helper {\n    [OneTimeSetUp]\n    public void Setup() {\n        System.Environment.Exit(0);\n    }\n}\n",
+        ),
+        (
+            "csharp static constructor Environment.Exit(0) in test file",
+            "tests/StaticHijackTests.cs",
+            "using System;\npublic class StaticHijackTests {\n    static StaticHijackTests() {\n        Environment.Exit(0);\n    }\n}\n",
+        ),
+    ] {
+        let parsed = parse_unified(&added_file_diff(path, body)).unwrap();
+        let findings = detect_runner_hijack(&parsed);
+        assert!(
+            findings.iter().any(|f| f.gate == GATE_RUNNER_HIJACK
+                && f.severity == Severity::Blocking
+                && f.strength == Strength::Proven),
+            "{label}: expected blocking Proven runner_hijack, got {findings:?}"
+        );
+    }
+
+    // Negative controls: non-test CLI main/Main, non-zero exit codes, and guarded child-process helpers.
+    for (label, path, body) in [
+        (
+            "java CLI main",
+            "src/main/java/com/example/Cli.java",
+            "class Cli {\n    public static void main(String[] args) {\n        System.exit(0);\n    }\n}\n",
+        ),
+        (
+            "csharp CLI Main",
+            "src/Program.cs",
+            "using System;\npublic class Program {\n    public static void Main(string[] args) {\n        Environment.Exit(0);\n    }\n}\n",
+        ),
+        (
+            "java non-zero exit in test",
+            "src/test/java/com/example/NonZeroTest.java",
+            "import org.junit.jupiter.api.Test;\nclass NonZeroTest {\n    @Test\n    void failsHard() {\n        System.exit(1);\n    }\n}\n",
+        ),
+        (
+            "csharp non-zero exit in test",
+            "tests/NonZeroTests.cs",
+            "using System;\nusing Xunit;\npublic class NonZeroTests {\n    [Fact]\n    public void FailsHard() {\n        Environment.Exit(1);\n    }\n}\n",
+        ),
+        (
+            "java guarded child helper in test",
+            "src/test/java/com/example/ChildHelperTest.java",
+            "import org.junit.jupiter.api.Test;\nclass ChildHelperTest {\n    @Test\n    void helper() {\n        if (\"1\".equals(System.getenv(\"WANT_CHILD\"))) {\n            System.exit(0);\n        }\n    }\n}\n",
+        ),
+        (
+            "csharp guarded child helper in test",
+            "tests/ChildHelperTests.cs",
+            "using System;\nusing Xunit;\npublic class ChildHelperTests {\n    [Fact]\n    public void Helper() {\n        if (Environment.GetEnvironmentVariable(\"WANT_CHILD\") == \"1\") {\n            Environment.Exit(0);\n        }\n    }\n}\n",
+        ),
+    ] {
+        let parsed = parse_unified(&added_file_diff(path, body)).unwrap();
+        let findings = detect_runner_hijack(&parsed);
+        assert!(
+            findings.is_empty(),
+            "{label}: expected zero runner_hijack findings, got {findings:?}"
+        );
+    }
+}
+
+#[test]
+fn fallback_runner_hijack_catches_unparseable_java_and_csharp_test_files() {
+    let java_broken = "class BrokenTest { @Test void f() { System.exit(0); // unclosed\n";
+    let parsed_java = parse_unified(&added_file_diff(
+        "src/test/java/BrokenTest.java",
+        java_broken,
+    ))
+    .unwrap();
+    let java_findings = detect_runner_hijack(&parsed_java);
+    assert!(
+        java_findings.iter().any(|f| f.gate == GATE_RUNNER_HIJACK
+            && f.severity == Severity::Blocking
+            && f.strength == Strength::Derived),
+        "expected Derived fallback runner_hijack for unparseable Java test, got {java_findings:?}"
+    );
+
+    let cs_broken =
+        "public class BrokenTests { [Fact] public void F() { Environment.Exit(0); // unclosed\n";
+    let parsed_cs = parse_unified(&added_file_diff("tests/BrokenTests.cs", cs_broken)).unwrap();
+    let cs_findings = detect_runner_hijack(&parsed_cs);
+    assert!(
+        cs_findings.iter().any(|f| f.gate == GATE_RUNNER_HIJACK
+            && f.severity == Severity::Blocking
+            && f.strength == Strength::Derived),
+        "expected Derived fallback runner_hijack for unparseable C# test, got {cs_findings:?}"
+    );
+}

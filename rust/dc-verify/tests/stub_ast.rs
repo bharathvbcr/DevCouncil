@@ -98,12 +98,10 @@ new file mode 100644
     );
 }
 
-/// Java and C# are parsed for placeholders, so their findings are `proven` —
-/// but no test check reads them, and a report counting them toward
-/// `parsed_files` would tell the Go client the test gates ran when they did
-/// not.
+/// Java and C# are parsed for placeholders and test-rigor checks, so their
+/// findings are `proven` and each parsed file increments `parsed_files`.
 #[test]
-fn a_parsed_java_or_csharp_file_is_proven_and_not_counted_for_test_rigor() {
+fn a_parsed_java_or_csharp_file_is_proven_and_counted_for_test_rigor() {
     let diff = "diff --git a/src/A.java b/src/A.java
 new file mode 100644
 --- /dev/null
@@ -126,7 +124,7 @@ new file mode 100644
 ";
     let files = parse_unified(diff).unwrap();
     let report = detect_stubs_report(&files, &|_| None);
-    assert_eq!(report.parsed_files, 0, "{report:?}");
+    assert_eq!(report.parsed_files, 2, "{report:?}");
     for (path, line) in [("src/A.java", 3), ("src/B.cs", 3)] {
         let f = report
             .findings
@@ -140,8 +138,7 @@ new file mode 100644
         );
     }
 
-    // A Rust file beside them is still counted: the count is per language,
-    // not switched off.
+    // A Rust file beside them is also counted.
     let rust = "diff --git a/src/x.rs b/src/x.rs
 new file mode 100644
 --- /dev/null
@@ -151,7 +148,7 @@ new file mode 100644
 ";
     let mut both = files;
     both.extend(parse_unified(rust).unwrap());
-    assert_eq!(detect_stubs_report(&both, &|_| None).parsed_files, 1);
+    assert_eq!(detect_stubs_report(&both, &|_| None).parsed_files, 3);
 }
 
 /// A Java method's node begins at its annotations. The finding is reported on
@@ -499,6 +496,253 @@ new file mode 100644
     assert!(
         report.findings.iter().any(|f| f.gate == "assert_free_test"),
         "allow-stub must never downgrade assert_free_test: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn java_test_rigor_detects_skipped_and_assert_free_tests_with_negative_controls() {
+    let diff = "\
+diff --git a/src/test/java/com/example/OrderTest.java b/src/test/java/com/example/OrderTest.java
+new file mode 100644
+--- /dev/null
++++ b/src/test/java/com/example/OrderTest.java
+@@ -0,0 +1,70 @@
++import org.junit.jupiter.api.Assertions;
++import org.junit.jupiter.api.Assumptions;
++import org.junit.jupiter.api.Disabled;
++import org.junit.jupiter.api.Test;
++import org.junit.jupiter.api.condition.DisabledOnOs;
++import org.junit.jupiter.api.condition.EnabledIf;
++import org.junit.jupiter.api.condition.OS;
++import org.mockito.Mockito;
++
++class OrderTest {
++    @Disabled(\"flaky\")
++    @Test
++    void skippedWithDisabled() {
++        Assertions.assertEquals(1, 1);
++    }
++
++    @org.junit.Ignore
++    @Test
++    void skippedWithIgnore() {
++        Assertions.assertTrue(true);
++    }
++
++    @Test(enabled = false)
++    void skippedWithTestNgEnabledFalse() {
++        Assertions.assertEquals(2, 2);
++    }
++
++    @Test
++    void skippedWithAbort() {
++        Assumptions.abort(\"not ready\");
++        Assertions.assertTrue(true);
++    }
++
++    @Test
++    void skippedWithAssumeFalse() {
++        Assume.assumeTrue(false);
++        Assertions.assertTrue(true);
++    }
++
++    @Test
++    void assertFreeMethod() {
++        int x = 1 + 1;
++    }
++
++    @Test
++    void emptyTestMethod() {
++    }
++
++    @DisabledOnOs(OS.WINDOWS)
++    @EnabledIf(\"isReady\")
++    @Test
++    void conditionalSkipWithAssertion() {
++        Assertions.assertEquals(1, 1);
++    }
++
++    @Test
++    void assertsWithMockitoVerify() {
++        Mockito.verify(service).save();
++    }
++
++    @Test(expected = IllegalArgumentException.class)
++    void expectedExceptionTest() {
++        service.validate(null);
++    }
++
++    @Test
++    void assertsWithJavaAssert() {
++        assert 1 == 1;
++    }
++}
+";
+    let files = parse_unified(diff).unwrap();
+    let report = detect_stubs_report(&files, &|_| None);
+    assert_eq!(report.parsed_files, 1, "{report:?}");
+    assert!(report.unparsed.is_empty(), "{report:?}");
+
+    let skipped: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.gate == "skipped_test")
+        .collect();
+    assert_eq!(
+        skipped.len(),
+        5,
+        "expected 5 unconditional Java skips, got {skipped:?}"
+    );
+    for f in &skipped {
+        assert_eq!(f.severity, Severity::Advisory, "{f:?}");
+        assert_eq!(f.strength, Strength::Proven, "{f:?}");
+    }
+
+    let assert_free: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.gate == "assert_free_test")
+        .collect();
+    assert_eq!(
+        assert_free.len(),
+        2,
+        "expected 2 assert-free Java tests (assertFreeMethod + emptyTestMethod), got {assert_free:?}"
+    );
+    for f in &assert_free {
+        assert_eq!(f.severity, Severity::Advisory, "{f:?}");
+        assert_eq!(f.strength, Strength::Derived, "{f:?}");
+    }
+
+    // Empty test method must report assert_free_test only, never stub_detection.
+    assert!(
+        report.findings.iter().all(|f| f.gate != "stub_detection"),
+        "empty Java test method must not duplicate stub_detection: {:?}",
+        report.findings
+    );
+}
+
+#[test]
+fn csharp_test_rigor_detects_skipped_and_assert_free_tests_with_negative_controls() {
+    let diff = "\
+diff --git a/tests/OrderTests.cs b/tests/OrderTests.cs
+new file mode 100644
+--- /dev/null
++++ b/tests/OrderTests.cs
+@@ -0,0 +1,73 @@
++using Xunit;
++
++public class OrderTests
++{
++    [Fact(Skip = \"later\")]
++    public void SkippedFact()
++    {
++        Assert.Equal(1, 1);
++    }
++
++    [Theory(Skip = \"later\")]
++    public void SkippedTheory(int x)
++    {
++        Assert.True(x > 0);
++    }
++
++    [Test]
++    [Ignore(\"not yet\")]
++    public void IgnoredNUnitTest()
++    {
++        Assert.AreEqual(1, 1);
++    }
++
++    [Test]
++    [Explicit]
++    public void ExplicitNUnitTest()
++    {
++        Assert.IsTrue(true);
++    }
++
++    [Test]
++    public void LeadingAssertIgnore()
++    {
++        Assert.Ignore(\"later\");
++    }
++
++    [TestMethod]
++    public void LeadingAssertInconclusive()
++    {
++        Assert.Inconclusive(\"later\");
++    }
++
++    [Fact]
++    public void AssertFreeFact()
++    {
++        var x = 1 + 1;
++    }
++
++    [Fact]
++    public void EmptyFact()
++    {
++    }
++
++    [Fact]
++    public void AssertsWithXunit()
++    {
++        Assert.Equal(2, 1 + 1);
++    }
++
++    [Fact]
++    public void AssertsWithFluentAssertions()
++    {
++        var result = 2;
++        result.Should().Be(2);
++    }
++
++    [TestMethod]
++    [ExpectedException(typeof(System.ArgumentException))]
++    public void ExpectedExceptionTest()
++    {
++        Validate(null);
++    }
++}
+";
+    let files = parse_unified(diff).unwrap();
+    let report = detect_stubs_report(&files, &|_| None);
+    assert_eq!(report.parsed_files, 1, "{report:?}");
+    assert!(report.unparsed.is_empty(), "{report:?}");
+
+    let skipped: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.gate == "skipped_test")
+        .collect();
+    assert_eq!(
+        skipped.len(),
+        6,
+        "expected 6 unconditional C# skips, got {skipped:?}"
+    );
+    for f in &skipped {
+        assert_eq!(f.severity, Severity::Advisory, "{f:?}");
+        assert_eq!(f.strength, Strength::Proven, "{f:?}");
+    }
+
+    let assert_free: Vec<_> = report
+        .findings
+        .iter()
+        .filter(|f| f.gate == "assert_free_test")
+        .collect();
+    assert_eq!(
+        assert_free.len(),
+        2,
+        "expected 2 assert-free C# tests (AssertFreeFact + EmptyFact), got {assert_free:?}"
+    );
+    for f in &assert_free {
+        assert_eq!(f.severity, Severity::Advisory, "{f:?}");
+        assert_eq!(f.strength, Strength::Derived, "{f:?}");
+    }
+
+    // Empty test method must report assert_free_test only, never stub_detection.
+    assert!(
+        report.findings.iter().all(|f| f.gate != "stub_detection"),
+        "empty C# test method must not duplicate stub_detection: {:?}",
         report.findings
     );
 }

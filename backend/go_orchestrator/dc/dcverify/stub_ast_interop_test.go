@@ -63,7 +63,9 @@ func TestTestRigorGatesAreClaimedOnlyForParsedLanguages(t *testing.T) {
 		line  string
 		claim bool
 	}{
-		{"src/T.java", "class T { void t() {} }", false},
+		{"lib/helper.rb", "def helper; end", false},
+		{"src/T.java", "class T { void t() {} }", true},
+		{"src/T.cs", "class T { void M() {} }", true},
 		{"src/t.rs", "fn t() {}", true},
 	} {
 		diff := "diff --git a/" + tc.path + " b/" + tc.path + "\nnew file mode 100644\n--- /dev/null\n+++ b/" +

@@ -428,11 +428,11 @@ func (r *Result) GatesRun() []string {
 		gates = append(gates, GateLeanTCB)
 	}
 	// The test-rigor checks run only on files the verifier parsed in a
-	// language they exist for (Rust, Go, Python, TypeScript with a source that
-	// matched the diff; Java and C# are parsed for placeholders only). A diff with
-	// none of those ran neither check, and naming them would report a test
-	// examination that never happened. GateStubAllowed is an outcome of the
-	// stub gate, not a gate of its own, and is never listed.
+	// language they exist for (Rust, Go, Python, TypeScript/JavaScript, Java,
+	// and C# with a source that matched the diff). A diff with none of those
+	// ran neither check, and naming them would report a test examination that
+	// never happened. GateStubAllowed is an outcome of the stub gate, not a
+	// gate of its own, and is never listed.
 	if r.StubASTParsedFiles > 0 {
 		gates = append(gates, GateAssertFreeTest, GateSkippedTest)
 	}
