@@ -10,11 +10,11 @@
 //!   field/state matching (`arXiv:2310.04269`) and scoped receiver/owner alias filtering
 //!   (`arXiv:2507.20081`).
 //!
-//! Enabled by default in [`SemanticConflictMode::Hybrid`]. Set `DEVMAP_EXP_SEMANTIC_CONFLICT=off`
-//! to explicitly disable the pass (recorded in `MergeQueuePlanReport`). When built without the
-//! `parse` feature, or when any file/byte cap is exceeded, analysis fails closed with
-//! `verified = false`, `status = "degraded"`, `has_conflicts = None`, and an explicit
-//! `degraded_reason`.
+//! Off by default ([`SemanticConflictMode::Off`]). Set `DEVMAP_EXP_SEMANTIC_CONFLICT=1` (or
+//! `true`, `yes`, `on`, `hybrid`, `callgraph`, `alias`) to explicitly enable the pass (recorded in
+//! `MergeQueuePlanReport`). When enabled on a build without the `parse` feature, or when any
+//! file/byte cap is exceeded, analysis fails closed with `verified = false`, `status = "degraded"`,
+//! `has_conflicts = None`, and an explicit `degraded_reason`.
 
 use crate::context_pack::parse_exp_flag;
 use crate::merge_queue::PrecollectedMergeTarget;
@@ -51,7 +51,9 @@ pub const MAX_TWO_HOP_EXPANSIONS_PER_PAIR: usize = 2_048;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SemanticConflictMode {
-    /// Explicitly disabled (`DEVMAP_EXP_SEMANTIC_CONFLICT=off`). Zero extra I/O or analysis.
+    /// Disabled by default (when `DEVMAP_EXP_SEMANTIC_CONFLICT` is unset, empty, or falsy).
+    /// Zero extra git I/O or AST analysis.
+    #[default]
     Off,
     /// Ablation arm (`arXiv:2310.04269`): 2-hop call-graph interference, new call-site checks,
     /// signature/contract drift, and unaliased shared-state override matching.
@@ -59,9 +61,8 @@ pub enum SemanticConflictMode {
     /// Ablation arm (`arXiv:2507.20081`): scoped alias-filtered shared-state override analysis
     /// and direct signature/contract drift without transitive call-graph expansion.
     AliasFiltered,
-    /// Production default: combines bounded 2-hop call-graph interference, AST signature/contract
+    /// Combined opt-in mode: bounded 2-hop call-graph interference, AST signature/contract
     /// drift, and scoped alias-filtered shared-state override analysis.
-    #[default]
     Hybrid,
 }
 
@@ -82,12 +83,12 @@ impl SemanticConflictMode {
 
 /// Parse an explicit `DEVMAP_EXP_SEMANTIC_CONFLICT` value into a [`SemanticConflictMode`].
 ///
-/// Empty string resolves to the default [`SemanticConflictMode::Hybrid`].
-/// `"0"`, `"false"`, `"no"`, and `"off"` explicitly opt out ([`SemanticConflictMode::Off`]).
+/// Empty string, `"0"`, `"false"`, `"no"`, `"off"`, and unrecognized values resolve to
+/// [`SemanticConflictMode::Off`].
 pub fn parse_semantic_conflict_mode(raw: &str) -> SemanticConflictMode {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        return SemanticConflictMode::Hybrid;
+        return SemanticConflictMode::Off;
     }
     match trimmed.to_ascii_lowercase().as_str() {
         "0" | "false" | "no" | "off" => SemanticConflictMode::Off,
@@ -103,12 +104,12 @@ pub fn parse_semantic_conflict_mode(raw: &str) -> SemanticConflictMode {
     }
 }
 
-/// Read [`EXP_SEMANTIC_CONFLICT_ENV`] from the process environment (default: [`SemanticConflictMode::Hybrid`]).
+/// Read [`EXP_SEMANTIC_CONFLICT_ENV`] from the process environment (default: [`SemanticConflictMode::Off`]).
 pub fn semantic_conflict_mode() -> SemanticConflictMode {
     std::env::var(EXP_SEMANTIC_CONFLICT_ENV)
         .ok()
         .map(|raw| parse_semantic_conflict_mode(&raw))
-        .unwrap_or(SemanticConflictMode::Hybrid)
+        .unwrap_or(SemanticConflictMode::Off)
 }
 
 /// Category of static semantic interference detected between two branches.
@@ -1930,15 +1931,16 @@ mod tests {
     }
 
     #[test]
-    fn parse_mode_defaults_hybrid_and_recognizes_opt_out_and_ablation_modes() {
+    fn parse_mode_defaults_off_and_recognizes_opt_in_and_ablation_modes() {
+        assert_eq!(SemanticConflictMode::default(), SemanticConflictMode::Off);
+        assert_eq!(parse_semantic_conflict_mode(""), SemanticConflictMode::Off);
         assert_eq!(
-            SemanticConflictMode::default(),
-            SemanticConflictMode::Hybrid
+            parse_semantic_conflict_mode("   "),
+            SemanticConflictMode::Off
         );
-        assert_eq!(
-            parse_semantic_conflict_mode(""),
-            SemanticConflictMode::Hybrid
-        );
+        if std::env::var_os(EXP_SEMANTIC_CONFLICT_ENV).is_none() {
+            assert_eq!(semantic_conflict_mode(), SemanticConflictMode::Off);
+        }
         assert_eq!(parse_semantic_conflict_mode("0"), SemanticConflictMode::Off);
         assert_eq!(
             parse_semantic_conflict_mode("off"),
@@ -1961,7 +1963,19 @@ mod tests {
             SemanticConflictMode::Hybrid
         );
         assert_eq!(
+            parse_semantic_conflict_mode("yes"),
+            SemanticConflictMode::Hybrid
+        );
+        assert_eq!(
+            parse_semantic_conflict_mode("on"),
+            SemanticConflictMode::Hybrid
+        );
+        assert_eq!(
             parse_semantic_conflict_mode("hybrid"),
+            SemanticConflictMode::Hybrid
+        );
+        assert_eq!(
+            parse_semantic_conflict_mode("full"),
             SemanticConflictMode::Hybrid
         );
         assert_eq!(

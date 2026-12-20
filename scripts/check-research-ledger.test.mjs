@@ -6,6 +6,7 @@ import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
 import {
   checkResearchLedger,
+  detectDefaultOnEnvFlags,
   expectedStudyPathForFlag,
   parseCargoFeatures,
   validateStudyDocument,
@@ -180,5 +181,235 @@ describe("DevCouncil check-research-ledger", () => {
     assert.ok(errs.some((e) => e.includes("Decision")));
     assert.ok(errs.some((e) => e.includes("Owning-loop handover spec")));
     assert.equal(expectedStudyPathForFlag("DEVMAP_EXP_MY_TOPIC"), "docs/research/my-topic.md");
+  });
+
+  it("rejects active Rust env flags whose enum #[default], empty parser branch, or unwrap_or fallback defaults to enabled", () => {
+    const dir = makeFixture([
+      {
+        study_id: "semantic-conflict-prediction",
+        repository: "DevCouncil",
+        flag_name: "DEVMAP_EXP_SEMANTIC_CONFLICT",
+        flag_kind: "env",
+        status: "active",
+        hypothesis_summary: "Static semantic conflict analysis.",
+        owning_loop: "devmap-query",
+        study_path: "docs/research/semantic-conflict-prediction.md",
+      },
+    ]);
+    try {
+      writeFileSync(
+        path.join(dir, "docs", "research", "semantic-conflict-prediction.md"),
+        validStudyMarkdown("Semantic Conflict"),
+      );
+      mkdirSync(path.join(dir, "rust", "devmap-query", "src"), { recursive: true });
+      const rustFile = path.join(dir, "rust", "devmap-query", "src", "semantic_conflict.rs");
+
+      // Reproduces the PR #826 default-on Hybrid regression.
+      writeFileSync(
+        rustFile,
+        [
+          'pub const EXP_SEMANTIC_CONFLICT_ENV: &str = "DEVMAP_EXP_SEMANTIC_CONFLICT";',
+          "#[derive(Default)]",
+          "pub enum SemanticConflictMode {",
+          "    Off,",
+          "    #[default]",
+          "    Hybrid,",
+          "}",
+          "pub fn parse_mode(raw: &str) -> SemanticConflictMode {",
+          "    let trimmed = raw.trim();",
+          "    if trimmed.is_empty() {",
+          "        return SemanticConflictMode::Hybrid;",
+          "    }",
+          "    SemanticConflictMode::Off",
+          "}",
+          "pub fn mode() -> SemanticConflictMode {",
+          "    std::env::var(EXP_SEMANTIC_CONFLICT_ENV)",
+          "        .ok()",
+          "        .map(|raw| parse_mode(&raw))",
+          "        .unwrap_or(SemanticConflictMode::Hybrid)",
+          "}",
+        ].join("\n"),
+      );
+
+      const res = checkResearchLedger(dir);
+      const joined = res.errors.join("\n");
+      assert.ok(res.errors.length >= 3, `expected enum, empty-parser, and unwrap_or violations, got: ${joined}`);
+      assert.match(joined, /rust\/devmap-query\/src\/semantic_conflict\.rs/);
+      assert.match(joined, /DEVMAP_EXP_SEMANTIC_CONFLICT/);
+      assert.match(joined, /docs\/research\/semantic-conflict-prediction\.md/);
+      assert.match(joined, /#\[default\] on enabled variant Hybrid/);
+      assert.match(joined, /defaults to enabled variant SemanticConflictMode::Hybrid/);
+      assert.match(joined, /empty env parser branch returns enabled variant SemanticConflictMode::Hybrid/);
+
+      // Remediating to Off passes cleanly.
+      writeFileSync(
+        rustFile,
+        [
+          'pub const EXP_SEMANTIC_CONFLICT_ENV: &str = "DEVMAP_EXP_SEMANTIC_CONFLICT";',
+          "#[derive(Default)]",
+          "pub enum SemanticConflictMode {",
+          "    #[default]",
+          "    Off,",
+          "    Hybrid,",
+          "}",
+          "pub fn parse_mode(raw: &str) -> SemanticConflictMode {",
+          "    let trimmed = raw.trim();",
+          "    if trimmed.is_empty() {",
+          "        return SemanticConflictMode::Off;",
+          "    }",
+          "    SemanticConflictMode::Hybrid",
+          "}",
+          "pub fn mode() -> SemanticConflictMode {",
+          "    std::env::var(EXP_SEMANTIC_CONFLICT_ENV)",
+          "        .ok()",
+          "        .map(|raw| parse_mode(&raw))",
+          "        .unwrap_or(SemanticConflictMode::Off)",
+          "}",
+        ].join("\n"),
+      );
+      assert.deepEqual(checkResearchLedger(dir).errors, []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects iterate Rust env flags with default-true unwrap_or fallbacks", () => {
+    const dir = makeFixture([
+      {
+        study_id: "context-pack",
+        repository: "DevCouncil",
+        flag_name: "DEVMAP_EXP_CONTEXT_PACK",
+        flag_kind: "env",
+        status: "iterate",
+        hypothesis_summary: "Two-channel seeding context pack.",
+        owning_loop: "devmap-query",
+        study_path: "docs/research/context-pack.md",
+      },
+    ]);
+    try {
+      writeFileSync(
+        path.join(dir, "docs", "research", "context-pack.md"),
+        validStudyMarkdown("Context Pack"),
+      );
+      mkdirSync(path.join(dir, "rust", "devmap-query", "src"), { recursive: true });
+      const rustFile = path.join(dir, "rust", "devmap-query", "src", "context_pack.rs");
+      writeFileSync(
+        rustFile,
+        [
+          'pub const EXP_CONTEXT_PACK_ENV: &str = "DEVMAP_EXP_CONTEXT_PACK";',
+          "pub fn is_enabled() -> bool {",
+          '    std::env::var(EXP_CONTEXT_PACK_ENV).map(|v| v != "0").unwrap_or(true)',
+          "}",
+        ].join("\n"),
+      );
+
+      const res = checkResearchLedger(dir);
+      const joined = res.errors.join("\n");
+      assert.match(joined, /rust\/devmap-query\/src\/context_pack\.rs/);
+      assert.match(joined, /DEVMAP_EXP_CONTEXT_PACK/);
+      assert.match(joined, /docs\/research\/context-pack\.md/);
+      assert.match(joined, /defaults to true/);
+
+      // Default-off Rust check passes cleanly.
+      writeFileSync(
+        rustFile,
+        [
+          'pub const EXP_CONTEXT_PACK_ENV: &str = "DEVMAP_EXP_CONTEXT_PACK";',
+          "pub fn is_enabled() -> bool {",
+          '    std::env::var(EXP_CONTEXT_PACK_ENV).ok().is_some_and(|v| v == "1")',
+          "}",
+        ].join("\n"),
+      );
+      assert.deepEqual(checkResearchLedger(dir).errors, []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("rejects active Go env flags that default to enabled via opt-out checks or LookupEnv fallbacks", () => {
+    const dir = makeFixture([
+      {
+        study_id: "go-fast-plan",
+        repository: "DevCouncil",
+        flag_name: "DEVMAP_EXP_GO_FAST_PLAN",
+        flag_kind: "env",
+        status: "active",
+        hypothesis_summary: "Fast Go planning.",
+        owning_loop: "devcouncil-core",
+        study_path: "docs/research/go-fast-plan.md",
+      },
+    ]);
+    try {
+      writeFileSync(
+        path.join(dir, "docs", "research", "go-fast-plan.md"),
+        validStudyMarkdown("Go Fast Plan"),
+      );
+      mkdirSync(path.join(dir, "backend", "go_orchestrator", "pkg"), { recursive: true });
+      const goFile = path.join(dir, "backend", "go_orchestrator", "pkg", "exp.go");
+
+      // Case 1: os.Getenv(...) != "0"
+      writeFileSync(
+        goFile,
+        [
+          "package pkg",
+          'import "os"',
+          'func enabled() bool { return os.Getenv("DEVMAP_EXP_GO_FAST_PLAN") != "0" }',
+        ].join("\n"),
+      );
+      let res = checkResearchLedger(dir);
+      let joined = res.errors.join("\n");
+      assert.match(joined, /backend\/go_orchestrator\/pkg\/exp\.go/);
+      assert.match(joined, /DEVMAP_EXP_GO_FAST_PLAN/);
+      assert.match(joined, /docs\/research\/go-fast-plan\.md/);
+      assert.match(joined, /defaults to enabled/);
+
+      // Case 2: os.LookupEnv returning true when !ok
+      writeFileSync(
+        goFile,
+        [
+          "package pkg",
+          'import "os"',
+          'const expFastPlanEnv = "DEVMAP_EXP_GO_FAST_PLAN"',
+          "func enabled() bool {",
+          "    v, ok := os.LookupEnv(expFastPlanEnv)",
+          "    if !ok {",
+          "        return true",
+          "    }",
+          '    return v != "0"',
+          "}",
+        ].join("\n"),
+      );
+      res = checkResearchLedger(dir);
+      joined = res.errors.join("\n");
+      assert.match(joined, /DEVMAP_EXP_GO_FAST_PLAN/);
+      assert.match(joined, /os\.LookupEnv defaults to true/);
+
+      // Case 3: default-off Go check passes cleanly.
+      writeFileSync(
+        goFile,
+        [
+          "package pkg",
+          'import "os"',
+          'const expFastPlanEnv = "DEVMAP_EXP_GO_FAST_PLAN"',
+          "func enabled() bool {",
+          "    v, ok := os.LookupEnv(expFastPlanEnv)",
+          "    if !ok {",
+          "        return false",
+          "    }",
+          '    return v == "1" || v == "true"',
+          "}",
+        ].join("\n"),
+      );
+      assert.deepEqual(checkResearchLedger(dir).errors, []);
+
+      // Direct unit test for comment stripping (comments mentioning unwrap_or(true) must be ignored).
+      const commentedRust = [
+        '// std::env::var("DEVMAP_EXP_GO_FAST_PLAN").unwrap_or(true)',
+        'pub fn ok() -> bool { std::env::var("DEVMAP_EXP_GO_FAST_PLAN").map(|v| v == "1").unwrap_or(false) }',
+      ].join("\n");
+      assert.deepEqual(detectDefaultOnEnvFlags(commentedRust, "rust"), []);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

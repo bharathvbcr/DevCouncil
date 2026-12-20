@@ -286,6 +286,24 @@ pub(crate) fn plan_merge_queue_inner_with_git_program(
     opts: &MergeQueuePlanOptions,
     merge_tree_git_program: &OsStr,
 ) -> Result<MergeQueuePlanReport> {
+    plan_merge_queue_inner_with_git_and_mode(
+        engine,
+        repo_root,
+        targets,
+        opts,
+        merge_tree_git_program,
+        semantic_conflict_mode(),
+    )
+}
+
+pub(crate) fn plan_merge_queue_inner_with_git_and_mode(
+    engine: &StoreQueryEngine<'_>,
+    repo_root: &Path,
+    targets: &[String],
+    opts: &MergeQueuePlanOptions,
+    merge_tree_git_program: &OsStr,
+    sem_mode: SemanticConflictMode,
+) -> Result<MergeQueuePlanReport> {
     let store = engine.store();
     let started = Instant::now();
     let budget = if opts.budget_ms == 0 {
@@ -555,7 +573,6 @@ pub(crate) fn plan_merge_queue_inner_with_git_program(
         Some(notes.join("; "))
     };
 
-    let sem_mode = semantic_conflict_mode();
     let mut sem_timed_out = false;
     let mut sem_files_capped = false;
     let mut sem_bytes_capped = false;
@@ -598,29 +615,29 @@ pub(crate) fn plan_merge_queue_inner_with_git_program(
     );
     report.targets_requested = targets.len();
     report.truncated = report.truncated || truncated;
-    if !sem_mode.is_enabled() {
-        report.experimental_semantic_conflict_status = Some("off".to_string());
-    } else if sem_parse_unavailable {
-        report.status = "degraded".to_string();
-        report.verified = false;
-        report.has_conflicts = None;
-        report.experimental_semantic_conflict_status = Some("degraded_no_parse".to_string());
-        report.degraded_reason = Some(
-            "devmap-query built without `parse` feature; AST semantic conflict analysis unavailable (fail-closed)"
-                .to_string(),
-        );
-    } else if sem_timed_out {
-        report.experimental_semantic_conflict_status = Some("degraded_timeout".to_string());
-    } else if sem_files_capped || sem_bytes_capped {
-        report.status = "degraded".to_string();
-        report.verified = false;
-        report.has_conflicts = None;
-        report.experimental_semantic_conflict_status = Some("degraded_capped".to_string());
-        report.degraded_reason = Some(format_semantic_cap_reason(
-            sem_files_capped,
-            sem_bytes_capped,
-            sem_skipped_files,
-        ));
+    if sem_mode.is_enabled() {
+        if sem_parse_unavailable {
+            report.status = "degraded".to_string();
+            report.verified = false;
+            report.has_conflicts = None;
+            report.experimental_semantic_conflict_status = Some("degraded_no_parse".to_string());
+            report.degraded_reason = Some(
+                "devmap-query built without `parse` feature; AST semantic conflict analysis unavailable (fail-closed)"
+                    .to_string(),
+            );
+        } else if sem_timed_out {
+            report.experimental_semantic_conflict_status = Some("degraded_timeout".to_string());
+        } else if sem_files_capped || sem_bytes_capped {
+            report.status = "degraded".to_string();
+            report.verified = false;
+            report.has_conflicts = None;
+            report.experimental_semantic_conflict_status = Some("degraded_capped".to_string());
+            report.degraded_reason = Some(format_semantic_cap_reason(
+                sem_files_capped,
+                sem_bytes_capped,
+                sem_skipped_files,
+            ));
+        }
     }
     if report.truncated && report.degraded_reason.is_none() {
         // Fail-closed: a truncated plan cannot claim full verification.
@@ -1859,7 +1876,6 @@ mod tests {
         assert_eq!(default_report.targets[1].risk_score, 103);
     }
 
-    #[cfg(feature = "parse")]
     fn run_git_ok(dir: &Path, args: &[&str]) -> String {
         let out = std::process::Command::new("git")
             .current_dir(dir)
@@ -2112,12 +2128,130 @@ pub fn beta() -> i32 {
             None,
             None,
         );
-        assert_eq!(
-            serde_json::to_string(&baseline).unwrap(),
-            serde_json::to_string(&with_off).unwrap()
+        let with_default = plan_merge_queue_from_targets_with_experiments(
+            &targets,
+            &csr,
+            None,
+            &opts,
+            None,
+            SemanticConflictMode::default(),
+            None,
+            None,
         );
+        let baseline_json = serde_json::to_string(&baseline).unwrap();
+        assert_eq!(baseline_json, serde_json::to_string(&with_off).unwrap());
+        assert_eq!(baseline_json, serde_json::to_string(&with_default).unwrap());
         assert!(with_off.experimental_semantic_conflict_status.is_none());
+        assert!(with_default.experimental_semantic_conflict_status.is_none());
         assert_eq!(with_off.status, "clean");
+    }
+
+    #[test]
+    fn default_off_plan_merge_queue_is_byte_identical_and_clean_on_no_parse_and_large_targets() {
+        let repo = scratch_path("mq-default-off-no-parse");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        std::fs::write(repo.join("src/a.rs"), "pub fn a() -> i32 { 1 }\n").unwrap();
+        std::fs::write(repo.join("src/b.rs"), "pub fn b() -> i32 { 2 }\n").unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["add", "."]);
+        run_git_ok(&repo, &["commit", "-m", "base"]);
+        let base_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        let db_path = repo.join(".devmap").join("devmap.sqlite");
+        std::fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let store = Store::open(&db_path).unwrap();
+        let canon = repo.canonicalize().unwrap();
+        store.bind_repo_root(&canon).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO generations (id, created_at, head_sha, analysis_json) VALUES (1, 1.0, ?1, '{}')",
+                rusqlite::params![base_sha],
+            )
+            .unwrap();
+        }
+        let csr_bytes = CsrGraphWriter::new(1).build().unwrap();
+        std::fs::write(Store::csr_sidecar_path(&db_path), csr_bytes).unwrap();
+
+        // Exceed both MAX_SEMANTIC_FILE_BYTES and MAX_SEMANTIC_FILES_PER_TARGET on one branch.
+        run_git_ok(&repo, &["checkout", "-b", "large-branch"]);
+        let big = format!(
+            "pub fn a() -> i32 {{ 10 }}\n// {}\n",
+            "x".repeat(crate::semantic_conflict::MAX_SEMANTIC_FILE_BYTES + 1024)
+        );
+        std::fs::write(repo.join("src/a.rs"), big).unwrap();
+        for i in 0..=crate::semantic_conflict::MAX_SEMANTIC_FILES_PER_TARGET {
+            std::fs::write(
+                repo.join(format!("src/extra_{i:03}.rs")),
+                format!("pub fn extra_{i}() -> i32 {{ {i} }}\n"),
+            )
+            .unwrap();
+        }
+        run_git_ok(&repo, &["add", "src"]);
+        run_git_ok(&repo, &["commit", "-m", "large"]);
+        let large_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "small-branch"]);
+        std::fs::write(repo.join("src/b.rs"), "pub fn b() -> i32 { 20 }\n").unwrap();
+        run_git_ok(&repo, &["commit", "-am", "small"]);
+        let small_sha = run_git_ok(&repo, &["rev-parse", "HEAD"]);
+
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        let opts = MergeQueuePlanOptions {
+            base_ref: Some(base_sha),
+            ..Default::default()
+        };
+        let targets = vec![large_sha, small_sha];
+
+        // Default (unset flag) must be byte-identical to explicit Off and never degrade.
+        let default_report = plan_merge_queue(&repo, &store, &targets, &opts).unwrap();
+        let engine = StoreQueryEngine::new(&store);
+        let default_inner = plan_merge_queue_inner(&engine, &repo, &targets, &opts).unwrap();
+        let explicit_off = plan_merge_queue_inner_with_git_and_mode(
+            &engine,
+            &repo,
+            &targets,
+            &opts,
+            OsStr::new("git"),
+            SemanticConflictMode::Off,
+        )
+        .unwrap();
+
+        assert_eq!(
+            serde_json::to_string(&default_inner).unwrap(),
+            serde_json::to_string(&explicit_off).unwrap()
+        );
+        assert_eq!(default_report.status, "clean");
+        assert!(default_report.verified);
+        assert_eq!(default_report.has_conflicts, Some(false));
+        assert!(default_report.degraded_reason.is_none());
+        assert!(default_report
+            .experimental_semantic_conflict_status
+            .is_none());
+
+        // When explicitly opted in under --no-default-features, fail-closed degraded_no_parse still triggers.
+        #[cfg(not(feature = "parse"))]
+        {
+            let opt_in = plan_merge_queue_inner_with_git_and_mode(
+                &engine,
+                &repo,
+                &targets,
+                &opts,
+                OsStr::new("git"),
+                SemanticConflictMode::Hybrid,
+            )
+            .unwrap();
+            assert_eq!(opt_in.status, "degraded");
+            assert!(!opt_in.verified);
+            assert_eq!(opt_in.has_conflicts, None);
+            assert_eq!(
+                opt_in.experimental_semantic_conflict_status.as_deref(),
+                Some("degraded_no_parse")
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&repo);
     }
 
     #[test]
@@ -2326,7 +2460,7 @@ pub fn beta() -> i32 {
 
     #[cfg(feature = "parse")]
     #[test]
-    fn plan_merge_queue_detects_signature_drift_by_default_across_languages() {
+    fn plan_merge_queue_detects_signature_drift_when_opted_in_across_languages() {
         let fixtures: &[(&str, &str, &str, &str, &str, &str, &str)] = &[
             (
                 "py",
@@ -2401,16 +2535,46 @@ pub fn beta() -> i32 {
 
             run_git_ok(&repo, &["checkout", &base_sha]);
             let store = Store::open(&db_path).unwrap();
-            let report = plan_merge_queue(
+            let opts = MergeQueuePlanOptions {
+                base_ref: Some(base_sha.clone()),
+                ..Default::default()
+            };
+            let target_list = vec![drift_sha.clone(), caller_sha.clone()];
+            let engine = StoreQueryEngine::new(&store);
+
+            // Default (flag unset) must stay off and byte-identical to explicit Off.
+            let default_report =
+                plan_merge_queue(&repo, &store, &target_list, &opts).expect("plan_merge_queue");
+            let default_inner =
+                plan_merge_queue_inner(&engine, &repo, &target_list, &opts).expect("inner");
+            let off_report = plan_merge_queue_inner_with_git_and_mode(
+                &engine,
                 &repo,
-                &store,
-                &[drift_sha.clone(), caller_sha.clone()],
-                &MergeQueuePlanOptions {
-                    base_ref: Some(base_sha.clone()),
-                    ..Default::default()
-                },
+                &target_list,
+                &opts,
+                OsStr::new("git"),
+                SemanticConflictMode::Off,
             )
-            .expect("plan_merge_queue");
+            .expect("plan_merge_queue off");
+            assert_eq!(
+                serde_json::to_string(&default_inner).unwrap(),
+                serde_json::to_string(&off_report).unwrap(),
+                "[{label}] default report must be byte-identical to explicit Off"
+            );
+            assert!(default_report
+                .experimental_semantic_conflict_status
+                .is_none());
+
+            // Explicit opt-in Hybrid mode detects AST SignatureContractDrift across languages.
+            let report = plan_merge_queue_inner_with_git_and_mode(
+                &engine,
+                &repo,
+                &target_list,
+                &opts,
+                OsStr::new("git"),
+                SemanticConflictMode::Hybrid,
+            )
+            .expect("plan_merge_queue hybrid");
             let _ = std::fs::remove_dir_all(&repo);
 
             assert!(
@@ -2595,21 +2759,43 @@ pub fn beta() -> i32 {
 
             run_git_ok(&repo, &["checkout", &base_sha]);
             let store = Store::open(&db_path).unwrap();
-            let report = plan_merge_queue(
+            let opts = MergeQueuePlanOptions {
+                base_ref: Some(base_sha),
+                ..Default::default()
+            };
+            let target_list = vec![big_sha, small_sha];
+
+            // Default-off must NOT degrade when branch exceeds MAX_SEMANTIC_FILE_BYTES.
+            let default_report =
+                plan_merge_queue(&repo, &store, &target_list, &opts).expect("plan_merge_queue");
+            assert_eq!(default_report.status, "clean");
+            assert!(default_report.verified);
+            assert_eq!(default_report.has_conflicts, Some(false));
+            assert!(default_report.degraded_reason.is_none());
+            assert!(default_report
+                .experimental_semantic_conflict_status
+                .is_none());
+
+            // Explicit opt-in Hybrid still fails closed with degraded_capped.
+            let engine = StoreQueryEngine::new(&store);
+            let report = plan_merge_queue_inner_with_git_and_mode(
+                &engine,
                 &repo,
-                &store,
-                &[big_sha, small_sha],
-                &MergeQueuePlanOptions {
-                    base_ref: Some(base_sha),
-                    ..Default::default()
-                },
+                &target_list,
+                &opts,
+                OsStr::new("git"),
+                SemanticConflictMode::Hybrid,
             )
-            .expect("plan_merge_queue");
+            .expect("plan_merge_queue hybrid");
             let _ = std::fs::remove_dir_all(&repo);
 
             assert_eq!(report.status, "degraded");
             assert!(!report.verified);
             assert_eq!(report.has_conflicts, None);
+            assert_eq!(
+                report.experimental_semantic_conflict_status.as_deref(),
+                Some("degraded_capped")
+            );
             assert!(
                 report
                     .degraded_reason
@@ -2651,21 +2837,43 @@ pub fn beta() -> i32 {
 
             run_git_ok(&repo, &["checkout", &base_sha]);
             let store = Store::open(&db_path).unwrap();
-            let report = plan_merge_queue(
+            let opts = MergeQueuePlanOptions {
+                base_ref: Some(base_sha),
+                ..Default::default()
+            };
+            let target_list = vec![many_sha, one_sha];
+
+            // Default-off must NOT degrade when branch exceeds MAX_SEMANTIC_FILES_PER_TARGET.
+            let default_report =
+                plan_merge_queue(&repo, &store, &target_list, &opts).expect("plan_merge_queue");
+            assert_eq!(default_report.status, "clean");
+            assert!(default_report.verified);
+            assert_eq!(default_report.has_conflicts, Some(false));
+            assert!(default_report.degraded_reason.is_none());
+            assert!(default_report
+                .experimental_semantic_conflict_status
+                .is_none());
+
+            // Explicit opt-in Hybrid still fails closed with degraded_capped.
+            let engine = StoreQueryEngine::new(&store);
+            let report = plan_merge_queue_inner_with_git_and_mode(
+                &engine,
                 &repo,
-                &store,
-                &[many_sha, one_sha],
-                &MergeQueuePlanOptions {
-                    base_ref: Some(base_sha),
-                    ..Default::default()
-                },
+                &target_list,
+                &opts,
+                OsStr::new("git"),
+                SemanticConflictMode::Hybrid,
             )
-            .expect("plan_merge_queue");
+            .expect("plan_merge_queue hybrid");
             let _ = std::fs::remove_dir_all(&repo);
 
             assert_eq!(report.status, "degraded");
             assert!(!report.verified);
             assert_eq!(report.has_conflicts, None);
+            assert_eq!(
+                report.experimental_semantic_conflict_status.as_deref(),
+                Some("degraded_capped")
+            );
             assert!(
                 report
                     .degraded_reason
