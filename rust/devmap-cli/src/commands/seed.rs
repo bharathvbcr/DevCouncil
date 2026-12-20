@@ -599,7 +599,7 @@ impl Plan {
     }
 }
 
-/// Clone `source_root`'s `resolution-reuse-*` directories into `target_root`'s
+/// Clone `source_root`'s `resolution-delta-*` directories into `target_root`'s
 /// state directory. The donor's `generation.json` binding names the generation
 /// row the seeded store carries, so it stays valid in the copy; the donor's
 /// writer lock is not held here, so [`seed::seed_reuse_directory`] drops the
@@ -612,7 +612,7 @@ fn seed_resolution_reuse_dirs(source_root: &Path, target_root: &Path) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             if let Some(name_str) = name.to_str() {
-                if name_str.starts_with("resolution-reuse-") && entry.path().is_dir() {
+                if name_str.starts_with("resolution-delta-") && entry.path().is_dir() {
                     let _ = seed::seed_reuse_directory(&entry.path(), &dst_state.join(name_str));
                 }
             }

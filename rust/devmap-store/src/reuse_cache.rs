@@ -41,12 +41,20 @@ pub const RESOLVER_INDEX_SIDECAR: &str = "resolver-index.bin.zst";
 pub const RESOLUTION_META_SIDECAR: &str = "resolution-meta.bin.zst";
 pub const RESOLUTION_STATE_SIDECAR: &str = "resolution-state.bin.zst";
 pub const ANALYSIS_EXTRACTIONS_SIDECAR: &str = "analysis-extractions.bin.zst";
-const BLOBS_FINGERPRINT_FILE: &str = "blobs-fingerprint.json";
+pub const BUDGET_RECEIPT_FILE: &str = "budget.json";
+pub const SIDECAR_MANIFEST_FILE: &str = "sidecar-manifest.json";
 pub const SIDECAR_STAMP_FILE: &str = "sidecar-stamp.json";
+const DELTA_SIDECAR_FILES: [&str; 4] = [
+    RESOLVER_INDEX_SIDECAR,
+    RESOLUTION_META_SIDECAR,
+    RESOLUTION_STATE_SIDECAR,
+    ANALYSIS_EXTRACTIONS_SIDECAR,
+];
+const MANIFEST_EDGE_SAMPLE_BYTES: usize = 4096;
 /// Fast zstd compression level for generation-bound delta sidecars.
 const SIDECAR_ZSTD_LEVEL: i32 = 1;
 
-fn delta_reuse_dir_name() -> String {
+pub fn delta_reuse_dir_name() -> String {
     format!(
         "resolution-delta-{RESOLUTION_REUSE_EPOCH}-ext{}-zst1",
         devmap_extract::cache::EXTRACTION_SCHEMA_VERSION
@@ -100,53 +108,79 @@ pub fn delta_reuse_dir(repo: &Path) -> PathBuf {
     devmap_extract::paths::state_dir(repo).join(delta_reuse_dir_name())
 }
 
-/// Lightweight fingerprint of the per-file `.json.zst` blobs in [`reuse_dir`]
-/// (metadata-only: filename, byte length, modification time, and Unix inode/ctime).
-/// If any `.json.zst` blob is externally deleted, corrupted, or tampered with,
-/// the fingerprint mismatches and the delta path falls back to per-file reuse.
-fn reuse_blobs_fingerprint(dir: &Path) -> Result<String, String> {
-    let entries =
-        std::fs::read_dir(dir).map_err(|e| format!("read reuse dir {}: {e}", dir.display()))?;
-    let mut records: Vec<(String, u64, u128, u64, i64)> = Vec::new();
-    for entry in entries {
-        let entry = entry.map_err(|e| format!("read reuse dir entry: {e}"))?;
-        let name = entry.file_name();
-        let Some(name_str) = name.to_str() else {
-            continue;
-        };
-        if !name_str.ends_with(REUSE_BLOB_SUFFIX) {
-            continue;
-        }
-        let meta = entry
-            .metadata()
-            .map_err(|e| format!("stat {}: {e}", entry.path().display()))?;
-        let mtime_ns = meta
-            .modified()
-            .ok()
-            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        #[cfg(unix)]
-        let (ino, ctime_ns) = {
-            use std::os::unix::fs::MetadataExt;
-            (meta.ino(), meta.ctime_nsec())
-        };
-        #[cfg(not(unix))]
-        let (ino, ctime_ns) = (0u64, 0i64);
-        records.push((name_str.to_string(), meta.len(), mtime_ns, ino, ctime_ns));
+/// Per-file lightweight integrity record for one of the 4 delta sidecar files.
+///
+/// Captures exact byte length plus SHA-256 digests of the leading and trailing
+/// 4 KiB windows (O(1) I/O, portable across copy-on-write worktree seeding and
+/// cache pack/unpack where inode/ctime/mtime change). Full payload integrity is
+/// additionally protected by zstd frame checksums (`include_checksum(true)`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeltaSidecarFileEntry {
+    len: u64,
+    head_sha256: String,
+    tail_sha256: String,
+}
+
+/// Lightweight integrity manifest over the 4 delta sidecar files, bound to
+/// `sidecar-stamp.json`, `budget.json`, and `generation.json`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DeltaSidecarManifest {
+    files: BTreeMap<String, DeltaSidecarFileEntry>,
+    stamp_sha256: String,
+    budget_sha256: String,
+}
+
+fn sidecar_file_entry(path: &Path) -> Result<DeltaSidecarFileEntry, String> {
+    use std::io::{Read, Seek, SeekFrom};
+
+    let mut file =
+        std::fs::File::open(path).map_err(|e| format!("open sidecar {}: {e}", path.display()))?;
+    let meta = file
+        .metadata()
+        .map_err(|e| format!("stat sidecar {}: {e}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("sidecar {} is not a regular file", path.display()));
     }
-    records.sort_unstable();
-    let mut hasher = Sha256::new();
-    hasher.update((records.len() as u64).to_le_bytes());
-    for (name, len, mtime_ns, ino, ctime_ns) in &records {
-        hasher.update((name.len() as u64).to_le_bytes());
-        hasher.update(name.as_bytes());
-        hasher.update(len.to_le_bytes());
-        hasher.update(mtime_ns.to_le_bytes());
-        hasher.update(ino.to_le_bytes());
-        hasher.update(ctime_ns.to_le_bytes());
+    let len = meta.len();
+    let head_len = (len as usize).min(MANIFEST_EDGE_SAMPLE_BYTES);
+    let mut head_buf = vec![0u8; head_len];
+    file.read_exact(&mut head_buf)
+        .map_err(|e| format!("read head of {}: {e}", path.display()))?;
+    let head_sha256 = sha256_hex(&head_buf);
+    let tail_sha256 = if len > MANIFEST_EDGE_SAMPLE_BYTES as u64 {
+        file.seek(SeekFrom::End(-(MANIFEST_EDGE_SAMPLE_BYTES as i64)))
+            .map_err(|e| format!("seek tail of {}: {e}", path.display()))?;
+        let mut tail_buf = vec![0u8; MANIFEST_EDGE_SAMPLE_BYTES];
+        file.read_exact(&mut tail_buf)
+            .map_err(|e| format!("read tail of {}: {e}", path.display()))?;
+        sha256_hex(&tail_buf)
+    } else {
+        head_sha256.clone()
+    };
+    Ok(DeltaSidecarFileEntry {
+        len,
+        head_sha256,
+        tail_sha256,
+    })
+}
+
+fn compute_delta_sidecar_manifest(
+    delta_dir: &Path,
+    stamp_bytes: &[u8],
+    budget_bytes: &[u8],
+) -> Result<DeltaSidecarManifest, String> {
+    let mut files = BTreeMap::new();
+    for name in DELTA_SIDECAR_FILES {
+        let entry = sidecar_file_entry(&delta_dir.join(name))?;
+        files.insert(name.to_string(), entry);
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok(DeltaSidecarManifest {
+        files,
+        stamp_sha256: sha256_hex(stamp_bytes),
+        budget_sha256: sha256_hex(budget_bytes),
+    })
 }
 
 const ANALYSIS_EXTRACTIONS_MAGIC: &[u8; 8] = b"DMEXAN01";
@@ -235,10 +269,8 @@ pub fn check_delta_sidecars_eligible(
     {
         return Err("previous generation was capped or degraded".to_string());
     }
-    let dir = reuse_dir(repo);
     let delta_dir = delta_reuse_dir(repo);
-    check_reuse_binding(&dir, store)?;
-    check_reuse_binding(&delta_dir, store)?;
+    let expected_manifest_sha256 = check_delta_binding(&delta_dir, store)?;
     let expected_stamp = current_delta_sidecar_stamp()?;
     let stamp_bytes = std::fs::read(delta_dir.join(SIDECAR_STAMP_FILE))
         .map_err(|e| format!("{SIDECAR_STAMP_FILE} unreadable: {e}"))?;
@@ -249,28 +281,39 @@ pub fn check_delta_sidecars_eligible(
             "delta sidecar stamp mismatch (schema/epoch/analyzer/codec/binary changed): saved={saved_stamp:?}, expected={expected_stamp:?}"
         ));
     }
-    let receipt_bytes = std::fs::read(dir.join("budget.json"))
-        .map_err(|e| format!("budget.json unreadable: {e}"))?;
+    let receipt_bytes = std::fs::read(delta_dir.join(BUDGET_RECEIPT_FILE))
+        .map_err(|e| format!("{BUDGET_RECEIPT_FILE} unreadable: {e}"))?;
+    if receipt_bytes.len() as u64 > REUSE_BLOB_MAX_BYTES {
+        return Err(format!(
+            "{BUDGET_RECEIPT_FILE} is {} bytes, over the {REUSE_BLOB_MAX_BYTES} byte cap",
+            receipt_bytes.len()
+        ));
+    }
     let receipt: ReuseBudgetReceipt = serde_json::from_slice(&receipt_bytes)
-        .map_err(|e| format!("budget.json malformed: {e}"))?;
+        .map_err(|e| format!("{BUDGET_RECEIPT_FILE} malformed: {e}"))?;
     if !limits_match(&receipt, limits) {
         return Err("resolution limits changed since last full resolve".to_string());
     }
-    for name in [
-        RESOLVER_INDEX_SIDECAR,
-        RESOLUTION_META_SIDECAR,
-        RESOLUTION_STATE_SIDECAR,
-        ANALYSIS_EXTRACTIONS_SIDECAR,
-    ] {
-        if !delta_dir.join(name).is_file() {
-            return Err(format!("missing sidecar {name}"));
-        }
+    let manifest_bytes = std::fs::read(delta_dir.join(SIDECAR_MANIFEST_FILE))
+        .map_err(|e| format!("{SIDECAR_MANIFEST_FILE} unreadable: {e}"))?;
+    if manifest_bytes.len() as u64 > REUSE_BLOB_MAX_BYTES {
+        return Err(format!(
+            "{SIDECAR_MANIFEST_FILE} is {} bytes, over the {REUSE_BLOB_MAX_BYTES} byte cap",
+            manifest_bytes.len()
+        ));
     }
-    let saved_fp = std::fs::read_to_string(delta_dir.join(BLOBS_FINGERPRINT_FILE))
-        .map_err(|e| format!("{BLOBS_FINGERPRINT_FILE} unreadable: {e}"))?;
-    let current_fp = reuse_blobs_fingerprint(&dir)?;
-    if saved_fp.trim() != current_fp {
-        return Err("reuse cache blobs changed externally".to_string());
+    let actual_manifest_sha256 = sha256_hex(&manifest_bytes);
+    if actual_manifest_sha256 != expected_manifest_sha256 {
+        return Err(format!(
+            "{SIDECAR_MANIFEST_FILE} digest mismatch against generation.json"
+        ));
+    }
+    let saved_manifest: DeltaSidecarManifest = serde_json::from_slice(&manifest_bytes)
+        .map_err(|e| format!("{SIDECAR_MANIFEST_FILE} malformed: {e}"))?;
+    let current_manifest =
+        compute_delta_sidecar_manifest(&delta_dir, &stamp_bytes, &receipt_bytes)?;
+    if saved_manifest != current_manifest {
+        return Err("delta sidecar integrity manifest mismatch".to_string());
     }
     Ok(())
 }
@@ -436,31 +479,60 @@ pub fn persist_analysis_extractions_snapshot(
     persist_analysis_extractions_snapshot_streaming(repo, extractions, None)
 }
 
-/// Bind `reuse_dir(repo)` and `delta_reuse_dir(repo)` to `generation_id`,
-/// record the current per-file reuse blob fingerprint, and remove old reuse
-/// epochs after all delta sidecars have been atomically persisted.
+/// Bind `delta_reuse_dir(repo)` to `generation_id`, write `budget.json` (when
+/// `budget_receipt` is `Some`, i.e. after a full resolve), write
+/// `sidecar-stamp.json` and `sidecar-manifest.json`, bind `generation.json`
+/// last, and prune legacy `resolution-reuse-*` and superseded
+/// `resolution-delta-*` directories.
 pub fn finalize_delta_sidecars(
     repo: &Path,
     store: &Store,
     generation_id: u32,
+    budget_receipt: Option<(&ResolutionLimits, ResolutionBudgetUsage)>,
 ) -> Result<(), String> {
-    let dir = reuse_dir(repo);
     let delta_dir = delta_reuse_dir(repo);
     std::fs::create_dir_all(&delta_dir)
         .map_err(|e| format!("could not create {}: {e}", delta_dir.display()))?;
-    let fp = reuse_blobs_fingerprint(&dir)?;
-    write_atomic(&delta_dir.join(BLOBS_FINGERPRINT_FILE), fp.as_bytes())
-        .map_err(|e| format!("write {BLOBS_FINGERPRINT_FILE}: {e}"))?;
+    let budget_path = delta_dir.join(BUDGET_RECEIPT_FILE);
+    let budget_bytes = if let Some((limits, usage)) = budget_receipt {
+        let receipt = ReuseBudgetReceipt {
+            candidate_visits: limits.candidate_visits,
+            retained_candidate_bytes: limits.retained_candidate_bytes,
+            ambiguity_evidence_bytes: limits.ambiguity_evidence_bytes,
+            degraded_candidates: limits.degraded_candidates,
+            refuse: matches!(limits.on_exceed, LimitPolicy::Refuse),
+            usage,
+        };
+        let bytes = serde_json::to_vec(&receipt)
+            .map_err(|e| format!("encode {BUDGET_RECEIPT_FILE}: {e}"))?;
+        write_atomic(&budget_path, &bytes)
+            .map_err(|e| format!("write {BUDGET_RECEIPT_FILE}: {e}"))?;
+        bytes
+    } else {
+        std::fs::read(&budget_path)
+            .map_err(|e| format!("read existing {BUDGET_RECEIPT_FILE}: {e}"))?
+    };
     let stamp = current_delta_sidecar_stamp()?;
     let stamp_bytes =
         serde_json::to_vec(&stamp).map_err(|e| format!("encode {SIDECAR_STAMP_FILE}: {e}"))?;
     write_atomic(&delta_dir.join(SIDECAR_STAMP_FILE), &stamp_bytes)
         .map_err(|e| format!("write {SIDECAR_STAMP_FILE}: {e}"))?;
-    bind_reuse_cache(&dir, store, generation_id)?;
-    bind_reuse_cache(&delta_dir, store, generation_id)?;
+    let manifest = compute_delta_sidecar_manifest(&delta_dir, &stamp_bytes, &budget_bytes)?;
+    let manifest_bytes = serde_json::to_vec(&manifest)
+        .map_err(|e| format!("encode {SIDECAR_MANIFEST_FILE}: {e}"))?;
+    let manifest_sha256 = sha256_hex(&manifest_bytes);
+    write_atomic(&delta_dir.join(SIDECAR_MANIFEST_FILE), &manifest_bytes)
+        .map_err(|e| format!("write {SIDECAR_MANIFEST_FILE}: {e}"))?;
+    bind_reuse_cache_with_metadata(
+        &delta_dir,
+        store,
+        generation_id,
+        None,
+        Some(&manifest_sha256),
+    )?;
     remove_old_reuse_epochs(repo).map_err(|error| {
         format!(
-            "the current reuse cache was written, but an older epoch could not be removed: {error}"
+            "the current delta sidecar cache was written, but an older epoch could not be removed: {error}"
         )
     })
 }
@@ -568,7 +640,7 @@ pub fn reuse_binding_path(dir: &Path) -> PathBuf {
 
 /// Remove the reuse cache binding so the next build resolves every file cleanly.
 pub fn unbind_reuse_cache(repo: &Path) -> std::io::Result<()> {
-    for dir in [reuse_dir(repo), delta_reuse_dir(repo)] {
+    for dir in [reuse_dir(repo), delta_reuse_dir(repo), lsp_reuse_dir(repo)] {
         let binding = reuse_binding_path(&dir);
         match std::fs::remove_file(&binding) {
             Ok(()) => {}
@@ -843,10 +915,21 @@ pub fn check_reuse_binding(dir: &Path, store: &Store) -> Result<(), String> {
     check_reuse_binding_and_digests(dir, store).map(|_| ())
 }
 
-fn check_reuse_binding_and_digests(
-    dir: &Path,
-    store: &Store,
-) -> Result<Option<BTreeMap<String, String>>, String> {
+fn check_delta_binding(delta_dir: &Path, store: &Store) -> Result<String, String> {
+    let value = check_reuse_binding_value(delta_dir, store)?;
+    value
+        .get("sidecar_manifest_sha256")
+        .and_then(|v| v.as_str())
+        .map(str::to_string)
+        .ok_or_else(|| {
+            format!(
+                "{} does not carry sidecar_manifest_sha256",
+                reuse_binding_path(delta_dir).display()
+            )
+        })
+}
+
+fn check_reuse_binding_value(dir: &Path, store: &Store) -> Result<serde_json::Value, String> {
     let path = reuse_binding_path(dir);
     let bytes = std::fs::read(&path).map_err(|error| format!("{}: {error}", path.display()))?;
     if bytes.len() as u64 > REUSE_BLOB_MAX_BYTES {
@@ -872,7 +955,7 @@ fn check_reuse_binding_and_digests(
         Some((id, created))
             if u64::from(id) == bound_generation && created.to_bits() == bound_bits =>
         {
-            Ok(parse_binding_blob_digests(&value))
+            Ok(value)
         }
         Some((id, created)) => Err(format!(
             "written for generation {bound_generation} created at {} (bits {bound_bits:#x}), the store is at generation {id} created at {created} (bits {:#x})",
@@ -883,6 +966,14 @@ fn check_reuse_binding_and_digests(
             "written for generation {bound_generation}, the store has none"
         )),
     }
+}
+
+fn check_reuse_binding_and_digests(
+    dir: &Path,
+    store: &Store,
+) -> Result<Option<BTreeMap<String, String>>, String> {
+    let value = check_reuse_binding_value(dir, store)?;
+    Ok(parse_binding_blob_digests(&value))
 }
 
 fn parse_binding_blob_digests(value: &serde_json::Value) -> Option<BTreeMap<String, String>> {
@@ -915,14 +1006,15 @@ fn read_binding_blob_digests(dir: &Path) -> BTreeMap<String, String> {
 /// the binding is removed rather than written and the reason is returned: a
 /// missing binding is a refusal to reuse, never a pass.
 pub fn bind_reuse_cache(dir: &Path, store: &Store, generation_id: u32) -> Result<(), String> {
-    bind_reuse_cache_with_digests(dir, store, generation_id, None)
+    bind_reuse_cache_with_metadata(dir, store, generation_id, None, None)
 }
 
-fn bind_reuse_cache_with_digests(
+fn bind_reuse_cache_with_metadata(
     dir: &Path,
     store: &Store,
     generation_id: u32,
     blob_sha256: Option<&BTreeMap<String, String>>,
+    sidecar_manifest_sha256: Option<&str>,
 ) -> Result<(), String> {
     let path = reuse_binding_path(dir);
     let latest = store
@@ -938,6 +1030,9 @@ fn bind_reuse_cache_with_digests(
             });
             if let Some(digests) = blob_sha256 {
                 obj["blob_sha256"] = serde_json::json!(digests);
+            }
+            if let Some(manifest_sha) = sidecar_manifest_sha256 {
+                obj["sidecar_manifest_sha256"] = serde_json::json!(manifest_sha);
             }
             let bytes = serde_json::to_vec(&obj)
                 .map_err(|error| format!("could not encode the binding: {error}"))?;
@@ -1062,6 +1157,125 @@ fn read_lsp_reuse_blob(
         ));
     }
     Ok(parsed)
+}
+
+/// Load valid cached per-file LSP enrichments from `lsp-reuse-*` without
+/// requiring legacy `resolution-reuse-*` syntax blobs.
+///
+/// Validates the LSP cache's generation binding (or delta cache binding),
+/// file content hash, resolver index dependencies, target file hashes, and
+/// installed language server binary SHA-256. Any miss falls back cleanly to
+/// live LSP resolution for that file.
+#[allow(clippy::too_many_arguments)]
+pub fn load_lsp_reuse(
+    repo: &Path,
+    store: &Store,
+    resolver: &Resolver,
+    extractions: &[Extraction],
+    change_state: Option<&ChangedFileState>,
+    full: bool,
+    disabled_rung: bool,
+) -> anyhow::Result<BTreeMap<String, LspFileReuseBlob>> {
+    load_lsp_reuse_with_path(
+        repo,
+        store,
+        resolver,
+        extractions,
+        change_state,
+        full,
+        None,
+        disabled_rung,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn load_lsp_reuse_with_path(
+    repo: &Path,
+    store: &Store,
+    resolver: &Resolver,
+    extractions: &[Extraction],
+    change_state: Option<&ChangedFileState>,
+    full: bool,
+    lsp_path_override: Option<&std::ffi::OsStr>,
+    disabled_rung: bool,
+) -> anyhow::Result<BTreeMap<String, LspFileReuseBlob>> {
+    let mut out = BTreeMap::new();
+    let Some(state) = change_state.filter(|state| state.can_reuse && !full) else {
+        return Ok(out);
+    };
+    if disabled_rung {
+        return Ok(out);
+    }
+    if store.latest_analysis_status()?.is_some_and(|status| {
+        previous_resolution_was_capped(&status) || previous_resolution_disabled_rung(&status)
+    }) {
+        return Ok(out);
+    }
+    let lsp_dir = lsp_reuse_dir(repo);
+    if check_reuse_binding(&lsp_dir, store).is_err() {
+        return Ok(out);
+    }
+    let extraction_hashes: BTreeMap<&str, u64> = extractions
+        .iter()
+        .map(|ext| (ext.file_path.as_str(), ext.content_hash))
+        .collect();
+    let env_path = lsp_path_override
+        .is_none()
+        .then(|| std::env::var_os("PATH"))
+        .flatten();
+    let path_var = lsp_path_override.or(env_path.as_deref());
+    let mut server_identity_cache: BTreeMap<&'static str, Option<(String, String)>> =
+        BTreeMap::new();
+
+    for extraction in extractions {
+        let file_path = extraction.file_path.as_str();
+        if state.changed.contains(file_path) {
+            continue;
+        }
+        let Some(spec) = LSP_SERVERS
+            .iter()
+            .copied()
+            .find(|spec| spec.covers_path(file_path))
+        else {
+            continue;
+        };
+        let server_identity = server_identity_cache
+            .entry(spec.binary)
+            .or_insert_with(|| {
+                let (effective, resolved) = resolve_server_binary(spec, path_var, repo).ok()?;
+                let hash = sha256_file(resolved.path()).ok()?;
+                Some((effective.binary.to_string(), hash))
+            })
+            .as_ref();
+        let Some((effective_binary, binary_sha256)) = server_identity else {
+            continue;
+        };
+        if let Ok(blob) = read_lsp_reuse_blob(&lsp_dir, file_path, extraction.content_hash) {
+            if blob.file_path == file_path
+                && blob.server_binary == *effective_binary
+                && blob.binary_sha256 == *binary_sha256
+                && resolver.dependencies_match(&blob.index_deps)
+                && blob
+                    .target_file_hashes
+                    .iter()
+                    .all(|(target, hash)| extraction_hashes.get(target.as_str()) == Some(hash))
+            {
+                out.insert(file_path.to_string(), blob);
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Bind `lsp_reuse_dir(repo)` to `generation_id` and prune any legacy
+/// `resolution-reuse-*` directories.
+pub fn bind_lsp_reuse_cache(repo: &Path, store: &Store, generation_id: u32) -> Result<(), String> {
+    let dir = lsp_reuse_dir(repo);
+    std::fs::create_dir_all(&dir)
+        .map_err(|error| format!("could not create {}: {error}", dir.display()))?;
+    bind_reuse_cache(&dir, store, generation_id)?;
+    let _ = remove_old_reuse_epochs(repo);
+    Ok(())
 }
 
 /// Apply cached file-scoped LSP edges to `resolution` and remove the
@@ -1321,12 +1535,23 @@ pub fn persist_resolution_reuse(
             blob_sha256.insert(ext.file_path.clone(), hex.clone());
         }
     }
-    bind_reuse_cache_with_digests(&dir, store, generation_id, Some(&blob_sha256))?;
-    remove_old_reuse_epochs(repo).map_err(|error| {
-        format!(
-            "the current reuse cache was written, but an older epoch could not be removed: {error}"
-        )
-    })?;
+    bind_reuse_cache_with_metadata(&dir, store, generation_id, Some(&blob_sha256), None)?;
+    // Legacy helper only prunes other epochs so direct callers/unit tests can
+    // still inspect `reuse_dir`; production builds use `finalize_delta_sidecars`
+    // which calls `remove_old_reuse_epochs` and retires all `resolution-reuse-*`.
+    let state = devmap_extract::paths::state_dir(repo);
+    let current = resolution_reuse_dir_name();
+    if let Ok(entries) = std::fs::read_dir(&state) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if let Some(name) = name.to_str() {
+                if name.starts_with("resolution-reuse-") && name != current && entry.path().is_dir()
+                {
+                    let _ = std::fs::remove_dir_all(entry.path());
+                }
+            }
+        }
+    }
     Ok(())
 }
 
@@ -1418,11 +1643,10 @@ fn prune_reuse_blobs(dir: &Path, extractions: &[Extraction]) -> std::io::Result<
     Ok(())
 }
 
-fn remove_old_reuse_epochs(repo: &Path) -> std::io::Result<()> {
+/// Prune all retired legacy `resolution-reuse-*` directories and any superseded
+/// `resolution-delta-*` directories under `<state_dir>`.
+pub fn remove_old_reuse_epochs(repo: &Path) -> std::io::Result<()> {
     let state = devmap_extract::paths::state_dir(repo);
-    // Every other `resolution-reuse-*` directory goes: another epoch's, and
-    // another encoding's (the plain-JSON `resolution-reuse-<epoch>` included).
-    let current = resolution_reuse_dir_name();
     let current_delta = delta_reuse_dir_name();
     let entries = match std::fs::read_dir(&state) {
         Ok(entries) => entries,
@@ -1435,9 +1659,9 @@ fn remove_old_reuse_epochs(repo: &Path) -> std::io::Result<()> {
         let Some(name) = name.to_str() else {
             continue;
         };
-        let is_old_reuse = name.starts_with("resolution-reuse-") && name != current;
+        let is_legacy_reuse = name.starts_with("resolution-reuse-");
         let is_old_delta = name.starts_with("resolution-delta-") && name != current_delta;
-        if (is_old_reuse || is_old_delta) && entry.path().is_dir() {
+        if (is_legacy_reuse || is_old_delta) && entry.path().is_dir() {
             std::fs::remove_dir_all(entry.path())?;
         }
     }

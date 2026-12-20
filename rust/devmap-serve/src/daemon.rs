@@ -10,10 +10,16 @@ use devmap_extract::{
 use devmap_resolve::lsp::{
     enrich_with_language_servers_with_reuse, site_is_lsp_eligible, LspEnrichmentConfig, LSP_SERVERS,
 };
+use devmap_resolve::resolver::DeltaIndexOutcome;
 use devmap_resolve::{ResolutionLimits, Resolver};
 use devmap_store::reuse_cache::{
-    apply_reused_lsp_blobs, changed_file_state, load_resolution_reuse_with_path, persist_lsp_reuse,
-    persist_resolution_reuse, reuse_must_fall_back, unbind_reuse_cache,
+    apply_reused_lsp_blobs, bind_lsp_reuse_cache, changed_file_state,
+    check_delta_sidecars_eligible, delta_reuse_dir, finalize_delta_sidecars,
+    load_lsp_reuse_with_path, load_resolution_edges_snapshot, load_resolution_meta_snapshot,
+    load_resolver_snapshot, persist_analysis_extractions_snapshot, persist_lsp_reuse,
+    persist_resolution_edges_snapshot_borrowed, persist_resolution_meta_snapshot_borrowed,
+    persist_resolver_snapshot, remove_old_reuse_epochs, reuse_must_fall_back, unbind_reuse_cache,
+    BUDGET_RECEIPT_FILE,
 };
 use devmap_store::{current_git_head, GenerationWriteOpts, Store, GENERATION_RETENTION};
 
@@ -33,6 +39,120 @@ pub struct DaemonBuildRequest {
 }
 
 const STABLE_READ_ATTEMPTS: usize = 3;
+
+struct DaemonDeltaResolved {
+    resolver: Resolver,
+    resolution: devmap_resolve::ResolutionResult,
+    file_index_deps: std::collections::BTreeMap<String, Vec<u64>>,
+    usage: devmap_resolve::resolver::ResolutionBudgetUsage,
+    files_resolved: usize,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn try_daemon_delta_resolve(
+    root: &std::path::Path,
+    store: &Store,
+    manifests: &devmap_extract::ProjectManifests,
+    extractions: &[devmap_extract::Extraction],
+    changed: &std::collections::BTreeSet<String>,
+    deleted: &std::collections::BTreeSet<String>,
+    limits: ResolutionLimits,
+) -> Option<DaemonDeltaResolved> {
+    if !deleted.is_empty() || changed.is_empty() {
+        return None;
+    }
+    if check_delta_sidecars_eligible(root, store, &limits).is_err() {
+        return None;
+    }
+    let mut delta_resolver = load_resolver_snapshot(root, manifests).ok()?;
+    let changed_extractions: Vec<devmap_extract::Extraction> = extractions
+        .iter()
+        .filter(|e| changed.contains(&e.file_path))
+        .cloned()
+        .collect();
+    if changed_extractions.is_empty() {
+        return None;
+    }
+    let DeltaIndexOutcome::Applied {
+        mutated_buckets, ..
+    } = delta_resolver.update_extractions_delta(&changed_extractions, &[])
+    else {
+        return None;
+    };
+    let mut res_meta = load_resolution_meta_snapshot(root).ok()?;
+    let invalidated_paths: std::collections::BTreeSet<String> = res_meta
+        .invalidated_files(&mutated_buckets, changed)
+        .into_iter()
+        .collect();
+    let invalidated_extractions: Vec<devmap_extract::Extraction> = extractions
+        .iter()
+        .filter(|e| invalidated_paths.contains(&e.file_path))
+        .cloned()
+        .collect();
+    let files_resolved = changed_extractions.len() + invalidated_extractions.len();
+    let patch = delta_resolver
+        .compute_delta_resolution_patch(
+            &changed_extractions,
+            &invalidated_extractions,
+            &[],
+            &mut res_meta,
+            limits,
+        )
+        .ok()?;
+    let usage = patch.usage;
+    let mut res_edges = load_resolution_edges_snapshot(root).ok()?;
+    let partial = res_edges.apply_delta(patch);
+    let resolution = res_edges.finish_into(partial);
+    Some(DaemonDeltaResolved {
+        resolver: delta_resolver,
+        resolution,
+        file_index_deps: res_meta.file_index_deps,
+        usage,
+        files_resolved,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn persist_daemon_delta_sidecars(
+    root: &std::path::Path,
+    store: &Store,
+    generation_id: u32,
+    resolver: &Resolver,
+    extractions: &[devmap_extract::Extraction],
+    resolution: &devmap_resolve::ResolutionResult,
+    file_index_deps: &std::collections::BTreeMap<String, Vec<u64>>,
+    limits: &ResolutionLimits,
+    usage: devmap_resolve::resolver::ResolutionBudgetUsage,
+    full_resolve: bool,
+) -> Result<(), String> {
+    if !resolver.can_snapshot() || !resolution.budget_gaps().is_empty() {
+        let _ = unbind_reuse_cache(root);
+        let _ = remove_old_reuse_epochs(root);
+        return Ok(());
+    }
+    let _ = unbind_reuse_cache(root);
+    persist_resolver_snapshot(root, resolver)?;
+    persist_resolution_meta_snapshot_borrowed(root, extractions, file_index_deps, usage)?;
+    persist_resolution_edges_snapshot_borrowed(root, &resolution.edges, &resolution.unresolved)?;
+    persist_analysis_extractions_snapshot(root, extractions)?;
+    let needs_budget = full_resolve || !delta_reuse_dir(root).join(BUDGET_RECEIPT_FILE).is_file();
+    let budget_receipt = needs_budget.then_some((limits, usage));
+    finalize_delta_sidecars(root, store, generation_id, budget_receipt)
+}
+
+fn file_index_deps_from_reused(
+    reused: &std::collections::BTreeMap<String, devmap_resolve::resolver::ReusedFileResolution>,
+) -> std::collections::BTreeMap<String, Vec<u64>> {
+    reused
+        .iter()
+        .map(|(path, blob)| {
+            (
+                path.clone(),
+                blob.index_deps.iter().map(|(bucket, _)| *bucket).collect(),
+            )
+        })
+        .collect()
+}
 
 /// How many per-path failures one drain's error message itemises.
 ///
@@ -2122,147 +2242,224 @@ impl Daemon {
                 }
         });
 
-        let resolver = if warm_index_unchanged {
-            if let Some(entry) = warm_entry.as_mut() {
-                std::mem::replace(&mut entry.resolver, Resolver::new())
+        let force_full_resolve = full_resolve_scope || manifest_changed;
+        let cold_delta_attempt = if !warm_index_unchanged
+            && !force_full_resolve
+            && !lsp_enabled
+            && scope_deleted.is_empty()
+        {
+            let reuse_change_state = changed_file_state(&self.store, &extractions)?;
+            if reuse_change_state.can_reuse {
+                try_daemon_delta_resolve(
+                    &self.root,
+                    &self.store,
+                    &manifests,
+                    &extractions,
+                    &reuse_change_state.changed,
+                    &scope_deleted,
+                    limits,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        let (
+            resolver,
+            resolver_degraded_reason,
+            disabled_rung,
+            mut retained_reused_files,
+            produced,
+            file_index_deps,
+            full_resolve,
+            usage,
+            resolution,
+            lsp_file_enrichments,
+        ) = if let Some(delta) = cold_delta_attempt {
+            let resolver_degraded_reason = delta.resolver.degraded_reason();
+            let disabled_rung = resolver_degraded_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
+            (
+                delta.resolver,
+                resolver_degraded_reason,
+                disabled_rung,
+                std::collections::BTreeMap::new(),
+                std::collections::BTreeMap::new(),
+                delta.file_index_deps,
+                false,
+                delta.usage,
+                delta.resolution,
+                std::collections::BTreeMap::new(),
+            )
+        } else {
+            let resolver = if warm_index_unchanged {
+                if let Some(entry) = warm_entry.as_mut() {
+                    std::mem::replace(&mut entry.resolver, Resolver::new())
+                } else {
+                    let mut r = Resolver::new();
+                    r.index_project_manifests(&manifests);
+                    r.index_extractions(&extractions);
+                    r.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
+                        &self.root,
+                        extractions.iter().map(|ext| ext.file_path.as_str()),
+                    ));
+                    r
+                }
             } else {
                 let mut r = Resolver::new();
                 r.index_project_manifests(&manifests);
                 r.index_extractions(&extractions);
+                // After `index_extractions`, which resets the set this extends.
                 r.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
                     &self.root,
                     extractions.iter().map(|ext| ext.file_path.as_str()),
                 ));
                 r
-            }
-        } else {
-            let mut r = Resolver::new();
-            r.index_project_manifests(&manifests);
-            r.index_extractions(&extractions);
-            // After `index_extractions`, which resets the set this extends.
-            r.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
-                &self.root,
-                extractions.iter().map(|ext| ext.file_path.as_str()),
-            ));
-            r
-        };
-        let resolver_degraded_reason = resolver.degraded_reason();
-        let disabled_rung = resolver_degraded_reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
+            };
+            let resolver_degraded_reason = resolver.degraded_reason();
+            let disabled_rung = resolver_degraded_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
 
-        let (reused_files, mut reused_lsp_files, saved_usage) =
-            if warm_index_unchanged && !lsp_enabled && !disabled_rung {
-                if let Some(entry) = warm_entry.as_mut() {
-                    let mut in_mem = std::mem::take(&mut entry.reused_files);
-                    for path in &scope_affected {
-                        in_mem.remove(path);
+            let (reused_files, mut reused_lsp_files, saved_usage) =
+                if warm_index_unchanged && !lsp_enabled && !disabled_rung {
+                    if let Some(entry) = warm_entry.as_mut() {
+                        let mut in_mem = std::mem::take(&mut entry.reused_files);
+                        for path in &scope_affected {
+                            in_mem.remove(path);
+                        }
+                        let usage = entry.reuse_usage;
+                        (in_mem, std::collections::BTreeMap::new(), usage)
+                    } else {
+                        (
+                            std::collections::BTreeMap::new(),
+                            std::collections::BTreeMap::new(),
+                            None,
+                        )
                     }
-                    let usage = entry.reuse_usage;
-                    (in_mem, std::collections::BTreeMap::new(), usage)
+                } else if lsp_enabled && !disabled_rung {
+                    let reuse_change_state = if force_full_resolve {
+                        None
+                    } else {
+                        Some(changed_file_state(&self.store, &extractions)?)
+                    };
+                    let lsp_files = load_lsp_reuse_with_path(
+                        &self.root,
+                        &self.store,
+                        &resolver,
+                        &extractions,
+                        reuse_change_state.as_ref(),
+                        force_full_resolve,
+                        lsp_path_override,
+                        disabled_rung,
+                    )?;
+                    (std::collections::BTreeMap::new(), lsp_files, None)
                 } else {
                     (
                         std::collections::BTreeMap::new(),
                         std::collections::BTreeMap::new(),
                         None,
                     )
+                };
+
+            let mut retained_reused_files: std::collections::BTreeMap<
+                String,
+                devmap_resolve::resolver::ReusedFileResolution,
+            > = if !disabled_rung {
+                reused_files.clone()
+            } else {
+                std::collections::BTreeMap::new()
+            };
+            let mut reused_any = !reused_files.is_empty();
+            let mut outcome =
+                resolver.resolve_all_with_limits_reusing(&extractions, limits, reused_files)?;
+            if reuse_must_fall_back(reused_any, saved_usage.as_ref(), &outcome, &limits) {
+                debug!("resolution reuse: daemon drain falling back to full resolve");
+                drop(outcome);
+                reused_any = false;
+                reused_lsp_files.clear();
+                retained_reused_files.clear();
+                outcome = resolver.resolve_all_with_limits_reusing(
+                    &extractions,
+                    limits,
+                    std::collections::BTreeMap::new(),
+                )?;
+            }
+            let produced = outcome.produced;
+            let file_index_deps = if reused_any {
+                let mut deps = file_index_deps_from_reused(&retained_reused_files);
+                for (path, file_deps) in outcome.file_index_deps {
+                    deps.insert(path, file_deps);
+                }
+                deps
+            } else {
+                outcome.file_index_deps
+            };
+            let full_resolve = !reused_any;
+            let usage = outcome.budget;
+            let mut resolution = outcome.result;
+            let mut lsp_file_enrichments = std::collections::BTreeMap::new();
+            if let Some(lsp_config) = &self.lsp_config {
+                let applied = apply_reused_lsp_blobs(&mut resolution, &reused_lsp_files);
+                let skip_files: std::collections::BTreeSet<String> =
+                    reused_lsp_files.keys().cloned().collect();
+                drop(reused_lsp_files);
+                let needs_live_lsp = resolution.unresolved.iter().any(|site| {
+                    !skip_files.contains(&site.source_file)
+                        && site_is_lsp_eligible(site)
+                        && LSP_SERVERS
+                            .iter()
+                            .any(|spec| spec.covers_path(&site.source_file))
+                });
+                if needs_live_lsp {
+                    let mut sources = std::collections::BTreeMap::new();
+                    for extraction in &extractions {
+                        let abs = self.root.join(&extraction.file_path);
+                        if let Ok(source) = devmap_extract::read_source(&abs) {
+                            sources.insert(extraction.file_path.clone(), source);
+                        }
+                    }
+                    let lsp_outcome = enrich_with_language_servers_with_reuse(
+                        &self.root,
+                        &extractions,
+                        &sources,
+                        &mut resolution,
+                        lsp_config,
+                        &skip_files,
+                        self.build_cancel.flag(),
+                    );
+                    for line in lsp_outcome.report.status_lines() {
+                        debug!("daemon {line}");
+                    }
+                    if applied.edges_reused > 0 || lsp_outcome.report.edges_added > 0 {
+                        info!(
+                            "daemon lsp: {} live edge(s), {} reused edge(s) across {} reused file(s)",
+                            lsp_outcome.report.edges_added,
+                            applied.edges_reused,
+                            applied.files_reused
+                        );
+                    }
+                    lsp_file_enrichments = lsp_outcome.file_enrichments;
                 }
             } else {
-                let force_full_resolve = full_resolve_scope || manifest_changed;
-                let reuse_change_state = if force_full_resolve {
-                    None
-                } else {
-                    Some(changed_file_state(&self.store, &extractions)?)
-                };
-                let loaded = load_resolution_reuse_with_path(
-                    &self.root,
-                    &self.store,
-                    &resolver,
-                    &extractions,
-                    reuse_change_state.as_ref(),
-                    force_full_resolve,
-                    lsp_enabled,
-                    lsp_path_override,
-                    disabled_rung,
-                    &limits,
-                )?;
-                for line in &loaded.diagnostics {
-                    debug!("{line}");
-                }
-                (loaded.files, loaded.lsp_files, loaded.usage)
-            };
-
-        let mut retained_reused_files: std::collections::BTreeMap<
-            String,
-            devmap_resolve::resolver::ReusedFileResolution,
-        > = if !disabled_rung {
-            reused_files.clone()
-        } else {
-            std::collections::BTreeMap::new()
-        };
-        let mut reused_any = !reused_files.is_empty();
-        let mut outcome =
-            resolver.resolve_all_with_limits_reusing(&extractions, limits, reused_files)?;
-        if reuse_must_fall_back(reused_any, saved_usage.as_ref(), &outcome, &limits) {
-            debug!("resolution reuse: daemon drain falling back to full resolve");
-            drop(outcome);
-            reused_any = false;
-            reused_lsp_files.clear();
-            retained_reused_files.clear();
-            outcome = resolver.resolve_all_with_limits_reusing(
-                &extractions,
-                limits,
-                std::collections::BTreeMap::new(),
-            )?;
-        }
-        let produced = outcome.produced;
-        let full_resolve = !reused_any;
-        let usage = outcome.budget;
-        let mut resolution = outcome.result;
-        let mut lsp_file_enrichments = std::collections::BTreeMap::new();
-        if let Some(lsp_config) = &self.lsp_config {
-            let applied = apply_reused_lsp_blobs(&mut resolution, &reused_lsp_files);
-            let skip_files: std::collections::BTreeSet<String> =
-                reused_lsp_files.keys().cloned().collect();
-            drop(reused_lsp_files);
-            let needs_live_lsp = resolution.unresolved.iter().any(|site| {
-                !skip_files.contains(&site.source_file)
-                    && site_is_lsp_eligible(site)
-                    && LSP_SERVERS
-                        .iter()
-                        .any(|spec| spec.covers_path(&site.source_file))
-            });
-            if needs_live_lsp {
-                let mut sources = std::collections::BTreeMap::new();
-                for extraction in &extractions {
-                    let abs = self.root.join(&extraction.file_path);
-                    if let Ok(source) = devmap_extract::read_source(&abs) {
-                        sources.insert(extraction.file_path.clone(), source);
-                    }
-                }
-                let lsp_outcome = enrich_with_language_servers_with_reuse(
-                    &self.root,
-                    &extractions,
-                    &sources,
-                    &mut resolution,
-                    lsp_config,
-                    &skip_files,
-                    self.build_cancel.flag(),
-                );
-                for line in lsp_outcome.report.status_lines() {
-                    debug!("daemon {line}");
-                }
-                if applied.edges_reused > 0 || lsp_outcome.report.edges_added > 0 {
-                    info!(
-                        "daemon lsp: {} live edge(s), {} reused edge(s) across {} reused file(s)",
-                        lsp_outcome.report.edges_added, applied.edges_reused, applied.files_reused
-                    );
-                }
-                lsp_file_enrichments = lsp_outcome.file_enrichments;
+                drop(reused_lsp_files);
             }
-        } else {
-            drop(reused_lsp_files);
-        }
+            (
+                resolver,
+                resolver_degraded_reason,
+                disabled_rung,
+                retained_reused_files,
+                produced,
+                file_index_deps,
+                full_resolve,
+                usage,
+                resolution,
+                lsp_file_enrichments,
+            )
+        };
 
         let (mut analysis, architecture, precomputed_intel, symbol_sizes) =
             if let Some(prev) = warm_entry.take() {
@@ -2420,33 +2617,37 @@ impl Daemon {
             Some(&policy_rule_set),
         )?;
 
-        // Update the shared resolution-reuse cache so subsequent CLI builds and
-        // daemon drains reuse unchanged files instead of seeing an unbound cache.
-        // The generation is already committed; a cache failure is logged and
-        // must not fail the drain.
+        // Update the shared `resolution-delta-*` sidecars so subsequent CLI
+        // builds and cold daemon startups reuse delta state instead of seeing
+        // an unbound cache. The generation is already committed; a cache
+        // failure is logged and must not fail the drain.
         if disabled_rung {
             if let Err(error) = unbind_reuse_cache(&self.root) {
                 warn!(
                     "resolution reuse: could not unbind reuse cache during degraded drain: {error}"
                 );
             }
-        } else if let Err(error) = persist_resolution_reuse(
-            &self.root,
-            &self.store,
-            generation_id,
-            &extractions,
-            &produced,
-            full_resolve,
-            &limits,
-            usage,
-        ) {
-            warn!("resolution reuse: generation {generation_id} committed but reuse cache update failed: {error}");
         } else if lsp_enabled {
+            let _ = unbind_reuse_cache(&self.root);
             if let Err(error) =
                 persist_lsp_reuse(&self.root, &extractions, &produced, &lsp_file_enrichments)
+                    .and_then(|()| bind_lsp_reuse_cache(&self.root, &self.store, generation_id))
             {
                 warn!("lsp reuse: generation {generation_id} committed but LSP reuse cache update failed: {error}");
             }
+        } else if let Err(error) = persist_daemon_delta_sidecars(
+            &self.root,
+            &self.store,
+            generation_id,
+            &resolver,
+            &extractions,
+            &resolution,
+            &file_index_deps,
+            &limits,
+            usage,
+            full_resolve,
+        ) {
+            warn!("resolution reuse: generation {generation_id} committed but delta sidecar update failed: {error}");
         }
         if !disabled_rung {
             for (path, blob) in produced {
@@ -2756,9 +2957,67 @@ impl Daemon {
                 }
         });
 
-        let resolver = if warm_index_unchanged {
-            if let Some(entry) = warm_entry.as_mut() {
-                std::mem::replace(&mut entry.resolver, Resolver::new())
+        let force_full_resolve = full_scope || manifest_changed;
+        let cold_delta_attempt =
+            if !warm_index_unchanged && !force_full_resolve && deleted_set.is_empty() {
+                let reuse_change_state = changed_file_state(&self.store, &extractions)?;
+                if reuse_change_state.can_reuse {
+                    try_daemon_delta_resolve(
+                        &self.root,
+                        &self.store,
+                        &manifests,
+                        &extractions,
+                        &reuse_change_state.changed,
+                        &deleted_set,
+                        limits,
+                    )
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+        let (
+            resolver,
+            resolver_degraded_reason,
+            disabled_rung,
+            retained_reused_files,
+            file_index_deps,
+            files_resolved,
+            full_resolve,
+            usage,
+            resolution,
+        ) = if let Some(delta) = cold_delta_attempt {
+            let resolver_degraded_reason = delta.resolver.degraded_reason();
+            let disabled_rung = resolver_degraded_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
+            (
+                delta.resolver,
+                resolver_degraded_reason,
+                disabled_rung,
+                std::collections::BTreeMap::new(),
+                delta.file_index_deps,
+                delta.files_resolved,
+                false,
+                delta.usage,
+                delta.resolution,
+            )
+        } else {
+            let resolver = if warm_index_unchanged {
+                if let Some(entry) = warm_entry.as_mut() {
+                    std::mem::replace(&mut entry.resolver, Resolver::new())
+                } else {
+                    let mut r = Resolver::new();
+                    r.index_project_manifests(&manifests);
+                    r.index_extractions(&extractions);
+                    r.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
+                        &self.root,
+                        extractions.iter().map(|ext| ext.file_path.as_str()),
+                    ));
+                    r
+                }
             } else {
                 let mut r = Resolver::new();
                 r.index_project_manifests(&manifests);
@@ -2768,61 +3027,75 @@ impl Daemon {
                     extractions.iter().map(|ext| ext.file_path.as_str()),
                 ));
                 r
+            };
+
+            let resolver_degraded_reason = resolver.degraded_reason();
+            let disabled_rung = resolver_degraded_reason
+                .as_deref()
+                .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
+
+            let (reused_files, saved_usage) = if warm_index_unchanged && !disabled_rung {
+                if let Some(entry) = warm_entry.as_mut() {
+                    let mut in_mem = std::mem::take(&mut entry.reused_files);
+                    for path in &affected_set {
+                        in_mem.remove(path);
+                    }
+                    (in_mem, entry.reuse_usage)
+                } else {
+                    (std::collections::BTreeMap::new(), None)
+                }
+            } else {
+                (std::collections::BTreeMap::new(), None)
+            };
+
+            let mut retained_reused_files = if !disabled_rung {
+                reused_files.clone()
+            } else {
+                std::collections::BTreeMap::new()
+            };
+            let mut reused_any = !reused_files.is_empty();
+            let mut outcome =
+                resolver.resolve_all_with_limits_reusing(&extractions, limits, reused_files)?;
+            if reuse_must_fall_back(reused_any, saved_usage.as_ref(), &outcome, &limits) {
+                drop(outcome);
+                reused_any = false;
+                retained_reused_files.clear();
+                outcome = resolver.resolve_all_with_limits_reusing(
+                    &extractions,
+                    limits,
+                    std::collections::BTreeMap::new(),
+                )?;
             }
-        } else {
-            let mut r = Resolver::new();
-            r.index_project_manifests(&manifests);
-            r.index_extractions(&extractions);
-            r.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
-                &self.root,
-                extractions.iter().map(|ext| ext.file_path.as_str()),
-            ));
-            r
+            let files_resolved = outcome.produced.len();
+            let file_index_deps = if reused_any {
+                let mut deps = file_index_deps_from_reused(&retained_reused_files);
+                for (path, file_deps) in outcome.file_index_deps {
+                    deps.insert(path, file_deps);
+                }
+                deps
+            } else {
+                outcome.file_index_deps
+            };
+            if !disabled_rung {
+                for (path, blob) in outcome.produced {
+                    retained_reused_files.insert(path, blob);
+                }
+            }
+            let full_resolve = !reused_any;
+            let usage = outcome.budget;
+            let resolution = outcome.result;
+            (
+                resolver,
+                resolver_degraded_reason,
+                disabled_rung,
+                retained_reused_files,
+                file_index_deps,
+                files_resolved,
+                full_resolve,
+                usage,
+                resolution,
+            )
         };
-
-        let resolver_degraded_reason = resolver.degraded_reason();
-        let disabled_rung = resolver_degraded_reason
-            .as_deref()
-            .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
-
-        let force_full_resolve = full_scope || manifest_changed;
-        let reuse_change_state = if force_full_resolve {
-            None
-        } else {
-            Some(changed_file_state(&self.store, &extractions)?)
-        };
-        let loaded = load_resolution_reuse_with_path(
-            &self.root,
-            &self.store,
-            &resolver,
-            &extractions,
-            reuse_change_state.as_ref(),
-            force_full_resolve,
-            false,
-            None,
-            disabled_rung,
-            &limits,
-        )?;
-        let (reused_files, saved_usage) = (loaded.files, loaded.usage);
-
-        let mut reused_any = !reused_files.is_empty();
-        let mut outcome =
-            resolver.resolve_all_with_limits_reusing(&extractions, limits, reused_files)?;
-        if reuse_must_fall_back(reused_any, saved_usage.as_ref(), &outcome, &limits) {
-            drop(outcome);
-            reused_any = false;
-            outcome = resolver.resolve_all_with_limits_reusing(
-                &extractions,
-                limits,
-                std::collections::BTreeMap::new(),
-            )?;
-        }
-        let retained_reused_files = std::collections::BTreeMap::new();
-        let produced = outcome.produced;
-        let files_resolved = produced.len();
-        let full_resolve = !reused_any;
-        let usage = outcome.budget;
-        let resolution = outcome.result;
         let resolve_seconds = resolve_started.elapsed().as_secs_f64();
 
         let analyze_started = std::time::Instant::now();
@@ -2982,17 +3255,19 @@ impl Daemon {
 
         if disabled_rung {
             let _ = unbind_reuse_cache(&self.root);
-        } else {
-            let _ = persist_resolution_reuse(
-                &self.root,
-                &self.store,
-                generation_id,
-                &extractions,
-                &produced,
-                full_resolve,
-                &limits,
-                usage,
-            );
+        } else if let Err(error) = persist_daemon_delta_sidecars(
+            &self.root,
+            &self.store,
+            generation_id,
+            &resolver,
+            &extractions,
+            &resolution,
+            &file_index_deps,
+            &limits,
+            usage,
+            full_resolve,
+        ) {
+            warn!("resolution reuse: generation {generation_id} committed but delta sidecar update failed: {error}");
         }
 
         // Clear any watcher-queued paths we just committed so the background
@@ -3019,7 +3294,6 @@ impl Daemon {
         let resolution_rate = analysis.resolution_rate.clone();
 
         if !disabled_rung {
-            drop(produced);
             let estimated_bytes = WarmWorkspaceEntry::estimate_bytes(
                 &extractions,
                 &resolution,

@@ -4,15 +4,15 @@ use devmap_extract::collect_project_manifests;
 use devmap_resolve::resolver::DeltaIndexOutcome;
 use devmap_resolve::{ResolutionLimits, Resolver, UnresolvedClass};
 use devmap_store::reuse_cache::{
-    apply_reused_lsp_blobs, changed_file_state, changed_file_state_from_scanned,
-    check_delta_sidecars_eligible, finalize_delta_sidecars, load_analysis_extractions_snapshot,
-    load_resolution_edges_snapshot, load_resolution_meta_snapshot, load_resolution_reuse,
-    load_resolver_snapshot, persist_analysis_extractions_snapshot,
+    apply_reused_lsp_blobs, bind_lsp_reuse_cache, changed_file_state,
+    changed_file_state_from_scanned, check_delta_sidecars_eligible, finalize_delta_sidecars,
+    load_analysis_extractions_snapshot, load_lsp_reuse, load_resolution_edges_snapshot,
+    load_resolution_meta_snapshot, load_resolver_snapshot, persist_analysis_extractions_snapshot,
     persist_analysis_extractions_snapshot_streaming, persist_lsp_reuse,
     persist_resolution_edges_snapshot, persist_resolution_edges_snapshot_borrowed,
     persist_resolution_meta_snapshot, persist_resolution_meta_snapshot_borrowed,
-    persist_resolution_reuse, persist_resolver_snapshot, previous_resolution_disabled_rung,
-    reuse_must_fall_back, unbind_reuse_cache, LoadedReuse,
+    persist_resolver_snapshot, previous_resolution_disabled_rung, remove_old_reuse_epochs,
+    unbind_reuse_cache,
 };
 use devmap_store::{current_git_head, GenerationWriteOpts, Store, GENERATION_RETENTION};
 
@@ -908,11 +908,23 @@ fn run_build(
 
     let mut delta_output: Option<DeltaFastPathOutput> = None;
 
-    if !*full
-        && !*lsp
-        && !env_disabled_rung
-        && check_delta_sidecars_eligible(path, &store, &limits).is_ok()
-    {
+    let delta_eligible = if !*full && !*lsp && !env_disabled_rung {
+        match check_delta_sidecars_eligible(path, &store, &limits) {
+            Ok(()) => true,
+            Err(reason) => {
+                if !cli.json && devmap_store::reuse_cache::delta_reuse_dir(path).is_dir() {
+                    progress
+                        .display
+                        .diagnostic(format_args!("delta sidecars ineligible: {reason}"));
+                }
+                false
+            }
+        }
+    } else {
+        false
+    };
+
+    if delta_eligible {
         let (scanned_change, current_hashes, deleted_paths) = progress
             .timed("affected:changes", || {
                 changed_file_state_from_scanned(&store, &scanned)
@@ -1169,6 +1181,7 @@ fn run_build(
         lsp_file_enrichments,
         delta_narrowed_paths,
         all_blobs_match_binding,
+        resolver_can_snapshot,
     ) = if let Some(delta) = delta_output {
         drop(scanned);
         drop(manifests);
@@ -1209,6 +1222,7 @@ fn run_build(
             None,
             std::collections::BTreeMap::new(),
             delta.narrowed_paths,
+            true,
             true,
         )
     } else {
@@ -1314,63 +1328,46 @@ fn run_build(
         let disabled_rung = resolver_degraded_reason
             .as_deref()
             .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
-        let loaded = load_resolution_reuse(
-            path,
-            &store,
-            &resolver,
-            &extractions,
-            change_state.as_ref(),
-            *full,
-            *lsp,
-            disabled_rung,
-            &limits,
-        )?;
-        let LoadedReuse {
-            files: reused_files,
-            lsp_files: mut reused_lsp_files,
-            usage: saved_usage,
-            diagnostics: reuse_diagnostics,
-            all_blobs_match_binding,
-        } = loaded;
-        for line in &reuse_diagnostics {
-            progress.display.diagnostic(format_args!("{line}"));
-        }
-        drop(reuse_diagnostics);
-        let mut reused_any = !reused_files.is_empty();
-        let mut outcome =
-            resolver.resolve_all_with_limits_reusing(&extractions, limits, reused_files)?;
-        if reuse_must_fall_back(reused_any, saved_usage.as_ref(), &outcome, &limits) {
-            let why = if outcome.result.budget_gaps().is_empty() {
-                "reused files were not charged against the budget, and the last full \
-                 resolve plus this edit can exceed it"
-            } else {
-                "a budget gap appeared while some files were reused"
-            };
-            progress.display.diagnostic(format_args!(
-                "resolution reuse: {why}, so every file is resolved again"
-            ));
-            drop(outcome);
-            reused_any = false;
-            reused_lsp_files.clear();
-            outcome = resolver.resolve_all_with_limits_reusing(
+        let reused_lsp_files = if *lsp {
+            load_lsp_reuse(
+                path,
+                &store,
+                &resolver,
                 &extractions,
-                limits,
-                std::collections::BTreeMap::new(),
-            )?;
-        }
+                change_state.as_ref(),
+                *full,
+                disabled_rung,
+            )?
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        let all_blobs_match_binding = false;
+        let outcome = resolver.resolve_all_with_limits_reusing(
+            &extractions,
+            limits,
+            std::collections::BTreeMap::new(),
+        )?;
         let files_resolved = outcome.produced.len();
-        let produced = outcome.produced;
+        // Drop `produced` immediately on non-LSP builds so per-file resolution
+        // payloads are never held in RAM across analysis and SQLite persistence.
+        let produced = if *lsp {
+            outcome.produced
+        } else {
+            drop(outcome.produced);
+            std::collections::BTreeMap::new()
+        };
         let file_index_deps = outcome.file_index_deps;
-        let full_resolve = !reused_any;
+        let full_resolve = true;
         let usage = outcome.budget;
         let mut resolution = outcome.result;
         let budget_gaps = resolution.budget_gaps();
+        let resolver_can_snapshot = resolver.can_snapshot();
 
         // Persist resolver + resolution-meta + resolution-state sidecars BEFORE
         // dropping `resolver` so the next incremental build activates the delta
         // fast path while keeping `resolver` out of memory during analysis and
         // SQLite persist.
-        if !disabled_rung && !*lsp && resolver.can_snapshot() && budget_gaps.is_empty() {
+        if !disabled_rung && !*lsp && resolver_can_snapshot && budget_gaps.is_empty() {
             let _ = unbind_reuse_cache(path);
             let _ = persist_resolver_snapshot(path, &resolver);
             let _ = persist_resolution_meta_snapshot_borrowed(
@@ -1475,6 +1472,7 @@ fn run_build(
             lsp_file_enrichments,
             Vec::new(),
             all_blobs_match_binding,
+            resolver_can_snapshot,
         )
     };
     progress.stage(
@@ -1634,31 +1632,23 @@ fn run_build(
         }
     } else if delta_index_used {
         if let Err(error) = progress.timed("persist:reuse_cache", || {
-            finalize_delta_sidecars(path, &store, gen_id)
+            finalize_delta_sidecars(path, &store, gen_id, None)
         }) {
             progress.display.diagnostic(format_args!(
                 "resolution reuse: the generation was committed but the delta reuse binding was not updated: {error}"
             ));
         }
     } else if let Err(error) = progress.timed("persist:reuse_cache", || {
-        if !*lsp && budget_gaps.is_empty() {
-            let _ = persist_analysis_extractions_snapshot(path, &extractions);
-        }
-        persist_resolution_reuse(
-            path,
-            &store,
-            gen_id,
-            &extractions,
-            &produced,
-            full_resolve,
-            &limits,
-            usage,
-        )?;
-        if !*lsp && budget_gaps.is_empty() {
-            let _ = finalize_delta_sidecars(path, &store, gen_id);
-        }
         if *lsp {
+            let _ = unbind_reuse_cache(path);
             persist_lsp_reuse(path, &extractions, &produced, &lsp_file_enrichments)?;
+            bind_lsp_reuse_cache(path, &store, gen_id)?;
+        } else if budget_gaps.is_empty() && resolver_can_snapshot {
+            persist_analysis_extractions_snapshot(path, &extractions)?;
+            finalize_delta_sidecars(path, &store, gen_id, Some((&limits, usage)))?;
+        } else {
+            let _ = unbind_reuse_cache(path);
+            let _ = remove_old_reuse_epochs(path);
         }
         Ok::<(), String>(())
     }) {

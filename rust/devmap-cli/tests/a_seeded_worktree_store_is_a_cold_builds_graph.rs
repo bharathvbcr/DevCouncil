@@ -450,28 +450,30 @@ fn devmap_seed_supports_sibling_checkouts_clones_reuse_cache_and_refuses_forgery
     let st: Value = serde_json::from_slice(&status_out.stdout).unwrap();
     assert_eq!(st["query_ready"], Value::Bool(true), "{st}");
 
-    // Verify `resolution-reuse-*` was cloned if `main` wrote one (`F9`).
+    // Verify `resolution-delta-*` was cloned if `main` wrote one (`F9`).
     let main_reuse: Vec<_> = fs::read_dir(fx.main().join(".devmap"))
         .unwrap()
         .filter_map(|e| e.ok())
         .filter(|e| {
             e.file_name()
                 .to_string_lossy()
-                .starts_with("resolution-reuse-")
+                .starts_with("resolution-delta-")
         })
         .collect();
-    if !main_reuse.is_empty() {
-        let lane_reuse: Vec<_> = fs::read_dir(lane.join(".devmap"))
-            .unwrap()
-            .filter_map(|e| e.ok())
-            .filter(|e| {
-                e.file_name()
-                    .to_string_lossy()
-                    .starts_with("resolution-reuse-")
-            })
-            .collect();
-        assert_eq!(lane_reuse.len(), main_reuse.len());
-    }
+    assert!(
+        !main_reuse.is_empty(),
+        "main cold build must write a resolution-delta-* directory"
+    );
+    let lane_reuse: Vec<_> = fs::read_dir(lane.join(".devmap"))
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("resolution-delta-")
+        })
+        .collect();
+    assert_eq!(lane_reuse.len(), main_reuse.len());
 }
 
 #[test]
@@ -2121,7 +2123,7 @@ fn a_drain_after_seeding_unbinds_the_copied_cache() {
     let out = fx.devmap(&lane, &["--json", "seed"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let binding = devmap_extract::paths::state_dir(&lane)
-        .join(devmap_resolve::resolver::resolution_reuse_dir_name())
+        .join(devmap_store::reuse_cache::delta_reuse_dir_name())
         .join("generation.json");
     let bound_generation = |what: &str| -> u64 {
         let text = fs::read_to_string(&binding)
@@ -2156,10 +2158,25 @@ fn a_drain_after_seeding_unbinds_the_copied_cache() {
     );
 
     edit_b(&lane, 1);
-    let next = build_text(&fx, &lane);
+    let lane_store = devmap_store::Store::open(store(&lane)).unwrap();
+    let eligibility = devmap_store::reuse_cache::check_delta_sidecars_eligible(
+        &lane,
+        &lane_store,
+        &devmap_resolve::ResolutionLimits::default(),
+    );
     assert!(
-        next.contains("Resolved 1 of 23 files"),
-        "the edit after a drain reuses the cache the drain bound; output was:\n{next}"
+        eligibility.is_ok(),
+        "delta sidecars bound by the drain must be eligible for the next incremental build; got {eligibility:?}"
+    );
+    let daemon = devmap_serve::Daemon::new(lane_store, lane.clone());
+    let inc = daemon
+        .run_incremental_build(devmap_serve::DaemonBuildRequest { full: false })
+        .unwrap();
+    drop(daemon);
+    assert_eq!(
+        inc["files_resolved"].as_u64(),
+        Some(1),
+        "only the edited file is re-resolved after the drain; got {inc}"
     );
     let user_binds_late: i64 = scalar(
         &lane,
@@ -2170,8 +2187,10 @@ fn a_drain_after_seeding_unbinds_the_copied_cache() {
     );
     assert!(
         user_binds_late > 0,
-        "the unchanged c.py binds the definition the drain added; output was:\n{next}"
+        "the unchanged c.py binds the definition the drain added"
     );
+    let out = fx.devmap(&lane, &["manifest"]);
+    assert!(out.status.success(), "{}", stderr(&out));
     let cold = fx.at("cold");
     fs::write(cold.join("src/c.py"), USER).unwrap();
     fs::write(cold.join("src/a.py"), fs::read_to_string(&a).unwrap()).unwrap();

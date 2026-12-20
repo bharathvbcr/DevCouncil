@@ -25,7 +25,8 @@ use std::time::Duration;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::Subcommand;
 use devmap_extract::paths::{csr_path_for_store, state_dir};
-use devmap_resolve::resolver::{resolution_reuse_dir_name, RESOLUTION_REUSE_EPOCH};
+use devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
+use devmap_store::reuse_cache::delta_reuse_dir_name;
 use devmap_store::seed::{self, SQLITE_SIDECARS};
 use devmap_store::{current_git_head, Store, CURRENT_SCHEMA_VERSION};
 use sha2::{Digest, Sha256};
@@ -887,7 +888,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> Result<()> {
             let local_head = current_git_head(&root).unwrap_or_default();
             let git_head_matches = !local_head.is_empty() && local_head == manifest.git_head;
             let local_reuse_epoch = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
-            let local_reuse_dir = devmap_resolve::resolver::resolution_reuse_dir_name();
+            let local_reuse_dir = delta_reuse_dir_name();
             let reuse_epoch_matches =
                 manifest_reuse_epoch_matches(&manifest, local_reuse_epoch, &local_reuse_dir);
             let payload = serde_json::json!({
@@ -1065,7 +1066,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> Result<()> {
                 },
             )?;
             let local_reuse_epoch = devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH;
-            let local_reuse_dir = devmap_resolve::resolver::resolution_reuse_dir_name();
+            let local_reuse_dir = delta_reuse_dir_name();
             let reuse_epoch_matches = manifest_reuse_epoch_matches(
                 &manifest_and_digest.0,
                 local_reuse_epoch,
@@ -1391,7 +1392,34 @@ fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// Validate a `resolution-reuse-*` directory name under the state directory.
+/// Validate a `resolution-delta-*` directory name under the state directory.
+///
+/// Matches `devmap_store::reuse_cache::delta_reuse_dir_name()`:
+/// `resolution-delta-<digits>-ext<digits>-<lowercase_alnum>`.
+pub(crate) fn is_valid_delta_dir_name(name: &str) -> bool {
+    let Some(rest) = name.strip_prefix("resolution-delta-") else {
+        return false;
+    };
+    let mut parts = rest.split('-');
+    let (Some(epoch), Some(ext), Some(fmt), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return false;
+    };
+    let Some(ext_digits) = ext.strip_prefix("ext") else {
+        return false;
+    };
+    !epoch.is_empty()
+        && epoch.bytes().all(|b| b.is_ascii_digit())
+        && !ext_digits.is_empty()
+        && ext_digits.bytes().all(|b| b.is_ascii_digit())
+        && !fmt.is_empty()
+        && fmt
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+}
+
+/// Validate a legacy `resolution-reuse-*` directory name under the state directory.
 ///
 /// Accepts both legacy numeric directories (`resolution-reuse-<digits>`) and
 /// format-qualified directories (`resolution-reuse-<digits>-<format>`, the
@@ -1684,13 +1712,13 @@ fn pack_store_to_file_inner(
 
     let max_uncompressed_bytes = resolve_max_uncompressed_bytes()?;
 
-    // Optional resolution-reuse-* cache files in the state dir (regular files only).
+    // Optional resolution-delta-* cache files in the state dir (regular files only).
     let sdir = state_dir(root);
     if let Ok(read_dir) = std::fs::read_dir(&sdir) {
         let mut reuse_dirs: Vec<(String, PathBuf)> = Vec::new();
         for entry in read_dir.flatten() {
             let name = entry.file_name().to_string_lossy().into_owned();
-            if is_valid_reuse_dir_name(&name) {
+            if is_valid_delta_dir_name(&name) {
                 let p = entry.path();
                 if let Ok(m) = std::fs::symlink_metadata(&p) {
                     if m.is_dir() && !m.file_type().is_symlink() {
@@ -1761,7 +1789,7 @@ fn pack_store_to_file_inner(
         schema_version: CURRENT_SCHEMA_VERSION,
         extraction_schema_version: devmap_extract::cache::EXTRACTION_SCHEMA_VERSION.to_string(),
         resolution_reuse_epoch: Some(RESOLUTION_REUSE_EPOCH.to_string()),
-        resolution_reuse_dir: Some(resolution_reuse_dir_name()),
+        resolution_reuse_dir: Some(delta_reuse_dir_name()),
         repo_root_hash: repo_root_hash.clone(),
         git_head: current_git_head(root).unwrap_or_default(),
         entries: manifest_entries,
@@ -1914,7 +1942,7 @@ fn is_allowed_payload_path(path: &str) -> bool {
     }
     if let Some((dir, file)) = path.split_once('/') {
         if !file.contains('/') && !file.is_empty() && file != "." && file != ".." {
-            return is_valid_reuse_dir_name(dir);
+            return is_valid_delta_dir_name(dir) || is_valid_reuse_dir_name(dir);
         }
     }
     false
@@ -3761,7 +3789,7 @@ mod tests {
         );
         assert_eq!(
             manifest.resolution_reuse_dir.as_deref(),
-            Some(resolution_reuse_dir_name().as_str())
+            Some(delta_reuse_dir_name().as_str())
         );
         assert_eq!(digest.len(), 64);
 
@@ -5209,8 +5237,15 @@ mod tests {
 
     #[test]
     fn reuse_dir_name_validator_accepts_numeric_and_format_qualified_and_rejects_malformed() {
-        let current = resolution_reuse_dir_name();
-        assert!(is_valid_reuse_dir_name(&current), "must accept {current}");
+        let current = delta_reuse_dir_name();
+        assert!(is_valid_delta_dir_name(&current), "must accept {current}");
+        assert!(is_valid_delta_dir_name("resolution-delta-39-ext146-zst1"));
+        assert!(!is_valid_delta_dir_name("resolution-delta-39-ext-zst1"));
+        assert!(!is_valid_delta_dir_name("resolution-delta-39-bad146-zst1"));
+        assert!(!is_valid_delta_dir_name("resolution-delta-39-ext146-ZST1"));
+        assert!(!is_valid_delta_dir_name(
+            "resolution-delta-39-ext146-../evil"
+        ));
         assert!(is_valid_reuse_dir_name("resolution-reuse-27-zst2"));
         assert!(is_valid_reuse_dir_name("resolution-reuse-27-zst"));
         assert!(is_valid_reuse_dir_name("resolution-reuse-27"));
@@ -5247,7 +5282,7 @@ mod tests {
         let dst_repo = scratch_dir("dmc2-reuse-dst");
         let dst_db = devmap_extract::paths::store_path(&dst_repo);
 
-        let reuse_dir = resolution_reuse_dir_name();
+        let reuse_dir = delta_reuse_dir_name();
         let src_reuse = state_dir(&src_repo).join(&reuse_dir);
         std::fs::create_dir_all(&src_reuse).unwrap();
         let gen_payload = br#"{"generation":1,"epoch":"27"}"#;
@@ -5555,7 +5590,7 @@ mod tests {
         let dst_repo = scratch_dir("reuse-zst2-dst");
         let dst_db = devmap_extract::paths::store_path(&dst_repo);
 
-        let reuse_dir_name = devmap_resolve::resolver::resolution_reuse_dir_name();
+        let reuse_dir_name = delta_reuse_dir_name();
         let src_reuse_dir = state_dir(&src_repo).join(&reuse_dir_name);
         std::fs::create_dir_all(&src_reuse_dir).unwrap();
         std::fs::write(src_reuse_dir.join("generation.json"), br#"{"gen":1}"#).unwrap();
@@ -5565,8 +5600,8 @@ mod tests {
         )
         .unwrap();
 
-        // Malformed reuse directory name must be ignored during pack.
-        let bad_reuse_dir = state_dir(&src_repo).join("resolution-reuse-27-BAD");
+        // Malformed delta directory name and retired legacy reuse directory must be ignored during pack.
+        let bad_reuse_dir = state_dir(&src_repo).join("resolution-delta-27-ext1-BAD");
         std::fs::create_dir_all(&bad_reuse_dir).unwrap();
         std::fs::write(bad_reuse_dir.join("ignored.txt"), b"should-not-pack").unwrap();
 
@@ -5595,7 +5630,7 @@ mod tests {
             !manifest
                 .entries
                 .iter()
-                .any(|e| e.path.starts_with("resolution-reuse-27-BAD/")),
+                .any(|e| e.path.starts_with("resolution-delta-27-ext1-BAD/")),
             "malformed reuse directory must not be packed"
         );
 
@@ -5640,7 +5675,7 @@ mod tests {
             b"compressed-reuse-payload-a"
         );
         assert!(!state_dir(&dst_repo)
-            .join("resolution-reuse-27-BAD")
+            .join("resolution-delta-27-ext1-BAD")
             .exists());
 
         let _ = std::fs::remove_dir_all(&src_repo);
@@ -5910,7 +5945,7 @@ mod tests {
         // the old 256 MiB wall while staying well within MAX_UNCOMPRESSED_ARCHIVE_BYTES
         // (2 GiB) and MAX_COMPRESSED_ARCHIVE_BYTES (512 MiB).
         let large_size: usize = 257 * 1024 * 1024;
-        let reuse_dir_name = devmap_resolve::resolver::resolution_reuse_dir_name();
+        let reuse_dir_name = delta_reuse_dir_name();
         let src_reuse_dir = state_dir(&src_repo).join(&reuse_dir_name);
         std::fs::create_dir_all(&src_reuse_dir).unwrap();
         let large_file = src_reuse_dir.join("large_reuse.blob");

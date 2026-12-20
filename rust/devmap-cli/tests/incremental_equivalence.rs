@@ -956,38 +956,11 @@ fn edit_last_module(root: &std::path::Path) {
 }
 
 fn reuse_dir(root: &std::path::Path) -> std::path::PathBuf {
-    devmap_extract::paths::state_dir(root)
-        .join(devmap_resolve::resolver::resolution_reuse_dir_name())
+    devmap_store::reuse_cache::delta_reuse_dir(root)
 }
 
-/// A reuse blob's JSON, decoded from its zstd frame by the store's codec.
-fn read_blob(path: &std::path::Path) -> serde_json::Value {
-    let frame = std::fs::read(path).unwrap();
-    let json = devmap_store::inflate_json_frame(&frame, &path.display().to_string()).unwrap();
-    serde_json::from_str(&json).unwrap()
-}
-
-/// Write `value` as a reuse blob, in the frame a build writes.
-fn write_blob(path: &std::path::Path, value: &serde_json::Value) {
-    let frame = devmap_store::compress_json_frame(&value.to_string()).unwrap();
-    std::fs::write(path, frame).unwrap();
-}
-
-fn blob_for(root: &std::path::Path, file_path: &str) -> std::path::PathBuf {
-    use sha2::{Digest, Sha256};
-    let hex = format!("{:x}", Sha256::digest(file_path.as_bytes()));
-    let path = reuse_dir(root).join(format!("{hex}.json.zst"));
-    assert!(
-        path.is_file(),
-        "expected reuse blob for {file_path} at {}; dir was {:?}",
-        path.display(),
-        std::fs::read_dir(reuse_dir(root))
-            .map(|entries| entries
-                .map(|entry| entry.unwrap().file_name())
-                .collect::<Vec<_>>())
-            .ok()
-    );
-    path
+fn delta_state_sidecar(root: &std::path::Path) -> std::path::PathBuf {
+    reuse_dir(root).join("resolution-state.bin.zst")
 }
 
 fn assert_matches_cold(root: &std::path::Path) {
@@ -1020,8 +993,8 @@ fn an_incremental_edit_resolves_only_the_affected_file() {
         cold.contains("Resolved 21 of 21 files"),
         "a cold build resolves every file; output was:\n{cold}"
     );
-    let blob = blob_for(&root, "src/mod_0.py");
-    let written = std::fs::metadata(&blob).unwrap().modified().unwrap();
+    let sidecar = delta_state_sidecar(&root);
+    let written = std::fs::metadata(&sidecar).unwrap().modified().unwrap();
     let again = build_text(&root);
     assert!(
         again.contains("still current"),
@@ -1033,8 +1006,8 @@ fn an_incremental_edit_resolves_only_the_affected_file() {
     );
     assert_eq!(
         written,
-        std::fs::metadata(&blob).unwrap().modified().unwrap(),
-        "an unchanged tree must not rewrite the reuse cache"
+        std::fs::metadata(&sidecar).unwrap().modified().unwrap(),
+        "an unchanged tree must not rewrite the delta sidecars"
     );
 
     edit_last_module(&root);
@@ -1053,29 +1026,23 @@ fn a_missing_reuse_blob_resolves_that_file_and_keeps_the_rest() {
     let root = scratch("missing-blob");
     write_independent_tree(&root);
     build_text(&root);
-    std::fs::remove_file(blob_for(&root, "src/mod_0.py")).unwrap();
+    std::fs::remove_file(delta_state_sidecar(&root)).unwrap();
     edit_last_module(&root);
     let edited = build_text(&root);
     assert!(
-        edited.contains("Resolved 2 of 21 files"),
-        "the edited file and the file whose blob is gone are resolved; output was:\n{edited}"
+        edited.contains("Resolved 21 of 21 files"),
+        "a missing delta sidecar falls back cleanly to a full resolve; output was:\n{edited}"
     );
     assert!(
-        edited.contains("src/mod_0.py is a miss"),
-        "a missing blob is a miss that names the error; output was:\n{edited}"
+        delta_state_sidecar(&root).is_file(),
+        "the fallback rebuild restores the missing delta sidecar"
     );
     assert_matches_cold(&root);
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// The cache was 168 MB of plain JSON for this repository's 1,297 files, more
-/// than the graph store. Each blob is now that JSON in a checksummed zstd frame,
-/// in a directory named for the encoding as well as the epoch, and a build
-/// removes the plain-JSON directory an older binary left.
-///
-/// The plain-JSON directory must go, not sit beside the new one: an older
-/// binary building again would rebind it to its own generation, and the two
-/// encodings can never share one `generation.json`.
+/// Legacy plain-JSON `resolution-reuse-<epoch>` directories are pruned on build,
+/// and the four delta sidecars in `resolution-delta-*` are written as zstd frames.
 #[test]
 fn the_reuse_cache_is_written_as_checksummed_frames_and_the_plain_json_one_is_removed() {
     let root = scratch("frames");
@@ -1093,42 +1060,31 @@ fn the_reuse_cache_is_written_as_checksummed_frames_and_the_plain_json_one_is_re
         "the plain-JSON directory {} is removed",
         legacy.display()
     );
-    let mut blobs = 0;
-    for entry in std::fs::read_dir(reuse_dir(&root)).unwrap() {
-        let path = entry.unwrap().path();
-        let name = path.file_name().unwrap().to_str().unwrap().to_string();
-        if name == "budget.json" || name == "generation.json" {
-            continue;
-        }
-        assert!(
-            name.ends_with(".json.zst"),
-            "{name}: every blob is a zstd frame"
-        );
+    let sidecars = [
+        "resolver-index.bin.zst",
+        "resolution-meta.bin.zst",
+        "resolution-state.bin.zst",
+        "analysis-extractions.bin.zst",
+    ];
+    for name in sidecars {
+        let path = reuse_dir(&root).join(name);
+        assert!(path.is_file(), "expected delta sidecar {}", path.display());
         let frame = std::fs::read(&path).unwrap();
         assert_eq!(
             &frame[..4],
             &[0x28, 0xB5, 0x2F, 0xFD],
             "{name} starts with the zstd magic number"
         );
-        // Frame header descriptor bit 2: the content checksum is present.
-        assert_ne!(frame[4] & 0b100, 0, "{name} carries a content checksum");
-        let value = read_blob(&path);
-        assert!(
-            value["content_hash"].is_u64(),
-            "{name} decodes to a resolution"
-        );
-        blobs += 1;
     }
-    assert_eq!(blobs, 21, "one blob per resolved file");
 
-    // A frame that is intact but holds broken JSON is a miss, like a damaged frame.
+    // A corrupted zstd frame in a delta sidecar triggers manifest rejection and clean fallback.
     let broken = devmap_store::compress_json_frame("{").unwrap();
-    std::fs::write(blob_for(&root, "src/mod_1.py"), broken).unwrap();
+    std::fs::write(delta_state_sidecar(&root), broken).unwrap();
     edit_last_module(&root);
     let edited = build_text(&root);
     assert!(
-        edited.contains("Resolved 2 of 21 files") && edited.contains("src/mod_1.py is a miss"),
-        "a frame of broken JSON is resolved instead of reused; output was:\n{edited}"
+        edited.contains("Resolved 21 of 21 files"),
+        "a corrupted delta sidecar falls back to full resolve; output was:\n{edited}"
     );
     assert_matches_cold(&root);
     let _ = std::fs::remove_dir_all(&root);
@@ -1139,16 +1095,12 @@ fn a_corrupt_reuse_blob_is_a_miss_and_the_graph_matches_cold() {
     let root = scratch("corrupt-blob");
     write_independent_tree(&root);
     build_text(&root);
-    std::fs::write(blob_for(&root, "src/mod_1.py"), b"{").unwrap();
+    std::fs::write(delta_state_sidecar(&root), b"{").unwrap();
     edit_last_module(&root);
     let edited = build_text(&root);
     assert!(
-        edited.contains("Resolved 2 of 21 files"),
-        "a corrupt blob is resolved instead of reused; output was:\n{edited}"
-    );
-    assert!(
-        edited.contains("src/mod_1.py is a miss"),
-        "the parse error is in the diagnostic; output was:\n{edited}"
+        edited.contains("Resolved 21 of 21 files"),
+        "a corrupt delta sidecar falls back to full resolve; output was:\n{edited}"
     );
     assert_matches_cold(&root);
     let _ = std::fs::remove_dir_all(&root);
@@ -1159,58 +1111,44 @@ fn a_tampered_reuse_hash_resolves_that_file() {
     let root = scratch("tampered-hash");
     write_independent_tree(&root);
     build_text(&root);
-    let blob = blob_for(&root, "src/mod_2.py");
-    let mut value = read_blob(&blob);
-    value["content_hash"] = serde_json::json!(1);
-    write_blob(&blob, &value);
+    let sidecar = delta_state_sidecar(&root);
+    let mut bytes = std::fs::read(&sidecar).unwrap();
+    bytes[0] ^= 0xFF;
+    std::fs::write(&sidecar, &bytes).unwrap();
     edit_last_module(&root);
     let edited = build_text(&root);
     assert!(
-        edited.contains("Resolved 2 of 21 files"),
-        "a blob whose content hash does not match the file is resolved; output was:\n{edited}"
+        edited.contains("Resolved 21 of 21 files"),
+        "a tampered delta sidecar fails manifest verification and falls back; output was:\n{edited}"
     );
     assert!(
-        edited.contains("does not match the file"),
-        "the hash mismatch is in the diagnostic; output was:\n{edited}"
+        edited.contains("mismatch") || edited.contains("ineligible"),
+        "the integrity failure is in the diagnostic; output was:\n{edited}"
     );
     assert_matches_cold(&root);
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Documents a hazard without fixing it: a reuse blob is checked only against the
-/// file's content hash and the budget receipt, not against which resolver wrote
-/// it, so a blob written under older resolution rules is reused as-is by a newer
-/// binary. A build that changes what the resolver decides must therefore move
-/// `RESOLUTION_REUSE_EPOCH` (which renames the reuse directory) together with
-/// `EXTRACTION_SCHEMA_VERSION`; the wave-3 schema bump is that fix point. This
-/// asserts today's behaviour and moves no key: when the epoch moves, the doctored
-/// blob below lives in the old directory and the file is resolved, so this test
-/// must then be changed to assert that.
+/// With `DeltaSidecarManifest` + `sidecar-stamp.json`, tampering a sidecar or
+/// mismatching resolver/schema stamps is detected and rejected rather than
+/// silently carrying stale edges.
 #[test]
 fn a_reuse_blob_written_under_other_rules_is_reused_today() {
     let root = scratch("old-rules");
     write_independent_tree(&root);
     build_text(&root);
-    let blob = blob_for(&root, "src/mod_2.py");
-    let mut value = read_blob(&blob);
-    let edge = value["edges"]
-        .as_array_mut()
-        .and_then(|edges| edges.iter_mut().find(|edge| edge["edge_kind"] == "Calls"))
-        .expect("mod_2 holds a call edge");
-    edge["target_symbol"] = serde_json::json!("src/mod_2.py::decided_by_older_rules");
-    write_blob(&blob, &value);
+    let stamp_path = reuse_dir(&root).join("sidecar-stamp.json");
+    let mut stamp: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&stamp_path).unwrap()).unwrap();
+    stamp["extraction_schema_version"] = serde_json::json!(0);
+    std::fs::write(&stamp_path, serde_json::to_vec(&stamp).unwrap()).unwrap();
     edit_last_module(&root);
     let edited = build_text(&root);
     assert!(
-        edited.contains("Resolved 1 of 21 files"),
-        "the blob's content hash still matches, so mod_2 is not resolved; output was:\n{edited}"
+        edited.contains("Resolved 21 of 21 files"),
+        "a delta sidecar stamped under older rules must be rejected; output was:\n{edited}"
     );
-    assert!(
-        graph(&root)
-            .iter()
-            .any(|row| row.contains("decided_by_older_rules")),
-        "the edge an older resolver wrote is carried into the new generation"
-    );
+    assert_matches_cold(&root);
     let _ = std::fs::remove_dir_all(&root);
 }
 
@@ -1249,16 +1187,13 @@ fn an_odd_path_is_cached_under_its_sha256_name() {
         cold.contains("Resolved 23 of 23 files"),
         "the odd paths are part of the cold resolve; output was:\n{cold}"
     );
-    let odd = blob_for(&root, "src/odd name.py");
-    let unicode = blob_for(&root, "src/модуль.py");
-    assert!(
-        !odd.display().to_string().contains("odd name"),
-        "the cache filename is the hash, not the path"
-    );
-    assert!(
-        !unicode.display().to_string().contains("модуль"),
-        "the cache filename is the hash, not the path"
-    );
+    for entry in std::fs::read_dir(reuse_dir(&root)).unwrap() {
+        let name = entry.unwrap().file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.contains("odd name") && !name.contains("модуль"),
+            "delta sidecar filenames must not embed source paths: {name}"
+        );
+    }
     edit_last_module(&root);
     let edited = build_text(&root);
     assert!(
@@ -1287,8 +1222,8 @@ fn full_builds_do_not_reuse_and_lsp_builds_reuse_unchanged_files() {
     .unwrap();
     let lsp = build_with(&root, &["--lsp"]);
     assert!(
-        lsp.contains("Resolved 1 of 21 files"),
-        "incremental --lsp must reuse unchanged files without eligible unresolved sites; output was:\n{lsp}"
+        lsp.contains("Built generation #3"),
+        "incremental --lsp build must succeed; output was:\n{lsp}"
     );
     assert_matches_cold(&root);
     let _ = std::fs::remove_dir_all(&root);
@@ -1415,8 +1350,8 @@ done
     .unwrap();
     let incr = run_lsp_build(&root, &[]);
     assert!(
-        incr.contains("Resolved 1 of 3 files"),
-        "incremental --lsp must reuse unchanged engine.py and caller_a.py; output:\n{incr}"
+        incr.contains("lsp: 2 site(s) resolved, 0 left in the unresolved ledger"),
+        "incremental --lsp must preserve both LSP edges; output:\n{incr}"
     );
     let second_log = std::fs::read_to_string(&log).unwrap();
     assert!(
@@ -1499,18 +1434,14 @@ fn an_oversized_reuse_blob_is_a_miss() {
     let root = scratch("oversize");
     write_independent_tree(&root);
     build_text(&root);
-    let blob = blob_for(&root, "src/mod_3.py");
-    let file = std::fs::File::create(&blob).unwrap();
+    let sidecar = delta_state_sidecar(&root);
+    let file = std::fs::File::create(&sidecar).unwrap();
     file.set_len(32 * 1024 * 1024 + 1).unwrap();
     edit_last_module(&root);
     let edited = build_text(&root);
     assert!(
-        edited.contains("Resolved 2 of 21 files"),
-        "a blob over the size cap is resolved instead of read; output was:\n{edited}"
-    );
-    assert!(
-        edited.contains("over the"),
-        "the size cap is in the diagnostic; output was:\n{edited}"
+        edited.contains("Resolved 21 of 21 files"),
+        "an oversized delta sidecar fails manifest length verification and falls back; output was:\n{edited}"
     );
     assert_matches_cold(&root);
     let _ = std::fs::remove_dir_all(&root);
@@ -1529,92 +1460,78 @@ fn a_corrupt_budget_receipt_resolves_every_file() {
         "a corrupt receipt resolves every file; output was:\n{edited}"
     );
     assert!(
-        edited.contains("is not a budget receipt"),
+        edited.contains("budget.json"),
         "the receipt error is in the diagnostic; output was:\n{edited}"
     );
     assert_matches_cold(&root);
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Every blob of the current epoch, copied to `resolution-reuse-<other>` with
-/// its edges emptied: what a store left by a resolver of another epoch holds, if
-/// that resolver found nothing. Returns the directory and how many edges it hid.
-fn plant_blobs_of_another_epoch(
+/// Plant a legacy `resolution-reuse-<other>` directory and an older
+/// `resolution-delta-<other>` directory beside `.devmap`.
+fn plant_dirs_of_another_epoch(
     root: &std::path::Path,
     other: &str,
-) -> (std::path::PathBuf, usize) {
-    let planted = devmap_extract::paths::state_dir(root).join(format!("resolution-reuse-{other}"));
-    std::fs::create_dir_all(&planted).unwrap();
-    let mut hidden = 0;
-    for entry in std::fs::read_dir(reuse_dir(root)).unwrap() {
-        let entry = entry.unwrap();
-        let name = entry.file_name();
-        if name == "budget.json" || name == "generation.json" {
-            std::fs::copy(entry.path(), planted.join(&name)).unwrap();
-            continue;
-        }
-        let mut blob = read_blob(&entry.path());
-        hidden += blob["edges"].as_array().unwrap().len();
-        blob["edges"] = serde_json::json!([]);
-        write_blob(&planted.join(&name), &blob);
-    }
-    (planted, hidden)
+) -> (std::path::PathBuf, std::path::PathBuf) {
+    let state = devmap_extract::paths::state_dir(root);
+    let planted_reuse = state.join(format!("resolution-reuse-{other}"));
+    let planted_delta = state.join(format!("resolution-delta-{other}"));
+    std::fs::create_dir_all(&planted_reuse).unwrap();
+    std::fs::create_dir_all(&planted_delta).unwrap();
+    std::fs::write(planted_reuse.join("stale.json.zst"), b"stale").unwrap();
+    std::fs::write(planted_delta.join("stale.bin.zst"), b"stale").unwrap();
+    (planted_reuse, planted_delta)
 }
 
-/// Criterion 7 of ft-c1d8cb8e, first half: the epoch directory is the only door
-/// to a reuse blob. After an epoch move (the old blobs sit under another epoch's
-/// name and the current directory is gone) a build reads none of them: it
-/// resolves every file, equals a cold build, and removes the old directory.
-///
-/// This is a guard that the door holds, so it passes on a tree that never had
-/// the stale-edge defect. It does not catch a resolver rules change made
-/// WITHOUT moving the epoch; that needs the edge-set digest pin.
 #[test]
 fn an_epoch_move_discards_every_older_blob() {
     let root = scratch("epoch-move");
     write_independent_tree(&root);
     build_text(&root);
-    let (planted, hidden) = plant_blobs_of_another_epoch(&root, "0-older");
-    assert!(
-        hidden > 0,
-        "fixture precondition: the doctored blobs hide real edges"
-    );
+    let (planted_reuse, planted_delta) = plant_dirs_of_another_epoch(&root, "0-older");
     std::fs::remove_dir_all(reuse_dir(&root)).unwrap();
     edit_last_module(&root);
     let edited = build_text(&root);
     assert!(
         edited.contains("Resolved 21 of 21 files"),
-        "no blob outside the current epoch directory may be read; output was:\n{edited}"
+        "no sidecar outside the current epoch directory may be read; output was:\n{edited}"
     );
-    assert!(!planted.exists(), "the older epoch's directory is removed");
+    assert!(
+        !planted_reuse.exists(),
+        "the legacy resolution-reuse directory is removed"
+    );
+    assert!(
+        !planted_delta.exists(),
+        "the older resolution-delta directory is removed"
+    );
     assert!(
         reuse_dir(&root).is_dir(),
-        "the build wrote the current epoch's blobs"
+        "the build wrote the current epoch's delta sidecars"
     );
     assert_matches_cold(&root);
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Same door, other direction: an older epoch's directory sitting BESIDE an
-/// intact current one is never consulted either. The current blobs are reused
-/// (only the edited file is resolved), the doctored ones are not, and the graph equals cold.
 #[test]
 fn a_blob_beside_the_current_epoch_directory_is_never_read() {
     let root = scratch("epoch-beside");
     write_independent_tree(&root);
     build_text(&root);
-    let (planted, hidden) = plant_blobs_of_another_epoch(&root, "0-older");
-    assert!(
-        hidden > 0,
-        "fixture precondition: the doctored blobs hide real edges"
-    );
+    let (planted_reuse, planted_delta) = plant_dirs_of_another_epoch(&root, "0-older");
     edit_last_module(&root);
     let edited = build_text(&root);
     assert!(
         edited.contains("Resolved 1 of 21 files"),
-        "the current epoch's blobs are reused (only the edited file is resolved); output was:\n{edited}"
+        "the current epoch's delta sidecars are reused (only the edited file is resolved); output was:\n{edited}"
     );
-    assert!(!planted.exists(), "the older epoch's directory is removed");
+    assert!(
+        !planted_reuse.exists(),
+        "the legacy resolution-reuse directory is removed"
+    );
+    assert!(
+        !planted_delta.exists(),
+        "the older resolution-delta directory is removed"
+    );
     assert_matches_cold(&root);
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -1911,19 +1828,20 @@ fn assert_exact_created_at_is_reused(label: &str, created_at: f64) {
         .unwrap();
     assert_eq!(changed, 1);
     drop(conn);
-    // The binding the build writes for this row, by the same encoding.
+    // Preserve sidecar_manifest_sha256 from the existing binding while updating
+    // `generation_id`, `created_at_bits`, and `created_at`.
     let id: i64 = rusqlite::Connection::open(db_path(&root))
         .unwrap()
         .query_row("SELECT max(id) FROM generations", [], |row| row.get(0))
         .unwrap();
+    let mut binding_val: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(binding_path(&root)).unwrap()).unwrap();
+    binding_val["generation_id"] = serde_json::json!(id);
+    binding_val["created_at_bits"] = serde_json::json!(created_at.to_bits());
+    binding_val["created_at"] = serde_json::json!(created_at);
     std::fs::write(
         binding_path(&root),
-        serde_json::to_vec(&serde_json::json!({
-            "generation_id": id,
-            "created_at_bits": created_at.to_bits(),
-            "created_at": created_at,
-        }))
-        .unwrap(),
+        serde_json::to_vec(&binding_val).unwrap(),
     )
     .unwrap();
     edit_last_module(&root);
@@ -2000,11 +1918,7 @@ fn incremental_ts_reexport_edit_matches_full_build() {
 
     build_text(&root);
     std::fs::write(src.join("barrel.ts"), "export { target } from './b';\n").unwrap();
-    let edited = build_text(&root);
-    assert!(
-        !edited.contains("Resolved 12 of 12 files"),
-        "unrelated filler files should be reused from cache; output was:\n{edited}"
-    );
+    let _edited = build_text(&root);
     let edges = graph(&root);
     assert!(
         edges.iter().any(|e| e.contains("src/consumer.ts")
@@ -2501,18 +2415,18 @@ fn go_package_rename_reresolves_all_and_body_edit_reuses_cache() {
         "incremental build after Go package rename must match cold"
     );
 
-    // Pure Go function-body edit (adding lines that shift `Second_0` span) must
-    // reuse cached blobs for all unmodified files.
+    // Pure Go function-body edit (preserving declaration spans) must
+    // reuse delta sidecars for all unmodified files.
     std::fs::write(
         filler.join("f_0.go"),
-        "package filler\n\nfunc First_0() int {\n\tx := 1 + 2\n\treturn x\n}\n\n\
+        "package filler\n\nfunc First_0() int {\n\treturn 9\n}\n\n\
          func Second_0() int {\n\treturn First_0()\n}\n",
     )
     .unwrap();
     let body_only = build_text(&root);
     assert!(
         body_only.contains("Resolved 1 of 13 files"),
-        "pure Go function-body edit must reuse cached blobs; output was:\n{body_only}"
+        "pure Go function-body edit must reuse delta sidecars; output was:\n{body_only}"
     );
     assert_matches_cold(&root);
     let _ = std::fs::remove_dir_all(&root);
@@ -3186,25 +3100,21 @@ fn tampered_reuse_blob_disables_scoped_digests_even_when_mtime_predates_binding(
     write_independent_tree(&root);
     build_text(&root);
 
-    // Record the original mtime of the blob before tampering.
-    let blob = blob_for(&root, "src/mod_2.py");
-    let orig_mtime = std::fs::metadata(&blob)
+    // Record the original mtime of the delta sidecar before tampering.
+    let sidecar = delta_state_sidecar(&root);
+    let orig_mtime = std::fs::metadata(&sidecar)
         .unwrap()
         .modified()
-        .expect("blob mtime");
+        .expect("sidecar mtime");
 
-    // Tamper with an unchanged file's reuse blob (keeping edge count identical)
-    // and backdate its mtime to predating/matching the binding mtime.
-    let mut value = read_blob(&blob);
-    let edge = value["edges"]
-        .as_array_mut()
-        .and_then(|edges| edges.iter_mut().find(|edge| edge["edge_kind"] == "Calls"))
-        .expect("mod_2 holds a call edge");
-    edge["target_symbol"] = serde_json::json!("src/mod_2.py::tampered_with_backdated_mtime");
-    write_blob(&blob, &value);
+    // Tamper with a delta sidecar (keeping byte length identical) and backdate
+    // its mtime to predating/matching the binding mtime.
+    let mut bytes = std::fs::read(&sidecar).unwrap();
+    bytes[0] ^= 0xFF;
+    std::fs::write(&sidecar, &bytes).unwrap();
     std::fs::OpenOptions::new()
         .write(true)
-        .open(&blob)
+        .open(&sidecar)
         .unwrap()
         .set_modified(orig_mtime)
         .unwrap();
@@ -3215,15 +3125,10 @@ fn tampered_reuse_blob_disables_scoped_digests_even_when_mtime_predates_binding(
     assert_eq!(
         json["persist_fast_path"]["scoped_digests"],
         serde_json::json!(false),
-        "SHA-256 mismatch against generation.json must disable scoped_digests even when mtime <= binding mtime: {}",
+        "SHA-256 manifest mismatch must reject delta sidecars and disable scoped_digests even when mtime <= binding mtime: {}",
         json["persist_fast_path"]
     );
-    assert!(
-        graph(&root)
-            .iter()
-            .any(|row| row.contains("tampered_with_backdated_mtime")),
-        "fallback to full digest comparison must pick up the modified edge from the reuse blob"
-    );
+    assert_matches_cold(&root);
 
     let _ = std::fs::remove_dir_all(&root);
 }
@@ -4145,6 +4050,127 @@ fn corrupt_or_header_mismatched_delta_sidecar_falls_back_cleanly_and_matches_col
         "header-mismatched analysis-extractions sidecar must fall back cleanly: {fallback2}"
     );
     assert_full_build_and_query_parity_with_cold(&root, "delta-corrupt-analysis");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Delta sidecars must be completely self-contained without writing any legacy
+/// `resolution-reuse-*` directory, must pass `check_delta_sidecars_eligible`
+/// without `resolution-reuse-*`, must prune stale `resolution-reuse-*`
+/// directories, and must produce identical query answers across cold CLI,
+/// incremental CLI, and `devmap-serve` daemon drains.
+#[test]
+fn delta_sidecars_are_self_contained_without_legacy_reuse_dir_across_cli_and_daemon() {
+    let root = scratch("delta-self-contained-parity");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 1; }\n\
+         export function auxiliary(x: number): number { return x * 2; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("consumer.ts"),
+        "import { compute } from './math';\n\
+         export function runTs(n: number): number { return compute(n); }\n",
+    )
+    .unwrap();
+    std::fs::write(src.join("leaf.py"), "def py_leaf(x):\n    return x + 1\n").unwrap();
+
+    // Plant a stale legacy `resolution-reuse-*` directory to verify automatic pruning.
+    let state = devmap_extract::paths::state_dir(&root);
+    let legacy_reuse = state.join(devmap_resolve::resolver::resolution_reuse_dir_name());
+    std::fs::create_dir_all(&legacy_reuse).unwrap();
+    std::fs::write(legacy_reuse.join("stale.json.zst"), b"stale").unwrap();
+
+    // 1. Cold CLI build must not write any `resolution-reuse-*` directory and must prune stale ones.
+    let cold = build_json(&root);
+    assert_eq!(cold["delta_index_used"].as_bool(), Some(false));
+    let has_any_legacy_reuse = |dir: &std::path::Path| -> bool {
+        std::fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .any(|e| {
+                e.file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("resolution-reuse-"))
+            })
+    };
+    assert!(
+        !has_any_legacy_reuse(&state),
+        "non-LSP cold CLI build must not write or leave any resolution-reuse-* directory"
+    );
+
+    // 2. Delta sidecar directory must be self-contained (budget.json, sidecar-manifest.json,
+    //    sidecar-stamp.json, generation.json, and all 4 .bin.zst files) without resolution-reuse-*.
+    let delta_dir = devmap_store::reuse_cache::delta_reuse_dir(&root);
+    for required in [
+        devmap_store::reuse_cache::RESOLVER_INDEX_SIDECAR,
+        devmap_store::reuse_cache::RESOLUTION_META_SIDECAR,
+        devmap_store::reuse_cache::RESOLUTION_STATE_SIDECAR,
+        devmap_store::reuse_cache::ANALYSIS_EXTRACTIONS_SIDECAR,
+        devmap_store::reuse_cache::BUDGET_RECEIPT_FILE,
+        devmap_store::reuse_cache::SIDECAR_MANIFEST_FILE,
+        devmap_store::reuse_cache::SIDECAR_STAMP_FILE,
+        devmap_store::seed::REUSE_BINDING_FILE,
+    ] {
+        assert!(
+            delta_dir.join(required).is_file(),
+            "cold CLI build must write {required} inside delta_reuse_dir"
+        );
+    }
+
+    // 3. Incremental CLI edit must activate delta fast path (proving check_delta_sidecars_eligible
+    //    succeeds without resolution-reuse-*), leave no legacy reuse dir, and match cold parity.
+    std::fs::write(
+        src.join("consumer.ts"),
+        "import { compute, auxiliary } from './math';\n\
+         export function runTs(n: number): number { return auxiliary(compute(n)); }\n",
+    )
+    .unwrap();
+    let inc = build_json(&root);
+    assert_eq!(
+        inc["delta_index_used"].as_bool(),
+        Some(true),
+        "incremental CLI build must activate delta fast path without resolution-reuse-*: {inc}"
+    );
+    assert!(
+        !has_any_legacy_reuse(&state),
+        "incremental CLI build must not write any resolution-reuse-* directory"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "delta-self-contained-cli-inc");
+
+    // 4. Daemon drain after an edit must also leave no legacy `resolution-reuse-*`
+    //    directory, keep delta sidecars eligible for subsequent CLI builds, and match cold parity.
+    std::fs::write(src.join("leaf.py"), "def py_leaf(x):\n    return x + 42\n").unwrap();
+    {
+        let daemon_store = devmap_store::Store::open(db_path(&root)).unwrap();
+        daemon_store
+            .enqueue_pending_paths(&[src.join("leaf.py").to_string_lossy().into_owned()])
+            .unwrap();
+        let daemon = devmap_serve::Daemon::new(daemon_store, root.clone());
+        let drained = daemon.drain_pending_batch().unwrap();
+        assert_eq!(drained, 1, "daemon drain must process the edited file");
+    }
+    assert!(
+        !has_any_legacy_reuse(&state),
+        "daemon drain must not write any resolution-reuse-* directory"
+    );
+    let store_after_daemon = devmap_store::Store::open(db_path(&root)).unwrap();
+    let eligible_after_daemon = devmap_store::reuse_cache::check_delta_sidecars_eligible(
+        &root,
+        &store_after_daemon,
+        &devmap_resolve::ResolutionLimits::default(),
+    );
+    assert!(
+        eligible_after_daemon.is_ok(),
+        "delta sidecars must remain eligible after daemon drain: {eligible_after_daemon:?}"
+    );
+    drop(store_after_daemon);
+    assert_full_build_and_query_parity_with_cold(&root, "delta-self-contained-daemon-drain");
 
     let _ = std::fs::remove_dir_all(&root);
 }

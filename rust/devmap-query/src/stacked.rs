@@ -1711,7 +1711,7 @@ pub fn provision_stacked_worktree_with_gc(
 }
 
 /// Clone warm derived artifacts (`repo_map.json`, `code_graph.json`,
-/// `compact_code_graph.json`) and any `resolution-reuse-*` directory from
+/// `compact_code_graph.json`) and any `resolution-delta-*` directory from
 /// `source_root` to `worktree_root` without copying `<db>.artifacts.json` (`F9`).
 pub fn seed_derived_artifacts_and_reuse_caches(
     source_root: &Path,
@@ -1732,7 +1732,7 @@ pub fn seed_derived_artifacts_and_reuse_caches(
         for entry in entries.flatten() {
             let name = entry.file_name();
             if let Some(s) = name.to_str() {
-                if s.starts_with("resolution-reuse-") && entry.path().is_dir() {
+                if s.starts_with("resolution-delta-") && entry.path().is_dir() {
                     let _ = seed_reuse_directory(&entry.path(), &dst_state.join(s))?;
                 }
             }
