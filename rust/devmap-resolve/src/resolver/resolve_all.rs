@@ -207,15 +207,20 @@ use super::*;
 /// 36: JS/TS value-position string-literal receivers (`"..."`, `'...'`,
 /// `` `...` ``) classify as `UnresolvedClass::Builtin` strictly by receiver
 /// literal syntax, so stored JS/TS unresolved classes are stale.
-/// 37: Rust numeric tuple-struct field projections (`self.0`, `x.1`, against
-/// extraction v145), crate-scoped split-file `impl` lookup in `type_elsewhere`
+/// 37: Unified TypeScript module export graph (`ts_export_graph`), multi-hop
+/// namespace path-walking, multi-step TypeScript fluent expression evaluator
+/// (`evaluate_ts_fluent_chain`), and callable `$constructor(...)` factory
+/// bindings (extraction v145), so stored JS/TS edges and unresolved classes
+/// are stale.
+/// 38: Rust numeric tuple-struct field projections (`self.0`, `x.1`, against
+/// extraction v146), crate-scoped split-file `impl` lookup in `type_elsewhere`
 /// (parent module then same-crate before corpus-wide uniqueness, abstaining on
 /// intra-crate ambiguity), `UnresolvedClass::Builtin` classification for Rust
 /// string and numeric literal receivers, and `unresolved_member` noise
 /// exclusion for derived `Clone::clone`/`clone_from` and external crate types
 /// inherited via `use super::*` or Cargo external roots; stored Rust edges and
 /// unresolved classes are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "37";
+pub const RESOLUTION_REUSE_EPOCH: &str = "38";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -2479,10 +2484,11 @@ impl Resolver {
                     )
                 {
                     {
+                        let recv_scope = read_scope(call.caller_symbol.as_deref(), &call.span);
                         if let Some((target_f, imported)) = self.import_binding_for_site(
                             family,
                             &ext.file_path,
-                            read_scope(call.caller_symbol.as_deref(), &call.span).as_deref(),
+                            recv_scope.as_deref(),
                             &recv,
                             Site::of(call.span.start_byte),
                         ) {
@@ -2590,6 +2596,26 @@ impl Resolver {
                                         "the receiver is an imported value whose type is not known"
                                             .to_string(),
                                 }));
+                            }
+                        }
+                        if resolution.is_none() && family == LangFamily::JsTs && recv.contains('.')
+                        {
+                            let root = Self::path_root(&recv);
+                            if ext.local_binding_at(call.span.start_byte, root).is_none() {
+                                if let Some((resolved_file, resolved_sym)) = self
+                                    .ts_export_graph_resolve_receiver_member(
+                                        &ext.file_path,
+                                        recv_scope.as_deref(),
+                                        &recv,
+                                        &method,
+                                    )
+                                {
+                                    resolution = Some(Arc::new(Resolution::ImportScoped {
+                                        target_symbol: resolved_sym,
+                                        target_file: resolved_file,
+                                        imported_from: recv.clone(),
+                                    }));
+                                }
                             }
                         }
                     }

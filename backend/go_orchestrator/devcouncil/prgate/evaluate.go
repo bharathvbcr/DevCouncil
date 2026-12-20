@@ -64,6 +64,8 @@ func FixedGapMessage(gapType string) string {
 		return "Duplicated symbol body detected in changed files."
 	case "structural_bloat":
 		return "Structural complexity, hotspot, or import cycle detected in changed files."
+	case "merge_tree_conflict":
+		return "3-way textual merge conflict detected against a sibling ref via git merge-tree."
 	default:
 		return "Verification finding detected."
 	}
@@ -121,6 +123,10 @@ func FixedDegradedMessage(code string) string {
 		return "DevMap duplicate-code analysis was incomplete or truncated."
 	case verify.DegradedDiagnosticsGraphIntelIncomplete:
 		return "DevMap graph intelligence analysis was incomplete or truncated."
+	case "merge_tree_failed":
+		return "3-way git merge-tree check could not complete for one or more sibling refs."
+	case "merge_queue_plan_degraded":
+		return "DevMap merge-queue-plan degraded or could not verify; fall back to git merge-tree and FIFO ordering."
 	default:
 		return "Verification check degraded and could not run completely."
 	}
@@ -556,6 +562,48 @@ func Evaluate(in EvalInput) Report {
 			Message: FixedDegradedMessage(DegradedCollisionCheckIncomplete),
 		})
 	}
+	if in.MergeTree != nil {
+		mtIdx := 0
+		for _, res := range in.MergeTree.Results {
+			if res.Error != "" {
+				degraded = append(degraded, DegradedItem{
+					Code:    "merge_tree_failed",
+					Message: FixedDegradedMessage("merge_tree_failed"),
+				})
+				continue
+			}
+			if !res.HasConflict {
+				continue
+			}
+			paths := res.ConflictPaths
+			if len(paths) == 0 {
+				paths = []string{""}
+			}
+			for _, p := range paths {
+				mtIdx++
+				item := FindingItem{
+					ID:       fmt.Sprintf("merge_tree_conflict_%d", mtIdx),
+					GapType:  "merge_tree_conflict",
+					Severity: "error",
+					Blocking: mode == "enforce",
+					Path:     redactSecretPath(p),
+					Message:  FixedGapMessage("merge_tree_conflict"),
+				}
+				findings = append(findings, item)
+				if item.Blocking {
+					blockingCount++
+				} else {
+					advisoryCount++
+				}
+			}
+		}
+	}
+	if in.MergeQueueErr != nil || (in.MergeQueuePlan != nil && (in.MergeQueuePlan.Status == "degraded" || !in.MergeQueuePlan.Verified)) {
+		degraded = append(degraded, DegradedItem{
+			Code:    "merge_queue_plan_degraded",
+			Message: FixedDegradedMessage("merge_queue_plan_degraded"),
+		})
+	}
 	degraded = sortDegradedItems(degraded)
 
 	var notices []NoticeItem
@@ -660,6 +708,12 @@ func Evaluate(in EvalInput) Report {
 	if in.Collisions != nil && in.Collisions.Checked && in.Collisions.NotesRefFound {
 		gatesRun = append(gatesRun, "symbol_collisions")
 	}
+	if in.MergeTree != nil {
+		gatesRun = append(gatesRun, "git_merge_tree")
+	}
+	if in.MergeQueuePlan != nil || in.MergeQueueErr != nil {
+		gatesRun = append(gatesRun, "devmap_merge_queue_plan")
+	}
 	sort.Strings(gatesRun)
 
 	sensitive := redactPaths(in.Range.SensitiveFiles)
@@ -679,29 +733,33 @@ func Evaluate(in EvalInput) Report {
 	}
 
 	rep := Report{
-		Schema:                SchemaVersion,
-		ShouldPost:            true,
-		StatusContext:         StatusContext,
-		Mode:                  mode,
-		BaseSHA:               in.BaseSHA,
-		HeadSHA:               in.HeadSHA,
-		MergeBaseSHA:          in.MergeBaseSHA,
-		BlastCompletenessTier: blastQ.CompletenessTier,
-		FullSuiteVerified:     blastQ.FullSuiteVerified,
-		FullSuiteFallback:     blastQ.FullSuiteFallback,
-		GatesRun:              gatesRun,
-		Coverage:              cov,
-		Blast:                 blastQ,
-		Breaking:              breakingQ,
-		DiffCheck:             diffCheckQ,
-		Structural:            structuralSummary,
-		Findings:              findings,
-		StubAllowed:           stubAllowed,
-		Degraded:              degraded,
-		Notices:               notices,
-		SensitivePaths:        sensitive,
-		DependencyPaths:       deps,
-		UnscannedPaths:        unscanned,
+		Schema:                  SchemaVersion,
+		ShouldPost:              true,
+		StatusContext:           StatusContext,
+		Mode:                    mode,
+		BaseSHA:                 in.BaseSHA,
+		HeadSHA:                 in.HeadSHA,
+		MergeBaseSHA:            in.MergeBaseSHA,
+		BlastCompletenessTier:   blastQ.CompletenessTier,
+		FullSuiteVerified:       blastQ.FullSuiteVerified,
+		FullSuiteFallback:       blastQ.FullSuiteFallback,
+		GatesRun:                gatesRun,
+		Coverage:                cov,
+		Blast:                   blastQ,
+		Breaking:                breakingQ,
+		DiffCheck:               diffCheckQ,
+		Structural:              structuralSummary,
+		MergeTree:               in.MergeTree,
+		MergeQueuePlan:          in.MergeQueuePlan,
+		MergeQueueLabels:        in.MergeQueueLabels,
+		MergeQueueExternalScope: in.MergeQueueExternalScope,
+		Findings:                findings,
+		StubAllowed:             stubAllowed,
+		Degraded:                degraded,
+		Notices:                 notices,
+		SensitivePaths:          sensitive,
+		DependencyPaths:         deps,
+		UnscannedPaths:          unscanned,
 		Summary: SummaryCounts{
 			ChangedFiles:            len(in.Range.ChangedFiles),
 			BlockingFindings:        blockingCount,

@@ -211,14 +211,13 @@ fn an_agent_host_can_speak_mcp_to_the_binary_over_a_pipe() {
     let tools = reply["result"]["tools"]
         .as_array()
         .unwrap_or_else(|| panic!("tools/list returned no tools array: {reply}"));
-    // Measured against the list the server publishes, not against a number
-    // typed here — otherwise "all tools were checked" is only a claim.
+    // Default `devmap mcp` serves the curated core tool set.
     assert_eq!(
         tools.len(),
-        devmap_serve::mcp::TOOL_NAMES.len(),
-        "the pipe delivered {} tools against {} published",
+        devmap_serve::mcp::CORE_TOOL_NAMES.len(),
+        "the pipe delivered {} tools against {} core published",
         tools.len(),
-        devmap_serve::mcp::TOOL_NAMES.len()
+        devmap_serve::mcp::CORE_TOOL_NAMES.len()
     );
     for tool in tools {
         let name = tool["name"].as_str().expect("every tool has a name");
@@ -233,6 +232,31 @@ fn an_agent_host_can_speak_mcp_to_the_binary_over_a_pipe() {
              validate the very fields that say an answer is incomplete."
         );
     }
+
+    // Opting into `DEVMAP_MCP_TOOLS=all` still serves the full catalog.
+    let mut all_server = Server::spawn(&db, &[("DEVMAP_MCP_TOOLS", "all")]);
+    all_server.request(
+        json!(1),
+        "initialize",
+        json!({
+            "protocolVersion": "2025-11-25",
+            "capabilities": {},
+            "clientInfo": {"name": "devmap-e2e-all", "version": "0"}
+        }),
+        "initialize (all)",
+    );
+    let all_reply = all_server.request(json!(2), "tools/list", json!({}), "tools/list (all)");
+    let all_tools = all_reply["result"]["tools"]
+        .as_array()
+        .unwrap_or_else(|| panic!("tools/list (all) returned no tools array: {all_reply}"));
+    assert_eq!(
+        all_tools.len(),
+        devmap_serve::mcp::TOOL_NAMES.len(),
+        "the pipe with DEVMAP_MCP_TOOLS=all delivered {} tools against {} published",
+        all_tools.len(),
+        devmap_serve::mcp::TOOL_NAMES.len()
+    );
+    all_server.shutdown();
 
     // --- tools/call, with no index behind it ------------------------------
     //

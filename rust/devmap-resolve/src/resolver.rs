@@ -503,6 +503,9 @@ pub struct Resolver {
     /// `<file>::<exported name>` -> the file that declares it, for
     /// `export { x } from './m'`. See `compute_reexport_chains`.
     reexport_chains: TrackedMap<String, String>,
+    /// TypeScript / JavaScript module export graph: per-file outgoing named,
+    /// namespace (`export * as ns`), and wildcard (`export *`) re-export edges.
+    ts_export_graph: TrackedMap<String, ts_export_graph::TsModuleExportNode>,
     /// Set when the glob expansion behind `reexport_chains` or restricted
     /// Rust glob expansion stopped at `REEXPORT_GLOB_MAX_HOPS`, so the chains
     /// are a partial map. See [`Self::reexport_glob_cutoff`].
@@ -1235,6 +1238,7 @@ impl Resolver {
             rust_signatures: TrackedMap::new(TableId::RustSignatures),
             unexported_symbols: TrackedSet::new(TableId::UnexportedSymbols),
             reexport_chains: TrackedMap::new(TableId::ReexportChains),
+            ts_export_graph: TrackedMap::new(TableId::TsExportGraph),
             reexport_glob_cutoff: TrackedValue::new(TableId::ReexportGlobCutoff, None),
             rust_restricted_reexports: TrackedMap::new(TableId::RustRestrictedReexports),
             rust_restricted_module_globs: TrackedMap::new(TableId::RustRestrictedModuleGlobs),
@@ -1418,6 +1422,7 @@ impl Resolver {
         self.rust_signatures.write_fingerprints(&mut out);
         self.unexported_symbols.write_fingerprints(&mut out);
         self.reexport_chains.write_fingerprints(&mut out);
+        self.ts_export_graph.write_fingerprints(&mut out);
         self.reexport_glob_cutoff.write_debug_fingerprint(&mut out);
         self.rust_restricted_reexports.write_fingerprints(&mut out);
         self.rust_restricted_module_globs
@@ -1680,6 +1685,7 @@ pub use contracts::{contract_node_id, CONTRACT_NODE_PREFIX};
 
 mod value_types;
 
+mod ts_export_graph;
 mod ts_mapping;
 
 mod receiver_types;

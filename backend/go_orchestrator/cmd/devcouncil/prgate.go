@@ -44,12 +44,14 @@ func runPRGate(args []string) int {
   devcouncil pr-gate --base SHA [--head SHA] [--repo DIR | --project-root DIR]
                      [--mode enforce|advisory|off]
                      [--devmap BIN] [--dcverify BIN] [--dcredact BIN]
+                     [--precomputed-verify-json PATH]
                      [--format json|markdown|sarif|annotations]
                      [--json-out PATH] [--markdown-out PATH] [--sarif-out PATH]
                      [--annotations] [--build-index=true|false]
                      [--access-provenance=true|false]
                      [--strict-unattributed] [--full-suite-verified SHA]
                      [--check-collisions=true|false]
+                     [--merge-tree] [--merge-queue] [--sibling REF]...
                      [--coverage PATH] [--enforce-coverage] [--min-coverage-ratio RATIO]
                      [--timeout 5m]
   devcouncil pr-gate action [flags]
@@ -73,6 +75,7 @@ Exit codes:
 		devmapFlag               string
 		dcverifyFlag             string
 		dcredactFlag             string
+		precomputedVerifyJSON    string
 		allowLocalRedactFallback bool
 		formatFlag               string
 		jsonOut                  string
@@ -84,6 +87,9 @@ Exit codes:
 		strictUnattributed       bool
 		fullSuiteVerifiedFlag    string
 		checkCollisions          bool
+		mergeTree                bool
+		mergeQueue               bool
+		siblingFlags             stringSliceFlag
 		coveragePath             string
 		enforceCoverage          bool
 		minCoverageRatio         float64
@@ -97,6 +103,7 @@ Exit codes:
 	fs.StringVar(&devmapFlag, "devmap", "", "devmap binary path (must be outside repository)")
 	fs.StringVar(&dcverifyFlag, "dcverify", "", "dcverify binary path (must be outside repository)")
 	fs.StringVar(&dcredactFlag, "dcredact", "", "dcredact binary path for fail-closed egress scrubbing (must be outside repository)")
+	fs.StringVar(&precomputedVerifyJSON, "precomputed-verify-json", "", "precomputed Stage 2 verify handoff JSON path (must be outside repository)")
 	fs.BoolVar(&allowLocalRedactFallback, "allow-local-redact-fallback", false, "explicit local-only override allowing pure-Go fallback scrubber when dcredact is absent")
 	fs.StringVar(&formatFlag, "format", "json", "stdout format: json, markdown, sarif, or annotations")
 	fs.StringVar(&jsonOut, "json-out", "", "write devcouncil.pr_gate/v1 JSON report to PATH")
@@ -107,6 +114,9 @@ Exit codes:
 	fs.BoolVar(&accessProvenance, "access-provenance", true, "run advisory DevMap access-provenance adapter for blast seeds")
 	fs.BoolVar(&strictUnattributed, "strict-unattributed", false, "promote outside_every_symbol blast notices to degraded checks")
 	fs.BoolVar(&checkCollisions, "check-collisions", true, "check current PR devmap blast Seeds against refs/notes/waylode-claims on active remote branches")
+	fs.BoolVar(&mergeTree, "merge-tree", false, "run hardened 3-way git merge-tree conflict checks against each --sibling ref")
+	fs.BoolVar(&mergeQueue, "merge-queue", false, "run devmap merge-queue-plan across --head and --sibling refs, incorporating --merge-tree conflicts")
+	fs.Var(&siblingFlags, "sibling", "sibling commit SHA or git ref for --merge-tree and --merge-queue (repeatable)")
 	fs.StringVar(&fullSuiteVerifiedFlag, "full-suite-verified", "", "trusted CI 40-hex commit SHA verified by full test suite fallback (must match head SHA; never read from PR tree)")
 	fs.StringVar(&coveragePath, "coverage", "", "optional coverage profile path")
 	fs.BoolVar(&enforceCoverage, "enforce-coverage", false, "require diff coverage measurement and block on uncovered added lines (never read from PR tree)")
@@ -190,6 +200,12 @@ Exit codes:
 			console.Errorf("pr-gate: --full-suite-verified must be a 40-character lowercase hex commit SHA (got %q)\n", fullSuiteVerifiedFlag)
 			return prgate.ExitUsage
 		}
+		for _, sib := range siblingFlags {
+			if !gitrev.IsRefToken(sib) {
+				console.Errorf("pr-gate: invalid --sibling ref %q\n", sib)
+				return prgate.ExitUsage
+			}
+		}
 	}
 
 	_, exitCode := evaluateAndEmitPRGate(ctx, prGateEvalOptions{
@@ -200,6 +216,7 @@ Exit codes:
 		DevmapFlag:               devmapFlag,
 		DCVerifyFlag:             dcverifyFlag,
 		DCRedactFlag:             dcredactFlag,
+		PrecomputedVerifyJSON:    precomputedVerifyJSON,
 		AllowLocalRedactFallback: allowLocalRedactFallback,
 		Format:                   format,
 		JSONOut:                  jsonOut,
@@ -213,6 +230,9 @@ Exit codes:
 		StrictUnattributed:       strictUnattributed,
 		FullSuiteVerifiedSHA:     fullSuiteVerifiedFlag,
 		CheckCollisions:          checkCollisions,
+		MergeTree:                mergeTree,
+		MergeQueue:               mergeQueue,
+		Siblings:                 []string(siblingFlags),
 		EnforceCoverage:          enforceCoverage,
 		MinCoverageRatio:         minCoverageRatio,
 	})
