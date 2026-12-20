@@ -756,3 +756,99 @@ print(json.dumps({
 		}
 	})
 }
+
+func TestScrubFallbackEncodedAndSevenVendorFamilies(t *testing.T) {
+	urlEncodedOpenAI := "https://api.example.com/v1?key=" + "sk" + "%2D" + "proj" + "%2D" + "Fx7Qa9Lm2Zt4Wc8Rk3Vn6Yb1Hd5Gj0PsFx7Qa9Lm"
+	jsonEscapedGitHub := `{"token":"` + "ghp" + `\u005f` + "0123456789abcdefghijklmnopqrstuvwxyzAB" + `"}`
+	composedJSONURL := `{"url":"https://api.example.com/v1?k=` + "sk" + `\u00252D` + "proj" + `\u00252D` + "Fx7Qa9Lm2Zt4Wc8Rk3Vn6Yb1Hd5Gj0PsFx7Qa9Lm" + `"}`
+	doubleURLEncoded := "https://api.example.com/v1?k=" + "sk" + "%252D" + "proj" + "%252D" + "Fx7Qa9Lm2Zt4Wc8Rk3Vn6Yb1Hd5Gj0PsFx7Qa9Lm"
+	vaultTok := "hvs." + "CAESIJAbCdEf0123456789AbCdEf0123456789"
+	pscaleTok := "pscale_tkn_" + "AbCdEf0123456789GhIjKl0123456789MnOpQrStUv"
+	dopplerTok := "dp.st.prd." + "AbCdEf0123456789GhIjKl0123456789MnOpQrSt"
+	mailgunKey := "key-" + "0123456789abcdef0123456789abcdef"
+	twilioKey := "SK" + "0123456789abcdef0123456789abcdef"
+	discordTok := "MTIzNDU2Nzg5MDEyMzQ1Njc4" + "." + "GhIjKl" + "." + "MnOpQrStUvWxYz0123456789abcdefg"
+	telegramTok := "123456789" + ":" + "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsawX"
+
+	cases := []struct {
+		name   string
+		input  string
+		secret string
+		marker string
+	}{
+		{"url_encoded_openai", urlEncodedOpenAI, "Fx7Qa9Lm2Zt4Wc8Rk3Vn6Yb1Hd5Gj0PsFx7Qa9Lm", "[REDACTED:openai-key]"},
+		{"json_escaped_github", jsonEscapedGitHub, "0123456789abcdefghijklmnopqrstuvwxyzAB", "[REDACTED:github-token]"},
+		{"composed_json_url_openai", composedJSONURL, "Fx7Qa9Lm2Zt4Wc8Rk3Vn6Yb1Hd5Gj0PsFx7Qa9Lm", "[REDACTED:openai-key]"},
+		{"double_url_encoded_openai", doubleURLEncoded, "Fx7Qa9Lm2Zt4Wc8Rk3Vn6Yb1Hd5Gj0PsFx7Qa9Lm", "[REDACTED:openai-key]"},
+		{"vault_hvs", "VAULT=" + vaultTok, vaultTok, "[REDACTED:vault-token]"},
+		{"planetscale", "PSCALE=" + pscaleTok, pscaleTok, "[REDACTED:planetscale-token]"},
+		{"doppler", "DOPPLER=" + dopplerTok, dopplerTok, "[REDACTED:doppler-token]"},
+		{"mailgun", "MAILGUN=" + mailgunKey, mailgunKey, "[REDACTED:mailgun-key]"},
+		{"twilio", "https://api.twilio.com/Accounts/" + twilioKey + "/Messages", twilioKey, "[REDACTED:twilio-key]"},
+		{"discord", "DISCORD=" + discordTok, discordTok, "[REDACTED:discord-token]"},
+		{"telegram_url", "https://api.telegram.org/bot" + telegramTok + "/getMe", telegramTok, "[REDACTED:telegram-token]"},
+		{"telegram_bare", "TG=" + telegramTok, telegramTok, "[REDACTED:telegram-token]"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !ContainsFallbackSecret(tc.input) {
+				t.Fatalf("ContainsFallbackSecret(%q) = false, want true", tc.input)
+			}
+			got, err := ScrubFallback(tc.input)
+			if err != nil {
+				t.Fatalf("ScrubFallback error: %v", err)
+			}
+			if strings.Contains(got, tc.secret) {
+				t.Fatalf("ScrubFallback leaked %q in %q", tc.secret, got)
+			}
+			if !strings.Contains(got, tc.marker) {
+				t.Fatalf("ScrubFallback = %q, want marker %q", got, tc.marker)
+			}
+			if ContainsFallbackSecret(got) {
+				t.Fatalf("scrubbed output still triggers ContainsFallbackSecret: %q", got)
+			}
+		})
+	}
+
+	// Verify JSON syntax is preserved when scrubbing JSON-escaped and composed tokens.
+	for _, payload := range []string{jsonEscapedGitHub, composedJSONURL} {
+		got, err := ScrubFallback(payload)
+		if err != nil {
+			t.Fatalf("ScrubFallback JSON error: %v", err)
+		}
+		var doc map[string]string
+		if err := json.Unmarshal([]byte(got), &doc); err != nil {
+			t.Fatalf("scrubbed JSON invalid (%v): %s", err, got)
+		}
+	}
+
+	// Verify benign strings, hashes, and ordinary URLs are not altered.
+	benign := []string{
+		"commit 0123456789abcdef0123456789abcdef01234567",
+		"md5=0123456789abcdef0123456789abcdef",
+		"key-management-service-configuration-helper",
+		"key-0123456789abcdef0123456789abcdef0000",
+		"MASK0123456789abcdef0123456789abcdef",
+		"SK0123456789abcdef0123456789abcdef00",
+		"https://example.com/search?q=hello%20world&sort=asc%2Ddesc",
+		`{"greeting":"hello\u0020world","note":"plain\u005ftext"}`,
+		"MyVeryLongModuleNameHere.Helper.SomeVeryLongImplementationClassName",
+		"1700000000:all_lowercase_log_identifier_35char",
+		"hvs.short",
+		"pscale_tkn_short",
+		"dp.st.short",
+	}
+	for _, line := range benign {
+		if ContainsFallbackSecret(line) {
+			t.Fatalf("false positive ContainsFallbackSecret(%q)", line)
+		}
+		got, err := ScrubFallback(line)
+		if err != nil {
+			t.Fatalf("ScrubFallback(%q) error: %v", line, err)
+		}
+		if got != line {
+			t.Fatalf("benign line altered:\ngot:  %q\nwant: %q", got, line)
+		}
+	}
+}
