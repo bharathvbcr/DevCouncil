@@ -17,8 +17,9 @@ use devmap_extract::paths::{
     registered_common_git_dir, repo_map_path, same_registered_repo, state_dir, store_path,
 };
 use devmap_query::{
-    gc_unused_bases, provision_stacked_worktree_with_gc, seed_derived_artifacts_and_reuse_caches,
-    GcBasesPolicy, GcBasesReport, StackedStore, SyncTarget,
+    gc_bases_with_policy, provision_stacked_worktree_with_gc,
+    seed_derived_artifacts_and_reuse_caches, GcBasesPolicy, GcBasesReport, StackedStore,
+    SyncTarget,
 };
 use devmap_store::seed::{self, SeedMethod};
 use devmap_store::Store;
@@ -46,10 +47,16 @@ pub(crate) struct Args {
 
     /// Garbage-collect base snapshots under `<common_git_dir>/devmap/bases/`:
     /// superseded generations (the newest per live donor stays), every entry of a
-    /// donor checkout that is gone, entries past 7 days or a 1 GiB total, and
-    /// abandoned staging directories. Lanes keep their own clones.
+    /// donor checkout that is gone, entries past 7 days or the byte budget
+    /// (default 4 GiB, overridable via `--bases-max-bytes`), and abandoned staging
+    /// directories. Lanes keep their own clones.
     #[arg(long)]
     pub(crate) gc_bases: bool,
+
+    /// Maximum total bytes retained under `<common_git_dir>/devmap/bases/`
+    /// during `--gc-bases` or automatic `--stacked` base GC (defaults to 4 GiB).
+    #[arg(long)]
+    pub(crate) bases_max_bytes: Option<u64>,
 
     /// With `--stacked`: skip the bounded base-snapshot collection that runs
     /// after the lane is provisioned.
@@ -74,7 +81,11 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 root.display()
             )
         })?;
-        let report = gc_unused_bases(&common)?;
+        let mut policy = GcBasesPolicy::default();
+        if let Some(max_bytes) = args.bases_max_bytes {
+            policy.max_bytes = Some(max_bytes);
+        }
+        let report = gc_bases_with_policy(&common, &policy)?;
         if cli.json {
             emit_json(cli, &serde_json::to_value(&report)?)?;
         } else {
@@ -154,7 +165,10 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
 
     let started = std::time::Instant::now();
     if args.stacked {
-        let gc_policy = GcBasesPolicy::automatic();
+        let mut gc_policy = GcBasesPolicy::automatic();
+        if let Some(max_bytes) = args.bases_max_bytes {
+            gc_policy.max_bytes = Some(max_bytes);
+        }
         let (lease, bases_gc) = provision_stacked_worktree_with_gc(
             &source,
             &root,
