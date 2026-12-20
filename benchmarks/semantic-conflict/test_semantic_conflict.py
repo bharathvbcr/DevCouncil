@@ -58,5 +58,47 @@ class TestSemanticConflictCorpus(unittest.TestCase):
         self.assertAlmostEqual(m["median_latency_ms"], 25.0)
 
 
+class TestHistoricalOssCorpusV2(unittest.TestCase):
+    V2_PATH = bench.SCRIPT_DIR / "corpus_v2_historical.json"
+
+    def setUp(self) -> None:
+        self.corpus = json.loads(self.V2_PATH.read_text(encoding="utf-8"))
+        self.cases = self.corpus["cases"]
+
+    def test_v2_historical_corpus_has_provenance_and_multi_language_coverage(self) -> None:
+        self.assertEqual(self.corpus["schema_version"], 2)
+        self.assertEqual(self.corpus["corpus_id"], "devmap-semantic-conflict-v2-historical")
+        languages = {c["language"] for c in self.cases}
+        self.assertEqual(languages, {"rust", "go", "typescript"})
+        ids = [c["id"] for c in self.cases]
+        self.assertEqual(len(ids), len(set(ids)), "duplicate case IDs in v2 corpus")
+        required_prov = {
+            "repo",
+            "repo_url",
+            "merge_commit",
+            "base_sha",
+            "left_sha",
+            "right_sha",
+            "test_command",
+            "ground_truth_evidence",
+        }
+        for c in self.cases:
+            self.assertIn("provenance", c, f"missing provenance on {c['id']}")
+            self.assertTrue(required_prov.issubset(c["provenance"].keys()))
+            self.assertNotIn("bharathvbcr", c["provenance"]["repo"].lower())
+
+    def test_v2_every_case_merges_cleanly_under_git_merge_tree(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="semconflict-v2-test-") as tmp:
+            tmp_path = Path(tmp)
+            for case in self.cases:
+                repo, _base = bench.materialize_case_repo(case, tmp_path)
+                conflict, timed_out, _lat = bench.eval_git_merge_tree(repo)
+                self.assertFalse(timed_out, f"git merge-tree timed out on {case['id']}")
+                self.assertFalse(
+                    conflict,
+                    f"v2 historical case {case['id']} must merge cleanly under git merge-tree",
+                )
+
+
 if __name__ == "__main__":
     unittest.main()

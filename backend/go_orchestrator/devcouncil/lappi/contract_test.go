@@ -37,6 +37,26 @@ type lappiCallerRecordSchema struct {
 	} `json:"x-lappi-caller-record"`
 }
 
+type lappiTaskContract struct {
+	SchemaVersion  int        `json:"schema_version"`
+	Task           string     `json:"task"`
+	Question       string     `json:"question"`
+	Route          string     `json:"route"`
+	Slots          []SlotSpec `json:"slots"`
+	CleanOption    string     `json:"clean_option,omitempty"`
+	PassOption     string     `json:"pass_option,omitempty"`
+	EscalateOption string     `json:"escalate_option,omitempty"`
+}
+
+type lappiTaskRegistry struct {
+	RegistryVersion int                          `json:"registry_version"`
+	Tasks           map[string]lappiTaskContract `json:"tasks"`
+}
+
+type lappiTasksSchema struct {
+	Tasks lappiTaskRegistry `json:"x-lappi-tasks"`
+}
+
 type lappiGoldenBundle struct {
 	SchemaVersion int `json:"schema_version"`
 	WireConstants struct {
@@ -91,6 +111,28 @@ type lappiGoldenBundle struct {
 			Allowed      bool   `json:"allowed"`
 		} `json:"held_out_path_cases"`
 	} `json:"cap_error_vectors"`
+	TaskRegistry    lappiTaskRegistry `json:"task_registry"`
+	PRTriageVectors struct {
+		RequestVectors []struct {
+			Name            string  `json:"name"`
+			RecordID        string  `json:"record_id"`
+			ContextUTF8     string  `json:"context_utf8"`
+			ExpectedRequest Request `json:"expected_request"`
+		} `json:"request_vectors"`
+		ReplyVectors []struct {
+			Name             string `json:"name"`
+			RawReply         string `json:"raw_reply"`
+			ExpectedOutcome  string `json:"expected_outcome"`
+			ExpectedDecision string `json:"expected_decision"`
+			ExpectedPass     bool   `json:"expected_pass"`
+			ExpectedEscalate bool   `json:"expected_escalate"`
+			ExpectedReason   string `json:"expected_reason"`
+		} `json:"reply_vectors"`
+		CallerRecordVectors []struct {
+			Name   string          `json:"name"`
+			Record json.RawMessage `json:"record"`
+		} `json:"caller_record_vectors"`
+	} `json:"pr_triage_vectors"`
 }
 
 func protocolsLappiDir(t *testing.T) string {
@@ -308,5 +350,98 @@ func TestCanonicalLappiGoldenCapAndHeldOutVectors(t *testing.T) {
 	}
 	if err := storeWriter.Append(bytes.Repeat([]byte("c"), caps.StoreOverCap.AppendBytes)); !errors.Is(err, ErrStoreFull) {
 		t.Fatalf("store cap Append = %v, want ErrStoreFull", err)
+	}
+}
+
+func TestCanonicalLappiTaskRegistryAndPRTriageVectors(t *testing.T) {
+	dir := protocolsLappiDir(t)
+	tasksSchema := loadJSONFile[lappiTasksSchema](t, filepath.Join(dir, "tasks.schema.json"))
+	golden := loadJSONFile[lappiGoldenBundle](t, filepath.Join(dir, "golden.v1.json"))
+
+	if tasksSchema.Tasks.RegistryVersion != 1 || golden.TaskRegistry.RegistryVersion != 1 {
+		t.Fatalf("task registry version drift: schema=%d golden=%d", tasksSchema.Tasks.RegistryVersion, golden.TaskRegistry.RegistryVersion)
+	}
+	if !reflect.DeepEqual(tasksSchema.Tasks, golden.TaskRegistry) {
+		t.Fatalf("tasks.schema.json and golden.v1.json task_registry drifted:\nschema=%+v\ngolden=%+v", tasksSchema.Tasks, golden.TaskRegistry)
+	}
+
+	// Verify code.defect_class Go constants match unified registry.
+	dcTask, ok := tasksSchema.Tasks.Tasks[DefectClassTask]
+	if !ok {
+		t.Fatalf("tasks.schema.json missing %q", DefectClassTask)
+	}
+	if dcTask.SchemaVersion != 1 || dcTask.Question != DefectClassQuestion || dcTask.CleanOption != DefectClassClean || !reflect.DeepEqual(dcTask.Slots, DefectClassSlots()) {
+		t.Fatalf("code.defect_class drift: schema=%+v go_slots=%+v", dcTask, DefectClassSlots())
+	}
+
+	// Verify pr.triage.v1 Go constants match unified registry.
+	prTask, ok := tasksSchema.Tasks.Tasks[PRTriageTask]
+	if !ok {
+		t.Fatalf("tasks.schema.json missing %q", PRTriageTask)
+	}
+	if prTask.SchemaVersion != PRTriageSchemaVersion ||
+		prTask.Question != PRTriageQuestion ||
+		prTask.PassOption != PRTriageDecisionPass ||
+		prTask.EscalateOption != PRTriageDecisionEscalate ||
+		!reflect.DeepEqual(prTask.Slots, PRTriageSlots()) {
+		t.Fatalf("pr.triage.v1 drift: schema=%+v go_slots=%+v", prTask, PRTriageSlots())
+	}
+
+	// Validate pr.triage.v1 request vectors.
+	if len(golden.PRTriageVectors.RequestVectors) == 0 {
+		t.Fatal("golden pr_triage_vectors.request_vectors is empty")
+	}
+	for _, vec := range golden.PRTriageVectors.RequestVectors {
+		t.Run("request/"+vec.Name, func(t *testing.T) {
+			got := NewPRTriageRequest([]byte(vec.ContextUTF8), vec.RecordID)
+			if !reflect.DeepEqual(got, vec.ExpectedRequest) {
+				t.Fatalf("NewPRTriageRequest mismatch:\ngot:  %+v\nwant: %+v", got, vec.ExpectedRequest)
+			}
+			encoded, err := got.Encode()
+			if err != nil {
+				t.Fatalf("Encode() failed: %v", err)
+			}
+			if len(encoded) > MaxPayloadBytes {
+				t.Fatalf("encoded request exceeded MaxPayloadBytes: %d", len(encoded))
+			}
+		})
+	}
+
+	// Validate pr.triage.v1 reply vectors through parseReply + ParsePRTriageResult.
+	if len(golden.PRTriageVectors.ReplyVectors) == 0 {
+		t.Fatal("golden pr_triage_vectors.reply_vectors is empty")
+	}
+	for _, vec := range golden.PRTriageVectors.ReplyVectors {
+		t.Run("reply/"+vec.Name, func(t *testing.T) {
+			res := parseReply([]byte(vec.RawReply), PRTriageSlots())
+			if got := res.Reading.String(); got != vec.ExpectedOutcome {
+				t.Fatalf("reading = %q, want %q", got, vec.ExpectedOutcome)
+			}
+			outcome := ParsePRTriageResult(res)
+			if outcome.Decision != vec.ExpectedDecision ||
+				outcome.Pass != vec.ExpectedPass ||
+				outcome.Escalate != vec.ExpectedEscalate ||
+				outcome.Reason != vec.ExpectedReason {
+				t.Fatalf("ParsePRTriageResult mismatch: got %+v, want decision=%q pass=%v escalate=%v reason=%q",
+					outcome, vec.ExpectedDecision, vec.ExpectedPass, vec.ExpectedEscalate, vec.ExpectedReason)
+			}
+		})
+	}
+
+	// Validate pr.triage.v1 caller-record vectors can be written to a held-out store.
+	if len(golden.PRTriageVectors.CallerRecordVectors) == 0 {
+		t.Fatal("golden pr_triage_vectors.caller_record_vectors is empty")
+	}
+	w := newTestWriter(t, heldoutRoot(t))
+	for _, vec := range golden.PRTriageVectors.CallerRecordVectors {
+		t.Run("caller_record/"+vec.Name, func(t *testing.T) {
+			var compact bytes.Buffer
+			if err := json.Compact(&compact, vec.Record); err != nil {
+				t.Fatalf("compact record JSON: %v", err)
+			}
+			if err := w.Append(compact.Bytes()); err != nil {
+				t.Fatalf("Append(%s) failed: %v", vec.Name, err)
+			}
+		})
 	}
 }
