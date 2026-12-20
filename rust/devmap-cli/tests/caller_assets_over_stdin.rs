@@ -15,6 +15,16 @@ use serde_json::{json, Value};
 
 const DEVMAP: &str = env!("CARGO_BIN_EXE_devmap");
 
+/// `skills::DEFAULT_DESTINATIONS`: where an install with no `--destination`
+/// writes. The binary has no library target to import it from, so it is
+/// restated here; every host directory below must receive the skills.
+const DEFAULT_SKILL_DIRS: [&str; 4] = [
+    ".claude/skills",
+    ".cursor/skills",
+    ".agents/skills",
+    ".opencode/skills",
+];
+
 /// The registered server's executable, absolute on the host: `/opt/...` is
 /// rooted but not absolute on Windows, and the server is refused there.
 fn server_command() -> &'static str {
@@ -97,8 +107,19 @@ fn a_library_on_stdin_installs_those_skills_and_only_those() {
     );
     assert_eq!(run.status, Some(0), "{}", run.stderr);
     let report: Value = serde_json::from_str(&run.stdout).unwrap();
-    assert_eq!(report["written"].as_array().unwrap().len(), 6, "{report}");
-    assert!(root.join(".claude/skills/alpha/SKILL.md").is_file());
+    assert_eq!(
+        report["written"].as_array().unwrap().len(),
+        2 * DEFAULT_SKILL_DIRS.len(),
+        "{report}"
+    );
+    for dir in DEFAULT_SKILL_DIRS {
+        for skill in ["alpha", "beta"] {
+            assert!(
+                root.join(dir).join(skill).join("SKILL.md").is_file(),
+                "{dir}/{skill} was not installed: {report}"
+            );
+        }
+    }
     assert!(
         !root.join(".claude/skills/devmap/SKILL.md").exists(),
         "a library install also wrote DevMap's own skills"
@@ -196,7 +217,7 @@ fn concurrent_processes_keep_one_complete_receipt() {
     assert_eq!(receipt["schema"], 1);
     assert_eq!(
         receipt["files"].as_object().unwrap().len(),
-        3,
+        DEFAULT_SKILL_DIRS.len(),
         "one entry per host directory: {receipt}"
     );
     assert!(
