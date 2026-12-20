@@ -255,6 +255,10 @@ required-features = ["parse"]
 name = "v43_scoped_attribution_buckets"
 required-features = ["parse"]
 
+[[test]]
+name = "streaming_sidecar_parity"
+required-features = ["parse"]
+
 # Not `[lints] workspace = true`: its SQLite generation handling and the CSR graph use unsafe blocks, and the workspace's
 # `unsafe_code = "forbid"` would refuse that. Clippy is held at the workspace's
 # level.
