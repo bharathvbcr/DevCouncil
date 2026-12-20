@@ -11,7 +11,7 @@ mod workspace_fixture;
 
 use std::sync::Arc;
 
-use devmap_serve::mcp::{handle_line, StoreSlot};
+use devmap_serve::mcp::{handle_line, StoreSlot, ToolSet};
 use serde_json::{json, Value};
 use workspace_fixture::{Fixture, PolyrepoFixture};
 
@@ -19,8 +19,7 @@ async fn call(tool: &str, arguments: Value) -> Value {
     // Unpinned resolving slot: `repo_path` selects the repository, and the
     // store at its standard path, for every call here.
     let slot = Arc::new(
-        StoreSlot::resolving(None, std::env::temp_dir(), None)
-            .with_tool_set(devmap_serve::mcp::ToolSet::All),
+        StoreSlot::resolving(None, std::env::temp_dir(), None).with_tool_set(ToolSet::All),
     );
     let frame = json!({
         "jsonrpc": "2.0", "id": 1, "method": "tools/call",
@@ -285,7 +284,7 @@ async fn a_pinned_server_reads_other_repositories_only_when_opted_in() {
 
     let pinned = Arc::new(
         StoreSlot::resolving(None, ws.app.clone(), Some(ws.app.clone()))
-            .with_tool_set(devmap_serve::mcp::ToolSet::All),
+            .with_tool_set(ToolSet::All),
     );
     for (tool, args) in &calls {
         let result = call_on(&pinned, tool, args.clone()).await;
@@ -307,7 +306,7 @@ async fn a_pinned_server_reads_other_repositories_only_when_opted_in() {
 
     let opted = Arc::new(
         StoreSlot::resolving(None, ws.app.clone(), Some(ws.app.clone()))
-            .with_tool_set(devmap_serve::mcp::ToolSet::All)
+            .with_tool_set(ToolSet::All)
             .with_workspace_tools(true),
     );
     for (tool, args) in &calls {
@@ -478,7 +477,7 @@ async fn workspace_clones_accepts_near_granularity_similarity_and_include_tests(
 
     // Valid calls with all new parameters succeed.
     for args in [
-        json!({"repo_path": app, "kind": "near", "min_similarity": 0.85, "cross_repo_only": true}),
+        json!({"repo_path": app, "clone_kind": "near", "min_similarity": 0.85, "cross_repo_only": true}),
         json!({"repo_path": app, "granularity": "blocks"}),
         json!({"repo_path": app, "granularity": "all", "include_tests": true}),
     ] {
@@ -488,9 +487,10 @@ async fn workspace_clones_accepts_near_granularity_similarity_and_include_tests(
         assert!(body["groups"].is_array(), "{args}: {body}");
     }
 
-    // Invalid kind, granularity, and min_similarity are rejected cleanly.
+    // Invalid clone_kind, legacy kind, granularity, and min_similarity are rejected cleanly.
     for bad_args in [
-        json!({"repo_path": app, "kind": "bogus"}),
+        json!({"repo_path": app, "clone_kind": "bogus"}),
+        json!({"repo_path": app, "kind": "near"}),
         json!({"repo_path": app, "granularity": "lines"}),
         json!({"repo_path": app, "min_similarity": 0.0}),
         json!({"repo_path": app, "min_similarity": 1.5}),
@@ -635,8 +635,7 @@ async fn assert_all_five_workspace_tools_succeed(
 async fn unindexed_polyrepo_explicit_repo_path_runs_all_workspace_tools_and_logs_session() {
     let poly = polyrepo("explicit-repo-path");
     let slot = Arc::new(
-        StoreSlot::resolving(None, std::env::temp_dir(), None)
-            .with_tool_set(devmap_serve::mcp::ToolSet::All),
+        StoreSlot::resolving(None, std::env::temp_dir(), None).with_tool_set(ToolSet::All),
     );
     let root = poly.root.display().to_string();
 
@@ -673,8 +672,7 @@ async fn unindexed_polyrepo_explicit_repo_path_runs_all_workspace_tools_and_logs
 async fn unindexed_polyrepo_implicit_mcp_roots_runs_all_workspace_tools() {
     let poly = polyrepo("implicit-mcp-roots");
     let slot = Arc::new(
-        StoreSlot::resolving(None, std::env::temp_dir(), None)
-            .with_tool_set(devmap_serve::mcp::ToolSet::All),
+        StoreSlot::resolving(None, std::env::temp_dir(), None).with_tool_set(ToolSet::All),
     );
     // Mixed IDE session: polyrepo container (workspace registry only) + indexed child `app`.
     slot.set_mcp_roots(vec![poly.root.clone(), poly.app.clone()]);
@@ -723,10 +721,8 @@ async fn unindexed_polyrepo_implicit_mcp_roots_runs_all_workspace_tools() {
 #[tokio::test]
 async fn unindexed_polyrepo_implicit_client_cwd_runs_all_workspace_tools() {
     let poly = polyrepo("implicit-client-cwd");
-    let slot = Arc::new(
-        StoreSlot::resolving(None, poly.root.clone(), None)
-            .with_tool_set(devmap_serve::mcp::ToolSet::All),
-    );
+    let slot =
+        Arc::new(StoreSlot::resolving(None, poly.root.clone(), None).with_tool_set(ToolSet::All));
 
     assert_all_five_workspace_tools_succeed(&slot, &poly, json!({}), "cwd").await;
 }
@@ -738,7 +734,7 @@ async fn unindexed_polyrepo_pinned_root_requires_workspace_tools_opt_in() {
     // Pinned without --workspace-tools must still refuse with refused_by_pin.
     let pinned_refused = Arc::new(
         StoreSlot::resolving(None, poly.root.clone(), Some(poly.root.clone()))
-            .with_tool_set(devmap_serve::mcp::ToolSet::All),
+            .with_tool_set(ToolSet::All),
     );
     let refused = call_on(
         &pinned_refused,
@@ -756,7 +752,7 @@ async fn unindexed_polyrepo_pinned_root_requires_workspace_tools_opt_in() {
     // Pinned with --workspace-tools succeeds with implicit root and with explicit matching repo_path.
     let pinned_opted = Arc::new(
         StoreSlot::resolving(None, poly.root.clone(), Some(poly.root.clone()))
-            .with_tool_set(devmap_serve::mcp::ToolSet::All)
+            .with_tool_set(ToolSet::All)
             .with_workspace_tools(true),
     );
     assert_all_five_workspace_tools_succeed(&pinned_opted, &poly, json!({}), "root").await;

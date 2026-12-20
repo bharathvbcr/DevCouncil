@@ -1194,6 +1194,20 @@ func buildPRGateChecks(
 		add("symbol_collisions", verify.CheckStatusPassed, "")
 	}
 
+	// 8. merge_queue_plan (opt-in when --merge-queue and --sibling are provided)
+	if in.MergeQueuePlan != nil || in.MergeQueueErr != nil {
+		switch {
+		case in.MergeQueueErr != nil:
+			add("merge_queue_plan", verify.CheckStatusNotRun, "merge_queue_plan_degraded")
+		case !in.MergeQueuePlan.Verified || in.MergeQueuePlan.Status == "degraded":
+			add("merge_queue_plan", verify.CheckStatusNotRun, "merge_queue_plan_degraded")
+		case in.MergeQueuePlan.Status == "conflicts":
+			add("merge_queue_plan", verify.CheckStatusFailed, "merge_queue_conflicts")
+		default:
+			add("merge_queue_plan", verify.CheckStatusPassed, "")
+		}
+	}
+
 	out := make([]CheckStatus, 0, len(byName))
 	for _, c := range byName {
 		out = append(out, c)

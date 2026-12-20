@@ -45,17 +45,14 @@ fn corpus() -> Arc<StoreSlot> {
     store
         .save_generation(&extractions, &resolution, &analysis)
         .expect("generation");
-    Arc::new(
-        StoreSlot::ready("in-memory", Arc::new(store))
-            .with_tool_set(devmap_serve::mcp::ToolSet::All),
-    )
+    Arc::new(StoreSlot::ready("in-memory", Arc::new(store)).with_tool_set(ToolSet::All))
 }
 
 /// A slot pointing at a path where no index exists and none will appear.
 fn absent_index() -> Arc<StoreSlot> {
     Arc::new(
         StoreSlot::new(std::env::temp_dir().join("devmap-mcp-no-such-index/devmap.sqlite"))
-            .with_tool_set(devmap_serve::mcp::ToolSet::All),
+            .with_tool_set(ToolSet::All),
     )
 }
 
@@ -889,10 +886,7 @@ fn mixed_rung_corpus() -> Arc<StoreSlot> {
     store
         .save_generation(&extractions, &resolution, &analysis)
         .expect("generation");
-    Arc::new(
-        StoreSlot::ready("in-memory", Arc::new(store))
-            .with_tool_set(devmap_serve::mcp::ToolSet::All),
-    )
+    Arc::new(StoreSlot::ready("in-memory", Arc::new(store)).with_tool_set(ToolSet::All))
 }
 
 /// How many speculative (`LanguageServerDispatch`) edges an answer carries, wherever they sit in it.
@@ -1250,7 +1244,7 @@ async fn devmap_diagnostics_supports_full_dead_and_clone_filters_and_rejects_cro
         "devmap_diagnostics",
         json!({
             "check": "clones",
-            "kind": "near",
+            "clone_kind": "near",
             "paths": ["core.py"],
             "include_tests": true,
             "cross_file_only": false,
@@ -1392,10 +1386,7 @@ async fn devmap_skeleton_surfaces_walk_incomplete_on_broken_file_and_omits_on_cl
     store
         .save_generation(&extractions, &resolution, &analysis)
         .expect("generation");
-    let slot = Arc::new(
-        StoreSlot::ready("in-memory", Arc::new(store))
-            .with_tool_set(devmap_serve::mcp::ToolSet::All),
-    );
+    let slot = Arc::new(StoreSlot::ready("in-memory", Arc::new(store)).with_tool_set(ToolSet::All));
 
     let broken_reply = call(&slot, "devmap_skeleton", json!({"file": "broken.rs"})).await;
     assert_eq!(
@@ -1423,4 +1414,242 @@ async fn devmap_skeleton_surfaces_walk_incomplete_on_broken_file_and_omits_on_cl
         clean_content.get("walk_incomplete").is_none(),
         "clean file MCP skeleton must omit walk_incomplete: {clean_reply}"
     );
+}
+
+#[tokio::test]
+async fn default_toolset_is_core_and_matches_manifest() {
+    assert_eq!(ToolSet::default(), ToolSet::Core);
+    let slot = Arc::new(StoreSlot::new(
+        std::env::temp_dir().join("devmap-mcp-default-core/devmap.sqlite"),
+    ));
+    assert_eq!(slot.tool_set(), ToolSet::Core);
+
+    let list_reply = handle_line(
+        &slot,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/list",
+            "params": {}
+        })
+        .to_string(),
+    )
+    .await
+    .expect("tools/list reply");
+
+    let mut listed: Vec<String> = list_reply["result"]["tools"]
+        .as_array()
+        .expect("tools array")
+        .iter()
+        .map(|t| t["name"].as_str().expect("tool name").to_string())
+        .collect();
+    listed.sort();
+
+    let manifest: Value =
+        serde_json::from_str(include_str!("../../../protocols/devmap/tools.v1.json"))
+            .expect("valid manifest JSON");
+    let mut expected: Vec<String> = manifest["tools"]
+        .as_array()
+        .expect("manifest tools")
+        .iter()
+        .filter(|t| {
+            t["profiles"]
+                .as_array()
+                .is_some_and(|p| p.iter().any(|v| v == "core"))
+        })
+        .map(|t| t["name"].as_str().expect("manifest tool name").to_string())
+        .collect();
+    expected.sort();
+
+    assert_eq!(
+        listed, expected,
+        "default tools/list must match manifest core profile"
+    );
+    assert_eq!(listed.len(), 11);
+}
+
+#[tokio::test]
+async fn strict_kind_clone_kind_and_section_contracts() {
+    let store = corpus();
+
+    // 1. Inspect schemas: devmap_clones and devmap_workspace_clones expose clone_kind (not kind),
+    //    devmap_intel exposes section (not kind), and devmap_diagnostics exposes both kind and clone_kind.
+    let specs = devmap_serve::mcp::tool_specs();
+    let props_for = |name: &str| {
+        specs
+            .iter()
+            .find(|s| s["name"] == name)
+            .unwrap_or_else(|| panic!("missing spec for {name}"))["inputSchema"]["properties"]
+            .as_object()
+            .expect("properties object")
+            .clone()
+    };
+
+    let clones_props = props_for("devmap_clones");
+    assert!(clones_props.contains_key("clone_kind"));
+    assert!(!clones_props.contains_key("kind"));
+
+    let ws_clones_props = props_for("devmap_workspace_clones");
+    assert!(ws_clones_props.contains_key("clone_kind"));
+    assert!(!ws_clones_props.contains_key("kind"));
+
+    let intel_props = props_for("devmap_intel");
+    assert!(intel_props.contains_key("section"));
+    assert!(!intel_props.contains_key("kind"));
+
+    let diag_props = props_for("devmap_diagnostics");
+    assert!(diag_props.contains_key("kind"));
+    assert!(diag_props.contains_key("clone_kind"));
+
+    // 2. devmap_diagnostics accepts kind: "function" on dead_symbols.
+    let dead_reply = call(
+        &store,
+        "devmap_diagnostics",
+        json!({"check": "dead_symbols", "kind": "function"}),
+    )
+    .await;
+    assert_eq!(
+        dead_reply["result"]["isError"],
+        json!(false),
+        "dead_symbols with kind=function must succeed: {dead_reply}"
+    );
+
+    // 3. devmap_diagnostics accepts clone_kind: "exact" on clones.
+    let clones_reply = call(
+        &store,
+        "devmap_diagnostics",
+        json!({"check": "clones", "clone_kind": "exact"}),
+    )
+    .await;
+    assert_eq!(
+        clones_reply["result"]["isError"],
+        json!(false),
+        "clones with clone_kind=exact must succeed: {clones_reply}"
+    );
+
+    // 4. devmap_diagnostics rejects kind: "exact" on clones with an actionable error naming clone_kind.
+    let bad_clone_reply = call(
+        &store,
+        "devmap_diagnostics",
+        json!({"check": "clones", "kind": "exact"}),
+    )
+    .await;
+    assert_eq!(
+        bad_clone_reply["result"]["isError"],
+        json!(true),
+        "clones with legacy kind=exact must be rejected: {bad_clone_reply}"
+    );
+    let err_text = bad_clone_reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_default();
+    assert!(
+        err_text.contains("clone_kind"),
+        "rejection message must name `clone_kind`: {err_text}"
+    );
+}
+
+#[tokio::test]
+async fn unbuilt_store_ipc_and_mcp_emit_index_state_recovery_and_is_error() {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    let dir = std::env::temp_dir().join(format!("devmap-unbuilt-ipc-mcp-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    let db = dir.join(".devmap").join("devmap.sqlite");
+    std::fs::create_dir_all(db.parent().unwrap()).unwrap();
+
+    // Open an empty store with 0 persisted generations (unbuilt).
+    let store = Arc::new(Store::open(&db).expect("open empty store"));
+
+    let ipc_cases: [(&str, Value); 5] = [
+        (
+            "devmap_status",
+            json!({"version": devmap_serve::PROTOCOL_VERSION, "cmd": "status", "no_freshness_walk": true}),
+        ),
+        (
+            "devmap_architecture",
+            json!({"version": devmap_serve::PROTOCOL_VERSION, "cmd": "architecture"}),
+        ),
+        (
+            "devmap_explore",
+            json!({"version": devmap_serve::PROTOCOL_VERSION, "cmd": "explore", "query": "foo"}),
+        ),
+        (
+            "devmap_clones",
+            json!({"version": devmap_serve::PROTOCOL_VERSION, "cmd": "clones"}),
+        ),
+        (
+            "devmap_diff_check",
+            json!({"version": devmap_serve::PROTOCOL_VERSION, "cmd": "diff_check", "since": "HEAD~1"}),
+        ),
+    ];
+
+    for (name, req) in ipc_cases {
+        let (mut client, server) = tokio::io::duplex(64 * 1024);
+        let store_clone = Arc::clone(&store);
+        let handle = tokio::spawn(async move {
+            devmap_serve::handle_stream(server, store_clone)
+                .await
+                .expect("handle_stream");
+        });
+        let mut line = serde_json::to_string(&req).unwrap();
+        line.push('\n');
+        client.write_all(line.as_bytes()).await.unwrap();
+        client.shutdown().await.unwrap();
+
+        let mut buf = String::new();
+        client.read_to_string(&mut buf).await.unwrap();
+        handle.await.unwrap();
+
+        let reply: Value = serde_json::from_str(buf.trim())
+            .unwrap_or_else(|e| panic!("invalid JSON from IPC {name}: {e}\n{buf}"));
+        assert_eq!(
+            reply["ok"],
+            json!(true),
+            "IPC {name} must return structured unbuilt response: {reply}"
+        );
+        let data = &reply["result"];
+        assert_eq!(
+            data["index_state"],
+            json!("unbuilt"),
+            "IPC {name} must emit top-level index_state=unbuilt: {reply}"
+        );
+        assert!(
+            data["recovery_action"].is_object() && data["recovery_action"]["command"].is_string(),
+            "IPC {name} must emit non-null recovery_action: {data}"
+        );
+    }
+
+    let slot = Arc::new(StoreSlot::new(&db).with_tool_set(ToolSet::All));
+    let mcp_cases: [(&str, Value); 5] = [
+        ("devmap_status", json!({})),
+        ("devmap_architecture", json!({})),
+        ("devmap_explore", json!({"query": "foo"})),
+        ("devmap_clones", json!({})),
+        ("devmap_diff_check", json!({"since": "HEAD~1"})),
+    ];
+
+    for (tool, args) in mcp_cases {
+        let reply = call(&slot, tool, args).await;
+        assert_eq!(
+            reply["result"]["isError"],
+            json!(true),
+            "MCP {tool} must promote isError: true on unbuilt store: {reply}"
+        );
+        let sc = &reply["result"]["structuredContent"];
+        assert_eq!(
+            sc["index_state"],
+            json!("unbuilt"),
+            "MCP {tool} must emit top-level index_state=unbuilt: {reply}"
+        );
+        assert!(
+            sc["recovery_action"].is_object() && sc["recovery_action"]["command"].is_string(),
+            "MCP {tool} must emit non-null recovery_action: {reply}"
+        );
+        assert!(
+            devmap_serve::mcp::structured_content_violation(tool, sc).is_none(),
+            "MCP {tool} output violated its outputSchema: {sc}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

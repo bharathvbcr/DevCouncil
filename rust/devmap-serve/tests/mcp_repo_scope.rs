@@ -10,7 +10,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use devmap_serve::mcp::{
-    handle_line, serve_streams, to_ipc_command, tool_specs, StoreSlot, ROOTS_LIST_REQUEST_ID,
+    handle_line, serve_streams, to_ipc_command, tool_specs, StoreSlot, ToolSet,
+    ROOTS_LIST_REQUEST_ID,
 };
 use devmap_store::Store;
 use serde_json::{json, Value};
@@ -57,20 +58,20 @@ fn scratch(name: &str) -> PathBuf {
     root
 }
 
-fn plant_store(root: &Path) -> PathBuf {
-    let store_path = devmap_extract::paths::store_path(root);
-    std::fs::create_dir_all(store_path.parent().unwrap()).unwrap();
-    let extraction = devmap_extract::extract_file("core.py", "def helper():\n    return 1\n");
-    let extractions = vec![extraction];
-    let mut resolver = devmap_resolve::Resolver::new();
-    resolver.index_extractions(&extractions);
-    let resolution = resolver.resolve_all(&extractions).unwrap();
-    let analysis = devmap_analyze::analyze(&extractions, &resolution);
-    let store = Store::open(&store_path).expect("create store");
+fn seed_empty_generation(store: &Store) {
+    let resolution = devmap_resolve::Resolver::new().resolve_all(&[]).unwrap();
+    let analysis = devmap_analyze::analyze(&[], &resolution);
     store
-        .save_generation(&extractions, &resolution, &analysis)
-        .expect("generation");
-    store_path
+        .save_generation(&[], &resolution, &analysis)
+        .expect("seed generation");
+}
+
+fn plant_store(root: &Path) -> PathBuf {
+    let store = devmap_extract::paths::store_path(root);
+    std::fs::create_dir_all(store.parent().unwrap()).unwrap();
+    let opened = Store::open(&store).expect("create store");
+    seed_empty_generation(&opened);
+    store
 }
 
 async fn call(store: &Arc<StoreSlot>, tool: &str, arguments: Value) -> Value {
@@ -486,10 +487,8 @@ async fn preview_without_repo_path_and_two_candidate_roots_is_refused() {
     let b = scratch("prev-b");
     plant_store(&a);
     plant_store(&b);
-    let slot = Arc::new(
-        StoreSlot::resolving(None, scratch("prev-cwd"), None)
-            .with_tool_set(devmap_serve::mcp::ToolSet::All),
-    );
+    let slot =
+        Arc::new(StoreSlot::resolving(None, scratch("prev-cwd"), None).with_tool_set(ToolSet::All));
     slot.set_mcp_roots(vec![a.clone(), b.clone()]);
 
     let response = call(
@@ -1199,7 +1198,7 @@ async fn stacked_worktree_lease_answers_mcp_with_delta_overlay_and_fails_closed_
 
     let slot = Arc::new(
         StoreSlot::resolving(None, stacked_wt.clone(), Some(anchor.clone()))
-            .with_tool_set(devmap_serve::mcp::ToolSet::All),
+            .with_tool_set(ToolSet::All),
     );
     let status = call(
         &slot,
@@ -1692,7 +1691,7 @@ async fn mcp_stacked_graph_tools_merge_delta_with_zero_writes_and_refuse_legacy_
 
     let slot = Arc::new(
         StoreSlot::resolving(None, stacked_wt.clone(), Some(anchor.clone()))
-            .with_tool_set(devmap_serve::mcp::ToolSet::All),
+            .with_tool_set(ToolSet::All),
     );
     let repo = stacked_wt.display().to_string();
 
@@ -1876,10 +1875,11 @@ async fn mcp_dead_over_a_lane_recomputes_the_cluster_scan_when_the_delta_deletes
         let _ = store.write_latest_csr_sidecar().unwrap();
     }
     devmap_query::stacked::provision_stacked_worktree(&anchor, &lane).unwrap();
-    let slot = Arc::new(
-        StoreSlot::resolving(None, lane.clone(), Some(anchor.clone()))
-            .with_tool_set(devmap_serve::mcp::ToolSet::All),
-    );
+    let slot = Arc::new(StoreSlot::resolving(
+        None,
+        lane.clone(),
+        Some(anchor.clone()),
+    ));
     let repo = lane.display().to_string();
 
     let before = call(&slot, "devmap_dead_symbols", json!({"repo_path": repo})).await;
@@ -2014,8 +2014,7 @@ async fn mcp_stacked_lane_answers_blast_suspects_routes_and_api_impact_from_work
     }
 
     let slot = Arc::new(
-        StoreSlot::resolving(None, lane.clone(), Some(anchor.clone()))
-            .with_tool_set(devmap_serve::mcp::ToolSet::All),
+        StoreSlot::resolving(None, lane.clone(), Some(anchor.clone())).with_tool_set(ToolSet::All),
     );
     let repo = lane.display().to_string();
 
@@ -2208,8 +2207,7 @@ async fn stacked_worktree_mcp_blast_suspects_use_delta_and_routes_answer_from_la
     }
 
     let slot = Arc::new(
-        StoreSlot::resolving(None, lane.clone(), Some(anchor.clone()))
-            .with_tool_set(devmap_serve::mcp::ToolSet::All),
+        StoreSlot::resolving(None, lane.clone(), Some(anchor.clone())).with_tool_set(ToolSet::All),
     );
     let repo = lane.display().to_string();
 
@@ -2554,10 +2552,8 @@ async fn stacked_semantic_conflicts_scans_worktree_root_not_donor_root() {
         &["commit", "-qam", "edit entry in stacked worktree"],
     );
 
-    let slot = Arc::new(
-        StoreSlot::resolving(None, stacked_wt.clone(), None)
-            .with_tool_set(devmap_serve::mcp::ToolSet::All),
-    );
+    let slot =
+        Arc::new(StoreSlot::resolving(None, stacked_wt.clone(), None).with_tool_set(ToolSet::All));
     let reply = call(
         &slot,
         "devmap_semantic_conflicts",
@@ -2647,10 +2643,8 @@ async fn stacked_worktree_mcp_access_and_writers_handle_clean_writes_and_dirty_i
     devmap_query::stacked::provision_stacked_worktree(&anchor, &stacked_wt).unwrap();
 
     // 0) Plain anchor store: walk_incomplete is null and `state.py` is read-only.
-    let anchor_slot = Arc::new(
-        StoreSlot::resolving(None, anchor.clone(), None)
-            .with_tool_set(devmap_serve::mcp::ToolSet::All),
-    );
+    let anchor_slot =
+        Arc::new(StoreSlot::resolving(None, anchor.clone(), None).with_tool_set(ToolSet::All));
     let anchor_repo = anchor.display().to_string();
     for tool in ["devmap_access", "devmap_writers"] {
         let reply = call(
@@ -2686,7 +2680,7 @@ async fn stacked_worktree_mcp_access_and_writers_handle_clean_writes_and_dirty_i
 
     let slot = Arc::new(
         StoreSlot::resolving(None, stacked_wt.clone(), Some(anchor.clone()))
-            .with_tool_set(devmap_serve::mcp::ToolSet::All),
+            .with_tool_set(ToolSet::All),
     );
     let repo = stacked_wt.display().to_string();
 
@@ -2866,50 +2860,32 @@ async fn pinned_and_db_slots_reject_cross_repository_repo_path() {
     let repo_a_str = repo_a.display().to_string();
     let repo_b_str = repo_b.display().to_string();
 
-    let in_memory_raw = Store::open_in_memory().expect("in-memory store");
-    {
-        let extractions = vec![devmap_extract::extract_file(
-            "core.py",
-            "def helper():\n    return 1\n",
-        )];
-        let mut resolver = devmap_resolve::Resolver::new();
-        resolver.index_extractions(&extractions);
-        let resolution = resolver.resolve_all(&extractions).unwrap();
-        let analysis = devmap_analyze::analyze(&extractions, &resolution);
-        in_memory_raw
-            .save_generation(&extractions, &resolution, &analysis)
-            .expect("in-memory generation");
-    }
-    let in_memory_store = Arc::new(in_memory_raw);
+    let in_memory_store = Store::open_in_memory().expect("in-memory store");
+    seed_empty_generation(&in_memory_store);
+    let in_memory_store = Arc::new(in_memory_store);
     let ready_disk_store = Arc::new(Store::open(&db_a).expect("open store A"));
 
     let pinned_cases: Vec<(&str, Arc<StoreSlot>, bool)> = vec![
         (
             "StoreSlot::new",
-            Arc::new(StoreSlot::new(&db_a).with_tool_set(devmap_serve::mcp::ToolSet::All)),
+            Arc::new(StoreSlot::new(&db_a).with_tool_set(ToolSet::All)),
             true,
         ),
         (
             "StoreSlot::ready(disk)",
-            Arc::new(
-                StoreSlot::ready(&db_a, ready_disk_store)
-                    .with_tool_set(devmap_serve::mcp::ToolSet::All),
-            ),
+            Arc::new(StoreSlot::ready(&db_a, ready_disk_store).with_tool_set(ToolSet::All)),
             true,
         ),
         (
             "StoreSlot::ready(in-memory)",
-            Arc::new(
-                StoreSlot::ready("in-memory", in_memory_store)
-                    .with_tool_set(devmap_serve::mcp::ToolSet::All),
-            ),
+            Arc::new(StoreSlot::ready("in-memory", in_memory_store).with_tool_set(ToolSet::All)),
             false,
         ),
         (
             "StoreSlot::resolving(--db)",
             Arc::new(
                 StoreSlot::resolving(Some(db_a.clone()), scratch("pin-enforce-cwd"), None)
-                    .with_tool_set(devmap_serve::mcp::ToolSet::All),
+                    .with_tool_set(ToolSet::All),
             ),
             true,
         ),
