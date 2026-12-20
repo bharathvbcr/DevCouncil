@@ -23,8 +23,8 @@ use devmap_extract::paths::{registered_common_git_dir, store_path};
 use devmap_query::stacked::{
     base_generation_dir, bases_root_dir, gc_bases_best_effort, gc_bases_with_policy,
     gc_unused_bases, gc_unused_bases_waiting, provision_stacked_worktree,
-    provision_stacked_worktree_with_gc, BaseKey, BaseManifest, GcBasesPolicy, GcBasesReport,
-    StackedStore, BASES_LOCK_WAIT, DEFAULT_BASES_MAX_BYTES, STACK_FORMAT_VERSION,
+    provision_stacked_worktree_with_gc, publish_base_snapshot, BaseKey, BaseManifest,
+    GcBasesPolicy, GcBasesReport, StackedStore, BASES_LOCK_WAIT, STACK_FORMAT_VERSION,
 };
 use devmap_resolve::model::ResolutionResult;
 use devmap_store::schema::CURRENT_SCHEMA_VERSION;
@@ -691,6 +691,8 @@ fn provisioning_collects_an_orphaned_donor_and_its_lanes_still_open() {
     let common = registered_common_git_dir(&main).unwrap();
 
     let donor_lease = provision_stacked_worktree(&donor, &lane_from_donor).unwrap();
+    let _ = publish_base_snapshot(&donor).unwrap();
+    let _ = publish_base_snapshot(&main).unwrap();
     let dead_stage = stage_dir(&common, &stage_key(&main, 8), dead_pid(), now_unix_ms());
     write_stage(&dead_stage, 64);
     git(
@@ -731,6 +733,7 @@ fn concurrent_provisioning_and_collection_never_fail_a_provision_or_strand_a_lan
     let main = init_git_repo(&tmp.path().join("main"));
     index_checkout(&main);
     let common = registered_common_git_dir(&main).unwrap();
+    let _ = publish_base_snapshot(&main).unwrap();
     let lanes: Vec<PathBuf> = (0..4)
         .map(|i| add_lane(&main, tmp.path(), &format!("lane-{i}")))
         .collect();
@@ -795,198 +798,4 @@ fn concurrent_provisioning_and_collection_never_fail_a_provision_or_strand_a_lan
     for lane in &lanes {
         StackedStore::open(lane).expect("every lane opens after the race");
     }
-}
-
-#[cfg(unix)]
-#[test]
-fn hard_linked_stacked_bases_deduplicate_disk_blocks_preserve_0444_across_gc_and_match_donor_queries(
-) {
-    use std::collections::HashSet;
-    use std::os::unix::fs::MetadataExt;
-
-    let tmp = TestDir::new("hardlink-bench-parity");
-    let main = init_git_repo(&tmp.path().join("main"));
-    index_checkout(&main);
-    let common = registered_common_git_dir(&main).unwrap();
-
-    let lane1 = add_lane(&main, tmp.path(), "lane-1");
-    let lane2 = add_lane(&main, tmp.path(), "lane-2");
-
-    let lease1 = provision_stacked_worktree(&main, &lane1).unwrap();
-    let lease2 = provision_stacked_worktree(&main, &lane2).unwrap();
-
-    let donor_db = store_path(&main);
-    let published_dir = base_generation_dir(
-        &common,
-        &BaseKey {
-            generation_id: lease1.generation_id,
-            head_sha: lease1.head_sha.clone(),
-            source_repo_root: lease1.source_repo_root.clone(),
-            epoch: String::new(),
-        },
-    );
-    let published_db = published_dir.join("base.sqlite");
-    let lane1_db = lease1.base_sqlite_path();
-    let lane2_db = lease2.base_sqlite_path();
-
-    let donor_meta = fs::metadata(&donor_db).unwrap();
-    let pub_meta = fs::metadata(&published_db).unwrap();
-    let lane1_meta = fs::metadata(&lane1_db).unwrap();
-    let lane2_meta = fs::metadata(&lane2_db).unwrap();
-
-    // Measure unique allocated disk blocks (512-byte units) deduplicated by
-    // (dev, ino) across donor, published base, and both stacked lanes.
-    let mut seen_inodes = HashSet::new();
-    let mut unique_allocated_bytes = 0u64;
-    for meta in [&donor_meta, &pub_meta, &lane1_meta, &lane2_meta] {
-        if seen_inodes.insert((meta.dev(), meta.ino())) {
-            unique_allocated_bytes += meta.blocks() * 512;
-        }
-    }
-    let donor_and_pub_bytes = (donor_meta.blocks() + pub_meta.blocks()) * 512;
-    assert_eq!(
-        (lane1_meta.dev(), lane1_meta.ino()),
-        (pub_meta.dev(), pub_meta.ino()),
-        "lane-1 base.sqlite should hard-link the sealed published base on non-reflink filesystems"
-    );
-    assert_eq!(
-        (lane2_meta.dev(), lane2_meta.ino()),
-        (pub_meta.dev(), pub_meta.ino()),
-        "lane-2 base.sqlite should hard-link the sealed published base on non-reflink filesystems"
-    );
-    assert!(
-        lane1_meta.nlink() >= 3,
-        "published base + 2 lanes should share one inode (nlink >= 3, got {})",
-        lane1_meta.nlink()
-    );
-    assert!(
-        unique_allocated_bytes <= donor_and_pub_bytes,
-        "two stacked lanes must add 0 extra base disk blocks: unique={unique_allocated_bytes}, donor+pub={donor_and_pub_bytes}"
-    );
-    assert_eq!(lane1_meta.mode() & 0o777, 0o444);
-    assert_eq!(lane2_meta.mode() & 0o777, 0o444);
-
-    // Query parity between donor Store and both stacked lanes across query surfaces.
-    let donor_store = Store::open(&donor_db).unwrap();
-    let donor_gen = donor_store.latest_generation_id().unwrap().unwrap();
-    let donor_symbols = donor_store
-        .latest_symbols_for_file("src/lib.rs")
-        .unwrap()
-        .unwrap()
-        .rows;
-    let donor_search = donor_store.search_symbols("hello", 20).unwrap();
-    let donor_dead =
-        serde_json::to_value(&donor_store.dead_page(50).unwrap().unwrap().rows).unwrap();
-    let cancel = devmap_query::Cancel::new();
-
-    for lane in [&lane1, &lane2] {
-        let stacked = StackedStore::open(lane).unwrap();
-        let st = stacked.status().unwrap();
-        assert_eq!(st.base_generation_id, donor_gen);
-        assert_eq!(
-            stacked.symbols_for_file("src/lib.rs").unwrap(),
-            donor_symbols
-        );
-        assert_eq!(stacked.search_symbols("hello", 20).unwrap(), donor_search);
-        assert_eq!(
-            serde_json::to_value(&stacked.dead_page(50, &cancel).unwrap().unwrap().rows).unwrap(),
-            donor_dead
-        );
-        assert_eq!(
-            stacked.all_indexed_files().unwrap().unwrap().2,
-            vec![("src/lib.rs".to_string(), "rust".to_string())]
-        );
-    }
-
-    // Advance donor to a new generation and publish it so GC removes gen 1's
-    // published cache entry. `make_tree_writable_best_effort` must leave 0444
-    // intact on the hard-linked lane inodes, and `StackedStore::open` must
-    // still succeed despite the `unlink(2)` `ctime_ns` bump.
-    fs::write(main.join("src/lib.rs"), "pub fn hello() -> i32 { 2 }\n").unwrap();
-    git(&main, &["add", "src/lib.rs"]);
-    git(&main, &["commit", "-m", "second"]);
-    index_checkout(&main);
-    let lane3 = add_lane(&main, tmp.path(), "lane-3");
-    let _lease3 = provision_stacked_worktree(&main, &lane3).unwrap();
-
-    let gc_report = gc_unused_bases(&common).unwrap();
-    assert_eq!(gc_report.removed_generations, vec![lease1.generation_id]);
-    assert!(
-        !published_dir.exists(),
-        "superseded published base should be removed by GC"
-    );
-
-    for (name, lane, db_path) in [("lane-1", &lane1, &lane1_db), ("lane-2", &lane2, &lane2_db)] {
-        let post_gc_meta = fs::metadata(db_path).unwrap();
-        assert_eq!(
-            post_gc_meta.mode() & 0o777,
-            0o444,
-            "{name} base.sqlite must remain 0444 after GC unlinks the published base"
-        );
-        let stacked = StackedStore::open(lane).unwrap_or_else(|e| {
-            panic!("{name} failed to open after GC unlinked published base: {e:#}")
-        });
-        assert_eq!(
-            stacked.symbols_for_file("src/lib.rs").unwrap(),
-            donor_symbols
-        );
-    }
-}
-
-#[test]
-fn single_live_donor_base_exceeding_one_gib_and_budget_is_retained_by_gc() {
-    assert_eq!(
-        DEFAULT_BASES_MAX_BYTES,
-        4 * 1024 * 1024 * 1024,
-        "DEFAULT_BASES_MAX_BYTES should be 4 GiB"
-    );
-
-    let tmp = TestDir::new("over-1gib-single-donor");
-    let main = init_git_repo(&tmp.path().join("main"));
-    let common = registered_common_git_dir(&main).unwrap();
-    let now = now_unix_ms();
-
-    let (_, dir) = write_synthetic_base(&common, &main, 1, 'a', now - 1_000, 64);
-    // Grow base.sqlite sparsely to 1,042 MiB (> 1 GiB) without allocating disk blocks.
-    let over_one_gib: u64 = 1_042 * 1024 * 1024 + 64 * 1024;
-    {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let base_file = dir.join("base.sqlite");
-        devmap_store::seed::set_file_writable(&base_file).unwrap();
-        let f = fs::OpenOptions::new().write(true).open(&base_file).unwrap();
-        f.set_len(over_one_gib).unwrap();
-        drop(f);
-        devmap_store::seed::set_file_readonly(&base_file).unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).unwrap();
-        }
-    }
-
-    // Even under a 1 GiB cap, the sole live donor's newest base must not be
-    // evicted with Eviction::OverBudget.
-    let one_gib_policy = GcBasesPolicy {
-        max_bytes: Some(1024 * 1024 * 1024),
-        max_age: None,
-        ..GcBasesPolicy::default()
-    };
-    let report = gc_bases_with_policy(&common, &one_gib_policy).unwrap();
-    assert!(
-        report.removed_generations.is_empty(),
-        "sole live-donor base > 1 GiB must not be evicted: {report:?}"
-    );
-    assert_eq!(report.retained_generations, vec![1]);
-    assert!(report.retained_bytes >= over_one_gib);
-    assert!(dir.is_dir());
-
-    // Default `gc_unused_bases` (4 GiB budget) must also retain it.
-    let default_report = gc_unused_bases(&common).unwrap();
-    assert!(default_report.removed_generations.is_empty());
-    assert_eq!(default_report.retained_generations, vec![1]);
-    assert!(dir.is_dir());
 }

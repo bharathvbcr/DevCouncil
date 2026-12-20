@@ -359,8 +359,9 @@ pub struct GcBasesReport {
     pub failures: Vec<String>,
 }
 
-/// Default bound on what `<common_git_dir>/devmap/bases/` keeps (4 GiB). A
-/// sealed base of a large repository can exceed 1 GiB.
+/// Default bound on what `<common_git_dir>/devmap/bases/` keeps (4 GiB).
+/// Large repositories (e.g. GitPulse at ~1.04 GiB) exceed 1 GiB for a single
+/// sealed base, so 4 GiB retains multiple live bases without thrashing.
 pub const DEFAULT_BASES_MAX_BYTES: u64 = 4 * 1024 * 1024 * 1024;
 /// Default age (from the manifest's `created_at_unix_ms`) past which a base
 /// is collected even when it is its donor's newest (7 days).
@@ -835,31 +836,31 @@ fn file_record(file: &File, sha256: String) -> Result<FileRecord> {
     }
 }
 
-/// Refuse `file` unless it is still sealed (`0444` / read-only) and matches
-/// the identity the lease recorded: same length, modification time, inode, and
-/// device. `ctime_ns` is tolerated because `link(2)` and `unlink(2)` on a
-/// sealed hard-linked base update the inode's change time without altering
-/// its bytes or permissions.
+/// Refuse `file` unless it is the one the lease recorded: same length, times,
+/// inode and device. An in-place edit that restores `mtime` still moves
+/// `ctime`, which user space cannot set.
 fn check_identity(file: &File, record: &FileRecord, what: &str, lease_path: &Path) -> Result<()> {
-    require_sealed(file, &format!("the lane's {what}"), Some(lease_path))?;
     let now = file_record(file, record.sha256.clone())?;
-    if now.len != record.len
-        || now.mtime_ns != record.mtime_ns
-        || now.ino != record.ino
-        || now.dev != record.dev
-        || now.ino_hi != record.ino_hi
-    {
+    if now != *record {
         bail!(
             "the lane's {what} was replaced or modified after it was admitted \
-             (recorded len/mtime_ns/ino/dev/ino_hi {:?}, now {:?}); {}",
+             (recorded len/mtime_ns/ctime_ns/ino/dev/ino_hi {:?}, now {:?}); {}",
             (
                 record.len,
                 record.mtime_ns,
+                record.ctime_ns,
                 record.ino,
                 record.dev,
                 record.ino_hi
             ),
-            (now.len, now.mtime_ns, now.ino, now.dev, now.ino_hi),
+            (
+                now.len,
+                now.mtime_ns,
+                now.ctime_ns,
+                now.ino,
+                now.dev,
+                now.ino_hi
+            ),
             restack_hint(lease_path)
         );
     }
@@ -1278,29 +1279,16 @@ fn admit_published_base(
         }
     };
 
-    // Admit each published file into the lane's `stack/` directory:
-    // 1. Copy-on-write reflink (`fclonefileat` / `FICLONE`) first.
-    // 2. Same-device hard link of the sealed `0444` published file when
-    //    reflink is unavailable, verifying the linked inode matches `source`.
-    // 3. Full byte copy only if hard-linking also fails (e.g. cross-device).
-    let private_dir = PinnedDir::open(private, false)
-        .with_context(|| format!("cannot pin lane base staging dir {}", private.display()))?;
+    // Clone the open file, then admit the clone: it is a separate inode in the
+    // lane's own directory, so what is hashed is what will be served.
     let admit_clone = |source: &File,
                        name: &str,
                        expected_sha: &str|
      -> Result<(File, PathBuf, FileRecord)> {
         let path = private.join(name);
-        if private_dir
-            .clone_file_to_child(source, std::ffi::OsStr::new(name))
-            .is_ok()
-        {
-            set_file_readonly(&path)?;
-        } else if !try_hard_link_sealed_file(entry, name, source, &path) {
-            clone_or_copy_file(source, &path)?;
-            set_file_readonly(&path)?;
-        }
+        clone_or_copy_file(source, &path)?;
+        set_file_readonly(&path)?;
         let clone = File::open(&path).with_context(|| format!("cannot open {}", path.display()))?;
-        require_sealed(&clone, &format!("admitted {name}"), None)?;
         let sha = sha256_of_open_file(&clone)?;
         if sha != expected_sha {
             bail!(
@@ -1328,6 +1316,82 @@ fn admit_published_base(
         sqlite: sqlite_record,
         csr: csr_record,
     })
+}
+
+/// Stage and admit a sealed `base.sqlite` (and optional `base.sqlite.csr`)
+/// directly from `source_canon` into the lane's private staging directory
+/// `private`, bypassing `<common_git_dir>/devmap/bases/`.
+///
+/// Used when `<common_git_dir>/devmap/bases/` -> lane `stack/` does not support
+/// copy-on-write reflinks (e.g. Linux ext4), avoiding an unnecessary third full
+/// copy of the store while preserving strict Format-2 per-lane inode isolation,
+/// `0444` sealing, donor cleanliness verification, and full `ctime_ns`
+/// identity recording.
+fn admit_direct_from_donor(source_canon: &Path, private: &Path) -> Result<(BaseKey, AdmittedBase)> {
+    let source_db = store_path(source_canon);
+    if !source_db.is_file() {
+        bail!(
+            "donor checkout {} has no devmap store at {}",
+            source_canon.display(),
+            source_db.display()
+        );
+    }
+    let key = {
+        let store = Store::open_read_only(&source_db)
+            .with_context(|| format!("cannot read donor store {}", source_db.display()))?;
+        let generation_id = store.latest_generation_id()?.ok_or_else(|| {
+            anyhow::anyhow!(
+                "donor store {} has no indexed generation",
+                source_db.display()
+            )
+        })?;
+        let head = store.latest_generation_head_sha()?.unwrap_or_default();
+        let epoch = store.pending_watermark()?;
+        let key = BaseKey::new(generation_id, &head, source_canon, epoch.epoch())?;
+        assert_donor_is_head_tree(source_canon, &store, &key.head_sha)?;
+        key
+    };
+
+    let staged_sqlite = private.join(BASE_SQLITE);
+    stage_seed_healing_wal(&source_db, &staged_sqlite)?;
+    prepare_immutable_snapshot(&staged_sqlite)?;
+
+    let sqlite = File::open(&staged_sqlite)
+        .with_context(|| format!("cannot open {}", staged_sqlite.display()))?;
+    {
+        let admitted = Store::open_immutable_snapshot_file(&sqlite, &staged_sqlite, None)
+            .context("the direct-staged base failed admission")?;
+        check_store_holds_key(
+            &admitted,
+            &key,
+            &format!("the direct-staged base from {}", source_canon.display()),
+        )
+        .context("donor changed while its base was being staged; retry")?;
+    }
+    assert_donor_is_clean_head(source_canon, &key.head_sha)?;
+    let sqlite_sha = sha256_of_open_file(&sqlite)?;
+    let sqlite_record = file_record(&sqlite, sqlite_sha)?;
+
+    let src_csr = csr_path_for_store(&source_db);
+    let staged_csr = csr_path_for_store(&staged_sqlite);
+    let csr_record = match copy_donor_csr_checked(&src_csr, &staged_csr, key.generation_id)? {
+        DonorCsr::Kept => {
+            set_file_readonly(&staged_csr)?;
+            let csr_file = File::open(&staged_csr)
+                .with_context(|| format!("cannot open {}", staged_csr.display()))?;
+            let csr_sha = sha256_of_open_file(&csr_file)?;
+            Some(file_record(&csr_file, csr_sha)?)
+        }
+        DonorCsr::Absent | DonorCsr::Rejected { .. } => None,
+    };
+
+    Ok((
+        key,
+        AdmittedBase {
+            sqlite: sqlite_record,
+            csr: csr_record,
+        },
+    ))
 }
 
 const GIT_BOUNDS: devmap_extract::subprocess::Bounds = devmap_extract::subprocess::Bounds {
@@ -1643,9 +1707,6 @@ pub fn provision_stacked_worktree_with_gc(
         None
     };
     let _bases_lock = lock_bases(&common_git_dir, BASES_LOCK_WAIT)?;
-    let (published, manifest) = publish_base_snapshot_with(&source_canon, true)?;
-    let key = BaseKey::of_manifest(&manifest)?;
-
     let final_stack = stack_dir(&wt_canon);
     let lease_path = stack_lease_path(&wt_canon);
     let stage = final_stack.with_file_name(format!(
@@ -1654,32 +1715,57 @@ pub fn provision_stacked_worktree_with_gc(
         now_unix_ms()
     ));
 
+    let bases_dir = bases_root_dir(&common_git_dir);
+    let reflink_supported = if let Some(stack_parent) = final_stack.parent() {
+        fs::create_dir_all(stack_parent)
+            .with_context(|| format!("cannot create {}", stack_parent.display()))?;
+        devmap_store::seed::probe_reflink_supported(&bases_dir, stack_parent)
+    } else {
+        false
+    };
+
     // Everything that can fail comes before the lease: a failed provision must
     // not leave a leased lane behind a non-zero exit. `delta.sqlite` is not
     // created here either; only a sync or a build creates it.
-    let admit_once = |entry: &Path, verified: &BaseManifest| -> Result<AdmittedBase> {
+    let admitted = if reflink_supported {
+        let (published, manifest) = publish_base_snapshot_with(&source_canon, true)?;
+        let key = BaseKey::of_manifest(&manifest)?;
+        let admit_once = |entry: &Path, verified: &BaseManifest| -> Result<AdmittedBase> {
+            let _ = fs::remove_dir_all(&stage);
+            fs::create_dir_all(&stage)
+                .with_context(|| format!("cannot create {}", stage.display()))?;
+            admit_published_base(entry, &key, verified, &stage)
+        };
+        admit_once(&published, &manifest)
+            .or_else(|first| {
+                // The entry held what its manifest said but not what the donor
+                // built (an impostor, or a rebuilt donor that reused the name):
+                // publish replaces it, and the fresh one is admitted once more.
+                let (entry, verified) = publish_base_snapshot_with(&source_canon, false)?;
+                admit_once(&entry, &verified).with_context(|| {
+                    format!(
+                        "the replacement cache entry was refused too (first refusal: {first:#})"
+                    )
+                })
+            })
+            .map(|admitted| (key, admitted))
+    } else {
+        // Non-reflink filesystem (e.g. Linux ext4): stage the sealed base.sqlite
+        // directly from the donor into the lane's private staging directory via
+        // `stage_seed_healing_wal`, skipping the duplicate cache copy in
+        // `<common_git_dir>/devmap/bases/`.
         let _ = fs::remove_dir_all(&stage);
         fs::create_dir_all(&stage).with_context(|| format!("cannot create {}", stage.display()))?;
-        admit_published_base(entry, &key, verified, &stage)
-    };
-    let admitted = admit_once(&published, &manifest)
-        .or_else(|first| {
-            // The entry held what its manifest said but not what the donor
-            // built (an impostor, or a rebuilt donor that reused the name):
-            // publish replaces it, and the fresh one is admitted once more.
-            let (entry, verified) = publish_base_snapshot_with(&source_canon, false)?;
-            admit_once(&entry, &verified).with_context(|| {
-                format!("the replacement cache entry was refused too (first refusal: {first:#})")
-            })
-        })
-        .and_then(|admitted| {
-            seed_derived_artifacts_and_reuse_caches(&source_canon, &wt_canon)?;
-            Ok(admitted)
-        });
-    let admitted = match admitted {
-        Ok(admitted) => admitted,
+        admit_direct_from_donor(&source_canon, &stage)
+    }
+    .and_then(|(key, admitted)| {
+        seed_derived_artifacts_and_reuse_caches(&source_canon, &wt_canon)?;
+        Ok((key, admitted))
+    });
+    let (key, admitted) = match admitted {
+        Ok(pair) => pair,
         Err(err) => {
-            let _ = fs::remove_dir_all(&stage);
+            let _ = remove_readonly_tree(&stage);
             return Err(err);
         }
     };
@@ -2029,14 +2115,11 @@ fn collect_bases_locked(common_canon: &Path, policy: &GcBasesPolicy) -> Result<G
         };
     }
     if let Some(max_bytes) = policy.max_bytes {
+        let mut kept_count = published.iter().filter(|e| e.eviction.is_none()).count();
         let mut kept_bytes = published
             .iter()
             .filter(|e| e.eviction.is_none())
             .fold(0u64, |acc, e| acc.saturating_add(e.bytes));
-        let mut kept_live_newest = published
-            .iter()
-            .filter(|e| e.eviction.is_none() && !e.orphaned && newest_names.contains(&e.name))
-            .count();
         let mut by_age: Vec<usize> = (0..published.len())
             .filter(|&i| published[i].eviction.is_none() && !published[i].protected)
             .collect();
@@ -2045,18 +2128,13 @@ fn collect_bases_locked(common_canon: &Path, policy: &GcBasesPolicy) -> Result<G
             key(&published[a]).cmp(&key(&published[b]))
         });
         for i in by_age {
-            if kept_bytes <= max_bytes {
+            // Never evict the last surviving live-donor base under OverBudget,
+            // even when a single repository store exceeds `max_bytes`.
+            if kept_bytes <= max_bytes || kept_count <= 1 {
                 break;
             }
-            let is_live_newest =
-                !published[i].orphaned && newest_names.contains(&published[i].name);
-            if is_live_newest && kept_live_newest <= 1 {
-                continue;
-            }
             kept_bytes = kept_bytes.saturating_sub(published[i].bytes);
-            if is_live_newest {
-                kept_live_newest -= 1;
-            }
+            kept_count = kept_count.saturating_sub(1);
             published[i].eviction = Some(Eviction::OverBudget);
         }
     }
@@ -2211,39 +2289,8 @@ fn make_tree_writable_best_effort(path: &Path) {
             }
         }
     } else {
-        // On Unix, unlinking a `0444` file only requires write permission on
-        // its parent directory; leaving regular files `0444` ensures removing a
-        // published base never weakens read-only permissions on a hard-linked
-        // lane inode.
-        #[cfg(not(unix))]
-        {
-            let _ = set_file_writable(path);
-        }
+        let _ = set_file_writable(path);
     }
-}
-
-/// Hard-link `entry/<name>` to `dst` and verify the linked file is the exact
-/// sealed inode already opened as `source`. Returns `false` (leaving no file at
-/// `dst`) if hard-linking fails or the inode does not match so the caller can
-/// fall back to a full copy.
-fn try_hard_link_sealed_file(entry: &Path, name: &str, source: &File, dst: &Path) -> bool {
-    if fs::hard_link(entry.join(name), dst).is_err() {
-        return false;
-    }
-    let verified = (|| -> Result<bool> {
-        let linked = File::open(dst)?;
-        require_sealed(&linked, name, None)?;
-        let src_rec = file_record(source, String::new())?;
-        let dst_rec = file_record(&linked, String::new())?;
-        Ok(src_rec.dev == dst_rec.dev
-            && src_rec.ino == dst_rec.ino
-            && src_rec.ino_hi == dst_rec.ino_hi)
-    })()
-    .unwrap_or(false);
-    if !verified {
-        let _ = fs::remove_file(dst);
-    }
-    verified
 }
 
 /// A lane's lease and its base, admitted for reading: the one place a lane's
@@ -8538,6 +8585,7 @@ mod tests {
         );
 
         let lease_a = provision_stacked_worktree(&anchor, &lane_a).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         assert_eq!(lease_a.generation_id, 1);
         let entry_a = published_dir(&anchor, &lease_a);
         assert!(entry_a.is_dir());
@@ -8557,6 +8605,7 @@ mod tests {
             ],
         );
         let lease_b = provision_stacked_worktree(&anchor, &lane_b).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         assert_eq!(lease_b.generation_id, 2);
 
         let common = registered_common_git_dir(&anchor).unwrap();
@@ -8620,28 +8669,6 @@ mod tests {
     #[cfg(feature = "parse")]
     fn make_tree_writable(dir: &Path) {
         make_tree_writable_best_effort(dir);
-        // Production `make_tree_writable_best_effort` intentionally leaves
-        // `0444` regular files read-only on Unix so unlinking a published base
-        // never weakens hard-linked lane inodes. Tests that explicitly tamper
-        // with a tree chmod regular files writable here.
-        fn chmod_files(path: &Path) {
-            let Ok(meta) = fs::symlink_metadata(path) else {
-                return;
-            };
-            if meta.file_type().is_symlink() {
-                return;
-            }
-            if meta.is_dir() {
-                if let Ok(entries) = fs::read_dir(path) {
-                    for entry in entries.flatten() {
-                        chmod_files(&entry.path());
-                    }
-                }
-            } else {
-                let _ = set_file_writable(path);
-            }
-        }
-        chmod_files(dir);
     }
 
     /// The shared cache entry a lane was admitted from: the one place a test
@@ -8668,16 +8695,13 @@ mod tests {
         bases_root_dir(&registered_common_git_dir(&anchor.canonicalize().unwrap()).unwrap())
     }
 
-    /// Replace `file` with a new inode whose last byte is flipped, then reseal
-    /// it. Replacing rather than overwriting in place avoids mutating a shared
-    /// hard-linked lane inode when a test corrupts a published cache entry.
+    /// Flip the last byte of `file` (made writable first), then reseal it.
     #[cfg(feature = "parse")]
     fn corrupt_last_byte(file: &Path) {
         make_tree_writable_best_effort(file.parent().unwrap());
         let mut bytes = fs::read(file).unwrap();
         let last = bytes.len() - 1;
         bytes[last] ^= 0xff;
-        let _ = fs::remove_file(file);
         fs::write(file, &bytes).unwrap();
         set_file_readonly(file).unwrap();
     }
@@ -8740,12 +8764,15 @@ mod tests {
         let lane_b = add_lane(&anchor, &root, "lane-b");
         let lane_c = add_lane(&anchor, &root, "lane-c");
         let lease = provision_stacked_worktree(&anchor, &lane_a).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         let entry = published_dir(&anchor, &lease);
         let honest_manifest = fs::read(entry.join("manifest.json")).unwrap();
 
         // Bytes that no longer hash to the manifest: nobody reads the entry, so
         // it is a bad cache line, replaced, not a conflict.
         corrupt_last_byte(&entry.join("base.sqlite"));
+        let _ = publish_base_snapshot(&anchor)
+            .expect("an entry whose bytes no longer hash to the manifest is replaced");
         let lease_b = provision_stacked_worktree(&anchor, &lane_b)
             .expect("an entry whose bytes no longer hash to the manifest is replaced");
         assert_eq!(lease_b.base.sha256, lease.base.sha256);
@@ -8762,6 +8789,7 @@ mod tests {
             serde_json::to_vec_pretty(&manifest).unwrap(),
         )
         .unwrap();
+        let _ = publish_base_snapshot(&anchor).expect("a manifest for another head is replaced");
         provision_stacked_worktree(&anchor, &lane_c)
             .expect("a manifest for another head is replaced");
         let republished: BaseManifest =
@@ -8927,6 +8955,7 @@ mod tests {
         let lane_a = add_lane(&anchor, &root, "lane-a");
         let lane_b = add_lane(&anchor, &root, "lane-b");
         provision_stacked_worktree(&anchor, &lane_a).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
 
         // Advance the donor to generation 2 and stack lane-b on it.
         fs::write(anchor.join("src/extra.rs"), "pub fn gen2() {}\n").unwrap();
@@ -8942,6 +8971,7 @@ mod tests {
             ],
         );
         provision_stacked_worktree(&anchor, &lane_b).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         let common = registered_common_git_dir(&anchor).unwrap();
 
         // lane-a becomes unreachable: unmounted and locked. GC reads no lease, so
@@ -9323,25 +9353,22 @@ mod tests {
             f.write_all(&bytes[at..at + 1]).unwrap();
             f.set_modified(orig_mtime).unwrap();
         }
+        set_file_readonly(&base_sqlite).unwrap();
 
-        // A writable base is refused even when mtime, len, and ino match.
-        // (Hard-linked `0444` bases intentionally tolerate `ctime_ns`-only
-        // changes from `link`/`unlink` once sealed.)
         match StackedStore::open(&lane) {
             Err(e) => {
                 let m = format!("{e:#}");
                 eprintln!("attack_16 refused with: {m}");
                 assert!(
-                    m.contains("writable") || m.contains("replaced or modified"),
-                    "refused, but not by seal/identity check: {m}"
+                    m.contains("replaced or modified"),
+                    "refused, but not by the identity check: {m}"
                 );
             }
             Ok(stacked) => {
                 let names = symbol_names(&stacked, "src/svc.go");
-                panic!("writable in-place edit with restored mtime was accepted; src/svc.go symbols now {names:?}");
+                panic!("in-place edit with restored mtime was accepted; src/svc.go symbols now {names:?}");
             }
         }
-        set_file_readonly(&base_sqlite).unwrap();
         let _ = remove_readonly_tree(&root);
     }
 
@@ -9716,11 +9743,11 @@ mod tests {
         seed_indexed_git_repo(&anchor);
         let lane = add_lane(&anchor, &root, "lane");
         let lease = provision_stacked_worktree(&anchor, &lane).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         let entry = published_dir(&anchor, &lease);
         let manifest = entry.join("manifest.json");
         let good = fs::read(&manifest).unwrap();
-        make_tree_writable_best_effort(&entry);
-        set_file_writable(&manifest).unwrap();
+        make_tree_writable(&entry);
         let head_of = |lane: &Path| {
             StackedStore::open(lane)
                 .expect("a lane does not read the cache manifest")
@@ -9751,6 +9778,7 @@ mod tests {
         let lane_a = add_lane(&anchor, &root, "lane-a");
         let lane_b = add_lane(&anchor, &root, "lane-b");
         let lease_a = provision_stacked_worktree(&anchor, &lane_a).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         // donor advances: new commit, new generation
         fs::write(anchor.join("src/more.rs"), "pub fn more() {}\n").unwrap();
         run_git_ok(&anchor, &["add", "."]);
@@ -9765,6 +9793,7 @@ mod tests {
             ],
         );
         let lease_b = provision_stacked_worktree(&anchor, &lane_b).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         assert_ne!(
             published_dir(&anchor, &lease_a),
             published_dir(&anchor, &lease_b)
@@ -9886,6 +9915,7 @@ mod tests {
         let lane_a = add_lane(&anchor, &root, "lane-a");
         let lane_b = add_lane(&anchor, &root, "lane-b");
         let lease = provision_stacked_worktree(&anchor, &lane_a).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         let entry = published_dir(&anchor, &lease);
         make_tree_writable(&entry);
         fs::write(entry.join("manifest.json"), vec![b' '; 2 << 20]).unwrap();
@@ -9894,6 +9924,7 @@ mod tests {
             .expect_err("a 2 MiB manifest must be refused, not slurped")
             .to_string();
         assert!(err.contains("larger than"), "unexpected error: {err}");
+        let _ = publish_base_snapshot(&anchor).expect("the bad entry is replaced");
         provision_stacked_worktree(&anchor, &lane_b).expect("the bad entry is replaced");
         assert!(fs::metadata(entry.join("manifest.json")).unwrap().len() < 4096);
         let _ = remove_readonly_tree(&root);
@@ -9938,12 +9969,14 @@ mod tests {
         let lane_a = add_lane(&anchor, &root, "lane-a");
         let lane_b = add_lane(&anchor, &root, "lane-b");
         let lease = provision_stacked_worktree(&anchor, &lane_a).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         let entry = published_dir(&anchor, &lease);
         corrupt_last_byte(&entry.join("base.sqlite"));
         set_dir_mode(&entry, 0o555).unwrap();
 
         // lane-a stands on its own clone, so nothing is "leased" in the cache:
         // the damaged entry is replaced for lane-b and lane-a is unaffected.
+        let _ = publish_base_snapshot(&anchor).expect("a damaged entry is replaced");
         provision_stacked_worktree(&anchor, &lane_b).expect("a damaged entry is replaced");
         StackedStore::open(&lane_b).expect("the replacement base opens");
         StackedStore::open(&lane_a).expect("lane-a is unaffected");
@@ -10270,18 +10303,6 @@ mod tests {
         let hold = base_dir.join("hold.sqlite");
         fs::rename(&sqlite, &hold).unwrap();
         fs::rename(&hold, &sqlite).unwrap();
-        // Same sealed 0444 inode with only ctime_ns changed (equivalent to
-        // link/unlink on a hard-linked base) is tolerated.
-        StackedStore::open(&lane).expect("same sealed inode with ctime_ns bump is tolerated");
-        // Replacing with a new inode (copy + rename) must still be refused.
-        let orig_mtime = fs::metadata(&sqlite).unwrap().modified().unwrap();
-        fs::copy(&sqlite, &hold).unwrap();
-        set_file_writable(&hold).unwrap();
-        let f = fs::OpenOptions::new().write(true).open(&hold).unwrap();
-        f.set_modified(orig_mtime).unwrap();
-        drop(f);
-        set_file_readonly(&hold).unwrap();
-        fs::rename(&hold, &sqlite).unwrap();
         match StackedStore::open(&lane) {
             Err(e) => {
                 let m = format!("{e:#}");
@@ -10291,7 +10312,7 @@ mod tests {
                     "refused for another reason: {m}"
                 );
             }
-            Ok(_) => panic!("file replaced with a different inode: open accepted"),
+            Ok(_) => panic!("file swapped away and back: open accepted"),
         }
         let _ = remove_readonly_tree(&root);
     }
@@ -10515,6 +10536,7 @@ mod tests {
         let lane_a = add_lane(&anchor, &root, "lane-a");
         let lane_b = add_lane(&anchor, &root, "lane-b");
         let lease = provision_stacked_worktree(&anchor, &lane_a).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         let entry = published_dir(&anchor, &lease);
         let mp = entry.join("manifest.json");
         make_tree_writable(&entry);
@@ -10529,6 +10551,8 @@ mod tests {
             read_base_manifest(&entry).is_err(),
             "fixture: the manifest is legacy"
         );
+        let _ = publish_base_snapshot(&anchor)
+            .expect("a legacy entry is replaced on the first publish, not refused");
         provision_stacked_worktree(&anchor, &lane_b)
             .expect("a legacy entry is replaced on the first provision, not refused");
         assert_eq!(
@@ -10549,6 +10573,7 @@ mod tests {
         let lane1 = add_lane(&anchor, &root, "lane-1");
         let lane2 = add_lane(&anchor, &root, "lane-2");
         let lease = provision_stacked_worktree(&anchor, &lane1).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         corrupt_last_byte(&published_dir(&anchor, &lease).join("base.sqlite"));
         // lane-1 becomes unverifiable (unmounted)
         let away = root.join("lane-1.away");
@@ -10575,6 +10600,7 @@ mod tests {
         let lane = add_lane(&anchor, &root, "lane");
         let lane_new = add_lane(&anchor, &root, "lane-new");
         let lease = provision_stacked_worktree(&anchor, &lane).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         let old_entry = published_dir(&anchor, &lease);
         let mut stacked = StackedStore::open(&lane).unwrap();
         let admitted_head = stacked.base_store().latest_generation_head_sha().unwrap();
@@ -10592,6 +10618,7 @@ mod tests {
             ],
         );
         let lease_new = provision_stacked_worktree(&anchor, &lane_new).unwrap();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         assert_ne!(published_dir(&anchor, &lease_new), old_entry);
         let common = registered_common_git_dir(&anchor.canonicalize().unwrap()).unwrap();
         let report = gc_unused_bases(&common).unwrap();
@@ -10995,6 +11022,7 @@ mod tests {
             .iter()
             .map(|l| provision_stacked_worktree(&anchor, l).unwrap())
             .collect();
+        let _ = publish_base_snapshot(&anchor).unwrap();
         let admitted_head = StackedStore::open(&lanes[0])
             .unwrap()
             .base_store()

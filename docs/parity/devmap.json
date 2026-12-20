@@ -1,6 +1,6 @@
 {
-  "schema_version": 3,
-  "updated_date": "2026-12-18",
+  "schema_version": 4,
+  "updated_date": "2026-12-20",
   "tools": [
     {
       "id": "devmap",
@@ -100,6 +100,10 @@
     {
       "id": "install_footprint",
       "name": "Install footprint"
+    },
+    {
+      "id": "embeddability",
+      "name": "Embeddability"
     }
   ],
   "cells": [
@@ -190,6 +194,16 @@
       "manifest_ref": "benchmarks/results/competition/20261105-orbit/summary.json"
     },
     {
+      "tool_id": "devmap",
+      "dimension_id": "embeddability",
+      "status": "verified",
+      "summary": "Embeddable Rust crates (read-side store/query/analyze crates vendored by Waylode), standalone CLI binary, and stdio MCP server",
+      "pinned_version": "0.2.5",
+      "verified_date": "2026-12-20",
+      "source_type": "public_doc",
+      "source_ref": "docs/STACK.md"
+    },
+    {
       "tool_id": "sourcegraph-scip",
       "dimension_id": "languages_covered",
       "status": "verified",
@@ -202,27 +216,37 @@
     {
       "tool_id": "sourcegraph-scip",
       "dimension_id": "symbol_reference_accuracy",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Sourcegraph/SCIP binary on the benchmark corpora to measure symbol and reference accuracy"
     },
     {
       "tool_id": "sourcegraph-scip",
       "dimension_id": "impact_affected_test_recall",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "accuracy_harness",
+      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters sourcegraph-scip=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
     },
     {
       "tool_id": "sourcegraph-scip",
       "dimension_id": "index_build_incremental_time",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Sourcegraph/SCIP binary on the benchmark corpora to measure index build and incremental update time"
     },
     {
       "tool_id": "sourcegraph-scip",
       "dimension_id": "query_latency",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Sourcegraph/SCIP binary on the benchmark corpora to measure query latency"
     },
     {
       "tool_id": "sourcegraph-scip",
       "dimension_id": "store_size",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Sourcegraph/SCIP binary on the benchmark corpora to measure store size"
     },
     {
       "tool_id": "sourcegraph-scip",
@@ -245,6 +269,16 @@
       "source_ref": "https://github.com/sourcegraph/scip/releases/tag/v0.10.0"
     },
     {
+      "tool_id": "sourcegraph-scip",
+      "dimension_id": "embeddability",
+      "status": "verified",
+      "summary": "Protobuf SCIP index schema with Go/Rust/TS bindings; indexers run as standalone CLIs rather than an in-process library",
+      "pinned_version": "v0.10.0",
+      "verified_date": "2026-12-20",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/sourcegraph/scip/releases/tag/v0.10.0"
+    },
+    {
       "tool_id": "github-codeql",
       "dimension_id": "languages_covered",
       "status": "verified",
@@ -257,27 +291,37 @@
     {
       "tool_id": "github-codeql",
       "dimension_id": "symbol_reference_accuracy",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned GitHub CodeQL binary on the benchmark corpora to measure symbol and reference accuracy"
     },
     {
       "tool_id": "github-codeql",
       "dimension_id": "impact_affected_test_recall",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "accuracy_harness",
+      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters github-codeql=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
     },
     {
       "tool_id": "github-codeql",
       "dimension_id": "index_build_incremental_time",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned GitHub CodeQL binary on the benchmark corpora to measure index build and incremental update time"
     },
     {
       "tool_id": "github-codeql",
       "dimension_id": "query_latency",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned GitHub CodeQL binary on the benchmark corpora to measure query latency"
     },
     {
       "tool_id": "github-codeql",
       "dimension_id": "store_size",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned GitHub CodeQL binary on the benchmark corpora to measure store size"
     },
     {
       "tool_id": "github-codeql",
@@ -300,6 +344,16 @@
       "source_ref": "https://github.com/github/codeql-cli-binaries/releases/tag/v2.27.7"
     },
     {
+      "tool_id": "github-codeql",
+      "dimension_id": "embeddability",
+      "status": "verified",
+      "summary": "Standalone CLI and VS Code extension only; no embeddable library API for third-party hosts",
+      "pinned_version": "v2.27.7",
+      "verified_date": "2026-12-20",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/github/codeql-cli-binaries/releases/tag/v2.27.7"
+    },
+    {
       "tool_id": "semgrep",
       "dimension_id": "languages_covered",
       "status": "verified",
@@ -312,27 +366,37 @@
     {
       "tool_id": "semgrep",
       "dimension_id": "symbol_reference_accuracy",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Semgrep binary on the benchmark corpora to measure symbol and reference accuracy"
     },
     {
       "tool_id": "semgrep",
       "dimension_id": "impact_affected_test_recall",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "accuracy_harness",
+      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters semgrep=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
     },
     {
       "tool_id": "semgrep",
       "dimension_id": "index_build_incremental_time",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Semgrep binary on the benchmark corpora to measure index build and incremental update time"
     },
     {
       "tool_id": "semgrep",
       "dimension_id": "query_latency",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Semgrep binary on the benchmark corpora to measure query latency"
     },
     {
       "tool_id": "semgrep",
       "dimension_id": "store_size",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Semgrep binary on the benchmark corpora to measure store size"
     },
     {
       "tool_id": "semgrep",
@@ -355,6 +419,16 @@
       "source_ref": "https://github.com/semgrep/semgrep/releases/tag/v1.190.0"
     },
     {
+      "tool_id": "semgrep",
+      "dimension_id": "embeddability",
+      "status": "verified",
+      "summary": "CLI, Python package, and official MCP server; native OCaml/Rust engine is invoked via subprocess rather than embedded as a library",
+      "pinned_version": "v1.190.0",
+      "verified_date": "2026-12-20",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/semgrep/semgrep/releases/tag/v1.190.0"
+    },
+    {
       "tool_id": "aider-repo-map",
       "dimension_id": "languages_covered",
       "status": "verified",
@@ -367,27 +441,37 @@
     {
       "tool_id": "aider-repo-map",
       "dimension_id": "symbol_reference_accuracy",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Aider repo-map binary on the benchmark corpora to measure symbol and reference accuracy"
     },
     {
       "tool_id": "aider-repo-map",
       "dimension_id": "impact_affected_test_recall",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "accuracy_harness",
+      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters aider-repo-map=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
     },
     {
       "tool_id": "aider-repo-map",
       "dimension_id": "index_build_incremental_time",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Aider repo-map binary on the benchmark corpora to measure index build and incremental update time"
     },
     {
       "tool_id": "aider-repo-map",
       "dimension_id": "query_latency",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Aider repo-map binary on the benchmark corpora to measure query latency"
     },
     {
       "tool_id": "aider-repo-map",
       "dimension_id": "store_size",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Aider repo-map binary on the benchmark corpora to measure store size"
     },
     {
       "tool_id": "aider-repo-map",
@@ -410,6 +494,16 @@
       "source_ref": "https://github.com/Aider-AI/aider/releases/tag/v0.86.0"
     },
     {
+      "tool_id": "aider-repo-map",
+      "dimension_id": "embeddability",
+      "status": "verified",
+      "summary": "Python module (`aider.repomap`) embedded inside aider-chat; importable from Python but not packaged as a standalone library or MCP server",
+      "pinned_version": "v0.86.0",
+      "verified_date": "2026-12-20",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/Aider-AI/aider/releases/tag/v0.86.0"
+    },
+    {
       "tool_id": "serena",
       "dimension_id": "languages_covered",
       "status": "verified",
@@ -422,27 +516,37 @@
     {
       "tool_id": "serena",
       "dimension_id": "symbol_reference_accuracy",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Serena binary on the benchmark corpora to measure symbol and reference accuracy"
     },
     {
       "tool_id": "serena",
       "dimension_id": "impact_affected_test_recall",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "accuracy_harness",
+      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters serena=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
     },
     {
       "tool_id": "serena",
       "dimension_id": "index_build_incremental_time",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Serena binary on the benchmark corpora to measure index build and incremental update time"
     },
     {
       "tool_id": "serena",
       "dimension_id": "query_latency",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Serena binary on the benchmark corpora to measure query latency"
     },
     {
       "tool_id": "serena",
       "dimension_id": "store_size",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Requires running benchmarks/competition_bench.py with a pinned Serena binary on the benchmark corpora to measure store size"
     },
     {
       "tool_id": "serena",
@@ -461,6 +565,16 @@
       "summary": "Python/uvx package that spawns per-language LSP servers on demand",
       "pinned_version": "v2.1.0",
       "verified_date": "2026-12-18",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/oraios/serena/releases/tag/v2.1.0"
+    },
+    {
+      "tool_id": "serena",
+      "dimension_id": "embeddability",
+      "status": "verified",
+      "summary": "Python MCP server and CLI wrapping external per-language LSP processes; embeddable via MCP or Python agent toolkit",
+      "pinned_version": "v2.1.0",
+      "verified_date": "2026-12-20",
       "source_type": "public_doc",
       "source_ref": "https://github.com/oraios/serena/releases/tag/v2.1.0"
     },
@@ -489,7 +603,9 @@
     {
       "tool_id": "codegraph",
       "dimension_id": "impact_affected_test_recall",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "accuracy_harness",
+      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters codegraph=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
     },
     {
       "tool_id": "codegraph",
@@ -527,7 +643,12 @@
     {
       "tool_id": "codegraph",
       "dimension_id": "mcp_tool_coverage",
-      "status": "unverified"
+      "status": "verified",
+      "summary": "MCP stdio server (`codegraph serve --mcp`) exposing `codegraph_explore` by default; 7 additional tools (`node`, `search`, `callers`, `callees`, `impact`, `files`, `status`) opt-in via `CODEGRAPH_MCP_TOOLS`",
+      "pinned_version": "v1.6.0",
+      "verified_date": "2026-12-20",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/colbymchenry/codegraph/releases/tag/v1.6.0"
     },
     {
       "tool_id": "codegraph",
@@ -539,6 +660,16 @@
       "source_type": "reproduced_run",
       "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
       "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "codegraph",
+      "dimension_id": "embeddability",
+      "status": "verified",
+      "summary": "Standalone native CLI and stdio MCP server (`codegraph serve --mcp`); no published embeddable library crate",
+      "pinned_version": "v1.6.0",
+      "verified_date": "2026-12-20",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/colbymchenry/codegraph/releases/tag/v1.6.0"
     },
     {
       "tool_id": "codebase-memory-mcp",
@@ -565,7 +696,9 @@
     {
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "impact_affected_test_recall",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "accuracy_harness",
+      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters codebase-memory-mcp=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
     },
     {
       "tool_id": "codebase-memory-mcp",
@@ -592,17 +725,39 @@
     {
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "store_size",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "20260914-v0.2.2 ran codebase-memory-mcp with --persistence false; requires re-running benchmarks/competition_bench.py --cbm-persistence with pinned binary"
     },
     {
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "mcp_tool_coverage",
-      "status": "unverified"
+      "status": "verified",
+      "summary": "15 native MCP tools over stdio (search, call-path trace, architecture, impact analysis, Cypher queries, dead-code detection, and ADR management) backed by a shared local daemon",
+      "pinned_version": "v0.10.8",
+      "verified_date": "2026-12-20",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.10.8"
     },
     {
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "install_footprint",
-      "status": "unverified"
+      "status": "verified",
+      "summary": "Single native C binary with vendored tree-sitter grammars (~40 MB release archive; no language runtime); cold peak RSS unstable under 50 ms sampling",
+      "pinned_version": "v0.10.8",
+      "verified_date": "2026-12-20",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.10.8"
+    },
+    {
+      "tool_id": "codebase-memory-mcp",
+      "dimension_id": "embeddability",
+      "status": "verified",
+      "summary": "Standalone native C binary with stdio MCP server and shared local daemon; no embeddable library API",
+      "pinned_version": "v0.10.8",
+      "verified_date": "2026-12-20",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/DeusData/codebase-memory-mcp/releases/tag/v0.10.8"
     },
     {
       "tool_id": "graphify",
@@ -629,7 +784,9 @@
     {
       "tool_id": "graphify",
       "dimension_id": "impact_affected_test_recall",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "accuracy_harness",
+      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters graphify=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
     },
     {
       "tool_id": "graphify",
@@ -667,7 +824,12 @@
     {
       "tool_id": "graphify",
       "dimension_id": "mcp_tool_coverage",
-      "status": "unverified"
+      "status": "verified",
+      "summary": "Optional MCP server (`graphifyy[mcp]`, stdio and Streamable HTTP) exposing `query_graph`, `get_node`, `get_neighbors`, `shortest_path`, `list_prs`, `get_pr_impact`, and `triage_prs`",
+      "pinned_version": "0.9.59",
+      "verified_date": "2026-12-20",
+      "source_type": "public_doc",
+      "source_ref": "https://pypi.org/project/graphifyy/0.9.59/"
     },
     {
       "tool_id": "graphify",
@@ -679,6 +841,16 @@
       "source_type": "reproduced_run",
       "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
       "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "graphify",
+      "dimension_id": "embeddability",
+      "status": "verified",
+      "summary": "Python package (`graphifyy`) importable as a Python module with CLI, stdio/HTTP MCP server, and portable `graph.json` output",
+      "pinned_version": "0.9.59",
+      "verified_date": "2026-12-20",
+      "source_type": "public_doc",
+      "source_ref": "https://pypi.org/project/graphifyy/0.9.59/"
     },
     {
       "tool_id": "gitnexus",
@@ -705,7 +877,9 @@
     {
       "tool_id": "gitnexus",
       "dimension_id": "impact_affected_test_recall",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "accuracy_harness",
+      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters gitnexus=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
     },
     {
       "tool_id": "gitnexus",
@@ -743,7 +917,12 @@
     {
       "tool_id": "gitnexus",
       "dimension_id": "mcp_tool_coverage",
-      "status": "unverified"
+      "status": "verified",
+      "summary": "Built-in MCP server (`gitnexus mcp`) exposing graph query, symbol context, blast-radius impact, and Cypher query tools over stdio",
+      "pinned_version": "1.6.9",
+      "verified_date": "2026-12-20",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/abhigyanpatwari/GitNexus/releases/tag/v1.6.9"
     },
     {
       "tool_id": "gitnexus",
@@ -755,6 +934,16 @@
       "source_type": "reproduced_run",
       "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
       "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+    },
+    {
+      "tool_id": "gitnexus",
+      "dimension_id": "embeddability",
+      "status": "verified",
+      "summary": "Standalone CLI and stdio MCP server (`gitnexus mcp`); not packaged as an embeddable in-process library",
+      "pinned_version": "1.6.9",
+      "verified_date": "2026-12-20",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/abhigyanpatwari/GitNexus/releases/tag/v1.6.9"
     },
     {
       "tool_id": "gortex",
@@ -781,7 +970,9 @@
     {
       "tool_id": "gortex",
       "dimension_id": "impact_affected_test_recall",
-      "status": "unverified"
+      "status": "unverified",
+      "verification_path": "accuracy_harness",
+      "blocker_reason": "Requires running benchmarks/accuracy/run_accuracy.py --peer-adapters gortex=<binary> on the 113 breaking PRs (ripgrep, zap, zod) with a pinned local binary"
     },
     {
       "tool_id": "gortex",
@@ -819,12 +1010,32 @@
     {
       "tool_id": "gortex",
       "dimension_id": "mcp_tool_coverage",
-      "status": "unverified"
+      "status": "verified",
+      "summary": "16+ native MCP tools served via the Gortex daemon (`index_repository`, `reindex_repository`, `get_symbol`, `search_symbols`, `get_callers`, `get_call_chain`, `find_usages`, `find_implementations`, etc.)",
+      "pinned_version": "v0.64.3",
+      "verified_date": "2026-12-20",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/zzet/gortex/releases/tag/v0.64.3"
     },
     {
       "tool_id": "gortex",
       "dimension_id": "install_footprint",
-      "status": "unverified"
+      "status": "verified",
+      "summary": "Single signed native Go binary (~51 MB release archive; Homebrew/tarball/deb/rpm/Scoop) running a resident background daemon; cold peak RSS not CLI-comparable",
+      "pinned_version": "v0.64.3",
+      "verified_date": "2026-12-20",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/zzet/gortex/releases/tag/v0.64.3"
+    },
+    {
+      "tool_id": "gortex",
+      "dimension_id": "embeddability",
+      "status": "verified",
+      "summary": "Standalone Go binary and resident daemon exposing CLI and MCP tools; Go packages live under `internal/` and are not externally importable",
+      "pinned_version": "v0.64.3",
+      "verified_date": "2026-12-20",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/zzet/gortex/releases/tag/v0.64.3"
     }
   ]
 }

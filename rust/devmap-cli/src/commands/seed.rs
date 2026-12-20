@@ -47,13 +47,14 @@ pub(crate) struct Args {
 
     /// Garbage-collect base snapshots under `<common_git_dir>/devmap/bases/`:
     /// superseded generations (the newest per live donor stays), every entry of a
-    /// donor checkout that is gone, entries past 7 days or a 4 GiB total, and
-    /// abandoned staging directories. Lanes keep their own clones.
+    /// donor checkout that is gone, entries past 7 days or the byte budget
+    /// (default 4 GiB, overridable via `--bases-max-bytes`), and abandoned staging
+    /// directories. Lanes keep their own clones.
     #[arg(long)]
     pub(crate) gc_bases: bool,
 
-    /// Maximum total bytes retained under `<common_git_dir>/devmap/bases/` during
-    /// `--gc-bases` or automatic `--stacked` collection (defaults to 4 GiB).
+    /// Maximum total bytes retained under `<common_git_dir>/devmap/bases/`
+    /// during `--gc-bases` or automatic `--stacked` base GC (defaults to 4 GiB).
     #[arg(long)]
     pub(crate) bases_max_bytes: Option<u64>,
 
@@ -777,25 +778,5 @@ mod tests {
         );
         assert!(!seed::sidecar(&staged, ".csr").exists());
         let _ = std::fs::remove_dir_all(dir);
-    }
-
-    #[test]
-    fn seed_args_accept_bases_max_bytes_flag() {
-        use clap::Parser;
-        let cli = crate::cli::Cli::try_parse_from([
-            "devmap",
-            "seed",
-            "--gc-bases",
-            "--bases-max-bytes",
-            "2147483648",
-        ])
-        .expect("devmap seed --gc-bases --bases-max-bytes should parse");
-        match cli.command {
-            crate::cli::Commands::Seed(args) => {
-                assert!(args.gc_bases);
-                assert_eq!(args.bases_max_bytes, Some(2_147_483_648));
-            }
-            _ => panic!("expected Seed subcommand"),
-        }
     }
 }

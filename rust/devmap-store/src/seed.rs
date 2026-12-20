@@ -640,6 +640,45 @@ pub fn clone_or_copy_file(source: &std::fs::File, staged: &Path) -> Result<SeedM
     copied.map(|()| SeedMethod::Copy)
 }
 
+/// Probe whether copy-on-write reflink (`fclonefileat` / `FICLONE`) is
+/// supported for files cloned from `src_dir` into `dst_dir`.
+///
+/// Writes a single 4 KiB temporary file in `src_dir`, attempts `try_clone_file`
+/// into `dst_dir`, and removes both probe files before returning. Returns
+/// `false` on non-reflink filesystems (e.g. Linux ext4, tmpfs, overlayfs),
+/// cross-filesystem paths, or if probe files cannot be created.
+pub fn probe_reflink_supported(src_dir: &Path, dst_dir: &Path) -> bool {
+    use std::io::Write;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static PROBE_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    let src_path = src_dir.join(format!(".reflink-probe-src-{pid}-{seq}"));
+    let dst_path = dst_dir.join(format!(".reflink-probe-dst-{pid}-{seq}"));
+
+    let _ = std::fs::remove_file(&src_path);
+    let _ = std::fs::remove_file(&dst_path);
+
+    let supported = (|| -> Option<bool> {
+        {
+            let mut f = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&src_path)
+                .ok()?;
+            f.write_all(&[0u8; 4096]).ok()?;
+        }
+        let src_file = std::fs::File::open(&src_path).ok()?;
+        Some(try_clone_file(&src_file, &dst_path))
+    })()
+    .unwrap_or(false);
+
+    let _ = std::fs::remove_file(&dst_path);
+    let _ = std::fs::remove_file(&src_path);
+    supported
+}
+
 /// `read` of `file` at an absolute `offset`: the shared file offset of `file`
 /// (and of every descriptor duplicated from it) is neither used nor moved.
 pub fn read_file_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> std::io::Result<usize> {
