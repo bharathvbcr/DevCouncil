@@ -163,21 +163,34 @@ export function parseRustCliCommands(src) {
 }
 
 /**
- * Parse `const TOOLS: &[ToolDef]` and `pub const CORE_TOOL_NAMES` from
- * `rust/devmap-serve/src/mcp.rs`.
+ * Parse `const TOOLS: &[ToolDef]` from `rust/devmap-serve/src/mcp.rs` and
+ * derive the `core` profile tool set from `protocols/devmap/tools.v1.json`
+ * (falling back to `pub const CORE_TOOL_NAMES` if no manifest is passed).
  */
-export function parseDevmapMcpTools(src) {
+export function parseDevmapMcpTools(src, toolsManifestSrc = null) {
   const toolsMatch = src.match(/const\s+TOOLS:\s*&\[ToolDef\]\s*=\s*&\[([\s\S]*?)\n\];/);
   if (!toolsMatch) {
     throw new Error("Could not locate `const TOOLS: &[ToolDef]` in mcp.rs");
   }
-  const coreMatch = src.match(/pub\s+const\s+CORE_TOOL_NAMES:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\n\];/);
-  if (!coreMatch) {
-    throw new Error("Could not locate `pub const CORE_TOOL_NAMES` in mcp.rs");
-  }
   const coreSet = new Set();
-  for (const cm of coreMatch[1].matchAll(/"([^"]+)"/g)) {
-    coreSet.add(cm[1]);
+  if (typeof toolsManifestSrc === "string") {
+    const manifest = JSON.parse(toolsManifestSrc);
+    if (!Array.isArray(manifest?.tools)) {
+      throw new Error("Could not locate `tools` array in protocols/devmap/tools.v1.json");
+    }
+    for (const entry of manifest.tools) {
+      if (Array.isArray(entry?.profiles) && entry.profiles.includes("core") && typeof entry.name === "string") {
+        coreSet.add(entry.name);
+      }
+    }
+  } else {
+    const coreMatch = src.match(/pub\s+const\s+CORE_TOOL_NAMES:\s*&\[&str\]\s*=\s*&\[([\s\S]*?)\n\];/);
+    if (!coreMatch) {
+      throw new Error("Could not locate `pub const CORE_TOOL_NAMES` in mcp.rs");
+    }
+    for (const cm of coreMatch[1].matchAll(/"([^"]+)"/g)) {
+      coreSet.add(cm[1]);
+    }
   }
 
   const categoryLabels = {
@@ -237,6 +250,7 @@ export function loadRegistry(root = REPO_ROOT) {
   const goTools = readUtf8(path.join(root, "backend/go_orchestrator/dc/toolspecs.go"));
   const rustCli = readUtf8(path.join(root, "rust/devmap-cli/src/cli.rs"));
   const rustMcp = readUtf8(path.join(root, "rust/devmap-serve/src/mcp.rs"));
+  const toolsManifest = readUtf8(path.join(root, "protocols/devmap/tools.v1.json"));
   const rustSchema = readUtf8(path.join(root, "rust/devmap-store/src/schema.rs"));
   const rustCache = readUtf8(path.join(root, "rust/devmap-extract/src/cache.rs"));
 
@@ -244,7 +258,7 @@ export function loadRegistry(root = REPO_ROOT) {
   const goSubcommands = goCommandsAll.filter((c) => !c.name.startsWith("-"));
   const goToolSpecs = parseGoToolSpecs(goTools);
   const devmapCommands = parseRustCliCommands(rustCli);
-  const { tools: devmapMcpTools, coreCount: devmapCoreCount } = parseDevmapMcpTools(rustMcp);
+  const { tools: devmapMcpTools, coreCount: devmapCoreCount } = parseDevmapMcpTools(rustMcp, toolsManifest);
   const schemas = parseSchemaVersions(rustSchema, rustCache);
 
   return {
