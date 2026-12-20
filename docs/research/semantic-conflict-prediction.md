@@ -3,8 +3,8 @@
 - **Study ID**: `semantic-conflict-prediction`
 - **Repository**: `DevCouncil`
 - **Flag**: `DEVMAP_EXP_SEMANTIC_CONFLICT` (environment variable; `1|true|yes|on|hybrid` enables hybrid mode, `callgraph|2310` enables unaliased call-graph ablation, `alias|2507` enables scoped alias-filtered override ablation; off by default)
-- **Code references**: `rust/devmap-query/src/semantic_conflict.rs`, `rust/devmap-query/src/merge_queue.rs`, `benchmarks/semantic-conflict/{corpus.json,run_benchmark.py,test_semantic_conflict.py,README.md}`
-- **Status**: `active` (first-trial decision: `iterate` toward historical open-source validation)
+- **Code references**: `rust/devmap-query/src/merge_queue.rs`, `benchmarks/semantic-conflict/{corpus.json,corpus_v2_historical.json,report_v2_historical.json,run_benchmark.py,test_semantic_conflict.py,README.md}` (`rust/devmap-query/src/semantic_conflict.rs` and `DEVMAP_EXP_SEMANTIC_CONFLICT` removed upon `drop`)
+- **Status**: `drop` (Trial 1: `iterate`; Trial 2 historical OSS validation refuted `exp_hybrid`)
 - **Owning loop**: `devmap-query`
 
 ## Pre-stated hypothesis
@@ -70,20 +70,61 @@ The approach is refuted (and must be dropped or iterated before any default-on a
    - **False negative (`ts-pos-05-implicit-wire-format-drift`)**: `producer.ts` changes an untyped JSON object key (`event_id -> eventId`) while `consumer.ts` parses `obj.event_id` with no call edge, signature change, or shared state. Static graph/alias analysis cannot detect untyped wire-protocol drift.
    - **False positive (`rust-neg-05-benign-2hop-logging`)**: A comment-only edit in a 2-hop caller (`top_handler`) combined with an internal constant tweak in a callee (`leaf_check`) triggers a 2-hop CSR reachability edge because CSR dirty-node collection marks symbols on comment-only hunks.
 
+### Trial 2: Historical open-source validation (`devmap-semantic-conflict-v2-historical`, `n = 25`, 5 repeats, release binary)
+
+Before evaluating on historical open-source merges, we implemented the required comment-only and whitespace-only hunk filter before 2-hop CSR dirty-node propagation in `semantic_conflict.rs` and confirmed it eliminated `rust-neg-05-benign-2hop-logging` on the v1 synthetic corpus (`exp_hybrid` v1 FPR dropped from `6.67%` to `0.00%`, precision `1.0000`, F1 `0.9286` on release build).
+
+We then mined `benchmarks/semantic-conflict/corpus_v2_historical.json` (`devmap-semantic-conflict-v2-historical`) from 6 pinned non-owner open-source repositories across **Rust** (`serde-rs/json`, 8 merges), **Go** (`stretchr/testify`, `hashicorp/hcl`, `prometheus/client_golang`, 9 merges including verified semantic merge conflict `prometheus/client_golang@be83395b5a` where both parents pass `go test -c ./prometheus`, `git merge-tree --write-tree` succeeds cleanly, and the auto-merged tree fails to compile at `prometheus/value.go:339`), and **TypeScript** (`immerjs/immer`, `gvergnaud/ts-pattern`, 8 merges). All 25/25 cases merge cleanly under `git merge-tree --write-tree` and have test/compiler-verified ground-truth labels (`$0.00` API spend, offline execution, `--repeats 5`, full report committed at `benchmarks/semantic-conflict/report_v2_historical.json`).
+
+#### Overall arm comparison on historical OSS merges (`n = 25`, 5 repeats, release binary)
+
+| Arm | `DEVMAP_EXP_SEMANTIC_CONFLICT` | TP | FP | TN | FN | Precision | Recall | F1 | FPR | Timeout Rate | Median Latency (ms) | Noise Floor MAD (ms) | p95 Latency (ms) |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `git_merge_tree` | *(n/a)* | 0 | 0 | 24 | 1 | 0.0000 | 0.0000 | 0.0000 | 0.0000 | 0.0% | 4.43 | 0.07 | 6.64 |
+| `baseline` (`merge_queue.rs`) | `0` | 1 | 16 | 8 | 0 | 0.0588 | 1.0000 | 0.1111 | 0.6667 | 0.0% | 787.99 | 4.23 | 1469.78 |
+| `exp_callgraph` (`arXiv:2310.04269`) | `callgraph` | 1 | 20 | 4 | 0 | 0.0476 | 1.0000 | 0.0909 | 0.8333 | 0.0% | 1112.78 | 3.18 | 2203.24 |
+| `exp_alias` (`arXiv:2507.20081`) | `alias` | 1 | 16 | 8 | 0 | 0.0588 | 1.0000 | 0.1111 | 0.6667 | 0.0% | 1114.97 | 7.81 | 2277.99 |
+| `exp_hybrid` (combined) | `1` | 1 | 20 | 4 | 0 | **0.0476** | **1.0000** | **0.0909** | **0.8333** | **0.0%** | **1127.86** | **8.49** | **2189.14** |
+
+#### Trial 2 graduation & refutation gate audit
+
+| Metric | Measured Value | Target / Refutation Gate | Result |
+|---|---:|---:|:---:|
+| `exp_hybrid` vs `baseline` F1 gain | **`-0.0202`** (`0.1111 -> 0.0909`) | Graduation `>= +0.10`; Refute `< +0.05` | **Refuted** |
+| `exp_hybrid` vs `baseline` FPR delta | **`+16.66 pp`** (`66.67% -> 83.33%`) | Graduation `<= +10.0 pp`; Refute `> +15.0 pp` | **Refuted** |
+| `exp_hybrid` vs `exp_callgraph` FPR delta | **`+0.00 pp`** (`83.33% -> 83.33%`) | Alias filtering does not curb 2-hop/call-site FPs | **Observed** |
+| Timeout rate (`exp_hybrid`) | **`0.0%`** | Graduation `< 2.0%`; Refute `> 5.0%` | **Pass** |
+| Release median latency (`exp_hybrid`) | **`1,127.86 ms`** (MAD `8.49 ms`, p95 `2,189.14 ms`) | Graduation `< 2,000 ms` | **Pass** |
+| Latency overhead vs `baseline` | **`+339.87 ms`** (`+43.1%`, `> 40x` above MAD noise floor) | Significant runtime cost for negative F1 gain | **Regressed** |
+
+#### Trial 2 per-language breakdown
+
+| Language | Cases (`n`) | `baseline` FP / TN (FPR) | `exp_callgraph` FP / TN (FPR) | `exp_alias` FP / TN (FPR) | `exp_hybrid` FP / TN (FPR) |
+|---|---:|---|---|---|---|
+| **Rust** (`serde-rs/json`) | 8 (0 pos, 8 neg) | 4 / 4 (50.00%) | 7 / 1 (87.50%) | 4 / 4 (50.00%) | **7 / 1 (87.50%, +37.50 pp)** |
+| **Go** (`testify`, `hcl`, `client_golang`) | 9 (1 pos, 8 neg) | 7 / 1 (87.50%) | 7 / 1 (87.50%) | 7 / 1 (87.50%) | **7 / 1 (87.50%, +0.00 pp)** |
+| **TypeScript** (`immer`, `ts-pattern`) | 8 (0 pos, 8 neg) | 5 / 3 (62.50%) | 6 / 2 (75.00%) | 5 / 3 (62.50%) | **6 / 2 (75.00%, +12.50 pp)** |
+
+#### Trial 2 diagnostic findings
+
+Even with comment-only and whitespace-only hunks filtered out before 2-hop propagation, `exp_hybrid` flipped 4 verified clean historical merges (`oss-rust-serde-json-779ce6ec35`, `oss-rust-serde-json-8af71cc0d7`, `oss-rust-serde-json-96576bad53`, and `oss-typescript-immer-df2fca2296`) from `clean` under `baseline` to false-positive `semantic_interference` conflicts, while adding `0` true positives (the verified historical semantic conflict `oss-go-client-golang-be83395b5a` was already detected by `baseline` via `same_csr_node`). On real open-source repositories, 2-hop CSR reachability and added-call-site leaf matching fire broadly across unrelated concurrent edits that share common utility/type neighborhoods, increasing latency by `+43.1%` (`+339.87 ms`, MAD `8.49 ms`) while degrading F1 (`-0.0202`) and inflating FPR (`+16.66 pp`).
+
 ## Decision
 
-**Decision: `iterate` (keep `status: "active"` in `docs/research/ledger.json` behind `DEVMAP_EXP_SEMANTIC_CONFLICT`, off by default; do not graduate to default-on until validated on historical open-source merge commits).**
+**Decision: `drop` (`status: "drop"` in `docs/research/ledger.json`; remove `DEVMAP_EXP_SEMANTIC_CONFLICT` and `rust/devmap-query/src/semantic_conflict.rs` in the same PR).**
 
-First-trial offline results clear every quantitative gate on the 30-case multi-language corpus (`+0.2969` F1 gain over `merge_queue.rs` baseline, `+6.67 pp` FPR delta `< 15 pp`, `0.0%` timeout rate `< 5%`, `304.94 ms` median latency `<< 5 s` with `1.94 ms` MAD noise floor, `$0.00` spend). Retaining the prototype behind `DEVMAP_EXP_SEMANTIC_CONFLICT` (`active`) rather than immediately graduating to `adopt` ensures default production merge-queue behavior remains untouched while the owning loop validates false-positive rates on larger historical open-source merge commits and filters comment-only hunks from 2-hop dirty-node propagation.
+Trial 2 historical open-source validation (`devmap-semantic-conflict-v2-historical`, `n = 25`, 5 repeats, release binary, `$0.00` spend) triggered two pre-stated refutation gates simultaneously:
+
+1. `exp_hybrid` F1 gain over `merge_queue.rs` baseline was **`-0.0202`** (`0.1111 -> 0.0909`), breaching the `< +0.05` refutation criterion.
+2. `exp_hybrid` FPR delta over `merge_queue.rs` baseline was **`+16.66 pp`** (`66.67% -> 83.33%`), breaching the `> +15.0 pp` refutation criterion.
+
+Per the study protocol, `docs/research/ledger.json` is updated to `"status": "drop"`, and `DEVMAP_EXP_SEMANTIC_CONFLICT` plus `rust/devmap-query/src/semantic_conflict.rs` are removed in the same PR. `merge_queue.rs` returns to its baseline CSR dirty-bitmap + 1-hop + native `git merge-tree` fail-closed planner, and `scripts/check-research-ledger.mjs` is hardened to reject default-on environment flags on any future `active` or `iterate` study.
 
 ## Owning-loop handover spec
 
-- **Owner**: `devmap-query` maintainers (`rust/devmap-query/src/semantic_conflict.rs`, `rust/devmap-query/src/merge_queue.rs`).
-- **Production contract & guardrails**:
-  - `DEVMAP_EXP_SEMANTIC_CONFLICT` is **off by default**. When unset or falsy, `plan_merge_queue` performs zero additional git I/O or source scanning and emits byte-identical JSON (`semantic_conflict_off_is_byte_identical_to_default_planner`).
-  - All existing fail-closed degradation paths in `merge_queue.rs` (missing CSR sidecar, unresolved base revision, base SHA mismatch, wall-clock budget expiration/truncation) remain intact. If the static interference pass hits the merge-queue wall-clock deadline, it sets `truncated = true`, `status = "degraded"`, `verified = false`, `has_conflicts = None`, and `experimental_semantic_conflict_status = Some("degraded_timeout")`.
-  - No `exp-*` Cargo features are enabled in `default` features, and `npm run check:research-ledger` validates the single registered env flag `DEVMAP_EXP_SEMANTIC_CONFLICT`.
-- **Next iteration & graduation criteria**:
-  1. Filter comment-only and whitespace-only hunks before 2-hop CSR dirty-node propagation to eliminate the `rust-neg-05-benign-2hop-logging` false-positive class.
-  2. Expand `benchmarks/semantic-conflict/` with historical merge commits mined from pinned non-owner Rust, Go, and TypeScript repositories where `git merge-tree` succeeds cleanly and CI/test execution provides ground-truth labels.
-  3. **Graduation to `adopt`**: Sustain F1 gain `>= +0.10` over the `merge_queue.rs` baseline, FPR delta `<= +10 pp`, timeout rate `< 2%`, and release-build median latency `< 2 s` on the expanded historical corpus. If the expanded corpus violates the refutation criteria (F1 gain `< 0.05`, FPR delta `> +15 pp`, or timeout rate `> 5%`), update `status` to `"drop"` in `docs/research/ledger.json` and remove `DEVMAP_EXP_SEMANTIC_CONFLICT` and `semantic_conflict.rs` in the same PR.
+- **Owner**: `devmap-query` maintainers (`rust/devmap-query/src/merge_queue.rs`).
+- **Closure state**:
+  - `DEVMAP_EXP_SEMANTIC_CONFLICT` and `rust/devmap-query/src/semantic_conflict.rs` are removed; zero dangling references remain in production code.
+  - All baseline fail-closed degradation paths in `merge_queue.rs` (missing CSR sidecar, unresolved base revision, base SHA mismatch, wall-clock budget expiration/truncation, native `git merge-tree`) remain intact and verified under both default features and `--no-default-features`.
+  - Both `benchmarks/semantic-conflict/corpus.json` (v1 synthetic baseline) and `benchmarks/semantic-conflict/corpus_v2_historical.json` + `report_v2_historical.json` (v2 historical OSS validation) are preserved as reproducible offline artifacts for any future research proposal.
+  - Any future semantic-conflict research proposal must open a new registered study in `docs/research/ledger.json` (default-off, enforced by `scripts/check-research-ledger.mjs`) and demonstrate positive precision/F1 gain without 2-hop call-graph FPR inflation on `corpus_v2_historical.json`.
