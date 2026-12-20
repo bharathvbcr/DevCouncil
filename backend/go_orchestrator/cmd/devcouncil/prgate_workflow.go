@@ -366,16 +366,12 @@ func runPRGateAction(args []string) int {
 		}
 	}
 
-	if strings.TrimSpace(repoFlag) == "" {
-		emitWorkflowError("devcouncil pr-gate: repo directory does not exist")
+	cleanRepo, err := checkProjectRoot(repoFlag, "--repo")
+	if err != nil {
+		emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: %v", err))
 		return prgate.ExitUsage
 	}
-	repoInfo, err := os.Stat(repoFlag)
-	if err != nil || !repoInfo.IsDir() {
-		emitWorkflowError("devcouncil pr-gate: repo directory does not exist")
-		return prgate.ExitUsage
-	}
-	repoReal, err := resolveRealPath(repoFlag)
+	repoReal, err := resolveRealPath(cleanRepo)
 	if err != nil {
 		emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: resolve repo directory: %v", err))
 		return prgate.ExitUsage
