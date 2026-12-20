@@ -4,15 +4,17 @@ use devmap_extract::collect_project_manifests;
 use devmap_resolve::resolver::DeltaIndexOutcome;
 use devmap_resolve::{ResolutionLimits, Resolver, UnresolvedClass};
 use devmap_store::reuse_cache::{
-    apply_reused_lsp_blobs, changed_file_state, changed_file_state_from_scanned,
-    check_delta_sidecars_eligible, finalize_delta_sidecars, load_analysis_extractions_snapshot,
-    load_resolution_edges_snapshot, load_resolution_meta_snapshot, load_resolution_reuse,
-    load_resolver_snapshot, persist_analysis_extractions_snapshot,
-    persist_analysis_extractions_snapshot_streaming, persist_lsp_reuse,
-    persist_resolution_edges_snapshot, persist_resolution_edges_snapshot_borrowed,
-    persist_resolution_meta_snapshot, persist_resolution_meta_snapshot_borrowed,
-    persist_resolution_reuse, persist_resolver_snapshot, previous_resolution_disabled_rung,
-    reuse_must_fall_back, unbind_reuse_cache, LoadedReuse,
+    append_delta_journal_frame, apply_extractions_delta_to_analysis, apply_reused_lsp_blobs,
+    changed_file_state, changed_file_state_from_scanned, check_delta_sidecars_eligible,
+    clear_delta_journal_frames, finalize_delta_sidecars, finalize_delta_sidecars_incremental,
+    load_analysis_extractions_snapshot, load_delta_journal_frames, load_resolution_edges_snapshot,
+    load_resolution_meta_snapshot, load_resolution_reuse, load_resolver_snapshot,
+    persist_analysis_extractions_snapshot, persist_analysis_extractions_snapshot_streaming,
+    persist_lsp_reuse, persist_resolution_edges_snapshot,
+    persist_resolution_edges_snapshot_borrowed, persist_resolution_meta_snapshot,
+    persist_resolution_meta_snapshot_borrowed, persist_resolution_reuse, persist_resolver_snapshot,
+    previous_resolution_disabled_rung, reuse_must_fall_back, unbind_reuse_cache, LoadedReuse,
+    DELTA_JOURNAL_MAX_BYTES, DELTA_JOURNAL_MAX_FRAMES,
 };
 use devmap_store::{current_git_head, GenerationWriteOpts, Store, GENERATION_RETENTION};
 
@@ -904,6 +906,8 @@ fn run_build(
         change_state: devmap_store::reuse_cache::ChangedFileState,
         resolver_degraded_reason: Option<String>,
         narrowed_paths: Vec<String>,
+        delta_journal_frames: usize,
+        delta_sidecars_persisted: bool,
     }
 
     let mut delta_output: Option<DeltaFastPathOutput> = None;
@@ -922,228 +926,319 @@ fn run_build(
             && deleted_paths.is_empty()
             && !scanned_change.changed.is_empty()
         {
-            match load_resolver_snapshot(path, &manifests) {
-                Ok(mut delta_resolver) => {
-                    progress.display.detail(&format!(
-                        "extracting {} (delta)",
-                        progress::count(scanned_change.changed.len(), "changed file")
-                    ));
-                    let delta_extract_progress =
-                        std::sync::Arc::new(devmap_extract::progress::FileProgress::default());
-                    progress
-                        .display
-                        .files("extracting", std::sync::Arc::clone(&delta_extract_progress));
-                    let delta_interrupt = crate::interrupt::InterruptWatch::install();
-                    let changed_extractions = progress.timed("extract:files", || {
-                        devmap_store::extract_selective_for_generation(
-                            &store,
-                            &scanned,
-                            &scanned_change.changed,
-                            Some(&delta_extract_progress),
-                            Some(delta_interrupt.cancel().flag()),
-                        )
-                    })?;
-                    if !delta_interrupt.settle() {
-                        return Err(anyhow::Error::new(devmap_extract::BuildCancelled));
-                    }
-                    let delta_outcome = progress.timed("resolver:index", || {
-                        Ok::<_, !>(
-                            delta_resolver
-                                .update_extractions_delta(&changed_extractions, &deleted_paths),
-                        )
-                    })?;
-                    match delta_outcome {
-                        DeltaIndexOutcome::Applied {
-                            mutated_buckets, ..
-                        } => {
-                            match load_resolution_meta_snapshot(path) {
-                                Ok(mut res_meta) => {
-                                    let invalidated_paths = res_meta.invalidated_files(
-                                        &mutated_buckets,
-                                        &scanned_change.changed,
-                                    );
-                                    match devmap_store::load_cached_extractions_by_hash(
-                                        &store,
-                                        &invalidated_paths,
-                                        &current_hashes,
-                                    )? {
-                                        Some(invalidated_extractions) => {
-                                            let target_count = changed_extractions.len()
-                                                + invalidated_extractions.len();
-                                            progress.stage(
-                                                2,
-                                                format_args!(
-                                                    "resolving {} (delta)",
-                                                    progress::count(target_count, "file")
-                                                ),
-                                            );
-                                            match delta_resolver.compute_delta_resolution_patch(
-                                                &changed_extractions,
-                                                &invalidated_extractions,
-                                                &deleted_paths,
-                                                &mut res_meta,
-                                                limits,
-                                            ) {
-                                                Ok(patch) => {
-                                                    drop(invalidated_extractions);
-                                                    let delta_usage = patch.usage;
-                                                    let resolver_degraded_reason =
-                                                        delta_resolver.degraded_reason();
-                                                    let _ = unbind_reuse_cache(path);
-                                                    let _ = persist_resolver_snapshot(
-                                                        path,
-                                                        &delta_resolver,
-                                                    );
-                                                    let _ = persist_resolution_meta_snapshot(
-                                                        path, &res_meta,
-                                                    );
-                                                    // Drop Resolver & metadata BEFORE loading
-                                                    // heavy edges + analysis extractions to
-                                                    // keep peak RSS minimal.
-                                                    drop(res_meta);
-                                                    drop(delta_resolver);
-
-                                                    match load_resolution_edges_snapshot(path) {
-                                                        Ok(mut res_edges) => {
-                                                            let partial_res =
-                                                                res_edges.apply_delta(patch);
-                                                            let _ =
-                                                                persist_resolution_edges_snapshot(
-                                                                    path, &res_edges,
-                                                                );
-                                                            let resolution =
-                                                                res_edges.finish_into(partial_res);
-
-                                                            match load_analysis_extractions_snapshot(
-                                                                path,
-                                                            ) {
-                                                                Ok(mut analysis_extractions) => {
-                                                                    let mut changed_by_path: std::collections::HashMap<
-                                                                            String,
-                                                                            devmap_extract::Extraction,
-                                                                        > = changed_extractions
-                                                                            .into_iter()
-                                                                            .map(|e| {
-                                                                                (
-                                                                                    e.file_path
-                                                                                        .clone(),
-                                                                                    e,
-                                                                                )
-                                                                            })
-                                                                            .collect();
-                                                                    for slot in
-                                                                        &mut analysis_extractions
-                                                                    {
-                                                                        if let Some(updated) =
-                                                                            changed_by_path.remove(
-                                                                                &slot.file_path,
-                                                                            )
-                                                                        {
-                                                                            *slot = updated;
-                                                                        }
-                                                                    }
-                                                                    if !changed_by_path.is_empty() {
-                                                                        analysis_extractions
-                                                                            .extend(
-                                                                                changed_by_path
-                                                                                    .into_values(),
-                                                                            );
-                                                                    }
-                                                                    let _ = persist_analysis_extractions_snapshot_streaming(
-                                                                            path,
-                                                                            &analysis_extractions,
-                                                                            Some(&scanned_change.changed),
-                                                                        );
-                                                                    let extraction_snapshot =
-                                                                        delta_extract_progress
-                                                                            .snapshot();
-                                                                    let parse_failed_files =
-                                                                        parse_failed_files_json(
-                                                                            &analysis_extractions,
-                                                                        );
-                                                                    let mut narrowed_paths_set: std::collections::BTreeSet<String> =
-                                                                        scanned_change
-                                                                            .changed
-                                                                            .iter()
-                                                                            .cloned()
-                                                                            .collect();
-                                                                    narrowed_paths_set.extend(
-                                                                        invalidated_paths
-                                                                            .iter()
-                                                                            .cloned(),
-                                                                    );
-                                                                    let narrowed_paths: Vec<
-                                                                        String,
-                                                                    > = narrowed_paths_set
-                                                                        .into_iter()
-                                                                        .collect();
-                                                                    delta_output = Some(
-                                                                        DeltaFastPathOutput {
-                                                                            extractions:
-                                                                                analysis_extractions,
-                                                                            extraction_snapshot,
-                                                                            parse_failed_files,
-                                                                            resolution,
-                                                                            files_resolved:
-                                                                                target_count,
-                                                                            usage: delta_usage,
-                                                                            change_state:
-                                                                                scanned_change,
-                                                                            resolver_degraded_reason,
-                                                                            narrowed_paths,
-                                                                        },
-                                                                    );
-                                                                }
-                                                                Err(err) => {
-                                                                    progress.display.diagnostic(
-                                                                            format_args!(
-                                                                                "resolver delta: could not load analysis extractions sidecar ({err}), falling back to full build"
-                                                                            ),
-                                                                        );
-                                                                }
-                                                            }
-                                                        }
-                                                        Err(err) => {
-                                                            progress.display.diagnostic(
-                                                                    format_args!(
-                                                                        "resolver delta: could not load resolution edges sidecar ({err}), falling back to full build"
-                                                                    ),
-                                                                );
-                                                        }
-                                                    }
-                                                }
-                                                Err(err) => {
-                                                    progress.display.diagnostic(format_args!(
-                                                            "resolver delta: delta resolution budget fallback ({err}), falling back to full build"
-                                                        ));
-                                                }
-                                            }
-                                        }
-                                        None => {
-                                            progress.display.diagnostic(format_args!(
-                                                    "resolver delta: invalidated file missing from extraction cache, falling back to full build"
-                                                ));
-                                        }
-                                    }
-                                }
-                                Err(err) => {
-                                    progress.display.diagnostic(format_args!(
-                                            "resolver delta: could not load resolution meta sidecar ({err}), falling back to full build"
-                                        ));
-                                }
+            let (resolver_res, meta_res, journal_res) = std::thread::scope(|s| {
+                let r_handle = s.spawn(|| load_resolver_snapshot(path, &manifests));
+                let m_handle = s.spawn(|| load_resolution_meta_snapshot(path));
+                let j_handle = s.spawn(|| load_delta_journal_frames(path));
+                (
+                    r_handle
+                        .join()
+                        .unwrap_or_else(|_| Err("resolver load panicked".to_string())),
+                    m_handle
+                        .join()
+                        .unwrap_or_else(|_| Err("resolution meta load panicked".to_string())),
+                    j_handle
+                        .join()
+                        .unwrap_or_else(|_| Err("delta journal load panicked".to_string())),
+                )
+            });
+            match (resolver_res, meta_res, journal_res) {
+                (Ok(mut delta_resolver), Ok(mut res_meta), Ok((journal_frames, journal_bytes))) => {
+                    let mut journal_replay_err: Option<String> = None;
+                    for frame in &journal_frames {
+                        match delta_resolver.update_extractions_delta(
+                            &frame.changed_extractions,
+                            &frame.deleted_paths,
+                        ) {
+                            DeltaIndexOutcome::Applied { .. } => {
+                                res_meta.apply_journal_delta(
+                                    &frame.changed_extractions,
+                                    &frame.deleted_paths,
+                                    &frame.updated_file_index_deps,
+                                );
+                            }
+                            DeltaIndexOutcome::FallbackRequired(reason) => {
+                                journal_replay_err = Some(format!(
+                                    "journal frame {} replay fallback: {reason}",
+                                    frame.seq
+                                ));
+                                break;
                             }
                         }
-                        DeltaIndexOutcome::FallbackRequired(reason) => {
-                            progress.display.diagnostic(format_args!(
-                                "resolver delta: {reason}, falling back to full index"
-                            ));
+                    }
+                    if let Some(reason) = journal_replay_err {
+                        progress.display.diagnostic(format_args!(
+                            "resolver delta: {reason}, falling back to full index"
+                        ));
+                    } else {
+                        progress.display.detail(&format!(
+                            "extracting {} (delta)",
+                            progress::count(scanned_change.changed.len(), "changed file")
+                        ));
+                        let delta_extract_progress =
+                            std::sync::Arc::new(devmap_extract::progress::FileProgress::default());
+                        progress
+                            .display
+                            .files("extracting", std::sync::Arc::clone(&delta_extract_progress));
+                        let delta_interrupt = crate::interrupt::InterruptWatch::install();
+                        let changed_extractions = progress.timed("extract:files", || {
+                            devmap_store::extract_selective_for_generation(
+                                &store,
+                                &scanned,
+                                &scanned_change.changed,
+                                Some(&delta_extract_progress),
+                                Some(delta_interrupt.cancel().flag()),
+                            )
+                        })?;
+                        if !delta_interrupt.settle() {
+                            return Err(anyhow::Error::new(devmap_extract::BuildCancelled));
+                        }
+                        let delta_outcome = progress.timed("resolver:index", || {
+                            Ok::<_, !>(
+                                delta_resolver
+                                    .update_extractions_delta(&changed_extractions, &deleted_paths),
+                            )
+                        })?;
+                        match delta_outcome {
+                            DeltaIndexOutcome::Applied {
+                                mutated_buckets, ..
+                            } => {
+                                let invalidated_paths = res_meta.invalidated_files(
+                                    &mutated_buckets,
+                                    &scanned_change.changed,
+                                );
+                                match devmap_store::load_cached_extractions_by_hash(
+                                    &store,
+                                    &invalidated_paths,
+                                    &current_hashes,
+                                )? {
+                                    Some(invalidated_extractions) => {
+                                        let target_count = changed_extractions.len()
+                                            + invalidated_extractions.len();
+                                        progress.stage(
+                                            2,
+                                            format_args!(
+                                                "resolving {} (delta)",
+                                                progress::count(target_count, "file")
+                                            ),
+                                        );
+                                        match delta_resolver.compute_delta_resolution_patch(
+                                            &changed_extractions,
+                                            &invalidated_extractions,
+                                            &deleted_paths,
+                                            &mut res_meta,
+                                            limits,
+                                        ) {
+                                            Ok(patch) => {
+                                                let mut updated_file_index_deps =
+                                                    std::collections::BTreeMap::new();
+                                                for ext in changed_extractions
+                                                    .iter()
+                                                    .chain(invalidated_extractions.iter())
+                                                {
+                                                    if let Some(deps) =
+                                                        res_meta.file_index_deps.get(&ext.file_path)
+                                                    {
+                                                        updated_file_index_deps.insert(
+                                                            ext.file_path.clone(),
+                                                            deps.clone(),
+                                                        );
+                                                    }
+                                                }
+                                                drop(invalidated_extractions);
+                                                let delta_usage = patch.usage;
+                                                let resolver_degraded_reason =
+                                                    delta_resolver.degraded_reason();
+                                                let should_compact = journal_frames.len() + 1
+                                                    >= DELTA_JOURNAL_MAX_FRAMES
+                                                    || journal_bytes >= DELTA_JOURNAL_MAX_BYTES;
+                                                let _ = unbind_reuse_cache(path);
+                                                let mut compact_ok = true;
+                                                if should_compact {
+                                                    if persist_resolver_snapshot(
+                                                        path,
+                                                        &delta_resolver,
+                                                    )
+                                                    .is_err()
+                                                        || persist_resolution_meta_snapshot(
+                                                            path, &res_meta,
+                                                        )
+                                                        .is_err()
+                                                    {
+                                                        compact_ok = false;
+                                                    }
+                                                }
+                                                // Drop Resolver & metadata BEFORE loading
+                                                // heavy edges + analysis extractions to
+                                                // keep peak RSS minimal.
+                                                drop(res_meta);
+                                                drop(delta_resolver);
+
+                                                let (edges_res, extractions_res) =
+                                                    std::thread::scope(|s| {
+                                                        let e_handle = s.spawn(|| {
+                                                            load_resolution_edges_snapshot(path)
+                                                        });
+                                                        let a_handle = s.spawn(|| {
+                                                            load_analysis_extractions_snapshot(path)
+                                                        });
+                                                        (
+                                                            e_handle.join().unwrap_or_else(|_| {
+                                                                Err("edges load panicked"
+                                                                    .to_string())
+                                                            }),
+                                                            a_handle.join().unwrap_or_else(|_| {
+                                                                Err("extractions load panicked"
+                                                                    .to_string())
+                                                            }),
+                                                        )
+                                                    });
+
+                                                match (edges_res, extractions_res) {
+                                                    (
+                                                        Ok(mut res_edges),
+                                                        Ok(mut analysis_extractions),
+                                                    ) => {
+                                                        let prev_frame_count = journal_frames.len();
+                                                        for frame in journal_frames {
+                                                            let _ =
+                                                                res_edges.apply_delta(frame.patch);
+                                                            apply_extractions_delta_to_analysis(
+                                                                &mut analysis_extractions,
+                                                                &frame.changed_extractions,
+                                                                &frame.deleted_paths,
+                                                            );
+                                                        }
+                                                        let journal_patch = if !should_compact {
+                                                            Some(patch.for_journal())
+                                                        } else {
+                                                            None
+                                                        };
+                                                        let partial_res =
+                                                            res_edges.apply_delta(patch);
+                                                        apply_extractions_delta_to_analysis(
+                                                            &mut analysis_extractions,
+                                                            &changed_extractions,
+                                                            &deleted_paths,
+                                                        );
+
+                                                        let (
+                                                            delta_journal_frames,
+                                                            delta_sidecars_persisted,
+                                                        ) = if should_compact {
+                                                            let persisted = compact_ok
+                                                                && persist_resolution_edges_snapshot(
+                                                                    path, &res_edges,
+                                                                )
+                                                                .is_ok()
+                                                                && persist_analysis_extractions_snapshot_streaming(
+                                                                    path,
+                                                                    &analysis_extractions,
+                                                                    Some(&scanned_change.changed),
+                                                                )
+                                                                .is_ok()
+                                                                && clear_delta_journal_frames(path)
+                                                                    .is_ok();
+                                                            (0, persisted)
+                                                        } else {
+                                                            let next_seq = (prev_frame_count + 1)
+                                                                as u32;
+                                                            let persisted = append_delta_journal_frame(
+                                                                path,
+                                                                next_seq,
+                                                                changed_extractions,
+                                                                deleted_paths,
+                                                                updated_file_index_deps,
+                                                                journal_patch
+                                                                    .expect("journal_patch set when not compacting"),
+                                                            )
+                                                            .is_ok();
+                                                            (next_seq as usize, persisted)
+                                                        };
+
+                                                        let resolution =
+                                                            res_edges.finish_into(partial_res);
+                                                        let extraction_snapshot =
+                                                            delta_extract_progress.snapshot();
+                                                        let parse_failed_files =
+                                                            parse_failed_files_json(
+                                                                &analysis_extractions,
+                                                            );
+                                                        let mut narrowed_paths_set: std::collections::BTreeSet<String> =
+                                                            scanned_change
+                                                                .changed
+                                                                .iter()
+                                                                .cloned()
+                                                                .collect();
+                                                        narrowed_paths_set.extend(
+                                                            invalidated_paths.iter().cloned(),
+                                                        );
+                                                        let narrowed_paths: Vec<String> =
+                                                            narrowed_paths_set
+                                                                .into_iter()
+                                                                .collect();
+                                                        delta_output = Some(DeltaFastPathOutput {
+                                                            extractions: analysis_extractions,
+                                                            extraction_snapshot,
+                                                            parse_failed_files,
+                                                            resolution,
+                                                            files_resolved: target_count,
+                                                            usage: delta_usage,
+                                                            change_state: scanned_change,
+                                                            resolver_degraded_reason,
+                                                            narrowed_paths,
+                                                            delta_journal_frames,
+                                                            delta_sidecars_persisted,
+                                                        });
+                                                    }
+                                                    (Err(err), _) => {
+                                                        progress.display.diagnostic(format_args!(
+                                                            "resolver delta: could not load resolution edges sidecar ({err}), falling back to full build"
+                                                        ));
+                                                    }
+                                                    (_, Err(err)) => {
+                                                        progress.display.diagnostic(format_args!(
+                                                            "resolver delta: could not load analysis extractions sidecar ({err}), falling back to full build"
+                                                        ));
+                                                    }
+                                                }
+                                            }
+                                            Err(err) => {
+                                                progress.display.diagnostic(format_args!(
+                                                    "resolver delta: delta resolution budget fallback ({err}), falling back to full build"
+                                                ));
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        progress.display.diagnostic(format_args!(
+                                            "resolver delta: invalidated file missing from extraction cache, falling back to full build"
+                                        ));
+                                    }
+                                }
+                            }
+                            DeltaIndexOutcome::FallbackRequired(reason) => {
+                                progress.display.diagnostic(format_args!(
+                                    "resolver delta: {reason}, falling back to full index"
+                                ));
+                            }
                         }
                     }
                 }
-                Err(err) => {
+                (Err(err), _, _) => {
                     progress.display.diagnostic(format_args!(
-                            "resolver delta: could not load resolver snapshot ({err}), falling back to full index"
-                        ));
+                        "resolver delta: could not load resolver snapshot ({err}), falling back to full index"
+                    ));
+                }
+                (_, Err(err), _) => {
+                    progress.display.diagnostic(format_args!(
+                        "resolver delta: could not load resolution meta sidecar ({err}), falling back to full build"
+                    ));
+                }
+                (_, _, Err(err)) => {
+                    progress.display.diagnostic(format_args!(
+                        "resolver delta: could not load delta journal ({err}), falling back to full build"
+                    ));
                 }
             }
         }
@@ -1169,6 +1264,8 @@ fn run_build(
         lsp_file_enrichments,
         delta_narrowed_paths,
         all_blobs_match_binding,
+        delta_journal_frames,
+        delta_sidecars_persisted,
     ) = if let Some(delta) = delta_output {
         drop(scanned);
         drop(manifests);
@@ -1210,6 +1307,8 @@ fn run_build(
             std::collections::BTreeMap::new(),
             delta.narrowed_paths,
             true,
+            delta.delta_journal_frames,
+            delta.delta_sidecars_persisted,
         )
     } else {
         // Only now, with the tree known to have moved, is extraction worth
@@ -1372,6 +1471,7 @@ fn run_build(
         // SQLite persist.
         if !disabled_rung && !*lsp && resolver.can_snapshot() && budget_gaps.is_empty() {
             let _ = unbind_reuse_cache(path);
+            let _ = clear_delta_journal_frames(path);
             let _ = persist_resolver_snapshot(path, &resolver);
             let _ = persist_resolution_meta_snapshot_borrowed(
                 path,
@@ -1475,6 +1575,8 @@ fn run_build(
             lsp_file_enrichments,
             Vec::new(),
             all_blobs_match_binding,
+            0,
+            false,
         )
     };
     progress.stage(
@@ -1633,12 +1735,14 @@ fn run_build(
             ));
         }
     } else if delta_index_used {
-        if let Err(error) = progress.timed("persist:reuse_cache", || {
-            finalize_delta_sidecars(path, &store, gen_id)
-        }) {
-            progress.display.diagnostic(format_args!(
-                "resolution reuse: the generation was committed but the delta reuse binding was not updated: {error}"
-            ));
+        if delta_sidecars_persisted {
+            if let Err(error) = progress.timed("persist:reuse_cache", || {
+                finalize_delta_sidecars_incremental(path, &store, gen_id)
+            }) {
+                progress.display.diagnostic(format_args!(
+                    "resolution reuse: the generation was committed but the delta reuse binding was not updated: {error}"
+                ));
+            }
         }
     } else if let Err(error) = progress.timed("persist:reuse_cache", || {
         if !*lsp && budget_gaps.is_empty() {
@@ -1802,6 +1906,7 @@ fn run_build(
                 "files_indexed": analysis.total_files,
                 "files_resolved": files_resolved,
                 "delta_index_used": delta_index_used,
+                "delta_journal_frames": delta_journal_frames,
                 // Its own number, never folded into the parse-failure
                 // count: a refused file is fixed by making it smaller or
                 // readable, a parse failure by a grammar, and an operator
