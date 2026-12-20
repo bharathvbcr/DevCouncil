@@ -212,7 +212,12 @@ use super::*;
 /// (`evaluate_ts_fluent_chain`), and callable `$constructor(...)` factory
 /// bindings (extraction v145), so stored JS/TS edges and unresolved classes
 /// are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "37";
+/// 38: with no `go.mod` supplied, the resolver infers a synthetic root
+/// `GoModule` from shared intra-repository import prefixes (using only
+/// persisted extraction data, never `source_code`), so Go imports of local
+/// packages bind to them identically on cold, warm, and snapshot-delta builds
+/// and stored Go edges and unresolved classes are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "38";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
