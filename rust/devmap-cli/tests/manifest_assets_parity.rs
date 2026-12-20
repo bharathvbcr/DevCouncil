@@ -137,7 +137,7 @@ fn antigravity_mcp_config_declares_only_core_tools_when_default_launch_omits_too
         .map(|arr| arr.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     let has_tools_all_arg = args.windows(2).any(|w| w[0] == "--tools" && w[1] == "all")
-        || args.iter().any(|a| *a == "--tools=all");
+        || args.contains(&"--tools=all");
     let has_tools_all_env = devmap_cfg["env"]["DEVMAP_MCP_TOOLS"].as_str() == Some("all");
 
     let actual: Vec<&str> = devmap_cfg["tools"]
