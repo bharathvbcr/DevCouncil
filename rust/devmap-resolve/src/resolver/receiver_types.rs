@@ -2007,14 +2007,17 @@ impl Resolver {
 
         // Dotted chain `prefix.member`.
         if let Some((prefix, member)) = expr.rsplit_once('.') {
-            if !Self::is_plain_ident(member) || prefix.is_empty() {
+            let is_tuple_index = Self::is_rust_tuple_index(member);
+            if (!Self::is_plain_ident(member) && !is_tuple_index) || prefix.is_empty() {
                 return None;
             }
             // Explicit Result/Option unwrapping methods peel one layer.
-            if matches!(
-                member,
-                "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default"
-            ) {
+            if !is_tuple_index
+                && matches!(
+                    member,
+                    "unwrap" | "expect" | "unwrap_or" | "unwrap_or_else" | "unwrap_or_default"
+                )
+            {
                 if let Some(prefix_raw) = self.rust_eval_expr_raw_type_at(
                     file,
                     scope,
@@ -2043,7 +2046,14 @@ impl Resolver {
                 {
                     return Some(field_raw);
                 }
+                if is_tuple_index {
+                    return None;
+                }
                 return self.rust_method_raw_return_type(file, scope, &base_type, member);
+            }
+
+            if is_tuple_index {
+                return None;
             }
 
             // Static associated function (`Type::f`, `crate::Type::f`, `Self::f`)
@@ -2517,7 +2527,8 @@ impl Resolver {
         } else {
             (raw_member, false)
         };
-        if !Self::is_plain_ident(member) {
+        let is_tuple_index = family == LangFamily::Rust && Self::is_rust_tuple_index(member);
+        if !Self::is_plain_ident(member) && !is_tuple_index {
             return None;
         }
         let root = Self::path_root(prefix);
@@ -2531,6 +2542,9 @@ impl Resolver {
                     return Some(field_type);
                 }
             }
+            if is_tuple_index {
+                return None;
+            }
 
             // 2. Check if member is a method on base_type
             if let Some(ty) =
@@ -2541,6 +2555,9 @@ impl Resolver {
             if family == LangFamily::JsTs {
                 return self.evaluate_ts_fluent_chain(file, scope, chain, binding);
             }
+            return None;
+        }
+        if is_tuple_index {
             return None;
         }
 
@@ -2958,6 +2975,11 @@ impl Resolver {
 
     pub(super) fn is_plain_ident(name: &str) -> bool {
         !name.is_empty() && name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+    }
+
+    /// Whether `name` is a Rust tuple-struct positional field index (`"0"`, `"1"`, ...).
+    pub(super) fn is_rust_tuple_index(name: &str) -> bool {
+        !name.is_empty() && name.bytes().all(|b| b.is_ascii_digit())
     }
 
     /// Nominal type from a binding's written annotation or simple initializer.
@@ -3874,32 +3896,74 @@ impl Resolver {
             .get(file)
             .and_then(|bindings| bindings.get(&owner))
             .map(|(target_file, _)| target_file.clone());
-        let owner_file =
-            imported.or_else(|| {
-                // A file that imports the name from outside the index, or from a
-                // local module the index does not hold, has said which `owner` it
-                // means, and the in-repo type of that name is not it. A glob
-                // import from either counts too: a name a file neither declares
-                // nor imports by name is in scope only through a glob, and that one
-                // may be where it comes from.
-                if self.names_a_non_local_import(file, &owner) {
+        let owner_file = imported.or_else(|| {
+            // A file that imports the name from outside the index, or from a
+            // local module the index does not hold, has said which `owner` it
+            // means, and the in-repo type of that name is not it. A glob
+            // import from either counts too: a name a file neither declares
+            // nor imports by name is in scope only through a glob, and that one
+            // may be where it comes from.
+            if self.names_a_non_local_import(file, &owner) {
+                return None;
+            }
+            // Outside Rust an interface, trait or (Ruby) module can own
+            // the field too: Java/C# interface constants, PHP traits, and
+            // Ruby mixin `@ivar`s.
+            let candidates: Vec<&str> = self
+                .symbol_index
+                .get(&owner)?
+                .iter()
+                .filter(|(_, kind, candidate_family, _)| {
+                    family.admits(*candidate_family)
+                        && (matches!(kind, SymbolKind::Struct | SymbolKind::Class)
+                            || (family != LangFamily::Rust
+                                && matches!(kind, SymbolKind::Interface | SymbolKind::Trait))
+                            || (family == LangFamily::Ruby && *kind == SymbolKind::Module))
+                })
+                .map(|(path, ..)| path.as_str())
+                .collect();
+            if family == LangFamily::Rust {
+                let parents = self.rust_module_graph.parent_files_of(file);
+                if !parents.is_empty() {
+                    let parent_hits: Vec<&str> = candidates
+                        .iter()
+                        .copied()
+                        .filter(|path| parents.iter().any(|p| p == path))
+                        .collect();
+                    if parent_hits.len() == 1 {
+                        return Some(parent_hits[0].to_string());
+                    }
+                    if parent_hits.len() > 1 {
+                        return None;
+                    }
+                }
+                let file_roots = self.rust_module_graph.crate_roots_of(file);
+                let file_crate_key = self.rust_crate_key(file);
+                let same_crate_hits: Vec<&str> = candidates
+                    .iter()
+                    .copied()
+                    .filter(|cand| {
+                        if !file_roots.is_empty() {
+                            let cand_roots = self.rust_module_graph.crate_roots_of(cand);
+                            if !cand_roots.is_empty() {
+                                return cand_roots.iter().any(|r| file_roots.contains(r));
+                            }
+                        }
+                        if file_crate_key != super::rust_site_scope::NO_MANIFEST {
+                            return self.rust_crate_key(cand) == file_crate_key;
+                        }
+                        false
+                    })
+                    .collect();
+                if same_crate_hits.len() == 1 {
+                    return Some(same_crate_hits[0].to_string());
+                }
+                if same_crate_hits.len() > 1 {
                     return None;
                 }
-                // Outside Rust an interface, trait or (Ruby) module can own
-                // the field too: Java/C# interface constants, PHP traits, and
-                // Ruby mixin `@ivar`s.
-                let mut types = self.symbol_index.get(&owner)?.iter().filter(
-                    |(_, kind, candidate_family, _)| {
-                        family.admits(*candidate_family)
-                            && (matches!(kind, SymbolKind::Struct | SymbolKind::Class)
-                                || (family != LangFamily::Rust
-                                    && matches!(kind, SymbolKind::Interface | SymbolKind::Trait))
-                                || (family == LangFamily::Ruby && *kind == SymbolKind::Module))
-                    },
-                );
-                let (path, ..) = types.next()?;
-                types.next().is_none().then(|| path.clone())
-            })?;
+            }
+            (candidates.len() == 1).then(|| candidates[0].to_string())
+        })?;
         (owner_file != file).then_some((owner_file, owner))
     }
 

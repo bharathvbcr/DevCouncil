@@ -451,6 +451,7 @@ impl Cli {
                 "ast",
                 &["--limit", "--kind", "--language", "--max-json-bytes"],
             ),
+            Commands::Signatures(_) => spec("signatures", &["--path", "--rev", "--max-json-bytes"]),
             Commands::ShapeCheck(_) => spec(
                 "shape-check",
                 &[
@@ -849,6 +850,8 @@ pub(crate) enum Commands {
     /// different envelopes (`presence`), so "nothing here" is never confused
     /// with "not examined".
     Skeleton(commands::skeleton::Args),
+    /// Extract stateless comment-immune AST declaration and exact body signatures for files.
+    Signatures(commands::signatures::Args),
     /// Token-budgeted, PageRank-ranked whole-repository symbol map.
     RepoMap(commands::repo_map::Args),
     /// Which commits since `--since` could have caused a symptom.
@@ -1685,6 +1688,7 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
         | Commands::Cypher(_)
         | Commands::Pdg(_)
         | Commands::Ast(_)
+        | Commands::Signatures(_)
         | Commands::Export(_)
         | Commands::Routes(_)
         | Commands::ShapeCheck(_)
