@@ -230,7 +230,8 @@ impl Store {
     /// write transaction.
     pub fn generation_count(&self) -> Result<usize> {
         let conn = lock_conn(&self.conn)?;
-        let count: i64 = conn.query_row("SELECT COUNT(*) FROM generations", [], |row| row.get(0))?;
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM generations", [], |row| row.get(0))?;
         Ok(usize::try_from(count).unwrap_or(0))
     }
 

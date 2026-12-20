@@ -1009,10 +1009,8 @@ fn run_build(
                             DeltaIndexOutcome::Applied {
                                 mutated_buckets, ..
                             } => {
-                                let invalidated_paths = res_meta.invalidated_files(
-                                    &mutated_buckets,
-                                    &scanned_change.changed,
-                                );
+                                let invalidated_paths = res_meta
+                                    .invalidated_files(&mutated_buckets, &scanned_change.changed);
                                 match devmap_store::load_cached_extractions_by_hash(
                                     &store,
                                     &invalidated_paths,
@@ -1060,8 +1058,8 @@ fn run_build(
                                                     || journal_bytes >= DELTA_JOURNAL_MAX_BYTES;
                                                 let _ = unbind_reuse_cache(path);
                                                 let mut compact_ok = true;
-                                                if should_compact {
-                                                    if persist_resolver_snapshot(
+                                                if should_compact
+                                                    && (persist_resolver_snapshot(
                                                         path,
                                                         &delta_resolver,
                                                     )
@@ -1069,10 +1067,9 @@ fn run_build(
                                                         || persist_resolution_meta_snapshot(
                                                             path, &res_meta,
                                                         )
-                                                        .is_err()
-                                                    {
-                                                        compact_ok = false;
-                                                    }
+                                                        .is_err())
+                                                {
+                                                    compact_ok = false;
                                                 }
                                                 // Drop Resolver & metadata BEFORE loading
                                                 // heavy edges + analysis extractions to
@@ -1080,32 +1077,34 @@ fn run_build(
                                                 drop(res_meta);
                                                 drop(delta_resolver);
 
-                                                let (edges_res, extractions_res, analysis_state_res) =
-                                                    std::thread::scope(|s| {
-                                                        let e_handle = s.spawn(|| {
-                                                            load_resolution_edges_snapshot(path)
-                                                        });
-                                                        let a_handle = s.spawn(|| {
-                                                            load_analysis_extractions_snapshot(path)
-                                                        });
-                                                        let s_handle = s.spawn(|| {
-                                                            load_analysis_state_snapshot(path)
-                                                        });
-                                                        (
-                                                            e_handle.join().unwrap_or_else(|_| {
-                                                                Err("edges load panicked"
-                                                                    .to_string())
-                                                            }),
-                                                            a_handle.join().unwrap_or_else(|_| {
-                                                                Err("extractions load panicked"
-                                                                    .to_string())
-                                                            }),
-                                                            s_handle.join().unwrap_or_else(|_| {
-                                                                Err("analysis state load panicked"
-                                                                    .to_string())
-                                                            }),
-                                                        )
+                                                let (
+                                                    edges_res,
+                                                    extractions_res,
+                                                    analysis_state_res,
+                                                ) = std::thread::scope(|s| {
+                                                    let e_handle = s.spawn(|| {
+                                                        load_resolution_edges_snapshot(path)
                                                     });
+                                                    let a_handle = s.spawn(|| {
+                                                        load_analysis_extractions_snapshot(path)
+                                                    });
+                                                    let s_handle = s.spawn(|| {
+                                                        load_analysis_state_snapshot(path)
+                                                    });
+                                                    (
+                                                        e_handle.join().unwrap_or_else(|_| {
+                                                            Err("edges load panicked".to_string())
+                                                        }),
+                                                        a_handle.join().unwrap_or_else(|_| {
+                                                            Err("extractions load panicked"
+                                                                .to_string())
+                                                        }),
+                                                        s_handle.join().unwrap_or_else(|_| {
+                                                            Err("analysis state load panicked"
+                                                                .to_string())
+                                                        }),
+                                                    )
+                                                });
 
                                                 match (edges_res, extractions_res) {
                                                     (
@@ -1171,8 +1170,8 @@ fn run_build(
                                                                     .is_ok();
                                                             (0, persisted)
                                                         } else {
-                                                            let next_seq = (prev_frame_count + 1)
-                                                                as u32;
+                                                            let next_seq =
+                                                                (prev_frame_count + 1) as u32;
                                                             let persisted = append_delta_journal_frame(
                                                                 path,
                                                                 next_seq,
@@ -1645,74 +1644,72 @@ fn run_build(
         Vec::new()
     };
 
-    let (analysis, architecture, analysis_incremental) = if let Some((
-        prev_state,
-        prev_extractions,
-        prev_resolution,
-    )) = prev_analysis_bundle
-    {
-        let manifest_changed =
-            current_pkg_fp.as_deref() != Some(prev_state.package_manifests_sha256.as_str());
-        let affected_set: std::collections::BTreeSet<String> =
-            narrowed_affected.iter().cloned().collect();
-        let deleted_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
-        let inc = devmap_analyze::analyze_incremental(devmap_analyze::IncrementalAnalysisInput {
-            prev_extractions: &prev_extractions,
-            prev_resolution: &prev_resolution,
-            prev_analysis: &prev_state.summary,
-            new_extractions: &extractions,
-            new_resolution: &resolution,
-            discovery: discovery_inventory.coverage(),
-            packages: Some(&package_manifests),
-            affected_files: &affected_set,
-            deleted_files: &deleted_set,
-            full: false,
-            manifest_changed,
-        });
-        let mut summary = inc.summary;
-        if let Some(reason) = resolver_degraded_reason {
-            progress.display.diagnostic(format_args!("{reason}"));
-            summary.qualify(&reason);
-        }
-        let architecture = devmap_store::architecture::derive_generation_architecture_incremental(
-            0,
-            &prev_state.architecture,
-            &prev_extractions,
-            &extractions,
-            &prev_resolution,
-            &resolution,
-            &summary,
-            &affected_set,
-            &deleted_set,
-            inc.communities_changed || manifest_changed,
-        );
-        drop(prev_extractions);
-        drop(prev_resolution);
-        drop(prev_state);
-        (summary, architecture, inc.incremental)
-    } else {
-        let mut analysis = devmap_analyze::analyze_with_packages(
-            &extractions,
-            &resolution,
-            discovery_inventory.coverage(),
-            Some(&package_manifests),
-        );
-        // What the resolver knows about its own run and the analysis cannot see: a
-        // rung switched off (`DEVMAP_DISABLE_RUNG`) makes a measurement, not a map,
-        // and Rust files that carry payloads from before the scope facts abstain.
-        // The persisted status says so, so neither can pass as a complete store.
-        if let Some(reason) = resolver_degraded_reason {
-            progress.display.diagnostic(format_args!("{reason}"));
-            analysis.qualify(&reason);
-        }
-        let architecture = devmap_store::architecture::derive_generation_architecture(
-            0,
-            &extractions,
-            &resolution,
-            &analysis,
-        );
-        (analysis, architecture, false)
-    };
+    let (analysis, architecture, analysis_incremental) =
+        if let Some((prev_state, prev_extractions, prev_resolution)) = prev_analysis_bundle {
+            let manifest_changed =
+                current_pkg_fp.as_deref() != Some(prev_state.package_manifests_sha256.as_str());
+            let affected_set: std::collections::BTreeSet<String> =
+                narrowed_affected.iter().cloned().collect();
+            let deleted_set: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+            let inc =
+                devmap_analyze::analyze_incremental(devmap_analyze::IncrementalAnalysisInput {
+                    prev_extractions: &prev_extractions,
+                    prev_resolution: &prev_resolution,
+                    prev_analysis: &prev_state.summary,
+                    new_extractions: &extractions,
+                    new_resolution: &resolution,
+                    discovery: discovery_inventory.coverage(),
+                    packages: Some(&package_manifests),
+                    affected_files: &affected_set,
+                    deleted_files: &deleted_set,
+                    full: false,
+                    manifest_changed,
+                });
+            let mut summary = inc.summary;
+            if let Some(reason) = resolver_degraded_reason {
+                progress.display.diagnostic(format_args!("{reason}"));
+                summary.qualify(&reason);
+            }
+            let architecture =
+                devmap_store::architecture::derive_generation_architecture_incremental(
+                    0,
+                    &prev_state.architecture,
+                    &prev_extractions,
+                    &extractions,
+                    &prev_resolution,
+                    &resolution,
+                    &summary,
+                    &affected_set,
+                    &deleted_set,
+                    inc.communities_changed || manifest_changed,
+                );
+            drop(prev_extractions);
+            drop(prev_resolution);
+            drop(prev_state);
+            (summary, architecture, inc.incremental)
+        } else {
+            let mut analysis = devmap_analyze::analyze_with_packages(
+                &extractions,
+                &resolution,
+                discovery_inventory.coverage(),
+                Some(&package_manifests),
+            );
+            // What the resolver knows about its own run and the analysis cannot see: a
+            // rung switched off (`DEVMAP_DISABLE_RUNG`) makes a measurement, not a map,
+            // and Rust files that carry payloads from before the scope facts abstain.
+            // The persisted status says so, so neither can pass as a complete store.
+            if let Some(reason) = resolver_degraded_reason {
+                progress.display.diagnostic(format_args!("{reason}"));
+                analysis.qualify(&reason);
+            }
+            let architecture = devmap_store::architecture::derive_generation_architecture(
+                0,
+                &extractions,
+                &resolution,
+                &analysis,
+            );
+            (analysis, architecture, false)
+        };
 
     if !disabled_rung && !*lsp && budget_gaps.is_empty() {
         if let Some(pkg_fp) = current_pkg_fp.as_deref() {

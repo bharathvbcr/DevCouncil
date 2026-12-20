@@ -210,8 +210,8 @@ pub fn load_delta_journal_frames(repo: &Path) -> Result<(Vec<DeltaJournalFrame>,
     let mut frames = Vec::with_capacity(frame_files.len());
     let mut total_bytes = 0u64;
     for (idx, (seq, path, len)) in frame_files.into_iter().enumerate() {
-        let expected_seq = u32::try_from(idx + 1)
-            .map_err(|_| "delta journal sequence overflow".to_string())?;
+        let expected_seq =
+            u32::try_from(idx + 1).map_err(|_| "delta journal sequence overflow".to_string())?;
         if seq != expected_seq {
             return Err(format!(
                 "delta journal sequence gap: expected {expected_seq}, found {seq}"
