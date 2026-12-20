@@ -829,6 +829,11 @@ pub struct Resolver {
     scope_children: ScopeChildren,
     #[serde(skip, default = "snapshot::default_go_modules")]
     go_modules: TrackedVec<GoModule>,
+    /// Synthetic root `GoModule` prefix inferred from persisted extraction
+    /// imports when `go_modules` was empty during `index_extractions`.
+    /// Persisted in resolver snapshots so `read_snapshot` restores the exact
+    /// same synthetic root module on incremental delta builds.
+    synthetic_go_module_prefix: Option<String>,
     /// Whether `go_modules` was supplied for the snapshot currently indexed.
     ///
     /// `index_go_modules` and `index_extractions` are two calls that together
@@ -1305,6 +1310,7 @@ impl Resolver {
             symbol_parents: TrackedMap::new(TableId::SymbolParents),
             scope_children: TrackedMap::new(TableId::ScopeChildren),
             go_modules: TrackedVec::new(TableId::GoModules),
+            synthetic_go_module_prefix: None,
             go_modules_fresh: false,
             ts_projects: TrackedVec::new(TableId::TsProjects),
             ts_projects_fresh: false,
