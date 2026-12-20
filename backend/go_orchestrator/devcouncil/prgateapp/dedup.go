@@ -190,12 +190,8 @@ func runLocalDedupWithDevMap(
 		targetBase = mb
 	}
 
-	targetPatchID, err := computeGitPatchID(ctx, repoDir, noAuthGitEnv, targetBase, headSHA)
-	if err != nil {
-		if len(fetchedSiblings) > 0 {
-			report.Degraded = append(report.Degraded, "target_patch_id_failed")
-		}
-	} else {
+	targetPatchID, patchIDErr := computeGitPatchID(ctx, repoDir, noAuthGitEnv, targetBase, headSHA)
+	if patchIDErr == nil {
 		report.TargetPatchID = targetPatchID
 	}
 
@@ -204,6 +200,9 @@ func runLocalDedupWithDevMap(
 		return report
 	}
 
+	if patchIDErr != nil {
+		report.Degraded = append(report.Degraded, "target_patch_id_failed")
+	}
 	targetFiles, err := gitDiffChangedPaths(ctx, repoDir, noAuthGitEnv, targetBase, headSHA)
 	if err != nil {
 		report.Degraded = append(report.Degraded, "target_diff_paths_failed")

@@ -7603,6 +7603,7 @@ fn insert_file_wide_nodes(
 }
 
 pub(crate) struct TargetDirtyCollection {
+    pub(crate) commit_sha: Option<String>,
     pub(crate) merge_base_sha: String,
     pub(crate) dirty: RoaringBitmap,
     pub(crate) node_symbols: HashMap<u32, crate::overlay::SemanticSymbolRef>,
@@ -7622,30 +7623,36 @@ pub(crate) fn collect_target_dirty_nodes(
     let is_worktree = target_path.is_dir();
     let git_dir = if is_worktree { target_path } else { repo_root };
 
-    let merge_base_sha = if is_worktree {
+    let (commit_sha, merge_base_sha) = if is_worktree {
         let mb_bytes =
             run_git_checked(git_dir, &["merge-base", base_ref, "HEAD"]).with_context(|| {
                 format!(
                     "failed to compute merge-base between {base_ref} and worktree HEAD at {target}"
                 )
             })?;
-        String::from_utf8(mb_bytes)
+        let mb = String::from_utf8(mb_bytes)
             .context("git merge-base returned non-UTF-8 output")?
             .trim()
-            .to_string()
+            .to_string();
+        (None, mb)
     } else {
         // Verify branch/rev exists before computing merge-base.
         let verify_spec = format!("{target}^{{commit}}");
-        run_git_checked(repo_root, &["rev-parse", "--verify", &verify_spec])
+        let sha_bytes = run_git_checked(repo_root, &["rev-parse", "--verify", &verify_spec])
             .with_context(|| format!("target revision or worktree not found: {target}"))?;
+        let resolved_sha = String::from_utf8(sha_bytes)
+            .context("git rev-parse returned non-UTF-8 output")?
+            .trim()
+            .to_string();
         let mb_bytes =
             run_git_checked(repo_root, &["merge-base", base_ref, target]).with_context(|| {
                 format!("failed to compute merge-base between {base_ref} and {target}")
             })?;
-        String::from_utf8(mb_bytes)
+        let mb = String::from_utf8(mb_bytes)
             .context("git merge-base returned non-UTF-8 output")?
             .trim()
-            .to_string()
+            .to_string();
+        (Some(resolved_sha), mb)
     };
 
     let mut delta_map: HashMap<String, ConflictDeltaKind> = HashMap::new();
@@ -7839,6 +7846,7 @@ pub(crate) fn collect_target_dirty_nodes(
     }
 
     Ok(TargetDirtyCollection {
+        commit_sha,
         merge_base_sha,
         dirty,
         node_symbols,

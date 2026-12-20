@@ -61,19 +61,9 @@ func (r VerifyReport) BlockingCount() int {
 // runManviVerifyStage runs deterministic Manvi verification checks (`dcverify`
 // content gates + range/policy gates) against the resolved `mergeBaseSHA..headSHA`
 // range in the ephemeral checkout strictly AFTER installation credentials have
-// been purged. It returns both the rendered VerifyReport and the underlying
-// verify.RangeResult + resolved mergeBaseSHA so Stage 3 (`devcouncil pr-gate`)
-// can reuse the precomputed result without invoking `dcverify` a second time.
+// been purged. Retained for unit test compatibility; production CLIRunner runs
+// verification once in-process via devcouncil/prgate/pipeline.
 func runManviVerifyStage(ctx context.Context, repoDir, baseSHA, headSHA, dcverifyBin string) (VerifyReport, verify.RangeResult, string) {
-	report := VerifyReport{
-		BaseSHA:      baseSHA,
-		HeadSHA:      headSHA,
-		Verdict:      VerifyVerdictDegraded,
-		Passed:       false,
-		ChangedFiles: []string{},
-		Degraded:     []string{},
-	}
-
 	var (
 		mergeBaseSHA string
 		state        verify.RangeState
@@ -106,6 +96,21 @@ func runManviVerifyStage(ctx context.Context, repoDir, baseSHA, headSHA, dcverif
 		GitErr:   gitErr,
 		Rigor:    rigorClient,
 	})
+	return deriveVerifyReportFromRange(baseSHA, headSHA, res, gitErr), res, mergeBaseSHA
+}
+
+// deriveVerifyReportFromRange converts a single-pass verify.RangeResult from
+// the shared prgate/pipeline into a privacy-safe VerifyReport without
+// re-running git range collection or dcverify.
+func deriveVerifyReportFromRange(baseSHA, headSHA string, res verify.RangeResult, gitErr error) VerifyReport {
+	report := VerifyReport{
+		BaseSHA:      baseSHA,
+		HeadSHA:      headSHA,
+		Verdict:      VerifyVerdictDegraded,
+		Passed:       false,
+		ChangedFiles: []string{},
+		Degraded:     []string{},
+	}
 
 	report.ChangedFiles = append([]string(nil), res.ChangedFiles...)
 	report.SensitivePaths = append([]string(nil), res.SensitiveFiles...)
@@ -165,7 +170,7 @@ func runManviVerifyStage(ctx context.Context, repoDir, baseSHA, headSHA, dcverif
 		report.Verdict = VerifyVerdictPassed
 		report.Passed = true
 	}
-	return report, res, mergeBaseSHA
+	return report
 }
 
 // deriveVerifyReportFromPRGate converts a prgate.Report into a VerifyReport
@@ -352,15 +357,29 @@ func buildDegradedVerifyCheckRun(headSHA, summary string) CheckRunRequest {
 	}
 }
 
-func buildShortCircuitedVerifyCheckRun(headSHA string, dedup DedupReport) CheckRunRequest {
+func (s *Server) buildShortCircuitedVerifyCheckRun(ctx context.Context, headSHA string, dedup DedupReport) CheckRunRequest {
+	summary := formatShortCircuitSummary("DevCouncil Manvi Verification", VerifyCheckRunName, headSHA, dedup)
+	scrubbed, err := s.cfg.Scrubber.Scrub(ctx, summary)
+	if err != nil {
+		return CheckRunRequest{
+			Name:       VerifyCheckRunName,
+			HeadSHA:    headSHA,
+			Status:     "completed",
+			Conclusion: "failure",
+			Output: CheckRunOutput{
+				Title:   "DevCouncil Verify: blocked by Stage 1 PR Dedup collision (failing closed)",
+				Summary: "Verification skipped due to a blocking Stage 1 PR Dedup collision; failing closed.",
+			},
+		}
+	}
 	return CheckRunRequest{
 		Name:       VerifyCheckRunName,
 		HeadSHA:    headSHA,
 		Status:     "completed",
 		Conclusion: "failure", // NEVER neutral or success
 		Output: CheckRunOutput{
-			Title:   "DevCouncil Verify: skipped due to Stage 1 deduplication collision (failing closed)",
-			Summary: formatStage1ShortCircuitSummary("Manvi verification (`devcouncil/verify`)", dedup),
+			Title:   "DevCouncil Verify: blocked by Stage 1 PR Dedup collision",
+			Summary: enforceMaxSummaryBytes(scrubbed),
 		},
 	}
 }

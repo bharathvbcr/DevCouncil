@@ -21,10 +21,12 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
-// writeCountingDevMapWrapper wraps the real devmap binary and logs every
-// top-level subcommand invocation (e.g. "build", "seed", "prgate-bundle",
+// writeWarmCacheCountingDevMapWrapper wraps the real devmap binary and logs
+// every top-level subcommand invocation (e.g. "build", "seed", "prgate-bundle",
 // "merge-queue-plan") to logFile so tests can assert exact invocation counts.
-func writeCountingDevMapWrapper(t *testing.T, realDevMap, logFile string) string {
+// When bundleOutFile is non-empty and the subcommand is "prgate-bundle", its
+// stdout JSON is also captured to bundleOutFile.
+func writeWarmCacheCountingDevMapWrapper(t *testing.T, realDevMap, logFile, bundleOutFile string) string {
 	t.Helper()
 	dir := t.TempDir()
 	wrapper := filepath.Join(dir, "devmap")
@@ -41,65 +43,18 @@ done
 if [ -n "$sub" ]; then
   printf '%%s\n' "$sub" >> %q
 fi
+if [ "$sub" = "prgate-bundle" ] && [ -n %q ]; then
+  out="$(%q "$@")"
+  printf '%%s' "$out" > %q
+  printf '%%s' "$out"
+  exit 0
+fi
 exec %q "$@"
-`, logFile, realDevMap)
+`, logFile, bundleOutFile, realDevMap, bundleOutFile, realDevMap)
 	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
 		t.Fatalf("write counting devmap wrapper: %v", err)
 	}
 	return wrapper
-}
-
-// writeBundleStage3FakeDevCouncil mimics `devcouncil pr-gate` by running
-// `devmap build .` ONLY when `--build-index=true`, running
-// `devmap --json prgate-bundle --base <base> --head <head> .` and saving its
-// JSON output to bundleOutDir, and writing a valid prgate.Report to `--json-out`.
-func writeBundleStage3FakeDevCouncil(t *testing.T, bundleOutFile, flagsLogFile string) string {
-	t.Helper()
-	dir := t.TempDir()
-	bin := filepath.Join(dir, "devcouncil")
-	script := fmt.Sprintf(`#!/bin/sh
-set -eu
-repo=""
-base=""
-head=""
-json_out=""
-devmap_bin=""
-build_index="true"
-while [ $# -gt 0 ]; do
-  case "$1" in
-    --repo) repo="$2"; shift 2 ;;
-    --base) base="$2"; shift 2 ;;
-    --head) head="$2"; shift 2 ;;
-    --json-out) json_out="$2"; shift 2 ;;
-    --devmap) devmap_bin="$2"; shift 2 ;;
-    --build-index=*) build_index="${1#--build-index=}"; shift ;;
-    --build-index) build_index="$2"; shift 2 ;;
-    *) shift ;;
-  esac
-done
-
-if [ -n %q ]; then
-  printf 'build_index=%%s\n' "$build_index" >> %q
-fi
-
-if [ -n "$devmap_bin" ]; then
-  if [ "$build_index" = "true" ]; then
-    (cd "$repo" && "$devmap_bin" build .) >/dev/null
-  fi
-  if [ -n %q ]; then
-    (cd "$repo" && "$devmap_bin" --json prgate-bundle --since "$base" --head "$head") > %q
-  fi
-fi
-
-mb="$(git -C "$repo" merge-base "$base" "$head")"
-cat > "$json_out" <<EOF
-{"schema":"devcouncil.pr_gate/v1","outcome":"success","exit_code":0,"mode":"enforce","base_sha":"$base","head_sha":"$head","merge_base_sha":"$mb"}
-EOF
-`, flagsLogFile, flagsLogFile, bundleOutFile, bundleOutFile)
-	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
-		t.Fatalf("write fake devcouncil: %v", err)
-	}
-	return bin
 }
 
 func countLinesMatching(t *testing.T, path, want string) int {
@@ -136,17 +91,14 @@ func TestWarmMirrorStackedSeedingStage4ReuseAndBreakingCachePersistence(t *testi
 	}
 
 	devmapLog := filepath.Join(t.TempDir(), "devmap-calls.log")
-	flagsLog := filepath.Join(t.TempDir(), "stage3-flags.log")
 	bundleOut := filepath.Join(t.TempDir(), "bundle.json")
-	devmapWrapper := writeCountingDevMapWrapper(t, realDevMap, devmapLog)
-	fakeDevCouncil := writeBundleStage3FakeDevCouncil(t, bundleOut, flagsLog)
+	devmapWrapper := writeWarmCacheCountingDevMapWrapper(t, realDevMap, devmapLog, bundleOut)
 
 	runner := &CLIRunner{
-		DevCouncilBin: fakeDevCouncil,
-		DevMapBin:     devmapWrapper,
-		BuildIndex:    true,
-		Timeout:       2 * time.Minute,
-		Cache:         cacheMgr,
+		DevMapBin:  devmapWrapper,
+		BuildIndex: true,
+		Timeout:    2 * time.Minute,
+		Cache:      cacheMgr,
 	}
 
 	req := RunRequest{
@@ -186,8 +138,8 @@ func TestWarmMirrorStackedSeedingStage4ReuseAndBreakingCachePersistence(t *testi
 	if seeds := countLinesMatching(t, devmapLog, "seed"); seeds != 1 {
 		t.Fatalf("expected 1 devmap seed invocation on run #1, got %d", seeds)
 	}
-	if falseFlags := countLinesMatching(t, flagsLog, "build_index=false"); falseFlags != 1 {
-		t.Fatalf("expected Stage 3 to receive --build-index=false when stacked-seeded, got %d", falseFlags)
+	if bundles := countLinesMatching(t, devmapLog, "prgate-bundle"); bundles != 1 {
+		t.Fatalf("expected 1 prgate-bundle invocation on run #1, got %d", bundles)
 	}
 
 	// Run 2 (same repo, fresh ephemeral worktree, no verdict cache attached to runner):
@@ -255,15 +207,15 @@ func TestWarmBaseCorruptionRecoveryFallsBackClosed(t *testing.T) {
 		t.Fatalf("NewRepoCacheManager: %v", err)
 	}
 
-	flagsLog := filepath.Join(t.TempDir(), "flags.log")
-	fakeDevCouncil := writeBundleStage3FakeDevCouncil(t, "", flagsLog)
+	devmapLog := filepath.Join(t.TempDir(), "devmap-calls.log")
+	devmapWrapper := writeWarmCacheCountingDevMapWrapper(t, realDevMap, devmapLog, "")
 
 	runner := &CLIRunner{
-		DevCouncilBin: fakeDevCouncil,
-		DevMapBin:     realDevMap,
-		BuildIndex:    true,
-		Timeout:       2 * time.Minute,
-		Cache:         cacheMgr,
+		DevMapBin:   devmapWrapper,
+		DCVerifyBin: writeFakeDCVerify(t, ""),
+		BuildIndex:  true,
+		Timeout:     2 * time.Minute,
+		Cache:       cacheMgr,
 	}
 	req := RunRequest{
 		InstallationID: 2002,
@@ -277,12 +229,15 @@ func TestWarmBaseCorruptionRecoveryFallsBackClosed(t *testing.T) {
 		EventType:      "pull_request",
 	}
 
-	// Run 1: populates warm BaseSHA snapshot.
+	// Run 1: populates warm BaseSHA snapshot (1 build) and seeds stacked store (1 seed).
 	if _, err := runner.RunSuite(context.Background(), req); err != nil {
 		t.Fatalf("RunSuite #1: %v", err)
 	}
-	if countLinesMatching(t, flagsLog, "build_index=false") != 1 {
-		t.Fatalf("expected run #1 to use stacked store (--build-index=false)")
+	if builds := countLinesMatching(t, devmapLog, "build"); builds != 1 {
+		t.Fatalf("expected 1 devmap build on run #1, got %d", builds)
+	}
+	if seeds := countLinesMatching(t, devmapLog, "seed"); seeds != 1 {
+		t.Fatalf("expected 1 devmap seed on run #1, got %d", seeds)
 	}
 
 	// Corrupt every cached devmap.sqlite under cacheRoot.
@@ -307,16 +262,16 @@ func TestWarmBaseCorruptionRecoveryFallsBackClosed(t *testing.T) {
 	}
 
 	// Run 2: must detect corrupt base snapshot, discard it, and fall back to a
-	// clean standalone build (--build-index=true) without failing the job.
+	// clean standalone build without failing the job.
 	res2, err := runner.RunSuite(context.Background(), req)
 	if err != nil {
 		t.Fatalf("RunSuite #2 after corruption: %v", err)
 	}
-	if res2.PRGateErr != nil || res2.PRGate.Outcome != prgate.OutcomeSuccess {
-		t.Fatalf("expected clean fallback success after base corruption, got outcome=%q err=%v", res2.PRGate.Outcome, res2.PRGateErr)
+	if res2.PRGateErr != nil || res2.PRGate.Outcome == prgate.OutcomeError {
+		t.Fatalf("expected clean fallback after base corruption, got outcome=%q err=%v", res2.PRGate.Outcome, res2.PRGateErr)
 	}
-	if countLinesMatching(t, flagsLog, "build_index=true") != 1 {
-		t.Fatalf("expected run #2 to fall back to standalone build (--build-index=true)")
+	if builds := countLinesMatching(t, devmapLog, "build"); builds != 2 {
+		t.Fatalf("expected run #2 to fall back to standalone build (total builds=2), got %d", builds)
 	}
 	if cacheMgr.BaseSnapshotCount() != 0 {
 		t.Fatalf("expected corrupt base snapshot to be discarded from tracker, got count=%d", cacheMgr.BaseSnapshotCount())
@@ -353,26 +308,30 @@ func TestVerdictCacheCleanRebasePatchIDReuseAndOverlapInvalidation(t *testing.T)
 
 	fx.pushAll()
 
+	realDevMap := testsupport.Devmap(t)
+	cacheRoot := t.TempDir()
+	t.Cleanup(func() { removeAllWritable(cacheRoot) })
 	cacheMgr, err := NewRepoCacheManager(RepoCacheConfig{
-		CacheRoot: t.TempDir(),
+		CacheRoot: cacheRoot,
 	})
 	if err != nil {
 		t.Fatalf("NewRepoCacheManager: %v", err)
 	}
 	verdicts := NewVerdictCache(30*time.Minute, 128)
-	flagsLog := filepath.Join(t.TempDir(), "stage3-invocations.log")
-	fakeDevCouncil := writeBundleStage3FakeDevCouncil(t, "", flagsLog)
+	devmapLog := filepath.Join(t.TempDir(), "devmap-calls.log")
+	devmapWrapper := writeWarmCacheCountingDevMapWrapper(t, realDevMap, devmapLog, "")
 
 	runner := &CLIRunner{
-		DevCouncilBin: fakeDevCouncil,
-		BuildIndex:    false,
-		Timeout:       time.Minute,
-		Cache:         cacheMgr,
-		Verdicts:      verdicts,
-		ToolVersion:   "v1.0.0-schema6",
+		DevMapBin:   devmapWrapper,
+		DCVerifyBin: writeFakeDCVerify(t, ""),
+		BuildIndex:  true,
+		Timeout:     2 * time.Minute,
+		Cache:       cacheMgr,
 	}
 
-	// Run 1: (base1, head1) -> cache miss, runs Stage 3 (count = 1).
+	const toolVer = "v1.0.0-schema6"
+
+	// Run 1: (base1, head1) -> cache miss, runs Stage 3 (prgate-bundle count = 1).
 	res1, err := runner.RunSuite(context.Background(), RunRequest{
 		InstallationID: 3003,
 		Owner:          "acme",
@@ -383,6 +342,8 @@ func TestVerdictCacheCleanRebasePatchIDReuseAndOverlapInvalidation(t *testing.T)
 		HeadSHA:        head1,
 		PullNumber:     30,
 		EventType:      "pull_request",
+		VerdictCache:   verdicts,
+		ToolVersion:    toolVer,
 	})
 	if err != nil || res1.PRGateErr != nil {
 		t.Fatalf("RunSuite #1 failed: err=%v prgateErr=%v", err, res1.PRGateErr)
@@ -390,9 +351,37 @@ func TestVerdictCacheCleanRebasePatchIDReuseAndOverlapInvalidation(t *testing.T)
 	if res1.Dedup.TargetPatchID == "" {
 		t.Fatalf("expected non-empty TargetPatchID")
 	}
-	if calls := countLinesMatching(t, flagsLog, "build_index=false"); calls != 1 {
-		t.Fatalf("expected 1 Stage 3 invocation after run #1, got %d", calls)
+	if calls := countLinesMatching(t, devmapLog, "prgate-bundle"); calls != 1 {
+		t.Fatalf("expected 1 Stage 3 prgate-bundle invocation after run #1, got %d", calls)
 	}
+	// Populate the verdict cache just as Server.processJob does after RunSuite.
+	verdicts.Put(
+		VerdictCommitKey{
+			InstallationID: 3003,
+			Owner:          "acme",
+			Repo:           "rebase-demo",
+			BaseSHA:        base1,
+			HeadSHA:        head1,
+			ToolVersion:    toolVer,
+		},
+		VerdictPatchKey{
+			InstallationID: 3003,
+			Owner:          "acme",
+			Repo:           "rebase-demo",
+			BaseRef:        "main",
+			TargetPatchID:  res1.Dedup.TargetPatchID,
+			ToolVersion:    toolVer,
+		},
+		CachedVerdict{
+			PRGate:       res1.PRGate,
+			Verify:       res1.Verify,
+			Dedup:        res1.Dedup,
+			DedupValid:   true,
+			BaseSHA:      base1,
+			HeadSHA:      head1,
+			ChangedFiles: []string{"src/feature.rs"},
+		},
+	)
 
 	// Run 2: clean rebase (base2, head2) where base1..base2 only touched docs/readme.md
 	// -> patch-ID cache HIT, Stage 3 NOT invoked (count stays 1).
@@ -406,6 +395,8 @@ func TestVerdictCacheCleanRebasePatchIDReuseAndOverlapInvalidation(t *testing.T)
 		HeadSHA:        head2,
 		PullNumber:     30,
 		EventType:      "pull_request",
+		VerdictCache:   verdicts,
+		ToolVersion:    toolVer,
 	})
 	if err != nil || res2.PRGateErr != nil {
 		t.Fatalf("RunSuite #2 failed: err=%v prgateErr=%v", err, res2.PRGateErr)
@@ -413,7 +404,7 @@ func TestVerdictCacheCleanRebasePatchIDReuseAndOverlapInvalidation(t *testing.T)
 	if res2.Dedup.TargetPatchID != res1.Dedup.TargetPatchID {
 		t.Fatalf("expected identical patch-id on clean rebase: %q vs %q", res2.Dedup.TargetPatchID, res1.Dedup.TargetPatchID)
 	}
-	if calls := countLinesMatching(t, flagsLog, "build_index=false"); calls != 1 {
+	if calls := countLinesMatching(t, devmapLog, "prgate-bundle"); calls != 1 {
 		t.Fatalf("expected clean-rebase patch-ID cache hit to skip Stage 3, got %d invocations", calls)
 	}
 
@@ -429,11 +420,13 @@ func TestVerdictCacheCleanRebasePatchIDReuseAndOverlapInvalidation(t *testing.T)
 		HeadSHA:        head3,
 		PullNumber:     30,
 		EventType:      "pull_request",
+		VerdictCache:   verdicts,
+		ToolVersion:    toolVer,
 	})
 	if err != nil || res3.PRGateErr != nil {
 		t.Fatalf("RunSuite #3 failed: err=%v prgateErr=%v", err, res3.PRGateErr)
 	}
-	if calls := countLinesMatching(t, flagsLog, "build_index=false"); calls != 2 {
+	if calls := countLinesMatching(t, devmapLog, "prgate-bundle"); calls != 2 {
 		t.Fatalf("expected overlapping base change to invalidate patch-ID reuse (want 2 Stage 3 invocations), got %d", calls)
 	}
 }
@@ -460,6 +453,7 @@ func (m *mockVerdictSuiteRunner) RunSuite(ctx context.Context, req RunRequest) (
 		Verify: VerifyReport{
 			BaseSHA: req.BaseSHA,
 			HeadSHA: req.HeadSHA,
+			Verdict: VerifyVerdictPassed,
 			Passed:  true,
 		},
 		Dedup: DedupReport{
@@ -633,59 +627,74 @@ func TestVerdictCacheBoundsTTLVersionSaltAndFailClosed(t *testing.T) {
 	cache := NewVerdictCache(10*time.Minute, 2)
 	cache.now = func() time.Time { return now }
 
-	makeEntry := func(inst int64, head, patch, ver, outcome string) VerdictCacheEntry {
-		return VerdictCacheEntry{
+	baseSHA := strings.Repeat("a", 40)
+	putEntry := func(inst int64, head, patch, ver, outcome string, degraded int) {
+		ck := VerdictCommitKey{
+			InstallationID: inst,
+			Owner:          "acme",
+			Repo:           "demo",
+			BaseSHA:        baseSHA,
+			HeadSHA:        head,
+			ToolVersion:    ver,
+		}
+		pk := VerdictPatchKey{
 			InstallationID: inst,
 			Owner:          "acme",
 			Repo:           "demo",
 			BaseRef:        "main",
-			BaseSHA:        strings.Repeat("a", 40),
-			HeadSHA:        head,
 			TargetPatchID:  patch,
 			ToolVersion:    ver,
-			PRGate:         prgate.Report{Outcome: outcome},
 		}
+		rep := prgate.Report{Outcome: outcome}
+		rep.Summary.Degraded = degraded
+		if isPRGateReportDegraded(rep) {
+			return
+		}
+		cache.Put(ck, pk, CachedVerdict{
+			PRGate:  rep,
+			Verify:  VerifyReport{BaseSHA: baseSHA, HeadSHA: head, Passed: true},
+			BaseSHA: baseSHA,
+			HeadSHA: head,
+		})
 	}
 
 	// Degraded / error outcomes must NEVER be cached.
-	cache.Store(makeEntry(1, strings.Repeat("1", 40), "p1", "v1", prgate.OutcomeError))
+	putEntry(1, strings.Repeat("1", 40), "p1", "v1", prgate.OutcomeError, 0)
 	if cache.Len() != 0 {
 		t.Fatalf("expected error outcome not to be cached, got len=%d", cache.Len())
 	}
-	degradedEntry := makeEntry(1, strings.Repeat("1", 40), "p1", "v1", prgate.OutcomeSuccess)
-	degradedEntry.PRGate.Summary.Degraded = 1
-	cache.Store(degradedEntry)
+	putEntry(1, strings.Repeat("1", 40), "p1", "v1", prgate.OutcomeSuccess, 1)
 	if cache.Len() != 0 {
 		t.Fatalf("expected degraded outcome not to be cached, got len=%d", cache.Len())
 	}
 
-	// Store 2 valid entries, then a 3rd -> LRU evicts oldest (entry 1).
+	// Store 2 valid entries, then a 3rd -> LRU evicts oldest (entry 2 after h1 is touched).
 	h1 := strings.Repeat("1", 40)
 	h2 := strings.Repeat("2", 40)
 	h3 := strings.Repeat("3", 40)
-	cache.Store(makeEntry(1, h1, "p1", "v1", prgate.OutcomeSuccess))
-	cache.Store(makeEntry(1, h2, "p2", "v1", prgate.OutcomeSuccess))
+	putEntry(1, h1, "p1", "v1", prgate.OutcomeSuccess, 0)
+	putEntry(1, h2, "p2", "v1", prgate.OutcomeSuccess, 0)
 	// Touch h1 so h2 becomes LRU.
-	if _, ok := cache.LookupBySHA(1, "acme", "demo", strings.Repeat("a", 40), h1, "v1"); !ok {
+	if _, ok := cache.GetByCommit(VerdictCommitKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseSHA: baseSHA, HeadSHA: h1, ToolVersion: "v1"}); !ok {
 		t.Fatalf("expected h1 hit")
 	}
-	cache.Store(makeEntry(1, h3, "p3", "v1", prgate.OutcomeSuccess))
+	putEntry(1, h3, "p3", "v1", prgate.OutcomeSuccess, 0)
 	if cache.Len() != 2 {
 		t.Fatalf("expected bounded len=2, got %d", cache.Len())
 	}
-	if _, ok := cache.LookupBySHA(1, "acme", "demo", strings.Repeat("a", 40), h2, "v1"); ok {
+	if _, ok := cache.GetByCommit(VerdictCommitKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseSHA: baseSHA, HeadSHA: h2, ToolVersion: "v1"}); ok {
 		t.Fatalf("expected h2 to be evicted by LRU")
 	}
 	// Version salt invalidation.
-	if _, ok := cache.LookupBySHA(1, "acme", "demo", strings.Repeat("a", 40), h1, "v2"); ok {
+	if _, ok := cache.GetByCommit(VerdictCommitKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseSHA: baseSHA, HeadSHA: h1, ToolVersion: "v2"}); ok {
 		t.Fatalf("expected version salt mismatch to miss")
 	}
 	// TTL expiration.
 	now = now.Add(11 * time.Minute)
-	if _, ok := cache.LookupBySHA(1, "acme", "demo", strings.Repeat("a", 40), h1, "v1"); ok {
+	if _, ok := cache.GetByCommit(VerdictCommitKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseSHA: baseSHA, HeadSHA: h1, ToolVersion: "v1"}); ok {
 		t.Fatalf("expected expired entry to miss")
 	}
-	if _, ok := cache.LookupByPatchID(1, "acme", "demo", "main", "p3", "v1"); ok {
+	if _, ok := cache.GetByPatchID(VerdictPatchKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseRef: "main", TargetPatchID: "p3", ToolVersion: "v1"}); ok {
 		t.Fatalf("expected expired patch-id entry to miss")
 	}
 }

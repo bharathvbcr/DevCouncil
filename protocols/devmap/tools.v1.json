@@ -94,7 +94,7 @@
       "ipc_cmd": "clones",
       "cli": "devmap clones",
       "profiles": ["all", "core", "waylode"],
-      "key_params": ["budget"]
+      "key_params": ["budget", "clone_kind"]
     },
     {
       "name": "devmap_bloat",
@@ -108,7 +108,7 @@
       "ipc_cmd": "intel",
       "cli": "devmap intel",
       "profiles": ["all"],
-      "key_params": ["budget", "kind", "path"]
+      "key_params": ["budget", "section", "path"]
     },
     {
       "name": "devmap_diagnostics",
@@ -241,7 +241,7 @@
       "ipc_cmd": "workspace_clones",
       "cli": "devmap federate clones",
       "profiles": ["all"],
-      "key_params": ["kind", "min_nodes", "cross_repo_only", "limit"]
+      "key_params": ["clone_kind", "min_nodes", "cross_repo_only", "limit"]
     },
     {
       "name": "devmap_workspace_dead",

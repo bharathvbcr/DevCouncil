@@ -221,6 +221,10 @@ impl Default for BreakingCheckOptions {
 /// Canonical breaking-change report emitted by `dc-breaking-check`.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct BreakingCheckReport {
+    #[serde(default)]
+    pub index_state: devmap_store::IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<devmap_store::RecoveryAction>,
     pub schema: String,
     pub base_sha: String,
     pub head_sha: String,
@@ -249,7 +253,20 @@ impl BreakingCheckReport {
         reason: DegradedReason,
         extractor_mode: impl Into<String>,
     ) -> Self {
+        let (index_state, recovery_action) = if generation_id.is_none() {
+            (
+                devmap_store::IndexState::Unbuilt,
+                Some(devmap_store::RecoveryAction::build_index()),
+            )
+        } else {
+            (
+                devmap_store::IndexState::Degraded,
+                Some(devmap_store::RecoveryAction::build_index()),
+            )
+        };
         Self {
+            index_state,
+            recovery_action,
             schema: SCHEMA_VERSION.to_string(),
             base_sha: base_sha.into(),
             head_sha: head_sha.into(),

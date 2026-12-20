@@ -115,6 +115,10 @@ impl Default for DiffCheckOptions {
 /// Canonical JSON report for `devmap diff-check --since <base> --json`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DiffCheckReport {
+    #[serde(default)]
+    pub index_state: crate::model::IndexState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_action: Option<crate::model::RecoveryAction>,
     pub change: String,
     pub base_sha: String,
     pub head_sha: String,
@@ -125,6 +129,31 @@ pub struct DiffCheckReport {
     pub files_skipped_non_source: usize,
     pub findings: Vec<DiffCheckFinding>,
     pub degraded: Vec<DiffCheckDegraded>,
+}
+
+impl DiffCheckReport {
+    /// Construct an unbuilt report when no persisted generation exists in the store.
+    pub fn unbuilt(since: &str, recovery: crate::model::RecoveryAction) -> Self {
+        Self {
+            index_state: crate::model::IndexState::Unbuilt,
+            recovery_action: Some(recovery),
+            change: format!("{since}..HEAD"),
+            base_sha: String::new(),
+            head_sha: String::new(),
+            complete: false,
+            cancelled: false,
+            files_total: 0,
+            files_checked: 0,
+            files_skipped_non_source: 0,
+            findings: Vec::new(),
+            degraded: vec![DiffCheckDegraded {
+                code: "unbuilt".to_string(),
+                path: None,
+                reason: "no persisted generation is available; run `devmap build --manifest` first"
+                    .to_string(),
+            }],
+        }
+    }
 }
 
 /// Eligibility rule for diff-check source files (matches Waylode's
@@ -600,6 +629,30 @@ fn diff_check_source(
     since: &str,
     options: &DiffCheckOptions,
 ) -> Result<DiffCheckReport> {
+    let (has_generation, freshness) = match source {
+        DiffCheckSource::Plain(store) => (
+            store.latest_generation_id()?.is_some(),
+            crate::model::SourceFreshness::from_store(store.query_source_freshness()),
+        ),
+        DiffCheckSource::Stacked(stacked) => (
+            stacked.base_store().latest_generation_id()?.is_some(),
+            stacked.delta_source_freshness(),
+        ),
+    };
+    if !has_generation {
+        return Ok(DiffCheckReport::unbuilt(
+            since,
+            crate::model::RecoveryAction::for_repo_root(root),
+        ));
+    }
+    let (index_state, recovery_action) = if freshness.fresh == Some(false) {
+        (
+            crate::model::IndexState::Stale,
+            Some(crate::model::RecoveryAction::for_repo_root(root)),
+        )
+    } else {
+        (crate::model::IndexState::Ready, None)
+    };
     let base_sha = git_rev_parse(root, since)?;
     let indexed_head = source.indexed_head(root)?;
     let head_rev = match options.head.as_deref() {
@@ -624,6 +677,8 @@ fn diff_check_source(
                 reason: err.to_string(),
             });
             return Ok(DiffCheckReport {
+                index_state,
+                recovery_action,
                 change,
                 base_sha,
                 head_sha,
@@ -809,6 +864,8 @@ fn diff_check_source(
 
     let complete = degraded.is_empty() && !cancelled;
     Ok(DiffCheckReport {
+        index_state,
+        recovery_action,
         change,
         base_sha,
         head_sha,

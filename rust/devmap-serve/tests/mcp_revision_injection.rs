@@ -14,7 +14,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::Arc;
 
-use devmap_serve::mcp::{handle_line, StoreSlot};
+use devmap_serve::mcp::{handle_line, StoreSlot, ToolSet};
 use devmap_store::Store;
 use serde_json::{json, Value};
 
@@ -134,8 +134,7 @@ fn fixture(label: &str) -> Fixture {
     Fixture {
         base,
         store: Arc::new(
-            StoreSlot::ready("rev-injection", Arc::new(store))
-                .with_tool_set(devmap_serve::mcp::ToolSet::All),
+            StoreSlot::ready("rev-injection", Arc::new(store)).with_tool_set(ToolSet::All),
         ),
         marker,
         precious,

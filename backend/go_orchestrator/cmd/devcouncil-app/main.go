@@ -16,6 +16,7 @@ import (
 	"net/http"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -42,8 +43,10 @@ type appConfig struct {
 	cacheDir               string
 	maxCachedRepos         int
 	maxBaseSnapshots       int
-	verdictCacheTTL        time.Duration
+	snapshotCacheDir       string
+	snapshotCacheMaxBytes  int64
 	verdictCacheMaxEntries int
+	verdictCacheTTL        time.Duration
 }
 
 func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
@@ -107,6 +110,15 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		}
 	}
 
+	var snapshotCache *prgateapp.SnapshotCache
+	if dir := strings.TrimSpace(cfg.snapshotCacheDir); dir != "" {
+		sc, err := prgateapp.NewSnapshotCache(dir, cfg.snapshotCacheMaxBytes)
+		if err != nil {
+			return nil, fmt.Errorf("initialize snapshot cache at %q: %w", dir, err)
+		}
+		snapshotCache = sc
+	}
+
 	verdictCache := prgateapp.NewVerdictCache(cfg.verdictCacheTTL, cfg.verdictCacheMaxEntries)
 
 	runner := &prgateapp.CLIRunner{
@@ -117,7 +129,7 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		BuildIndex:    cfg.buildIndex,
 		Timeout:       cfg.gateTimeout,
 		Cache:         repoCache,
-		Verdicts:      verdictCache,
+		SnapshotCache: snapshotCache,
 	}
 
 	return prgateapp.NewServer(prgateapp.ServerConfig{
@@ -142,7 +154,7 @@ func run(args []string) int {
 	fs.StringVar(&cfg.privateKeyFile, "private-key-file", os.Getenv("DEVCOUNCIL_APP_PRIVATE_KEY_FILE"), "Path to GitHub App RSA private key PEM file")
 	fs.StringVar(&cfg.githubAPIBase, "github-api-base", envOr("DEVCOUNCIL_GITHUB_API_BASE", prgateapp.DefaultGitHubAPIBase), "GitHub REST API base URL")
 	fs.StringVar(&cfg.relayURL, "relay-url", os.Getenv("DEVCOUNCIL_RELAY_URL"), "GitPulse Relay base URL for private-repo entitlement enforcement")
-	fs.StringVar(&cfg.devcouncilBin, "devcouncil-bin", envOr("DEVCOUNCIL_BIN", "devcouncil"), "Path to pinned devcouncil binary")
+	fs.StringVar(&cfg.devcouncilBin, "devcouncil-bin", os.Getenv("DEVCOUNCIL_BIN"), "Deprecated (ignored): PR gate now executes in-process")
 	fs.StringVar(&cfg.devmapBin, "devmap-bin", os.Getenv("DEVMAP_BIN"), "Path to pinned devmap binary")
 	fs.StringVar(&cfg.dcverifyBin, "dcverify-bin", os.Getenv("DCVERIFY_BIN"), "Path to pinned dcverify binary")
 	fs.StringVar(&cfg.dcredactBin, "dcredact-bin", os.Getenv("DCREDACT_BIN"), "Optional path to pinned dcredact binary")
@@ -154,8 +166,10 @@ func run(args []string) int {
 	fs.StringVar(&cfg.cacheDir, "cache-dir", os.Getenv("DEVCOUNCIL_APP_CACHE_DIR"), "Persistent cache root directory for warm per-repo git mirrors and BaseSHA DevMap stores")
 	fs.IntVar(&cfg.maxCachedRepos, "max-cached-repos", prgateapp.DefaultMaxCachedMirrors, "Maximum warm per-repository git mirrors retained under --cache-dir (LRU)")
 	fs.IntVar(&cfg.maxBaseSnapshots, "max-base-snapshots", prgateapp.DefaultMaxBaseSnapshots, "Maximum warm BaseSHA DevMap snapshots retained under --cache-dir (LRU)")
-	fs.DurationVar(&cfg.verdictCacheTTL, "verdict-cache-ttl", prgateapp.DefaultVerdictCacheTTL, "TTL for deterministic PR Gate and Verify verdict cache entries")
-	fs.IntVar(&cfg.verdictCacheMaxEntries, "verdict-cache-max-entries", prgateapp.DefaultVerdictCacheMaxEntries, "Maximum entries retained in the deterministic verdict cache (LRU)")
+	fs.StringVar(&cfg.snapshotCacheDir, "snapshot-cache-dir", os.Getenv("DEVCOUNCIL_SNAPSHOT_CACHE_DIR"), "Optional directory for read-only standalone BaseSHA devmap.sqlite snapshot cache")
+	fs.Int64Var(&cfg.snapshotCacheMaxBytes, "snapshot-cache-max-bytes", envInt64Or("DEVCOUNCIL_SNAPSHOT_CACHE_MAX_BYTES", prgateapp.DefaultSnapshotCacheMaxBytes), "Maximum disk budget in bytes for the BaseSHA snapshot LRU cache")
+	fs.IntVar(&cfg.verdictCacheMaxEntries, "verdict-cache-max-entries", envIntOr("DEVCOUNCIL_VERDICT_CACHE_MAX_ENTRIES", prgateapp.DefaultVerdictMaxEntries), "Maximum entries in the in-memory PR Gate verdict cache")
+	fs.DurationVar(&cfg.verdictCacheTTL, "verdict-cache-ttl", envDurationOr("DEVCOUNCIL_VERDICT_CACHE_TTL", prgateapp.DefaultVerdictTTL), "TTL for cached deterministic PR Gate verdicts")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {
@@ -213,6 +227,33 @@ func run(args []string) int {
 func envOr(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v
+	}
+	return fallback
+}
+
+func envIntOr(key string, fallback int) int {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if n, err := strconv.Atoi(v); err == nil && n > 0 {
+			return n
+		}
+	}
+	return fallback
+}
+
+func envInt64Or(key string, fallback int64) int64 {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if n, err := strconv.ParseInt(v, 10, 64); err == nil && n > 0 {
+			return n
+		}
+	}
+	return fallback
+}
+
+func envDurationOr(key string, fallback time.Duration) time.Duration {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if d, err := time.ParseDuration(v); err == nil && d > 0 {
+			return d
+		}
 	}
 	return fallback
 }

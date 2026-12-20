@@ -2,6 +2,9 @@ package prgateapp
 
 import (
 	"container/list"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"sort"
 	"strings"
@@ -12,187 +15,209 @@ import (
 )
 
 const (
-	// DefaultVerdictCacheTTL bounds how long cached deterministic verdicts remain valid.
-	DefaultVerdictCacheTTL = 30 * time.Minute
-	// DefaultVerdictCacheMaxEntries bounds memory usage of the verdict cache.
-	DefaultVerdictCacheMaxEntries = 2048
+	// DefaultVerdictTTL bounds how long cached deterministic verdicts remain valid.
+	DefaultVerdictTTL = 24 * time.Hour
+	// DefaultVerdictMaxEntries caps memory usage of the in-memory VerdictCache.
+	DefaultVerdictMaxEntries = 4_096
 )
 
-// VerdictCacheEntry stores public deterministic verification verdicts for a
-// pull request or merge group.
-//
-// Privacy invariant: VerdictCacheEntry MUST NEVER store InternalReviewSlice or
-// raw source code payloads.
-type VerdictCacheEntry struct {
+// VerdictCommitKey uniquely identifies a deterministic PR Gate + Verify verdict
+// for an exact (baseSHA, headSHA) commit pair, strictly partitioned by tenant
+// (installationID, owner, repo) and salted with toolVersion.
+type VerdictCommitKey struct {
+	InstallationID int64
+	Owner          string
+	Repo           string
+	BaseSHA        string
+	HeadSHA        string
+	ToolVersion    string
+}
+
+func (k VerdictCommitKey) normalize() VerdictCommitKey {
+	return VerdictCommitKey{
+		InstallationID: k.InstallationID,
+		Owner:          strings.ToLower(strings.TrimSpace(k.Owner)),
+		Repo:           strings.ToLower(strings.TrimSpace(k.Repo)),
+		BaseSHA:        strings.ToLower(strings.TrimSpace(k.BaseSHA)),
+		HeadSHA:        strings.ToLower(strings.TrimSpace(k.HeadSHA)),
+		ToolVersion:    strings.TrimSpace(k.ToolVersion),
+	}
+}
+
+func (k VerdictCommitKey) valid() bool {
+	return k.InstallationID > 0 && k.Owner != "" && k.Repo != "" &&
+		k.BaseSHA != "" && k.HeadSHA != "" && k.ToolVersion != ""
+}
+
+// VerdictPatchKey uniquely identifies a deterministic verdict by canonical
+// `git patch-id --stable` on a target base branch, strictly partitioned by
+// tenant (installationID, owner, repo) and salted with toolVersion.
+type VerdictPatchKey struct {
 	InstallationID int64
 	Owner          string
 	Repo           string
 	BaseRef        string
-	BaseSHA        string
-	HeadSHA        string
 	TargetPatchID  string
 	ToolVersion    string
-	PRGate         prgate.Report
-	Verify         VerifyReport
-	// TouchedFiles records the union of changed files and blast-affected files
-	// so clean-rebase patch-ID hits can verify that no overlapping base files
-	// changed between the cached BaseSHA and the rebased BaseSHA.
-	TouchedFiles []string
-	CreatedAt    time.Time
-	ExpiresAt    time.Time
 }
 
-type verdictCacheItem struct {
-	shaKey   string
-	patchKey string
-	entry    VerdictCacheEntry
+func (k VerdictPatchKey) normalize() VerdictPatchKey {
+	return VerdictPatchKey{
+		InstallationID: k.InstallationID,
+		Owner:          strings.ToLower(strings.TrimSpace(k.Owner)),
+		Repo:           strings.ToLower(strings.TrimSpace(k.Repo)),
+		BaseRef:        strings.TrimSpace(k.BaseRef),
+		TargetPatchID:  strings.ToLower(strings.TrimSpace(k.TargetPatchID)),
+		ToolVersion:    strings.TrimSpace(k.ToolVersion),
+	}
 }
 
-// VerdictCache is a concurrency-safe, bounded, TTL-scoped LRU cache for public
-// deterministic PR Gate and Verify verdicts.
+func (k VerdictPatchKey) valid() bool {
+	return k.InstallationID > 0 && k.Owner != "" && k.Repo != "" &&
+		k.BaseRef != "" && k.TargetPatchID != "" && k.ToolVersion != ""
+}
+
+// CachedVerdict holds deterministic, non-degraded PR Gate and Verify reports
+// (plus optional non-degraded Dedup metadata) for reuse on reopens, merge_group
+// transitions, and clean rebases.
 //
-// Tenant isolation: all keys are partitioned by (installationID, owner, repo)
-// and salted with ToolVersion (binary version + DevMap schema version).
+// Privacy invariant: CachedVerdict NEVER stores InternalReviewSlice source
+// context or private diff hunks.
+type CachedVerdict struct {
+	PRGate             prgate.Report `json:"pr_gate"`
+	Verify             VerifyReport  `json:"verify"`
+	Dedup              DedupReport   `json:"dedup"`
+	DedupValid         bool          `json:"dedup_valid"`
+	BaseSHA            string        `json:"base_sha"`
+	HeadSHA            string        `json:"head_sha"`
+	ChangedFiles       []string      `json:"changed_files,omitempty"`
+	SiblingFingerprint string        `json:"sibling_fingerprint,omitempty"`
+}
+
+func cloneCachedVerdict(v CachedVerdict) CachedVerdict {
+	raw, err := json.Marshal(v)
+	if err != nil {
+		return v
+	}
+	var out CachedVerdict
+	if err := json.Unmarshal(raw, &out); err != nil {
+		return v
+	}
+	return out
+}
+
+type verdictEntry struct {
+	commitKey VerdictCommitKey
+	patchKey  VerdictPatchKey
+	hasPatch  bool
+	verdict   CachedVerdict
+	expiresAt time.Time
+	elem      *list.Element
+}
+
+// VerdictCache is a concurrency-safe, bounded LRU+TTL in-memory cache of
+// deterministic PR Gate verdicts partitioned by (installationID, owner, repo).
 type VerdictCache struct {
 	mu         sync.Mutex
 	ttl        time.Duration
 	maxEntries int
 	now        func() time.Time
-	lru        *list.List
-	bySHA      map[string]*list.Element
-	byPatchID  map[string]*list.Element
+	byCommit   map[VerdictCommitKey]*verdictEntry
+	byPatch    map[VerdictPatchKey]*verdictEntry
+	lru        *list.List // front = most recently used
 }
 
-// NewVerdictCache constructs a bounded, TTL-scoped VerdictCache.
+// NewVerdictCache constructs a bounded VerdictCache with TTL expiration and LRU
+// eviction.
 func NewVerdictCache(ttl time.Duration, maxEntries int) *VerdictCache {
 	if ttl <= 0 {
-		ttl = DefaultVerdictCacheTTL
+		ttl = DefaultVerdictTTL
 	}
 	if maxEntries <= 0 {
-		maxEntries = DefaultVerdictCacheMaxEntries
+		maxEntries = DefaultVerdictMaxEntries
 	}
 	return &VerdictCache{
 		ttl:        ttl,
 		maxEntries: maxEntries,
 		now:        time.Now,
+		byCommit:   make(map[VerdictCommitKey]*verdictEntry),
+		byPatch:    make(map[VerdictPatchKey]*verdictEntry),
 		lru:        list.New(),
-		bySHA:      make(map[string]*list.Element),
-		byPatchID:  make(map[string]*list.Element),
 	}
 }
 
-func verdictSHAKey(installationID int64, owner, repo, baseSHA, headSHA, toolVersion string) string {
-	return fmt.Sprintf(
-		"%d\x00%s\x00%s\x00%s\x00%s\x00%s",
-		installationID,
-		strings.ToLower(strings.TrimSpace(owner)),
-		strings.ToLower(strings.TrimSpace(repo)),
-		strings.TrimSpace(baseSHA),
-		strings.TrimSpace(headSHA),
-		strings.TrimSpace(toolVersion),
-	)
-}
-
-func verdictPatchKey(installationID int64, owner, repo, baseRef, patchID, toolVersion string) string {
-	patchID = strings.TrimSpace(patchID)
-	if patchID == "" {
-		return ""
-	}
-	return fmt.Sprintf(
-		"%d\x00%s\x00%s\x00%s\x00%s\x00%s",
-		installationID,
-		strings.ToLower(strings.TrimSpace(owner)),
-		strings.ToLower(strings.TrimSpace(repo)),
-		normalizeBranchRef(baseRef),
-		patchID,
-		strings.TrimSpace(toolVersion),
-	)
-}
-
-func cloneVerdictEntry(e VerdictCacheEntry) VerdictCacheEntry {
-	out := e
-	if len(e.TouchedFiles) > 0 {
-		out.TouchedFiles = append([]string(nil), e.TouchedFiles...)
-	}
-	return out
-}
-
-// LookupBySHA returns a non-expired cached verdict matching the exact
-// (installationID, owner, repo, baseSHA, headSHA, toolVersion) tuple.
-func (c *VerdictCache) LookupBySHA(installationID int64, owner, repo, baseSHA, headSHA, toolVersion string) (VerdictCacheEntry, bool) {
+// GetByCommit returns a cloned CachedVerdict for an exact (baseSHA, headSHA)
+// commit pair if present and unexpired.
+func (c *VerdictCache) GetByCommit(key VerdictCommitKey) (CachedVerdict, bool) {
 	if c == nil {
-		return VerdictCacheEntry{}, false
+		return CachedVerdict{}, false
 	}
-	key := verdictSHAKey(installationID, owner, repo, baseSHA, headSHA, toolVersion)
-
-	c.mu.Lock()
-	defer c.mu.Unlock()
-
-	now := c.now()
-	elem, ok := c.bySHA[key]
-	if !ok {
-		return VerdictCacheEntry{}, false
-	}
-	item := elem.Value.(*verdictCacheItem)
-	if !now.Before(item.entry.ExpiresAt) {
-		c.removeElementLocked(elem)
-		return VerdictCacheEntry{}, false
-	}
-	c.lru.MoveToFront(elem)
-	return cloneVerdictEntry(item.entry), true
-}
-
-// LookupByPatchID returns a non-expired cached verdict matching
-// (installationID, owner, repo, baseRef, targetPatchID, toolVersion).
-func (c *VerdictCache) LookupByPatchID(installationID int64, owner, repo, baseRef, targetPatchID, toolVersion string) (VerdictCacheEntry, bool) {
-	if c == nil {
-		return VerdictCacheEntry{}, false
-	}
-	key := verdictPatchKey(installationID, owner, repo, baseRef, targetPatchID, toolVersion)
-	if key == "" {
-		return VerdictCacheEntry{}, false
+	k := key.normalize()
+	if !k.valid() {
+		return CachedVerdict{}, false
 	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
 	now := c.now()
-	elem, ok := c.byPatchID[key]
+	entry, ok := c.byCommit[k]
 	if !ok {
-		return VerdictCacheEntry{}, false
+		return CachedVerdict{}, false
 	}
-	item := elem.Value.(*verdictCacheItem)
-	if !now.Before(item.entry.ExpiresAt) {
-		c.removeElementLocked(elem)
-		return VerdictCacheEntry{}, false
+	if !now.Before(entry.expiresAt) {
+		c.removeEntryLocked(entry)
+		return CachedVerdict{}, false
 	}
-	c.lru.MoveToFront(elem)
-	return cloneVerdictEntry(item.entry), true
+	c.lru.MoveToFront(entry.elem)
+	return cloneCachedVerdict(entry.verdict), true
 }
 
-// Store records a public deterministic verdict into the cache.
-// Degraded or error PRGate outcomes are never cached (fail-closed).
-func (c *VerdictCache) Store(entry VerdictCacheEntry) {
+// GetByPatchID returns a cloned CachedVerdict for a (baseRef, targetPatchID)
+// entry if present and unexpired.
+func (c *VerdictCache) GetByPatchID(key VerdictPatchKey) (CachedVerdict, bool) {
+	if c == nil {
+		return CachedVerdict{}, false
+	}
+	k := key.normalize()
+	if !k.valid() {
+		return CachedVerdict{}, false
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := c.now()
+	entry, ok := c.byPatch[k]
+	if !ok {
+		return CachedVerdict{}, false
+	}
+	if !now.Before(entry.expiresAt) {
+		c.removeEntryLocked(entry)
+		return CachedVerdict{}, false
+	}
+	c.lru.MoveToFront(entry.elem)
+	return cloneCachedVerdict(entry.verdict), true
+}
+
+// Put stores a deterministic verdict indexed by commitKey and optionally by
+// patchKey (when patchKey is valid). Existing entries for commitKey are
+// replaced cleanly.
+func (c *VerdictCache) Put(commitKey VerdictCommitKey, patchKey VerdictPatchKey, verdict CachedVerdict) {
 	if c == nil {
 		return
 	}
-	if strings.TrimSpace(entry.Owner) == "" || strings.TrimSpace(entry.Repo) == "" {
+	ck := commitKey.normalize()
+	if !ck.valid() {
 		return
 	}
-	if strings.TrimSpace(entry.BaseSHA) == "" || strings.TrimSpace(entry.HeadSHA) == "" {
-		return
-	}
-	if entry.PRGate.Outcome == prgate.OutcomeError ||
-		entry.PRGate.Outcome == "" ||
-		len(entry.PRGate.Degraded) > 0 ||
-		entry.PRGate.Summary.Degraded > 0 ||
-		len(entry.PRGate.Blast.Degraded) > 0 ||
-		entry.PRGate.Blast.Error {
-		return
-	}
+	pk := patchKey.normalize()
+	hasPatch := pk.valid()
 
-	shaKey := verdictSHAKey(entry.InstallationID, entry.Owner, entry.Repo, entry.BaseSHA, entry.HeadSHA, entry.ToolVersion)
-	patchKey := verdictPatchKey(entry.InstallationID, entry.Owner, entry.Repo, entry.BaseRef, entry.TargetPatchID, entry.ToolVersion)
+	cloned := cloneCachedVerdict(verdict)
+	if len(cloned.ChangedFiles) > 0 {
+		cloned.ChangedFiles = dedupAndSortStrings(cloned.ChangedFiles)
+	}
 
 	c.mu.Lock()
 	defer c.mu.Unlock()
@@ -200,106 +225,160 @@ func (c *VerdictCache) Store(entry VerdictCacheEntry) {
 	now := c.now()
 	c.evictExpiredLocked(now)
 
-	entry.CreatedAt = now
-	entry.ExpiresAt = now.Add(c.ttl)
-	if len(entry.TouchedFiles) > 0 {
-		entry.TouchedFiles = dedupAndSortStrings(entry.TouchedFiles)
-	}
-	stored := cloneVerdictEntry(entry)
-
-	if existing, ok := c.bySHA[shaKey]; ok {
-		c.removeElementLocked(existing)
-	}
-	if patchKey != "" {
-		if existing, ok := c.byPatchID[patchKey]; ok {
-			// Keep the previous SHA entry intact if it was a different commit,
-			// just repoint byPatchID to the newest commit for this patch-id.
-			prevItem := existing.Value.(*verdictCacheItem)
-			if prevItem.patchKey == patchKey {
-				prevItem.patchKey = ""
-			}
-			delete(c.byPatchID, patchKey)
-		}
+	if existing, ok := c.byCommit[ck]; ok {
+		c.removeEntryLocked(existing)
 	}
 
-	for c.lru.Len() >= c.maxEntries {
-		oldest := c.lru.Back()
-		if oldest == nil {
+	entry := &verdictEntry{
+		commitKey: ck,
+		patchKey:  pk,
+		hasPatch:  hasPatch,
+		verdict:   cloned,
+		expiresAt: now.Add(c.ttl),
+	}
+	entry.elem = c.lru.PushFront(entry)
+	c.byCommit[ck] = entry
+	if hasPatch {
+		c.byPatch[pk] = entry
+	}
+
+	for c.lru.Len() > c.maxEntries {
+		back := c.lru.Back()
+		if back == nil {
 			break
 		}
-		c.removeElementLocked(oldest)
-	}
-
-	item := &verdictCacheItem{
-		shaKey:   shaKey,
-		patchKey: patchKey,
-		entry:    stored,
-	}
-	elem := c.lru.PushFront(item)
-	c.bySHA[shaKey] = elem
-	if patchKey != "" {
-		c.byPatchID[patchKey] = elem
+		c.removeEntryLocked(back.Value.(*verdictEntry))
 	}
 }
 
-// Len returns the current number of entries held in the cache.
+// UpdateDedup updates the cached Dedup report and sibling fingerprint on an
+// existing exact commit-pair entry without disturbing its PRGate/Verify results.
+func (c *VerdictCache) UpdateDedup(commitKey VerdictCommitKey, dedup DedupReport, dedupValid bool, siblingFP string) {
+	if c == nil {
+		return
+	}
+	ck := commitKey.normalize()
+	if !ck.valid() {
+		return
+	}
+
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	now := c.now()
+	entry, ok := c.byCommit[ck]
+	if !ok {
+		return
+	}
+	if !now.Before(entry.expiresAt) {
+		c.removeEntryLocked(entry)
+		return
+	}
+	updated := cloneCachedVerdict(CachedVerdict{
+		Dedup:              dedup,
+		DedupValid:         dedupValid,
+		SiblingFingerprint: siblingFP,
+	})
+	entry.verdict.Dedup = updated.Dedup
+	entry.verdict.DedupValid = updated.DedupValid
+	entry.verdict.SiblingFingerprint = updated.SiblingFingerprint
+	c.lru.MoveToFront(entry.elem)
+}
+
+// Len returns the number of active entries currently tracked by commit key.
 func (c *VerdictCache) Len() int {
 	if c == nil {
 		return 0
 	}
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	return c.lru.Len()
+	return len(c.byCommit)
 }
 
-func (c *VerdictCache) removeElementLocked(elem *list.Element) {
-	item := elem.Value.(*verdictCacheItem)
-	if cur, ok := c.bySHA[item.shaKey]; ok && cur == elem {
-		delete(c.bySHA, item.shaKey)
+func (c *VerdictCache) removeEntryLocked(entry *verdictEntry) {
+	if entry == nil {
+		return
 	}
-	if item.patchKey != "" {
-		if cur, ok := c.byPatchID[item.patchKey]; ok && cur == elem {
-			delete(c.byPatchID, item.patchKey)
+	if entry.elem != nil {
+		c.lru.Remove(entry.elem)
+		entry.elem = nil
+	}
+	delete(c.byCommit, entry.commitKey)
+	if entry.hasPatch {
+		if cur, ok := c.byPatch[entry.patchKey]; ok && cur == entry {
+			delete(c.byPatch, entry.patchKey)
 		}
 	}
-	c.lru.Remove(elem)
 }
 
 func (c *VerdictCache) evictExpiredLocked(now time.Time) {
 	for elem := c.lru.Back(); elem != nil; {
 		prev := elem.Prev()
-		item := elem.Value.(*verdictCacheItem)
-		if !now.Before(item.entry.ExpiresAt) {
-			c.removeElementLocked(elem)
+		entry := elem.Value.(*verdictEntry)
+		if !now.Before(entry.expiresAt) {
+			c.removeEntryLocked(entry)
 		}
 		elem = prev
 	}
 }
 
-// collectReportTouchedFiles returns the sorted unique set of files touched or
-// affected by a PRGate report so clean-rebase cache lookups can verify that
-// none of those files changed on the base branch.
-func collectReportTouchedFiles(report prgate.Report, extraPaths []string) []string {
-	seen := make(map[string]struct{}, len(extraPaths)+len(report.Findings))
-	add := func(p string) {
-		p = strings.TrimSpace(p)
-		if p != "" {
-			seen[p] = struct{}{}
+// isPRGateReportDegraded reports whether a prgate.Report contains degraded
+// stages or execution errors and therefore must not be cached as a
+// deterministic verdict.
+func isPRGateReportDegraded(r prgate.Report) bool {
+	return len(r.Degraded) > 0 ||
+		r.Summary.Degraded > 0 ||
+		len(r.Blast.Degraded) > 0 ||
+		r.Blast.Error ||
+		r.Outcome == prgate.OutcomeError
+}
+
+// isVerifyReportCacheable reports whether a VerifyReport completed
+// deterministically (non-degraded) and is safe to cache.
+func isVerifyReportCacheable(r VerifyReport) bool {
+	if r.Verdict == "" || r.Verdict == VerifyVerdictDegraded {
+		return false
+	}
+	return len(r.Degraded) == 0
+}
+
+// isDedupReportCacheable reports whether a DedupReport completed cleanly
+// without degraded signals or a degraded merge-queue plan.
+func isDedupReportCacheable(r DedupReport) bool {
+	if len(r.Degraded) > 0 {
+		return false
+	}
+	if mergeQueuePlanIsDegraded(r.MergeQueuePlan) {
+		return false
+	}
+	return true
+}
+
+// siblingSetFingerprint returns a deterministic digest of the discovered
+// sibling set, inspected count, degradation codes, and event context so exact
+// commit-pair hits can skip sibling overlap re-verification when nothing changed.
+func siblingSetFingerprint(siblings []SiblingPR, inspectedCount int, dedupDegraded []string, eventType string, pullNumber int) string {
+	h := sha256.New()
+	fmt.Fprintf(h, "v1\x00%s\x00%d\x00%d\n", strings.TrimSpace(eventType), pullNumber, inspectedCount)
+
+	sortedDeg := dedupAndSortStrings(dedupDegraded)
+	for _, d := range sortedDeg {
+		fmt.Fprintf(h, "deg:%s\n", d)
+	}
+
+	sortedSibs := make([]SiblingPR, len(siblings))
+	copy(sortedSibs, siblings)
+	sort.Slice(sortedSibs, func(i, j int) bool {
+		if sortedSibs[i].Number != sortedSibs[j].Number {
+			return sortedSibs[i].Number < sortedSibs[j].Number
 		}
+		return sortedSibs[i].HeadSHA < sortedSibs[j].HeadSHA
+	})
+	for _, s := range sortedSibs {
+		fmt.Fprintf(h, "sib:%d:%s:%s:", s.Number, strings.ToLower(strings.TrimSpace(s.BaseSHA)), strings.ToLower(strings.TrimSpace(s.HeadSHA)))
+		paths := dedupAndSortStrings(s.OverlappingPaths)
+		h.Write([]byte(strings.Join(paths, "\x00")))
+		h.Write([]byte{'\n'})
 	}
-	for _, p := range extraPaths {
-		add(p)
-	}
-	for _, f := range report.Findings {
-		add(f.Path)
-	}
-	if len(seen) == 0 {
-		return nil
-	}
-	out := make([]string, 0, len(seen))
-	for p := range seen {
-		out = append(out, p)
-	}
-	sort.Strings(out)
-	return out
+	return hex.EncodeToString(h.Sum(nil))
 }

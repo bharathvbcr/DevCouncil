@@ -31,6 +31,7 @@ type MergeQueuePlanOptions struct {
 	BaseRef           string
 	Limit             int
 	MaxTargets        int
+	NoMergeTree       bool
 	ExternalConflicts []ExternalConflictPair
 }
 
@@ -172,6 +173,9 @@ func (c *Client) MergeQueuePlan(
 	}
 	if opts.MaxTargets > 0 {
 		args = append(args, "--max-targets="+strconv.Itoa(opts.MaxTargets))
+	}
+	if opts.NoMergeTree {
+		args = append(args, "--no-merge-tree")
 	}
 	if len(opts.ExternalConflicts) > 0 {
 		extFile, err := writeExternalConflictsTempFile(c.Root, opts.ExternalConflicts)

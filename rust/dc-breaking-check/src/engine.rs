@@ -854,7 +854,23 @@ fn assemble_report(
         BreakingVerdict::Pass
     };
 
+    let (index_state, recovery_action) = if generation_id.is_none() {
+        (
+            devmap_store::IndexState::Unbuilt,
+            Some(devmap_store::RecoveryAction::build_index()),
+        )
+    } else if !degraded.is_empty() {
+        (
+            devmap_store::IndexState::Degraded,
+            Some(devmap_store::RecoveryAction::build_index()),
+        )
+    } else {
+        (devmap_store::IndexState::Ready, None)
+    };
+
     BreakingCheckReport {
+        index_state,
+        recovery_action,
         schema: SCHEMA_VERSION.to_string(),
         base_sha,
         head_sha,
