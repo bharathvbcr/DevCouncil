@@ -61,13 +61,45 @@ type signerFile struct {
 // than everything.
 func LoadReviewSigners(root string) (ReviewSigners, error) {
 	path := filepath.Join(root, filepath.FromSlash(ReviewSignersRel))
+	return loadReviewSignersFromPath(path, ReviewSignersRel, true)
+}
+
+// LoadReviewSignersFile reads trusted Ed25519 public keys from an explicit
+// JSON signers file path. Unlike LoadReviewSigners, a missing file returns an
+// error so hosted services fail closed on misconfigured paths.
+func LoadReviewSignersFile(path string) (ReviewSigners, error) {
+	return loadReviewSignersFromPath(path, path, false)
+}
+
+// NewReviewSigners constructs a ReviewSigners trust set directly from in-memory
+// Ed25519 public keys (useful for hosted services and tests).
+func NewReviewSigners(keys map[string]ed25519.PublicKey) (ReviewSigners, error) {
+	out := ReviewSigners{keys: make(map[string]ed25519.PublicKey, len(keys)), Path: "<in-memory>"}
+	for id, pub := range keys {
+		if err := checkReviewID("key_id", id); err != nil {
+			return ReviewSigners{}, err
+		}
+		if len(pub) != ed25519.PublicKeySize {
+			return ReviewSigners{}, fmt.Errorf("key_id %q: public key is %d bytes, not %d", id, len(pub), ed25519.PublicKeySize)
+		}
+		if allZero(pub) {
+			return ReviewSigners{}, fmt.Errorf("key_id %q: public key is all zero, which is not a signing key", id)
+		}
+		cp := make(ed25519.PublicKey, ed25519.PublicKeySize)
+		copy(cp, pub)
+		out.keys[id] = cp
+	}
+	return out, nil
+}
+
+func loadReviewSignersFromPath(path, displayName string, allowMissing bool) (ReviewSigners, error) {
 	out := ReviewSigners{keys: map[string]ed25519.PublicKey{}, Path: path}
 	f, err := os.Open(path)
-	if os.IsNotExist(err) {
+	if os.IsNotExist(err) && allowMissing {
 		return out, nil
 	}
 	if err != nil {
-		return out, fmt.Errorf("opening %s: %w", ReviewSignersRel, err)
+		return out, fmt.Errorf("opening %s: %w", displayName, err)
 	}
 	defer f.Close()
 	info, err := f.Stat()
@@ -75,24 +107,24 @@ func LoadReviewSigners(root string) (ReviewSigners, error) {
 		return out, err
 	}
 	if info.Size() > maxSignersFile {
-		return out, fmt.Errorf("%s is larger than %d bytes", ReviewSignersRel, maxSignersFile)
+		return out, fmt.Errorf("%s is larger than %d bytes", displayName, maxSignersFile)
 	}
 	dec := json.NewDecoder(f)
 	dec.DisallowUnknownFields()
 	var parsed signerFile
 	if err := dec.Decode(&parsed); err != nil {
-		return out, fmt.Errorf("%s: %w", ReviewSignersRel, err)
+		return out, fmt.Errorf("%s: %w", displayName, err)
 	}
 	for i, s := range parsed.Signers {
 		if err := checkReviewID(fmt.Sprintf("signers[%d].key_id", i), s.KeyID); err != nil {
 			return ReviewSigners{}, err
 		}
 		if _, dup := out.keys[s.KeyID]; dup {
-			return ReviewSigners{}, fmt.Errorf("%s lists key_id %q twice", ReviewSignersRel, s.KeyID)
+			return ReviewSigners{}, fmt.Errorf("%s lists key_id %q twice", displayName, s.KeyID)
 		}
 		pub, err := decodeEd25519Public(s.PublicKey)
 		if err != nil {
-			return ReviewSigners{}, fmt.Errorf("%s: key_id %q: %w", ReviewSignersRel, s.KeyID, err)
+			return ReviewSigners{}, fmt.Errorf("%s: key_id %q: %w", displayName, s.KeyID, err)
 		}
 		out.keys[s.KeyID] = pub
 	}
