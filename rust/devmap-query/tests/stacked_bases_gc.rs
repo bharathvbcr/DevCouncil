@@ -710,19 +710,42 @@ fn provisioning_collects_an_orphaned_donor_and_its_lanes_still_open() {
     let report = gc
         .expect("a policy runs a pass")
         .expect("the pass succeeds");
-    assert_eq!(report.removed_orphaned_donors, 1, "{report:?}");
-    assert_eq!(report.removed_generations, vec![donor_lease.generation_id]);
+    // In Format 3, `lane_from_donor` holds a live lease on `donor`'s shared
+    // blob, so GC must NOT delete it while `lane_from_donor` is still alive.
+    assert_eq!(report.removed_orphaned_donors, 0, "{report:?}");
+    assert!(report.removed_generations.is_empty(), "{report:?}");
     assert_eq!(report.removed_stale_stages, 1, "{report:?}");
-    assert_eq!(
-        report.retained_generations,
-        vec![lease.generation_id],
-        "the entry this provision admitted is protected"
-    );
     assert!(!dead_stage.exists());
 
     StackedStore::open(&lane_from_donor)
-        .expect("a lane of a collected donor must still open from its private clone");
+        .expect("a lane of a removed donor must still open while its lease is active");
     StackedStore::open(&lane_from_main).expect("the provisioned lane opens");
+
+    // Once `lane_from_donor` is removed, the next GC pass expires its lease and
+    // reclaims `donor`'s orphaned blob.
+    git(
+        &main,
+        &[
+            "worktree",
+            "remove",
+            "--force",
+            lane_from_donor.to_str().unwrap(),
+        ],
+    );
+    let (_, gc2) =
+        provision_stacked_worktree_with_gc(&main, &lane_from_main, Some(&policy)).unwrap();
+    let report2 = gc2
+        .expect("a policy runs a pass")
+        .expect("the pass succeeds");
+    assert_eq!(report2.removed_expired_leases, 1, "{report2:?}");
+    assert_eq!(report2.removed_orphaned_donors, 1, "{report2:?}");
+    assert_eq!(report2.removed_generations, vec![donor_lease.generation_id]);
+    assert_eq!(
+        report2.retained_generations,
+        vec![lease.generation_id],
+        "the entry this provision admitted is protected"
+    );
+    StackedStore::open(&lane_from_main).expect("the provisioned lane still opens");
 }
 
 #[test]
