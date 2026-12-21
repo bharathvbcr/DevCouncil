@@ -728,7 +728,7 @@ func TestVerdictCacheBoundsTTLVersionSaltAndFailClosed(t *testing.T) {
 	if !isPRGateReportDegraded(previewErrRep) {
 		cache.Put(
 			VerdictCommitKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseSHA: baseSHA, HeadSHA: strings.Repeat("9", 40), ToolVersion: "v1"},
-			VerdictPatchKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseRef: "main", TargetPatchID: "p9", ToolVersion: "v1"},
+			VerdictPatchKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseRef: "main", DiffDigest: "p9", ToolVersion: "v1"},
 			CachedVerdict{PRGate: previewErrRep, BaseSHA: baseSHA, HeadSHA: strings.Repeat("9", 40)},
 		)
 	}

@@ -629,10 +629,7 @@ fn seed_resolution_reuse_dirs(source_root: &Path, target_root: &Path) {
         for entry in entries.flatten() {
             let name = entry.file_name();
             if let Some(name_str) = name.to_str() {
-                if (name_str.starts_with("resolution-reuse-")
-                    || name_str.starts_with("resolution-delta-"))
-                    && entry.path().is_dir()
-                {
+                if name_str.starts_with("resolution-reuse-") && entry.path().is_dir() {
                     let _ = seed::seed_reuse_directory(&entry.path(), &dst_state.join(name_str));
                 }
             }

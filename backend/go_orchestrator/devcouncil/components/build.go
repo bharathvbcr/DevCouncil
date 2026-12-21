@@ -254,6 +254,17 @@ func healthCheck(id, bin string, p Prober) error {
 		if !reports(reply, `"id":"dcredact"`) {
 			return fmt.Errorf("dcredact health did not report id: %s", reply)
 		}
+	case "dc-compat":
+		reply, err := ask("--version")
+		if err != nil {
+			return err
+		}
+		if !reports(reply, `"ok":true`) {
+			return fmt.Errorf("dc-compat --version failed: %s", reply)
+		}
+		if !reports(reply, `"id":"dc-compat"`) {
+			return fmt.Errorf("dc-compat --version did not report id: %s", reply)
+		}
 	case "devmap":
 		if _, err := ask("--version"); err != nil {
 			return err

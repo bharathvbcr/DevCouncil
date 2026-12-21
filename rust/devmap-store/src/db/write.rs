@@ -5071,6 +5071,15 @@ impl Store {
             }
         }
 
+        Self::persist_delta_state_in_tx(
+            &tx,
+            gen_id,
+            &mut path_ids,
+            resolution,
+            opts.delta_state.as_ref(),
+            &opts.deleted_paths,
+        )?;
+
         {
             let _charge = charge(&mut spent.commit);
             tx.commit()?;

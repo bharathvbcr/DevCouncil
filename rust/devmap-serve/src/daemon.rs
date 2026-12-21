@@ -2414,6 +2414,7 @@ impl Daemon {
                 // a handful changed. A full rebuild takes the unscoped path
                 // anyway, off the empty affected set above.
                 verify_every_row: false,
+                delta_state: None,
             },
             &head_sha,
             excluded_by_policy.as_deref(),
@@ -2958,6 +2959,7 @@ impl Daemon {
                 architecture: Some(architecture.clone()),
                 precomputed_intel: Some(precomputed_intel.clone()),
                 verify_every_row: false,
+                delta_state: None,
             },
             &head_sha,
             Some(&excluded_by_policy),

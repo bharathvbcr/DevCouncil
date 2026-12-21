@@ -205,13 +205,12 @@ fn stage_store(label: &str, older_extractor: bool) -> ScratchDir {
         "this tree must not itself produce a Java -> C edge"
     );
 
-    // The blob.
+    // The legacy epoch-1 blob (standard builds no longer write external
+    // `resolution-reuse-*` sidecars, so synthesize the pre-split plain-JSON
+    // blob directly under `resolution-reuse-1/`).
     let state = devmap_extract::paths::state_dir(&root);
     let legacy = state.join("resolution-reuse-1");
-    let current = state.join(devmap_resolve::resolver::resolution_reuse_dir_name());
-    if current != legacy {
-        std::fs::rename(&current, &legacy).unwrap();
-    }
+    std::fs::create_dir_all(&legacy).unwrap();
     let stale = serde_json::to_value(ResolvedEdge::resolved(
         "java/Cls.java".into(),
         "c/lib.c".into(),
@@ -228,13 +227,12 @@ fn stage_store(label: &str, older_extractor: bool) -> ScratchDir {
     .unwrap();
     use sha2::{Digest, Sha256};
     let hex = format!("{:x}", Sha256::digest(b"java/Cls.java"));
-    let framed = legacy.join(format!("{hex}.json.zst"));
-    let json = devmap_store::inflate_json_frame(&std::fs::read(&framed).unwrap(), "java/Cls.java")
-        .unwrap();
-    let mut value: serde_json::Value = serde_json::from_str(&json).unwrap();
-    value["edges"].as_array_mut().unwrap().push(stale);
+    let value = serde_json::json!({
+        "edges": [stale],
+        "unresolved": [],
+        "deps": []
+    });
     // What the pre-split build left: its blobs were plain JSON.
-    std::fs::remove_file(&framed).unwrap();
     std::fs::write(
         legacy.join(format!("{hex}.json")),
         serde_json::to_vec(&value).unwrap(),

@@ -307,17 +307,20 @@ pub fn resolve_hunk_touched_symbols<'a>(
 /// Symbols below `MIN_SIGNATURE_NODES`, unparsed/partial files, or ambiguous
 /// matches are never suppressed (fail closed).
 #[cfg(feature = "parse")]
-pub fn filter_semantically_unchanged_symbols<'a>(
+pub(crate) fn try_filter_semantically_unchanged_symbols<'a>(
     rel_path: &str,
     base_source: &str,
     target_source: &str,
     touched: Vec<&'a StoredSymbol>,
-) -> Vec<&'a StoredSymbol> {
+) -> Option<Vec<&'a StoredSymbol>> {
     use devmap_extract::clonesig::MIN_SIGNATURE_NODES;
     use devmap_extract::model::{ExtractedSymbol, ExtractionEngine, ParseOutcome, SymbolKind};
 
-    if touched.is_empty() || !devmap_extract::is_indexable_source(rel_path) {
-        return touched;
+    if touched.is_empty() {
+        return Some(touched);
+    }
+    if !devmap_extract::is_indexable_source(rel_path) {
+        return None;
     }
 
     let base_ext = devmap_extract::extract_file(rel_path, base_source);
@@ -327,7 +330,7 @@ pub fn filter_semantically_unchanged_symbols<'a>(
         && matches!(base_ext.engine, ExtractionEngine::TreeSitter { .. })
         && matches!(target_ext.engine, ExtractionEngine::TreeSitter { .. });
     if !both_clean {
-        return touched;
+        return None;
     }
 
     fn index_unique(symbols: &[ExtractedSymbol]) -> HashMap<String, Option<&ExtractedSymbol>> {
@@ -348,35 +351,61 @@ pub fn filter_semantically_unchanged_symbols<'a>(
     let base_map = index_unique(&base_ext.symbols);
     let target_map = index_unique(&target_ext.symbols);
 
-    touched
-        .into_iter()
-        .filter(|row| {
-            let key = if row.qualified_name.is_empty() {
-                row.name.as_str()
-            } else {
-                row.qualified_name.as_str()
-            };
-            let Some(Some(b_sym)) = base_map.get(key) else {
-                return true;
-            };
-            let Some(Some(t_sym)) = target_map.get(key) else {
-                return true;
-            };
-            let decl_matches = match (b_sym.declaration_hash, t_sym.declaration_hash) {
-                (Some(bd), Some(td)) => bd == td,
-                _ => false,
-            };
-            let body_matches = match (b_sym.body_signature, t_sym.body_signature) {
-                (Some(bb), Some(tb))
-                    if bb.nodes >= MIN_SIGNATURE_NODES && tb.nodes >= MIN_SIGNATURE_NODES =>
-                {
-                    bb.exact == tb.exact
-                }
-                _ => false,
-            };
-            !(decl_matches && body_matches)
-        })
-        .collect()
+    Some(
+        touched
+            .into_iter()
+            .filter(|row| {
+                let key = if row.qualified_name.is_empty() {
+                    row.name.as_str()
+                } else {
+                    row.qualified_name.as_str()
+                };
+                let Some(Some(b_sym)) = base_map.get(key) else {
+                    return true;
+                };
+                let Some(Some(t_sym)) = target_map.get(key) else {
+                    return true;
+                };
+                let decl_matches = match (b_sym.declaration_hash, t_sym.declaration_hash) {
+                    (Some(bd), Some(td)) => bd == td,
+                    _ => false,
+                };
+                let body_matches = match (b_sym.body_signature, t_sym.body_signature) {
+                    (Some(bb), Some(tb))
+                        if bb.nodes >= MIN_SIGNATURE_NODES && tb.nodes >= MIN_SIGNATURE_NODES =>
+                    {
+                        bb.exact == tb.exact
+                    }
+                    _ => false,
+                };
+                !(decl_matches && body_matches)
+            })
+            .collect(),
+    )
+}
+
+#[cfg(not(feature = "parse"))]
+pub(crate) fn try_filter_semantically_unchanged_symbols<'a>(
+    _rel_path: &str,
+    _base_source: &str,
+    _target_source: &str,
+    _touched: Vec<&'a StoredSymbol>,
+) -> Option<Vec<&'a StoredSymbol>> {
+    None
+}
+
+#[cfg(feature = "parse")]
+pub fn filter_semantically_unchanged_symbols<'a>(
+    rel_path: &str,
+    base_source: &str,
+    target_source: &str,
+    touched: Vec<&'a StoredSymbol>,
+) -> Vec<&'a StoredSymbol> {
+    if touched.is_empty() {
+        return touched;
+    }
+    try_filter_semantically_unchanged_symbols(rel_path, base_source, target_source, touched.clone())
+        .unwrap_or(touched)
 }
 
 /// Without the `parse` feature, conservatively keep all hunk-touched symbols dirty.

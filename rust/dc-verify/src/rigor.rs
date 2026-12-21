@@ -2493,4 +2493,45 @@ mod same_line_allow_stub_tests {
             findings[0].message
         );
     }
+
+    #[test]
+    fn skipped_and_assert_free_tests_are_blocking_and_excluded_from_allow_stub() {
+        let src = "\
+// allow-stub: intentional skip
+#[test]
+#[ignore]
+fn skipped_case() {
+    assert_eq!(1 + 1, 2);
+}
+
+// allow-stub: intentional hollow test
+#[test]
+fn hollow_case() {
+    let total = 1 + 1;
+    let _ = total;
+}
+";
+        let lines: Vec<(u32, &str)> = src
+            .lines()
+            .enumerate()
+            .map(|(i, l)| ((i + 1) as u32, l))
+            .collect();
+        let findings = detect_stubs_with(&[diff_of("src/t_test.rs", &lines)], &|_| {
+            Some(src.to_string())
+        });
+
+        let skipped: Vec<_> = findings
+            .iter()
+            .filter(|f| f.gate == crate::stub_ast::GATE_SKIPPED_TEST)
+            .collect();
+        assert_eq!(skipped.len(), 1, "{findings:?}");
+        assert_eq!(skipped[0].severity, Severity::Blocking);
+
+        let hollow: Vec<_> = findings
+            .iter()
+            .filter(|f| f.gate == crate::stub_ast::GATE_ASSERT_FREE_TEST)
+            .collect();
+        assert_eq!(hollow.len(), 1, "{findings:?}");
+        assert_eq!(hollow[0].severity, Severity::Blocking);
+    }
 }

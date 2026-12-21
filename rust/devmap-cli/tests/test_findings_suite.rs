@@ -326,6 +326,7 @@ fn b3_measure_one_file_edit(n: usize) -> B3WriteSet {
                     )),
                     verify_every_row: false,
                     precomputed_intel: None,
+                    delta_state: None,
                 },
             )
             .unwrap();
