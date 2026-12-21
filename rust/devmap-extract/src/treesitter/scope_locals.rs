@@ -3012,7 +3012,7 @@ pub(super) fn js_this_field_binding(
     }
     let object = left.child_by_field_name("object")?;
     let property = left.child_by_field_name("property")?;
-    if object.kind() != "this" || property.kind() != "property_identifier" {
+    if object.kind() != "this" || !is_js_property_ident_kind(property.kind()) {
         return None;
     }
     let mut right = assignment.child_by_field_name("right")?;
@@ -3033,7 +3033,7 @@ pub(super) fn js_this_field_binding(
         return None;
     }
     let field_name = get_node_text(property, source);
-    if !is_user_ident(&field_name) {
+    if !is_js_property_ident(&field_name) {
         return None;
     }
     (origin.id() == right.id()
@@ -3065,7 +3065,8 @@ fn js_field_initializer_binding(field_def: Node, origin: Node, source: &str) -> 
     }
     let name_node = field_def
         .child_by_field_name("name")
-        .filter(|n| n.kind() == "property_identifier")?;
+        .or_else(|| field_def.child_by_field_name("property"))
+        .filter(|n| is_js_property_ident_kind(n.kind()))?;
     let mut right = field_def.child_by_field_name("value")?;
     for _ in 0..4 {
         match right.kind() {
@@ -3093,7 +3094,7 @@ fn js_field_initializer_binding(field_def: Node, origin: Node, source: &str) -> 
         return None;
     }
     let field_name = get_node_text(name_node, source);
-    is_user_ident(&field_name).then(|| format!("this.{field_name}"))
+    is_js_property_ident(&field_name).then(|| format!("this.{field_name}"))
 }
 
 pub(super) fn js_field_is_static(node: Node, source: &str) -> bool {
@@ -3756,9 +3757,10 @@ pub(super) fn ts_field_bound_from_type(node: Node, source: &str) -> Option<Strin
     }
     let name_node = parent
         .child_by_field_name("name")
-        .filter(|n| n.kind() == "property_identifier")?;
+        .or_else(|| parent.child_by_field_name("property"))
+        .filter(|n| is_js_property_ident_kind(n.kind()))?;
     let field_name = get_node_text(name_node, source);
-    is_user_ident(&field_name).then(|| format!("this.{field_name}"))
+    is_js_property_ident(&field_name).then(|| format!("this.{field_name}"))
 }
 
 /// Builtin type name (`Array`, `string`, `number`, `boolean`, `bigint`, `symbol`)
@@ -4094,9 +4096,9 @@ fn js_collection_receiver_name(mut node: Node, source: &str) -> Option<String> {
         "member_expression" => {
             let obj = node.child_by_field_name("object")?;
             let prop = node.child_by_field_name("property")?;
-            if obj.kind() == "this" && prop.kind() == "property_identifier" {
+            if obj.kind() == "this" && is_js_property_ident_kind(prop.kind()) {
                 let field = get_node_text(prop, source);
-                is_user_ident(&field).then(|| format!("this.{field}"))
+                is_js_property_ident(&field).then(|| format!("this.{field}"))
             } else {
                 None
             }
