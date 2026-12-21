@@ -2119,7 +2119,14 @@ impl Resolver {
                         && own.is_none()
                         && inherited.is_none()
                         && !self.type_methods.contains_key(&key))
-                    .then(|| self.rust_blanket_method(&call.callee_name))
+                    .then(|| {
+                        self.rust_blanket_method(
+                            &ext.file_path,
+                            Some(call.span.start_byte),
+                            call.caller_symbol.as_deref(),
+                            &call.callee_name,
+                        )
+                    })
                     .flatten();
                     // The type is known and declares nothing by that
                     // name: a miss about the member, not the receiver.
@@ -2347,9 +2354,12 @@ impl Resolver {
                         // No impl for the primitive itself: a blanket
                         // impl (`impl<T: Display> Describe for T`) is
                         // the one that can supply it.
-                        if let Some((target_f, target_symbol)) =
-                            self.rust_blanket_method(&call.callee_name)
-                        {
+                        if let Some((target_f, target_symbol)) = self.rust_blanket_method(
+                            &ext.file_path,
+                            Some(call.span.start_byte),
+                            call.caller_symbol.as_deref(),
+                            &call.callee_name,
+                        ) {
                             resolution = Some(Arc::new(Resolution::UniqueGlobal {
                                 target_symbol: target_symbol.clone(),
                                 target_file: target_f.clone(),

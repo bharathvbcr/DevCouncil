@@ -301,3 +301,134 @@ fn django_qualified_route_follows_package_reexport() {
         Some(ResolutionKind::ImportScoped)
     );
 }
+
+#[test]
+fn rust_blanket_method_requires_declared_crate_dep_and_trait_in_scope() {
+    use devmap_extract::{ProjectManifests, RustCrateManifest, RustDependency, RustDependencyPath};
+
+    let tauri_lib = "\
+pub trait CapabilityBuilder {
+    fn build(self) -> u32;
+}
+impl<T: Sized> CapabilityBuilder for T {
+    fn build(self) -> u32 { 1 }
+}
+pub struct LocalCap;
+pub fn same_crate(c: LocalCap) -> u32 {
+    c.build()
+}
+";
+    // Unrelated crate (no Cargo dep on `tauri`): `.build()` must abstain.
+    let wry_lib = "\
+pub struct WebViewBuilder;
+pub fn make(b: WebViewBuilder) -> u32 {
+    b.build()
+}
+";
+    // Dependent crate WITHOUT importing `CapabilityBuilder`: `.build()` must abstain.
+    let app_no_import = "\
+pub struct AppBuilder;
+pub fn make_without_trait(b: AppBuilder) -> u32 {
+    b.build()
+}
+";
+    // Dependent crate WITH `use tauri::CapabilityBuilder;`: `.build()` may bind.
+    let app_with_import = "\
+use tauri::CapabilityBuilder;
+pub struct WiredBuilder;
+pub fn make_with_trait(b: WiredBuilder) -> u32 {
+    b.build()
+}
+";
+
+    let files = [
+        ("tauri/src/lib.rs", tauri_lib),
+        ("wry/src/lib.rs", wry_lib),
+        ("app_no_import/src/lib.rs", app_no_import),
+        ("app_with_import/src/lib.rs", app_with_import),
+    ];
+    let extractions: Vec<Extraction> = files
+        .iter()
+        .map(|(path, src)| extract_file(path, src))
+        .collect();
+    let manifests = ProjectManifests {
+        rust_crates: vec![
+            RustCrateManifest {
+                dir: "tauri".to_string(),
+                names: vec!["tauri".to_string()],
+                ..RustCrateManifest::default()
+            },
+            RustCrateManifest {
+                dir: "wry".to_string(),
+                names: vec!["wry".to_string()],
+                ..RustCrateManifest::default()
+            },
+            RustCrateManifest {
+                dir: "app_no_import".to_string(),
+                names: vec!["app_no_import".to_string()],
+                dependencies: vec![RustDependency {
+                    name: "tauri".to_string(),
+                    path: Some(RustDependencyPath {
+                        base: "app_no_import".to_string(),
+                        path: "../tauri".to_string(),
+                        inherited: false,
+                    }),
+                    ..RustDependency::default()
+                }],
+                ..RustCrateManifest::default()
+            },
+            RustCrateManifest {
+                dir: "app_with_import".to_string(),
+                names: vec!["app_with_import".to_string()],
+                dependencies: vec![RustDependency {
+                    name: "tauri".to_string(),
+                    path: Some(RustDependencyPath {
+                        base: "app_with_import".to_string(),
+                        path: "../tauri".to_string(),
+                        inherited: false,
+                    }),
+                    ..RustDependency::default()
+                }],
+                ..RustCrateManifest::default()
+            },
+        ],
+        ..ProjectManifests::default()
+    };
+    let mut resolver = Resolver::new();
+    resolver.index_project_manifests(&manifests);
+    resolver.index_extractions(&extractions);
+    let result = resolver.resolve_all(&extractions).unwrap();
+
+    let has_call = |from: &str, to: &str| {
+        result
+            .edges
+            .iter()
+            .any(|e| e.source_symbol == from && e.target_symbol == to)
+    };
+    assert!(
+        has_call("tauri/src/lib.rs::same_crate", "tauri/src/lib.rs::T.build"),
+        "same-crate blanket impl with trait in scope must bind; edges={:?}",
+        result.edges
+    );
+    assert!(
+        !has_call("wry/src/lib.rs::make", "tauri/src/lib.rs::T.build"),
+        "unrelated crate without Cargo dep must not bind cross-crate blanket impl; edges={:?}",
+        result.edges
+    );
+    assert!(
+        !has_call(
+            "app_no_import/src/lib.rs::make_without_trait",
+            "tauri/src/lib.rs::T.build"
+        ),
+        "dependent crate without blanket trait in scope must not bind; edges={:?}",
+        result.edges
+    );
+    assert!(
+        has_call(
+            "app_with_import/src/lib.rs::make_with_trait",
+            "tauri/src/lib.rs::T.build"
+        ),
+        "dependent crate with blanket trait in scope must bind; edges={:?}",
+        result.edges
+    );
+}

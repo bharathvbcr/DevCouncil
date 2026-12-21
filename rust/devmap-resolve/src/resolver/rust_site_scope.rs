@@ -2529,6 +2529,109 @@ impl Resolver {
         }
     }
 
+    /// Whether a blanket impl declared in `target_file` belongs to the caller's
+    /// own Cargo crate or a declared Cargo dependency of the caller's crate.
+    ///
+    /// When neither file is governed by a `Cargo.toml` manifest (e.g. standalone
+    /// single-crate extractions without manifests), falls back to
+    /// `rust_module_graph.shares_crate_or_unowned`.
+    pub(super) fn rust_blanket_target_in_crate_scope(
+        &self,
+        caller_file: &str,
+        target_file: &str,
+    ) -> bool {
+        if caller_file == target_file {
+            return true;
+        }
+        let caller_manifest =
+            devmap_extract::gomod::owning_rust_crate(&self.rust_manifest_crates, caller_file);
+        let target_manifest =
+            devmap_extract::gomod::owning_rust_crate(&self.rust_manifest_crates, target_file);
+        match (caller_manifest, target_manifest) {
+            (Some(caller), Some(target)) => {
+                if caller.dir == target.dir {
+                    return true;
+                }
+                caller.dependencies.iter().any(|dep| {
+                    if dep.unresolved_inherited {
+                        return false;
+                    }
+                    if let Some(dep_path) = &dep.path {
+                        return Self::normalize_rel(&dep_path.base, &dep_path.path).as_deref()
+                            == Some(target.dir.as_str());
+                    }
+                    dep.package_name()
+                        .is_some_and(|pkg| target.names.iter().any(|n| n == pkg))
+                })
+            }
+            (None, None) => self
+                .rust_module_graph
+                .shares_crate_or_unowned(caller_file, target_file),
+            _ => false,
+        }
+    }
+
+    /// Whether the trait of a Rust blanket impl method `(target_file,
+    /// target_symbol)` is provably in scope at the call site in `caller_file`.
+    pub(super) fn rust_blanket_trait_in_scope(
+        &self,
+        caller_file: &str,
+        site_pos: Option<usize>,
+        scope: Option<&str>,
+        target_file: &str,
+        target_symbol: &str,
+        method: &str,
+    ) -> bool {
+        if self.rust_interim_files.contains_key(caller_file) {
+            return false;
+        }
+        let Some(site_scope) = self
+            .rust_site_scope
+            .get(caller_file)
+            .filter(|s| s.is_known())
+        else {
+            return false;
+        };
+        let site_scope_id = if let Some(pos) = site_pos {
+            site_scope.scope_at(pos)
+        } else {
+            let module_path = scope
+                .and_then(|s| s.rsplit_once("::").map(|(m, _)| m))
+                .unwrap_or("");
+            site_scope
+                .module_scope_for_path_str(module_path)
+                .unwrap_or(0)
+        };
+        let Some(local) = target_symbol.strip_prefix(&format!("{target_file}::")) else {
+            return false;
+        };
+        let Some((owner, _)) = local.rsplit_once('.') else {
+            return false;
+        };
+        let owner_tail = owner.rsplit(['.', ':']).next().unwrap_or(owner);
+        let Some(records) = self.rust_method_impls.get(&(
+            target_file.to_string(),
+            owner_tail.to_string(),
+            method.to_string(),
+        )) else {
+            return false;
+        };
+        records
+            .iter()
+            .filter(|record| record.symbol == target_symbol)
+            .any(|record| match &record.kind {
+                devmap_extract::model::RustImplKind::TraitImpl { trait_path } => self
+                    .rust_trait_in_scope(
+                        caller_file,
+                        site_scope_id,
+                        target_file,
+                        trait_path,
+                        &record.module,
+                    ),
+                _ => false,
+            })
+    }
+
     fn rust_external_import_module(&self, file: &str, name: &str) -> Option<&str> {
         self.external_imports
             .get(file)?
