@@ -2117,7 +2117,8 @@ fn a_drain_after_seeding_unbinds_the_copied_cache() {
     for root in [fx.main(), lane.clone()] {
         fs::write(root.join("src/c.py"), USER).unwrap();
     }
-    fx.build_main();
+    let build_out = fx.devmap(&fx.main(), &["build", ".", "--lsp"]);
+    assert!(build_out.status.success(), "{}", stderr(&build_out));
     let out = fx.devmap(&lane, &["--json", "seed"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let binding = devmap_extract::paths::state_dir(&lane)

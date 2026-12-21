@@ -1020,8 +1020,8 @@ fn an_incremental_edit_resolves_only_the_affected_file() {
         cold.contains("Resolved 21 of 21 files"),
         "a cold build resolves every file; output was:\n{cold}"
     );
-    let blob = blob_for(&root, "src/mod_0.py");
-    let written = std::fs::metadata(&blob).unwrap().modified().unwrap();
+    let db = db_path(&root);
+    let written = std::fs::metadata(&db).unwrap().modified().unwrap();
     let again = build_text(&root);
     assert!(
         again.contains("still current"),
@@ -1033,8 +1033,8 @@ fn an_incremental_edit_resolves_only_the_affected_file() {
     );
     assert_eq!(
         written,
-        std::fs::metadata(&blob).unwrap().modified().unwrap(),
-        "an unchanged tree must not rewrite the reuse cache"
+        std::fs::metadata(&db).unwrap().modified().unwrap(),
+        "an unchanged tree must not rewrite the store or reuse state"
     );
 
     edit_last_module(&root);
@@ -1052,10 +1052,10 @@ fn an_incremental_edit_resolves_only_the_affected_file() {
 fn a_missing_reuse_blob_resolves_that_file_and_keeps_the_rest() {
     let root = scratch("missing-blob");
     write_independent_tree(&root);
-    build_text(&root);
+    build_with(&root, &["--lsp"]);
     std::fs::remove_file(blob_for(&root, "src/mod_0.py")).unwrap();
     edit_last_module(&root);
-    let edited = build_text(&root);
+    let edited = build_with(&root, &["--lsp"]);
     assert!(
         edited.contains("Resolved 2 of 21 files"),
         "the edited file and the file whose blob is gone are resolved; output was:\n{edited}"
@@ -1086,7 +1086,7 @@ fn the_reuse_cache_is_written_as_checksummed_frames_and_the_plain_json_one_is_re
     ));
     std::fs::create_dir_all(&legacy).unwrap();
     std::fs::write(legacy.join("generation.json"), b"{\"generation_id\":1}").unwrap();
-    build_text(&root);
+    build_with(&root, &["--lsp"]);
 
     assert!(
         !legacy.exists(),
@@ -1125,7 +1125,7 @@ fn the_reuse_cache_is_written_as_checksummed_frames_and_the_plain_json_one_is_re
     let broken = devmap_store::compress_json_frame("{").unwrap();
     std::fs::write(blob_for(&root, "src/mod_1.py"), broken).unwrap();
     edit_last_module(&root);
-    let edited = build_text(&root);
+    let edited = build_with(&root, &["--lsp"]);
     assert!(
         edited.contains("Resolved 2 of 21 files") && edited.contains("src/mod_1.py is a miss"),
         "a frame of broken JSON is resolved instead of reused; output was:\n{edited}"
@@ -1138,10 +1138,10 @@ fn the_reuse_cache_is_written_as_checksummed_frames_and_the_plain_json_one_is_re
 fn a_corrupt_reuse_blob_is_a_miss_and_the_graph_matches_cold() {
     let root = scratch("corrupt-blob");
     write_independent_tree(&root);
-    build_text(&root);
+    build_with(&root, &["--lsp"]);
     std::fs::write(blob_for(&root, "src/mod_1.py"), b"{").unwrap();
     edit_last_module(&root);
-    let edited = build_text(&root);
+    let edited = build_with(&root, &["--lsp"]);
     assert!(
         edited.contains("Resolved 2 of 21 files"),
         "a corrupt blob is resolved instead of reused; output was:\n{edited}"
@@ -1158,13 +1158,13 @@ fn a_corrupt_reuse_blob_is_a_miss_and_the_graph_matches_cold() {
 fn a_tampered_reuse_hash_resolves_that_file() {
     let root = scratch("tampered-hash");
     write_independent_tree(&root);
-    build_text(&root);
+    build_with(&root, &["--lsp"]);
     let blob = blob_for(&root, "src/mod_2.py");
     let mut value = read_blob(&blob);
     value["content_hash"] = serde_json::json!(1);
     write_blob(&blob, &value);
     edit_last_module(&root);
-    let edited = build_text(&root);
+    let edited = build_with(&root, &["--lsp"]);
     assert!(
         edited.contains("Resolved 2 of 21 files"),
         "a blob whose content hash does not match the file is resolved; output was:\n{edited}"
@@ -1190,7 +1190,7 @@ fn a_tampered_reuse_hash_resolves_that_file() {
 fn a_reuse_blob_written_under_other_rules_is_reused_today() {
     let root = scratch("old-rules");
     write_independent_tree(&root);
-    build_text(&root);
+    build_with(&root, &["--lsp"]);
     let blob = blob_for(&root, "src/mod_2.py");
     let mut value = read_blob(&blob);
     let edge = value["edges"]
@@ -1200,7 +1200,7 @@ fn a_reuse_blob_written_under_other_rules_is_reused_today() {
     edge["target_symbol"] = serde_json::json!("src/mod_2.py::decided_by_older_rules");
     write_blob(&blob, &value);
     edit_last_module(&root);
-    let edited = build_text(&root);
+    let edited = build_with(&root, &["--lsp"]);
     assert!(
         edited.contains("Resolved 1 of 21 files"),
         "the blob's content hash still matches, so mod_2 is not resolved; output was:\n{edited}"
@@ -1244,7 +1244,7 @@ fn an_odd_path_is_cached_under_its_sha256_name() {
     let src = root.join("src");
     std::fs::write(src.join("odd name.py"), "def odd():\n    return 1\n").unwrap();
     std::fs::write(src.join("модуль.py"), "def модуль():\n    return 2\n").unwrap();
-    let cold = build_text(&root);
+    let cold = build_with(&root, &["--lsp"]);
     assert!(
         cold.contains("Resolved 23 of 23 files"),
         "the odd paths are part of the cold resolve; output was:\n{cold}"
@@ -1260,7 +1260,7 @@ fn an_odd_path_is_cached_under_its_sha256_name() {
         "the cache filename is the hash, not the path"
     );
     edit_last_module(&root);
-    let edited = build_text(&root);
+    let edited = build_with(&root, &["--lsp"]);
     assert!(
         edited.contains("Resolved 1 of 23 files"),
         "the odd paths stay reused when another file changes; output was:\n{edited}"
@@ -1275,7 +1275,7 @@ fn full_builds_do_not_reuse_and_lsp_builds_reuse_unchanged_files() {
     write_independent_tree(&root);
     build_text(&root);
     edit_last_module(&root);
-    let full = build_with(&root, &["--full"]);
+    let full = build_with(&root, &["--full", "--lsp"]);
     assert!(
         full.contains("Resolved 21 of 21 files"),
         "--full resolves every file; output was:\n{full}"
@@ -1498,12 +1498,12 @@ fn lsp_build_json_reports_skipped_languages_for_uncovered_files() {
 fn an_oversized_reuse_blob_is_a_miss() {
     let root = scratch("oversize");
     write_independent_tree(&root);
-    build_text(&root);
+    build_with(&root, &["--lsp"]);
     let blob = blob_for(&root, "src/mod_3.py");
     let file = std::fs::File::create(&blob).unwrap();
     file.set_len(32 * 1024 * 1024 + 1).unwrap();
     edit_last_module(&root);
-    let edited = build_text(&root);
+    let edited = build_with(&root, &["--lsp"]);
     assert!(
         edited.contains("Resolved 2 of 21 files"),
         "a blob over the size cap is resolved instead of read; output was:\n{edited}"
@@ -1520,10 +1520,10 @@ fn an_oversized_reuse_blob_is_a_miss() {
 fn a_corrupt_budget_receipt_resolves_every_file() {
     let root = scratch("corrupt-receipt");
     write_independent_tree(&root);
-    build_text(&root);
+    build_with(&root, &["--lsp"]);
     std::fs::write(reuse_dir(&root).join("budget.json"), b"{{").unwrap();
     edit_last_module(&root);
-    let edited = build_text(&root);
+    let edited = build_with(&root, &["--lsp"]);
     assert!(
         edited.contains("Resolved 21 of 21 files"),
         "a corrupt receipt resolves every file; output was:\n{edited}"
@@ -1573,7 +1573,7 @@ fn plant_blobs_of_another_epoch(
 fn an_epoch_move_discards_every_older_blob() {
     let root = scratch("epoch-move");
     write_independent_tree(&root);
-    build_text(&root);
+    build_with(&root, &["--lsp"]);
     let (planted, hidden) = plant_blobs_of_another_epoch(&root, "0-older");
     assert!(
         hidden > 0,
@@ -1581,7 +1581,7 @@ fn an_epoch_move_discards_every_older_blob() {
     );
     std::fs::remove_dir_all(reuse_dir(&root)).unwrap();
     edit_last_module(&root);
-    let edited = build_text(&root);
+    let edited = build_with(&root, &["--lsp"]);
     assert!(
         edited.contains("Resolved 21 of 21 files"),
         "no blob outside the current epoch directory may be read; output was:\n{edited}"
@@ -1602,14 +1602,14 @@ fn an_epoch_move_discards_every_older_blob() {
 fn a_blob_beside_the_current_epoch_directory_is_never_read() {
     let root = scratch("epoch-beside");
     write_independent_tree(&root);
-    build_text(&root);
+    build_with(&root, &["--lsp"]);
     let (planted, hidden) = plant_blobs_of_another_epoch(&root, "0-older");
     assert!(
         hidden > 0,
         "fixture precondition: the doctored blobs hide real edges"
     );
     edit_last_module(&root);
-    let edited = build_text(&root);
+    let edited = build_with(&root, &["--lsp"]);
     assert!(
         edited.contains("Resolved 1 of 21 files"),
         "the current epoch's blobs are reused (only the edited file is resolved); output was:\n{edited}"
@@ -1818,11 +1818,11 @@ fn binding_path(root: &std::path::Path) -> std::path::PathBuf {
 fn assert_unbound_cache_resolves_everything(label: &str, damage: impl FnOnce(&std::path::Path)) {
     let root = scratch(label);
     write_independent_tree(&root);
-    build_text(&root);
+    build_with(&root, &["--lsp"]);
     assert!(binding_path(&root).is_file(), "the build wrote a binding");
     damage(&root);
     edit_last_module(&root);
-    let edited = build_text(&root);
+    let edited = build_with(&root, &["--lsp"]);
     assert!(
         edited.contains("Resolved 21 of 21 files"),
         "{label}: an unbound cache resolves every file; output was:\n{edited}"
@@ -1873,7 +1873,7 @@ fn a_cache_written_for_an_older_generation_resolves_every_file() {
 fn a_store_whose_latest_generation_id_matches_but_created_at_differs_is_refused() {
     let root = scratch("replaced-store");
     write_independent_tree(&root);
-    build_text(&root);
+    build_with(&root, &["--lsp"]);
     let conn = rusqlite::Connection::open(db_path(&root)).unwrap();
     let changed = conn
         .execute(
@@ -1885,7 +1885,7 @@ fn a_store_whose_latest_generation_id_matches_but_created_at_differs_is_refused(
     assert_eq!(changed, 1);
     drop(conn);
     edit_last_module(&root);
-    let edited = build_text(&root);
+    let edited = build_with(&root, &["--lsp"]);
     assert!(
         edited.contains("Resolved 21 of 21 files"),
         "a binding for another row of the same id is refused; output was:\n{edited}"
@@ -1900,7 +1900,7 @@ fn a_store_whose_latest_generation_id_matches_but_created_at_differs_is_refused(
 fn assert_exact_created_at_is_reused(label: &str, created_at: f64) {
     let root = scratch(label);
     write_independent_tree(&root);
-    build_text(&root);
+    build_with(&root, &["--lsp"]);
     let conn = rusqlite::Connection::open(db_path(&root)).unwrap();
     let changed = conn
         .execute(
@@ -1927,7 +1927,7 @@ fn assert_exact_created_at_is_reused(label: &str, created_at: f64) {
     )
     .unwrap();
     edit_last_module(&root);
-    let edited = build_text(&root);
+    let edited = build_with(&root, &["--lsp"]);
     assert!(
         edited.contains("Resolved 1 of 21 files"),
         "{label}: a binding for exactly this creation time is reused; output was:\n{edited}"
@@ -1954,7 +1954,7 @@ fn a_binding_for_a_creation_time_a_decimal_round_trip_misreads_is_reused() {
 fn a_legacy_binding_with_only_created_at_resolves_every_file() {
     let root = scratch("legacy-binding");
     write_independent_tree(&root);
-    build_text(&root);
+    build_with(&root, &["--lsp"]);
     let mut value: serde_json::Value =
         serde_json::from_slice(&std::fs::read(binding_path(&root)).unwrap()).unwrap();
     assert!(
@@ -1964,7 +1964,7 @@ fn a_legacy_binding_with_only_created_at_resolves_every_file() {
     value.as_object_mut().unwrap().remove("created_at_bits");
     std::fs::write(binding_path(&root), serde_json::to_vec(&value).unwrap()).unwrap();
     edit_last_module(&root);
-    let edited = build_text(&root);
+    let edited = build_with(&root, &["--lsp"]);
     assert!(
         edited.contains("Resolved 21 of 21 files"),
         "a binding without exact bits resolves every file; output was:\n{edited}"
@@ -1998,9 +1998,9 @@ fn incremental_ts_reexport_edit_matches_full_build() {
         .unwrap();
     }
 
-    build_text(&root);
+    build_with(&root, &["--lsp"]);
     std::fs::write(src.join("barrel.ts"), "export { target } from './b';\n").unwrap();
-    let edited = build_text(&root);
+    let edited = build_with(&root, &["--lsp"]);
     assert!(
         !edited.contains("Resolved 12 of 12 files"),
         "unrelated filler files should be reused from cache; output was:\n{edited}"
@@ -2167,8 +2167,8 @@ fn old_zst_format_reuse_directory_is_removed_on_build() {
 
     build_text(&root);
     assert!(
-        reuse_dir(&root).is_dir(),
-        "new zst2 reuse directory must exist"
+        !reuse_dir(&root).exists(),
+        "standard non-LSP build must not create legacy reuse directory"
     );
     assert!(
         !old_zst.exists(),
@@ -2502,14 +2502,15 @@ fn go_package_rename_reresolves_all_and_body_edit_reuses_cache() {
     );
 
     // Pure Go function-body edit (adding lines that shift `Second_0` span) must
-    // reuse cached blobs for all unmodified files.
+    // reuse cached blobs for all unmodified files when per-file reuse is active.
+    build_with(&root, &["--lsp"]);
     std::fs::write(
         filler.join("f_0.go"),
         "package filler\n\nfunc First_0() int {\n\tx := 1 + 2\n\treturn x\n}\n\n\
          func Second_0() int {\n\treturn First_0()\n}\n",
     )
     .unwrap();
-    let body_only = build_text(&root);
+    let body_only = build_with(&root, &["--lsp"]);
     assert!(
         body_only.contains("Resolved 1 of 13 files"),
         "pure Go function-body edit must reuse cached blobs; output was:\n{body_only}"
@@ -3184,7 +3185,7 @@ fn incremental_carry_forward_matches_cold_across_all_query_operations() {
 fn tampered_reuse_blob_disables_scoped_digests_even_when_mtime_predates_binding() {
     let root = scratch("tampered-blob-sha256-mtime-backdated");
     write_independent_tree(&root);
-    build_text(&root);
+    build_with(&root, &["--lsp"]);
 
     // Record the original mtime of the blob before tampering.
     let blob = blob_for(&root, "src/mod_2.py");
@@ -3211,7 +3212,18 @@ fn tampered_reuse_blob_disables_scoped_digests_even_when_mtime_predates_binding(
 
     // Edit an unrelated module and run an incremental build.
     edit_last_module(&root);
-    let json = build_json(&root);
+    let out = Command::new(devmap())
+        .args(["build", ".", "--json", "--lsp", "--progress", "never"])
+        .current_dir(&root)
+        .output()
+        .expect("devmap build --json --lsp");
+    assert!(
+        out.status.success(),
+        "devmap build --json --lsp failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let json: serde_json::Value =
+        serde_json::from_slice(&out.stdout).expect("devmap build --json --lsp emitted valid JSON");
     assert_eq!(
         json["persist_fast_path"]["scoped_digests"],
         serde_json::json!(false),
@@ -4381,6 +4393,47 @@ fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
         "DMRSLV03 delta fast path should activate after fallback rebuild: {delta_build}"
     );
     assert_full_build_and_query_parity_with_cold(&root, "dmrslv03-delta-parity");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Standard (non-LSP) builds write zero legacy per-file `.json.zst` reuse
+/// blobs, cold or incremental; delta reuse state lives in the SQLite store.
+#[test]
+fn non_lsp_builds_do_not_emit_legacy_json_zst_reuse_blobs() {
+    let root = scratch("non-lsp-no-legacy-reuse-blobs");
+    write_independent_tree(&root);
+
+    let cold = build_json(&root);
+    assert_eq!(cold["delta_index_used"].as_bool(), Some(false));
+
+    let count_legacy_blobs = |dir: &std::path::Path| -> usize {
+        match std::fs::read_dir(dir) {
+            Ok(entries) => entries
+                .filter_map(|e| e.ok())
+                .filter(|e| {
+                    e.file_name()
+                        .to_str()
+                        .is_some_and(|name| name.ends_with(".json.zst"))
+                })
+                .count(),
+            Err(_) => 0,
+        }
+    };
+    assert_eq!(
+        count_legacy_blobs(&reuse_dir(&root)),
+        0,
+        "cold non-LSP build must not emit legacy per-file .json.zst blobs"
+    );
+
+    edit_last_module(&root);
+    let inc = build_json(&root);
+    assert_eq!(inc["delta_index_used"].as_bool(), Some(true));
+    assert_eq!(
+        count_legacy_blobs(&reuse_dir(&root)),
+        0,
+        "incremental non-LSP build must not emit legacy per-file .json.zst blobs"
+    );
 
     let _ = std::fs::remove_dir_all(&root);
 }
