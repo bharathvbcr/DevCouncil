@@ -8283,15 +8283,12 @@ fn extract_target_delta_for_added(
 }
 
 #[cfg(feature = "parse")]
-fn extract_target_delta_for_modified(
+fn extract_target_delta_from_extractions(
     rel_path: &str,
-    base_source: &str,
-    target_source: &str,
+    base_ext: &Extraction,
+    target_ext: &Extraction,
     delta: &mut crate::overlay::TargetConflictDelta,
 ) {
-    let base_ext = devmap_extract::extract_file(rel_path, base_source);
-    let target_ext = devmap_extract::extract_file(rel_path, target_source);
-
     let base_syms: HashSet<String> = base_ext
         .symbols
         .iter()
@@ -8323,12 +8320,12 @@ fn extract_target_delta_for_modified(
         }
     }
 
-    let base_calls: BTreeSet<(String, String)> = extract_delta_edges(rel_path, &base_ext)
+    let base_calls: BTreeSet<(String, String)> = extract_delta_edges(rel_path, base_ext)
         .into_iter()
         .filter(|e| e.edge_kind == "Calls")
         .map(|e| (e.source_symbol, e.target_symbol))
         .collect();
-    for edge in extract_delta_edges(rel_path, &target_ext) {
+    for edge in extract_delta_edges(rel_path, target_ext) {
         if edge.edge_kind == "Calls"
             && !base_calls.contains(&(edge.source_symbol.clone(), edge.target_symbol.clone()))
         {
@@ -8368,6 +8365,7 @@ fn insert_file_wide_nodes(
     rel_path: &str,
     rows: &[StoredSymbol],
     dirty: &mut RoaringBitmap,
+    declaration_changed: &mut RoaringBitmap,
     node_symbols: &mut HashMap<u32, crate::overlay::SemanticSymbolRef>,
 ) {
     let mut all_names = Vec::with_capacity(rows.len() * 3);
@@ -8391,6 +8389,7 @@ fn insert_file_wide_nodes(
     }
     for nid in lookup.matching_nodes_file_wide(rel_path, &all_names) {
         dirty.insert(nid);
+        declaration_changed.insert(nid);
         node_symbols
             .entry(nid)
             .or_insert_with(|| crate::overlay::SemanticSymbolRef {
@@ -8404,6 +8403,7 @@ pub(crate) struct TargetDirtyCollection {
     pub(crate) commit_sha: Option<String>,
     pub(crate) merge_base_sha: String,
     pub(crate) dirty: RoaringBitmap,
+    pub(crate) declaration_changed: RoaringBitmap,
     pub(crate) node_symbols: HashMap<u32, crate::overlay::SemanticSymbolRef>,
     pub(crate) delta: crate::overlay::TargetConflictDelta,
     pub(crate) touched_files: std::collections::BTreeSet<String>,
@@ -8498,6 +8498,7 @@ pub(crate) fn collect_target_dirty_nodes(
     }
 
     let mut dirty = RoaringBitmap::new();
+    let mut declaration_changed = RoaringBitmap::new();
     let mut node_symbols: HashMap<u32, crate::overlay::SemanticSymbolRef> = HashMap::new();
     let mut delta = crate::overlay::TargetConflictDelta::default();
     let touched_files: std::collections::BTreeSet<String> =
@@ -8522,7 +8523,14 @@ pub(crate) fn collect_target_dirty_nodes(
             .map(|page| page.rows)
             .unwrap_or_default();
         if kind == ConflictDeltaKind::Deleted {
-            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            insert_file_wide_nodes(
+                lookup,
+                &rel_path,
+                &rows,
+                &mut dirty,
+                &mut declaration_changed,
+                &mut node_symbols,
+            );
             continue;
         }
 
@@ -8539,33 +8547,49 @@ pub(crate) fn collect_target_dirty_nodes(
 
         #[cfg(feature = "parse")]
         let target_source_opt = read_target_file_text(git_dir, is_worktree, target, &rel_path);
-        #[cfg(not(feature = "parse"))]
-        let target_source_opt: Option<String> = None;
 
         #[cfg(feature = "parse")]
-        if let Some(ref target_source) = target_source_opt {
-            match base_source_opt.as_deref() {
-                Some(base_source) => {
-                    extract_target_delta_for_modified(
+        let parsed_pair: Option<(Extraction, Extraction)> =
+            match (base_source_opt.as_deref(), target_source_opt.as_deref()) {
+                (Some(base_source), Some(target_source)) => {
+                    let base_ext = devmap_extract::extract_file(&rel_path, base_source);
+                    let target_ext = devmap_extract::extract_file(&rel_path, target_source);
+                    extract_target_delta_from_extractions(
                         &rel_path,
-                        base_source,
-                        target_source,
+                        &base_ext,
+                        &target_ext,
                         &mut delta,
                     );
+                    Some((base_ext, target_ext))
                 }
-                None => {
+                (None, Some(target_source)) => {
                     extract_target_delta_for_added(&rel_path, target_source, &mut delta);
+                    None
                 }
-            }
-        }
+                _ => None,
+            };
 
         if rows.is_empty() {
-            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            insert_file_wide_nodes(
+                lookup,
+                &rel_path,
+                &rows,
+                &mut dirty,
+                &mut declaration_changed,
+                &mut node_symbols,
+            );
             continue;
         }
 
         let Some(base_source) = base_source_opt.as_deref() else {
-            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            insert_file_wide_nodes(
+                lookup,
+                &rel_path,
+                &rows,
+                &mut dirty,
+                &mut declaration_changed,
+                &mut node_symbols,
+            );
             continue;
         };
 
@@ -8596,11 +8620,25 @@ pub(crate) fn collect_target_dirty_nodes(
             )
         };
         let Ok(diff_bytes) = diff_bytes else {
-            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            insert_file_wide_nodes(
+                lookup,
+                &rel_path,
+                &rows,
+                &mut dirty,
+                &mut declaration_changed,
+                &mut node_symbols,
+            );
             continue;
         };
         let Ok(diff_text) = std::str::from_utf8(&diff_bytes) else {
-            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+            insert_file_wide_nodes(
+                lookup,
+                &rel_path,
+                &rows,
+                &mut dirty,
+                &mut declaration_changed,
+                &mut node_symbols,
+            );
             continue;
         };
 
@@ -8609,24 +8647,104 @@ pub(crate) fn collect_target_dirty_nodes(
             continue;
         }
 
-        let Some(touched) =
-            crate::overlay::resolve_hunk_touched_symbols(base_source, &rows, &hunks)
-        else {
-            insert_file_wide_nodes(lookup, &rel_path, &rows, &mut dirty, &mut node_symbols);
+        let hunk_res =
+            crate::overlay::resolve_hunk_touched_symbols_detailed(base_source, &rows, &hunks);
+        if hunk_res.has_unparsed {
+            insert_file_wide_nodes(
+                lookup,
+                &rel_path,
+                &rows,
+                &mut dirty,
+                &mut declaration_changed,
+                &mut node_symbols,
+            );
             continue;
+        }
+
+        #[cfg(feature = "parse")]
+        let clean_extractions = parsed_pair
+            .as_ref()
+            .filter(|(base_ext, target_ext)| {
+                devmap_extract::is_indexable_source(&rel_path)
+                    && crate::overlay::is_clean_tree_sitter_pair(base_ext, target_ext)
+            })
+            .zip(target_source_opt.as_deref());
+
+        #[cfg(feature = "parse")]
+        let (touched, decl_maps) = if let Some(((base_ext, target_ext), target_source)) =
+            clean_extractions
+        {
+            if hunk_res.has_outside_span && crate::overlay::has_removed_import(base_ext, target_ext)
+            {
+                insert_file_wide_nodes(
+                    lookup,
+                    &rel_path,
+                    &rows,
+                    &mut dirty,
+                    &mut declaration_changed,
+                    &mut node_symbols,
+                );
+                continue;
+            }
+            let touched = if hunk_res.has_outside_span {
+                crate::overlay::resolve_outside_span_dirty_symbols(
+                    base_source,
+                    target_source,
+                    base_ext,
+                    target_ext,
+                    &rows,
+                    &hunk_res.matched,
+                )
+            } else {
+                crate::overlay::filter_semantically_unchanged_symbols_from_extractions(
+                    base_ext,
+                    target_ext,
+                    hunk_res.matched,
+                )
+            };
+            let base_map = crate::overlay::index_unique_extracted_symbols(&base_ext.symbols);
+            let target_map = crate::overlay::index_unique_extracted_symbols(&target_ext.symbols);
+            (touched, Some((base_map, target_map)))
+        } else if hunk_res.has_outside_span {
+            insert_file_wide_nodes(
+                lookup,
+                &rel_path,
+                &rows,
+                &mut dirty,
+                &mut declaration_changed,
+                &mut node_symbols,
+            );
+            continue;
+        } else {
+            (hunk_res.matched, None)
         };
 
-        let touched = match target_source_opt.as_deref() {
-            Some(target_source) => crate::overlay::filter_semantically_unchanged_symbols(
+        #[cfg(not(feature = "parse"))]
+        let touched = if hunk_res.has_outside_span {
+            insert_file_wide_nodes(
+                lookup,
                 &rel_path,
-                base_source,
-                target_source,
-                touched,
-            ),
-            None => touched,
+                &rows,
+                &mut dirty,
+                &mut declaration_changed,
+                &mut node_symbols,
+            );
+            continue;
+        } else {
+            hunk_res.matched
         };
 
         for row in touched {
+            #[cfg(feature = "parse")]
+            let is_decl_changed = match decl_maps.as_ref() {
+                Some((base_map, target_map)) => {
+                    crate::overlay::symbol_declaration_changed(row, base_map, target_map)
+                }
+                None => true,
+            };
+            #[cfg(not(feature = "parse"))]
+            let is_decl_changed = true;
+
             let candidates = candidate_names_for_stored_symbol(&rel_path, row);
             let sym_ref = crate::overlay::SemanticSymbolRef {
                 file_path: rel_path.clone(),
@@ -8638,6 +8756,9 @@ pub(crate) fn collect_target_dirty_nodes(
             };
             for nid in lookup.matching_nodes(&rel_path, &candidates) {
                 dirty.insert(nid);
+                if is_decl_changed {
+                    declaration_changed.insert(nid);
+                }
                 node_symbols.entry(nid).or_insert_with(|| sym_ref.clone());
             }
         }
@@ -8647,6 +8768,7 @@ pub(crate) fn collect_target_dirty_nodes(
         commit_sha,
         merge_base_sha,
         dirty,
+        declaration_changed,
         node_symbols,
         delta,
         touched_files,
@@ -16721,7 +16843,7 @@ pub fn beta() -> i32 {
 
     #[cfg(feature = "parse")]
     #[test]
-    fn semantic_conflicts_unplaced_import_hunk_falls_back_to_file_wide() {
+    fn semantic_conflicts_unplaced_import_hunk_uses_ast_diff_and_fails_closed_on_syntax_error() {
         let root = temp_repo_dir("sem-fallback");
         let anchor = root.join("anchor");
         fs::create_dir_all(anchor.join("src")).unwrap();
@@ -16739,7 +16861,7 @@ pub fn alpha() -> i32 {
         run_git_ok(&anchor, &["commit", "-m", "init"]);
         index_tree(&anchor, &["src/shared.rs"]);
 
-        // Branch A edits the top-level import (outside any function symbol span)
+        // Branch A adds a clean top-level import (outside any function symbol span).
         run_git_ok(&anchor, &["checkout", "-b", "branch-a"]);
         fs::write(
             anchor.join("src/shared.rs"),
@@ -16747,6 +16869,19 @@ pub fn alpha() -> i32 {
         )
         .unwrap();
         run_git_ok(&anchor, &["commit", "-am", "edit import"]);
+
+        // Branch A-broken adds a top-level import AND a syntax error -> must fail closed.
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "branch-a-broken"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            format!(
+                "{}\npub fn broken( {{ {{{{\n",
+                base_src.replace("use std::fmt;", "use std::fmt;\nuse std::io;")
+            ),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit import with syntax error"]);
 
         // Branch B edits alpha()
         run_git_ok(&anchor, &["checkout", "main"]);
@@ -16760,21 +16895,37 @@ pub fn alpha() -> i32 {
         run_git_ok(&anchor, &["checkout", "main"]);
 
         let store = Store::open(store_path(&anchor)).unwrap();
-        let report =
+        // Clean import addition does not falsely mark untouched alpha() dirty.
+        let clean_report =
             query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
                 .unwrap();
+        assert!(clean_report.csr_graph_available);
+        assert_eq!(
+            clean_report.direct_dirty_node_overlap, 0,
+            "clean top-level import hunk must not mark untouched alpha dirty: {clean_report:?}"
+        );
 
-        assert!(report.csr_graph_available);
+        // Non-clean parse with outside-span hunk still fails closed to file-wide marking.
+        let broken_report = query_semantic_conflicts(
+            &anchor,
+            &store,
+            "branch-a-broken",
+            "branch-b",
+            Some("main"),
+            16,
+        )
+        .unwrap();
+        assert!(broken_report.csr_graph_available);
         assert!(
-            report.direct_dirty_node_overlap >= 1,
-            "unplaced top-level import hunk must fall back to file-wide marking: {report:?}"
+            broken_report.direct_dirty_node_overlap >= 1,
+            "unclean parse with outside-span hunk must fall back to file-wide marking: {broken_report:?}"
         );
         assert!(
-            report
+            broken_report
                 .direct_symbols
                 .iter()
                 .any(|s| s.qualified_name.ends_with("alpha")),
-            "fallback overlap should include alpha: {report:?}"
+            "fallback overlap should include alpha: {broken_report:?}"
         );
 
         let _ = remove_readonly_tree(&root);
@@ -17721,5 +17872,267 @@ pub fn beta() -> i32 {
         drop(standalone_store);
         drop(stacked);
         let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn collect_target_dirty_nodes_outside_span_ast_diff_avoids_spurious_dirty_and_fails_closed_on_syntax_error(
+    ) {
+        let root = temp_repo_dir("dirty-outside-span-ast");
+        fs::create_dir_all(root.join("src")).unwrap();
+        let base_src = "\
+use std::fmt;
+
+pub fn alpha(x: i32) -> i32 {
+    let a = x + 1;
+    let b = a * 2;
+    if b > 10 {
+        b - 3
+    } else {
+        b + 3
+    }
+}
+
+pub fn beta(y: i32) -> i32 {
+    y + 1
+}
+";
+        fs::write(root.join("src/lib.rs"), base_src).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(
+                out.status.success(),
+                "git {args:?} failed: {}",
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+
+        git(&["init", "-b", "main"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "base"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+
+        let db_path = root.join(".devmap").join("devmap.sqlite");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let store = Store::open(&db_path).unwrap();
+        let ext = devmap_extract::extract_file("src/lib.rs", base_src);
+        let exts = vec![ext];
+        let mut resolver = devmap_resolve::Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).unwrap();
+        let analysis = devmap_analyze::analyze(&exts, &res);
+        store
+            .save_generation_with_metadata(
+                &exts,
+                &res,
+                &analysis,
+                devmap_store::GenerationWriteOpts::default(),
+                &base_sha,
+            )
+            .unwrap();
+        let _ = store.write_latest_csr_sidecar().unwrap();
+        let csr = store.open_latest_csr_sidecar().unwrap().unwrap();
+        let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr);
+
+        // Branch 1: adds a top-level import and a new sibling function without touching alpha or beta.
+        git(&["checkout", "-b", "add-import-and-sibling"]);
+        let branch1_src = format!(
+            "use std::collections::HashMap;\n{base_src}\npub fn gamma(z: i32) -> i32 {{\n    z * 3\n}}\n"
+        );
+        fs::write(root.join("src/lib.rs"), &branch1_src).unwrap();
+        git(&["commit", "-am", "add import and gamma"]);
+
+        // Branch 2: adds a different top-level import and a different new sibling function.
+        git(&["checkout", &base_sha]);
+        git(&["checkout", "-b", "add-other-sibling"]);
+        let branch2_src = format!(
+            "use std::collections::BTreeSet;\n{base_src}\npub fn delta_fn(w: i32) -> i32 {{\n    w * 4\n}}\n"
+        );
+        fs::write(root.join("src/lib.rs"), &branch2_src).unwrap();
+        git(&["commit", "-am", "add import and delta_fn"]);
+
+        // Branch 3: adds a top-level import AND introduces a syntax error -> must fail closed.
+        git(&["checkout", &base_sha]);
+        git(&["checkout", "-b", "syntax-error"]);
+        let broken_src = format!("use std::io;\n{base_src}\npub fn broken( {{ {{{{\n");
+        fs::write(root.join("src/lib.rs"), &broken_src).unwrap();
+        git(&["commit", "-am", "broken syntax"]);
+
+        // Branch 4: removes an existing top-level import -> must fail closed.
+        git(&["checkout", &base_sha]);
+        git(&["checkout", "-b", "remove-import"]);
+        let removed_import_src = base_src.replace("use std::fmt;\n", "");
+        fs::write(root.join("src/lib.rs"), &removed_import_src).unwrap();
+        git(&["commit", "-am", "remove import"]);
+
+        git(&["checkout", "main"]);
+
+        let col1 =
+            collect_target_dirty_nodes(&root, &store, &lookup, &base_sha, "add-import-and-sibling")
+                .unwrap();
+        assert!(
+            col1.dirty.is_empty(),
+            "adding import + new sibling fn must not mark untouched CSR symbols dirty: {:?}",
+            col1.node_symbols
+        );
+        assert!(col1.declaration_changed.is_empty());
+
+        let col2 =
+            collect_target_dirty_nodes(&root, &store, &lookup, &base_sha, "add-other-sibling")
+                .unwrap();
+        assert!(
+            col2.dirty.is_empty(),
+            "second branch adding import + new sibling fn must not mark untouched CSR symbols dirty: {:?}",
+            col2.node_symbols
+        );
+
+        let col_broken =
+            collect_target_dirty_nodes(&root, &store, &lookup, &base_sha, "syntax-error").unwrap();
+        assert!(
+            !col_broken.dirty.is_empty(),
+            "syntax error with outside-span hunk must fail closed to file-wide dirty marking"
+        );
+        assert_eq!(
+            col_broken.declaration_changed, col_broken.dirty,
+            "fail-closed file-wide fallback must mark all dirty nodes in declaration_changed"
+        );
+
+        let col_removed_import =
+            collect_target_dirty_nodes(&root, &store, &lookup, &base_sha, "remove-import").unwrap();
+        assert!(
+            !col_removed_import.dirty.is_empty(),
+            "removing a file-scope import must fail closed to file-wide dirty marking"
+        );
+        assert_eq!(
+            col_removed_import.declaration_changed, col_removed_import.dirty,
+            "removed-import fallback must mark all dirty nodes in declaration_changed"
+        );
+
+        drop(csr);
+        drop(store);
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(not(feature = "parse"))]
+    #[test]
+    fn collect_target_dirty_nodes_without_parse_feature_fails_closed_on_outside_span_hunk() {
+        use devmap_store::{
+            CsrGraphReader, CsrGraphWriter, CsrNodeRecord, IncrementalDigestEngine,
+        };
+        use std::process::Command;
+
+        let root = std::env::temp_dir().join(format!(
+            "devmap-stacked-noparse-outside-span-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("src")).unwrap();
+        let base_src = "use std::fmt;\n\npub fn alpha() -> i32 {\n    1\n}\n";
+        fs::write(root.join("src/lib.rs"), base_src).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&root)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "test")
+                .env("GIT_AUTHOR_EMAIL", "test@example.com")
+                .env("GIT_COMMITTER_NAME", "test")
+                .env("GIT_COMMITTER_EMAIL", "test@example.com")
+                .args(args)
+                .output()
+                .expect("git");
+            assert!(out.status.success(), "git {args:?} failed");
+            String::from_utf8(out.stdout).unwrap().trim().to_string()
+        };
+
+        git(&["init", "-b", "main"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "base"]);
+        let base_sha = git(&["rev-parse", "HEAD"]);
+
+        git(&["checkout", "-b", "add-import"]);
+        fs::write(root.join("src/lib.rs"), format!("use std::io;\n{base_src}")).unwrap();
+        git(&["commit", "-am", "add import"]);
+        git(&["checkout", "main"]);
+
+        let db_path = root.join(".devmap").join("devmap.sqlite");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let store = Store::open(&db_path).unwrap();
+        let alpha_start = base_src.find("pub fn alpha").unwrap() as i64;
+        let alpha_end = base_src.len() as i64;
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO generations (id, created_at, head_sha, analysis_json) VALUES (1, 1.0, ?1, '{}')",
+                rusqlite::params![&base_sha],
+            )
+            .unwrap();
+            conn.execute("INSERT INTO paths (id, path) VALUES (1, 'src/lib.rs')", [])
+                .unwrap();
+            conn.execute(
+                "INSERT INTO file_payloads (payload_id, file_id, content_hash, language, parse_outcome_json, engine_json, extraction_json)
+                 VALUES (1, 1, 0, 'rust', '\"Clean\"', '{\"TreeSitter\":{\"grammar\":\"rust\",\"grammar_version\":\"0\"}}', '{}')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_rows (row_id, file_id, payload_id, valid_from, valid_to)
+                 VALUES (1, 1, 1, 1, NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO payload_nodes (payload_id, ord_in_file, name, qualified_name, kind, span_start, span_end, is_exported)
+                 VALUES (1, 0, 'alpha', 'src/lib.rs::alpha', 'Function', ?1, ?2, 1)",
+                rusqlite::params![alpha_start, alpha_end],
+            )
+            .unwrap();
+        }
+        assert_eq!(
+            store
+                .latest_symbols_for_file("src/lib.rs")
+                .unwrap()
+                .map(|p| p.rows.len()),
+            Some(1),
+            "test fixture must expose indexed symbol rows"
+        );
+
+        let mut writer = CsrGraphWriter::new(1);
+        writer.add_node(CsrNodeRecord {
+            node_id: 0,
+            file_path_hash: IncrementalDigestEngine::hash_bytes(b"src/lib.rs"),
+            name_hash: IncrementalDigestEngine::hash_bytes(b"src/lib.rs::alpha"),
+            ..Default::default()
+        });
+        let csr = CsrGraphReader::from_bytes(writer.build().unwrap()).unwrap();
+        let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr);
+
+        let col =
+            collect_target_dirty_nodes(&root, &store, &lookup, &base_sha, "add-import").unwrap();
+        assert!(
+            col.dirty.contains(0),
+            "--no-default-features must fail closed to file-wide dirty marking on outside-span hunks"
+        );
+        assert_eq!(
+            col.declaration_changed, col.dirty,
+            "--no-default-features must mark all dirty nodes in declaration_changed"
+        );
+
+        drop(csr);
+        drop(store);
+        let _ = fs::remove_dir_all(&root);
     }
 }
