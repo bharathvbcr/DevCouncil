@@ -476,3 +476,61 @@ fn rust_absent_bare_call_declines_in_owned_file_but_allows_unowned_include_fragm
         result.edges
     );
 }
+
+#[test]
+fn rust_unproven_external_glob_declines_unique_global_while_in_repo_glob_binds() {
+    // `tao/src/platform/windows.rs` declares `pub type HWND = isize; pub type HMENU = isize;`.
+    // `muda/src/platform/windows.rs` glob-imports an external crate
+    // (`use windows_sys::Win32::Foundation::*;`) and references `HWND` and `HMENU`.
+    // Because no in-repo glob in scope resolves to `tao/src/platform/windows.rs`,
+    // `UniqueGlobal` must abstain.
+    // Meanwhile, `tao/src/user.rs` glob-imports `use crate::platform::windows::*;`,
+    // which resolves to `tao/src/platform/windows.rs`, so `HWND` still binds.
+    let result = resolve_files(&[
+        ("tao/src/lib.rs", "pub mod platform;\npub mod user;\n"),
+        ("tao/src/platform/mod.rs", "pub mod windows;\n"),
+        (
+            "tao/src/platform/windows.rs",
+            "pub type HWND = isize;\npub type HMENU = isize;\n",
+        ),
+        (
+            "tao/src/user.rs",
+            "use crate::platform::windows::*;\npub fn take_local(_w: HWND) {}\n",
+        ),
+        ("muda/src/lib.rs", "pub mod platform;\n"),
+        ("muda/src/platform/mod.rs", "pub mod windows;\n"),
+        (
+            "muda/src/platform/windows.rs",
+            "use windows_sys::Win32::Foundation::*;\npub fn attach(_w: HWND, _m: HMENU) {}\n",
+        ),
+    ]);
+
+    let has_ref = |from_file: &str, to_sym: &str| {
+        result.edges.iter().any(|e| {
+            e.source_file == from_file
+                && e.edge_kind == EdgeKind::References
+                && e.target_symbol == to_sym
+        })
+    };
+    assert!(
+        !has_ref(
+            "muda/src/platform/windows.rs",
+            "tao/src/platform/windows.rs::HWND"
+        ),
+        "external glob import must not bind HWND across crates via UniqueGlobal; edges={:?}",
+        result.edges
+    );
+    assert!(
+        !has_ref(
+            "muda/src/platform/windows.rs",
+            "tao/src/platform/windows.rs::HMENU"
+        ),
+        "external glob import must not bind HMENU across crates via UniqueGlobal; edges={:?}",
+        result.edges
+    );
+    assert!(
+        has_ref("tao/src/user.rs", "tao/src/platform/windows.rs::HWND"),
+        "in-repo glob import resolving to target_file must still bind; edges={:?}",
+        result.edges
+    );
+}

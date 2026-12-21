@@ -959,6 +959,28 @@ impl RustFileScope {
             .collect()
     }
 
+    /// Whether any scope enclosing `at` (up to its module) has an in-file
+    /// `use super::*` glob reaching an outer module in the same file.
+    pub(super) fn has_in_file_super_glob(&self, at: usize) -> bool {
+        let mut level = at;
+        loop {
+            if self
+                .globs
+                .iter()
+                .any(|g| g.scope == level && g.in_file_supers.is_some())
+            {
+                return true;
+            }
+            if self.scopes[level].module {
+                return false;
+            }
+            match self.scopes[level].parent {
+                Some(parent) => level = parent,
+                None => return false,
+            }
+        }
+    }
+
     /// The innermost scope whose body contains `pos`; 0 is the file itself.
     pub(super) fn scope_at(&self, pos: usize) -> usize {
         if self.scopes.len() <= 1 {
@@ -1700,9 +1722,65 @@ impl Resolver {
                 .is_some_and(|decl| self.rust_decl_is_visible_to(file, target_file, &decl.vis))
     }
 
+    /// Whether any in-repo glob import visible at `site` in `file` resolves to
+    /// `target_file` (directly, via an in-file `use super::*` when
+    /// `target_file == file`, or transitively through `rust_module_globs` /
+    /// same-crate `rust_scope_globs`).
+    fn rust_glob_in_scope_reaches(&self, file: &str, target_file: &str, site: Site) -> bool {
+        let Some(scope) = self.rust_site_scope.get(file).filter(|s| s.is_known()) else {
+            return false;
+        };
+        let at = scope.scope_at(site.pos);
+        if target_file == file && scope.has_in_file_super_glob(at) {
+            return true;
+        }
+        let mut queue: std::collections::VecDeque<String> = std::collections::VecDeque::new();
+        let mut visited: BTreeSet<String> = BTreeSet::new();
+        for spec in scope.visible_globs(at) {
+            if let Some(resolved) = self
+                .resolve_import_path(file, "rust", spec)
+                .map(ResolvedImportTarget::into_path)
+            {
+                if resolved == target_file {
+                    return true;
+                }
+                if visited.insert(resolved.clone()) {
+                    queue.push_back(resolved);
+                }
+            }
+        }
+        let mut hops = 0usize;
+        while let Some(current) = queue.pop_front() {
+            hops += 1;
+            if hops > 32 {
+                break;
+            }
+            for next in self.rust_module_globs.get(&current).into_iter().flatten() {
+                if next == target_file {
+                    return true;
+                }
+                if visited.insert(next.clone()) {
+                    queue.push_back(next.clone());
+                }
+            }
+            if self.rust_module_graph.shares_crate_or_unowned(file, &current) {
+                for next in self.rust_scope_globs.get(&current).into_iter().flatten() {
+                    if next == target_file {
+                        return true;
+                    }
+                    if visited.insert(next.clone()) {
+                        queue.push_back(next.clone());
+                    }
+                }
+            }
+        }
+        false
+    }
+
     /// Whether the corpus-unique rung must not bind a bare Rust reference to a
     /// declaration of `target_file`: the origin of the name is `Absent` (proven
-    /// not in scope) or `Unknown` here (unknown macro in scope, missing
+    /// not in scope), `Glob` with no in-repo glob import in scope resolving to
+    /// `target_file`, or `Unknown` here (unknown macro in scope, missing
     /// `rust_scope_facts`, or unprovable block glob), so a `>= 0.9`
     /// `UniqueGlobal` guess must abstain unless the origin is `Unknown` and
     /// `target_file` itself is directly glob-imported in an unmacroed sole
@@ -1720,6 +1798,7 @@ impl Resolver {
         }
         match self.rust_origin_at(file, name, site) {
             Some(RustOrigin::Absent) => true,
+            Some(RustOrigin::Glob) => !self.rust_glob_in_scope_reaches(file, target_file, site),
             Some(RustOrigin::Unknown) => {
                 !self.rust_sole_block_glob_provides(file, name, target_file, site)
             }
@@ -1729,7 +1808,8 @@ impl Resolver {
 
     /// Whether the corpus-unique rung must not bind a bare Rust call to a
     /// declaration of `target_file`: declines `Absent` (proven not in scope,
-    /// except when the caller file is an unowned `include!` fragment) and
+    /// except when the caller file is an unowned `include!` fragment), `Glob`
+    /// with no in-repo glob import in scope resolving to `target_file`, and
     /// `Unknown` (subject to the `rs.s35c` sole-block-glob exception).
     pub(super) fn rust_call_unique_rung_declines(
         &self,
@@ -1744,6 +1824,7 @@ impl Resolver {
         }
         match self.rust_origin_at(file, name, site) {
             Some(RustOrigin::Absent) => !self.rust_module_graph.is_unowned(file),
+            Some(RustOrigin::Glob) => !self.rust_glob_in_scope_reaches(file, target_file, site),
             Some(RustOrigin::Unknown) => {
                 !self.rust_sole_block_glob_provides(file, name, target_file, site)
             }
