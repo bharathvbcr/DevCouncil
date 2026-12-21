@@ -3993,11 +3993,7 @@ impl Resolver {
                                 &call.callee_name,
                                 call.receiver_expr.as_deref(),
                                 &caller_sym,
-                                UsePosition::value_at(
-                                    ext,
-                                    call.span.start_byte,
-                                    call.receiver_expr.as_deref(),
-                                ),
+                                UsePosition::call_at(ext, call),
                             ) {
                                 // The receiver was typed; only the member was
                                 // not found. A class that explains the miss
