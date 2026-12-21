@@ -341,7 +341,7 @@ An `llm_review` acceptance criterion is proved the way the Elephant-Goldfish Mod
 - `list` shows a task's reviews, newest first; a row whose stored bytes no longer decode is shown with its error, never skipped.
 - **When a review discharges a criterion:** verify computes the subject and uses the newest review of that criterion whose `subject_hash` equals it. It discharges only if the review's `signature` checks against a key in `.devcouncil/review_signers.json`, the explicit `verdict` is `passed`, the criterion is the one reviewed (`criterion_sha256`), the isolation probe `passed`, at least two reviewers `completed`, the rubric at `rubric.path` resolves inside the repository and hashes to `rubric.sha256`, and no `blocker` finding is `open`. Any other outcome — no review, an unsigned or untrusted-key or tampered review, a `failed` verdict, only reviews of other content (named in the evidence), an unreadable newest match, no signers configured, or a store/subject error — is a `llm_review_unproven` gap, blocking when the criterion is required. With no trusted signers it fails closed: nothing discharges.
 - **Who may record — the signature is the boundary.** The harness that ran the reviewers holds the signing key, outside the repository, and signs the record (in process via `dc.ReviewRecord.Sign` then `store.Client.ReviewAppend`, or a person runs `devcouncil review record --sign-key`). verify trusts only a record signed by a key in `.devcouncil/review_signers.json`, which the agent cannot write. An agent cannot forge a review it cannot sign, however it reaches the writer — so the boundary does not depend on filtering shell commands. The hard policy rule `command.harness_only` still refuses `devcouncil review record` / `dcstore review-append` / `dcstore serve` in an agent's shell as a tripwire, matching the binary in command position past wrappers and reading quoted command lines handed to a shell or interpreter; but because a broad `allowed_commands` lets an agent reach those binaries many ways (a renamed copy, `go run`, a command on stdin), that rule is defence in depth, not the control. A criterion id defined differently by two linked requirements blocks as ambiguous rather than being dispatched on either definition.
-- Reviews are stored append-only in dc-store's `reviews` table (dc-store schema 11).
+- Reviews are stored append-only in dc-store's `reviews` table (dc-store schema 12).
 
 ### Threat model
 
@@ -650,7 +650,7 @@ dcstore --db <PATH> handoff-get --id <HANDOFF_ID>
 dcstore --db <PATH> work
 ```
 
-`review-append` and `reviews` store the [independent review](#independent-reviews-llm_review) record (dc-store schema 11), while `work` serves the workbench profile store (workbench schema 19). `review-append` refuses an unknown task, a subject hash outside `a-z0-9:-`, and a record that is not one JSON object; `reviews` embeds each record as the object it was stored as, or `null` beside a `record_error`.
+`review-append` and `reviews` store the [independent review](#independent-reviews-llm_review) record (dc-store schema 12), while `work` serves the workbench profile store (workbench schema 20). `review-append` refuses an unknown task, a subject hash outside `a-z0-9:-`, and a record that is not one JSON object; `reviews` embeds each record as the object it was stored as, or `null` beside a `record_error`.
 
 ### Deterministic Verifier (`dcverify`, `dcjsoncheck`)
 
