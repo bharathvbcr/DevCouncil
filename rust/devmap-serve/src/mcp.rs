@@ -1049,7 +1049,7 @@ with an absolute repository path."
                 "repo_path {} does not match this server's {pin_label} {}. \
 A pinned MCP registration only answers for that repository (and its registered git worktrees) — \
 started with --workspace-tools, it also reads the repositories that repository's own untracked \
-registry lists, through the three workspace tools only; \
+registry lists, through the five workspace tools only; \
 pass the pin path, a registered worktree of that repository, or use an unpinned shared server \
 and select with repo_path.",
                 requested_root.display(),
@@ -11589,6 +11589,42 @@ pub fn entry() -> i32 {
             err.contains("does not match this server's --root pin"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn check_pin_matches_error_mentions_five_workspace_tools() {
+        let workspace_tool_count = super::TOOLS
+            .iter()
+            .filter(|tool| tool.category == super::ToolCategory::Workspace)
+            .count();
+        assert_eq!(workspace_tool_count, 5);
+
+        let base = std::env::temp_dir().join(format!(
+            "devmap-pin-msg-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let repo_a = base.join("repo-a");
+        let repo_b = base.join("repo-b");
+        std::fs::create_dir_all(&repo_a).unwrap();
+        std::fs::create_dir_all(&repo_b).unwrap();
+
+        let slot = StoreSlot::resolving(None, base.clone(), Some(repo_a));
+        let err = slot
+            .check_pin_matches(&repo_b, super::TargetKind::RepositoryStore)
+            .expect_err("mismatched repo must fail check_pin_matches");
+        assert!(
+            err.contains("the five workspace tools"),
+            "pin mismatch error should mention the five workspace tools: {err}"
+        );
+        assert!(
+            !err.contains("three workspace tools"),
+            "pin mismatch error must not contain stale three workspace tools wording: {err}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[test]
