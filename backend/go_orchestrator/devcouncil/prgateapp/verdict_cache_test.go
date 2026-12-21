@@ -3,6 +3,7 @@ package prgateapp
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -12,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
@@ -243,7 +245,7 @@ func TestVerdictCacheTenantIsolationAndBounds(t *testing.T) {
 	cache.now = func() time.Time { return now }
 
 	k1 := VerdictCommitKey{InstallationID: 100, Owner: "acme", Repo: "app", BaseSHA: testBaseSHA, HeadSHA: testHeadSHA, ToolVersion: "v1"}
-	p1 := VerdictPatchKey{InstallationID: 100, Owner: "acme", Repo: "app", BaseRef: "main", DiffDigest: "digest-1", ToolVersion: "v1"}
+	p1 := VerdictPatchKey{InstallationID: 100, Owner: "acme", Repo: "app", BaseRef: "main", ExactDiffDigest: "digest-1", ToolVersion: "v1"}
 	v1 := CachedVerdict{
 		PRGate:         prgate.Report{Outcome: prgate.OutcomeSuccess, BaseSHA: testBaseSHA, HeadSHA: testHeadSHA, Blast: prgate.BlastQualification{Complete: true}},
 		Verify:         VerifyReport{Verdict: VerifyVerdictPassed, Passed: true, ChangedFiles: []string{"a.go"}},
@@ -490,5 +492,392 @@ func TestCleanRebasePatchIDVerdictCacheHitAndOverlapFallback(t *testing.T) {
 	}
 	if got := readCount(); got != 2 {
 		t.Fatalf("after overlapping rebase: Stage 3 count = %d, want 2 (fallback to fresh run)", got)
+	}
+}
+
+func TestIsBaseBlastDisjointFromPRFailClosedCases(t *testing.T) {
+	baseSHA := strings.Repeat("a", 40)
+	headSHA := strings.Repeat("b", 40)
+	prFiles := map[string]struct{}{
+		"auth.py":      {},
+		"caller.py":    {},
+		"test_auth.py": {},
+	}
+	prSymbols := map[string]struct{}{
+		"auth.py::verify_token": {},
+	}
+	baseDiff := []string{"billing.py"}
+
+	cleanBlast := func() *devmap.Blast {
+		return &devmap.Blast{
+			Change:   baseSHA + ".." + headSHA,
+			Complete: true,
+			ChangedFiles: []devmap.BlastChangedFile{
+				{Path: "billing.py", Status: "modified"},
+			},
+			Seeds: []devmap.BlastSeed{
+				{FilePath: "billing.py", QualifiedName: "billing.py::charge", StartLine: 1, EndLine: 2},
+			},
+			Impacted: []devmap.BlastImpact{
+				{Distance: 1, FilePath: "invoice.py", QualifiedName: "invoice.py::send", Confidence: 1.0},
+			},
+			Tests: []devmap.BlastTest{
+				{Distance: 1, Path: "test_billing.py"},
+			},
+		}
+	}
+
+	if !isBaseBlastDisjointFromPR(cleanBlast(), headSHA, baseDiff, prFiles, prSymbols) {
+		t.Fatalf("expected clean disjoint devmap.Blast to allow reuse")
+	}
+
+	// Complete == false must fail closed.
+	incomplete := cleanBlast()
+	incomplete.Complete = false
+	if isBaseBlastDisjointFromPR(incomplete, headSHA, baseDiff, prFiles, prSymbols) {
+		t.Fatalf("expected Complete=false to fail closed")
+	}
+
+	// Non-empty Unavailable must fail closed even if Complete is erroneously true.
+	withUnavailable := cleanBlast()
+	withUnavailable.Unavailable = []devmap.BlastUnavailable{{Kind: "impact_incomplete"}}
+	if isBaseBlastDisjointFromPR(withUnavailable, headSHA, baseDiff, prFiles, prSymbols) {
+		t.Fatalf("expected non-empty Unavailable to fail closed")
+	}
+
+	// Non-empty Unattributed (including outside_every_symbol) must fail closed.
+	withUnattributed := cleanBlast()
+	withUnattributed.Unattributed = []devmap.BlastUnattributed{{Path: "billing.py", Reason: "outside_every_symbol"}}
+	if isBaseBlastDisjointFromPR(withUnattributed, headSHA, baseDiff, prFiles, prSymbols) {
+		t.Fatalf("expected non-empty Unattributed to fail closed")
+	}
+
+	// Intersecting Impacted file must fail closed.
+	hitImpacted := cleanBlast()
+	hitImpacted.Impacted = append(hitImpacted.Impacted, devmap.BlastImpact{Distance: 1, FilePath: "caller.py", QualifiedName: "caller.py::run", Confidence: 1.0})
+	if isBaseBlastDisjointFromPR(hitImpacted, headSHA, baseDiff, prFiles, prSymbols) {
+		t.Fatalf("expected intersecting Impacted file to fail closed")
+	}
+
+	// Intersecting Test file must fail closed.
+	hitTest := cleanBlast()
+	hitTest.Tests = append(hitTest.Tests, devmap.BlastTest{Distance: 1, Path: "test_auth.py"})
+	if isBaseBlastDisjointFromPR(hitTest, headSHA, baseDiff, prFiles, prSymbols) {
+		t.Fatalf("expected intersecting Tests file to fail closed")
+	}
+
+	// Head SHA mismatch must fail closed.
+	if isBaseBlastDisjointFromPR(cleanBlast(), strings.Repeat("c", 40), baseDiff, prFiles, prSymbols) {
+		t.Fatalf("expected mismatched Head SHA to fail closed")
+	}
+}
+
+func TestExactDiffDigestAndDevMapRebaseReuseIntegration(t *testing.T) {
+	fx := newGitHTTPFixture(t, "")
+	_ = fx.commitFile("auth.py", "def verify_token(token):\n    if token == \"admin\":\n        return False\n    return False\n", "base auth")
+	_ = fx.commitFile("mid.py", "from auth import verify_token\n\ndef check(token):\n    return verify_token(token)\n", "base mid")
+	_ = fx.commitFile("caller.py", "from mid import check\n\ndef entry():\n    return check(\"admin\")\n", "base caller")
+	_ = fx.commitFile("config.yaml", "rules:\n  allow: false\n  nested: false\n", "base yaml")
+	_ = fx.commitFile("services/billing/billing.py", "def charge(amount):\n    return amount\n", "base billing")
+	_ = fx.commitFile("go.mod", "module example.com/demo\n\ngo 1.22\n", "base go.mod")
+	base1 := runGit(t, fx.workDir, "rev-parse", "HEAD")
+
+	// PR branch v1: edits indexed auth.py so DevMap Blast is complete and cacheable.
+	runGit(t, fx.workDir, "checkout", "-b", "pr-v1", base1)
+	head1 := fx.commitFile("auth.py", "def verify_token(token):\n    if token == \"admin\":\n        return True\n    return False\n", "pr auth")
+
+	// PR branch v2 (same base1): Python indentation edit (same git patch-id --stable, different ExactDiffDigest).
+	runGit(t, fx.workDir, "checkout", "-b", "pr-py-indent", base1)
+	headPyIndent := fx.commitFile("auth.py", "def verify_token(token):\n    if token == \"admin\":\n     return True\n    return False\n", "pr auth indent")
+
+	// PR branches for YAML indentation edit (same git patch-id --stable, different ExactDiffDigest).
+	runGit(t, fx.workDir, "checkout", "-b", "pr-yaml-v1", base1)
+	headYaml1 := fx.commitFile("config.yaml", "rules:\n  allow: true\n  nested: false\n", "pr yaml v1")
+	runGit(t, fx.workDir, "checkout", "-b", "pr-yaml-indent", base1)
+	headYamlIndent := fx.commitFile("config.yaml", "rules:\n    allow: true\n  nested: false\n", "pr yaml indent")
+
+	// Verify ExactDiffDigest differs for both Python and YAML indentation edits while git patch-id --stable collides.
+	ctx := context.Background()
+	env := os.Environ()
+	d1, err := computeExactDiffDigest(ctx, fx.workDir, env, base1, head1)
+	if err != nil || d1 == "" {
+		t.Fatalf("computeExactDiffDigest head1: %q err=%v", d1, err)
+	}
+	dPy, err := computeExactDiffDigest(ctx, fx.workDir, env, base1, headPyIndent)
+	if err != nil || dPy == "" || dPy == d1 {
+		t.Fatalf("expected Python indentation edit to produce distinct ExactDiffDigest: d1=%q dPy=%q err=%v", d1, dPy, err)
+	}
+	dYaml1, err := computeExactDiffDigest(ctx, fx.workDir, env, base1, headYaml1)
+	if err != nil || dYaml1 == "" {
+		t.Fatalf("computeExactDiffDigest headYaml1: %q err=%v", dYaml1, err)
+	}
+	dYaml2, err := computeExactDiffDigest(ctx, fx.workDir, env, base1, headYamlIndent)
+	if err != nil || dYaml2 == "" || dYaml2 == dYaml1 {
+		t.Fatalf("expected YAML indentation edit to produce distinct ExactDiffDigest: dYaml1=%q dYaml2=%q err=%v", dYaml1, dYaml2, err)
+	}
+
+	// Base 2: independent subsystem edit (services/billing/billing.py) -> SHOULD REUSE.
+	runGit(t, fx.workDir, "checkout", "main")
+	baseIndependent := fx.commitFile("services/billing/billing.py", "def charge(amount):\n    return amount + 5\n", "base independent billing")
+	runGit(t, fx.workDir, "checkout", "-b", "pr-on-independent", baseIndependent)
+	runGit(t, fx.workDir, "cherry-pick", head1)
+	headIndependent := runGit(t, fx.workDir, "rev-parse", "HEAD")
+
+	// Base 3: transitive caller edit (caller.py -> mid.py -> auth.py) -> MUST MISS.
+	runGit(t, fx.workDir, "checkout", "main")
+	baseTransitiveCaller := fx.commitFile("caller.py", "from mid import check\n\ndef entry():\n    return check(\"user\")\n", "base edits transitive caller.py")
+	runGit(t, fx.workDir, "checkout", "-b", "pr-on-caller", baseTransitiveCaller)
+	runGit(t, fx.workDir, "cherry-pick", head1)
+	headTransitiveCaller := runGit(t, fx.workDir, "rev-parse", "HEAD")
+
+	// Base 4: go.mod edit -> MUST MISS.
+	runGit(t, fx.workDir, "checkout", "main")
+	baseGoMod := fx.commitFile("go.mod", "module example.com/demo\n\ngo 1.23\n", "base edits go.mod")
+	runGit(t, fx.workDir, "checkout", "-b", "pr-on-gomod", baseGoMod)
+	runGit(t, fx.workDir, "cherry-pick", head1)
+	headGoMod := runGit(t, fx.workDir, "rev-parse", "HEAD")
+
+	// Base 5: .devcouncil.yaml edit -> MUST MISS.
+	runGit(t, fx.workDir, "checkout", "main")
+	basePolicy := fx.commitFile(".devcouncil.yaml", "mode: enforce\n", "base edits .devcouncil.yaml")
+	runGit(t, fx.workDir, "checkout", "-b", "pr-on-policy", basePolicy)
+	runGit(t, fx.workDir, "cherry-pick", head1)
+	headPolicy := runGit(t, fx.workDir, "rev-parse", "HEAD")
+
+	// Base 6: path rejected by gitrev.CheckRepoPath (contains backslash) -> MUST MISS.
+	runGit(t, fx.workDir, "checkout", "main")
+	badPath := `bad\path.txt`
+	if err := os.WriteFile(filepath.Join(fx.workDir, badPath), []byte("bad\n"), 0o600); err != nil {
+		t.Fatalf("write backslash path: %v", err)
+	}
+	runGit(t, fx.workDir, "add", "--", badPath)
+	runGit(t, fx.workDir, "commit", "-m", "base adds backslash path")
+	baseBadPath := runGit(t, fx.workDir, "rev-parse", "HEAD")
+	runGit(t, fx.workDir, "checkout", "-b", "pr-on-badpath", baseBadPath)
+	runGit(t, fx.workDir, "cherry-pick", head1)
+	headBadPath := runGit(t, fx.workDir, "rev-parse", "HEAD")
+
+	fx.pushAll()
+
+	realDevMap := testsupport.Devmap(t)
+	devmapLog := filepath.Join(t.TempDir(), "devmap-calls.log")
+	devmapWrapper := writeWarmCacheCountingDevMapWrapper(t, realDevMap, devmapLog, "")
+
+	dcverifyCountFile := filepath.Join(t.TempDir(), "dcverify.count")
+	readDCVerifyCount := func() int {
+		b, err := os.ReadFile(dcverifyCountFile)
+		if err != nil {
+			return 0
+		}
+		return len(strings.Fields(string(b)))
+	}
+
+	snapCache, err := NewSnapshotCache(t.TempDir(), 256<<20)
+	if err != nil {
+		t.Fatalf("NewSnapshotCache: %v", err)
+	}
+	cliRunner := &CLIRunner{
+		DevMapBin:     devmapWrapper,
+		DCVerifyBin:   writeFakeDCVerify(t, dcverifyCountFile),
+		BuildIndex:    true,
+		Timeout:       2 * time.Minute,
+		SnapshotCache: snapCache,
+	}
+
+	const instID int64 = 7771
+	publishBaseSnapshotForTest(t, cliRunner, fx.workDir, baseIndependent, instID, "acme", "exact-diff-demo")
+	publishBaseSnapshotForTest(t, cliRunner, fx.workDir, baseTransitiveCaller, instID, "acme", "exact-diff-demo")
+	publishBaseSnapshotForTest(t, cliRunner, fx.workDir, baseGoMod, instID, "acme", "exact-diff-demo")
+	publishBaseSnapshotForTest(t, cliRunner, fx.workDir, basePolicy, instID, "acme", "exact-diff-demo")
+	publishBaseSnapshotForTest(t, cliRunner, fx.workDir, baseBadPath, instID, "acme", "exact-diff-demo")
+
+	gh := &fakeGitHub{}
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        cliRunner,
+		ToolVersion:   "exact-diff-v1",
+	})
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+
+	repo := RepositoryBody{
+		ID:         771,
+		Name:       "exact-diff-demo",
+		FullName:   "acme/exact-diff-demo",
+		Visibility: "public",
+		CloneURL:   fx.cloneURL,
+		Owner:      AccountOwner{ID: 100, Login: "acme"},
+	}
+
+	runPR := func(delivery, action, baseSHA, headSHA string) {
+		t.Helper()
+		rec := sendSignedWebhook(t, srv.Handler(), "pull_request", delivery, PullRequestEvent{
+			Action:       action,
+			Number:       7,
+			PullRequest:  PullRequestBody{Number: 7, Base: GitCommitRef{SHA: baseSHA, Ref: "main"}, Head: GitCommitRef{SHA: headSHA, Ref: "pr-v1"}},
+			Repository:   repo,
+			Installation: InstallationRef{ID: instID},
+		})
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("%s status = %d, want 202", delivery, rec.Code)
+		}
+		if err := srv.WaitIdle(context.Background()); err != nil {
+			t.Fatalf("%s WaitIdle: %v", delivery, err)
+		}
+	}
+
+	// 1. Initial run on (base1, head1) -> Stage 2=1, Stage 3=1.
+	runPR("ed-1-init", "opened", base1, head1)
+	if gotV, gotB := readDCVerifyCount(), countLinesMatching(t, devmapLog, "prgate-bundle"); gotV != 1 || gotB != 1 {
+		t.Fatalf("after init: dcverify=%d prgate-bundle=%d, want 1, 1", gotV, gotB)
+	}
+
+	// 2. Python indentation edit -> MUST MISS (Stage 2=2, Stage 3=2).
+	runPR("ed-2-py-indent", "synchronize", base1, headPyIndent)
+	if gotV, gotB := readDCVerifyCount(), countLinesMatching(t, devmapLog, "prgate-bundle"); gotV != 2 || gotB != 2 {
+		t.Fatalf("Python indentation edit must miss cache: dcverify=%d prgate-bundle=%d, want 2, 2", gotV, gotB)
+	}
+
+	// 3. YAML indentation edit -> MUST MISS (Stage 2=3, Stage 3=3).
+	runPR("ed-3-yaml-indent", "synchronize", base1, headYamlIndent)
+	if gotV, gotB := readDCVerifyCount(), countLinesMatching(t, devmapLog, "prgate-bundle"); gotV != 3 || gotB != 3 {
+		t.Fatalf("YAML indentation edit must miss cache: dcverify=%d prgate-bundle=%d, want 3, 3", gotV, gotB)
+	}
+
+	// 4. Clean rebase onto independent subsystem (services/billing/billing.py) -> MUST HIT (counts stay 3, 3).
+	runPR("ed-4-independent-hit", "synchronize", baseIndependent, headIndependent)
+	if gotV, gotB := readDCVerifyCount(), countLinesMatching(t, devmapLog, "prgate-bundle"); gotV != 3 || gotB != 3 {
+		t.Fatalf("independent subsystem rebase should hit cache: dcverify=%d prgate-bundle=%d, want 3, 3", gotV, gotB)
+	}
+
+	// 5. Rebase onto transitive caller edit (caller.py) -> MUST MISS (counts become 4, 4).
+	runPR("ed-5-transitive-caller", "synchronize", baseTransitiveCaller, headTransitiveCaller)
+	if gotV, gotB := readDCVerifyCount(), countLinesMatching(t, devmapLog, "prgate-bundle"); gotV != 4 || gotB != 4 {
+		t.Fatalf("transitive caller.py base edit must miss cache: dcverify=%d prgate-bundle=%d, want 4, 4", gotV, gotB)
+	}
+
+	// 6. Rebase onto go.mod edit -> MUST MISS (counts become 5, 5).
+	runPR("ed-6-gomod", "synchronize", baseGoMod, headGoMod)
+	if gotV, gotB := readDCVerifyCount(), countLinesMatching(t, devmapLog, "prgate-bundle"); gotV != 5 || gotB != 5 {
+		t.Fatalf("go.mod base edit must miss cache: dcverify=%d prgate-bundle=%d, want 5, 5", gotV, gotB)
+	}
+
+	// 7. Rebase onto .devcouncil.yaml edit -> MUST MISS (counts become 6, 6).
+	runPR("ed-7-policy", "synchronize", basePolicy, headPolicy)
+	if gotV, gotB := readDCVerifyCount(), countLinesMatching(t, devmapLog, "prgate-bundle"); gotV != 6 || gotB != 6 {
+		t.Fatalf(".devcouncil.yaml base edit must miss cache: dcverify=%d prgate-bundle=%d, want 6, 6", gotV, gotB)
+	}
+
+	// 8. Rebase onto path rejected by gitrev.CheckRepoPath -> MUST MISS (counts become 7, 7).
+	runPR("ed-8-badpath", "synchronize", baseBadPath, headBadPath)
+	if gotV, gotB := readDCVerifyCount(), countLinesMatching(t, devmapLog, "prgate-bundle"); gotV != 7 || gotB != 7 {
+		t.Fatalf("CheckRepoPath-rejected base path must miss cache: dcverify=%d prgate-bundle=%d, want 7, 7", gotV, gotB)
+	}
+}
+
+func TestRebaseGraphCheckTimeoutFallsBackCleanly(t *testing.T) {
+	fx := newGitHTTPFixture(t, "")
+	_ = fx.commitFile("src/a.rs", "pub fn alpha() -> i32 { 1 }\n", "base a")
+	_ = fx.commitFile("src/b.rs", "pub fn beta() -> i32 { 1 }\n", "base b")
+	base1 := runGit(t, fx.workDir, "rev-parse", "HEAD")
+
+	runGit(t, fx.workDir, "checkout", "-b", "pr-timeout", base1)
+	head1 := fx.commitFile("src/a.rs", "pub fn alpha() -> i32 { 2 }\n", "pr a")
+
+	runGit(t, fx.workDir, "checkout", "main")
+	base2 := fx.commitFile("src/b.rs", "pub fn beta() -> i32 { 99 }\n", "base b2")
+	runGit(t, fx.workDir, "checkout", "-b", "pr-timeout-rebased", base2)
+	runGit(t, fx.workDir, "cherry-pick", head1)
+	head2 := runGit(t, fx.workDir, "rev-parse", "HEAD")
+	fx.pushAll()
+
+	realDevMap := testsupport.Devmap(t)
+	// Wrapper sleeps only on `blast` subcommand so rebase graph check times out
+	// while normal `build` / `prgate-bundle` runs cleanly within CLIRunner.Timeout.
+	slowBlastWrapper := filepath.Join(t.TempDir(), "devmap-slow-blast")
+	script := fmt.Sprintf(`#!/bin/sh
+set -eu
+for arg in "$@"; do
+  if [ "$arg" = "blast" ]; then
+    sleep 3
+    break
+  fi
+done
+exec %q "$@"
+`, realDevMap)
+	if err := os.WriteFile(slowBlastWrapper, []byte(script), 0o755); err != nil {
+		t.Fatalf("write slow blast wrapper: %v", err)
+	}
+
+	dcverifyCountFile := filepath.Join(t.TempDir(), "dcverify.count")
+	readDCVerifyCount := func() int {
+		b, err := os.ReadFile(dcverifyCountFile)
+		if err != nil {
+			return 0
+		}
+		return len(strings.Fields(string(b)))
+	}
+
+	snapCache, err := NewSnapshotCache(t.TempDir(), 256<<20)
+	if err != nil {
+		t.Fatalf("NewSnapshotCache: %v", err)
+	}
+	cliRunner := &CLIRunner{
+		DevMapBin:               slowBlastWrapper,
+		DCVerifyBin:             writeFakeDCVerify(t, dcverifyCountFile),
+		BuildIndex:              true,
+		Timeout:                 time.Minute,
+		RebaseGraphCheckTimeout: 500 * time.Millisecond,
+		SnapshotCache:           snapCache,
+	}
+	publishBaseSnapshotForTest(t, cliRunner, fx.workDir, base2, 5050, "acme", "timeout-demo")
+
+	gh := &fakeGitHub{}
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        cliRunner,
+		ToolVersion:   "timeout-v1",
+	})
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+
+	repo := RepositoryBody{
+		ID:         505,
+		Name:       "timeout-demo",
+		FullName:   "acme/timeout-demo",
+		Visibility: "public",
+		CloneURL:   fx.cloneURL,
+		Owner:      AccountOwner{ID: 100, Login: "acme"},
+	}
+
+	// 1. Initial run populates cache.
+	sendSignedWebhook(t, srv.Handler(), "pull_request", "to-1", PullRequestEvent{
+		Action:       "opened",
+		Number:       1,
+		PullRequest:  PullRequestBody{Number: 1, Base: GitCommitRef{SHA: base1, Ref: "main"}, Head: GitCommitRef{SHA: head1, Ref: "pr-timeout"}},
+		Repository:   repo,
+		Installation: InstallationRef{ID: 5050},
+	})
+	if err := srv.WaitIdle(context.Background()); err != nil {
+		t.Fatalf("WaitIdle 1: %v", err)
+	}
+	if got := readDCVerifyCount(); got != 1 {
+		t.Fatalf("after init: dcverify=%d, want 1", got)
+	}
+
+	// 2. Rebase onto base2: slow `devmap blast` exceeds RebaseGraphCheckTimeout,
+	//    fails closed without exhausting CLIRunner.Timeout, and runs Stage 2+3 cleanly.
+	sendSignedWebhook(t, srv.Handler(), "pull_request", "to-2", PullRequestEvent{
+		Action:       "synchronize",
+		Number:       1,
+		PullRequest:  PullRequestBody{Number: 1, Base: GitCommitRef{SHA: base2, Ref: "main"}, Head: GitCommitRef{SHA: head2, Ref: "pr-timeout"}},
+		Repository:   repo,
+		Installation: InstallationRef{ID: 5050},
+	})
+	if err := srv.WaitIdle(context.Background()); err != nil {
+		t.Fatalf("WaitIdle 2: %v", err)
+	}
+	if got := readDCVerifyCount(); got != 2 {
+		t.Fatalf("slow devmap blast must fail closed and run fresh verification: dcverify=%d, want 2", got)
 	}
 }

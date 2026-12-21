@@ -521,6 +521,28 @@ func gitDiffChangedPaths(ctx context.Context, repoDir string, env []string, base
 	return paths, nil
 }
 
+// gitDiffChangedPathsStrict lists changed paths between baseSHA and headSHA and
+// fails closed with an error if any path is rejected by gitrev.CheckRepoPath.
+func gitDiffChangedPathsStrict(ctx context.Context, repoDir string, env []string, baseSHA, headSHA string) ([]string, error) {
+	outBytes, err := runHardenedGitBytes(ctx, repoDir, env, nil, "diff", "--name-only", "-z", "--no-renames", baseSHA, headSHA)
+	if err != nil {
+		return nil, err
+	}
+	var paths []string
+	for _, raw := range bytes.Split(outBytes, []byte{0}) {
+		if len(raw) == 0 {
+			continue
+		}
+		p := string(raw)
+		if err := gitrev.CheckRepoPath(p); err != nil {
+			return nil, fmt.Errorf("changed path rejected by CheckRepoPath: %w", err)
+		}
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	return paths, nil
+}
+
 // gitMergeTreeCheck runs `git merge-tree --write-tree --name-only --merge-base=<base> <headA> <headB>`.
 // Exit 0 means clean merge; exit 1 means 3-way conflict (conflicted paths are extracted safely).
 func gitMergeTreeCheck(ctx context.Context, repoDir string, env []string, baseSHA, headA, headB string) (bool, []string, error) {

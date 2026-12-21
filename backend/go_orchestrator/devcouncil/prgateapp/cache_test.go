@@ -367,8 +367,8 @@ func TestVerdictCacheCleanRebasePatchIDReuseAndOverlapInvalidation(t *testing.T)
 	if err != nil || res1.PRGateErr != nil {
 		t.Fatalf("RunSuite #1 failed: err=%v prgateErr=%v", err, res1.PRGateErr)
 	}
-	if res1.DiffDigest == "" || !res1.BlastComplete {
-		t.Fatalf("expected non-empty DiffDigest and BlastComplete=true, got digest=%q blastComplete=%t", res1.DiffDigest, res1.BlastComplete)
+	if res1.ExactDiffDigest == "" || !res1.BlastComplete {
+		t.Fatalf("expected non-empty ExactDiffDigest and BlastComplete=true, got digest=%q blastComplete=%t", res1.ExactDiffDigest, res1.BlastComplete)
 	}
 	if calls := countLinesMatching(t, devmapLog, "prgate-bundle"); calls != 1 {
 		t.Fatalf("expected 1 Stage 3 prgate-bundle invocation after run #1, got %d", calls)
@@ -384,12 +384,12 @@ func TestVerdictCacheCleanRebasePatchIDReuseAndOverlapInvalidation(t *testing.T)
 			ToolVersion:    toolVer,
 		},
 		VerdictPatchKey{
-			InstallationID: 3003,
-			Owner:          "acme",
-			Repo:           "rebase-demo",
-			BaseRef:        "main",
-			DiffDigest:     res1.DiffDigest,
-			ToolVersion:    toolVer,
+			InstallationID:  3003,
+			Owner:           "acme",
+			Repo:            "rebase-demo",
+			BaseRef:         "main",
+			ExactDiffDigest: res1.ExactDiffDigest,
+			ToolVersion:     toolVer,
 		},
 		CachedVerdict{
 			PRGate:         res1.PRGate,
@@ -424,8 +424,8 @@ func TestVerdictCacheCleanRebasePatchIDReuseAndOverlapInvalidation(t *testing.T)
 	if err != nil || res2.PRGateErr != nil {
 		t.Fatalf("RunSuite #2 failed: err=%v prgateErr=%v", err, res2.PRGateErr)
 	}
-	if res2.DiffDigest != res1.DiffDigest {
-		t.Fatalf("expected identical exact diff digest on clean rebase: %q vs %q", res2.DiffDigest, res1.DiffDigest)
+	if res2.ExactDiffDigest != res1.ExactDiffDigest {
+		t.Fatalf("expected identical exact diff digest on clean rebase: %q vs %q", res2.ExactDiffDigest, res1.ExactDiffDigest)
 	}
 	if calls := countLinesMatching(t, devmapLog, "prgate-bundle"); calls != 1 {
 		t.Fatalf("expected clean-rebase exact-diff cache hit to skip Stage 3, got %d invocations", calls)
@@ -661,12 +661,12 @@ func TestVerdictCacheBoundsTTLVersionSaltAndFailClosed(t *testing.T) {
 			ToolVersion:    ver,
 		}
 		pk := VerdictPatchKey{
-			InstallationID: inst,
-			Owner:          "acme",
-			Repo:           "demo",
-			BaseRef:        "main",
-			DiffDigest:     patch,
-			ToolVersion:    ver,
+			InstallationID:  inst,
+			Owner:           "acme",
+			Repo:            "demo",
+			BaseRef:         "main",
+			ExactDiffDigest: patch,
+			ToolVersion:     ver,
 		}
 		rep := prgate.Report{Outcome: outcome}
 		rep.Summary.Degraded = degraded
@@ -728,7 +728,7 @@ func TestVerdictCacheBoundsTTLVersionSaltAndFailClosed(t *testing.T) {
 	if !isPRGateReportDegraded(previewErrRep) {
 		cache.Put(
 			VerdictCommitKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseSHA: baseSHA, HeadSHA: strings.Repeat("9", 40), ToolVersion: "v1"},
-			VerdictPatchKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseRef: "main", DiffDigest: "p9", ToolVersion: "v1"},
+			VerdictPatchKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseRef: "main", ExactDiffDigest: "p9", ToolVersion: "v1"},
 			CachedVerdict{PRGate: previewErrRep, BaseSHA: baseSHA, HeadSHA: strings.Repeat("9", 40)},
 		)
 	}
@@ -762,7 +762,7 @@ func TestVerdictCacheBoundsTTLVersionSaltAndFailClosed(t *testing.T) {
 	if _, ok := cache.GetByCommit(VerdictCommitKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseSHA: baseSHA, HeadSHA: h1, ToolVersion: "v1"}); ok {
 		t.Fatalf("expected expired entry to miss")
 	}
-	if _, ok := cache.GetByPatchID(VerdictPatchKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseRef: "main", DiffDigest: "p3", ToolVersion: "v1"}); ok {
+	if _, ok := cache.GetByPatchID(VerdictPatchKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseRef: "main", ExactDiffDigest: "p3", ToolVersion: "v1"}); ok {
 		t.Fatalf("expected expired patch-id entry to miss")
 	}
 }

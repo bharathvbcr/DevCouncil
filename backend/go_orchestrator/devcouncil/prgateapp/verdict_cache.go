@@ -54,28 +54,28 @@ func (k VerdictCommitKey) valid() bool {
 // partitioned by tenant (installationID, owner, repo) and salted with
 // toolVersion.
 type VerdictPatchKey struct {
-	InstallationID int64
-	Owner          string
-	Repo           string
-	BaseRef        string
-	DiffDigest     string
-	ToolVersion    string
+	InstallationID  int64
+	Owner           string
+	Repo            string
+	BaseRef         string
+	ExactDiffDigest string
+	ToolVersion     string
 }
 
 func (k VerdictPatchKey) normalize() VerdictPatchKey {
 	return VerdictPatchKey{
-		InstallationID: k.InstallationID,
-		Owner:          strings.ToLower(strings.TrimSpace(k.Owner)),
-		Repo:           strings.ToLower(strings.TrimSpace(k.Repo)),
-		BaseRef:        strings.TrimSpace(k.BaseRef),
-		DiffDigest:     strings.ToLower(strings.TrimSpace(k.DiffDigest)),
-		ToolVersion:    strings.TrimSpace(k.ToolVersion),
+		InstallationID:  k.InstallationID,
+		Owner:           strings.ToLower(strings.TrimSpace(k.Owner)),
+		Repo:            strings.ToLower(strings.TrimSpace(k.Repo)),
+		BaseRef:         strings.TrimSpace(k.BaseRef),
+		ExactDiffDigest: strings.ToLower(strings.TrimSpace(k.ExactDiffDigest)),
+		ToolVersion:     strings.TrimSpace(k.ToolVersion),
 	}
 }
 
 func (k VerdictPatchKey) valid() bool {
 	return k.InstallationID > 0 && k.Owner != "" && k.Repo != "" &&
-		k.BaseRef != "" && k.DiffDigest != "" && k.ToolVersion != ""
+		k.BaseRef != "" && k.ExactDiffDigest != "" && k.ToolVersion != ""
 }
 
 // CachedVerdict holds deterministic, non-degraded PR Gate and Verify reports

@@ -639,14 +639,14 @@ func (s *Server) processJob(job prGateJob) {
 				if suite.PRGateErr == nil && !isPRGateReportDegraded(suite.PRGate) && isVerifyReportCacheable(suite.Verify) {
 					blastComplete := suite.BlastComplete && suite.PRGate.Blast.Complete && !suite.PRGate.Blast.Error && len(suite.PRGate.Blast.Degraded) == 0
 					var patchKey VerdictPatchKey
-					if suite.DiffDigest != "" && blastComplete {
+					if suite.ExactDiffDigest != "" && blastComplete {
 						patchKey = VerdictPatchKey{
-							InstallationID: job.installation.ID,
-							Owner:          job.owner,
-							Repo:           job.repoName,
-							BaseRef:        job.baseRef,
-							DiffDigest:     suite.DiffDigest,
-							ToolVersion:    s.toolVersion,
+							InstallationID:  job.installation.ID,
+							Owner:           job.owner,
+							Repo:            job.repoName,
+							BaseRef:         job.baseRef,
+							ExactDiffDigest: suite.ExactDiffDigest,
+							ToolVersion:     s.toolVersion,
 						}
 					}
 					var impactedFiles, touchedSymbols []string
