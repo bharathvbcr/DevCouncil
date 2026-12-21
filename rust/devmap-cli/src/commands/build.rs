@@ -1,18 +1,21 @@
 use std::path::PathBuf;
 
 use devmap_extract::collect_project_manifests;
-use devmap_resolve::resolver::DeltaIndexOutcome;
+use devmap_resolve::resolver::{
+    DeltaIndexOutcome, ResolutionChunkSink, DEFAULT_RESOLUTION_CHUNK_SIZE,
+};
 use devmap_resolve::{ResolutionLimits, Resolver, UnresolvedClass};
 use devmap_store::reuse_cache::{
     apply_reused_lsp_blobs, changed_file_state, changed_file_state_from_scanned,
     check_delta_sidecars_eligible, finalize_delta_sidecars, load_analysis_extractions_snapshot,
     load_resolution_edges_snapshot, load_resolution_meta_snapshot, load_resolution_reuse,
     load_resolver_snapshot, persist_analysis_extractions_snapshot,
-    persist_analysis_extractions_snapshot_streaming, persist_lsp_reuse,
+    persist_analysis_extractions_snapshot_streaming, persist_lsp_reuse_with_deps,
     persist_resolution_edges_snapshot, persist_resolution_edges_snapshot_borrowed,
     persist_resolution_meta_snapshot, persist_resolution_meta_snapshot_borrowed,
-    persist_resolution_reuse, persist_resolver_snapshot, previous_resolution_disabled_rung,
-    reuse_must_fall_back, unbind_reuse_cache, LoadedReuse,
+    persist_resolution_reuse_prewritten, persist_resolver_snapshot,
+    previous_resolution_disabled_rung, read_prior_reuse_digests, reuse_must_fall_back_streamed,
+    unbind_reuse_cache, DiskResolutionChunkSink, LoadedReuse, StreamedReuseMetadata,
 };
 use devmap_store::{current_git_head, GenerationWriteOpts, Store, GENERATION_RETENTION};
 
@@ -1157,7 +1160,8 @@ fn run_build(
         parse_failed_files,
         resolution,
         files_resolved,
-        produced,
+        streamed_reuse_meta,
+        prior_reuse_digests,
         full_resolve,
         usage,
         change_state,
@@ -1198,6 +1202,7 @@ fn run_build(
             delta.parse_failed_files,
             delta.resolution,
             delta.files_resolved,
+            StreamedReuseMetadata::default(),
             std::collections::BTreeMap::new(),
             false,
             delta.usage,
@@ -1337,10 +1342,36 @@ fn run_build(
         }
         drop(reuse_diagnostics);
         let mut reused_any = !reused_files.is_empty();
-        let mut outcome =
-            resolver.resolve_all_with_limits_reusing(&extractions, limits, reused_files)?;
-        if reuse_must_fall_back(reused_any, saved_usage.as_ref(), &outcome, &limits) {
-            let why = if outcome.result.budget_gaps().is_empty() {
+        // Capture prior reuse-blob digests before unbinding so unchanged files
+        // carry forward their authenticated SHA-256 digests without re-reading
+        // disk after Stage 2 streams freshly resolved blobs chunk-by-chunk.
+        let prior_reuse_digests = if !disabled_rung {
+            let digests = read_prior_reuse_digests(path);
+            let _ = unbind_reuse_cache(path);
+            digests
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        let mut chunk_sink = DiskResolutionChunkSink::new(path, !disabled_rung, *lsp)
+            .map_err(|err| anyhow::anyhow!("stage 2 sidecar stream init failed: {err}"))?;
+        let mut summary = resolver
+            .resolve_all_streaming_with_limits_reusing(
+                &extractions,
+                limits,
+                &reused_files,
+                DEFAULT_RESOLUTION_CHUNK_SIZE,
+                &mut chunk_sink,
+            )
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        drop(reused_files);
+        if reuse_must_fall_back_streamed(
+            reused_any,
+            saved_usage.as_ref(),
+            summary.has_budget_gaps,
+            summary.budget,
+            &limits,
+        ) {
+            let why = if !summary.has_budget_gaps {
                 "reused files were not charged against the budget, and the last full \
                  resolve plus this edit can exceed it"
             } else {
@@ -1349,44 +1380,68 @@ fn run_build(
             progress.display.diagnostic(format_args!(
                 "resolution reuse: {why}, so every file is resolved again"
             ));
-            drop(outcome);
+            drop(summary);
             reused_any = false;
             reused_lsp_files.clear();
-            outcome = resolver.resolve_all_with_limits_reusing(
-                &extractions,
-                limits,
-                std::collections::BTreeMap::new(),
-            )?;
+            chunk_sink
+                .reset_for_retry()
+                .map_err(|err| anyhow::anyhow!("stage 2 sidecar stream reset failed: {err}"))?;
+            let empty_reused = std::collections::BTreeMap::new();
+            summary = resolver
+                .resolve_all_streaming_with_limits_reusing(
+                    &extractions,
+                    limits,
+                    &empty_reused,
+                    DEFAULT_RESOLUTION_CHUNK_SIZE,
+                    &mut chunk_sink,
+                )
+                .map_err(|err| anyhow::anyhow!("{err}"))?;
         }
-        let files_resolved = outcome.produced.len();
-        let produced = outcome.produced;
-        let file_index_deps = outcome.file_index_deps;
-        let full_resolve = !reused_any;
-        let usage = outcome.budget;
-        let mut resolution = outcome.result;
-        let budget_gaps = resolution.budget_gaps();
+        let mut streamed_sidecars = chunk_sink
+            .finish()
+            .map_err(|err| anyhow::anyhow!("stage 2 sidecar stream finish failed: {err}"))?;
 
-        // Persist resolver + resolution-meta + resolution-state sidecars BEFORE
-        // dropping `resolver` so the next incremental build activates the delta
-        // fast path while keeping `resolver` out of memory during analysis and
-        // SQLite persist.
-        if !disabled_rung && !*lsp && resolver.can_snapshot() && budget_gaps.is_empty() {
-            let _ = unbind_reuse_cache(path);
+        let files_resolved = summary.files_resolved;
+        let full_resolve = !reused_any;
+        let usage = summary.budget;
+        let total_edges_streamed = summary.total_edges_streamed;
+        let total_unresolved_streamed = summary.total_unresolved_streamed;
+        let can_persist_delta =
+            !disabled_rung && !*lsp && resolver.can_snapshot() && !summary.has_budget_gaps;
+
+        // Persist `resolver-index.bin.zst` and DROP `resolver` IMMEDIATELY as
+        // soon as the final chunk finishes — BEFORE reading back the streamed
+        // edges/unresolved arrays — so `Resolver` and the full resolved graph
+        // never coexist in memory.
+        if can_persist_delta {
             let _ = persist_resolver_snapshot(path, &resolver);
+        }
+        drop(resolver);
+
+        if can_persist_delta {
+            let file_index_deps = streamed_sidecars
+                .read_file_index_deps()
+                .map_err(|err| anyhow::anyhow!("stage 2 streamed deps read failed: {err}"))?;
             let _ = persist_resolution_meta_snapshot_borrowed(
                 path,
                 &extractions,
                 &file_index_deps,
                 usage,
             );
+            drop(file_index_deps);
+        }
+        let (raw_edges, raw_unresolved, streamed_reuse_meta) = streamed_sidecars
+            .read_edges_and_unresolved(total_edges_streamed, total_unresolved_streamed)
+            .map_err(|err| anyhow::anyhow!("stage 2 streamed edges read failed: {err}"))?;
+        let mut resolution = summary.finalize(raw_edges, raw_unresolved);
+        let budget_gaps = resolution.budget_gaps();
+        if can_persist_delta && budget_gaps.is_empty() {
             let _ = persist_resolution_edges_snapshot_borrowed(
                 path,
                 &resolution.edges,
                 &resolution.unresolved,
             );
         }
-        drop(file_index_deps);
-        drop(resolver);
 
         for gap in &budget_gaps {
             progress
@@ -1463,7 +1518,8 @@ fn run_build(
             parse_failed_files,
             resolution,
             files_resolved,
-            produced,
+            streamed_reuse_meta,
+            prior_reuse_digests,
             full_resolve,
             usage,
             change_state,
@@ -1515,10 +1571,10 @@ fn run_build(
         && change_state
             .as_ref()
             .is_some_and(|state| state.can_narrow_write)
-        && !produced.is_empty()
-        && produced.len() * 2 < extractions.len()
+        && !streamed_reuse_meta.produced_paths.is_empty()
+        && streamed_reuse_meta.produced_paths.len() * 2 < extractions.len()
     {
-        produced.keys().cloned().collect()
+        streamed_reuse_meta.produced_paths.clone()
     } else {
         Vec::new()
     };
@@ -1644,12 +1700,14 @@ fn run_build(
         if !*lsp && budget_gaps.is_empty() {
             let _ = persist_analysis_extractions_snapshot(path, &extractions);
         }
-        persist_resolution_reuse(
+        persist_resolution_reuse_prewritten(
             path,
             &store,
             gen_id,
             &extractions,
-            &produced,
+            &prior_reuse_digests,
+            &streamed_reuse_meta.written_digests,
+            streamed_reuse_meta.reuse_blob_error.as_deref(),
             full_resolve,
             &limits,
             usage,
@@ -1658,7 +1716,12 @@ fn run_build(
             let _ = finalize_delta_sidecars(path, &store, gen_id);
         }
         if *lsp {
-            persist_lsp_reuse(path, &extractions, &produced, &lsp_file_enrichments)?;
+            persist_lsp_reuse_with_deps(
+                path,
+                &extractions,
+                &streamed_reuse_meta.lsp_index_deps,
+                &lsp_file_enrichments,
+            )?;
         }
         Ok::<(), String>(())
     }) {
@@ -1666,7 +1729,8 @@ fn run_build(
             "resolution reuse: the generation was committed but the reuse cache was not updated: {error}"
         ));
     }
-    drop(produced);
+    drop(streamed_reuse_meta);
+    drop(prior_reuse_digests);
 
     // Every generation carries a full carry-forward copy of the
     // repository. Without this the store grows by O(repository size)
