@@ -225,7 +225,15 @@ use super::*;
 /// exclusion for derived `Clone::clone`/`clone_from` and external crate types
 /// inherited via `use super::*` or Cargo external roots; stored Rust edges and
 /// unresolved classes are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "39";
+/// 40: Rust `UniqueGlobal` scope guards: `rust_blanket_method` requires the
+/// target crate to be the caller's crate or a declared Cargo dependency and the
+/// blanket trait to be in scope; `rust_call_unique_rung_declines` declines
+/// `RustOrigin::Absent` on bare calls (except unowned `include!` fragments);
+/// and `rust_unique_rung_declines` / `rust_type_unique_rung_declines` /
+/// `rust_call_unique_rung_declines` decline `RustOrigin::Glob` when no in-repo
+/// glob import in scope resolves to `target_file`. Stored Rust edges and
+/// unresolved rows are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "40";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
