@@ -4643,3 +4643,174 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+
+/// A 1-file body-only delta build must keep Stage 2 and Stage 3 scoped to
+/// affected files: it decodes only the affected `delta_file_state` and
+/// `file_payloads.extraction_json` rows, skips re-encoding and rewriting
+/// `delta_resolution_meta.resolver_snapshot_blob`, and matches a cold build on
+/// every query. A subsequent surface-mutating edit must rewrite the resolver
+/// snapshot, fall back lazily to full-corpus analysis if needed, and still
+/// match a cold build on every query.
+#[test]
+fn scoped_stage2_stage3_decodes_only_affected_rows_and_matches_cold() {
+    let root = scratch("scoped-stage2-stage3");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+
+    // Build a 16-file TypeScript corpus with cross-file imports and calls so
+    // unaffected files >> affected files.
+    std::fs::write(
+        src.join("base.ts"),
+        "export function computeBase(x: number): number {\n    return x + 1;\n}\n",
+    )
+    .unwrap();
+    for i in 0..14 {
+        std::fs::write(
+            src.join(format!("mod_{i:02}.ts")),
+            format!(
+                "import {{ computeBase }} from './base';\n\
+                 export function work_{i:02}(v: number): number {{\n\
+                     return computeBase(v) + {i};\n\
+                 }}\n"
+            ),
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        src.join("entry.ts"),
+        "import { work_00 } from './mod_00';\n\
+         import { work_13 } from './mod_13';\n\
+         export function main(): number {\n\
+             return work_00(1) + work_13(2);\n\
+         }\n",
+    )
+    .unwrap();
+
+    let cold = build_json(&root);
+    assert_eq!(cold["delta_index_used"].as_bool(), Some(false));
+    assert_eq!(cold["files_indexed"].as_u64(), Some(16));
+
+    // Snapshot the persisted resolver_snapshot_blob bytes after the cold build.
+    let db_path = db_path(&root);
+    let read_resolver_blob = |db: &std::path::Path| -> Vec<u8> {
+        let conn = rusqlite::Connection::open(db).unwrap();
+        conn.query_row(
+            "SELECT resolver_snapshot_blob FROM delta_resolution_meta WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+    let blob_before = read_resolver_blob(&db_path);
+    assert!(!blob_before.is_empty());
+
+    // 1. Comment/non-structural edit to a single file (the steady-state `inc2`
+    //    pattern): must stay strictly scoped in Stage 2, Stage 3, and Stage 4,
+    //    decode only 1 delta_file_state row and 1 extraction_json row, and
+    //    skip re-encoding/overwriting resolver_snapshot_blob.
+    std::fs::write(
+        src.join("mod_07.ts"),
+        "import { computeBase } from './base';\n\
+         export function work_07(v: number): number {\n\
+             return computeBase(v) + 7;\n\
+         }\n\
+         // scoped delta edit\n",
+    )
+    .unwrap();
+
+    let inc_body = build_json(&root);
+    assert_eq!(
+        inc_body["delta_index_used"].as_bool(),
+        Some(true),
+        "comment edit should use delta fast path: {inc_body}"
+    );
+    assert_eq!(
+        inc_body["incremental_analysis"].as_bool(),
+        Some(true),
+        "comment edit should use incremental analysis: {inc_body}"
+    );
+    assert_eq!(
+        inc_body["persist_fast_path"]["scoped_stage2_stage3"].as_bool(),
+        Some(true),
+        "comment edit should keep Stage 2 and Stage 3 scoped: {inc_body}"
+    );
+    assert_eq!(
+        inc_body["persist_fast_path"]["scoped_digests"].as_bool(),
+        Some(true),
+        "comment edit should use scoped digests in Stage 4: {inc_body}"
+    );
+    assert_eq!(
+        inc_body["persist_fast_path"]["delta_file_state_rows_decoded"].as_u64(),
+        Some(1),
+        "1-file edit must decode only 1 delta_file_state row, not all 16: {inc_body}"
+    );
+    assert_eq!(
+        inc_body["persist_fast_path"]["extraction_json_decodes"].as_u64(),
+        Some(0),
+        "1-file edit must decode 0 file_payloads.extraction_json rows, not all 16: {inc_body}"
+    );
+    assert_eq!(
+        inc_body["persist_fast_path"]["resolver_snapshot_rewritten"].as_bool(),
+        Some(false),
+        "edit with no resolver mutations must skip re-encoding resolver_snapshot_blob: {inc_body}"
+    );
+    let blob_after_body = read_resolver_blob(&db_path);
+    assert_eq!(
+        blob_after_body, blob_before,
+        "resolver_snapshot_blob bytes must be preserved untouched when resolver did not mutate"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "scoped-stage2-stage3-comment-edit");
+
+    // 2. Body edit that shifts symbol spans and introduces a local binding:
+    //    must fall back lazily in Stage 3 and match a cold build on every query.
+    std::fs::write(
+        src.join("mod_07.ts"),
+        "import { computeBase } from './base';\n\
+         export function work_07(v: number): number {\n\
+             const adjusted = v * 3;\n\
+             return computeBase(adjusted) + 7;\n\
+         }\n",
+    )
+    .unwrap();
+    let inc_span = build_json(&root);
+    assert_eq!(
+        inc_span["delta_index_used"].as_bool(),
+        Some(true),
+        "body span edit should still use delta fast path: {inc_span}"
+    );
+    assert_eq!(
+        inc_span["incremental_analysis"].as_bool(),
+        Some(true),
+        "body span edit should use incremental analysis via lazy fallback: {inc_span}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "scoped-stage2-stage3-body-span-edit");
+
+    // 3. Delta-index-mutating edit (adds a private helper and calls it):
+    //    stays on the delta resolver index, rewrites resolver_snapshot_blob,
+    //    falls back lazily in Stage 3, and matches a cold build on every query.
+    std::fs::write(
+        src.join("mod_07.ts"),
+        "import { computeBase } from './base';\n\
+         function helper_07(v: number): number { return v + 42; }\n\
+         export function work_07(v: number): number {\n\
+             return computeBase(helper_07(v)) + 7;\n\
+         }\n",
+    )
+    .unwrap();
+
+    let inc_surface = build_json(&root);
+    assert_eq!(
+        inc_surface["delta_index_used"].as_bool(),
+        Some(true),
+        "surface edit should still use delta resolver index: {inc_surface}"
+    );
+    assert_eq!(
+        inc_surface["persist_fast_path"]["resolver_snapshot_rewritten"].as_bool(),
+        Some(true),
+        "surface-mutating edit must rewrite resolver_snapshot_blob: {inc_surface}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "scoped-stage2-stage3-surface-edit");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

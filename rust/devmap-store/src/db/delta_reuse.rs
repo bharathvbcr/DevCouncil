@@ -1235,9 +1235,61 @@ impl Store {
                 ],
             )?;
         } else {
-            return Err(refusal(
-                "DeltaGenerationPersist must supply either resolver_snapshot_blob or resolver_patch",
-            ));
+            // Unmutated resolver (PR #903): preserve the existing sidecar,
+            // `resolver_snapshot_blob`, and `limits_json` (which carries the
+            // sidecar digest), updating only the generation metadata, seam
+            // state, and wired_to edges.
+            let patch_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM delta_resolver_patches",
+                [],
+                |row| row.get(0),
+            )?;
+            if patch_count > 0 {
+                tx.execute(
+                    "INSERT INTO delta_patch_meta
+                        (singleton, generation_id, usage_json, seam_state_blob, wired_to_edges_blob)
+                     VALUES (1, ?1, ?2, ?3, ?4)
+                     ON CONFLICT(singleton) DO UPDATE SET
+                        generation_id = excluded.generation_id,
+                        usage_json = excluded.usage_json,
+                        seam_state_blob = excluded.seam_state_blob,
+                        wired_to_edges_blob = excluded.wired_to_edges_blob",
+                    params![
+                        i64::from(gen_id),
+                        delta.usage_json.as_str(),
+                        packed_seam_blob.as_slice(),
+                        wired_to_blob.as_slice(),
+                    ],
+                )?;
+            } else {
+                let updated = tx.execute(
+                    "UPDATE delta_resolution_meta SET
+                        generation_id = ?1,
+                        extraction_schema_version = ?2,
+                        resolution_reuse_epoch = ?3,
+                        analyzer_version = ?4,
+                        codec_version = ?5,
+                        usage_json = ?6,
+                        seam_state_blob = ?7,
+                        wired_to_edges_blob = ?8
+                      WHERE singleton = 1",
+                    params![
+                        i64::from(gen_id),
+                        devmap_extract::cache::EXTRACTION_SCHEMA_VERSION,
+                        RESOLUTION_REUSE_EPOCH,
+                        devmap_extract::cache::ANALYZER_VERSION,
+                        i64::from(devmap_resolve::resolver::bincodec::BINCODEC_FORMAT_VERSION),
+                        delta.usage_json.as_str(),
+                        packed_seam_blob.as_slice(),
+                        wired_to_blob.as_slice(),
+                    ],
+                )?;
+                if updated != 1 {
+                    return Err(refusal(
+                        "cannot preserve resolver_snapshot_blob when delta_resolution_meta row is absent",
+                    ));
+                }
+            }
         }
 
         if delta.full_replace_file_state {
@@ -1633,6 +1685,41 @@ impl Store {
                         "delta_bucket_deps is empty while delta_file_state has deps (pre-migration store)"
                             .to_string(),
                     );
+                }
+            }
+            if Self::relation_is_table(&snapshot, "digest_rows").map_err(|e| e.to_string())? {
+                let (digest_edges, digest_unresolved): (i64, i64) = snapshot
+                    .query_row(
+                        "SELECT COALESCE(SUM(edge_rows), 0), COALESCE(SUM(unresolved_rows), 0)
+                           FROM digest_rows
+                          WHERE valid_to IS NULL",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(|e| e.to_string())?;
+                let live_edges: i64 = snapshot
+                    .query_row(
+                        "SELECT COUNT(*) FROM edge_rows WHERE valid_to IS NULL",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                if live_edges != digest_edges {
+                    return Err(format!(
+                        "live edge_rows count ({live_edges}) disagrees with open digest_rows sum ({digest_edges})"
+                    ));
+                }
+                let live_unresolved: i64 = snapshot
+                    .query_row(
+                        "SELECT COUNT(*) FROM unresolved_rows WHERE valid_to IS NULL",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| e.to_string())?;
+                if live_unresolved != digest_unresolved {
+                    return Err(format!(
+                        "live unresolved_rows count ({live_unresolved}) disagrees with open digest_rows sum ({digest_unresolved})"
+                    ));
                 }
             }
             expected_sha256
@@ -2048,6 +2135,9 @@ impl Store {
             (wired_to_blob, raw)
         };
 
+        self.delta_file_state_rows_decoded
+            .fetch_add(raw_rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
+
         let wired_to: Vec<ResolvedEdge> = decode_zst_bincode(&wired_to_blob)?;
         type DecodedFileEdges = (Vec<ResolvedEdge>, Vec<UnresolvedReference>);
         let decoded: Result<Vec<DecodedFileEdges>, String> = raw_rows
@@ -2179,6 +2269,102 @@ impl Store {
             reexport_chains: BTreeMap::new(),
         };
         Ok((result, wired_to))
+    }
+
+
+    /// Load [`ResolutionEdgesSnapshot`] ONLY for `paths` (in deterministic
+    /// `source_file` order) plus the previous generation's `WiredTo` edges
+    /// from SQLite, without touching unaffected rows in `delta_file_state`.
+    pub fn load_delta_resolution_edges_for_paths(
+        &self,
+        paths: &BTreeSet<String>,
+    ) -> Result<(ResolutionEdgesSnapshot, Vec<ResolvedEdge>), String> {
+        type RawEdgeBlobs = Vec<(String, Vec<u8>, Vec<u8>)>;
+        let (wired_to_blob, mut raw_rows): (Vec<u8>, RawEdgeBlobs) = {
+            let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
+            let wired_to_blob: Vec<u8> = conn
+                .query_row(
+                    "SELECT wired_to_edges_blob FROM delta_resolution_meta WHERE singleton = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("read delta wired_to_edges_blob from SQLite: {e}"))?;
+            let mut raw = Vec::with_capacity(paths.len());
+            if !paths.is_empty() {
+                let path_vec: Vec<&str> = paths.iter().map(String::as_str).collect();
+                const CHUNK_SIZE: usize = 500;
+                for chunk in path_vec.chunks(CHUNK_SIZE) {
+                    let placeholders = std::iter::repeat_n("?", chunk.len())
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let sql = format!(
+                        "SELECT p.path, d.edges_blob, d.unresolved_blob
+                           FROM delta_file_state d
+                           JOIN paths p ON p.id = d.file_id
+                          WHERE p.path IN ({placeholders})"
+                    );
+                    let mut stmt = conn
+                        .prepare(&sql)
+                        .map_err(|e| format!("prepare scoped delta_file_state edges query: {e}"))?;
+                    let rows = stmt
+                        .query_map(rusqlite::params_from_iter(chunk.iter()), |row| {
+                            Ok((
+                                row.get::<_, String>(0)?,
+                                row.get::<_, Vec<u8>>(1)?,
+                                row.get::<_, Vec<u8>>(2)?,
+                            ))
+                        })
+                        .map_err(|e| format!("query scoped delta_file_state edges: {e}"))?;
+                    for row in rows {
+                        raw.push(row.map_err(|e| e.to_string())?);
+                    }
+                }
+            }
+            (wired_to_blob, raw)
+        };
+
+        raw_rows.sort_by(|a, b| a.0.cmp(&b.0));
+        self.delta_file_state_rows_decoded
+            .fetch_add(raw_rows.len() as u64, std::sync::atomic::Ordering::Relaxed);
+
+        let wired_to: Vec<ResolvedEdge> = decode_zst_bincode(&wired_to_blob)?;
+        if raw_rows.is_empty() {
+            return Ok((
+                ResolutionEdgesSnapshot {
+                    edges: Vec::new(),
+                    unresolved: Vec::new(),
+                },
+                wired_to,
+            ));
+        }
+        type DecodedFileEdges = (Vec<ResolvedEdge>, Vec<UnresolvedReference>);
+        let decoded: Result<Vec<DecodedFileEdges>, String> = if raw_rows.len() == 1 {
+            let (_, edges_blob, unresolved_blob) = raw_rows.into_iter().next().unwrap();
+            let file_edges: Vec<ResolvedEdge> = decode_zst_bincode(&edges_blob)?;
+            let file_unresolved: Vec<UnresolvedReference> = decode_zst_bincode(&unresolved_blob)?;
+            Ok(vec![(file_edges, file_unresolved)])
+        } else {
+            raw_rows
+                .into_par_iter()
+                .map(|(_, edges_blob, unresolved_blob)| {
+                    let file_edges: Vec<ResolvedEdge> = decode_zst_bincode(&edges_blob)?;
+                    let file_unresolved: Vec<UnresolvedReference> =
+                        decode_zst_bincode(&unresolved_blob)?;
+                    Ok((file_edges, file_unresolved))
+                })
+                .collect()
+        };
+        let decoded = decoded?;
+
+        let total_edges: usize = decoded.iter().map(|(e, _)| e.len()).sum();
+        let total_unresolved: usize = decoded.iter().map(|(_, u)| u.len()).sum();
+        let mut edges = Vec::with_capacity(total_edges);
+        let mut unresolved = Vec::with_capacity(total_unresolved);
+        for (file_edges, file_unresolved) in decoded {
+            edges.extend(file_edges);
+            unresolved.extend(file_unresolved);
+        }
+        Ok((ResolutionEdgesSnapshot { edges, unresolved }, wired_to))
     }
 
     /// Load the latest generation's extractions from SQLite `file_payloads`

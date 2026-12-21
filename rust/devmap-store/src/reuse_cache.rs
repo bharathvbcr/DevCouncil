@@ -958,6 +958,15 @@ pub fn load_resolution_edges_from_store(
     store.load_delta_resolution_edges()
 }
 
+/// Load [`ResolutionEdgesSnapshot`] only for `paths` plus all `WiredTo` edges
+/// from SQLite `store`, avoiding decoding unaffected rows in `delta_file_state`.
+pub fn load_resolution_edges_for_paths_from_store(
+    store: &Store,
+    paths: &BTreeSet<String>,
+) -> Result<(ResolutionEdgesSnapshot, Vec<ResolvedEdge>), String> {
+    store.load_delta_resolution_edges_for_paths(paths)
+}
+
 /// Load the latest generation's extractions from SQLite `store` for analysis.
 pub fn load_analysis_extractions_from_store(store: &Store) -> Result<Vec<Extraction>, String> {
     store.load_delta_analysis_extractions()

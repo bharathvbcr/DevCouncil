@@ -676,3 +676,107 @@ fn resolver_snapshot_sidecar_enforces_empty_sql_blob_retention_vacuum_and_fail_c
     drop(store);
     let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
+
+
+#[test]
+fn scoped_delta_edge_loader_and_preserved_resolver_snapshot() {
+    let db = scratch_db("scoped-loader-preserved-blob");
+    let store = Store::open(&db).unwrap();
+    let limits = ResolutionLimits::default();
+
+    let ext_a = extract_file("src/a.py", "def fa():\n    return 1\n");
+    let ext_b = extract_file("src/b.py", "def fb():\n    return 2\n");
+    let ext_c = extract_file("src/c.py", "def fc():\n    return 3\n");
+    let exts1 = vec![ext_a, ext_b.clone(), ext_c.clone()];
+    let mut resolver1 = Resolver::new();
+    resolver1.index_extractions(&exts1);
+    let res1 = resolver1.resolve_all(&exts1).unwrap();
+    let ana1 = analyze(&exts1, &res1);
+
+    let mut deps_all: BTreeMap<String, Vec<u64>> = BTreeMap::new();
+    for ext in &exts1 {
+        deps_all.insert(ext.file_path.clone(), vec![11]);
+    }
+    let seam1 = SeamIndexState::from_extractions(&exts1);
+    let initial_blob = encode_resolver_snapshot_zst(&resolver1).unwrap();
+    let delta_full = DeltaGenerationPersist {
+        resolver_snapshot_blob: Some(initial_blob.clone()),
+        resolver_patch: None,
+        seam_state_blob: encode_seam_state_zst(&seam1).unwrap(),
+        limits_json: serialize_delta_limits_json(&limits).unwrap(),
+        usage_json: serialize_delta_usage_json(Default::default()).unwrap(),
+        affected_file_deps: deps_all,
+        full_replace_file_state: true,
+    };
+    store
+        .save_generation_with_opts(
+            &exts1,
+            &res1,
+            &ana1,
+            GenerationWriteOpts {
+                delta_state: Some(delta_full),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+
+    // Scoped loader must decode ONLY the requested path (1 row, not 3).
+    let mut only_a = std::collections::BTreeSet::new();
+    only_a.insert("src/a.py".to_string());
+    let decoded_before = store.delta_file_state_rows_decoded();
+    let (_scoped_edges, _wired_to) = store
+        .load_delta_resolution_edges_for_paths(&only_a)
+        .unwrap();
+    assert_eq!(
+        store.delta_file_state_rows_decoded() - decoded_before,
+        1,
+        "scoped delta loader must decode only the requested file row"
+    );
+
+    // Persisting with resolver_snapshot_blob: None must preserve the existing
+    // resolver_snapshot_blob bytes verbatim while advancing generation_id.
+    let mut deps_inc = BTreeMap::new();
+    deps_inc.insert("src/a.py".to_string(), vec![22]);
+    let delta_preserve = DeltaGenerationPersist {
+        resolver_snapshot_blob: None,
+        resolver_patch: None,
+        seam_state_blob: encode_seam_state_zst(&seam1).unwrap(),
+        limits_json: serialize_delta_limits_json(&limits).unwrap(),
+        usage_json: serialize_delta_usage_json(Default::default()).unwrap(),
+        affected_file_deps: deps_inc,
+        full_replace_file_state: false,
+    };
+    let gen2 = store
+        .save_generation_with_opts(
+            &exts1,
+            &res1,
+            &ana1,
+            GenerationWriteOpts {
+                affected_paths: vec!["src/a.py".to_string()],
+                architecture: Some(devmap_store::derive_generation_architecture(
+                    0, &exts1, &res1, &ana1,
+                )),
+                delta_state: Some(delta_preserve),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+    assert!(store.check_delta_state_eligible(&limits).is_ok());
+    drop(store);
+
+    let conn = Connection::open(&db).unwrap();
+    let (saved_gen, saved_blob): (i64, Vec<u8>) = conn
+        .query_row(
+            "SELECT generation_id, resolver_snapshot_blob FROM delta_resolution_meta WHERE singleton = 1",
+            [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .unwrap();
+    assert_eq!(saved_gen, i64::from(gen2));
+    assert_eq!(
+        saved_blob, initial_blob,
+        "resolver_snapshot_blob: None must preserve existing blob bytes verbatim"
+    );
+
+    let _ = std::fs::remove_dir_all(db.parent().unwrap());
+}

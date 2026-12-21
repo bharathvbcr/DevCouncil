@@ -941,6 +941,8 @@ impl Store {
                 .collect();
             let decoded = decoded?;
             super::record_extraction_json_decodes(decoded.len());
+            self.latest_extractions_rows_decoded
+                .fetch_add(decoded.len() as u64, std::sync::atomic::Ordering::Relaxed);
             extractions.extend(decoded);
         }
         Ok(Some(extractions))

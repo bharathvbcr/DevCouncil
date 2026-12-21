@@ -60,9 +60,10 @@ pub use graph_intel::{
     PrecomputedGraphIntel, GOD_NODE_CAP, HOTSPOT_CAP, IMPORT_CYCLE_CAP,
 };
 pub use incremental::{
-    analyze_incremental, analyze_incremental_view, update_precomputed_intel_incremental,
-    update_resolution_rate_incremental, IncrementalAnalysisInput, IncrementalAnalysisOutcome,
-    IncrementalFallbackReason,
+    analyze_incremental, analyze_incremental_view, try_analyze_incremental_scoped,
+    update_precomputed_intel_incremental, update_resolution_rate_incremental,
+    IncrementalAnalysisInput, IncrementalAnalysisOutcome, IncrementalFallbackReason,
+    ScopedIncrementalAnalysisInput,
 };
 pub use liveness::{
     analyze_liveness, analyze_liveness_with_coverage, classify_confident_scope,
