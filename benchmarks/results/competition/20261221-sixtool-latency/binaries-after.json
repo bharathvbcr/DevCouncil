@@ -1,0 +1,44 @@
+{
+  "devmap": {
+    "path": "/app/DevCouncil/rust/target/release/devmap",
+    "version": "devmap 0.2.5 (store schema 45, code graph schema 2, extract schema 146, stack lease format 3, resolution reuse epoch 39, build 2be542037f2a)",
+    "sha256": "4777c41d980c3c746ec38873b717766564e9eab428f677fe34e394fded092311",
+    "size_bytes": 126783928,
+    "mtime": "2026-12-21T06:07:52.921941+00:00"
+  },
+  "codegraph": {
+    "path": "/tmp/bench-tools/codegraph/codegraph-linux-x64/bin/codegraph",
+    "version": "1.6.7",
+    "sha256": "8b1aead316bcbeb8797f57239d304e3b12e7368319621a67c6611cf749300703",
+    "size_bytes": 1103,
+    "mtime": "2026-11-30T15:11:15+00:00"
+  },
+  "cbm": {
+    "path": "/tmp/bench-tools/cbm/codebase-memory-mcp",
+    "version": "codebase-memory-mcp 0.13.0",
+    "sha256": "5de0b8c9dcf511fe1960c5f42f1b06f3bb9426a3a1beb5e7b3c7bb12567b090e",
+    "size_bytes": 351650656,
+    "mtime": "2026-12-09T19:10:30+00:00"
+  },
+  "gitnexus": {
+    "path": "/tmp/bench-tools/gitnexus/node_modules/gitnexus/dist/cli/index.js",
+    "version": "1.6.12",
+    "sha256": "e2c96d62b26a1898e536457377f7b73c539b080c7e8c316869ffc6a790003eb4",
+    "size_bytes": 23948,
+    "mtime": "2026-12-21T06:01:51.677445+00:00"
+  },
+  "graphify": {
+    "path": "/tmp/bench-tools/graphify-venv/bin/graphify",
+    "version": "graphify 0.9.132",
+    "sha256": "2e10c84249bc14984680a284b343cce064aa793f9e0e5895280caf25c8f4b4f2",
+    "size_bytes": 242,
+    "mtime": "2026-12-21T06:02:48.433140+00:00"
+  },
+  "gortex": {
+    "path": "/tmp/bench-tools/gortex/gortex",
+    "version": "gortex v0.64.14+9c9e5c224\n  commit:  9c9e5c224\n  built:   2026-12-15T09:54:24Z\n  go:      go1.27.3\n  os/arch: linux/amd64",
+    "sha256": "61aeb0a7a50b86208b00512b93642ad7e9bc0f3ed7a0e1c17429606271a6e75a",
+    "size_bytes": 339284408,
+    "mtime": "2026-12-15T10:04:33+00:00"
+  }
+}

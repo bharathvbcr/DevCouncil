@@ -83,7 +83,7 @@ jobs:
         run: npm run check:dcverify-wire
 
       - name: Parity matrix
-        run: npm run check:parity-matrix
+        run: npm run check:parity-matrix -- --fail-on-stale
       - name: Generated docs
         run: npm run check:gen-docs
       - name: Generated agent assets

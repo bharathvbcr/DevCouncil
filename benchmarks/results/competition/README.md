@@ -7,6 +7,7 @@ Each row is a separate benchmark session. **Do not compare cells across sessions
 
 | Run | Date | Corpora | Statistic | Tools | Artifacts |
 |---|---|---:|---|---|---|
+| `20261221-sixtool` | 2026-12-21 | 1 | median-of-6 interleaved | DevMap 0.2.5, CodeGraph, codebase-memory-mcp, Graphify, GitNexus, Gortex | [REPORT.md](20261221-sixtool/REPORT.md) · [summary.json](20261221-sixtool/summary.json) · [provenance.json](20261221-sixtool/provenance.json) |
 | `20261119-orbit` | 2026-11-19 | 4 | min-of-5 interleaved | DevMap 0.2.5 (main 290e355b), DevMap 0.2.5 (schema 29 5a4a15e7), Orbit | [REPORT.md](20261119-orbit/REPORT.md) · [summary.json](20261119-orbit/summary.json) · [provenance.json](20261119-orbit/provenance.json) |
 | `20261105-orbit` | 2026-11-05 | 5 | min-of-5 interleaved | DevMap 0.2.5 (schema 29), DevMap 0.2.5 (schema 27), Orbit | [REPORT.md](20261105-orbit/REPORT.md) · [summary.json](20261105-orbit/summary.json) · [provenance.json](20261105-orbit/provenance.json) |
 | `20260914-v0.2.2` | 2026-09-14 | 4 | min-of-3 interleaved | DevMap, CodeGraph, codebase-memory-mcp, Graphify, GitNexus, Gortex | [REPORT.md](20260914-v0.2.2/REPORT.md) · [summary.json](20260914-v0.2.2/summary.json) · [comparison.json](20260914-v0.2.2/comparison.json) |
@@ -16,6 +17,8 @@ Each row is a separate benchmark session. **Do not compare cells across sessions
 
 | Run | Date | Mode | Corpora | Measured tools / arms | Artifacts |
 |---|---|---|---:|---|---|
+| `20261221-sixtool-latency` | 2026-12-21 | `latency` | 1 | devmap, codegraph, cbm, gitnexus, graphify, gortex | [REPORT.md](20261221-sixtool-latency/REPORT.md) · [summary.json](20261221-sixtool-latency/summary.json) · [latency.json](20261221-sixtool-latency/latency.json) |
+| `20261221-sixtool-accuracy` | 2026-12-21 | `accuracy` | 1 | devmap, codegraph, cbm, gitnexus, graphify, gortex | [REPORT.md](20261221-sixtool-accuracy/REPORT.md) · [summary.json](20261221-sixtool-accuracy/summary.json) · [accuracy.json](20261221-sixtool-accuracy/accuracy.json) |
 | `20261218-scip-accuracy` | 2026-12-18 | `accuracy` | 1 | devmap | [REPORT.md](20261218-scip-accuracy/REPORT.md) · [summary.json](20261218-scip-accuracy/summary.json) · [accuracy.json](20261218-scip-accuracy/accuracy.json) |
 | `20261218-noise-gated-latency` | 2026-12-18 | `latency` | 1 | devmap, devmap_b | [REPORT.md](20261218-noise-gated-latency/REPORT.md) · [summary.json](20261218-noise-gated-latency/summary.json) · [latency.json](20261218-noise-gated-latency/latency.json) |
 
