@@ -3981,7 +3981,16 @@ pub(crate) fn dispatch_with_stacked(
             apply_optional_budget("devmap_blast", value, budget)
         }
         IpcCommand::Routes { filter, budget } => {
-            let root = route_scan_root(store, stacked)?;
+            let root = if stacked.is_none() && store.latest_generation_id()?.is_none() {
+                store
+                    .path()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_default()
+            } else {
+                route_scan_root(store, stacked)?
+            };
             let mut mapped = match stacked {
                 Some(stacked) => {
                     let graph = devmap_query::graph_core_for_stacked_cancellable(stacked, cancel)?;
@@ -4012,7 +4021,16 @@ pub(crate) fn dispatch_with_stacked(
             Ok(mapped)
         }
         IpcCommand::ApiImpact { route, budget } => {
-            let root = route_scan_root(store, stacked)?;
+            let root = if stacked.is_none() && store.latest_generation_id()?.is_none() {
+                store
+                    .path()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_default()
+            } else {
+                route_scan_root(store, stacked)?
+            };
             let impact = match stacked {
                 Some(stacked) => {
                     let graph = devmap_query::graph_core_for_stacked_cancellable(stacked, cancel)?;
@@ -4089,7 +4107,16 @@ pub(crate) fn dispatch_with_stacked(
             max_file_bytes,
             budget,
         } => {
-            let root = route_scan_root(store, stacked)?;
+            let root = if stacked.is_none() && store.latest_generation_id()?.is_none() {
+                store
+                    .path()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_default()
+            } else {
+                route_scan_root(store, stacked)?
+            };
             let mut scan_budget = route_scan_budget(cancel);
             scan_budget.max_files = max_files;
             scan_budget.max_file_bytes = max_file_bytes;
@@ -4679,7 +4706,6 @@ fn load_graph_health_from_store(
 
     Ok(json!({
         "check": "graph_health",
-        "index_state": devmap_store::IndexState::Ready,
         "available": true,
         "reason": null,
         "path": path_str,
@@ -9129,6 +9155,12 @@ mod workspace_socket_tests {
                 "store": devmap_query::paths::store_path(&anchor).to_string_lossy(),
                 "resolved_from": "explicit"
             }),
+        );
+        devmap_query::contract::stamp_json_index_health(&mut mcp_health, &lane, None);
+        assert_eq!(
+            mcp_health["index_state"],
+            json!("stale"),
+            "dirty stacked graph_health must stamp index_state=stale: {mcp_health}"
         );
         let violation = crate::mcp::structured_content_violation("devmap_diagnostics", &mcp_health);
         assert!(
