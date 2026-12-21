@@ -895,6 +895,250 @@ impl Resolver {
         }
     }
 
+    /// Resolve `total_files` extractions loaded in bounded chunks via
+    /// `load_chunk(start_index, chunk_size)` without requiring the full corpus
+    /// of [`Extraction`] structs to be held in memory at once.
+    ///
+    /// Uses pre-collected [`SeamIndexState`] for cross-language seam edges and
+    /// emits per-file contract edges while each chunk is resident.
+    #[allow(clippy::too_many_arguments)]
+    pub fn resolve_all_streaming_from_chunks_with_limits_reusing<F>(
+        &self,
+        total_files: usize,
+        seam_state: &SeamIndexState,
+        limits: ResolutionLimits,
+        reused: &BTreeMap<String, ReusedFileResolution>,
+        chunk_size: usize,
+        mut load_chunk: F,
+        sink: &mut dyn ResolutionChunkSink,
+    ) -> Result<StreamedResolutionSummary, StreamedResolutionError>
+    where
+        F: FnMut(usize, usize) -> Result<Vec<Extraction>, String>,
+    {
+        let bounded_chunk = chunk_size.max(1);
+        match self.resolve_streaming_pass_from_chunks(
+            total_files,
+            seam_state,
+            limits,
+            false,
+            reused,
+            bounded_chunk,
+            &mut load_chunk,
+            sink,
+        ) {
+            Err(StreamedResolutionError::Limit(_)) if limits.on_exceed == LimitPolicy::Degrade => {
+                sink.reset_for_retry()
+                    .map_err(StreamedResolutionError::Sink)?;
+                self.resolve_streaming_pass_from_chunks(
+                    total_files,
+                    seam_state,
+                    limits,
+                    true,
+                    reused,
+                    bounded_chunk,
+                    &mut load_chunk,
+                    sink,
+                )
+            }
+            outcome => outcome,
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn resolve_streaming_pass_from_chunks<F>(
+        &self,
+        total_files: usize,
+        seam_state: &SeamIndexState,
+        limits: ResolutionLimits,
+        degrade: bool,
+        reused: &BTreeMap<String, ReusedFileResolution>,
+        chunk_size: usize,
+        load_chunk: &mut F,
+        sink: &mut dyn ResolutionChunkSink,
+    ) -> Result<StreamedResolutionSummary, StreamedResolutionError>
+    where
+        F: FnMut(usize, usize) -> Result<Vec<Extraction>, String>,
+    {
+        let global_candidates = Mutex::new(GlobalCandidateCache {
+            degrade,
+            ..Default::default()
+        });
+
+        let mut package_groups: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        let mut files_resolved = 0usize;
+        let mut chunks_processed = 0usize;
+        let mut max_chunk_files = 0usize;
+        let mut total_edges_streamed = 0usize;
+        let mut total_unresolved_streamed = 0usize;
+        let mut has_budget_gaps = false;
+        let mut contract_edges: Vec<ResolvedEdge> = Vec::new();
+        self.emit_contract_edges(&[], &mut contract_edges);
+
+        let mut offset = 0usize;
+        while offset < total_files {
+            let count = (total_files - offset).min(chunk_size);
+            let chunk_exts = load_chunk(offset, count).map_err(StreamedResolutionError::Sink)?;
+            if chunk_exts.is_empty() {
+                break;
+            }
+            offset += chunk_exts.len();
+
+            self.emit_contract_edges_for_files(&chunk_exts, &mut contract_edges);
+
+            let resolve_one =
+                |ext: &Extraction| -> Result<Option<FileResolution>, ResolutionLimitError> {
+                    if let Some(cached) = reused.get(&ext.file_path) {
+                        if cached.content_hash == ext.content_hash
+                            && self.dependencies_match(&cached.index_deps)
+                        {
+                            return Ok(None);
+                        }
+                    }
+                    self.resolve_single_file(ext, limits, &global_candidates)
+                        .map(Some)
+                };
+            let chunk_res: Vec<Option<FileResolution>> = if degrade {
+                chunk_exts
+                    .iter()
+                    .map(resolve_one)
+                    .collect::<Result<Vec<_>, _>>()?
+            } else {
+                chunk_exts
+                    .par_iter()
+                    .map(resolve_one)
+                    .collect::<Result<Vec<_>, _>>()?
+            };
+
+            chunks_processed += 1;
+            max_chunk_files = max_chunk_files.max(chunk_exts.len());
+
+            let mut chunk_outputs: Vec<ChunkFileOutput<'_>> = Vec::with_capacity(chunk_exts.len());
+            for (ext, per) in chunk_exts.iter().zip(chunk_res) {
+                match per {
+                    None => {
+                        if let Some(cached) = reused.get(&ext.file_path) {
+                            if !has_budget_gaps
+                                && cached.unresolved.iter().any(|u| {
+                                    matches!(u.resolution.as_ref(), Resolution::CappedGlobal { .. })
+                                })
+                            {
+                                has_budget_gaps = true;
+                            }
+                            for (package, files) in &cached.package_groups {
+                                package_groups
+                                    .entry(package.clone())
+                                    .or_default()
+                                    .extend(files.iter().cloned());
+                            }
+                            total_edges_streamed += cached.edges.len();
+                            total_unresolved_streamed += cached.unresolved.len();
+                            chunk_outputs.push(ChunkFileOutput {
+                                file_path: ext.file_path.as_str(),
+                                content_hash: ext.content_hash,
+                                reused: true,
+                                edges: cached.edges.clone(),
+                                unresolved: cached.unresolved.clone(),
+                                package_groups: cached.package_groups.clone(),
+                                index_deps: cached.index_deps.clone(),
+                            });
+                        }
+                    }
+                    Some((file_edges, file_unresolved, file_packages, index_deps)) => {
+                        debug_assert!(
+                            self.dangling_swift_targets(&file_edges).is_empty(),
+                            "an edge targets a spelling that is no indexed symbol: {:?}",
+                            self.dangling_swift_targets(&file_edges)
+                        );
+                        files_resolved += 1;
+                        if !has_budget_gaps
+                            && file_unresolved.iter().any(|u| {
+                                matches!(u.resolution.as_ref(), Resolution::CappedGlobal { .. })
+                            })
+                        {
+                            has_budget_gaps = true;
+                        }
+                        for (package, files) in &file_packages {
+                            package_groups
+                                .entry(package.clone())
+                                .or_default()
+                                .extend(files.iter().cloned());
+                        }
+                        total_edges_streamed += file_edges.len();
+                        total_unresolved_streamed += file_unresolved.len();
+                        chunk_outputs.push(ChunkFileOutput {
+                            file_path: ext.file_path.as_str(),
+                            content_hash: ext.content_hash,
+                            reused: false,
+                            edges: file_edges,
+                            unresolved: file_unresolved,
+                            package_groups: file_packages,
+                            index_deps,
+                        });
+                    }
+                }
+            }
+
+            sink.accept_chunk(chunk_outputs)
+                .map_err(StreamedResolutionError::Sink)?;
+        }
+
+        let budget = {
+            let cache = global_candidates
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            ResolutionBudgetUsage {
+                visits: cache.visits,
+                retained_bytes: cache.retained_bytes,
+                evidence_bytes: cache.evidence_bytes,
+            }
+        };
+
+        let mut post_pass_edges: Vec<ResolvedEdge> = Vec::new();
+        for (pkg_node, files) in package_groups {
+            let reason = if pkg_node.starts_with("module:") {
+                "Swift module star topology"
+            } else {
+                "Go package star topology"
+            };
+            for file in files {
+                post_pass_edges.push(ResolvedEdge::resolved(
+                    file.clone(),
+                    pkg_node.clone(),
+                    file,
+                    pkg_node.clone(),
+                    EdgeKind::MemberOf,
+                    Arc::new(Resolution::Structural {
+                        target_symbol: pkg_node.clone(),
+                        target_file: pkg_node.clone(),
+                    }),
+                    Some(reason.to_string()),
+                ));
+            }
+        }
+        post_pass_edges.extend(contract_edges);
+        post_pass_edges.extend(self.resolve_cross_language_seams_from_state(seam_state));
+
+        debug_assert!(
+            self.dangling_swift_targets(&post_pass_edges).is_empty(),
+            "a post-pass edge targets a spelling that is no indexed symbol: {:?}",
+            self.dangling_swift_targets(&post_pass_edges)
+        );
+
+        Ok(StreamedResolutionSummary {
+            files_resolved,
+            chunks_processed,
+            max_chunk_files,
+            total_edges_streamed,
+            total_unresolved_streamed,
+            has_budget_gaps,
+            budget,
+            post_pass_edges,
+            inert_values: self.inert_values.as_untracked().clone(),
+            receiver_types: self.receiver_types.as_untracked().clone(),
+            reexport_chains: self.reexport_chains.as_untracked().clone(),
+        })
+    }
+
     /// Resolve `extractions`, returning a cached file unchanged when `reused`
     /// holds that path and the same content hash.
     ///

@@ -182,6 +182,64 @@ struct BoundedBucketBuilder {
 }
 
 impl BoundedBucketBuilder {
+    fn push_view<R: devmap_resolve::interned::ResolutionView>(
+        &mut self,
+        ord: usize,
+        resolution: &R,
+    ) {
+        let key_of = |idx: usize| {
+            let item = resolution.unresolved_at(idx);
+            (item.source_file, item.source_symbol, idx)
+        };
+        let new_key = key_of(ord);
+        if self.indices.len() == SUMMARY_UNATTRIBUTED_SITES_PER_KEY {
+            self.overflow_count = self.overflow_count.saturating_add(1);
+            if let Some(&last) = self.indices.last() {
+                if new_key >= key_of(last) {
+                    return;
+                }
+            }
+            let pos = self
+                .indices
+                .binary_search_by(|&existing| key_of(existing).cmp(&new_key))
+                .unwrap_or_else(|p| p);
+            if pos < SUMMARY_UNATTRIBUTED_SITES_PER_KEY {
+                self.indices.insert(pos, ord);
+                self.indices.truncate(SUMMARY_UNATTRIBUTED_SITES_PER_KEY);
+            }
+        } else {
+            let pos = self
+                .indices
+                .binary_search_by(|&existing| key_of(existing).cmp(&new_key))
+                .unwrap_or_else(|p| p);
+            self.indices.insert(pos, ord);
+        }
+    }
+
+    fn finish_view<R: devmap_resolve::interned::ResolutionView>(
+        self,
+        resolution: &R,
+    ) -> ScopedAttributionBucket {
+        let sites = self
+            .indices
+            .into_iter()
+            .map(|ord| {
+                let u = resolution.unresolved_at(ord);
+                ScopedAttributionSite {
+                    source_file: u.source_file.to_string(),
+                    source_symbol: u.source_symbol.to_string(),
+                    callee_name: u.callee_name.to_string(),
+                    receiver: u.receiver.map(str::to_string),
+                    classification: u.class.label().to_string(),
+                }
+            })
+            .collect();
+        ScopedAttributionBucket {
+            sites,
+            overflow_count: self.overflow_count,
+        }
+    }
+
     fn push(&mut self, ord: usize, unresolved: &[UnresolvedReference]) {
         let key_of = |idx: usize| {
             let item = &unresolved[idx];
@@ -232,6 +290,65 @@ impl BoundedBucketBuilder {
             overflow_count: self.overflow_count,
         }
     }
+}
+
+/// Build deterministic scoped attribution buckets for a generation's unresolved
+/// sites from any [`devmap_resolve::interned::ResolutionView`].
+pub fn build_scoped_attribution_buckets_view<R: devmap_resolve::interned::ResolutionView>(
+    resolution: &R,
+    live_symbol_names: &HashSet<&str>,
+    package_manifests: Option<&devmap_extract::PackageManifestSet>,
+) -> BTreeMap<ScopedBucketKey, ScopedAttributionBucket> {
+    let mut builders: BTreeMap<ScopedBucketKey, BoundedBucketBuilder> = BTreeMap::new();
+    let mut file_scope_cache: HashMap<&str, (AttributionScopeKind, String)> = HashMap::new();
+
+    for (ord, site) in resolution.unresolved_iter().enumerate() {
+        if site.class.is_explained()
+            || !devmap_resolve::UNATTRIBUTED_LABELS.contains(&site.class.label())
+        {
+            continue;
+        }
+        if site.receiver.is_some() && !live_symbol_names.contains(site.callee_name) {
+            continue;
+        }
+
+        // 1. File bucket for non-exported same-file callers and importing-file probes.
+        builders
+            .entry(ScopedBucketKey::new(
+                AttributionScopeKind::File,
+                site.source_file,
+                site.callee_name,
+            ))
+            .or_default()
+            .push_view(ord, resolution);
+
+        // 2. Package bucket if owned by a manifest package, otherwise language-family fallback.
+        let (outer_kind, outer_id) =
+            file_scope_cache.entry(site.source_file).or_insert_with(|| {
+                if let Some(pkg) = package_manifests.and_then(|m| m.owner_of(site.source_file)) {
+                    (AttributionScopeKind::Package, pkg.package_id.clone())
+                } else {
+                    let family = LangFamily::from_lang(devmap_extract::languages::detect_language(
+                        Path::new(site.source_file),
+                    ));
+                    (AttributionScopeKind::Lang, family.scope_id().to_string())
+                }
+            });
+
+        builders
+            .entry(ScopedBucketKey::new(
+                *outer_kind,
+                outer_id.as_str(),
+                site.callee_name,
+            ))
+            .or_default()
+            .push_view(ord, resolution);
+    }
+
+    builders
+        .into_iter()
+        .map(|(k, b)| (k, b.finish_view(resolution)))
+        .collect()
 }
 
 /// Build deterministic scoped attribution buckets for a generation's unresolved

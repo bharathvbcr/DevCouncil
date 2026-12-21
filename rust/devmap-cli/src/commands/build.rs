@@ -1,13 +1,17 @@
 use std::path::PathBuf;
 
+use devmap_resolve::interned::{
+    EdgeRef, InternedResolutionResult, InterningResolutionChunkSink, ResolutionView,
+    UnresolvedClassRef, UnresolvedRef,
+};
 use devmap_resolve::resolver::{
     DeltaIndexOutcome, ResolutionChunkSink, DEFAULT_RESOLUTION_CHUNK_SIZE,
 };
-use devmap_resolve::{ResolutionLimits, Resolver, UnresolvedClass};
+use devmap_resolve::{ResolutionLimits, Resolver};
+use devmap_store::payload_stage::PayloadStagingDb;
 use devmap_store::reuse_cache::{
     apply_reused_lsp_blobs, changed_file_state, changed_file_state_from_hashes,
-    check_delta_state_eligible, load_analysis_extractions_from_store,
-    load_resolution_edges_from_store, load_resolution_meta_from_store, load_resolution_reuse,
+    check_delta_state_eligible, load_resolution_meta_from_store, load_resolution_reuse,
     load_resolver_snapshot_from_store, persist_lsp_reuse_with_deps,
     persist_resolution_reuse_prewritten, previous_resolution_disabled_rung,
     read_prior_reuse_digests, remove_old_reuse_epochs, reuse_must_fall_back_streamed,
@@ -156,6 +160,70 @@ fn refusals_json(inventory: &devmap_store::DiscoveryInventory) -> serde_json::Va
             .collect::<Vec<_>>(),
     })
 }
+
+/// Unified resolved-graph handle held across Stages 3 and 4: standard cold and
+/// delta builds hold the compact corpus-interned representation; `--lsp` keeps
+/// the owned `ResolutionResult` mutated in place by language servers.
+enum BuildResolution {
+    Owned(devmap_resolve::ResolutionResult),
+    Interned(InternedResolutionResult),
+}
+
+impl ResolutionView for BuildResolution {
+    #[inline]
+    fn edge_count(&self) -> usize {
+        match self {
+            Self::Owned(r) => r.edge_count(),
+            Self::Interned(r) => r.edge_count(),
+        }
+    }
+
+    #[inline]
+    fn unresolved_count(&self) -> usize {
+        match self {
+            Self::Owned(r) => r.unresolved_count(),
+            Self::Interned(r) => r.unresolved_count(),
+        }
+    }
+
+    #[inline]
+    fn edge_at(&self, index: usize) -> EdgeRef<'_> {
+        match self {
+            Self::Owned(r) => r.edge_at(index),
+            Self::Interned(r) => r.edge_at(index),
+        }
+    }
+
+    #[inline]
+    fn unresolved_at(&self, index: usize) -> UnresolvedRef<'_> {
+        match self {
+            Self::Owned(r) => r.unresolved_at(index),
+            Self::Interned(r) => r.unresolved_at(index),
+        }
+    }
+
+    fn budget_gaps_view(&self) -> Vec<devmap_resolve::ResolutionBudgetGap> {
+        match self {
+            Self::Owned(r) => r.budget_gaps_view(),
+            Self::Interned(r) => r.budget_gaps_view(),
+        }
+    }
+}
+
+fn count_clone_symbols(ext: &devmap_extract::Extraction) -> (usize, usize) {
+    let mut signed = 0usize;
+    let mut unsigned = 0usize;
+    for sym in &ext.symbols {
+        if sym.body_signature.is_some() {
+            signed += 1;
+        } else {
+            unsigned += 1;
+        }
+    }
+    (signed, unsigned)
+}
+
+const STAGE_EXTRACT_BATCH_FILES: usize = 256;
 
 /// What `build` says about a damaged store: where it is, what was found, that
 /// it is left where it is, and the one thing to do.
@@ -902,9 +970,10 @@ fn run_build(
     struct DeltaFastPathOutput {
         extractions: Vec<devmap_extract::Extraction>,
         prev_extractions: Vec<devmap_extract::Extraction>,
+        clone_coverage: devmap_analyze::CloneCoverage,
         extraction_snapshot: devmap_extract::progress::FileSnapshot,
         parse_failed_files: serde_json::Value,
-        resolution: devmap_resolve::ResolutionResult,
+        resolution: InternedResolutionResult,
         prev_resolution: devmap_resolve::ResolutionResult,
         files_resolved: usize,
         usage: devmap_resolve::resolver::ResolutionBudgetUsage,
@@ -1096,62 +1165,29 @@ fn run_build(
                                                     drop(res_meta);
                                                     drop(delta_resolver);
 
-                                                    match load_resolution_edges_from_store(&store) {
-                                                        Ok((mut res_edges, prev_wired_to)) => {
-                                                            let mut prev_edges: Vec<_> = res_edges
-                                                                .edges
-                                                                .iter()
-                                                                .filter(|e| {
-                                                                    narrowed_paths_set
-                                                                        .contains(&e.source_file)
-                                                                        || narrowed_paths_set
-                                                                            .contains(
-                                                                                &e.target_file,
-                                                                            )
-                                                                })
-                                                                .cloned()
-                                                                .collect();
-                                                            if !prev_wired_to.is_empty() {
-                                                                prev_edges.extend(
-                                                                    prev_wired_to.into_iter().filter(
-                                                                        |e| {
-                                                                            narrowed_paths_set
-                                                                                .contains(
-                                                                                    &e.source_file,
-                                                                                )
-                                                                                || narrowed_paths_set
-                                                                                    .contains(
-                                                                                        &e.target_file,
-                                                                                    )
-                                                                        },
-                                                                    ),
+                                                    let empty_exclude =
+                                                        std::collections::HashSet::new();
+                                                    match store
+                                                        .load_delta_resolution_edges_interned(
+                                                            &empty_exclude,
+                                                        ) {
+                                                        Ok((mut interned_res, prev_wired_to)) => {
+                                                            let prev_resolution = interned_res
+                                                                .extract_scoped_resolution(
+                                                                    &narrowed_paths_set,
+                                                                    &prev_wired_to,
                                                                 );
-                                                            }
-                                                            let prev_unresolved: Vec<_> = res_edges
-                                                                .unresolved
-                                                                .iter()
-                                                                .filter(|u| {
-                                                                    narrowed_paths_set
-                                                                        .contains(&u.source_file)
-                                                                })
-                                                                .cloned()
-                                                                .collect();
-                                                            let prev_resolution =
-                                                                devmap_resolve::ResolutionResult {
-                                                                    edges: prev_edges,
-                                                                    receiver_types: std::collections::BTreeMap::new(),
-                                                                    reexport_chains: std::collections::BTreeMap::new(),
-                                                                    unresolved: prev_unresolved,
-                                                                };
-                                                            let partial_res =
-                                                                res_edges.apply_delta(patch);
-                                                            let resolution =
-                                                                res_edges.finish_into(partial_res);
+                                                            drop(prev_wired_to);
+                                                            interned_res.apply_delta_patch(patch);
 
-                                                            match load_analysis_extractions_from_store(
-                                                                &store,
-                                                            ) {
-                                                                Ok(mut analysis_extractions) => {
+                                                            match store
+                                                                .load_delta_analysis_extractions_projected(
+                                                                    &narrowed_paths_set,
+                                                                ) {
+                                                                Ok((
+                                                                    mut analysis_extractions,
+                                                                    mut clone_coverage,
+                                                                )) => {
                                                                     let prev_extractions: Vec<_> =
                                                                         analysis_extractions
                                                                             .iter()
@@ -1184,15 +1220,50 @@ fn run_build(
                                                                                 &slot.file_path,
                                                                             )
                                                                         {
+                                                                            let (old_s, old_u) =
+                                                                                count_clone_symbols(
+                                                                                    slot,
+                                                                                );
+                                                                            let (new_s, new_u) =
+                                                                                count_clone_symbols(
+                                                                                    &updated,
+                                                                                );
+                                                                            clone_coverage
+                                                                                .signed_symbols =
+                                                                                clone_coverage
+                                                                                    .signed_symbols
+                                                                                    .saturating_sub(
+                                                                                        old_s,
+                                                                                    )
+                                                                                    + new_s;
+                                                                            clone_coverage
+                                                                                .unsigned_symbols =
+                                                                                clone_coverage
+                                                                                    .unsigned_symbols
+                                                                                    .saturating_sub(
+                                                                                        old_u,
+                                                                                    )
+                                                                                    + new_u;
                                                                             *slot = updated;
                                                                         }
                                                                     }
                                                                     if !changed_by_path.is_empty() {
-                                                                        analysis_extractions
-                                                                            .extend(
-                                                                                changed_by_path
-                                                                                    .into_values(),
-                                                                            );
+                                                                        for added in changed_by_path
+                                                                            .into_values()
+                                                                        {
+                                                                            let (new_s, new_u) =
+                                                                                count_clone_symbols(
+                                                                                    &added,
+                                                                                );
+                                                                            clone_coverage
+                                                                                .signed_symbols +=
+                                                                                new_s;
+                                                                            clone_coverage
+                                                                                .unsigned_symbols +=
+                                                                                new_u;
+                                                                            analysis_extractions
+                                                                                .push(added);
+                                                                        }
                                                                     }
                                                                     let extraction_snapshot =
                                                                         delta_extract_progress
@@ -1211,9 +1282,11 @@ fn run_build(
                                                                             extractions:
                                                                                 analysis_extractions,
                                                                             prev_extractions,
+                                                                            clone_coverage,
                                                                             extraction_snapshot,
                                                                             parse_failed_files,
-                                                                            resolution,
+                                                                            resolution:
+                                                                                interned_res,
                                                                             prev_resolution,
                                                                             files_resolved:
                                                                                 target_count,
@@ -1285,6 +1358,8 @@ fn run_build(
     let (
         extractions,
         mut prev_extractions_for_incremental,
+        precomputed_clone_coverage,
+        staging_db,
         extraction_snapshot,
         parse_budget,
         parse_failed_files,
@@ -1335,10 +1410,12 @@ fn run_build(
         (
             delta.extractions,
             Some(delta.prev_extractions),
+            Some(delta.clone_coverage),
+            None,
             delta.extraction_snapshot,
             parse_budget,
             delta.parse_failed_files,
-            delta.resolution,
+            BuildResolution::Interned(delta.resolution),
             Some(delta.prev_resolution),
             delta.files_resolved,
             StreamedReuseMetadata::default(),
@@ -1354,6 +1431,307 @@ fn run_build(
             std::collections::BTreeMap::new(),
             delta.narrowed_paths,
             true,
+            delta_persist,
+        )
+    } else if !*lsp {
+        // Streaming SQLite-staged + corpus-interned build path (cold `--full`,
+        // initial builds, and non-LSP fallback rebuilds). Processes source
+        // files in bounded 256-file batches so neither the full source corpus,
+        // full `Vec<Extraction>`, nor owned `String`-heavy `ResolutionResult`
+        // ever coexist in RAM.
+        let total_files = scanned_hashes.hashes.len();
+        progress.display.detail(&format!(
+            "extracting {}",
+            progress::count(total_files, "file")
+        ));
+        let extraction_progress =
+            std::sync::Arc::new(devmap_extract::progress::FileProgress::default());
+        progress
+            .display
+            .files("extracting", std::sync::Arc::clone(&extraction_progress));
+        let interrupt = crate::interrupt::InterruptWatch::install();
+        let staging_dir = active_db
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        let mut staging_db = PayloadStagingDb::create_in_dir(staging_dir)?;
+        let mut seam_state = devmap_resolve::resolver::SeamIndexState::default();
+        let mut index_extractions: Vec<devmap_extract::Extraction> =
+            Vec::with_capacity(total_files);
+        let mut parse_failed_rows: Vec<serde_json::Value> = Vec::new();
+
+        progress.timed("extract:files", || -> anyhow::Result<()> {
+            for batch in scanned_hashes.hashes.chunks(STAGE_EXTRACT_BATCH_FILES) {
+                let batch_paths: Vec<String> = batch.iter().map(|(p, _)| p.clone()).collect();
+                let batch_sources = devmap_extract::read_sources_for_paths(path, &batch_paths)?;
+                let batch_extractions = if *full {
+                    let refs: Vec<devmap_extract::FileRef<'_>> = batch_sources
+                        .iter()
+                        .map(|(file, source)| devmap_extract::FileRef {
+                            path: file.as_str(),
+                            source: source.as_str(),
+                        })
+                        .collect();
+                    let (exts, report) = devmap_extract::extract_all_with_budgets(
+                        &refs,
+                        Some(&extraction_progress),
+                        devmap_extract::ParseBudgets::default(),
+                        Some(interrupt.cancel().flag()),
+                    );
+                    if report.was_cancelled() {
+                        return Err(anyhow::Error::new(devmap_extract::BuildCancelled));
+                    }
+                    exts
+                } else {
+                    devmap_store::extract_selective_from_sources(
+                        &store,
+                        &batch_sources,
+                        Some(&extraction_progress),
+                        Some(interrupt.cancel().flag()),
+                    )?
+                };
+                drop(batch_sources);
+                if let serde_json::Value::Array(rows) = parse_failed_files_json(&batch_extractions)
+                {
+                    parse_failed_rows.extend(rows);
+                }
+                staging_db.stage_batch(&batch_extractions)?;
+                for ext in batch_extractions {
+                    seam_state.insert_file(&ext);
+                    index_extractions.push(ext.into_index_projection());
+                }
+            }
+            Ok(())
+        })?;
+        drop(scanned_hashes);
+        if !interrupt.settle() {
+            return Err(anyhow::Error::new(devmap_extract::BuildCancelled));
+        }
+        let extraction_snapshot = extraction_progress.snapshot();
+        let parse_budget = extraction_snapshot.budget_retry;
+        if let Some(line) = parse_budget_diagnostic(&parse_budget) {
+            progress.display.diagnostic(format_args!("{line}"));
+        }
+        let named_failures = parse_failed_rows.len();
+        let parse_failed_files = serde_json::Value::Array(parse_failed_rows);
+        if named_failures != extraction_snapshot.failed {
+            anyhow::bail!(
+                "extraction.failed is {} but {named_failures} extraction(s) are parse failures; \
+                 refusing to persist a build whose named failures would not match the count",
+                extraction_snapshot.failed
+            );
+        }
+
+        let mut resolver = Resolver::new();
+        progress.timed("resolver:index", || {
+            resolver.index_project_manifests(&manifests);
+            resolver.index_extractions(&index_extractions);
+            // After `index_extractions`, which resets the set this extends.
+            resolver.mark_go_dirs_incomplete(devmap_extract::go_dirs_with_unindexed_files(
+                path,
+                index_extractions.iter().map(|ext| ext.file_path.as_str()),
+            ));
+            Ok::<(), !>(())
+        })?;
+        // Release resolver-only index fields immediately before Stage 2 so
+        // only lightweight liveness projections remain in RAM alongside
+        // `Resolver`.
+        let extractions: Vec<devmap_extract::Extraction> = index_extractions
+            .into_iter()
+            .map(devmap_extract::Extraction::into_liveness_projection)
+            .collect();
+        let change_state = if *full {
+            None
+        } else {
+            Some(progress.timed("affected:changes", || {
+                changed_file_state(&store, &extractions)
+            })?)
+        };
+        drop(manifests);
+        progress.stage(
+            2,
+            format_args!("resolving {}", progress::count(extractions.len(), "file")),
+        );
+        let resolver_degraded_reason = resolver.degraded_reason();
+        let disabled_rung = resolver_degraded_reason
+            .as_deref()
+            .is_some_and(|reason| reason.contains("DEVMAP_DISABLE_RUNG"));
+        let loaded = load_resolution_reuse(
+            path,
+            &store,
+            &resolver,
+            &extractions,
+            change_state.as_ref(),
+            *full,
+            false,
+            disabled_rung,
+            &limits,
+        )?;
+        let LoadedReuse {
+            files: reused_files,
+            lsp_files: reused_lsp_files,
+            usage: saved_usage,
+            diagnostics: reuse_diagnostics,
+            all_blobs_match_binding,
+        } = loaded;
+        drop(reused_lsp_files);
+        for line in &reuse_diagnostics {
+            progress.display.diagnostic(format_args!("{line}"));
+        }
+        drop(reuse_diagnostics);
+        let mut reused_any = !reused_files.is_empty();
+        let collect_deps = !disabled_rung && resolver.can_snapshot();
+        let mut chunk_sink = InterningResolutionChunkSink::new(collect_deps);
+        let staged_file_count = staging_db.len();
+        let mut summary = resolver
+            .resolve_all_streaming_from_chunks_with_limits_reusing(
+                staged_file_count,
+                &seam_state,
+                limits,
+                &reused_files,
+                DEFAULT_RESOLUTION_CHUNK_SIZE,
+                |start, count| {
+                    staging_db
+                        .load_extractions_range(start, count)
+                        .map_err(|err| err.to_string())
+                },
+                &mut chunk_sink,
+            )
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        drop(reused_files);
+        if reuse_must_fall_back_streamed(
+            reused_any,
+            saved_usage.as_ref(),
+            summary.has_budget_gaps,
+            summary.budget,
+            &limits,
+        ) {
+            let why = if !summary.has_budget_gaps {
+                "reused files were not charged against the budget, and the last full \
+                 resolve plus this edit can exceed it"
+            } else {
+                "a budget gap appeared while some files were reused"
+            };
+            progress.display.diagnostic(format_args!(
+                "resolution reuse: {why}, so every file is resolved again"
+            ));
+            drop(summary);
+            reused_any = false;
+            chunk_sink
+                .reset_for_retry()
+                .map_err(|err| anyhow::anyhow!("stage 2 interning sink reset failed: {err}"))?;
+            let empty_reused = std::collections::BTreeMap::new();
+            summary = resolver
+                .resolve_all_streaming_from_chunks_with_limits_reusing(
+                    staged_file_count,
+                    &seam_state,
+                    limits,
+                    &empty_reused,
+                    DEFAULT_RESOLUTION_CHUNK_SIZE,
+                    |start, count| {
+                        staging_db
+                            .load_extractions_range(start, count)
+                            .map_err(|err| err.to_string())
+                    },
+                    &mut chunk_sink,
+                )
+                .map_err(|err| anyhow::anyhow!("{err}"))?;
+        }
+
+        let files_resolved = summary.files_resolved;
+        let full_resolve = !reused_any;
+        let usage = summary.budget;
+        let can_persist_delta =
+            !disabled_rung && resolver.can_snapshot() && !summary.has_budget_gaps;
+
+        // Encode the Resolver snapshot and DROP `resolver` IMMEDIATELY before
+        // finalizing/sorting the interned graph.
+        let resolver_snapshot_blob = if can_persist_delta {
+            encode_resolver_snapshot_zst(&resolver).ok()
+        } else {
+            None
+        };
+        drop(resolver);
+
+        let (interner, pool, raw_edges, raw_unresolved, file_index_deps) = chunk_sink.into_parts();
+        let mut delta_persist = if let Some(resolver_snapshot_blob) = resolver_snapshot_blob {
+            match (
+                encode_seam_state_zst(&seam_state),
+                serialize_delta_limits_json(&limits),
+                serialize_delta_usage_json(usage),
+            ) {
+                (Ok(seam_state_blob), Ok(limits_json), Ok(usage_json)) => {
+                    Some(DeltaGenerationPersist {
+                        resolver_snapshot_blob,
+                        seam_state_blob,
+                        limits_json,
+                        usage_json,
+                        affected_file_deps: file_index_deps,
+                        full_replace_file_state: true,
+                    })
+                }
+                _ => None,
+            }
+        } else {
+            None
+        };
+        drop(seam_state);
+
+        let interned_resolution = InternedResolutionResult::finalize_from_streamed(
+            summary,
+            interner,
+            pool,
+            raw_edges,
+            raw_unresolved,
+        );
+        let budget_gaps = interned_resolution.budget_gaps();
+        if !budget_gaps.is_empty() {
+            delta_persist = None;
+        }
+        for gap in &budget_gaps {
+            progress
+                .display
+                .diagnostic(format_args!("resolution capped: {}", gap.describe()));
+        }
+        let resolution_budget_json: Vec<serde_json::Value> = budget_gaps
+            .iter()
+            .map(|gap| {
+                serde_json::json!({
+                    "limit": gap.limit,
+                    "names_truncated": gap.names_truncated,
+                    "candidates_dropped": gap.candidates_dropped,
+                    "names_skipped": gap.names_skipped,
+                    "sites": gap.sites,
+                    "sample_names": gap.sample_names,
+                    "names_total": gap.names_total,
+                })
+            })
+            .collect();
+        let clone_coverage = staging_db.clone_coverage();
+        (
+            extractions,
+            None,
+            Some(clone_coverage),
+            Some(staging_db),
+            extraction_snapshot,
+            parse_budget,
+            parse_failed_files,
+            BuildResolution::Interned(interned_resolution),
+            None,
+            files_resolved,
+            StreamedReuseMetadata::default(),
+            std::collections::BTreeMap::new(),
+            full_resolve,
+            usage,
+            change_state,
+            resolver_degraded_reason,
+            disabled_rung,
+            budget_gaps,
+            resolution_budget_json,
+            None,
+            std::collections::BTreeMap::new(),
+            Vec::new(),
+            all_blobs_match_binding,
             delta_persist,
         )
     } else {
@@ -1669,10 +2047,12 @@ fn run_build(
         (
             extractions,
             None,
+            None,
+            None,
             extraction_snapshot,
             parse_budget,
             parse_failed_files,
-            resolution,
+            BuildResolution::Owned(resolution),
             None,
             files_resolved,
             streamed_reuse_meta,
@@ -1695,7 +2075,7 @@ fn run_build(
         3,
         format_args!(
             "analyzing {}",
-            progress::count(resolution.edges.len(), "resolved edge")
+            progress::count(resolution.edges_len(), "resolved edge")
         ),
     );
     let narrowed_affected: Vec<String> = if delta_index_used {
@@ -1746,7 +2126,7 @@ fn run_build(
             let deleted_set: std::collections::BTreeSet<String> =
                 explicit_deleted.iter().cloned().collect();
             let outcome = progress.timed("analyze:incremental", || {
-                Ok::<_, !>(devmap_analyze::analyze_incremental(
+                Ok::<_, !>(devmap_analyze::analyze_incremental_view(
                     devmap_analyze::IncrementalAnalysisInput {
                         prev_extractions: &prev_ext,
                         prev_resolution: &prev_res,
@@ -1760,12 +2140,13 @@ fn run_build(
                         full: *full,
                         manifest_changed,
                     },
+                    precomputed_clone_coverage.clone(),
                 ))
             })?;
             incremental_analysis_used = outcome.incremental;
             let arch = progress.timed("analyze:architecture", || {
                 Ok::<_, !>(
-                    devmap_store::architecture::derive_generation_architecture_incremental(
+                    devmap_store::architecture::derive_generation_architecture_incremental_view(
                         0,
                         &prev_arch,
                         &prev_ext,
@@ -1786,13 +2167,14 @@ fn run_build(
             drop(prev_arch);
             (outcome.summary, arch)
         } else {
-            let summary = devmap_analyze::analyze_with_packages(
+            let summary = devmap_analyze::analyze_with_packages_view(
                 &extractions,
                 &resolution,
                 discovery_inventory.coverage(),
                 Some(&package_manifests),
+                precomputed_clone_coverage.clone(),
             );
-            let arch = devmap_store::architecture::derive_generation_architecture(
+            let arch = devmap_store::architecture::derive_generation_architecture_view(
                 0,
                 &extractions,
                 &resolution,
@@ -1803,13 +2185,14 @@ fn run_build(
     } else {
         drop(prev_extractions_for_incremental);
         drop(prev_resolution_for_incremental);
-        let summary = devmap_analyze::analyze_with_packages(
+        let summary = devmap_analyze::analyze_with_packages_view(
             &extractions,
             &resolution,
             discovery_inventory.coverage(),
             Some(&package_manifests),
+            precomputed_clone_coverage.clone(),
         );
-        let arch = devmap_store::architecture::derive_generation_architecture(
+        let arch = devmap_store::architecture::derive_generation_architecture_view(
             0,
             &extractions,
             &resolution,
@@ -1901,8 +2284,19 @@ fn run_build(
     // so nothing out here can separate them.
     store.set_trust_affected_resolution_scope(trust_affected_resolution_scope);
     let gen_id = progress.timed_split("persist:write", || {
-        store
-            .save_generation_timed_with_policy(
+        let write_res = if let Some(staged) = staging_db.as_ref() {
+            store.save_generation_staged_with_policy(
+                &extractions,
+                &resolution,
+                &analysis,
+                opts,
+                &head_sha,
+                Some(&excluded_by_policy),
+                Some(&policy_rule_set),
+                staged,
+            )
+        } else {
+            store.save_generation_view_with_policy(
                 &extractions,
                 &resolution,
                 &analysis,
@@ -1911,15 +2305,19 @@ fn run_build(
                 Some(&excluded_by_policy),
                 Some(&policy_rule_set),
             )
-            .map(|(gen_id, spent)| {
-                let parts = spent
-                    .parts()
-                    .into_iter()
-                    .map(|(label, seconds)| (label.to_string(), seconds))
-                    .collect();
-                (gen_id, parts)
-            })
+        };
+        write_res.map(|(gen_id, spent)| {
+            let parts = spent
+                .parts()
+                .into_iter()
+                .map(|(label, seconds)| (label.to_string(), seconds))
+                .collect();
+            (gen_id, parts)
+        })
     })?;
+    // Remove temporary SQLite staging file immediately after the generation
+    // commits (and before `std::mem::forget` at exit).
+    drop(staging_db);
     // Standard builds persist all delta reuse state atomically inside SQLite
     // (`delta_resolution_meta` + `delta_file_state`) during the transaction
     // above, writing zero external `.bin.zst` or `.json.zst` sidecars.
@@ -2063,17 +2461,17 @@ fn run_build(
     let mut no_namesake_calls = 0usize;
     let mut module_path_calls = 0usize;
     let mut unattributed_calls = 0usize;
-    for reference in &resolution.unresolved {
+    for reference in resolution.unresolved_iter() {
         match reference.class {
-            UnresolvedClass::Builtin => builtin_calls += 1,
-            UnresolvedClass::HostGlobal { .. } => host_global_calls += 1,
-            UnresolvedClass::LocalBinding => local_binding_calls += 1,
-            UnresolvedClass::External { .. } => external_calls += 1,
-            UnresolvedClass::UninferredReceiver => uninferred_receiver_calls += 1,
-            UnresolvedClass::UnresolvedMember => unresolved_member_calls += 1,
-            UnresolvedClass::NoNamesake => no_namesake_calls += 1,
-            UnresolvedClass::ModulePath => module_path_calls += 1,
-            UnresolvedClass::Unresolved => unattributed_calls += 1,
+            UnresolvedClassRef::Builtin => builtin_calls += 1,
+            UnresolvedClassRef::HostGlobal { .. } => host_global_calls += 1,
+            UnresolvedClassRef::LocalBinding => local_binding_calls += 1,
+            UnresolvedClassRef::External { .. } => external_calls += 1,
+            UnresolvedClassRef::UninferredReceiver => uninferred_receiver_calls += 1,
+            UnresolvedClassRef::UnresolvedMember => unresolved_member_calls += 1,
+            UnresolvedClassRef::NoNamesake => no_namesake_calls += 1,
+            UnresolvedClassRef::ModulePath => module_path_calls += 1,
+            UnresolvedClassRef::Unresolved => unattributed_calls += 1,
         }
     }
 

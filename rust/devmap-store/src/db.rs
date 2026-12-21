@@ -2403,8 +2403,8 @@ fn claim_matching_candidate<T: std::hash::Hash + PartialEq>(
 /// generation. Formatting per *edge* instead is 102,083 heap allocations held
 /// for the length of the write, for a value that takes one of a dozen values.
 #[cfg(feature = "parse")]
-fn edge_tuple<'a>(
-    edge: &'a ResolvedEdge,
+fn edge_tuple_ref<'a>(
+    edge: devmap_resolve::interned::EdgeRef<'a>,
     kind_labels: &'a std::collections::HashMap<EdgeKind, String>,
     source_file_id: u32,
     target_file_id: u32,
@@ -2412,8 +2412,8 @@ fn edge_tuple<'a>(
     EdgeTuple {
         source_file_id,
         target_file_id,
-        source_symbol: std::borrow::Cow::Borrowed(edge.source_symbol.as_str()),
-        target_symbol: std::borrow::Cow::Borrowed(edge.target_symbol.as_str()),
+        source_symbol: std::borrow::Cow::Borrowed(edge.source_symbol),
+        target_symbol: std::borrow::Cow::Borrowed(edge.target_symbol),
         edge_kind: std::borrow::Cow::Borrowed(kind_labels[&edge.edge_kind].as_str()),
         // Compared by bit pattern, which is what SQLite stores and what the read
         // path compares. `f64` has no `Eq`, and rounding the key would let two
@@ -2424,7 +2424,7 @@ fn edge_tuple<'a>(
         // resolution at all, which the resolver never produces —
         // `ResolvedEdge::new` takes one — and which the read path therefore
         // reports as `ResolutionSource::Reconstructed`.
-        resolution: edge.resolution.as_ref().map(|resolution| {
+        resolution: edge.resolution.map(|resolution| {
             std::borrow::Cow::Borrowed(crate::edge_index::resolution_kind_label(resolution))
         }),
         // How many candidates the ambiguous rung actually weighed, which since
@@ -2432,8 +2432,23 @@ fn edge_tuple<'a>(
         // produces. NULL for every other rung: a resolution that names one
         // target has no candidate list, and writing 1 there would make a certain
         // edge look like a one-candidate ambiguity.
-        candidate_total: crate::edge_index::ambiguous_candidate_total(edge.resolution.as_deref()),
+        candidate_total: crate::edge_index::ambiguous_candidate_total(edge.resolution),
     }
+}
+
+#[allow(dead_code)]
+fn edge_tuple<'a>(
+    edge: &'a ResolvedEdge,
+    kind_labels: &'a std::collections::HashMap<EdgeKind, String>,
+    source_file_id: u32,
+    target_file_id: u32,
+) -> EdgeTuple<'a> {
+    edge_tuple_ref(
+        devmap_resolve::interned::EdgeRef::from_resolved(edge),
+        kind_labels,
+        source_file_id,
+        target_file_id,
+    )
 }
 
 /// The same identity for one row of the unresolved-call ledger.
@@ -3441,7 +3456,7 @@ pub(crate) const OPTIONAL_RELATIONS: &[&str] = &[
 /// Serialise `ExtractedRoute::middleware` into the JSON array shape that
 /// `code_graph.rs` and `api_routes.rs` consume, or `None` when no middleware
 /// producer ran for this route (`None` vs `Some([])` is semantically distinct).
-pub(super) fn serialize_route_middleware(
+pub(crate) fn serialize_route_middleware(
     middleware: Option<&[devmap_extract::model::ExtractedMiddleware]>,
 ) -> Result<Option<String>> {
     let Some(entries) = middleware else {

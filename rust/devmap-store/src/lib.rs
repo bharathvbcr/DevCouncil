@@ -13,6 +13,8 @@ pub mod index_state;
 pub mod extract_cache;
 pub(crate) mod payload_codec;
 #[cfg(feature = "parse")]
+pub mod payload_stage;
+#[cfg(feature = "parse")]
 pub mod reuse_cache;
 pub mod schema;
 pub mod scoped_attribution;
@@ -22,8 +24,8 @@ pub mod summary_snapshot;
 pub use payload_codec::{compress_json_frame, inflate_json_frame};
 
 pub use architecture::{
-    derive_generation_architecture, StoredArchitecture, StoredFileSubsystem, StoredLayer,
-    StoredSubsystem, StoredSubsystemEdge,
+    derive_generation_architecture, derive_generation_architecture_view, StoredArchitecture,
+    StoredFileSubsystem, StoredLayer, StoredSubsystem, StoredSubsystemEdge,
 };
 pub use delta::{
     DeltaArchitectureOverrides, DeltaBatchOp, DeltaBusy, DeltaDamaged, DeltaEdgeRecord,
@@ -81,8 +83,8 @@ pub use extract_cache::{
 pub use index_state::{IndexError, IndexState, RecoveryAction};
 pub use schema::*;
 pub use scoped_attribution::{
-    build_scoped_attribution_buckets, AttributionScopeKind, ScopedAttributionBucket,
-    ScopedAttributionIndex, ScopedAttributionSite, ScopedBucketKey,
+    build_scoped_attribution_buckets, build_scoped_attribution_buckets_view, AttributionScopeKind,
+    ScopedAttributionBucket, ScopedAttributionIndex, ScopedAttributionSite, ScopedBucketKey,
 };
 pub use summary_snapshot::{
     GenerationSummarySnapshot, SummaryFileInput, SummaryFileMeta, SummaryUnattributedSite,
