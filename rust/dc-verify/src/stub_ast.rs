@@ -1,5 +1,5 @@
-//! AST-aware stub and test-rigor detection for Rust, Go, Python and
-//! TypeScript, and stub detection alone for Java and C#.
+//! AST-aware stub and test-rigor detection for Rust, Go, Python,
+//! TypeScript/JavaScript, Java, and C#.
 //!
 //! `rigor::detect_stubs` used to be a per-added-line substring match, which is
 //! what the Python AST detector it replaced had warned against: `todo!()`
@@ -13,10 +13,9 @@
 //! else in the file is somebody else's decision, exactly as for the substring
 //! gate.
 //!
-//! Java and C# get the placeholder and empty-body checks and not the test
-//! ones — no JUnit or NUnit skip or assertion is read — which is why
-//! [`Lang::has_test_rigor`] exists: a report must not count a file toward the
-//! test checks when none ran on it.
+//! Every language this module parses — Rust, Go, Python, TypeScript/JavaScript,
+//! Java, and C# — runs both the placeholder/empty-body checks and the
+//! skipped-/assert-free-test checks ([`Lang::has_test_rigor`]).
 //!
 //! When the file cannot be parsed cleanly — a language this module does not
 //! know, a source it was not given, a syntax error — [`analyze`] returns
@@ -74,9 +73,10 @@ impl Lang {
     }
 
     /// Whether the skipped- and assert-free-test checks exist for this
-    /// language. Java and C# are parsed for placeholders only.
+    /// language.
     pub fn has_test_rigor(self) -> bool {
-        !matches!(self, Lang::Java | Lang::CSharp)
+        let _ = self;
+        true
     }
 
     fn grammar(self) -> Language {
@@ -1859,7 +1859,12 @@ impl<'a> Walker<'a> {
             // Constructors are not checked for empty bodies: an empty private
             // constructor is how a static class is written. Accessors are not
             // either: `set { }` is a deliberate no-op.
-            "method_declaration" | "local_function_statement" => {
+            "method_declaration" => match self.lang {
+                Lang::Java => self.java_method(node),
+                Lang::CSharp => self.csharp_method(node),
+                _ => {}
+            },
+            "local_function_statement" => {
                 let Some(body) = node
                     .child_by_field_name("body")
                     .filter(|b| b.kind() == "block")
@@ -1874,6 +1879,364 @@ impl<'a> Walker<'a> {
             _ => {}
         }
     }
+
+    fn java_method(&mut self, method: Node<'_>) {
+        let Some(body) = method
+            .child_by_field_name("body")
+            .filter(|b| b.kind() == "block")
+        else {
+            return;
+        };
+        let anchor = method.child_by_field_name("name").unwrap_or(method);
+        let annos = java_annotations(method, self.src);
+        let is_test = annos.iter().any(|(_, name)| is_java_test_annotation(name));
+        if !is_test {
+            if body_is_empty(body) {
+                self.empty_body(anchor, body, "empty");
+            }
+            return;
+        }
+        for (anno, name) in &annos {
+            if matches!(*name, "Disabled" | "Ignore")
+                && (self.is_added(*anno) || self.is_added(anchor))
+            {
+                self.skipped(*anno, &format!("@{name}"));
+            } else if *name == "Test"
+                && java_annotation_has_kv(*anno, self.src, "enabled", |v| v == "false")
+                && (self.is_added(*anno) || self.is_added(anchor))
+            {
+                self.skipped(*anno, "@Test(enabled = false)");
+            }
+        }
+        if let Some(first) = first_statement(body)
+            && let Some(call) = unwrap_expr_stmt(first)
+            && call.kind() == "method_invocation"
+            && let Some(how) = java_unconditional_skip_call(call, self.src)
+            && self.is_added(call)
+        {
+            self.skipped(call, how);
+        }
+        let expects_exception = annos.iter().any(|(anno, name)| {
+            *name == "Test"
+                && (java_annotation_has_kv(*anno, self.src, "expected", |_| true)
+                    || java_annotation_has_kv(*anno, self.src, "expectedExceptions", |_| true))
+        });
+        if self.is_added(anchor) && !expects_exception && !self.java_asserts(body) {
+            self.assert_free(anchor);
+        }
+    }
+
+    fn java_asserts(&self, body: Node<'_>) -> bool {
+        descendants(body).into_iter().any(|n| match n.kind() {
+            "assert_statement" | "throw_statement" => true,
+            "method_invocation" => {
+                let name = n
+                    .child_by_field_name("name")
+                    .map(|m| self.text(m))
+                    .unwrap_or("");
+                let obj = n
+                    .child_by_field_name("object")
+                    .map(|o| last_segment(self.text(o)))
+                    .unwrap_or("");
+                asserting_name(name)
+                    || matches!(obj, "Assert" | "Assertions")
+                    || (obj == "Mockito" && name == "verify")
+                    || name == "fail"
+            }
+            _ => false,
+        })
+    }
+
+    fn csharp_method(&mut self, method: Node<'_>) {
+        let anchor = method.child_by_field_name("name").unwrap_or(method);
+        let attrs = csharp_attributes(method, self.src);
+        let is_test = attrs.iter().any(|(_, name)| is_csharp_test_attribute(name));
+        if !is_test {
+            if let Some(body) = method
+                .child_by_field_name("body")
+                .filter(|b| b.kind() == "block")
+                && body_is_empty(body)
+            {
+                self.empty_body(anchor, body, "empty");
+            }
+            return;
+        }
+        let Some(body) = csharp_method_body(method) else {
+            return;
+        };
+        for (attr, name) in &attrs {
+            if matches!(*name, "Ignore" | "Explicit")
+                && (self.is_added(*attr) || self.is_added(anchor))
+            {
+                self.skipped(*attr, &format!("[{name}]"));
+            } else if matches!(*name, "Fact" | "Theory")
+                && csharp_attribute_has_skip(*attr, self.src)
+                && (self.is_added(*attr) || self.is_added(anchor))
+            {
+                self.skipped(*attr, &format!("[{name}(Skip = ...)]"));
+            }
+        }
+        let first_call = if body.kind() == "block" {
+            first_statement(body).and_then(unwrap_expr_stmt)
+        } else {
+            body.named_child(0)
+        };
+        if let Some(call) = first_call
+            && call.kind() == "invocation_expression"
+            && let Some(how) = csharp_unconditional_skip_call(call, self.src)
+            && self.is_added(call)
+        {
+            self.skipped(call, how);
+        }
+        let expects_exception = attrs.iter().any(|(_, name)| *name == "ExpectedException");
+        if self.is_added(anchor) && !expects_exception && !self.csharp_asserts(body) {
+            self.assert_free(anchor);
+        }
+    }
+
+    fn csharp_asserts(&self, body: Node<'_>) -> bool {
+        descendants(body).into_iter().any(|n| match n.kind() {
+            "throw_statement" | "throw_expression" => true,
+            "invocation_expression" => {
+                let Some(func) = n.child_by_field_name("function") else {
+                    return false;
+                };
+                let (obj, name) = if func.kind() == "member_access_expression" {
+                    let obj = func
+                        .child_by_field_name("expression")
+                        .map(|e| last_segment(self.text(e)))
+                        .unwrap_or("");
+                    let name = func
+                        .child_by_field_name("name")
+                        .map(|m| self.text(m))
+                        .unwrap_or("");
+                    (obj, name)
+                } else {
+                    ("", last_segment(self.text(func)))
+                };
+                asserting_name(name) || matches!(obj, "Assert" | "Assertions") || name == "Should"
+            }
+            _ => false,
+        })
+    }
+}
+
+fn unwrap_expr_stmt(node: Node<'_>) -> Option<Node<'_>> {
+    if node.kind() == "expression_statement" {
+        node.named_child(0)
+    } else {
+        Some(node)
+    }
+}
+
+fn is_java_test_annotation(name: &str) -> bool {
+    matches!(
+        name,
+        "Test" | "ParameterizedTest" | "RepeatedTest" | "TestFactory" | "TestTemplate"
+    )
+}
+
+fn is_java_lifecycle_annotation(name: &str) -> bool {
+    matches!(
+        name,
+        "BeforeEach"
+            | "AfterEach"
+            | "BeforeAll"
+            | "AfterAll"
+            | "Before"
+            | "After"
+            | "BeforeClass"
+            | "AfterClass"
+            | "BeforeMethod"
+            | "AfterMethod"
+            | "BeforeTest"
+            | "AfterTest"
+            | "BeforeSuite"
+            | "AfterSuite"
+    )
+}
+
+fn java_annotations<'t, 's>(node: Node<'t>, src: &'s [u8]) -> Vec<(Node<'t>, &'s str)> {
+    let mut out = Vec::new();
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() != "modifiers" {
+            continue;
+        }
+        let mut mc = child.walk();
+        for m in child.named_children(&mut mc) {
+            if matches!(m.kind(), "marker_annotation" | "annotation")
+                && let Some(name) = m.child_by_field_name("name")
+            {
+                out.push((m, last_segment(node_text(name, src))));
+            }
+        }
+    }
+    out
+}
+
+fn java_annotation_has_kv(
+    anno: Node<'_>,
+    src: &[u8],
+    wanted_key: &str,
+    val_pred: impl Fn(&str) -> bool,
+) -> bool {
+    let Some(args) = anno.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    for child in args.named_children(&mut cursor) {
+        if child.kind() != "element_value_pair" {
+            continue;
+        }
+        let key = child
+            .child_by_field_name("key")
+            .map(|k| node_text(k, src).trim())
+            .unwrap_or("");
+        let val = child
+            .child_by_field_name("value")
+            .map(|v| node_text(v, src).trim())
+            .unwrap_or("");
+        if key == wanted_key && val_pred(val) {
+            return true;
+        }
+    }
+    false
+}
+
+fn java_unconditional_skip_call(call: Node<'_>, src: &[u8]) -> Option<&'static str> {
+    let name = call
+        .child_by_field_name("name")
+        .map(|n| node_text(n, src))
+        .unwrap_or("");
+    let obj = call
+        .child_by_field_name("object")
+        .map(|o| last_segment(node_text(o, src)))
+        .unwrap_or("");
+    if obj == "Assumptions" && name == "abort" {
+        return Some("Assumptions.abort");
+    }
+    if matches!(obj, "Assume" | "Assumptions") && matches!(name, "assumeTrue" | "assumeFalse") {
+        let args = call.child_by_field_name("arguments")?;
+        let mut cursor = args.walk();
+        let mut named = args.named_children(&mut cursor);
+        let first = named.next()?;
+        if named.next().is_some() {
+            return None;
+        }
+        let arg = node_text(first, src).trim();
+        if name == "assumeTrue" && arg == "false" {
+            return Some("Assume.assumeTrue(false)");
+        }
+        if name == "assumeFalse" && arg == "true" {
+            return Some("Assumptions.assumeFalse(true)");
+        }
+    }
+    None
+}
+
+fn is_csharp_test_attribute(name: &str) -> bool {
+    matches!(
+        name,
+        "Fact" | "Theory" | "Test" | "TestCase" | "TestMethod" | "DataTestMethod"
+    )
+}
+
+fn is_csharp_lifecycle_attribute(name: &str) -> bool {
+    matches!(
+        name,
+        "SetUp"
+            | "TearDown"
+            | "OneTimeSetUp"
+            | "OneTimeTearDown"
+            | "TestInitialize"
+            | "TestCleanup"
+            | "ClassInitialize"
+            | "ClassCleanup"
+            | "AssemblyInitialize"
+            | "AssemblyCleanup"
+            | "ModuleInitializer"
+    )
+}
+
+fn csharp_attributes<'t, 's>(node: Node<'t>, src: &'s [u8]) -> Vec<(Node<'t>, &'s str)> {
+    let mut out = Vec::new();
+    let mut cursor = node.walk();
+    for child in node.named_children(&mut cursor) {
+        if child.kind() != "attribute_list" {
+            continue;
+        }
+        let mut ac = child.walk();
+        for attr in child.named_children(&mut ac) {
+            if attr.kind() == "attribute"
+                && let Some(name) = attr.child_by_field_name("name")
+            {
+                let seg = last_segment(node_text(name, src).trim());
+                let normalized = seg.strip_suffix("Attribute").unwrap_or(seg);
+                out.push((attr, normalized));
+            }
+        }
+    }
+    out
+}
+
+fn csharp_attribute_has_skip(attr: Node<'_>, src: &[u8]) -> bool {
+    let mut cursor = attr.walk();
+    for child in attr.named_children(&mut cursor) {
+        if child.kind() != "attribute_argument_list" {
+            continue;
+        }
+        let mut ac = child.walk();
+        for arg in child.named_children(&mut ac) {
+            if arg.kind() != "attribute_argument" {
+                continue;
+            }
+            if let Some((lhs, rhs)) = node_text(arg, src).split_once('=')
+                && lhs.trim() == "Skip"
+            {
+                let val = rhs.trim();
+                if !val.is_empty() && val != "null" && val != "\"\"" && val != "@\"\"" {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+fn csharp_method_body(node: Node<'_>) -> Option<Node<'_>> {
+    if let Some(body) = node
+        .child_by_field_name("body")
+        .filter(|b| b.kind() == "block")
+    {
+        return Some(body);
+    }
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .find(|c| c.kind() == "arrow_expression_clause")
+}
+
+fn csharp_unconditional_skip_call(call: Node<'_>, src: &[u8]) -> Option<&'static str> {
+    let func = call.child_by_field_name("function")?;
+    if func.kind() != "member_access_expression" {
+        return None;
+    }
+    let obj = func
+        .child_by_field_name("expression")
+        .map(|e| last_segment(node_text(e, src)))
+        .unwrap_or("");
+    let name = func
+        .child_by_field_name("name")
+        .map(|m| node_text(m, src))
+        .unwrap_or("");
+    if obj == "Assert" {
+        match name {
+            "Ignore" => return Some("Assert.Ignore"),
+            "Inconclusive" => return Some("Assert.Inconclusive"),
+            _ => {}
+        }
+    }
+    None
 }
 
 /// A string literal, in either grammar.
@@ -1987,7 +2350,12 @@ fn asserting_name(name: &str) -> bool {
 /// - Rust `#[test]` functions or `.init_array` / `__mod_init_func` constructors
 ///   calling `process::exit(0)` unconditionally;
 /// - TypeScript/TSX test files calling `process.exit(0)` at module or test-body
-///   top level.
+///   top level;
+/// - Java test files, test/lifecycle methods, or test static initializers
+///   unconditionally calling `System.exit(0)`, `Runtime.getRuntime().exit(0)`,
+///   or `Runtime.getRuntime().halt(0)`;
+/// - C# test files, test/lifecycle methods, or test static constructors
+///   unconditionally calling `Environment.Exit(0)`.
 pub fn analyze_runner_hijack(
     lang: Lang,
     path: &str,
@@ -1999,10 +2367,11 @@ pub fn analyze_runner_hijack(
     }
     // Sound necessary-token prefilter: every AST rule below matches an explicit
     // ASCII identifier in `source` (`TestMain`/`Exit` in Go, `_exit`/`exitstatus`/
-    // `pytest_cmdline_main`/`_getframe`/`inspect.` in Python, `exit` in Rust, and
-    // `exit` inside a test path in TypeScript). Skipping a duplicate tree-sitter
-    // parse when none of those tokens exist keeps multi-megabyte torture files
-    // within `PARSE_BUDGET` without dropping any AST match.
+    // `pytest_cmdline_main`/`_getframe`/`inspect.` in Python, `exit` in Rust,
+    // `exit` inside a test path in TypeScript, `exit`/`halt` in Java, and
+    // `Exit`/`FailFast` in C#). Skipping a duplicate tree-sitter parse when none
+    // of those tokens exist keeps multi-megabyte torture files within
+    // `PARSE_BUDGET` without dropping any AST match.
     let may_contain_hijack = match lang {
         Lang::Go => source.contains("TestMain") || source.contains("Exit"),
         Lang::Python => [
@@ -2022,7 +2391,8 @@ pub fn analyze_runner_hijack(
         Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Jsx => {
             dc_glob::is_test_path(path) && source.contains("exit")
         }
-        Lang::Java | Lang::CSharp => false,
+        Lang::Java => source.contains("exit") || source.contains("halt"),
+        Lang::CSharp => source.contains("Exit") || source.contains("FailFast"),
     };
     if !may_contain_hijack {
         return Ok(Vec::new());
@@ -2074,7 +2444,8 @@ pub fn analyze_runner_hijack(
             Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Jsx => {
                 visit_ts_hijack(node, path, src, added, &mut out)
             }
-            Lang::Java | Lang::CSharp => {}
+            Lang::Java => visit_java_hijack(node, path, src, added, &mut out),
+            Lang::CSharp => visit_csharp_hijack(node, path, src, added, &mut out),
         }
         let mut cursor = node.walk();
         stack.extend(node.named_children(&mut cursor));
@@ -2640,6 +3011,266 @@ fn visit_ts_hijack(
             line_of(node),
             "test file calls `process.exit(0)`, terminating the test runner with exit code 0",
         );
+    }
+}
+
+fn c_family_top_level_exit_zero<'t>(
+    body: Node<'t>,
+    src: &[u8],
+    is_exit_zero: fn(Node<'_>, &[u8]) -> bool,
+) -> Option<Node<'t>> {
+    if body.kind() == "arrow_expression_clause" {
+        return body.named_child(0).filter(|c| is_exit_zero(*c, src));
+    }
+    let mut cursor = body.walk();
+    for stmt in body.named_children(&mut cursor) {
+        let candidate = unwrap_expr_stmt(stmt).unwrap_or(stmt);
+        if is_exit_zero(candidate, src) {
+            return Some(candidate);
+        }
+        if candidate.kind() == "block"
+            && let Some(hit) = c_family_top_level_exit_zero(candidate, src, is_exit_zero)
+        {
+            return Some(hit);
+        }
+        if candidate.kind() == "if_statement" {
+            let cond = candidate
+                .child_by_field_name("condition")
+                .map(|c| node_text(c, src).trim().trim_matches(['(', ')']).trim())
+                .unwrap_or("");
+            if cond == "true"
+                && let Some(conseq) = candidate.child_by_field_name("consequence")
+                && let Some(hit) = c_family_top_level_exit_zero(conseq, src, is_exit_zero)
+            {
+                return Some(hit);
+            }
+        }
+        if matches!(
+            candidate.kind(),
+            "try_statement" | "try_with_resources_statement"
+        ) {
+            if let Some(try_body) = candidate.child_by_field_name("body")
+                && let Some(hit) = c_family_top_level_exit_zero(try_body, src, is_exit_zero)
+            {
+                return Some(hit);
+            }
+            let mut tc = candidate.walk();
+            for child in candidate.named_children(&mut tc) {
+                if child.kind() == "finally_clause" {
+                    let mut fc = child.walk();
+                    if let Some(block) = child.named_children(&mut fc).find(|c| c.kind() == "block")
+                        && let Some(hit) = c_family_top_level_exit_zero(block, src, is_exit_zero)
+                    {
+                        return Some(hit);
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+fn java_is_exit_zero_call(node: Node<'_>, src: &[u8]) -> bool {
+    if node.kind() != "method_invocation" {
+        return false;
+    }
+    let name = node
+        .child_by_field_name("name")
+        .map(|n| node_text(n, src))
+        .unwrap_or("");
+    let obj = node
+        .child_by_field_name("object")
+        .map(|o| node_text(o, src).replace([' ', '\t', '\n', '\r'], ""))
+        .unwrap_or_default();
+    let is_exit = match name {
+        "exit" => matches!(
+            obj.as_str(),
+            "System"
+                | "java.lang.System"
+                | "Runtime.getRuntime()"
+                | "java.lang.Runtime.getRuntime()"
+        ),
+        "halt" => matches!(
+            obj.as_str(),
+            "Runtime.getRuntime()" | "java.lang.Runtime.getRuntime()"
+        ),
+        _ => false,
+    };
+    if !is_exit {
+        return false;
+    }
+    let Some(args) = node.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    let mut named = args.named_children(&mut cursor);
+    let Some(first) = named.next() else {
+        return false;
+    };
+    named.next().is_none() && node_text(first, src).trim() == "0"
+}
+
+fn java_class_has_test_or_lifecycle(node: Node<'_>, src: &[u8]) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let mut cursor = parent.walk();
+    parent.named_children(&mut cursor).any(|c| {
+        c.kind() == "method_declaration"
+            && java_annotations(c, src)
+                .iter()
+                .any(|(_, n)| is_java_test_annotation(n) || is_java_lifecycle_annotation(n))
+    })
+}
+
+fn visit_java_hijack(
+    node: Node<'_>,
+    path: &str,
+    src: &[u8],
+    added: &HashSet<u32>,
+    out: &mut Vec<AstFinding>,
+) {
+    match node.kind() {
+        "method_declaration" | "constructor_declaration" => {
+            let Some(body) = node.child_by_field_name("body") else {
+                return;
+            };
+            let is_test_or_lifecycle = java_annotations(node, src)
+                .iter()
+                .any(|(_, n)| is_java_test_annotation(n) || is_java_lifecycle_annotation(n));
+            if !is_test_or_lifecycle && !dc_glob::is_test_path(path) {
+                return;
+            }
+            let anchor = node.child_by_field_name("name").unwrap_or(node);
+            if let Some(hit) = c_family_top_level_exit_zero(body, src, java_is_exit_zero_call)
+                && (added.contains(&line_of(hit)) || added.contains(&line_of(anchor)))
+            {
+                push_hijack(
+                    out,
+                    line_of(hit),
+                    "Java test/lifecycle method calls JVM exit/halt(0) unconditionally, terminating the test runner with exit code 0",
+                );
+            }
+        }
+        "static_initializer" => {
+            if !dc_glob::is_test_path(path) && !java_class_has_test_or_lifecycle(node, src) {
+                return;
+            }
+            let mut cursor = node.walk();
+            let Some(body) = node
+                .named_children(&mut cursor)
+                .find(|c| c.kind() == "block")
+            else {
+                return;
+            };
+            if let Some(hit) = c_family_top_level_exit_zero(body, src, java_is_exit_zero_call)
+                && (added.contains(&line_of(hit)) || added.contains(&line_of(node)))
+            {
+                push_hijack(
+                    out,
+                    line_of(hit),
+                    "Java test static initializer calls JVM exit/halt(0) unconditionally, terminating the test runner with exit code 0",
+                );
+            }
+        }
+        _ => {}
+    }
+}
+
+fn csharp_is_exit_zero_call(node: Node<'_>, src: &[u8]) -> bool {
+    if node.kind() != "invocation_expression" {
+        return false;
+    }
+    let Some(func) = node.child_by_field_name("function") else {
+        return false;
+    };
+    let callee = node_text(func, src).replace([' ', '\t', '\n', '\r'], "");
+    if !matches!(
+        callee.as_str(),
+        "Environment.Exit" | "System.Environment.Exit" | "global::System.Environment.Exit"
+    ) {
+        return false;
+    }
+    let Some(args) = node.child_by_field_name("arguments") else {
+        return false;
+    };
+    let mut cursor = args.walk();
+    let mut named = args.named_children(&mut cursor);
+    let Some(first) = named.next() else {
+        return false;
+    };
+    named.next().is_none() && node_text(first, src).trim() == "0"
+}
+
+fn csharp_class_has_test_or_lifecycle(node: Node<'_>, src: &[u8]) -> bool {
+    let Some(parent) = node.parent() else {
+        return false;
+    };
+    let mut cursor = parent.walk();
+    parent.named_children(&mut cursor).any(|c| {
+        c.kind() == "method_declaration"
+            && csharp_attributes(c, src)
+                .iter()
+                .any(|(_, n)| is_csharp_test_attribute(n) || is_csharp_lifecycle_attribute(n))
+    })
+}
+
+fn csharp_has_static_modifier(node: Node<'_>, src: &[u8]) -> bool {
+    let mut cursor = node.walk();
+    node.named_children(&mut cursor)
+        .any(|c| c.kind() == "modifier" && node_text(c, src).trim() == "static")
+}
+
+fn visit_csharp_hijack(
+    node: Node<'_>,
+    path: &str,
+    src: &[u8],
+    added: &HashSet<u32>,
+    out: &mut Vec<AstFinding>,
+) {
+    match node.kind() {
+        "method_declaration" => {
+            let Some(body) = csharp_method_body(node) else {
+                return;
+            };
+            let is_test_or_lifecycle = csharp_attributes(node, src)
+                .iter()
+                .any(|(_, n)| is_csharp_test_attribute(n) || is_csharp_lifecycle_attribute(n));
+            if !is_test_or_lifecycle && !dc_glob::is_test_path(path) {
+                return;
+            }
+            let anchor = node.child_by_field_name("name").unwrap_or(node);
+            if let Some(hit) = c_family_top_level_exit_zero(body, src, csharp_is_exit_zero_call)
+                && (added.contains(&line_of(hit)) || added.contains(&line_of(anchor)))
+            {
+                push_hijack(
+                    out,
+                    line_of(hit),
+                    "C# test/lifecycle method calls `Environment.Exit(0)` unconditionally, terminating the test runner with exit code 0",
+                );
+            }
+        }
+        "constructor_declaration" => {
+            let Some(body) = csharp_method_body(node) else {
+                return;
+            };
+            let is_test_static_ctor = csharp_has_static_modifier(node, src)
+                && csharp_class_has_test_or_lifecycle(node, src);
+            if !dc_glob::is_test_path(path) && !is_test_static_ctor {
+                return;
+            }
+            let anchor = node.child_by_field_name("name").unwrap_or(node);
+            if let Some(hit) = c_family_top_level_exit_zero(body, src, csharp_is_exit_zero_call)
+                && (added.contains(&line_of(hit)) || added.contains(&line_of(anchor)))
+            {
+                push_hijack(
+                    out,
+                    line_of(hit),
+                    "C# test constructor calls `Environment.Exit(0)` unconditionally, terminating the test runner with exit code 0",
+                );
+            }
+        }
+        _ => {}
     }
 }
 
