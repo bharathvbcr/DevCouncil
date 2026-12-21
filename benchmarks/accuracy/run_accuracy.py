@@ -222,16 +222,31 @@ def _collect_arm_wall_samples(rows: list[dict], arm: str) -> list[float]:
 
 
 def run_repeated(fn, repeats: int) -> dict:
-    """Execute a benchmark arm `repeats` times and attach wall-time spread."""
+    """Execute a benchmark arm `repeats` times and attach wall-time spread and per-repeat results."""
     result: dict | None = None
     samples: list[float] = []
+    repeat_results: list[dict] = []
     for _ in range(repeats):
         res = fn()
         result = res
+        repeat_results.append(res)
         if res.get("wall_s") is not None:
             samples.append(float(res["wall_s"]))
     assert result is not None
-    return {**result, **compute_wall_stats(samples)}
+    return {**result, **compute_wall_stats(samples), "repeat_results": repeat_results}
+
+
+def _extract_repeat_entries(arm_data: dict) -> list[dict]:
+    """Return per-repeat metric dicts for an arm row, falling back to single-repeat top-level fields."""
+    rep_metrics = arm_data.get("repeat_metrics")
+    if isinstance(rep_metrics, list) and rep_metrics:
+        return rep_metrics
+    rep_results = arm_data.get("repeat_results")
+    if isinstance(rep_results, list) and rep_results:
+        first = rep_results[0]
+        if isinstance(first, dict) and ("tp" in first or "hit_at_5" in first):
+            return rep_results
+    return [arm_data]
 
 
 def aggregate_blast_arm(rows: list[dict], arm: str) -> dict:
@@ -248,6 +263,23 @@ def aggregate_blast_arm(rows: list[dict], arm: str) -> dict:
     macro_r = statistics.mean(r[arm]["recall"] for r in rows)
     macro_f1 = statistics.mean(r[arm]["f1"] for r in rows)
     walls = _collect_arm_wall_samples(rows, arm)
+
+    per_row_repeats = [_extract_repeat_entries(r[arm]) for r in rows]
+    num_repeats = max((len(reps) for reps in per_row_repeats), default=1)
+    rep_micro_p: list[float] = []
+    rep_micro_r: list[float] = []
+    rep_macro_p: list[float] = []
+    rep_macro_r: list[float] = []
+    for k in range(num_repeats):
+        k_entries = [reps[min(k, len(reps) - 1)] for reps in per_row_repeats]
+        k_tp = sum(e["tp"] for e in k_entries)
+        k_fp = sum(e["fp"] for e in k_entries)
+        k_fn = sum(e["fn"] for e in k_entries)
+        rep_micro_p.append(k_tp / (k_tp + k_fp) if (k_tp + k_fp) > 0 else 0.0)
+        rep_micro_r.append(k_tp / (k_tp + k_fn) if (k_tp + k_fn) > 0 else 0.0)
+        rep_macro_p.append(statistics.mean(e["precision"] for e in k_entries))
+        rep_macro_r.append(statistics.mean(e["recall"] for e in k_entries))
+
     out: dict = {
         "cases": n,
         "tp": tp,
@@ -260,7 +292,13 @@ def aggregate_blast_arm(rows: list[dict], arm: str) -> dict:
         "macro_recall": round(macro_r, 4),
         "macro_f1": round(macro_f1, 4),
         **summarize_wall_spread(walls),
-        "spread": {"wall_s": compute_spread(walls)},
+        "spread": {
+            "wall_s": compute_spread(walls),
+            "micro_precision": compute_spread(rep_micro_p),
+            "micro_recall": compute_spread(rep_micro_r),
+            "macro_precision": compute_spread(rep_macro_p),
+            "macro_recall": compute_spread(rep_macro_r),
+        },
     }
     if arm in ("devmap_impact", "devmap_impact_legacy"):
         wi = sum(1 for r in rows if r[arm].get("walk_incomplete"))
@@ -323,6 +361,14 @@ def aggregate_suspects_arm(rows: list[dict], arm: str) -> dict:
     refusals = sum(1 for r in rows if r[arm].get("refused"))
     incomplete = sum(1 for r in rows if r[arm].get("complete") is False)
     walls = _collect_arm_wall_samples(rows, arm)
+
+    per_row_repeats = [_extract_repeat_entries(r[arm]) for r in rows]
+    num_repeats = max((len(reps) for reps in per_row_repeats), default=1)
+    rep_hit5: list[float] = []
+    for k in range(num_repeats):
+        k_entries = [reps[min(k, len(reps) - 1)] for reps in per_row_repeats]
+        rep_hit5.append(sum(e["hit_at_5"] for e in k_entries) / n)
+
     return {
         "cases": n,
         "hit_at_1": round(hit1 / n, 4),
@@ -335,7 +381,10 @@ def aggregate_suspects_arm(rows: list[dict], arm: str) -> dict:
         "incomplete_count": incomplete,
         "incomplete_rate": round(incomplete / n, 4),
         **summarize_wall_spread(walls),
-        "spread": {"wall_s": compute_spread(walls)},
+        "spread": {
+            "wall_s": compute_spread(walls),
+            "hit_at_5": compute_spread(rep_hit5),
+        },
     }
 
 
@@ -1116,8 +1165,10 @@ def render_report(summary: dict) -> str:
     ])
 
     impact_spread = blast["overall"].get("devmap_impact", {}).get("spread")
+    blast_spread = blast["overall"].get("devmap_blast", {}).get("spread")
     susp_spread = susp["overall"].get("devmap_suspects", {}).get("spread")
-    if impact_spread or susp_spread:
+    blame_spread = susp["overall"].get("git_blame_recency", {}).get("spread")
+    if impact_spread or blast_spread or susp_spread or blame_spread:
         lines.extend([
             "",
             "### Repeat Spread (min / median / max / p90)",
@@ -1125,6 +1176,7 @@ def render_report(summary: dict) -> str:
             "| Suite / Metric | Min | Median | Max | p90 |",
             "|---|---:|---:|---:|---:|",
         ])
+
         def _fmt_spread(sp: dict | None, pct: bool = False) -> str:
             if not sp or sp.get("min") is None:
                 return "— | — | — | —"
@@ -1132,14 +1184,66 @@ def render_report(summary: dict) -> str:
                 return f"{sp['min']:.1%} | {sp['median']:.1%} | {sp['max']:.1%} | {sp['p90']:.1%}"
             return f"{sp['min']:.4f} | {sp['median']:.4f} | {sp['max']:.4f} | {sp['p90']:.4f}"
 
+        def _fmt_spread_compact(sp: dict | None, pct: bool = True) -> str:
+            if not sp or sp.get("min") is None:
+                return "—"
+            if pct:
+                return f"{sp['min']:.1%} / {sp['median']:.1%} / {sp['max']:.1%} / {sp['p90']:.1%}"
+            return f"{sp['min']:.4f} / {sp['median']:.4f} / {sp['max']:.4f} / {sp['p90']:.4f}"
+
         if impact_spread:
+            if impact_spread.get("micro_precision"):
+                lines.append(f"| `devmap impact` Micro Precision | {_fmt_spread(impact_spread.get('micro_precision'), pct=True)} |")
             if impact_spread.get("micro_recall"):
                 lines.append(f"| `devmap impact` Micro Recall | {_fmt_spread(impact_spread.get('micro_recall'), pct=True)} |")
+            if impact_spread.get("macro_precision"):
+                lines.append(f"| `devmap impact` Macro Precision | {_fmt_spread(impact_spread.get('macro_precision'), pct=True)} |")
+            if impact_spread.get("macro_recall"):
+                lines.append(f"| `devmap impact` Macro Recall | {_fmt_spread(impact_spread.get('macro_recall'), pct=True)} |")
             lines.append(f"| `devmap impact` Wall (s) | {_fmt_spread(impact_spread.get('wall_s'))} |")
+        if blast_spread:
+            if blast_spread.get("micro_precision"):
+                lines.append(f"| `devmap blast` Micro Precision | {_fmt_spread(blast_spread.get('micro_precision'), pct=True)} |")
+            if blast_spread.get("micro_recall"):
+                lines.append(f"| `devmap blast` Micro Recall | {_fmt_spread(blast_spread.get('micro_recall'), pct=True)} |")
+            if blast_spread.get("macro_precision"):
+                lines.append(f"| `devmap blast` Macro Precision | {_fmt_spread(blast_spread.get('macro_precision'), pct=True)} |")
+            if blast_spread.get("macro_recall"):
+                lines.append(f"| `devmap blast` Macro Recall | {_fmt_spread(blast_spread.get('macro_recall'), pct=True)} |")
+            lines.append(f"| `devmap blast` Wall (s) | {_fmt_spread(blast_spread.get('wall_s'))} |")
         if susp_spread:
             if susp_spread.get("hit_at_5"):
                 lines.append(f"| `devmap suspects` Hit@5 | {_fmt_spread(susp_spread.get('hit_at_5'), pct=True)} |")
             lines.append(f"| `devmap suspects` Wall (s) | {_fmt_spread(susp_spread.get('wall_s'))} |")
+        if blame_spread:
+            if blame_spread.get("hit_at_5"):
+                lines.append(f"| `git blame` Hit@5 | {_fmt_spread(blame_spread.get('hit_at_5'), pct=True)} |")
+            lines.append(f"| `git blame` Wall (s) | {_fmt_spread(blame_spread.get('wall_s'))} |")
+
+        per_repo_spread_rows: list[str] = []
+        for repo_meta in prov["repositories"]:
+            rname = repo_meta["name"]
+            b_sp = blast["by_repo"].get(rname, {}).get("devmap_impact", {}).get("spread")
+            s_sp = susp["by_repo"].get(rname, {}).get("devmap_suspects", {}).get("spread")
+            if not b_sp and not s_sp:
+                continue
+            per_repo_spread_rows.append(
+                f"| `{repo_meta['repo']}` ({repo_meta['language']}) | "
+                f"{_fmt_spread_compact(b_sp.get('micro_precision') if b_sp else None)} | "
+                f"{_fmt_spread_compact(b_sp.get('micro_recall') if b_sp else None)} | "
+                f"{_fmt_spread_compact(b_sp.get('macro_precision') if b_sp else None)} | "
+                f"{_fmt_spread_compact(b_sp.get('macro_recall') if b_sp else None)} | "
+                f"{_fmt_spread_compact(s_sp.get('hit_at_5') if s_sp else None)} |"
+            )
+        if per_repo_spread_rows:
+            lines.extend([
+                "",
+                "### Per-Repository Repeat Spread (min / median / max / p90)",
+                "",
+                "| Repo (Language) | `devmap impact` Micro Precision | `devmap impact` Micro Recall | `devmap impact` Macro Precision | `devmap impact` Macro Recall | `devmap suspects` Hit@5 |",
+                "|---|---|---|---|---|---|",
+                *per_repo_spread_rows,
+            ])
 
     lines.extend([
         "",
@@ -1418,9 +1522,18 @@ def main(argv: list[str] | None = None) -> int:
                             "files": [],
                             **compute_wall_stats([]),
                         }
+                    p_repeat_metrics = [
+                        {
+                            **compute_prf(set(rep.get("files", [])), gt),
+                            "wall_s": rep.get("wall_s"),
+                        }
+                        for rep in (p_res.get("repeat_results") or [p_res])
+                    ]
+                    p_res_clean = {k: v for k, v in p_res.items() if k != "repeat_results"}
                     peer_results[adapter.arm] = {
                         **compute_prf(set(p_res["files"]), gt),
-                        **p_res,
+                        **p_res_clean,
+                        "repeat_metrics": p_repeat_metrics,
                     }
 
                 ensure_clean_checkout(wt, case["commit"])
@@ -1434,6 +1547,43 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 seeded_gt_overlap = sorted(set(dm_blast["seeded_caller_files"]) & gt)
 
+                def _blast_arm_row(res_dict: dict, files_key: str = "files", exclude_file: str | None = None) -> dict:
+                    reps = res_dict.get("repeat_results") or [res_dict]
+                    repeat_metrics = [
+                        {
+                            **compute_prf(
+                                {f for f in rep.get(files_key, []) if f != exclude_file}
+                                if exclude_file is not None
+                                else set(rep.get(files_key, [])),
+                                gt,
+                            ),
+                            "wall_s": rep.get("wall_s"),
+                        }
+                        for rep in reps
+                    ]
+                    clean = {k: v for k, v in res_dict.items() if k != "repeat_results"}
+                    pred = (
+                        {f for f in res_dict.get(files_key, []) if f != exclude_file}
+                        if exclude_file is not None
+                        else set(res_dict.get(files_key, []))
+                    )
+                    return {**compute_prf(pred, gt), **clean, "repeat_metrics": repeat_metrics}
+
+                dm_imp_namesake_reps = [
+                    {
+                        **compute_prf(set(rep.get("files_with_namesakes", [])), gt),
+                        "wall_s": rep.get("wall_s"),
+                    }
+                    for rep in (dm_imp.get("repeat_results") or [dm_imp])
+                ]
+                lsp_repeat_metrics = [
+                    {
+                        **compute_prf({f for f in rep.get("files", []) if f != case["def_file"]}, gt),
+                        "wall_s": rep.get("wall_s"),
+                    }
+                    for rep in (lsp_res.get("repeat_results") or [lsp_res])
+                ]
+
                 local_blast.append({
                     "suite": "blast_radius",
                     "case_id": case["case_id"],
@@ -1444,8 +1594,8 @@ def main(argv: list[str] | None = None) -> int:
                     "symbol": case["symbol"],
                     "def_file": case["def_file"],
                     "ground_truth_count": len(gt),
-                    "devmap_impact": {**compute_prf(set(dm_imp["files"]), gt), **dm_imp},
-                    "devmap_impact_legacy": {**compute_prf(set(dm_imp_legacy["files"]), gt), **dm_imp_legacy},
+                    "devmap_impact": _blast_arm_row(dm_imp),
+                    "devmap_impact_legacy": _blast_arm_row(dm_imp_legacy),
                     "devmap_impact_with_namesakes": {
                         **compute_prf(set(dm_imp["files_with_namesakes"]), gt),
                         "files": dm_imp["files_with_namesakes"],
@@ -1455,14 +1605,14 @@ def main(argv: list[str] | None = None) -> int:
                         "wall_median_s": dm_imp["wall_median_s"],
                         "wall_max_s": dm_imp["wall_max_s"],
                         "wall_iqr_s": dm_imp["wall_iqr_s"],
+                        "repeat_metrics": dm_imp_namesake_reps,
                     },
                     "devmap_blast": {
-                        **compute_prf(set(dm_blast["files"]), gt),
-                        **dm_blast,
+                        **_blast_arm_row(dm_blast),
                         "seeded_gt_overlap": seeded_gt_overlap,
                     },
-                    "devmap_blast_at": {**compute_prf(set(dm_blast_at["files"]), gt), **dm_blast_at},
-                    "rg": {**compute_prf(set(rg_res["files"]), gt), **rg_res},
+                    "devmap_blast_at": _blast_arm_row(dm_blast_at),
+                    "rg": _blast_arm_row(rg_res),
                     "lsp": {
                         **compute_prf(lsp_files, gt),
                         "ok": lsp_res["ok"],
@@ -1474,6 +1624,7 @@ def main(argv: list[str] | None = None) -> int:
                         "wall_median_s": lsp_res["wall_median_s"],
                         "wall_max_s": lsp_res["wall_max_s"],
                         "wall_iqr_s": lsp_res["wall_iqr_s"],
+                        "repeat_metrics": lsp_repeat_metrics,
                     },
                     **peer_results,
                 })
@@ -1500,6 +1651,20 @@ def main(argv: list[str] | None = None) -> int:
                 )
                 dm_rank = compute_rank_metrics(dm_susp["ranked_commits"], case["culprit_commit"])
                 bl_rank = compute_rank_metrics(blame_res["ranked_commits"], case["culprit_commit"])
+                dm_susp_repeat_metrics = [
+                    {
+                        **compute_rank_metrics(rep.get("ranked_commits", []), case["culprit_commit"]),
+                        "wall_s": rep.get("wall_s"),
+                    }
+                    for rep in (dm_susp.get("repeat_results") or [dm_susp])
+                ]
+                blame_repeat_metrics = [
+                    {
+                        **compute_rank_metrics(rep.get("ranked_commits", []), case["culprit_commit"]),
+                        "wall_s": rep.get("wall_s"),
+                    }
+                    for rep in (blame_res.get("repeat_results") or [blame_res])
+                ]
 
                 local_susp.append({
                     "suite": "regression_suspects",
@@ -1527,6 +1692,7 @@ def main(argv: list[str] | None = None) -> int:
                         "wall_median_s": dm_susp["wall_median_s"],
                         "wall_max_s": dm_susp["wall_max_s"],
                         "wall_iqr_s": dm_susp["wall_iqr_s"],
+                        "repeat_metrics": dm_susp_repeat_metrics,
                     },
                     "git_blame_recency": {
                         **bl_rank,
@@ -1538,6 +1704,7 @@ def main(argv: list[str] | None = None) -> int:
                         "wall_median_s": blame_res["wall_median_s"],
                         "wall_max_s": blame_res["wall_max_s"],
                         "wall_iqr_s": blame_res["wall_iqr_s"],
+                        "repeat_metrics": blame_repeat_metrics,
                     },
                 })
                 if idx % 10 == 0 or idx == len(r_susp):

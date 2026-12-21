@@ -4045,6 +4045,25 @@ fn a_stale_or_missing_measurement_is_an_open_gate() {
 }
 
 #[test]
+fn all_recall_keys_have_pinned_corpora_in_corpora_json() {
+    let (pins, _) = load_pins();
+    let pinned_langs: BTreeSet<&str> = pins
+        .iter()
+        .flat_map(|p| p.languages.iter().map(String::as_str))
+        .collect();
+    for key in RECALL_KEYS {
+        let lang = match key {
+            "rust_free_self" | "rust_non_self" => "rust",
+            other => other,
+        };
+        assert!(
+            pinned_langs.contains(lang),
+            "RECALL_KEYS entry {key:?} (language {lang:?}) has no pinned corpus in corpora.json; pinned languages: {pinned_langs:?}"
+        );
+    }
+}
+
+#[test]
 fn open_gates_flags_unpinned_recall_keys_including_c_and_java() {
     let (pins, g) = load_pins();
     let record = load_record();

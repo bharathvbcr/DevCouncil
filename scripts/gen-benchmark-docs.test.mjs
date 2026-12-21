@@ -171,6 +171,8 @@ describe("drift detection (--check)", () => {
         "benchmarks/results/competition/20261221-sixtool-accuracy/summary.json",
         "benchmarks/results/accuracy/20261216-multirepo/REPORT.md",
         "benchmarks/results/accuracy/20261216-multirepo/summary.json",
+        "benchmarks/results/accuracy/20261221-multirepo/REPORT.md",
+        "benchmarks/results/accuracy/20261221-multirepo/summary.json",
       ]) {
         const dst = path.join(tmp, rel);
         fs.mkdirSync(path.dirname(dst), { recursive: true });
@@ -392,6 +394,8 @@ describe("validateComparisonClaims", () => {
         "benchmarks/results/competition/20261221-sixtool-accuracy/summary.json",
         "benchmarks/results/accuracy/20261216-multirepo/REPORT.md",
         "benchmarks/results/accuracy/20261216-multirepo/summary.json",
+        "benchmarks/results/accuracy/20261221-multirepo/REPORT.md",
+        "benchmarks/results/accuracy/20261221-multirepo/summary.json",
       ]) {
         const dst = path.join(tmp, rel);
         fs.mkdirSync(path.dirname(dst), { recursive: true });
