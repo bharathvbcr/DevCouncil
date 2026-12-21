@@ -21,6 +21,20 @@ use std::path::Path;
 /// [`Store::coverage_gap_rows_in`].
 pub type CoverageGapRows = (Vec<(String, String, String)>, usize);
 
+/// Explicit FTS5 health probe tier separating hot-path readiness checks from
+/// deep shadow-table and `fts5vocab` integrity verification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FtsProbeTier {
+    /// Hot-path O(1) readiness probe (`nodes_fts_config` readability +
+    /// single-symbol `nodes_fts MATCH`). Used by incremental `devmap build`
+    /// and hot-path `store_health`.
+    Fast,
+    /// Deep integrity probe running `check_full_text_index_integrity` (and
+    /// optional whole-generation symbol reachability). When `bypass_watermark`
+    /// is false, honors a verified generation-scoped FTS5 integrity watermark.
+    Deep { whole: bool, bypass_watermark: bool },
+}
+
 thread_local! {
     /// Full [`Store::status_snapshot`] reads on this thread, for the test that
     /// pins how many one `status` takes.
@@ -1710,18 +1724,23 @@ impl Store {
     ///
     /// A MATCH that finds nothing for a symbol whose row is still reachable is
     /// reported too: the rows survived and the postings that find them did not.
+    /// Explicit FTS5 health probe tier separating hot-path readiness checks
+    /// from deep shadow-table and `fts5vocab` integrity scans.
     fn fts_health_locked(
         &self,
         snapshot: &rusqlite::Transaction<'_>,
         generation: u32,
         node_count: usize,
-        whole: bool,
+        tier: FtsProbeTier,
     ) -> Result<(Option<String>, bool)> {
         if node_count == 0 {
             return Ok((None, false));
         }
         let unreadable = |error: rusqlite::Error| -> Result<(Option<String>, bool)> {
-            if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt) {
+            let is_fts_corrupt = error.sqlite_error_code()
+                == Some(rusqlite::ErrorCode::DatabaseCorrupt)
+                || error.to_string().contains("fts5");
+            if is_fts_corrupt {
                 Ok((
                     Some(fts_damage_reason(&format!(
                         "the full-text index (`nodes_fts`) could not be read: {error}"
@@ -1733,6 +1752,25 @@ impl Store {
             }
         };
 
+        // Fast-tier readability check 1: verify `nodes_fts_config` is readable
+        // and non-empty (an empty config table indicates damaged FTS5 metadata).
+        match snapshot.query_row("SELECT COUNT(*) FROM nodes_fts_config", [], |row| {
+            row.get::<_, i64>(0)
+        }) {
+            Ok(0) => {
+                return Ok((
+                    Some(fts_damage_reason(
+                        "the full-text index configuration (`nodes_fts_config`) is empty",
+                    )),
+                    false,
+                ));
+            }
+            Ok(_) => {}
+            Err(error) => return unreadable(error),
+        }
+
+        // Fast-tier readability check 2: single-symbol `nodes_fts MATCH` probe
+        // catching unreadable postings and zero-hit symbol regressions.
         let probe: Option<String> = snapshot
             .query_row(
                 "SELECT n.name
@@ -1769,12 +1807,31 @@ impl Store {
             None => None,
         };
 
-        // Fast path: when the generation-scoped FTS5 integrity watermark
-        // matches the current SQLite file header + WAL/file state, skip the
-        // 15-table PRAGMA integrity_check and 3-index fts5vocab deep scan (and
-        // the whole-generation reachable count when `whole_verified` is set),
-        // relying on the O(1) MATCH readability probe above.
-        if Self::fts_watermark_matches(snapshot, self.db_path.as_deref(), generation, whole)? {
+        let (whole, bypass_watermark) = match tier {
+            FtsProbeTier::Fast => {
+                return match (&probe, probe_hits) {
+                    (Some(name), Some(0)) => Ok((
+                        Some(fts_damage_reason(&format!(
+                            "the full-text index holds generation {generation}'s rows but finds none \
+                             of them: a search for its symbol {name:?} matched nothing"
+                        ))),
+                        false,
+                    )),
+                    _ => Ok((None, false)),
+                };
+            }
+            FtsProbeTier::Deep {
+                whole,
+                bypass_watermark,
+            } => (whole, bypass_watermark),
+        };
+
+        // Deep-tier watermark short-circuit: when allowed and the generation-scoped
+        // FTS5 integrity watermark matches the current SQLite file header + WAL/file
+        // state, skip the 15-table PRAGMA integrity_check and 3-index fts5vocab scan.
+        if !bypass_watermark
+            && Self::fts_watermark_matches(snapshot, self.db_path.as_deref(), generation, whole)?
+        {
             return match (&probe, probe_hits) {
                 (Some(name), Some(0)) => Ok((
                     Some(fts_damage_reason(&format!(
@@ -1875,22 +1932,39 @@ impl Store {
     /// nothing changed. The answer is the reason text, which already names the
     /// remedy; `None` is "no generation" or "the index is readable and whole".
     pub fn search_index_damage(&self) -> Result<Option<String>> {
-        self.search_index_damage_at(true)
+        self.search_index_damage_at(FtsProbeTier::Deep {
+            whole: true,
+            bypass_watermark: false,
+        })
+    }
+
+    /// Deep FTS5 audit bypassing the integrity watermark: always runs
+    /// `check_full_text_index_integrity` and whole-generation reachability.
+    /// Used by `devmap build --full`.
+    pub fn search_index_damage_deep(&self) -> Result<Option<String>> {
+        self.search_index_damage_at(FtsProbeTier::Deep {
+            whole: true,
+            bypass_watermark: true,
+        })
+    }
+
+    /// Fast-tier FTS5 readiness probe for incremental `devmap build` and
+    /// hot-path queries: checks `nodes_fts_config` readability and runs a
+    /// single-symbol `nodes_fts MATCH` probe without running full shadow-table
+    /// `PRAGMA integrity_check` or `fts5vocab` scans.
+    pub fn search_index_fast_probe(&self) -> Result<Option<String>> {
+        self.search_index_damage_at(FtsProbeTier::Fast)
     }
 
     /// [`Self::search_index_damage`] without the whole-index count: only whether
-    /// the index can be read and finds the generation's own symbol.
-    ///
-    /// For a caller on a hot path. `devmap build` asks this before it decides
-    /// nothing changed, and a no-change build is the common one; the count
-    /// behind [`Self::search_index_damage`] walks every symbol through the
-    /// index (measured: +15% instructions on an unchanged 1,893-file build).
-    /// Both depths read every shadow table of the index page by page, so
-    /// neither surface can miss a damaged page the other reports. What the cheap
-    /// depth leaves to `status` is the *logical* loss: rows missing from an
-    /// index that reads cleanly.
+    /// the index can be read and finds the generation's own symbol (with
+    /// watermark-gated deep verification when the watermark is absent or
+    /// invalidated).
     pub fn search_index_unreadable(&self) -> Result<Option<String>> {
-        self.search_index_damage_at(false)
+        self.search_index_damage_at(FtsProbeTier::Deep {
+            whole: false,
+            bypass_watermark: false,
+        })
     }
 
     /// Number of uncached [`Self::store_health`] probes performed on this handle.
@@ -1954,7 +2028,7 @@ impl Store {
                 params![generation],
                 |row| row.get::<_, i64>(0).map(|found| found as usize),
             )?;
-            match self.fts_health_locked(&snapshot, generation, has_nodes, false) {
+            match self.fts_health_locked(&snapshot, generation, has_nodes, FtsProbeTier::Fast) {
                 Ok((reason, _needs_refresh)) => reason,
                 Err(error) => Some(fts_damage_reason(&format!(
                     "the full-text index (`nodes_fts`) could not be read: {error}"
@@ -2050,7 +2124,8 @@ impl Store {
         Ok(summary)
     }
 
-    fn search_index_damage_at(&self, whole: bool) -> Result<Option<String>> {
+    fn search_index_damage_at(&self, tier: FtsProbeTier) -> Result<Option<String>> {
+        let whole = matches!(tier, FtsProbeTier::Deep { whole: true, .. });
         let conn = lock_conn(&self.conn)?;
         let (generation, result, needs_refresh) = {
             let snapshot = conn.unchecked_transaction()?;
@@ -2070,7 +2145,7 @@ impl Store {
                 )?
             };
             let (result, needs_refresh) =
-                self.fts_health_locked(&snapshot, generation, node_count, whole)?;
+                self.fts_health_locked(&snapshot, generation, node_count, tier)?;
             (generation, result, needs_refresh)
         };
         if needs_refresh && !self.read_only {
@@ -3089,7 +3164,15 @@ generation {latest}; run `devmap status` to re-verify",
         };
         // Inside the same snapshot as the node count it is compared against.
         let (fts_reason, fts_needs_watermark_refresh) = match latest {
-            Some(generation) => self.fts_health_locked(&snapshot, generation, node_count, true)?,
+            Some(generation) => self.fts_health_locked(
+                &snapshot,
+                generation,
+                node_count,
+                FtsProbeTier::Deep {
+                    whole: true,
+                    bypass_watermark: false,
+                },
+            )?,
             None => (None, false),
         };
         let search_index_damaged = fts_reason.is_some();

@@ -259,6 +259,10 @@ required-features = ["parse"]
 name = "streaming_sidecar_parity"
 required-features = ["parse"]
 
+[[test]]
+name = "delta_reuse_sqlite"
+required-features = ["parse"]
+
 # Not `[lints] workspace = true`: its SQLite generation handling and the CSR graph use unsafe blocks, and the workspace's
 # `unsafe_code = "forbid"` would refuse that. Clippy is held at the workspace's
 # level.

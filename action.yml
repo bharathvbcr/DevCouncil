@@ -24,7 +24,7 @@ inputs:
     required: false
     default: "bharathvbcr/DevCouncil"
   binary-dir:
-    description: "Optional directory outside $GITHUB_WORKSPACE containing pre-built devcouncil, devmap, dcverify, and dcredact binaries"
+    description: "Optional directory outside $GITHUB_WORKSPACE containing pre-built devcouncil, devmap, dcverify, dcredact, and dc-compat binaries"
     required: false
     default: ""
   dcredact:
@@ -241,6 +241,13 @@ runs:
           exit 2
         fi
         ensure_outside_untrusted "$BIN_DIR/devcouncil" >/dev/null
+        if [ -e "$BIN_DIR/dc-compat" ]; then
+          if [ ! -x "$BIN_DIR/dc-compat" ]; then
+            echo "::error::devcouncil pr-gate: bundled dc-compat in binary directory is not executable"
+            exit 2
+          fi
+          ensure_outside_untrusted "$BIN_DIR/dc-compat" >/dev/null
+        fi
 
         echo "bin_dir=$BIN_DIR" >> "$GITHUB_OUTPUT"
 

@@ -23,6 +23,7 @@ func TestWarmMCPHelperProcess(t *testing.T) {
 	mode := os.Getenv("WARM_HELPER_MODE")
 	countFile := os.Getenv("WARM_HELPER_COUNT_FILE")
 	repoRoot := os.Getenv("WARM_HELPER_ROOT")
+	statusFixtureFile := os.Getenv("WARM_HELPER_STATUS_FILE")
 
 	// Strip test flags: look at arguments after "--"
 	var args []string
@@ -63,6 +64,15 @@ func TestWarmMCPHelperProcess(t *testing.T) {
 		appendLine("cli")
 		if len(args) >= 2 && args[1] == "status" {
 			appendLine("cli_status")
+			if statusFixtureFile != "" {
+				raw, err := os.ReadFile(statusFixtureFile)
+				if err != nil {
+					_, _ = fmt.Fprintf(os.Stderr, "read status fixture: %v\n", err)
+					os.Exit(2)
+				}
+				_, _ = os.Stdout.Write(append(raw, '\n'))
+				os.Exit(0)
+			}
 			if mode == "unbuilt" {
 				_, _ = fmt.Fprintf(os.Stdout, `{"db_path":%q,"generation_id":0,"node_count":0,"edge_count":0,"is_fresh":false,"host_contract_version":%d,"binary_version":"0.2.5-test","schema_version":0,"expected_schema_version":19,"schema_relation":"missing","reader_ready":false,"query_ready":false,"capabilities":{"explore":true,"impact":true,"trace":true,"affected":true}}`+"\n", filepath.Join(repoRoot, ".devcouncil/codeintel/devmap.sqlite"), HostContractVersion)
 				os.Exit(0)
@@ -162,6 +172,19 @@ func TestWarmMCPHelperProcess(t *testing.T) {
 			var structured map[string]any
 			switch toolName {
 			case "devmap_status":
+				if statusFixtureFile != "" {
+					raw, err := os.ReadFile(statusFixtureFile)
+					if err != nil {
+						_, _ = fmt.Fprintf(os.Stderr, "read status fixture: %v\n", err)
+						os.Exit(2)
+					}
+					if err := json.Unmarshal(raw, &structured); err != nil {
+						_, _ = fmt.Fprintf(os.Stderr, "unmarshal status fixture: %v\n", err)
+						os.Exit(2)
+					}
+					structured["repository"] = repoAttr
+					break
+				}
 				writeJSON(map[string]any{
 					"jsonrpc": "2.0",
 					"id":      id,
@@ -946,5 +969,127 @@ func TestWarmMCPAll9ExtendedKindsAndAskEvidenceReuseWarmSession(t *testing.T) {
 	// Each of the 10 Advanced calls runs 2 CLI-only status checks (20 total) and 0 query CLI fallbacks.
 	if counts["cli"] != len(cases)*2 {
 		t.Fatalf("expected %d CLI status spawns and 0 query CLI fallbacks, got %v", len(cases)*2, counts)
+	}
+}
+
+func writeWarmHelperWrapperWithStatusFile(t *testing.T, mode, root, countFile, statusFile string) string {
+	t.Helper()
+	wrapper := filepath.Join(t.TempDir(), "fake-devmap")
+	script := fmt.Sprintf(
+		"#!/bin/sh\nexport GO_WANT_WARM_MCP_HELPER=1\nexport WARM_HELPER_MODE=%q\nexport WARM_HELPER_ROOT=%q\nexport WARM_HELPER_COUNT_FILE=%q\nexport WARM_HELPER_STATUS_FILE=%q\nexec %q -test.run=^TestWarmMCPHelperProcess$ -- \"$@\"\n",
+		mode, root, countFile, statusFile, os.Args[0],
+	)
+	if err := os.WriteFile(wrapper, []byte(script), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return wrapper
+}
+
+func TestHostContractGoldenStatusFixtures(t *testing.T) {
+	cases := []struct {
+		name          string
+		fixture       string
+		wantVersion   int
+		wantSupported bool
+	}{
+		{name: "v2_unsupported_too_old", fixture: "testdata/status_v2.json", wantVersion: 2, wantSupported: false},
+		{name: "v3_supported_min", fixture: "testdata/status_v3.json", wantVersion: 3, wantSupported: true},
+		{name: "v4_supported_current", fixture: "testdata/status_v4.json", wantVersion: 4, wantSupported: true},
+		{name: "v5_unsupported_too_new", fixture: "testdata/status_v5.json", wantVersion: 5, wantSupported: false},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			raw, err := os.ReadFile(tc.fixture)
+			if err != nil {
+				t.Fatalf("read fixture %s: %v", tc.fixture, err)
+			}
+			var st Status
+			if err := json.Unmarshal(raw, &st); err != nil {
+				t.Fatalf("unmarshal fixture %s: %v", tc.fixture, err)
+			}
+			if st.HostContractVersion != tc.wantVersion {
+				t.Fatalf("fixture %s host_contract_version = %d, want %d", tc.fixture, st.HostContractVersion, tc.wantVersion)
+			}
+			if got := IsSupportedHostContractVersion(st.HostContractVersion); got != tc.wantSupported {
+				t.Fatalf("IsSupportedHostContractVersion(%d) = %t, want %t", st.HostContractVersion, got, tc.wantSupported)
+			}
+			if got := QualifiesWarmStatus(&st); got != tc.wantSupported {
+				t.Fatalf("QualifiesWarmStatus(%s) = %t, want %t", tc.fixture, got, tc.wantSupported)
+			}
+			if got := statusQualifiesWarm(&st); got != tc.wantSupported {
+				t.Fatalf("statusQualifiesWarm(%s) = %t, want %t", tc.fixture, got, tc.wantSupported)
+			}
+
+			validateErr := ValidateHostContractStatus(&st)
+			advErr := validateAdvancedStatus(&st, QueryExplore)
+			if tc.wantSupported {
+				if validateErr != nil {
+					t.Fatalf("ValidateHostContractStatus(%s) unexpected error: %v", tc.fixture, validateErr)
+				}
+				if advErr != nil {
+					t.Fatalf("validateAdvancedStatus(%s) unexpected error: %v", tc.fixture, advErr)
+				}
+			} else {
+				if validateErr == nil || !strings.Contains(validateErr.Error(), "unsupported") {
+					t.Fatalf("ValidateHostContractStatus(%s) = %v, want unsupported error", tc.fixture, validateErr)
+				}
+				if advErr == nil || !strings.Contains(advErr.Error(), "unsupported") {
+					t.Fatalf("validateAdvancedStatus(%s) = %v, want unsupported error", tc.fixture, advErr)
+				}
+			}
+
+			// Verify end-to-end warm MCP status qualification and cold CLI fallback.
+			absFixture, err := filepath.Abs(tc.fixture)
+			if err != nil {
+				t.Fatalf("abs fixture: %v", err)
+			}
+			root := t.TempDir()
+			countFile := filepath.Join(t.TempDir(), "spawns.log")
+			bin := writeWarmHelperWrapperWithStatusFile(t, "ok", root, countFile, absFixture)
+
+			warm := NewWarm(bin, root)
+			defer warm.Close()
+
+			ctx := context.Background()
+			gotStatus, err := warm.Status(withWarmStatus(WithCall(ctx)))
+			if err != nil {
+				t.Fatalf("warm.Status(%s): %v", tc.fixture, err)
+			}
+			if gotStatus.HostContractVersion != tc.wantVersion {
+				t.Fatalf("warm.Status(%s) host_contract_version = %d, want %d", tc.fixture, gotStatus.HostContractVersion, tc.wantVersion)
+			}
+
+			counts := countSpawns(t, countFile)
+			if tc.wantSupported {
+				if counts["cli_status"] != 0 {
+					t.Fatalf("expected warm MCP status to qualify directly for %s without CLI fallback, got counts=%v", tc.fixture, counts)
+				}
+				if counts["mcp"] != 1 {
+					t.Fatalf("expected 1 warm mcp spawn for %s, got counts=%v", tc.fixture, counts)
+				}
+			} else {
+				if counts["cli_status"] == 0 {
+					t.Fatalf("expected unsupported %s warm status to fall back to CLI status, got counts=%v", tc.fixture, counts)
+				}
+			}
+
+			// Verify Advanced() accepts v3/v4 and fails closed on v2/v5.
+			_, advCallErr := warm.Advanced(ctx, AdvancedQuery{
+				Kind:   QueryExplore,
+				Query:  "Alpha",
+				Depth:  2,
+				Budget: 1500,
+			})
+			if tc.wantSupported {
+				if advCallErr != nil {
+					t.Fatalf("warm.Advanced(%s) unexpected error: %v", tc.fixture, advCallErr)
+				}
+			} else {
+				if advCallErr == nil || !strings.Contains(advCallErr.Error(), "unsupported") {
+					t.Fatalf("warm.Advanced(%s) = %v, want unsupported host contract error", tc.fixture, advCallErr)
+				}
+			}
+		})
 	}
 }

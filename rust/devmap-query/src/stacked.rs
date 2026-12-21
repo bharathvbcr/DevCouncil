@@ -16933,6 +16933,321 @@ pub fn alpha() -> i32 {
 
     #[cfg(feature = "parse")]
     #[test]
+    fn top_level_edit_narrows_dirty_symbols_via_ast_filter_when_clean() {
+        let root = temp_repo_dir("sem-narrow-clean");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let base_src = "\
+use std::fmt;
+
+pub fn alpha(input: i32) -> i32 {
+    let mut acc = input + 1;
+    for step in 0..4 {
+        if step % 2 == 0 {
+            acc += step * 3 + input;
+        } else {
+            acc -= step + 1;
+        }
+    }
+    let _ = fmt::Error;
+    acc
+}
+
+pub fn beta(value: i32) -> i32 {
+    let mut total = value * 2;
+    for idx in 0..4 {
+        if idx % 2 == 0 {
+            total += idx * 5 + value;
+        } else {
+            total -= idx + 2;
+        }
+    }
+    total
+}
+";
+        fs::write(anchor.join("src/shared.rs"), base_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["src/shared.rs"]);
+
+        // Branch A adds a top-level import (outside symbol spans -> resolve_hunk_touched_symbols
+        // returns None) and edits alpha(), leaving beta() semantically unchanged.
+        run_git_ok(&anchor, &["checkout", "-b", "branch-a"]);
+        let branch_a_src = base_src
+            .replace("use std::fmt;", "use std::fmt;\nuse std::io;")
+            .replace("acc += step * 3 + input;", "acc += step * 7 + input;");
+        fs::write(anchor.join("src/shared.rs"), branch_a_src).unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "top-level import + alpha edit"]);
+
+        // Branch B edits only beta().
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "branch-b"]);
+        let branch_b_src =
+            base_src.replace("total += idx * 5 + value;", "total += idx * 9 + value;");
+        fs::write(anchor.join("src/shared.rs"), branch_b_src).unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "beta edit"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let csr = store
+            .open_latest_csr_sidecar()
+            .unwrap()
+            .expect("csr sidecar");
+        let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr);
+        let col_a =
+            collect_target_dirty_nodes(&anchor, &store, &lookup, "main", "branch-a").unwrap();
+
+        let dirty_names_a: Vec<&str> = col_a
+            .node_symbols
+            .values()
+            .map(|s| s.qualified_name.as_str())
+            .collect();
+        assert!(
+            dirty_names_a.iter().any(|n| n.ends_with("alpha")),
+            "AST-changed alpha must be marked dirty: {dirty_names_a:?}"
+        );
+        assert!(
+            !dirty_names_a.iter().any(|n| n.ends_with("beta")),
+            "AST-unchanged beta must NOT be marked dirty on clean top-level edit: {dirty_names_a:?}"
+        );
+
+        let report =
+            query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
+                .unwrap();
+        assert!(report.csr_graph_available);
+        assert_eq!(
+            report.direct_dirty_node_overlap, 0,
+            "disjoint beta edit must not collide with narrowed branch-a: {report:?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn top_level_edit_falls_back_to_file_wide_on_unparseable_target() {
+        let root = temp_repo_dir("sem-narrow-parse-fail");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let base_src = "\
+use std::fmt;
+
+pub fn alpha(input: i32) -> i32 {
+    let mut acc = input + 1;
+    for step in 0..4 {
+        if step % 2 == 0 {
+            acc += step * 3 + input;
+        } else {
+            acc -= step + 1;
+        }
+    }
+    let _ = fmt::Error;
+    acc
+}
+
+pub fn beta(value: i32) -> i32 {
+    let mut total = value * 2;
+    for idx in 0..4 {
+        if idx % 2 == 0 {
+            total += idx * 5 + value;
+        } else {
+            total -= idx + 2;
+        }
+    }
+    total
+}
+";
+        fs::write(anchor.join("src/shared.rs"), base_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["src/shared.rs"]);
+
+        // Branch A adds a top-level syntax error so tree-sitter fails to parse cleanly.
+        run_git_ok(&anchor, &["checkout", "-b", "branch-broken"]);
+        let broken_src = format!("use std::io;\nfn broken( {{\n{base_src}");
+        fs::write(anchor.join("src/shared.rs"), broken_src).unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "broken syntax"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let csr = store
+            .open_latest_csr_sidecar()
+            .unwrap()
+            .expect("csr sidecar");
+        let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr);
+        let col =
+            collect_target_dirty_nodes(&anchor, &store, &lookup, "main", "branch-broken").unwrap();
+
+        let dirty_names: Vec<&str> = col
+            .node_symbols
+            .values()
+            .map(|s| s.qualified_name.as_str())
+            .collect();
+        assert!(
+            dirty_names.iter().any(|n| n.ends_with("alpha"))
+                && dirty_names.iter().any(|n| n.ends_with("beta")),
+            "unparseable target must fail closed to file-wide marking: {dirty_names:?}"
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(not(feature = "parse"))]
+    #[test]
+    fn top_level_edit_falls_back_to_file_wide_without_parse_feature() {
+        use devmap_store::{
+            CsrGraphReader, CsrGraphWriter, CsrNodeRecord, IncrementalDigestEngine,
+        };
+        use std::process::Command;
+
+        let root =
+            std::env::temp_dir().join(format!("devmap-stacked-no-parse-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .current_dir(&anchor)
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .env("GIT_AUTHOR_NAME", "DevMap Test")
+                .env("GIT_AUTHOR_EMAIL", "test@devmap.local")
+                .env("GIT_COMMITTER_NAME", "DevMap Test")
+                .env("GIT_COMMITTER_EMAIL", "test@devmap.local")
+                .args(args)
+                .output()
+                .expect("spawn git");
+            assert!(
+                out.status.success(),
+                "git {:?} failed: {}",
+                args,
+                String::from_utf8_lossy(&out.stderr)
+            );
+            String::from_utf8(out.stdout)
+                .expect("utf8")
+                .trim()
+                .to_string()
+        };
+
+        let base_src = "\
+use std::fmt;
+
+pub fn alpha(input: i32) -> i32 {
+    let mut acc = input + 1;
+    for step in 0..4 {
+        if step % 2 == 0 {
+            acc += step * 3 + input;
+        } else {
+            acc -= step + 1;
+        }
+    }
+    let _ = fmt::Error;
+    acc
+}
+
+pub fn beta(value: i32) -> i32 {
+    let mut total = value * 2;
+    for idx in 0..4 {
+        if idx % 2 == 0 {
+            total += idx * 5 + value;
+        } else {
+            total -= idx + 2;
+        }
+    }
+    total
+}
+";
+        fs::write(anchor.join("src/shared.rs"), base_src).unwrap();
+        git(&["init", "-b", "main"]);
+        git(&["add", "."]);
+        git(&["commit", "-m", "init"]);
+        let head_sha = git(&["rev-parse", "HEAD"]);
+
+        let alpha_start = base_src.find("pub fn alpha").unwrap() as i64;
+        let beta_start = base_src.find("pub fn beta").unwrap() as i64;
+        let alpha_end = beta_start.saturating_sub(2);
+        let beta_end = base_src.len() as i64;
+
+        let db_path = anchor.join(".devmap").join("devmap.sqlite");
+        fs::create_dir_all(db_path.parent().unwrap()).unwrap();
+        let store = Store::open(&db_path).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&db_path).unwrap();
+            conn.execute(
+                "INSERT INTO generations (id, created_at, head_sha, analysis_json) VALUES (1, 1.0, ?1, '{}')",
+                rusqlite::params![head_sha],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO paths (id, path) VALUES (1, 'src/shared.rs')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_payloads (payload_id, file_id, content_hash, language, parse_outcome_json, engine_json, extraction_json)
+                 VALUES (1, 1, 1, 'rust', '\"Clean\"', '\"TreeSitter\"', '{}')",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO file_rows (row_id, file_id, payload_id, valid_from, valid_to)
+                 VALUES (1, 1, 1, 1, NULL)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO payload_nodes (payload_id, ord_in_file, name, qualified_name, kind, span_start, span_end, is_exported)
+                 VALUES (1, 0, 'alpha', 'src/shared.rs::alpha', 'function', ?1, ?2, 1),
+                        (1, 1, 'beta', 'src/shared.rs::beta', 'function', ?3, ?4, 1)",
+                rusqlite::params![alpha_start, alpha_end, beta_start, beta_end],
+            )
+            .unwrap();
+        }
+
+        git(&["checkout", "-b", "branch-top"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            base_src.replace("use std::fmt;", "use std::fmt;\nuse std::io;"),
+        )
+        .unwrap();
+        git(&["commit", "-am", "top-level import"]);
+        git(&["checkout", "main"]);
+
+        let file_hash = IncrementalDigestEngine::hash_bytes(b"src/shared.rs");
+        let alpha_hash = IncrementalDigestEngine::hash_bytes(b"src/shared.rs::alpha");
+        let beta_hash = IncrementalDigestEngine::hash_bytes(b"src/shared.rs::beta");
+        let mut writer = CsrGraphWriter::new(1);
+        writer.add_node(CsrNodeRecord {
+            node_id: 0,
+            file_path_hash: file_hash,
+            name_hash: alpha_hash,
+            ..Default::default()
+        });
+        writer.add_node(CsrNodeRecord {
+            node_id: 1,
+            file_path_hash: file_hash,
+            name_hash: beta_hash,
+            ..Default::default()
+        });
+        let csr = CsrGraphReader::from_bytes(writer.build().unwrap()).unwrap();
+        let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr);
+
+        let col =
+            collect_target_dirty_nodes(&anchor, &store, &lookup, "main", "branch-top").unwrap();
+        assert!(
+            col.dirty.contains(0) && col.dirty.contains(1),
+            "without parse feature, top-level edit must fail closed to file-wide marking: dirty={:?}",
+            col.dirty
+        );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
     fn semantic_conflicts_cross_file_caller_callee_branches_and_worktrees() {
         let root = temp_repo_dir("sem-caller-callee");
         let anchor = root.join("anchor");

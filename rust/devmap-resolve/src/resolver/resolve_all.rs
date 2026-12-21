@@ -399,10 +399,29 @@ impl ResolutionMetaSnapshot {
         }
         out
     }
+
+    /// Replay a delta journal frame's metadata updates (`file_index_deps` and
+    /// `seam_state`) in place on top of the base snapshot.
+    pub fn apply_journal_delta(
+        &mut self,
+        changed_extractions: &[Extraction],
+        deleted_paths: &[String],
+        updated_file_index_deps: &BTreeMap<String, Vec<u64>>,
+    ) {
+        for path in deleted_paths {
+            self.file_index_deps.remove(path);
+        }
+        for (path, deps) in updated_file_index_deps {
+            self.file_index_deps.insert(path.clone(), deps.clone());
+        }
+        self.seam_state
+            .apply_delta(changed_extractions, deleted_paths);
+    }
 }
 
 /// Compact delta resolution patch computed while [`Resolver`] is alive, then
 /// applied to [`ResolutionEdgesSnapshot`] AFTER [`Resolver`] has been dropped.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeltaResolutionPatch {
     pub removed_or_target: BTreeSet<String>,
     pub new_edges: Vec<ResolvedEdge>,
@@ -410,6 +429,25 @@ pub struct DeltaResolutionPatch {
     pub receiver_types: BTreeMap<String, String>,
     pub reexport_chains: BTreeMap<String, String>,
     pub usage: ResolutionBudgetUsage,
+}
+
+impl DeltaResolutionPatch {
+    /// Return a compact copy suitable for appending to the delta sidecar journal.
+    ///
+    /// Historical journal frames only need `removed_or_target`, `new_edges`,
+    /// `new_unresolved`, and `usage` when replayed onto [`ResolutionEdgesSnapshot`];
+    /// whole-corpus `receiver_types` and `reexport_chains` are recomputed fresh
+    /// from the live [`Resolver`] on the active build.
+    pub fn for_journal(&self) -> Self {
+        Self {
+            removed_or_target: self.removed_or_target.clone(),
+            new_edges: self.new_edges.clone(),
+            new_unresolved: self.new_unresolved.clone(),
+            receiver_types: BTreeMap::new(),
+            reexport_chains: BTreeMap::new(),
+            usage: self.usage,
+        }
+    }
 }
 
 /// Heavy resolution arrays sidecar (`edges` and `unresolved`), streamed to/from
