@@ -557,7 +557,7 @@ fn the_legacy_tasks_table_is_archived_as_items_and_dropped() {
         .query_row("SELECT version FROM schema_version", [], |r| r.get(0))
         .unwrap();
     assert_eq!(version, i64::from(SCHEMA_VERSION));
-    assert_eq!(SCHEMA_VERSION, 11);
+    assert_eq!(SCHEMA_VERSION, 12);
 
     assert_eq!(item_state(conn, "TASK-1"), ("done".into(), 1));
     assert_eq!(item_state(conn, "TASK-2"), ("done".into(), 1));
@@ -768,6 +768,72 @@ fn an_older_reader_fails_closed_and_a_newer_one_migrates() {
         Err(StoreError::SchemaTooNew { found, known })
             if found == SCHEMA_VERSION + 1 && known == SCHEMA_VERSION
     ));
+}
+
+/// Schema 12 is the store that carries task symbol scopes
+/// (`task_scope_appends.planned_symbols_json`, and `planned_symbols` read from
+/// the item). A store stamped 11 gains the column and the stamp together, and a
+/// build that knows only 11 then refuses the store rather than reading its
+/// tasks without their symbol scopes.
+#[test]
+fn a_schema_11_store_gains_the_symbol_scope_column_and_an_11_reader_refuses_it() {
+    let path = temp_dir("tasks-symbols-12").join("state.sqlite");
+    let has_symbol_column = |conn: &Connection| -> bool {
+        conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('task_scope_appends') WHERE name = 'planned_symbols_json')",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap()
+    };
+    {
+        let store = Store::open(&path).unwrap();
+        put(
+            &store,
+            "TASK-SYM",
+            r#"{"planned_files":["src/a.rs"],"planned_symbols":["alpha::run"]}"#,
+        )
+        .unwrap();
+        // The table as a schema 11 store holds it: no symbol column, stamped 11.
+        store
+            .connection()
+            .execute_batch(
+                "DROP TABLE task_scope_appends;
+                 CREATE TABLE task_scope_appends (
+                     task_id VARCHAR NOT NULL,
+                     planned_files_json VARCHAR NOT NULL DEFAULT '[]',
+                     allowed_commands_json VARCHAR NOT NULL DEFAULT '[]',
+                     expected_tests_json VARCHAR NOT NULL DEFAULT '[]',
+                     PRIMARY KEY (task_id)
+                 );
+                 UPDATE schema_version SET version = 11 WHERE id = 'singleton';",
+            )
+            .unwrap();
+    }
+    let conn = Connection::open(&path).unwrap();
+    assert!(!has_symbol_column(&conn));
+
+    let store = Store::open(&path).unwrap();
+    let stamped: i64 = store
+        .connection()
+        .query_row(
+            "SELECT version FROM schema_version WHERE id = 'singleton'",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(stamped, 12);
+    assert!(has_symbol_column(store.connection()));
+    let task = store.task("TASK-SYM").unwrap().expect("the task survives");
+    assert_eq!(task.planned_symbols_json, r#"["alpha::run"]"#);
+    drop(store);
+
+    // A build that knows only 11 refuses the store before touching it.
+    let error = schema::migrate(&conn, 11).unwrap_err();
+    assert!(
+        error.contains("unsupported DevCouncil schema version 12; this binary knows 11"),
+        "{error}"
+    );
 }
 
 #[test]

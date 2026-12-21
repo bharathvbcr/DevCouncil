@@ -721,11 +721,33 @@ const (
 	MinSupportedHostContractVersion = 3
 )
 
-func validateAdvancedStatus(status *Status, kind QueryKind) error {
+// IsSupportedHostContractVersion reports whether version falls within the
+// inclusive host contract range [MinSupportedHostContractVersion, HostContractVersion]
+// supported by this build.
+func IsSupportedHostContractVersion(version int) bool {
+	return version >= MinSupportedHostContractVersion && version <= HostContractVersion
+}
+
+// QualifiesWarmStatus reports whether a warm MCP `devmap_status` response
+// carries all host-contract fields required to qualify a query snapshot
+// directly without spawning a cold CLI `devmap --json status` process.
+func QualifiesWarmStatus(status *Status) bool {
+	return status != nil &&
+		IsSupportedHostContractVersion(status.HostContractVersion) &&
+		strings.TrimSpace(status.DBPath) != "" &&
+		status.GenerationID > 0 &&
+		status.ReaderReady &&
+		status.QueryReady
+}
+
+// ValidateHostContractStatus verifies that status is non-nil, advertises a
+// supported host contract version, is reader- and query-ready, and names a
+// concrete snapshot identity (database path and positive generation).
+func ValidateHostContractStatus(status *Status) error {
 	if status == nil {
 		return fmt.Errorf("devmap status is missing")
 	}
-	if status.HostContractVersion < MinSupportedHostContractVersion || status.HostContractVersion > HostContractVersion {
+	if !IsSupportedHostContractVersion(status.HostContractVersion) {
 		return fmt.Errorf("devmap host contract %d is unsupported; this build requires %d..=%d", status.HostContractVersion, MinSupportedHostContractVersion, HostContractVersion)
 	}
 	// The versioned host contract owns compatibility. Schema numbers and the
@@ -739,6 +761,13 @@ func validateAdvancedStatus(status *Status, kind QueryKind) error {
 	if strings.TrimSpace(status.DBPath) == "" || status.GenerationID <= 0 {
 		return fmt.Errorf("devmap status lacks a concrete snapshot identity (db_path=%q generation_id=%d)",
 			status.DBPath, status.GenerationID)
+	}
+	return nil
+}
+
+func validateAdvancedStatus(status *Status, kind QueryKind) error {
+	if err := ValidateHostContractStatus(status); err != nil {
+		return err
 	}
 	if isExtendedQueryKind(kind) {
 		if raw, exists := status.Capabilities[string(kind)]; exists {

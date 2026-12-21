@@ -153,8 +153,8 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	if in.Sandbox != "" {
 		if resolved, err := ParseSandbox(in.Sandbox); err == nil {
 			meta.Sandbox = resolved
-			if (resolved == SandboxSeatbeltRO || resolved == SandboxBwrapRO) && in.RunCommand == nil && in.Root != "" {
-				in.RunCommand = RunSandboxedCommandWithEnvAndTimeout(ctx, in.Root, in.EnvPolicy, in.VerificationConfig.Execution.CommandTimeoutDuration())
+			if in.RunCommand == nil && in.Root != "" {
+				in.RunCommand = BuildCommandRunner(ctx, in.Root, resolved, in.EnvPolicy, in.VerificationConfig.Execution.CommandTimeoutDuration())
 			}
 		} else {
 			meta.Sandbox = in.Sandbox
@@ -1385,10 +1385,7 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 		reviews = LoadReviewEvidence(ctx, root, client, taskID, reviewIDs)
 		reviews.Recheck = func() (string, error) { return WorkingTreeSubject(ctx, root) }
 	}
-	runCmd := RunCommandWithEnvAndTimeout(ctx, root, envPolicy, verifyCfg.Execution.CommandTimeoutDuration())
-	if resolvedSandbox == SandboxSeatbeltRO || resolvedSandbox == SandboxBwrapRO {
-		runCmd = RunSandboxedCommandWithEnvAndTimeout(ctx, root, envPolicy, verifyCfg.Execution.CommandTimeoutDuration())
-	}
+	runCmd := BuildCommandRunner(ctx, root, resolvedSandbox, envPolicy, verifyCfg.Execution.CommandTimeoutDuration())
 	// Pass every declared ChangeReadOnly file unconditionally into OraclePaths
 	// without pre-filtering by existence or regular-file mode. Pre-filtering
 	// failed open if an agent deleted a ChangeReadOnly oracle file or swapped it

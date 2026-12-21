@@ -32,7 +32,7 @@ function copyDevCouncilFixture(dst) {
 
 test("committed DevCouncil stack docs match release-train and schema-versions manifests", () => {
   const manifest = loadStackManifest(REPO_ROOT);
-  assert.equal(manifest.schemas.workbench_schema, 19);
+  assert.equal(manifest.schemas.workbench_schema, 20);
   assert.equal(manifest.schemas.min_reader_schema_version, 30);
   // The release-train summary must follow the schema-versions manifest, which
   // dc-parity pins to devmap_query::contract::HOST_CONTRACT_VERSION. A
@@ -77,7 +77,11 @@ test("--check fails when a stale schema number or 404 installer URL is reintrodu
     copyDevCouncilFixture(tmp);
     const leasePath = path.join(tmp, "backend/contracts/lease.schema.md");
     const lease = fs.readFileSync(leasePath, "utf8");
-    fs.writeFileSync(leasePath, lease.replace("WORKBENCH_SCHEMA = 19", "WORKBENCH_SCHEMA = 17"), "utf8");
+    // Follow the manifest so a schema bump cannot turn this into a no-op edit.
+    const current = loadStackManifest(REPO_ROOT).schemas.workbench_schema;
+    const stale = lease.replace(`WORKBENCH_SCHEMA = ${current}`, `WORKBENCH_SCHEMA = ${current - 1}`);
+    assert.notEqual(stale, lease, "the fixture no longer cites the current WORKBENCH_SCHEMA");
+    fs.writeFileSync(leasePath, stale, "utf8");
     assert.equal(runStackDocsCli(["--check", "--repo", "DevCouncil", "--root", tmp]), 1);
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });

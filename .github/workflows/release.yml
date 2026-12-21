@@ -581,9 +581,9 @@ jobs:
           cache: false
       - uses: ./.github/actions/setup-rust
       - uses: ./.github/actions/setup-gusset
-      - name: Build release devmap, dcstore, dcverify, dcgrep, dcredact, and dc-parity
+      - name: Build release devmap, dcstore, dcverify, dcgrep, dcredact, dc-compat, and dc-parity
         working-directory: rust
-        run: cargo build --locked --release -p devmap-cli --bin devmap -p dc-store --bin dcstore -p dc-verify --bin dcverify -p dc-grep --bin dcgrep -p dc-redact-cli --bin dcredact -p dc-parity --bin dc-parity
+        run: cargo build --locked --release -p devmap-cli --bin devmap -p dc-store --bin dcstore -p dc-verify --bin dcverify -p dc-grep --bin dcgrep -p dc-redact-cli --bin dcredact -p dc-compat --bin dc-compat -p dc-parity --bin dc-parity
       - name: Build devcouncil and package verified standalone tarball + sha256
         shell: bash
         env:
@@ -627,10 +627,11 @@ jobs:
           cp rust/target/release/dcverify "${STAGE_DIR}/dcverify"
           cp rust/target/release/dcgrep "${STAGE_DIR}/dcgrep"
           cp rust/target/release/dcredact "${STAGE_DIR}/dcredact"
-          chmod +x "${STAGE_DIR}/devcouncil" "${STAGE_DIR}/devmap" "${STAGE_DIR}/dcstore" "${STAGE_DIR}/dcverify" "${STAGE_DIR}/dcgrep" "${STAGE_DIR}/dcredact"
+          cp rust/target/release/dc-compat "${STAGE_DIR}/dc-compat"
+          chmod +x "${STAGE_DIR}/devcouncil" "${STAGE_DIR}/devmap" "${STAGE_DIR}/dcstore" "${STAGE_DIR}/dcverify" "${STAGE_DIR}/dcgrep" "${STAGE_DIR}/dcredact" "${STAGE_DIR}/dc-compat"
 
           ASSET="devcouncil_${RELEASE_TAG}_${BUNDLE_OS}_${BUNDLE_ARCH}.tar.gz"
-          tar -czf "${OUT_DIR}/${ASSET}" -C "${STAGE_DIR}" devcouncil devmap dcstore dcverify dcgrep dcredact
+          tar -czf "${OUT_DIR}/${ASSET}" -C "${STAGE_DIR}" devcouncil devmap dcstore dcverify dcgrep dcredact dc-compat
           (
             cd "$OUT_DIR"
             if command -v sha256sum >/dev/null 2>&1; then
@@ -729,7 +730,7 @@ jobs:
           UNPACK_DIR="$(mktemp -d "${RUNNER_TEMP}/standalone-unpack.XXXXXX")"
           tar -xzf "${BUNDLE_DIR}/${ASSET}" -C "$UNPACK_DIR"
 
-          for bin in devmap dcstore dcverify dcgrep dcredact devcouncil; do
+          for bin in devmap dcstore dcverify dcgrep dcredact dc-compat devcouncil; do
             if [ ! -x "${UNPACK_DIR}/${bin}" ]; then
               printf 'ERROR: unpacked archive is missing executable %s\n' "$bin" >&2
               exit 1
@@ -751,6 +752,7 @@ jobs:
           "${UNPACK_DIR}/dcgrep" --help >/dev/null
           printf 'Unpacked dcgrep: ok\n'
           printf 'Unpacked dcredact: %s\n' "$("${UNPACK_DIR}/dcredact" --version)"
+          printf 'Unpacked dc-compat: %s\n' "$("${UNPACK_DIR}/dc-compat" --version)"
           printf 'Unpacked devcouncil: %s\n' "$("${UNPACK_DIR}/devcouncil" --version)"
 
           DC_PARITY="${RUNNER_TEMP}/verify-tools/dc-parity"

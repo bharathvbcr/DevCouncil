@@ -158,5 +158,5 @@ fn health_reports_the_schema_that_carries_reviews() {
         .unwrap()
         .query_row("SELECT version FROM schema_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(version, 11);
+    assert_eq!(version, 12);
 }
