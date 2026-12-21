@@ -12,6 +12,7 @@ import sys
 from typing import Any, Dict
 
 from antigravity.config.mcp_bridge import call_mcp_tool
+from antigravity.hooks.devmap_hook_bridge import run_devmap_hook
 from antigravity.hooks.session_state import ag_hooks, state
 
 logger = logging.getLogger("antigravity.hooks.on_session_end")
@@ -27,14 +28,16 @@ async def on_session_end_hook() -> Dict[str, Any]:
     """
     Executes upon session termination (normal completion, error, or cancellation).
     1. Releases active DevCouncil task lease.
-    2. Prunes or detaches worktree in Waylode if integrated.
-    3. Reaps orphaned or tethered subprocesses.
+    2. Non-blockingly notifies `devmap hook session-end` before worktree pruning.
+    3. Prunes or detaches worktree in Waylode if integrated.
     4. Resets session state.
     """
     logger.info("Executing Antigravity Session Teardown [Client: %s]", state.client_id)
+    active_root = state.worktree_path or state.repo_path
+    session_id = state.client_id
     teardown_report: Dict[str, Any] = {
         "ok": True,
-        "client_id": state.client_id,
+        "client_id": session_id,
         "lease_released": False,
         "worktree_pruned": False,
     }
@@ -63,7 +66,17 @@ async def on_session_end_hook() -> Dict[str, Any]:
                     rel_res.get("error") if isinstance(rel_res, dict) else rel_res,
                 )
 
-        # Step 2: Prune Worktree in Waylode if safe
+        # Step 2: Non-blockingly notify DevMap session-end before worktree pruning
+        try:
+            await run_devmap_hook(
+                "session-end",
+                root=active_root,
+                session_id=session_id,
+            )
+        except Exception as devmap_exc:
+            logger.warning("DevMap session-end hook warning: %s", devmap_exc)
+
+        # Step 3: Prune Worktree in Waylode if safe
         if state.worktree_path and state.worktree_path != state.repo_path:
             prune_payload = {
                 "repo_path": state.repo_path,

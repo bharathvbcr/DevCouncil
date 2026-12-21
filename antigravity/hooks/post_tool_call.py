@@ -12,7 +12,17 @@ import time
 from typing import Any, Dict
 
 from antigravity.config.mcp_bridge import call_mcp_tool
+from antigravity.hooks.devmap_hook_bridge import (
+    build_post_tool_input,
+    normalize_devmap_tool_name,
+    run_devmap_hook,
+)
 from antigravity.hooks.session_state import ag_hooks, state
+from antigravity.hooks.tool_taxonomy import (
+    MUTATING_FILE_TOOLS,
+    SHELL_COMMAND_TOOLS,
+    extract_target_path,
+)
 
 logger = logging.getLogger("antigravity.hooks.post_tool_call")
 if not logger.handlers:
@@ -21,25 +31,21 @@ if not logger.handlers:
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
 
-MUTATING_FILE_TOOLS = {
-    "edit_file",
-    "replace_file_content",
-    "create_file",
-    "write_to_file",
-    "append_file",
-    "delete_file",
-}
-
 
 @ag_hooks.post_tool_call
 async def post_tool_call_hook(data: Any) -> Dict[str, Any]:
     """
     Executes immediately after any tool finishes.
     1. Records tool mutation event in Waylode append-only ledger.
-    2. If a file was modified, triggers DevMap incremental index warming.
+    2. If a mutating file tool or shell command succeeded, delegates to
+       `devmap --root <active_root> --json hook post-tool-use` and propagates
+       any `hookSpecificOutput.additionalContext` blast/diagnostic context.
     """
     tool_name = getattr(data, "name", None) or (data.get("name") if isinstance(data, dict) else "unknown_tool")
-    tool_args = getattr(data, "arguments", None) or (data.get("arguments") if isinstance(data, dict) else {})
+    raw_args = getattr(data, "arguments", None)
+    if raw_args is None and isinstance(data, dict):
+        raw_args = data.get("arguments")
+    tool_args: Dict[str, Any] = raw_args if isinstance(raw_args, dict) else {}
     has_error = getattr(data, "error", False) or (data.get("error", False) if isinstance(data, dict) else False)
 
     logger.debug("Processing post_tool_call for tool '%s'", tool_name)
@@ -60,12 +66,7 @@ async def post_tool_call_hook(data: Any) -> Dict[str, Any]:
             "event_type": "TOOL_EXECUTION",
             "tool_name": tool_name,
             "success": not bool(has_error),
-            "target_file": (
-                tool_args.get("TargetFile")
-                or tool_args.get("target_file")
-                or tool_args.get("path")
-                or None
-            ),
+            "target_file": extract_target_path(tool_args),
         }
 
         ledger_res = await call_mcp_tool(
@@ -75,30 +76,31 @@ async def post_tool_call_hook(data: Any) -> Dict[str, Any]:
             isinstance(ledger_res, dict) and ledger_res.get("ok") is True
         )
 
-        # 2. If a file was modified, trigger DevMap warm build / CAS cache update
-        if tool_name.lower() in MUTATING_FILE_TOOLS and not has_error:
-            devmap_res = await call_mcp_tool(
-                "devmap", "devmap_status", {"repo_path": state.repo_path}
+        # 2. If a mutating file tool or shell command succeeded, invoke DevMap hook contract
+        normalized_tool = tool_name.strip().lower() if isinstance(tool_name, str) else ""
+        if (
+            not has_error
+            and (
+                normalized_tool in MUTATING_FILE_TOOLS
+                or normalized_tool in SHELL_COMMAND_TOOLS
             )
-            warmed = (
-                isinstance(devmap_res, dict)
-                and devmap_res.get("ok") is not False
-                and (
-                    devmap_res.get("query_ready") is True
-                    or devmap_res.get("index_state") == "ready"
-                )
+        ):
+            active_root = state.worktree_path or state.repo_path
+            hook_res = await run_devmap_hook(
+                "post-tool-use",
+                root=active_root,
+                session_id=state.client_id,
+                tool_name=normalize_devmap_tool_name(normalized_tool),
+                tool_input=build_post_tool_input(normalized_tool, tool_args),
             )
-            audit_record["devmap_warmed"] = warmed
-            if warmed:
-                gen = devmap_res.get("generation_id")
-                if gen is None:
-                    gen = devmap_res.get("store_generation")
-                if gen is None:
-                    gen = "latest"
+            audit_record["devmap_warmed"] = bool(hook_res.ok)
+            if hook_res.additional_context:
+                audit_record["additionalContext"] = hook_res.additional_context
+            if hook_res.ok:
                 logger.info(
-                    "Triggered DevMap incremental CAS index warm for %s [Gen: %s]",
-                    state.repo_path,
-                    gen,
+                    "Triggered DevMap post-tool-use hook for %s (tool=%s)",
+                    active_root,
+                    normalized_tool,
                 )
 
     except Exception as exc:

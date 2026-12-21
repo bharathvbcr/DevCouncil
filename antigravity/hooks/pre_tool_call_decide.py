@@ -23,6 +23,14 @@ from typing import Any, Optional, Union
 
 from antigravity.config.mcp_bridge import _resolve_executable, call_mcp_tool
 from antigravity.hooks.session_state import HookResult, ToolCall, ag_hooks, state
+from antigravity.hooks.tool_taxonomy import (
+    COMMAND_ARG_KEYS as _COMMAND_ARG_KEYS,
+    MUTATING_FILE_TOOLS,
+    PATH_ARG_KEYS as _PATH_ARG_KEYS,
+    SHELL_COMMAND_TOOLS,
+    extract_shell_command,
+    extract_target_path,
+)
 
 logger = logging.getLogger("antigravity.hooks.pre_tool_decide")
 if not logger.handlers:
@@ -53,19 +61,6 @@ DESTRUCTIVE_COMMAND_PATTERNS = [
     (re.compile(r"(?i)(?:^|[\s;&|()])remove-item\b(?=[^\n;&|]*\s-r(?:ecurse)?(?:\s|$))"), "PowerShell recursive Remove-Item"),
     (re.compile(r"(?i)(?:^|[\s;&|()])rm\b(?=[^\n;&|]*\s-(?:rf|fr)\b)(?=[^\n;&|]*\s(?:\.|/|~|\*)(?:\s|$))"), "Unix recursive forced rm"),
 ]
-
-SHELL_COMMAND_TOOLS = {
-    "run_command",
-    "bash",
-    "powershell",
-    "exec",
-    "shell",
-    "cmd",
-    "run_terminal_cmd",
-    "execute_command",
-    "run_shell_command",
-    "terminal",
-}
 
 SHELL_WRAPPER_NAMES = {
     "cmd",
@@ -107,25 +102,6 @@ _UNIX_SHELL_WRAPPER_RE = re.compile(
     re.DOTALL,
 )
 
-MUTATING_FILE_TOOLS = {
-    "edit_file",
-    "replace_file_content",
-    "multi_replace_file_content",
-    "create_file",
-    "write_to_file",
-    "write_file",
-    "write",
-    "edit",
-    "multiedit",
-    "multi_edit",
-    "multi_edit_file",
-    "append_file",
-    "delete_file",
-    "patch_file",
-    "notebook_edit",
-    "notebookedit",
-}
-
 SAFE_READ_ONLY_TOOLS = {
     "read_file",
     "view_file",
@@ -142,18 +118,6 @@ SAFE_READ_ONLY_TOOLS = {
     "codebase_search",
     "search",
 }
-
-_PATH_ARG_KEYS = (
-    "TargetFile",
-    "target_file",
-    "path",
-    "file_path",
-    "AbsolutePath",
-    "absolute_path",
-    "FilePath",
-    "filepath",
-    "notebook_path",
-)
 
 _READ_PATH_ARG_KEYS = _PATH_ARG_KEYS + (
     "DirectoryPath",
@@ -998,12 +962,7 @@ async def pre_tool_call_decide_hook(data: Union[ToolCall, Any]) -> HookResult:
 
     # Case A: File Mutation Tool
     if tool_name in MUTATING_FILE_TOOLS:
-        target_path = None
-        for key in _PATH_ARG_KEYS:
-            val = raw_args.get(key)
-            if isinstance(val, str) and val.strip():
-                target_path = val.strip()
-                break
+        target_path = extract_target_path(raw_args)
 
         if not target_path:
             return HookResult(
@@ -1130,14 +1089,9 @@ async def pre_tool_call_decide_hook(data: Union[ToolCall, Any]) -> HookResult:
 
     # Case B: Shell Commands (run_command, bash, powershell, exec, shell, cmd, run_terminal_cmd, ...)
     elif tool_name in SHELL_COMMAND_TOOLS:
-        raw_cmd = None
-        for key in ("CommandLine", "command", "cmd", "script", "command_line"):
-            val = raw_args.get(key)
-            if val is not None:
-                raw_cmd = val
-                break
+        raw_cmd = extract_shell_command(raw_args)
 
-        if not isinstance(raw_cmd, str) or not raw_cmd.strip():
+        if not raw_cmd:
             return HookResult(
                 allow=False,
                 reason="COMMAND SECURITY POLICY: Empty or missing shell command rejected.",
@@ -1317,12 +1271,8 @@ async def pre_tool_call_decide_hook(data: Union[ToolCall, Any]) -> HookResult:
             return secret_block
 
         # Route unrecognized tool to DevCouncil MCP policy (fail closed if refused or unreachable)
-        raw_cmd = None
-        for key in ("CommandLine", "command", "cmd", "script", "command_line"):
-            val = raw_args.get(key)
-            if isinstance(val, str) and val.strip():
-                raw_cmd = val.strip()
-                break
+        extracted_cmd = extract_shell_command(raw_args)
+        raw_cmd = extracted_cmd.strip() if extracted_cmd else None
 
         if raw_cmd:
             cmd_block = await _check_devcouncil_command_policy(raw_cmd)
