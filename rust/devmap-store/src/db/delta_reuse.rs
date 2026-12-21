@@ -659,6 +659,84 @@ impl StagedResolverSidecar {
         Ok(staged)
     }
 
+    /// Stream-copy and SHA-256 hash a pre-compressed resolver snapshot from a
+    /// temporary file into a staged sidecar file beside `devmap.sqlite` without
+    /// loading the full ~58 MiB blob into heap memory.
+    pub(super) fn stage_from_file(final_path: PathBuf, src_path: &Path) -> Result<Self, String> {
+        let parent = final_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        std::fs::create_dir_all(parent).map_err(|e| {
+            format!(
+                "create resolver snapshot sidecar directory {}: {e}",
+                parent.display()
+            )
+        })?;
+        sweep_orphaned_resolver_sidecar_temps(parent);
+
+        let pid = std::process::id();
+        let seq = RESOLVER_SIDECAR_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let temp_path = parent.join(format!("{RESOLVER_SIDECAR_TEMP_PREFIX}{pid}.{seq}"));
+
+        // Guard cleans up `temp_path` on any read/write/flush/rename failure or unwind.
+        let mut staged = Self {
+            temp_path: Some(temp_path.clone()),
+            final_path,
+            sha256_hex: String::new(),
+        };
+
+        let mut src = BufReader::with_capacity(
+            64 * 1024,
+            std::fs::File::open(src_path).map_err(|e| {
+                format!(
+                    "open temporary resolver snapshot source {}: {e}",
+                    src_path.display()
+                )
+            })?,
+        );
+        let mut dst = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp_path)
+            .map_err(|e| {
+                format!(
+                    "create temporary resolver snapshot sidecar {}: {e}",
+                    temp_path.display()
+                )
+            })?;
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        loop {
+            let n = src.read(&mut buf).map_err(|e| {
+                format!(
+                    "read temporary resolver snapshot source {}: {e}",
+                    src_path.display()
+                )
+            })?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+            dst.write_all(&buf[..n]).map_err(|e| {
+                format!(
+                    "write temporary resolver snapshot sidecar {}: {e}",
+                    temp_path.display()
+                )
+            })?;
+        }
+        dst.flush().map_err(|e| {
+            format!(
+                "flush temporary resolver snapshot sidecar {}: {e}",
+                temp_path.display()
+            )
+        })?;
+        drop(dst);
+        staged.sha256_hex = encode_hex_lower(&hasher.finalize());
+
+        Ok(staged)
+    }
+
     pub(super) fn sha256_hex(&self) -> &str {
         &self.sha256_hex
     }
@@ -1253,23 +1331,38 @@ impl Store {
     }
 
     /// Stage a local `resolver-snapshot.bin.zst` sidecar beside this store's
-    /// SQLite file when `delta_state` carries a non-empty snapshot.
+    /// SQLite file when `delta_state` or `resolver_snapshot_file` carries a
+    /// non-empty snapshot.
     pub(super) fn stage_delta_resolver_sidecar(
         &self,
         delta_state: Option<&DeltaGenerationPersist>,
+        resolver_snapshot_file: Option<&TempBlobFile>,
     ) -> Result<Option<StagedResolverSidecar>, String> {
         let Some(delta) = delta_state else {
             return Ok(None);
         };
+        let Some(sidecar_path) = self.resolver_snapshot_sidecar_path() else {
+            return Ok(None);
+        };
+        if let Some(temp_file) = resolver_snapshot_file {
+            let meta = std::fs::metadata(temp_file.path()).map_err(|e| {
+                format!(
+                    "stat temporary resolver snapshot {}: {e}",
+                    temp_file.path().display()
+                )
+            })?;
+            if meta.len() == 0 {
+                return Ok(None);
+            }
+            return StagedResolverSidecar::stage_from_file(sidecar_path, temp_file.path())
+                .map(Some);
+        }
         let Some(blob) = delta.resolver_snapshot_blob.as_deref() else {
             return Ok(None);
         };
         if blob.is_empty() {
             return Ok(None);
         }
-        let Some(sidecar_path) = self.resolver_snapshot_sidecar_path() else {
-            return Ok(None);
-        };
         StagedResolverSidecar::stage(sidecar_path, blob).map(Some)
     }
 
@@ -1313,7 +1406,9 @@ impl Store {
             tx.execute("DELETE FROM delta_patch_prior_payloads", [])?;
             return Ok(());
         };
-        if delta.resolver_snapshot_blob.is_some() && resolver_snapshot_sha256.is_none() {
+        let has_resolver_snapshot =
+            resolver_snapshot_file.is_some() || delta.resolver_snapshot_blob.is_some();
+        if has_resolver_snapshot && resolver_snapshot_sha256.is_none() {
             tx.execute("DELETE FROM delta_resolution_meta", [])?;
             tx.execute("DELETE FROM delta_file_state", [])?;
             tx.execute("DELETE FROM delta_bucket_deps", [])?;
@@ -1355,9 +1450,7 @@ impl Store {
         let wired_to_blob = encode_zst_bincode(&wired_to_edges).map_err(refusal)?;
         drop(wired_to_edges);
 
-        let _ = resolver_snapshot_file;
-
-        if delta.resolver_snapshot_blob.is_some() {
+        if has_resolver_snapshot {
             let snapshot_sha256 = resolver_snapshot_sha256.ok_or_else(|| {
                 refusal("missing resolver_snapshot_sha256 for staged sidecar")
             })?;
@@ -1559,6 +1652,7 @@ impl Store {
             )?;
 
             type EncodedDeltaRow = (String, Vec<u8>, Vec<u8>, Vec<u8>);
+            let mut pairs: Vec<(i64, u32)> = Vec::new();
             let mut sql_err: Option<rusqlite::Error> = None;
             let stream_res = streamed.for_each_chunk(|chunk| {
                 let encoded: Result<Vec<EncodedDeltaRow>, String> = chunk
@@ -1605,6 +1699,9 @@ impl Store {
                         sql_err = Some(err);
                         return Err("sqlite upsert error".to_string());
                     }
+                    for bucket in decode_deps_blob(&deps_blob, &deps_dict)? {
+                        pairs.push((bucket as i64, file_id));
+                    }
                 }
                 Ok(())
             });
@@ -1612,6 +1709,13 @@ impl Store {
                 return Err(err);
             }
             stream_res.map_err(refusal)?;
+            pairs.sort_unstable();
+            pairs.dedup();
+            let mut ins_bucket_stmt =
+                tx.prepare("INSERT INTO delta_bucket_deps (bucket_id, file_id) VALUES (?1, ?2)")?;
+            for (bucket_id, file_id) in pairs {
+                ins_bucket_stmt.execute(params![bucket_id, file_id])?;
+            }
             return Ok(());
         }
 
@@ -1879,7 +1983,7 @@ impl Store {
                 let Some(max_g) = max_patch_gen else {
                     return Err("delta_resolver_patches missing generation_id".to_string());
                 };
-                if min_g <= base_gen_id || max_g != meta_gen {
+                if min_g <= base_gen_id || max_g > meta_gen {
                     return Err(format!(
                         "delta_resolver_patches generation range ({min_g}..={max_g}) inconsistent with base ({base_gen_id}) and patch meta ({meta_gen})"
                     ));

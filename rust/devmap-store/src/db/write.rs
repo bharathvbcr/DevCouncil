@@ -1126,6 +1126,7 @@ impl Store {
             resolution,
             analysis,
             opts,
+            GenerationSidecars::default(),
             head_sha,
             &PayloadTuning::default(),
             excluded_by_policy,
@@ -1182,6 +1183,7 @@ impl Store {
             resolution,
             analysis,
             opts,
+            GenerationSidecars::default(),
             head_sha,
             &PayloadTuning::default(),
             excluded_by_policy,
@@ -1214,6 +1216,7 @@ impl Store {
             resolution,
             analysis,
             opts,
+            GenerationSidecars::default(),
             head_sha,
             &PayloadTuning::default(),
             excluded_by_policy,
@@ -1341,7 +1344,7 @@ impl Store {
         resolution: &ResolutionResult,
         analysis: &AnalysisSummary,
         opts: GenerationWriteOpts,
-        _sidecars: GenerationSidecars,
+        sidecars: GenerationSidecars,
         head_sha: &str,
         tuning: &PayloadTuning,
         excluded_by_policy: Option<&[crate::DiscoveryRefusal]>,
@@ -1352,6 +1355,7 @@ impl Store {
             resolution,
             analysis,
             opts,
+            sidecars,
             head_sha,
             tuning,
             excluded_by_policy,
@@ -1368,6 +1372,7 @@ impl Store {
         resolution: &R,
         analysis: &AnalysisSummary,
         opts: GenerationWriteOpts,
+        sidecars: GenerationSidecars,
         head_sha: &str,
         tuning: &PayloadTuning,
         excluded_by_policy: Option<&[crate::DiscoveryRefusal]>,
@@ -1427,7 +1432,7 @@ impl Store {
             resolution,
             analysis,
             opts,
-            GenerationSidecars::default(),
+            sidecars,
             head_sha,
             tuning,
             excluded_by_policy,
@@ -1765,7 +1770,160 @@ impl Store {
             })
             .collect();
 
-        if let Some(stage) = staged {
+        if let Some(ref spilled_sidecar) = sidecars.streamed_extraction_payloads {
+            let rebuild_literals_index = {
+                let _charge = charge(&mut spent.literals);
+                let inserting_literals = spilled_sidecar.has_insertable_literals()
+                    || fresh.iter().any(|extraction| {
+                        extraction
+                            .literals
+                            .iter()
+                            .any(|lit| !lit.value.is_empty() && !lit.value.as_bytes().contains(&0))
+                    });
+                if inserting_literals {
+                    let literals_table_empty: bool = tx.query_row(
+                        "SELECT NOT EXISTS(SELECT 1 FROM payload_literals)",
+                        [],
+                        |row| row.get(0),
+                    )?;
+                    if literals_table_empty {
+                        tx.prepare_cached(LITERAL_INSERT_SQL)?.discard();
+                        tx.execute_batch("DROP INDEX IF EXISTS idx_payload_literals_value")?;
+                        true
+                    } else {
+                        false
+                    }
+                } else {
+                    false
+                }
+            };
+            let mut spilled_file = std::fs::File::open(spilled_sidecar.path()).map_err(|err| {
+                refusal(format!(
+                    "open Stage 1 payload sidecar {}: {err}",
+                    spilled_sidecar.path().display()
+                ))
+            })?;
+            let loop_result = std::thread::scope(|scope| -> Result<()> {
+                let (pref_tx, pref_rx) =
+                    mpsc::sync_channel::<Result<Option<crate::reuse_cache::SpilledFilePayload>>>(2);
+                let fresh_paths: Vec<&str> =
+                    fresh.iter().map(|ext| ext.file_path.as_str()).collect();
+                scope.spawn(move || {
+                    for path in fresh_paths {
+                        let item = spilled_sidecar
+                            .read_payload_for(&mut spilled_file, path)
+                            .map_err(refusal);
+                        if pref_tx.send(item).is_err() {
+                            return;
+                        }
+                    }
+                });
+                for extraction in fresh.iter().copied() {
+                    let spilled_opt = {
+                        let _charge = charge(&mut spent.serialize);
+                        pref_rx
+                            .recv()
+                            .map_err(|_| refusal("Stage 1 payload reader thread stopped early"))??
+                    };
+                    let (documents, spilled_ref) = if let Some(mut spilled) = spilled_opt {
+                        let docs = PayloadJson {
+                            parse_outcome: std::mem::take(&mut spilled.parse_outcome),
+                            engine: std::mem::take(&mut spilled.engine),
+                            extraction: std::mem::take(&mut spilled.extraction_frame),
+                            extraction_json_bytes: spilled.extraction_json_bytes,
+                            entry_wiring: std::mem::take(&mut spilled.entry_wiring),
+                            digest: spilled.digest,
+                            route_sites: spilled.route_sites.take(),
+                        };
+                        (docs, Some(spilled))
+                    } else {
+                        let _charge = charge(&mut spent.serialize);
+                        ((tuning.serialize)(extraction)?, None)
+                    };
+                    let content_hash = extraction.content_hash as i64;
+                    let PayloadJson {
+                        parse_outcome: parse_json,
+                        engine: engine_json,
+                        extraction: extraction_frame,
+                        extraction_json_bytes: _,
+                        entry_wiring,
+                        digest,
+                        route_sites,
+                    } = documents;
+                    let route_sites_bytes = route_sites
+                        .as_ref()
+                        .map(|s| i64::try_from(s.source_bytes).unwrap_or(i64::MAX));
+                    let file_id =
+                        Self::ensure_path_id_cached(&tx, &mut path_ids, &extraction.file_path)?;
+                    let identity = devmap_extract::cache::CacheKey::for_extraction(extraction);
+                    let (payload_id, payload_state) = {
+                        let _charge = charge(&mut spent.payloads);
+                        Self::ensure_payload_id(
+                            &tx,
+                            StoredPayload {
+                                file_id,
+                                content_hash,
+                                language: &extraction.language,
+                                grammar_version: &identity.grammar_version,
+                                analyzer_version: &identity.analyzer_version,
+                                parse_outcome_json: &parse_json,
+                                engine_json: &engine_json,
+                                extraction_frame: &extraction_frame,
+                                entry_wiring_json: &entry_wiring,
+                                payload_digest: &digest,
+                                route_sites_bytes,
+                            },
+                        )?
+                    };
+                    Self::write_payload_rows(
+                        &tx,
+                        payload_id,
+                        payload_state,
+                        extraction,
+                        route_sites.as_ref(),
+                        spilled_ref.as_ref(),
+                        spent,
+                    )?;
+                    drop(spilled_ref);
+                    {
+                        let _charge = charge(&mut spent.file_rows);
+                        member_files.insert(file_id);
+                        match open_rows.get(&file_id) {
+                            Some((_, open_payload)) if *open_payload == payload_id => {}
+                            existing => {
+                                if let Some((row_id, _)) = existing {
+                                    tx.prepare_cached(
+                                        "UPDATE file_rows SET valid_to = ?2
+                                          WHERE row_id = ?1 AND valid_to IS NULL",
+                                    )?
+                                    .execute(params![row_id, gen_id])?;
+                                }
+                                tx.prepare_cached(
+                                    "INSERT INTO file_rows (file_id, payload_id, valid_from)
+                                     VALUES (?1, ?2, ?3)",
+                                )?
+                                .execute(params![file_id, payload_id, gen_id])?;
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            });
+            if rebuild_literals_index {
+                let _charge = charge(&mut spent.literals);
+                let _ = tx
+                    .prepare_cached(LITERAL_INSERT_SQL)
+                    .map(|stmt| stmt.discard());
+                if loop_result.is_ok() {
+                    tx.execute_batch(
+                        "CREATE INDEX IF NOT EXISTS idx_payload_literals_value
+                            ON payload_literals (value)",
+                    )?;
+                }
+            }
+            loop_result?;
+            crate::db::release_freed_heap_pages();
+        } else if let Some(stage) = staged {
             Self::write_staged_payloads_tx(
                 &tx,
                 stage,
@@ -5914,7 +6072,10 @@ impl Store {
         }
 
         let staged_resolver_sidecar = self
-            .stage_delta_resolver_sidecar(opts.delta_state.as_ref())
+            .stage_delta_resolver_sidecar(
+                opts.delta_state.as_ref(),
+                sidecars.resolver_snapshot_file.as_deref(),
+            )
             .map_err(refusal)?;
 
         Self::persist_delta_state_in_tx(
@@ -5935,11 +6096,9 @@ impl Store {
         }
         if let Some(staged_sidecar) = staged_resolver_sidecar {
             staged_sidecar.commit().map_err(refusal)?;
-        } else if opts
-            .delta_state
-            .as_ref()
-            .is_none_or(|d| d.resolver_patch.is_none())
-        {
+        } else if opts.delta_state.is_none() {
+            // `Some` with neither a snapshot nor a patch means the resolver did
+            // not change: the committed metadata still binds this sidecar's digest.
             self.remove_delta_resolver_sidecar_if_present();
         }
         if let Ok(mut guard) = self.last_persist_stats.lock() {
