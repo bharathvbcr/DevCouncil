@@ -442,7 +442,7 @@ runs:
     # and GitHub Code Scanning rejects SARIF uploads from untrusted fork tokens).
     - name: Upload SARIF to GitHub Code Scanning
       if: ${{ !cancelled() && inputs.upload-sarif == 'true' && steps.gate.outputs.outcome != 'skipped' && steps.gate.outputs.has_sarif == 'true' }}
-      uses: github/codeql-action/upload-sarif@819595899d1cfe1cc8699600736abce75d59edb3 # v4.39.6
+      uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
       with:
         sarif_file: ${{ steps.gate.outputs.report_sarif }}
         category: devcouncil-pr-gate
