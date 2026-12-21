@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -119,48 +120,125 @@ func TestBuildServerManviReviewRequiresFailClosedConfig(t *testing.T) {
 	if err := os.WriteFile(signersFile, []byte(`{"signers":[{"key_id":"worker-1","public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="}]}`), 0o600); err != nil {
 		t.Fatalf("write signers: %v", err)
 	}
+	emptySignersFile := filepath.Join(tmp, "empty-signers.json")
+	if err := os.WriteFile(emptySignersFile, []byte(`{"signers":[]}`), 0o600); err != nil {
+		t.Fatalf("write empty signers: %v", err)
+	}
+	missingSignersFile := filepath.Join(tmp, "nonexistent-signers.json")
 
-	t.Setenv("DEVCOUNCIL_WEBHOOK_SECRET", "whsec_review_cfg")
-	t.Setenv("GITPULSE_PR_GATE_APP_SECRET", "relay_secret_cfg")
-	t.Setenv("DEVCOUNCIL_REVIEW_CALLBACK_SECRET", "")
-
-	// Missing callback secret must fail closed.
-	if _, err := buildServerFromEnv(appConfig{
+	baseCfg := appConfig{
 		appID:             "999",
 		privateKeyFile:    keyPath,
 		relayURL:          "https://relay.example.com",
 		dcredactBin:       fakeRedact,
 		enableManviReview: true,
 		reviewSignersFile: signersFile,
-	}); err == nil {
-		t.Fatalf("expected fail-closed error when DEVCOUNCIL_REVIEW_CALLBACK_SECRET is unset")
 	}
 
-	// Missing dcredact binary must fail closed.
-	t.Setenv("DEVCOUNCIL_REVIEW_CALLBACK_SECRET", "cb_secret_cfg")
-	if _, err := buildServerFromEnv(appConfig{
-		appID:             "999",
-		privateKeyFile:    keyPath,
-		relayURL:          "https://relay.example.com",
-		enableManviReview: true,
-		reviewSignersFile: signersFile,
-	}); err == nil {
-		t.Fatalf("expected fail-closed error when --dcredact-bin is unset")
+	failCases := []struct {
+		name           string
+		relaySecret    string
+		relayToken     string
+		callbackSecret string
+		mutate         func(*appConfig)
+		wantErrSubstr  string
+	}{
+		{
+			name:           "missing relayURL",
+			relaySecret:    "relay_secret_cfg",
+			callbackSecret: "cb_secret_cfg",
+			mutate:         func(c *appConfig) { c.relayURL = "" },
+			wantErrSubstr:  "--relay-url",
+		},
+		{
+			name:           "missing relay secrets",
+			relaySecret:    "",
+			relayToken:     "",
+			callbackSecret: "cb_secret_cfg",
+			mutate:         func(c *appConfig) {},
+			wantErrSubstr:  "GITPULSE_PR_GATE_APP_SECRET",
+		},
+		{
+			name:           "missing dcredactBin",
+			relaySecret:    "relay_secret_cfg",
+			callbackSecret: "cb_secret_cfg",
+			mutate:         func(c *appConfig) { c.dcredactBin = "" },
+			wantErrSubstr:  "--dcredact-bin",
+		},
+		{
+			name:           "missing DEVCOUNCIL_REVIEW_CALLBACK_SECRET",
+			relaySecret:    "relay_secret_cfg",
+			callbackSecret: "",
+			mutate:         func(c *appConfig) {},
+			wantErrSubstr:  "DEVCOUNCIL_REVIEW_CALLBACK_SECRET",
+		},
+		{
+			name:           "missing reviewSignersFile",
+			relaySecret:    "relay_secret_cfg",
+			callbackSecret: "cb_secret_cfg",
+			mutate:         func(c *appConfig) { c.reviewSignersFile = "" },
+			wantErrSubstr:  "--review-signers-file",
+		},
+		{
+			name:           "unreadable reviewSignersFile",
+			relaySecret:    "relay_secret_cfg",
+			callbackSecret: "cb_secret_cfg",
+			mutate:         func(c *appConfig) { c.reviewSignersFile = missingSignersFile },
+			wantErrSubstr:  "load --review-signers-file",
+		},
+		{
+			name:           "empty reviewSignersFile",
+			relaySecret:    "relay_secret_cfg",
+			callbackSecret: "cb_secret_cfg",
+			mutate:         func(c *appConfig) { c.reviewSignersFile = emptySignersFile },
+			wantErrSubstr:  "defines no trusted review signing keys",
+		},
+	}
+
+	for _, tc := range failCases {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Setenv("DEVCOUNCIL_WEBHOOK_SECRET", "whsec_review_cfg")
+			t.Setenv("GITPULSE_PR_GATE_APP_SECRET", tc.relaySecret)
+			t.Setenv("DEVCOUNCIL_RELAY_TOKEN", tc.relayToken)
+			t.Setenv("DEVCOUNCIL_REVIEW_CALLBACK_SECRET", tc.callbackSecret)
+
+			cfg := baseCfg
+			tc.mutate(&cfg)
+
+			srv, repoCache, err := buildServerAndCacheFromEnv(cfg)
+			if err == nil {
+				if srv != nil {
+					_ = srv.Shutdown(t.Context())
+				}
+				t.Fatalf("expected fail-closed error containing %q, got nil", tc.wantErrSubstr)
+			}
+			if srv != nil {
+				_ = srv.Shutdown(t.Context())
+				t.Fatalf("expected nil server on validation error, got non-nil")
+			}
+			if repoCache != nil {
+				t.Fatalf("expected nil repoCache on validation error, got non-nil")
+			}
+			if !strings.Contains(err.Error(), tc.wantErrSubstr) {
+				t.Fatalf("expected error containing %q, got: %v", tc.wantErrSubstr, err)
+			}
+		})
 	}
 
 	// Complete fail-closed config succeeds.
-	srv, err := buildServerFromEnv(appConfig{
-		appID:             "999",
-		privateKeyFile:    keyPath,
-		relayURL:          "https://relay.example.com",
-		dcredactBin:       fakeRedact,
-		enableManviReview: true,
-		reviewSignersFile: signersFile,
-	})
+	t.Setenv("DEVCOUNCIL_WEBHOOK_SECRET", "whsec_review_cfg")
+	t.Setenv("GITPULSE_PR_GATE_APP_SECRET", "relay_secret_cfg")
+	t.Setenv("DEVCOUNCIL_RELAY_TOKEN", "")
+	t.Setenv("DEVCOUNCIL_REVIEW_CALLBACK_SECRET", "cb_secret_cfg")
+
+	srv, repoCache, err := buildServerAndCacheFromEnv(baseCfg)
 	if err != nil {
 		t.Fatalf("expected valid Manvi review config to succeed, got: %v", err)
 	}
 	defer srv.Shutdown(t.Context())
+	if repoCache != nil {
+		t.Fatalf("expected nil repoCache when cacheDir is unset, got non-nil")
+	}
 }
 
 func TestBuildServerAndCacheWiresCacheMaxBytes(t *testing.T) {
