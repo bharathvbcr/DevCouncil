@@ -31,7 +31,7 @@ Names are component IDs or presets. Empty install selects preset "all".
 
 Presets:
   all         host + analysis (default)
-  analysis    devmap dcstore dcverify dcgrep
+  analysis    devmap dcstore dcverify dcgrep dcredact dc-compat
   codeintel   devmap
   devmap      devmap only (standalone code-intelligence CLI)
   host        Go host (devcouncil + devc / dev symlinks)
@@ -42,6 +42,8 @@ Components (canonical ID and devc-* / dc-* aliases):
   dcstore     task and lease store (devc-store / dc-store / dcstore)
   dcverify    deterministic verifier (devc-verify / dc-verify / dcverify)
   dcgrep      ignore-aware search (devc-grep / dc-grep / dcgrep)
+  dcredact    credential redaction (devc-redact / dc-redact / dcredact)
+  dc-compat   binary compatibility verifier (dccompat / devc-compat / dc-compat)
 
 Options:
   --only NAME         same as a positional name (repeatable)
@@ -426,6 +428,8 @@ func cargoInstallArgs(id, prefix string, ref gitRef) (string, []string, error) {
 		args = append(args, "--bin", "dcgrep", "dc-grep")
 	case "dcredact":
 		args = append(args, "--bin", "dcredact", "dc-redact-cli")
+	case "dc-compat":
+		args = append(args, "--bin", "dc-compat", "dc-compat")
 	default:
 		return "", nil, fmt.Errorf("no remote install command for %s", id)
 	}

@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -524,5 +525,134 @@ exec %q "$@"
 	}
 	if builds := countSubcommand(logFile, "build"); builds != 1 {
 		t.Fatalf("Stage 4 corrupt-snapshot recovery should fall back to 1 cold build, got %d", builds)
+	}
+}
+
+func TestSeedCheckoutFromBaseSnapshotExecutesIncrementalDeltaBuild(t *testing.T) {
+	realDevMap := testsupport.Devmap(t)
+	ctx := context.Background()
+
+	// Build a base checkout with `devmap build` (which writes SQLite delta
+	// metadata inside `devmap.sqlite` and zero external delta sidecars).
+	baseDir := t.TempDir()
+	srcDir := filepath.Join(baseDir, "src")
+	if err := os.MkdirAll(srcDir, 0o755); err != nil {
+		t.Fatalf("mkdir src: %v", err)
+	}
+	for i := 0; i < 6; i++ {
+		body := fmt.Sprintf("def leaf_%d(x):\n    return x + %d\n\ndef caller_%d(x):\n    return leaf_%d(x)\n", i, i, i, i)
+		if err := os.WriteFile(filepath.Join(srcDir, fmt.Sprintf("mod_%d.py", i)), []byte(body), 0o600); err != nil {
+			t.Fatalf("write mod_%d.py: %v", i, err)
+		}
+	}
+	if _, err := devmap.New(realDevMap, baseDir).Build(ctx, 0); err != nil {
+		t.Fatalf("base devmap build: %v", err)
+	}
+	baseStoreDir := filepath.Dir(devmap.StorePath(baseDir))
+	baseEntries, err := os.ReadDir(baseStoreDir)
+	if err != nil {
+		t.Fatalf("readdir base store: %v", err)
+	}
+	for _, entry := range baseEntries {
+		if strings.HasPrefix(entry.Name(), "resolution-delta-") || strings.HasPrefix(entry.Name(), "resolution-reuse-") {
+			t.Fatalf("unexpected external sidecar dir %q after standard build", entry.Name())
+		}
+	}
+
+	// Publish the `devmap.sqlite`-only snapshot into SnapshotCache.
+	st, err := devmap.New(realDevMap, baseDir).Status(ctx)
+	if err != nil {
+		t.Fatalf("base status: %v", err)
+	}
+	snapCache, err := NewSnapshotCache(t.TempDir(), 64<<20)
+	if err != nil {
+		t.Fatalf("NewSnapshotCache: %v", err)
+	}
+	key := SnapshotKey{
+		InstallationID: 701,
+		Owner:          "acme",
+		Repo:           "delta-seed",
+		BaseSHA:        testBaseSHA,
+		DevMapVersion:  st.BinaryVersion,
+		SchemaVersion:  st.ExpectedSchemaVersion,
+	}
+	if err := snapCache.Put(key, baseStoreDir); err != nil {
+		t.Fatalf("SnapshotCache.Put: %v", err)
+	}
+	// Ephemeral base checkout is cleaned up once its snapshot is published,
+	// allowing subsequent checkouts to adopt the seeded devmap.sqlite store.
+	if err := os.RemoveAll(baseDir); err != nil {
+		t.Fatalf("remove ephemeral baseDir: %v", err)
+	}
+
+	// Prepare a fresh target checkout with identical sources + a planted stale
+	// external `resolution-delta-*` directory, then seed via seedCheckoutFromBaseSnapshot.
+	targetDir := t.TempDir()
+	targetSrc := filepath.Join(targetDir, "src")
+	if err := os.MkdirAll(targetSrc, 0o755); err != nil {
+		t.Fatalf("mkdir target src: %v", err)
+	}
+	for i := 0; i < 6; i++ {
+		body := fmt.Sprintf("def leaf_%d(x):\n    return x + %d\n\ndef caller_%d(x):\n    return leaf_%d(x)\n", i, i, i, i)
+		if err := os.WriteFile(filepath.Join(targetSrc, fmt.Sprintf("mod_%d.py", i)), []byte(body), 0o600); err != nil {
+			t.Fatalf("write target mod_%d.py: %v", i, err)
+		}
+	}
+	targetStoreDir := filepath.Dir(devmap.StorePath(targetDir))
+	staleDeltaDir := filepath.Join(targetStoreDir, "resolution-delta-stale")
+	if err := os.MkdirAll(staleDeltaDir, 0o755); err != nil {
+		t.Fatalf("mkdir stale delta dir: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(staleDeltaDir, "old.bin.zst"), []byte("stale"), 0o600); err != nil {
+		t.Fatalf("write stale sidecar: %v", err)
+	}
+
+	runner := &CLIRunner{
+		DevMapBin:     realDevMap,
+		SnapshotCache: snapCache,
+	}
+	seeded := runner.seedCheckoutFromBaseSnapshot(
+		ctx,
+		&ephemeralCheckout{repoDir: targetDir},
+		RunRequest{
+			InstallationID: key.InstallationID,
+			Owner:          key.Owner,
+			Repo:           key.Repo,
+			BaseSHA:        key.BaseSHA,
+		},
+		targetDir,
+	)
+	if !seeded {
+		t.Fatalf("seedCheckoutFromBaseSnapshot returned false, want true")
+	}
+	if _, statErr := os.Stat(staleDeltaDir); !os.IsNotExist(statErr) {
+		t.Fatalf("seedCheckoutFromBaseSnapshot must remove stale resolution-delta-* dir, stat err=%v", statErr)
+	}
+
+	// Edit a single file and run `devmap --json build .` — must execute an
+	// incremental delta build directly from the seeded `devmap.sqlite`.
+	if err := os.WriteFile(
+		filepath.Join(targetSrc, "mod_5.py"),
+		[]byte("def leaf_5(x):\n    return x + 555\n\ndef caller_5(x):\n    return leaf_5(x)\n"),
+		0o600,
+	); err != nil {
+		t.Fatalf("edit target mod_5.py: %v", err)
+	}
+	cmd := exec.CommandContext(ctx, realDevMap, "--json", "build", ".")
+	cmd.Dir = targetDir
+	rawOut, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("incremental devmap build failed: %v\noutput:\n%s", err, string(rawOut))
+	}
+	var payload struct {
+		DeltaIndexUsed      bool `json:"delta_index_used"`
+		IncrementalAnalysis bool `json:"incremental_analysis"`
+		FilesResolved       int  `json:"files_resolved"`
+	}
+	if err := json.Unmarshal(bytes.TrimSpace(rawOut), &payload); err != nil {
+		t.Fatalf("unmarshal devmap build json: %v\nraw:\n%s", err, string(rawOut))
+	}
+	if !payload.DeltaIndexUsed || !payload.IncrementalAnalysis || payload.FilesResolved != 1 {
+		t.Fatalf("expected SQLite-backed incremental delta build (files_resolved=1), got %+v\nraw:\n%s", payload, string(rawOut))
 	}
 }

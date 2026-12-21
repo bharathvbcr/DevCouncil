@@ -934,6 +934,30 @@ pub fn compat_consumer_pin_row(
             };
         }
     };
+    if let Some(derived) = extract_derived_compat_digest(root, &text, const_name) {
+        return match derived {
+            Ok(pinned) if pinned == expected_digest => Row {
+                reader,
+                verdict: Verdict::Match,
+                detail: format!(
+                    "{const_name} derived from shared-contracts manifest matches ({pinned})"
+                ),
+            },
+            Ok(pinned) => Row {
+                reader,
+                verdict: Verdict::Stale,
+                detail: format!(
+                    "{const_name} derived from shared-contracts manifest pins {pinned}, expected {expected_digest}"
+                ),
+            },
+            Err(reason) => Row {
+                reader,
+                verdict: Verdict::Unverifiable,
+                detail: reason,
+            },
+        };
+    }
+
     match extract_quoted_string_constant(&text, const_name) {
         Some(pinned) if pinned == expected_digest => Row {
             reader,
@@ -950,6 +974,60 @@ pub fn compat_consumer_pin_row(
             verdict: Verdict::Unverifiable,
             detail: format!("{const_name} not found in {}", full.display()),
         },
+    }
+}
+
+/// If a consumer derives its `dc-compat` manifest digest from the vendored
+/// `@bharathvbcr/shared-contracts` bundle (e.g. `env!("WAYLODE_COMPAT_MANIFEST_DIGEST")`
+/// in GitPulse or `serve.CompatManifestDigest` in Manvi), reads the pinned
+/// `schema-versions/v1.json` digest from `packages/shared-contracts/manifest.json`.
+fn extract_derived_compat_digest(
+    root: &Path,
+    source: &str,
+    const_name: &str,
+) -> Option<Result<String, String>> {
+    let uses_derived = source.lines().any(|line| {
+        let trimmed = line.trim();
+        !trimmed.starts_with("//")
+            && trimmed.contains(const_name)
+            && (trimmed.contains("WAYLODE_COMPAT_MANIFEST_DIGEST")
+                || trimmed.contains("serve.CompatManifestDigest"))
+    });
+    if !uses_derived {
+        return None;
+    }
+    let manifest_path = root
+        .join("packages")
+        .join("shared-contracts")
+        .join("manifest.json");
+    let raw = match std::fs::read_to_string(&manifest_path) {
+        Ok(s) => s,
+        Err(err) => {
+            return Some(Err(format!(
+                "unreadable {}: {err}",
+                manifest_path.display()
+            )));
+        }
+    };
+    let doc: serde_json::Value = match serde_json::from_str(&raw) {
+        Ok(v) => v,
+        Err(err) => {
+            return Some(Err(format!(
+                "invalid JSON in {}: {err}",
+                manifest_path.display()
+            )));
+        }
+    };
+    match doc
+        .get("files")
+        .and_then(|f| f.get("schema-versions/v1.json"))
+        .and_then(|v| v.as_str())
+    {
+        Some(digest) if !digest.trim().is_empty() => Some(Ok(digest.trim().to_string())),
+        _ => Some(Err(format!(
+            "{} missing files[\"schema-versions/v1.json\"]",
+            manifest_path.display()
+        ))),
     }
 }
 

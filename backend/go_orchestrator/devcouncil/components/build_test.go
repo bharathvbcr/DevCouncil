@@ -54,6 +54,8 @@ func (healthyProber) Probe(bin string, args []string) ([]byte, error) {
 		return []byte(`{"id":"dcgrep","ok":true}`), nil
 	case joined == "health" && id == "dcredact":
 		return []byte(`{"id":"dcredact","ok":true}`), nil
+	case joined == "--version" && id == "dc-compat":
+		return []byte(`{"id":"dc-compat","ok":true,"protocol_version":1}`), nil
 	}
 	return []byte(`{"id":"` + id + `","version":"0.0.0"}`), nil
 }

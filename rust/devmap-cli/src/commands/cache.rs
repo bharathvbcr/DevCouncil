@@ -2337,8 +2337,24 @@ fn verify_and_install_staged_store(
         }
     }
 
-    // Place any resolution-reuse-* cache files safely under state_dir(root).
+    // Place any legacy resolution-reuse-* cache files safely under state_dir(root).
+    // Delta reuse state now lives inside `devmap.sqlite` (`delta_resolution_meta`
+    // and `delta_file_state`), so also remove any stale external
+    // `resolution-delta-*` sidecar directories left by older builds.
     let sdir = state_dir(root);
+    if let Ok(entries) = std::fs::read_dir(&sdir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name();
+            if name.to_string_lossy().starts_with("resolution-delta-") {
+                let p = entry.path();
+                if let Ok(m) = std::fs::symlink_metadata(&p) {
+                    if m.is_dir() && !m.file_type().is_symlink() {
+                        let _ = std::fs::remove_dir_all(&p);
+                    }
+                }
+            }
+        }
+    }
     for (rel, staged_src) in verified_payloads {
         if let Some((dir_name, file_name)) = rel.split_once('/') {
             let target_dir = sdir.join(dir_name);

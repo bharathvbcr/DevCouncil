@@ -19,9 +19,9 @@ use devmap_resolve::lsp::{
     LspSiteKey, LSP_SERVERS,
 };
 use devmap_resolve::resolver::{
-    resolution_reuse_dir_name, ChunkFileOutput, ResolutionBudgetUsage, ResolutionChunkSink,
-    ResolutionEdgesSnapshot, ResolutionMetaSnapshot, ResolutionStateSnapshot, ResolveReuse,
-    ReuseBudgetReceipt, ReusedFileResolution, RESOLUTION_REUSE_EPOCH,
+    resolution_reuse_dir_name, ChunkFileOutput, DeltaResolutionPatch, ResolutionBudgetUsage,
+    ResolutionChunkSink, ResolutionEdgesSnapshot, ResolutionMetaSnapshot, ResolutionStateSnapshot,
+    ResolveReuse, ReuseBudgetReceipt, ReusedFileResolution, RESOLUTION_REUSE_EPOCH,
 };
 use devmap_resolve::{
     LimitPolicy, ResolutionLimits, ResolutionResult, ResolvedEdge, Resolver, UnresolvedReference,
@@ -43,10 +43,23 @@ pub const RESOLVER_INDEX_SIDECAR: &str = "resolver-index.bin.zst";
 pub const RESOLUTION_META_SIDECAR: &str = "resolution-meta.bin.zst";
 pub const RESOLUTION_STATE_SIDECAR: &str = "resolution-state.bin.zst";
 pub const ANALYSIS_EXTRACTIONS_SIDECAR: &str = "analysis-extractions.bin.zst";
+pub const ANALYSIS_STATE_SIDECAR: &str = "analysis-state.bin.zst";
+pub const DELTA_JOURNAL_PREFIX: &str = "delta-journal-";
+pub const DELTA_JOURNAL_SUFFIX: &str = ".bin.zst";
+/// Maximum number of appended delta journal frames before compacting back into
+/// fresh base snapshots.
+pub const DELTA_JOURNAL_MAX_FRAMES: usize = 16;
+/// Maximum cumulative compressed byte size of delta journal frames before
+/// compacting back into fresh base snapshots.
+pub const DELTA_JOURNAL_MAX_BYTES: u64 = 16 * 1024 * 1024;
 const BLOBS_FINGERPRINT_FILE: &str = "blobs-fingerprint.json";
 pub const SIDECAR_STAMP_FILE: &str = "sidecar-stamp.json";
 /// Fast zstd compression level for generation-bound delta sidecars.
 const SIDECAR_ZSTD_LEVEL: i32 = 1;
+/// `02`: frames carry `prior_changed_extractions`, which the resolver's delta
+/// update needs to remove a changed file's prior shared-table contributions.
+const DELTA_JOURNAL_MAGIC: &[u8; 8] = b"DMJRNL02";
+const ANALYSIS_STATE_MAGIC: &[u8; 8] = b"DMANST01";
 
 fn delta_reuse_dir_name() -> String {
     format!(
@@ -102,11 +115,306 @@ pub fn delta_reuse_dir(repo: &Path) -> PathBuf {
     devmap_extract::paths::state_dir(repo).join(delta_reuse_dir_name())
 }
 
+/// Maximum number of `.json.zst` blobs in `reuse_dir(repo)` for which delta
+/// builds still run full per-blob metadata validation (< 1 ms) to catch
+/// in-place file overwrites that do not bump the parent directory's mtime.
+/// Larger repositories rely on the O(1) generation-bound directory metadata
+/// check and fall back to full validation on mismatch.
+const SMALL_REUSE_DIR_FULL_CHECK_LIMIT: usize = 256;
+
+/// Generation-bound directory metadata stamp for `reuse_dir(repo)`, paired with
+/// the full per-blob fingerprint from the last full reuse write.
+///
+/// Delta builds verify `(generation_id, created_at_bits)` and `stat(reuse_dir)`
+/// in O(1) instead of `stat()`-ing thousands of `.json.zst` blobs on every edit,
+/// falling back to full [`reuse_blobs_fingerprint`] validation only when
+/// directory metadata mismatches (or for small repos with <= 256 blobs).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct ReuseDirStamp {
+    generation_id: u32,
+    created_at_bits: u64,
+    dir_mtime_ns: u128,
+    dir_ino: u64,
+    dir_ctime_ns: i64,
+    blob_count: usize,
+    blobs_fingerprint: String,
+}
+
+fn dir_metadata_tuple(dir: &Path) -> Result<(u128, u64, i64), String> {
+    let meta =
+        std::fs::metadata(dir).map_err(|e| format!("stat reuse dir {}: {e}", dir.display()))?;
+    let mtime_ns = meta
+        .modified()
+        .ok()
+        .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let (ino, ctime_ns) = {
+        use std::os::unix::fs::MetadataExt;
+        (meta.ino(), meta.ctime_nsec())
+    };
+    #[cfg(not(unix))]
+    let (ino, ctime_ns) = (0u64, 0i64);
+    Ok((mtime_ns, ino, ctime_ns))
+}
+
+/// One append-only delta journal frame persisted in [`delta_reuse_dir`] on top
+/// of immutable base snapshots (`resolver-index.bin.zst`, `resolution-meta.bin.zst`,
+/// `resolution-state.bin.zst`, `analysis-extractions.bin.zst`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeltaJournalFrame {
+    stamp: DeltaSidecarStamp,
+    pub seq: u32,
+    pub changed_extractions: Vec<Extraction>,
+    /// The extractions of `changed_extractions`' paths as the resolver held
+    /// them before this frame. Replay passes them to
+    /// `Resolver::update_extractions_delta`, which derives the prior
+    /// shared-table keys from them and checks them against its stored surface
+    /// digests. They cannot be fetched from the store at replay time, because
+    /// the extraction cache keeps only what the retained generations reference.
+    pub prior_changed_extractions: Vec<Extraction>,
+    pub deleted_paths: Vec<String>,
+    pub updated_file_index_deps: BTreeMap<String, Vec<u64>>,
+    pub patch: DeltaResolutionPatch,
+}
+
+fn parse_delta_journal_seq(name: &str) -> Option<u32> {
+    let rest = name.strip_prefix(DELTA_JOURNAL_PREFIX)?;
+    let digits = rest.strip_suffix(DELTA_JOURNAL_SUFFIX)?;
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<u32>().ok()
+}
+
+fn delta_journal_frame_path(delta_dir: &Path, seq: u32) -> PathBuf {
+    delta_dir.join(format!(
+        "{DELTA_JOURNAL_PREFIX}{seq:06}{DELTA_JOURNAL_SUFFIX}"
+    ))
+}
+
+/// Load and verify all append-only delta journal frames in [`delta_reuse_dir`],
+/// returning `(frames_in_sequence_order, total_compressed_bytes)`.
+///
+/// Any sequence gap, corrupted/truncated zstd stream, header mismatch, or
+/// `DeltaSidecarStamp` mismatch returns `Err(...)` so the caller falls back
+/// cleanly to a full rebuild without damaging `devmap.sqlite`.
+pub fn load_delta_journal_frames(repo: &Path) -> Result<(Vec<DeltaJournalFrame>, u64), String> {
+    let delta_dir = delta_reuse_dir(repo);
+    let expected_stamp = current_delta_sidecar_stamp()?;
+    let entries = std::fs::read_dir(&delta_dir)
+        .map_err(|e| format!("read delta dir {}: {e}", delta_dir.display()))?;
+    let mut frame_files: Vec<(u32, PathBuf, u64)> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read delta dir entry: {e}"))?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if !name_str.starts_with(DELTA_JOURNAL_PREFIX) {
+            continue;
+        }
+        let Some(seq) = parse_delta_journal_seq(name_str) else {
+            return Err(format!("unexpected delta journal filename: {name_str}"));
+        };
+        let meta = entry
+            .metadata()
+            .map_err(|e| format!("stat {}: {e}", entry.path().display()))?;
+        frame_files.push((seq, entry.path(), meta.len()));
+    }
+    frame_files.sort_by_key(|(seq, _, _)| *seq);
+
+    let mut frames = Vec::with_capacity(frame_files.len());
+    let mut total_bytes = 0u64;
+    for (idx, (seq, path, len)) in frame_files.into_iter().enumerate() {
+        let expected_seq =
+            u32::try_from(idx + 1).map_err(|_| "delta journal sequence overflow".to_string())?;
+        if seq != expected_seq {
+            return Err(format!(
+                "delta journal sequence gap: expected {expected_seq}, found {seq}"
+            ));
+        }
+        let mut decoder = open_sidecar_zst_reader(&path)?;
+        devmap_resolve::resolver::bincodec::verify_sidecar_header(
+            &mut decoder,
+            DELTA_JOURNAL_MAGIC,
+        )?;
+        let frame: DeltaJournalFrame = devmap_resolve::resolver::bincodec::from_reader(decoder)
+            .map_err(|e| format!("delta journal frame {seq} decode failed: {e}"))?;
+        if frame.seq != expected_seq {
+            return Err(format!(
+                "delta journal frame {seq} inner sequence mismatch: found {}",
+                frame.seq
+            ));
+        }
+        if frame.stamp != expected_stamp {
+            return Err(format!("delta journal frame {seq} stamp mismatch"));
+        }
+        total_bytes = total_bytes.saturating_add(len);
+        frames.push(frame);
+    }
+    Ok((frames, total_bytes))
+}
+
+/// Atomically append a checksummed zstd delta journal frame bound to the
+/// current [`DeltaSidecarStamp`].
+pub fn append_delta_journal_frame(
+    repo: &Path,
+    seq: u32,
+    changed_extractions: Vec<Extraction>,
+    prior_changed_extractions: Vec<Extraction>,
+    deleted_paths: Vec<String>,
+    updated_file_index_deps: BTreeMap<String, Vec<u64>>,
+    patch: DeltaResolutionPatch,
+) -> Result<PathBuf, String> {
+    let delta_dir = delta_reuse_dir(repo);
+    let target = delta_journal_frame_path(&delta_dir, seq);
+    let frame = DeltaJournalFrame {
+        stamp: current_delta_sidecar_stamp()?,
+        seq,
+        changed_extractions,
+        prior_changed_extractions,
+        deleted_paths,
+        updated_file_index_deps,
+        patch,
+    };
+    write_sidecar_zst_atomic(&target, |enc| {
+        devmap_resolve::resolver::bincodec::write_sidecar_header(enc, DELTA_JOURNAL_MAGIC)?;
+        devmap_resolve::resolver::bincodec::to_writer(enc, &frame).map_err(|e| e.to_string())
+    })?;
+    Ok(target)
+}
+
+/// Remove all append-only delta journal frames from [`delta_reuse_dir`]
+/// (called on full builds and after journal compaction).
+pub fn clear_delta_journal_frames(repo: &Path) -> Result<(), String> {
+    let delta_dir = delta_reuse_dir(repo);
+    let entries = match std::fs::read_dir(&delta_dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(format!("read delta dir {}: {e}", delta_dir.display())),
+    };
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read delta dir entry: {e}"))?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with(DELTA_JOURNAL_PREFIX) && name_str.ends_with(DELTA_JOURNAL_SUFFIX) {
+            if let Err(e) = std::fs::remove_file(entry.path()) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    return Err(format!("remove {}: {e}", entry.path().display()));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Compact previous-generation analysis and architecture state persisted
+/// alongside delta sidecars so standalone CLI builds can run
+/// `devmap_analyze::analyze_incremental` and
+/// `derive_generation_architecture_incremental`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AnalysisStateSnapshot {
+    pub summary: devmap_analyze::AnalysisSummary,
+    pub architecture: crate::architecture::StoredArchitecture,
+    pub package_manifests_sha256: String,
+}
+
+/// Deterministic SHA-256 fingerprint of a [`devmap_extract::PackageManifestSet`].
+pub fn package_manifests_fingerprint(
+    manifests: &devmap_extract::PackageManifestSet,
+) -> Result<String, String> {
+    let bytes =
+        serde_json::to_vec(manifests).map_err(|e| format!("encode package manifests: {e}"))?;
+    Ok(sha256_hex(&bytes))
+}
+
+/// Stream-load [`AnalysisStateSnapshot`] from `delta_reuse_dir(repo)`.
+pub fn load_analysis_state_snapshot(repo: &Path) -> Result<AnalysisStateSnapshot, String> {
+    let path = delta_reuse_dir(repo).join(ANALYSIS_STATE_SIDECAR);
+    let mut decoder = open_sidecar_zst_reader(&path)?;
+    devmap_resolve::resolver::bincodec::verify_sidecar_header(&mut decoder, ANALYSIS_STATE_MAGIC)?;
+    serde_json::from_reader(decoder)
+        .map_err(|e| format!("analysis state sidecar decode failed: {e}"))
+}
+
+/// Stream-persist [`AnalysisStateSnapshot`] from borrowed references without
+/// cloning `AnalysisSummary` or `StoredArchitecture`.
+pub fn persist_analysis_state_snapshot_borrowed(
+    repo: &Path,
+    summary: &devmap_analyze::AnalysisSummary,
+    architecture: &crate::architecture::StoredArchitecture,
+    package_manifests_sha256: &str,
+) -> Result<(), String> {
+    #[derive(Serialize)]
+    struct Borrowed<'a> {
+        summary: &'a devmap_analyze::AnalysisSummary,
+        architecture: &'a crate::architecture::StoredArchitecture,
+        package_manifests_sha256: &'a str,
+    }
+    let target = delta_reuse_dir(repo).join(ANALYSIS_STATE_SIDECAR);
+    let borrowed = Borrowed {
+        summary,
+        architecture,
+        package_manifests_sha256,
+    };
+    write_sidecar_zst_atomic(&target, |enc| {
+        devmap_resolve::resolver::bincodec::write_sidecar_header(enc, ANALYSIS_STATE_MAGIC)?;
+        serde_json::to_writer(enc, &borrowed).map_err(|e| e.to_string())
+    })
+}
+
+/// Apply changed and deleted extractions to `analysis_extractions` in place.
+///
+/// Pass `slim_changed = true` when replaying historical delta journal frames
+/// (whose full payloads are already stored in SQLite) and `slim_changed = false`
+/// when applying the current build's changed files so `save_generation_*`
+/// persists full extraction payloads to SQLite.
+pub fn apply_extractions_delta_to_analysis(
+    analysis_extractions: &mut Vec<Extraction>,
+    changed_extractions: &[Extraction],
+    deleted_paths: &[String],
+    slim_changed: bool,
+) {
+    if !deleted_paths.is_empty() {
+        let deleted: BTreeSet<&str> = deleted_paths.iter().map(String::as_str).collect();
+        analysis_extractions.retain(|ext| !deleted.contains(ext.file_path.as_str()));
+    }
+    if changed_extractions.is_empty() {
+        return;
+    }
+    let mut changed_by_path: std::collections::HashMap<&str, Extraction> = changed_extractions
+        .iter()
+        .map(|ext| {
+            let entry = if slim_changed {
+                ext.for_analysis_cache()
+            } else {
+                ext.clone()
+            };
+            (ext.file_path.as_str(), entry)
+        })
+        .collect();
+    for slot in analysis_extractions.iter_mut() {
+        if let Some(updated) = changed_by_path.remove(slot.file_path.as_str()) {
+            *slot = updated;
+        }
+    }
+    if !changed_by_path.is_empty() {
+        let mut extras: Vec<Extraction> = changed_by_path.into_values().collect();
+        extras.sort_by(|a, b| a.file_path.cmp(&b.file_path));
+        analysis_extractions.extend(extras);
+    }
+}
+
 /// Lightweight fingerprint of the per-file `.json.zst` blobs in [`reuse_dir`]
 /// (metadata-only: filename, byte length, modification time, and Unix inode/ctime).
 /// If any `.json.zst` blob is externally deleted, corrupted, or tampered with,
 /// the fingerprint mismatches and the delta path falls back to per-file reuse.
-fn reuse_blobs_fingerprint(dir: &Path) -> Result<String, String> {
+fn reuse_blobs_fingerprint(dir: &Path) -> Result<(String, usize), String> {
     let entries =
         std::fs::read_dir(dir).map_err(|e| format!("read reuse dir {}: {e}", dir.display()))?;
     let mut records: Vec<(String, u64, u128, u64, i64)> = Vec::new();
@@ -148,7 +456,7 @@ fn reuse_blobs_fingerprint(dir: &Path) -> Result<String, String> {
         hasher.update(ino.to_le_bytes());
         hasher.update(ctime_ns.to_le_bytes());
     }
-    Ok(format!("{:x}", hasher.finalize()))
+    Ok((format!("{:x}", hasher.finalize()), records.len()))
 }
 
 const ANALYSIS_EXTRACTIONS_MAGIC: &[u8; 8] = b"DMEXAN01";
@@ -316,6 +624,7 @@ pub struct StreamedSidecarFiles {
     edges_path: Option<PathBuf>,
     unresolved_path: Option<PathBuf>,
     deps_path: Option<PathBuf>,
+    unresolved_sites: Vec<Option<(usize, usize)>>,
     pub reuse_meta: StreamedReuseMetadata,
 }
 
@@ -368,6 +677,13 @@ impl StreamedSidecarFiles {
             let _ = std::fs::remove_file(&path);
             res?;
         }
+        if !self.unresolved_sites.is_empty() {
+            for (row, site) in unresolved.iter_mut().zip(self.unresolved_sites.iter()) {
+                if let Some((start, end)) = *site {
+                    row.site = Some(devmap_resolve::SiteBytes { start, end });
+                }
+            }
+        }
         if let Some(path) = self.deps_path.take() {
             let _ = std::fs::remove_file(&path);
         }
@@ -405,6 +721,7 @@ pub struct DiskResolutionChunkSink {
     unresolved_enc: Option<ZstdFileEncoder>,
     deps_enc: Option<ZstdFileEncoder>,
     scratch: Vec<u8>,
+    unresolved_sites: Vec<Option<(usize, usize)>>,
     reuse_meta: StreamedReuseMetadata,
 }
 
@@ -414,9 +731,7 @@ impl DiskResolutionChunkSink {
         write_reuse_blobs: bool,
         retain_lsp_index_deps: bool,
     ) -> Result<Self, String> {
-        let delta_dir = delta_reuse_dir(repo);
-        std::fs::create_dir_all(&delta_dir)
-            .map_err(|e| format!("could not create {}: {e}", delta_dir.display()))?;
+        let tmp_dir = std::env::temp_dir();
         let rdir = reuse_dir(repo);
         if write_reuse_blobs {
             std::fs::create_dir_all(&rdir)
@@ -424,9 +739,10 @@ impl DiskResolutionChunkSink {
         }
         let pid = std::process::id();
         let seq = STREAM_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let edges_path = delta_dir.join(format!(".stage2-edges.{pid}.{seq}.bin.zst.tmp"));
-        let unresolved_path = delta_dir.join(format!(".stage2-unresolved.{pid}.{seq}.bin.zst.tmp"));
-        let deps_path = delta_dir.join(format!(".stage2-deps.{pid}.{seq}.bin.zst.tmp"));
+        let edges_path = tmp_dir.join(format!(".devmap-stage2-edges.{pid}.{seq}.bin.zst.tmp"));
+        let unresolved_path =
+            tmp_dir.join(format!(".devmap-stage2-unresolved.{pid}.{seq}.bin.zst.tmp"));
+        let deps_path = tmp_dir.join(format!(".devmap-stage2-deps.{pid}.{seq}.bin.zst.tmp"));
 
         let mut sink = Self {
             reuse_dir: rdir,
@@ -439,6 +755,7 @@ impl DiskResolutionChunkSink {
             unresolved_enc: None,
             deps_enc: None,
             scratch: Vec::with_capacity(256 * 1024),
+            unresolved_sites: Vec::new(),
             reuse_meta: StreamedReuseMetadata::default(),
         };
         sink.open_encoders()?;
@@ -486,6 +803,7 @@ impl DiskResolutionChunkSink {
             edges_path: self.edges_path.take(),
             unresolved_path: self.unresolved_path.take(),
             deps_path: self.deps_path.take(),
+            unresolved_sites: std::mem::take(&mut self.unresolved_sites),
             reuse_meta: std::mem::take(&mut self.reuse_meta),
         })
     }
@@ -498,6 +816,7 @@ impl ResolutionChunkSink for DiskResolutionChunkSink {
         self.reuse_meta.produced_paths.clear();
         self.reuse_meta.lsp_index_deps.clear();
         self.reuse_meta.reuse_blob_error = None;
+        self.unresolved_sites.clear();
         self.open_encoders()
     }
 
@@ -556,6 +875,13 @@ impl ResolutionChunkSink for DiskResolutionChunkSink {
                 }
             }
             chunk_edges.extend(file.edges);
+            if self.retain_lsp_index_deps {
+                self.unresolved_sites.extend(
+                    file.unresolved
+                        .iter()
+                        .map(|u| u.site.map(|s| (s.start, s.end))),
+                );
+            }
             chunk_unresolved.extend(file.unresolved);
         }
 
@@ -599,6 +925,37 @@ impl Drop for DiskResolutionChunkSink {
             }
         }
     }
+}
+
+/// Check whether SQLite delta reuse state in `store` is eligible for an
+/// incremental delta build under `limits`.
+pub fn check_delta_state_eligible(store: &Store, limits: &ResolutionLimits) -> Result<(), String> {
+    store.check_delta_state_eligible(limits)
+}
+
+/// Load and verify the persisted [`Resolver`] snapshot from SQLite `store`.
+pub fn load_resolver_snapshot_from_store(
+    store: &Store,
+    manifests: &devmap_extract::ProjectManifests,
+) -> Result<Resolver, String> {
+    store.load_delta_resolver(manifests)
+}
+
+/// Load the lightweight [`ResolutionMetaSnapshot`] from SQLite `store`.
+pub fn load_resolution_meta_from_store(store: &Store) -> Result<ResolutionMetaSnapshot, String> {
+    store.load_delta_resolution_meta()
+}
+
+/// Load [`ResolutionEdgesSnapshot`] and `WiredTo` edges from SQLite `store`.
+pub fn load_resolution_edges_from_store(
+    store: &Store,
+) -> Result<(ResolutionEdgesSnapshot, Vec<ResolvedEdge>), String> {
+    store.load_delta_resolution_edges()
+}
+
+/// Load the latest generation's extractions from SQLite `store` for analysis.
+pub fn load_analysis_extractions_from_store(store: &Store) -> Result<Vec<Extraction>, String> {
+    store.load_delta_analysis_extractions()
 }
 
 /// Check whether the persisted delta sidecars (`resolver-index.bin.zst`,
@@ -658,11 +1015,31 @@ pub fn check_delta_sidecars_eligible(
             return Err(format!("missing sidecar {name}"));
         }
     }
-    let saved_fp = std::fs::read_to_string(delta_dir.join(BLOBS_FINGERPRINT_FILE))
+    let (latest_gen_id, latest_created_at) = store
+        .latest_generation_identity()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "store has no latest generation".to_string())?;
+    let fp_bytes = std::fs::read(delta_dir.join(BLOBS_FINGERPRINT_FILE))
         .map_err(|e| format!("{BLOBS_FINGERPRINT_FILE} unreadable: {e}"))?;
-    let current_fp = reuse_blobs_fingerprint(&dir)?;
-    if saved_fp.trim() != current_fp {
-        return Err("reuse cache blobs changed externally".to_string());
+    let saved_dir_stamp: ReuseDirStamp = serde_json::from_slice(&fp_bytes)
+        .map_err(|e| format!("{BLOBS_FINGERPRINT_FILE} malformed: {e}"))?;
+    if saved_dir_stamp.generation_id != latest_gen_id
+        || saved_dir_stamp.created_at_bits != latest_created_at.to_bits()
+    {
+        return Err("reuse directory stamp generation mismatch".to_string());
+    }
+    let (dir_mtime_ns, dir_ino, dir_ctime_ns) = dir_metadata_tuple(&dir)?;
+    let dir_metadata_changed = dir_mtime_ns != saved_dir_stamp.dir_mtime_ns
+        || dir_ino != saved_dir_stamp.dir_ino
+        || dir_ctime_ns != saved_dir_stamp.dir_ctime_ns;
+    if dir_metadata_changed || saved_dir_stamp.blob_count <= SMALL_REUSE_DIR_FULL_CHECK_LIMIT {
+        // Directory metadata changed externally or the repo is small enough
+        // that full per-blob validation costs < 1 ms (catching in-place
+        // overwrites that do not bump the parent directory's mtime).
+        let (current_fp, _) = reuse_blobs_fingerprint(&dir)?;
+        if saved_dir_stamp.blobs_fingerprint != current_fp {
+            return Err("reuse cache blobs changed externally".to_string());
+        }
     }
     Ok(())
 }
@@ -829,26 +1206,83 @@ pub fn persist_analysis_extractions_snapshot(
 }
 
 /// Bind `reuse_dir(repo)` and `delta_reuse_dir(repo)` to `generation_id`,
-/// record the current per-file reuse blob fingerprint, and remove old reuse
-/// epochs after all delta sidecars have been atomically persisted.
+/// record the generation-bound reuse directory stamp and full per-blob
+/// fingerprint, and remove old reuse epochs after all base delta sidecars have
+/// been atomically persisted.
 pub fn finalize_delta_sidecars(
     repo: &Path,
     store: &Store,
     generation_id: u32,
 ) -> Result<(), String> {
+    finalize_delta_sidecars_inner(repo, store, generation_id, true)
+}
+
+/// Bind `reuse_dir(repo)` and `delta_reuse_dir(repo)` to `generation_id` after
+/// an incremental delta build without re-statting all per-file `.json.zst`
+/// blobs in `reuse_dir(repo)`. Preserves the previously validated
+/// `blobs_fingerprint` and refreshes the generation-bound directory metadata
+/// stamp in O(1).
+pub fn finalize_delta_sidecars_incremental(
+    repo: &Path,
+    store: &Store,
+    generation_id: u32,
+) -> Result<(), String> {
+    finalize_delta_sidecars_inner(repo, store, generation_id, false)
+}
+
+fn finalize_delta_sidecars_inner(
+    repo: &Path,
+    store: &Store,
+    generation_id: u32,
+    recompute_blobs_fingerprint: bool,
+) -> Result<(), String> {
     let dir = reuse_dir(repo);
     let delta_dir = delta_reuse_dir(repo);
     std::fs::create_dir_all(&delta_dir)
         .map_err(|e| format!("could not create {}: {e}", delta_dir.display()))?;
-    let fp = reuse_blobs_fingerprint(&dir)?;
-    write_atomic(&delta_dir.join(BLOBS_FINGERPRINT_FILE), fp.as_bytes())
-        .map_err(|e| format!("write {BLOBS_FINGERPRINT_FILE}: {e}"))?;
+    let (blobs_fingerprint, blob_count) = if recompute_blobs_fingerprint {
+        reuse_blobs_fingerprint(&dir)?
+    } else {
+        let prior = std::fs::read(delta_dir.join(BLOBS_FINGERPRINT_FILE))
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<ReuseDirStamp>(&bytes).ok())
+            .map(|stamp| (stamp.blobs_fingerprint, stamp.blob_count));
+        match prior {
+            Some(pair) => pair,
+            None => reuse_blobs_fingerprint(&dir)?,
+        }
+    };
     let stamp = current_delta_sidecar_stamp()?;
     let stamp_bytes =
         serde_json::to_vec(&stamp).map_err(|e| format!("encode {SIDECAR_STAMP_FILE}: {e}"))?;
     write_atomic(&delta_dir.join(SIDECAR_STAMP_FILE), &stamp_bytes)
         .map_err(|e| format!("write {SIDECAR_STAMP_FILE}: {e}"))?;
     bind_reuse_cache(&dir, store, generation_id)?;
+    let (latest_id, latest_created_at) = store
+        .latest_generation_identity()
+        .map_err(|e| e.to_string())?
+        .ok_or_else(|| "store has no latest generation".to_string())?;
+    if latest_id != generation_id {
+        return Err(format!(
+            "the store is at generation {latest_id}, not this build's generation {generation_id}"
+        ));
+    }
+    // Capture `reuse_dir` metadata AFTER `bind_reuse_cache(&dir, ...)` so the
+    // directory mtime/ctime reflects the newly written `generation.json`.
+    let (dir_mtime_ns, dir_ino, dir_ctime_ns) = dir_metadata_tuple(&dir)?;
+    let dir_stamp = ReuseDirStamp {
+        generation_id: latest_id,
+        created_at_bits: latest_created_at.to_bits(),
+        dir_mtime_ns,
+        dir_ino,
+        dir_ctime_ns,
+        blob_count,
+        blobs_fingerprint,
+    };
+    let dir_stamp_bytes = serde_json::to_vec(&dir_stamp)
+        .map_err(|e| format!("encode {BLOBS_FINGERPRINT_FILE}: {e}"))?;
+    write_atomic(&delta_dir.join(BLOBS_FINGERPRINT_FILE), &dir_stamp_bytes)
+        .map_err(|e| format!("write {BLOBS_FINGERPRINT_FILE}: {e}"))?;
     bind_reuse_cache(&delta_dir, store, generation_id)?;
     remove_old_reuse_epochs(repo).map_err(|error| {
         format!(
@@ -1939,7 +2373,7 @@ fn prune_reuse_blobs(dir: &Path, extractions: &[Extraction]) -> std::io::Result<
     Ok(())
 }
 
-fn remove_old_reuse_epochs(repo: &Path) -> std::io::Result<()> {
+pub fn remove_old_reuse_epochs(repo: &Path) -> std::io::Result<()> {
     let state = devmap_extract::paths::state_dir(repo);
     // Every other `resolution-reuse-*` directory goes: another epoch's, and
     // another encoding's (the plain-JSON `resolution-reuse-<epoch>` included).
@@ -2057,18 +2491,22 @@ pub fn changed_file_state_from_scanned(
     changed_file_state_from_hash_map(store, current_hashes)
 }
 
-/// Hash-only counterpart of [`changed_file_state_from_scanned`] that operates
-/// directly on [`devmap_extract::ScannedTreeHashes`] without buffering source
-/// bytes in memory.
-pub fn changed_file_state_from_hashes(
-    store: &Store,
-    scanned: &devmap_extract::ScannedTreeHashes,
-) -> anyhow::Result<(
+/// Return tuple for [`changed_file_state_from_hashes`] and its helpers.
+pub type ChangedFileStateResult = (
     ChangedFileState,
     BTreeMap<String, u64>,
     BTreeMap<String, u64>,
     Vec<String>,
-)> {
+);
+
+/// Hash-only counterpart of [`changed_file_state_from_scanned`] that operates
+/// directly on [`devmap_extract::ScannedTreeHashes`] without buffering source
+/// bytes in memory.
+#[allow(clippy::type_complexity)]
+pub fn changed_file_state_from_hashes(
+    store: &Store,
+    scanned: &devmap_extract::ScannedTreeHashes,
+) -> anyhow::Result<ChangedFileStateResult> {
     let current_hashes: BTreeMap<String, u64> = scanned
         .hashes
         .iter()
@@ -2077,15 +2515,11 @@ pub fn changed_file_state_from_hashes(
     changed_file_state_from_hash_map(store, current_hashes)
 }
 
+#[allow(clippy::type_complexity)]
 fn changed_file_state_from_hash_map(
     store: &Store,
     current_hashes: BTreeMap<String, u64>,
-) -> anyhow::Result<(
-    ChangedFileState,
-    BTreeMap<String, u64>,
-    BTreeMap<String, u64>,
-    Vec<String>,
-)> {
+) -> anyhow::Result<ChangedFileStateResult> {
     let previous_hashes = store.latest_file_hashes()?;
 
     if previous_hashes.is_empty() || !store.latest_generation_payload_is_current()? {

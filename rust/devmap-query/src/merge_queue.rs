@@ -78,6 +78,12 @@ pub struct MergeQueuePlanOptions {
     /// N-by-N conflict matrix.
     #[serde(default = "default_include_merge_tree")]
     pub include_merge_tree: bool,
+    /// When `true`, treat `caller_callee_1hop` links as hard batch-splitting
+    /// conflicts in `conflict_matrix` and `conflict_adj`. When `false` (default),
+    /// pure 1-hop links are recorded in `advisory_links` and used as soft
+    /// ordering preferences in `recommended_order` without splitting batches.
+    #[serde(default)]
+    pub block_on_1hop: bool,
 }
 
 fn default_diagnostics_limit() -> usize {
@@ -106,6 +112,7 @@ impl Default for MergeQueuePlanOptions {
             external_conflicts: Vec::new(),
             hot_files: BTreeMap::new(),
             include_merge_tree: true,
+            block_on_1hop: false,
         }
     }
 }
@@ -194,6 +201,9 @@ pub struct MergeQueuePlanReport {
     pub recommended_order: Vec<String>,
     #[serde(default)]
     pub conflict_matrix: Vec<MergeQueueConflictEdge>,
+    /// Soft 1-hop caller-callee ordering advisories when `block_on_1hop` is `false`.
+    #[serde(default)]
+    pub advisory_links: Vec<MergeQueueConflictEdge>,
     #[serde(default)]
     pub compatible_batches: Vec<CompatibleBatch>,
 }
@@ -222,6 +232,7 @@ impl MergeQueuePlanReport {
             targets: Vec::new(),
             recommended_order: Vec::new(),
             conflict_matrix: Vec::new(),
+            advisory_links: Vec::new(),
             compatible_batches: Vec::new(),
         }
     }
@@ -868,11 +879,15 @@ pub fn plan_merge_queue_from_targets(
         }
     }
 
-    // Build N-by-N conflict matrix and directed 1-hop dependency hints.
+    // Build N-by-N conflict matrix, soft 1-hop advisories, and directed 1-hop ordering hints.
     let mut conflict_matrix: Vec<MergeQueueConflictEdge> = Vec::new();
+    let mut advisory_links: Vec<MergeQueueConflictEdge> = Vec::new();
     let mut conflict_adj: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     // Directed edges: `prereq -> dependent` (callee lands before caller).
-    let mut topo_edges: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    // `hard_topo_edges` enforces cross-batch separation for hard conflicts only;
+    // `order_topo_edges` also includes soft 1-hop advisories for `recommended_order`.
+    let mut hard_topo_edges: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
+    let mut order_topo_edges: Vec<BTreeSet<usize>> = vec![BTreeSet::new(); n];
     let mut any_truncated = targets.iter().any(|t| t.truncated);
 
     for i in 0..n {
@@ -907,29 +922,51 @@ pub fn plan_merge_queue_from_targets(
             let direct_symbol_count = pair_report
                 .direct_dirty_node_overlap
                 .saturating_sub(path_add_add_count);
+            // Every 1-hop caller-callee link between the pair. Without `block_on_1hop`
+            // these are soft ordering advisories.
+            let ungated_1hop_count = pair_report.caller_callee_linked_nodes;
+            // The subset whose callee declaration drifted (signature change, missing or
+            // deleted declaration). Those stay hard conflicts even without `block_on_1hop`.
             let gated_1hop = collect_declaration_gated_1hop_links(a, b, csr, cap);
-            let caller_callee_count = gated_1hop.count;
+            let drifted_1hop = gated_1hop.count > 0;
+            let hard_1hop = drifted_1hop || (opts.block_on_1hop && ungated_1hop_count > 0);
 
             let ext_paths = external_by_pair.get(&(i, j));
             let has_merge_tree_conflict = ext_paths.is_some();
 
-            if direct_symbol_count == 0
-                && path_add_add_count == 0
-                && caller_callee_count == 0
-                && !has_merge_tree_conflict
-            {
+            let has_hard_conflict = direct_symbol_count > 0
+                || path_add_add_count > 0
+                || has_merge_tree_conflict
+                || hard_1hop;
+
+            if !has_hard_conflict && ungated_1hop_count == 0 {
                 continue;
             }
 
-            let direction = gated_1hop.direction;
+            // A drift-gated pair reports the drifted links; otherwise report every link.
+            let (caller_callee_count, caller_callee_edges, direction) = if drifted_1hop {
+                (gated_1hop.count, gated_1hop.links, gated_1hop.direction)
+            } else {
+                (
+                    ungated_1hop_count,
+                    pair_report.caller_callee_links,
+                    detect_1hop_direction(a, b, csr),
+                )
+            };
             match direction.as_deref() {
                 Some("a_calls_b") => {
-                    // b is callee, a is caller => b is a hard prerequisite of a.
-                    topo_edges[j].insert(i);
+                    // b is callee, a is caller => prefer b before a in recommended_order.
+                    order_topo_edges[j].insert(i);
+                    if has_hard_conflict {
+                        hard_topo_edges[j].insert(i);
+                    }
                 }
                 Some("b_calls_a") => {
-                    // a is callee, b is caller => a is a hard prerequisite of b.
-                    topo_edges[i].insert(j);
+                    // a is callee, b is caller => prefer a before b in recommended_order.
+                    order_topo_edges[i].insert(j);
+                    if has_hard_conflict {
+                        hard_topo_edges[i].insert(j);
+                    }
                 }
                 _ => {}
             }
@@ -938,14 +975,13 @@ pub fn plan_merge_queue_from_targets(
                 "same_csr_node"
             } else if path_add_add_count > 0 {
                 "path_add_add_collision"
+            } else if has_merge_tree_conflict && !hard_1hop {
+                "git_merge_tree"
             } else if caller_callee_count > 0 {
                 "caller_callee_1hop"
             } else {
                 "git_merge_tree"
             };
-
-            conflict_adj[i].insert(j);
-            conflict_adj[j].insert(i);
 
             let direct_symbols: Vec<SemanticSymbolRef> = pair_report
                 .direct_symbols
@@ -957,7 +993,7 @@ pub fn plan_merge_queue_from_targets(
                 .map(|set| set.iter().take(cap).cloned().collect())
                 .unwrap_or_default();
 
-            conflict_matrix.push(MergeQueueConflictEdge {
+            let edge = MergeQueueConflictEdge {
                 target_a: a.target.clone(),
                 target_b: b.target.clone(),
                 relation: relation.to_string(),
@@ -967,10 +1003,18 @@ pub fn plan_merge_queue_from_targets(
                 git_merge_tree_conflict: has_merge_tree_conflict,
                 direct_symbols,
                 added_path_collisions: added_collisions.into_iter().take(cap).collect(),
-                caller_callee_edges: gated_1hop.links,
+                caller_callee_edges,
                 merge_tree_paths,
                 dependency_direction: direction,
-            });
+            };
+
+            if has_hard_conflict {
+                conflict_adj[i].insert(j);
+                conflict_adj[j].insert(i);
+                conflict_matrix.push(edge);
+            } else {
+                advisory_links.push(edge);
+            }
             if pair_report.truncated {
                 any_truncated = true;
             }
@@ -1034,26 +1078,26 @@ pub fn plan_merge_queue_from_targets(
         });
     }
 
-    // Hard topological prerequisite ordering via priority-queue Kahn's algorithm:
-    // - A caller never sorts ahead of its callee prerequisite regardless of risk_score or conflict_degree.
+    // Priority-queue Kahn's topological ordering for `recommended_order`:
+    // - Both hard conflicts and soft 1-hop advisories prefer callee before caller.
     // - Independent ready targets sort by (risk_score, conflict_degree, lexical target name).
     // - Cycles resolve deterministically in lexical target order.
     let priorities: Vec<(u64, usize)> = scored
         .iter()
         .map(|s| (s.risk_score, s.conflict_degree))
         .collect();
-    let topo_order = compute_priority_topological_order(n, &topo_edges, targets, &priorities);
+    let topo_order = compute_priority_topological_order(n, &order_topo_edges, targets, &priorities);
     let mut scored_by_idx: Vec<Option<ScoredTarget>> = scored.into_iter().map(Some).collect();
     let scored: Vec<ScoredTarget> = topo_order
         .into_iter()
         .filter_map(|idx| scored_by_idx[idx].take())
         .collect();
 
-    // Build reverse prerequisite adjacency so compatible batch assignment also
-    // respects hard topological order (a caller is placed strictly after all
-    // already-assigned callee prerequisites).
+    // Build reverse prerequisite adjacency from hard conflicts only so compatible
+    // batch assignment respects hard topological order without splitting batches
+    // on soft 1-hop advisories.
     let mut prereqs: Vec<Vec<usize>> = vec![Vec::new(); n];
-    for (u, outs) in topo_edges.iter().enumerate() {
+    for (u, outs) in hard_topo_edges.iter().enumerate() {
         for &v in outs {
             prereqs[v].push(u);
         }
@@ -1161,7 +1205,49 @@ pub fn plan_merge_queue_from_targets(
         targets: target_risks,
         recommended_order,
         conflict_matrix,
+        advisory_links,
         compatible_batches,
+    }
+}
+
+fn detect_1hop_direction(
+    a: &PrecollectedMergeTarget,
+    b: &PrecollectedMergeTarget,
+    csr: &CsrGraphReader,
+) -> Option<String> {
+    let mut a_calls_b = false;
+    let mut b_calls_a = false;
+
+    if !a.dirty.is_empty() && !b.dirty.is_empty() {
+        for u in a.dirty.to_vec() {
+            for &target in csr.outgoing_edges(u) {
+                if target != u && b.dirty.contains(target) {
+                    a_calls_b = true;
+                    break;
+                }
+            }
+            if a_calls_b {
+                break;
+            }
+        }
+        for v in b.dirty.to_vec() {
+            for &target in csr.outgoing_edges(v) {
+                if target != v && a.dirty.contains(target) {
+                    b_calls_a = true;
+                    break;
+                }
+            }
+            if b_calls_a {
+                break;
+            }
+        }
+    }
+
+    match (a_calls_b, b_calls_a) {
+        (true, true) => Some("bidirectional".to_string()),
+        (true, false) => Some("a_calls_b".to_string()),
+        (false, true) => Some("b_calls_a".to_string()),
+        (false, false) => None,
     }
 }
 
@@ -1484,6 +1570,7 @@ mod tests {
         ];
 
         let opts = MergeQueuePlanOptions {
+            block_on_1hop: true,
             external_conflicts: vec![ExternalConflictPair {
                 target_a: "t_clean".to_string(),
                 target_b: "t_direct_a".to_string(),
@@ -2345,11 +2432,11 @@ pub fn beta() -> i32 {
             make_target("z_shared_callee", &[3], &["src/callee.rs"], &[], 2),
         ];
 
-        let opts = MergeQueuePlanOptions::default();
+        let opts = MergeQueuePlanOptions {
+            block_on_1hop: true,
+            ..Default::default()
+        };
         let report = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
-
-        assert!(report.verified);
-        assert_eq!(report.status, "conflicts");
 
         let callee = report
             .targets
@@ -2409,7 +2496,10 @@ pub fn beta() -> i32 {
             make_target("m_indep_clean", &[4], &["src/clean.rs"], &[], 0),
         ];
 
-        let opts = MergeQueuePlanOptions::default();
+        let opts = MergeQueuePlanOptions {
+            block_on_1hop: true,
+            ..Default::default()
+        };
         let report = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
 
         assert!(report.verified);
@@ -2671,5 +2761,135 @@ pub fn handle(v: i32) -> i32 {
             conflict_report.compatible_batches[1].targets,
             vec!["pr-caller"]
         );
+    }
+
+    #[test]
+    fn soft_1hop_advisory_keeps_same_batch_clean_status_and_callee_first_order() {
+        // Node 1 (caller) calls Node 2 (callee).
+        // Callee has higher blast_radius so its risk_score > caller's risk_score.
+        // Neither declaration drifted: a drifted callee is a hard conflict even
+        // without `block_on_1hop` (see the declaration-gating tests).
+        let csr = build_csr(6, &[(1, 2)]);
+        let targets = vec![
+            make_target_with_decl_changed("a_caller", &[1], &[], &["src/caller.rs"], 0),
+            make_target_with_decl_changed("z_callee", &[2], &[], &["src/callee.rs"], 4),
+        ];
+
+        let opts = MergeQueuePlanOptions::default();
+        assert!(!opts.block_on_1hop, "block_on_1hop must default to false");
+        let report = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
+
+        assert!(report.verified);
+        assert_eq!(report.status, "clean");
+        assert_eq!(report.has_conflicts, Some(false));
+        assert!(
+            report.conflict_matrix.is_empty(),
+            "soft 1-hop must not populate conflict_matrix: {:?}",
+            report.conflict_matrix
+        );
+        assert_eq!(report.advisory_links.len(), 1);
+        let adv = &report.advisory_links[0];
+        assert_eq!(adv.relation, "caller_callee_1hop");
+        assert!(adv.caller_callee_links > 0);
+        assert_eq!(adv.dependency_direction.as_deref(), Some("a_calls_b"));
+
+        // Both targets stay in the same compatible batch without splitting.
+        assert_eq!(
+            report.compatible_batches.len(),
+            1,
+            "soft 1-hop must not split compatible_batches: {:?}",
+            report.compatible_batches
+        );
+        assert_eq!(
+            report.compatible_batches[0].targets,
+            vec!["z_callee".to_string(), "a_caller".to_string()]
+        );
+
+        // Callee still sorts ahead of caller in recommended_order.
+        assert_eq!(
+            report.recommended_order,
+            vec!["z_callee".to_string(), "a_caller".to_string()]
+        );
+
+        // Soft advisories must not inflate conflict_degree or risk_tier.
+        for t in &report.targets {
+            assert_eq!(t.conflict_degree, 0);
+            assert_eq!(t.batch_index, 0);
+        }
+        let caller = report
+            .targets
+            .iter()
+            .find(|t| t.target == "a_caller")
+            .unwrap();
+        assert_eq!(caller.risk_tier, "low");
+    }
+
+    #[test]
+    fn strict_block_on_1hop_restores_serial_batches_and_conflict_matrix() {
+        let csr = build_csr(6, &[(1, 2)]);
+        let targets = vec![
+            make_target("a_caller", &[1], &["src/caller.rs"], &[], 0),
+            make_target("z_callee", &[2], &["src/callee.rs"], &[], 4),
+        ];
+
+        let opts = MergeQueuePlanOptions {
+            block_on_1hop: true,
+            ..Default::default()
+        };
+        let report = plan_merge_queue_from_targets(&targets, &csr, None, &opts, None);
+
+        assert!(report.verified);
+        assert_eq!(report.status, "conflicts");
+        assert_eq!(report.has_conflicts, Some(true));
+        assert!(
+            report.advisory_links.is_empty(),
+            "strict 1-hop must promote links to conflict_matrix, not advisory_links: {:?}",
+            report.advisory_links
+        );
+        assert_eq!(report.conflict_matrix.len(), 1);
+        assert_eq!(report.conflict_matrix[0].relation, "caller_callee_1hop");
+        assert_eq!(
+            report.conflict_matrix[0].dependency_direction.as_deref(),
+            Some("a_calls_b")
+        );
+        assert_eq!(
+            report.compatible_batches.len(),
+            2,
+            "strict block_on_1hop must force serial batches: {:?}",
+            report.compatible_batches
+        );
+        assert_eq!(
+            report.compatible_batches[0].targets,
+            vec!["z_callee".to_string()]
+        );
+        assert_eq!(
+            report.compatible_batches[1].targets,
+            vec!["a_caller".to_string()]
+        );
+        for t in &report.targets {
+            assert_eq!(t.conflict_degree, 1);
+        }
+    }
+
+    #[test]
+    fn advisory_links_deserializes_default_when_omitted_in_legacy_json() {
+        let csr = build_csr(4, &[]);
+        let targets = vec![make_target("t1", &[0], &["src/a.rs"], &[], 0)];
+        let report = plan_merge_queue_from_targets(
+            &targets,
+            &csr,
+            None,
+            &MergeQueuePlanOptions::default(),
+            None,
+        );
+        let mut value = serde_json::to_value(&report).expect("serialize report");
+        value
+            .as_object_mut()
+            .expect("json object")
+            .remove("advisory_links");
+        let decoded: MergeQueuePlanReport =
+            serde_json::from_value(value).expect("deserialize legacy json without advisory_links");
+        assert!(decoded.advisory_links.is_empty());
+        assert_eq!(decoded, report);
     }
 }
