@@ -438,9 +438,9 @@ fn refusal_message(
         Some(spec) => format!("{} result", spec.name),
         None => "tool result".to_string(),
     };
+    let guidance = retry_guidance(spec);
     match refusal {
         Refusal::NothingToCut => {
-            let guidance = retry_guidance(spec);
             format!(
                 "{prefix} is {original} bytes and cannot be shortened to its {budget} byte \
                  budget: it holds no list left to cut. {guidance}"
@@ -448,8 +448,7 @@ fn refusal_message(
         }
         Refusal::Paged => format!(
             "{prefix} is {original} bytes, over its {budget} byte budget, and it is a page whose \
-             cursor cannot be moved without skipping rows, so it is not cut. Retry with a smaller \
-             `limit`."
+             cursor cannot be moved without skipping rows, so it is not cut. {guidance}"
         ),
     }
 }
@@ -466,6 +465,18 @@ fn has_row_ids(items: &[Value]) -> bool {
         && items
             .iter()
             .all(|item| item.get("id").is_some_and(Value::is_i64))
+}
+
+/// Whether `value` contains any array with at least `min_len` elements.
+fn has_array_at_least(value: &Value, min_len: usize) -> bool {
+    match value {
+        Value::Array(items) if items.len() >= min_len => true,
+        Value::Array(items) => items.iter().any(|item| has_array_at_least(item, min_len)),
+        Value::Object(members) => members
+            .values()
+            .any(|item| has_array_at_least(item, min_len)),
+        _ => false,
+    }
 }
 
 /// JSON pointers to the lists with at least `min_len` elements that are not
@@ -502,6 +513,24 @@ fn cuttable_lists(root: &Value, min_len: usize, floor: usize) -> (Vec<String>, b
                     .values()
                     .filter(|member| matches!(member, Value::Array(items) if has_row_ids(items)))
                     .count();
+                let cursor_followable = cursor.is_some_and(|c| {
+                    state.floor >= 1 && id_lists == 1 && (c.is_i64() || c.is_u64())
+                });
+                if cursor.is_some() && !cursor_followable {
+                    // Any non-followable `next_cursor` (such as a structured
+                    // `BlastBandCursor`, an opaque token, or a numeric cursor
+                    // without a unique direct id-bearing list) protects every
+                    // array in its subtree so trimming nested lists like
+                    // `layers.items` or `layers.items[*].nodes` cannot drift
+                    // from `next_cursor`.
+                    if members.iter().any(|(key, item)| {
+                        !(pointer.is_empty() && key == TRUNCATION_KEY)
+                            && has_array_at_least(item, state.min_len)
+                    }) {
+                        state.left_alone = true;
+                    }
+                    return;
+                }
                 for (key, item) in members {
                     if pointer.is_empty() && key == TRUNCATION_KEY {
                         continue;
@@ -934,7 +963,9 @@ mod tests {
         assert!(compact_len(&paged) > 300 * 1024);
         let paged_err = fit_for_tool(Some(&SEARCH_SPEC), true, paged, 4 * 1024 * 1024)
             .expect_err("opaque cursor payload over 64 KiB must return Err, not a text stub");
-        assert!(paged_err.contains("smaller `limit`"), "{paged_err}");
+        assert!(paged_err.contains("`budget`"), "{paged_err}");
+        assert!(paged_err.contains("`paths`"), "{paged_err}");
+        assert!(!paged_err.contains("`limit`"), "{paged_err}");
         assert!(!paged_err.contains("read structuredContent"), "{paged_err}");
 
         // 300 KiB payload with no cuttable arrays.
@@ -996,7 +1027,7 @@ mod tests {
             for modern in [true, false] {
                 let message = fit(modern, tasks.clone(), 20_000)
                     .expect_err("opaque cursor page must be refused");
-                assert!(message.contains("smaller `limit`"), "{message}");
+                assert!(message.contains("smaller limit"), "{message}");
                 assert!(message.contains("20000"), "{message}");
             }
         }
@@ -1499,5 +1530,184 @@ mod tests {
             fitted_tight["shown"].as_u64().unwrap() + fitted_tight["hidden"].as_u64().unwrap(),
             10
         );
+    }
+
+    #[test]
+    fn structured_next_cursor_protects_nested_layers_items_and_nodes() {
+        let nodes_d1: Vec<Value> = (0..50)
+            .map(|i| {
+                json!(format!(
+                    "src/very_long_module_path/caller_{i:03}::handler_{i:03}"
+                ))
+            })
+            .collect();
+        let nodes_d2: Vec<Value> = (0..25)
+            .map(|i| {
+                json!(format!(
+                    "src/very_long_module_path/outer_{i:03}::entry_{i:03}"
+                ))
+            })
+            .collect();
+
+        // Direct BlastRadius object with nested `layers.items[*].nodes` and structured `next_cursor`.
+        let blast_radius = json!({
+            "seeds": ["core.py::hub"],
+            "seeds_total": 1,
+            "unmatched_targets": [],
+            "layers": {
+                "items": [
+                    {
+                        "depth": 1,
+                        "nodes": nodes_d1,
+                        "node_count": 120,
+                        "nodes_omitted": 70,
+                    },
+                    {
+                        "depth": 2,
+                        "nodes": nodes_d2,
+                        "node_count": 25,
+                        "nodes_omitted": 0,
+                    }
+                ],
+                "shown": 2,
+                "total": 2,
+                "truncated": false,
+            },
+            "total_impacted": 145,
+            "nodes_omitted": 70,
+            "next_cursor": {
+                "depth": 1,
+                "after_symbol": "src/very_long_module_path/caller_049::handler_049",
+                "page_limit": 50,
+                "generation_id": 7,
+            }
+        });
+
+        // `cuttable_lists` must not expose `layers/items` or `layers/items/*/nodes` at either floor.
+        for (floor, min_len) in [(1, 2), (0, 1)] {
+            let (lists, left_alone) = cuttable_lists(&blast_radius, min_len, floor);
+            assert!(
+                lists.is_empty(),
+                "nested arrays under structured next_cursor must not be cuttable (floor={floor}): {lists:?}"
+            );
+            assert!(
+                left_alone,
+                "protected nested arrays must set left_alone=true (floor={floor})"
+            );
+        }
+
+        // Wrapped inside a LayeredImpact-shaped response: outer `items` may be cut,
+        // while `blast_radius.layers.items` and nested `nodes` remain untouched.
+        let layered_impact = json!({
+            "items": rows(40, 200),
+            "shown": 40,
+            "hidden": 0,
+            "total": 40,
+            "truncated": false,
+            "blast_radius": blast_radius.clone(),
+        });
+        let radius_bytes = compact_len(&blast_radius);
+        // Budget large enough for `blast_radius` plus a trimmed outer `items` list,
+        // but smaller than the full payload.
+        let fitted = fit_json(Some(&BLAST_SPEC), layered_impact, radius_bytes + 2_500)
+            .expect("outer non-paged items should trim while blast_radius stays intact");
+        assert_eq!(
+            fitted["blast_radius"]["layers"]["items"], blast_radius["layers"]["items"],
+            "blast_radius.layers.items and nested nodes must not be cut"
+        );
+        assert_eq!(
+            fitted["blast_radius"]["next_cursor"], blast_radius["next_cursor"],
+            "next_cursor must remain intact"
+        );
+        assert!(
+            fitted["items"].as_array().unwrap().len() < 40,
+            "outer non-paged items should have been trimmed to fit"
+        );
+
+        // When even `blast_radius` alone exceeds the budget, `fit_json` must refuse
+        // with Refusal::Paged rather than trimming `layers.items` or `nodes`.
+        let err = fit_json(Some(&BLAST_SPEC), blast_radius, 500).expect_err(
+            "oversized paged blast_radius must refuse instead of cutting nested layers",
+        );
+        assert!(
+            err.contains("cursor cannot be moved without skipping rows"),
+            "expected Refusal::Paged, got: {err}"
+        );
+    }
+
+    #[test]
+    fn paged_refusal_guidance_names_tool_narrowing_params_never_limit() {
+        const DEVMAP_BLAST_SPEC: ToolBudgetSpec = ToolBudgetSpec {
+            name: "devmap_blast",
+            narrowing_params: &["budget", "depth"],
+            note: None,
+        };
+        const DEVMAP_IMPACT_SPEC: ToolBudgetSpec = ToolBudgetSpec {
+            name: "devmap_impact",
+            narrowing_params: &["budget", "depth", "min_rung"],
+            note: None,
+        };
+        const DEVMAP_AFFECTED_SPEC: ToolBudgetSpec = ToolBudgetSpec {
+            name: "devmap_affected_tests",
+            narrowing_params: &["budget", "targets", "depth", "min_confidence"],
+            note: None,
+        };
+
+        let paged_payload = json!({
+            "blast_radius": {
+                "seeds": ["core.py::hub"],
+                "layers": {
+                    "items": [{
+                        "depth": 1,
+                        "nodes": (0..60).map(|i| format!("pkg/mod/caller_{i:03}::fn_{i:03}")).collect::<Vec<_>>(),
+                        "node_count": 120,
+                        "nodes_omitted": 60,
+                    }],
+                    "shown": 1,
+                    "total": 1,
+                    "truncated": false,
+                },
+                "total_impacted": 120,
+                "nodes_omitted": 60,
+                "next_cursor": {
+                    "depth": 1,
+                    "after_symbol": "pkg/mod/caller_059::fn_059",
+                    "page_limit": 60,
+                    "generation_id": 3,
+                }
+            }
+        });
+
+        for (spec, expected_params) in [
+            (&DEVMAP_BLAST_SPEC, &["`budget`", "`depth`"][..]),
+            (
+                &DEVMAP_IMPACT_SPEC,
+                &["`budget`", "`depth`", "`min_rung`"][..],
+            ),
+            (
+                &DEVMAP_AFFECTED_SPEC,
+                &["`budget`", "`targets`", "`depth`", "`min_confidence`"][..],
+            ),
+        ] {
+            let err = fit_json(Some(spec), paged_payload.clone(), 400)
+                .expect_err("oversized paged payload must be refused");
+            assert!(
+                err.contains(spec.name),
+                "refusal should name {}: {err}",
+                spec.name
+            );
+            assert!(
+                !err.contains("limit"),
+                "refusal for {} must never mention `limit`: {err}",
+                spec.name
+            );
+            for param in expected_params {
+                assert!(
+                    err.contains(param),
+                    "refusal for {} must mention {param}: {err}",
+                    spec.name
+                );
+            }
+        }
     }
 }

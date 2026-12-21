@@ -1283,13 +1283,42 @@ fn collect_hook_commands(value: &serde_json::Value, out: &mut Vec<String>) {
 /// Split a shell command string into words the way a POSIX shell would for
 /// quoting: single quotes are literal, double quotes allow backslash escapes,
 /// a backslash outside quotes escapes the next character, and unquoted `;|&()`
-/// and whitespace separate words. Expansion is not performed: `$VAR` stays
-/// text, which is what lets the caller see it.
+/// and whitespace separate words. A leading PowerShell call-operator form
+/// (`& '...'` with `''` apostrophe escaping) is also recognized so doctor and
+/// installation checks parse PowerShell hooks cleanly. Expansion is not
+/// performed: `$VAR` stays text, which is what lets the caller see it.
 fn shell_words(command: &str) -> Vec<String> {
     let mut words = Vec::new();
+    let mut tail = command;
+    if let Some(after_amp) = command.trim_start().strip_prefix('&') {
+        if let Some(mut rest) = after_amp.trim_start().strip_prefix('\'') {
+            let mut value = String::new();
+            loop {
+                match rest.find('\'') {
+                    Some(end) => {
+                        value.push_str(&rest[..end]);
+                        rest = &rest[end + 1..];
+                        if let Some(after_escaped) = rest.strip_prefix('\'') {
+                            value.push('\'');
+                            rest = after_escaped;
+                        } else {
+                            break;
+                        }
+                    }
+                    None => {
+                        value.push_str(rest);
+                        rest = "";
+                        break;
+                    }
+                }
+            }
+            words.push(value);
+            tail = rest;
+        }
+    }
     let mut current = String::new();
     let mut in_word = false;
-    let mut chars = command.chars().peekable();
+    let mut chars = tail.chars().peekable();
     while let Some(c) = chars.next() {
         match c {
             '\'' => {
@@ -3145,6 +3174,26 @@ mod tests {
         assert!(pieces.contains(&"./devmap"), "{pieces:?}");
         assert!(word_references_devmap("DEVMAP.PS1") && word_references_devmap("./devmap.cmd"));
         assert!(!word_references_devmap("devmapper") && !word_references_devmap("devmap.txt"));
+        assert_eq!(
+            shell_words(r"& 'C:\Users\100%dev\O''Brien\devmap.exe' hook session-start"),
+            [
+                r"C:\Users\100%dev\O'Brien\devmap.exe",
+                "hook",
+                "session-start"
+            ]
+        );
+        assert_eq!(
+            shell_words(r#""C:\Users\R&D\devmap.exe" hook post-tool-use"#),
+            [r"C:\Users\R&D\devmap.exe", "hook", "post-tool-use"]
+        );
+        assert_eq!(
+            shell_words("'/opt/O'\\''Brien/devmap' hook session-end"),
+            ["/opt/O'Brien/devmap", "hook", "session-end"]
+        );
+        assert_eq!(
+            shell_words("& './devmap' hook session-start"),
+            ["./devmap", "hook", "session-start"]
+        );
     }
 
     #[test]

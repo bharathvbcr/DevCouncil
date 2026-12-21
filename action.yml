@@ -103,14 +103,6 @@ inputs:
     description: "Token used for same-repo PR comment and commit status API calls"
     required: false
     default: "${{ github.token }}"
-  merge-queue:
-    description: "Enable opt-in DevMap N-by-N merge-queue planning with native git merge-tree conflict checks (true|false; requires siblings)"
-    required: false
-    default: "false"
-  siblings:
-    description: "Optional comma- or newline-separated sibling branch refs or commit SHAs to include in merge-queue planning"
-    required: false
-    default: ""
 
 outputs:
   outcome:
@@ -284,8 +276,6 @@ runs:
         GITHUB_REPO_ID: ${{ github.repository_id }}
         PR_HEAD_REPO_ID: ${{ github.event.pull_request.head.repo.id }}
         PR_NUMBER: ${{ github.event.pull_request.number }}
-        MERGE_QUEUE: ${{ inputs.merge-queue }}
-        SIBLINGS: ${{ inputs.siblings }}
         GOTOOLCHAIN: local
       run: |
         set -euo pipefail

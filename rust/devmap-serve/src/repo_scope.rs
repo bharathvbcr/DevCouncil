@@ -943,7 +943,15 @@ impl LaneFileStamp {
         }
         let lease_path = devmap_extract::paths::stack_lease_path(worktree_root);
         let lease = FileStamp::of(&lease_path)?;
-        let base_path = lease_path.parent()?.join("stack").join("base.sqlite");
+        let base_path = devmap_query::stacked::StackLease::read_from(&lease_path)
+            .ok()
+            .map(|parsed| parsed.base_sqlite_path())
+            .unwrap_or_else(|| {
+                lease_path
+                    .parent()
+                    .map(|p| p.join("stack").join("base.sqlite"))
+                    .unwrap_or_default()
+            });
         let base = FileStamp::of(&base_path)?;
         let delta_path = devmap_extract::paths::stack_delta_path(worktree_root);
         let delta = FileStamp::of(&delta_path);

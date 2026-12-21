@@ -16,6 +16,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate/pipeline"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
 )
 
@@ -67,6 +68,10 @@ type SuiteResult struct {
 	PRGateErr             error
 	Verify                VerifyReport
 	Dedup                 DedupReport
+	DiffDigest            string
+	BlastComplete         bool
+	ImpactedFiles         []string
+	TouchedSymbols        []string
 	ShortCircuitedByDedup bool
 }
 
@@ -771,14 +776,32 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 		}, nil
 	}
 
-	// Clean-rebase verdict cache check by targetPatchID: reuse cached pr-gate
-	// and verify verdicts only when changed files have zero overlapping
-	// modifications between the cached BaseSHA and the new req.BaseSHA.
-	if cachedPRGate, cachedVerify, hit := r.tryPatchIDVerdictReuse(runCtx, checkout, req, dedupReport.TargetPatchID); hit {
+	// Clean-rebase verdict cache check by exact whitespace-sensitive diff digest:
+	// reuse cached pr-gate and verify verdicts only when the exact diff matches,
+	// Blast was complete, no policy/CI/build/manifest files changed on the base
+	// branch, and the req.BaseSHA DevMap graph confirms zero dependency edges
+	// between base-branch edits and the PR's changed/impacted scope.
+	targetBase := req.BaseSHA
+	hasMergeBase := false
+	if mb, err := gitMergeBase(runCtx, checkout.repoDir, checkout.noAuthGitEnv, req.BaseSHA, req.HeadSHA); err == nil {
+		targetBase = mb
+		hasMergeBase = true
+	}
+	var diffDigest string
+	if hasMergeBase {
+		if digest, err := computeExactDiffDigest(runCtx, checkout.repoDir, checkout.noAuthGitEnv, targetBase, req.HeadSHA); err == nil {
+			diffDigest = digest
+		}
+	}
+	if cachedPRGate, cachedVerify, cachedVerdict, hit := r.tryPatchIDVerdictReuse(runCtx, checkout, req, targetBase, diffDigest); hit {
 		result := SuiteResult{
-			PRGate: cachedPRGate,
-			Verify: cachedVerify,
-			Dedup:  dedupReport,
+			PRGate:         cachedPRGate,
+			Verify:         cachedVerify,
+			Dedup:          dedupReport,
+			DiffDigest:     diffDigest,
+			BlastComplete:  cachedVerdict.BlastComplete,
+			ImpactedFiles:  append([]string(nil), cachedVerdict.ImpactedFiles...),
+			TouchedSymbols: append([]string(nil), cachedVerdict.TouchedSymbols...),
 		}
 		if len(checkout.fetchedSiblings) > 0 {
 			plan, labels := r.runMergeQueuePlanStage(runCtx, checkout, req, dedupReport)
@@ -831,6 +854,12 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 
 	result.PRGate = pipeRes.Report
 	result.Verify = deriveVerifyReportFromRange(req.BaseSHA, req.HeadSHA, pipeRes.Range, pipeRes.RangeGitErr)
+	result.DiffDigest = diffDigest
+	if pipeRes.Report.Blast.Complete && !pipeRes.Report.Blast.Error && len(pipeRes.Report.Blast.Degraded) == 0 && pipeRes.Blast != nil && pipeRes.Blast.Complete {
+		result.BlastComplete = true
+		result.ImpactedFiles = extractBlastImpactedFiles(pipeRes.Blast)
+		result.TouchedSymbols = extractBlastTouchedSymbols(pipeRes.Blast)
+	}
 
 	// Stage 4: Advisory DevMap N-by-N merge-queue planning across target + fetched siblings.
 	if len(checkout.fetchedSiblings) > 0 {
@@ -1171,7 +1200,7 @@ func (r *CLIRunner) runDevMapCachePack(ctx context.Context, worktreeDir string, 
 }
 
 func (r *CLIRunner) runDevMapCacheUnpack(ctx context.Context, worktreeDir string, baseEnv []string, inPath string) error {
-	cmd := exec.CommandContext(ctx, r.DevMapBin, "--json", "cache", "unpack", "--allow-plaintext", "--in", inPath)
+	cmd := exec.CommandContext(ctx, r.DevMapBin, "--json", "cache", "unpack", "--allow-plaintext", "--allow-foreign-repo", "--require-git-head", "--in", inPath)
 	proc.ConfigureGroup(cmd)
 	cmd.WaitDelay = subprocessWaitDelay
 	cmd.Dir = worktreeDir
@@ -1183,14 +1212,25 @@ func (r *CLIRunner) runDevMapCacheUnpack(ctx context.Context, worktreeDir string
 	return err
 }
 
+const (
+	// maxRebaseDevMapBaseDiffFiles caps how many base-branch changed files are
+	// queried against the DevMap graph before failing closed to a fresh run.
+	maxRebaseDevMapBaseDiffFiles = 64
+	// rebaseDevMapNeighborsChunkSize matches devmap neighbors' 16-target limit.
+	rebaseDevMapNeighborsChunkSize = 16
+	// rebaseDevMapNeighborsDepth bounds multi-hop edge traversal in neighbors.
+	rebaseDevMapNeighborsDepth = 3
+)
+
 func (r *CLIRunner) tryPatchIDVerdictReuse(
 	ctx context.Context,
 	checkout *ephemeralCheckout,
 	req RunRequest,
-	targetPatchID string,
-) (prgate.Report, VerifyReport, bool) {
-	if req.VerdictCache == nil || targetPatchID == "" || strings.TrimSpace(req.BaseRef) == "" {
-		return prgate.Report{}, VerifyReport{}, false
+	targetBase string,
+	diffDigest string,
+) (prgate.Report, VerifyReport, CachedVerdict, bool) {
+	if req.VerdictCache == nil || diffDigest == "" || strings.TrimSpace(req.BaseRef) == "" || !gitrev.IsSHA40(targetBase) {
+		return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
 	}
 	toolVersion := strings.TrimSpace(req.ToolVersion)
 	if toolVersion == "" {
@@ -1201,34 +1241,52 @@ func (r *CLIRunner) tryPatchIDVerdictReuse(
 		Owner:          req.Owner,
 		Repo:           req.Repo,
 		BaseRef:        req.BaseRef,
-		TargetPatchID:  targetPatchID,
+		DiffDigest:     diffDigest,
 		ToolVersion:    toolVersion,
 	})
 	if !ok || !gitrev.IsSHA40(cached.BaseSHA) || len(cached.ChangedFiles) == 0 {
-		return prgate.Report{}, VerifyReport{}, false
+		return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
+	}
+	// Fail closed whenever the cached verdict lacked a complete, non-degraded
+	// DevMap blast report.
+	if !cached.BlastComplete || !cached.PRGate.Blast.Complete || cached.PRGate.Blast.Error || len(cached.PRGate.Blast.Degraded) > 0 {
+		return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
 	}
 
-	targetBase := req.BaseSHA
-	if mb, err := gitMergeBase(ctx, checkout.repoDir, checkout.noAuthGitEnv, req.BaseSHA, req.HeadSHA); err == nil {
-		targetBase = mb
-	}
 	targetFiles, err := gitDiffChangedPaths(ctx, checkout.repoDir, checkout.noAuthGitEnv, targetBase, req.HeadSHA)
 	if err != nil || len(targetFiles) == 0 {
-		return prgate.Report{}, VerifyReport{}, false
+		return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
 	}
 	if !equalStringSlices(targetFiles, cached.ChangedFiles) {
-		return prgate.Report{}, VerifyReport{}, false
+		return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
 	}
 
-	// Verify zero overlapping modifications between the cached BaseSHA and the
-	// new BaseSHA. Fail closed if git diff cannot inspect cached.BaseSHA..req.BaseSHA.
+	// Verify cross-BaseSHA drift when cached.BaseSHA != req.BaseSHA.
+	// Fail closed on git diff errors, policy/CI/build/dependency manifest edits,
+	// overlap with changed or impacted files, missing/incomplete DevMap base
+	// snapshots, unindexed base-diff files, or any DevMap dependency edge
+	// connecting base-diff files to the PR's changed/impacted scope or symbols.
 	if !strings.EqualFold(cached.BaseSHA, req.BaseSHA) {
 		baseDiffFiles, diffErr := gitDiffChangedPaths(ctx, checkout.repoDir, checkout.noAuthGitEnv, cached.BaseSHA, req.BaseSHA)
 		if diffErr != nil {
-			return prgate.Report{}, VerifyReport{}, false
+			return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
 		}
-		if hasStringIntersection(targetFiles, baseDiffFiles) {
-			return prgate.Report{}, VerifyReport{}, false
+		if len(baseDiffFiles) > 0 {
+			for _, p := range baseDiffFiles {
+				if isRebaseInvalidatingBasePath(p) {
+					return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
+				}
+			}
+			prScopeFiles := make([]string, 0, len(cached.ChangedFiles)+len(cached.ImpactedFiles))
+			prScopeFiles = append(prScopeFiles, cached.ChangedFiles...)
+			prScopeFiles = append(prScopeFiles, cached.ImpactedFiles...)
+			prScopeFiles = dedupAndSortStrings(prScopeFiles)
+			if hasStringIntersection(prScopeFiles, baseDiffFiles) {
+				return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
+			}
+			if !r.verifyBaseDriftDisjointWithDevMap(ctx, checkout, req, cached.BaseSHA, baseDiffFiles, prScopeFiles, cached.TouchedSymbols) {
+				return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
+			}
 		}
 	}
 
@@ -1240,7 +1298,333 @@ func (r *CLIRunner) tryPatchIDVerdictReuse(
 	verifyRep := cached.Verify
 	verifyRep.BaseSHA = req.BaseSHA
 	verifyRep.HeadSHA = req.HeadSHA
-	return prGate, verifyRep, true
+	return prGate, verifyRep, cached, true
+}
+
+func (r *CLIRunner) verifyBaseDriftDisjointWithDevMap(
+	ctx context.Context,
+	checkout *ephemeralCheckout,
+	req RunRequest,
+	cachedBaseSHA string,
+	baseDiffFiles []string,
+	prScopeFiles []string,
+	prTouchedSymbols []string,
+) bool {
+	if len(baseDiffFiles) == 0 {
+		return true
+	}
+	if len(baseDiffFiles) > maxRebaseDevMapBaseDiffFiles {
+		return false
+	}
+	if r.SnapshotCache == nil || strings.TrimSpace(r.DevMapBin) == "" || checkout == nil || strings.TrimSpace(checkout.workDir) == "" || strings.TrimSpace(checkout.repoDir) == "" {
+		return false
+	}
+	if !gitrev.IsSHA40(req.BaseSHA) || !gitrev.IsSHA40(cachedBaseSHA) {
+		return false
+	}
+
+	snapshotKey, hasSnapshotKey := r.snapshotKeyForBase(ctx, checkout, req)
+	if !hasSnapshotKey {
+		return false
+	}
+	// Never build a new req.BaseSHA snapshot solely to decide cache eligibility.
+	if _, exists := r.SnapshotCache.SnapshotDir(snapshotKey); !exists {
+		return false
+	}
+
+	baseWorktreeDir := filepath.Join(checkout.workDir, "reuse-base-worktree")
+	if _, err := runHardenedGit(ctx, checkout.repoDir, checkout.noAuthGitEnv, "worktree", "add", "--detach", "--force", baseWorktreeDir, req.BaseSHA); err != nil {
+		return false
+	}
+	defer func() {
+		_, _ = runHardenedGit(context.Background(), checkout.repoDir, checkout.noAuthGitEnv, "worktree", "remove", "--force", baseWorktreeDir)
+		_ = forceRemoveAll(baseWorktreeDir)
+	}()
+
+	actualBase, err := runHardenedGit(ctx, baseWorktreeDir, checkout.noAuthGitEnv, "rev-parse", "HEAD")
+	if err != nil || !strings.EqualFold(actualBase, req.BaseSHA) {
+		return false
+	}
+
+	baseStoreDir := filepath.Dir(devmap.StorePath(baseWorktreeDir))
+	restored, restoreErr := r.SnapshotCache.Restore(snapshotKey, baseStoreDir)
+	if restoreErr != nil || !restored {
+		return false
+	}
+	archivePath := filepath.Join(baseStoreDir, snapshotArchiveFileName)
+	if _, statErr := os.Stat(archivePath); statErr == nil {
+		if unpackErr := r.runDevMapCacheUnpack(ctx, baseWorktreeDir, checkout.baseEnv, archivePath); unpackErr != nil {
+			return false
+		}
+		_ = os.Remove(archivePath)
+	}
+
+	client := devmap.New(r.DevMapBin, baseWorktreeDir)
+	client.Timeout = 30 * time.Second
+	client.Env = append(append([]string(nil), checkout.baseEnv...), "GOTOOLCHAIN=local")
+
+	st, stErr := client.Status(ctx)
+	if stErr != nil || st == nil || !st.QueryReady || !st.ReaderReady || st.GenerationID <= 0 || st.NodeCount <= 0 || st.SchemaVersion <= 0 || st.SchemaVersion != st.ExpectedSchemaVersion {
+		_ = forceRemoveAll(baseStoreDir)
+		r.SnapshotCache.Invalidate(snapshotKey)
+		return false
+	}
+	if !st.IsFresh || (st.DegradedReason != nil && strings.TrimSpace(*st.DegradedReason) != "") || st.PendingCount > 0 || st.Quarantined > 0 {
+		return false
+	}
+	if hasSnapshotCoverageGap(st.CoverageGaps, baseDiffFiles, prScopeFiles) {
+		return false
+	}
+
+	prFileSet := make(map[string]struct{}, len(prScopeFiles))
+	for _, f := range prScopeFiles {
+		prFileSet[normalizeRepoPath(f)] = struct{}{}
+	}
+	prSymbolSet := make(map[string]struct{}, len(prTouchedSymbols))
+	for _, s := range prTouchedSymbols {
+		if trimmed := strings.TrimSpace(s); trimmed != "" {
+			prSymbolSet[trimmed] = struct{}{}
+		}
+	}
+
+	// Verify completeness, indexing coverage, and inbound callers of all
+	// base-branch changes in cachedBaseSHA..req.BaseSHA.
+	baseBlast, blastErr := client.Blast(ctx, cachedBaseSHA)
+	if blastErr != nil || baseBlast == nil || !strings.EqualFold(baseBlast.Head(), req.BaseSHA) {
+		return false
+	}
+	if !baseBlast.Complete || len(baseBlast.Unavailable) > 0 {
+		return false
+	}
+	for _, u := range baseBlast.Unattributed {
+		if u.Reason != "outside_every_symbol" {
+			return false
+		}
+	}
+	blastChanged := make(map[string]struct{}, len(baseBlast.ChangedFiles))
+	for _, f := range baseBlast.ChangedFiles {
+		blastChanged[normalizeRepoPath(f.Path)] = struct{}{}
+	}
+	for _, p := range baseDiffFiles {
+		if _, ok := blastChanged[normalizeRepoPath(p)]; !ok {
+			return false
+		}
+	}
+	for _, imp := range baseBlast.Impacted {
+		if _, hit := prFileSet[normalizeRepoPath(imp.FilePath)]; hit {
+			return false
+		}
+		if _, hit := prSymbolSet[strings.TrimSpace(imp.QualifiedName)]; hit {
+			return false
+		}
+	}
+	for _, t := range baseBlast.Tests {
+		if _, hit := prFileSet[normalizeRepoPath(t.Path)]; hit {
+			return false
+		}
+	}
+
+	// Query outbound and inbound dependency edges for every base-diff file at
+	// req.BaseSHA to detect new callers/imports targeting the PR's changed or
+	// impacted files/symbols (e.g. caller.py importing and calling auth.py).
+	for start := 0; start < len(baseDiffFiles); start += rebaseDevMapNeighborsChunkSize {
+		end := start + rebaseDevMapNeighborsChunkSize
+		if end > len(baseDiffFiles) {
+			end = len(baseDiffFiles)
+		}
+		chunk := baseDiffFiles[start:end]
+		neighbors, nErr := client.Neighbors(ctx, rebaseDevMapNeighborsDepth, chunk...)
+		if nErr != nil || !neighbors.Clean() || len(neighbors.Items) != len(chunk) {
+			return false
+		}
+		for _, entry := range neighbors.Items {
+			if entry.Callers.Hidden > 0 || entry.Callees.Hidden > 0 ||
+				entry.Callers.WalkIncomplete != "" || entry.Callees.WalkIncomplete != "" {
+				return false
+			}
+			for _, edge := range entry.Callers.Items {
+				if edgeTouchesPRScope(edge, prFileSet, prSymbolSet) {
+					return false
+				}
+			}
+			for _, edge := range entry.Callees.Items {
+				if edgeTouchesPRScope(edge, prFileSet, prSymbolSet) {
+					return false
+				}
+			}
+		}
+	}
+	return true
+}
+
+func edgeTouchesPRScope(edge devmap.Edge, prFileSet, prSymbolSet map[string]struct{}) bool {
+	if edge.SourceFile != "" {
+		if _, hit := prFileSet[normalizeRepoPath(edge.SourceFile)]; hit {
+			return true
+		}
+	}
+	if edge.TargetFile != "" {
+		if _, hit := prFileSet[normalizeRepoPath(edge.TargetFile)]; hit {
+			return true
+		}
+	}
+	if edge.SourceSymbol != "" {
+		if _, hit := prSymbolSet[strings.TrimSpace(edge.SourceSymbol)]; hit {
+			return true
+		}
+	}
+	if edge.TargetSymbol != "" {
+		if _, hit := prSymbolSet[strings.TrimSpace(edge.TargetSymbol)]; hit {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSnapshotCoverageGap(coverageGaps map[string]any, baseDiffFiles, prScopeFiles []string) bool {
+	if len(coverageGaps) == 0 {
+		return false
+	}
+	// Global hard coverage gaps always indicate an incomplete snapshot.
+	for _, key := range []string{"discovery_refused", "parse_failed", "partial_parse", "over_limit", "resolution_budget"} {
+		if total, _, _ := coverageGapEntry(coverageGaps[key]); total > 0 {
+			return true
+		}
+	}
+	// Language/file-specific blind spots fail closed if truncated or if they
+	// touch any base-diff or PR-scope file.
+	relevant := make(map[string]struct{}, len(baseDiffFiles)+len(prScopeFiles))
+	for _, f := range baseDiffFiles {
+		relevant[normalizeRepoPath(f)] = struct{}{}
+	}
+	for _, f := range prScopeFiles {
+		relevant[normalizeRepoPath(f)] = struct{}{}
+	}
+	for _, key := range []string{"call_blind", "import_blind", "not_parsed"} {
+		total, truncated, paths := coverageGapEntry(coverageGaps[key])
+		if total <= 0 {
+			continue
+		}
+		if truncated || len(paths) < total {
+			return true
+		}
+		for _, p := range paths {
+			if _, hit := relevant[normalizeRepoPath(p)]; hit {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func coverageGapEntry(raw any) (total int, truncated bool, paths []string) {
+	m, ok := raw.(map[string]any)
+	if !ok || m == nil {
+		return 0, false, nil
+	}
+	switch v := m["total"].(type) {
+	case float64:
+		total = int(v)
+	case int:
+		total = v
+	}
+	if b, ok := m["truncated"].(bool); ok {
+		truncated = b
+	}
+	if rawPaths, ok := m["paths"].([]any); ok {
+		for _, item := range rawPaths {
+			if s, ok := item.(string); ok && s != "" {
+				paths = append(paths, s)
+			}
+		}
+	}
+	return total, truncated, paths
+}
+
+func extractBlastImpactedFiles(blast *devmap.Blast) []string {
+	if blast == nil {
+		return nil
+	}
+	var out []string
+	for _, imp := range blast.Impacted {
+		if p := normalizeRepoPath(imp.FilePath); p != "" {
+			out = append(out, p)
+		}
+	}
+	for _, t := range blast.Tests {
+		if p := normalizeRepoPath(t.Path); p != "" {
+			out = append(out, p)
+		}
+	}
+	return dedupAndSortStrings(out)
+}
+
+func extractBlastTouchedSymbols(blast *devmap.Blast) []string {
+	if blast == nil {
+		return nil
+	}
+	var out []string
+	for _, seed := range blast.Seeds {
+		if sym := strings.TrimSpace(seed.QualifiedName); sym != "" {
+			out = append(out, sym)
+		}
+	}
+	return dedupAndSortStrings(out)
+}
+
+func normalizeRepoPath(p string) string {
+	p = strings.ReplaceAll(strings.TrimSpace(p), "\\", "/")
+	return strings.TrimPrefix(p, "./")
+}
+
+// isRebaseInvalidatingBasePath reports whether a file modified on the base
+// branch between cached.BaseSHA and req.BaseSHA is a policy, CI, build,
+// bootstrap, or dependency manifest file that must always invalidate rebase
+// verdict reuse.
+func isRebaseInvalidatingBasePath(p string) bool {
+	if verify.IsSensitivePRPath(p) || verify.IsDependencyManifestPath(p) || verify.IsRunnerBootstrapPath(p) {
+		return true
+	}
+	norm := strings.ToLower(normalizeRepoPath(p))
+	if norm == "" {
+		return false
+	}
+	for _, dirPrefix := range []string{".github/", ".circleci/", ".buildkite/", ".devcouncil/", ".devmap/"} {
+		if strings.HasPrefix(norm, dirPrefix) {
+			return true
+		}
+	}
+	base := norm
+	if idx := strings.LastIndexByte(norm, '/'); idx >= 0 {
+		base = norm[idx+1:]
+	}
+	switch base {
+	case ".devcouncil.yaml", ".devcouncil.yml", ".devcouncil.json", ".devcouncil.toml",
+		"devcouncil.yaml", "devcouncil.yml", ".devmap.yaml", ".devmap.yml", ".devmap.toml",
+		"codeowners", ".pre-commit-config.yaml", ".pre-commit-config.yml",
+		".gitlab-ci.yml", ".travis.yml", "azure-pipelines.yml", "jenkinsfile",
+		"go.work", "go.work.sum", "rust-toolchain", "rust-toolchain.toml",
+		"makefile", "gnumakefile", "cmakelists.txt",
+		"build", "build.bazel", "workspace", "workspace.bazel", "module.bazel",
+		"dockerfile", "docker-compose.yml", "docker-compose.yaml", "compose.yml", "compose.yaml",
+		"pom.xml", "build.gradle", "build.gradle.kts", "settings.gradle", "settings.gradle.kts",
+		"gemfile", "gemfile.lock", "composer.json", "composer.lock",
+		"setup.py", "pipfile", "poetry.lock", "bun.lock", "bun.lockb",
+		"tsconfig.json", "jsconfig.json", "flake.nix", "flake.lock",
+		"mix.exs", "mix.lock", "pubspec.yaml", "pubspec.lock",
+		"package.swift", "package.resolved",
+		"directory.build.props", "directory.build.targets":
+		return true
+	}
+	if strings.HasPrefix(base, "requirements") && strings.HasSuffix(base, ".txt") {
+		return true
+	}
+	for _, suffix := range []string{".csproj", ".fsproj", ".vbproj", ".sln"} {
+		if strings.HasSuffix(base, suffix) {
+			return true
+		}
+	}
+	return false
 }
 
 func equalStringSlices(a, b []string) bool {

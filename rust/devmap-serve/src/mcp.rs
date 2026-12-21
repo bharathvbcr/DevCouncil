@@ -2609,7 +2609,10 @@ without those filters, so honouring both would return two halves that describe d
                     "access_modes": access_modes_prop(),
                     "layers": {"type": "boolean", "default": false,
                         "description": "Also band the reached symbols by hop distance \
-            (`blast_radius.layers`). The budget is split between the bands and the edge list."}
+            (`blast_radius.layers`). The budget is split between the bands and the edge list."},
+                    "cursor": blast_cursor_prop(
+                        "Optional pagination cursor returned in `blast_radius.next_cursor`. Requires `layers: true`."
+                    )
                 },
                 "required": ["target"],
                 "additionalProperties": false
@@ -2939,7 +2942,10 @@ or line range.",
                     },
                     "depth": depth_prop(devmap_query::params::DEFAULT_WALK_DEPTH as u32),
                     "min_confidence": confidence_prop(),
-                    "min_rung": rung_prop()
+                    "min_rung": rung_prop(),
+                    "cursor": blast_cursor_prop(
+                        "Optional pagination cursor returned in `blast_radius.next_cursor` to fetch the next page of depth-band symbols."
+                    )
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -2963,7 +2969,10 @@ or line range.",
                     "budget": budget_prop(devmap_query::params::DEFAULT_TOKEN_BUDGET),
                     "depth": depth_prop(devmap_query::params::DEFAULT_WALK_DEPTH as u32),
                     "min_confidence": confidence_prop(),
-                    "min_rung": rung_prop()
+                    "min_rung": rung_prop(),
+                    "cursor": blast_cursor_prop(
+                        "Optional pagination cursor returned in `blast_radius.next_cursor` to fetch the next page of depth-band symbols."
+                    )
                 },
                 "required": ["targets"],
                 "additionalProperties": false
@@ -3008,7 +3017,10 @@ as a change that affects nothing.",
             `path:line`, or a bare `path` for the whole file, read at the indexed head. For \"what depends on \
             the line I am looking at\". Give this or `since`, never both."},
                     "depth": depth_prop(dc_regress::DEFAULT_BLAST_DEPTH),
-                    "budget": budget_prop(DEFAULT_MCP_RESULT_BUDGET_TOKENS)
+                    "budget": budget_prop(DEFAULT_MCP_RESULT_BUDGET_TOKENS),
+                    "cursor": blast_cursor_prop(
+                        "Optional pagination cursor returned in `next_cursor` to fetch the next page of impacted symbols."
+                    )
                 },
                 // Neither is required by the schema because exactly one is:
                 // JSON Schema can express that with `oneOf`, but a client that
@@ -5326,9 +5338,83 @@ nothing.",
             }
         }
     }
+    if let Some(map) = value.as_object() {
+        if let Some(prop_rules) = rules.get("properties").and_then(Value::as_object) {
+            let disallow_extra =
+                rules.get("additionalProperties").and_then(Value::as_bool) == Some(false);
+            if disallow_extra {
+                let mut unknown: Vec<&str> = map
+                    .keys()
+                    .map(String::as_str)
+                    .filter(|k| !prop_rules.contains_key(*k))
+                    .collect();
+                if !unknown.is_empty() {
+                    unknown.sort_unstable();
+                    let mut accepted: Vec<&str> = prop_rules.keys().map(String::as_str).collect();
+                    accepted.sort_unstable();
+                    return Err(format!(
+                        "unknown field{} in {key}: {}. Accepted: {}",
+                        if unknown.len() == 1 { "" } else { "s" },
+                        unknown.join(", "),
+                        accepted.join(", ")
+                    ));
+                }
+            }
+            let required_fields: Vec<&str> = rules
+                .get("required")
+                .and_then(Value::as_array)
+                .map(|arr| arr.iter().filter_map(Value::as_str).collect())
+                .unwrap_or_default();
+            for req in &required_fields {
+                if !map.contains_key(*req) {
+                    return Err(format!("{key}.{req} is required"));
+                }
+            }
+            for (field, field_val) in map {
+                if field_val.is_null() && !required_fields.contains(&field.as_str()) {
+                    continue;
+                }
+                if let Some(field_rules) = prop_rules.get(field) {
+                    let sub_key = format!("{key}.{field}");
+                    check_constraints(&sub_key, field_val, field_rules)?;
+                }
+            }
+        }
+    }
     check_string_length(key, value, rules)?;
     check_item_enum(key, value, rules, key == "kind")?;
     Ok(())
+}
+
+fn blast_cursor_prop(description: &str) -> Value {
+    json!({
+        "type": "object",
+        "description": description,
+        "properties": {
+            "depth": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "1-based depth band to resume from."
+            },
+            "after_symbol": {
+                "type": "string",
+                "maxLength": 4096,
+                "description": "Exclusive lower bound: resume strictly after this symbol within `depth`."
+            },
+            "page_limit": {
+                "type": "integer",
+                "minimum": 1,
+                "description": "Maximum number of symbols to include per band on this page (defaults to 50)."
+            },
+            "generation_id": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Store generation ID that produced this cursor; mismatched generations fail closed."
+            }
+        },
+        "required": ["depth"],
+        "additionalProperties": false
+    })
 }
 
 fn check_string_length(key: &str, value: &Value, rules: &Value) -> Result<(), String> {

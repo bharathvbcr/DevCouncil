@@ -4170,10 +4170,29 @@ fn is_devmap_hook_command(command: &str) -> bool {
 }
 
 /// Split the shell word at the start of `command` into its value and the rest.
-/// Understands only what DevMap writes: a bare word, a `"…"` word, and the
-/// `'…'` form `shell_single_quote` produces, where an apostrophe inside is
-/// spelled `'\''`. Anything else is not a word this module wrote.
+/// Understands only what DevMap writes: a bare word, a `"…"` word (`WindowsCmd`
+/// or earlier releases), the `'…'` form `shell_single_quote` produces
+/// (`PosixSh`, where an apostrophe inside is spelled `'\''`), and PowerShell's
+/// `& '…'` form (`WindowsPowerShell`, where an apostrophe inside is spelled
+/// `''`). Anything else is not a word this module wrote.
 fn split_quoted_word(command: &str) -> Option<(String, &str)> {
+    if let Some(after_amp) = command.strip_prefix('&') {
+        if let Some(mut rest) = after_amp.trim_start().strip_prefix('\'') {
+            let mut value = String::new();
+            loop {
+                let end = rest.find('\'')?;
+                value.push_str(&rest[..end]);
+                rest = &rest[end + 1..];
+                match rest.strip_prefix('\'') {
+                    Some(after) => {
+                        value.push('\'');
+                        rest = after;
+                    }
+                    None => return Some((value, rest)),
+                }
+            }
+        }
+    }
     match command.chars().next()? {
         '"' => {
             let rest = &command[1..];
@@ -4581,12 +4600,65 @@ mod plugin_asset_tests {
             ["command"]
             .as_str()
             .unwrap();
-        assert!(
-            command.starts_with(&format!("'{DRIVE}/opt/it'\\''s/devmap' hook ")),
-            "{command}"
-        );
+        let expected_prefix = if cfg!(windows) {
+            format!("\"{DRIVE}/opt/it's/devmap\" hook ")
+        } else {
+            format!("'{DRIVE}/opt/it'\\''s/devmap' hook ")
+        };
+        assert!(command.starts_with(&expected_prefix), "{command}");
         assert!(generated_hooks(&hooks), "{hooks}");
         assert!(!is_devmap_hook_command("'/opt/it'\\''s/other' hook stop"));
+    }
+
+    #[test]
+    fn all_three_shell_dialects_round_trip_through_is_devmap_hook_command() {
+        use crate::hook::HookShellDialect;
+
+        assert_eq!(
+            split_quoted_word(r"& 'C:\Users\100%dev\O''Brien\devmap.exe' hook session-start"),
+            Some((
+                r"C:\Users\100%dev\O'Brien\devmap.exe".to_string(),
+                " hook session-start"
+            ))
+        );
+        assert_eq!(
+            split_quoted_word(r#""C:\Users\R&D\devmap.exe" hook post-tool-use"#),
+            Some((
+                r"C:\Users\R&D\devmap.exe".to_string(),
+                " hook post-tool-use"
+            ))
+        );
+
+        let exe = PathBuf::from(format!("{DRIVE}/opt/R&D/O'Brien/devmap"));
+        for dialect in [
+            HookShellDialect::PosixSh,
+            HookShellDialect::WindowsCmd,
+            HookShellDialect::WindowsPowerShell,
+        ] {
+            let block = claude::hooks_block_with_dialect(&exe, &["hook".to_string()], dialect)
+                .unwrap_or_else(|err| panic!("{dialect:?}: {err}"));
+            assert!(generated_hooks(&block), "{dialect:?}: {block}");
+        }
+
+        // PowerShell form with `%` in path also round-trips.
+        let pct_exe = PathBuf::from(format!("{DRIVE}/opt/100%dev/O'Brien/devmap.exe"));
+        let ps_block = claude::hooks_block_with_dialect(
+            &pct_exe,
+            &["hook".to_string()],
+            HookShellDialect::WindowsPowerShell,
+        )
+        .unwrap();
+        assert!(generated_hooks(&ps_block), "{ps_block}");
+
+        // Relative or non-DevMap PowerShell commands are rejected.
+        assert!(!is_devmap_hook_command("& './devmap' hook session-start"));
+        assert!(!is_devmap_hook_command(&format!(
+            "& '{DRIVE}/opt/O''Brien/other.exe' hook stop"
+        )));
+        assert!(!is_devmap_hook_command(&format!(
+            "& '{DRIVE}/opt/devmap.sh' hook session-start"
+        )));
+        assert!(!is_devmap_hook_command("& 'devmap' hookx stop"));
     }
     #[test]
     fn only_a_file_named_devmap_is_devmaps_executable() {

@@ -182,7 +182,7 @@ fn build_fixture_repo(label: &str) -> (TempDirGuard, PathBuf, Vec<(&'static str,
 #[test]
 fn non_reflink_direct_staging_bounds_disk_to_2x_preserves_format2_isolation_and_query_parity() {
     assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
-    assert_eq!(STACK_FORMAT_VERSION, 2);
+    assert_eq!(STACK_FORMAT_VERSION, 3);
 
     let (guard, main, _files) = build_fixture_repo("parity");
     let lane1 = guard.path().join("lane-1");
@@ -214,29 +214,31 @@ fn non_reflink_direct_staging_bounds_disk_to_2x_preserves_format2_isolation_and_
     assert!(lease1.base.ctime_ns > 0);
     assert!(lease2.base.ctime_ns > 0);
 
-    // On non-reflink filesystems (e.g. Linux ext4), direct staging must skip
-    // writing a duplicate copy into `<common_git_dir>/devmap/bases/`, keeping
-    // 1-worktree SQLite footprint at <= 2x donor store size instead of 3x.
-    let reflink = probe_reflink_supported(&bases_dir, lease1.base_dir().parent().unwrap());
-    if !reflink {
-        let bases_sqlite_bytes = dir_sqlite_bytes(&bases_dir);
-        assert_eq!(
-            bases_sqlite_bytes, 0,
-            "non-reflink stacked provisioning must not write a duplicate base.sqlite into bases/"
-        );
-        let lane1_sqlite_bytes = fs::metadata(lease1.base_sqlite_path()).unwrap().len();
-        let total_single_lane_bytes = donor_bytes + bases_sqlite_bytes + lane1_sqlite_bytes;
-        // Allow up to 5% SQLite page-layout tolerance for WAL checkpointing,
-        // still strictly well below the old 3x footprint (~3.0x donor_bytes).
-        let max_allowed = donor_bytes.saturating_mul(2) + (donor_bytes / 20) + 65_536;
-        assert!(
-            total_single_lane_bytes <= max_allowed,
-            "1-worktree SQLite footprint {total_single_lane_bytes} B exceeded 2x donor ({donor_bytes} B); provision_ms={provision_ms}"
-        );
-    }
+    // Format-3 CAS shares one immutable blob under `<common_git_dir>/devmap/bases/blobs/`
+    // with zero per-lane `stack/base.sqlite` copies on ALL filesystems (including
+    // non-reflink Linux ext4), keeping total SQLite footprint <= 2x donor even
+    // across multiple stacked worktrees.
+    let _reflink = probe_reflink_supported(&bases_dir, lease1.base_dir().parent().unwrap());
+    let bases_sqlite_bytes = dir_sqlite_bytes(&bases_dir);
+    let lane1_private_stack = devmap_extract::paths::state_dir(&lane1)
+        .join("codeintel")
+        .join("stack");
+    let lane2_private_stack = devmap_extract::paths::state_dir(&lane2)
+        .join("codeintel")
+        .join("stack");
+    assert!(
+        !lane1_private_stack.exists() && !lane2_private_stack.exists(),
+        "Format-3 CAS lanes must not create private stack/base.sqlite copies"
+    );
+    let total_multi_lane_bytes = donor_bytes + bases_sqlite_bytes;
+    let max_allowed = donor_bytes.saturating_mul(2) + (donor_bytes / 20) + 65_536;
+    assert!(
+        total_multi_lane_bytes <= max_allowed,
+        "2-worktree SQLite footprint {total_multi_lane_bytes} B exceeded 2x donor ({donor_bytes} B); provision_ms={provision_ms}"
+    );
 
-    // Strict Format-2 per-lane inode isolation: donor, lane1, and lane2 must
-    // each own distinct inodes.
+    // Format-3 CAS: donor has its own writable inode, while lane1 and lane2
+    // share the single sealed immutable CAS blob inode.
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
@@ -245,9 +247,9 @@ fn non_reflink_direct_staging_bounds_disk_to_2x_preserves_format2_isolation_and_
         let lane2_ino = fs::metadata(lease2.base_sqlite_path()).unwrap().ino();
         assert_ne!(donor_ino, lane1_ino, "lane1 must not share donor inode");
         assert_ne!(donor_ino, lane2_ino, "lane2 must not share donor inode");
-        assert_ne!(
+        assert_eq!(
             lane1_ino, lane2_ino,
-            "lane1 and lane2 must have private inodes"
+            "Format-3 lanes must share the single sealed CAS blob inode"
         );
         assert_eq!(lease1.base.ino, lane1_ino);
         assert_eq!(lease2.base.ino, lane2_ino);

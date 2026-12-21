@@ -5,6 +5,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 )
 
 // rootCommands are the commands that resolve a project root, each in a form
@@ -19,6 +21,14 @@ var rootCommands = [][]string{
 	{"hook", "status"},
 	{"verify", "TASK-1"},
 	{"grep", "needle"},
+	{"pr-gate", "--mode", "off"},
+}
+
+func wantRootRefusalExitCode(args []string) int {
+	if len(args) > 0 && args[0] == "pr-gate" {
+		return prgate.ExitUsage
+	}
+	return 2
 }
 
 // assertEmpty fails if anything was created in dir.
@@ -45,8 +55,9 @@ func TestUnexpandedProjectRootEnvIsRefused(t *testing.T) {
 	t.Setenv("DEVCOUNCIL_PROJECT_ROOT", "${CLAUDE_PROJECT_DIR}")
 	for _, args := range rootCommands {
 		what := strings.Join(args, " ")
-		if code := dispatch(args); code != 2 {
-			t.Errorf("%s with an unexpanded DEVCOUNCIL_PROJECT_ROOT exited %d, want 2", what, code)
+		want := wantRootRefusalExitCode(args)
+		if code := dispatch(args); code != want {
+			t.Errorf("%s with an unexpanded DEVCOUNCIL_PROJECT_ROOT exited %d, want %d", what, code, want)
 		}
 		assertEmpty(t, cwd, what)
 	}
@@ -77,11 +88,12 @@ func TestBadProjectRootFlagIsRefused(t *testing.T) {
 		if args[0] == "mcp" {
 			continue // takes no flags; its root is the environment's
 		}
+		want := wantRootRefusalExitCode(args)
 		for shape, root := range bad {
 			argv := append(append([]string{}, args...), "--project-root", root)
 			what := strings.Join(args, " ") + " --project-root " + shape
-			if code := dispatch(argv); code != 2 {
-				t.Errorf("%s exited %d, want 2", what, code)
+			if code := dispatch(argv); code != want {
+				t.Errorf("%s exited %d, want %d", what, code, want)
 			}
 			assertEmpty(t, cwd, what)
 		}
@@ -102,5 +114,89 @@ func TestCheckProjectRoot(t *testing.T) {
 	_, err := checkProjectRoot("${CLAUDE_PROJECT_DIR}", "DEVCOUNCIL_PROJECT_ROOT")
 	if err == nil || !strings.Contains(err.Error(), "DEVCOUNCIL_PROJECT_ROOT") || !strings.Contains(err.Error(), "unexpanded") {
 		t.Fatalf("refusal = %v; want it to name DEVCOUNCIL_PROJECT_ROOT and the unexpanded variable", err)
+	}
+}
+
+// Regression test: pr-gate and pr-gate action must refuse relative paths
+// (including "." and existing relative subdirectories), explicit empty flags,
+// and unexpanded $VAR paths (even if a literal directory exists) before any
+// path resolution or evaluation runs.
+func TestPRGateRefusesBadRawProjectRoot(t *testing.T) {
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+
+	// Create an existing relative directory and a literal "$VAR" directory
+	// so path resolution or os.Stat alone would have accepted them.
+	relDir := filepath.Join(cwd, "subrepo")
+	if err := os.MkdirAll(relDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	varDir := filepath.Join(cwd, "$UNEXPANDED")
+	if err := os.MkdirAll(varDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	notADir := filepath.Join(t.TempDir(), "not-a-dir")
+	if err := os.WriteFile(notADir, nil, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	validRepo := t.TempDir()
+	outDir := t.TempDir()
+
+	// Set a valid DEVCOUNCIL_PROJECT_ROOT and GITHUB_WORKSPACE so explicit
+	// empty flags cannot silently fall back to them.
+	t.Setenv("DEVCOUNCIL_PROJECT_ROOT", validRepo)
+	t.Setenv("GITHUB_WORKSPACE", validRepo)
+
+	prGateCases := []struct {
+		name string
+		args []string
+	}{
+		{"pr-gate --repo dot", []string{"pr-gate", "--mode", "off", "--repo", "."}},
+		{"pr-gate --repo existing relative", []string{"pr-gate", "--mode", "off", "--repo", "subrepo"}},
+		{"pr-gate --repo empty", []string{"pr-gate", "--mode", "off", "--repo", ""}},
+		{"pr-gate --repo unexpanded braces", []string{"pr-gate", "--mode", "off", "--repo", "${CLAUDE_PROJECT_DIR}"}},
+		{"pr-gate --repo unexpanded bare", []string{"pr-gate", "--mode", "off", "--repo", "$UNEXPANDED"}},
+		{"pr-gate --repo abs containing dollar", []string{"pr-gate", "--mode", "off", "--repo", varDir}},
+		{"pr-gate --repo missing", []string{"pr-gate", "--mode", "off", "--repo", filepath.Join(cwd, "missing")}},
+		{"pr-gate --repo file", []string{"pr-gate", "--mode", "off", "--repo", notADir}},
+		{"pr-gate --project-root dot", []string{"pr-gate", "--mode", "off", "--project-root", "."}},
+		{"pr-gate --project-root existing relative", []string{"pr-gate", "--mode", "off", "--project-root", "subrepo"}},
+		{"pr-gate --project-root empty", []string{"pr-gate", "--mode", "off", "--project-root", ""}},
+		{"pr-gate conflicting empty repo and valid project-root", []string{"pr-gate", "--mode", "off", "--repo", "", "--project-root", validRepo}},
+		{"pr-gate action --repo dot", []string{"pr-gate", "action", "--mode", "off", "--repo", ".", "--out-dir", outDir}},
+		{"pr-gate action --repo existing relative", []string{"pr-gate", "action", "--mode", "off", "--repo", "subrepo", "--out-dir", outDir}},
+		{"pr-gate action --repo empty", []string{"pr-gate", "action", "--mode", "off", "--repo", "", "--out-dir", outDir}},
+		{"pr-gate action --repo unexpanded braces", []string{"pr-gate", "action", "--mode", "off", "--repo", "${CLAUDE_PROJECT_DIR}", "--out-dir", outDir}},
+		{"pr-gate action --repo unexpanded bare", []string{"pr-gate", "action", "--mode", "off", "--repo", "$UNEXPANDED", "--out-dir", outDir}},
+		{"pr-gate action --repo abs containing dollar", []string{"pr-gate", "action", "--mode", "off", "--repo", varDir, "--out-dir", outDir}},
+		{"pr-gate action --repo missing", []string{"pr-gate", "action", "--mode", "off", "--repo", filepath.Join(cwd, "missing"), "--out-dir", outDir}},
+		{"pr-gate action --repo file", []string{"pr-gate", "action", "--mode", "off", "--repo", notADir, "--out-dir", outDir}},
+	}
+
+	for _, tc := range prGateCases {
+		t.Run(tc.name, func(t *testing.T) {
+			if code := dispatch(tc.args); code != prgate.ExitUsage {
+				t.Errorf("%s exited %d, want %d", tc.name, code, prgate.ExitUsage)
+			}
+		})
+	}
+
+	// Verify valid absolute paths, omitted flags (fallback to DEVCOUNCIL_PROJECT_ROOT),
+	// and symlinked absolute paths still succeed in mode=off.
+	if code := dispatch([]string{"pr-gate", "--mode", "off", "--repo", validRepo}); code != 0 {
+		t.Errorf("pr-gate with valid absolute --repo exited %d, want 0", code)
+	}
+	if code := dispatch([]string{"pr-gate", "--mode", "off"}); code != 0 {
+		t.Errorf("pr-gate with omitted --repo (valid DEVCOUNCIL_PROJECT_ROOT) exited %d, want 0", code)
+	}
+	if code := dispatch([]string{"pr-gate", "action", "--mode", "off", "--repo", validRepo, "--out-dir", outDir}); code != 0 {
+		t.Errorf("pr-gate action with valid absolute --repo exited %d, want 0", code)
+	}
+
+	symlinkRepo := filepath.Join(t.TempDir(), "repo-link")
+	if err := os.Symlink(validRepo, symlinkRepo); err == nil {
+		if code := dispatch([]string{"pr-gate", "action", "--mode", "off", "--repo", symlinkRepo, "--out-dir", outDir}); code != 0 {
+			t.Errorf("pr-gate action with symlinked absolute --repo exited %d, want 0", code)
+		}
 	}
 }

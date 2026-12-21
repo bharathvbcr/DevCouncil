@@ -1012,9 +1012,10 @@ pub(crate) fn store_status_fields_with_options(
         // not say, `null` with no generation. Same field as the daemon's.
         "head_sha": status.head_sha,
         // The structured half of the full-text clause in `degraded_reason`,
-        // from the probe `devmap build` runs: a reader must not parse prose to
-        // learn that `search` will fail.
-        "search_index_damaged": store.search_index_damage()?.is_some(),
+        // reused from `status_snapshot` so status runs at most one FTS5 check
+        // per call: a reader must not parse prose to learn that `search` will
+        // fail.
+        "search_index_damaged": status.search_index_damaged,
         "delta": status.source_delta.as_ref().map(devmap_serve::source_delta_json),
         "quarantined_count": status.quarantined_count,
         // K1(g): naming the stuck paths is what makes a degraded status
