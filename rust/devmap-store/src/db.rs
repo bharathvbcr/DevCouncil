@@ -20,7 +20,8 @@ pub use delta_reuse::{
     serialize_delta_usage_json,
 };
 pub use delta_reuse::{
-    DeltaGenerationPersist, DeltaResolverPatchPersist, DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD,
+    resolver_snapshot_sidecar_path, DeltaGenerationPersist, DeltaResolverPatchPersist,
+    DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD, RESOLVER_SNAPSHOT_SIDECAR_NAME,
 };
 mod generation;
 pub use generation::{ResolverStamp, RESOLVER_NEWER_REASON};

@@ -1662,7 +1662,8 @@ fn run_build(
             ) {
                 (Ok(seam_state_blob), Ok(limits_json), Ok(usage_json)) => {
                     Some(DeltaGenerationPersist {
-                        resolver_snapshot_blob,
+                        resolver_snapshot_blob: Some(resolver_snapshot_blob),
+                        resolver_patch: None,
                         seam_state_blob,
                         limits_json,
                         usage_json,
@@ -2318,9 +2319,9 @@ fn run_build(
     // Remove temporary SQLite staging file immediately after the generation
     // commits (and before `std::mem::forget` at exit).
     drop(staging_db);
-    // Standard builds persist all delta reuse state atomically inside SQLite
-    // (`delta_resolution_meta` + `delta_file_state`) during the transaction
-    // above, writing zero external `.bin.zst` or `.json.zst` sidecars.
+    // Standard builds persist SQLite delta metadata (`delta_resolution_meta` +
+    // `delta_file_state`) inside the transaction above and atomically write the
+    // digest-bound `resolver-snapshot.bin.zst` sidecar beside `devmap.sqlite`.
     if disabled_rung {
         // Never write or bind degraded blobs from a `DEVMAP_DISABLE_RUNG` run
         // into the reuse cache; unbind any prior binding so the next build

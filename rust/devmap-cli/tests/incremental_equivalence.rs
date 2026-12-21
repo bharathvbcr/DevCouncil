@@ -3876,7 +3876,7 @@ fn persisted_delta_sidecars_multi_language_incremental_build_matches_cold_rebuil
         reuse_dir(&root).display()
     );
     {
-        let store = devmap_store::Store::open(&devmap_extract::paths::store_path(&root)).unwrap();
+        let store = devmap_store::Store::open(devmap_extract::paths::store_path(&root)).unwrap();
         assert!(
             store.delta_file_state_count().unwrap() > 0,
             "cold build must populate SQLite delta_file_state"
