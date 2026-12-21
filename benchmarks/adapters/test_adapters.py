@@ -1,0 +1,297 @@
+#!/usr/bin/env python3
+"""Strict contract, fabricated-flag rejection, stateful CBM, and preflight tests for peer adapter plugins."""
+from __future__ import annotations
+
+from contextlib import redirect_stdout
+import io
+import json
+from pathlib import Path
+import stat
+import sys
+import tempfile
+import unittest
+
+_BENCH_DIR = str(Path(__file__).resolve().parent.parent)
+if _BENCH_DIR not in sys.path:
+    sys.path.insert(0, _BENCH_DIR)
+_ACC_DIR = str(Path(__file__).resolve().parent.parent / "accuracy")
+if _ACC_DIR not in sys.path:
+    sys.path.insert(0, _ACC_DIR)
+
+from adapters import (
+    PeerContext,
+    accuracy_registry,
+    competition_registry,
+    discover_plugins,
+    get_plugin,
+    run_preflight,
+)
+from adapters.aider import parse_aider_repo_map
+from adapters.codeql import query_file_for
+import competition_bench as cb
+import run_accuracy as ra
+
+
+def _write_exec(path: Path, body: str) -> Path:
+    path.write_text("#!/usr/bin/env python3\n" + body, encoding="utf-8")
+    path.chmod(path.stat().st_mode | stat.S_IEXEC)
+    return path
+
+
+class PluginDiscoveryAndUniformityTests(unittest.TestCase):
+    EXPECTED_SHORT = {
+        "devmap", "codegraph", "cbm", "gitnexus", "graphify",
+        "gortex", "serena", "aider", "scip", "codeql", "semgrep",
+    }
+    EXPECTED_ACCURACY = {
+        "codegraph", "codebase-memory-mcp", "graphify", "gitnexus", "gortex",
+        "sourcegraph-scip", "github-codeql", "semgrep", "aider-repo-map", "serena",
+    }
+
+    def test_auto_discovery_registers_all_eleven_plugins_in_both_harnesses(self) -> None:
+        plugins = discover_plugins(refresh=True)
+        self.assertEqual(set(plugins.keys()), self.EXPECTED_SHORT)
+        self.assertEqual(set(competition_registry().keys()), self.EXPECTED_SHORT)
+        self.assertEqual(set(cb.PEER_REGISTRY.keys()), self.EXPECTED_SHORT)
+        self.assertEqual(set(accuracy_registry().keys()), self.EXPECTED_ACCURACY)
+        self.assertEqual(set(ra.PEER_ADAPTER_REGISTRY.keys()), self.EXPECTED_ACCURACY)
+
+        # Both harnesses share the exact same plugin instances.
+        for acc_name, acc_adapter in ra.PEER_ADAPTER_REGISTRY.items():
+            short = acc_adapter.plugin.name
+            self.assertIs(cb.PEER_REGISTRY[short].plugin, acc_adapter.plugin, acc_name)
+
+    def test_mcp_capabilities_enabled_for_all_native_mcp_peers(self) -> None:
+        for peer in ("devmap", "codegraph", "cbm", "gitnexus", "graphify", "gortex", "serena"):
+            plugin = get_plugin(peer)
+            caps = plugin.capabilities()
+            self.assertTrue(caps.mcp_server, f"{peer} must declare mcp_server=True")
+            ctx = PeerContext(binary=f"/usr/bin/{peer}", root=Path("/tmp/r"), state=Path("/tmp/s"), project="p")
+            self.assertIsNotNone(plugin.server(ctx), peer)
+            self.assertIsNotNone(plugin.search_mcp(ctx, "foo"), peer)
+            self.assertIsNotNone(plugin.callers_mcp(ctx, "foo"), peer)
+
+
+class FabricatedFlagRejectionTests(unittest.TestCase):
+    """Reject every previously fabricated CLI flag across all five code_intelligence peers."""
+
+    def test_scip_uses_pinned_per_language_indexers_not_generic_scip_cli(self) -> None:
+        plugin = get_plugin("scip")
+        root = Path("/tmp/repo")
+        state = Path("/tmp/state")
+
+        py_cmd = plugin.build(PeerContext(binary="/bin/scip-python", root=root, state=state, project="p", language="python"))
+        self.assertEqual(py_cmd, ["/bin/scip-python", "index", ".", "--output", str(state / "index.scip")])
+
+        go_cmd = plugin.build(PeerContext(binary="/bin/scip-go", root=root, state=state, project="p", language="go"))
+        self.assertEqual(go_cmd, ["/bin/scip-go", "--output", str(state / "index.scip")])
+        self.assertNotIn("index", go_cmd)
+
+        rs_cmd = plugin.build(PeerContext(binary="/bin/rust-analyzer", root=root, state=state, project="p", language="rust"))
+        self.assertEqual(rs_cmd, ["/bin/rust-analyzer", "scip", ".", "--output", str(state / "index.scip")])
+
+        ts_cmd = plugin.build(PeerContext(binary="/bin/scip-typescript", root=root, state=state, project="p", language="typescript"))
+        self.assertEqual(ts_cmd, ["/bin/scip-typescript", "index", "--output", str(state / "index.scip")])
+
+        # No fabricated `scip search` or `scip callers` subprocess commands exist.
+        ctx = PeerContext(binary="/bin/scip-python", root=root, state=state, project="p", language="python")
+        self.assertIsNone(plugin.search(ctx, "foo"))
+        self.assertIsNone(plugin.callers(ctx, "foo"))
+        self.assertTrue(plugin.has_custom_search_pipeline())
+        self.assertTrue(plugin.has_custom_callers_pipeline())
+
+    def test_codeql_requires_language_and_checked_in_ql_plus_bqrs_decode(self) -> None:
+        plugin = get_plugin("codeql")
+        root = Path("/tmp/repo")
+        state = Path("/tmp/state")
+        ctx = PeerContext(binary="/bin/codeql", root=root, state=state, project="p", language="python")
+
+        build_cmd = plugin.build(ctx, cold=True)
+        self.assertIn("--language=python", build_cmd)
+        self.assertEqual(build_cmd[:3], ["/bin/codeql", "database", "create"])
+
+        # Checked-in .ql queries exist for all four core languages.
+        for lang in ("python", "go", "javascript-typescript", "rust"):
+            for kind in ("definitions", "callers"):
+                ql = query_file_for(kind, lang)
+                self.assertTrue(ql.is_file(), f"missing {ql}")
+                self.assertEqual(ql.suffix, ".ql")
+
+        qrun = plugin.query_run_command(ctx, query_file_for("callers", "python"), state / "out.bqrs").argv
+        self.assertNotIn("--symbol", qrun)
+        self.assertNotIn("--callers", qrun)
+        self.assertNotIn("--format", qrun)
+        self.assertTrue(qrun[-1].endswith(".ql"))
+
+        decode = plugin.bqrs_decode_command(ctx, state / "out.bqrs").argv
+        self.assertEqual(decode[:3], ["/bin/codeql", "bqrs", "decode"])
+        self.assertIn("--format=json", decode)
+
+    def test_semgrep_always_passes_lang_flag_and_language_specific_pattern(self) -> None:
+        plugin = get_plugin("semgrep")
+        root = Path("/tmp/repo")
+        state = Path("/tmp/state")
+
+        for lang, expected_prefix in (
+            ("python", "def target("),
+            ("go", "func target("),
+            ("rust", "fn target("),
+            ("typescript", "function target("),
+        ):
+            ctx = PeerContext(binary="/bin/semgrep", root=root, state=state, project="p", language=lang)
+            cmd = plugin.search(ctx, "target")
+            self.assertIn("--lang", cmd, lang)
+            self.assertEqual(cmd[cmd.index("--lang") + 1], lang)
+            pat = cmd[cmd.index("--pattern") + 1]
+            self.assertTrue(pat.startswith(expected_prefix), (lang, pat))
+
+            blast_cmd = plugin.blast_pattern_command(ctx, "target").argv
+            self.assertIn("--lang", blast_cmd, lang)
+            self.assertEqual(blast_cmd[blast_cmd.index("--lang") + 1], lang)
+
+    def test_aider_uses_show_repo_map_and_marks_callers_unsupported(self) -> None:
+        plugin = get_plugin("aider")
+        root = Path("/tmp/repo")
+        state = Path("/tmp/state")
+        ctx = PeerContext(binary="/bin/aider", root=root, state=state, project="p")
+
+        self.assertIsNone(plugin.build(ctx))
+        self.assertFalse(plugin.capabilities().cli_callers)
+        self.assertIsNone(plugin.callers(ctx, "target"))
+
+        search_cmd = plugin.search(ctx, "target")
+        self.assertIn("--show-repo-map", search_cmd)
+        for forbidden in ("--repo-map", "--root", "--query", "--json"):
+            self.assertNotIn(forbidden, search_cmd)
+
+        sample_map = "src/service.py:\n⋮...\n│def direct_target():\n⋮...\n"
+        self.assertEqual(parse_aider_repo_map(sample_map), {("src/service.py", "direct_target")})
+
+    def test_serena_uses_project_index_and_mcp_not_cli_find_referencing_symbols(self) -> None:
+        plugin = get_plugin("serena")
+        root = Path("/tmp/repo")
+        state = Path("/tmp/state")
+        ctx = PeerContext(binary="/bin/serena", root=root, state=state, project="p")
+
+        build_cmd = plugin.build(ctx, cold=True)
+        self.assertEqual(build_cmd, ["/bin/serena", "project", "index", str(root)])
+        self.assertIsNone(plugin.callers(ctx, "target"))
+        self.assertEqual(plugin.server(ctx), ["/bin/serena", "start-mcp-server", "--project", str(root)])
+        self.assertEqual(plugin.search_mcp(ctx, "target").tool, "find_symbol")
+        self.assertEqual(plugin.callers_mcp(ctx, "target").tool, "find_referencing_symbols")
+
+
+class PreflightAndDirectTimingTests(unittest.TestCase):
+    def test_preflight_passes_valid_mcp_and_cli_binary_and_fails_on_drift(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            valid_serena = _write_exec(
+                root / "serena-good",
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args == ['--version']: print('serena 2.1.0')\n"
+                "elif args == ['--help']: print('Commands: project start-mcp-server')\n"
+                "elif args == ['project', '--help']: print('Subcommands: index')\n"
+                "elif args == ['start-mcp-server', '--help']: print('Options: --project PATH')\n"
+                "elif args and args[0] == 'start-mcp-server':\n"
+                "    for line in sys.stdin:\n"
+                "        req = json.loads(line)\n"
+                "        if 'id' not in req: continue\n"
+                "        m = req['method']\n"
+                "        if m == 'initialize': res = {'protocolVersion': '2025-11-25', 'capabilities': {}}\n"
+                "        elif m == 'tools/list': res = {'tools': [{'name': 'find_symbol'}, {'name': 'find_referencing_symbols'}]}\n"
+                "        else: res = {}\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)\n"
+                "else: sys.exit(1)\n",
+            )
+            ok_res = run_preflight(get_plugin("serena"), valid_serena)
+            self.assertTrue(ok_res.ok, ok_res.errors)
+            self.assertEqual(ok_res.version, "serena 2.1.0")
+
+            # Missing subcommand in --help fails fast.
+            missing_sub = _write_exec(
+                root / "serena-no-project",
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "if args == ['--version']: print('serena 3.0.0')\n"
+                "elif args == ['--help']: print('Commands: start-mcp-server')\n"
+                "else: sys.exit(1)\n",
+            )
+            sub_res = run_preflight(get_plugin("serena"), missing_sub)
+            self.assertFalse(sub_res.ok)
+            self.assertTrue(any("project" in e for e in sub_res.errors))
+
+            # Missing MCP tool in tools/list fails fast.
+            missing_tool = _write_exec(
+                root / "serena-missing-tool",
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args == ['--version']: print('serena 2.1.0')\n"
+                "elif args == ['--help']: print('Commands: project start-mcp-server')\n"
+                "elif args == ['project', '--help']: print('Subcommands: index')\n"
+                "elif args == ['start-mcp-server', '--help']: print('Options: --project PATH')\n"
+                "elif args and args[0] == 'start-mcp-server':\n"
+                "    for line in sys.stdin:\n"
+                "        req = json.loads(line)\n"
+                "        if 'id' not in req: continue\n"
+                "        m = req['method']\n"
+                "        if m == 'initialize': res = {'protocolVersion': '2025-11-25', 'capabilities': {}}\n"
+                "        elif m == 'tools/list': res = {'tools': [{'name': 'find_symbol'}]}\n"
+                "        else: res = {}\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)\n"
+                "else: sys.exit(1)\n",
+            )
+            tool_res = run_preflight(get_plugin("serena"), missing_tool)
+            self.assertFalse(tool_res.ok)
+            self.assertTrue(any("find_referencing_symbols" in e for e in tool_res.errors))
+
+    def test_competition_bench_check_adapters_cli_passes_and_fails_fast(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good_aider = _write_exec(
+                root / "aider-good",
+                "import sys\n"
+                "if sys.argv[1:] == ['--version']: print('aider 0.82.0')\n"
+                "elif sys.argv[1:] == ['--help']: print('Usage: aider --show-repo-map')\n"
+                "else: sys.exit(1)\n",
+            )
+            bad_aider = _write_exec(
+                root / "aider-bad",
+                "import sys\n"
+                "if sys.argv[1:] == ['--version']: print('aider 0.99.0')\n"
+                "elif sys.argv[1:] == ['--help']: print('Usage: aider --other-flag')\n"
+                "else: sys.exit(1)\n",
+            )
+
+            cfg_ok = root / "ok.json"
+            cfg_ok.write_text(json.dumps({"aider": str(good_aider), "repositories": []}))
+            buf_ok = io.StringIO()
+            with redirect_stdout(buf_ok):
+                rc_ok = cb.main(["--check-adapters", "--config", str(cfg_ok)])
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(json.loads(buf_ok.getvalue())["ok"])
+
+            cfg_bad = root / "bad.json"
+            cfg_bad.write_text(json.dumps({"aider": str(bad_aider), "repositories": []}))
+            buf_bad = io.StringIO()
+            with redirect_stdout(buf_bad):
+                rc_bad = cb.main(["--check-adapters", "--config", str(cfg_bad)])
+            self.assertEqual(rc_bad, 1)
+            report = json.loads(buf_bad.getvalue())
+            self.assertFalse(report["ok"])
+            self.assertIn("--show-repo-map", " ".join(report["adapters"][0]["errors"]))
+
+    def test_competition_bench_times_direct_peer_binaries_without_python_wrapper(self) -> None:
+        root = Path("/tmp/demo-repo")
+        state = Path("/tmp/demo-state")
+        for peer in ("devmap", "codegraph", "cbm", "gitnexus", "graphify", "gortex"):
+            bin_path = f"/opt/peers/{peer}-bin"
+            adapter = cb.Adapter(peer, bin_path, root, state, "proj")
+            self.assertEqual(adapter.build(True)[0], bin_path, peer)
+            self.assertEqual(adapter.search("sym")[0], bin_path, peer)
+            self.assertEqual(adapter.callers("sym")[0], bin_path, peer)
+            self.assertEqual(adapter.server()[0], bin_path, peer)
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,7 +1,9 @@
 use clap::ValueEnum;
 
 use crate::cli::Cli;
-use crate::output::{emit_text_footer, open_for_read, ReadStore, TextFooter};
+use crate::commands::BlastCursorArgs;
+use crate::daemon_client::{try_query, DaemonQueryOutcome};
+use crate::output::{emit_daemon_answer, emit_text_footer, open_for_read, ReadStore, TextFooter};
 
 #[derive(clap::Args)]
 #[group(id = "Blast")]
@@ -20,10 +22,15 @@ pub(crate) struct Args {
     /// How far to walk inbound call edges from the changed symbols.
     #[arg(long, default_value_t = dc_regress::DEFAULT_BLAST_DEPTH)]
     pub(crate) depth: u32,
+    /// Optional maximum token budget for the response.
+    #[arg(short, long)]
+    pub(crate) budget: Option<u32>,
     /// How to render the report. `markdown` is for review notes; analysis
     /// still runs in `dc-regress`. `--json` wins when both are set.
     #[arg(long, value_enum, default_value_t = BlastFormat::Text)]
     pub(crate) format: BlastFormat,
+    #[command(flatten)]
+    pub(crate) cursor: BlastCursorArgs,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -31,9 +38,55 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         since,
         at,
         depth,
+        budget,
         format,
+        cursor,
     } = args;
+    let parsed_cursor = cursor.parse().map_err(anyhow::Error::msg)?;
+    match try_query(
+        cli,
+        serde_json::json!({
+            "version": devmap_serve::PROTOCOL_VERSION,
+            "cmd": "blast",
+            "since": since,
+            "at": at,
+            "depth": *depth,
+            "budget": *budget,
+            "cursor": parsed_cursor,
+        }),
+    ) {
+        DaemonQueryOutcome::Answered(value) => {
+            if cli.json {
+                emit_daemon_answer(cli, &cli.db(), value)?;
+                return Ok(());
+            }
+            let nodes_omitted = value
+                .get("nodes_omitted")
+                .and_then(|v| v.as_u64())
+                .and_then(|v| u32::try_from(v).ok())
+                .unwrap_or(0);
+            let next_cursor = value.get("next_cursor").and_then(|v| {
+                serde_json::from_value::<devmap_query::BlastBandCursor>(v.clone()).ok()
+            });
+            if let Ok(report) = serde_json::from_value::<dc_regress::BlastReport>(value) {
+                if *format == BlastFormat::Markdown {
+                    emit_blast_markdown(&report, nodes_omitted, next_cursor.as_ref());
+                } else {
+                    emit_blast(&report, nodes_omitted, next_cursor.as_ref());
+                }
+                emit_text_footer(&TextFooter::freshness_and_lane(None, None), cli.verbose)?;
+                return Ok(());
+            }
+        }
+        DaemonQueryOutcome::Rejected(err) => return Err(err),
+        DaemonQueryOutcome::Fallback => {}
+    }
     let read_store = open_for_read(cli)?;
+    let current_generation = match &read_store {
+        ReadStore::Plain(store) => store.latest_generation_id()?,
+        ReadStore::Stacked(stacked) => stacked.base_store().latest_generation_id()?,
+    };
+    devmap_serve::check_blast_cursor_generation(parsed_cursor.as_ref(), current_generation)?;
     let (root, graph) = match &read_store {
         ReadStore::Plain(store) => {
             let root = std::path::absolute(cli.root_hint())
@@ -59,7 +112,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
              git repository first"
         )
     })?;
-    let report = match (since.as_deref(), at.as_deref()) {
+    let mut report = match (since.as_deref(), at.as_deref()) {
         (Some(since), _) => dc_regress::blast(&root, &graph, since, &until, *depth),
         (None, Some(at)) => {
             let (path, start, end) =
@@ -77,16 +130,38 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         // Refused in `validate` before the store was opened.
         (None, None) => unreachable!("blast requires --since or --at"),
     };
-    if cli.json {
-        read_store.emit_answer(cli, serde_json::to_value(&report)?)?;
-    } else if *format == BlastFormat::Markdown {
-        emit_blast_markdown(&report);
+    let (nodes_omitted, next_cursor) = devmap_serve::paginate_blast_report(
+        &mut report,
+        parsed_cursor.as_ref(),
+        current_generation,
+    );
+    if cli.json || budget.is_some() {
+        let mut value = serde_json::to_value(&report)?;
+        if nodes_omitted > 0 {
+            if let Some(map) = value.as_object_mut() {
+                map.insert("nodes_omitted".into(), serde_json::json!(nodes_omitted));
+                if let Some(next) = &next_cursor {
+                    map.insert("next_cursor".into(), serde_json::to_value(next)?);
+                }
+            }
+        }
+        let value = devmap_serve::apply_optional_budget("devmap_blast", value, *budget)?;
+        if cli.json {
+            read_store.emit_answer(cli, value)?;
+            return Ok(());
+        }
+        if let Ok(fitted) = serde_json::from_value::<dc_regress::BlastReport>(value) {
+            report = fitted;
+        }
+    }
+    if *format == BlastFormat::Markdown {
+        emit_blast_markdown(&report, nodes_omitted, next_cursor.as_ref());
         emit_text_footer(
             &TextFooter::freshness_and_lane(None, Some(&read_store)),
             cli.verbose,
         )?;
     } else {
-        emit_blast(&report);
+        emit_blast(&report, nodes_omitted, next_cursor.as_ref());
         emit_text_footer(
             &TextFooter::freshness_and_lane(None, Some(&read_store)),
             cli.verbose,
@@ -119,7 +194,11 @@ pub(crate) fn line_span(start: u32, end: u32) -> String {
 /// they do in `emit_suspects`: a reader's question is "is this the whole
 /// story", and an impact list computed from half the change looks exactly like
 /// one computed from all of it.
-fn emit_blast(report: &dc_regress::BlastReport) {
+fn emit_blast(
+    report: &dc_regress::BlastReport,
+    nodes_omitted: u32,
+    next_cursor: Option<&devmap_query::BlastBandCursor>,
+) {
     if !report.unavailable.is_empty() {
         outln!("could not examine everything:");
         for reason in &report.unavailable {
@@ -216,6 +295,14 @@ fn emit_blast(report: &dc_regress::BlastReport) {
         if report.impacted.len() > 15 {
             outln!("  … {} more", report.impacted.len() - 15);
         }
+        if nodes_omitted > 0 {
+            outln!("  … {nodes_omitted} more impacted symbol(s) on subsequent page(s)");
+        }
+    }
+    if let Some(cursor) = next_cursor {
+        if let Ok(json) = serde_json::to_string(cursor) {
+            outln!("next_cursor: {json}");
+        }
     }
 
     if !report.modules.is_empty() {
@@ -264,7 +351,11 @@ fn emit_blast(report: &dc_regress::BlastReport) {
 ///
 /// Analysis stays in `dc-regress`; this is only presentation. Refusals and
 /// unattributed ranges print first for the same reason as [`emit_blast`].
-fn emit_blast_markdown(report: &dc_regress::BlastReport) {
+fn emit_blast_markdown(
+    report: &dc_regress::BlastReport,
+    nodes_omitted: u32,
+    next_cursor: Option<&devmap_query::BlastBandCursor>,
+) {
     outln!("# Blast: {}", report.change);
     outln!("");
     outln!(
@@ -359,6 +450,15 @@ fn emit_blast_markdown(report: &dc_regress::BlastReport) {
         }
         if report.impacted.len() > 30 {
             outln!("- … {} more", report.impacted.len() - 30);
+        }
+        if nodes_omitted > 0 {
+            outln!("- … {nodes_omitted} more impacted symbol(s) on subsequent page(s)");
+        }
+    }
+    if let Some(cursor) = next_cursor {
+        if let Ok(json) = serde_json::to_string(cursor) {
+            outln!("");
+            outln!("Next cursor: `{json}`");
         }
     }
 

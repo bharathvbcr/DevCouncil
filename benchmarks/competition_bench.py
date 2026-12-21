@@ -23,11 +23,25 @@ import shutil
 import signal
 import statistics
 import subprocess
+import sys
 import tempfile
 import threading
 import time
 from typing import Any, Callable
 
+_BENCH_DIR = str(Path(__file__).resolve().parent)
+if _BENCH_DIR not in sys.path:
+    sys.path.insert(0, _BENCH_DIR)
+
+from adapters import (
+    CALLERS_LIMIT,
+    PeerAdapterPlugin,
+    PeerCapabilities,
+    PeerContext,
+    competition_registry,
+    run_preflight_suite,
+)
+from adapters.aider import parse_aider_repo_map
 from map_bench import BenchError, binary_identity, run
 import ground_truth
 import scip_oracle
@@ -35,212 +49,34 @@ import scip_oracle
 MAX_RESPONSE = 16 * 1024 * 1024
 MAX_SESSION_OUTPUT = 64 * 1024 * 1024
 EDIT_LATENCY_REPEAT = (2, 60)
-CALLERS_LIMIT = 1000
 CUSTOM_PEER_TEMPLATE_KEYS = frozenset({"binary", "root", "state", "project", "query", "symbol", "limit"})
 _TEMPLATE_FIELD_RE = re.compile(r"\{([^{}]+)\}")
 
 
 @dataclass(frozen=True)
-class PeerCapabilities:
-    """Explicit transport and workflow capabilities for a registered peer."""
-    cli_search: bool = False
-    cli_callers: bool = False
-    mcp_server: bool = False
-    incremental_edit: bool = False
-    daemon_mode: bool = False
-
-
-@dataclass(frozen=True)
 class PeerSpec:
-    """Declarative specification for a locally runnable DevMap benchmark peer."""
+    """Declarative specification for a locally runnable DevMap benchmark peer backed by a plugin."""
     name: str
     label: str
     capabilities: PeerCapabilities
-    build_cmd: Callable[["Adapter", bool], list[str]] | None = None
-    search_cmd: Callable[["Adapter", str], list[str]] | None = None
-    callers_cmd: Callable[["Adapter", str], list[str]] | None = None
-    server_cmd: Callable[["Adapter"], list[str]] | None = None
-    search_mcp: Callable[["Adapter", str], tuple[str, dict]] | None = None
-    callers_mcp: Callable[["Adapter", str], tuple[str, dict]] | None = None
+    plugin: PeerAdapterPlugin
     env_overrides: Callable[[Path], dict[str, str]] | None = None
+
+    @classmethod
+    def from_plugin(cls, plugin: PeerAdapterPlugin) -> "PeerSpec":
+        return cls(
+            name=plugin.name,
+            label=plugin.label,
+            capabilities=plugin.capabilities(),
+            plugin=plugin,
+            env_overrides=plugin.env_overrides,
+        )
 
 
 def _build_peer_registry() -> dict[str, PeerSpec]:
     return {
-        "devmap": PeerSpec(
-            name="devmap",
-            label="DevMap",
-            capabilities=PeerCapabilities(
-                cli_search=True, cli_callers=True, mcp_server=True,
-                incremental_edit=True, daemon_mode=False,
-            ),
-            build_cmd=lambda a, cold: [a.binary, "--db", str(a.db), "--json", "--progress", "never", "build", str(a.root)],
-            search_cmd=lambda a, q: [a.binary, "--db", str(a.db), "--json", "search", q, "--budget", "10000"],
-            callers_cmd=lambda a, sym: [a.binary, "--db", str(a.db), "--json", "impact", sym, "--depth", "1", "--budget", "100000"],
-            server_cmd=lambda a: [a.binary, "--db", str(a.db), "mcp", "--root", str(a.root)],
-            search_mcp=lambda a, q: ("devmap_search", {"query": q, "repo_path": str(a.root), "budget": 10000}),
-            callers_mcp=lambda a, sym: ("devmap_impact", {"symbol": sym, "repo_path": str(a.root), "depth": 1, "budget": 100000}),
-        ),
-        "codegraph": PeerSpec(
-            name="codegraph",
-            label="CodeGraph",
-            capabilities=PeerCapabilities(
-                cli_search=True, cli_callers=True, mcp_server=True,
-                incremental_edit=True, daemon_mode=False,
-            ),
-            build_cmd=lambda a, cold: [a.binary, "init" if cold else "sync", str(a.root), *(["--yes"] if cold else [])],
-            search_cmd=lambda a, q: [a.binary, "query", q, "--path", str(a.root), "--limit", "100", "--json"],
-            callers_cmd=lambda a, sym: [a.binary, "callers", sym, "--path", str(a.root), "--limit", str(CALLERS_LIMIT), "--json"],
-            server_cmd=lambda a: [a.binary, "serve", "--mcp", "--path", str(a.root), "--no-watch"],
-            search_mcp=lambda a, q: ("codegraph_search", {"query": q, "projectPath": str(a.root), "limit": 100}),
-            callers_mcp=lambda a, sym: ("codegraph_callers", {"symbol": sym, "projectPath": str(a.root), "limit": CALLERS_LIMIT}),
-            env_overrides=lambda state: {"CODEGRAPH_MCP_TOOLS": "search,callers"},
-        ),
-        "cbm": PeerSpec(
-            name="cbm",
-            label="codebase-memory-mcp",
-            capabilities=PeerCapabilities(
-                cli_search=True, cli_callers=True, mcp_server=True,
-                incremental_edit=True, daemon_mode=False,
-            ),
-            build_cmd=lambda a, cold: [
-                a.binary, "cli", "index_repository", "--repo-path", str(a.root),
-                "--name", a.project, "--mode", "full",
-                "--persistence", "true" if a.cbm_persistence else "false",
-            ],
-            search_cmd=lambda a, q: [
-                a.binary, "cli", "search_graph", "--project", a.project,
-                "--name-pattern", "^" + re.escape(q) + "$", "--format", "json", "--limit", "100",
-            ],
-            callers_cmd=lambda a, sym: [
-                a.binary, "cli", "trace_call_path", "--project", a.project,
-                "--function-name", sym, "--direction", "inbound", "--depth", "1", "--format", "json",
-            ],
-            server_cmd=lambda a: [a.binary],
-            search_mcp=lambda a, q: ("search_graph", {"project": a.project, "name_pattern": "^" + re.escape(q) + "$", "format": "json", "limit": 100}),
-            callers_mcp=lambda a, sym: ("trace_call_path", {"project": a.project, "function_name": sym, "direction": "inbound", "depth": 1}),
-            env_overrides=lambda state: {"CBM_CACHE_DIR": str(state / "cbm")},
-        ),
-        "gitnexus": PeerSpec(
-            name="gitnexus",
-            label="GitNexus",
-            capabilities=PeerCapabilities(
-                cli_search=True, cli_callers=True, mcp_server=False,
-                incremental_edit=True, daemon_mode=False,
-            ),
-            build_cmd=lambda a, cold: [
-                a.binary, "analyze", str(a.root), "--index-only", "--name", a.project,
-            ],
-            search_cmd=lambda a, q: [a.binary, "context", q, "-r", str(a.root), "-l", "100", "--content"],
-            callers_cmd=lambda a, sym: [a.binary, "context", sym, "-r", str(a.root), "-l", str(CALLERS_LIMIT), "--content"],
-            env_overrides=lambda state: {"GITNEXUS_HOME": str(state / "gitnexus-home")},
-        ),
-        "graphify": PeerSpec(
-            name="graphify",
-            label="Graphify",
-            capabilities=PeerCapabilities(
-                cli_search=True, cli_callers=True, mcp_server=False,
-                incremental_edit=True, daemon_mode=False,
-            ),
-            build_cmd=lambda a, cold: [a.binary, "extract", str(a.root), "--code-only", "--no-cluster"],
-            search_cmd=lambda a, q: [a.binary, "explain", q, "--graph", str(a.root / "graphify-out" / "graph.json")],
-            callers_cmd=lambda a, sym: [
-                a.binary, "affected", sym, "--relation", "calls", "--depth", "1",
-                "--graph", str(a.root / "graphify-out" / "graph.json"),
-            ],
-            env_overrides=lambda state: {"GRAPHIFY_HOME": str(state / "graphify")},
-        ),
-        "gortex": PeerSpec(
-            name="gortex",
-            label="Gortex",
-            capabilities=PeerCapabilities(
-                cli_search=True, cli_callers=True, mcp_server=False,
-                incremental_edit=True, daemon_mode=True,
-            ),
-            build_cmd=lambda a, cold: [a.binary, "call", "reindex_repository", "--arg", f"path={a.root}"],
-            search_cmd=lambda a, q: [
-                a.binary, "query", "symbol", q, "--index", str(a.root), "--format", "json", "--limit", "100",
-            ],
-            callers_cmd=lambda a, sym: [
-                a.binary, "query", "callers", sym, "--index", str(a.root),
-                "--format", "json", "--depth", "1", "--limit", str(CALLERS_LIMIT),
-            ],
-            env_overrides=lambda state: {"GORTEX_HOME": str(state / "gortex")},
-        ),
-        "serena": PeerSpec(
-            name="serena",
-            label="Serena",
-            capabilities=PeerCapabilities(
-                cli_search=False, cli_callers=False, mcp_server=True,
-                incremental_edit=False, daemon_mode=False,
-            ),
-            build_cmd=lambda a, cold: [a.binary, "index", str(a.root)],
-            server_cmd=lambda a: [a.binary, "start-mcp-server", "--project", str(a.root)],
-            search_mcp=lambda a, q: ("find_symbol", {"name_path_pattern": q}),
-            callers_mcp=lambda a, sym: ("find_referencing_symbols", {"name_path": sym}),
-            env_overrides=lambda state: {"SERENA_HOME": str(state / "serena")},
-        ),
-        "aider": PeerSpec(
-            name="aider",
-            label="Aider repo-map",
-            capabilities=PeerCapabilities(
-                cli_search=True, cli_callers=False, mcp_server=False,
-                incremental_edit=False, daemon_mode=False,
-            ),
-            build_cmd=lambda a, cold: [a.binary, "--repo-map", "--root", str(a.root), "--json"],
-            search_cmd=lambda a, q: [a.binary, "--repo-map", "--root", str(a.root), "--query", q, "--json"],
-            env_overrides=lambda state: {"AIDER_CACHE_DIR": str(state / "aider")},
-        ),
-        "scip": PeerSpec(
-            name="scip",
-            label="Sourcegraph/SCIP",
-            capabilities=PeerCapabilities(
-                cli_search=True, cli_callers=True, mcp_server=False,
-                incremental_edit=False, daemon_mode=False,
-            ),
-            build_cmd=lambda a, cold: [a.binary, "index", str(a.root), "--output", str(a.state / "index.scip")],
-            search_cmd=lambda a, q: [a.binary, "search", q, "--index", str(a.state / "index.scip"), "--json"],
-            callers_cmd=lambda a, sym: [a.binary, "callers", sym, "--index", str(a.state / "index.scip"), "--json"],
-            env_overrides=lambda state: {"SCIP_CACHE_DIR": str(state / "scip")},
-        ),
-        "codeql": PeerSpec(
-            name="codeql",
-            label="GitHub CodeQL",
-            capabilities=PeerCapabilities(
-                cli_search=True, cli_callers=True, mcp_server=False,
-                incremental_edit=False, daemon_mode=False,
-            ),
-            build_cmd=lambda a, cold: [
-                a.binary, "database", "create", str(a.state / "codeql-db"),
-                "--source-root", str(a.root), "--overwrite",
-            ],
-            search_cmd=lambda a, q: [
-                a.binary, "query", "run", "--database", str(a.state / "codeql-db"),
-                "--format", "json", "--symbol", q,
-            ],
-            callers_cmd=lambda a, sym: [
-                a.binary, "query", "run", "--database", str(a.state / "codeql-db"),
-                "--format", "json", "--callers", sym,
-            ],
-            env_overrides=lambda state: {"CODEQL_HOME": str(state / "codeql")},
-        ),
-        "semgrep": PeerSpec(
-            name="semgrep",
-            label="Semgrep",
-            capabilities=PeerCapabilities(
-                cli_search=True, cli_callers=False, mcp_server=False,
-                incremental_edit=False, daemon_mode=False,
-            ),
-            build_cmd=lambda a, cold: [a.binary, "--version"],
-            search_cmd=lambda a, q: [
-                a.binary, "scan", "--json", "--metrics", "off",
-                "--pattern", f"def {q}(...):", str(a.root),
-            ],
-            env_overrides=lambda state: {
-                "SEMGREP_SEND_METRICS": "off",
-                "SEMGREP_VERSION_CACHE_PATH": str(state / "semgrep" / "version"),
-            },
-        ),
+        name: PeerSpec.from_plugin(plugin)
+        for name, plugin in competition_registry().items()
     }
 
 
@@ -428,7 +264,7 @@ class Recorder:
         try:
             return json.loads(raw)
         except json.JSONDecodeError:
-            if tool == "graphify":
+            if tool in ("graphify", "aider"):
                 return {"native_text": raw.decode("utf-8", errors="replace")}
             raise
 
@@ -740,14 +576,17 @@ def search_projection(
                 raise BenchError("malformed Serena search row")
             rows.add((item["relative_path"], item["name"]))
         return rows, bool(value.get("truncated"))
-    if tool == "aider" and isinstance(value, dict) and isinstance(value.get("tags"), list):
-        rows = set()
-        for tag in value["tags"]:
-            if not isinstance(tag, dict) or not isinstance(tag.get("rel_fname"), str) or not isinstance(tag.get("name"), str):
-                raise BenchError("malformed Aider tag row")
-            if tag.get("kind") in (None, "def"):
-                rows.add((tag["rel_fname"], tag["name"]))
-        return rows, bool(value.get("truncated"))
+    if tool == "aider" and isinstance(value, dict):
+        if isinstance(value.get("native_text"), str):
+            return parse_aider_repo_map(value["native_text"]), False
+        if isinstance(value.get("tags"), list):
+            rows = set()
+            for tag in value["tags"]:
+                if not isinstance(tag, dict) or not isinstance(tag.get("rel_fname"), str) or not isinstance(tag.get("name"), str):
+                    raise BenchError("malformed Aider tag row")
+                if tag.get("kind") in (None, "def"):
+                    rows.add((tag["rel_fname"], tag["name"]))
+            return rows, bool(value.get("truncated"))
     if tool == "scip" and isinstance(value, dict) and isinstance(value.get("definitions"), list):
         rows = set()
         for entry in value["definitions"]:
@@ -892,14 +731,17 @@ class Adapter:
         project: str,
         *,
         custom_spec: dict | None = None,
-        cbm_persistence: bool = False,
+        cbm_persistence: bool = True,
+        language: str | None = None,
     ):
         self.tool, self.binary, self.root, self.state, self.project = tool, binary, root, state, project
         self.db = state / "devmap.sqlite"
         self.custom_spec = custom_spec
         self.cbm_persistence = cbm_persistence
+        self.language = language
         if custom_spec is not None:
             self.spec: PeerSpec | None = None
+            self.plugin: PeerAdapterPlugin | None = None
             self.capabilities = PeerCapabilities(
                 cli_search=custom_spec.get("search") is not None,
                 cli_callers=custom_spec.get("callers") is not None,
@@ -911,7 +753,20 @@ class Adapter:
             if tool not in PEER_REGISTRY:
                 raise BenchError(f"unregistered peer tool: {tool!r}")
             self.spec = PEER_REGISTRY[tool]
+            self.plugin = self.spec.plugin
             self.capabilities = self.spec.capabilities
+
+    def _ctx(self, *, def_file: str | None = None) -> PeerContext:
+        return PeerContext(
+            binary=self.binary,
+            root=self.root,
+            state=self.state,
+            project=self.project,
+            db=self.db,
+            language=self.language,
+            def_file=def_file,
+            cbm_persistence=self.cbm_persistence,
+        )
 
     def _template_vars(self, *, query: str = "", symbol: str = "", limit: int = 100) -> dict[str, str]:
         return {
@@ -928,10 +783,8 @@ class Adapter:
         if self.custom_spec is not None:
             template = self.custom_spec["build_cold"] if cold else self.custom_spec["build"]
             return _expand_custom_template(template, self._template_vars())
-        assert self.spec is not None
-        if self.spec.build_cmd is None:
-            return None
-        return self.spec.build_cmd(self, cold)
+        assert self.plugin is not None
+        return self.plugin.build(self._ctx(), cold=cold)
 
     def search(self, query: str) -> list[str] | None:
         if self.custom_spec is not None:
@@ -939,10 +792,10 @@ class Adapter:
             if template is None:
                 raise BenchError(f"custom peer {self.tool} does not define a 'search' argv template")
             return _expand_custom_template(template, self._template_vars(query=query, limit=100))
-        assert self.spec is not None
-        if not self.capabilities.cli_search or self.spec.search_cmd is None:
+        assert self.plugin is not None
+        if not self.capabilities.cli_search:
             return None
-        return self.spec.search_cmd(self, query)
+        return self.plugin.search(self._ctx(), query)
 
     def callers(self, symbol: str) -> list[str] | None:
         """Direct callers of `symbol` over CLI."""
@@ -951,39 +804,82 @@ class Adapter:
             if template is None:
                 return None
             return _expand_custom_template(template, self._template_vars(symbol=symbol, limit=CALLERS_LIMIT))
-        assert self.spec is not None
-        if not self.capabilities.cli_callers or self.spec.callers_cmd is None:
+        assert self.plugin is not None
+        if not self.capabilities.cli_callers:
             return None
-        return self.spec.callers_cmd(self, symbol)
+        return self.plugin.callers(self._ctx(), symbol)
+
+    def has_custom_search_pipeline(self) -> bool:
+        return self.plugin is not None and self.plugin.has_custom_search_pipeline()
+
+    def has_custom_callers_pipeline(self) -> bool:
+        return self.plugin is not None and self.plugin.has_custom_callers_pipeline()
+
+    def execute_search_pipeline(
+        self,
+        query: str,
+        recorder: Recorder,
+        label_prefix: str,
+        env: dict,
+    ) -> dict:
+        assert self.plugin is not None
+        def _run_step(step_label: str, argv: list[str], cwd: Path, step_env: dict[str, str]) -> dict:
+            rec = recorder.command(f"{label_prefix}-{step_label}", argv, cwd, step_env)
+            return {**rec, "stdout_path": str(recorder.out / rec["stdout"])}
+        return self.plugin.execute_search_pipeline(self._ctx(), query, _run_step, env)
+
+    def execute_callers_pipeline(
+        self,
+        symbol: str,
+        recorder: Recorder,
+        label_prefix: str,
+        env: dict,
+    ) -> dict:
+        assert self.plugin is not None
+        def _run_step(step_label: str, argv: list[str], cwd: Path, step_env: dict[str, str]) -> dict:
+            rec = recorder.command(f"{label_prefix}-{step_label}", argv, cwd, step_env)
+            return {**rec, "stdout_path": str(recorder.out / rec["stdout"])}
+        return self.plugin.execute_callers_pipeline(self._ctx(), symbol, _run_step, env)
 
     def callers_call(self, symbol: str) -> tuple[str, dict] | None:
         """Direct callers of `symbol` over persistent MCP."""
         if self.custom_spec is not None:
             return None
-        assert self.spec is not None
-        if not self.capabilities.mcp_server or self.spec.callers_mcp is None:
+        assert self.plugin is not None
+        if not self.capabilities.mcp_server:
             return None
-        return self.spec.callers_mcp(self, symbol)
+        spec = self.plugin.callers_mcp(self._ctx(), symbol)
+        return (spec.tool, spec.arguments) if spec is not None else None
 
     def server(self) -> list[str] | None:
         if self.custom_spec is not None:
             return None
-        assert self.spec is not None
-        if not self.capabilities.mcp_server or self.spec.server_cmd is None:
+        assert self.plugin is not None
+        if not self.capabilities.mcp_server:
             return None
-        return self.spec.server_cmd(self)
+        return self.plugin.server(self._ctx())
 
     def search_call(self, query: str) -> tuple[str, dict] | None:
         if self.custom_spec is not None:
             return None
-        assert self.spec is not None
-        if not self.capabilities.mcp_server or self.spec.search_mcp is None:
+        assert self.plugin is not None
+        if not self.capabilities.mcp_server:
             return None
-        return self.spec.search_mcp(self, query)
+        spec = self.plugin.search_mcp(self._ctx(), query)
+        return (spec.tool, spec.arguments) if spec is not None else None
 
 
 def measure_search(recorder: Recorder, adapter: Adapter, label: str, env: dict,
                    query: str, expected: set[tuple[str, str]]) -> tuple[dict, dict]:
+    if adapter.has_custom_search_pipeline():
+        res = adapter.execute_search_pipeline(query, recorder, label, env)
+        sample = {"label": label, "ok": bool(res.get("ok")), "wall_ms": float(res.get("wall_ms", 0.0))}
+        recorder.record(sample)
+        if not res.get("ok"):
+            sample["semantic_status"] = "unverified"
+            return sample, {"status": "unverified", "error": res.get("error", "pipeline failed")}
+        checked = qualify_search(sample, adapter.tool, res["payload"], expected, custom_spec=adapter.custom_spec)
+        return sample, checked
     sample = recorder.command(label, adapter.search(query), adapter.root, env)
     try:
         checked = qualify_search(
@@ -1301,29 +1197,48 @@ def score_stratified_callers(manifest_data: dict, observations: dict[str, dict])
 
 def caller_check(recorder: Recorder, adapter: Adapter, arm: str, env: dict, truth: dict) -> dict:
     """Score one arm's callers answers against the generated truth."""
-    if adapter.callers("probe") is None:
+    if not adapter.capabilities.cli_callers or (
+        not adapter.has_custom_callers_pipeline() and adapter.callers("probe") is None
+    ):
         return {"arm": arm, "status": "not_measured",
                 "reason": f"no callers interface verified for {adapter.tool} in this harness"}
     per_symbol, totals = [], {"expected": 0, "returned": 0, "true_positives": 0}
     capped = unverified = 0
     for symbol, rows in truth["callers"].items():
         expected = {tuple(row) for row in rows}
-        sample = recorder.command(f"{arm}-callers-{symbol}", adapter.callers(symbol), adapter.root, env)
+        if adapter.has_custom_callers_pipeline():
+            res = adapter.execute_callers_pipeline(symbol, recorder, f"{arm}-callers-{symbol}", env)
+            if not res.get("ok"):
+                unverified += 1
+                per_symbol.append({"symbol": symbol, "status": "unverified", "error": res.get("error", "pipeline failed")})
+                continue
+            raw_payload = res["payload"]
+            native_ref = (res.get("record") or {}).get("stdout", "")
+        else:
+            sample = recorder.command(f"{arm}-callers-{symbol}", adapter.callers(symbol), adapter.root, env)
+            native_ref = sample["stdout"]
+            try:
+                raw_payload = recorder.read_output(sample, adapter.tool)
+            except (BenchError, ValueError, KeyError, TypeError) as exc:
+                unverified += 1
+                per_symbol.append({"symbol": symbol, "status": "unverified", "error": str(exc),
+                                   "native": native_ref})
+                continue
         try:
             returned, incomplete, set_aside = callers_projection(
                 adapter.tool,
                 symbol,
-                recorder.read_output(sample, adapter.tool),
+                raw_payload,
                 custom_spec=adapter.custom_spec,
             )
         except (BenchError, ValueError, KeyError, TypeError) as exc:
             unverified += 1
             per_symbol.append({"symbol": symbol, "status": "unverified", "error": str(exc),
-                               "native": sample["stdout"]})
+                               "native": native_ref})
             continue
         scored = ground_truth.score(expected, returned)
         capped += incomplete
-        per_symbol.append({"symbol": symbol, "incomplete": incomplete, "native": sample["stdout"],
+        per_symbol.append({"symbol": symbol, "incomplete": incomplete, "native": native_ref,
                            **set_aside, **scored})
         for key in totals:
             totals[key] += scored[key]
@@ -1638,10 +1553,11 @@ def edit_latency(args: argparse.Namespace, config: dict, out: Path, recorder: Re
             run(["git", "add", "--", *sorted({Path(p).parts[0] for p in ground_truth.sources(args.seed)})], cwd=root)
             baselines[key] = manifest(root)
             save(state / "source-manifest.json", baselines[key])
-            cbm_persistence = bool(getattr(args, "cbm_persistence", False) or config.get("cbm_persistence", False))
-            env = bench_env(state)
+            cbm_persistence = _resolve_cbm_persistence(args, config)
+            env = bench_env(state, tool)
             adapter = Adapter(tool, binary_paths[key], root, state, prefix,
-                              custom_spec=custom_peers.get(key), cbm_persistence=cbm_persistence)
+                              custom_spec=custom_peers.get(key), cbm_persistence=cbm_persistence,
+                              language=repo.get("language"))
             if tool == "devmap":
                 paths = recorder.command(prefix + "-paths", [adapter.binary, "--json", "paths", str(root)], root, env)
                 locations = recorder.read(paths)
@@ -1807,10 +1723,11 @@ def accuracy_mode(args: argparse.Namespace, config: dict, out: Path, recorder: R
                 raise BenchError(f"corpus bytes differ across tool clones: {name}")
             corpus_baseline = baseline
             save(state / "source-manifest.json", baseline)
-            cbm_persistence = bool(getattr(args, "cbm_persistence", False) or config.get("cbm_persistence", False))
+            cbm_persistence = _resolve_cbm_persistence(args, config)
             env = bench_env(state, tool)
             adapter = Adapter(tool, binary_paths[tool], root, state, prefix,
-                              custom_spec=custom_peers.get(tool), cbm_persistence=cbm_persistence)
+                              custom_spec=custom_peers.get(tool), cbm_persistence=cbm_persistence,
+                              language=repo.get("language"))
             caps = adapter.capabilities
 
             with source_guard(root, baseline, state):
@@ -1860,6 +1777,24 @@ def accuracy_mode(args: argparse.Namespace, config: dict, out: Path, recorder: R
                 else:
                     cli_obs: dict[str, dict] = {}
                     for symbol in callee_symbols:
+                        if adapter.has_custom_callers_pipeline():
+                            try:
+                                pipe_res = adapter.execute_callers_pipeline(
+                                    symbol, recorder, f"{prefix}-cli-callers-{symbol}", env
+                                )
+                                if not pipe_res.get("ok"):
+                                    cli_obs[symbol] = {"status": "unverified", "error": pipe_res.get("error", "pipeline failed")}
+                                    continue
+                                returned, incomplete, _ = callers_projection(
+                                    tool,
+                                    symbol,
+                                    pipe_res["payload"],
+                                    custom_spec=adapter.custom_spec,
+                                )
+                                cli_obs[symbol] = {"status": "measured", "returned": returned, "incomplete": incomplete}
+                            except (BenchError, ValueError, KeyError, TypeError, OSError) as exc:
+                                cli_obs[symbol] = {"status": "unverified", "error": str(exc)}
+                            continue
                         argv = adapter.callers(symbol)
                         if argv is None:
                             cli_obs[symbol] = {"status": "unverified", "error": f"no CLI callers command for {tool}"}
@@ -2022,10 +1957,11 @@ def latency_mode(
             run(["git", "add", "--", *sorted({Path(p).parts[0] for p in ground_truth.sources(args.seed)})], cwd=root)
             baselines[key] = manifest(root)
             save(state / "source-manifest.json", baselines[key])
-            cbm_persistence = bool(getattr(args, "cbm_persistence", False) or config.get("cbm_persistence", False))
+            cbm_persistence = _resolve_cbm_persistence(args, config)
             env = bench_env(state, tool)
             adapter = Adapter(tool, binary_paths[key], root, state, prefix,
-                              custom_spec=custom_peers.get(key), cbm_persistence=cbm_persistence)
+                              custom_spec=custom_peers.get(key), cbm_persistence=cbm_persistence,
+                              language=repo.get("language"))
             if tool == "devmap":
                 paths = recorder.command(prefix + "-paths", [adapter.binary, "--json", "paths", str(root)], root, env)
                 locations = recorder.read(paths)
@@ -2228,8 +2164,34 @@ def latency_mode(
     return 0
 
 
+def _resolve_cbm_persistence(args: argparse.Namespace, config: dict) -> bool:
+    if getattr(args, "no_cbm_persistence", False):
+        return False
+    if getattr(args, "cbm_persistence", False):
+        return True
+    if "cbm_persistence" in config:
+        return bool(config["cbm_persistence"])
+    return True
+
+
+def check_adapters_mode(args: argparse.Namespace, config: dict, out: Path | None = None) -> int:
+    """Run live-binary preflight checks on all configured peers in config."""
+    targets = [
+        (PEER_REGISTRY[tool].plugin, config[tool])
+        for tool in PEER_REGISTRY
+        if config.get(tool)
+    ]
+    if not targets:
+        raise BenchError(f"--check-adapters requires at least one configured peer from {list(PEER_REGISTRY)}")
+    report = run_preflight_suite(targets, timeout=float(getattr(args, "preflight_timeout", 15.0)))
+    if out is not None:
+        out.mkdir(parents=True, exist_ok=True)
+        save(out / "preflight.json", report)
+    print(json.dumps(report, indent=2))
+    return 0 if report["ok"] else 1
+
+
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    import sys
     raw = list(sys.argv[1:] if argv is None else argv)
     subcommand_mode: str | None = None
     if raw and raw[0] in ("accuracy", "latency"):
@@ -2237,7 +2199,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", type=Path, required=True)
-    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--out", type=Path, default=None)
     parser.add_argument("--repeat", type=int, default=4)
     parser.add_argument("--mode", choices=("accuracy", "latency", "campaign", "edit-latency"),
                         default=subcommand_mode or "campaign")
@@ -2252,11 +2214,19 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--seed", type=int, default=20261007,
                         help="seed for bootstrap resampling and ground-truth edit probe")
     parser.add_argument("--cbm-persistence", action="store_true", default=False,
-                        help="enable codebase-memory-mcp persistent store (--persistence true) and record on-disk store_size_bytes")
+                        help="enable codebase-memory-mcp persistent store (--persistence true, default) and record store_size_bytes")
+    parser.add_argument("--no-cbm-persistence", action="store_true", default=False,
+                        help="disable codebase-memory-mcp persistence (--persistence false, for negative testing)")
+    parser.add_argument("--check-adapters", action="store_true", default=False,
+                        help="probe configured peer binaries (--version, --help flags, MCP tools/list) and exit")
+    parser.add_argument("--preflight-timeout", type=float, default=15.0,
+                        help="timeout in seconds per preflight probe (default: 15.0)")
     args = parser.parse_args(raw)
     if subcommand_mode is not None:
         args.mode = subcommand_mode
-    if args.mode == "campaign" and not 3 <= args.repeat <= 20:
+    if not args.check_adapters and args.out is None:
+        parser.error("the following arguments are required: --out")
+    if not args.check_adapters and args.mode == "campaign" and not 3 <= args.repeat <= 20:
         parser.error("repeat must be between 3 and 20")
     return args
 
@@ -2264,6 +2234,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 def main(argv: list[str] | None = None) -> int:
     args = parse_args(argv)
     config = json.loads(args.config.read_text())
+    if args.check_adapters:
+        out = args.out.resolve() if args.out is not None else None
+        return check_adapters_mode(args, config, out)
     out = args.out.resolve()
     out.mkdir(parents=True, exist_ok=False)
     recorder = Recorder(out)
@@ -2282,7 +2255,7 @@ def main(argv: list[str] | None = None) -> int:
     checks: list[dict] = []
     store_sizes: dict[str, dict[str, int]] = {}
     corpus_manifests: dict[str, list[dict]] = {}
-    cbm_persistence = bool(getattr(args, "cbm_persistence", False) or config.get("cbm_persistence", False))
+    cbm_persistence = _resolve_cbm_persistence(args, config)
     for repo in config["repositories"]:
         name = repo["name"]
         if not re.fullmatch(r"[a-z0-9_-]{1,40}", name):

@@ -1,0 +1,15 @@
+{
+  "devmap": "/app/DevCouncil/rust/target/release/devmap",
+  "codegraph": "/tmp/bench-tools/codegraph/codegraph-linux-x64/bin/codegraph",
+  "cbm": "/tmp/bench-tools/cbm/codebase-memory-mcp",
+  "gitnexus": "/tmp/bench-tools/gitnexus/node_modules/.bin/gitnexus",
+  "graphify": "/tmp/bench-tools/graphify-venv/bin/graphify",
+  "gortex": "/tmp/bench-tools/gortex/gortex",
+  "repositories": [
+    {
+      "name": "devcouncil_scripts",
+      "path": "/tmp/bench-corpus",
+      "revision": "e5219b5764fd52729bf040ab191a24ea269e6160"
+    }
+  ]
+}

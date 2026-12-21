@@ -1500,6 +1500,8 @@ mod tests {
             head_sha: "a".repeat(40),
             source_repo_root: "/old-vm/mount/donor".to_owned(),
             source_repo_id: Some("repo:550e8400-e29b-41d4-a716-446655440000".to_owned()),
+            base_blob_sha256: None,
+            common_git_dir: None,
             base: devmap_query::stacked::FileRecord {
                 sha256: sha,
                 len: payload.len() as u64,

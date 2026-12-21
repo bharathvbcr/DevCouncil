@@ -1,6 +1,7 @@
 use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
+use crate::commands::BlastCursorArgs;
 use crate::daemon_client::{try_query, DaemonQueryOutcome};
 use crate::output::{
     emit_blast_radius, emit_daemon_answer, emit_scope, emit_text_footer, emit_truncation,
@@ -32,6 +33,8 @@ pub(crate) struct Args {
     /// Definitions of this kind (repeatable). Case is ignored.
     #[arg(long = "kind", value_name = "KIND")]
     pub(crate) kinds: Vec<String>,
+    #[command(flatten)]
+    pub(crate) cursor: BlastCursorArgs,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -44,7 +47,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         paths,
         languages,
         kinds,
+        cursor,
     } = args;
+    let parsed_cursor = cursor.parse().map_err(anyhow::Error::msg)?;
     let filter = devmap_query::NameQueryFilter::new(paths, languages, kinds)?;
     match try_query(
         cli,
@@ -59,6 +64,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             "paths": paths,
             "languages": languages,
             "kinds": kinds,
+            "cursor": parsed_cursor,
         }),
     ) {
         DaemonQueryOutcome::Answered(value) => {
@@ -75,13 +81,14 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         DaemonQueryOutcome::Fallback => {}
     }
     let store = open_for_read(cli)?;
-    let report = store.engine().explore_filtered(
+    let report = store.engine().explore_filtered_with_cursor(
         query,
         *limit,
         *budget,
         *min_confidence,
         *depth,
         filter.as_ref(),
+        parsed_cursor.as_ref(),
     )?;
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;

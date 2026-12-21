@@ -683,20 +683,37 @@ class AccuracyMetricsTest(unittest.TestCase):
             )
             fake_cg.chmod(0o755)
 
-            # Mock CBM binary that verifies offline_env() and isolated CBM_CACHE_DIR
+            # Stateful mock CBM binary: writes index to CBM_CACHE_DIR ONLY when --persistence true
+            # and fails trace_call_path if no persisted index exists.
             fake_cbm = root / "fake-cbm"
             fake_cbm.write_text(
-                "#!/bin/sh\n"
-                "if [ \"$1\" = \"--version\" ]; then echo '0.10.8'; exit 0; fi\n"
-                "if [ -z \"$CBM_CACHE_DIR\" ] || [ \"$NO_PROXY\" != \"*\" ]; then\n"
-                "  echo 'isolated offline env missing' >&2; exit 2\n"
-                "fi\n"
-                "if [ \"$2\" = \"index_repository\" ]; then exit 0; fi\n"
-                "if [ \"$2\" = \"trace_call_path\" ]; then\n"
-                "  echo '{\"results\": [{\"file\": \"caller.rs\"}]}'\n"
-                "  exit 0\n"
-                "fi\n"
-                "exit 1\n"
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args == ['--version']:\n"
+                "    print('0.10.8')\n"
+                "    sys.exit(0)\n"
+                "cache_dir = os.environ.get('CBM_CACHE_DIR')\n"
+                "if not cache_dir or os.environ.get('NO_PROXY') != '*':\n"
+                "    print('isolated offline env missing', file=sys.stderr)\n"
+                "    sys.exit(2)\n"
+                "if len(args) >= 2 and args[0] == 'cli' and args[1] == 'index_repository':\n"
+                "    persist = args[args.index('--persistence') + 1] if '--persistence' in args else 'false'\n"
+                "    proj = args[args.index('--name') + 1]\n"
+                "    if persist == 'true':\n"
+                "        p = pathlib.Path(cache_dir)\n"
+                "        p.mkdir(parents=True, exist_ok=True)\n"
+                "        (p / f'{proj}.json').write_text(json.dumps({'indexed': True}))\n"
+                "    sys.exit(0)\n"
+                "if len(args) >= 2 and args[0] == 'cli' and args[1] == 'trace_call_path':\n"
+                "    proj = args[args.index('--project') + 1]\n"
+                "    idx_file = pathlib.Path(cache_dir) / f'{proj}.json'\n"
+                "    if not idx_file.is_file():\n"
+                "        print('project not indexed (persistence was false)', file=sys.stderr)\n"
+                "        sys.exit(3)\n"
+                "    print(json.dumps({'results': [{'file': 'caller.rs'}]}))\n"
+                "    sys.exit(0)\n"
+                "sys.exit(1)\n"
             )
             fake_cbm.chmod(0o755)
 
@@ -1012,6 +1029,206 @@ class AccuracyMetricsTest(unittest.TestCase):
                         ]
                     )
             self.assertIn("codegraph binary changed during benchmark", str(ctx.exception))
+
+    def test_stateful_cbm_fails_without_persistence_and_passes_with_persistence(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            wt.mkdir()
+            (wt / "caller.py").write_text("def c():\n    return target()\n")
+            (wt / "lib.py").write_text("def target():\n    return 1\n")
+
+            fake_cbm = root / "stateful-cbm"
+            fake_cbm.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, os, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "cache = pathlib.Path(os.environ['CBM_CACHE_DIR'])\n"
+                "if args[:2] == ['cli', 'index_repository']:\n"
+                "    persist = args[args.index('--persistence') + 1]\n"
+                "    proj = args[args.index('--name') + 1]\n"
+                "    if persist == 'true':\n"
+                "        cache.mkdir(parents=True, exist_ok=True)\n"
+                "        (cache / f'{proj}.idx').write_text('ok')\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['cli', 'trace_call_path']:\n"
+                "    proj = args[args.index('--project') + 1]\n"
+                "    if not (cache / f'{proj}.idx').is_file():\n"
+                "        print('missing index', file=sys.stderr)\n"
+                "        sys.exit(2)\n"
+                "    print(json.dumps({'results': [{'file': 'caller.py'}]}))\n"
+                "    sys.exit(0)\n"
+                "sys.exit(1)\n"
+            )
+            fake_cbm.chmod(0o755)
+
+            adapter = ra.PEER_ADAPTER_REGISTRY["codebase-memory-mcp"]
+            # With --persistence false, separate query subprocess MUST fail.
+            st_false = root / "st-false"
+            st_false.mkdir()
+            b_false = adapter.build_cmd(fake_cbm, wt, st_false, "proj-f", cbm_persistence=False)
+            self.assertEqual(b_false[b_false.index("--persistence") + 1], "false")
+            ra.run_cmd(b_false, cwd=wt, extra_env=adapter.env_overrides(st_false))
+            res_false = ra.run_peer_blast_adapter(adapter, fake_cbm, wt, st_false, "proj-f", "target", "lib.py")
+            self.assertFalse(res_false["ok"])
+
+            # Default (--persistence true) persists into isolated CBM_CACHE_DIR and passes.
+            st_true = root / "st-true"
+            st_true.mkdir()
+            b_true = adapter.build_cmd(fake_cbm, wt, st_true, "proj-t")
+            self.assertEqual(b_true[b_true.index("--persistence") + 1], "true")
+            ra.run_cmd(b_true, cwd=wt, extra_env=adapter.env_overrides(st_true))
+            res_true = ra.run_peer_blast_adapter(adapter, fake_cbm, wt, st_true, "proj-t", "target", "lib.py")
+            self.assertTrue(res_true["ok"])
+            self.assertEqual(res_true["files"], ["caller.py"])
+
+    def test_code_intelligence_peers_use_valid_upstream_protocols(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            wt = root / "wt"
+            wt.mkdir()
+            (wt / "caller.py").write_text("def c():\n    return target()\n")
+            (wt / "lib.py").write_text("def target():\n    return 1\n")
+
+            # 1. Aider marks callers unsupported instead of invoking fabricated flags.
+            aider = ra.PEER_ADAPTER_REGISTRY["aider-repo-map"]
+            self.assertIsNone(aider.query_cmd(Path("/bin/aider"), wt, root / "st-a", "p", "target", "lib.py"))
+            aider_res = ra.run_peer_blast_adapter(aider, Path("/bin/aider"), wt, root / "st-a", "p", "target", "lib.py")
+            self.assertFalse(aider_res["ok"])
+            self.assertIs(aider_res.get("supported"), False)
+
+            # 2. Semgrep passes --lang and rejects missing --lang.
+            fake_semgrep = root / "fake-semgrep"
+            fake_semgrep.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if '--lang' not in args:\n"
+                "    print('missing --lang', file=sys.stderr)\n"
+                "    sys.exit(2)\n"
+                "print(json.dumps({'results': [{'path': 'caller.py'}], 'errors': []}))\n"
+            )
+            fake_semgrep.chmod(0o755)
+            sg = ra.PEER_ADAPTER_REGISTRY["semgrep"]
+            sg_res = ra.run_peer_blast_adapter(sg, fake_semgrep, wt, root / "st-sg", "p", "target", "lib.py", language="python")
+            self.assertTrue(sg_res["ok"])
+            self.assertEqual(sg_res["files"], ["caller.py"])
+
+            # 3. CodeQL uses --language, checked-in .ql query file, and bqrs decode.
+            fake_codeql = root / "fake-codeql"
+            fake_codeql.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, pathlib, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['database', 'create']:\n"
+                "    assert any(a.startswith('--language=') for a in args), args\n"
+                "    pathlib.Path(args[2]).mkdir(parents=True, exist_ok=True)\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['query', 'run']:\n"
+                "    assert '--symbol' not in args and '--callers' not in args, args\n"
+                "    ql = pathlib.Path(args[-1])\n"
+                "    assert ql.suffix == '.ql' and ql.is_file(), args\n"
+                "    out_arg = [a for a in args if a.startswith('--output=')][0]\n"
+                "    pathlib.Path(out_arg.split('=', 1)[1]).write_text('bqrs-stub')\n"
+                "    sys.exit(0)\n"
+                "if args[:2] == ['bqrs', 'decode']:\n"
+                "    assert '--format=json' in args, args\n"
+                "    print(json.dumps({'#select': {'tuples': [['caller.py', 'c', 'target']]}}))\n"
+                "    sys.exit(0)\n"
+                "sys.exit(2)\n"
+            )
+            fake_codeql.chmod(0o755)
+            cql = ra.PEER_ADAPTER_REGISTRY["github-codeql"]
+            st_cql = root / "st-cql"
+            st_cql.mkdir()
+            cql_build = cql.build_cmd(fake_codeql, wt, st_cql, "p", language="python")
+            bp = ra.run_cmd(cql_build, cwd=wt, extra_env=cql.env_overrides(st_cql))
+            self.assertEqual(bp.returncode, 0, bp.stderr)
+            cql_res = ra.run_peer_blast_adapter(cql, fake_codeql, wt, st_cql, "p", "target", "lib.py", language="python")
+            self.assertTrue(cql_res["ok"], cql_res)
+            self.assertEqual(cql_res["files"], ["caller.py"])
+
+            # 4. Serena uses `serena project index` + stdio MCP `start-mcp-server`.
+            fake_serena = root / "fake-serena"
+            fake_serena.write_text(
+                "#!/usr/bin/env python3\n"
+                "import json, sys\n"
+                "args = sys.argv[1:]\n"
+                "if args[:2] == ['project', 'index']:\n"
+                "    sys.exit(0)\n"
+                "if args and args[0] == 'start-mcp-server':\n"
+                "    for line in sys.stdin:\n"
+                "        req = json.loads(line)\n"
+                "        if 'id' not in req: continue\n"
+                "        m = req['method']\n"
+                "        if m == 'initialize': res = {'protocolVersion': '2025-11-25', 'capabilities': {}}\n"
+                "        elif m == 'tools/list': res = {'tools': [{'name': 'find_symbol'}, {'name': 'find_referencing_symbols'}]}\n"
+                "        elif m == 'tools/call':\n"
+                "            res = {'structuredContent': {'references': [{'relative_path': 'caller.py', 'caller_symbol': 'c'}]}}\n"
+                "        else: res = {}\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)\n"
+                "    sys.exit(0)\n"
+                "sys.exit(2)\n"
+            )
+            fake_serena.chmod(0o755)
+            ser = ra.PEER_ADAPTER_REGISTRY["serena"]
+            st_ser = root / "st-ser"
+            st_ser.mkdir()
+            ser_build = ser.build_cmd(fake_serena, wt, st_ser, "p", language="python")
+            self.assertEqual(ser_build[:3], [str(fake_serena), "project", "index"])
+            self.assertEqual(ra.run_cmd(ser_build, cwd=wt, extra_env=ser.env_overrides(st_ser)).returncode, 0)
+            ser_res = ra.run_peer_blast_adapter(ser, fake_serena, wt, st_ser, "p", "target", "lib.py", language="python")
+            self.assertTrue(ser_res["ok"], ser_res)
+            self.assertEqual(ser_res["files"], ["caller.py"])
+
+    def test_check_adapters_cli_passes_valid_and_fails_drifted_binary(self) -> None:
+        import io
+        import tempfile
+        from contextlib import redirect_stdout
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            good_semgrep = root / "good-semgrep"
+            good_semgrep.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "if args == ['--version']: print('1.99.0')\n"
+                "elif args == ['--help']: print('Commands: scan')\n"
+                "elif args == ['scan', '--help']: print('--json --metrics --lang --pattern')\n"
+                "else: sys.exit(1)\n"
+            )
+            good_semgrep.chmod(0o755)
+
+            bad_semgrep = root / "bad-semgrep"
+            bad_semgrep.write_text(
+                "#!/usr/bin/env python3\n"
+                "import sys\n"
+                "args = sys.argv[1:]\n"
+                "if args == ['--version']: print('1.99.0')\n"
+                "elif args == ['--help']: print('Commands: scan')\n"
+                "elif args == ['scan', '--help']: print('--json --metrics --pattern')\n"
+                "else: sys.exit(1)\n"
+            )
+            bad_semgrep.chmod(0o755)
+
+            buf_ok = io.StringIO()
+            with redirect_stdout(buf_ok):
+                rc_ok = ra.main(["--check-adapters", "--peer-adapters", f"semgrep={good_semgrep}"])
+            self.assertEqual(rc_ok, 0)
+            self.assertTrue(json.loads(buf_ok.getvalue())["ok"])
+
+            buf_bad = io.StringIO()
+            with redirect_stdout(buf_bad):
+                rc_bad = ra.main(["--check-adapters", "--peer-adapters", f"semgrep={bad_semgrep}"])
+            self.assertEqual(rc_bad, 1)
+            report = json.loads(buf_bad.getvalue())
+            self.assertFalse(report["ok"])
+            self.assertIn("--lang", " ".join(report["adapters"][0]["errors"]))
 
 
 if __name__ == "__main__":

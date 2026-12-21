@@ -1,0 +1,842 @@
+[
+  {
+    "arm": "devmap",
+    "scenario": "edit",
+    "round": 0,
+    "position": 0,
+    "wall_ms": 434.28189500082226,
+    "verified": true,
+    "loadavg": [
+      1.40771484375,
+      2.01806640625,
+      1.4287109375
+    ],
+    "measurement_id": 39
+  },
+  {
+    "arm": "devmap",
+    "scenario": "restore",
+    "round": 0,
+    "position": 0,
+    "wall_ms": 315.64927700128464,
+    "verified": true,
+    "loadavg": [
+      1.40771484375,
+      2.01806640625,
+      1.4287109375
+    ],
+    "measurement_id": 41
+  },
+  {
+    "arm": "codegraph",
+    "scenario": "edit",
+    "round": 0,
+    "position": 1,
+    "wall_ms": 884.7371299998485,
+    "verified": true,
+    "loadavg": [
+      1.40771484375,
+      2.01806640625,
+      1.4287109375
+    ],
+    "measurement_id": 43
+  },
+  {
+    "arm": "codegraph",
+    "scenario": "restore",
+    "round": 0,
+    "position": 1,
+    "wall_ms": 859.9782900000719,
+    "verified": true,
+    "loadavg": [
+      1.40771484375,
+      2.01806640625,
+      1.4287109375
+    ],
+    "measurement_id": 45
+  },
+  {
+    "arm": "cbm",
+    "scenario": "edit",
+    "round": 0,
+    "position": 2,
+    "wall_ms": 9902.913732999878,
+    "verified": true,
+    "loadavg": [
+      1.40771484375,
+      2.01806640625,
+      1.4287109375
+    ],
+    "measurement_id": 47
+  },
+  {
+    "arm": "cbm",
+    "scenario": "restore",
+    "round": 0,
+    "position": 2,
+    "wall_ms": 9393.525606999901,
+    "verified": true,
+    "loadavg": [
+      1.40771484375,
+      2.01806640625,
+      1.4287109375
+    ],
+    "measurement_id": 49
+  },
+  {
+    "arm": "gitnexus",
+    "scenario": "edit",
+    "round": 0,
+    "position": 3,
+    "wall_ms": 14774.953774000096,
+    "verified": true,
+    "loadavg": [
+      1.24658203125,
+      1.91943359375,
+      1.4140625
+    ],
+    "measurement_id": 51
+  },
+  {
+    "arm": "gitnexus",
+    "scenario": "restore",
+    "round": 0,
+    "position": 3,
+    "wall_ms": 14992.306641999676,
+    "verified": false,
+    "loadavg": [
+      1.24658203125,
+      1.91943359375,
+      1.4140625
+    ],
+    "measurement_id": 53
+  },
+  {
+    "arm": "graphify",
+    "scenario": "edit",
+    "round": 0,
+    "position": 4,
+    "wall_ms": 2372.0782630007307,
+    "verified": true,
+    "loadavg": [
+      1.3642578125,
+      1.8798828125,
+      1.41650390625
+    ],
+    "measurement_id": 55
+  },
+  {
+    "arm": "graphify",
+    "scenario": "restore",
+    "round": 0,
+    "position": 4,
+    "wall_ms": 2196.0685459998786,
+    "verified": false,
+    "loadavg": [
+      1.3642578125,
+      1.8798828125,
+      1.41650390625
+    ],
+    "measurement_id": 57
+  },
+  {
+    "arm": "codegraph",
+    "scenario": "edit",
+    "round": 1,
+    "position": 0,
+    "wall_ms": 843.5719709996192,
+    "verified": true,
+    "loadavg": [
+      1.3349609375,
+      1.865234375,
+      1.4140625
+    ],
+    "measurement_id": 59
+  },
+  {
+    "arm": "codegraph",
+    "scenario": "restore",
+    "round": 1,
+    "position": 0,
+    "wall_ms": 830.0666290015215,
+    "verified": true,
+    "loadavg": [
+      1.3349609375,
+      1.865234375,
+      1.4140625
+    ],
+    "measurement_id": 61
+  },
+  {
+    "arm": "cbm",
+    "scenario": "edit",
+    "round": 1,
+    "position": 1,
+    "wall_ms": 9871.254109999427,
+    "verified": true,
+    "loadavg": [
+      1.30810546875,
+      1.8505859375,
+      1.41162109375
+    ],
+    "measurement_id": 63
+  },
+  {
+    "arm": "cbm",
+    "scenario": "restore",
+    "round": 1,
+    "position": 1,
+    "wall_ms": 9587.998519000394,
+    "verified": true,
+    "loadavg": [
+      1.30810546875,
+      1.8505859375,
+      1.41162109375
+    ],
+    "measurement_id": 65
+  },
+  {
+    "arm": "gitnexus",
+    "scenario": "edit",
+    "round": 1,
+    "position": 2,
+    "wall_ms": 14920.005121999566,
+    "verified": true,
+    "loadavg": [
+      1.197265625,
+      1.78125,
+      1.39990234375
+    ],
+    "measurement_id": 67
+  },
+  {
+    "arm": "gitnexus",
+    "scenario": "restore",
+    "round": 1,
+    "position": 2,
+    "wall_ms": 14579.158870001265,
+    "verified": false,
+    "loadavg": [
+      1.197265625,
+      1.78125,
+      1.39990234375
+    ],
+    "measurement_id": 69
+  },
+  {
+    "arm": "graphify",
+    "scenario": "edit",
+    "round": 1,
+    "position": 3,
+    "wall_ms": 2255.859935999979,
+    "verified": true,
+    "loadavg": [
+      1.4970703125,
+      1.7900390625,
+      1.41650390625
+    ],
+    "measurement_id": 71
+  },
+  {
+    "arm": "graphify",
+    "scenario": "restore",
+    "round": 1,
+    "position": 3,
+    "wall_ms": 2278.7074859988934,
+    "verified": false,
+    "loadavg": [
+      1.4970703125,
+      1.7900390625,
+      1.41650390625
+    ],
+    "measurement_id": 73
+  },
+  {
+    "arm": "devmap",
+    "scenario": "edit",
+    "round": 1,
+    "position": 4,
+    "wall_ms": 404.63850299966,
+    "verified": true,
+    "loadavg": [
+      1.45703125,
+      1.77685546875,
+      1.4140625
+    ],
+    "measurement_id": 75
+  },
+  {
+    "arm": "devmap",
+    "scenario": "restore",
+    "round": 1,
+    "position": 4,
+    "wall_ms": 326.2693689994194,
+    "verified": true,
+    "loadavg": [
+      1.45703125,
+      1.77685546875,
+      1.4140625
+    ],
+    "measurement_id": 77
+  },
+  {
+    "arm": "cbm",
+    "scenario": "edit",
+    "round": 2,
+    "position": 0,
+    "wall_ms": 9610.758087999784,
+    "verified": true,
+    "loadavg": [
+      1.45703125,
+      1.77685546875,
+      1.4140625
+    ],
+    "measurement_id": 79
+  },
+  {
+    "arm": "cbm",
+    "scenario": "restore",
+    "round": 2,
+    "position": 0,
+    "wall_ms": 9662.219895000817,
+    "verified": true,
+    "loadavg": [
+      1.45703125,
+      1.77685546875,
+      1.4140625
+    ],
+    "measurement_id": 81
+  },
+  {
+    "arm": "gitnexus",
+    "scenario": "edit",
+    "round": 2,
+    "position": 1,
+    "wall_ms": 16764.240095999412,
+    "verified": true,
+    "loadavg": [
+      1.3916015625,
+      1.73291015625,
+      1.41064453125
+    ],
+    "measurement_id": 83
+  },
+  {
+    "arm": "gitnexus",
+    "scenario": "restore",
+    "round": 2,
+    "position": 1,
+    "wall_ms": 14667.815110999072,
+    "verified": false,
+    "loadavg": [
+      1.3916015625,
+      1.73291015625,
+      1.41064453125
+    ],
+    "measurement_id": 85
+  },
+  {
+    "arm": "graphify",
+    "scenario": "edit",
+    "round": 2,
+    "position": 2,
+    "wall_ms": 2268.0715680016874,
+    "verified": true,
+    "loadavg": [
+      1.35693359375,
+      1.69384765625,
+      1.40771484375
+    ],
+    "measurement_id": 87
+  },
+  {
+    "arm": "graphify",
+    "scenario": "restore",
+    "round": 2,
+    "position": 2,
+    "wall_ms": 2229.228432999662,
+    "verified": false,
+    "loadavg": [
+      1.35693359375,
+      1.69384765625,
+      1.40771484375
+    ],
+    "measurement_id": 89
+  },
+  {
+    "arm": "devmap",
+    "scenario": "edit",
+    "round": 2,
+    "position": 3,
+    "wall_ms": 434.62498000008054,
+    "verified": true,
+    "loadavg": [
+      1.328125,
+      1.68212890625,
+      1.4052734375
+    ],
+    "measurement_id": 91
+  },
+  {
+    "arm": "devmap",
+    "scenario": "restore",
+    "round": 2,
+    "position": 3,
+    "wall_ms": 315.21185000019614,
+    "verified": true,
+    "loadavg": [
+      1.328125,
+      1.68212890625,
+      1.4052734375
+    ],
+    "measurement_id": 93
+  },
+  {
+    "arm": "codegraph",
+    "scenario": "edit",
+    "round": 2,
+    "position": 4,
+    "wall_ms": 889.8158150004747,
+    "verified": true,
+    "loadavg": [
+      1.328125,
+      1.68212890625,
+      1.4052734375
+    ],
+    "measurement_id": 95
+  },
+  {
+    "arm": "codegraph",
+    "scenario": "restore",
+    "round": 2,
+    "position": 4,
+    "wall_ms": 895.2386360015225,
+    "verified": true,
+    "loadavg": [
+      1.328125,
+      1.68212890625,
+      1.4052734375
+    ],
+    "measurement_id": 97
+  },
+  {
+    "arm": "gitnexus",
+    "scenario": "edit",
+    "round": 3,
+    "position": 0,
+    "wall_ms": 14940.729803998693,
+    "verified": true,
+    "loadavg": [
+      1.3017578125,
+      1.67041015625,
+      1.40283203125
+    ],
+    "measurement_id": 99
+  },
+  {
+    "arm": "gitnexus",
+    "scenario": "restore",
+    "round": 3,
+    "position": 0,
+    "wall_ms": 14897.002546000294,
+    "verified": false,
+    "loadavg": [
+      1.3017578125,
+      1.67041015625,
+      1.40283203125
+    ],
+    "measurement_id": 101
+  },
+  {
+    "arm": "graphify",
+    "scenario": "edit",
+    "round": 3,
+    "position": 1,
+    "wall_ms": 2203.473933999703,
+    "verified": true,
+    "loadavg": [
+      1.6611328125,
+      1.71923828125,
+      1.427734375
+    ],
+    "measurement_id": 103
+  },
+  {
+    "arm": "graphify",
+    "scenario": "restore",
+    "round": 3,
+    "position": 1,
+    "wall_ms": 2189.598336999552,
+    "verified": false,
+    "loadavg": [
+      1.6611328125,
+      1.71923828125,
+      1.427734375
+    ],
+    "measurement_id": 105
+  },
+  {
+    "arm": "devmap",
+    "scenario": "edit",
+    "round": 3,
+    "position": 2,
+    "wall_ms": 398.1162609998137,
+    "verified": true,
+    "loadavg": [
+      1.60791015625,
+      1.70703125,
+      1.42529296875
+    ],
+    "measurement_id": 107
+  },
+  {
+    "arm": "devmap",
+    "scenario": "restore",
+    "round": 3,
+    "position": 2,
+    "wall_ms": 306.8616470009147,
+    "verified": true,
+    "loadavg": [
+      1.60791015625,
+      1.70703125,
+      1.42529296875
+    ],
+    "measurement_id": 109
+  },
+  {
+    "arm": "codegraph",
+    "scenario": "edit",
+    "round": 3,
+    "position": 3,
+    "wall_ms": 895.3239330003271,
+    "verified": true,
+    "loadavg": [
+      1.60791015625,
+      1.70703125,
+      1.42529296875
+    ],
+    "measurement_id": 111
+  },
+  {
+    "arm": "codegraph",
+    "scenario": "restore",
+    "round": 3,
+    "position": 3,
+    "wall_ms": 871.6062229996169,
+    "verified": true,
+    "loadavg": [
+      1.60791015625,
+      1.70703125,
+      1.42529296875
+    ],
+    "measurement_id": 113
+  },
+  {
+    "arm": "cbm",
+    "scenario": "edit",
+    "round": 3,
+    "position": 4,
+    "wall_ms": 9662.638737001544,
+    "verified": true,
+    "loadavg": [
+      1.55908203125,
+      1.69482421875,
+      1.4228515625
+    ],
+    "measurement_id": 115
+  },
+  {
+    "arm": "cbm",
+    "scenario": "restore",
+    "round": 3,
+    "position": 4,
+    "wall_ms": 9626.694501999737,
+    "verified": true,
+    "loadavg": [
+      1.55908203125,
+      1.69482421875,
+      1.4228515625
+    ],
+    "measurement_id": 117
+  },
+  {
+    "arm": "graphify",
+    "scenario": "edit",
+    "round": 4,
+    "position": 0,
+    "wall_ms": 2234.7569730009127,
+    "verified": true,
+    "loadavg": [
+      1.560546875,
+      1.6865234375,
+      1.427734375
+    ],
+    "measurement_id": 119
+  },
+  {
+    "arm": "graphify",
+    "scenario": "restore",
+    "round": 4,
+    "position": 0,
+    "wall_ms": 2181.284020000021,
+    "verified": false,
+    "loadavg": [
+      1.560546875,
+      1.6865234375,
+      1.427734375
+    ],
+    "measurement_id": 121
+  },
+  {
+    "arm": "devmap",
+    "scenario": "edit",
+    "round": 4,
+    "position": 1,
+    "wall_ms": 407.15250900029787,
+    "verified": true,
+    "loadavg": [
+      1.47412109375,
+      1.66357421875,
+      1.4228515625
+    ],
+    "measurement_id": 123
+  },
+  {
+    "arm": "devmap",
+    "scenario": "restore",
+    "round": 4,
+    "position": 1,
+    "wall_ms": 305.85892599992803,
+    "verified": true,
+    "loadavg": [
+      1.47412109375,
+      1.66357421875,
+      1.4228515625
+    ],
+    "measurement_id": 125
+  },
+  {
+    "arm": "codegraph",
+    "scenario": "edit",
+    "round": 4,
+    "position": 2,
+    "wall_ms": 875.8606539995526,
+    "verified": true,
+    "loadavg": [
+      1.47412109375,
+      1.66357421875,
+      1.4228515625
+    ],
+    "measurement_id": 127
+  },
+  {
+    "arm": "codegraph",
+    "scenario": "restore",
+    "round": 4,
+    "position": 2,
+    "wall_ms": 849.1098869999405,
+    "verified": true,
+    "loadavg": [
+      1.47412109375,
+      1.66357421875,
+      1.4228515625
+    ],
+    "measurement_id": 129
+  },
+  {
+    "arm": "cbm",
+    "scenario": "edit",
+    "round": 4,
+    "position": 3,
+    "wall_ms": 9399.728936001338,
+    "verified": true,
+    "loadavg": [
+      1.47412109375,
+      1.66357421875,
+      1.4228515625
+    ],
+    "measurement_id": 131
+  },
+  {
+    "arm": "cbm",
+    "scenario": "restore",
+    "round": 4,
+    "position": 3,
+    "wall_ms": 9381.737964000422,
+    "verified": true,
+    "loadavg": [
+      1.47412109375,
+      1.66357421875,
+      1.4228515625
+    ],
+    "measurement_id": 133
+  },
+  {
+    "arm": "gitnexus",
+    "scenario": "edit",
+    "round": 4,
+    "position": 4,
+    "wall_ms": 14964.896499001043,
+    "verified": true,
+    "loadavg": [
+      1.794921875,
+      1.72607421875,
+      1.45166015625
+    ],
+    "measurement_id": 135
+  },
+  {
+    "arm": "gitnexus",
+    "scenario": "restore",
+    "round": 4,
+    "position": 4,
+    "wall_ms": 14561.12289200064,
+    "verified": false,
+    "loadavg": [
+      1.794921875,
+      1.72607421875,
+      1.45166015625
+    ],
+    "measurement_id": 137
+  },
+  {
+    "arm": "devmap",
+    "scenario": "edit",
+    "round": 5,
+    "position": 0,
+    "wall_ms": 399.1752269994322,
+    "verified": true,
+    "loadavg": [
+      1.57958984375,
+      1.68603515625,
+      1.44677734375
+    ],
+    "measurement_id": 139
+  },
+  {
+    "arm": "devmap",
+    "scenario": "restore",
+    "round": 5,
+    "position": 0,
+    "wall_ms": 297.4608949989488,
+    "verified": true,
+    "loadavg": [
+      1.57958984375,
+      1.68603515625,
+      1.44677734375
+    ],
+    "measurement_id": 141
+  },
+  {
+    "arm": "codegraph",
+    "scenario": "edit",
+    "round": 5,
+    "position": 1,
+    "wall_ms": 851.2805930004106,
+    "verified": true,
+    "loadavg": [
+      1.57958984375,
+      1.68603515625,
+      1.44677734375
+    ],
+    "measurement_id": 143
+  },
+  {
+    "arm": "codegraph",
+    "scenario": "restore",
+    "round": 5,
+    "position": 1,
+    "wall_ms": 876.5201719998004,
+    "verified": true,
+    "loadavg": [
+      1.57958984375,
+      1.68603515625,
+      1.44677734375
+    ],
+    "measurement_id": 145
+  },
+  {
+    "arm": "cbm",
+    "scenario": "edit",
+    "round": 5,
+    "position": 2,
+    "wall_ms": 9603.822565000883,
+    "verified": true,
+    "loadavg": [
+      1.53271484375,
+      1.67431640625,
+      1.4443359375
+    ],
+    "measurement_id": 147
+  },
+  {
+    "arm": "cbm",
+    "scenario": "restore",
+    "round": 5,
+    "position": 2,
+    "wall_ms": 9596.923159000653,
+    "verified": true,
+    "loadavg": [
+      1.53271484375,
+      1.67431640625,
+      1.4443359375
+    ],
+    "measurement_id": 149
+  },
+  {
+    "arm": "gitnexus",
+    "scenario": "edit",
+    "round": 5,
+    "position": 3,
+    "wall_ms": 14980.77098399881,
+    "verified": true,
+    "loadavg": [
+      1.28759765625,
+      1.603515625,
+      1.4267578125
+    ],
+    "measurement_id": 151
+  },
+  {
+    "arm": "gitnexus",
+    "scenario": "restore",
+    "round": 5,
+    "position": 3,
+    "wall_ms": 14506.578855998669,
+    "verified": false,
+    "loadavg": [
+      1.28759765625,
+      1.603515625,
+      1.4267578125
+    ],
+    "measurement_id": 153
+  },
+  {
+    "arm": "graphify",
+    "scenario": "edit",
+    "round": 5,
+    "position": 4,
+    "wall_ms": 2298.8291130004654,
+    "verified": true,
+    "loadavg": [
+      1.70654296875,
+      1.6865234375,
+      1.4599609375
+    ],
+    "measurement_id": 155
+  },
+  {
+    "arm": "graphify",
+    "scenario": "restore",
+    "round": 5,
+    "position": 4,
+    "wall_ms": 2206.768206999186,
+    "verified": false,
+    "loadavg": [
+      1.70654296875,
+      1.6865234375,
+      1.4599609375
+    ],
+    "measurement_id": 157
+  }
+]

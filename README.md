@@ -11,15 +11,15 @@ other agents. It answers "who calls this?", "what does this change reach?",
 "which tests should I run?" and "what is dead?" locally from the command line
 or over MCP. No model key, no account, no cloud: the index lives
 in a `.devmap/` directory in your repository (add it to `.gitignore`).
-In our [multi-repo accuracy benchmark](benchmarks/results/accuracy/20261214-multirepo/REPORT.md)
+In our [multi-repo accuracy benchmark](benchmarks/results/accuracy/20261216-multirepo/REPORT.md)
 (113 breaking PRs and 55 `git bisect` regressions across `ripgrep`, `zap`, and
-`zod`), **blast-radius completeness is refuted** (`devmap impact` 32.7% micro
-recall with 87.6% `walk_incomplete`; `devmap blast` 45.4% recall with 100%
+`zod`), **blast-radius completeness is refuted** (`devmap impact` 33.2% micro
+recall with 85.8% `walk_incomplete`; `devmap blast` 45.4% recall with 97.4%
 `complete: false` vs `rg` 84.9% recall), so treat impact/blast output as a
 partial lower bound rather than a complete breakage check. **Regression suspects
-passed** against `git blame` recency (`78.2%` vs `40.0%` Hit@1; `85.5%` vs
-`81.8%` Hit@5; `0.816` vs `0.566` MRR; `0%` fatal refusal, `85.5%` partial-walk
-flags).
+is also refuted** against `git blame` recency (`69.1%` vs `40.0%` Hit@1; `74.6%`
+vs `81.8%` Hit@5; `0.715` vs `0.566` MRR; `16.4%` fatal `symptom_not_found`
+refusal, `83.6%` `complete: false`).
 
 [![Website](https://img.shields.io/badge/website-devcouncil.vbcr.dev-10B981?style=flat&logo=safari&logoColor=white)](https://devcouncil.vbcr.dev/)
 [![CI](https://github.com/bharathvbcr/DevCouncil/actions/workflows/ci.yml/badge.svg)](https://github.com/bharathvbcr/DevCouncil/actions/workflows/ci.yml)
@@ -98,7 +98,7 @@ devmap integrate claude             # or cursor, codex, antigravity, opencode, w
 | What would this unsaved edit break? | `devmap preview --file F --content -` | `devmap_preview` |
 | Which tests should I run? | `devmap affected NAME` | `devmap_affected_tests` |
 | What did my last commits reach? | `devmap blast --since REV` | `devmap_blast` |
-| Which commit could have caused this bug? *(passed vs `git blame` recency: 85.5% vs 81.8% Hit@5; [report](benchmarks/results/accuracy/20261214-multirepo/REPORT.md))* | `devmap suspects SYMPTOM --since REV` | `devmap_suspects` |
+| Which commit could have caused this bug? *(refuted vs `git blame` recency: 74.6% vs 81.8% Hit@5, 16.4% `symptom_not_found` refusal; [report](benchmarks/results/accuracy/20261216-multirepo/REPORT.md))* | `devmap suspects SYMPTOM --since REV` | `devmap_suspects` |
 | Where is the code for a behaviour I can't name? | `devmap ask "QUESTION"` | `devmap_ask_evidence` |
 | What can I safely delete? | `devmap dead` | `devmap_dead_symbols` |
 
@@ -125,9 +125,9 @@ tell". Treat dead-code rows as candidates to check, not a delete list.
   to run.
 <!-- BEGIN GENERATED: benchmark-summary -->
 - **Measured performance (including losses).** Benchmarks live in separate dated sessions and are never mixed across corpora or builds:
+  - **2026-12-21 — Noise-gated & SCIP-verified six-tool run (DevMap 0.2.5 vs CodeGraph, codebase-memory-mcp, GitNexus, Graphify, and Gortex, 6 counterbalanced rounds on `devcouncil_scripts`):** With A/A noise floor `mde_ms=87.2 ms` and host load gate passed (max 8, 0 rejected), DevMap 0.2.5 led one-file edit median at **406.0 ms** vs CodeGraph (880.0 ms) through GitNexus (14953.0 ms; Gortex unverified without daemon), while Graphify (3.3 MiB) and CodeGraph (10.2 MiB) kept smaller stores than DevMap (18.0 MiB). On the SCIP caller-truth oracle (`devcouncil`), DevMap CLI/MCP scored **0.469 P / 1.000 R / 0.639 F1** (9 unverified), Graphify scored **0.550 P / 0.917 R / 0.687 F1** (16 unverified), and CodeGraph CLI scored **0.049 P / 0.895 R / 0.092 F1** (0 unverified); `cbm`, `gitnexus`, and `gortex` were unverified. Raw data: [REPORT.md](benchmarks/results/competition/20261221-sixtool/REPORT.md) · [summary.json](benchmarks/results/competition/20261221-sixtool/summary.json) · [provenance.json](benchmarks/results/competition/20261221-sixtool/provenance.json) · [latency](benchmarks/results/competition/20261221-sixtool-latency/REPORT.md) · [accuracy](benchmarks/results/competition/20261221-sixtool-accuracy/REPORT.md).
   - **2026-11-05 — DevMap 0.2.5 (schema 29) vs Orbit (`orbit 0.163.0-38-g3d379c2`), 5 repositories, min of 5 interleaved reps:** Orbit beat DevMap on **4/5 cold indexes** (1.7×–2.7× faster), **4/5 one-file edits** (1.3×–3.2× faster), **4/8 symbol queries** (median of 5), **5/5 store sizes** (3.4×–4.7× smaller), and **3/5 cold peak RSS** cells. DevMap led **4/5 unchanged refreshes** (Orbit led `scholarlm` at 0.17 s vs 0.34 s) and `scholarlm` cold index (7.39 s vs 10.70 s) and one-file edit (3.20 s vs 18.08 s). In the 2026-11-19 follow-up on 4 repos, DevMap `main` retired **2.3×–9.9×** Orbit's instructions on one-file edits. Raw data: [REPORT.md](benchmarks/results/competition/20261105-orbit/REPORT.md) · [summary.json](benchmarks/results/competition/20261105-orbit/summary.json) · [provenance.json](benchmarks/results/competition/20261105-orbit/provenance.json).
-  - **2026-09-14 — DevMap 0.2.2 vs CodeGraph, codebase-memory-mcp, GitNexus, Graphify, and Gortex, 4 repositories (595–4,335 files), min of 3 interleaved reps:** Among the five standalone CLIs (Gortex is a resident daemon), DevMap 0.2.2 led cold indexing (0.76–4.61 s) and unchanged refresh (0.05–0.14 s) on all four corpora and had the lowest query medians; **CodeGraph beat DevMap on one-file edits on all four corpora** (DevMap 0.39–2.45 s), and Graphify/CodeGraph kept smaller stores. Raw data: [REPORT.md](benchmarks/results/competition/20260914-v0.2.2/REPORT.md) · [summary.json](benchmarks/results/competition/20260914-v0.2.2/summary.json) · [comparison.json](benchmarks/results/competition/20260914-v0.2.2/comparison.json).
-  - Full per-tool tables, min/median/max spreads, and methodology: [DevMap benchmark comparison](docs/devmap/comparison.md) · [Competition run index](benchmarks/results/competition/README.md).
+  - Full per-tool tables, min/median/max spreads, historical pre-gate archive (`20260914-v0.2.2`), and methodology: [DevMap benchmark comparison](docs/devmap/comparison.md) · [Competition run index](benchmarks/results/competition/README.md).
 <!-- END GENERATED: benchmark-summary -->
 - **It stays local.** One native binary and a SQLite store per repository. No
   account, no API key, no model in the loop.
