@@ -2422,6 +2422,11 @@ not exist'. When resolution_rate is null the rate was not recorded; that is not 
                         "type": "boolean",
                         "default": false,
                         "description": "Omit per-file path lists inside coverage_gaps, returning only counts (total, shown: 0, truncated)."
+                    },
+                    "no_freshness_walk": {
+                        "type": "boolean",
+                        "default": false,
+                        "description": "Skip the working-tree source freshness walk and return snapshot-only status with source_freshness.fresh = null."
                     }
                 },
                 "additionalProperties": false
@@ -2837,7 +2842,7 @@ and baseline delta comparison (`since`, `delta`). Always pass `repo_path`.",
                     "clone_kind": {"type": "string", "enum": ["exact", "structural", "near"],
                         "description": "Clone-only filter: restrict to one clone kind. Rejected unless `check` is `clones` or `snapshot`."},
                     "kind": singular_kind_prop(
-                        "Dead-symbols / snapshot filter: one symbol kind (`function`, `struct`, `method`). Same as a single entry of `kinds`. On `check: \"clones\"`, a deprecated fallback accepts a clone kind (`exact`, `structural`, `near`) when `clone_kind` is omitted."),
+                        "Dead-symbols / snapshot filter: one symbol kind (e.g. `function`, `struct`, `method`). Same as a single entry of `kinds`. Use `clone_kind` for clone types (`exact`, `structural`, `near`)."),
                     "min_nodes": {"type": "integer", "minimum": 1,
                         "description": "Clone-only filter: ignore groups whose members are smaller than this AST node count. Rejected unless `check` is `clones` or `snapshot`."},
                     "path": {"type": "string", "minLength": 1, "maxLength": 4096,
@@ -2846,8 +2851,6 @@ and baseline delta comparison (`since`, `delta`). Always pass `repo_path`.",
                     "language": singular_filter_prop(
                         "Dead-symbols-only filter: one language as indexed. Same as a single entry of languages."),
                     "languages": scope_languages_prop("the dead_symbols or snapshot diagnostics check"),
-                    "kind": singular_filter_prop(
-                        "Dead-symbols-only filter: one symbol kind (e.g. function, method, class). Same as a single entry of kinds. Use `clone_kind` for clone types."),
                     "kinds": scope_kinds_prop(),
                     "min_confidence": confidence_prop(),
                     "include_tests": {"type": "boolean", "default": false,
@@ -3283,7 +3286,31 @@ index lacks is refused, and an unbuilt index answers `index_state: unbuilt` with
                     "max_targets": {"type": "integer", "minimum": 1,
                         "maximum": devmap_query::MAX_MERGE_QUEUE_TARGETS,
                         "default": devmap_query::DEFAULT_MERGE_QUEUE_MAX_TARGETS,
-                        "description": "Maximum number of targets analyzed in one planning call (capped at 32)."}
+                        "description": "Maximum number of targets analyzed in one planning call (capped at 32)."},
+                    "include_merge_tree": {"type": "boolean", "default": true,
+                        "description": "When true (default), run a quarantined git merge-tree pass over commit-resolvable target pairs and merge textual conflicts into the conflict matrix."},
+                    "external_conflicts": {
+                        "type": "array",
+                        "items": {
+                            "type": "object",
+                            "properties": {
+                                "target_a": {"type": "string", "minLength": 1, "maxLength": 4096,
+                                    "description": "First conflicting target identifier."},
+                                "target_b": {"type": "string", "minLength": 1, "maxLength": 4096,
+                                    "description": "Second conflicting target identifier."},
+                                "source": {"type": "string", "minLength": 1, "maxLength": 128, "default": "git_merge_tree",
+                                    "description": "Origin of the external conflict (defaults to `git_merge_tree`)."},
+                                "paths": {
+                                    "type": "array",
+                                    "items": {"type": "string", "minLength": 1, "maxLength": 4096},
+                                    "description": "Conflicting file paths reported by the external conflict detector."
+                                }
+                            },
+                            "required": ["target_a", "target_b"],
+                            "additionalProperties": false
+                        },
+                        "description": "Optional caller-supplied external (non-CSR) conflict pairs, such as results from git merge-tree."
+                    }
                 },
                 "required": ["targets"],
                 "additionalProperties": false
@@ -12648,5 +12675,481 @@ def handle_request(token):
             );
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Intentional non-MCP `IpcCommand` variants (internal socket-only commands).
+    const NON_MCP_IPC_COMMANDS: &[&str] = &["handshake", "build", "cache_sync_config"];
+
+    /// Intentional MCP-only schema aliases per command (excluding `repo_path`,
+    /// which `with_repo_scope_args` adds to every tool schema). Each entry here
+    /// is folded by `to_ipc_command_with_experimental` before `IpcCommand`
+    /// deserialization.
+    const MCP_ONLY_ALIASES: &[(&str, &[&str])] = &[
+        ("search", &["path", "language", "kind"]),
+        ("explore", &["path", "language", "kind"]),
+        ("dead", &["path", "language", "kind"]),
+        ("workspace_dead", &["path", "language", "kind"]),
+        ("ask", &["path", "language"]),
+        ("ask_evidence", &["path", "language"]),
+        ("context_pack", &["path", "language"]),
+        ("diagnostics", &["language"]),
+    ];
+
+    /// Intentional internal-only `IpcCommand` fields that must not be published
+    /// in MCP `describe(cmd)` schemas.
+    const INTERNAL_ONLY_IPC_FIELDS: &[(&str, &[&str])] = &[];
+
+    fn collect_ipc_mcp_parity_mismatches(
+        ipc_variants: &std::collections::BTreeMap<String, std::collections::BTreeSet<String>>,
+        mcp_cmds: &[&str],
+        describe_props: &dyn Fn(&str) -> std::collections::BTreeSet<String>,
+    ) -> Vec<String> {
+        use std::collections::{BTreeMap, BTreeSet};
+
+        let non_mcp: BTreeSet<&str> = NON_MCP_IPC_COMMANDS.iter().copied().collect();
+        let exposed: BTreeSet<&str> = mcp_cmds.iter().copied().collect();
+        let mcp_aliases: BTreeMap<&str, BTreeSet<&str>> = MCP_ONLY_ALIASES
+            .iter()
+            .map(|(cmd, fields)| (*cmd, fields.iter().copied().collect()))
+            .collect();
+        let internal_only: BTreeMap<&str, BTreeSet<&str>> = INTERNAL_ONLY_IPC_FIELDS
+            .iter()
+            .map(|(cmd, fields)| (*cmd, fields.iter().copied().collect()))
+            .collect();
+
+        let mut mismatches = Vec::new();
+
+        for cmd in ipc_variants.keys() {
+            if !exposed.contains(cmd.as_str()) && !non_mcp.contains(cmd.as_str()) {
+                mismatches.push(format!(
+                    "IpcCommand variant `{cmd}` is neither exposed in MCP TOOLS nor listed in NON_MCP_IPC_COMMANDS"
+                ));
+            }
+        }
+        for cmd in &non_mcp {
+            if !ipc_variants.contains_key(*cmd) {
+                mismatches.push(format!(
+                    "NON_MCP_IPC_COMMANDS lists `{cmd}` which does not exist in IpcCommand"
+                ));
+            }
+            if exposed.contains(cmd) {
+                mismatches.push(format!(
+                    "command `{cmd}` is listed in NON_MCP_IPC_COMMANDS but is exposed in MCP TOOLS"
+                ));
+            }
+        }
+
+        for &cmd in mcp_cmds {
+            let Some(ipc_fields) = ipc_variants.get(cmd) else {
+                mismatches.push(format!(
+                    "MCP command `{cmd}` has no matching IpcCommand variant"
+                ));
+                continue;
+            };
+            let mut schema_props = describe_props(cmd);
+            // `repo_path` is injected into every tool schema by `with_repo_scope_args`.
+            schema_props.remove("repo_path");
+
+            let allowed_aliases = mcp_aliases.get(cmd);
+            let allowed_internal = internal_only.get(cmd);
+
+            for field in ipc_fields {
+                let is_internal = allowed_internal.is_some_and(|set| set.contains(field.as_str()));
+                if !schema_props.contains(field) && !is_internal {
+                    mismatches.push(format!(
+                        "describe(\"{cmd}\") is missing IpcCommand field `{field}`"
+                    ));
+                }
+                if schema_props.contains(field) && is_internal {
+                    mismatches.push(format!(
+                        "INTERNAL_ONLY_IPC_FIELDS lists `{cmd}.{field}` but describe(\"{cmd}\") already exposes it"
+                    ));
+                }
+            }
+
+            for prop in &schema_props {
+                let is_alias = allowed_aliases.is_some_and(|set| set.contains(prop.as_str()));
+                if !ipc_fields.contains(prop) && !is_alias {
+                    mismatches.push(format!(
+                        "describe(\"{cmd}\") exposes property `{prop}` not present on IpcCommand::{cmd} or MCP_ONLY_ALIASES"
+                    ));
+                }
+                if ipc_fields.contains(prop) && is_alias {
+                    mismatches.push(format!(
+                        "MCP_ONLY_ALIASES lists `{cmd}.{prop}` but `{prop}` is already an IpcCommand field"
+                    ));
+                }
+            }
+
+            if let Some(aliases) = allowed_aliases {
+                for alias in aliases {
+                    if !schema_props.contains(*alias) {
+                        mismatches.push(format!(
+                            "MCP_ONLY_ALIASES lists stale alias `{cmd}.{alias}` not present in describe(\"{cmd}\")"
+                        ));
+                    }
+                }
+            }
+            if let Some(internals) = allowed_internal {
+                for field in internals {
+                    if !ipc_fields.contains(*field) {
+                        mismatches.push(format!(
+                            "INTERNAL_ONLY_IPC_FIELDS lists stale field `{cmd}.{field}` not present on IpcCommand"
+                        ));
+                    }
+                }
+            }
+        }
+
+        mismatches
+    }
+
+    /// Scans `fn describe(cmd: &str)` in `source` for duplicate JSON object keys
+    /// within the same brace scope (e.g. declaring `"kind"` twice in the same
+    /// `json!({ "properties": { ... } })` map).
+    fn find_duplicate_json_keys_in_describe(source: &str) -> Vec<(String, String)> {
+        use std::collections::BTreeSet;
+
+        let after_sig = source
+            .split_once("fn describe(cmd: &str) -> (&'static str, Value) {")
+            .expect("fn describe must be findable in mcp.rs")
+            .1;
+        let body_end = after_sig
+            .find("\n}\n")
+            .expect("closing brace of fn describe must be findable");
+        let body = &after_sig[..body_end];
+
+        #[derive(Debug)]
+        enum Tok {
+            LBrace,
+            RBrace,
+            Colon,
+            FatArrow,
+            Str(String),
+            Other,
+        }
+
+        let bytes = body.as_bytes();
+        let mut i = 0;
+        let mut tokens = Vec::new();
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b.is_ascii_whitespace() {
+                i += 1;
+                continue;
+            }
+            // Line comment
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'/' {
+                i += 2;
+                while i < bytes.len() && bytes[i] != b'\n' {
+                    i += 1;
+                }
+                continue;
+            }
+            // Block comment
+            if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'*' {
+                i += 2;
+                while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
+                    i += 1;
+                }
+                i = (i + 2).min(bytes.len());
+                continue;
+            }
+            // Raw string literal: r#"..."#
+            if b == b'r' && i + 1 < bytes.len() && (bytes[i + 1] == b'#' || bytes[i + 1] == b'"') {
+                let mut hashes = 0;
+                let mut j = i + 1;
+                while j < bytes.len() && bytes[j] == b'#' {
+                    hashes += 1;
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'"' {
+                    j += 1;
+                    let start = j;
+                    while j < bytes.len() {
+                        if bytes[j] == b'"' {
+                            let mut k = j + 1;
+                            let mut matched = 0;
+                            while matched < hashes && k < bytes.len() && bytes[k] == b'#' {
+                                matched += 1;
+                                k += 1;
+                            }
+                            if matched == hashes {
+                                tokens.push(Tok::Str(body[start..j].to_string()));
+                                i = k;
+                                break;
+                            }
+                        }
+                        j += 1;
+                    }
+                    continue;
+                }
+            }
+            // Normal string literal
+            if b == b'"' {
+                i += 1;
+                let mut s = String::new();
+                while i < bytes.len() {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        if bytes[i + 1] == b'\n' {
+                            i += 2;
+                            while i < bytes.len() && (bytes[i] == b' ' || bytes[i] == b'\t') {
+                                i += 1;
+                            }
+                            continue;
+                        }
+                        s.push(bytes[i + 1] as char);
+                        i += 2;
+                        continue;
+                    }
+                    if bytes[i] == b'"' {
+                        i += 1;
+                        break;
+                    }
+                    s.push(bytes[i] as char);
+                    i += 1;
+                }
+                tokens.push(Tok::Str(s));
+                continue;
+            }
+            if b == b'{' {
+                tokens.push(Tok::LBrace);
+                i += 1;
+                continue;
+            }
+            if b == b'}' {
+                tokens.push(Tok::RBrace);
+                i += 1;
+                continue;
+            }
+            if b == b':' {
+                if i + 1 < bytes.len() && bytes[i + 1] == b':' {
+                    tokens.push(Tok::Other);
+                    i += 2;
+                } else {
+                    tokens.push(Tok::Colon);
+                    i += 1;
+                }
+                continue;
+            }
+            if b == b'=' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
+                tokens.push(Tok::FatArrow);
+                i += 2;
+                continue;
+            }
+            tokens.push(Tok::Other);
+            i += 1;
+        }
+
+        let mut duplicates = Vec::new();
+        let mut current_cmd = String::from("<unknown>");
+        let mut scopes: Vec<BTreeSet<String>> = Vec::new();
+
+        for idx in 0..tokens.len() {
+            match &tokens[idx] {
+                Tok::LBrace => scopes.push(BTreeSet::new()),
+                Tok::RBrace => {
+                    scopes.pop();
+                }
+                Tok::Str(s) => {
+                    if matches!(tokens.get(idx + 1), Some(Tok::FatArrow)) && scopes.len() == 1 {
+                        current_cmd = s.clone();
+                    } else if matches!(tokens.get(idx + 1), Some(Tok::Colon)) {
+                        if let Some(scope) = scopes.last_mut() {
+                            if !scope.insert(s.clone()) {
+                                duplicates.push((current_cmd.clone(), s.clone()));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        duplicates
+    }
+
+    #[test]
+    fn ipc_command_and_mcp_describe_schema_parity() {
+        let ipc_variants = crate::protocol::ipc_command_variant_fields();
+        let mut mcp_cmds: Vec<&str> = super::TOOLS.iter().map(|t| t.cmd).collect();
+        mcp_cmds.push(super::EXP_CONTEXT_PACK_TOOL.1);
+
+        let mismatches = collect_ipc_mcp_parity_mismatches(&ipc_variants, &mcp_cmds, &|cmd| {
+            let (_desc, schema) = super::describe(cmd);
+            schema["properties"]
+                .as_object()
+                .map(|props| props.keys().cloned().collect())
+                .unwrap_or_default()
+        });
+
+        assert!(
+            mismatches.is_empty(),
+            "IpcCommand <-> MCP describe() schema parity mismatches:\n  - {}",
+            mismatches.join("\n  - ")
+        );
+    }
+
+    #[test]
+    fn describe_schemas_have_no_duplicate_property_keys() {
+        let duplicates = find_duplicate_json_keys_in_describe(include_str!("mcp.rs"));
+        assert!(
+            duplicates.is_empty(),
+            "duplicate JSON object keys in describe(): {duplicates:?}"
+        );
+    }
+
+    #[test]
+    fn parity_and_duplicate_key_gates_catch_synthetic_drift() {
+        // 1. Adding a dummy field to an exposed IpcCommand variant must fail parity.
+        let mut ipc_variants = crate::protocol::ipc_command_variant_fields();
+        ipc_variants
+            .get_mut("status")
+            .expect("status variant")
+            .insert("dummy_unexposed_flag".to_string());
+        let mut mcp_cmds: Vec<&str> = super::TOOLS.iter().map(|t| t.cmd).collect();
+        mcp_cmds.push(super::EXP_CONTEXT_PACK_TOOL.1);
+
+        let mismatches = collect_ipc_mcp_parity_mismatches(&ipc_variants, &mcp_cmds, &|cmd| {
+            let (_desc, schema) = super::describe(cmd);
+            schema["properties"]
+                .as_object()
+                .map(|props| props.keys().cloned().collect())
+                .unwrap_or_default()
+        });
+        assert!(
+            mismatches
+                .iter()
+                .any(|m| m.contains("status") && m.contains("dummy_unexposed_flag")),
+            "expected parity gate to report missing dummy_unexposed_flag on status, got: {mismatches:?}"
+        );
+
+        // 2. Declaring a duplicate key inside a describe() schema must be caught.
+        let synthetic_describe = r#"
+fn describe(cmd: &str) -> (&'static str, Value) {
+    let (description, schema) = match cmd {
+        "example" => (
+            "desc",
+            json!({
+                "type": "object",
+                "properties": {
+                    "dup_key": {"type": "string"},
+                    "dup_key": {"type": "boolean"}
+                },
+                "additionalProperties": false
+            }),
+        ),
+        other => unreachable!("{other}"),
+    };
+    (description, schema)
+}
+"#;
+        let dups = find_duplicate_json_keys_in_describe(synthetic_describe);
+        assert_eq!(dups, vec![("example".to_string(), "dup_key".to_string())]);
+    }
+
+    #[test]
+    fn repaired_status_merge_queue_plan_and_diagnostics_round_trip() {
+        let round_trip = |tool: &str, args: Value| -> crate::protocol::IpcCommand {
+            let cmd = super::to_ipc_command(tool, Some(&args))
+                .unwrap_or_else(|err| panic!("{tool} failed to_ipc_command: {}", err.message));
+            let req = crate::protocol::IpcRequest {
+                version: crate::protocol::PROTOCOL_VERSION,
+                command: cmd,
+            };
+            crate::protocol::validate_request(&req)
+                .unwrap_or_else(|err| panic!("{tool} failed validate_request: {err}"));
+            req.command
+        };
+
+        // 1. devmap_status accepts no_freshness_walk.
+        let status_cmd = round_trip(
+            "devmap_status",
+            json!({"summary": true, "no_freshness_walk": true}),
+        );
+        assert!(matches!(
+            status_cmd,
+            crate::protocol::IpcCommand::Status {
+                summary: true,
+                no_freshness_walk: true,
+            }
+        ));
+
+        // 2. devmap_merge_queue_plan accepts include_merge_tree and external_conflicts.
+        let mq_cmd = round_trip(
+            "devmap_merge_queue_plan",
+            json!({
+                "targets": ["pr-1", "pr-2"],
+                "include_merge_tree": false,
+                "external_conflicts": [
+                    {
+                        "target_a": "pr-1",
+                        "target_b": "pr-2",
+                        "source": "git_merge_tree",
+                        "paths": ["src/lib.rs"]
+                    },
+                    {
+                        "target_a": "pr-1",
+                        "target_b": "pr-2"
+                    }
+                ]
+            }),
+        );
+        match mq_cmd {
+            crate::protocol::IpcCommand::MergeQueuePlan {
+                targets,
+                include_merge_tree,
+                external_conflicts,
+                ..
+            } => {
+                assert_eq!(targets, vec!["pr-1".to_string(), "pr-2".to_string()]);
+                assert!(!include_merge_tree);
+                assert_eq!(external_conflicts.len(), 2);
+                assert_eq!(external_conflicts[0].target_a, "pr-1");
+                assert_eq!(external_conflicts[0].target_b, "pr-2");
+                assert_eq!(external_conflicts[0].source, "git_merge_tree");
+                assert_eq!(external_conflicts[0].paths, vec!["src/lib.rs".to_string()]);
+                assert_eq!(external_conflicts[1].source, "git_merge_tree");
+                assert!(external_conflicts[1].paths.is_empty());
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+
+        // 3. devmap_diagnostics publishes a single `kind` definition with
+        // SYMBOL_KIND_LABELS and accurate clone_kind guidance, and round-trips
+        // valid symbol kinds while still rejecting legacy clone kinds.
+        let (_desc, diag_schema) = super::describe("diagnostics");
+        let kind_prop = &diag_schema["properties"]["kind"];
+        assert_eq!(
+            kind_prop["enum"],
+            json!(devmap_query::params::SYMBOL_KIND_LABELS),
+            "diagnostics kind property must publish SYMBOL_KIND_LABELS via singular_kind_prop"
+        );
+        let kind_desc = kind_prop["description"].as_str().unwrap_or_default();
+        assert!(
+            kind_desc.contains("clone_kind") && !kind_desc.contains("deprecated fallback"),
+            "diagnostics kind description must direct callers to clone_kind without stale fallback text: {kind_desc}"
+        );
+
+        let diag_cmd = round_trip(
+            "devmap_diagnostics",
+            json!({"check": "dead_symbols", "kind": "function"}),
+        );
+        assert!(matches!(
+            diag_cmd,
+            crate::protocol::IpcCommand::Diagnostics { ref kinds, .. }
+                if kinds == &vec!["function".to_string()]
+        ));
+
+        let legacy_err = super::to_ipc_command(
+            "devmap_diagnostics",
+            Some(&json!({"check": "clones", "kind": "exact"})),
+        )
+        .expect_err("legacy kind=exact must still be rejected");
+        assert!(
+            legacy_err.message.contains("clone_kind"),
+            "legacy kind error must direct caller to clone_kind: {}",
+            legacy_err.message
+        );
     }
 }

@@ -9562,4 +9562,172 @@ mod workspace_socket_tests {
         };
         assert!(validate_request(&bad_req).is_err());
     }
+
+    #[test]
+    fn parse_ipc_command_variant_fields_extracts_variants_and_detects_new_fields() {
+        let synthetic = r#"
+#[derive(Debug, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum IpcCommand {
+    Status {
+        #[serde(default)]
+        summary: bool,
+        #[serde(default)]
+        dummy_flag: bool,
+    },
+    MergeQueuePlan {
+        targets: Vec<String>,
+        #[serde(rename = "custom_wire_name")]
+        internal_name: Option<String>,
+    },
+}
+"#;
+        let parsed = super::parse_ipc_command_variant_fields(synthetic);
+        assert_eq!(parsed.len(), 2);
+        let status_fields = parsed.get("status").expect("status variant");
+        assert!(status_fields.contains("summary"));
+        assert!(status_fields.contains("dummy_flag"));
+        let mq_fields = parsed
+            .get("merge_queue_plan")
+            .expect("merge_queue_plan variant");
+        assert!(mq_fields.contains("targets"));
+        assert!(mq_fields.contains("custom_wire_name"));
+        assert!(!mq_fields.contains("internal_name"));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn ipc_command_variant_fields(
+) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+    let variants = parse_ipc_command_variant_fields(include_str!("protocol.rs"));
+    assert!(
+        variants.len() >= 30,
+        "IpcCommand parser found only {} variants; check enum layout",
+        variants.len()
+    );
+    variants
+}
+
+#[cfg(test)]
+pub(crate) fn parse_ipc_command_variant_fields(
+    source: &str,
+) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn pascal_to_snake(name: &str) -> String {
+        let mut out = String::with_capacity(name.len() + 4);
+        for (i, ch) in name.chars().enumerate() {
+            if ch.is_uppercase() {
+                if i > 0 {
+                    out.push('_');
+                }
+                out.push(ch.to_ascii_lowercase());
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    fn extract_serde_rename(line: &str) -> Option<String> {
+        let idx = line.find("rename")?;
+        let after = line[idx + "rename".len()..].trim_start();
+        let after = after.strip_prefix('=')?.trim_start();
+        let after = after.strip_prefix('"')?;
+        let end = after.find('"')?;
+        Some(after[..end].to_string())
+    }
+
+    let body = source
+        .split_once("pub enum IpcCommand {")
+        .expect("pub enum IpcCommand must be findable")
+        .1;
+
+    let mut variants: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut current_variant: Option<String> = None;
+    let mut pending_rename: Option<String> = None;
+    let mut depth: usize = 1;
+
+    for raw_line in body.lines() {
+        let line = raw_line.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        if line.starts_with("#[serde(") {
+            if let Some(rename) = extract_serde_rename(line) {
+                pending_rename = Some(rename);
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+
+        if depth == 1 {
+            if line == "}" {
+                break;
+            }
+            if let Some(name) = line
+                .strip_suffix('{')
+                .map(str::trim)
+                .filter(|n| n.chars().next().is_some_and(char::is_uppercase))
+            {
+                let cmd = pending_rename
+                    .take()
+                    .unwrap_or_else(|| pascal_to_snake(name));
+                assert!(
+                    variants.insert(cmd.clone(), BTreeSet::new()).is_none(),
+                    "duplicate IpcCommand variant `{cmd}`"
+                );
+                current_variant = Some(cmd);
+                depth = 2;
+                continue;
+            }
+            if let Some(name) = line
+                .strip_suffix(',')
+                .map(str::trim)
+                .filter(|n| n.chars().next().is_some_and(char::is_uppercase))
+            {
+                let cmd = pending_rename
+                    .take()
+                    .unwrap_or_else(|| pascal_to_snake(name));
+                assert!(
+                    variants.insert(cmd.clone(), BTreeSet::new()).is_none(),
+                    "duplicate IpcCommand variant `{cmd}`"
+                );
+                continue;
+            }
+        } else if depth == 2 {
+            if line == "}," || line == "}" {
+                current_variant = None;
+                pending_rename = None;
+                depth = 1;
+                continue;
+            }
+            if let Some((field_raw, rest)) = line.split_once(':') {
+                if rest.starts_with(':') {
+                    continue;
+                }
+                let field_ident = field_raw.trim();
+                if !field_ident.is_empty()
+                    && field_ident
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    let field_name = pending_rename
+                        .take()
+                        .unwrap_or_else(|| field_ident.to_string());
+                    let cmd = current_variant.as_deref().expect("inside variant");
+                    let fields = variants.get_mut(cmd).expect("variant entry");
+                    assert!(
+                        fields.insert(field_name.clone()),
+                        "duplicate field `{field_name}` on IpcCommand variant `{cmd}`"
+                    );
+                }
+            }
+        }
+    }
+
+    variants
 }
