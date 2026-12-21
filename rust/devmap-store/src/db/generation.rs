@@ -1,9 +1,9 @@
 use super::{
     checked_span, fts_damage_reason, fts_match_query, lock_conn, refusal, sqlite_limit,
-    validate_head_sha, BuildHistoryRow, CachedSourceFreshness, CachedStoreHealth, ConnectionStamp,
-    FileSymbolsPage, Keyed, LedgerKey, MultiFileSymbolsPage, QuerySourceFreshness, SourceTreeDelta,
-    Store, StoreHealthSummary, StoreStatus, StoredSymbol, UnresolvedSiteRow, UnresolvedSitesByName,
-    FTS_PAYLOAD_SQL, MAX_PENDING_ATTEMPTS,
+    stored_symbol_from_row, validate_head_sha, BuildHistoryRow, CachedSourceFreshness,
+    CachedStoreHealth, ConnectionStamp, FileSymbolsPage, Keyed, LedgerKey, MultiFileSymbolsPage,
+    QuerySourceFreshness, SourceTreeDelta, Store, StoreHealthSummary, StoreStatus, StoredSymbol,
+    UnresolvedSiteRow, UnresolvedSitesByName, FTS_PAYLOAD_SQL, MAX_PENDING_ATTEMPTS,
 };
 use crate::coverage::{CoverageGapRow, CoverageGapSample, CoverageGaps, DiscoveryRefusal};
 use crate::edge_index::ResolutionSource;
@@ -1494,6 +1494,63 @@ impl Store {
             head_sha,
             rows,
         }))
+    }
+
+    /// Symbols extracted from `path` when its content hashed to
+    /// `content_hash`, read from any payload the store still retains — not
+    /// only the latest generation's.
+    ///
+    /// A merge resolver holds the merge base's text, and by then the latest
+    /// generation has usually indexed a newer version of the file. While a
+    /// retained generation still references the base's payload, its symbols
+    /// are here without re-extracting the file.
+    ///
+    /// `None` when no retained payload of `path` has that hash: never indexed,
+    /// or pruned once no retained generation references it
+    /// ([`Self::prune_generations_keeping`] deletes orphaned payloads). Callers
+    /// treat `None` as a cache miss and extract on demand. `Some` with an empty
+    /// list is a payload that holds no symbols. When several payloads share
+    /// `(path, content_hash)` — the same text under a different language,
+    /// grammar or analyzer version — the newest `payload_id` answers, so the
+    /// rows come from one extraction. A corrupt stored span is refused, as
+    /// every symbol reader refuses it.
+    pub fn symbols_for_file_by_content_hash(
+        &self,
+        path: &str,
+        content_hash: u64,
+    ) -> Result<Option<Vec<StoredSymbol>>> {
+        let conn = lock_conn(&self.conn)?;
+        // One read snapshot: a prune committing between the two statements
+        // must not leave a payload id whose nodes are already gone.
+        let snapshot = conn.unchecked_transaction()?;
+        let payload_id: Option<i64> = snapshot
+            .query_row(
+                "SELECT f.payload_id
+                 FROM file_payloads f
+                 JOIN paths p ON p.id = f.file_id
+                 WHERE p.path = ?1 AND f.content_hash = ?2
+                 ORDER BY f.payload_id DESC
+                 LIMIT 1",
+                params![path, content_hash as i64],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(payload_id) = payload_id else {
+            return Ok(None);
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT n.name, n.qualified_name, n.kind, p.path,
+                    n.span_start, n.span_end, n.is_exported, f.content_hash
+             FROM payload_nodes n
+             JOIN file_payloads f ON f.payload_id = n.payload_id
+             JOIN paths p ON p.id = f.file_id
+             WHERE n.payload_id = ?1
+             ORDER BY n.span_start, n.ord_in_file",
+        )?;
+        let rows = stmt
+            .query_map(params![payload_id], stored_symbol_from_row)?
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(rows))
     }
 
     /// Symbols declared across a batch of `paths` in the latest generation.

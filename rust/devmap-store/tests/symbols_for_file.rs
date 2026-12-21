@@ -413,3 +413,178 @@ fn latest_symbols_for_files_matches_single_file_loop_across_edge_cases_and_large
         "missing paths should not appear as keys in rows_by_path"
     );
 }
+
+// `Store::symbols_for_file_by_content_hash`: a merge resolver holds the merge
+// base's text after the latest generation has moved on, and reads that
+// version's symbols from the payload a retained generation still references.
+
+const BASE_SOURCE: &str = "def base_only():\n    return 1\n";
+const HEAD_SOURCE: &str = "def head_only():\n    return 2\n";
+
+fn names(rows: &[devmap_store::StoredSymbol]) -> Vec<&str> {
+    rows.iter().map(|row| row.name.as_str()).collect()
+}
+
+/// The declarations of one version: `only` is present and `absent` is not.
+/// Extraction also emits a file-level symbol, so this checks membership
+/// rather than the whole list.
+fn assert_version(rows: &[devmap_store::StoredSymbol], only: &str, absent: &str) {
+    let names = names(rows);
+    assert!(names.contains(&only), "{only} missing: {names:?}");
+    assert!(
+        !names.contains(&absent),
+        "{absent} leaked from another version: {names:?}"
+    );
+}
+
+#[test]
+fn a_superseded_version_is_found_by_its_content_hash() {
+    let store = Store::open_in_memory().unwrap();
+    let base = corpus(BASE_SOURCE);
+    let base_hash = base[0].content_hash;
+    save(&store, &base, "base");
+    let head = corpus(HEAD_SOURCE);
+    let head_hash = head[0].content_hash;
+    assert_ne!(base_hash, head_hash);
+    save(&store, &head, "head");
+
+    let latest = store
+        .latest_symbols_for_file("src/lib.py")
+        .unwrap()
+        .expect("a generation exists");
+    assert_version(&latest.rows, "head_only", "base_only");
+
+    let base_rows = store
+        .symbols_for_file_by_content_hash("src/lib.py", base_hash)
+        .unwrap()
+        .expect("the base payload is still retained");
+    assert_version(&base_rows, "base_only", "head_only");
+    assert!(
+        base_rows
+            .iter()
+            .all(|row| row.path == "src/lib.py" && row.content_hash == base_hash),
+        "{base_rows:?}"
+    );
+    assert!(
+        base_rows.iter().all(|row| row.span_end > row.span_start),
+        "{base_rows:?}"
+    );
+
+    // The current hash answers with exactly the latest generation's rows.
+    let head_rows = store
+        .symbols_for_file_by_content_hash("src/lib.py", head_hash)
+        .unwrap()
+        .expect("the head payload is retained");
+    assert_eq!(head_rows, latest.rows);
+}
+
+#[test]
+fn an_unknown_hash_path_or_store_is_a_miss_not_an_empty_list() {
+    let empty = Store::open_in_memory().unwrap();
+    assert_eq!(
+        empty
+            .symbols_for_file_by_content_hash("src/lib.py", 1)
+            .unwrap(),
+        None
+    );
+
+    let store = Store::open_in_memory().unwrap();
+    let base = corpus(BASE_SOURCE);
+    let base_hash = base[0].content_hash;
+    save(&store, &base, "base");
+    assert_eq!(
+        store
+            .symbols_for_file_by_content_hash("src/lib.py", base_hash.wrapping_add(1))
+            .unwrap(),
+        None,
+        "a hash this path never had must be a miss"
+    );
+    assert_eq!(
+        store
+            .symbols_for_file_by_content_hash("src/never_indexed.py", base_hash)
+            .unwrap(),
+        None,
+        "a path the store never indexed must be a miss"
+    );
+}
+
+#[test]
+fn the_same_content_under_another_path_does_not_answer() {
+    let store = Store::open_in_memory().unwrap();
+    let extractions = vec![
+        extract_file("src/lib.py", BASE_SOURCE),
+        extract_file("src/copy.py", BASE_SOURCE),
+    ];
+    let hash = extractions[0].content_hash;
+    assert_eq!(
+        hash, extractions[1].content_hash,
+        "identical text, one hash"
+    );
+    save(&store, &extractions, "base");
+
+    let rows = store
+        .symbols_for_file_by_content_hash("src/lib.py", hash)
+        .unwrap()
+        .expect("payload retained");
+    assert!(
+        rows.iter().all(|row| row.path == "src/lib.py"),
+        "another path's payload leaked into the answer: {rows:?}"
+    );
+    assert!(names(&rows).contains(&"base_only"), "{rows:?}");
+    assert_eq!(
+        rows.iter().filter(|row| row.name == "base_only").count(),
+        1,
+        "one declaration, not one per path holding the same text: {rows:?}"
+    );
+}
+
+#[test]
+fn a_payload_pruned_past_retention_is_a_miss() {
+    let store = Store::open_in_memory().unwrap();
+    let base = corpus(BASE_SOURCE);
+    let base_hash = base[0].content_hash;
+    save(&store, &base, "base");
+    save(&store, &corpus(HEAD_SOURCE), "head");
+    assert!(store
+        .symbols_for_file_by_content_hash("src/lib.py", base_hash)
+        .unwrap()
+        .is_some());
+
+    store.prune_generations_except_latest(1).unwrap();
+    assert_eq!(
+        store
+            .symbols_for_file_by_content_hash("src/lib.py", base_hash)
+            .unwrap(),
+        None,
+        "no retained generation references the base payload any more"
+    );
+}
+
+/// Same policy as `a_corrupt_span_is_refused_rather_than_published_as_zero`.
+#[test]
+fn a_corrupt_span_is_refused_by_the_content_hash_read() {
+    let dir = tmp_dir("corrupt-span-by-hash");
+    let db_path = dir.join("index.sqlite");
+    let store = Store::open(&db_path).unwrap();
+    let base = corpus(BASE_SOURCE);
+    let base_hash = base[0].content_hash;
+    save(&store, &base, "base");
+    assert!(store
+        .symbols_for_file_by_content_hash("src/lib.py", base_hash)
+        .unwrap()
+        .is_some());
+
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute("UPDATE payload_nodes SET span_start = -5", [])
+            .unwrap();
+    }
+
+    assert!(
+        store
+            .symbols_for_file_by_content_hash("src/lib.py", base_hash)
+            .is_err(),
+        "a corrupt span must fail the read"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}

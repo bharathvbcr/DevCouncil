@@ -198,6 +198,39 @@ test("canonical golden fixture matches 6-line payload bytes, Ed25519 signatures,
   assert.ok(golden.manvi.manifest.assets.every((a) => !a.target.includes("windows") && a.format === "raw"));
 });
 
+test("canonical golden fixture carries the schemas a current Waylode reader accepts", () => {
+  // Waylode copies this fixture byte for byte and verifies it with
+  // `verify_signed_manifest_with_keys`, which requires `dc_store_schema` and
+  // `workbench_schema` to equal the vendored constants exactly and
+  // `devmap_store_schema` to lie in MIN_READER..=CURRENT. A dc-store or
+  // workbench bump therefore has to re-sign this fixture in the same change.
+  const golden = JSON.parse(readFileSync(GOLDEN_PATH, "utf8"));
+  const current = readSchemaVersions();
+  const schemaDoc = JSON.parse(
+    readFileSync(path.join(REPO_ROOT, "protocols", "schema-versions", "v1.json"), "utf8"),
+  );
+  const minReader = schemaDoc.devmap_store.min_reader_schema_version;
+  for (const key of ["devmap", "manvi"]) {
+    const manifest = golden[key].manifest;
+    assert.equal(
+      manifest.dc_store_schema,
+      current.dc_store_schema,
+      `golden ${key} dc_store_schema is stale; re-sign protocols/sidecar-manifest/golden.v1.json`,
+    );
+    assert.equal(
+      manifest.workbench_schema,
+      current.workbench_schema,
+      `golden ${key} workbench_schema is stale; re-sign protocols/sidecar-manifest/golden.v1.json`,
+    );
+    assert.ok(
+      Number.isSafeInteger(manifest.devmap_store_schema) &&
+        manifest.devmap_store_schema >= minReader &&
+        manifest.devmap_store_schema <= current.devmap_store_schema,
+      `golden ${key} devmap_store_schema ${manifest.devmap_store_schema} outside ${minReader}..=${current.devmap_store_schema}`,
+    );
+  }
+});
+
 test("buildSignedDevmapManifest accepts semver prerelease tags and rejects malformed tags", () => {
   const dir = mkdtempSync(path.join(tmpdir(), "dc-manifest-pre-test-"));
   try {
