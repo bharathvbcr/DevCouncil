@@ -1,0 +1,2023 @@
+{
+  "schema_version": 3,
+  "generated_at": "2026-12-21T07:21:21.793387+00:00",
+  "corpus_version": "3.0.0",
+  "corpus_cases": 15,
+  "languages": [
+    "go",
+    "python",
+    "rust",
+    "swift",
+    "typescript"
+  ],
+  "repeats": 3,
+  "seed": 20261215,
+  "n_boot": 2000,
+  "execution_mode": "live",
+  "arms": {
+    "manvi_work_review_pr": {
+      "arm": "manvi_work_review_pr",
+      "status": "verified",
+      "execution_modes": [
+        "live"
+      ],
+      "requested_repeats": 3,
+      "completed_repeats": 3,
+      "total_records": 45,
+      "usable_runs": 45,
+      "rejected_findings_total": 5,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 0,
+        "reasons": []
+      },
+      "latency_p50_s": 12.421845,
+      "latency_p95_s": 36.279084,
+      "latency_iqr_s": 6.926648,
+      "metrics": {
+        "precision": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "recall": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "fp_per_pr": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "severity_accuracy": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "wall_clock_latency_s": {
+          "median": 15.633465,
+          "iqr": 1.995029,
+          "p50": 15.633465,
+          "p95": 18.059217,
+          "mean": 16.100299,
+          "ci_95_low": 14.338688,
+          "ci_95_high": 18.328745,
+          "n_repeats": 3,
+          "degeneracy_warning": null
+        },
+        "cost_usd_per_review": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "first_pass_escalation_rate": {
+          "median": null,
+          "iqr": null,
+          "p50": null,
+          "p95": null,
+          "mean": null,
+          "ci_95_low": null,
+          "ci_95_high": null,
+          "n_repeats": 0,
+          "degeneracy_warning": "no repeats: there is no interval"
+        },
+        "first_pass_miss_rate": {
+          "median": null,
+          "iqr": null,
+          "p50": null,
+          "p95": null,
+          "mean": null,
+          "ci_95_low": null,
+          "ci_95_high": null,
+          "n_repeats": 0,
+          "degeneracy_warning": "no repeats: there is no interval"
+        }
+      },
+      "per_repeat": {
+        "0": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 0,
+          "fn": 10,
+          "rejected_findings": 2,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 18.328745,
+          "cost_usd_per_review": 0.0
+        },
+        "1": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 0,
+          "fn": 10,
+          "rejected_findings": 1,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 15.633465,
+          "cost_usd_per_review": 0.0
+        },
+        "2": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 0,
+          "fn": 10,
+          "rejected_findings": 2,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 14.338688,
+          "cost_usd_per_review": 0.0
+        }
+      }
+    },
+    "devcouncil_prgate": {
+      "arm": "devcouncil_prgate",
+      "status": "verified",
+      "execution_modes": [
+        "live"
+      ],
+      "requested_repeats": 3,
+      "completed_repeats": 3,
+      "total_records": 45,
+      "usable_runs": 45,
+      "rejected_findings_total": 441,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 0,
+        "reasons": []
+      },
+      "latency_p50_s": 1.329929,
+      "latency_p95_s": 2.967472,
+      "latency_iqr_s": 1.09698,
+      "metrics": {
+        "precision": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "recall": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "fp_per_pr": {
+          "median": 0.666667,
+          "iqr": 0.0,
+          "p50": 0.666667,
+          "p95": 0.666667,
+          "mean": 0.666667,
+          "ci_95_low": 0.666667,
+          "ci_95_high": 0.666667,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0.666667): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "severity_accuracy": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "wall_clock_latency_s": {
+          "median": 1.560608,
+          "iqr": 0.110795,
+          "p50": 1.560608,
+          "p95": 1.758785,
+          "mean": 1.633543,
+          "ci_95_low": 1.559216,
+          "ci_95_high": 1.780805,
+          "n_repeats": 3,
+          "degeneracy_warning": null
+        },
+        "cost_usd_per_review": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "first_pass_escalation_rate": {
+          "median": null,
+          "iqr": null,
+          "p50": null,
+          "p95": null,
+          "mean": null,
+          "ci_95_low": null,
+          "ci_95_high": null,
+          "n_repeats": 0,
+          "degeneracy_warning": "no repeats: there is no interval"
+        },
+        "first_pass_miss_rate": {
+          "median": null,
+          "iqr": null,
+          "p50": null,
+          "p95": null,
+          "mean": null,
+          "ci_95_low": null,
+          "ci_95_high": null,
+          "n_repeats": 0,
+          "degeneracy_warning": "no repeats: there is no interval"
+        }
+      },
+      "per_repeat": {
+        "0": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 10,
+          "fn": 10,
+          "rejected_findings": 147,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.666667,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 1.560608,
+          "cost_usd_per_review": 0.0
+        },
+        "1": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 10,
+          "fn": 10,
+          "rejected_findings": 147,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.666667,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 1.559216,
+          "cost_usd_per_review": 0.0
+        },
+        "2": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 10,
+          "fn": 10,
+          "rejected_findings": 147,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.666667,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 1.780805,
+          "cost_usd_per_review": 0.0
+        }
+      }
+    },
+    "devcouncil_dcverify": {
+      "arm": "devcouncil_dcverify",
+      "status": "verified",
+      "execution_modes": [
+        "live"
+      ],
+      "requested_repeats": 3,
+      "completed_repeats": 3,
+      "total_records": 45,
+      "usable_runs": 45,
+      "rejected_findings_total": 0,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 0,
+        "reasons": []
+      },
+      "latency_p50_s": 0.007412,
+      "latency_p95_s": 0.034498,
+      "latency_iqr_s": 0.004227,
+      "metrics": {
+        "precision": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "recall": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "fp_per_pr": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "severity_accuracy": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "wall_clock_latency_s": {
+          "median": 0.01065,
+          "iqr": 0.003264,
+          "p50": 0.01065,
+          "p95": 0.016386,
+          "mean": 0.012723,
+          "ci_95_low": 0.010496,
+          "ci_95_high": 0.017024,
+          "n_repeats": 3,
+          "degeneracy_warning": null
+        },
+        "cost_usd_per_review": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "first_pass_escalation_rate": {
+          "median": null,
+          "iqr": null,
+          "p50": null,
+          "p95": null,
+          "mean": null,
+          "ci_95_low": null,
+          "ci_95_high": null,
+          "n_repeats": 0,
+          "degeneracy_warning": "no repeats: there is no interval"
+        },
+        "first_pass_miss_rate": {
+          "median": null,
+          "iqr": null,
+          "p50": null,
+          "p95": null,
+          "mean": null,
+          "ci_95_low": null,
+          "ci_95_high": null,
+          "n_repeats": 0,
+          "degeneracy_warning": "no repeats: there is no interval"
+        }
+      },
+      "per_repeat": {
+        "0": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 0,
+          "fn": 10,
+          "rejected_findings": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 0.010496,
+          "cost_usd_per_review": 0.0
+        },
+        "1": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 0,
+          "fn": 10,
+          "rejected_findings": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 0.01065,
+          "cost_usd_per_review": 0.0
+        },
+        "2": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 0,
+          "fn": 10,
+          "rejected_findings": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 0.017024,
+          "cost_usd_per_review": 0.0
+        }
+      }
+    },
+    "manvi_full": {
+      "arm": "manvi_full",
+      "status": "verified",
+      "execution_modes": [
+        "live"
+      ],
+      "requested_repeats": 3,
+      "completed_repeats": 3,
+      "total_records": 45,
+      "usable_runs": 45,
+      "rejected_findings_total": 7,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 0,
+        "reasons": []
+      },
+      "latency_p50_s": 12.521337,
+      "latency_p95_s": 29.760915,
+      "latency_iqr_s": 6.667116,
+      "metrics": {
+        "precision": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "recall": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "fp_per_pr": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "severity_accuracy": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "wall_clock_latency_s": {
+          "median": 14.597273,
+          "iqr": 3.060094,
+          "p50": 14.597273,
+          "p95": 18.13065,
+          "mean": 15.174527,
+          "ci_95_low": 12.403059,
+          "ci_95_high": 18.523248,
+          "n_repeats": 3,
+          "degeneracy_warning": null
+        },
+        "cost_usd_per_review": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "first_pass_escalation_rate": {
+          "median": null,
+          "iqr": null,
+          "p50": null,
+          "p95": null,
+          "mean": null,
+          "ci_95_low": null,
+          "ci_95_high": null,
+          "n_repeats": 0,
+          "degeneracy_warning": "no repeats: there is no interval"
+        },
+        "first_pass_miss_rate": {
+          "median": null,
+          "iqr": null,
+          "p50": null,
+          "p95": null,
+          "mean": null,
+          "ci_95_low": null,
+          "ci_95_high": null,
+          "n_repeats": 0,
+          "degeneracy_warning": "no repeats: there is no interval"
+        }
+      },
+      "per_repeat": {
+        "0": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 0,
+          "fn": 10,
+          "rejected_findings": 6,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 18.523248,
+          "cost_usd_per_review": 0.0
+        },
+        "1": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 0,
+          "fn": 10,
+          "rejected_findings": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 14.597273,
+          "cost_usd_per_review": 0.0
+        },
+        "2": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 0,
+          "fn": 10,
+          "rejected_findings": 1,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 12.403059,
+          "cost_usd_per_review": 0.0
+        }
+      }
+    },
+    "manvi_no_devmap": {
+      "arm": "manvi_no_devmap",
+      "status": "verified",
+      "execution_modes": [
+        "live"
+      ],
+      "requested_repeats": 3,
+      "completed_repeats": 3,
+      "total_records": 45,
+      "usable_runs": 45,
+      "rejected_findings_total": 29,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 0,
+        "reasons": []
+      },
+      "latency_p50_s": 10.918095,
+      "latency_p95_s": 33.297229,
+      "latency_iqr_s": 5.755077,
+      "metrics": {
+        "precision": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "recall": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "fp_per_pr": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "severity_accuracy": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "wall_clock_latency_s": {
+          "median": 12.905912,
+          "iqr": 1.29267,
+          "p50": 12.905912,
+          "p95": 15.086302,
+          "mean": 13.659235,
+          "ci_95_low": 12.743228,
+          "ci_95_high": 15.328567,
+          "n_repeats": 3,
+          "degeneracy_warning": null
+        },
+        "cost_usd_per_review": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "first_pass_escalation_rate": {
+          "median": null,
+          "iqr": null,
+          "p50": null,
+          "p95": null,
+          "mean": null,
+          "ci_95_low": null,
+          "ci_95_high": null,
+          "n_repeats": 0,
+          "degeneracy_warning": "no repeats: there is no interval"
+        },
+        "first_pass_miss_rate": {
+          "median": null,
+          "iqr": null,
+          "p50": null,
+          "p95": null,
+          "mean": null,
+          "ci_95_low": null,
+          "ci_95_high": null,
+          "n_repeats": 0,
+          "degeneracy_warning": "no repeats: there is no interval"
+        }
+      },
+      "per_repeat": {
+        "0": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 0,
+          "fn": 10,
+          "rejected_findings": 9,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 15.328567,
+          "cost_usd_per_review": 0.0
+        },
+        "1": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 0,
+          "fn": 10,
+          "rejected_findings": 11,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 12.905912,
+          "cost_usd_per_review": 0.0
+        },
+        "2": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 0,
+          "fn": 10,
+          "rejected_findings": 9,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 12.743228,
+          "cost_usd_per_review": 0.0
+        }
+      }
+    },
+    "manvi_no_devcouncil": {
+      "arm": "manvi_no_devcouncil",
+      "status": "verified",
+      "execution_modes": [
+        "live"
+      ],
+      "requested_repeats": 3,
+      "completed_repeats": 3,
+      "total_records": 45,
+      "usable_runs": 45,
+      "rejected_findings_total": 5,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 0,
+        "reasons": []
+      },
+      "latency_p50_s": 11.193382,
+      "latency_p95_s": 23.676147,
+      "latency_iqr_s": 7.583368,
+      "metrics": {
+        "precision": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "recall": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "fp_per_pr": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "severity_accuracy": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "wall_clock_latency_s": {
+          "median": 12.648675,
+          "iqr": 3.322614,
+          "p50": 12.648675,
+          "p95": 17.361746,
+          "mean": 13.924762,
+          "ci_95_low": 11.240192,
+          "ci_95_high": 17.88542,
+          "n_repeats": 3,
+          "degeneracy_warning": null
+        },
+        "cost_usd_per_review": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "first_pass_escalation_rate": {
+          "median": null,
+          "iqr": null,
+          "p50": null,
+          "p95": null,
+          "mean": null,
+          "ci_95_low": null,
+          "ci_95_high": null,
+          "n_repeats": 0,
+          "degeneracy_warning": "no repeats: there is no interval"
+        },
+        "first_pass_miss_rate": {
+          "median": null,
+          "iqr": null,
+          "p50": null,
+          "p95": null,
+          "mean": null,
+          "ci_95_low": null,
+          "ci_95_high": null,
+          "n_repeats": 0,
+          "degeneracy_warning": "no repeats: there is no interval"
+        }
+      },
+      "per_repeat": {
+        "0": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 0,
+          "fn": 10,
+          "rejected_findings": 2,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 17.88542,
+          "cost_usd_per_review": 0.0
+        },
+        "1": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 0,
+          "fn": 10,
+          "rejected_findings": 0,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 11.240192,
+          "cost_usd_per_review": 0.0
+        },
+        "2": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 0,
+          "fn": 10,
+          "rejected_findings": 3,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 12.648675,
+          "cost_usd_per_review": 0.0
+        }
+      }
+    },
+    "manvi_bare_llm": {
+      "arm": "manvi_bare_llm",
+      "status": "verified",
+      "execution_modes": [
+        "live"
+      ],
+      "requested_repeats": 3,
+      "completed_repeats": 3,
+      "total_records": 45,
+      "usable_runs": 44,
+      "rejected_findings_total": 25,
+      "infra_failures": {
+        "count": 1,
+        "timeouts": 0,
+        "serving_errors": 1,
+        "cases": [
+          {
+            "case_id": "python-historical-exp-wait-underflow-01",
+            "rep": 2,
+            "stop_reason": "error:ExitCode1"
+          }
+        ]
+      },
+      "skipped_runs": {
+        "count": 0,
+        "reasons": []
+      },
+      "latency_p50_s": 8.89535,
+      "latency_p95_s": 20.272508,
+      "latency_iqr_s": 5.387426,
+      "metrics": {
+        "precision": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "recall": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "fp_per_pr": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "severity_accuracy": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "wall_clock_latency_s": {
+          "median": 9.848528,
+          "iqr": 3.143291,
+          "p50": 9.848528,
+          "p95": 15.322729,
+          "mean": 11.852497,
+          "ci_95_low": 9.644391,
+          "ci_95_high": 15.930974,
+          "n_repeats": 3,
+          "degeneracy_warning": null
+        },
+        "cost_usd_per_review": {
+          "median": 0.0,
+          "iqr": 0.0,
+          "p50": 0.0,
+          "p95": 0.0,
+          "mean": 0.0,
+          "ci_95_low": 0.0,
+          "ci_95_high": 0.0,
+          "n_repeats": 3,
+          "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+        },
+        "first_pass_escalation_rate": {
+          "median": null,
+          "iqr": null,
+          "p50": null,
+          "p95": null,
+          "mean": null,
+          "ci_95_low": null,
+          "ci_95_high": null,
+          "n_repeats": 0,
+          "degeneracy_warning": "no repeats: there is no interval"
+        },
+        "first_pass_miss_rate": {
+          "median": null,
+          "iqr": null,
+          "p50": null,
+          "p95": null,
+          "mean": null,
+          "ci_95_low": null,
+          "ci_95_high": null,
+          "n_repeats": 0,
+          "degeneracy_warning": "no repeats: there is no interval"
+        }
+      },
+      "per_repeat": {
+        "0": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 0,
+          "fn": 10,
+          "rejected_findings": 7,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 15.930974,
+          "cost_usd_per_review": 0.0
+        },
+        "1": {
+          "usable_prs": 15,
+          "tp": 0,
+          "fp": 0,
+          "fn": 10,
+          "rejected_findings": 12,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 9.644391,
+          "cost_usd_per_review": 0.0
+        },
+        "2": {
+          "usable_prs": 14,
+          "tp": 0,
+          "fp": 0,
+          "fn": 9,
+          "rejected_findings": 6,
+          "precision": 0.0,
+          "recall": 0.0,
+          "fp_per_pr": 0.0,
+          "severity_accuracy": 0.0,
+          "wall_clock_latency_s": 9.848528,
+          "cost_usd_per_review": 0.0
+        }
+      }
+    },
+    "lappi_pr_first_pass": {
+      "arm": "lappi_pr_first_pass",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 45,
+        "timeouts": 0,
+        "serving_errors": 45,
+        "cases": [
+          {
+            "case_id": "rust-historical-root-symlink-01",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "rust-injected-unchecked-parse-02",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "rust-clean-pointer-simplify-03",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "go-historical-uuidv6-timestamp-01",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "go-injected-cors-origin-bypass-02",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "go-clean-stacktrace-alloc-03",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "ts-historical-empty-object-proto-01",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "ts-injected-proto-merge-02",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "ts-clean-fastpath-normalize-03",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "swift-historical-timer-float-overflow-01",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "swift-injected-force-unwrap-ext-02",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "swift-clean-raw-identifier-module-03",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "python-historical-exp-wait-underflow-01",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "python-injected-timing-eq-02",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "python-clean-pyright-typing-03",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "rust-historical-root-symlink-01",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "rust-injected-unchecked-parse-02",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "rust-clean-pointer-simplify-03",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "go-historical-uuidv6-timestamp-01",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "go-injected-cors-origin-bypass-02",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "go-clean-stacktrace-alloc-03",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "ts-historical-empty-object-proto-01",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "ts-injected-proto-merge-02",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "ts-clean-fastpath-normalize-03",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "swift-historical-timer-float-overflow-01",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "swift-injected-force-unwrap-ext-02",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "swift-clean-raw-identifier-module-03",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "python-historical-exp-wait-underflow-01",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "python-injected-timing-eq-02",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "python-clean-pyright-typing-03",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "rust-historical-root-symlink-01",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "rust-injected-unchecked-parse-02",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "rust-clean-pointer-simplify-03",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "go-historical-uuidv6-timestamp-01",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "go-injected-cors-origin-bypass-02",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "go-clean-stacktrace-alloc-03",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "ts-historical-empty-object-proto-01",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "ts-injected-proto-merge-02",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "ts-clean-fastpath-normalize-03",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "swift-historical-timer-float-overflow-01",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "swift-injected-force-unwrap-ext-02",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "swift-clean-raw-identifier-module-03",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "python-historical-exp-wait-underflow-01",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "python-injected-timing-eq-02",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "python-clean-pyright-typing-03",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          }
+        ]
+      },
+      "skipped_runs": {
+        "count": 0,
+        "reasons": []
+      },
+      "metrics": null,
+      "per_repeat": {}
+    },
+    "lappi_pr_plus_manvi_full": {
+      "arm": "lappi_pr_plus_manvi_full",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 45,
+        "timeouts": 0,
+        "serving_errors": 45,
+        "cases": [
+          {
+            "case_id": "rust-historical-root-symlink-01",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "rust-injected-unchecked-parse-02",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "rust-clean-pointer-simplify-03",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "go-historical-uuidv6-timestamp-01",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "go-injected-cors-origin-bypass-02",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "go-clean-stacktrace-alloc-03",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "ts-historical-empty-object-proto-01",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "ts-injected-proto-merge-02",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "ts-clean-fastpath-normalize-03",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "swift-historical-timer-float-overflow-01",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "swift-injected-force-unwrap-ext-02",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "swift-clean-raw-identifier-module-03",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "python-historical-exp-wait-underflow-01",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "python-injected-timing-eq-02",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "python-clean-pyright-typing-03",
+            "rep": 0,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "rust-historical-root-symlink-01",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "rust-injected-unchecked-parse-02",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "rust-clean-pointer-simplify-03",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "go-historical-uuidv6-timestamp-01",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "go-injected-cors-origin-bypass-02",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "go-clean-stacktrace-alloc-03",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "ts-historical-empty-object-proto-01",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "ts-injected-proto-merge-02",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "ts-clean-fastpath-normalize-03",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "swift-historical-timer-float-overflow-01",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "swift-injected-force-unwrap-ext-02",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "swift-clean-raw-identifier-module-03",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "python-historical-exp-wait-underflow-01",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "python-injected-timing-eq-02",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "python-clean-pyright-typing-03",
+            "rep": 1,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "rust-historical-root-symlink-01",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "rust-injected-unchecked-parse-02",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "rust-clean-pointer-simplify-03",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "go-historical-uuidv6-timestamp-01",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "go-injected-cors-origin-bypass-02",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "go-clean-stacktrace-alloc-03",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "ts-historical-empty-object-proto-01",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "ts-injected-proto-merge-02",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "ts-clean-fastpath-normalize-03",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "swift-historical-timer-float-overflow-01",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "swift-injected-force-unwrap-ext-02",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "swift-clean-raw-identifier-module-03",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "python-historical-exp-wait-underflow-01",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "python-injected-timing-eq-02",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          },
+          {
+            "case_id": "python-clean-pyright-typing-03",
+            "rep": 2,
+            "stop_reason": "error:LappiUnavailable:socket_not_found"
+          }
+        ]
+      },
+      "skipped_runs": {
+        "count": 0,
+        "reasons": []
+      },
+      "metrics": null,
+      "per_repeat": {}
+    },
+    "coderabbit": {
+      "arm": "coderabbit",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 45,
+        "reasons": [
+          "skipped:missing_credentials_or_fork_replay"
+        ]
+      },
+      "metrics": null,
+      "per_repeat": {}
+    },
+    "greptile": {
+      "arm": "greptile",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 45,
+        "reasons": [
+          "skipped:missing_credentials_or_fork_replay"
+        ]
+      },
+      "metrics": null,
+      "per_repeat": {}
+    },
+    "cursor_bugbot": {
+      "arm": "cursor_bugbot",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 45,
+        "reasons": [
+          "skipped:missing_credentials_or_fork_replay"
+        ]
+      },
+      "metrics": null,
+      "per_repeat": {}
+    },
+    "github_copilot": {
+      "arm": "github_copilot",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 45,
+        "reasons": [
+          "skipped:missing_credentials_or_fork_replay"
+        ]
+      },
+      "metrics": null,
+      "per_repeat": {}
+    },
+    "graphite_reviewer": {
+      "arm": "graphite_reviewer",
+      "status": "unverified",
+      "unverified_reason": "no_usable_runs",
+      "total_records": 45,
+      "usable_runs": 0,
+      "infra_failures": {
+        "count": 0,
+        "timeouts": 0,
+        "serving_errors": 0,
+        "cases": []
+      },
+      "skipped_runs": {
+        "count": 45,
+        "reasons": [
+          "skipped:missing_credentials_or_fork_replay"
+        ]
+      },
+      "metrics": null,
+      "per_repeat": {}
+    }
+  },
+  "ablation_lifts": {
+    "devmap": {
+      "full_arm": "manvi_full",
+      "baseline_arm": "manvi_no_devmap",
+      "status": "verified",
+      "precision": {
+        "paired_repeats": [
+          0,
+          1,
+          2
+        ],
+        "median": 0.0,
+        "iqr": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "mean": 0.0,
+        "ci_95_low": 0.0,
+        "ci_95_high": 0.0,
+        "n_repeats": 3,
+        "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+      },
+      "recall": {
+        "paired_repeats": [
+          0,
+          1,
+          2
+        ],
+        "median": 0.0,
+        "iqr": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "mean": 0.0,
+        "ci_95_low": 0.0,
+        "ci_95_high": 0.0,
+        "n_repeats": 3,
+        "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+      },
+      "fp_per_pr": {
+        "paired_repeats": [
+          0,
+          1,
+          2
+        ],
+        "median": 0.0,
+        "iqr": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "mean": 0.0,
+        "ci_95_low": 0.0,
+        "ci_95_high": 0.0,
+        "n_repeats": 3,
+        "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+      },
+      "severity_accuracy": {
+        "paired_repeats": [
+          0,
+          1,
+          2
+        ],
+        "median": 0.0,
+        "iqr": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "mean": 0.0,
+        "ci_95_low": 0.0,
+        "ci_95_high": 0.0,
+        "n_repeats": 3,
+        "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+      },
+      "wall_clock_latency_s": {
+        "paired_repeats": [
+          0,
+          1,
+          2
+        ],
+        "median": 1.691361,
+        "iqr": 1.767425,
+        "p50": 1.691361,
+        "p95": 3.044349,
+        "mean": 1.515291,
+        "ci_95_low": -0.340169,
+        "ci_95_high": 3.194681,
+        "n_repeats": 3,
+        "degeneracy_warning": null
+      },
+      "cost_usd_per_review": {
+        "paired_repeats": [
+          0,
+          1,
+          2
+        ],
+        "median": 0.0,
+        "iqr": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "mean": 0.0,
+        "ci_95_low": 0.0,
+        "ci_95_high": 0.0,
+        "n_repeats": 3,
+        "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+      }
+    },
+    "devcouncil": {
+      "full_arm": "manvi_full",
+      "baseline_arm": "manvi_no_devcouncil",
+      "status": "verified",
+      "precision": {
+        "paired_repeats": [
+          0,
+          1,
+          2
+        ],
+        "median": 0.0,
+        "iqr": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "mean": 0.0,
+        "ci_95_low": 0.0,
+        "ci_95_high": 0.0,
+        "n_repeats": 3,
+        "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+      },
+      "recall": {
+        "paired_repeats": [
+          0,
+          1,
+          2
+        ],
+        "median": 0.0,
+        "iqr": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "mean": 0.0,
+        "ci_95_low": 0.0,
+        "ci_95_high": 0.0,
+        "n_repeats": 3,
+        "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+      },
+      "fp_per_pr": {
+        "paired_repeats": [
+          0,
+          1,
+          2
+        ],
+        "median": 0.0,
+        "iqr": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "mean": 0.0,
+        "ci_95_low": 0.0,
+        "ci_95_high": 0.0,
+        "n_repeats": 3,
+        "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+      },
+      "severity_accuracy": {
+        "paired_repeats": [
+          0,
+          1,
+          2
+        ],
+        "median": 0.0,
+        "iqr": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "mean": 0.0,
+        "ci_95_low": 0.0,
+        "ci_95_high": 0.0,
+        "n_repeats": 3,
+        "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+      },
+      "wall_clock_latency_s": {
+        "paired_repeats": [
+          0,
+          1,
+          2
+        ],
+        "median": 0.637828,
+        "iqr": 1.801348,
+        "p50": 0.637828,
+        "p95": 3.085156,
+        "mean": 1.249764,
+        "ci_95_low": -0.245616,
+        "ci_95_high": 3.357081,
+        "n_repeats": 3,
+        "degeneracy_warning": null
+      },
+      "cost_usd_per_review": {
+        "paired_repeats": [
+          0,
+          1,
+          2
+        ],
+        "median": 0.0,
+        "iqr": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "mean": 0.0,
+        "ci_95_low": 0.0,
+        "ci_95_high": 0.0,
+        "n_repeats": 3,
+        "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+      }
+    },
+    "lappi_pr": {
+      "full_arm": "lappi_pr_plus_manvi_full",
+      "baseline_arm": "manvi_full",
+      "status": "unverified"
+    },
+    "full_vs_bare_llm": {
+      "full_arm": "manvi_full",
+      "baseline_arm": "manvi_bare_llm",
+      "status": "verified",
+      "precision": {
+        "paired_repeats": [
+          0,
+          1,
+          2
+        ],
+        "median": 0.0,
+        "iqr": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "mean": 0.0,
+        "ci_95_low": 0.0,
+        "ci_95_high": 0.0,
+        "n_repeats": 3,
+        "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+      },
+      "recall": {
+        "paired_repeats": [
+          0,
+          1,
+          2
+        ],
+        "median": 0.0,
+        "iqr": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "mean": 0.0,
+        "ci_95_low": 0.0,
+        "ci_95_high": 0.0,
+        "n_repeats": 3,
+        "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+      },
+      "fp_per_pr": {
+        "paired_repeats": [
+          0,
+          1,
+          2
+        ],
+        "median": 0.0,
+        "iqr": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "mean": 0.0,
+        "ci_95_low": 0.0,
+        "ci_95_high": 0.0,
+        "n_repeats": 3,
+        "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+      },
+      "severity_accuracy": {
+        "paired_repeats": [
+          0,
+          1,
+          2
+        ],
+        "median": 0.0,
+        "iqr": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "mean": 0.0,
+        "ci_95_low": 0.0,
+        "ci_95_high": 0.0,
+        "n_repeats": 3,
+        "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+      },
+      "wall_clock_latency_s": {
+        "paired_repeats": [
+          0,
+          1,
+          2
+        ],
+        "median": 2.592274,
+        "iqr": 1.199175,
+        "p50": 2.592274,
+        "p95": 4.716821,
+        "mean": 3.366562,
+        "ci_95_low": 2.554531,
+        "ci_95_high": 4.952882,
+        "n_repeats": 3,
+        "degeneracy_warning": null
+      },
+      "cost_usd_per_review": {
+        "paired_repeats": [
+          0,
+          1,
+          2
+        ],
+        "median": 0.0,
+        "iqr": 0.0,
+        "p50": 0.0,
+        "p95": 0.0,
+        "mean": 0.0,
+        "ci_95_low": 0.0,
+        "ci_95_high": 0.0,
+        "n_repeats": 3,
+        "degeneracy_warning": "no observed variance across 3 repeats (every repeat 0): the interval is zero-width because the estimator has no spread to resample, not because the estimate is certain"
+      }
+    }
+  },
+  "paired_deltas_vs_baseline": {}
+}

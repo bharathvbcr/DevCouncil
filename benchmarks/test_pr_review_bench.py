@@ -1161,3 +1161,304 @@ def test_parity_doc_links_to_existing_committed_benchmark_results() -> None:
         full_path = REPO_ROOT / rel_path
         assert full_path.is_file(), f"Parity doc references non-existent result artifact: {rel_path}"
 
+
+# ---------------------------------------------------------------------------
+# 10. Live adapter fixes: degraded pr-gate, sandbox_home local Manvi, dcverify JSON
+# ---------------------------------------------------------------------------
+
+
+def _sample_case() -> dict:
+    return {
+        "id": "rust-injected-test-01",
+        "language": "rust",
+        "category": "injected",
+        "base_sha": "a" * 40,
+        "head_sha": "b" * 40,
+        "ground_truth_defects": [
+            {
+                "id": "d-1",
+                "file": "src/lib.rs",
+                "start_line": 42,
+                "end_line": 44,
+                "bug_class": "panic_on_untrusted_input",
+                "severity": "high",
+                "evidence_rationale": "Unchecked unwrap on untrusted input.",
+            }
+        ],
+    }
+
+
+def test_run_live_prgate_scores_degraded_advisory_exit2_and_fails_closed_on_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = _import_harness()
+    case = _sample_case()
+
+    # 1. Exit code 2 + --mode advisory + valid JSON with error_code=="degraded" must be scored as ok
+    degraded_payload = {
+        "schema": "devcouncil.pr_gate/v1",
+        "outcome": "error",
+        "exit_code": 2,
+        "mode": "advisory",
+        "error_code": "degraded",
+        "summary": {"degraded": 2, "advisory_findings": 1},
+        "degraded": [
+            {"code": "blast_impact_incomplete", "message": "Impact walk stopped at depth 3"},
+            {"code": "stub_ast_degraded", "message": "Stub AST parser degraded"},
+        ],
+        "findings": [
+            {
+                "id": "GAP-1",
+                "gap_type": "panic_on_untrusted_input",
+                "severity": "high",
+                "path": "src/lib.rs",
+                "line": 43,
+                "message": "Unchecked unwrap on untrusted input",
+            }
+        ],
+    }
+
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 2, stdout=json.dumps(degraded_payload), stderr=""),
+    )
+    rec = bench._run_live_prgate(
+        devcouncil_bin="devcouncil",
+        worktree_dir=tmp_path,
+        case=case,
+        rep=0,
+        rng_seed=1,
+        timeout_s=10.0,
+        sandbox_home=tmp_path / "home",
+    )
+    assert rec["status"] == "ok"
+    assert rec["stop_reason"] == "ok_degraded"
+    assert rec["degraded"] is True
+    assert rec["degraded_count"] == 2
+    assert rec["degraded_checks"] == ["blast_impact_incomplete", "stub_ast_degraded"]
+    assert rec["tp"] == 1
+    assert rec["fp"] == 0
+    assert rec["fn"] == 0
+    assert rec["findings_count"] == 1
+    assert bench.usable_rows([rec]) == [rec]
+
+    # 2. Exit code 64 (usage error) must still fail with infra_error
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 64, stdout="", stderr="unknown flag"),
+    )
+    rec64 = bench._run_live_prgate(
+        devcouncil_bin="devcouncil",
+        worktree_dir=tmp_path,
+        case=case,
+        rep=0,
+        rng_seed=1,
+        timeout_s=10.0,
+        sandbox_home=tmp_path / "home",
+    )
+    assert rec64["status"] == "infra_error"
+    assert rec64["stop_reason"] == "error:ExitCode64"
+
+    # 3. Non-JSON output on exit code 2 must fail with infra_error
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 2, stdout="fatal panic: nil pointer", stderr=""),
+    )
+    rec_badjson = bench._run_live_prgate(
+        devcouncil_bin="devcouncil",
+        worktree_dir=tmp_path,
+        case=case,
+        rep=0,
+        rng_seed=1,
+        timeout_s=10.0,
+        sandbox_home=tmp_path / "home",
+    )
+    assert rec_badjson["status"] == "infra_error"
+    assert rec_badjson["stop_reason"] == "error:ExitCode2"
+
+    # 4. Exit code 2 with non-degraded error_code must fail with infra_error
+    crash_payload = {
+        "schema": "devcouncil.pr_gate/v1",
+        "outcome": "error",
+        "exit_code": 2,
+        "mode": "advisory",
+        "error_code": "git_diff_failed",
+        "findings": [],
+    }
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 2, stdout=json.dumps(crash_payload), stderr=""),
+    )
+    rec_crash = bench._run_live_prgate(
+        devcouncil_bin="devcouncil",
+        worktree_dir=tmp_path,
+        case=case,
+        rep=0,
+        rng_seed=1,
+        timeout_s=10.0,
+        sandbox_home=tmp_path / "home",
+    )
+    assert rec_crash["status"] == "infra_error"
+    assert rec_crash["stop_reason"] == "error:PRGateError:git_diff_failed"
+
+
+def test_run_live_manvi_writes_loopback_config_in_sandbox_home_and_blocks_egress(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = _import_harness()
+    case = _sample_case()
+    sandbox_home = tmp_path / "sandbox_home"
+    captured: dict = {}
+
+    def _fake_run(cmd, **kwargs):
+        captured["cmd"] = cmd
+        captured["env"] = kwargs["env"]
+        cfg_path = Path(kwargs["env"]["MANVI_USER_CONFIG"])
+        captured["config_text"] = cfg_path.read_text(encoding="utf-8")
+        payload = {
+            "ok": True,
+            "review_record": {
+                "findings": [
+                    {
+                        "id": "f1",
+                        "severity": "major",
+                        "category": "correctness",
+                        "confidence": "high",
+                        "location": "src/lib.rs:43",
+                        "quote": "raw.parse().unwrap()",
+                        "summary": "Unchecked unwrap",
+                    }
+                ]
+            },
+            "comments": [],
+            "unanchored_findings": [],
+            "budget": {"input_tokens": 100, "output_tokens": 30, "unpriced": True},
+        }
+        return subprocess.CompletedProcess(cmd, 10, stdout=json.dumps(payload), stderr="")
+
+    monkeypatch.setattr(subprocess, "run", _fake_run)
+
+    rec = bench._run_live_manvi(
+        arm="manvi_full",
+        manvi_bin="manvi",
+        worktree_dir=tmp_path,
+        case=case,
+        rep=0,
+        rng_seed=7,
+        timeout_s=30.0,
+        sandbox_home=sandbox_home,
+        manvi_provider="local",
+        manvi_local_base_url="http://127.0.0.1:8089/v1",
+        manvi_local_model="qwen2.5-coder-0.5b",
+        manvi_local_context_window=16384,
+    )
+    assert rec["status"] == "ok"
+    assert rec["tp"] == 1
+    assert rec["cost_usd"] == 0.0
+    assert captured["env"]["MANVI_PR_REVIEW_PROVIDER"] == "local"
+    assert captured["env"]["MANVI_PR_REVIEW_ALLOW_EGRESS"] == ""
+    assert captured["env"]["MANVI_LLM_LOCAL_CONTEXT_WINDOW"] == "16384"
+    cfg_path = Path(captured["env"]["MANVI_USER_CONFIG"])
+    assert str(cfg_path).startswith(str(sandbox_home))
+    assert "llm.local.base_url: http://127.0.0.1:8089/v1" in captured["config_text"]
+    assert "llm.local.model: qwen2.5-coder-0.5b" in captured["config_text"]
+    # User config must NOT contain llm.local.context_window (Manvi loadUserConfig refuses non-allowlisted keys)
+    assert "llm.local.context_window" not in captured["config_text"]
+
+    # Non-loopback endpoints must fail closed before launching subprocess
+    for bad_url in ("https://api.openai.com/v1", "http://192.168.1.5:8000/v1", "http://10.0.0.2:8080/v1"):
+        bad_rec = bench._run_live_manvi(
+            arm="manvi_full",
+            manvi_bin="manvi",
+            worktree_dir=tmp_path,
+            case=case,
+            rep=0,
+            rng_seed=7,
+            timeout_s=30.0,
+            sandbox_home=sandbox_home,
+            manvi_provider="local",
+            manvi_local_base_url=bad_url,
+            manvi_local_model="qwen2.5-coder-0.5b",
+            manvi_local_context_window=16384,
+        )
+        assert bad_rec["status"] == "infra_error"
+        assert bad_rec["stop_reason"] == "error:NonLoopbackLocalEndpoint"
+
+
+def test_run_live_dcverify_surfaces_invalid_json_and_adapts_wire_findings(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = _import_harness()
+    case = _sample_case()
+
+    # 1. Malformed JSON stdout must fail with infra_error / error:InvalidJSON
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout="not-json{{{", stderr=""),
+    )
+    bad_rec = bench._run_live_dcverify(
+        dcverify_bin="dcverify",
+        case=case,
+        diff_text="diff --git a/src/lib.rs b/src/lib.rs\n",
+        rep=0,
+        rng_seed=1,
+        timeout_s=10.0,
+        worktree_dir=tmp_path,
+        sandbox_home=tmp_path / "home",
+    )
+    assert bad_rec["status"] == "infra_error"
+    assert bad_rec["stop_reason"] == "error:InvalidJSON"
+
+    # 2. Valid WireFinding payload is adapted and scored
+    wire_payload = {
+        "ok": True,
+        "findings": [
+            {
+                "gate": "stub_detection",
+                "severity": "blocking",
+                "strength": "proven",
+                "path": "src/lib.rs",
+                "line": 42,
+                "evidence": "todo!()",
+                "message": "Placeholder stub",
+            }
+        ],
+    }
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout=json.dumps(wire_payload), stderr=""),
+    )
+    ok_rec = bench._run_live_dcverify(
+        dcverify_bin="dcverify",
+        case=case,
+        diff_text="diff --git a/src/lib.rs b/src/lib.rs\n",
+        rep=0,
+        rng_seed=1,
+        timeout_s=10.0,
+        worktree_dir=tmp_path,
+        sandbox_home=tmp_path / "home",
+    )
+    assert ok_rec["status"] == "ok"
+    assert ok_rec["tp"] == 1
+    assert ok_rec["findings_count"] == 1
+
+
+def test_v3_corpus_readme_lists_swift_and_injected_cases_clear_upstream_head_sha() -> None:
+    readme = (CORPUS_DIR / "README.md").read_text(encoding="utf-8")
+    coverage_line = next(line for line in readme.splitlines() if line.startswith("- **Languages**:"))
+    assert "Swift" in coverage_line
+
+    v3_manifest = json.loads(V3_MANIFEST_PATH.read_text(encoding="utf-8"))
+    injected = [c for c in v3_manifest["cases"] if c["category"] == "injected"]
+    assert len(injected) == 5
+    for c in injected:
+        assert c["upstream_head_sha"] is None, f"{c['id']}: synthetic injected case must not set upstream_head_sha"
+        assert SHA40_RE.match(c["upstream_base_sha"]), f"{c['id']}: upstream_base_sha must remain pinned"
+
+
