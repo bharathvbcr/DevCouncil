@@ -595,7 +595,7 @@ new file mode 100644
         "expected 5 unconditional Java skips, got {skipped:?}"
     );
     for f in &skipped {
-        assert_eq!(f.severity, Severity::Advisory, "{f:?}");
+        assert_eq!(f.severity, Severity::Blocking, "{f:?}");
         assert_eq!(f.strength, Strength::Proven, "{f:?}");
     }
 
@@ -610,7 +610,7 @@ new file mode 100644
         "expected 2 assert-free Java tests (assertFreeMethod + emptyTestMethod), got {assert_free:?}"
     );
     for f in &assert_free {
-        assert_eq!(f.severity, Severity::Advisory, "{f:?}");
+        assert_eq!(f.severity, Severity::Blocking, "{f:?}");
         assert_eq!(f.strength, Strength::Derived, "{f:?}");
     }
 
@@ -720,7 +720,7 @@ new file mode 100644
         "expected 6 unconditional C# skips, got {skipped:?}"
     );
     for f in &skipped {
-        assert_eq!(f.severity, Severity::Advisory, "{f:?}");
+        assert_eq!(f.severity, Severity::Blocking, "{f:?}");
         assert_eq!(f.strength, Strength::Proven, "{f:?}");
     }
 
@@ -735,7 +735,7 @@ new file mode 100644
         "expected 2 assert-free C# tests (AssertFreeFact + EmptyFact), got {assert_free:?}"
     );
     for f in &assert_free {
-        assert_eq!(f.severity, Severity::Advisory, "{f:?}");
+        assert_eq!(f.severity, Severity::Blocking, "{f:?}");
         assert_eq!(f.strength, Strength::Derived, "{f:?}");
     }
 

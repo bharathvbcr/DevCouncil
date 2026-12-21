@@ -645,9 +645,6 @@ func gapsFromFindingsWithWaivers(
 		case dcverify.GateAssertFreeTest, dcverify.GateSkippedTest:
 			severity = "medium"
 			fix = dc.RigorActionText(f.Gate, f.Path, f.Line, "")
-			if modeEnforces(gateMode) {
-				blocking = true
-			}
 		case dcverify.GateRunnerHijack:
 			severity = "critical"
 			fix = "Remove the test-runner bypass (os._exit, os.Exit(0), TestMain omitting m.Run(), " +
