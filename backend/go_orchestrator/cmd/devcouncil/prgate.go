@@ -152,27 +152,26 @@ Exit codes:
 		return prgate.ExitUsage
 	}
 
-	if repoFlag != "" && projectRootFlag != "" && repoFlag != projectRootFlag {
+	var repoSet, projectRootSet bool
+	fs.Visit(func(f *flag.Flag) {
+		switch f.Name {
+		case "repo":
+			repoSet = true
+		case "project-root":
+			projectRootSet = true
+		}
+	})
+	if repoSet && projectRootSet && repoFlag != projectRootFlag {
 		console.Errorf("pr-gate: conflicting --repo and --project-root\n")
 		return prgate.ExitUsage
 	}
-	rawRepo := repoFlag
-	if rawRepo == "" {
-		rawRepo = projectRootFlag
-	}
 	var root string
-	if rawRepo != "" {
-		if strings.Contains(rawRepo, "$") {
-			console.Errorf("pr-gate: repository path %q contains an unexpanded shell variable\n", rawRepo)
-			return prgate.ExitUsage
-		}
-		abs, absErr := filepath.Abs(rawRepo)
-		if absErr != nil {
-			console.Errorf("pr-gate: repository %q: %v\n", rawRepo, absErr)
-			return prgate.ExitUsage
-		}
-		root, err = checkProjectRoot(abs, "--repo")
-	} else {
+	switch {
+	case repoSet:
+		root, err = checkProjectRoot(repoFlag, "--repo")
+	case projectRootSet:
+		root, err = checkProjectRoot(projectRootFlag, "--project-root")
+	default:
 		root, err = projectRoot()
 	}
 	if err != nil {
