@@ -122,29 +122,29 @@ func buildServerAndCacheFromEnv(cfg appConfig) (*prgateapp.Server, *prgateapp.Re
 	)
 	if cfg.enableManviReview {
 		if strings.TrimSpace(cfg.relayURL) == "" {
-			return nil, errors.New("--enable-manvi-review requires --relay-url (or DEVCOUNCIL_RELAY_URL)")
+			return nil, nil, errors.New("--enable-manvi-review requires --relay-url (or DEVCOUNCIL_RELAY_URL)")
 		}
 		if relaySecret == "" {
-			return nil, errors.New("--enable-manvi-review requires GITPULSE_PR_GATE_APP_SECRET (or DEVCOUNCIL_RELAY_TOKEN)")
+			return nil, nil, errors.New("--enable-manvi-review requires GITPULSE_PR_GATE_APP_SECRET (or DEVCOUNCIL_RELAY_TOKEN)")
 		}
 		if scrubber == nil || !scrubber.RequireBinary {
-			return nil, errors.New("--enable-manvi-review requires pinned --dcredact-bin (or DCREDACT_BIN) with fail-closed redaction")
+			return nil, nil, errors.New("--enable-manvi-review requires pinned --dcredact-bin (or DCREDACT_BIN) with fail-closed redaction")
 		}
 		reviewCallbackSecret = strings.TrimSpace(os.Getenv("DEVCOUNCIL_REVIEW_CALLBACK_SECRET"))
 		if reviewCallbackSecret == "" {
-			return nil, errors.New("--enable-manvi-review requires DEVCOUNCIL_REVIEW_CALLBACK_SECRET environment variable")
+			return nil, nil, errors.New("--enable-manvi-review requires DEVCOUNCIL_REVIEW_CALLBACK_SECRET environment variable")
 		}
 		signersPath := strings.TrimSpace(cfg.reviewSignersFile)
 		if signersPath == "" {
-			return nil, errors.New("--enable-manvi-review requires --review-signers-file (or DEVCOUNCIL_REVIEW_SIGNERS_FILE)")
+			return nil, nil, errors.New("--enable-manvi-review requires --review-signers-file (or DEVCOUNCIL_REVIEW_SIGNERS_FILE)")
 		}
 		var signersErr error
 		reviewSigners, signersErr = dc.LoadReviewSignersFile(signersPath)
 		if signersErr != nil {
-			return nil, fmt.Errorf("load --review-signers-file %q: %w", signersPath, signersErr)
+			return nil, nil, fmt.Errorf("load --review-signers-file %q: %w", signersPath, signersErr)
 		}
 		if reviewSigners.Count() == 0 {
-			return nil, fmt.Errorf("--review-signers-file %q defines no trusted review signing keys", signersPath)
+			return nil, nil, fmt.Errorf("--review-signers-file %q defines no trusted review signing keys", signersPath)
 		}
 		reviewDispatcher = &prgateapp.HTTPRelayReviewDispatcher{
 			BaseURL:      strings.TrimSpace(cfg.relayURL),
