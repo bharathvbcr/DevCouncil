@@ -3861,4 +3861,40 @@ pub fn hide(e: Entry) -> u32 {
         .expect_err("zero budget must return OverBudget");
         assert_eq!(err, Unparsed::OverBudget);
     }
+
+    #[test]
+    fn skipped_and_assert_free_tests_emit_blocking_severity() {
+        let src = "\
+#[test]
+#[ignore]
+fn skipped_case() {
+    assert_eq!(1 + 1, 2);
+}
+
+#[test]
+fn hollow_case() {
+    let total = 1 + 1;
+    let _ = total;
+}
+";
+        let added: HashSet<u32> = (1..=11).collect();
+        let findings = analyze_outcome(Lang::Rust, src, &added)
+            .expect("valid Rust test file must parse cleanly");
+
+        let skipped: Vec<_> = findings
+            .iter()
+            .filter(|f| f.gate == GATE_SKIPPED_TEST)
+            .collect();
+        assert_eq!(skipped.len(), 1, "{findings:?}");
+        assert_eq!(skipped[0].severity, Severity::Blocking);
+        assert_eq!(skipped[0].strength, Strength::Proven);
+
+        let hollow: Vec<_> = findings
+            .iter()
+            .filter(|f| f.gate == GATE_ASSERT_FREE_TEST)
+            .collect();
+        assert_eq!(hollow.len(), 1, "{findings:?}");
+        assert_eq!(hollow[0].severity, Severity::Blocking);
+        assert_eq!(hollow[0].strength, Strength::Derived);
+    }
 }

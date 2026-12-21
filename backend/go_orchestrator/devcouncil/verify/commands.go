@@ -270,6 +270,18 @@ func RunCommandWithEnvAndTimeout(ctx context.Context, root string, policy EnvPol
 	return runCommandWithPolicy(ctx, root, timeout, commandOutputLimit, policy)
 }
 
+// BuildCommandRunner returns the verification command runner for sandbox,
+// forwarding envPolicy and timeout identically across local and read-only
+// sandbox modes (SandboxLocal, SandboxSeatbeltRO, SandboxBwrapRO).
+func BuildCommandRunner(ctx context.Context, root, sandbox string, envPolicy EnvPolicy, timeout time.Duration) func(string) CommandOutcome {
+	switch sandbox {
+	case SandboxSeatbeltRO, SandboxBwrapRO, SandboxReadOnly:
+		return RunSandboxedCommandWithEnvAndTimeout(ctx, root, envPolicy, timeout)
+	default:
+		return RunCommandWithEnvAndTimeout(ctx, root, envPolicy, timeout)
+	}
+}
+
 // runCommand is DefaultRunCommand with its bounds as parameters.
 //
 // The command runs in its own process group, so the deadline reaches whatever

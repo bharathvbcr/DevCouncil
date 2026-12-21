@@ -1338,3 +1338,83 @@ func TestEvaluatePreviewsErrFailClosedAndRedacts(t *testing.T) {
 		}
 	}
 }
+
+func TestEvaluateSkippedAndAssertFreeTestsBlockEnforceAndDemoteAdvisory(t *testing.T) {
+	file := "pkg/example_test.go"
+	lineSkipped := 10
+	lineHollow := 20
+	rawGaps := []verify.Gap{
+		{
+			ID:       "GAP-SKIPPED",
+			GapType:  "skipped_test",
+			Severity: "medium",
+			Blocking: true,
+			File:     &file,
+			Line:     &lineSkipped,
+		},
+		{
+			ID:       "GAP-HOLLOW",
+			GapType:  "assert_free_test",
+			Severity: "medium",
+			Blocking: true,
+			File:     &file,
+			Line:     &lineHollow,
+		},
+	}
+
+	makeRange := func(mode string) verify.RangeResult {
+		rng := cleanRange()
+		demoted := verify.DemoteForMode(rawGaps, mode)
+		status, passed := verify.StatusFromGaps(rawGaps, mode)
+		rng.Gaps = demoted
+		rng.Status = status
+		rng.Passed = passed
+		return rng
+	}
+
+	// In enforce mode, both skipped_test and assert_free_test block PR gating
+	// without being classified as hard-safety gaps.
+	enforceRep := Evaluate(EvalInput{
+		Mode:         "enforce",
+		BaseSHA:      testBase,
+		HeadSHA:      testHead,
+		MergeBaseSHA: testBase,
+		Range:        makeRange("enforce"),
+		Blast:        cleanBlast(),
+	})
+	if enforceRep.Outcome != OutcomeFailure || enforceRep.ExitCode != ExitFail {
+		t.Fatalf("enforce: got outcome=%q exit=%d, want failure/1", enforceRep.Outcome, enforceRep.ExitCode)
+	}
+	if enforceRep.Summary.BlockingFindings != 2 || enforceRep.Summary.AdvisoryFindings != 0 || enforceRep.Summary.HardSafety != 0 {
+		t.Fatalf("enforce: summary = %+v, want blocking=2 advisory=0 hard_safety=0", enforceRep.Summary)
+	}
+	for _, f := range enforceRep.Findings {
+		if !f.Blocking || f.HardSafety {
+			t.Errorf("enforce: finding %+v want Blocking=true HardSafety=false", f)
+		}
+	}
+
+	// In advisory and warn modes, DemoteForMode demotes both gap types to
+	// non-blocking advisory findings so PR gating passes.
+	for _, mode := range []string{"advisory", "warn"} {
+		rep := Evaluate(EvalInput{
+			Mode:         mode,
+			BaseSHA:      testBase,
+			HeadSHA:      testHead,
+			MergeBaseSHA: testBase,
+			Range:        makeRange(mode),
+			Blast:        cleanBlast(),
+		})
+		if rep.Outcome != OutcomeSuccess || rep.ExitCode != ExitPass {
+			t.Fatalf("%s: got outcome=%q exit=%d, want success/0", mode, rep.Outcome, rep.ExitCode)
+		}
+		if rep.Summary.BlockingFindings != 0 || rep.Summary.AdvisoryFindings != 2 || rep.Summary.HardSafety != 0 {
+			t.Fatalf("%s: summary = %+v, want blocking=0 advisory=2 hard_safety=0", mode, rep.Summary)
+		}
+		for _, f := range rep.Findings {
+			if f.Blocking || f.HardSafety {
+				t.Errorf("%s: finding %+v want Blocking=false HardSafety=false", mode, f)
+			}
+		}
+	}
+}

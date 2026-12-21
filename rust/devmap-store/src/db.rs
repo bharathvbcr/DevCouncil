@@ -13,6 +13,13 @@ use rusqlite::{params_from_iter, Connection, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod breaking_cache;
+mod delta_reuse;
+pub use delta_reuse::DeltaGenerationPersist;
+#[cfg(feature = "parse")]
+pub use delta_reuse::{
+    encode_resolver_snapshot_zst, encode_seam_state_zst, serialize_delta_limits_json,
+    serialize_delta_usage_json,
+};
 mod generation;
 pub use generation::{ResolverStamp, RESOLVER_NEWER_REASON};
 mod integrity;
@@ -2573,6 +2580,9 @@ pub struct GenerationWriteOpts {
     /// and per-file coupling) supplied by a warm daemon's incremental analysis
     /// pass. When `None`, `save_generation_tx` computes it from scratch.
     pub precomputed_intel: Option<devmap_analyze::PrecomputedGraphIntel>,
+    /// Optional SQLite delta reuse metadata persisted atomically alongside the
+    /// committed generation (`delta_resolution_meta` + `delta_file_state`).
+    pub delta_state: Option<DeltaGenerationPersist>,
 }
 
 /// Diagnostics from the most recent `save_generation_*` call on a [`Store`],
@@ -3418,6 +3428,8 @@ pub(crate) const OPTIONAL_RELATIONS: &[&str] = &[
     "seed_rebind",
     "fts_integrity_watermark",
     "generation_analysis_meta",
+    "delta_resolution_meta",
+    "delta_file_state",
 ];
 
 /// Serialise `ExtractedRoute::middleware` into the JSON array shape that

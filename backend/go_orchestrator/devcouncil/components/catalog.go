@@ -85,13 +85,21 @@ var Catalog = []Component{
 		Package:     "dc-redact-cli",
 		Description: "Credential redaction over JSON-on-stdio (also installed as `devc-redact` and `dc-redact`)",
 	},
+	{
+		ID:          "dc-compat",
+		Binary:      "dc-compat",
+		Aliases:     []string{"dccompat", "devc-compat"},
+		Kind:        KindRust,
+		Package:     "dc-compat",
+		Description: "Canonical binary compatibility verifier over JSON-on-stdio (also installed as `dccompat` and `devc-compat`)",
+	},
 }
 
 // Preset expands a named bundle. Preset names win over component IDs when both
 // could match (devmap is both).
 var Presets = map[string][]string{
-	"all":       {"host", "devmap", "dcstore", "dcverify", "dcgrep", "dcredact"},
-	"analysis":  {"devmap", "dcstore", "dcverify", "dcgrep", "dcredact"},
+	"all":       {"host", "devmap", "dcstore", "dcverify", "dcgrep", "dcredact", "dc-compat"},
+	"analysis":  {"devmap", "dcstore", "dcverify", "dcgrep", "dcredact", "dc-compat"},
 	"codeintel": {"devmap"},
 	"devmap":    {"devmap"},
 	"host":      {"host"},
