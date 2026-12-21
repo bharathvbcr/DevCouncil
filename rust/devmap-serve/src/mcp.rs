@@ -3745,7 +3745,7 @@ Candidate list to verify, not a delete list.",
             "required": ["index_state", "source_freshness", "file", "presence", "items", "shown", "hidden", "total", "truncated"],
             "additionalProperties": true
         }),
-        "neighbors" => json!({
+        "neighbors" => devmap_query::contract::with_composite_completeness_schema(json!({
             "type": "object",
             "properties": {
                 "index_state": {"type": "string",
@@ -3757,7 +3757,7 @@ Candidate list to verify, not a delete list.",
             },
             "required": ["index_state", "neighbors"],
             "additionalProperties": true
-        }),
+        })),
         "clones" => json!({
             "type": "object",
             "properties": {
@@ -3862,7 +3862,7 @@ Candidate list to verify, not a delete list.",
             "required": ["check", "index_state"],
             "additionalProperties": true
         }),
-        "bloat" => json!({
+        "bloat" => devmap_query::contract::with_composite_completeness_schema(json!({
             "type": "object",
             "properties": {
                 "index_state": {"type": "string",
@@ -3900,8 +3900,8 @@ Candidate list to verify, not a delete list.",
                 "churn_truncated"
             ],
             "additionalProperties": true
-        }),
-        "intel" => json!({
+        })),
+        "intel" => devmap_query::contract::with_composite_completeness_schema(json!({
             "type": "object",
             "properties": {
                 "index_state": {"type": "string",
@@ -3928,7 +3928,7 @@ Candidate list to verify, not a delete list.",
                 "hotspots_churn_truncated"
             ],
             "additionalProperties": true
-        }),
+        })),
         "preview" => devmap_query::contract::preview_output_schema(false),
         // Fields transcribed from `ExploreReport` in `devmap-query/src/model.rs`;
         // `required` names only what that struct always serializes.
@@ -9444,6 +9444,109 @@ mod cache_open_stat_and_poison_tests {
         assert_eq!(
             super::structured_content_violation("devmap_merge_queue_plan", &mq_val),
             None
+        );
+    }
+
+    #[test]
+    fn composite_tools_publish_and_validate_composite_completeness_contract() {
+        let attribution = json!({
+            "root": "/tmp/repo",
+            "store": "/tmp/repo/.devmap/devmap.sqlite",
+            "resolved_from": "test",
+        });
+
+        for (tool_name, cmd) in [
+            ("devmap_neighbors", "neighbors"),
+            ("devmap_bloat", "bloat"),
+            ("devmap_intel", "intel"),
+        ] {
+            let schema = super::describe_output(cmd);
+            let props = schema["properties"]
+                .as_object()
+                .expect("output schema must have properties object");
+            let required = schema["required"]
+                .as_array()
+                .expect("output schema must have required array");
+
+            for field in [
+                "truncated",
+                "walk_incomplete",
+                "honesty",
+                "source_freshness",
+            ] {
+                assert!(
+                    props.contains_key(field),
+                    "{tool_name} ({cmd}) outputSchema must declare {field}"
+                );
+            }
+            for field in ["truncated", "source_freshness"] {
+                assert!(
+                    required.iter().any(|v| v.as_str() == Some(field)),
+                    "{tool_name} ({cmd}) outputSchema must require {field}"
+                );
+            }
+            for field in ["walk_incomplete", "honesty"] {
+                assert!(
+                    !required.iter().any(|v| v.as_str() == Some(field)),
+                    "{tool_name} ({cmd}) outputSchema must keep {field} optional"
+                );
+            }
+        }
+
+        // Verify serialized NeighborsReport, BloatReport, and GraphIntelReport payloads
+        // conform to their published MCP outputSchemas in both clean and degraded states.
+        let clean_neighbors = devmap_query::NeighborsReport::from_entries(Vec::new());
+        let mut clean_neighbors_val = serde_json::to_value(&clean_neighbors).unwrap();
+        clean_neighbors_val["repository"] = attribution.clone();
+        assert_eq!(
+            super::structured_content_violation("devmap_neighbors", &clean_neighbors_val),
+            None
+        );
+        assert_eq!(clean_neighbors_val["truncated"], json!(false));
+        assert!(clean_neighbors_val["source_freshness"].is_object());
+        assert!(clean_neighbors_val.get("walk_incomplete").is_none());
+        assert!(clean_neighbors_val.get("honesty").is_none());
+
+        let store = devmap_store::Store::open_in_memory().unwrap();
+        let engine = devmap_query::StoreQueryEngine::new(&store);
+
+        let bloat = engine.bloat(2000, None, None, None, false).unwrap();
+        let mut bloat_val = serde_json::to_value(&bloat).unwrap();
+        bloat_val["repository"] = attribution.clone();
+        assert_eq!(
+            super::structured_content_violation("devmap_bloat", &bloat_val),
+            None
+        );
+        assert_eq!(bloat_val["truncated"], json!(false));
+        assert!(bloat_val["source_freshness"].is_object());
+
+        let mut degraded_intel = engine.graph_intel(2000, None, None).unwrap();
+        degraded_intel.hotspots.truncated = true;
+        degraded_intel
+            .hotspots
+            .add_honesty_caveat(devmap_query::HonestyCaveat::coverage_gap(
+                devmap_query::HonestyCategory::CoverageGap,
+                None,
+                "git churn history window was truncated",
+            ));
+        degraded_intel.completeness = devmap_query::CompositeCompleteness::from_responses([
+            devmap_query::ResponseCompleteness::from(&degraded_intel.god_nodes),
+            devmap_query::ResponseCompleteness::from(&degraded_intel.circular_imports),
+            devmap_query::ResponseCompleteness::from(&degraded_intel.hotspots),
+        ]);
+        let mut intel_val = serde_json::to_value(&degraded_intel).unwrap();
+        intel_val["repository"] = attribution;
+        assert_eq!(
+            super::structured_content_violation("devmap_intel", &intel_val),
+            None
+        );
+        assert_eq!(intel_val["truncated"], json!(true));
+        assert!(intel_val["walk_incomplete"]
+            .as_str()
+            .is_some_and(|s| s.contains("git churn history window was truncated")));
+        assert_eq!(
+            intel_val["honesty"]["caveats"].as_array().map(Vec::len),
+            Some(1)
         );
     }
 

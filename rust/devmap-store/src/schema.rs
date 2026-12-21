@@ -350,11 +350,10 @@ pub const BUILD_HISTORY_RETENTION: usize = 500;
 /// and matches the Python incumbent's `retain_generations = 2`.
 pub const GENERATION_RETENTION: usize = 2;
 
-/// High-water generation count at or below which narrow single-file delta CLI
-/// builds defer `prune_generations_keeping` (since no generation exceeds
-/// [`GENERATION_RETENTION`]). Once a build pushes the count above
-/// `GENERATION_RETENTION` (e.g. `inc2` creating generation 3), pruning runs
-/// immediately to enforce the 2-generation retention window.
+/// High-water generation count below which narrow single-file delta CLI builds
+/// defer `prune_generations_keeping` and `vacuum_if_needed` to avoid per-edit
+/// maintenance overhead while enforcing [`GENERATION_RETENTION`] (2) as soon as
+/// a third generation is committed.
 pub const DELTA_PRUNE_HIGH_WATER: usize = GENERATION_RETENTION;
 
 /// Maximum number of extra baseline-branch generations pinned alongside the
@@ -2400,6 +2399,34 @@ CREATE TABLE IF NOT EXISTS delta_file_state (
     edges_blob BLOB NOT NULL,
     unresolved_blob BLOB NOT NULL
 );
+
+CREATE TABLE IF NOT EXISTS delta_bucket_deps (
+    bucket_id INTEGER NOT NULL,
+    file_id INTEGER NOT NULL,
+    PRIMARY KEY (bucket_id, file_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS delta_resolver_patches (
+    patch_seq INTEGER PRIMARY KEY AUTOINCREMENT,
+    generation_id INTEGER NOT NULL,
+    changed_paths_json TEXT NOT NULL,
+    prior_hashes_json TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS delta_patch_meta (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    generation_id INTEGER NOT NULL,
+    usage_json TEXT NOT NULL,
+    seam_state_blob BLOB NOT NULL,
+    wired_to_edges_blob BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS delta_patch_prior_payloads (
+    path TEXT NOT NULL,
+    content_hash INTEGER NOT NULL,
+    extraction_blob BLOB NOT NULL,
+    PRIMARY KEY (path, content_hash)
+) WITHOUT ROWID;
 "#;
 
 /// The `user_version` the Python engine's `index.sqlite` carries — a database

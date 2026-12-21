@@ -2337,6 +2337,13 @@ fn verify_and_install_staged_store(
         }
     }
 
+    // Remote cache archives deliberately omit the local resolver snapshot
+    // sidecar (`resolver-snapshot.bin.zst`); remove any stale local file so
+    // the next build populates a fresh sidecar cleanly.
+    if let Some(resolver_sidecar) = devmap_store::resolver_snapshot_sidecar_path(db_path) {
+        let _ = std::fs::remove_file(&resolver_sidecar);
+    }
+
     // Place any legacy resolution-reuse-* cache files safely under state_dir(root).
     // Delta reuse state now lives inside `devmap.sqlite` (`delta_resolution_meta`
     // and `delta_file_state`), so also remove any stale external
@@ -5971,6 +5978,55 @@ mod tests {
         .unwrap();
         assert_eq!(restored_meta.len(), large_size as u64);
         assert!(dst_db.is_file());
+
+        let _ = std::fs::remove_dir_all(&src_repo);
+        let _ = std::fs::remove_dir_all(&dst_repo);
+    }
+
+    #[test]
+    fn pack_excludes_resolver_snapshot_sidecar_and_unpack_sweeps_stale_sidecar() {
+        let _env = CacheEnvGuard::set(TEST_CACHE_KEY_B64);
+        let (src_repo, src_db) = build_indexed_repo("exclude-resolver-sidecar-src");
+        let dst_repo = scratch_dir("exclude-resolver-sidecar-dst");
+        let dst_db = devmap_extract::paths::store_path(&dst_repo);
+
+        // Place a local resolver snapshot sidecar beside the source store.
+        let src_sidecar = devmap_store::resolver_snapshot_sidecar_path(&src_db).unwrap();
+        std::fs::write(&src_sidecar, b"local resolver snapshot bytes").unwrap();
+
+        let repo_hash = resolve_repo_hash(&src_repo, None).unwrap();
+        let (archive, manifest, _digest) =
+            pack_store_to_bytes(&src_repo, &src_db, &repo_hash).unwrap();
+        assert!(
+            !manifest.entries.iter().any(|e| {
+                e.path
+                    .contains(devmap_store::RESOLVER_SNAPSHOT_SIDECAR_NAME)
+            }),
+            "remote cache archive must exclude resolver-snapshot.bin.zst: {:?}",
+            manifest.entries
+        );
+
+        // Place a stale local sidecar at destination; unpack must sweep it.
+        let dst_sidecar = devmap_store::resolver_snapshot_sidecar_path(&dst_db).unwrap();
+        std::fs::create_dir_all(dst_sidecar.parent().unwrap()).unwrap();
+        std::fs::write(&dst_sidecar, b"stale local resolver snapshot").unwrap();
+
+        unpack_bytes_into_store_opts(
+            &dst_repo,
+            &dst_db,
+            &archive,
+            &UnpackOptions {
+                expected_repo_hash: Some(repo_hash),
+                allow_foreign_repo: false,
+                require_git_head: false,
+                allow_plaintext: false,
+            },
+        )
+        .unwrap();
+        assert!(
+            !dst_sidecar.exists(),
+            "cache unpack must remove stale local resolver-snapshot.bin.zst"
+        );
 
         let _ = std::fs::remove_dir_all(&src_repo);
         let _ = std::fs::remove_dir_all(&dst_repo);

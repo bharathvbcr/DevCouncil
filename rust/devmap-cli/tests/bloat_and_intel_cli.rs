@@ -157,4 +157,79 @@ fn cli_bloat_and_intel_match_code_graph_json_and_support_scoping() {
         .as_array()
         .expect("god_nodes")
         .is_empty());
+
+    // Top-level CompositeCompleteness contract on clean CLI JSON for neighbors, bloat, and intel.
+    let neighbors = run_devmap_json(&root, &db, &["neighbors", "huge_worker"]);
+    for (name, payload) in [
+        ("neighbors", &neighbors),
+        ("bloat", &bloat),
+        ("intel", &intel),
+    ] {
+        assert!(
+            payload["truncated"].is_boolean(),
+            "{name} must expose top-level boolean truncated: {payload}"
+        );
+        assert!(
+            payload["source_freshness"].is_object(),
+            "{name} must expose top-level source_freshness: {payload}"
+        );
+        assert!(
+            payload.get("walk_incomplete").is_none(),
+            "clean {name} must omit walk_incomplete: {payload}"
+        );
+        assert!(
+            payload.get("honesty").is_none(),
+            "clean {name} must omit empty honesty: {payload}"
+        );
+    }
+}
+
+#[test]
+fn cli_bloat_and_intel_render_corpus_honesty_caveats_on_partial_parse() {
+    let root = temp_root("partial-corpus");
+    let db = root.join("index.sqlite");
+
+    write(&root, "src/ok.py", "def healthy():\n    return 1\n");
+    // Unparseable Python triggers AnalysisStatus::Partial in extraction coverage.
+    write(
+        &root,
+        "src/broken.py",
+        "def broken(:\n    if ???:\n        return ((((\n",
+    );
+
+    run_devmap_json(&root, &db, &["build", root.to_str().unwrap()]);
+
+    for cmd in ["bloat", "intel"] {
+        let json_out = run_devmap_json(&root, &db, &[cmd]);
+        assert!(
+            json_out["walk_incomplete"]
+                .as_str()
+                .is_some_and(|s| s.contains("partial")),
+            "{cmd} --json must expose top-level partial corpus walk_incomplete: {json_out}"
+        );
+        assert!(
+            json_out["honesty"]["caveats"]
+                .as_array()
+                .is_some_and(|c| !c.is_empty()),
+            "{cmd} --json must expose top-level honesty caveats: {json_out}"
+        );
+
+        let text_output = Command::new(env!("CARGO_BIN_EXE_devmap"))
+            .current_dir(&root)
+            .args(["--db"])
+            .arg(&db)
+            .arg(cmd)
+            .output()
+            .expect("run devmap text mode");
+        assert!(
+            text_output.status.success(),
+            "devmap {cmd} failed: {}",
+            String::from_utf8_lossy(&text_output.stderr)
+        );
+        let stdout = String::from_utf8_lossy(&text_output.stdout);
+        assert!(
+            stdout.contains("warning:") && stdout.contains("partial"),
+            "{cmd} text output must render corpus honesty warning:\n{stdout}"
+        );
+    }
 }

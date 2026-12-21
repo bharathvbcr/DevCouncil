@@ -1,0 +1,33 @@
+corpus: GitPulse@1303db83e (5,350 tracked files, 5,185 indexed files)
+devmap.sqlite: 1193033728 bytes (1137.77 MiB)
+resolver-snapshot.bin.zst: 61058228 bytes (58.23 MiB)
+page_size=16384, page_count=72817 (1137.77 MiB), freelist_count=0 (0.00 MiB), auto_vacuum=2, generations=2
+delta_resolution_meta: resolver_snapshot_blob=0 B, seam_state_blob=1.61 MiB, wired_to_edges_blob=0.01 MiB
+delta_file_state (5185 rows): deps_blob=29.53 MiB, edges_blob=12.52 MiB, unresolved_blob=13.13 MiB
+
+Top 25 dbstat objects:
+  generation_scoped_attribution_buckets            9372 pages ( 146.44 MiB)
+  unresolved_rows                                  7533 pages ( 117.70 MiB)
+  file_payloads                                    6600 pages ( 103.12 MiB)
+  edge_rows                                        5916 pages (  92.44 MiB)
+  idx_unresolved_rows_source_symbol                5383 pages (  84.11 MiB)
+  payload_literals                                 4570 pages (  71.41 MiB)
+  delta_file_state                                 3986 pages (  62.28 MiB)
+  ask_body_fts_content                             3179 pages (  49.67 MiB)
+  idx_payload_literals_value                       3053 pages (  47.70 MiB)
+  payload_clone_blocks                             2825 pages (  44.14 MiB)
+  sqlite_autoindex_unresolved_texts_1              2339 pages (  36.55 MiB)
+  unresolved_texts                                 2066 pages (  32.28 MiB)
+  generations                                      1849 pages (  28.89 MiB)
+  payload_nodes                                    1816 pages (  28.38 MiB)
+  generation_dead_symbols                          1431 pages (  22.36 MiB)
+  generation_edge_snapshots                        1249 pages (  19.52 MiB)
+  nodes_fts_content                                1246 pages (  19.47 MiB)
+  idx_unresolved_rows_callee                       1147 pages (  17.92 MiB)
+  ask_fts_content                                  1027 pages (  16.05 MiB)
+  ask_body_fts_data                                1021 pages (  15.95 MiB)
+  idx_unresolved_rows_live_source                   820 pages (  12.81 MiB)
+  nodes_fts_data                                    712 pages (  11.12 MiB)
+  generation_god_nodes                              606 pages (   9.47 MiB)
+  idx_edge_rows_source                              456 pages (   7.12 MiB)
+  idx_edge_rows_target                              442 pages (   6.91 MiB)

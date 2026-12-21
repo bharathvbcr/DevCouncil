@@ -88,6 +88,8 @@ mod global_rung_requires_no_other_evidence;
 #[cfg(feature = "parse")]
 mod go_build_variants_are_one_callee_set;
 #[cfg(feature = "parse")]
+mod go_dispatch_prod_partition;
+#[cfg(feature = "parse")]
 mod go_external_chains;
 #[cfg(feature = "parse")]
 mod go_field_references;
@@ -209,6 +211,8 @@ mod qualifier_scope_attack;
 mod qualifier_scope_other_families;
 #[cfg(feature = "parse")]
 mod real_corpus_resolution;
+#[cfg(feature = "parse")]
+mod receiver_metadata_dom_and_sql_builtins;
 #[cfg(feature = "parse")]
 mod reexport_chains;
 #[cfg(feature = "parse")]

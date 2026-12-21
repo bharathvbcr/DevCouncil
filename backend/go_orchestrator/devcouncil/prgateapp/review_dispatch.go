@@ -50,24 +50,26 @@ type ReviewDispatchDevMapSlice struct {
 // Credential isolation invariant: ReviewDispatchRequest NEVER carries GitHub
 // installation tokens or LLM provider credentials.
 type ReviewDispatchRequest struct {
-	Schema            string                      `json:"schema"`
-	JobID             string                      `json:"job_id"`
-	InstallationID    int64                       `json:"installation_id"`
-	CheckRunID        int64                       `json:"check_run_id"`
-	Owner             string                      `json:"owner"`
-	Repo              string                      `json:"repo"`
-	PullNumber        int                         `json:"pull_number"`
-	BaseSHA           string                      `json:"base_sha"`
-	HeadSHA           string                      `json:"head_sha"`
-	HeadRef           string                      `json:"head_ref,omitempty"`
-	IsCrossRepository bool                        `json:"is_cross_repository"`
-	Title             string                      `json:"title,omitempty"`
-	Description       string                      `json:"description,omitempty"`
-	DevMapSlices      []ReviewDispatchDevMapSlice `json:"devmap_slices,omitempty"`
-	BudgetEnvelope    BudgetEnvelope              `json:"budget_envelope"`
-	EgressConsent     EgressConsent               `json:"egress_consent"`
-	CallbackURL       string                      `json:"callback_url,omitempty"`
-	DispatchedAt      string                      `json:"dispatched_at"`
+	Schema                 string                      `json:"schema"`
+	JobID                  string                      `json:"job_id"`
+	InstallationID         int64                       `json:"installation_id"`
+	CheckRunID             int64                       `json:"check_run_id"`
+	Owner                  string                      `json:"owner"`
+	Repo                   string                      `json:"repo"`
+	PullNumber             int                         `json:"pull_number"`
+	BaseSHA                string                      `json:"base_sha"`
+	HeadSHA                string                      `json:"head_sha"`
+	HeadRef                string                      `json:"head_ref,omitempty"`
+	IsCrossRepository      bool                        `json:"is_cross_repository"`
+	Title                  string                      `json:"title,omitempty"`
+	Description            string                      `json:"description,omitempty"`
+	DevMapSlices           []ReviewDispatchDevMapSlice `json:"devmap_slices,omitempty"`
+	CheckoutLeaseToken     string                      `json:"checkout_lease_token,omitempty"`
+	CheckoutLeaseExpiresAt string                      `json:"checkout_lease_expires_at,omitempty"`
+	BudgetEnvelope         BudgetEnvelope              `json:"budget_envelope"`
+	EgressConsent          EgressConsent               `json:"egress_consent"`
+	CallbackURL            string                      `json:"callback_url,omitempty"`
+	DispatchedAt           string                      `json:"dispatched_at"`
 }
 
 // ReviewDispatcher enqueues metered `work.review.pr` jobs onto `gitpulse-relay`.
@@ -203,8 +205,12 @@ func (d *ScrubbingReviewDispatcher) DispatchReview(ctx context.Context, req Revi
 	if err := ValidateReviewDispatchRequest(req); err != nil {
 		return err
 	}
+	origLeaseToken := req.CheckoutLeaseToken
 	if err := d.Scrubber.ScrubStructured(ctx, &req, redact.StructuredOptions{}); err != nil {
 		return fmt.Errorf("scrub review dispatch request: %w", err)
+	}
+	if origLeaseToken != "" && req.CheckoutLeaseToken != origLeaseToken {
+		return errors.New("post-scrub review dispatch validation failed: checkout_lease_token was modified by redaction")
 	}
 	// Re-validate after scrubbing so a redacted envelope token or provider
 	// class fails closed instead of dispatching a corrupted request.

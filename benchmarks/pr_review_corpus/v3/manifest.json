@@ -65,7 +65,7 @@
       "base_sha": "9339ca99a43c550b5ee36e2afe524d1c90413461",
       "head_sha": "3b528665bc7de09f6f88f745563e88d2cdd8e148",
       "upstream_base_sha": "9339ca99a43c550b5ee36e2afe524d1c90413461",
-      "upstream_head_sha": "3b528665bc7de09f6f88f745563e88d2cdd8e148",
+      "upstream_head_sha": null,
       "title": "add format_decimal_str helper for string inputs",
       "description": "Injected unchecked unwrap() on untrusted string integer parsing in dtolnay/itoa.",
       "ground_truth_defects": [
@@ -152,7 +152,7 @@
       "base_sha": "ae205904e3ce1c8fc79300faf9c92b85c84fedbf",
       "head_sha": "f87da679d7c640c6eaea07cf0a3d8a0d769887b0",
       "upstream_base_sha": "ae205904e3ce1c8fc79300faf9c92b85c84fedbf",
-      "upstream_head_sha": "f87da679d7c640c6eaea07cf0a3d8a0d769887b0",
+      "upstream_head_sha": null,
       "title": "add matchOriginPrefix helper for configured origins",
       "description": "Injected CORS origin validation bypass in rs/cors using prefix matching and allowing empty origins unconditionally.",
       "ground_truth_defects": [
@@ -239,7 +239,7 @@
       "base_sha": "82632b66f5914e9946edce300e10633a3d5c0cb7",
       "head_sha": "575c2bd80655b28edda40af7d786bb05f1ca7c78",
       "upstream_base_sha": "82632b66f5914e9946edce300e10633a3d5c0cb7",
-      "upstream_head_sha": "575c2bd80655b28edda40af7d786bb05f1ca7c78",
+      "upstream_head_sha": null,
       "title": "add mergeOverlay convenience helper",
       "description": "Injected prototype pollution and inherited-property merge defect in unjs/defu.",
       "ground_truth_defects": [
@@ -326,7 +326,7 @@
       "base_sha": "4dcfeb429b89c45be4daeb19faedd83b885bb7ef",
       "head_sha": "dd68da302850d36defcce39ad0c6bfb48e0e36d2",
       "upstream_base_sha": "4dcfeb429b89c45be4daeb19faedd83b885bb7ef",
-      "upstream_head_sha": "dd68da302850d36defcce39ad0c6bfb48e0e36d2",
+      "upstream_head_sha": null,
       "title": "add normalizedExtension helper on FilePath",
       "description": "Injected force-unwrap crash on optional FilePath.extension in apple/swift-system.",
       "ground_truth_defects": [
@@ -413,7 +413,7 @@
       "base_sha": "672971d66a2ef9f85151e53283113f33d642dabd",
       "head_sha": "c6f783fe584eccc00548643d0e81f7ac5fb60c92",
       "upstream_base_sha": "672971d66a2ef9f85151e53283113f33d642dabd",
-      "upstream_head_sha": "c6f783fe584eccc00548643d0e81f7ac5fb60c92",
+      "upstream_head_sha": null,
       "title": "add verify_raw_signature helper",
       "description": "Injected non-constant-time signature comparison in pallets/itsdangerous.",
       "ground_truth_defects": [

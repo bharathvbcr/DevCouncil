@@ -11,15 +11,15 @@ other agents. It answers "who calls this?", "what does this change reach?",
 "which tests should I run?" and "what is dead?" locally from the command line
 or over MCP. No model key, no account, no cloud: the index lives
 in a `.devmap/` directory in your repository (add it to `.gitignore`).
-In our [multi-repo accuracy benchmark](benchmarks/results/accuracy/20261216-multirepo/REPORT.md)
-(113 breaking PRs and 55 `git bisect` regressions across `ripgrep`, `zap`, and
-`zod`), **blast-radius completeness is refuted** (`devmap impact` 33.2% micro
-recall with 85.8% `walk_incomplete`; `devmap blast` 45.4% recall with 97.4%
-`complete: false` vs `rg` 84.9% recall), so treat impact/blast output as a
+In our [multi-repo accuracy benchmark](benchmarks/results/accuracy/20261221-multirepo/REPORT.md)
+(80 breaking PRs and 40 `git bisect` regressions across 8 external repos at 3
+repeats), **blast-radius completeness is refuted** (`devmap impact` 43.2% micro
+recall with 82.5% `walk_incomplete`; `devmap blast` 48.6% recall with 100.0%
+`complete: false` vs `rg` 82.4% recall), so treat impact/blast output as a
 partial lower bound rather than a complete breakage check. **Regression suspects
-is also refuted** against `git blame` recency (`69.1%` vs `40.0%` Hit@1; `74.6%`
-vs `81.8%` Hit@5; `0.715` vs `0.566` MRR; `16.4%` fatal `symptom_not_found`
-refusal, `83.6%` `complete: false`).
+is also refuted** against `git blame` recency (`52.5%` vs `50.0%` Hit@1; `72.5%`
+vs `90.0%` Hit@5; `0.606` vs `0.660` MRR; `0.0%` fatal refusal, `82.5%`
+`complete: false`).
 
 [![Website](https://img.shields.io/badge/website-devcouncil.vbcr.dev-10B981?style=flat&logo=safari&logoColor=white)](https://devcouncil.vbcr.dev/)
 [![CI](https://github.com/bharathvbcr/DevCouncil/actions/workflows/ci.yml/badge.svg)](https://github.com/bharathvbcr/DevCouncil/actions/workflows/ci.yml)
@@ -98,7 +98,7 @@ devmap integrate claude             # or cursor, codex, antigravity, opencode, w
 | What would this unsaved edit break? | `devmap preview --file F --content -` | `devmap_preview` |
 | Which tests should I run? | `devmap affected NAME` | `devmap_affected_tests` |
 | What did my last commits reach? | `devmap blast --since REV` | `devmap_blast` |
-| Which commit could have caused this bug? *(refuted vs `git blame` recency: 74.6% vs 81.8% Hit@5, 16.4% `symptom_not_found` refusal; [report](benchmarks/results/accuracy/20261216-multirepo/REPORT.md))* | `devmap suspects SYMPTOM --since REV` | `devmap_suspects` |
+| Which commit could have caused this bug? *(refuted vs `git blame` recency: 72.5% vs 90.0% Hit@5, 0.0% fatal refusal, 82.5% `complete: false`; [report](benchmarks/results/accuracy/20261221-multirepo/REPORT.md))* | `devmap suspects SYMPTOM --since REV` | `devmap_suspects` |
 | Where is the code for a behaviour I can't name? | `devmap ask "QUESTION"` | `devmap_ask_evidence` |
 | What can I safely delete? | `devmap dead` | `devmap_dead_symbols` |
 

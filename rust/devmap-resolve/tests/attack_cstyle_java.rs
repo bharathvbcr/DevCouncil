@@ -1136,6 +1136,8 @@ fn a_synthetic_bare_call_named_like_a_class_is_not_a_constructor() {
         callee_name: "Thing".into(),
         receiver_expr: None,
         receiver_chain: None,
+        receiver_kind: None,
+        receiver_dom_type: None,
         span: Span {
             start_byte: at,
             end_byte: at + 1,

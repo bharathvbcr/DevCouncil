@@ -90,12 +90,54 @@ describe("check-docs-drift", () => {
     ]);
   });
 
-  it("checks all four target DevCouncil docs", () => {
+  it("checks all target DevCouncil docs including docs/parity/devmap.json", () => {
     assert.deepEqual(CHECKED_CLAIM_DOCS, [
       "docs/STACK.md",
       "docs/project-status.md",
       "docs/architecture.md",
       "docs/cli-reference.md",
+      "docs/parity/devmap.json",
     ]);
+  });
+
+  it("fails when docs/parity/devmap.json reports a drifted DevMap MCP tool count or store schema", () => {
+    const schemas = readSchemaVersions(DEFAULT_REPO_ROOT);
+    const mcpToolCount = countMcpTools(DEFAULT_REPO_ROOT);
+    const sampleMatrix = JSON.stringify(
+      {
+        schema_version: 4,
+        updated_date: "2026-12-21",
+        tools: [{ id: "devmap", name: "DevMap", category: "internal" }],
+        dimensions: [],
+        cells: [
+          {
+            tool_id: "devmap",
+            dimension_id: "mcp_tool_coverage",
+            status: "verified",
+            summary: `${mcpToolCount - 4} native MCP tools served via devmap mcp over stdio`,
+          },
+          {
+            tool_id: "devmap",
+            dimension_id: "index_build_incremental_time",
+            status: "verified",
+            summary: `2.50 s cold on DevCouncil (schema ${schemas.devmapStoreCurrent - 16}, min of 3)`,
+          },
+        ],
+      },
+      null,
+      2,
+    );
+    const failures = checkDocumentClaims("docs/parity/devmap.json", sampleMatrix, {
+      schemas,
+      mcpToolCount,
+    });
+    assert.ok(
+      failures.some((f) => f.includes("docs/parity/devmap.json") && f.includes("MCP tools")),
+      `expected MCP tool drift failure, got: ${failures.join("; ")}`,
+    );
+    assert.ok(
+      failures.some((f) => f.includes("docs/parity/devmap.json") && f.includes("schema")),
+      `expected store schema drift failure, got: ${failures.join("; ")}`,
+    );
   });
 });

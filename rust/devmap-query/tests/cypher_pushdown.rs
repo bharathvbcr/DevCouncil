@@ -93,8 +93,28 @@ fn cypher_pushdown_matches_code_graph_across_query_shapes() {
     ];
 
     for query in queries {
-        let expected = cypher::run(&graph, query, 50);
-        let actual = cypher::run_from_store(&store, query, 50, &cancel).unwrap();
+        let mut expected = cypher::run(&graph, query, 50);
+        let mut actual = cypher::run_from_store(&store, query, 50, &cancel).unwrap();
+        assert!(
+            actual.get("source_freshness").is_some(),
+            "store-backed cypher must emit source_freshness for query: {query}"
+        );
+        assert!(
+            expected.get("source_freshness").is_some(),
+            "graph-only cypher must emit source_freshness for query: {query}"
+        );
+        // Store-backed queries report store freshness and corpus-level
+        // unresolved-attribution caveats that the graph-only path cannot read.
+        if let Some(m) = actual.as_object_mut() {
+            m.remove("source_freshness");
+            m.remove("honesty");
+            m.remove("walk_incomplete");
+        }
+        if let Some(m) = expected.as_object_mut() {
+            m.remove("source_freshness");
+            m.remove("honesty");
+            m.remove("walk_incomplete");
+        }
         assert_eq!(
             actual, expected,
             "Cypher SQLite pushdown drifted from code_graph for query: {query}"

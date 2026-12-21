@@ -301,3 +301,231 @@ fn django_qualified_route_follows_package_reexport() {
         Some(ResolutionKind::ImportScoped)
     );
 }
+
+#[test]
+fn rust_blanket_method_requires_declared_crate_dep_and_trait_in_scope() {
+    use devmap_extract::{ProjectManifests, RustCrateManifest, RustDependency, RustDependencyPath};
+
+    let tauri_lib = "\
+pub trait CapabilityBuilder {
+    fn build(self) -> u32;
+}
+impl<T: Sized> CapabilityBuilder for T {
+    fn build(self) -> u32 { 1 }
+}
+pub struct LocalCap;
+pub fn same_crate(c: LocalCap) -> u32 {
+    c.build()
+}
+";
+    // Unrelated crate (no Cargo dep on `tauri`): `.build()` must abstain.
+    let wry_lib = "\
+pub struct WebViewBuilder;
+pub fn make(b: WebViewBuilder) -> u32 {
+    b.build()
+}
+";
+    // Dependent crate WITHOUT importing `CapabilityBuilder`: `.build()` must abstain.
+    let app_no_import = "\
+pub struct AppBuilder;
+pub fn make_without_trait(b: AppBuilder) -> u32 {
+    b.build()
+}
+";
+    // Dependent crate WITH `use tauri::CapabilityBuilder;`: `.build()` may bind.
+    let app_with_import = "\
+use tauri::CapabilityBuilder;
+pub struct WiredBuilder;
+pub fn make_with_trait(b: WiredBuilder) -> u32 {
+    b.build()
+}
+";
+
+    let files = [
+        ("tauri/src/lib.rs", tauri_lib),
+        ("wry/src/lib.rs", wry_lib),
+        ("app_no_import/src/lib.rs", app_no_import),
+        ("app_with_import/src/lib.rs", app_with_import),
+    ];
+    let extractions: Vec<Extraction> = files
+        .iter()
+        .map(|(path, src)| extract_file(path, src))
+        .collect();
+    let manifests = ProjectManifests {
+        rust_crates: vec![
+            RustCrateManifest {
+                dir: "tauri".to_string(),
+                names: vec!["tauri".to_string()],
+                ..RustCrateManifest::default()
+            },
+            RustCrateManifest {
+                dir: "wry".to_string(),
+                names: vec!["wry".to_string()],
+                ..RustCrateManifest::default()
+            },
+            RustCrateManifest {
+                dir: "app_no_import".to_string(),
+                names: vec!["app_no_import".to_string()],
+                dependencies: vec![RustDependency {
+                    name: "tauri".to_string(),
+                    path: Some(RustDependencyPath {
+                        base: "app_no_import".to_string(),
+                        path: "../tauri".to_string(),
+                        inherited: false,
+                    }),
+                    ..RustDependency::default()
+                }],
+                ..RustCrateManifest::default()
+            },
+            RustCrateManifest {
+                dir: "app_with_import".to_string(),
+                names: vec!["app_with_import".to_string()],
+                dependencies: vec![RustDependency {
+                    name: "tauri".to_string(),
+                    path: Some(RustDependencyPath {
+                        base: "app_with_import".to_string(),
+                        path: "../tauri".to_string(),
+                        inherited: false,
+                    }),
+                    ..RustDependency::default()
+                }],
+                ..RustCrateManifest::default()
+            },
+        ],
+        ..ProjectManifests::default()
+    };
+    let mut resolver = Resolver::new();
+    resolver.index_project_manifests(&manifests);
+    resolver.index_extractions(&extractions);
+    let result = resolver.resolve_all(&extractions).unwrap();
+
+    let has_call = |from: &str, to: &str| {
+        result
+            .edges
+            .iter()
+            .any(|e| e.source_symbol == from && e.target_symbol == to)
+    };
+    assert!(
+        has_call("tauri/src/lib.rs::same_crate", "tauri/src/lib.rs::T.build"),
+        "same-crate blanket impl with trait in scope must bind; edges={:?}",
+        result.edges
+    );
+    assert!(
+        !has_call("wry/src/lib.rs::make", "tauri/src/lib.rs::T.build"),
+        "unrelated crate without Cargo dep must not bind cross-crate blanket impl; edges={:?}",
+        result.edges
+    );
+    assert!(
+        !has_call(
+            "app_no_import/src/lib.rs::make_without_trait",
+            "tauri/src/lib.rs::T.build"
+        ),
+        "dependent crate without blanket trait in scope must not bind; edges={:?}",
+        result.edges
+    );
+    assert!(
+        has_call(
+            "app_with_import/src/lib.rs::make_with_trait",
+            "tauri/src/lib.rs::T.build"
+        ),
+        "dependent crate with blanket trait in scope must bind; edges={:?}",
+        result.edges
+    );
+}
+
+#[test]
+fn rust_absent_bare_call_declines_in_owned_file_but_allows_unowned_include_fragment() {
+    // `tauri/src/ipc/channel.rs` declares `pub fn plugin()`.
+    // An owned file in another crate (or even the same crate) that has a bare
+    // call/attribute `#![plugin(app)]` or `plugin()` with `RustOrigin::Absent`
+    // must NOT bind via `UniqueGlobal`.
+    // Meanwhile, an unowned `include!` fragment (outside `src/` and not
+    // declared via `mod`) preserves the explicit unowned-fragment exception.
+    let result = resolve_files(&[
+        ("tauri/src/lib.rs", "pub mod ipc;\n"),
+        ("tauri/src/ipc/mod.rs", "pub mod channel;\n"),
+        ("tauri/src/ipc/channel.rs", "pub fn plugin() {}\n"),
+        (
+            "other/src/lib.rs",
+            "#![plugin(app)]\npub fn boot() { plugin(); }\n",
+        ),
+        (
+            "fragments/included.rs",
+            "pub fn from_fragment() { plugin(); }\n",
+        ),
+    ]);
+
+    let has_call = |from_file: &str, to: &str| {
+        result.edges.iter().any(|e| {
+            e.source_file == from_file && e.edge_kind == EdgeKind::Calls && e.target_symbol == to
+        })
+    };
+    assert!(
+        !has_call("other/src/lib.rs", "tauri/src/ipc/channel.rs::plugin"),
+        "owned Rust file with RustOrigin::Absent bare call must abstain; edges={:?}",
+        result.edges
+    );
+    assert!(
+        has_call("fragments/included.rs", "tauri/src/ipc/channel.rs::plugin"),
+        "unowned include! fragment must preserve the bare-call UniqueGlobal exception; edges={:?}",
+        result.edges
+    );
+}
+
+#[test]
+fn rust_unproven_external_glob_declines_unique_global_while_in_repo_glob_binds() {
+    // `tao/src/platform/windows.rs` declares `pub type HWND = isize; pub type HMENU = isize;`.
+    // `muda/src/platform/windows.rs` glob-imports an external crate
+    // (`use windows_sys::Win32::Foundation::*;`) and references `HWND` and `HMENU`.
+    // Because no in-repo glob in scope resolves to `tao/src/platform/windows.rs`,
+    // `UniqueGlobal` must abstain.
+    // Meanwhile, `tao/src/user.rs` glob-imports `use crate::platform::windows::*;`,
+    // which resolves to `tao/src/platform/windows.rs`, so `HWND` still binds.
+    let result = resolve_files(&[
+        ("tao/src/lib.rs", "pub mod platform;\npub mod user;\n"),
+        ("tao/src/platform/mod.rs", "pub mod windows;\n"),
+        (
+            "tao/src/platform/windows.rs",
+            "pub type HWND = isize;\npub type HMENU = isize;\n",
+        ),
+        (
+            "tao/src/user.rs",
+            "use crate::platform::windows::*;\npub fn take_local(_w: HWND) {}\n",
+        ),
+        ("muda/src/lib.rs", "pub mod platform;\n"),
+        ("muda/src/platform/mod.rs", "pub mod windows;\n"),
+        (
+            "muda/src/platform/windows.rs",
+            "use windows_sys::Win32::Foundation::*;\npub fn attach(_w: HWND, _m: HMENU) {}\n",
+        ),
+    ]);
+
+    let has_ref = |from_file: &str, to_sym: &str| {
+        result.edges.iter().any(|e| {
+            e.source_file == from_file
+                && e.edge_kind == EdgeKind::References
+                && e.target_symbol == to_sym
+        })
+    };
+    assert!(
+        !has_ref(
+            "muda/src/platform/windows.rs",
+            "tao/src/platform/windows.rs::HWND"
+        ),
+        "external glob import must not bind HWND across crates via UniqueGlobal; edges={:?}",
+        result.edges
+    );
+    assert!(
+        !has_ref(
+            "muda/src/platform/windows.rs",
+            "tao/src/platform/windows.rs::HMENU"
+        ),
+        "external glob import must not bind HMENU across crates via UniqueGlobal; edges={:?}",
+        result.edges
+    );
+    assert!(
+        has_ref("tao/src/user.rs", "tao/src/platform/windows.rs::HWND"),
+        "in-repo glob import resolving to target_file must still bind; edges={:?}",
+        result.edges
+    );
+}

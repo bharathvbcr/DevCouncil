@@ -84,6 +84,10 @@ jobs:
 
       - name: Parity matrix
         run: npm run check:parity-matrix -- --fail-on-stale
+      - name: Accuracy baseline freshness & unit tests
+        run: |
+          python3 benchmarks/accuracy/check_freshness.py --fail-on-stale
+          python3 -m unittest benchmarks/accuracy/test_accuracy.py -v
       - name: Generated docs
         run: npm run check:gen-docs
       - name: Generated agent assets
@@ -97,6 +101,9 @@ jobs:
 
       - name: Workflow lint
         run: npm run check:workflows
+
+      - name: Pin parity and lag gate
+        run: npm run check:pin-parity
 
       # go.mod replaces Gusset with a sibling checkout, and the host links
       # rust/gusset-engine/target/release/libgusset.a. Neither is in this repo.

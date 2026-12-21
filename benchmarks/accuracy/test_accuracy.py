@@ -1230,6 +1230,266 @@ class AccuracyMetricsTest(unittest.TestCase):
             self.assertFalse(report["ok"])
             self.assertIn("--lang", " ".join(report["adapters"][0]["errors"]))
 
+    def test_run_repeated_retains_per_repeat_results_and_computes_accuracy_spread(self) -> None:
+        calls = iter([
+            {"files": ["a.rs"], "wall_s": 0.10},
+            {"files": ["a.rs", "b.rs"], "wall_s": 0.20},
+            {"files": ["a.rs", "c.rs"], "wall_s": 0.30},
+        ])
+        rep = ra.run_repeated(lambda: next(calls), repeats=3)
+        self.assertEqual(len(rep["repeat_results"]), 3)
+        self.assertEqual([r["files"] for r in rep["repeat_results"]], [["a.rs"], ["a.rs", "b.rs"], ["a.rs", "c.rs"]])
+
+        gt = {"a.rs", "b.rs"}
+        repeat_metrics = [
+            {**ra.compute_prf(set(r["files"]), gt), "wall_s": r["wall_s"]}
+            for r in rep["repeat_results"]
+        ]
+        # Repeat 0: tp=1,fp=0,fn=1 -> P=1.0, R=0.5
+        # Repeat 1: tp=2,fp=0,fn=0 -> P=1.0, R=1.0
+        # Repeat 2: tp=1,fp=1,fn=1 -> P=0.5, R=0.5
+        blast_rows = [
+            {
+                "repo": "r1",
+                "devmap_impact": {
+                    **ra.compute_prf(set(rep["files"]), gt),
+                    "wall_s": rep["wall_s"],
+                    "wall_samples_s": rep["wall_samples_s"],
+                    "repeat_metrics": repeat_metrics,
+                    "walk_incomplete": False,
+                    "unavailable": False,
+                    "truncated": False,
+                },
+            }
+        ]
+        agg = ra.aggregate_blast_arm(blast_rows, "devmap_impact")
+        sp = agg["spread"]
+        for key in ("micro_precision", "micro_recall", "macro_precision", "macro_recall", "wall_s"):
+            self.assertIn(key, sp)
+            self.assertIsNotNone(sp[key]["min"])
+            self.assertIsNotNone(sp[key]["median"])
+            self.assertIsNotNone(sp[key]["max"])
+            self.assertIsNotNone(sp[key]["p90"])
+        self.assertAlmostEqual(sp["micro_precision"]["min"], 0.5, places=4)
+        self.assertAlmostEqual(sp["micro_precision"]["median"], 1.0, places=4)
+        self.assertAlmostEqual(sp["micro_precision"]["max"], 1.0, places=4)
+        self.assertAlmostEqual(sp["micro_recall"]["min"], 0.5, places=4)
+        self.assertAlmostEqual(sp["micro_recall"]["median"], 0.5, places=4)
+        self.assertAlmostEqual(sp["micro_recall"]["max"], 1.0, places=4)
+
+        susp_rows = [
+            {
+                "repo": "r1",
+                "devmap_suspects": {
+                    "hit_at_1": 1,
+                    "hit_at_5": 1,
+                    "rr": 1.0,
+                    "refused": False,
+                    "complete": True,
+                    "wall_s": 0.2,
+                    "wall_samples_s": [0.1, 0.2, 0.3],
+                    "repeat_metrics": [
+                        {"hit_at_1": 0, "hit_at_5": 0, "rr": 0.0, "wall_s": 0.1},
+                        {"hit_at_1": 1, "hit_at_5": 1, "rr": 1.0, "wall_s": 0.2},
+                        {"hit_at_1": 1, "hit_at_5": 1, "rr": 1.0, "wall_s": 0.3},
+                    ],
+                },
+            }
+        ]
+        s_agg = ra.aggregate_suspects_arm(susp_rows, "devmap_suspects")
+        self.assertAlmostEqual(s_agg["spread"]["hit_at_5"]["min"], 0.0, places=4)
+        self.assertAlmostEqual(s_agg["spread"]["hit_at_5"]["median"], 1.0, places=4)
+        self.assertAlmostEqual(s_agg["spread"]["hit_at_5"]["max"], 1.0, places=4)
+
+    def test_render_report_includes_overall_and_per_repo_precision_recall_hit5_spread_tables(self) -> None:
+        sp_blast = {
+            "wall_s": {"min": 0.05, "median": 0.10, "max": 0.15, "p90": 0.14},
+            "micro_precision": {"min": 0.70, "median": 0.75, "max": 0.80, "p90": 0.79},
+            "micro_recall": {"min": 0.80, "median": 0.85, "max": 0.90, "p90": 0.89},
+            "macro_precision": {"min": 0.65, "median": 0.70, "max": 0.75, "p90": 0.74},
+            "macro_recall": {"min": 0.82, "median": 0.86, "max": 0.92, "p90": 0.91},
+        }
+        sp_susp = {
+            "wall_s": {"min": 0.10, "median": 0.12, "max": 0.18, "p90": 0.17},
+            "hit_at_5": {"min": 0.60, "median": 0.80, "max": 1.00, "p90": 0.96},
+        }
+        arm_blast = {
+            "cases": 2,
+            "tp": 4,
+            "fp": 1,
+            "fn": 1,
+            "micro_precision": 0.80,
+            "micro_recall": 0.80,
+            "micro_f1": 0.80,
+            "macro_precision": 0.75,
+            "macro_recall": 0.85,
+            "macro_f1": 0.80,
+            "min_wall_s": 0.05,
+            "median_wall_s": 0.10,
+            "max_wall_s": 0.15,
+            "iqr_wall_s": 0.05,
+            "walk_incomplete_count": 0,
+            "walk_incomplete_rate": 0.0,
+            "complete_false_count": 0,
+            "complete_false_rate": 0.0,
+            "seeds_capped_count": 0,
+            "seeds_capped_rate": 0.0,
+            "change_unattributed_count": 0,
+            "change_unattributed_rate": 0.0,
+            "lsp_ok_rate": 1.0,
+            "spread": sp_blast,
+        }
+        arm_susp = {
+            "cases": 2,
+            "hit_at_1": 0.50,
+            "hit_at_1_count": 1,
+            "hit_at_5": 0.80,
+            "hit_at_5_count": 2,
+            "mrr": 0.75,
+            "refusal_count": 0,
+            "refusal_rate": 0.0,
+            "incomplete_count": 0,
+            "incomplete_rate": 0.0,
+            "min_wall_s": 0.10,
+            "median_wall_s": 0.12,
+            "max_wall_s": 0.18,
+            "iqr_wall_s": 0.04,
+            "spread": sp_susp,
+        }
+        repo_meta = {
+            "name": "lz4",
+            "repo": "lz4/lz4",
+            "language": "c",
+            "pinned_commit": "abc123",
+            "lsp_server": "clangd",
+        }
+        summary = {
+            "run_id": "20261221-multirepo",
+            "provenance": {
+                "timestamp_utc": "2026-12-21T12:00:00Z",
+                "repeats": 3,
+                "load_1m_range": [0.1, 0.5],
+                "excluded_owner_repos": ["devcouncil"],
+                "repositories": [repo_meta],
+                "binaries": {"devmap": {"path": "/tmp/devmap", "sha256": "deadbeef"}},
+            },
+            "blast_radius": {
+                "cases": 2,
+                "overall": {
+                    "devmap_impact": arm_blast,
+                    "devmap_blast": arm_blast,
+                    "rg": arm_blast,
+                    "lsp": arm_blast,
+                },
+                "by_repo": {
+                    "lz4": {
+                        "devmap_impact": arm_blast,
+                        "devmap_blast": arm_blast,
+                        "rg": arm_blast,
+                        "lsp": arm_blast,
+                    }
+                },
+            },
+            "regression_suspects": {
+                "cases": 2,
+                "overall": {"devmap_suspects": arm_susp, "git_blame_recency": arm_susp},
+                "by_repo": {"lz4": {"devmap_suspects": arm_susp, "git_blame_recency": arm_susp}},
+            },
+            "verdicts": {
+                "blast_radius": {"verdict": "PASSED", "reasons": []},
+                "regression_suspects": {"verdict": "PASSED", "reasons": []},
+            },
+        }
+        report = ra.render_report(summary)
+        self.assertIn("### Repeat Spread (min / median / max / p90)", report)
+        self.assertIn("| `devmap impact` Micro Precision | 70.0% | 75.0% | 80.0% | 79.0% |", report)
+        self.assertIn("| `devmap impact` Micro Recall | 80.0% | 85.0% | 90.0% | 89.0% |", report)
+        self.assertIn("| `devmap impact` Macro Precision | 65.0% | 70.0% | 75.0% | 74.0% |", report)
+        self.assertIn("| `devmap impact` Macro Recall | 82.0% | 86.0% | 92.0% | 91.0% |", report)
+        self.assertIn("| `devmap suspects` Hit@5 | 60.0% | 80.0% | 100.0% | 96.0% |", report)
+        self.assertIn("### Per-Repository Repeat Spread (min / median / max / p90)", report)
+        self.assertIn("| `lz4/lz4` (c) | 70.0% / 75.0% / 80.0% / 79.0% |", report)
+
+    def test_check_freshness_enforces_age_repeats_coverage_and_spread(self) -> None:
+        from datetime import date
+        import tempfile
+        import check_freshness as cf
+
+        def _make_spread_blast() -> dict:
+            return {
+                "wall_s": {"min": 0.1, "median": 0.2, "max": 0.3, "p90": 0.28},
+                "micro_precision": {"min": 0.5, "median": 0.5, "max": 0.5, "p90": 0.5},
+                "micro_recall": {"min": 0.6, "median": 0.6, "max": 0.6, "p90": 0.6},
+                "macro_precision": {"min": 0.5, "median": 0.5, "max": 0.5, "p90": 0.5},
+                "macro_recall": {"min": 0.6, "median": 0.6, "max": 0.6, "p90": 0.6},
+            }
+
+        def _make_spread_susp() -> dict:
+            return {
+                "wall_s": {"min": 0.1, "median": 0.2, "max": 0.3, "p90": 0.28},
+                "hit_at_5": {"min": 0.7, "median": 0.7, "max": 0.7, "p90": 0.7},
+            }
+
+        def _write_fixture(root: Path, *, run_date: str = "2026-12-21", repeats: int = 3, repos: list[str] | None = None, null_spread: bool = False) -> tuple[Path, Path]:
+            repos = repos if repos is not None else ["lz4", "gson"]
+            corpus_path = root / "corpus.json"
+            corpus_path.write_text(json.dumps({"repositories": [{"name": "lz4"}, {"name": "gson"}]}))
+            results_dir = root / "results"
+            run_dir = results_dir / f"{run_date.replace('-', '')}-multirepo"
+            run_dir.mkdir(parents=True, exist_ok=True)
+            overall_b = _make_spread_blast()
+            if null_spread:
+                overall_b["micro_recall"] = {"min": None, "median": None, "max": None, "p90": None}
+            summary = {
+                "run_id": run_dir.name,
+                "run_date": run_date,
+                "provenance": {
+                    "timestamp_utc": f"{run_date}T00:00:00Z",
+                    "repeats": repeats,
+                    "repositories": [{"name": r} for r in repos],
+                },
+                "blast_radius": {
+                    "overall": {"devmap_impact": {"cases": len(repos), "spread": overall_b}},
+                    "by_repo": {r: {"devmap_impact": {"cases": 1, "spread": _make_spread_blast()}} for r in repos},
+                },
+                "regression_suspects": {
+                    "overall": {"devmap_suspects": {"cases": len(repos), "spread": _make_spread_susp()}},
+                    "by_repo": {r: {"devmap_suspects": {"cases": 1, "spread": _make_spread_susp()}} for r in repos},
+                },
+            }
+            (run_dir / "summary.json").write_text(json.dumps(summary))
+            return results_dir, corpus_path
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            # 1. Valid fresh 3-repeat run passes
+            res_ok, corp_ok = _write_fixture(root / "ok")
+            ok, errs, _ = cf.validate_accuracy_freshness(res_ok, corp_ok, as_of_date=date(2026, 12, 21))
+            self.assertTrue(ok, errs)
+
+            # 2. Stale (>90 days) fails
+            ok_stale, errs_stale, _ = cf.validate_accuracy_freshness(res_ok, corp_ok, as_of_date=date(2027, 4, 15))
+            self.assertFalse(ok_stale)
+            self.assertTrue(any("stale" in e for e in errs_stale), errs_stale)
+
+            # 3. Repeats < 3 fails
+            res_rep, corp_rep = _write_fixture(root / "rep", repeats=1)
+            ok_rep, errs_rep, _ = cf.validate_accuracy_freshness(res_rep, corp_rep, as_of_date=date(2026, 12, 21))
+            self.assertFalse(ok_rep)
+            self.assertTrue(any("repeats" in e for e in errs_rep), errs_rep)
+
+            # 4. Missing corpus repo fails
+            res_cov, corp_cov = _write_fixture(root / "cov", repos=["lz4"])
+            ok_cov, errs_cov, _ = cf.validate_accuracy_freshness(res_cov, corp_cov, as_of_date=date(2026, 12, 21))
+            self.assertFalse(ok_cov)
+            self.assertTrue(any("gson" in e for e in errs_cov), errs_cov)
+
+            # 5. Null spread field fails
+            res_null, corp_null = _write_fixture(root / "null", null_spread=True)
+            ok_null, errs_null, _ = cf.validate_accuracy_freshness(res_null, corp_null, as_of_date=date(2026, 12, 21))
+            self.assertFalse(ok_null)
+            self.assertTrue(any("micro_recall" in e for e in errs_null), errs_null)
+
 
 if __name__ == "__main__":
     unittest.main()
