@@ -1,0 +1,9 @@
+page_size|16384
+page_count|72875
+freelist_count|0
+generations|2
+deps_blob_bytes|15524891
+edges_blob_bytes|0
+unresolved_blob_bytes|0
+resolver_snapshot_bytes|50109917
+wired_to_bytes|6330
