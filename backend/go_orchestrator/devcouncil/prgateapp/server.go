@@ -637,13 +637,22 @@ func (s *Server) processJob(job prGateJob) {
 				dedupReq = s.buildDedupCheckRun(ctx, job.headSHA, suite.Dedup)
 
 				if suite.PRGateErr == nil && !isPRGateReportDegraded(suite.PRGate) && isVerifyReportCacheable(suite.Verify) {
-					patchKey := VerdictPatchKey{
-						InstallationID: job.installation.ID,
-						Owner:          job.owner,
-						Repo:           job.repoName,
-						BaseRef:        job.baseRef,
-						TargetPatchID:  suite.Dedup.TargetPatchID,
-						ToolVersion:    s.toolVersion,
+					blastComplete := suite.BlastComplete && suite.PRGate.Blast.Complete && !suite.PRGate.Blast.Error && len(suite.PRGate.Blast.Degraded) == 0
+					var patchKey VerdictPatchKey
+					if suite.DiffDigest != "" && blastComplete {
+						patchKey = VerdictPatchKey{
+							InstallationID: job.installation.ID,
+							Owner:          job.owner,
+							Repo:           job.repoName,
+							BaseRef:        job.baseRef,
+							DiffDigest:     suite.DiffDigest,
+							ToolVersion:    s.toolVersion,
+						}
+					}
+					var impactedFiles, touchedSymbols []string
+					if blastComplete {
+						impactedFiles = suite.ImpactedFiles
+						touchedSymbols = suite.TouchedSymbols
 					}
 					s.verdicts.Put(commitKey, patchKey, CachedVerdict{
 						PRGate:             suite.PRGate,
@@ -653,6 +662,9 @@ func (s *Server) processJob(job prGateJob) {
 						BaseSHA:            job.baseSHA,
 						HeadSHA:            job.headSHA,
 						ChangedFiles:       suite.Verify.ChangedFiles,
+						BlastComplete:      blastComplete,
+						ImpactedFiles:      impactedFiles,
+						TouchedSymbols:     touchedSymbols,
 						SiblingFingerprint: siblingFP,
 					})
 				}

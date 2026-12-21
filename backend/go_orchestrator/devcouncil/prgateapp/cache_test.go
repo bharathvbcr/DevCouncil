@@ -294,18 +294,18 @@ func TestWarmBaseCorruptionRecoveryFallsBackClosed(t *testing.T) {
 func TestVerdictCacheCleanRebasePatchIDReuseAndOverlapInvalidation(t *testing.T) {
 	fx := newGitHTTPFixture(t, "")
 	base1 := fx.commitFile("src/feature.rs", "pub fn calc() -> i32 {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n    let e = 5;\n    a + b + c + d + e\n}\n", "base1")
-	_ = fx.commitFile("docs/readme.md", "hello\n", "base1 docs")
+	_ = fx.commitFile("src/unrelated.rs", "pub fn unrelated() -> i32 { 1 }\n", "base1 unrelated")
 	base1 = runGit(t, fx.workDir, "rev-parse", "HEAD")
 
 	// PR branch modifies src/feature.rs near the bottom.
 	runGit(t, fx.workDir, "checkout", "-b", "pr-v1", base1)
 	head1 := fx.commitFile("src/feature.rs", "pub fn calc() -> i32 {\n    let a = 1;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n    let e = 50;\n    a + b + c + d + e\n}\n", "pr change e=50")
 
-	// Advance main to base2 touching ONLY an unrelated file (docs/readme.md).
+	// Advance main to base2 touching ONLY a disjoint indexed file (src/unrelated.rs).
 	runGit(t, fx.workDir, "checkout", "main")
-	base2 := fx.commitFile("docs/readme.md", "hello updated\n", "base2 unrelated docs")
+	base2 := fx.commitFile("src/unrelated.rs", "pub fn unrelated() -> i32 { 42 }\n", "base2 unrelated")
 
-	// Clean rebase of PR onto base2 (identical git patch-id --stable).
+	// Clean rebase of PR onto base2 (identical exact diff digest).
 	runGit(t, fx.workDir, "checkout", "-b", "pr-v2", base2)
 	runGit(t, fx.workDir, "cherry-pick", head1)
 	head2 := runGit(t, fx.workDir, "rev-parse", "HEAD")
@@ -314,7 +314,7 @@ func TestVerdictCacheCleanRebasePatchIDReuseAndOverlapInvalidation(t *testing.T)
 	runGit(t, fx.workDir, "checkout", "main")
 	base3 := fx.commitFile("src/feature.rs", "pub fn calc() -> i32 {\n    let a = 100;\n    let b = 2;\n    let c = 3;\n    let d = 4;\n    let e = 5;\n    a + b + c + d + e\n}\n", "base3 overlapping feature.rs")
 
-	// Rebase PR onto base3 (clean cherry-pick, identical patch-id, but overlapping base file changed!).
+	// Rebase PR onto base3 (clean cherry-pick, overlapping base file changed!).
 	runGit(t, fx.workDir, "checkout", "-b", "pr-v3", base3)
 	runGit(t, fx.workDir, "cherry-pick", head1)
 	head3 := runGit(t, fx.workDir, "rev-parse", "HEAD")
@@ -330,17 +330,23 @@ func TestVerdictCacheCleanRebasePatchIDReuseAndOverlapInvalidation(t *testing.T)
 	if err != nil {
 		t.Fatalf("NewRepoCacheManager: %v", err)
 	}
+	snapCache, err := NewSnapshotCache(t.TempDir(), 256<<20)
+	if err != nil {
+		t.Fatalf("NewSnapshotCache: %v", err)
+	}
 	verdicts := NewVerdictCache(30*time.Minute, 128)
 	devmapLog := filepath.Join(t.TempDir(), "devmap-calls.log")
 	devmapWrapper := writeWarmCacheCountingDevMapWrapper(t, realDevMap, devmapLog, "")
 
 	runner := &CLIRunner{
-		DevMapBin:   devmapWrapper,
-		DCVerifyBin: writeFakeDCVerify(t, ""),
-		BuildIndex:  true,
-		Timeout:     2 * time.Minute,
-		Cache:       cacheMgr,
+		DevMapBin:     devmapWrapper,
+		DCVerifyBin:   writeFakeDCVerify(t, ""),
+		BuildIndex:    true,
+		Timeout:       2 * time.Minute,
+		Cache:         cacheMgr,
+		SnapshotCache: snapCache,
 	}
+	publishBaseSnapshotForTest(t, runner, fx.workDir, base2, 3003, "acme", "rebase-demo")
 
 	const toolVer = "v1.0.0-schema6"
 
@@ -361,8 +367,8 @@ func TestVerdictCacheCleanRebasePatchIDReuseAndOverlapInvalidation(t *testing.T)
 	if err != nil || res1.PRGateErr != nil {
 		t.Fatalf("RunSuite #1 failed: err=%v prgateErr=%v", err, res1.PRGateErr)
 	}
-	if res1.Dedup.TargetPatchID == "" {
-		t.Fatalf("expected non-empty TargetPatchID")
+	if res1.DiffDigest == "" || !res1.BlastComplete {
+		t.Fatalf("expected non-empty DiffDigest and BlastComplete=true, got digest=%q blastComplete=%t", res1.DiffDigest, res1.BlastComplete)
 	}
 	if calls := countLinesMatching(t, devmapLog, "prgate-bundle"); calls != 1 {
 		t.Fatalf("expected 1 Stage 3 prgate-bundle invocation after run #1, got %d", calls)
@@ -382,22 +388,26 @@ func TestVerdictCacheCleanRebasePatchIDReuseAndOverlapInvalidation(t *testing.T)
 			Owner:          "acme",
 			Repo:           "rebase-demo",
 			BaseRef:        "main",
-			TargetPatchID:  res1.Dedup.TargetPatchID,
+			DiffDigest:     res1.DiffDigest,
 			ToolVersion:    toolVer,
 		},
 		CachedVerdict{
-			PRGate:       res1.PRGate,
-			Verify:       res1.Verify,
-			Dedup:        res1.Dedup,
-			DedupValid:   true,
-			BaseSHA:      base1,
-			HeadSHA:      head1,
-			ChangedFiles: []string{"src/feature.rs"},
+			PRGate:         res1.PRGate,
+			Verify:         res1.Verify,
+			Dedup:          res1.Dedup,
+			DedupValid:     true,
+			BaseSHA:        base1,
+			HeadSHA:        head1,
+			ChangedFiles:   []string{"src/feature.rs"},
+			BlastComplete:  res1.BlastComplete,
+			ImpactedFiles:  res1.ImpactedFiles,
+			TouchedSymbols: res1.TouchedSymbols,
 		},
 	)
 
-	// Run 2: clean rebase (base2, head2) where base1..base2 only touched docs/readme.md
-	// -> patch-ID cache HIT, Stage 3 NOT invoked (count stays 1).
+	// Run 2: clean rebase (base2, head2) where base1..base2 only touched disjoint
+	// indexed src/unrelated.rs and base2 snapshot is present in SnapshotCache
+	// -> exact-diff cache HIT, Stage 3 NOT invoked (count stays 1).
 	res2, err := runner.RunSuite(context.Background(), RunRequest{
 		InstallationID: 3003,
 		Owner:          "acme",
@@ -414,15 +424,15 @@ func TestVerdictCacheCleanRebasePatchIDReuseAndOverlapInvalidation(t *testing.T)
 	if err != nil || res2.PRGateErr != nil {
 		t.Fatalf("RunSuite #2 failed: err=%v prgateErr=%v", err, res2.PRGateErr)
 	}
-	if res2.Dedup.TargetPatchID != res1.Dedup.TargetPatchID {
-		t.Fatalf("expected identical patch-id on clean rebase: %q vs %q", res2.Dedup.TargetPatchID, res1.Dedup.TargetPatchID)
+	if res2.DiffDigest != res1.DiffDigest {
+		t.Fatalf("expected identical exact diff digest on clean rebase: %q vs %q", res2.DiffDigest, res1.DiffDigest)
 	}
 	if calls := countLinesMatching(t, devmapLog, "prgate-bundle"); calls != 1 {
-		t.Fatalf("expected clean-rebase patch-ID cache hit to skip Stage 3, got %d invocations", calls)
+		t.Fatalf("expected clean-rebase exact-diff cache hit to skip Stage 3, got %d invocations", calls)
 	}
 
 	// Run 3: rebase onto base3 where base2..base3 modified src/feature.rs (overlapping!)
-	// -> must MISS patch-ID cache and re-run Stage 3 (count becomes 2).
+	// -> must MISS cache and re-run Stage 3 (count becomes 2).
 	res3, err := runner.RunSuite(context.Background(), RunRequest{
 		InstallationID: 3003,
 		Owner:          "acme",
@@ -440,7 +450,7 @@ func TestVerdictCacheCleanRebasePatchIDReuseAndOverlapInvalidation(t *testing.T)
 		t.Fatalf("RunSuite #3 failed: err=%v prgateErr=%v", err, res3.PRGateErr)
 	}
 	if calls := countLinesMatching(t, devmapLog, "prgate-bundle"); calls != 2 {
-		t.Fatalf("expected overlapping base change to invalidate patch-ID reuse (want 2 Stage 3 invocations), got %d", calls)
+		t.Fatalf("expected overlapping base change to invalidate cache reuse (want 2 Stage 3 invocations), got %d", calls)
 	}
 }
 
@@ -655,7 +665,7 @@ func TestVerdictCacheBoundsTTLVersionSaltAndFailClosed(t *testing.T) {
 			Owner:          "acme",
 			Repo:           "demo",
 			BaseRef:        "main",
-			TargetPatchID:  patch,
+			DiffDigest:     patch,
 			ToolVersion:    ver,
 		}
 		rep := prgate.Report{Outcome: outcome}
@@ -752,7 +762,7 @@ func TestVerdictCacheBoundsTTLVersionSaltAndFailClosed(t *testing.T) {
 	if _, ok := cache.GetByCommit(VerdictCommitKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseSHA: baseSHA, HeadSHA: h1, ToolVersion: "v1"}); ok {
 		t.Fatalf("expected expired entry to miss")
 	}
-	if _, ok := cache.GetByPatchID(VerdictPatchKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseRef: "main", TargetPatchID: "p3", ToolVersion: "v1"}); ok {
+	if _, ok := cache.GetByPatchID(VerdictPatchKey{InstallationID: 1, Owner: "acme", Repo: "demo", BaseRef: "main", DiffDigest: "p3", ToolVersion: "v1"}); ok {
 		t.Fatalf("expected expired patch-id entry to miss")
 	}
 }
@@ -1024,4 +1034,253 @@ func TestRepoCacheManagerRestartJanitorEnforcesByteCapAndPrunesWorktrees(t *test
 	mgr.StartJanitor(ctx, 10*time.Millisecond)
 	time.Sleep(25 * time.Millisecond)
 	cancel()
+}
+
+// publishBaseSnapshotForTest builds a standalone DevMap index at baseSHA in a
+// detached worktree, packs its portable cache archive, and publishes it into
+// runner.SnapshotCache — matching Stage 4's BaseSHA snapshot publication.
+func publishBaseSnapshotForTest(t *testing.T, runner *CLIRunner, repoWorkDir, baseSHA string, instID int64, owner, repo string) {
+	t.Helper()
+	if runner == nil || runner.SnapshotCache == nil || strings.TrimSpace(runner.DevMapBin) == "" {
+		t.Fatalf("publishBaseSnapshotForTest requires runner with DevMapBin and SnapshotCache")
+	}
+	wtDir := filepath.Join(t.TempDir(), "snap-wt")
+	runGit(t, repoWorkDir, "worktree", "add", "--detach", "--force", wtDir, baseSHA)
+	defer func() {
+		runGit(t, repoWorkDir, "worktree", "remove", "--force", wtDir)
+		_ = forceRemoveAll(wtDir)
+	}()
+
+	ctx := context.Background()
+	baseEnv := os.Environ()
+	client := devmap.New(runner.DevMapBin, wtDir)
+	client.Timeout = time.Minute
+	client.Env = append(append([]string(nil), baseEnv...), "GOTOOLCHAIN=local")
+	if _, err := client.Build(ctx, time.Minute); err != nil {
+		t.Fatalf("devmap build for snapshot %s: %v", baseSHA, err)
+	}
+	binVer, schemaVer, ok := runner.devmapIdentity(ctx, baseEnv, t.TempDir())
+	if !ok {
+		t.Fatalf("devmapIdentity failed for %s", runner.DevMapBin)
+	}
+	storeDir := filepath.Dir(devmap.StorePath(wtDir))
+	archivePath := filepath.Join(storeDir, snapshotArchiveFileName)
+	if err := runner.runDevMapCachePack(ctx, wtDir, baseEnv, archivePath); err != nil {
+		t.Fatalf("devmap cache pack for %s: %v", baseSHA, err)
+	}
+	key := SnapshotKey{
+		InstallationID: instID,
+		Owner:          owner,
+		Repo:           repo,
+		BaseSHA:        baseSHA,
+		DevMapVersion:  binVer,
+		SchemaVersion:  schemaVer,
+	}
+	if err := runner.SnapshotCache.Put(key, storeDir); err != nil {
+		t.Fatalf("SnapshotCache.Put(%s): %v", baseSHA, err)
+	}
+	_ = os.Remove(archivePath)
+}
+
+func TestRebaseVerdictReuseRejectsWhitespaceEditAndCrossFileBaseDrift(t *testing.T) {
+	fx := newGitHTTPFixture(t, "")
+	_ = fx.commitFile("auth.py", "def verify_token(token):\n    if token == \"admin\":\n        return False\n    return False\n", "base1 auth")
+	_ = fx.commitFile("caller.py", "def run():\n    return 1\n", "base1 caller")
+	_ = fx.commitFile("services/billing/billing.py", "def charge(amount):\n    return amount\n", "base1 billing")
+	_ = fx.commitFile("docs/notes.txt", "initial notes\n", "base1 docs")
+	base1 := runGit(t, fx.workDir, "rev-parse", "HEAD")
+
+	// PR v1 on base1: modifies auth.py (keeps return True indented inside if).
+	runGit(t, fx.workDir, "checkout", "-b", "pr-auth", base1)
+	head1 := fx.commitFile("auth.py", "def verify_token(token):\n    if token == \"admin\":\n        return True\n    return False\n", "pr auth return True")
+
+	// PR v2 on the SAME base1: whitespace-significant Python indentation edit
+	// (identical `git patch-id --stable`, different exact diff digest).
+	runGit(t, fx.workDir, "checkout", "-b", "pr-auth-pure-indent", base1)
+	headPureIndent := fx.commitFile("auth.py", "def verify_token(token):\n    if token == \"admin\":\n     return True\n    return False\n", "pr auth pure indentation edit")
+
+	// Advance main linearly so each rebase step has cached.BaseSHA as direct ancestor:
+	// 1) baseBillingSnap: disjoint indexed services/billing/billing.py (WITH complete snapshot -> HIT).
+	runGit(t, fx.workDir, "checkout", "main")
+	baseBillingSnap := fx.commitFile("services/billing/billing.py", "def charge(amount):\n    return amount + 2\n", "base edits billing with snapshot")
+	runGit(t, fx.workDir, "checkout", "-b", "pr-on-billing-snap", baseBillingSnap)
+	runGit(t, fx.workDir, "cherry-pick", head1)
+	headBillingSnap := runGit(t, fx.workDir, "rev-parse", "HEAD")
+
+	// 2) baseBillingNoSnap: disjoint indexed services/billing/billing.py (NO snapshot -> FAIL CLOSED).
+	runGit(t, fx.workDir, "checkout", "main")
+	baseBillingNoSnap := fx.commitFile("services/billing/billing.py", "def charge(amount):\n    return amount + 3\n", "base edits billing without snapshot")
+	runGit(t, fx.workDir, "checkout", "-b", "pr-on-billing-nosnap", baseBillingNoSnap)
+	runGit(t, fx.workDir, "cherry-pick", head1)
+	headBillingNoSnap := runGit(t, fx.workDir, "rev-parse", "HEAD")
+
+	// 3) baseUnindexed: unindexed docs/notes.txt (WITH snapshot -> FAIL CLOSED).
+	runGit(t, fx.workDir, "checkout", "main")
+	baseUnindexed := fx.commitFile("docs/notes.txt", "updated notes\n", "base edits unindexed docs/notes.txt")
+	runGit(t, fx.workDir, "checkout", "-b", "pr-on-unindexed", baseUnindexed)
+	runGit(t, fx.workDir, "cherry-pick", head1)
+	headUnindexed := runGit(t, fx.workDir, "rev-parse", "HEAD")
+
+	// 4) basePolicy: policy file .devcouncil.yaml (WITH snapshot -> FAIL CLOSED).
+	runGit(t, fx.workDir, "checkout", "main")
+	basePolicy := fx.commitFile(".devcouncil.yaml", "mode: enforce\n", "base edits .devcouncil.yaml")
+	runGit(t, fx.workDir, "checkout", "-b", "pr-on-policy", basePolicy)
+	runGit(t, fx.workDir, "cherry-pick", head1)
+	headPolicy := runGit(t, fx.workDir, "rev-parse", "HEAD")
+
+	// 5) baseCaller: caller.py imports and calls auth.py::verify_token (WITH snapshot -> FAIL CLOSED).
+	runGit(t, fx.workDir, "checkout", "main")
+	baseCaller := fx.commitFile("caller.py", "from auth import verify_token\n\ndef run():\n    return verify_token(\"admin\")\n", "base adds caller of auth.verify_token")
+	runGit(t, fx.workDir, "checkout", "-b", "pr-on-caller", baseCaller)
+	runGit(t, fx.workDir, "cherry-pick", head1)
+	headCaller := runGit(t, fx.workDir, "rev-parse", "HEAD")
+
+	fx.pushAll()
+
+	realDevMap := testsupport.Devmap(t)
+	devmapLog := filepath.Join(t.TempDir(), "devmap-calls.log")
+	devmapWrapper := writeWarmCacheCountingDevMapWrapper(t, realDevMap, devmapLog, "")
+
+	dcverifyCountFile := filepath.Join(t.TempDir(), "dcverify.count")
+	readDCVerifyCount := func() int {
+		b, err := os.ReadFile(dcverifyCountFile)
+		if err != nil {
+			return 0
+		}
+		return len(strings.Fields(string(b)))
+	}
+
+	snapCache, err := NewSnapshotCache(t.TempDir(), 256<<20)
+	if err != nil {
+		t.Fatalf("NewSnapshotCache: %v", err)
+	}
+	cliRunner := &CLIRunner{
+		DevMapBin:     devmapWrapper,
+		DCVerifyBin:   writeFakeDCVerify(t, dcverifyCountFile),
+		BuildIndex:    true,
+		Timeout:       2 * time.Minute,
+		SnapshotCache: snapCache,
+	}
+
+	const instID int64 = 9090
+	// Publish complete snapshots for baseBillingSnap, baseUnindexed, basePolicy,
+	// and baseCaller. Intentionally do NOT publish a snapshot for baseBillingNoSnap.
+	publishBaseSnapshotForTest(t, cliRunner, fx.workDir, baseBillingSnap, instID, "acme", "py-monorepo")
+	publishBaseSnapshotForTest(t, cliRunner, fx.workDir, baseUnindexed, instID, "acme", "py-monorepo")
+	publishBaseSnapshotForTest(t, cliRunner, fx.workDir, basePolicy, instID, "acme", "py-monorepo")
+	publishBaseSnapshotForTest(t, cliRunner, fx.workDir, baseCaller, instID, "acme", "py-monorepo")
+
+	gh := &fakeGitHub{}
+	srv := NewServer(ServerConfig{
+		WebhookSecret: testSecret,
+		GitHub:        gh,
+		Runner:        cliRunner,
+		ToolVersion:   "test-tool-v2",
+	})
+	defer func() { _ = srv.Shutdown(context.Background()) }()
+
+	repo := RepositoryBody{
+		ID:         909,
+		Name:       "py-monorepo",
+		FullName:   "acme/py-monorepo",
+		Visibility: "public",
+		CloneURL:   fx.cloneURL,
+		Owner:      AccountOwner{ID: 100, Login: "acme"},
+	}
+
+	runPR := func(delivery, action, baseSHA, headSHA string) {
+		t.Helper()
+		rec := sendSignedWebhook(t, srv.Handler(), "pull_request", delivery, PullRequestEvent{
+			Action:       action,
+			Number:       42,
+			PullRequest:  PullRequestBody{Number: 42, Base: GitCommitRef{SHA: baseSHA, Ref: "main"}, Head: GitCommitRef{SHA: headSHA, Ref: "pr-auth"}},
+			Repository:   repo,
+			Installation: InstallationRef{ID: instID},
+		})
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("%s status = %d, want 202", delivery, rec.Code)
+		}
+		if err := srv.WaitIdle(context.Background()); err != nil {
+			t.Fatalf("%s WaitIdle: %v", delivery, err)
+		}
+	}
+
+	// 1. Initial PR run on (base1, head1) -> cold run (Stage 2=1, Stage 3=1).
+	runPR("reb-1", "opened", base1, head1)
+	if gotV, gotB := readDCVerifyCount(), countLinesMatching(t, devmapLog, "prgate-bundle"); gotV != 1 || gotB != 1 {
+		t.Fatalf("after initial run: dcverify=%d prgate-bundle=%d, want 1, 1", gotV, gotB)
+	}
+
+	// 2. Whitespace-significant Python indentation edit on same base1 -> MUST MISS cache!
+	runPR("reb-2-indent", "synchronize", base1, headPureIndent)
+	if gotV, gotB := readDCVerifyCount(), countLinesMatching(t, devmapLog, "prgate-bundle"); gotV != 2 || gotB != 2 {
+		t.Fatalf("Python indentation edit must miss verdict cache: dcverify=%d prgate-bundle=%d, want 2, 2", gotV, gotB)
+	}
+
+	// 3. Rebase onto baseBillingSnap (disjoint indexed services/billing/billing.py WITH complete snapshot) -> MUST HIT cache!
+	runPR("reb-3-disjoint-hit", "synchronize", baseBillingSnap, headBillingSnap)
+	if gotV, gotB := readDCVerifyCount(), countLinesMatching(t, devmapLog, "prgate-bundle"); gotV != 2 || gotB != 2 {
+		t.Fatalf("clean rebase over disjoint indexed package with complete snapshot should reuse cached verdict: dcverify=%d prgate-bundle=%d, want 2, 2", gotV, gotB)
+	}
+
+	// 4. Rebase onto baseBillingNoSnap (disjoint indexed package, but NO snapshot) -> MUST FAIL CLOSED (MISS)!
+	runPR("reb-4-nosnap", "synchronize", baseBillingNoSnap, headBillingNoSnap)
+	if gotV, gotB := readDCVerifyCount(), countLinesMatching(t, devmapLog, "prgate-bundle"); gotV != 3 || gotB != 3 {
+		t.Fatalf("rebase without req.BaseSHA DevMap snapshot must fail closed: dcverify=%d prgate-bundle=%d, want 3, 3", gotV, gotB)
+	}
+
+	// 5. Rebase onto baseUnindexed where unindexed docs/notes.txt changed -> MUST FAIL CLOSED (MISS)!
+	runPR("reb-5-unindexed", "synchronize", baseUnindexed, headUnindexed)
+	if gotV, gotB := readDCVerifyCount(), countLinesMatching(t, devmapLog, "prgate-bundle"); gotV != 4 || gotB != 4 {
+		t.Fatalf("base edit to unindexed file must fail closed: dcverify=%d prgate-bundle=%d, want 4, 4", gotV, gotB)
+	}
+
+	// 6. Rebase onto basePolicy where .devcouncil.yaml changed -> MUST MISS cache!
+	runPR("reb-6-policy", "synchronize", basePolicy, headPolicy)
+	if gotV, gotB := readDCVerifyCount(), countLinesMatching(t, devmapLog, "prgate-bundle"); gotV != 5 || gotB != 5 {
+		t.Fatalf("base edit to .devcouncil.yaml must miss verdict cache: dcverify=%d prgate-bundle=%d, want 5, 5", gotV, gotB)
+	}
+
+	// 7. Rebase onto baseCaller where caller.py imports and calls auth.py -> MUST MISS cache!
+	runPR("reb-7-caller", "synchronize", baseCaller, headCaller)
+	if gotV, gotB := readDCVerifyCount(), countLinesMatching(t, devmapLog, "prgate-bundle"); gotV != 6 || gotB != 6 {
+		t.Fatalf("base edit adding caller.py -> auth.py must miss verdict cache: dcverify=%d prgate-bundle=%d, want 6, 6", gotV, gotB)
+	}
+}
+
+func TestRebaseInvalidatingBasePaths(t *testing.T) {
+	mustInvalidate := []string{
+		".devcouncil.yaml",
+		".devcouncil.yml",
+		".devcouncil/config.toml",
+		".github/workflows/ci.yml",
+		"go.mod",
+		"backend/go_orchestrator/go.mod",
+		"Cargo.toml",
+		"rust/Cargo.toml",
+		"package.json",
+		"pyproject.toml",
+		"requirements.txt",
+		"requirements-dev.txt",
+		"Makefile",
+		"Dockerfile",
+		"tests/conftest.py",
+	}
+	for _, p := range mustInvalidate {
+		if !isRebaseInvalidatingBasePath(p) {
+			t.Errorf("isRebaseInvalidatingBasePath(%q) = false, want true", p)
+		}
+	}
+
+	mustAllow := []string{
+		"services/billing/billing.py",
+		"src/unrelated.rs",
+		"backend/go_orchestrator/devcouncil/prgateapp/runner.go",
+		"packages/ui/button.tsx",
+	}
+	for _, p := range mustAllow {
+		if isRebaseInvalidatingBasePath(p) {
+			t.Errorf("isRebaseInvalidatingBasePath(%q) = true, want false", p)
+		}
+	}
 }
