@@ -17,7 +17,7 @@ pub mod bounded;
 pub mod cancel;
 pub mod cas;
 pub mod code_graph;
-pub use crate::engine::context_pack;
+pub use crate::engine::{context_pack, BLAST_LAYER_NODE_SAMPLE};
 pub mod contract;
 pub mod cypher;
 pub mod delta;

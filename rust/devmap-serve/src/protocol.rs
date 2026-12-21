@@ -727,6 +727,10 @@ pub enum IpcCommand {
         /// answer.
         #[serde(default)]
         layers: bool,
+        /// Optional pagination cursor returned in `blast_radius.next_cursor`.
+        /// Requires `layers: true`.
+        #[serde(default)]
+        cursor: Option<devmap_query::BlastBandCursor>,
     },
     Trace {
         from: String,
@@ -830,6 +834,9 @@ pub enum IpcCommand {
         /// Symbol kinds. One unknown entry refuses the call.
         #[serde(default)]
         kinds: Vec<String>,
+        /// Optional pagination cursor returned in `blast_radius.next_cursor`.
+        #[serde(default)]
+        cursor: Option<devmap_query::BlastBandCursor>,
     },
     /// Where a string value is written, exact or by prefix.
     ///
@@ -888,6 +895,9 @@ pub enum IpcCommand {
         min_confidence: f32,
         #[serde(default)]
         min_rung: Option<String>,
+        /// Optional pagination cursor returned in `blast_radius.next_cursor`.
+        #[serde(default)]
+        cursor: Option<devmap_query::BlastBandCursor>,
     },
     /// Which commits since `since` could have caused a symptom.
     ///
@@ -918,6 +928,9 @@ pub enum IpcCommand {
         depth: u32,
         #[serde(default)]
         budget: Option<u32>,
+        /// Optional pagination cursor returned in `next_cursor`.
+        #[serde(default)]
+        cursor: Option<devmap_query::BlastBandCursor>,
     },
     /// HTTP routes, their handlers, their middleware, and the clients that
     /// call them — `devmap routes`.
@@ -1556,6 +1569,26 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
                 .to_string(),
         );
     }
+    if let IpcCommand::Impact {
+        layers: false,
+        cursor: Some(_),
+        ..
+    } = &request.command
+    {
+        return Err(
+            "impact `cursor` requires `layers: true`: pagination applies to `blast_radius` depth bands"
+                .to_string(),
+        );
+    }
+    match &request.command {
+        IpcCommand::Impact { cursor, .. }
+        | IpcCommand::Explore { cursor, .. }
+        | IpcCommand::Affected { cursor, .. }
+        | IpcCommand::Blast { cursor, .. } => {
+            validate_blast_cursor_input(cursor.as_ref())?;
+        }
+        _ => {}
+    }
 
     let (text, budget, depth, min_confidence) = match &request.command {
         IpcCommand::Handshake { .. } | IpcCommand::Build { .. } | IpcCommand::Status { .. } => {
@@ -1587,6 +1620,7 @@ pub(crate) fn validate_request(request: &IpcRequest) -> Result<(), String> {
             at,
             depth,
             budget,
+            cursor: _,
         } => {
             for (name, value) in [("since", since), ("at", at)] {
                 if value.as_ref().is_some_and(|v| v.len() > MAX_QUERY_BYTES) {
@@ -2730,6 +2764,134 @@ pub(crate) fn apply_optional_budget(
         .map_err(|refusal| anyhow::anyhow!(refusal))
 }
 
+fn validate_blast_cursor_input(
+    cursor: Option<&devmap_query::BlastBandCursor>,
+) -> Result<(), String> {
+    let Some(cursor) = cursor else {
+        return Ok(());
+    };
+    if cursor.depth == 0 {
+        return Err("blast pagination cursor depth must be at least 1".to_string());
+    }
+    if cursor.page_limit == Some(0) {
+        return Err("blast pagination cursor page_limit must be at least 1".to_string());
+    }
+    if let Some(after) = cursor.after_symbol.as_deref() {
+        if after.len() > MAX_QUERY_BYTES {
+            return Err(format!(
+                "blast pagination cursor after_symbol exceeds {MAX_QUERY_BYTES} bytes"
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Paginate a [`dc_regress::BlastReport`]'s `impacted` list deterministically in
+/// `(distance ASC, qualified_name ASC)` order using [`devmap_query::BlastBandCursor`]
+/// semantics.
+///
+/// Single-page calls without `cursor` whose bands all fit within
+/// [`devmap_query::BLAST_LAYER_NODE_SAMPLE`] leave `report.impacted` untouched
+/// and return `(0, None)` for full backward compatibility.
+fn paginate_blast_report(
+    report: &mut dc_regress::BlastReport,
+    cursor: Option<&devmap_query::BlastBandCursor>,
+    generation_id: Option<u32>,
+) -> (u32, Option<devmap_query::BlastBandCursor>) {
+    let effective_page_limit = cursor
+        .and_then(|c| c.page_limit)
+        .unwrap_or(devmap_query::BLAST_LAYER_NODE_SAMPLE);
+    let start_depth = cursor.map(|c| c.depth).unwrap_or(1).max(1);
+    let after_symbol = cursor.and_then(|c| c.after_symbol.as_deref());
+
+    let mut bands: std::collections::BTreeMap<usize, Vec<dc_regress::ImpactedSymbol>> =
+        std::collections::BTreeMap::new();
+    for sym in &report.impacted {
+        bands
+            .entry((sym.distance as usize).max(1))
+            .or_default()
+            .push(sym.clone());
+    }
+    for members in bands.values_mut() {
+        members.sort_by(|a, b| a.qualified_name.cmp(&b.qualified_name));
+    }
+
+    // Fast path: single-page call with no cursor and every band within page_limit.
+    if cursor.is_none()
+        && bands
+            .values()
+            .all(|members| members.len() <= effective_page_limit)
+    {
+        return (0, None);
+    }
+
+    let mut page_impacted: Vec<dc_regress::ImpactedSymbol> = Vec::new();
+    let mut hit_band_limit = false;
+    let mut omitted_in_capped: usize = 0;
+    let mut omitted_in_overflow: usize = 0;
+    let mut capped_cursor: Option<(usize, Option<String>)> = None;
+    let mut first_overflow_depth: Option<usize> = None;
+
+    for (depth, members) in bands {
+        if depth < start_depth {
+            continue;
+        }
+        if hit_band_limit {
+            omitted_in_overflow = omitted_in_overflow.saturating_add(members.len());
+            if first_overflow_depth.is_none() && !members.is_empty() {
+                first_overflow_depth = Some(depth);
+            }
+            continue;
+        }
+        let eligible: Vec<dc_regress::ImpactedSymbol> = members
+            .into_iter()
+            .filter(|sym| {
+                if depth == start_depth {
+                    after_symbol.is_none_or(|after| sym.qualified_name.as_str() > after)
+                } else {
+                    true
+                }
+            })
+            .collect();
+        if eligible.is_empty() {
+            continue;
+        }
+        let take_count = eligible.len().min(effective_page_limit);
+        let remaining_in_band = eligible.len().saturating_sub(take_count);
+        page_impacted.extend(eligible.into_iter().take(take_count));
+        if remaining_in_band > 0 {
+            hit_band_limit = true;
+            omitted_in_capped = remaining_in_band;
+            capped_cursor = Some((
+                depth,
+                page_impacted.last().map(|s| s.qualified_name.clone()),
+            ));
+        }
+    }
+
+    report.impacted = page_impacted;
+    let total_omitted =
+        u32::try_from(omitted_in_capped.saturating_add(omitted_in_overflow)).unwrap_or(u32::MAX);
+    let next_cursor = if total_omitted == 0 {
+        None
+    } else if let Some((depth, after_symbol)) = capped_cursor {
+        Some(devmap_query::BlastBandCursor {
+            depth,
+            after_symbol,
+            page_limit: Some(effective_page_limit),
+            generation_id,
+        })
+    } else {
+        first_overflow_depth.map(|depth| devmap_query::BlastBandCursor {
+            depth,
+            after_symbol: None,
+            page_limit: Some(effective_page_limit),
+            generation_id,
+        })
+    };
+    (total_omitted, next_cursor)
+}
+
 /// Whether the persisted index is actually current.
 ///
 /// K-A6. Two different claims that an empty store pulls apart: *nothing is
@@ -3416,17 +3578,21 @@ pub(crate) fn dispatch_with_stacked(
             min_rung,
             access_modes,
             layers: true,
+            cursor,
         } => {
             // `min_rung` and `access_modes` alongside `layers` were refused in
             // `validate_request`, so both are `None` here by construction.
             debug_assert!(min_rung.is_none());
             debug_assert!(access_modes.is_none());
-            Ok(serde_json::to_value(engine.impact_layered(Request {
-                query: target,
-                token_budget: budget,
-                min_confidence,
-                max_depth: depth,
-            })?)?)
+            Ok(serde_json::to_value(engine.impact_layered_with_cursor(
+                Request {
+                    query: target,
+                    token_budget: budget,
+                    min_confidence,
+                    max_depth: depth,
+                },
+                cursor.as_ref(),
+            )?)?)
         }
         IpcCommand::Impact {
             target,
@@ -3436,7 +3602,9 @@ pub(crate) fn dispatch_with_stacked(
             min_rung,
             access_modes,
             layers: false,
+            cursor,
         } => {
+            debug_assert!(cursor.is_none());
             let modes = parsed_access_modes(&access_modes);
             Ok(serde_json::to_value(engine.impact_at_rung(
                 Request {
@@ -3645,17 +3813,19 @@ pub(crate) fn dispatch_with_stacked(
             paths,
             languages,
             kinds,
+            cursor,
         } => {
             let filter = devmap_query::NameQueryFilter::new(&paths, &languages, &kinds)
                 .map_err(anyhow::Error::msg)?;
             let effective_confidence = min_confidence.max(rung_floor(&min_rung));
-            Ok(serde_json::to_value(engine.explore_filtered(
+            Ok(serde_json::to_value(engine.explore_filtered_with_cursor(
                 &query,
                 limit,
                 budget,
                 effective_confidence,
                 depth,
                 filter.as_ref(),
+                cursor.as_ref(),
             )?)?)
         }
         IpcCommand::Literals {
@@ -3708,11 +3878,13 @@ pub(crate) fn dispatch_with_stacked(
             depth,
             min_confidence,
             min_rung,
-        } => Ok(serde_json::to_value(engine.affected_tests(
+            cursor,
+        } => Ok(serde_json::to_value(engine.affected_tests_with_cursor(
             &targets,
             budget,
             min_confidence.max(rung_floor(&min_rung)),
             depth,
+            cursor.as_ref(),
         )?)?),
         IpcCommand::Suspects {
             symptom,
@@ -3742,16 +3914,35 @@ pub(crate) fn dispatch_with_stacked(
             at,
             depth,
             budget,
+            cursor,
         } => {
             // The selector first, before the store is touched: an argument the
             // caller can fix must not be masked by an environment problem they
             // cannot.
             let selector = blast_selector(since.as_deref(), at.as_deref())
                 .map_err(|error| anyhow::anyhow!(error))?;
+            validate_blast_cursor_input(cursor.as_ref())
+                .map_err(|error| anyhow::anyhow!(error))?;
+            let current_generation = store.latest_generation_id()?;
+            if let Some(expected_gen) = cursor.as_ref().and_then(|c| c.generation_id) {
+                match current_generation {
+                    Some(actual) if actual == expected_gen => {}
+                    Some(actual) => {
+                        anyhow::bail!(
+                            "blast pagination cursor generation mismatch: cursor expects generation {expected_gen}, store is at generation {actual}"
+                        );
+                    }
+                    None => {
+                        anyhow::bail!(
+                            "blast pagination cursor generation mismatch: cursor expects generation {expected_gen}, store has no persisted generation"
+                        );
+                    }
+                }
+            }
             let graph = git_joined_graph(store, stacked)?;
             let root = graph.indexed_repo().to_path_buf();
             let until = indexed_head_of(&graph)?;
-            let report = match selector {
+            let mut report = match selector {
                 BlastSelector::Since(since) => dc_regress::blast::blast_bounded(
                     std::ffi::OsStr::new("git"),
                     &root,
@@ -3776,7 +3967,17 @@ pub(crate) fn dispatch_with_stacked(
                     )
                 }
             };
-            let value = serde_json::to_value(report)?;
+            let (nodes_omitted, next_cursor) =
+                paginate_blast_report(&mut report, cursor.as_ref(), current_generation);
+            let mut value = serde_json::to_value(report)?;
+            if nodes_omitted > 0 {
+                if let Some(map) = value.as_object_mut() {
+                    map.insert("nodes_omitted".into(), json!(nodes_omitted));
+                    if let Some(next) = next_cursor {
+                        map.insert("next_cursor".into(), serde_json::to_value(next)?);
+                    }
+                }
+            }
             apply_optional_budget("devmap_blast", value, budget)
         }
         IpcCommand::Routes { filter, budget } => {
@@ -5872,6 +6073,7 @@ mod tests {
                 paths: Vec::new(),
                 languages: Vec::new(),
                 kinds: Vec::new(),
+                cursor: None,
             },
         };
         let value = dispatch(
@@ -6100,6 +6302,7 @@ mod tests {
                 depth: 2,
                 min_confidence: 0.0,
                 min_rung: None,
+                cursor: None,
             },
         };
         let value = dispatch(
@@ -6144,6 +6347,7 @@ mod tests {
                 paths: Vec::new(),
                 languages: Vec::new(),
                 kinds: Vec::new(),
+                cursor: None,
             },
         };
         assert!(validate_request(&explore(MAX_EXPLORE_LIMIT)).is_ok());
@@ -6157,6 +6361,7 @@ mod tests {
                 depth: 1,
                 min_confidence: 0.0,
                 min_rung: None,
+                cursor: None,
             },
         };
         assert!(validate_request(&affected(devmap_query::MAX_NEIGHBOR_TARGETS)).is_ok());
@@ -6172,6 +6377,7 @@ mod tests {
                 depth: 1,
                 min_confidence: 0.0,
                 min_rung: None,
+                cursor: None,
             },
         };
         assert!(validate_request(&oversized).is_err());
@@ -6425,6 +6631,7 @@ mod tests {
                 min_rung: None,
                 access_modes: None,
                 layers: false,
+                cursor: None,
             },
         };
         assert!(validate_request(&impact(MAX_TRAVERSAL_DEPTH)).is_ok());
@@ -6469,6 +6676,7 @@ mod tests {
                 min_rung: min_rung.map(str::to_string),
                 access_modes: None,
                 layers,
+                cursor: None,
             },
         };
         assert!(validate_request(&request(false, None)).is_ok());
@@ -9136,18 +9344,21 @@ mod workspace_socket_tests {
                     at: None,
                     depth: 3,
                     budget: Some(500),
+                    cursor: None,
                 },
                 IpcCommand::Blast {
                     since: Some("HEAD~1".into()),
                     at: None,
                     depth: 3,
                     budget: Some(0),
+                    cursor: None,
                 },
                 IpcCommand::Blast {
                     since: Some("HEAD~1".into()),
                     at: None,
                     depth: 3,
                     budget: Some(MAX_TOKEN_BUDGET + 1),
+                    cursor: None,
                 },
             ),
             (
