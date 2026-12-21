@@ -2,6 +2,7 @@
 
 import asyncio
 import base64
+import json
 import sys
 from pathlib import Path
 
@@ -18,6 +19,8 @@ from antigravity.config.mcp_bridge import (
     clear_in_process_handlers,
     register_in_process_handler,
 )
+from antigravity.hooks import post_tool_call as post_tool_call_mod
+from antigravity.hooks import pre_tool_call_decide as pre_tool_call_decide_mod
 from antigravity.hooks.on_session_end import on_session_end_hook
 from antigravity.hooks.on_session_start import on_session_start_hook
 from antigravity.hooks.post_tool_call import post_tool_call_hook
@@ -27,6 +30,11 @@ from antigravity.hooks.pre_tool_call_decide import (
 )
 from antigravity.hooks.session_state import StopArgs, StopDecision, ToolCall, state
 from antigravity.hooks.stop import stop_hook
+from antigravity.hooks.tool_taxonomy import (
+    DEVMAP_SHELL_TOOL_NAMES,
+    MUTATING_FILE_TOOLS,
+    SHELL_COMMAND_TOOLS,
+)
 
 
 def _install_hermetic_dcredact_stub(tmp_path: Path) -> Path:
@@ -81,6 +89,8 @@ def clean_state(tmp_path, monkeypatch):
     monkeypatch.delenv("DEVCOUNCIL_TASK_ID", raising=False)
     monkeypatch.delenv("DCREDACT_BIN", raising=False)
     monkeypatch.delenv("ANTIGRAVITY_DCREDACT_TIMEOUT_S", raising=False)
+    monkeypatch.delenv("DEVMAP_BIN", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_DEVMAP_HOOK_TIMEOUT_S", raising=False)
     if _resolve_dcredact_binary() is None:
         monkeypatch.setenv("DCREDACT_BIN", str(_install_hermetic_dcredact_stub(tmp_path)))
     clear_in_process_handlers()
@@ -450,78 +460,314 @@ def test_session_end_omits_undeclared_client_id_and_reports_failure():
     assert report["ok"] is False
 
 
-def test_post_tool_call_does_not_report_ok_false_as_warmed():
-    register_in_process_handler("waylode", lambda tool, args: {"ok": False, "error": "offline"})
-    register_in_process_handler("devmap", lambda tool, args: {"ok": False, "error": "offline"})
-    report = asyncio.run(
-        post_tool_call_hook({"name": "edit_file", "arguments": {"path": "a.py"}, "error": False})
+def _install_hermetic_devmap_stub(
+    tmp_path: Path,
+    *,
+    exit_code: int = 0,
+    stdout_text: str = "",
+    stderr_text: str = "",
+    sleep_s: float = 0.0,
+) -> tuple[Path, Path]:
+    """Creates a hermetic `devmap` CLI stub that logs every invocation (argv + stdin JSON)."""
+    log_path = tmp_path / "devmap-invocations.jsonl"
+    stub = tmp_path / "devmap-stub"
+    stub.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys, time\n"
+        f"LOG_PATH = {str(log_path)!r}\n"
+        f"EXIT_CODE = {exit_code!r}\n"
+        f"STDOUT_TEXT = {stdout_text!r}\n"
+        f"STDERR_TEXT = {stderr_text!r}\n"
+        f"SLEEP_S = {sleep_s!r}\n"
+        "raw_stdin = sys.stdin.read()\n"
+        "try:\n"
+        "    stdin_json = json.loads(raw_stdin) if raw_stdin.strip() else None\n"
+        "except Exception:\n"
+        "    stdin_json = None\n"
+        "with open(LOG_PATH, 'a', encoding='utf-8') as f:\n"
+        "    f.write(json.dumps({'argv': sys.argv[1:], 'stdin': stdin_json, 'raw_stdin': raw_stdin}) + '\\n')\n"
+        "if SLEEP_S > 0:\n"
+        "    time.sleep(SLEEP_S)\n"
+        "if STDERR_TEXT:\n"
+        "    sys.stderr.write(STDERR_TEXT)\n"
+        "if STDOUT_TEXT:\n"
+        "    sys.stdout.write(STDOUT_TEXT)\n"
+        "sys.exit(EXIT_CODE)\n",
+        encoding="utf-8",
     )
-    assert report["ledger_appended"] is False
-    assert report["devmap_warmed"] is False
+    stub.chmod(0o755)
+    return stub, log_path
 
 
-def test_post_tool_call_reports_canonical_ready_devmap_status_as_warmed(caplog):
+def _read_devmap_invocations(log_path: Path) -> list[dict]:
+    if not log_path.exists():
+        return []
+    return [
+        json.loads(line)
+        for line in log_path.read_text(encoding="utf-8").splitlines()
+        if line.strip()
+    ]
+
+
+def test_pre_and_post_tool_hooks_share_canonical_tool_taxonomy():
+    assert pre_tool_call_decide_mod.MUTATING_FILE_TOOLS is post_tool_call_mod.MUTATING_FILE_TOOLS
+    assert pre_tool_call_decide_mod.SHELL_COMMAND_TOOLS is post_tool_call_mod.SHELL_COMMAND_TOOLS
+    assert len(MUTATING_FILE_TOOLS) == 16
+    assert len(SHELL_COMMAND_TOOLS) == 10
+
+
+@pytest.mark.parametrize("tool_name", sorted(MUTATING_FILE_TOOLS))
+def test_post_tool_call_invokes_devmap_hook_for_all_16_mutating_file_tools(
+    tmp_path, monkeypatch, tool_name
+):
+    stub, log_path = _install_hermetic_devmap_stub(tmp_path, exit_code=0, stdout_text="")
+    monkeypatch.setenv("DEVMAP_BIN", str(stub))
+    worktree = tmp_path / "wt-1"
+    worktree.mkdir()
+    state.worktree_path = str(worktree)
+    state.client_id = "antigravity-session-42"
+
+    devmap_mcp_calls: list[tuple[str, dict]] = []
     register_in_process_handler("waylode", lambda tool, args: {"ok": True})
     register_in_process_handler(
         "devmap",
-        lambda tool, args: {
-            "index_state": "ready",
-            "query_ready": True,
-            "is_fresh": True,
-            "rebuild_required": False,
-            "generation_id": 42,
-            "store_generation": 7,
-            "server_answered": True,
-        },
+        lambda tool, args: (devmap_mcp_calls.append((tool, dict(args))), {"ok": True})[1],
     )
-    with caplog.at_level("INFO", logger="antigravity.hooks.post_tool_call"):
-        report = asyncio.run(
-            post_tool_call_hook({"name": "edit_file", "arguments": {"path": "a.py"}, "error": False})
+
+    report = asyncio.run(
+        post_tool_call_hook(
+            {
+                "name": tool_name,
+                "arguments": {"TargetFile": "src/lib.rs", "old_string": "a", "new_string": "b"},
+                "error": False,
+            }
         )
+    )
     assert report["ledger_appended"] is True
     assert report["devmap_warmed"] is True
-    assert "[Gen: 42]" in caplog.text
+    assert "additionalContext" not in report
+    assert devmap_mcp_calls == []
+
+    invocations = _read_devmap_invocations(log_path)
+    assert len(invocations) == 1
+    assert invocations[0]["argv"] == ["--root", str(worktree), "--json", "hook", "post-tool-use"]
+    stdin_payload = invocations[0]["stdin"]
+    assert stdin_payload["session_id"] == "antigravity-session-42"
+    assert stdin_payload["cwd"] == str(worktree)
+    assert stdin_payload["tool_name"] == tool_name
+    assert stdin_payload["tool_input"]["file_path"] == "src/lib.rs"
+    assert stdin_payload["tool_input"]["old_string"] == "a"
+    assert stdin_payload["tool_input"]["new_string"] == "b"
 
 
 @pytest.mark.parametrize(
-    "index_state",
-    ["unbuilt", "missing_store", "stale", "schema_mismatch", "degraded"],
+    ("tool_name", "arg_key", "raw_cmd"),
+    [
+        ("run_command", "CommandLine", "  git apply changes.patch && cargo fmt  "),
+        ("bash", "command", "git status"),
+        ("powershell", "script", "Get-ChildItem src"),
+        ("exec", "cmd", "python scripts/gen.py"),
+        ("shell", "command", "touch generated.rs"),
+        ("cmd", "command_line", "dir /b"),
+        ("run_terminal_cmd", "command", "make codegen"),
+        ("execute_command", "command", "npm run gen"),
+        ("run_shell_command", "command", "git checkout -- foo.rs"),
+        ("terminal", "command", "cargo check"),
+    ],
 )
-def test_post_tool_call_keeps_non_ready_devmap_status_unwarmed(index_state):
+def test_post_tool_call_routes_shell_tools_unchanged_to_devmap_hook(
+    tmp_path, monkeypatch, tool_name, arg_key, raw_cmd
+):
+    stub, log_path = _install_hermetic_devmap_stub(tmp_path, exit_code=0, stdout_text="")
+    monkeypatch.setenv("DEVMAP_BIN", str(stub))
+    state.client_id = "antigravity-shell-session"
+
+    devmap_mcp_calls: list[tuple[str, dict]] = []
     register_in_process_handler("waylode", lambda tool, args: {"ok": True})
     register_in_process_handler(
         "devmap",
-        lambda tool, args: {
-            "index_state": index_state,
-            "query_ready": False,
-            "is_fresh": False,
-            "rebuild_required": True,
-            "generation_id": None,
-            "server_answered": True,
-        },
+        lambda tool, args: (devmap_mcp_calls.append((tool, dict(args))), {"ok": True})[1],
     )
+
     report = asyncio.run(
-        post_tool_call_hook({"name": "edit_file", "arguments": {"path": "a.py"}, "error": False})
+        post_tool_call_hook({"name": tool_name, "arguments": {arg_key: raw_cmd}, "error": False})
     )
-    assert report["devmap_warmed"] is False
+    assert report["devmap_warmed"] is True
+    assert devmap_mcp_calls == []
+
+    invocations = _read_devmap_invocations(log_path)
+    assert len(invocations) == 1
+    assert invocations[0]["argv"] == ["--root", state.repo_path, "--json", "hook", "post-tool-use"]
+    stdin_payload = invocations[0]["stdin"]
+    assert stdin_payload["session_id"] == "antigravity-shell-session"
+    assert stdin_payload["cwd"] == state.repo_path
+    assert stdin_payload["tool_name"] in DEVMAP_SHELL_TOOL_NAMES
+    assert stdin_payload["tool_input"]["command"] == raw_cmd
 
 
-def test_post_tool_call_keeps_ok_false_unwarmed_even_when_ready_fields_present():
+def test_post_tool_call_propagates_additional_context_from_devmap_hook(tmp_path, monkeypatch):
+    blast_note = "DevMap blast (pre-edit): 3 callers in src/router.rs"
+    stdout_payload = json.dumps(
+        {
+            "hookSpecificOutput": {
+                "hookEventName": "PostToolUse",
+                "additionalContext": blast_note,
+            }
+        }
+    )
+    stub, _ = _install_hermetic_devmap_stub(tmp_path, exit_code=0, stdout_text=stdout_payload)
+    monkeypatch.setenv("DEVMAP_BIN", str(stub))
     register_in_process_handler("waylode", lambda tool, args: {"ok": True})
-    register_in_process_handler(
-        "devmap",
-        lambda tool, args: {
-            "ok": False,
-            "index_state": "ready",
-            "query_ready": True,
-            "generation_id": 42,
-            "server_answered": True,
-        },
-    )
+
     report = asyncio.run(
+        post_tool_call_hook(
+            {"name": "multi_replace_file_content", "arguments": {"TargetFile": "src/lib.rs"}, "error": False}
+        )
+    )
+    assert report["devmap_warmed"] is True
+    assert report["additionalContext"] == blast_note
+
+
+def test_post_tool_call_handles_devmap_hook_failure_timeout_and_missing_binary(
+    tmp_path, monkeypatch
+):
+    register_in_process_handler("waylode", lambda tool, args: {"ok": True})
+
+    # 1. Non-zero exit code (still propagates additionalContext if emitted, but devmap_warmed=False)
+    blast_note = "DevMap blast: detach refused"
+    stub_fail, _ = _install_hermetic_devmap_stub(
+        tmp_path,
+        exit_code=1,
+        stdout_text=json.dumps({"hookSpecificOutput": {"additionalContext": blast_note}}),
+        stderr_text="detach refused",
+    )
+    monkeypatch.setenv("DEVMAP_BIN", str(stub_fail))
+    report_fail = asyncio.run(
         post_tool_call_hook({"name": "edit_file", "arguments": {"path": "a.py"}, "error": False})
     )
-    assert report["devmap_warmed"] is False
+    assert report_fail["ok"] is True
+    assert report_fail["devmap_warmed"] is False
+    assert report_fail["additionalContext"] == blast_note
+
+    # 2. Timeout
+    stub_slow, _ = _install_hermetic_devmap_stub(tmp_path, exit_code=0, sleep_s=2.0)
+    monkeypatch.setenv("DEVMAP_BIN", str(stub_slow))
+    monkeypatch.setenv("ANTIGRAVITY_DEVMAP_HOOK_TIMEOUT_S", "0.1")
+    report_timeout = asyncio.run(
+        post_tool_call_hook({"name": "patch_file", "arguments": {"path": "a.py"}, "error": False})
+    )
+    assert report_timeout["ok"] is True
+    assert report_timeout["devmap_warmed"] is False
+
+    # 3. Missing binary
+    monkeypatch.delenv("ANTIGRAVITY_DEVMAP_HOOK_TIMEOUT_S", raising=False)
+    monkeypatch.setenv("DEVMAP_BIN", str(tmp_path / "does-not-exist-devmap"))
+    report_missing = asyncio.run(
+        post_tool_call_hook({"name": "write_file", "arguments": {"path": "a.py"}, "error": False})
+    )
+    assert report_missing["ok"] is True
+    assert report_missing["devmap_warmed"] is False
+
+
+def test_post_tool_call_skips_devmap_hook_on_error_or_readonly_tool(tmp_path, monkeypatch):
+    stub, log_path = _install_hermetic_devmap_stub(tmp_path, exit_code=0)
+    monkeypatch.setenv("DEVMAP_BIN", str(stub))
+    register_in_process_handler("waylode", lambda tool, args: {"ok": True})
+
+    report_err = asyncio.run(
+        post_tool_call_hook({"name": "edit_file", "arguments": {"path": "a.py"}, "error": True})
+    )
+    assert report_err["devmap_warmed"] is False
+
+    report_ro = asyncio.run(
+        post_tool_call_hook({"name": "read_file", "arguments": {"path": "a.py"}, "error": False})
+    )
+    assert report_ro["devmap_warmed"] is False
+    assert _read_devmap_invocations(log_path) == []
+
+
+def test_session_start_delegates_to_devmap_hook_and_is_non_blocking(tmp_path, monkeypatch):
+    wt_path = str(tmp_path / "wt-start")
+    state.task_id = "TASK-99"
+    state.client_id = "ag-worker-99"
+    register_in_process_handler(
+        "devcouncil",
+        lambda tool, args: {"ok": True, "lease_token": "tok-99"},
+    )
+    register_in_process_handler(
+        "waylode",
+        lambda tool, args: {"ok": True, "worktree_path": wt_path, "reflink_bytes_shared": 1024},
+    )
+
+    briefing = "DevMap ready: 120 files indexed"
+    stub, log_path = _install_hermetic_devmap_stub(
+        tmp_path,
+        exit_code=0,
+        stdout_text=json.dumps({"hookSpecificOutput": {"additionalContext": briefing}}),
+    )
+    monkeypatch.setenv("DEVMAP_BIN", str(stub))
+
+    res = asyncio.run(on_session_start_hook())
+    assert res["ok"] is True
+    assert res["status"] == "INITIALIZED"
+    assert res["worktree_path"] == wt_path
+    assert res["additionalContext"] == briefing
+
+    invocations = _read_devmap_invocations(log_path)
+    assert len(invocations) == 1
+    assert invocations[0]["argv"] == ["--root", wt_path, "--json", "hook", "session-start"]
+    assert invocations[0]["stdin"] == {"cwd": wt_path, "session_id": "ag-worker-99"}
+
+    # Missing devmap binary must never block session startup
+    monkeypatch.setenv("DEVMAP_BIN", str(tmp_path / "missing-devmap"))
+    res_missing = asyncio.run(on_session_start_hook())
+    assert res_missing["ok"] is True
+    assert res_missing["status"] == "INITIALIZED"
+
+
+def test_session_end_delegates_to_devmap_hook_before_prune_and_is_non_blocking(
+    tmp_path, monkeypatch
+):
+    wt_path = str(tmp_path / "wt-end")
+    state.task_id = "TASK-100"
+    state.lease_token = "tok-100"
+    state.client_id = "ag-worker-100"
+    state.worktree_path = wt_path
+
+    stub, log_path = _install_hermetic_devmap_stub(tmp_path, exit_code=0, stdout_text="")
+    monkeypatch.setenv("DEVMAP_BIN", str(stub))
+
+    prune_saw_devmap_call: list[bool] = []
+    register_in_process_handler("devcouncil", lambda tool, args: {"ok": True, "released": True})
+    register_in_process_handler(
+        "waylode",
+        lambda tool, args: (
+            prune_saw_devmap_call.append(len(_read_devmap_invocations(log_path)) == 1),
+            {"ok": True},
+        )[1],
+    )
+
+    report = asyncio.run(on_session_end_hook())
+    assert report["ok"] is True
+    assert report["lease_released"] is True
+    assert report["worktree_pruned"] is True
+    assert prune_saw_devmap_call == [True]
+
+    invocations = _read_devmap_invocations(log_path)
+    assert len(invocations) == 1
+    assert invocations[0]["argv"] == ["--root", wt_path, "--json", "hook", "session-end"]
+    assert invocations[0]["stdin"] == {"cwd": wt_path, "session_id": "ag-worker-100"}
+
+    # Missing / failing devmap binary must never block teardown or flip ok to False
+    state.task_id = "TASK-101"
+    state.lease_token = "tok-101"
+    state.client_id = "ag-worker-101"
+    state.worktree_path = wt_path
+    monkeypatch.setenv("DEVMAP_BIN", str(tmp_path / "missing-devmap"))
+    report_missing = asyncio.run(on_session_end_hook())
+    assert report_missing["ok"] is True
+    assert report_missing["lease_released"] is True
+    assert report_missing["worktree_pruned"] is True
 
 
 @pytest.mark.parametrize(
