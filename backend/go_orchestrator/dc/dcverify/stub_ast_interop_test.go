@@ -49,8 +49,8 @@ new file mode 100644
 		t.Errorf("assert_free_test = %+v, want one derived finding on line 6", hollow)
 	}
 	for _, f := range append(skipped, hollow...) {
-		if f.Blocking() {
-			t.Errorf("test-rigor findings are advisory: %+v", f)
+		if !f.Blocking() {
+			t.Errorf("test-rigor findings must be blocking: %+v", f)
 		}
 	}
 }

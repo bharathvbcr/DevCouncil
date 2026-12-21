@@ -1282,7 +1282,7 @@ impl<'a> Walker<'a> {
     fn skipped(&mut self, at: Node<'_>, how: &str) {
         self.push(
             GATE_SKIPPED_TEST,
-            Severity::Advisory,
+            Severity::Blocking,
             Strength::Proven,
             line_of(at),
             format!("added a test that is skipped ({how}); it proves nothing until it runs"),
@@ -1292,7 +1292,7 @@ impl<'a> Walker<'a> {
     fn assert_free(&mut self, at: Node<'_>) {
         self.push(
             GATE_ASSERT_FREE_TEST,
-            Severity::Advisory,
+            Severity::Blocking,
             Strength::Derived,
             line_of(at),
             "added a test whose body contains no assertion; unless a helper it calls asserts, \
