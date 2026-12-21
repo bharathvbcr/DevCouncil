@@ -74,6 +74,11 @@ jobs:
       - name: Shim binary resolution
         run: node --test scripts/npm-shim-resolve.test.mjs
 
+      - name: Verify @bharathvbcr/shared-contracts bundle
+        run: |
+          node scripts/check-contracts.mjs
+          npm --prefix packages/shared-contracts pack --dry-run
+
   publish:
     name: Publish to npm
     timeout-minutes: 20
@@ -127,6 +132,34 @@ jobs:
 
       - name: Publish package
         if: steps.decide.outputs.published == 'true'
+        run: npm publish --access public --provenance
+        env:
+          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+
+      - name: Decide whether @bharathvbcr/shared-contracts is new
+        id: decide-contracts
+        run: |
+          set -euo pipefail
+          node scripts/check-contracts.mjs
+          CONTRACTS_VERSION="$(node -p "require('./packages/shared-contracts/package.json').version")"
+          CONTRACTS_DIGEST="$(node -p "require('./packages/shared-contracts/manifest.json').digest")"
+          echo "version=${CONTRACTS_VERSION}" >> "$GITHUB_OUTPUT"
+          echo "digest=${CONTRACTS_DIGEST}" >> "$GITHUB_OUTPUT"
+          npm ping
+          VIEWED="$(npm view "@bharathvbcr/shared-contracts@${CONTRACTS_VERSION}" version 2>/dev/null || true)"
+          if [ "$VIEWED" = "$CONTRACTS_VERSION" ]; then
+            echo "@bharathvbcr/shared-contracts@${CONTRACTS_VERSION} is already on the npm registry; skipping publish."
+            echo "published=false" >> "$GITHUB_OUTPUT"
+          elif [ -z "$VIEWED" ]; then
+            echo "published=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "::error::unexpected npm view output for @bharathvbcr/shared-contracts@${CONTRACTS_VERSION}: ${VIEWED}"
+            exit 1
+          fi
+
+      - name: Publish @bharathvbcr/shared-contracts
+        if: steps.decide-contracts.outputs.published == 'true'
+        working-directory: packages/shared-contracts
         run: npm publish --access public --provenance
         env:
           NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}

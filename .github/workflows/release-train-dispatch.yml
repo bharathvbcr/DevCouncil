@@ -58,6 +58,10 @@ jobs:
         with:
           node-version: "22"
 
+      - name: Verify @bharathvbcr/shared-contracts manifest
+        shell: bash
+        run: node scripts/check-contracts.mjs
+
       - name: Verify upstream release assets and dispatch next release-train stage
         shell: bash
         env:
@@ -118,7 +122,7 @@ jobs:
           git add protocols/release-train/v1.json README.md docs/ backend/contracts/
           git commit -s -m "chore(release-train): promote verified ${repo} ${tag}"
           auth_header="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GH_TOKEN" | base64 | tr -d '\n')"
-          git -c "http.https://github.com/.extraheader=${auth_header}" push --force-with-lease origin "HEAD:refs/heads/${branch}"
+          git -c "http.https://github.com/.extraheader=${auth_header}" push origin "HEAD:refs/heads/${branch}"
           body="Automated stack release-train update after verifying all required release assets for **${repo}@${tag}**."
           if gh pr view "$branch" >/dev/null 2>&1; then
             gh pr edit "$branch" --title "chore(release-train): promote ${repo} ${tag}" --body "$body"

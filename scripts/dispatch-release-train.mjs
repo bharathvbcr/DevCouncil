@@ -20,6 +20,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { readManifest, verifyManifest } from "../packages/shared-contracts/index.mjs";
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TAG_RE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$/;
@@ -149,6 +150,24 @@ export function dispatchReleaseTrain({
   // Fail closed before mutating the manifest or dispatching anything.
   const verified = verifyReleaseAssets(train, repoName, tag, release);
 
+  const contractsDir = path.join(root, "packages", "shared-contracts");
+  const contractsCheck = verifyManifest(contractsDir);
+  if (!contractsCheck.ok) {
+    throw new Error(
+      `fail-closed: @bharathvbcr/shared-contracts manifest verification failed: ${contractsCheck.errors.join("; ")}`,
+    );
+  }
+  const contractsManifest = readManifest(contractsDir);
+  const contracts = {
+    package: contractsManifest.package,
+    version: contractsManifest.version,
+    manifest_digest: contractsManifest.digest,
+    schema_versions_digest: contractsManifest.files?.["schema-versions/v1.json"] ?? "",
+  };
+  if (!contracts.schema_versions_digest) {
+    throw new Error("fail-closed: @bharathvbcr/shared-contracts manifest.json missing schema-versions/v1.json digest");
+  }
+
   let manifestUpdated = false;
   if (updateManifest) {
     const updatedTrain = applyVerifiedReleaseToManifest(train, repoName, tag);
@@ -162,6 +181,7 @@ export function dispatchReleaseTrain({
   if (downstream.length === 0) {
     return {
       verified,
+      contracts,
       manifestUpdated,
       dispatched: false,
       dryRun,
@@ -191,6 +211,14 @@ export function dispatchReleaseTrain({
       `client_payload[upstream_slug]=${repoEntry.repo}`,
       "-f",
       `client_payload[upstream_tag]=${tag}`,
+      "-f",
+      `client_payload[contracts_package]=${contracts.package}`,
+      "-f",
+      `client_payload[contracts_version]=${contracts.version}`,
+      "-f",
+      `client_payload[contracts_manifest_digest]=${contracts.manifest_digest}`,
+      "-f",
+      `client_payload[schema_versions_digest]=${contracts.schema_versions_digest}`,
     ];
     if (!dryRun) {
       const env = { ...process.env };
@@ -208,6 +236,7 @@ export function dispatchReleaseTrain({
 
   return {
     verified,
+    contracts,
     manifestUpdated,
     dispatched: !dryRun,
     dryRun,
