@@ -98,6 +98,9 @@ jobs:
       - name: Workflow lint
         run: npm run check:workflows
 
+      - name: Pin parity and lag gate
+        run: npm run check:pin-parity
+
       # go.mod replaces Gusset with a sibling checkout, and the host links
       # rust/gusset-engine/target/release/libgusset.a. Neither is in this repo.
       - name: Set up Gusset

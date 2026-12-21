@@ -1,0 +1,114 @@
+name: Release Train Pin & Toolchain Sync
+
+# Fail closed: top-level permissions are read-only. Cross-repo branch/PR
+# operations use a scoped GitHub App token minted for only the five managed
+# repositories with contents:write and pull_requests:write (never pushes to main).
+permissions:
+  contents: read
+
+on:
+  schedule:
+    # Run daily at 05:15 UTC to propagate new upstream commits and toolchains.
+    - cron: "15 5 * * *"
+  workflow_dispatch:
+    inputs:
+      mode:
+        description: "Orchestrator mode: sync (open/update PRs), plan (dry plan), or status (check train gates)"
+        required: false
+        type: choice
+        default: sync
+        options:
+          - sync
+          - plan
+          - status
+      train_id:
+        description: "Optional train identifier (defaults to YYYY-MM-DD-<devcouncil-sha8>)"
+        required: false
+        type: string
+      go_version:
+        description: "Optional Go patch version override (e.g. 1.27.5)"
+        required: false
+        type: string
+      rust_version:
+        description: "Optional Rust channel override (e.g. 1.100.0)"
+        required: false
+        type: string
+      dry_run:
+        description: "Compute synchronized updates without pushing branches or opening PRs"
+        required: false
+        type: boolean
+        default: false
+      auto_merge:
+        description: "In status mode, fail if any downstream PR check is red or pending"
+        required: false
+        type: boolean
+        default: true
+      force:
+        description: "Ignore pause flag on manual dispatch"
+        required: false
+        type: boolean
+        default: false
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release-train:
+    name: Synchronize cross-repo pins and toolchains
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout DevCouncil
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: "22"
+
+      - name: Run release-train orchestrator
+        shell: bash
+        env:
+          RELEASE_TRAIN_APP_ID: ${{ secrets.RELEASE_TRAIN_APP_ID }}
+          RELEASE_TRAIN_INSTALLATION_ID: ${{ secrets.RELEASE_TRAIN_INSTALLATION_ID }}
+          RELEASE_TRAIN_APP_PRIVATE_KEY: ${{ secrets.RELEASE_TRAIN_APP_PRIVATE_KEY }}
+          RELEASE_TRAIN_TOKEN: ${{ secrets.RELEASE_TRAIN_TOKEN }}
+          RELEASE_TRAIN_PAUSED: ${{ vars.RELEASE_TRAIN_PAUSED }}
+          RELEASE_TRAIN_PAUSE_REASON: ${{ vars.RELEASE_TRAIN_PAUSE_REASON }}
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_MODE: ${{ inputs.mode }}
+          INPUT_TRAIN_ID: ${{ inputs.train_id }}
+          INPUT_GO_VERSION: ${{ inputs.go_version }}
+          INPUT_RUST_VERSION: ${{ inputs.rust_version }}
+          INPUT_DRY_RUN: ${{ inputs.dry_run }}
+          INPUT_AUTO_MERGE: ${{ inputs.auto_merge }}
+          INPUT_FORCE: ${{ inputs.force }}
+        run: |
+          set -euo pipefail
+          mode="${INPUT_MODE:-sync}"
+          if [[ "$EVENT_NAME" == "schedule" ]]; then
+            mode="sync"
+          fi
+          args=(--mode "$mode" --summary-file "$GITHUB_STEP_SUMMARY")
+          if [[ -n "$INPUT_TRAIN_ID" ]]; then
+            args+=(--train-id "$INPUT_TRAIN_ID")
+          fi
+          if [[ -n "$INPUT_GO_VERSION" ]]; then
+            args+=(--go-version "$INPUT_GO_VERSION")
+          fi
+          if [[ -n "$INPUT_RUST_VERSION" ]]; then
+            args+=(--rust-version "$INPUT_RUST_VERSION")
+          fi
+          if [[ "$INPUT_DRY_RUN" == "true" ]]; then
+            args+=(--dry-run)
+          fi
+          if [[ "$INPUT_AUTO_MERGE" == "true" ]]; then
+            args+=(--auto-merge)
+          fi
+          if [[ "$INPUT_FORCE" == "true" ]]; then
+            args+=(--force)
+          fi
+          node scripts/release-train.mjs "${args[@]}"
