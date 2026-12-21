@@ -265,21 +265,21 @@ func DefineHarnessFlags(r *Registry) error {
 			Description: "Hard rules (outside-root, secret paths, restricted paths, git safety). Startup-only and never agent-settable; turning this off is reported on every run, and every decision made without them is recorded as degraded. Left unset, the yolo posture turns them off; any other posture leaves them on.",
 		},
 		{
-			Key: PolicyNeighborScope, Kind: KindBool, Default: "true",
-			Mutable:     HumanOnly,
+			Key: PolicyNeighborScope, Kind: KindBool, Default: "true", Ladder: []string{"false", "true"},
+			Mutable: HumanOnly, Safety: true,
 			Description: "Allow writes in the same or a neighbouring subsystem as a planned file, per the repo map.",
 		},
 		{
-			Key: PolicyScopeSameDir, Kind: KindBool, Default: "true",
-			Mutable: HumanOnly,
+			Key: PolicyScopeSameDir, Kind: KindBool, Default: "true", Ladder: []string{"false", "true"},
+			Mutable: HumanOnly, Safety: true,
 			Description: "When the repo map cannot place a path in a subsystem, allow writes in the same directory as a writable planned file. " +
 				"The repository root never counts as such a directory, the allow is recorded as degraded, and this has no effect at all when " +
 				"policy.scope.allow_neighbors is off — it is that rung's fallback, not a second one.",
 		},
 
 		{
-			Key: GrantsEnabled, Kind: KindBool, Default: "true",
-			Mutable:     HumanOnly,
+			Key: GrantsEnabled, Kind: KindBool, Default: "true", Ladder: []string{"false", "true"},
+			Mutable: HumanOnly, Safety: true,
 			Description: "Master switch for the override seam. Off means a soft block can only be cleared by changing task scope.",
 		},
 		{
@@ -300,7 +300,7 @@ func DefineHarnessFlags(r *Registry) error {
 		},
 		{
 			Key: GrantsHumanMaxTTL, Kind: KindDuration, Default: "8h", MinDuration: time.Second,
-			Mutable:     HumanOnly,
+			Mutable: HumanOnly, Safety: true,
 			Description: "Ceiling on the lifetime of a human-issued grant.",
 		},
 		{
