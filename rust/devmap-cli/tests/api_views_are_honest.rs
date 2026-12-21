@@ -388,3 +388,71 @@ fn the_text_output_names_the_scan_when_it_did_not_finish() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn cli_json_route_shape_and_impact_stamp_stale_and_degraded_index_state() {
+    let root = fixture("health-stamp");
+    build(&root);
+
+    // 1. Healthy fresh store reports ready without recovery_action.
+    for args in [
+        &["routes", ".", "--json"][..],
+        &["shape-check", ".", "--json"][..],
+        &["api-impact", "/api/users/{uid}", ".", "--json"][..],
+    ] {
+        let out = json(&run(&root, args));
+        assert_eq!(
+            out["index_state"], "ready",
+            "healthy store for {args:?} must report ready: {out}"
+        );
+        assert!(
+            out.get("recovery_action").is_none(),
+            "healthy store for {args:?} must omit recovery_action: {out}"
+        );
+    }
+
+    // 2. Modify an indexed source file -> stale store must report stale + recovery_action.
+    let mut existing = std::fs::read_to_string(root.join("api/server.py")).unwrap();
+    existing.push_str("\n# modified after build\n");
+    std::fs::write(root.join("api/server.py"), existing).unwrap();
+
+    for args in [
+        &["routes", ".", "--json"][..],
+        &["shape-check", ".", "--json"][..],
+        &["api-impact", "/api/users/{uid}", ".", "--json"][..],
+    ] {
+        let out = json(&run(&root, args));
+        assert_eq!(
+            out["index_state"], "stale",
+            "stale store for {args:?} must report stale: {out}"
+        );
+        assert!(
+            out["recovery_action"].is_object() && out["recovery_action"]["command"].is_string(),
+            "stale store for {args:?} must include recovery_action: {out}"
+        );
+    }
+
+    // 3. Damage nodes_fts -> degraded store must report degraded + recovery_action.
+    let db = devmap_query::paths::store_path(&root);
+    let raw = rusqlite::Connection::open(&db).unwrap();
+    raw.execute("DELETE FROM nodes_fts", []).unwrap();
+    drop(raw);
+
+    for args in [
+        &["routes", ".", "--json"][..],
+        &["shape-check", ".", "--json"][..],
+        &["api-impact", "/api/users/{uid}", ".", "--json"][..],
+    ] {
+        let out = json(&run(&root, args));
+        assert_eq!(
+            out["index_state"], "degraded",
+            "degraded store for {args:?} must report degraded: {out}"
+        );
+        assert!(
+            out["recovery_action"].is_object() && out["recovery_action"]["command"].is_string(),
+            "degraded store for {args:?} must include recovery_action: {out}"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&root);
+}

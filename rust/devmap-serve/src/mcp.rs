@@ -6409,9 +6409,10 @@ async fn run_dispatch(
         // the pool when the blocking task finishes, including on panic unwind.
         let target = target;
         let is_status = matches!(request.command, IpcCommand::Status { .. });
+        let is_workspace = crate::workspace_tools::is_workspace_command(&request.command);
         let value =
             dispatch_with_stacked_overlay(&target, &lanes, request, &worker_cancel, &unapplied)?;
-        let store_health = if is_status {
+        let store_health = if is_status || is_workspace {
             None
         } else {
             derive_store_fallback_health(&target, &value)
@@ -6792,121 +6793,26 @@ argument — the call itself was well-formed."
     result
 }
 
-/// Severity rank for hoisting the worst nested `index_state` across composite
-/// tool envelopes (`schema_mismatch` > `missing_store` > `unbuilt` >
-/// `degraded` > `stale` > `ready`).
-fn index_state_severity(state: &str) -> Option<(u8, devmap_store::IndexState)> {
-    match state {
-        "ready" => Some((0, devmap_store::IndexState::Ready)),
-        "stale" => Some((1, devmap_store::IndexState::Stale)),
-        "degraded" => Some((2, devmap_store::IndexState::Degraded)),
-        "unbuilt" => Some((3, devmap_store::IndexState::Unbuilt)),
-        "missing_store" => Some((4, devmap_store::IndexState::MissingStore)),
-        "schema_mismatch" => Some((5, devmap_store::IndexState::SchemaMismatch)),
-        _ => None,
-    }
-}
-
-/// Find the worst nested `index_state` (and its `recovery_action`, if any) in
-/// child objects up to depth 4, excluding the top-level object itself.
-fn worst_nested_index_health(value: &Value) -> Option<(devmap_store::IndexState, Option<Value>)> {
-    const MAX_DEPTH: usize = 4;
-
-    fn walk(
-        value: &Value,
-        depth: usize,
-        best: &mut Option<(u8, devmap_store::IndexState, Option<Value>)>,
-    ) {
-        match value {
-            Value::Object(map) => {
-                if depth > 0 {
-                    if let Some(raw) = map.get("index_state").and_then(Value::as_str) {
-                        if let Some((rank, state)) = index_state_severity(raw) {
-                            let recovery = map
-                                .get("recovery_action")
-                                .filter(|v| v.is_object())
-                                .cloned();
-                            let replace = match best {
-                                None => true,
-                                Some((best_rank, _, best_recovery)) => {
-                                    rank > *best_rank
-                                        || (rank == *best_rank
-                                            && best_recovery.is_none()
-                                            && recovery.is_some())
-                                }
-                            };
-                            if replace {
-                                *best = Some((rank, state, recovery));
-                            }
-                        }
-                    }
-                }
-                if depth >= MAX_DEPTH {
-                    return;
-                }
-                for child in map.values() {
-                    walk(child, depth + 1, best);
-                }
-            }
-            Value::Array(items) => {
-                if depth >= MAX_DEPTH {
-                    return;
-                }
-                for child in items {
-                    walk(child, depth + 1, best);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    let mut best = None;
-    walk(value, 0, &mut best);
-    best.map(|(_, state, recovery)| (state, recovery))
-}
-
-/// Derive a fallback health verdict from the checked-out store for tools whose
-/// payload omits both top-level and nested `index_state`.
+/// Derive the store health verdict from the checked-out store for monotonic
+/// merging at the MCP exit boundary.
+///
+/// Uses `Store::store_health()` (cached per generation and connection stamp)
+/// so typed queries whose `StoreQueryEngine::exit` already probed store health
+/// reuse the cached verdict without redundant SQLite probes, while raw JSON
+/// builders cannot mask a stale, degraded, or unbuilt store by hardcoding
+/// `"index_state": "ready"`.
 fn derive_store_fallback_health(
     target: &CheckedOutTarget,
     value: &Value,
 ) -> Option<StoreHealthVerdict> {
-    let obj = value.as_object()?;
-    if obj.get("index_state").and_then(Value::as_str).is_some() {
-        return None;
-    }
-    if worst_nested_index_health(value).is_some() {
+    if !value.is_object() {
         return None;
     }
     let CheckedOutTarget::Store(engine, attr) = target else {
         return None;
     };
-    let health = match engine.store_health() {
-        Ok(health) => health,
-        Err(_) => {
-            return Some(StoreHealthVerdict {
-                index_state: devmap_store::IndexState::Degraded,
-                recovery_action: Some(devmap_store::RecoveryAction::for_repo_root(&attr.root)),
-            });
-        }
-    };
-    let payload_stale = obj
-        .get("source_freshness")
-        .and_then(|sf| sf.get("fresh"))
-        .and_then(Value::as_bool)
-        == Some(false);
-    let store_stale = !payload_stale && engine.query_source_freshness().fresh == Some(false);
-    let is_fresh = !(payload_stale || store_stale);
-    let (index_state, recovery_action) = devmap_query::contract::status_index_health(
-        true,
-        false,
-        health.generation_id,
-        is_fresh,
-        health.search_index_damage.is_some(),
-        health.extraction_obsolete,
-        health.degraded_reason.as_deref(),
-        Some(&attr.root),
-    );
+    let (index_state, recovery_action) =
+        devmap_query::contract::derive_store_json_health(engine, &attr.root, value);
     Some(StoreHealthVerdict {
         index_state,
         recovery_action,
@@ -6969,8 +6875,12 @@ fn status_payload_index_health(
     (devmap_store::IndexState::Ready, None)
 }
 
-/// Ensure every MCP tool response carries top-level `index_state` and (when
-/// non-ready) `recovery_action` before `value_has_error_index_state` runs.
+/// Ensure every MCP tool response carries truthful top-level `index_state` and
+/// (when non-ready) `recovery_action` before `value_has_error_index_state` runs.
+///
+/// Merges store health and payload health signals monotonically so a hardcoded
+/// `"index_state": "ready"` can never mask a stale, degraded, unbuilt, or
+/// schema-mismatched store.
 fn synthesize_index_health(
     name: &str,
     value: &mut Value,
@@ -6980,81 +6890,28 @@ fn synthesize_index_health(
     let Some(object) = value.as_object() else {
         return;
     };
-    if object.get("index_state").and_then(Value::as_str).is_some() {
+    if name == "devmap_status" {
+        if object.get("index_state").and_then(Value::as_str).is_some() {
+            return;
+        }
+        let (state, recovery) = status_payload_index_health(object, &attribution.root);
+        let recovery_value = recovery.and_then(|rec| serde_json::to_value(rec).ok());
+        if let Some(object) = value.as_object_mut() {
+            object.insert("index_state".into(), json!(state.as_str()));
+            if !state.is_ready() {
+                if let Some(rec) = recovery_value {
+                    object.entry("recovery_action".to_string()).or_insert(rec);
+                }
+            }
+        }
         return;
     }
 
-    let (state, recovery_value): (devmap_store::IndexState, Option<Value>) =
-        if let Some((nested_state, nested_recovery)) = worst_nested_index_health(value) {
-            let recovery = if nested_state.is_ready() {
-                None
-            } else {
-                nested_recovery.or_else(|| {
-                    serde_json::to_value(devmap_store::RecoveryAction::for_repo_root(
-                        &attribution.root,
-                    ))
-                    .ok()
-                })
-            };
-            (nested_state, recovery)
-        } else if name == "devmap_status" {
-            let (s, r) = status_payload_index_health(object, &attribution.root);
-            (s, r.and_then(|rec| serde_json::to_value(rec).ok()))
-        } else if let Some(verdict) = store_health {
-            let recovery = if verdict.index_state.is_ready() {
-                None
-            } else {
-                verdict
-                    .recovery_action
-                    .or_else(|| {
-                        Some(devmap_store::RecoveryAction::for_repo_root(
-                            &attribution.root,
-                        ))
-                    })
-                    .and_then(|rec| serde_json::to_value(rec).ok())
-            };
-            (verdict.index_state, recovery)
-        } else if object
-            .get("unavailable")
-            .and_then(Value::as_array)
-            .is_some_and(|rows| !rows.is_empty())
-        {
-            (
-                devmap_store::IndexState::Degraded,
-                serde_json::to_value(devmap_store::RecoveryAction::for_repo_root(
-                    &attribution.root,
-                ))
-                .ok(),
-            )
-        } else if object
-            .get("stale")
-            .and_then(Value::as_array)
-            .is_some_and(|rows| !rows.is_empty())
-            || object
-                .get("source_freshness")
-                .and_then(|sf| sf.get("fresh"))
-                .and_then(Value::as_bool)
-                == Some(false)
-        {
-            (
-                devmap_store::IndexState::Stale,
-                serde_json::to_value(devmap_store::RecoveryAction::for_repo_root(
-                    &attribution.root,
-                ))
-                .ok(),
-            )
-        } else {
-            (devmap_store::IndexState::Ready, None)
-        };
-
-    if let Some(object) = value.as_object_mut() {
-        object.insert("index_state".into(), json!(state.as_str()));
-        if !state.is_ready() {
-            if let Some(rec) = recovery_value {
-                object.entry("recovery_action".to_string()).or_insert(rec);
-            }
-        }
-    }
+    devmap_query::contract::stamp_json_index_health(
+        value,
+        &attribution.root,
+        store_health.map(|v| (v.index_state, v.recovery_action)),
+    );
 }
 
 /// Whether `value` (or any nested query envelope up to depth 4) carries an

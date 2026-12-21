@@ -35,11 +35,18 @@ impl ReadStore {
         if let Self::Stacked(stacked) = self {
             stacked.attach_incompleteness(&mut answer)?;
         }
-        let opened = match self {
-            Self::Plain(store) => store,
-            Self::Stacked(stacked) => stacked.base_store(),
+        let (opened, freshness_override) = match self {
+            Self::Plain(store) => (store.as_ref(), None),
+            Self::Stacked(stacked) => {
+                let freshness = if stacked.has_delta_changes() {
+                    Some(stacked.delta_source_freshness().fresh)
+                } else {
+                    None
+                };
+                (stacked.base_store(), freshness)
+            }
         };
-        emit_store_answer(cli, opened, answer)
+        emit_store_answer_with_freshness(cli, opened, answer, freshness_override)
     }
 
     /// After a human-readable answer: the lane's incompleteness warning, if any.
@@ -165,8 +172,36 @@ pub(crate) fn ensure_parent(path: &std::path::Path) -> anyhow::Result<()> {
 pub(crate) fn emit_store_answer(
     cli: &Cli,
     store: &Store,
-    mut answer: serde_json::Value,
+    answer: serde_json::Value,
 ) -> anyhow::Result<()> {
+    emit_store_answer_with_freshness(cli, store, answer, None)
+}
+
+fn emit_store_answer_with_freshness(
+    cli: &Cli,
+    store: &Store,
+    mut answer: serde_json::Value,
+    freshness_override: Option<Option<bool>>,
+) -> anyhow::Result<()> {
+    let repo_root = store
+        .latest_repo_root()
+        .ok()
+        .flatten()
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| cli.root_hint());
+    if answer.is_object() {
+        let store_verdict = devmap_query::contract::derive_store_json_health_with_freshness(
+            store,
+            &repo_root,
+            &answer,
+            freshness_override,
+        );
+        devmap_query::contract::stamp_json_index_health(
+            &mut answer,
+            &repo_root,
+            Some(store_verdict),
+        );
+    }
     if let (Some(object), Some(path)) = (answer.as_object_mut(), store.path()) {
         object.entry("repository").or_insert_with(|| {
             devmap_serve::repo_scope::RepositoryRef::for_cli_read(
