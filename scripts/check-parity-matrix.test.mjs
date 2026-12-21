@@ -429,7 +429,7 @@ test("renderer outputs grouped peer tables and detects drift in both devmap.md a
     assert.ok(md.includes("### Local Code-Graph Peers"));
     assert.ok(md.includes("| Dimension | DevMap | Sourcegraph/SCIP | GitHub CodeQL | Semgrep | Aider repo-map | Serena |"));
     assert.ok(md.includes("| Dimension | DevMap | CodeGraph | codebase-memory-mcp | Graphify | GitNexus | Gortex |"));
-    assert.ok(md.includes("## Stale Cells"));
+    assert.ok(md.includes("0 stale cells"));
     assert.ok(md.includes("## Unverified Cells"));
     assert.ok(md.includes("`accuracy_harness`"));
     assert.ok(md.includes("`competition_bench`"));
@@ -553,46 +553,63 @@ test("validation rejects missing embeddability dimension or missing embeddabilit
   );
 });
 
-test("staleness check flags 29 cells from 2026-09-14 at 90-day policy and supports warning vs fail-on-stale", () => {
+test("staleness check reports 0 stale cells on checked-in data and enforces --fail-on-stale when cells age past 90 days", () => {
   assert.equal(DEFAULT_STALENESS_DAYS, 90);
   assert.equal(ageInDays("2026-09-14", "2026-12-20"), 97);
   assert.equal(ageInDays("2026-12-20", "2026-12-20"), 0);
 
-  const stale = findStaleCells(checkedInData, { maxAgeDays: 90, asOfDate: "2026-12-20" });
-  assert.equal(stale.length, 29);
-  assert.ok(stale.every((s) => s.verified_date === "2026-09-14" && s.age_days === 97));
+  // Checked-in devmap.json has 0 stale cells at the 90-day policy
+  const checkedInStale = findStaleCells(checkedInData, { maxAgeDays: 90 });
+  assert.equal(checkedInStale.length, 0);
+  assert.deepEqual(validateParityMatrix(checkedInData, { repoRoot: REPO_ROOT, failOnStale: true }), []);
 
-  // Wider threshold clears staleness
-  assert.equal(findStaleCells(checkedInData, { maxAgeDays: 120, asOfDate: "2026-12-20" }).length, 0);
+  // runParityMatrix --check --fail-on-stale passes cleanly on checked-in data
+  const res = runParityMatrix({ check: true, failOnStale: true });
+  assert.equal(res.ok, true, res.errors.join("\n"));
+  assert.equal(res.staleCells.length, 0);
+  assert.equal(res.warnings.length, 0);
 
-  // Default validation does not fail on stale cells
-  assert.deepEqual(validateParityMatrix(checkedInData, { repoRoot: REPO_ROOT }), []);
+  // CLI --check --fail-on-stale exits 0 on checked-in data
+  const cliOut = execFileSync(
+    process.execPath,
+    [path.join(REPO_ROOT, "scripts", "check-parity-matrix.mjs"), "--check", "--fail-on-stale"],
+    { encoding: "utf8", stdio: "pipe" }
+  );
+  assert.match(cliOut, /Parity matrix JSON is valid/);
 
-  // Opt-in failOnStale reports all 29 stale cells as errors
+  // Advancing asOfDate past 90 days triggers staleness detection and failOnStale errors
+  const futureStale = findStaleCells(checkedInData, { maxAgeDays: 90, asOfDate: "2027-06-01" });
+  assert.ok(futureStale.length > 0, "expected stale cells when asOfDate is 2027-06-01");
   const strictErrs = validateParityMatrix(checkedInData, {
     repoRoot: REPO_ROOT,
     failOnStale: true,
     maxAgeDays: 90,
-    asOfDate: "2026-12-20",
+    asOfDate: "2027-06-01",
   });
-  assert.equal(strictErrs.length, 29);
-  assert.ok(strictErrs.every((e) => e.includes('stale "verified_date" 2026-09-14')));
+  assert.equal(strictErrs.length, futureStale.length);
+  assert.ok(strictErrs.every((e) => e.includes('stale "verified_date"')));
 
-  // runParityMatrix returns warnings without failing by default
-  const res = runParityMatrix({ check: true });
-  assert.equal(res.ok, true);
-  assert.equal(res.staleCells.length, 29);
-  assert.equal(res.warnings.length, 29);
+  // Rendering with stale cells includes the ## Stale Cells section
+  const agedData = structuredClone(checkedInData);
+  agedData.updated_date = "2027-06-01";
+  const agedMd = renderParityMatrixMarkdown(agedData, { maxAgeDays: 90 });
+  assert.ok(agedMd.includes("## Stale Cells"));
 
-  // CLI --check --fail-on-stale exits non-zero
+  // CLI --check --fail-on-stale --as-of 2027-06-01 exits non-zero when cells age past 90 days
   assert.throws(
     () => {
       execFileSync(
         process.execPath,
-        [path.join(REPO_ROOT, "scripts", "check-parity-matrix.mjs"), "--check", "--fail-on-stale"],
+        [
+          path.join(REPO_ROOT, "scripts", "check-parity-matrix.mjs"),
+          "--check",
+          "--fail-on-stale",
+          "--as-of",
+          "2027-06-01",
+        ],
         { encoding: "utf8", stdio: "pipe" }
       );
     },
-    (err) => err.status === 1 && String(err.stderr).includes('stale "verified_date" 2026-09-14')
+    (err) => err.status === 1 && String(err.stderr).includes('stale "verified_date"')
   );
 });

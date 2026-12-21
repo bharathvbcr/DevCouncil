@@ -206,7 +206,10 @@ def binary_identity(binary: str) -> Dict[str, object]:
         before = path.stat()
         with path.open("rb") as stream:
             digest = hashlib.file_digest(stream, "sha256").hexdigest()
-        version = run([str(path), "--version"], cwd=path.parent, timeout=30).stdout.strip()
+        try:
+            version = run([str(path), "--version"], cwd=path.parent, timeout=30).stdout.strip()
+        except BenchError:
+            version = run([str(path), "version"], cwd=path.parent, timeout=30).stdout.strip()
         after = path.stat()
     except OSError as exc:
         raise BenchError(f"cannot inspect binary {path}: {exc}") from exc

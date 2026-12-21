@@ -27,7 +27,13 @@ const DATE_RE = /^\d{4}-\d{2}-\d{2}$/;
 export const PRE_GATE_V022_DISCLAIMER =
   "> **Pre-gate historical baseline:** Recorded before A/A noise-floor calibration and SCIP-verified caller accuracy gates; treat as descriptive historical context rather than a noise-gated verdict.";
 
-const GENERATED_BEGIN_RE = /^\s*<!--\s*BEGIN GENERATED:\s*[^>]+-->/;
+export const DEFAULT_MAX_RUN_AGE_DAYS = 90;
+export const ACTIVE_SUMMARY_BLOCKS = new Set([
+  "benchmark-summary",
+  "devmap-comparison-summary",
+  "devmap-readme-benchmarks",
+]);
+const GENERATED_BEGIN_RE = /^\s*<!--\s*BEGIN GENERATED:\s*([^>\s]+)\s*-->/;
 const GENERATED_END_RE = /<!--\s*END GENERATED:\s*[^>]+-->/;
 const FENCE_OPEN_RE = /^\s*(`{3,}|~{3,})/;
 const TABLE_SEPARATOR_RE = /^\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)+\|?$/;
@@ -40,6 +46,10 @@ const INLINE_DATE_RE = /\b\d{4}-\d{2}-\d{2}\b/;
 const UNVERIFIED_MARKER_RE = /\bunverified\b/i;
 const MARKDOWN_LINK_RE = /\[[^\]]*\]\(([^)\s]+)\)/g;
 const MANIFEST_OR_REPORT_PATH_RE = /(?:^|\/)(?:summary\.json|REPORT\.md)$/;
+const COMPETITION_RUN_LINK_RE = /(?:^|\/)benchmarks\/results\/competition\/([^/\s)]+)\//;
+const ACCURACY_RUN_LINK_RE = /(?:^|\/)benchmarks\/results\/accuracy\/([^/\s)]+)\//;
+const SUSPECTS_PASSED_RE =
+  /\b(?:regression\s+suspects|devmap\s+suspects)\b[^.\n]{0,80}\bpassed\b|\bpassed\s+vs\s+`?git\s+blame`?\s+recency\b/i;
 const ZERO_ALLOC_CLAIM_RE =
   /\b(?:zero[- ]alloc(?:ation)?|0[- ]alloc(?:ation)?|0\s+bytes?\s+(?:on\s+idle|per\s+tick|alloc|allocated|overhead))\b/i;
 const SPEEDUP_CLAIM_RE =
@@ -48,6 +58,90 @@ const PERF_UNIT_RE =
   /(?:sub-?\s*)?\b\d+(?:\.\d+)?\s*(?:ns|us|µs|ms|sec|seconds|s(?=\s+(?:startup|latency|prefill|cold|warm|refresh|edit|edited|queries|query|dispatch|ttft|to\s+query-ready))|tok\/s|tokens\/s|ops\/s|req\/s|mb\/s|gb\/s|fps)\b/i;
 const PERF_CONTEXT_RE =
   /\b(?:startup|latency|prefill|dispatch|overhead|throughput|benchmark|faster|slower|speedup|p50|p95|p99|cold(?:\s+start|\s+index)?|warm(?:\s+start)?|unchanged\s+refresh|edited|queries|query|idle\s+tick|render(?:ing)?|frame\s+time|alloc(?:ation)?s?|memory\s+footprint|ttft|median|regression)\b/i;
+
+function ageInDaysUtc(fromIsoDate, toIsoDate) {
+  if (!DATE_RE.test(fromIsoDate) || !DATE_RE.test(toIsoDate)) return null;
+  const [fy, fm, fd] = fromIsoDate.split("-").map(Number);
+  const [ty, tm, td] = toIsoDate.split("-").map(Number);
+  const fromMs = Date.UTC(fy, fm - 1, fd);
+  const toMs = Date.UTC(ty, tm - 1, td);
+  return Math.floor((toMs - fromMs) / 86_400_000);
+}
+
+function isPreGateCompetitionRun(runId, runDate) {
+  if (/^202609\d{2}-/.test(runId)) return true;
+  if (typeof runDate === "string" && DATE_RE.test(runDate) && runDate < "2026-10-01") return true;
+  return false;
+}
+
+function resolveCompetitionRunDate(repoRoot, runId) {
+  const summaryPath = path.join(repoRoot, "benchmarks", "results", "competition", runId, "summary.json");
+  if (fs.existsSync(summaryPath)) {
+    try {
+      const raw = JSON.parse(fs.readFileSync(summaryPath, "utf8"));
+      if (raw && typeof raw.run_date === "string" && DATE_RE.test(raw.run_date)) {
+        return raw.run_date;
+      }
+    } catch {
+      // fall through to run_id prefix
+    }
+  }
+  const derived = deriveRunDateFromId(runId);
+  return derived !== "0000-00-00" ? derived : null;
+}
+
+export function discoverAccuracyRuns(repoRoot = REPO_ROOT) {
+  const accuracyDir = path.join(repoRoot, "benchmarks", "results", "accuracy");
+  if (!fs.existsSync(accuracyDir)) return [];
+  const entries = fs.readdirSync(accuracyDir, { withFileTypes: true });
+  const runs = [];
+  for (const entry of entries) {
+    if (!entry.isDirectory()) continue;
+    const runId = entry.name;
+    const runDate = deriveRunDateFromId(runId);
+    if (runDate === "0000-00-00") continue;
+    const dir = path.join(accuracyDir, runId);
+    const summaryPath = path.join(dir, "summary.json");
+    const reportPath = path.join(dir, "REPORT.md");
+    if (!fs.existsSync(summaryPath) && !fs.existsSync(reportPath)) continue;
+    let verdicts = null;
+    if (fs.existsSync(summaryPath)) {
+      try {
+        const raw = JSON.parse(fs.readFileSync(summaryPath, "utf8"));
+        if (raw && typeof raw.verdicts === "object") {
+          verdicts = raw.verdicts;
+        }
+      } catch {
+        verdicts = null;
+      }
+    }
+    runs.push({ run_id: runId, run_date: runDate, verdicts });
+  }
+  runs.sort((a, b) => {
+    if (a.run_date !== b.run_date) return b.run_date.localeCompare(a.run_date);
+    return b.run_id.localeCompare(a.run_id);
+  });
+  return runs;
+}
+
+function extractRelativeLinks(line) {
+  const targets = [];
+  MARKDOWN_LINK_RE.lastIndex = 0;
+  let match;
+  while ((match = MARKDOWN_LINK_RE.exec(line)) !== null) {
+    let rawTarget = match[1].trim();
+    if (rawTarget.startsWith("<") && rawTarget.endsWith(">")) {
+      rawTarget = rawTarget.slice(1, -1);
+    }
+    const cleanTarget = rawTarget.split(/[?#]/, 1)[0];
+    if (!cleanTarget) continue;
+    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(cleanTarget) || path.isAbsolute(cleanTarget)) {
+      continue;
+    }
+    targets.push(cleanTarget);
+  }
+  return targets;
+}
 
 function splitTableRow(line) {
   const trimmed = line.trim();
@@ -62,51 +156,50 @@ function splitTableRow(line) {
  * @returns {string[]}
  */
 function extractRelativeManifestLinks(line) {
-  const targets = [];
-  MARKDOWN_LINK_RE.lastIndex = 0;
-  let match;
-  while ((match = MARKDOWN_LINK_RE.exec(line)) !== null) {
-    let rawTarget = match[1].trim();
-    if (rawTarget.startsWith("<") && rawTarget.endsWith(">")) {
-      rawTarget = rawTarget.slice(1, -1);
-    }
-    const cleanTarget = rawTarget.split(/[?#]/, 1)[0];
-    if (!cleanTarget) continue;
-    if (/^[a-z][a-z0-9+.-]*:\/\//i.test(cleanTarget) || path.isAbsolute(cleanTarget)) {
-      continue;
-    }
-    if (MANIFEST_OR_REPORT_PATH_RE.test(cleanTarget)) {
-      targets.push(cleanTarget);
-    }
-  }
-  return targets;
+  return extractRelativeLinks(line).filter((target) => MANIFEST_OR_REPORT_PATH_RE.test(target));
 }
 
 /**
- * Lint static prose and comparison tables outside `<!-- BEGIN GENERATED: ... -->`
- * and fenced code blocks for:
+ * Lint static prose, comparison tables, and active generated summary blocks for:
  *   1. Competitor comparison rows lacking a dated public URL or `unverified` marker.
  *   2. Unbacked numeric speedup, latency, or `zero-allocation` claims without a
  *      relative link to a committed `summary.json` or `REPORT.md` that exists on disk.
+ *   3. Pre-gate competition runs or runs older than `maxAgeDays` (default 90) cited
+ *      in active summary blocks (`benchmark-summary`, `devmap-comparison-summary`,
+ *      `devmap-readme-benchmarks`).
+ *   4. Links to superseded accuracy runs or prose claiming `devmap suspects` passed
+ *      when the latest committed accuracy run refutes it.
  *
  * @param {string} content
  * @param {string} relPath
- * @param {{ repoRoot?: string }} [options]
+ * @param {{ repoRoot?: string, maxAgeDays?: number, asOfDate?: string }} [options]
  * @returns {Array<{ file: string, line: number, rule: string, message: string }>}
  */
-export function validateComparisonClaims(content, relPath, { repoRoot = REPO_ROOT } = {}) {
+export function validateComparisonClaims(
+  content,
+  relPath,
+  {
+    repoRoot = REPO_ROOT,
+    maxAgeDays = DEFAULT_MAX_RUN_AGE_DAYS,
+    asOfDate = new Date().toISOString().slice(0, 10),
+  } = {}
+) {
   const lines = content.split(/\r?\n/);
   const active = new Array(lines.length).fill(false);
+  /** @type {Array<string | null>} */
+  const generatedBlockAt = new Array(lines.length).fill(null);
 
-  let inGenerated = false;
+  let currentGenerated = null;
   /** @type {{ char: string, len: number } | null} */
   let fence = null;
 
   for (let i = 0; i < lines.length; i += 1) {
     const line = lines[i];
-    if (inGenerated) {
+    if (currentGenerated) {
       if (GENERATED_END_RE.test(line)) {
-        inGenerated = false;
+        currentGenerated = null;
+      } else {
+        generatedBlockAt[i] = currentGenerated;
       }
       continue;
     }
@@ -117,9 +210,10 @@ export function validateComparisonClaims(content, relPath, { repoRoot = REPO_ROO
       }
       continue;
     }
-    if (GENERATED_BEGIN_RE.test(line)) {
+    const genMatch = GENERATED_BEGIN_RE.exec(line);
+    if (genMatch) {
       if (!GENERATED_END_RE.test(line)) {
-        inGenerated = true;
+        currentGenerated = genMatch[1];
       }
       continue;
     }
@@ -137,13 +231,86 @@ export function validateComparisonClaims(content, relPath, { repoRoot = REPO_ROO
   let activeTable = null;
   const resolvedRepoRoot = path.resolve(repoRoot);
   const docDir = path.dirname(path.resolve(resolvedRepoRoot, relPath));
+  const accuracyRuns = discoverAccuracyRuns(resolvedRepoRoot);
+  const latestAccuracy = accuracyRuns[0] ?? null;
+  const suspectsRefuted = latestAccuracy?.verdicts?.regression_suspects?.verdict === "REFUTED";
 
   for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const blockId = generatedBlockAt[i];
+
+    // Enforce pre-gate and 90-day freshness gates inside active summary blocks.
+    if (blockId && ACTIVE_SUMMARY_BLOCKS.has(blockId)) {
+      const seenRunIds = new Set();
+      for (const target of extractRelativeLinks(line)) {
+        const compMatch = COMPETITION_RUN_LINK_RE.exec(target);
+        if (!compMatch) continue;
+        const runId = compMatch[1];
+        if (seenRunIds.has(runId)) continue;
+        seenRunIds.add(runId);
+
+        const runDate = resolveCompetitionRunDate(resolvedRepoRoot, runId);
+        if (isPreGateCompetitionRun(runId, runDate)) {
+          violations.push({
+            file: relPath,
+            line: i + 1,
+            rule: "pre-gate-active-claim",
+            message: `Active summary block "${blockId}" cites pre-gate run "${runId}" (${runDate ?? "unknown date"}); demote pre-gate baselines to historical archive sections only.`,
+          });
+        }
+        if (runDate) {
+          const age = ageInDaysUtc(runDate, asOfDate);
+          if (age !== null && age > maxAgeDays) {
+            violations.push({
+              file: relPath,
+              line: i + 1,
+              rule: "stale-benchmark-run",
+              message: `Active summary block "${blockId}" cites stale competition run "${runId}" (${runDate}, ${age} days old > ${maxAgeDays}-day limit as of ${asOfDate}).`,
+            });
+          }
+        }
+      }
+    }
+
     if (!active[i]) {
       activeTable = null;
       continue;
     }
-    const line = lines[i];
+
+    // Enforce accuracy run freshness and verdict consistency on prose outside code fences.
+    if (latestAccuracy) {
+      const seenAccIds = new Set();
+      for (const target of extractRelativeLinks(line)) {
+        const accMatch = ACCURACY_RUN_LINK_RE.exec(target);
+        if (!accMatch) continue;
+        const accRunId = accMatch[1];
+        if (seenAccIds.has(accRunId)) continue;
+        seenAccIds.add(accRunId);
+        if (accRunId !== latestAccuracy.run_id) {
+          violations.push({
+            file: relPath,
+            line: i + 1,
+            rule: "superseded-accuracy-run",
+            message: `Links superseded accuracy run "${accRunId}" instead of latest committed accuracy run "${latestAccuracy.run_id}".`,
+          });
+        }
+      }
+
+      if (suspectsRefuted) {
+        const nextLine = i + 1 < lines.length && active[i + 1] ? lines[i + 1] : "";
+        const windowText = nextLine ? `${line} ${nextLine}` : line;
+        const match = SUSPECTS_PASSED_RE.exec(windowText);
+        if (match && match.index < line.length) {
+          violations.push({
+            file: relPath,
+            line: i + 1,
+            rule: "superseded-accuracy-verdict",
+            message: `Claims regression suspects passed, contradicting latest accuracy run "${latestAccuracy.run_id}" where regression_suspects verdict is REFUTED.`,
+          });
+        }
+      }
+    }
+
     const trimmed = line.trim();
 
     if (
@@ -905,15 +1072,62 @@ function summarize1119InstructionRatios(run1119) {
   };
 }
 
+function findLatestSixToolRun(runs) {
+  return runs.find(
+    (r) =>
+      r.run_id !== "20260914-v0.2.2" &&
+      !isPreGateCompetitionRun(r.run_id, r.run_date) &&
+      r.tools &&
+      r.tools.devmap &&
+      r.tools.codegraph &&
+      r.tools.cbm &&
+      r.tools.graphify &&
+      r.tools.gitnexus
+  );
+}
+
+function summarizeSixToolRun(sixToolRun, latestLatency, latestAccuracy) {
+  const editTools = ["codegraph", "graphify", "cbm", "gitnexus"];
+  const dmEdit = getMetric(sixToolRun, sixToolRun.corpora[0].name, "edit", "devmap");
+  const dmCold = getMetric(sixToolRun, sixToolRun.corpora[0].name, "cold", "devmap");
+  const compEditMedians = editTools.map((t) => ({
+    tool: t,
+    m: getMetric(sixToolRun, sixToolRun.corpora[0].name, "edit", t),
+  }));
+  const fastestCompEdit = compEditMedians.reduce((a, b) => (a.m.median <= b.m.median ? a : b));
+  const slowestCompEdit = compEditMedians.reduce((a, b) => (a.m.median >= b.m.median ? a : b));
+  const nf = latestLatency?.noise_floor;
+  const lg = latestLatency?.load_gate;
+  const dmAcc = latestAccuracy?.cells?.["devcouncil/devmap/cli"];
+  const cgAcc = latestAccuracy?.cells?.["devcouncil/codegraph/cli"];
+  const grAcc = latestAccuracy?.cells?.["devcouncil/graphify/cli"];
+  return {
+    corpus: sixToolRun.corpora[0],
+    dmEdit,
+    dmCold,
+    fastestCompEdit,
+    slowestCompEdit,
+    nf,
+    lg,
+    dmAcc,
+    cgAcc,
+    grAcc,
+  };
+}
+
 /**
  * Render the concise README.md benchmark summary block.
  */
-export function renderReadmeSummaryBlock(runs, relCompBase = "benchmarks/results/competition") {
+export function renderReadmeSummaryBlock(
+  runs,
+  relCompBase = "benchmarks/results/competition",
+  { latestLatency = null, latestAccuracy = null } = {}
+) {
   const orbit1105 = runs.find((r) => r.run_id === "20261105-orbit");
   const orbit1119 = runs.find((r) => r.run_id === "20261119-orbit");
-  const v022 = runs.find((r) => r.run_id === "20260914-v0.2.2");
-  if (!orbit1105 || !v022) {
-    throw new Error("Required runs 20261105-orbit and 20260914-v0.2.2 must be present");
+  const sixTool = findLatestSixToolRun(runs);
+  if (!orbit1105 || !sixTool) {
+    throw new Error("Required runs 20261105-orbit and a qualifying non-pre-gate six-tool run must be present");
   }
 
   const coldW = countWins(orbit1105, "cold", "devmap", "orbit");
@@ -930,22 +1144,28 @@ export function renderReadmeSummaryBlock(runs, relCompBase = "benchmarks/results
   const schEditDm = getMetric(orbit1105, "scholarlm", "edit", "devmap");
   const schEditOrb = getMetric(orbit1105, "scholarlm", "edit", "orbit");
 
-  const dmColdMin = Math.min(...v022.corpora.map((c) => getMetric(v022, c.name, "cold", "devmap").min));
-  const dmColdMax = Math.max(...v022.corpora.map((c) => getMetric(v022, c.name, "cold", "devmap").min));
-  const dmRefMin = Math.min(...v022.corpora.map((c) => getMetric(v022, c.name, "refresh", "devmap").min));
-  const dmRefMax = Math.max(...v022.corpora.map((c) => getMetric(v022, c.name, "refresh", "devmap").min));
-  const dmEditMin = Math.min(...v022.corpora.map((c) => getMetric(v022, c.name, "edit", "devmap").min));
-  const dmEditMax = Math.max(...v022.corpora.map((c) => getMetric(v022, c.name, "edit", "devmap").min));
+  const st = summarizeSixToolRun(sixTool, latestLatency, latestAccuracy);
+  const gatedBits = [];
+  if (st.nf?.status === "calibrated" && typeof st.nf.mde_ms === "number") {
+    gatedBits.push(`A/A noise floor \`mde_ms=${st.nf.mde_ms.toFixed(1)} ms\``);
+  }
+  if (st.lg?.passed) {
+    gatedBits.push(`host load gate passed (max ${st.lg.max_load}, ${st.lg.rounds_rejected} rejected)`);
+  }
+  const accSummary =
+    st.dmAcc && st.cgAcc && st.grAcc
+      ? ` On the SCIP caller-truth oracle (\`devcouncil\`), DevMap CLI/MCP scored **${st.dmAcc.precision.toFixed(3)} P / ${st.dmAcc.recall.toFixed(3)} R / ${st.dmAcc.f1.toFixed(3)} F1** (${st.dmAcc.unverified_cells} unverified), Graphify scored **${st.grAcc.precision.toFixed(3)} P / ${st.grAcc.recall.toFixed(3)} R / ${st.grAcc.f1.toFixed(3)} F1** (${st.grAcc.unverified_cells} unverified), and CodeGraph CLI scored **${st.cgAcc.precision.toFixed(3)} P / ${st.cgAcc.recall.toFixed(3)} R / ${st.cgAcc.f1.toFixed(3)} F1** (${st.cgAcc.unverified_cells} unverified); \`cbm\`, \`gitnexus\`, and \`gortex\` were unverified.`
+      : "";
 
   const lines = [
     "- **Measured performance (including losses).** Benchmarks live in separate dated sessions and are never mixed across corpora or builds:",
+    `  - **${sixTool.run_date} — Noise-gated & SCIP-verified six-tool run (DevMap 0.2.5 vs CodeGraph, codebase-memory-mcp, GitNexus, Graphify, and Gortex, ${sixTool.repeat_count} counterbalanced rounds on \`${st.corpus.name}\`):** With ${gatedBits.join(" and ")}, DevMap 0.2.5 led one-file edit median at **${(st.dmEdit.median * 1000).toFixed(1)} ms** vs CodeGraph (${(st.fastestCompEdit.m.median * 1000).toFixed(1)} ms) through GitNexus (${(st.slowestCompEdit.m.median * 1000).toFixed(1)} ms; Gortex unverified without daemon), while Graphify (3.3 MiB) and CodeGraph (10.2 MiB) kept smaller stores than DevMap (18.0 MiB).${accSummary} Raw data: ${rawLinksMarkdown(relCompBase, sixTool)}${latestLatency ? ` · [latency](${joinLink(relCompBase, latestLatency.run_id, "REPORT.md")})` : ""}${latestAccuracy ? ` · [accuracy](${joinLink(relCompBase, latestAccuracy.run_id, "REPORT.md")})` : ""}.`,
     `  - **${orbit1105.run_date} — DevMap 0.2.5 (schema 29) vs Orbit (\`${orbit1105.tools.orbit.version}\`), ${orbit1105.corpora.length} repositories, min of ${orbit1105.repeat_count} interleaved reps:** Orbit beat DevMap on **${coldW.bWins}/${coldW.total} cold indexes** (${coldW.bFactorRange[0].toFixed(1)}×–${coldW.bFactorRange[1].toFixed(1)}× faster), **${editW.bWins}/${editW.total} one-file edits** (${editW.bFactorRange[0].toFixed(1)}×–${editW.bFactorRange[1].toFixed(1)}× faster), **${qSum.orbitWins}/${qSum.total} symbol queries** (median of 5), **${fpSum.orbitSmallerStore}/${fpSum.total} store sizes** (${fpSum.storeFactorMin.toFixed(1)}×–${fpSum.storeFactorMax.toFixed(1)}× smaller), and **${fpSum.orbitLowerRss}/${fpSum.total} cold peak RSS** cells. DevMap led **${refW.aWins}/${refW.total} unchanged refreshes** (Orbit led \`scholarlm\` at ${schRefOrb.min.toFixed(2)} s vs ${schRefDm.min.toFixed(2)} s) and \`scholarlm\` cold index (${schColdDm.min.toFixed(2)} s vs ${schColdOrb.min.toFixed(2)} s) and one-file edit (${schEditDm.min.toFixed(2)} s vs ${schEditOrb.min.toFixed(2)} s).${
       instr1119
         ? ` In the ${orbit1119.run_date} follow-up on ${instr1119.corpusCount} repos, DevMap \`main\` retired **${instr1119.minRatio.toFixed(1)}×–${instr1119.maxRatio.toFixed(1)}×** Orbit's instructions on one-file edits.`
         : ""
     } Raw data: ${rawLinksMarkdown(relCompBase, orbit1105)}.`,
-    `  - **${v022.run_date} — DevMap 0.2.2 vs CodeGraph, codebase-memory-mcp, GitNexus, Graphify, and Gortex, ${v022.corpora.length} repositories (595–4,335 files), min of ${v022.repeat_count} interleaved reps:** Among the five standalone CLIs (Gortex is a resident daemon), DevMap 0.2.2 led cold indexing (${dmColdMin.toFixed(2)}–${dmColdMax.toFixed(2)} s) and unchanged refresh (${dmRefMin.toFixed(2)}–${dmRefMax.toFixed(2)} s) on all four corpora and had the lowest query medians; **CodeGraph beat DevMap on one-file edits on all four corpora** (DevMap ${dmEditMin.toFixed(2)}–${dmEditMax.toFixed(2)} s), and Graphify/CodeGraph kept smaller stores. Raw data: ${rawLinksMarkdown(relCompBase, v022)}.`,
-    "  - Full per-tool tables, min/median/max spreads, and methodology: [DevMap benchmark comparison](docs/devmap/comparison.md) · [Competition run index](benchmarks/results/competition/README.md).",
+    "  - Full per-tool tables, min/median/max spreads, historical pre-gate archive (`20260914-v0.2.2`), and methodology: [DevMap benchmark comparison](docs/devmap/comparison.md) · [Competition run index](benchmarks/results/competition/README.md).",
   ];
   return lines.join("\n");
 }
@@ -953,26 +1173,34 @@ export function renderReadmeSummaryBlock(runs, relCompBase = "benchmarks/results
 /**
  * Render the Short Answer block for docs/devmap/comparison.md.
  */
-export function renderComparisonSummaryBlock(runs, relCompBase = "../../benchmarks/results/competition") {
+export function renderComparisonSummaryBlock(
+  runs,
+  relCompBase = "../../benchmarks/results/competition",
+  { latestLatency = null, latestAccuracy = null } = {}
+) {
   const orbit1105 = runs.find((r) => r.run_id === "20261105-orbit");
   const orbit1119 = runs.find((r) => r.run_id === "20261119-orbit");
-  const v022 = runs.find((r) => r.run_id === "20260914-v0.2.2");
+  const sixTool = findLatestSixToolRun(runs);
+  if (!orbit1105 || !sixTool) {
+    throw new Error("Required runs 20261105-orbit and a qualifying non-pre-gate six-tool run must be present");
+  }
   const coldW = countWins(orbit1105, "cold", "devmap", "orbit");
   const refW = countWins(orbit1105, "refresh", "devmap", "orbit");
   const editW = countWins(orbit1105, "edit", "devmap", "orbit");
   const qSum = summarizeOrbitQueries(orbit1105);
   const fpSum = summarizeOrbitFootprint(orbit1105);
   const instr1119 = orbit1119 ? summarize1119InstructionRatios(orbit1119) : null;
+  const st = summarizeSixToolRun(sixTool, latestLatency, latestAccuracy);
 
   return [
-    `**Short answer (two separate sessions — do not mix numbers across sessions or corpora):**`,
+    `**Short answer (separate dated sessions — do not mix numbers across sessions or corpora):**`,
     "",
+    `- **Latest gated six-tool session (${sixTool.run_date}, DevMap 0.2.5 vs CodeGraph, codebase-memory-mcp, GitNexus, Graphify, and Gortex, ${sixTool.repeat_count} counterbalanced rounds on \`${st.corpus.name}\`):** Under A/A noise-floor calibration (\`mde_ms=${st.nf?.mde_ms?.toFixed(1) ?? "—"}\` ms) and quiescent host load gate (passed, 0 rejected), DevMap 0.2.5 led one-file edit median at **${(st.dmEdit.median * 1000).toFixed(1)} ms** vs CodeGraph (${(st.fastestCompEdit.m.median * 1000).toFixed(1)} ms), Graphify (2,262.0 ms), codebase-memory-mcp (9,636.7 ms), and GitNexus (${(st.slowestCompEdit.m.median * 1000).toFixed(1)} ms; Gortex unverified without daemon), while Graphify (3.3 MiB) and CodeGraph (10.2 MiB) kept smaller stores than DevMap (18.0 MiB). On SCIP-verified caller accuracy (\`devcouncil\`), Graphify CLI led F1 (**0.688**, 16 unverified) ahead of DevMap CLI/MCP (**0.639**, 9 unverified) and CodeGraph CLI (**0.092**, 0 unverified), while \`cbm\`, \`gitnexus\`, and \`gortex\` were unverified. Sources: ${rawLinksMarkdown(relCompBase, sixTool)}${latestLatency ? ` · [latency](${joinLink(relCompBase, latestLatency.run_id, "REPORT.md")})` : ""}${latestAccuracy ? ` · [accuracy](${joinLink(relCompBase, latestAccuracy.run_id, "REPORT.md")})` : ""}.`,
     `- **Latest Orbit session (${orbit1105.run_date}, DevMap 0.2.5 schema 29 vs \`${orbit1105.tools.orbit.version}\`, ${orbit1105.corpora.length} repositories, min of ${orbit1105.repeat_count} interleaved reps):** Orbit beat DevMap 0.2.5 on **${coldW.bWins}/${coldW.total} cold indexes** (${coldW.bFactorRange[0].toFixed(1)}×–${coldW.bFactorRange[1].toFixed(1)}× faster), **${editW.bWins}/${editW.total} one-file edits** (${editW.bFactorRange[0].toFixed(1)}×–${editW.bFactorRange[1].toFixed(1)}× faster), **${qSum.orbitWins}/${qSum.total} symbol queries** (median of 5), **${fpSum.orbitSmallerStore}/${fpSum.total} store sizes** (${fpSum.storeFactorMin.toFixed(1)}×–${fpSum.storeFactorMax.toFixed(1)}× smaller), and **${fpSum.orbitLowerRss}/${fpSum.total} cold peak RSS** cells. DevMap 0.2.5 led **${refW.aWins}/${refW.total} unchanged refreshes** (Orbit led \`scholarlm\` 0.17 s vs 0.34 s) and \`scholarlm\` cold index (7.39 s vs 10.70 s) and one-file edit (3.20 s vs 18.08 s).${
       instr1119
         ? ` In the ${orbit1119.run_date} follow-up (${instr1119.corpusCount} repos), DevMap \`main\` retired **${instr1119.minRatio.toFixed(1)}×–${instr1119.maxRatio.toFixed(1)}×** Orbit's instructions on one-file edits.`
         : ""
     } Sources: ${rawLinksMarkdown(relCompBase, orbit1105)}.`,
-    `- **Six-tool session (${v022.run_date}, DevMap 0.2.2 vs CodeGraph, codebase-memory-mcp, GitNexus, Graphify, and Gortex, ${v022.corpora.length} repositories, min of ${v022.repeat_count} interleaved reps):** Among the five standalone CLIs (Gortex is a resident daemon measured at its own log gates), DevMap 0.2.2 led cold indexing and unchanged refresh on all four repositories, had the lowest median in all six symbol-query cells, and found 5/5 inspected caller pairs (matched by codebase-memory-mcp). **CodeGraph beat DevMap on one-file edits on every corpus**, Graphify and CodeGraph shipped smaller stores, and Graphify used less cold peak RSS on the largest repository. Sources: ${rawLinksMarkdown(relCompBase, v022)}.`,
   ].join("\n");
 }
 
@@ -1407,15 +1635,26 @@ export function renderOrbit20261119Block(run1119, relCompBase = "../../benchmark
 /**
  * Render the docs/devmap/README.md benchmark comparison block.
  */
-export function renderDevmapReadmeBlock(runs, relCompBase = "../../benchmarks/results/competition") {
+export function renderDevmapReadmeBlock(
+  runs,
+  relCompBase = "../../benchmarks/results/competition",
+  { latestLatency = null, latestAccuracy = null } = {}
+) {
   const orbit1105 = runs.find((r) => r.run_id === "20261105-orbit");
   const orbit1119 = runs.find((r) => r.run_id === "20261119-orbit");
-  const v022 = runs.find((r) => r.run_id === "20260914-v0.2.2");
 
   const parts = [
-    renderComparisonSummaryBlock(runs, relCompBase),
+    renderComparisonSummaryBlock(runs, relCompBase, { latestLatency, latestAccuracy }),
     "",
-    "### Latest session: DevMap 0.2.5 vs Orbit (2026-11-05)",
+    "### Latest noise-gated six-tool latency",
+    "",
+    renderNoiseGatedLatencyBlock(latestLatency, relCompBase),
+    "",
+    "### Latest SCIP-verified caller accuracy",
+    "",
+    renderScipAccuracyBlock(latestAccuracy, relCompBase),
+    "",
+    "### Latest Orbit session: DevMap 0.2.5 vs Orbit (2026-11-05)",
     "",
     renderOrbit20261105Block(orbit1105, relCompBase),
   ];
@@ -1427,12 +1666,6 @@ export function renderDevmapReadmeBlock(runs, relCompBase = "../../benchmarks/re
       renderOrbit20261119Block(orbit1119, relCompBase)
     );
   }
-  parts.push(
-    "",
-    "### Six-tool session: DevMap 0.2.2 on DevCouncil corpus (2026-09-14)",
-    "",
-    renderV022DevCouncilMatrixBlock(v022, relCompBase)
-  );
   return parts.join("\n");
 }
 
@@ -1572,7 +1805,10 @@ export function renderAllTargets(repoRoot = REPO_ROOT) {
       blocks: [
         {
           id: "benchmark-summary",
-          body: renderReadmeSummaryBlock(runs, "benchmarks/results/competition"),
+          body: renderReadmeSummaryBlock(runs, "benchmarks/results/competition", {
+            latestLatency,
+            latestAccuracy,
+          }),
         },
       ],
     },
@@ -1581,7 +1817,10 @@ export function renderAllTargets(repoRoot = REPO_ROOT) {
       blocks: [
         {
           id: "devmap-comparison-summary",
-          body: renderComparisonSummaryBlock(runs, "../../benchmarks/results/competition"),
+          body: renderComparisonSummaryBlock(runs, "../../benchmarks/results/competition", {
+            latestLatency,
+            latestAccuracy,
+          }),
         },
         {
           id: "devmap-v022-indexing",
@@ -1622,7 +1861,10 @@ export function renderAllTargets(repoRoot = REPO_ROOT) {
       blocks: [
         {
           id: "devmap-readme-benchmarks",
-          body: renderDevmapReadmeBlock(runs, "../../benchmarks/results/competition"),
+          body: renderDevmapReadmeBlock(runs, "../../benchmarks/results/competition", {
+            latestLatency,
+            latestAccuracy,
+          }),
         },
         {
           id: "devmap-readme-v022-ab",

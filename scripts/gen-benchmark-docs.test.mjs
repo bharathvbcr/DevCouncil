@@ -166,6 +166,11 @@ describe("drift detection (--check)", () => {
         "benchmarks/results/competition/20260914-v0.2.2/query-ab.jsonl",
         "benchmarks/results/competition/20261105-orbit/summary.json",
         "benchmarks/results/competition/20261119-orbit/summary.json",
+        "benchmarks/results/competition/20261221-sixtool/summary.json",
+        "benchmarks/results/competition/20261221-sixtool-latency/summary.json",
+        "benchmarks/results/competition/20261221-sixtool-accuracy/summary.json",
+        "benchmarks/results/accuracy/20261216-multirepo/REPORT.md",
+        "benchmarks/results/accuracy/20261216-multirepo/summary.json",
       ]) {
         const dst = path.join(tmp, rel);
         fs.mkdirSync(path.dirname(dst), { recursive: true });
@@ -382,6 +387,11 @@ describe("validateComparisonClaims", () => {
         "benchmarks/results/competition/20260914-v0.2.2/query-ab.jsonl",
         "benchmarks/results/competition/20261105-orbit/summary.json",
         "benchmarks/results/competition/20261119-orbit/summary.json",
+        "benchmarks/results/competition/20261221-sixtool/summary.json",
+        "benchmarks/results/competition/20261221-sixtool-latency/summary.json",
+        "benchmarks/results/competition/20261221-sixtool-accuracy/summary.json",
+        "benchmarks/results/accuracy/20261216-multirepo/REPORT.md",
+        "benchmarks/results/accuracy/20261216-multirepo/summary.json",
       ]) {
         const dst = path.join(tmp, rel);
         fs.mkdirSync(path.dirname(dst), { recursive: true });
@@ -412,5 +422,63 @@ describe("validateComparisonClaims", () => {
     } finally {
       fs.rmSync(tmp, { recursive: true, force: true });
     }
+  });
+
+  it("rejects pre-gate and stale (>90d) runs in active summary blocks", () => {
+    const doc = [
+      "<!-- BEGIN GENERATED: benchmark-summary -->",
+      "- **2026-09-14 — DevMap 0.2.2 vs five tools:** Raw data: [REPORT.md](benchmarks/results/competition/20260914-v0.2.2/REPORT.md).",
+      "- **2026-11-05 — DevMap 0.2.5 vs Orbit:** Raw data: [REPORT.md](benchmarks/results/competition/20261105-orbit/REPORT.md).",
+      "<!-- END GENERATED: benchmark-summary -->",
+      "<!-- BEGIN GENERATED: devmap-v022-indexing -->",
+      "- Historical archive reference: [REPORT.md](benchmarks/results/competition/20260914-v0.2.2/REPORT.md).",
+      "<!-- END GENERATED: devmap-v022-indexing -->",
+    ].join("\n");
+
+    const violations = validateComparisonClaims(doc, "README.md", {
+      repoRoot: REPO_ROOT,
+      asOfDate: "2026-12-21",
+      maxAgeDays: 90,
+    });
+    assert.deepEqual(
+      violations.map((v) => ({ line: v.line, rule: v.rule })),
+      [
+        { line: 2, rule: "pre-gate-active-claim" },
+        { line: 2, rule: "stale-benchmark-run" },
+      ]
+    );
+
+    // When asOfDate advances past 90 days from 2026-11-05, 20261105-orbit also becomes stale.
+    const futureViolations = validateComparisonClaims(doc, "README.md", {
+      repoRoot: REPO_ROOT,
+      asOfDate: "2027-02-15",
+      maxAgeDays: 90,
+    });
+    assert.ok(
+      futureViolations.some((v) => v.line === 3 && v.rule === "stale-benchmark-run"),
+      `Expected 20261105-orbit to be flagged stale on 2027-02-15, got: ${JSON.stringify(futureViolations)}`
+    );
+  });
+
+  it("rejects superseded accuracy run links and contradicted regression-suspects pass claims", () => {
+    const doc = [
+      "In our [multi-repo accuracy benchmark](benchmarks/results/accuracy/20261214-multirepo/REPORT.md), **Regression suspects",
+      "passed** against `git blame` recency (85.5% vs 81.8% Hit@5).",
+      "| Which commit? *(passed vs `git blame` recency; [report](benchmarks/results/accuracy/20261214-multirepo/REPORT.md))* | `devmap suspects` |",
+    ].join("\n");
+
+    const violations = validateComparisonClaims(doc, "README.md", {
+      repoRoot: REPO_ROOT,
+      asOfDate: "2026-12-21",
+    });
+    assert.deepEqual(
+      violations.map((v) => ({ line: v.line, rule: v.rule })),
+      [
+        { line: 1, rule: "superseded-accuracy-run" },
+        { line: 1, rule: "superseded-accuracy-verdict" },
+        { line: 3, rule: "superseded-accuracy-run" },
+        { line: 3, rule: "superseded-accuracy-verdict" },
+      ]
+    );
   });
 });

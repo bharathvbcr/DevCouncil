@@ -1,6 +1,6 @@
 {
   "schema_version": 4,
-  "updated_date": "2026-12-20",
+  "updated_date": "2026-12-21",
   "tools": [
     {
       "id": "devmap",
@@ -111,33 +111,33 @@
       "tool_id": "devmap",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "Rust, Go, TypeScript, Python, and Swift benchmarked across 4 repositories",
-      "pinned_version": "0.2.2",
-      "verified_date": "2026-09-14",
+      "summary": "Python, Go, Rust, and TypeScript SCIP-verified on devcouncil; Python and JS/MJS benchmarked on devcouncil_scripts",
+      "pinned_version": "0.2.5",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
     },
     {
       "tool_id": "devmap",
       "dimension_id": "symbol_reference_accuracy",
       "status": "verified",
-      "summary": "15/15 exact definitions, 5/5 caller pairs, 3/3 edit visibility, clean after revert (DevCouncil 1,098-file corpus)",
-      "pinned_version": "0.2.2",
-      "verified_date": "2026-09-14",
+      "summary": "SCIP caller oracle (devcouncil): 0.469 P / 1.000 R / 0.639 F1 across CLI and MCP (9 unverified cells, 0 capped)",
+      "pinned_version": "0.2.5",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-sixtool-accuracy/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
     },
     {
       "tool_id": "devmap",
       "dimension_id": "impact_affected_test_recall",
       "status": "verified",
-      "summary": "devmap impact 32.7% micro recall (87.6% walk_incomplete); devmap blast 45.4% recall across 113 breaking PRs (ripgrep, zap, zod)",
+      "summary": "devmap impact 33.2% micro recall (85.8% walk_incomplete); devmap blast 45.4% recall (97.4% complete:false); devmap suspects 74.6% Hit@5 (refuted vs 81.8% git blame) across ripgrep, zap, zod",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-12-14",
+      "verified_date": "2026-12-16",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/accuracy/20261214-multirepo/REPORT.md"
+      "source_ref": "benchmarks/results/accuracy/20261216-multirepo/REPORT.md"
     },
     {
       "tool_id": "devmap",
@@ -582,23 +582,23 @@
       "tool_id": "codegraph",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "Rust, Go, TypeScript, Python, and Swift benchmarked across 4 repositories",
-      "pinned_version": "1.6.0",
-      "verified_date": "2026-09-14",
+      "summary": "Python, Go, Rust, and TypeScript evaluated on devcouncil SCIP oracle and devcouncil_scripts latency corpus",
+      "pinned_version": "1.6.7",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
     },
     {
       "tool_id": "codegraph",
       "dimension_id": "symbol_reference_accuracy",
       "status": "verified",
-      "summary": "15/15 exact definitions, 3/5 caller pairs, 3/3 edit visibility, clean after revert (DevCouncil corpus)",
-      "pinned_version": "1.6.0",
-      "verified_date": "2026-09-14",
+      "summary": "SCIP caller oracle (devcouncil CLI): 0.049 P / 0.895 R / 0.092 F1 (0 unverified cells, 0 capped; MCP 27 unverified)",
+      "pinned_version": "1.6.7",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-sixtool-accuracy/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
     },
     {
       "tool_id": "codegraph",
@@ -611,34 +611,34 @@
       "tool_id": "codegraph",
       "dimension_id": "index_build_incremental_time",
       "status": "verified",
-      "summary": "3.294 s cold, 0.235 s unchanged refresh, 0.512 s 1-file edit on DevCouncil (min of 3; fastest 1-file edit across all 4 repos)",
-      "pinned_version": "1.6.0",
-      "verified_date": "2026-09-14",
+      "summary": "5.57 s cold, 880.3 ms 1-file edit median (6 counterbalanced rounds; slower vs DevMap 405.9 ms, exceeds A/A noise floor 87.2 ms) on devcouncil_scripts",
+      "pinned_version": "1.6.7",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
     },
     {
       "tool_id": "codegraph",
       "dimension_id": "query_latency",
       "status": "verified",
-      "summary": "101.0-105.8 ms search, 101.6-105.2 ms callers on DevCouncil (standalone CLI median of 5)",
-      "pinned_version": "1.6.0",
-      "verified_date": "2026-09-14",
+      "summary": "181.6 ms CLI symbol search median (min 174.4, max 187.9 ms; 6 samples) on devcouncil_scripts",
+      "pinned_version": "1.6.7",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
     },
     {
       "tool_id": "codegraph",
       "dimension_id": "store_size",
       "status": "verified",
-      "summary": "73 MiB on DevCouncil (49-295 MiB across 4 repos)",
-      "pinned_version": "1.6.0",
-      "verified_date": "2026-09-14",
+      "summary": "10.2 MiB (.codegraph/) on devcouncil_scripts",
+      "pinned_version": "1.6.7",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
     },
     {
       "tool_id": "codegraph",
@@ -654,12 +654,11 @@
       "tool_id": "codegraph",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Standalone native binary; 2,430 MiB cold peak RSS on DevCouncil (940-2,884 MiB across 4 repos)",
-      "pinned_version": "1.6.0",
-      "verified_date": "2026-09-14",
-      "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "summary": "Standalone release archive with bundled Node runtime (`codegraph-linux-x64.tar.gz`)",
+      "pinned_version": "v1.6.7",
+      "verified_date": "2026-12-21",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/colbymchenry/codegraph/releases/tag/v1.6.7"
     },
     {
       "tool_id": "codegraph",
@@ -675,23 +674,23 @@
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "Rust, Go, TypeScript, Python, and Swift benchmarked across 4 repositories",
-      "pinned_version": "0.10.8",
-      "verified_date": "2026-09-14",
+      "summary": "Python, Go, Rust, and TypeScript evaluated on devcouncil SCIP oracle and devcouncil_scripts latency corpus",
+      "pinned_version": "0.13.0",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
     },
     {
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "symbol_reference_accuracy",
       "status": "verified",
-      "summary": "15/15 exact definitions, 5/5 caller pairs, 3/3 edit visibility, clean after revert (DevCouncil corpus)",
-      "pinned_version": "0.10.8",
-      "verified_date": "2026-09-14",
+      "summary": "SCIP caller oracle (devcouncil): 27/27 cells unverified across CLI and MCP in 20261221-sixtool-accuracy",
+      "pinned_version": "0.13.0",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-sixtool-accuracy/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
     },
     {
       "tool_id": "codebase-memory-mcp",
@@ -704,30 +703,34 @@
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "index_build_incremental_time",
       "status": "verified",
-      "summary": "9.357 s cold, 5.726 s unchanged refresh, 8.894 s 1-file edit on DevCouncil (standalone CLI, --persistence false; min of 3)",
-      "pinned_version": "0.10.8",
-      "verified_date": "2026-09-14",
+      "summary": "9.63 s cold, 9,636.7 ms 1-file edit median (6 counterbalanced rounds, --persistence true; slower vs DevMap 405.9 ms) on devcouncil_scripts",
+      "pinned_version": "0.13.0",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
     },
     {
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "query_latency",
       "status": "verified",
-      "summary": "3,937.6-3,948.5 ms search, 3,931.4-3,937.7 ms callers on DevCouncil (standalone CLI process startup; persistent MCP unmeasured)",
-      "pinned_version": "0.10.8",
-      "verified_date": "2026-09-14",
+      "summary": "4,354.0 ms CLI symbol search median (min 4,335.4, max 5,087.9 ms; 6 samples) on devcouncil_scripts",
+      "pinned_version": "0.13.0",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
     },
     {
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "store_size",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "20260914-v0.2.2 ran codebase-memory-mcp with --persistence false; requires re-running benchmarks/competition_bench.py --cbm-persistence with pinned binary"
+      "status": "verified",
+      "summary": "14.0 MiB persistent store (14,730,243 bytes with --persistence true) on devcouncil_scripts",
+      "pinned_version": "0.13.0",
+      "verified_date": "2026-12-21",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
     },
     {
       "tool_id": "codebase-memory-mcp",
@@ -763,23 +766,23 @@
       "tool_id": "graphify",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "Rust, Go, TypeScript, Python, and Swift benchmarked across 4 repositories (AST-only, --no-cluster)",
-      "pinned_version": "0.9.59",
-      "verified_date": "2026-09-14",
+      "summary": "Python, Go, Rust, and TypeScript evaluated on devcouncil SCIP oracle and devcouncil_scripts (--code-only --no-cluster)",
+      "pinned_version": "0.9.132",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
     },
     {
       "tool_id": "graphify",
       "dimension_id": "symbol_reference_accuracy",
       "status": "verified",
-      "summary": "15/15 exact definitions, 3/5 caller pairs, 3/3 edit visibility, clean after revert (DevCouncil corpus)",
-      "pinned_version": "0.9.59",
-      "verified_date": "2026-09-14",
+      "summary": "SCIP caller oracle (devcouncil CLI): 0.550 P / 0.917 R / 0.688 F1 (16 unverified cells, 0 capped; MCP not supported)",
+      "pinned_version": "0.9.132",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-sixtool-accuracy/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
     },
     {
       "tool_id": "graphify",
@@ -792,34 +795,34 @@
       "tool_id": "graphify",
       "dimension_id": "index_build_incremental_time",
       "status": "verified",
-      "summary": "14.989 s cold, 5.080 s unchanged refresh, 4.883 s 1-file edit on DevCouncil (AST-only, --no-cluster; min of 3)",
-      "pinned_version": "0.9.59",
-      "verified_date": "2026-09-14",
+      "summary": "5.88 s cold, 2,262.0 ms 1-file edit median (6 counterbalanced rounds; slower vs DevMap 405.9 ms; restore unverified) on devcouncil_scripts",
+      "pinned_version": "0.9.132",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
     },
     {
       "tool_id": "graphify",
       "dimension_id": "query_latency",
       "status": "verified",
-      "summary": "557.0-571.7 ms search, 254.8-267.2 ms callers on DevCouncil (standalone CLI median of 5)",
-      "pinned_version": "0.9.59",
-      "verified_date": "2026-09-14",
+      "summary": "552.5 ms CLI symbol explain median (min 519.5, max 564.0 ms; 6 samples) on devcouncil_scripts",
+      "pinned_version": "0.9.132",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
     },
     {
       "tool_id": "graphify",
       "dimension_id": "store_size",
       "status": "verified",
-      "summary": "49 MiB on DevCouncil (18-167 MiB across 4 repos; smallest in v0.2.2 set)",
-      "pinned_version": "0.9.59",
-      "verified_date": "2026-09-14",
+      "summary": "3.3 MiB (graphify-out/graph.json) on devcouncil_scripts (smallest in 20261221-sixtool set)",
+      "pinned_version": "0.9.132",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
     },
     {
       "tool_id": "graphify",
@@ -835,12 +838,11 @@
       "tool_id": "graphify",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Python package (venv); 3,417 MiB cold peak RSS on DevCouncil (1,100-3,417 MiB across 4 repos; 1,458 MiB on scholarlm)",
-      "pinned_version": "0.9.59",
-      "verified_date": "2026-09-14",
-      "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "summary": "Python package (`graphifyy==0.9.132`) installed into isolated virtualenv with tree-sitter grammars and NetworkX",
+      "pinned_version": "0.9.132",
+      "verified_date": "2026-12-21",
+      "source_type": "public_doc",
+      "source_ref": "https://pypi.org/project/graphifyy/0.9.132/"
     },
     {
       "tool_id": "graphify",
@@ -856,23 +858,23 @@
       "tool_id": "gitnexus",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "Rust, Go, TypeScript, Python, and Swift benchmarked across 4 repositories",
-      "pinned_version": "1.6.9",
-      "verified_date": "2026-09-14",
+      "summary": "Python and JS/MJS benchmarked on devcouncil_scripts (--index-only); full devcouncil SCIP cold build timed out at 180 s",
+      "pinned_version": "1.6.12",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
     },
     {
       "tool_id": "gitnexus",
       "dimension_id": "symbol_reference_accuracy",
       "status": "verified",
-      "summary": "15/15 exact definitions, 3/5 caller pairs, 3/3 edit visibility, stale after revert (DevCouncil corpus)",
-      "pinned_version": "1.6.9",
-      "verified_date": "2026-09-14",
+      "summary": "SCIP caller oracle (devcouncil CLI): 27/27 cells unverified (cold index timed out at 180 s); restore check failed post-revert absence on devcouncil_scripts",
+      "pinned_version": "1.6.12",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-sixtool-accuracy/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
     },
     {
       "tool_id": "gitnexus",
@@ -885,34 +887,34 @@
       "tool_id": "gitnexus",
       "dimension_id": "index_build_incremental_time",
       "status": "verified",
-      "summary": "33.689 s cold, 0.699 s unchanged refresh, 31.841 s 1-file edit on DevCouncil (full analyze path; min of 3)",
-      "pinned_version": "1.6.9",
-      "verified_date": "2026-09-14",
+      "summary": "54.18 s cold, 14,952.8 ms 1-file edit median (6 counterbalanced rounds; slower vs DevMap 405.9 ms; restore unverified) on devcouncil_scripts",
+      "pinned_version": "1.6.12",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
     },
     {
       "tool_id": "gitnexus",
       "dimension_id": "query_latency",
       "status": "verified",
-      "summary": "791.5-808.0 ms search, 796.7-800.1 ms callers on DevCouncil (standalone CLI median of 5)",
-      "pinned_version": "1.6.9",
-      "verified_date": "2026-09-14",
+      "summary": "930.6 ms CLI context query median (min 925.2, max 982.4 ms; 6 samples) on devcouncil_scripts",
+      "pinned_version": "1.6.12",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
     },
     {
       "tool_id": "gitnexus",
       "dimension_id": "store_size",
       "status": "verified",
-      "summary": "470 MiB on DevCouncil (254-743 MiB across 4 repos)",
-      "pinned_version": "1.6.9",
-      "verified_date": "2026-09-14",
+      "summary": "55.4 MiB (.gitnexus/ + GITNEXUS_HOME) on devcouncil_scripts",
+      "pinned_version": "1.6.12",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
     },
     {
       "tool_id": "gitnexus",
@@ -928,12 +930,11 @@
       "tool_id": "gitnexus",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Homebrew CLI binary; 3,355 MiB cold peak RSS on DevCouncil (2,931-4,814 MiB across 4 repos)",
-      "pinned_version": "1.6.9",
-      "verified_date": "2026-09-14",
-      "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "summary": "Node.js CLI package (`gitnexus@1.6.12` via npm) with native tree-sitter/graph dependencies",
+      "pinned_version": "1.6.12",
+      "verified_date": "2026-12-21",
+      "source_type": "public_doc",
+      "source_ref": "https://www.npmjs.com/package/gitnexus/v/1.6.12"
     },
     {
       "tool_id": "gitnexus",
@@ -949,23 +950,18 @@
       "tool_id": "gortex",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "Rust, Go, TypeScript, Python, and Swift benchmarked across 4 repositories",
-      "pinned_version": "0.64.3",
-      "verified_date": "2026-09-14",
-      "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "summary": "Multi-language AST/graph indexing via resident Go daemon (Rust, Go, TypeScript/JS, Python, Swift, Java, C/C++)",
+      "pinned_version": "v0.64.14",
+      "verified_date": "2026-12-21",
+      "source_type": "public_doc",
+      "source_ref": "https://github.com/zzet/gortex/releases/tag/v0.64.14"
     },
     {
       "tool_id": "gortex",
       "dimension_id": "symbol_reference_accuracy",
-      "status": "verified",
-      "summary": "15/15 exact definitions, 4/5 default caller pairs (5/5 with name-only), 3/3 edit visibility; revert staleness unmeasured",
-      "pinned_version": "0.64.3",
-      "verified_date": "2026-09-14",
-      "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Gortex v0.64.14 requires a running resident daemon; isolated per-arm GORTEX_HOME cold reindex exited non-zero in 20261221-sixtool-accuracy"
     },
     {
       "tool_id": "gortex",
@@ -977,35 +973,23 @@
     {
       "tool_id": "gortex",
       "dimension_id": "index_build_incremental_time",
-      "status": "verified",
-      "summary": "16.51 s query-ready, 36.88 s enrichment complete on DevCouncil (resident daemon log gates, n=1; refresh/edit not CLI-comparable)",
-      "pinned_version": "0.64.3",
-      "verified_date": "2026-09-14",
-      "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Gortex v0.64.14 requires a running resident daemon; isolated per-arm GORTEX_HOME cold reindex exited non-zero in 20261221-sixtool-latency"
     },
     {
       "tool_id": "gortex",
       "dimension_id": "query_latency",
-      "status": "verified",
-      "summary": "91.6-103.5 ms search, 75.3-92.7 ms callers on DevCouncil (client-to-daemon median of 5)",
-      "pinned_version": "0.64.3",
-      "verified_date": "2026-09-14",
-      "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Gortex v0.64.14 requires a running resident daemon; isolated per-arm GORTEX_HOME cold reindex exited non-zero in 20261221-sixtool-latency"
     },
     {
       "tool_id": "gortex",
       "dimension_id": "store_size",
-      "status": "verified",
-      "summary": "398 MiB on DevCouncil (188-2,334 MiB across 4 repos)",
-      "pinned_version": "0.64.3",
-      "verified_date": "2026-09-14",
-      "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "status": "unverified",
+      "verification_path": "competition_bench",
+      "blocker_reason": "Gortex v0.64.14 requires a running resident daemon; isolated per-arm GORTEX_HOME cold reindex exited non-zero in 20261221-sixtool-latency"
     },
     {
       "tool_id": "gortex",
