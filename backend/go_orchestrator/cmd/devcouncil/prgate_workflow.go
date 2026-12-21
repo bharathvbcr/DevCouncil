@@ -10,6 +10,7 @@ import (
 	"io"
 	"math"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"strconv"
@@ -201,6 +202,8 @@ func runPRGateAction(args []string) int {
 	// or weaken fail-closed behavior.
 	for _, key := range []string{
 		"MANVI_VERIFY_BINARY",
+		"MANVI_MAP_BINARY",
+		"MANVI_REDACT_BINARY",
 		"DEVMAP_BIN",
 		"DCREDACT_BIN",
 		"DEVCOUNCIL_ALLOW_NO_DCVERIFY",
@@ -213,6 +216,10 @@ func runPRGateAction(args []string) int {
 
 	var (
 		modeFlag               string
+		reviewModeFlag         string
+		manviFlag              string
+		manviAllowEgressFlag   string
+		postReviewFlag         string
 		repoFlag               string
 		workspaceFlag          string
 		binDirFlag             string
@@ -247,6 +254,10 @@ func runPRGateAction(args []string) int {
 	)
 
 	fs.StringVar(&modeFlag, "mode", "enforce", "gate mode: enforce, advisory, or off")
+	fs.StringVar(&reviewModeFlag, "review-mode", "gate-only", "review mode: gate-only or manvi-review (never read from PR tree)")
+	fs.StringVar(&manviFlag, "manvi", "", "optional manvi binary path outside workspace/repo (defaults to <bin-dir>/manvi in manvi-review mode)")
+	fs.StringVar(&manviAllowEgressFlag, "manvi-allow-egress", "", "optional explicit egress consent value passed to manvi review --allow-egress (never read from PR tree)")
+	fs.StringVar(&postReviewFlag, "post-review", "true", "post scrubbed Manvi inline PR review on same-repo PRs in manvi-review mode (true|false)")
 	fs.StringVar(&repoFlag, "repo", os.Getenv("GITHUB_WORKSPACE"), "repository directory to analyze")
 	fs.StringVar(&workspaceFlag, "workspace", os.Getenv("GITHUB_WORKSPACE"), "GITHUB_WORKSPACE directory for untrusted-path checks")
 	fs.StringVar(&binDirFlag, "bin-dir", "", "directory outside workspace/repo containing devmap, dcverify, and optional dcredact")
@@ -293,6 +304,16 @@ func runPRGateAction(args []string) int {
 	mode, err := verify.NormalizeRangeMode(modeFlag)
 	if err != nil {
 		emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: invalid mode '%s' (expected enforce, advisory, or off)", modeFlag))
+		return prgate.ExitUsage
+	}
+	reviewMode := strings.TrimSpace(reviewModeFlag)
+	if reviewMode != "gate-only" && reviewMode != "manvi-review" {
+		emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: invalid review-mode '%s' (expected gate-only or manvi-review)", reviewModeFlag))
+		return prgate.ExitUsage
+	}
+	postReview, err := parseStrictBool(postReviewFlag)
+	if err != nil {
+		emitWorkflowError("devcouncil pr-gate: post-review must be true or false")
 		return prgate.ExitUsage
 	}
 
@@ -406,8 +427,8 @@ func runPRGateAction(args []string) int {
 		}
 	}
 
-	// 2. Validate binary directory, required tools, optional dcredact, and coverage path.
-	var devmapBin, dcverifyBin, dcredactBin, coverageReal string
+	// 2. Validate binary directory, required tools, optional dcredact, optional manvi, and coverage path.
+	var devmapBin, dcverifyBin, dcredactBin, manviBin, coverageReal string
 	if mode != "off" {
 		if strings.TrimSpace(binDirFlag) == "" {
 			emitWorkflowError("devcouncil pr-gate: binary-dir does not exist")
@@ -458,6 +479,23 @@ func runPRGateAction(args []string) int {
 			return prgate.ExitError
 		}
 		dcredactBin = dcredactScrubber.Client.Binary
+
+		if reviewMode == "manvi-review" {
+			manviCandidate := strings.TrimSpace(manviFlag)
+			if manviCandidate == "" {
+				manviCandidate = filepath.Join(binDirReal, "manvi")
+			}
+			if !isExecutableFile(manviCandidate) {
+				emitWorkflowError("devcouncil pr-gate: required executable manvi not found outside workspace/repo")
+				return prgate.ExitError
+			}
+			resolved, err := ensureOutsideDirs(manviCandidate, untrustedRoots)
+			if err != nil {
+				emitWorkflowError("devcouncil pr-gate: " + err.Error())
+				return prgate.ExitError
+			}
+			manviBin = resolved
+		}
 
 		if strings.TrimSpace(coverageFlag) != "" {
 			covInfo, covErr := os.Stat(coverageFlag)
@@ -530,6 +568,39 @@ func runPRGateAction(args []string) int {
 		hasSARIF = true
 	}
 
+	// 3b. In manvi-review mode, run `manvi review --json --refresh-devmap-index`
+	// directly (no separate harness) and write bounded `pr-review.json` into outDir.
+	var (
+		reviewOutPath string
+		reviewReq     *prgate.PullRequestReviewRequest
+	)
+	if mode != "off" && reviewMode == "manvi-review" {
+		reviewOut := filepath.Join(outDir, "pr-review.json")
+		parsedReq, reviewBytes, revErr := runManviReviewAction(ctx, manviReviewActionOptions{
+			ManviBin:    manviBin,
+			DevmapBin:   devmapBin,
+			DCVerifyBin: dcverifyBin,
+			DCRedactBin: dcredactBin,
+			RepoRoot:    repoReal,
+			BaseSHA:     baseFlag,
+			HeadSHA:     headFlag,
+			AllowEgress: manviAllowEgressFlag,
+			Timeout:     timeout,
+		})
+		if revErr != nil {
+			emitWorkflowError("devcouncil pr-gate: manvi review: " + revErr.Error())
+			outcome = prgate.OutcomeError
+			exitCode = prgate.ExitError
+		} else if err := writeFileAtomic(reviewOut, reviewBytes); err != nil {
+			emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: write pr-review.json: %v", err))
+			outcome = prgate.OutcomeError
+			exitCode = prgate.ExitError
+		} else {
+			reviewOutPath = reviewOut
+			reviewReq = parsedReq
+		}
+	}
+
 	// 4. Write GitHub Job Summary for all PRs (including forks) unless skipped.
 	var mdText string
 	if mdBytes, err := os.ReadFile(mdOut); err == nil {
@@ -552,17 +623,19 @@ func runPRGateAction(args []string) int {
 		{"report_json", jsonOut},
 		{"report_markdown", mdOut},
 		{"report_sarif", sarifOut},
+		{"review_json", reviewOutPath},
 	}); err != nil {
 		emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: write GITHUB_OUTPUT: %v", err))
 		return prgate.ExitError
 	}
 
-	// 6. Post commit status and sticky PR comment for same-repo PRs only.
-	if rep.ShouldPost && (postComment || postStatus) {
+	// 6. Post commit status, sticky PR comment, and optional Manvi inline PR review for same-repo PRs only.
+	wantPostReview := reviewMode == "manvi-review" && postReview && reviewReq != nil
+	if (rep.ShouldPost && (postComment || postStatus)) || wantPostReview {
 		ghRepoID, _ := parsePositiveInt64(githubRepoIDFlag)
 		prHeadRepoID, _ := parsePositiveInt64(prHeadRepoIDFlag)
 		if prHeadRepoID <= 0 || ghRepoID <= 0 || prHeadRepoID != ghRepoID {
-			fmt.Fprintln(os.Stdout, gitrev.Annotate("notice", "DevCouncil PR Gate: fork pull request detected; skipping PR comment and commit status writes (Job Summary written)."))
+			fmt.Fprintln(os.Stdout, gitrev.Annotate("notice", "DevCouncil PR Gate: fork pull request detected; skipping PR comment, inline review, and commit status writes (Job Summary written)."))
 		} else {
 			if !gitrev.IsSHA40(headFlag) {
 				emitWorkflowError("DevCouncil PR Gate: refusing to post status without a valid 40-hex pull_request.head.sha")
@@ -573,21 +646,38 @@ func runPRGateAction(args []string) int {
 				emitWorkflowError("DevCouncil PR Gate: " + err.Error())
 				return prgate.ExitError
 			}
-			client := &prgate.GitHubClient{
-				APIBase: githubAPIBase,
-				Token:   githubTokenFromEnv(),
+			var scrubber *redact.Scrubber
+			if dcredactBin != "" {
+				scrubber, err = resolvePRGateDCRedact(repoReal, dcredactBin)
+				if err != nil {
+					emitWorkflowError("DevCouncil PR Gate: " + err.Error())
+					return prgate.ExitError
+				}
 			}
-			if postStatus {
+			client := &prgate.GitHubClient{
+				APIBase:  githubAPIBase,
+				Token:    githubTokenFromEnv(),
+				Scrubber: scrubber,
+			}
+			if rep.ShouldPost && postStatus {
 				if err := client.CreateCommitStatus(ctx, owner, repoName, headFlag, rep.StatusState, rep.StatusDescription); err != nil {
 					emitWorkflowError("DevCouncil PR Gate: " + err.Error())
 					return prgate.ExitError
 				}
 			}
 			prNumber, _ := parsePositiveInt(prNumberFlag)
-			if postComment && prNumber > 0 && mdText != "" {
+			if rep.ShouldPost && postComment && prNumber > 0 && mdText != "" {
 				if _, _, err := client.UpsertStickyComment(ctx, owner, repoName, prNumber, mdText); err != nil {
 					emitWorkflowError("DevCouncil PR Gate: " + err.Error())
 					return prgate.ExitError
+				}
+			}
+			if wantPostReview && prNumber > 0 {
+				if reqToPost, ok := boundPRGateReviewRequest(*reviewReq); ok {
+					if _, err := client.CreatePullRequestReview(ctx, owner, repoName, prNumber, reqToPost); err != nil {
+						emitWorkflowError("DevCouncil PR Gate: " + err.Error())
+						return prgate.ExitError
+					}
 				}
 			}
 		}
@@ -1024,4 +1114,164 @@ func appendGitHubSummary(path string, content []byte) error {
 	}
 	_, werr := f.Write(content)
 	return errors.Join(werr, f.Close())
+}
+
+type manviReviewActionOptions struct {
+	ManviBin    string
+	DevmapBin   string
+	DCVerifyBin string
+	DCRedactBin string
+	RepoRoot    string
+	BaseSHA     string
+	HeadSHA     string
+	AllowEgress string
+	Timeout     time.Duration
+}
+
+// runManviReviewAction invokes `manvi review --json --refresh-devmap-index`
+// directly (no separate harness), bounds output to MaxReviewArtifactBytes, and
+// parses the resulting review artifact.
+func runManviReviewAction(ctx context.Context, opts manviReviewActionOptions) (*prgate.PullRequestReviewRequest, []byte, error) {
+	if strings.TrimSpace(opts.ManviBin) == "" {
+		return nil, nil, errors.New("manvi binary path is empty")
+	}
+	timeout := opts.Timeout
+	if timeout <= 0 {
+		timeout = 5 * time.Minute
+	}
+	reviewCtx, cancel := context.WithTimeout(ctx, timeout)
+	defer cancel()
+
+	args := []string{
+		"review",
+		"--checkout", opts.RepoRoot,
+		"--base", opts.BaseSHA,
+		"--head", opts.HeadSHA,
+		"--json",
+		"--refresh-devmap-index",
+	}
+	if egress := strings.TrimSpace(opts.AllowEgress); egress != "" {
+		args = append(args, "--allow-egress", egress)
+	}
+
+	cmd := exec.CommandContext(reviewCtx, opts.ManviBin, args...)
+	cmd.Dir = opts.RepoRoot
+	env := filterOutEnvKeys(os.Environ(),
+		"MANVI_MAP_BINARY",
+		"MANVI_VERIFY_BINARY",
+		"MANVI_REDACT_BINARY",
+		"DEVMAP_BIN",
+		"DCREDACT_BIN",
+	)
+	if opts.DevmapBin != "" {
+		env = append(env, "MANVI_MAP_BINARY="+opts.DevmapBin)
+	}
+	if opts.DCVerifyBin != "" {
+		env = append(env, "MANVI_VERIFY_BINARY="+opts.DCVerifyBin)
+	}
+	if opts.DCRedactBin != "" {
+		env = append(env, "MANVI_REDACT_BINARY="+opts.DCRedactBin)
+	}
+	cmd.Env = env
+	proc.EnforceSubprocessInvariants(cmd)
+
+	stdout := &proc.CappedBuffer{Limit: int(prgate.MaxReviewArtifactBytes)}
+	stderr := &proc.CappedBuffer{Limit: 64 * 1024}
+	cmd.Stdout = stdout
+	cmd.Stderr = stderr
+
+	err, timedOut := proc.RunBoundedWithCleanup(reviewCtx, cmd.Run)
+	if timedOut {
+		return nil, nil, fmt.Errorf("timed out after %s", timeout)
+	}
+	if stdout.Overflowed() {
+		return nil, nil, fmt.Errorf("review JSON output exceeded %d bytes", prgate.MaxReviewArtifactBytes)
+	}
+	if err != nil {
+		msg := strings.TrimSpace(stderr.String())
+		if msg != "" {
+			if len(msg) > 400 {
+				msg = msg[:400] + "..."
+			}
+			return nil, nil, fmt.Errorf("exit error: %w (%s)", err, msg)
+		}
+		return nil, nil, fmt.Errorf("exit error: %w", err)
+	}
+	raw := stdout.Bytes()
+	req, reviewedHeadSHA, parseErr := prgate.ParseManviReviewArtifact(raw, opts.HeadSHA)
+	if parseErr != nil {
+		return nil, nil, parseErr
+	}
+	if reviewedHeadSHA != "" && reviewedHeadSHA != opts.HeadSHA {
+		return nil, nil, fmt.Errorf("pr-review.json reviewed_head_sha %q does not match head %q", reviewedHeadSHA, opts.HeadSHA)
+	}
+	return &req, raw, nil
+}
+
+func boundPRGateReviewRequest(req prgate.PullRequestReviewRequest) (prgate.PullRequestReviewRequest, bool) {
+	if !gitrev.IsSHA40(req.CommitID) {
+		return prgate.PullRequestReviewRequest{}, false
+	}
+	const maxComments = 50
+	comments := make([]prgate.PullRequestReviewComment, 0, len(req.Comments))
+	omitted := 0
+	for _, c := range req.Comments {
+		if err := gitrev.CheckRepoPath(c.Path); err != nil || c.Line <= 0 {
+			omitted++
+			continue
+		}
+		body := strings.TrimSpace(c.Body)
+		if body == "" {
+			omitted++
+			continue
+		}
+		if len(comments) >= maxComments {
+			omitted++
+			continue
+		}
+		side := strings.TrimSpace(c.Side)
+		if side == "" {
+			side = "RIGHT"
+		}
+		comments = append(comments, prgate.PullRequestReviewComment{
+			Path: c.Path,
+			Line: c.Line,
+			Side: side,
+			Body: body,
+		})
+	}
+	summary := strings.TrimSpace(req.Body)
+	if len(comments) == 0 && summary == "" {
+		return prgate.PullRequestReviewRequest{}, false
+	}
+	if summary == "" {
+		summary = "Manvi automated pull request review."
+	}
+	if omitted > 0 {
+		summary += fmt.Sprintf("\n\n_Note: %d additional review comment(s) were omitted due to limits or invalid paths._", omitted)
+	}
+	return prgate.PullRequestReviewRequest{
+		CommitID: req.CommitID,
+		Event:    "COMMENT",
+		Body:     summary,
+		Comments: comments,
+	}, true
+}
+
+func filterOutEnvKeys(environ []string, keys ...string) []string {
+	drop := make(map[string]struct{}, len(keys))
+	for _, k := range keys {
+		drop[k] = struct{}{}
+	}
+	out := make([]string, 0, len(environ))
+	for _, entry := range environ {
+		k, _, ok := strings.Cut(entry, "=")
+		if ok {
+			if _, shouldDrop := drop[k]; shouldDrop {
+				continue
+			}
+		}
+		out = append(out, entry)
+	}
+	return out
 }

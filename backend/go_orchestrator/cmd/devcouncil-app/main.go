@@ -59,6 +59,7 @@ type appConfig struct {
 	snapshotCacheMaxBytes  int64
 	verdictCacheMaxEntries int
 	verdictCacheTTL        time.Duration
+	enableInlineReviewComments bool
 }
 
 func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
@@ -88,9 +89,10 @@ func buildServerAndCacheFromEnv(cfg appConfig) (*prgateapp.Server, *prgateapp.Re
 	}
 
 	ghClient := &prgateapp.HTTPGitHubClient{
-		AppID:      cfg.appID,
-		PrivateKey: privKey,
-		APIBase:    cfg.githubAPIBase,
+		AppID:                      cfg.appID,
+		PrivateKey:                 privKey,
+		APIBase:                    cfg.githubAPIBase,
+		EnableInlineReviewComments: cfg.enableInlineReviewComments,
 	}
 
 	var (
@@ -223,6 +225,7 @@ func buildServerAndCacheFromEnv(cfg appConfig) (*prgateapp.Server, *prgateapp.Re
 		QueueCapacity:        cfg.queueCapacity,
 		JobTimeout:           cfg.gateTimeout,
 		RateLimitPerMinute:   cfg.rateLimitPerMinute,
+		EnableInlineReviewComments: cfg.enableInlineReviewComments,
 	}), repoCache, nil
 }
 
@@ -258,6 +261,7 @@ func run(args []string) int {
 	fs.Int64Var(&cfg.snapshotCacheMaxBytes, "snapshot-cache-max-bytes", envInt64Or("DEVCOUNCIL_SNAPSHOT_CACHE_MAX_BYTES", prgateapp.DefaultSnapshotCacheMaxBytes), "Maximum disk budget in bytes for the BaseSHA snapshot LRU cache")
 	fs.IntVar(&cfg.verdictCacheMaxEntries, "verdict-cache-max-entries", envIntOr("DEVCOUNCIL_VERDICT_CACHE_MAX_ENTRIES", prgateapp.DefaultVerdictMaxEntries), "Maximum entries in the in-memory PR Gate verdict cache")
 	fs.DurationVar(&cfg.verdictCacheTTL, "verdict-cache-ttl", envDurationOr("DEVCOUNCIL_VERDICT_CACHE_TTL", prgateapp.DefaultVerdictTTL), "TTL for cached deterministic PR Gate verdicts")
+	fs.BoolVar(&cfg.enableInlineReviewComments, "enable-inline-review-comments", false, "Opt in to native GitHub Pull Request Reviews (requests pull_requests: write; default false uses Check Run annotations)")
 
 	if err := fs.Parse(args); err != nil {
 		if errors.Is(err, flag.ErrHelp) {

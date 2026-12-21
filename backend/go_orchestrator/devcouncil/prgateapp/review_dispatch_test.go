@@ -103,6 +103,10 @@ func (g *recordingGitHubClient) QuerySiblingPRs(_ context.Context, _, _, _, _ st
 	return SiblingDiscoverySnapshot{}, nil
 }
 
+func (g *recordingGitHubClient) CreatePullRequestReview(_ context.Context, _, _, _ string, _ int, _ PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
+	return &PullRequestReviewResponse{ID: 1}, nil
+}
+
 func makeSignedReviewRecord(t *testing.T, keyID string, priv ed25519.PrivateKey, verdict dc.ReviewVerdict, findings []dc.ReviewFinding) dc.ReviewRecord {
 	t.Helper()
 	rec := dc.NewReviewRecord(

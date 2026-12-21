@@ -61,8 +61,22 @@ type RunRequest struct {
 	ToolVersion       string
 }
 
+// PRReviewComment mirrors Manvi's structured serve.PRInlineComment for
+// staged inline review delivery (Phase 1 Check Run annotations, Phase 2 PR Reviews).
+type PRReviewComment struct {
+	Path       string `json:"path"`
+	Line       int    `json:"line"`
+	Side       string `json:"side,omitempty"`
+	Severity   string `json:"severity"`
+	Persona    string `json:"persona"`
+	Quote      string `json:"quote,omitempty"`
+	Category   string `json:"category,omitempty"`
+	Confidence string `json:"confidence,omitempty"`
+	Body       string `json:"body"`
+}
+
 // SuiteResult aggregates all hosted PR Gate verification stages executed
-// against a single ephemeral checkout.
+// against a single ephemeral checkout, plus optional Manvi inline review comments.
 type SuiteResult struct {
 	PRGate                prgate.Report
 	PRGateErr             error
@@ -73,6 +87,8 @@ type SuiteResult struct {
 	ImpactedFiles         []string
 	TouchedSymbols        []string
 	ShortCircuitedByDedup bool
+	ReviewSummary         string
+	ReviewComments        []PRReviewComment
 }
 
 // Runner executes `devcouncil pr-gate` against a pull request and returns the

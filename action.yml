@@ -87,6 +87,30 @@ inputs:
     description: "Post commit status context devcouncil/pr-gate on pull_request.head.sha for same-repo PRs"
     required: false
     default: "true"
+  review-mode:
+    description: "Review mode: gate-only (default static PR Gate) or manvi-review (static PR Gate plus Manvi PR review; never read from untrusted PR tree)"
+    required: false
+    default: "gate-only"
+  manvi-version:
+    description: "Pinned Manvi release tag (e.g. v0.2.5) when downloading manvi in review-mode: manvi-review"
+    required: false
+    default: ""
+  manvi-sha256:
+    description: "Expected 64-hex SHA-256 checksum of the downloaded Manvi release archive (required in review-mode: manvi-review when manvi is not pre-installed in binary-dir)"
+    required: false
+    default: ""
+  manvi-release-repo:
+    description: "GitHub repository hosting pinned Manvi release tarballs"
+    required: false
+    default: "bharathvbcr/Manvi"
+  manvi-allow-egress:
+    description: "Optional explicit egress consent value passed to manvi review --allow-egress in review-mode: manvi-review (never read from untrusted PR tree)"
+    required: false
+    default: ""
+  post-review:
+    description: "Post scrubbed Manvi inline PR review on same-repo PRs in review-mode: manvi-review (forks always skip write API calls)"
+    required: false
+    default: "true"
   upload-sarif:
     description: "Upload SARIF 2.1.0 report to GitHub Code Scanning via github/codeql-action/upload-sarif (same-repo PRs only; fork PRs lack security-events: write)"
     required: false
@@ -120,6 +144,9 @@ outputs:
   report-sarif:
     description: "Path to SARIF 2.1.0 report in RUNNER_TEMP"
     value: ${{ steps.gate.outputs.report_sarif }}
+  review-json:
+    description: "Path to bounded Manvi pr-review.json artifact in RUNNER_TEMP (set when review-mode is manvi-review)"
+    value: ${{ steps.gate.outputs.review_json }}
 
 runs:
   using: composite
@@ -129,13 +156,25 @@ runs:
       shell: bash
       env:
         GATE_MODE: ${{ inputs.mode }}
+        REVIEW_MODE: ${{ inputs.review-mode }}
         REPO_DIR_IN: ${{ inputs.repo }}
         BIN_DIR_IN: ${{ inputs.binary-dir }}
         VERSION: ${{ inputs.version }}
         EXPECTED_SHA256: ${{ inputs.sha256 }}
         RELEASE_REPO: ${{ inputs.release-repo }}
+        MANVI_VERSION: ${{ inputs.manvi-version }}
+        MANVI_EXPECTED_SHA256: ${{ inputs.manvi-sha256 }}
+        MANVI_RELEASE_REPO: ${{ inputs.manvi-release-repo }}
       run: |
         set -euo pipefail
+
+        case "$REVIEW_MODE" in
+          gate-only|manvi-review) ;;
+          *)
+            echo "::error::devcouncil pr-gate: invalid review-mode '$REVIEW_MODE' (expected gate-only or manvi-review)"
+            exit 64
+            ;;
+        esac
 
         resolve_real() {
           if command -v realpath >/dev/null 2>&1; then
@@ -249,14 +288,86 @@ runs:
           ensure_outside_untrusted "$BIN_DIR/dc-compat" >/dev/null
         fi
 
+        MANVI_BIN=""
+        if [ "$REVIEW_MODE" = "manvi-review" ] && [ "$GATE_MODE" != "off" ]; then
+          if [ -x "$BIN_DIR/manvi" ]; then
+            MANVI_BIN="$(ensure_outside_untrusted "$BIN_DIR/manvi")"
+          else
+            if ! [[ "$MANVI_VERSION" =~ ^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$ ]]; then
+              echo "::error::devcouncil pr-gate: manvi-version must be a pinned semver tag (e.g. v0.2.5) when review-mode is manvi-review"
+              exit 64
+            fi
+            if ! [[ "$MANVI_EXPECTED_SHA256" =~ ^[0-9a-fA-F]{64}$ ]]; then
+              echo "::error::devcouncil pr-gate: manvi-sha256 input (64-hex) is required when downloading manvi release binaries"
+              exit 64
+            fi
+            if ! [[ "$MANVI_RELEASE_REPO" =~ ^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$ ]]; then
+              echo "::error::devcouncil pr-gate: manvi-release-repo must be owner/repo"
+              exit 64
+            fi
+
+            OS="$(uname -s | tr '[:upper:]' '[:lower:]')"
+            ARCH="$(uname -m)"
+            case "$ARCH" in
+              x86_64|amd64) ARCH="amd64" ;;
+              arm64|aarch64) ARCH="arm64" ;;
+              *)
+                echo "::error::devcouncil pr-gate: unsupported architecture $ARCH"
+                exit 2
+                ;;
+            esac
+
+            MANVI_BIN_DIR="$BIN_DIR"
+            if [ -n "$BIN_DIR_IN" ]; then
+              MANVI_BIN_DIR="$RUNNER_TEMP/devcouncil-pr-gate-manvi-bin"
+              rm -rf "$MANVI_BIN_DIR"
+              mkdir -p "$MANVI_BIN_DIR"
+              MANVI_BIN_DIR="$(ensure_outside_untrusted "$MANVI_BIN_DIR")"
+            fi
+
+            MANVI_ASSET="manvi_${MANVI_VERSION}_${OS}_${ARCH}.tar.gz"
+            MANVI_ARCHIVE="$RUNNER_TEMP/$MANVI_ASSET"
+            MANVI_URL="https://github.com/${MANVI_RELEASE_REPO}/releases/download/${MANVI_VERSION}/${MANVI_ASSET}"
+
+            curl -fsSL --proto '=https' --tlsv1.2 -o "$MANVI_ARCHIVE" "$MANVI_URL"
+
+            if command -v sha256sum >/dev/null 2>&1; then
+              MANVI_ACTUAL_SHA256="$(sha256sum "$MANVI_ARCHIVE" | awk '{print $1}')"
+            else
+              MANVI_ACTUAL_SHA256="$(shasum -a 256 "$MANVI_ARCHIVE" | awk '{print $1}')"
+            fi
+            MANVI_ACTUAL_LOWER="$(printf '%s' "$MANVI_ACTUAL_SHA256" | tr '[:upper:]' '[:lower:]')"
+            MANVI_EXPECTED_LOWER="$(printf '%s' "$MANVI_EXPECTED_SHA256" | tr '[:upper:]' '[:lower:]')"
+            if [ "$MANVI_ACTUAL_LOWER" != "$MANVI_EXPECTED_LOWER" ]; then
+              echo "::error::devcouncil pr-gate: SHA-256 verification failed for downloaded manvi archive"
+              rm -f "$MANVI_ARCHIVE"
+              exit 2
+            fi
+
+            tar -xzf "$MANVI_ARCHIVE" -C "$MANVI_BIN_DIR"
+            rm -f "$MANVI_ARCHIVE"
+
+            if [ ! -x "$MANVI_BIN_DIR/manvi" ]; then
+              echo "::error::devcouncil pr-gate: required executable manvi not found after extracting release archive"
+              exit 2
+            fi
+            MANVI_BIN="$(ensure_outside_untrusted "$MANVI_BIN_DIR/manvi")"
+          fi
+        fi
+
         echo "bin_dir=$BIN_DIR" >> "$GITHUB_OUTPUT"
+        echo "manvi_bin=$MANVI_BIN" >> "$GITHUB_OUTPUT"
 
     - name: Run DevCouncil PR Gate
       id: gate
       shell: bash
       env:
         BIN_DIR: ${{ steps.bootstrap.outputs.bin_dir }}
+        MANVI_BIN: ${{ steps.bootstrap.outputs.manvi_bin }}
         GATE_MODE: ${{ inputs.mode }}
+        REVIEW_MODE: ${{ inputs.review-mode }}
+        MANVI_ALLOW_EGRESS: ${{ inputs.manvi-allow-egress }}
+        POST_REVIEW: ${{ inputs.post-review }}
         REPO_DIR: ${{ inputs.repo }}
         DCREDACT_IN: ${{ inputs.dcredact }}
         COVERAGE_IN: ${{ inputs.coverage }}
@@ -293,6 +404,10 @@ runs:
         exec "$BIN_DIR/devcouncil" pr-gate action \
           --defer-exit-code \
           --mode "$GATE_MODE" \
+          --review-mode "$REVIEW_MODE" \
+          --manvi "$MANVI_BIN" \
+          --manvi-allow-egress "$MANVI_ALLOW_EGRESS" \
+          --post-review "$POST_REVIEW" \
           --repo "$REPO_DIR" \
           --workspace "$GITHUB_WORKSPACE" \
           --bin-dir "$BIN_DIR" \

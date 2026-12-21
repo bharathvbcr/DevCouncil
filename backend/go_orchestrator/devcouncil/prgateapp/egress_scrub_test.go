@@ -595,3 +595,60 @@ func TestStageBuildersScrubSummariesWhenScrubberIsNil(t *testing.T) {
 		t.Errorf("buildDedupCheckRun leaked secret in summary with nil scrubber")
 	}
 }
+
+func TestScrubbingGitHubClientCreatePullRequestReviewFailClosedAndDropsMutatedPaths(t *testing.T) {
+	awsKey, ghpTok, antKey, _ := seededTestSecrets()
+
+	t.Run("scrubs body and drops mutated or invalid paths", func(t *testing.T) {
+		inner := &fakeGitHub{}
+		client := &ScrubbingGitHubClient{Inner: inner, Scrubber: nil}
+
+		resp, err := client.CreatePullRequestReview(context.Background(), "tok", "acme", "widget", 42, PullRequestReviewRequest{
+			CommitID: testHeadSHA,
+			Body:     "Review summary with " + ghpTok,
+			Comments: []PullRequestReviewComment{
+				{Path: "pkg/clean.go", Line: 10, Body: "Found issue with " + antKey},
+				{Path: "pkg/" + awsKey + "/leak.go", Line: 12, Body: "Drop mutated path"},
+				{Path: "../escape.go", Line: 4, Body: "Drop invalid repo path"},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreatePullRequestReview: %v", err)
+		}
+		if resp == nil || resp.ID <= 0 {
+			t.Fatalf("resp = %+v, want positive ID", resp)
+		}
+		if len(inner.reviewCalls) != 1 {
+			t.Fatalf("reviewCalls = %d, want 1", len(inner.reviewCalls))
+		}
+		sent := inner.reviewCalls[0]
+		if strings.Contains(sent.Body, ghpTok) {
+			t.Fatalf("review body leaked secret: %q", sent.Body)
+		}
+		if len(sent.Comments) != 1 || sent.Comments[0].Path != "pkg/clean.go" {
+			t.Fatalf("expected only clean comment to survive, got %+v", sent.Comments)
+		}
+		if strings.Contains(sent.Comments[0].Body, antKey) {
+			t.Fatalf("comment body leaked secret: %q", sent.Comments[0].Body)
+		}
+	})
+
+	t.Run("fails closed without calling inner when scrubber errors", func(t *testing.T) {
+		inner := &fakeGitHub{}
+		client := &ScrubbingGitHubClient{
+			Inner:    inner,
+			Scrubber: &redact.Scrubber{RequireBinary: true},
+		}
+		_, err := client.CreatePullRequestReview(context.Background(), "tok", "acme", "widget", 42, PullRequestReviewRequest{
+			CommitID: testHeadSHA,
+			Body:     "summary",
+			Comments: []PullRequestReviewComment{{Path: "pkg/clean.go", Line: 10, Body: "body"}},
+		})
+		if err == nil {
+			t.Fatal("expected fail-closed error when Scrubber.Scrub returns error")
+		}
+		if len(inner.reviewCalls) != 0 {
+			t.Fatalf("inner CreatePullRequestReview must not be called on scrubber error, got %d calls", len(inner.reviewCalls))
+		}
+	})
+}

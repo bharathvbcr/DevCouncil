@@ -36,6 +36,7 @@ type fakeGitHub struct {
 	tokenCalls            int
 	createCalls           []CheckRunRequest
 	updateCalls           []CheckRunRequest
+	reviewCalls           []PullRequestReviewRequest
 	tokenToReturn         string
 	tokenErr              error
 	checkErr              error
@@ -156,6 +157,16 @@ func (f *fakeGitHub) UpdateCheckRun(_ context.Context, _, _, _ string, id int64,
 	}
 	f.updateCalls = append(f.updateCalls, req)
 	return &CheckRunResponse{ID: id}, nil
+}
+
+func (f *fakeGitHub) CreatePullRequestReview(_ context.Context, _, _, _ string, _ int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if f.checkErr != nil {
+		return nil, f.checkErr
+	}
+	f.reviewCalls = append(f.reviewCalls, req)
+	return &PullRequestReviewResponse{ID: int64(500 + len(f.reviewCalls))}, nil
 }
 
 func (f *fakeGitHub) finalCheckRuns() []CheckRunRequest {
@@ -1026,4 +1037,157 @@ func TestBuildReportCheckRunFailsClosedWithZeroAnnotationsOnRequireBinaryError(t
 		t.Fatalf("expected zero annotations when RequireBinary fails closed, got %d: %+v",
 			len(req.Output.Annotations), req.Output.Annotations)
 	}
+}
+
+func TestHTTPGitHubClientInstallationTokenPermissionsGatedByInlineReviews(t *testing.T) {
+	privKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate RSA key: %v", err)
+	}
+
+	for _, tc := range []struct {
+		name               string
+		enableInlineReview bool
+		wantPRPerm         string
+	}{
+		{name: "default_false_keeps_pull_requests_read", enableInlineReview: false, wantPRPerm: "read"},
+		{name: "opt_in_true_requests_pull_requests_write", enableInlineReview: true, wantPRPerm: "write"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var gotPerms map[string]string
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if r.Method != http.MethodPost || r.URL.Path != "/app/installations/777/access_tokens" {
+					t.Fatalf("unexpected request: %s %s", r.Method, r.URL.Path)
+				}
+				var payload struct {
+					Permissions map[string]string `json:"permissions"`
+				}
+				if err := json.NewDecoder(r.Body).Decode(&payload); err != nil {
+					t.Fatalf("decode body: %v", err)
+				}
+				gotPerms = payload.Permissions
+				w.WriteHeader(http.StatusCreated)
+				_, _ = w.Write([]byte(`{"token":"ghs_perm_test"}`))
+			}))
+			defer srv.Close()
+
+			client := &HTTPGitHubClient{
+				AppID:                      "12345",
+				PrivateKey:                 privKey,
+				APIBase:                    srv.URL,
+				EnableInlineReviewComments: tc.enableInlineReview,
+			}
+			tok, err := client.CreateInstallationToken(context.Background(), 777, "widget")
+			if err != nil || tok != "ghs_perm_test" {
+				t.Fatalf("CreateInstallationToken = (%q, %v)", tok, err)
+			}
+			if gotPerms["pull_requests"] != tc.wantPRPerm {
+				t.Fatalf("permissions[pull_requests] = %q, want %q (all=%+v)", gotPerms["pull_requests"], tc.wantPRPerm, gotPerms)
+			}
+			if gotPerms["contents"] != "read" || gotPerms["checks"] != "write" {
+				t.Fatalf("unexpected base permissions: %+v", gotPerms)
+			}
+		})
+	}
+}
+
+func TestServerStagedInlineReviewPublishingPhase1AndPhase2(t *testing.T) {
+	comments := make([]PRReviewComment, 0, MaxCheckRunAnnotations+5)
+	for i := 1; i <= MaxCheckRunAnnotations+5; i++ {
+		comments = append(comments, PRReviewComment{
+			Path:     "pkg/service.go",
+			Line:     i,
+			Side:     "RIGHT",
+			Severity: "high",
+			Persona:  "correctness-reviewer",
+			Body:     "Inline review finding",
+		})
+	}
+	baseSuite := SuiteResult{
+		PRGate: prgate.Report{
+			Schema:  prgate.SchemaVersion,
+			Outcome: prgate.OutcomeSuccess,
+			Mode:    "enforce",
+			BaseSHA: testBaseSHA,
+			HeadSHA: testHeadSHA,
+			Summary: prgate.SummaryCounts{ChangedFiles: 1},
+			Blast:   prgate.BlastQualification{Available: true, Complete: true},
+		},
+		Verify: VerifyReport{
+			BaseSHA:      testBaseSHA,
+			HeadSHA:      testHeadSHA,
+			Verdict:      VerifyVerdictPassed,
+			Passed:       true,
+			ChangedFiles: []string{"pkg/service.go"},
+		},
+		Dedup: DedupReport{
+			BaseRef: "main",
+			BaseSHA: testBaseSHA,
+			HeadSHA: testHeadSHA,
+		},
+		ReviewSummary:  "Manvi review summary",
+		ReviewComments: comments,
+	}
+
+	t.Run("phase1_default_maps_comments_to_capped_check_run_annotations_and_reports_omitted", func(t *testing.T) {
+		gh := &fakeGitHub{}
+		srv := NewServer(ServerConfig{
+			WebhookSecret: testSecret,
+			GitHub:        gh,
+			Runner:        &egressSuiteRunner{suite: baseSuite},
+		})
+		defer srv.Shutdown(context.Background())
+
+		body := makePRPayload(t, false, "public")
+		sig := ComputeWebhookSignature(testSecret, body)
+		rec := postWebhook(srv.Handler(), body, sig, "delivery-phase1-inline", "pull_request")
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		waitIdle(t, srv)
+
+		completed := gh.allCompletedCheckRuns()
+		prGateCR, ok := completed[CheckRunName]
+		if !ok {
+			t.Fatalf("missing %s check run", CheckRunName)
+		}
+		if len(prGateCR.Output.Annotations) != MaxCheckRunAnnotations {
+			t.Fatalf("annotations = %d, want %d", len(prGateCR.Output.Annotations), MaxCheckRunAnnotations)
+		}
+		if !strings.Contains(prGateCR.Output.Summary, "5 additional Manvi inline review comment(s) were omitted") {
+			t.Fatalf("expected omitted count note in summary, got:\n%s", prGateCR.Output.Summary)
+		}
+		if len(gh.reviewCalls) != 0 {
+			t.Fatalf("phase 1 must not call CreatePullRequestReview, got %d calls", len(gh.reviewCalls))
+		}
+	})
+
+	t.Run("phase2_opt_in_publishes_native_pull_request_review", func(t *testing.T) {
+		gh := &fakeGitHub{}
+		srv := NewServer(ServerConfig{
+			WebhookSecret:              testSecret,
+			GitHub:                     gh,
+			Runner:                     &egressSuiteRunner{suite: baseSuite},
+			EnableInlineReviewComments: true,
+		})
+		defer srv.Shutdown(context.Background())
+
+		body := makePRPayload(t, false, "public")
+		sig := ComputeWebhookSignature(testSecret, body)
+		rec := postWebhook(srv.Handler(), body, sig, "delivery-phase2-inline", "pull_request")
+		if rec.Code != http.StatusAccepted {
+			t.Fatalf("expected 202, got %d (%s)", rec.Code, rec.Body.String())
+		}
+		waitIdle(t, srv)
+
+		if len(gh.reviewCalls) != 1 {
+			t.Fatalf("phase 2 reviewCalls = %d, want 1", len(gh.reviewCalls))
+		}
+		if gh.reviewCalls[0].CommitID != testHeadSHA || len(gh.reviewCalls[0].Comments) != MaxPullRequestReviewComments {
+			t.Fatalf("unexpected review call: commit=%q comments=%d (want %d)", gh.reviewCalls[0].CommitID, len(gh.reviewCalls[0].Comments), MaxPullRequestReviewComments)
+		}
+		if !strings.Contains(gh.reviewCalls[0].Body, "5 additional review comment(s) were omitted") {
+			t.Fatalf("expected omitted count note in review body, got:\n%s", gh.reviewCalls[0].Body)
+		}
+	})
 }

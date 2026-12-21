@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 )
 
 func TestCreateCommitStatus(t *testing.T) {
@@ -286,6 +288,112 @@ func TestResolvePullRequestThreeTiersAndAmbiguity(t *testing.T) {
 		})
 		if err == nil || !strings.Contains(err.Error(), "found 2") {
 			t.Fatalf("expected ambiguity error, got %v", err)
+		}
+	})
+}
+
+func TestCreatePullRequestReview(t *testing.T) {
+	sha := strings.Repeat("d", 40)
+	ghpTok := "ghp_" + "1234567890abcdefghij1234567890abcdef"
+	awsKey := "AKIA" + "IOSFODNN7EXAMPLE"
+
+	t.Run("posts scrubbed review and drops mutated or invalid paths", func(t *testing.T) {
+		var gotMethod, gotPath, gotAuth string
+		var gotReq PullRequestReviewRequest
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			gotMethod = r.Method
+			gotPath = r.URL.Path
+			gotAuth = r.Header.Get("Authorization")
+			if err := json.NewDecoder(r.Body).Decode(&gotReq); err != nil {
+				t.Fatalf("decode body: %v", err)
+			}
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte(`{"id":707}`))
+		}))
+		defer srv.Close()
+
+		client := &GitHubClient{APIBase: srv.URL, Token: "ghs_review"}
+		resp, err := client.CreatePullRequestReview(context.Background(), "octo", "repo", 42, PullRequestReviewRequest{
+			CommitID: sha,
+			Body:     "Summary with secret " + ghpTok,
+			Comments: []PullRequestReviewComment{
+				{
+					Path: "pkg/handler.go",
+					Line: 18,
+					Body: "Leaked token " + awsKey + " in inline comment",
+				},
+				{
+					Path: "pkg/" + awsKey + "/secret.go",
+					Line: 5,
+					Body: "Must be dropped because path mutates under redaction",
+				},
+				{
+					Path: "../escape.go",
+					Line: 10,
+					Body: "Must be dropped because path fails CheckRepoPath",
+				},
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreatePullRequestReview: %v", err)
+		}
+		if resp == nil || resp.ID != 707 {
+			t.Fatalf("resp = %+v, want ID=707", resp)
+		}
+		if gotMethod != http.MethodPost || gotPath != "/repos/octo/repo/pulls/42/reviews" {
+			t.Fatalf("request = %s %s", gotMethod, gotPath)
+		}
+		if gotAuth != "Bearer ghs_review" {
+			t.Fatalf("auth = %q", gotAuth)
+		}
+		if gotReq.CommitID != sha || gotReq.Event != "COMMENT" {
+			t.Fatalf("commit_id=%q event=%q", gotReq.CommitID, gotReq.Event)
+		}
+		if strings.Contains(gotReq.Body, ghpTok) {
+			t.Fatalf("review body leaked secret: %q", gotReq.Body)
+		}
+		if len(gotReq.Comments) != 1 {
+			t.Fatalf("expected 1 surviving comment, got %+v", gotReq.Comments)
+		}
+		if gotReq.Comments[0].Path != "pkg/handler.go" || gotReq.Comments[0].Line != 18 || gotReq.Comments[0].Side != "RIGHT" {
+			t.Fatalf("unexpected comment: %+v", gotReq.Comments[0])
+		}
+		if strings.Contains(gotReq.Comments[0].Body, awsKey) {
+			t.Fatalf("inline comment body leaked secret: %q", gotReq.Comments[0].Body)
+		}
+	})
+
+	t.Run("rejects invalid commit_id and fails closed on scrubber error", func(t *testing.T) {
+		called := false
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			called = true
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		client := &GitHubClient{APIBase: srv.URL, Token: "ghs_review"}
+		if _, err := client.CreatePullRequestReview(context.Background(), "octo", "repo", 42, PullRequestReviewRequest{
+			CommitID: "not-a-40-hex-sha",
+			Body:     "summary",
+		}); err == nil {
+			t.Fatal("expected error for invalid commit_id")
+		}
+
+		failClient := &GitHubClient{
+			APIBase:  srv.URL,
+			Token:    "ghs_review",
+			Scrubber: &redact.Scrubber{RequireBinary: true},
+		}
+		if _, err := failClient.CreatePullRequestReview(context.Background(), "octo", "repo", 42, PullRequestReviewRequest{
+			CommitID: sha,
+			Body:     "summary",
+			Comments: []PullRequestReviewComment{{Path: "pkg/a.go", Line: 1, Body: "note"}},
+		}); err == nil {
+			t.Fatal("expected fail-closed error when scrubber fails")
+		}
+		if called {
+			t.Fatal("HTTP server must not be called on validation or scrubber failure")
 		}
 	})
 }
