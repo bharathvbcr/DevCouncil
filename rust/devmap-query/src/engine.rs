@@ -1432,12 +1432,9 @@ impl<'a> StoreQueryEngine<'a> {
             ));
         };
         let walk = self.blast_walk(&index, targets, max_depth, min_confidence)?;
-        let resolution = if walk.unresolved_seeds {
-            ResolutionAvailability::Unavailable {
-                reason: NO_TARGET_MATCHED_REASON.to_string(),
-            }
-        } else {
-            ResolutionAvailability::Available
+        let resolution = match walk.unavailable_reason() {
+            Some(reason) => ResolutionAvailability::Unavailable { reason },
+            None => ResolutionAvailability::Available,
         };
         let mut honesty = walk.honesty_summary();
         let mut notes_sink = budget_take(Vec::<ResolvedEdge>::new(), 0, |_| EDGE_TOKENS);
@@ -1936,15 +1933,33 @@ path, or `file::symbol` for both `from` and `to`"
                 radius_side,
                 analysis_status_gap(index.analysis()),
             )?;
-            let coverage_gap = devmap_analyze::combine_reasons(
-                devmap_analyze::combine_reasons(corpus, attribution),
-                call_blind.reason(),
+            let mut envelope = crate::honesty::HonestyEnvelope::with_freshness(
+                crate::model::SourceFreshness::default(),
             );
+            if let Some(gap) = corpus {
+                envelope.push_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, gap);
+            }
+            if let Some(gap) = attribution {
+                envelope.push_coverage_gap(
+                    crate::honesty::HonestyCategory::UnresolvedAttribution,
+                    None,
+                    gap,
+                );
+            }
+            if let Some(caveat) = call_blind.honesty_caveat() {
+                envelope.push_caveat(caveat);
+            }
             let unavailable_with_recovery =
-                |reason: String, recovery: Option<crate::model::RecoveryHint>| {
+                |reason: String,
+                 recovery: Option<crate::model::RecoveryHint>,
+                 extra: Option<crate::honesty::HonestySummary>| {
                     let mut response =
                         unavailable_response(ResolutionAvailability::Unavailable { reason });
-                    response.walk_incomplete = coverage_gap.clone();
+                    let mut env = envelope.clone();
+                    if let Some(extra) = extra {
+                        env.extend_summary(extra);
+                    }
+                    env.apply_honesty_to_response(&mut response);
                     response.recovery = recovery;
                     response
                 };
@@ -1956,7 +1971,7 @@ path, or `file::symbol` for both `from` and `to`"
                 PathSearch::NoPath => {
                     if from_indexed && to_indexed {
                         let reason = format!("no indexed path from {from:?} to {to:?}");
-                        return Ok(unavailable_with_recovery(reason, None));
+                        return Ok(unavailable_with_recovery(reason, None, None));
                     }
                     let from_candidates = if from_indexed {
                         Vec::new()
@@ -2029,7 +2044,7 @@ path, or `file::symbol` for both `from` and `to`"
                         (!to_indexed).then_some(to),
                         suggestions,
                     );
-                    return Ok(unavailable_with_recovery(reason, Some(hint)));
+                    return Ok(unavailable_with_recovery(reason, Some(hint), None));
                 }
                 // A limit stopped the walk, so the graph was never asked. Saying
                 // "no path" here is how an agent concludes two symbols are
@@ -2055,11 +2070,32 @@ path, or `file::symbol` for both `from` and `to`"
                     };
                     let (reason, hint) =
                         crate::recovery::path_exhausted_hint(from, to, &limits, visited);
-                    return Ok(unavailable_with_recovery(reason, Some(hint)));
+                    let stop = TraversalStop {
+                        depth_capped,
+                        node_capped,
+                        ..TraversalStop::default()
+                    };
+                    let mut stop_summary = crate::honesty::HonestySummary::from_traversal_stop(
+                        &stop, max_depth, max_nodes,
+                    );
+                    if stop_summary.is_empty() {
+                        stop_summary.push(crate::honesty::HonestyCaveat::WalkCap {
+                            category: crate::honesty::HonestyCategory::NodeLimit,
+                            count: Some(visited),
+                            message: format!(
+                                "path search exhausted {limits} after visiting {visited} node(s)"
+                            ),
+                        });
+                    }
+                    return Ok(unavailable_with_recovery(
+                        reason,
+                        Some(hint),
+                        Some(stop_summary),
+                    ));
                 }
             };
             let mut response = atomic_budget_take(path, req.token_budget, |_| 25);
-            response.walk_incomplete = coverage_gap;
+            envelope.apply_honesty_to_response(&mut response);
             Ok(response)
         })
     }
@@ -3912,9 +3948,21 @@ path, or `file::symbol` for both `from` and `to`"
         // Nearest first, then alphabetically — ranked before the budgeter cuts.
         tests.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.path.cmp(&b.path)));
         let mut response = budget_take(tests, list_budget, affected_test_tokens);
-        if walk.unresolved_seeds {
+        if let Some(reason) = walk.unavailable_reason() {
+            if walk.unresolved_seeds || response.items.is_empty() {
+                response.resolution = ResolutionAvailability::Unavailable { reason };
+            }
+        } else if walk.every_start_is_blind && response.items.is_empty() {
+            let detail = walk
+                .call_blind_caveat
+                .as_ref()
+                .map(|caveat| caveat.message())
+                .unwrap_or("target is in a language with no call extractor");
             response.resolution = ResolutionAvailability::Unavailable {
-                reason: NO_TARGET_MATCHED_REASON.to_string(),
+                reason: format!(
+                    "{} has no measured affected tests: {detail}",
+                    targets.join(", ")
+                ),
             };
         }
         // A test list derived from a walk that stopped early is a lower bound,
@@ -3973,14 +4021,14 @@ path, or `file::symbol` for both `from` and `to`"
         let depth_cap = max_depth.min(MAX_TRAVERSAL_DEPTH);
         let mut seed_set: BTreeSet<(String, String)> = BTreeSet::new();
         let mut unmatched: Vec<String> = Vec::new();
+        let repo_root = self.latest_repo_root()?;
+        let normalized: Vec<String> = targets
+            .iter()
+            .map(|t| crate::path_norm::normalize_query_target(t, repo_root.as_deref()))
+            .collect();
         let resolved_starts = match precomputed_starts {
             Some(starts) => starts,
             None => {
-                let repo_root = self.latest_repo_root()?;
-                let normalized: Vec<String> = targets
-                    .iter()
-                    .map(|t| crate::path_norm::normalize_query_target(t, repo_root.as_deref()))
-                    .collect();
                 let target_refs: Vec<&str> = normalized.iter().map(|t| t.trim()).collect();
                 indexed_traversal_starts_batch(
                     index,
@@ -3991,13 +4039,24 @@ path, or `file::symbol` for both `from` and `to`"
                 )?
             }
         };
-        for (target, matched) in targets.iter().zip(resolved_starts) {
+        let mut unmatched_files: Vec<&str> = Vec::new();
+        for ((target, norm), matched) in targets.iter().zip(&normalized).zip(resolved_starts) {
             if matched.is_empty() {
                 unmatched.push(target.clone());
+                if let Some(file) = query_file(norm.trim()) {
+                    unmatched_files.push(file);
+                }
                 continue;
             }
             seed_set.extend(matched);
         }
+        let call_blind = self.call_blind_starts_with_summary(
+            seed_set
+                .iter()
+                .map(|(_, file)| file.as_str())
+                .chain(unmatched_files),
+            summary,
+        )?;
         let starts_dropped = seed_set.len().saturating_sub(TRAVERSAL_MAX_NODES);
         let seeds: Vec<(String, String)> = seed_set.into_iter().take(TRAVERSAL_MAX_NODES).collect();
         let mut walk = BlastWalk {
@@ -4014,9 +4073,18 @@ path, or `file::symbol` for both `from` and `to`"
             // The corpus half; the reached radius adds its own below.
             coverage_gap: analysis_status_gap(index.analysis()),
             attribution_gap: None,
+            call_blind_caveat: call_blind.honesty_caveat(),
+            call_blind_refusal: None,
+            every_start_is_blind: call_blind.every_start_is_blind(),
         };
         if walk.seeds.is_empty() {
             walk.unresolved_seeds = true;
+            if let Some(blind) = call_blind.reason() {
+                walk.call_blind_refusal = Some(format!(
+                    "{} has no indexed call edges: {blind}",
+                    targets.join(", ")
+                ));
+            }
             return Ok(walk);
         }
 
@@ -4149,6 +4217,14 @@ path, or `file::symbol` for both `from` and `to`"
         )?;
         walk.coverage_gap = corpus;
         walk.attribution_gap = radius;
+        if call_blind.every_start_is_blind() && walk.bands.is_empty() {
+            if let Some(blind) = call_blind.reason() {
+                walk.call_blind_refusal = Some(format!(
+                    "{} has no indexed call edges: {blind}",
+                    targets.join(", ")
+                ));
+            }
+        }
         Ok(walk)
     }
 
@@ -4690,7 +4766,11 @@ path, or `file::symbol` for both `from` and `to`"
                 )?;
                 if let Some(reason) = basis.delta_incomplete.clone() {
                     let mut groups = budget_take(Vec::new(), token_budget, clone_group_tokens);
-                    groups.walk_incomplete = Some(reason);
+                    crate::honesty::HonestyEnvelope::with_freshness(
+                        crate::model::SourceFreshness::default(),
+                    )
+                    .with_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, reason)
+                    .apply_honesty_to_response(&mut groups);
                     groups.delta_basis = Some(basis.clone());
                     let signed_symbols = candidates.iter().filter(|c| !c.is_block).count();
                     return Ok(CloneReport {
@@ -4723,7 +4803,15 @@ path, or `file::symbol` for both `from` and `to`"
                                 basis.delta_incomplete = Some(reason.clone());
                                 let mut groups =
                                     budget_take(Vec::new(), token_budget, clone_group_tokens);
-                                groups.walk_incomplete = Some(reason);
+                                crate::honesty::HonestyEnvelope::with_freshness(
+                                    crate::model::SourceFreshness::default(),
+                                )
+                                .with_coverage_gap(
+                                    crate::honesty::HonestyCategory::CoverageGap,
+                                    None,
+                                    reason,
+                                )
+                                .apply_honesty_to_response(&mut groups);
                                 groups.delta_basis = Some(basis.clone());
                                 let signed_symbols =
                                     candidates.iter().filter(|c| !c.is_block).count();
@@ -4825,7 +4913,11 @@ path, or `file::symbol` for both `from` and `to`"
                         basis.delta_incomplete = Some(reason.clone());
                     }
                     let mut groups = budget_take(Vec::new(), token_budget, clone_group_tokens);
-                    groups.walk_incomplete = Some(reason);
+                    crate::honesty::HonestyEnvelope::with_freshness(
+                        crate::model::SourceFreshness::default(),
+                    )
+                    .with_coverage_gap(crate::honesty::HonestyCategory::CoverageGap, None, reason)
+                    .apply_honesty_to_response(&mut groups);
                     groups.delta_basis = delta_basis.clone();
                     return Ok(CloneReport {
                         index_state: IndexState::Ready,
@@ -4872,6 +4964,23 @@ path, or `file::symbol` for both `from` and `to`"
             }
 
             let mut groups = budget_take(matching, token_budget, clone_group_tokens);
+            let mut envelope = crate::honesty::HonestyEnvelope::with_freshness(
+                crate::model::SourceFreshness::default(),
+            )
+            .with_store_analysis_status(self.store)
+            .with_store_pattern_recovered(self.store);
+            if summary.lsh_incomplete {
+                envelope.push_caveat(crate::honesty::HonestyCaveat::WalkCap {
+                    category: crate::honesty::HonestyCategory::CoverageGap,
+                    count: Some(summary.lsh_buckets_skipped),
+                    message: format!(
+                        "LSH near-clone scan skipped {} oversized bucket(s) affecting {} \
+                         candidate(s); clone groups are a lower bound",
+                        summary.lsh_buckets_skipped, summary.lsh_candidates_affected
+                    ),
+                });
+            }
+            envelope.apply_honesty_to_response(&mut groups);
             groups.delta_basis = delta_basis.clone();
             Ok(CloneReport {
                 index_state: IndexState::Ready,

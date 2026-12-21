@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
 use crate::cli::{default_root_hint, root_parser, Cli};
-use crate::commands::routes::{repo_root_for, report_scan, scan_budget};
+use crate::commands::routes::{repo_root_for, report_scan, scan_budget, stamp_stacked_freshness};
 use crate::output::{emit_recovery_json, emit_text_footer, open_for_read, ReadStore, TextFooter};
 
 #[derive(clap::Args)]
@@ -34,7 +34,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         ReadStore::Stacked(stacked) => {
             let root = stacked.worktree_root().to_path_buf();
             let graph = devmap_query::graph_core_for_stacked(stacked)?;
-            devmap_query::api_routes::api_impact(&root, &graph, &budget, route)
+            let mut impact = devmap_query::api_routes::api_impact(&root, &graph, &budget, route);
+            stamp_stacked_freshness(&mut impact, stacked);
+            impact
         }
     };
     if cli.json {
