@@ -2,8 +2,8 @@ use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
 use crate::output::{
-    emit_text_footer, emit_truncation, emit_unavailable, open_for_read, ReadStore, TextFooter,
-    WIDEN_BUDGET,
+    emit_honesty_summary, emit_text_footer, emit_truncation, emit_unavailable, open_for_read,
+    ReadStore, TextFooter, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -135,11 +135,9 @@ fn emit_bloat(
         report.total_files,
         report.unmeasured_files,
     );
+    emit_honesty_summary(&report.completeness.honesty, verbose);
     emit_text_footer(
-        &TextFooter::freshness_and_lane(
-            Some(&report.oversized_symbols.source_freshness),
-            Some(store),
-        ),
+        &TextFooter::freshness_and_lane(Some(&report.completeness.source_freshness), Some(store)),
         verbose,
     )
 }
