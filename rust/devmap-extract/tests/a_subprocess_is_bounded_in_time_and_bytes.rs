@@ -291,10 +291,62 @@ fn blank_comments_and_literals(text: &str) -> String {
     out
 }
 
+/// Matches a `#[cfg(...)]` attribute that gates an item strictly to test builds:
+/// either `#[cfg(test)]` or `#[cfg(all(..., test, ...))]` (with `test` as a
+/// top-level conjunct in `all(...)`). `any(test, ...)` and `not(test)` can
+/// compile in production and are deliberately not matched.
+fn strip_cfg_test_attr(trim: &str) -> Option<&str> {
+    let body = trim.strip_prefix("#[cfg(")?;
+    let mut depth = 1usize;
+    let mut close_idx = None;
+    for (i, ch) in body.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    close_idx = Some(i);
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let close_idx = close_idx?;
+    let rest = body[close_idx + 1..].strip_prefix(']')?;
+    let pred = body[..close_idx].trim();
+    let is_test_only = if pred == "test" {
+        true
+    } else if let Some(inner) = pred.strip_prefix("all(").and_then(|s| s.strip_suffix(')')) {
+        let mut pdepth = 0usize;
+        let mut start = 0usize;
+        let mut found = false;
+        for (i, ch) in inner.char_indices() {
+            match ch {
+                '(' => pdepth += 1,
+                ')' => pdepth = pdepth.saturating_sub(1),
+                ',' if pdepth == 0 => {
+                    if inner[start..i].trim() == "test" {
+                        found = true;
+                        break;
+                    }
+                    start = i + 1;
+                }
+                _ => {}
+            }
+        }
+        found || inner[start..].trim() == "test"
+    } else {
+        false
+    };
+    is_test_only.then(|| rest.trim())
+}
+
 /// Zero-based indexes of the lines of `text` that spawn a child in production
-/// code. An inline `#[cfg(test)] mod name { … }` block is test code however
-/// large it is, so its lines are skipped, tracked by brace depth to the close
-/// that matches its opener. Code before and after the block is still scanned.
+/// code. An inline `#[cfg(test)] mod name { … }` (or `#[cfg(all(test, …))]`)
+/// block is test code however large it is, so its lines are skipped, tracked
+/// by brace depth to the close that matches its opener. Code before and after
+/// the block is still scanned.
 fn production_spawn_lines(text: &str) -> Vec<usize> {
     let scrubbed = blank_comments_and_literals(text);
     let mut hits = Vec::new();
@@ -307,7 +359,7 @@ fn production_spawn_lines(text: &str) -> Vec<usize> {
             depth -= line.matches('}').count().min(depth);
             continue;
         }
-        let rest = trim.strip_prefix("#[cfg(test)]").map(str::trim);
+        let rest = strip_cfg_test_attr(trim);
         let candidate = match rest {
             Some("") => {
                 armed = true;
@@ -382,6 +434,20 @@ pub fn after() {
 #[allow(dead_code)]
 pub(crate) mod odd { fn f() { Command::new("x"); } }
 
+#[cfg(all(test, feature = "parse"))]
+mod gated_tests {
+    fn fixture() {
+        Command::new("git");
+    }
+}
+
+#[cfg(any(test, feature = "parse"))]
+mod not_test_only {
+    fn prod() {
+        Command::new("git"); // flagged: compiles when feature = "parse"
+    }
+}
+
 #[cfg(test)]
 mod declared_elsewhere;
 
@@ -395,7 +461,7 @@ pub fn last<'a>(_: &'a str) {
         .collect();
     assert_eq!(
         hits,
-        [4, 29, 40],
+        [4, 29, 46, 54],
         "only production spawns are flagged; scrubbed text was:\n{}",
         blank_comments_and_literals(source)
     );
