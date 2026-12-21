@@ -8,7 +8,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
+	"slices"
 	"testing"
 	"time"
 )
@@ -133,6 +135,59 @@ type lappiGoldenBundle struct {
 			Record json.RawMessage `json:"record"`
 		} `json:"caller_record_vectors"`
 	} `json:"pr_triage_vectors"`
+	PRTriageConstants struct {
+		SchemaVersion     int      `json:"schema_version"`
+		Task              string   `json:"task"`
+		Question          string   `json:"question"`
+		DecisionSlot      string   `json:"decision_slot"`
+		DecisionSlotType  string   `json:"decision_slot_type"`
+		DecisionOptions   []string `json:"decision_options"`
+		PassDecision      string   `json:"pass_decision"`
+		EscalateDecision  string   `json:"escalate_decision"`
+		Route             string   `json:"route"`
+		FailClosedDefault string   `json:"fail_closed_default"`
+	} `json:"pr_triage_constants"`
+	PRTriageRequestVectors []struct {
+		Name  string `json:"name"`
+		Input struct {
+			Repository  string `json:"repository"`
+			PullNumber  int    `json:"pull_number"`
+			Title       string `json:"title"`
+			Description string `json:"description"`
+			Diff        string `json:"diff"`
+		} `json:"input"`
+		RecordID        string          `json:"record_id"`
+		ExpectedRequest json.RawMessage `json:"expected_request"`
+	} `json:"pr_triage_request_vectors"`
+	PRTriageReplyVectors []struct {
+		Name             string `json:"name"`
+		RawReply         string `json:"raw_reply"`
+		SchemaValid      bool   `json:"schema_valid"`
+		ExpectedReading  string `json:"expected_reading"`
+		ExpectedDecision string `json:"expected_decision"`
+		ExpectedPass     bool   `json:"expected_pass"`
+		ExpectedEscalate bool   `json:"expected_escalate"`
+		ExpectedReason   string `json:"expected_reason"`
+		ExpectedBackend  string `json:"expected_backend"`
+	} `json:"pr_triage_reply_vectors"`
+}
+
+type lappiPRTriageSchema struct {
+	Schema   string `json:"$schema"`
+	ID       string `json:"$id"`
+	PRTriage struct {
+		SchemaVersion     int      `json:"schema_version"`
+		Task              string   `json:"task"`
+		Question          string   `json:"question"`
+		DecisionSlot      string   `json:"decision_slot"`
+		DecisionSlotType  string   `json:"decision_slot_type"`
+		DecisionOptions   []string `json:"decision_options"`
+		PassDecision      string   `json:"pass_decision"`
+		EscalateDecision  string   `json:"escalate_decision"`
+		Route             string   `json:"route"`
+		FailClosedDefault string   `json:"fail_closed_default"`
+	} `json:"x-lappi-pr-triage"`
+	Defs map[string]any `json:"$defs"`
 }
 
 func protocolsLappiDir(t *testing.T) string {
@@ -441,6 +496,283 @@ func TestCanonicalLappiTaskRegistryAndPRTriageVectors(t *testing.T) {
 			}
 			if err := w.Append(compact.Bytes()); err != nil {
 				t.Fatalf("Append(%s) failed: %v", vec.Name, err)
+			}
+		})
+	}
+}
+
+func validatePRTriageRequestAgainstSchema(schema lappiPRTriageSchema, raw []byte) error {
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return err
+	}
+	required := []string{"schema_version", "task", "context_b64", "context_len", "question", "slots", "route", "example_id", "metadata"}
+	if len(obj) != len(required) {
+		return errors.New("unexpected number of top-level keys in pr.triage.v1 request")
+	}
+	for _, k := range required {
+		if _, ok := obj[k]; !ok {
+			return errors.New("missing required request key: " + k)
+		}
+	}
+	if v, ok := obj["schema_version"].(float64); !ok || int(v) != schema.PRTriage.SchemaVersion {
+		return errors.New("schema_version mismatch")
+	}
+	if v, ok := obj["task"].(string); !ok || v != schema.PRTriage.Task {
+		return errors.New("task mismatch")
+	}
+	if v, ok := obj["question"].(string); !ok || v != schema.PRTriage.Question {
+		return errors.New("question mismatch")
+	}
+	if v, ok := obj["route"].(string); !ok || v != schema.PRTriage.Route {
+		return errors.New("route mismatch")
+	}
+	exampleIDRe := regexp.MustCompile(`^[a-z0-9._-]+:pr\.triage\.v1:[0-9a-f]{32}$`)
+	if v, ok := obj["example_id"].(string); !ok || !exampleIDRe.MatchString(v) {
+		return errors.New("example_id does not match canonical pr.triage.v1 pattern")
+	}
+	meta, ok := obj["metadata"].(map[string]any)
+	if !ok || len(meta) != 0 {
+		return errors.New("metadata must be an empty object")
+	}
+	slots, ok := obj["slots"].([]any)
+	if !ok || len(slots) != 1 {
+		return errors.New("slots must have exactly 1 entry")
+	}
+	slot, ok := slots[0].(map[string]any)
+	if !ok || len(slot) != 3 {
+		return errors.New("slot must have name, type, options")
+	}
+	if slot["name"] != schema.PRTriage.DecisionSlot || slot["type"] != schema.PRTriage.DecisionSlotType {
+		return errors.New("slot name/type mismatch")
+	}
+	rawOpts, ok := slot["options"].([]any)
+	if !ok || len(rawOpts) != len(schema.PRTriage.DecisionOptions) {
+		return errors.New("slot options length mismatch")
+	}
+	for i, want := range schema.PRTriage.DecisionOptions {
+		if rawOpts[i] != want {
+			return errors.New("slot options mismatch")
+		}
+	}
+	return nil
+}
+
+func validatePRTriageReplyAgainstSchema(schema lappiPRTriageSchema, raw []byte) error {
+	var obj map[string]any
+	if err := json.Unmarshal(raw, &obj); err != nil {
+		return err
+	}
+	status, _ := obj["status"].(string)
+	if v, ok := obj["schema_version"].(float64); !ok || int(v) != schema.PRTriage.SchemaVersion {
+		return errors.New("schema_version mismatch")
+	}
+	switch status {
+	case "ok":
+		if len(obj) != 5 {
+			return errors.New("unexpected keys in ok reply")
+		}
+		backend, ok := obj["backend"].(string)
+		if !ok || !regexp.MustCompile(`^[!-~]{1,256}$`).MatchString(backend) {
+			return errors.New("invalid backend")
+		}
+		if _, ok := obj["degraded"].(bool); !ok {
+			return errors.New("degraded must be bool")
+		}
+		slots, ok := obj["slots"].(map[string]any)
+		if !ok || len(slots) != 1 {
+			return errors.New("slots must contain only triage_decision")
+		}
+		slotAny, ok := slots[schema.PRTriage.DecisionSlot]
+		if !ok {
+			return errors.New("missing triage_decision slot")
+		}
+		slot, ok := slotAny.(map[string]any)
+		if !ok || len(slot) != 5 {
+			return errors.New("triage_decision slot must have 5 fields")
+		}
+		noul, ok := slot["noul"].(bool)
+		if !ok {
+			return errors.New("noul must be bool")
+		}
+		if _, ok := slot["degraded"].(bool); !ok {
+			return errors.New("slot degraded must be bool")
+		}
+		score, ok := slot["score"].(float64)
+		if !ok || score < 0 || score > 1 {
+			return errors.New("score out of range [0,1]")
+		}
+		val := slot["value"]
+		if noul {
+			if val != nil {
+				return errors.New("value must be null when noul=true")
+			}
+		} else {
+			strVal, ok := val.(string)
+			if !ok || !slices.Contains(schema.PRTriage.DecisionOptions, strVal) {
+				return errors.New("value must be one of decision_options when noul=false")
+			}
+		}
+		if cs := slot["conformal_set"]; cs != nil {
+			arr, ok := cs.([]any)
+			if !ok {
+				return errors.New("conformal_set must be null or array")
+			}
+			for _, item := range arr {
+				s, ok := item.(string)
+				if !ok || !slices.Contains(schema.PRTriage.DecisionOptions, s) {
+					return errors.New("conformal_set element not in decision_options")
+				}
+			}
+		}
+		return nil
+	case "refused":
+		if len(obj) != 4 {
+			return errors.New("unexpected keys in refused reply")
+		}
+		refusal, ok := obj["refusal"].(map[string]any)
+		if !ok {
+			return errors.New("missing refusal object")
+		}
+		kind, ok := refusal["kind"].(string)
+		if !ok || !regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`).MatchString(kind) {
+			return errors.New("invalid refusal.kind")
+		}
+		if _, ok := obj["message"].(string); !ok {
+			return errors.New("message must be string")
+		}
+		return nil
+	case "error":
+		if len(obj) != 4 {
+			return errors.New("unexpected keys in error reply")
+		}
+		errObj, ok := obj["error"].(map[string]any)
+		if !ok {
+			return errors.New("missing error object")
+		}
+		kind, ok := errObj["kind"].(string)
+		if !ok || !regexp.MustCompile(`^[a-z][a-z0-9_]{0,63}$`).MatchString(kind) {
+			return errors.New("invalid error.kind")
+		}
+		if _, ok := obj["message"].(string); !ok {
+			return errors.New("message must be string")
+		}
+		return nil
+	default:
+		return errors.New("unknown reply status")
+	}
+}
+
+func TestCanonicalPRTriageContractAndGoldenVectors(t *testing.T) {
+	dir := protocolsLappiDir(t)
+	schema := loadJSONFile[lappiPRTriageSchema](t, filepath.Join(dir, "pr-triage.v1.schema.json"))
+	golden := loadJSONFile[lappiGoldenBundle](t, filepath.Join(dir, "golden.v1.json"))
+
+	if schema.ID != "https://devcouncil.dev/protocols/lappi/pr-triage.v1.schema.json" {
+		t.Fatalf("unexpected schema $id: %q", schema.ID)
+	}
+	for _, def := range []string{"triage_decision", "triage_decision_slot_spec", "request", "triage_slot_answer", "reply_ok", "reply_refused", "reply_error"} {
+		if _, ok := schema.Defs[def]; !ok {
+			t.Fatalf("pr-triage.v1.schema.json missing $defs.%s", def)
+		}
+	}
+
+	// Schema <-> golden <-> Go request.go constants parity.
+	sc := schema.PRTriage
+	gc := golden.PRTriageConstants
+	if sc.SchemaVersion != PRTriageSchemaVersion || gc.SchemaVersion != PRTriageSchemaVersion {
+		t.Fatalf("PRTriageSchemaVersion drift: go=%d schema=%d golden=%d", PRTriageSchemaVersion, sc.SchemaVersion, gc.SchemaVersion)
+	}
+	if sc.Task != PRTriageTask || gc.Task != PRTriageTask {
+		t.Fatalf("PRTriageTask drift: go=%q schema=%q golden=%q", PRTriageTask, sc.Task, gc.Task)
+	}
+	if sc.Question != PRTriageQuestion || gc.Question != PRTriageQuestion {
+		t.Fatalf("PRTriageQuestion drift: go=%q schema=%q golden=%q", PRTriageQuestion, sc.Question, gc.Question)
+	}
+	if sc.DecisionSlot != PRTriageDecisionSlot || gc.DecisionSlot != PRTriageDecisionSlot {
+		t.Fatalf("PRTriageDecisionSlot drift: go=%q schema=%q golden=%q", PRTriageDecisionSlot, sc.DecisionSlot, gc.DecisionSlot)
+	}
+	if sc.DecisionSlotType != SlotChoice || gc.DecisionSlotType != SlotChoice {
+		t.Fatalf("DecisionSlotType drift: go=%q schema=%q golden=%q", SlotChoice, sc.DecisionSlotType, gc.DecisionSlotType)
+	}
+	if !reflect.DeepEqual(PRTriageDecisionOptions, sc.DecisionOptions) || !reflect.DeepEqual(PRTriageDecisionOptions, gc.DecisionOptions) {
+		t.Fatalf("PRTriageDecisionOptions drift: go=%v schema=%v golden=%v", PRTriageDecisionOptions, sc.DecisionOptions, gc.DecisionOptions)
+	}
+	if sc.PassDecision != PRTriageDecisionPass || gc.PassDecision != PRTriageDecisionPass {
+		t.Fatalf("PRTriageDecisionPass drift: go=%q schema=%q golden=%q", PRTriageDecisionPass, sc.PassDecision, gc.PassDecision)
+	}
+	if sc.EscalateDecision != PRTriageDecisionEscalate || gc.EscalateDecision != PRTriageDecisionEscalate {
+		t.Fatalf("PRTriageDecisionEscalate drift: go=%q schema=%q golden=%q", PRTriageDecisionEscalate, sc.EscalateDecision, gc.EscalateDecision)
+	}
+	if sc.FailClosedDefault != PRTriageDecisionEscalate || gc.FailClosedDefault != PRTriageDecisionEscalate {
+		t.Fatalf("FailClosedDefault drift: go=%q schema=%q golden=%q", PRTriageDecisionEscalate, sc.FailClosedDefault, gc.FailClosedDefault)
+	}
+
+	if len(golden.PRTriageRequestVectors) == 0 {
+		t.Fatal("golden.v1.json has no pr_triage_request_vectors")
+	}
+	for _, vec := range golden.PRTriageRequestVectors {
+		t.Run("request/"+vec.Name, func(t *testing.T) {
+			ctxBytes := BuildPRTriageContext(PRTriageInput{
+				Repository:  vec.Input.Repository,
+				PullNumber:  vec.Input.PullNumber,
+				Title:       vec.Input.Title,
+				Description: vec.Input.Description,
+				Diff:        []byte(vec.Input.Diff),
+			})
+			req := NewPRTriageRequest(ctxBytes, vec.RecordID)
+			encoded, err := req.Encode()
+			if err != nil {
+				t.Fatalf("Encode: %v", err)
+			}
+			if err := validatePRTriageRequestAgainstSchema(schema, encoded); err != nil {
+				t.Fatalf("encoded request failed schema validation: %v", err)
+			}
+			if err := validatePRTriageRequestAgainstSchema(schema, vec.ExpectedRequest); err != nil {
+				t.Fatalf("golden expected_request failed schema validation: %v", err)
+			}
+			var gotObj, wantObj map[string]any
+			if err := json.Unmarshal(encoded, &gotObj); err != nil {
+				t.Fatalf("unmarshal encoded: %v", err)
+			}
+			if err := json.Unmarshal(vec.ExpectedRequest, &wantObj); err != nil {
+				t.Fatalf("unmarshal expected: %v", err)
+			}
+			if !reflect.DeepEqual(gotObj, wantObj) {
+				t.Fatalf("NewPRTriageRequest mismatch:\ngot:  %s\nwant: %s", encoded, vec.ExpectedRequest)
+			}
+		})
+	}
+
+	if len(golden.PRTriageReplyVectors) == 0 {
+		t.Fatal("golden.v1.json has no pr_triage_reply_vectors")
+	}
+	for _, vec := range golden.PRTriageReplyVectors {
+		t.Run("reply/"+vec.Name, func(t *testing.T) {
+			schemaErr := validatePRTriageReplyAgainstSchema(schema, []byte(vec.RawReply))
+			if vec.SchemaValid && schemaErr != nil {
+				t.Fatalf("expected reply to satisfy pr-triage.v1.schema.json, got error: %v", schemaErr)
+			}
+			if !vec.SchemaValid && schemaErr == nil {
+				t.Fatalf("expected invalid reply to fail pr-triage.v1.schema.json validation")
+			}
+
+			rawRes := parseReply([]byte(vec.RawReply), PRTriageSlots())
+			out := ParsePRTriageResult(rawRes)
+			if got := out.Reading.String(); got != vec.ExpectedReading {
+				t.Fatalf("Reading = %q, want %q", got, vec.ExpectedReading)
+			}
+			if out.Decision != vec.ExpectedDecision {
+				t.Fatalf("Decision = %q, want %q", out.Decision, vec.ExpectedDecision)
+			}
+			if out.Pass != vec.ExpectedPass || out.Escalate != vec.ExpectedEscalate {
+				t.Fatalf("Pass=%v Escalate=%v, want Pass=%v Escalate=%v", out.Pass, out.Escalate, vec.ExpectedPass, vec.ExpectedEscalate)
+			}
+			if out.Reason != vec.ExpectedReason {
+				t.Fatalf("Reason = %q, want %q", out.Reason, vec.ExpectedReason)
+			}
+			if out.Backend != vec.ExpectedBackend {
+				t.Fatalf("Backend = %q, want %q", out.Backend, vec.ExpectedBackend)
 			}
 		})
 	}
