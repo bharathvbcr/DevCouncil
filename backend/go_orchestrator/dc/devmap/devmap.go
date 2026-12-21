@@ -913,12 +913,7 @@ func (c *Client) Available(ctx context.Context) (*Status, error) {
 // carries all host-contract fields required to qualify a query snapshot
 // directly without spawning a cold CLI `devmap --json status` process.
 func statusQualifiesWarm(status *Status) bool {
-	return status != nil &&
-		status.HostContractVersion == HostContractVersion &&
-		strings.TrimSpace(status.DBPath) != "" &&
-		status.GenerationID > 0 &&
-		status.ReaderReady &&
-		status.QueryReady
+	return QualifiesWarmStatus(status)
 }
 
 // Status reads the index's self-report.
