@@ -328,8 +328,32 @@ function validateSourceRef(value, repoRoot) {
 }
 
 /**
- * Loads a competition summary.json manifest strictly read-only, supporting both
- * canonical v1 manifests and legacy multi-repo runs (e.g. 20260914-v0.2.2).
+ * Extracts a YYYY-MM-DD date from a directory or run_id prefix (e.g. "20261218-scip-accuracy").
+ * @param {string} name
+ * @returns {string | null}
+ */
+function parseDatePrefix(name) {
+  const m = /^(\d{4})(\d{2})(\d{2})(?:$|[^0-9])/.exec(name);
+  if (!m) return null;
+  const iso = `${m[1]}-${m[2]}-${m[3]}`;
+  return isValidIsoDate(iso) ? iso : null;
+}
+
+/**
+ * Extracts a YYYY-MM-DD date from an ISO timestamp string.
+ * @param {unknown} value
+ * @returns {string | null}
+ */
+function parseIsoTimestampDate(value) {
+  if (typeof value !== "string" || value.length < 10) return null;
+  const datePart = value.slice(0, 10);
+  return isValidIsoDate(datePart) ? datePart : null;
+}
+
+/**
+ * Loads a competition, accuracy-harness, or SCIP-accuracy summary.json manifest
+ * strictly read-only, supporting canonical v1 manifests, accuracy-harness v1
+ * manifests, SCIP-accuracy manifests, and legacy multi-repo runs (e.g. 20260914-v0.2.2).
  *
  * @param {string} absPath
  * @param {Map<string, { manifest?: Record<string, any>, error?: string }>} cache
@@ -343,13 +367,80 @@ function loadManifestReadOnly(absPath, cache) {
   let result;
   try {
     const raw = JSON.parse(fs.readFileSync(absPath, "utf8"));
-    if (raw && raw.schema_version === 1) {
+    if (
+      raw &&
+      raw.schema_version === 1 &&
+      raw.provenance &&
+      typeof raw.provenance === "object" &&
+      !Array.isArray(raw.provenance) &&
+      raw.provenance.binaries &&
+      typeof raw.provenance.binaries === "object" &&
+      !raw.tools
+    ) {
+      // Accuracy-harness manifest (e.g. benchmarks/results/accuracy/20261216-multirepo/summary.json)
+      const runDate =
+        parseIsoTimestampDate(raw.provenance.timestamp_utc) ??
+        (typeof raw.run_id === "string" ? parseDatePrefix(raw.run_id) : null) ??
+        parseDatePrefix(path.basename(path.dirname(absPath)));
+      if (!runDate) {
+        result = {
+          error: `accuracy-harness manifest has invalid or missing provenance date (timestamp_utc=${JSON.stringify(raw.provenance.timestamp_utc)}, run_id=${JSON.stringify(raw.run_id)})`,
+        };
+      } else {
+        const tools = {};
+        for (const [toolId, bin] of Object.entries(raw.provenance.binaries)) {
+          if (bin && typeof bin === "object") {
+            tools[toolId] = {
+              label: toolId,
+              sha256: typeof bin.sha256 === "string" ? bin.sha256 : null,
+              version: typeof bin.version === "string" ? bin.version : null,
+            };
+          }
+        }
+        result = { manifest: { schema_version: 1, format: "accuracy_harness", run_date: runDate, tools } };
+      }
+    } else if (raw && raw.schema_version === 1) {
       if (typeof raw.run_date !== "string" || !isValidIsoDate(raw.run_date)) {
         result = { error: `manifest has invalid or missing "run_date": ${JSON.stringify(raw.run_date)}` };
       } else if (!raw.tools || typeof raw.tools !== "object" || Array.isArray(raw.tools)) {
         result = { error: 'manifest is missing "tools" object' };
       } else {
         result = { manifest: raw };
+      }
+    } else if (
+      raw &&
+      raw.mode === "accuracy" &&
+      Array.isArray(raw.tools) &&
+      raw.cells &&
+      typeof raw.cells === "object"
+    ) {
+      // SCIP-accuracy manifest (e.g. benchmarks/results/competition/20261218-scip-accuracy/summary.json)
+      const runDir = path.dirname(absPath);
+      const binariesPath = path.join(runDir, "binaries.json");
+      let binaries = null;
+      if (fs.existsSync(binariesPath)) {
+        binaries = JSON.parse(fs.readFileSync(binariesPath, "utf8"));
+      }
+      let runDate =
+        (typeof raw.run_date === "string" && isValidIsoDate(raw.run_date) ? raw.run_date : null) ??
+        parseDatePrefix(path.basename(runDir));
+      const tools = {};
+      for (const toolId of raw.tools) {
+        if (typeof toolId !== "string") continue;
+        const bin = binaries && typeof binaries === "object" ? binaries[toolId] : null;
+        if (!runDate && bin && typeof bin.mtime === "string") {
+          runDate = parseIsoTimestampDate(bin.mtime);
+        }
+        tools[toolId] = {
+          label: toolId,
+          version: bin && typeof bin.version === "string" ? bin.version : null,
+          sha256: bin && typeof bin.sha256 === "string" ? bin.sha256 : null,
+        };
+      }
+      if (!runDate) {
+        result = { error: "SCIP-accuracy manifest is missing a resolvable run_date" };
+      } else {
+        result = { manifest: { schema_version: 1, format: "scip_accuracy", run_date: runDate, tools } };
       }
     } else if (raw && typeof raw.summary === "object") {
       const normalized = loadRunManifest(path.dirname(absPath));
@@ -627,7 +718,9 @@ export function validateParityMatrix(data, options = {}) {
         errors.push(`${prefix}: verified cell has ${sourceErr}`);
       }
 
-      if (c.manifest_ref !== undefined) {
+      if (c.source_type === "reproduced_run" && c.manifest_ref === undefined) {
+        errors.push(`${prefix}: verified "reproduced_run" cell is missing required "manifest_ref"`);
+      } else if (c.manifest_ref !== undefined) {
         if (c.source_type !== "reproduced_run") {
           errors.push(`${prefix}: "manifest_ref" is only allowed when "source_type" is "reproduced_run"`);
         } else {
@@ -650,11 +743,14 @@ export function validateParityMatrix(data, options = {}) {
                 );
               }
               const toolInfo = findManifestTool(manifest, toolId, toolLabel);
-              if (!toolInfo || typeof toolInfo.version !== "string") {
+              const hasVersion = toolInfo && typeof toolInfo.version === "string" && toolInfo.version.trim().length > 0;
+              const hasSha256 = toolInfo && typeof toolInfo.sha256 === "string" && toolInfo.sha256.trim().length > 0;
+              if (!toolInfo || (!hasVersion && !(manifest.format === "accuracy_harness" && hasSha256))) {
                 errors.push(
                   `${prefix}: tool "${toolId}" not found with a version in manifest ${c.manifest_ref}`
                 );
               } else if (
+                hasVersion &&
                 typeof c.pinned_version === "string" &&
                 isValidPinnedVersion(c.pinned_version) &&
                 !matchesManifestVersion(c.pinned_version, toolInfo.version)
@@ -945,7 +1041,7 @@ export function renderParityMatrixMarkdown(data, options = {}) {
   lines.push("## Updating This Matrix");
   lines.push("");
   lines.push(
-    '1. Edit `docs/parity/devmap.json` and update the target cell with `status: "verified"`, `summary`, `pinned_version` (semver, release tag, or 7–40 char hex commit hash), `verified_date` (`YYYY-MM-DD`), `source_type` (`public_doc` or `reproduced_run`), `source_ref` (HTTPS URL or repo-relative benchmark/doc path), and optional `manifest_ref` (repo-relative `summary.json` for `reproduced_run` cells). Any `unverified` cell must declare `verification_path` (`public_doc`, `accuracy_harness`, `competition_bench`, or `not_applicable`) and a non-empty `blocker_reason`.'
+    '1. Edit `docs/parity/devmap.json` and update the target cell with `status: "verified"`, `summary`, `pinned_version` (semver, release tag, or 7–40 char hex commit hash), `verified_date` (`YYYY-MM-DD`), `source_type` (`public_doc` or `reproduced_run`), `source_ref` (HTTPS URL or repo-relative benchmark/doc path), and required `manifest_ref` (repo-relative `summary.json` for `reproduced_run` cells). Any `unverified` cell must declare `verification_path` (`public_doc`, `accuracy_harness`, `competition_bench`, or `not_applicable`) and a non-empty `blocker_reason`.'
   );
   lines.push(
     "2. Run `npm run gen:parity-matrix` to regenerate `docs/parity/devmap.md` and the `devmap-parity-overview` block in `docs/devmap/comparison.md`."
