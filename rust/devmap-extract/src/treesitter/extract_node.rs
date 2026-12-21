@@ -253,6 +253,8 @@ pub(super) fn extract_node(
                             callee_name,
                             receiver_expr,
                             receiver_chain: None,
+                            receiver_kind: None,
+                            receiver_dom_type: None,
                             span,
                         });
                     }
@@ -286,6 +288,8 @@ pub(super) fn extract_node(
                         callee_name: "__enter__".to_string(),
                         receiver_expr: Some(class_name),
                         receiver_chain: None,
+                        receiver_kind: None,
+                        receiver_dom_type: None,
                         span,
                     });
                 }
@@ -1180,12 +1184,15 @@ pub(super) fn extract_node(
                         // call so the namespace lands in the receiver, where
                         // import evidence can recognise it — otherwise the tag
                         // names a symbol nothing declares and joins to nothing.
-                        let (callee_name, receiver_expr) = match tag_name.rsplit_once('.') {
-                            Some((object, property)) if !property.is_empty() => {
-                                (property.to_string(), Some(object.to_string()))
-                            }
-                            _ => (tag_name, None),
-                        };
+                        let (callee_name, receiver_expr, receiver_kind) =
+                            match tag_name.rsplit_once('.') {
+                                Some((object, property)) if !property.is_empty() => (
+                                    property.to_string(),
+                                    Some(object.to_string()),
+                                    Some(ReceiverKind::PropertyPath),
+                                ),
+                                _ => (tag_name, None, None),
+                            };
                         calls.push(ExtractedCall {
                             caller_symbol: enclosing_callable_qualified(
                                 node,
@@ -1195,6 +1202,8 @@ pub(super) fn extract_node(
                             callee_name,
                             receiver_expr,
                             receiver_chain: None,
+                            receiver_kind,
+                            receiver_dom_type: None,
                             span,
                         });
                     }
@@ -1261,14 +1270,16 @@ pub(super) fn extract_node(
                             // `goBack()` after `const { goBack } = useNav()` is
                             // `useNav().goBack()`: the member of the call's
                             // result, which the receiver rungs bind.
-                            let (callee_name, receiver_expr) = match receiver_expr {
+                            let (callee_name, receiver_expr, receiver_kind) = match receiver_expr {
                                 None if f.kind() == "identifier" => {
                                     match js_destructured_call_member(f, source) {
-                                        Some((member, receiver)) => (member, Some(receiver)),
-                                        None => (callee_name, None),
+                                        Some((member, receiver)) => {
+                                            (member, Some(receiver), Some(ReceiverKind::CallResult))
+                                        }
+                                        None => (callee_name, None, None),
                                     }
                                 }
-                                receiver_expr => (callee_name, receiver_expr),
+                                receiver_expr => (callee_name, receiver_expr, js_receiver_kind(f)),
                             };
                             calls.push(ExtractedCall {
                                 caller_symbol: enclosing_callable_qualified(
@@ -1279,6 +1290,8 @@ pub(super) fn extract_node(
                                 callee_name,
                                 receiver_expr,
                                 receiver_chain: None,
+                                receiver_kind,
+                                receiver_dom_type: None,
                                 span,
                             });
                         }
@@ -1327,6 +1340,8 @@ pub(super) fn extract_node(
                             callee_name,
                             receiver_expr,
                             receiver_chain: None,
+                            receiver_kind: js_receiver_kind(f),
+                            receiver_dom_type: None,
                             span,
                         });
                     }
@@ -1495,6 +1510,8 @@ pub(super) fn extract_node(
                         callee_name,
                         receiver_expr,
                         receiver_chain: None,
+                        receiver_kind: None,
+                        receiver_dom_type: None,
                         span: span.clone(),
                     });
                 }
@@ -1687,6 +1704,8 @@ pub(super) fn extract_node(
                             callee_name: callee,
                             receiver_expr,
                             receiver_chain: None,
+                            receiver_kind: None,
+                            receiver_dom_type: None,
                             span,
                         });
                     }
@@ -2100,6 +2119,8 @@ pub(super) fn extract_node(
                             callee_name,
                             receiver_expr,
                             receiver_chain: None,
+                            receiver_kind: None,
+                            receiver_dom_type: None,
                             span,
                         });
                     }

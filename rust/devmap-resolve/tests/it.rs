@@ -210,6 +210,8 @@ mod qualifier_scope_other_families;
 #[cfg(feature = "parse")]
 mod real_corpus_resolution;
 #[cfg(feature = "parse")]
+mod receiver_metadata_dom_and_sql_builtins;
+#[cfg(feature = "parse")]
 mod reexport_chains;
 #[cfg(feature = "parse")]
 mod reexported_module_surfaces;

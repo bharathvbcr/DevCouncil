@@ -1348,6 +1348,84 @@ impl ReceiverChain {
     }
 }
 
+/// Structural kind of a call's receiver expression, recorded directly from the
+/// syntax tree before structural receiver reduction strips call parentheses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum ReceiverKind {
+    /// String or template literal (`"a"`, `'b'`, `` `c` ``).
+    StringLiteral,
+    /// Regular expression literal (`/foo/gi`).
+    RegexLiteral,
+    /// Array literal (`[1, 2]`, `[...items]`).
+    ArrayLiteral,
+    /// Pure identifier or dotted property-access path with no intermediate call
+    /// (`process`, `process.env`, `process.env.PWD`, `window.location`).
+    PropertyPath,
+    /// Receiver rooted in or passing through a call or constructor expression
+    /// (`document.querySelector(...)`, `JSON.stringify(x)`, `getEl().style`).
+    CallResult,
+}
+
+/// Lightweight DOM type hint propagated from unshadowed `document` query or
+/// creation APIs and DOM property/method chains in JS, TS, Svelte, and HTML.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+pub enum DomType {
+    Element,
+    HTMLElement,
+    NodeList,
+    DOMTokenList,
+    CSSStyleDeclaration,
+    DOMStringMap,
+    HTMLCollection,
+    DocumentFragment,
+    DOMRect,
+    ShadowRoot,
+}
+
+impl DomType {
+    /// Canonical Web IDL type name matching `JS_PRELUDE_VALUE_TYPES`.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Element => "Element",
+            Self::HTMLElement => "HTMLElement",
+            Self::NodeList => "NodeList",
+            Self::DOMTokenList => "DOMTokenList",
+            Self::CSSStyleDeclaration => "CSSStyleDeclaration",
+            Self::DOMStringMap => "DOMStringMap",
+            Self::HTMLCollection => "HTMLCollection",
+            Self::DocumentFragment => "DocumentFragment",
+            Self::DOMRect => "DOMRect",
+            Self::ShadowRoot => "ShadowRoot",
+        }
+    }
+
+    /// Whether this DOM type supports element-level query/style/classList APIs.
+    pub const fn is_element_like(self) -> bool {
+        matches!(
+            self,
+            Self::Element | Self::HTMLElement | Self::DocumentFragment | Self::ShadowRoot
+        )
+    }
+
+    /// Map an explicit TypeScript/DOM type name to a lightweight [`DomType`].
+    pub fn from_type_name(name: &str) -> Option<Self> {
+        match name {
+            "Element" | "SVGElement" | "SVGSVGElement" => Some(Self::Element),
+            "HTMLElement" => Some(Self::HTMLElement),
+            s if s.starts_with("HTML") && s.ends_with("Element") => Some(Self::HTMLElement),
+            "NodeList" | "NodeListOf" => Some(Self::NodeList),
+            "DOMTokenList" => Some(Self::DOMTokenList),
+            "CSSStyleDeclaration" => Some(Self::CSSStyleDeclaration),
+            "DOMStringMap" => Some(Self::DOMStringMap),
+            "HTMLCollection" => Some(Self::HTMLCollection),
+            "DocumentFragment" => Some(Self::DocumentFragment),
+            "DOMRect" => Some(Self::DOMRect),
+            "ShadowRoot" => Some(Self::ShadowRoot),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExtractedCall {
     pub caller_symbol: Option<String>,
@@ -1355,6 +1433,16 @@ pub struct ExtractedCall {
     pub receiver_expr: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub receiver_chain: Option<ReceiverChain>,
+    /// Structural kind of `receiver_expr`, populated from the AST for JS/TS
+    /// (including embedded Svelte and HTML scripts) so the resolver can
+    /// distinguish literal receivers, pure property paths, and call-result
+    /// chains without text-parsing reduced receiver strings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_kind: Option<ReceiverKind>,
+    /// Lightweight DOM type hint for direct DOM call or property-chain
+    /// receivers (e.g. `document.querySelector(...).click()`, `el.classList.add(...)`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receiver_dom_type: Option<DomType>,
     pub span: Span,
 }
 
@@ -3614,6 +3702,10 @@ pub struct LocalBinding {
     /// parameter typed by the callee's function-type parameter (`kg.Z2`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub lambda_param_of: Option<(String, usize)>,
+    /// JS/TS/Svelte/HTML: lightweight DOM type propagated from an unshadowed
+    /// `document` query/creation API or DOM property accessor.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dom_type: Option<DomType>,
 }
 
 impl Extraction {
@@ -4746,6 +4838,8 @@ mod go_interface_exemption_tests {
             callee_name: "beta".to_string(),
             receiver_expr: None,
             receiver_chain: None,
+            receiver_kind: None,
+            receiver_dom_type: None,
             span: Span {
                 start_byte: 0,
                 end_byte: 4,
