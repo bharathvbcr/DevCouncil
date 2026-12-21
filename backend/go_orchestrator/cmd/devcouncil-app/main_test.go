@@ -96,3 +96,69 @@ func TestBuildServerConfiguresSnapshotAndVerdictCaches(t *testing.T) {
 		t.Fatalf("expected snapshot cache directory to be initialized, err=%v", err)
 	}
 }
+
+func TestBuildServerManviReviewRequiresFailClosedConfig(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(key),
+	})
+	tmp := t.TempDir()
+	keyPath := filepath.Join(tmp, "app.pem")
+	if err := os.WriteFile(keyPath, pemBytes, 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	fakeRedact := filepath.Join(tmp, "dcredact")
+	if err := os.WriteFile(fakeRedact, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatalf("write fake dcredact: %v", err)
+	}
+	signersFile := filepath.Join(tmp, "signers.json")
+	if err := os.WriteFile(signersFile, []byte(`{"signers":[{"key_id":"worker-1","public_key":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAE="}]}`), 0o600); err != nil {
+		t.Fatalf("write signers: %v", err)
+	}
+
+	t.Setenv("DEVCOUNCIL_WEBHOOK_SECRET", "whsec_review_cfg")
+	t.Setenv("GITPULSE_PR_GATE_APP_SECRET", "relay_secret_cfg")
+	t.Setenv("DEVCOUNCIL_REVIEW_CALLBACK_SECRET", "")
+
+	// Missing callback secret must fail closed.
+	if _, err := buildServerFromEnv(appConfig{
+		appID:             "999",
+		privateKeyFile:    keyPath,
+		relayURL:          "https://relay.example.com",
+		dcredactBin:       fakeRedact,
+		enableManviReview: true,
+		reviewSignersFile: signersFile,
+	}); err == nil {
+		t.Fatalf("expected fail-closed error when DEVCOUNCIL_REVIEW_CALLBACK_SECRET is unset")
+	}
+
+	// Missing dcredact binary must fail closed.
+	t.Setenv("DEVCOUNCIL_REVIEW_CALLBACK_SECRET", "cb_secret_cfg")
+	if _, err := buildServerFromEnv(appConfig{
+		appID:             "999",
+		privateKeyFile:    keyPath,
+		relayURL:          "https://relay.example.com",
+		enableManviReview: true,
+		reviewSignersFile: signersFile,
+	}); err == nil {
+		t.Fatalf("expected fail-closed error when --dcredact-bin is unset")
+	}
+
+	// Complete fail-closed config succeeds.
+	srv, err := buildServerFromEnv(appConfig{
+		appID:             "999",
+		privateKeyFile:    keyPath,
+		relayURL:          "https://relay.example.com",
+		dcredactBin:       fakeRedact,
+		enableManviReview: true,
+		reviewSignersFile: signersFile,
+	})
+	if err != nil {
+		t.Fatalf("expected valid Manvi review config to succeed, got: %v", err)
+	}
+	defer srv.Shutdown(t.Context())
+}

@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
@@ -30,20 +32,26 @@ const (
 
 // ServerConfig configures the hosted DevCouncil PR Gate GitHub App server.
 type ServerConfig struct {
-	WebhookSecret      string
-	GitHub             GitHubClient
-	Entitlements       EntitlementChecker
-	Runner             Runner
-	Notifier           RelayNotifier
-	Scrubber           *redact.Scrubber
-	Deliveries         *DeliveryCache
-	Verdicts           *VerdictCache
-	ToolVersion        string
-	RateLimiter        *KeyedRateLimiter
-	WorkerCount        int
-	QueueCapacity      int
-	JobTimeout         time.Duration
-	RateLimitPerMinute int
+	WebhookSecret        string
+	GitHub               GitHubClient
+	Entitlements         EntitlementChecker
+	Runner               Runner
+	Notifier             RelayNotifier
+	ReviewDispatcher     ReviewDispatcher
+	ReviewCallbackSecret string
+	ReviewCallbackURL    string
+	ReviewSigners        dc.ReviewSigners
+	ReviewSliceBudget    int
+	Scrubber             *redact.Scrubber
+	Deliveries           *DeliveryCache
+	Verdicts             *VerdictCache
+	ToolVersion          string
+	RateLimiter          *KeyedRateLimiter
+	WorkerCount          int
+	QueueCapacity        int
+	JobTimeout           time.Duration
+	RateLimitPerMinute   int
+	Now                  func() time.Time
 }
 
 type prGateJob struct {
@@ -61,6 +69,8 @@ type prGateJob struct {
 	// MergeGroup.HeadRef as a fallback PR-number hint for merge_group jobs.
 	headRef         string
 	crossRepository bool
+	prTitle         string
+	prBody          string
 }
 
 // Server serves GitHub App webhooks and runs PR Gate analyses asynchronously on
@@ -139,6 +149,14 @@ func NewServer(cfg ServerConfig) *Server {
 			}
 		}
 	}
+	if cfg.ReviewDispatcher != nil {
+		if _, already := cfg.ReviewDispatcher.(*ScrubbingReviewDispatcher); !already {
+			cfg.ReviewDispatcher = &ScrubbingReviewDispatcher{
+				Inner:    cfg.ReviewDispatcher,
+				Scrubber: cfg.Scrubber,
+			}
+		}
+	}
 
 	baseCtx, cancel := context.WithCancel(context.Background())
 	s := &Server{
@@ -200,12 +218,13 @@ func (s *Server) Shutdown(ctx context.Context) error {
 	}
 }
 
-// Handler returns the HTTP handler exposing `GET /healthz` and
-// `POST /webhooks/github`.
+// Handler returns the HTTP handler exposing `GET /healthz`,
+// `POST /webhooks/github`, and `POST /callbacks/manvi-review`.
 func (s *Server) Handler() http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", s.handleHealthz)
 	mux.HandleFunc("/webhooks/github", s.handleGitHubWebhook)
+	mux.HandleFunc(DefaultReviewCallbackPath, s.handleReviewCallback)
 	return mux
 }
 
@@ -266,6 +285,8 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		pullNumber      int
 		headRef         string
 		crossRepository bool
+		prTitle         string
+		prBody          string
 		repository      RepositoryBody
 		installation    InstallationRef
 	)
@@ -292,6 +313,8 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		}
 		headRef = strings.TrimSpace(ev.PullRequest.Head.Ref)
 		crossRepository = ev.IsCrossRepository()
+		prTitle = ev.PullRequest.Title
+		prBody = ev.PullRequest.Body
 		repository = ev.Repository
 		installation = ev.Installation
 
@@ -374,6 +397,8 @@ func (s *Server) handleGitHubWebhook(w http.ResponseWriter, r *http.Request) {
 		repoName:        repoName,
 		headRef:         headRef,
 		crossRepository: crossRepository,
+		prTitle:         prTitle,
+		prBody:          prBody,
 	}) {
 		s.deliveries.Remove(deliveryID)
 		w.Header().Set("Retry-After", "30")
@@ -457,14 +482,17 @@ func (s *Server) processJob(job prGateJob) {
 	}
 
 	// Entitlement gate:
-	//   - Public repositories ALWAYS run free and never consult the relay.
+	//   - Public repositories ALWAYS run free and never consult the relay for static gating.
 	//   - Private / internal repositories require server-side HMAC-authenticated
 	//     entitlement from `gitpulse-relay` and fail closed on denial/error.
+	var privateEnt *EntitlementResult
 	if !job.repository.IsPublic() {
-		if deniedCheck := s.checkPrivateEntitlement(ctx, job); deniedCheck != nil {
+		entRes, deniedCheck := s.checkPrivateEntitlement(ctx, job)
+		if deniedCheck != nil {
 			publishPRGateFinal(*deniedCheck)
 			return
 		}
+		privateEnt = entRes
 	}
 
 	// Discover bounded open sibling PRs on the same base branch before running
@@ -683,6 +711,132 @@ func (s *Server) processJob(job prGateJob) {
 		_ = s.cfg.Notifier.NotifyAutoFixIntent(notifyCtx, *intent)
 		notifyCancel()
 	}
+
+	// Metered agentic Manvi PR review dispatch:
+	//   - Only for pull_request events that pass Stage 1 deduplication.
+	//   - Fail closed on missing entitlement, missing/non-positive budget_envelope,
+	//     or missing/invalid egress_consent (zero LLM spend, never fails deterministic checks).
+	if !shortCircuited && job.eventType == "pull_request" && s.cfg.ReviewDispatcher != nil {
+		s.maybeDispatchManviReview(ctx, installToken, job, privateEnt)
+	}
+}
+
+func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken string, job prGateJob, privateEnt *EntitlementResult) {
+	reviewEnt := s.resolveReviewEntitlement(ctx, job, privateEnt)
+	if !reviewEnt.IsAuthorized() {
+		return
+	}
+
+	cloneURL := strings.TrimSpace(job.repository.CloneURL)
+	if cloneURL == "" {
+		cloneURL = fmt.Sprintf("https://github.com/%s/%s.git", job.owner, job.repoName)
+	}
+	runReq := RunRequest{
+		InstallationID: job.installation.ID,
+		Owner:          job.owner,
+		Repo:           job.repoName,
+		CloneURL:       cloneURL,
+		InstallToken:   installToken,
+		BaseRef:        job.baseRef,
+		BaseSHA:        job.baseSHA,
+		HeadSHA:        job.headSHA,
+		PullNumber:     job.pullNumber,
+		EventType:      job.eventType,
+		Private:        !job.repository.IsPublic(),
+		VerdictCache:   s.verdicts,
+		ToolVersion:    s.toolVersion,
+	}
+
+	var devMapSlices []ReviewDispatchDevMapSlice
+	if sliceRunner, ok := s.cfg.Runner.(ReviewSliceRunner); ok {
+		budget := s.cfg.ReviewSliceBudget
+		if budget <= 0 {
+			budget = DefaultReviewSliceBudget
+		}
+		sliceArtifact, err := sliceRunner.RunReviewSlice(ctx, runReq, devmap.SlicePROptions{
+			Since:           job.baseSHA,
+			ExpectedHeadSHA: job.headSHA,
+			Budget:          budget,
+		})
+		if err != nil {
+			// Fail closed on slice build error: skip dispatch so zero LLM spend occurs.
+			return
+		}
+		devMapSlices = BuildReviewDispatchSlices(sliceArtifact)
+	}
+
+	reviewCheckResp, err := s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, buildInProgressManviReviewCheckRun(job.headSHA))
+	if err != nil || reviewCheckResp == nil {
+		// Fail closed: do not dispatch metered review if Check Run creation fails.
+		return
+	}
+
+	nowFn := s.cfg.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	dispatchReq := ReviewDispatchRequest{
+		Schema:            ReviewDispatchSchema,
+		JobID:             job.deliveryID,
+		InstallationID:    job.installation.ID,
+		CheckRunID:        reviewCheckResp.ID,
+		Owner:             job.owner,
+		Repo:              job.repoName,
+		PullNumber:        job.pullNumber,
+		BaseSHA:           job.baseSHA,
+		HeadSHA:           job.headSHA,
+		HeadRef:           job.headRef,
+		IsCrossRepository: job.crossRepository,
+		Title:             job.prTitle,
+		Description:       job.prBody,
+		DevMapSlices:      devMapSlices,
+		BudgetEnvelope:    reviewEnt.BudgetEnvelope,
+		EgressConsent:     reviewEnt.EgressConsent,
+		CallbackURL:       strings.TrimSpace(s.cfg.ReviewCallbackURL),
+		DispatchedAt:      nowFn().UTC().Format(time.RFC3339),
+	}
+
+	dispatchCtx, dispatchCancel := context.WithTimeout(ctx, 15*time.Second)
+	defer dispatchCancel()
+	if err := s.cfg.ReviewDispatcher.DispatchReview(dispatchCtx, dispatchReq); err != nil {
+		// Fail closed: update Check Run so it does not remain stuck in_progress.
+		_, _ = s.cfg.GitHub.UpdateCheckRun(ctx, installToken, job.owner, job.repoName, reviewCheckResp.ID,
+			buildFailedManviReviewCheckRun(job.headSHA, "failed to dispatch metered review to gitpulse-relay"))
+	}
+}
+
+func (s *Server) resolveReviewEntitlement(ctx context.Context, job prGateJob, privateEnt *EntitlementResult) *ReviewEntitlement {
+	if privateEnt != nil && privateEnt.Review != nil {
+		return privateEnt.Review
+	}
+	if s.cfg.Entitlements == nil {
+		return nil
+	}
+	reviewChecker, ok := s.cfg.Entitlements.(ReviewEntitlementChecker)
+	if !ok {
+		return nil
+	}
+	// For private repos that already checked CheckPrivateRepo with RequestReview: true
+	// and received no review entitlement, do not issue a redundant relay call.
+	if privateEnt != nil {
+		return nil
+	}
+	entReq := EntitlementRequest{
+		HeadSHA:              job.headSHA,
+		InstallationID:       job.installation.ID,
+		RepositoryID:         fmt.Sprintf("%d", job.repository.ID),
+		RepositoryName:       job.owner + "/" + job.repoName,
+		RepositoryOwnerID:    job.repository.Owner.ID,
+		RepositoryVisibility: job.repository.NormalizedVisibility(),
+		RequestReview:        true,
+	}
+	entCtx, cancel := context.WithTimeout(ctx, 15*time.Second)
+	defer cancel()
+	res, err := reviewChecker.CheckReviewEntitlement(entCtx, entReq)
+	if err != nil {
+		return nil
+	}
+	return &res
 }
 
 func buildFallbackDedupReport(job prGateJob, siblings []SiblingPR, inspectedCount int, dedupDegraded []string) DedupReport {
@@ -909,7 +1063,7 @@ func dedupAndSortStrings(items []string) []string {
 	return out
 }
 
-func (s *Server) checkPrivateEntitlement(ctx context.Context, job prGateJob) *CheckRunRequest {
+func (s *Server) checkPrivateEntitlement(ctx context.Context, job prGateJob) (*EntitlementResult, *CheckRunRequest) {
 	headSHA := job.headSHA
 	if s.cfg.Entitlements == nil {
 		req := CheckRunRequest{
@@ -922,7 +1076,7 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, job prGateJob) *Ch
 				Summary: "Private repository verification requires server-side entitlement verification via GitPulse Relay. Entitlement checking is not configured on this app instance; failing closed.",
 			},
 		}
-		return &req
+		return nil, &req
 	}
 
 	entReq := EntitlementRequest{
@@ -932,10 +1086,11 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, job prGateJob) *Ch
 		RepositoryName:       job.owner + "/" + job.repoName,
 		RepositoryOwnerID:    job.repository.Owner.ID,
 		RepositoryVisibility: job.repository.NormalizedVisibility(),
+		RequestReview:        s.cfg.ReviewDispatcher != nil,
 	}
 	res, err := s.cfg.Entitlements.CheckPrivateRepo(ctx, entReq)
 	if err == nil && res.Allowed {
-		return nil
+		return &res, nil
 	}
 
 	conclusion := "failure"
@@ -967,7 +1122,7 @@ func (s *Server) checkPrivateEntitlement(ctx context.Context, job prGateJob) *Ch
 			Summary: summary,
 		},
 	}
-	return &req
+	return nil, &req
 }
 
 func (s *Server) buildReportCheckRun(ctx context.Context, headSHA string, report prgate.Report) CheckRunRequest {

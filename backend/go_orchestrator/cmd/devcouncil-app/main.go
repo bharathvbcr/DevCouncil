@@ -4,8 +4,12 @@
 // Secrets are read strictly from environment variables or mode-restricted key
 // files (never from CLI argv):
 //   - DEVCOUNCIL_WEBHOOK_SECRET:        GitHub App webhook HMAC-SHA256 secret
-//   - GITPULSE_PR_GATE_APP_SECRET:      shared HMAC secret for gitpulse-relay /v1/pr-gate/app-authorize
+//   - GITPULSE_PR_GATE_APP_SECRET:      shared HMAC secret for gitpulse-relay /v1/pr-gate/app-authorize and review dispatch
+//   - DEVCOUNCIL_REVIEW_CALLBACK_SECRET: HMAC-SHA256 secret for verifying /callbacks/manvi-review completions
 //   - DEVCOUNCIL_APP_PRIVATE_KEY_FILE:  path to PEM RSA private key (or --private-key-file)
+//
+// Credential isolation: devcouncil-app holds GitHub App signing keys and holds
+// zero LLM provider credentials.
 package main
 
 import (
@@ -21,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgateapp"
 )
@@ -31,6 +36,11 @@ type appConfig struct {
 	privateKeyFile         string
 	githubAPIBase          string
 	relayURL               string
+	enableManviReview      bool
+	relayReviewPath        string
+	reviewCallbackURL      string
+	reviewSignersFile      string
+	reviewSliceBudget      int
 	devcouncilBin          string
 	devmapBin              string
 	dcverifyBin            string
@@ -75,9 +85,12 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		APIBase:    cfg.githubAPIBase,
 	}
 
-	var entChecker prgateapp.EntitlementChecker
+	var (
+		entChecker  prgateapp.EntitlementChecker
+		relaySecret string
+	)
 	if strings.TrimSpace(cfg.relayURL) != "" {
-		relaySecret := strings.TrimSpace(os.Getenv("GITPULSE_PR_GATE_APP_SECRET"))
+		relaySecret = strings.TrimSpace(os.Getenv("GITPULSE_PR_GATE_APP_SECRET"))
 		if relaySecret == "" {
 			relaySecret = strings.TrimSpace(os.Getenv("DEVCOUNCIL_RELAY_TOKEN"))
 		}
@@ -94,6 +107,45 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 			return nil, fmt.Errorf("resolve --dcredact-bin %q: executable not found", bin)
 		}
 		scrubber = &redact.Scrubber{Client: redact.New(bin), RequireBinary: true}
+	}
+
+	var (
+		reviewDispatcher     prgateapp.ReviewDispatcher
+		reviewCallbackSecret string
+		reviewSigners        dc.ReviewSigners
+	)
+	if cfg.enableManviReview {
+		if strings.TrimSpace(cfg.relayURL) == "" {
+			return nil, errors.New("--enable-manvi-review requires --relay-url (or DEVCOUNCIL_RELAY_URL)")
+		}
+		if relaySecret == "" {
+			return nil, errors.New("--enable-manvi-review requires GITPULSE_PR_GATE_APP_SECRET (or DEVCOUNCIL_RELAY_TOKEN)")
+		}
+		if scrubber == nil || !scrubber.RequireBinary {
+			return nil, errors.New("--enable-manvi-review requires pinned --dcredact-bin (or DCREDACT_BIN) with fail-closed redaction")
+		}
+		reviewCallbackSecret = strings.TrimSpace(os.Getenv("DEVCOUNCIL_REVIEW_CALLBACK_SECRET"))
+		if reviewCallbackSecret == "" {
+			return nil, errors.New("--enable-manvi-review requires DEVCOUNCIL_REVIEW_CALLBACK_SECRET environment variable")
+		}
+		signersPath := strings.TrimSpace(cfg.reviewSignersFile)
+		if signersPath == "" {
+			return nil, errors.New("--enable-manvi-review requires --review-signers-file (or DEVCOUNCIL_REVIEW_SIGNERS_FILE)")
+		}
+		var signersErr error
+		reviewSigners, signersErr = dc.LoadReviewSignersFile(signersPath)
+		if signersErr != nil {
+			return nil, fmt.Errorf("load --review-signers-file %q: %w", signersPath, signersErr)
+		}
+		if reviewSigners.Count() == 0 {
+			return nil, fmt.Errorf("--review-signers-file %q defines no trusted review signing keys", signersPath)
+		}
+		reviewDispatcher = &prgateapp.HTTPRelayReviewDispatcher{
+			BaseURL:      strings.TrimSpace(cfg.relayURL),
+			EndpointPath: strings.TrimSpace(cfg.relayReviewPath),
+			ServiceToken: relaySecret,
+			Scrubber:     scrubber,
+		}
 	}
 
 	var repoCache *prgateapp.RepoCacheManager
@@ -131,16 +183,21 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 	}
 
 	return prgateapp.NewServer(prgateapp.ServerConfig{
-		WebhookSecret:      webhookSecret,
-		GitHub:             ghClient,
-		Entitlements:       entChecker,
-		Runner:             runner,
-		Scrubber:           scrubber,
-		Verdicts:           verdictCache,
-		WorkerCount:        cfg.workers,
-		QueueCapacity:      cfg.queueCapacity,
-		JobTimeout:         cfg.gateTimeout,
-		RateLimitPerMinute: cfg.rateLimitPerMinute,
+		WebhookSecret:        webhookSecret,
+		GitHub:               ghClient,
+		Entitlements:         entChecker,
+		Runner:               runner,
+		ReviewDispatcher:     reviewDispatcher,
+		ReviewCallbackSecret: reviewCallbackSecret,
+		ReviewCallbackURL:    strings.TrimSpace(cfg.reviewCallbackURL),
+		ReviewSigners:        reviewSigners,
+		ReviewSliceBudget:    cfg.reviewSliceBudget,
+		Scrubber:             scrubber,
+		Verdicts:             verdictCache,
+		WorkerCount:          cfg.workers,
+		QueueCapacity:        cfg.queueCapacity,
+		JobTimeout:           cfg.gateTimeout,
+		RateLimitPerMinute:   cfg.rateLimitPerMinute,
 	}), nil
 }
 
@@ -152,6 +209,11 @@ func run(args []string) int {
 	fs.StringVar(&cfg.privateKeyFile, "private-key-file", os.Getenv("DEVCOUNCIL_APP_PRIVATE_KEY_FILE"), "Path to GitHub App RSA private key PEM file")
 	fs.StringVar(&cfg.githubAPIBase, "github-api-base", envOr("DEVCOUNCIL_GITHUB_API_BASE", prgateapp.DefaultGitHubAPIBase), "GitHub REST API base URL")
 	fs.StringVar(&cfg.relayURL, "relay-url", os.Getenv("DEVCOUNCIL_RELAY_URL"), "GitPulse Relay base URL for private-repo entitlement enforcement")
+	fs.BoolVar(&cfg.enableManviReview, "enable-manvi-review", envBoolOr("DEVCOUNCIL_ENABLE_MANVI_REVIEW", false), "Enable metered Manvi work.review.pr dispatch via gitpulse-relay")
+	fs.StringVar(&cfg.relayReviewPath, "relay-review-path", envOr("DEVCOUNCIL_RELAY_REVIEW_PATH", prgateapp.DefaultReviewDispatchPath), "GitPulse Relay endpoint path for metered Manvi PR review dispatch")
+	fs.StringVar(&cfg.reviewCallbackURL, "review-callback-url", os.Getenv("DEVCOUNCIL_REVIEW_CALLBACK_URL"), "Optional callback URL for gitpulse-relay review completions")
+	fs.StringVar(&cfg.reviewSignersFile, "review-signers-file", os.Getenv("DEVCOUNCIL_REVIEW_SIGNERS_FILE"), "Path to JSON file of trusted Ed25519 public keys for verifying dc.ReviewRecord attestations")
+	fs.IntVar(&cfg.reviewSliceBudget, "review-slice-budget", envIntOr("DEVCOUNCIL_REVIEW_SLICE_BUDGET", prgateapp.DefaultReviewSliceBudget), "Token budget for InternalReviewSlice built via devmap slice-pr")
 	fs.StringVar(&cfg.devcouncilBin, "devcouncil-bin", os.Getenv("DEVCOUNCIL_BIN"), "Deprecated (ignored): PR gate now executes in-process")
 	fs.StringVar(&cfg.devmapBin, "devmap-bin", os.Getenv("DEVMAP_BIN"), "Path to pinned devmap binary")
 	fs.StringVar(&cfg.dcverifyBin, "dcverify-bin", os.Getenv("DCVERIFY_BIN"), "Path to pinned dcverify binary")
@@ -226,6 +288,15 @@ func run(args []string) int {
 func envOr(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v
+	}
+	return fallback
+}
+
+func envBoolOr(key string, fallback bool) bool {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			return b
+		}
 	}
 	return fallback
 }
