@@ -133,11 +133,11 @@
       "tool_id": "devmap",
       "dimension_id": "impact_affected_test_recall",
       "status": "verified",
-      "summary": "devmap impact 33.2% micro recall (85.8% walk_incomplete); devmap blast 45.4% recall (97.4% complete:false); devmap suspects 74.6% Hit@5 (refuted vs 81.8% git blame) across ripgrep, zap, zod",
+      "summary": "devmap impact 43.2% micro recall (82.5% walk_incomplete); devmap blast 48.6% recall (100.0% complete:false); devmap suspects 72.5% Hit@5 (refuted vs 90.0% git blame) across 8 repos at 3 repeats",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-12-16",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/accuracy/20261216-multirepo/REPORT.md"
+      "source_ref": "benchmarks/results/accuracy/20261221-multirepo/REPORT.md"
     },
     {
       "tool_id": "devmap",
