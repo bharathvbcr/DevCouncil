@@ -1044,8 +1044,11 @@ pub fn analyze_incremental(input: IncrementalAnalysisInput<'_>) -> IncrementalAn
 
     // Splice updated dead_symbols for `component_files` into `prev_analysis.dead_symbols`.
     // `analyze_liveness_with_coverage` emits direct dead symbols first (in extraction
-    // order), followed by peeled `only_dead_callers` symbols. Preserve that two-tier
-    // ordering so incremental output matches full analysis byte-for-byte.
+    // order), followed by peeled `only_dead_callers` symbols in BFS wave order.
+    // Preserve both tiers byte-for-byte: splice direct symbols in extraction order,
+    // and splice peeled symbols in-place when the component's peeled membership is
+    // unchanged (falling back to full analysis if peeled membership changes while
+    // other components also have peeled symbols whose BFS waves could interleave).
     let is_peeled = |r: &crate::model::DeadSymbolReport| {
         r.exemption_reason.as_deref() == Some("only_dead_callers")
     };
@@ -1062,19 +1065,40 @@ pub fn analyze_incremental(input: IncrementalAnalysisInput<'_>) -> IncrementalAn
         }
     }
     let mut prev_direct: BTreeMap<String, Vec<crate::model::DeadSymbolReport>> = BTreeMap::new();
-    let mut prev_peeled: Vec<crate::model::DeadSymbolReport> = Vec::new();
+    let mut prev_peeled_other_count = 0usize;
+    let mut prev_comp_peeled_keys: HashSet<(String, String)> = HashSet::new();
     for report in &input.prev_analysis.dead_symbols {
-        if !component_files.contains(&report.file_path) {
-            if is_peeled(report) {
-                prev_peeled.push(report.clone());
+        if is_peeled(report) {
+            if component_files.contains(&report.file_path) {
+                prev_comp_peeled_keys
+                    .insert((report.file_path.clone(), report.symbol_name.clone()));
             } else {
-                prev_direct
-                    .entry(report.file_path.clone())
-                    .or_default()
-                    .push(report.clone());
+                prev_peeled_other_count += 1;
             }
+        } else if !component_files.contains(&report.file_path) {
+            prev_direct
+                .entry(report.file_path.clone())
+                .or_default()
+                .push(report.clone());
         }
     }
+    let mut new_peeled_by_key: HashMap<(String, String), crate::model::DeadSymbolReport> =
+        HashMap::with_capacity(new_peeled.len());
+    let mut same_peeled_membership = new_peeled.len() == prev_comp_peeled_keys.len();
+    for report in &new_peeled {
+        let key = (report.file_path.clone(), report.symbol_name.clone());
+        if !prev_comp_peeled_keys.contains(&key) {
+            same_peeled_membership = false;
+        }
+        new_peeled_by_key.insert(key, report.clone());
+    }
+    if !same_peeled_membership && prev_peeled_other_count > 0 {
+        return fallback_full(
+            &input,
+            IncrementalFallbackReason::CrossSubsystemBoundaryChanged,
+        );
+    }
+
     let mut merged_dead = Vec::with_capacity(input.prev_analysis.dead_symbols.len());
     for ext in input.new_extractions {
         if let Some(rows) = new_direct.remove(&ext.file_path) {
@@ -1083,8 +1107,24 @@ pub fn analyze_incremental(input: IncrementalAnalysisInput<'_>) -> IncrementalAn
             merged_dead.extend(rows);
         }
     }
-    merged_dead.extend(prev_peeled);
-    merged_dead.extend(new_peeled);
+    if prev_peeled_other_count == 0 {
+        merged_dead.extend(new_peeled);
+    } else {
+        for report in &input.prev_analysis.dead_symbols {
+            if !is_peeled(report) {
+                continue;
+            }
+            if component_files.contains(&report.file_path) {
+                if let Some(updated) = new_peeled_by_key
+                    .remove(&(report.file_path.clone(), report.symbol_name.clone()))
+                {
+                    merged_dead.push(updated);
+                }
+            } else {
+                merged_dead.push(report.clone());
+            }
+        }
+    }
 
     let mut summary = input.prev_analysis.clone();
     summary.total_files = input.new_extractions.len();

@@ -1733,6 +1733,7 @@ mod imports;
 mod references;
 
 mod seams;
+pub use seams::SeamIndexState;
 
 mod import_path;
 use import_path::{ImportMatchKind, ResolvedImportTarget};

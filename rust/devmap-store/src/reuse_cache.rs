@@ -414,9 +414,7 @@ impl DiskResolutionChunkSink {
         write_reuse_blobs: bool,
         retain_lsp_index_deps: bool,
     ) -> Result<Self, String> {
-        let delta_dir = delta_reuse_dir(repo);
-        std::fs::create_dir_all(&delta_dir)
-            .map_err(|e| format!("could not create {}: {e}", delta_dir.display()))?;
+        let tmp_dir = std::env::temp_dir();
         let rdir = reuse_dir(repo);
         if write_reuse_blobs {
             std::fs::create_dir_all(&rdir)
@@ -424,9 +422,10 @@ impl DiskResolutionChunkSink {
         }
         let pid = std::process::id();
         let seq = STREAM_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        let edges_path = delta_dir.join(format!(".stage2-edges.{pid}.{seq}.bin.zst.tmp"));
-        let unresolved_path = delta_dir.join(format!(".stage2-unresolved.{pid}.{seq}.bin.zst.tmp"));
-        let deps_path = delta_dir.join(format!(".stage2-deps.{pid}.{seq}.bin.zst.tmp"));
+        let edges_path = tmp_dir.join(format!(".devmap-stage2-edges.{pid}.{seq}.bin.zst.tmp"));
+        let unresolved_path =
+            tmp_dir.join(format!(".devmap-stage2-unresolved.{pid}.{seq}.bin.zst.tmp"));
+        let deps_path = tmp_dir.join(format!(".devmap-stage2-deps.{pid}.{seq}.bin.zst.tmp"));
 
         let mut sink = Self {
             reuse_dir: rdir,
@@ -599,6 +598,37 @@ impl Drop for DiskResolutionChunkSink {
             }
         }
     }
+}
+
+/// Check whether SQLite delta reuse state in `store` is eligible for an
+/// incremental delta build under `limits`.
+pub fn check_delta_state_eligible(store: &Store, limits: &ResolutionLimits) -> Result<(), String> {
+    store.check_delta_state_eligible(limits)
+}
+
+/// Load and verify the persisted [`Resolver`] snapshot from SQLite `store`.
+pub fn load_resolver_snapshot_from_store(
+    store: &Store,
+    manifests: &devmap_extract::ProjectManifests,
+) -> Result<Resolver, String> {
+    store.load_delta_resolver(manifests)
+}
+
+/// Load the lightweight [`ResolutionMetaSnapshot`] from SQLite `store`.
+pub fn load_resolution_meta_from_store(store: &Store) -> Result<ResolutionMetaSnapshot, String> {
+    store.load_delta_resolution_meta()
+}
+
+/// Load [`ResolutionEdgesSnapshot`] and `WiredTo` edges from SQLite `store`.
+pub fn load_resolution_edges_from_store(
+    store: &Store,
+) -> Result<(ResolutionEdgesSnapshot, Vec<ResolvedEdge>), String> {
+    store.load_delta_resolution_edges()
+}
+
+/// Load the latest generation's extractions from SQLite `store` for analysis.
+pub fn load_analysis_extractions_from_store(store: &Store) -> Result<Vec<Extraction>, String> {
+    store.load_delta_analysis_extractions()
 }
 
 /// Check whether the persisted delta sidecars (`resolver-index.bin.zst`,
@@ -1939,7 +1969,7 @@ fn prune_reuse_blobs(dir: &Path, extractions: &[Extraction]) -> std::io::Result<
     Ok(())
 }
 
-fn remove_old_reuse_epochs(repo: &Path) -> std::io::Result<()> {
+pub fn remove_old_reuse_epochs(repo: &Path) -> std::io::Result<()> {
     let state = devmap_extract::paths::state_dir(repo);
     // Every other `resolution-reuse-*` directory goes: another epoch's, and
     // another encoding's (the plain-JSON `resolution-reuse-<epoch>` included).
@@ -2057,18 +2087,21 @@ pub fn changed_file_state_from_scanned(
     changed_file_state_from_hash_map(store, current_hashes)
 }
 
+/// Return tuple for [`changed_file_state_from_hashes`] and its helpers.
+pub type ChangedFileStateResult = (
+    ChangedFileState,
+    BTreeMap<String, u64>,
+    BTreeMap<String, u64>,
+    Vec<String>,
+);
+
 /// Hash-only counterpart of [`changed_file_state_from_scanned`] that operates
 /// directly on [`devmap_extract::ScannedTreeHashes`] without buffering source
 /// bytes in memory.
 pub fn changed_file_state_from_hashes(
     store: &Store,
     scanned: &devmap_extract::ScannedTreeHashes,
-) -> anyhow::Result<(
-    ChangedFileState,
-    BTreeMap<String, u64>,
-    BTreeMap<String, u64>,
-    Vec<String>,
-)> {
+) -> anyhow::Result<ChangedFileStateResult> {
     let current_hashes: BTreeMap<String, u64> = scanned
         .hashes
         .iter()
@@ -2080,12 +2113,7 @@ pub fn changed_file_state_from_hashes(
 fn changed_file_state_from_hash_map(
     store: &Store,
     current_hashes: BTreeMap<String, u64>,
-) -> anyhow::Result<(
-    ChangedFileState,
-    BTreeMap<String, u64>,
-    BTreeMap<String, u64>,
-    Vec<String>,
-)> {
+) -> anyhow::Result<ChangedFileStateResult> {
     let previous_hashes = store.latest_file_hashes()?;
 
     if previous_hashes.is_empty() || !store.latest_generation_payload_is_current()? {
