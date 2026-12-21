@@ -68,7 +68,7 @@ type SuiteResult struct {
 	PRGateErr             error
 	Verify                VerifyReport
 	Dedup                 DedupReport
-	DiffDigest            string
+	ExactDiffDigest       string
 	BlastComplete         bool
 	ImpactedFiles         []string
 	TouchedSymbols        []string
@@ -138,15 +138,16 @@ type cachedDevMapIdentity struct {
 // data) and runs the in-process PR gate pipeline, Manvi `dcverify`, and local
 // `git patch-id` / `git merge-tree` deduplication.
 type CLIRunner struct {
-	DevCouncilBin     string
-	DevMapBin         string
-	DCVerifyBin       string
-	DCRedactBin       string
-	BuildIndex        bool
-	Timeout           time.Duration
-	InitialFetchDepth int
-	MaxFetchDepth     int
-	MaxDeepenAttempts int
+	DevCouncilBin           string
+	DevMapBin               string
+	DCVerifyBin             string
+	DCRedactBin             string
+	BuildIndex              bool
+	Timeout                 time.Duration
+	RebaseGraphCheckTimeout time.Duration
+	InitialFetchDepth       int
+	MaxFetchDepth           int
+	MaxDeepenAttempts       int
 	// Cache enables persistent per-repository warm bare git mirrors.
 	// BaseSHA DevMap stores are cached separately by SnapshotCache.
 	Cache         *RepoCacheManager
@@ -795,13 +796,13 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 	}
 	if cachedPRGate, cachedVerify, cachedVerdict, hit := r.tryPatchIDVerdictReuse(runCtx, checkout, req, targetBase, diffDigest); hit {
 		result := SuiteResult{
-			PRGate:         cachedPRGate,
-			Verify:         cachedVerify,
-			Dedup:          dedupReport,
-			DiffDigest:     diffDigest,
-			BlastComplete:  cachedVerdict.BlastComplete,
-			ImpactedFiles:  append([]string(nil), cachedVerdict.ImpactedFiles...),
-			TouchedSymbols: append([]string(nil), cachedVerdict.TouchedSymbols...),
+			PRGate:          cachedPRGate,
+			Verify:          cachedVerify,
+			Dedup:           dedupReport,
+			ExactDiffDigest: diffDigest,
+			BlastComplete:   cachedVerdict.BlastComplete,
+			ImpactedFiles:   append([]string(nil), cachedVerdict.ImpactedFiles...),
+			TouchedSymbols:  append([]string(nil), cachedVerdict.TouchedSymbols...),
 		}
 		if len(checkout.fetchedSiblings) > 0 {
 			plan, labels := r.runMergeQueuePlanStage(runCtx, checkout, req, dedupReport)
@@ -854,10 +855,11 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 
 	result.PRGate = pipeRes.Report
 	result.Verify = deriveVerifyReportFromRange(req.BaseSHA, req.HeadSHA, pipeRes.Range, pipeRes.RangeGitErr)
-	result.DiffDigest = diffDigest
-	if pipeRes.Report.Blast.Complete && !pipeRes.Report.Blast.Error && len(pipeRes.Report.Blast.Degraded) == 0 && pipeRes.Blast != nil && pipeRes.Blast.Complete {
+	result.ExactDiffDigest = diffDigest
+	if pipeRes.Report.Blast.Complete && !pipeRes.Report.Blast.Error && len(pipeRes.Report.Blast.Degraded) == 0 &&
+		pipeRes.Blast != nil && pipeRes.Blast.Complete && len(pipeRes.Blast.Unavailable) == 0 && len(pipeRes.Blast.Unattributed) == 0 {
 		result.BlastComplete = true
-		result.ImpactedFiles = extractBlastImpactedFiles(pipeRes.Blast)
+		result.ImpactedFiles = extractBlastImpactedFiles(pipeRes.Blast, pipeRes.Report.Blast.AffectedTests)
 		result.TouchedSymbols = extractBlastTouchedSymbols(pipeRes.Blast)
 	}
 
@@ -1220,6 +1222,9 @@ const (
 	rebaseDevMapNeighborsChunkSize = 16
 	// rebaseDevMapNeighborsDepth bounds multi-hop edge traversal in neighbors.
 	rebaseDevMapNeighborsDepth = 3
+	// defaultRebaseDevMapCheckTimeout bounds rebase dependency-graph validation
+	// so a slow devmap invocation falls back cleanly without exhausting CLIRunner.Timeout.
+	defaultRebaseDevMapCheckTimeout = 15 * time.Second
 )
 
 func (r *CLIRunner) tryPatchIDVerdictReuse(
@@ -1237,12 +1242,12 @@ func (r *CLIRunner) tryPatchIDVerdictReuse(
 		toolVersion = r.ToolVersion()
 	}
 	cached, ok := req.VerdictCache.GetByPatchID(VerdictPatchKey{
-		InstallationID: req.InstallationID,
-		Owner:          req.Owner,
-		Repo:           req.Repo,
-		BaseRef:        req.BaseRef,
-		DiffDigest:     diffDigest,
-		ToolVersion:    toolVersion,
+		InstallationID:  req.InstallationID,
+		Owner:           req.Owner,
+		Repo:            req.Repo,
+		BaseRef:         req.BaseRef,
+		ExactDiffDigest: diffDigest,
+		ToolVersion:     toolVersion,
 	})
 	if !ok || !gitrev.IsSHA40(cached.BaseSHA) || len(cached.ChangedFiles) == 0 {
 		return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
@@ -1253,7 +1258,7 @@ func (r *CLIRunner) tryPatchIDVerdictReuse(
 		return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
 	}
 
-	targetFiles, err := gitDiffChangedPaths(ctx, checkout.repoDir, checkout.noAuthGitEnv, targetBase, req.HeadSHA)
+	targetFiles, err := gitDiffChangedPathsStrict(ctx, checkout.repoDir, checkout.noAuthGitEnv, targetBase, req.HeadSHA)
 	if err != nil || len(targetFiles) == 0 {
 		return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
 	}
@@ -1262,12 +1267,13 @@ func (r *CLIRunner) tryPatchIDVerdictReuse(
 	}
 
 	// Verify cross-BaseSHA drift when cached.BaseSHA != req.BaseSHA.
-	// Fail closed on git diff errors, policy/CI/build/dependency manifest edits,
-	// overlap with changed or impacted files, missing/incomplete DevMap base
-	// snapshots, unindexed base-diff files, or any DevMap dependency edge
-	// connecting base-diff files to the PR's changed/impacted scope or symbols.
+	// Fail closed on git diff errors, paths rejected by gitrev.CheckRepoPath,
+	// policy/CI/build/dependency manifest edits, overlap with changed or impacted
+	// files, missing/incomplete DevMap base snapshots, unindexed base-diff files,
+	// or any DevMap dependency edge connecting base-diff files to the PR's
+	// changed/impacted scope or symbols.
 	if !strings.EqualFold(cached.BaseSHA, req.BaseSHA) {
-		baseDiffFiles, diffErr := gitDiffChangedPaths(ctx, checkout.repoDir, checkout.noAuthGitEnv, cached.BaseSHA, req.BaseSHA)
+		baseDiffFiles, diffErr := gitDiffChangedPathsStrict(ctx, checkout.repoDir, checkout.noAuthGitEnv, cached.BaseSHA, req.BaseSHA)
 		if diffErr != nil {
 			return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
 		}
@@ -1277,9 +1283,14 @@ func (r *CLIRunner) tryPatchIDVerdictReuse(
 					return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
 				}
 			}
-			prScopeFiles := make([]string, 0, len(cached.ChangedFiles)+len(cached.ImpactedFiles))
+			prScopeFiles := make([]string, 0, len(cached.ChangedFiles)+len(cached.ImpactedFiles)+len(cached.PRGate.Blast.AffectedTests))
 			prScopeFiles = append(prScopeFiles, cached.ChangedFiles...)
 			prScopeFiles = append(prScopeFiles, cached.ImpactedFiles...)
+			for _, t := range cached.PRGate.Blast.AffectedTests {
+				if p := normalizeRepoPath(t); p != "" {
+					prScopeFiles = append(prScopeFiles, p)
+				}
+			}
 			prScopeFiles = dedupAndSortStrings(prScopeFiles)
 			if hasStringIntersection(prScopeFiles, baseDiffFiles) {
 				return prgate.Report{}, VerifyReport{}, CachedVerdict{}, false
@@ -1294,6 +1305,9 @@ func (r *CLIRunner) tryPatchIDVerdictReuse(
 	prGate.BaseSHA = req.BaseSHA
 	prGate.HeadSHA = req.HeadSHA
 	prGate.MergeBaseSHA = targetBase
+	if prGate.Blast.HeadSHA != "" {
+		prGate.Blast.HeadSHA = req.HeadSHA
+	}
 
 	verifyRep := cached.Verify
 	verifyRep.BaseSHA = req.BaseSHA
@@ -1323,7 +1337,14 @@ func (r *CLIRunner) verifyBaseDriftDisjointWithDevMap(
 		return false
 	}
 
-	snapshotKey, hasSnapshotKey := r.snapshotKeyForBase(ctx, checkout, req)
+	checkTimeout := r.RebaseGraphCheckTimeout
+	if checkTimeout <= 0 {
+		checkTimeout = defaultRebaseDevMapCheckTimeout
+	}
+	checkCtx, cancel := context.WithTimeout(ctx, checkTimeout)
+	defer cancel()
+
+	snapshotKey, hasSnapshotKey := r.snapshotKeyForBase(checkCtx, checkout, req)
 	if !hasSnapshotKey {
 		return false
 	}
@@ -1333,7 +1354,7 @@ func (r *CLIRunner) verifyBaseDriftDisjointWithDevMap(
 	}
 
 	baseWorktreeDir := filepath.Join(checkout.workDir, "reuse-base-worktree")
-	if _, err := runHardenedGit(ctx, checkout.repoDir, checkout.noAuthGitEnv, "worktree", "add", "--detach", "--force", baseWorktreeDir, req.BaseSHA); err != nil {
+	if _, err := runHardenedGit(checkCtx, checkout.repoDir, checkout.noAuthGitEnv, "worktree", "add", "--detach", "--force", baseWorktreeDir, req.BaseSHA); err != nil {
 		return false
 	}
 	defer func() {
@@ -1341,7 +1362,7 @@ func (r *CLIRunner) verifyBaseDriftDisjointWithDevMap(
 		_ = forceRemoveAll(baseWorktreeDir)
 	}()
 
-	actualBase, err := runHardenedGit(ctx, baseWorktreeDir, checkout.noAuthGitEnv, "rev-parse", "HEAD")
+	actualBase, err := runHardenedGit(checkCtx, baseWorktreeDir, checkout.noAuthGitEnv, "rev-parse", "HEAD")
 	if err != nil || !strings.EqualFold(actualBase, req.BaseSHA) {
 		return false
 	}
@@ -1353,17 +1374,17 @@ func (r *CLIRunner) verifyBaseDriftDisjointWithDevMap(
 	}
 	archivePath := filepath.Join(baseStoreDir, snapshotArchiveFileName)
 	if _, statErr := os.Stat(archivePath); statErr == nil {
-		if unpackErr := r.runDevMapCacheUnpack(ctx, baseWorktreeDir, checkout.baseEnv, archivePath); unpackErr != nil {
+		if unpackErr := r.runDevMapCacheUnpack(checkCtx, baseWorktreeDir, checkout.baseEnv, archivePath); unpackErr != nil {
 			return false
 		}
 		_ = os.Remove(archivePath)
 	}
 
 	client := devmap.New(r.DevMapBin, baseWorktreeDir)
-	client.Timeout = 30 * time.Second
+	client.Timeout = checkTimeout
 	client.Env = append(append([]string(nil), checkout.baseEnv...), "GOTOOLCHAIN=local")
 
-	st, stErr := client.Status(ctx)
+	st, stErr := client.Status(checkCtx)
 	if stErr != nil || st == nil || !st.QueryReady || !st.ReaderReady || st.GenerationID <= 0 || st.NodeCount <= 0 || st.SchemaVersion <= 0 || st.SchemaVersion != st.ExpectedSchemaVersion {
 		_ = forceRemoveAll(baseStoreDir)
 		r.SnapshotCache.Invalidate(snapshotKey)
@@ -1389,39 +1410,9 @@ func (r *CLIRunner) verifyBaseDriftDisjointWithDevMap(
 
 	// Verify completeness, indexing coverage, and inbound callers of all
 	// base-branch changes in cachedBaseSHA..req.BaseSHA.
-	baseBlast, blastErr := client.Blast(ctx, cachedBaseSHA)
-	if blastErr != nil || baseBlast == nil || !strings.EqualFold(baseBlast.Head(), req.BaseSHA) {
+	baseBlast, blastErr := client.Blast(checkCtx, cachedBaseSHA)
+	if blastErr != nil || !isBaseBlastDisjointFromPR(baseBlast, req.BaseSHA, baseDiffFiles, prFileSet, prSymbolSet) {
 		return false
-	}
-	if !baseBlast.Complete || len(baseBlast.Unavailable) > 0 {
-		return false
-	}
-	for _, u := range baseBlast.Unattributed {
-		if u.Reason != "outside_every_symbol" {
-			return false
-		}
-	}
-	blastChanged := make(map[string]struct{}, len(baseBlast.ChangedFiles))
-	for _, f := range baseBlast.ChangedFiles {
-		blastChanged[normalizeRepoPath(f.Path)] = struct{}{}
-	}
-	for _, p := range baseDiffFiles {
-		if _, ok := blastChanged[normalizeRepoPath(p)]; !ok {
-			return false
-		}
-	}
-	for _, imp := range baseBlast.Impacted {
-		if _, hit := prFileSet[normalizeRepoPath(imp.FilePath)]; hit {
-			return false
-		}
-		if _, hit := prSymbolSet[strings.TrimSpace(imp.QualifiedName)]; hit {
-			return false
-		}
-	}
-	for _, t := range baseBlast.Tests {
-		if _, hit := prFileSet[normalizeRepoPath(t.Path)]; hit {
-			return false
-		}
 	}
 
 	// Query outbound and inbound dependency edges for every base-diff file at
@@ -1433,7 +1424,7 @@ func (r *CLIRunner) verifyBaseDriftDisjointWithDevMap(
 			end = len(baseDiffFiles)
 		}
 		chunk := baseDiffFiles[start:end]
-		neighbors, nErr := client.Neighbors(ctx, rebaseDevMapNeighborsDepth, chunk...)
+		neighbors, nErr := client.Neighbors(checkCtx, rebaseDevMapNeighborsDepth, chunk...)
 		if nErr != nil || !neighbors.Clean() || len(neighbors.Items) != len(chunk) {
 			return false
 		}
@@ -1452,6 +1443,60 @@ func (r *CLIRunner) verifyBaseDriftDisjointWithDevMap(
 					return false
 				}
 			}
+		}
+	}
+	return true
+}
+
+// isBaseBlastDisjointFromPR validates a `devmap blast --since <cachedBaseSHA>`
+// result for rebase verdict reuse, failing closed whenever the blast is
+// incomplete, has any Unavailable or Unattributed entries, misses any
+// base-diff file, or intersects the cached PR file/symbol footprint.
+func isBaseBlastDisjointFromPR(
+	baseBlast *devmap.Blast,
+	expectedHeadSHA string,
+	baseDiffFiles []string,
+	prFileSet map[string]struct{},
+	prSymbolSet map[string]struct{},
+) bool {
+	if baseBlast == nil || !strings.EqualFold(baseBlast.Head(), expectedHeadSHA) {
+		return false
+	}
+	if !baseBlast.Complete || len(baseBlast.Unavailable) > 0 || len(baseBlast.Unattributed) > 0 {
+		return false
+	}
+	blastChanged := make(map[string]struct{}, len(baseBlast.ChangedFiles))
+	for _, f := range baseBlast.ChangedFiles {
+		norm := normalizeRepoPath(f.Path)
+		blastChanged[norm] = struct{}{}
+		if _, hit := prFileSet[norm]; hit {
+			return false
+		}
+	}
+	for _, p := range baseDiffFiles {
+		if _, ok := blastChanged[normalizeRepoPath(p)]; !ok {
+			return false
+		}
+	}
+	for _, seed := range baseBlast.Seeds {
+		if _, hit := prFileSet[normalizeRepoPath(seed.FilePath)]; hit {
+			return false
+		}
+		if _, hit := prSymbolSet[strings.TrimSpace(seed.QualifiedName)]; hit {
+			return false
+		}
+	}
+	for _, imp := range baseBlast.Impacted {
+		if _, hit := prFileSet[normalizeRepoPath(imp.FilePath)]; hit {
+			return false
+		}
+		if _, hit := prSymbolSet[strings.TrimSpace(imp.QualifiedName)]; hit {
+			return false
+		}
+	}
+	for _, t := range baseBlast.Tests {
+		if _, hit := prFileSet[normalizeRepoPath(t.Path)]; hit {
+			return false
 		}
 	}
 	return true
@@ -1541,18 +1586,27 @@ func coverageGapEntry(raw any) (total int, truncated bool, paths []string) {
 	return total, truncated, paths
 }
 
-func extractBlastImpactedFiles(blast *devmap.Blast) []string {
-	if blast == nil {
-		return nil
-	}
+func extractBlastImpactedFiles(blast *devmap.Blast, affectedTests []string) []string {
 	var out []string
-	for _, imp := range blast.Impacted {
-		if p := normalizeRepoPath(imp.FilePath); p != "" {
-			out = append(out, p)
+	if blast != nil {
+		for _, seed := range blast.Seeds {
+			if p := normalizeRepoPath(seed.FilePath); p != "" {
+				out = append(out, p)
+			}
+		}
+		for _, imp := range blast.Impacted {
+			if p := normalizeRepoPath(imp.FilePath); p != "" {
+				out = append(out, p)
+			}
+		}
+		for _, t := range blast.Tests {
+			if p := normalizeRepoPath(t.Path); p != "" {
+				out = append(out, p)
+			}
 		}
 	}
-	for _, t := range blast.Tests {
-		if p := normalizeRepoPath(t.Path); p != "" {
+	for _, t := range affectedTests {
+		if p := normalizeRepoPath(t); p != "" {
 			out = append(out, p)
 		}
 	}
