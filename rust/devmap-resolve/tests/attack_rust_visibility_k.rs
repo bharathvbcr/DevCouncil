@@ -701,7 +701,7 @@ fn k23_a_vendored_crate_copy_keeps_its_pub_crate_names_to_itself() {
     let resolution = resolve(&[
         (
             "crates/foo/src/lib.rs",
-            "pub mod util;\npub fn go() {\n    foo_helper();\n}\n",
+            "pub mod util;\nuse util::*;\npub fn go() {\n    foo_helper();\n}\n",
         ),
         (
             "crates/foo/src/util.rs",
@@ -709,7 +709,7 @@ fn k23_a_vendored_crate_copy_keeps_its_pub_crate_names_to_itself() {
         ),
         (
             "third_party/foo/src/lib.rs",
-            "pub mod util;\npub fn go() {\n    vendored_helper();\n    foo_helper();\n}\n",
+            "pub mod util;\nuse util::*;\npub fn go() {\n    vendored_helper();\n    foo_helper();\n}\n",
         ),
         (
             "third_party/foo/src/util.rs",

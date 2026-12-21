@@ -1747,6 +1747,24 @@ impl Resolver {
                 if visited.insert(resolved.clone()) {
                     queue.push_back(resolved);
                 }
+            } else {
+                // Uniform-path `#[path = "..."] mod m; use m::*;` globs may not
+                // match `resolve_import_path`'s filesystem fallback; ask the
+                // module graph directly.
+                let parts: Vec<&str> = spec.split("::").filter(|s| !s.is_empty()).collect();
+                if !parts.is_empty() {
+                    for (resolved, inline) in self.rust_module_graph.resolve_rel_path(file, 0, &parts)
+                    {
+                        if inline.is_empty() {
+                            if resolved == target_file {
+                                return true;
+                            }
+                            if visited.insert(resolved.clone()) {
+                                queue.push_back(resolved);
+                            }
+                        }
+                    }
+                }
             }
         }
         let mut hops = 0usize;
@@ -1823,7 +1841,10 @@ impl Resolver {
             return false;
         }
         match self.rust_origin_at(file, name, site) {
-            Some(RustOrigin::Absent) => !self.rust_module_graph.is_unowned(file),
+            Some(RustOrigin::Absent) => {
+                !(self.rust_module_graph.is_unowned(file)
+                    || self.rust_module_graph.is_unowned(target_file))
+            }
             Some(RustOrigin::Glob) => !self.rust_glob_in_scope_reaches(file, target_file, site),
             Some(RustOrigin::Unknown) => {
                 !self.rust_sole_block_glob_provides(file, name, target_file, site)

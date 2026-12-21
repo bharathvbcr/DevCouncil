@@ -80,8 +80,8 @@ fn a_test_target_is_not_the_library_when_the_manifest_roots_the_package_at_its_d
     let extractions = extract(&owned(&[
         ("pkg/lib.rs", "pub mod util;\npub mod user;\n"),
         ("pkg/util.rs", "pub(crate) fn helper() -> i32 {\n    1\n}\n"),
-        ("pkg/user.rs", "pub fn go() {\n    helper();\n}\n"),
-        ("pkg/tests/a.rs", "#[test]\nfn t() {\n    helper();\n}\n"),
+        ("pkg/user.rs", "use crate::util::*;\npub fn go() {\n    helper();\n}\n"),
+        ("pkg/tests/a.rs", "use pkg::util::*;\n#[test]\nfn t() {\n    helper();\n}\n"),
     ]));
     let mut resolver = Resolver::new();
     resolver.index_project_manifests(&ProjectManifests {
@@ -135,19 +135,20 @@ fn a_restricted_item_with_no_stored_header_is_visible_across_its_own_crate_only(
         ),
         ("a header past the signature cap", wide_fn, "wide"),
     ] {
-        let user = format!("pub fn go() {{\n    {call}(1);\n}}\n");
+        let user_same = format!("use crate::util::*;\npub fn go() {{\n    {call}(1);\n}}\n");
+        let user_other = format!("use a::util::*;\npub fn go() {{\n    {call}(1);\n}}\n");
         let resolution = resolve(&[
             (
                 "a/src/lib.rs",
                 "pub mod util;\npub mod user;\npub mod deep;\n",
             ),
             ("a/src/util.rs", util.as_str()),
-            ("a/src/user.rs", user.as_str()),
+            ("a/src/user.rs", user_same.as_str()),
             // A module of another subtree in the same crate: crate-wide, so it binds.
             ("a/src/deep/mod.rs", "pub mod leaf;\n"),
-            ("a/src/deep/leaf.rs", user.as_str()),
+            ("a/src/deep/leaf.rs", user_same.as_str()),
             ("b/src/lib.rs", "pub mod user;\n"),
-            ("b/src/user.rs", user.as_str()),
+            ("b/src/user.rs", user_other.as_str()),
         ]);
         for caller in ["a/src/user.rs", "a/src/deep/leaf.rs"] {
             assert_eq!(
@@ -176,9 +177,12 @@ fn a_pub_super_fn_binds_inside_the_parent_tree_and_not_elsewhere_in_the_crate() 
         ),
         (
             "pkg/src/sub/sibling.rs",
-            "pub fn go() {\n    shared();\n}\n",
+            "use super::inner::*;\npub fn go() {\n    shared();\n}\n",
         ),
-        ("pkg/src/far.rs", "pub fn go() {\n    shared();\n}\n"),
+        (
+            "pkg/src/far.rs",
+            "use crate::sub::inner::*;\npub fn go() {\n    shared();\n}\n",
+        ),
     ]);
     assert_eq!(
         call_files(&resolution, "pkg/src/sub/sibling.rs", "shared"),
@@ -201,10 +205,13 @@ fn a_binary_and_its_library_are_two_crates_that_share_a_source_root() {
             "pkg/src/core.rs",
             "pub(crate) fn lib_only() -> i32 {\n    1\n}\n",
         ),
-        ("pkg/src/api.rs", "pub fn go() {\n    lib_only();\n}\n"),
+        (
+            "pkg/src/api.rs",
+            "use crate::core::*;\npub fn go() {\n    lib_only();\n}\n",
+        ),
         (
             "pkg/src/main.rs",
-            "mod cli;\nfn main() {\n    lib_only();\n    bin_only();\n}\n",
+            "mod cli;\nuse cli::*;\nuse pkg::core::*;\nfn main() {\n    lib_only();\n    bin_only();\n}\n",
         ),
         (
             "pkg/src/cli.rs",
@@ -284,9 +291,18 @@ fn a_pub_in_path_caller_outside_the_subtree_gets_the_same_answer_cold_and_reload
             "pkg/src/x/y/z.rs",
             "pub(in crate::x) fn scoped() -> i32 {\n    1\n}\n",
         ),
-        ("pkg/src/x/sib.rs", "pub fn go() {\n    scoped();\n}\n"),
-        ("pkg/src/w.rs", "pub fn go() {\n    scoped();\n}\n"),
-        ("pkg/src/xtra.rs", "pub fn go() {\n    scoped();\n}\n"),
+        (
+            "pkg/src/x/sib.rs",
+            "use crate::x::y::z::*;\npub fn go() {\n    scoped();\n}\n",
+        ),
+        (
+            "pkg/src/w.rs",
+            "use crate::x::y::z::*;\npub fn go() {\n    scoped();\n}\n",
+        ),
+        (
+            "pkg/src/xtra.rs",
+            "use crate::x::y::z::*;\npub fn go() {\n    scoped();\n}\n",
+        ),
     ]);
     let cold = extract(&files);
     let reloaded: Vec<Extraction> = cold
@@ -334,11 +350,12 @@ fn a_pub_in_path_caller_outside_the_subtree_gets_the_same_answer_cold_and_reload
 #[test]
 fn one_shared_candidate_set_serves_every_caller_and_visibility_is_checked_per_crate() {
     let mut files: Vec<(String, String)> = Vec::new();
-    let go = "pub fn go() {\n    helper();\n}\n".to_string();
+    let go_same = "use crate::util::*;\npub fn go() {\n    helper();\n}\n".to_string();
+    let go_other = "use c0::util::*;\npub fn go() {\n    helper();\n}\n".to_string();
     let mut lib = String::from("pub mod util;\n");
     for index in 0..10 {
         lib.push_str(&format!("pub mod m{index};\n"));
-        files.push((format!("c0/src/m{index}.rs"), go.clone()));
+        files.push((format!("c0/src/m{index}.rs"), go_same.clone()));
     }
     files.push(("c0/src/lib.rs".to_string(), lib));
     files.push((
@@ -351,18 +368,21 @@ fn one_shared_candidate_set_serves_every_caller_and_visibility_is_checked_per_cr
         for index in 0..4 {
             lib.push_str(&format!("pub mod m{index};\n"));
             let path = format!("c{krate}/src/m{index}.rs");
-            files.push((path.clone(), go.clone()));
+            files.push((path.clone(), go_other.clone()));
             outsiders.push(path);
         }
         files.push((format!("c{krate}/src/lib.rs"), lib));
         for index in 0..3 {
             let bin = format!("c{krate}/src/bin/b{index}.rs");
-            files.push((bin.clone(), "fn main() {\n    helper();\n}\n".to_string()));
+            files.push((
+                bin.clone(),
+                "use c0::util::*;\nfn main() {\n    helper();\n}\n".to_string(),
+            ));
             outsiders.push(bin);
             let test = format!("c{krate}/tests/t{index}.rs");
             files.push((
                 test.clone(),
-                "#[test]\nfn t() {\n    helper();\n}\n".to_string(),
+                "use c0::util::*;\n#[test]\nfn t() {\n    helper();\n}\n".to_string(),
             ));
             outsiders.push(test);
         }
@@ -422,8 +442,14 @@ fn a_pub_super_item_of_an_inline_module_reaches_its_files_tree_and_no_other_crat
             "a/src/lib.rs",
             "mod util {\n    pub(super) fn helper() -> i32 {\n        1\n    }\n}\npub mod api;\n",
         ),
-        ("a/src/api.rs", "pub fn go() {\n    helper();\n}\n"),
-        ("b/src/lib.rs", "pub fn go() {\n    helper();\n}\n"),
+        (
+            "a/src/api.rs",
+            "use crate::*;\npub fn go() {\n    helper();\n}\n",
+        ),
+        (
+            "b/src/lib.rs",
+            "use a::*;\npub fn go() {\n    helper();\n}\n",
+        ),
     ]);
     assert_eq!(
         call_files(&resolution, "a/src/api.rs", "helper"),
