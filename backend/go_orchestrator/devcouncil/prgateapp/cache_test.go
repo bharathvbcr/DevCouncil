@@ -776,14 +776,14 @@ func TestRepoCacheManagerTenantIsolationAndLRUEviction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewRepoCacheManager: %v", err)
 	}
-	mgr.now = func() time.Time { return now }
+	mgr.SetNow(func() time.Time { return now })
 
 	// Same owner/repo under different installation IDs must get distinct mirror dirs.
 	l1, err := mgr.AcquireRepo(1, "acme", "demo")
 	if err != nil {
 		t.Fatalf("AcquireRepo 1: %v", err)
 	}
-	dir1 := l1.entry.mirrorDir
+	dir1 := l1.MirrorDir()
 	l1.Release()
 
 	now = now.Add(time.Minute)
@@ -791,7 +791,7 @@ func TestRepoCacheManagerTenantIsolationAndLRUEviction(t *testing.T) {
 	if err != nil {
 		t.Fatalf("AcquireRepo 2: %v", err)
 	}
-	dir2 := l2.entry.mirrorDir
+	dir2 := l2.MirrorDir()
 	if dir1 == dir2 {
 		t.Fatalf("expected distinct tenant mirror directories, both got %q", dir1)
 	}
