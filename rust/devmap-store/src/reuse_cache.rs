@@ -624,6 +624,7 @@ pub struct StreamedSidecarFiles {
     edges_path: Option<PathBuf>,
     unresolved_path: Option<PathBuf>,
     deps_path: Option<PathBuf>,
+    unresolved_sites: Vec<Option<(usize, usize)>>,
     pub reuse_meta: StreamedReuseMetadata,
 }
 
@@ -676,6 +677,13 @@ impl StreamedSidecarFiles {
             let _ = std::fs::remove_file(&path);
             res?;
         }
+        if !self.unresolved_sites.is_empty() {
+            for (row, site) in unresolved.iter_mut().zip(self.unresolved_sites.iter()) {
+                if let Some((start, end)) = *site {
+                    row.site = Some(devmap_resolve::SiteBytes { start, end });
+                }
+            }
+        }
         if let Some(path) = self.deps_path.take() {
             let _ = std::fs::remove_file(&path);
         }
@@ -713,6 +721,7 @@ pub struct DiskResolutionChunkSink {
     unresolved_enc: Option<ZstdFileEncoder>,
     deps_enc: Option<ZstdFileEncoder>,
     scratch: Vec<u8>,
+    unresolved_sites: Vec<Option<(usize, usize)>>,
     reuse_meta: StreamedReuseMetadata,
 }
 
@@ -747,6 +756,7 @@ impl DiskResolutionChunkSink {
             unresolved_enc: None,
             deps_enc: None,
             scratch: Vec::with_capacity(256 * 1024),
+            unresolved_sites: Vec::new(),
             reuse_meta: StreamedReuseMetadata::default(),
         };
         sink.open_encoders()?;
@@ -794,6 +804,7 @@ impl DiskResolutionChunkSink {
             edges_path: self.edges_path.take(),
             unresolved_path: self.unresolved_path.take(),
             deps_path: self.deps_path.take(),
+            unresolved_sites: std::mem::take(&mut self.unresolved_sites),
             reuse_meta: std::mem::take(&mut self.reuse_meta),
         })
     }
@@ -806,6 +817,7 @@ impl ResolutionChunkSink for DiskResolutionChunkSink {
         self.reuse_meta.produced_paths.clear();
         self.reuse_meta.lsp_index_deps.clear();
         self.reuse_meta.reuse_blob_error = None;
+        self.unresolved_sites.clear();
         self.open_encoders()
     }
 
@@ -864,6 +876,13 @@ impl ResolutionChunkSink for DiskResolutionChunkSink {
                 }
             }
             chunk_edges.extend(file.edges);
+            if self.retain_lsp_index_deps {
+                self.unresolved_sites.extend(
+                    file.unresolved
+                        .iter()
+                        .map(|u| u.site.map(|s| (s.start, s.end))),
+                );
+            }
             chunk_unresolved.extend(file.unresolved);
         }
 
@@ -2445,6 +2464,7 @@ pub fn changed_file_state_from_scanned(
 /// Hash-only counterpart of [`changed_file_state_from_scanned`] that operates
 /// directly on [`devmap_extract::ScannedTreeHashes`] without buffering source
 /// bytes in memory.
+#[allow(clippy::type_complexity)]
 pub fn changed_file_state_from_hashes(
     store: &Store,
     scanned: &devmap_extract::ScannedTreeHashes,
@@ -2462,6 +2482,7 @@ pub fn changed_file_state_from_hashes(
     changed_file_state_from_hash_map(store, current_hashes)
 }
 
+#[allow(clippy::type_complexity)]
 fn changed_file_state_from_hash_map(
     store: &Store,
     current_hashes: BTreeMap<String, u64>,
