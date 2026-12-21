@@ -1020,8 +1020,8 @@ fn an_incremental_edit_resolves_only_the_affected_file() {
         cold.contains("Resolved 21 of 21 files"),
         "a cold build resolves every file; output was:\n{cold}"
     );
-    let blob = blob_for(&root, "src/mod_0.py");
-    let written = std::fs::metadata(&blob).unwrap().modified().unwrap();
+    let db = db_path(&root);
+    let written = std::fs::metadata(&db).unwrap().modified().unwrap();
     let again = build_text(&root);
     assert!(
         again.contains("still current"),
@@ -1033,8 +1033,8 @@ fn an_incremental_edit_resolves_only_the_affected_file() {
     );
     assert_eq!(
         written,
-        std::fs::metadata(&blob).unwrap().modified().unwrap(),
-        "an unchanged tree must not rewrite the reuse cache"
+        std::fs::metadata(&db).unwrap().modified().unwrap(),
+        "an unchanged tree must not rewrite the store or reuse state"
     );
 
     edit_last_module(&root);
@@ -1873,7 +1873,7 @@ fn a_cache_written_for_an_older_generation_resolves_every_file() {
 fn a_store_whose_latest_generation_id_matches_but_created_at_differs_is_refused() {
     let root = scratch("replaced-store");
     write_independent_tree(&root);
-    build_text(&root);
+    build_with(&root, &["--lsp"]);
     let conn = rusqlite::Connection::open(db_path(&root)).unwrap();
     let changed = conn
         .execute(
@@ -1885,7 +1885,7 @@ fn a_store_whose_latest_generation_id_matches_but_created_at_differs_is_refused(
     assert_eq!(changed, 1);
     drop(conn);
     edit_last_module(&root);
-    let edited = build_text(&root);
+    let edited = build_with(&root, &["--lsp"]);
     assert!(
         edited.contains("Resolved 21 of 21 files"),
         "a binding for another row of the same id is refused; output was:\n{edited}"
@@ -2167,8 +2167,8 @@ fn old_zst_format_reuse_directory_is_removed_on_build() {
 
     build_text(&root);
     assert!(
-        reuse_dir(&root).is_dir(),
-        "new zst2 reuse directory must exist"
+        !reuse_dir(&root).exists(),
+        "standard non-LSP build must not create legacy reuse directory"
     );
     assert!(
         !old_zst.exists(),
