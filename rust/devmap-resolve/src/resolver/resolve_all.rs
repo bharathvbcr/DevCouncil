@@ -837,6 +837,12 @@ type FileResolution = (
     Vec<(u64, u64)>,
 );
 
+struct StreamPassConfig {
+    limits: ResolutionLimits,
+    degrade: bool,
+    chunk_size: usize,
+}
+
 impl Resolver {
     pub fn resolve_all(
         &self,
@@ -885,11 +891,80 @@ impl Resolver {
         sink: &mut dyn ResolutionChunkSink,
     ) -> Result<StreamedResolutionSummary, StreamedResolutionError> {
         let bounded_chunk = chunk_size.max(1);
-        match self.resolve_streaming_pass(extractions, limits, false, reused, bounded_chunk, sink) {
+        match self.resolve_streaming_pass(
+            extractions,
+            StreamPassConfig {
+                limits,
+                degrade: false,
+                chunk_size: bounded_chunk,
+            },
+            reused,
+            None::<&mut dyn FnMut(std::ops::Range<usize>) -> Result<Vec<Extraction>, String>>,
+            sink,
+        ) {
             Err(StreamedResolutionError::Limit(_)) if limits.on_exceed == LimitPolicy::Degrade => {
                 sink.reset_for_retry()
                     .map_err(StreamedResolutionError::Sink)?;
-                self.resolve_streaming_pass(extractions, limits, true, reused, bounded_chunk, sink)
+                self.resolve_streaming_pass(
+                    extractions,
+                    StreamPassConfig {
+                        limits,
+                        degrade: true,
+                        chunk_size: bounded_chunk,
+                    },
+                    reused,
+                    None::<
+                        &mut dyn FnMut(std::ops::Range<usize>) -> Result<Vec<Extraction>, String>,
+                    >,
+                    sink,
+                )
+            }
+            outcome => outcome,
+        }
+    }
+
+    /// Stream-resolve a corpus whose full per-file [`Extraction`]s were spilled
+    /// to a Stage 1 sidecar. `slim_extractions` supplies corpus-level seam
+    /// metadata while `load_chunk` materializes one bounded chunk of full
+    /// extractions at a time for parallel resolution and contract matching.
+    pub fn resolve_all_streaming_with_loader<F>(
+        &self,
+        slim_extractions: &[Extraction],
+        limits: ResolutionLimits,
+        reused: &BTreeMap<String, ReusedFileResolution>,
+        chunk_size: usize,
+        mut load_chunk: F,
+        sink: &mut dyn ResolutionChunkSink,
+    ) -> Result<StreamedResolutionSummary, StreamedResolutionError>
+    where
+        F: FnMut(std::ops::Range<usize>) -> Result<Vec<Extraction>, String>,
+    {
+        let bounded_chunk = chunk_size.max(1);
+        match self.resolve_streaming_pass(
+            slim_extractions,
+            StreamPassConfig {
+                limits,
+                degrade: false,
+                chunk_size: bounded_chunk,
+            },
+            reused,
+            Some(&mut load_chunk),
+            sink,
+        ) {
+            Err(StreamedResolutionError::Limit(_)) if limits.on_exceed == LimitPolicy::Degrade => {
+                sink.reset_for_retry()
+                    .map_err(StreamedResolutionError::Sink)?;
+                self.resolve_streaming_pass(
+                    slim_extractions,
+                    StreamPassConfig {
+                        limits,
+                        degrade: true,
+                        chunk_size: bounded_chunk,
+                    },
+                    reused,
+                    Some(&mut load_chunk),
+                    sink,
+                )
             }
             outcome => outcome,
         }
@@ -1179,15 +1254,22 @@ impl Resolver {
         })
     }
 
-    fn resolve_streaming_pass(
+    fn resolve_streaming_pass<F>(
         &self,
         extractions: &[Extraction],
-        limits: ResolutionLimits,
-        degrade: bool,
+        config: StreamPassConfig,
         reused: &BTreeMap<String, ReusedFileResolution>,
-        chunk_size: usize,
+        mut load_chunk: Option<&mut F>,
         sink: &mut dyn ResolutionChunkSink,
-    ) -> Result<StreamedResolutionSummary, StreamedResolutionError> {
+    ) -> Result<StreamedResolutionSummary, StreamedResolutionError>
+    where
+        F: FnMut(std::ops::Range<usize>) -> Result<Vec<Extraction>, String> + ?Sized,
+    {
+        let StreamPassConfig {
+            limits,
+            degrade,
+            chunk_size,
+        } = config;
         let global_candidates = Mutex::new(GlobalCandidateCache {
             degrade,
             ..Default::default()
@@ -1200,6 +1282,17 @@ impl Resolver {
         let mut total_edges_streamed = 0usize;
         let mut total_unresolved_streamed = 0usize;
         let mut has_budget_gaps = false;
+        let contract_matcher = if load_chunk.is_some() {
+            Some(self.contract_matcher())
+        } else {
+            None
+        };
+        let mut streamed_contract_edges: Vec<ResolvedEdge> = Vec::new();
+        if let Some(ref matcher) = contract_matcher {
+            if !matcher.is_empty() {
+                matcher.emit_synthetic_nodes(&mut streamed_contract_edges);
+            }
+        }
 
         // Per-file resolution runs in parallel within each bounded chunk.
         //
@@ -1211,7 +1304,21 @@ impl Resolver {
         // ordering across chunks. Under `LimitPolicy::Degrade` serial retry,
         // the caller installs a 1-thread Rayon pool so `global_candidates` is
         // charged in exact deterministic file order regardless of `chunk_size`.
-        for chunk_exts in extractions.chunks(chunk_size) {
+        for start in (0..extractions.len()).step_by(chunk_size) {
+            let end = (start + chunk_size).min(extractions.len());
+            let loaded_chunk: Option<Vec<Extraction>> = match load_chunk.as_deref_mut() {
+                Some(loader) => Some(loader(start..end).map_err(StreamedResolutionError::Sink)?),
+                None => None,
+            };
+            let chunk_exts: &[Extraction] =
+                loaded_chunk.as_deref().unwrap_or(&extractions[start..end]);
+            if let Some(ref matcher) = contract_matcher {
+                if !matcher.is_empty() {
+                    for ext in chunk_exts {
+                        matcher.emit_for_file(ext, &mut streamed_contract_edges);
+                    }
+                }
+            }
             let resolve_one =
                 |ext: &Extraction| -> Result<Option<FileResolution>, ResolutionLimitError> {
                     if let Some(cached) = reused.get(&ext.file_path) {
@@ -1350,7 +1457,11 @@ impl Resolver {
 
         // Synthetic shared protocol/schema contract boundary nodes and
         // deterministic source/test `DependsOn` edges.
-        self.emit_contract_edges(extractions, &mut post_pass_edges);
+        if contract_matcher.is_some() {
+            post_pass_edges.extend(streamed_contract_edges);
+        } else {
+            self.emit_contract_edges(extractions, &mut post_pass_edges);
+        }
 
         // Post-resolution cross-language seam pass (process spawns, embedded
         // asset bundles, and static HTTP client-to-route links).
@@ -5175,8 +5286,13 @@ pub(super) fn sort_edges(edges: &mut [ResolvedEdge]) {
 
 /// Sorts `resolve_pass`'s unresolved ledger into emission order; see
 /// [`sort_edges`].
-pub(super) fn sort_unresolved(unresolved: &mut [UnresolvedReference]) {
+pub fn sort_unresolved(unresolved: &mut [UnresolvedReference]) {
     unresolved.par_sort_by(unresolved_order);
+}
+
+/// Stably sorts a single file's unresolved references into canonical emission order.
+pub fn sort_file_unresolved(unresolved: &mut [UnresolvedReference]) {
+    unresolved.sort_by(unresolved_order);
 }
 
 /// The emission order of `resolve_pass`'s edges (R4).

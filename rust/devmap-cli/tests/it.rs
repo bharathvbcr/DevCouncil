@@ -154,6 +154,7 @@ mod state_discovery_contract;
 mod status_names_budget_refused_files;
 mod status_names_what_it_could_not_read;
 mod status_reason_parity;
+mod stream_sidecars_shed_extractions_parity;
 mod suspects_names_the_commit;
 mod test_code_graph_artifact;
 mod test_concurrency;

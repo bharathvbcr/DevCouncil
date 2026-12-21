@@ -50,14 +50,14 @@ pub use db::{
     resolver_snapshot_sidecar_path, AskFtsCandidate, AskFtsOptions, AskFtsPage, BuildHistoryRow,
     CallersPage, CypherEdgeRow, CypherNodeRow, DeadFilter, DeadPage, DeltaGenerationPersist,
     DeltaResolverPatchPersist, FileEdges, FileSymbolsPage, GenerationKindStats,
-    GenerationWriteOpts, KeywordNarrowing, LiteralPage, MissingDeclaredIndexes,
+    GenerationSidecars, GenerationWriteOpts, KeywordNarrowing, LiteralPage, MissingDeclaredIndexes,
     MultiFileSymbolsPage, PageSizeConversion, PendingClaim, PendingEnqueueReport,
     PendingReconcile, PendingSupersede, PendingWatermark, PersistFastPathStats,
     PrecomputedIntelMeta, QuerySourceFreshness, ReaderMemory, ResolverStamp, SearchNarrowing,
     SearchPage, SourceTreeDelta, Store, StoreHealthSummary, StoreStatus, StoredEdge, StoredFile,
     StoredGraphNode, StoredGraphRoute, StoredLiteral, StoredRouteSite, StoredRouteSiteScan,
     StoredSnapshotFile, StoredSnapshotSymbol, StoredSymbol, StoredSymbolDefinition,
-    UnresolvedSiteRow, UnresolvedSitesByName, UnsupportedSchema, VacuumAction, VacuumOutcome,
+    StreamedDeltaFileState, TempBlobFile, UnresolvedSiteRow, UnresolvedSitesByName, UnsupportedSchema, VacuumAction, VacuumOutcome,
     WalCheckpointMode, WalCheckpointResult, WriteBreakdown, WriterLock, WriterLockHeld,
     WriterLockWait, DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD, MAX_PENDING_ATTEMPTS,
     RESOLVER_NEWER_REASON, RESOLVER_SNAPSHOT_SIDECAR_NAME, UNAVAILABLE_HEAD,
@@ -66,8 +66,8 @@ pub use db::{
 pub use db::{count_query_reads, QueryReadCounts};
 #[cfg(feature = "parse")]
 pub use db::{
-    encode_resolver_snapshot_zst, encode_seam_state_zst, serialize_delta_limits_json,
-    serialize_delta_usage_json,
+    encode_resolver_snapshot_zst, encode_resolver_snapshot_zst_to_temp_file, encode_seam_state_zst,
+    serialize_delta_limits_json, serialize_delta_usage_json,
 };
 pub use devmap_analyze::ResolutionRate;
 pub use edge_index::{
@@ -85,9 +85,10 @@ pub use index_state::{IndexError, IndexState, RecoveryAction};
 pub use schema::*;
 pub use scoped_attribution::{
     build_scoped_attribution_buckets, build_scoped_attribution_buckets_view, AttributionScopeKind,
-    ScopedAttributionBucket, ScopedAttributionIndex, ScopedAttributionSite, ScopedBucketKey,
+    ScopedAttributionBucket, ScopedAttributionIndex, ScopedAttributionSite, ScopedAttributionStreamBuilder, ScopedBucketKey,
 };
 pub use summary_snapshot::{
-    GenerationSummarySnapshot, SummaryFileInput, SummaryFileMeta, SummaryUnattributedSite,
-    SummaryUnresolvedInput, SUMMARY_SNAPSHOT_FORMAT_VERSION, SUMMARY_UNATTRIBUTED_SITES_PER_KEY,
+    GenerationSummarySnapshot, GenerationSummarySnapshotBuilder, SummaryFileInput, SummaryFileMeta,
+    SummaryUnattributedSite, SummaryUnresolvedInput, SUMMARY_SNAPSHOT_FORMAT_VERSION,
+    SUMMARY_UNATTRIBUTED_SITES_PER_KEY,
 };

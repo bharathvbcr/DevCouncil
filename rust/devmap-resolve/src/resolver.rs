@@ -1720,11 +1720,11 @@ mod index;
 
 mod resolve_all;
 pub use resolve_all::{
-    resolution_reuse_dir_name, ChunkFileOutput, DeltaResolutionPatch, ResolutionBudgetUsage,
-    ResolutionChunkSink, ResolutionEdgesSnapshot, ResolutionMetaSnapshot, ResolutionStateSnapshot,
-    ResolveReuse, ReuseBudgetReceipt, ReusedFileResolution, StreamedResolutionError,
-    StreamedResolutionSummary, DEFAULT_RESOLUTION_CHUNK_SIZE, RESOLUTION_REUSE_EPOCH,
-    RESOLUTION_REUSE_FORMAT,
+    resolution_reuse_dir_name, sort_file_unresolved, ChunkFileOutput, DeltaResolutionPatch,
+    ResolutionBudgetUsage, ResolutionChunkSink, ResolutionEdgesSnapshot, ResolutionMetaSnapshot,
+    ResolutionStateSnapshot, ResolveReuse, ReuseBudgetReceipt, ReusedFileResolution,
+    StreamedResolutionError, StreamedResolutionSummary, DEFAULT_RESOLUTION_CHUNK_SIZE,
+    RESOLUTION_REUSE_EPOCH, RESOLUTION_REUSE_FORMAT,
 };
 
 mod candidates;
