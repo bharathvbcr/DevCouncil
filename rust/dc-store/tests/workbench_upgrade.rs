@@ -299,13 +299,13 @@ fn a_schema_14_profile_with_a_task_and_a_ci_signal_upgrades_to_17_after_a_backup
 
     let reply = call(&store, "store.upgrade", "{}");
     assert_eq!(field(&store, &reply, "$.item.from"), "14", "{reply}");
-    assert_eq!(field(&store, &reply, "$.item.to"), "19", "{reply}");
+    assert_eq!(field(&store, &reply, "$.item.to"), "20", "{reply}");
     assert_eq!(field(&store, &reply, "$.item.upgraded"), "1", "{reply}");
     assert!(
         field(&store, &reply, "$.item.backup").ends_with(".pre-schema-14.bak"),
         "{reply}"
     );
-    assert_eq!(version(&path), 19);
+    assert_eq!(version(&path), 20);
     assert_eq!(version(&path), dc_store::workbench::WORKBENCH_SCHEMA);
 
     // The backup is the whole profile at the old version, data included.
@@ -351,8 +351,8 @@ fn a_schema_17_profile_is_current_and_a_newer_one_is_refused_as_unsupported() {
     assert_eq!(err.code, "schema_upgrade_required");
     let reply = call(&store, "store.upgrade", "{}");
     assert_eq!(field(&store, &reply, "$.item.from"), "16", "{reply}");
-    assert_eq!(field(&store, &reply, "$.item.to"), "19", "{reply}");
-    assert_eq!(version(&path), 19);
+    assert_eq!(field(&store, &reply, "$.item.to"), "20", "{reply}");
+    assert_eq!(version(&path), 20);
     let queue_tables: i64 = store
         .connection()
         .query_row(
@@ -369,12 +369,12 @@ fn a_schema_17_profile_is_current_and_a_newer_one_is_refused_as_unsupported() {
     let page = call(&store, "attention.list", "{}");
     assert_eq!(field(&store, &page, "$.total"), "2", "{page}");
     put_workspace(&store, "five").unwrap();
-    assert_eq!(version(&path), 19);
+    assert_eq!(version(&path), 20);
     drop(store);
 
     // One schema ahead of this build: an older host must not touch it, and a
     // host cannot upgrade down.
-    set_version(&path, 20);
+    set_version(&path, 21);
     let store = Store::open(&path).unwrap();
     for result in [
         store.workbench_request("attention.list", "{}"),
@@ -383,14 +383,76 @@ fn a_schema_17_profile_is_current_and_a_newer_one_is_refused_as_unsupported() {
     ] {
         assert_eq!(result.unwrap_err().code, "schema_unsupported");
     }
-    assert_eq!(version(&path), 20, "a newer profile was rewritten");
+    assert_eq!(version(&path), 21, "a newer profile was rewritten");
     let backups = std::fs::read_dir(path.parent().unwrap())
         .unwrap()
         .filter_map(|e| e.ok())
         .filter(|e| e.file_name().to_string_lossy().contains(".bak"))
-        .filter(|e| e.file_name().to_string_lossy().contains("pre-schema-19"))
+        .filter(|e| e.file_name().to_string_lossy().contains("pre-schema-20"))
         .count();
     assert_eq!(backups, 0, "a refused profile was backed up");
+}
+
+/// Schema 20 marks task symbol scopes (`scope.planned_symbols`). A schema 19
+/// host rejects `planned_symbols` as `invalid_scope` and drops symbol scopes on
+/// read, so the step from 19 is a backed-up upgrade that keeps the scope, and a
+/// build refuses a profile one schema past its own.
+#[test]
+fn a_schema_19_profile_with_a_symbol_scope_upgrades_to_20_and_21_is_refused() {
+    let dir = Scratch::new();
+    let path = dir.path().join("profile.sqlite");
+    let store = Store::open(&path).unwrap();
+    support::plant(
+        &store,
+        "TASK-SYM",
+        "ready",
+        r#"{"planned_files":["src/a.rs"],"planned_symbols":["alpha::run"]}"#,
+    );
+    drop(store);
+    set_version(&path, 19);
+
+    let store = Store::open(&path).unwrap();
+    let error = store
+        .workbench_request("items.get", r#"{"id":"TASK-SYM"}"#)
+        .unwrap_err();
+    assert_eq!(error.code, "schema_upgrade_required", "{error}");
+    assert_eq!(version(&path), 19, "a read upgraded the profile");
+
+    let reply = call(&store, "store.upgrade", "{}");
+    assert_eq!(field(&store, &reply, "$.item.from"), "19", "{reply}");
+    assert_eq!(field(&store, &reply, "$.item.to"), "20", "{reply}");
+    assert_eq!(field(&store, &reply, "$.item.upgraded"), "1", "{reply}");
+    assert!(
+        field(&store, &reply, "$.item.backup").ends_with(".pre-schema-19.bak"),
+        "{reply}"
+    );
+    assert_eq!(version(&path), 20);
+    assert_eq!(
+        version(&path.with_file_name("profile.sqlite.pre-schema-19.bak")),
+        19
+    );
+
+    // The symbol scope survives the step, on the item and on the task read.
+    let item = call(&store, "items.get", r#"{"id":"TASK-SYM"}"#);
+    assert_eq!(
+        field(&store, &item, "$.item.scope.planned_symbols[0]"),
+        "alpha::run",
+        "{item}"
+    );
+    let task = store.task("TASK-SYM").unwrap().expect("the task survives");
+    assert_eq!(task.planned_symbols_json, r#"["alpha::run"]"#);
+    drop(store);
+
+    // One schema past this build: refused, and left as it was found.
+    set_version(&path, 21);
+    let store = Store::open(&path).unwrap();
+    for result in [
+        store.workbench_request("items.get", r#"{"id":"TASK-SYM"}"#),
+        store.workbench_request("store.upgrade", "{}"),
+    ] {
+        assert_eq!(result.unwrap_err().code, "schema_unsupported");
+    }
+    assert_eq!(version(&path), 21, "a newer profile was rewritten");
 }
 
 /// Clears the backup-window hook when a test ends, even by panic.

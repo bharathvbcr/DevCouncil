@@ -741,7 +741,9 @@ const exclusionIndexVerified = "verified"
 // SchemaVersion is the lease-schema revision this harness understands. It must
 // match dc_store::SCHEMA_VERSION; Available refuses to proceed when it does not.
 // 11 is the store that records and lists reviews (ReviewAppend, Reviews).
-const SchemaVersion = 11
+// 12 is the store that carries task symbol scopes (planned_symbols,
+// agent_appended_symbols).
+const SchemaVersion = 12
 
 // storeIdentity is the name the real store answers to.
 const storeIdentity = "dc-store"

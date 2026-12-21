@@ -265,7 +265,7 @@ fn rejects_stale_and_mixed_schema_binaries_across_all_seven_companions() {
             m.devmap_host_contract,
         ),
     );
-    // Mixed-schema dcstore: workbench_schema matches (19), but schema_version is stale (10).
+    // Mixed-schema dcstore: workbench_schema matches (20), but schema_version is stale (10).
     let dcstore = write_stub(
         &dir,
         "dcstore",

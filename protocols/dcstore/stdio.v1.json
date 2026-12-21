@@ -1,6 +1,6 @@
 {
   "contract": "dcstore-stdio/v1",
-  "schema_version": 11,
+  "schema_version": 12,
   "about": "What `dcstore` writes on stdout for one-shot CLI invocations and persistent `dcstore serve` sessions. Every reply is a single JSON object carrying `ok`. Fatal errors exit 2 with `{\"ok\":false,\"error\":\"...\"}` (one-shot) or reply with framed status `err` (`serve`); expected domain outcomes such as lease contention (`lease_held_by_other`) or expired renewal (`lease_expired`) exit 0 (or framed status `ok`) with `ok: false` and a machine-readable `code`. Additive-only within v1: a producer may add optional fields, never remove or retype required ones.",
   "serve_framing": {
     "command": "dcstore --db PATH serve",
