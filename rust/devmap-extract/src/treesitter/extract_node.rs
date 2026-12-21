@@ -381,10 +381,11 @@ pub(super) fn extract_node(
                 if kind != "pair" && !js_field_is_static(node, source) {
                     if let Some(name_node) = node
                         .child_by_field_name("name")
-                        .filter(|n| n.kind() == "property_identifier")
+                        .or_else(|| node.child_by_field_name("property"))
+                        .filter(|n| is_js_property_ident_kind(n.kind()))
                     {
                         let field_name = get_node_text(name_node, source);
-                        if is_user_ident(&field_name) {
+                        if is_js_property_ident(&field_name) {
                             let binding = format!("this.{field_name}");
                             if let Some(type_ann) = node.child_by_field_name("type") {
                                 if let Some(builtin) =
@@ -1050,10 +1051,11 @@ pub(super) fn extract_node(
                                     match (obj, prop) {
                                         (Some(o), Some(p))
                                             if o.kind() == "this"
-                                                && p.kind() == "property_identifier" =>
+                                                && is_js_property_ident_kind(p.kind()) =>
                                         {
                                             let field = get_node_text(p, source);
-                                            is_user_ident(&field).then(|| format!("this.{field}"))
+                                            is_js_property_ident(&field)
+                                                .then(|| format!("this.{field}"))
                                         }
                                         _ => None,
                                     }
