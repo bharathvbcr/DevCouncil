@@ -37,21 +37,21 @@ caveats, and limits before quoting any figure.
 ## 10-Peer Parity Coverage
 
 <!-- BEGIN GENERATED: devmap-parity-overview -->
-Source of truth: [`docs/parity/devmap.json`](../parity/devmap.json) (updated 2026-12-20) · **Coverage:** 68/99 total cells verified · 59/90 competitor cells verified · **Stale (>90d):** 29 cells ([Stale Cells](../parity/devmap.md#stale-cells)) · **Unverified paths:** 10 `accuracy_harness`, 21 `competition_bench` ([Unverified Cells](../parity/devmap.md#unverified-cells)). Full grouped matrices and citations: [DevMap Parity Matrix](../parity/devmap.md) · [Verified Citations](../parity/devmap.md#verified-citations).
+Source of truth: [`docs/parity/devmap.json`](../parity/devmap.json) (updated 2026-12-21) · **Coverage:** 69/99 total cells verified · 60/90 competitor cells verified · **Stale (>90d):** 0 · **Unverified paths:** 10 `accuracy_harness`, 20 `competition_bench` ([Unverified Cells](../parity/devmap.md#unverified-cells)). Full grouped matrices and citations: [DevMap Parity Matrix](../parity/devmap.md) · [Verified Citations](../parity/devmap.md#verified-citations).
 
 | Tool | Peer group | Verified cells | Stale cells | Pinned versions | Source types |
 | --- | --- | ---: | ---: | --- | --- |
-| **DevMap** | `internal` | 9/9 | 2 | `0.2.2`, `0.2.5` | `reproduced_run`, `public_doc` |
+| **DevMap** | `internal` | 9/9 | 0 | `0.2.5` | `public_doc`, `reproduced_run` |
 | Sourcegraph/SCIP | `code_intelligence` | 4/9 | 0 | `v0.10.0` | `public_doc` |
 | GitHub CodeQL | `code_intelligence` | 4/9 | 0 | `v2.27.7` | `public_doc` |
 | Semgrep | `code_intelligence` | 4/9 | 0 | `v1.190.0` | `public_doc` |
 | Aider repo-map | `code_intelligence` | 4/9 | 0 | `v0.86.0` | `public_doc` |
 | Serena | `code_intelligence` | 4/9 | 0 | `v2.1.0` | `public_doc` |
-| CodeGraph | `local_graph` | 8/9 | 6 | `1.6.0`, `v1.6.0` | `reproduced_run`, `public_doc` |
-| codebase-memory-mcp | `local_graph` | 7/9 | 4 | `0.10.8`, `v0.10.8` | `reproduced_run`, `public_doc` |
-| Graphify | `local_graph` | 8/9 | 6 | `0.9.59` | `reproduced_run`, `public_doc` |
-| GitNexus | `local_graph` | 8/9 | 6 | `1.6.9` | `reproduced_run`, `public_doc` |
-| Gortex | `local_graph` | 8/9 | 5 | `0.64.3`, `v0.64.3` | `reproduced_run`, `public_doc` |
+| CodeGraph | `local_graph` | 8/9 | 0 | `1.6.0`, `v1.6.0` | `reproduced_run`, `public_doc` |
+| codebase-memory-mcp | `local_graph` | 8/9 | 0 | `0.10.8`, `v0.10.8` | `reproduced_run`, `public_doc` |
+| Graphify | `local_graph` | 8/9 | 0 | `0.9.59` | `reproduced_run`, `public_doc` |
+| GitNexus | `local_graph` | 8/9 | 0 | `1.6.9` | `reproduced_run`, `public_doc` |
+| Gortex | `local_graph` | 8/9 | 0 | `0.64.3+56a1c29d`, `v0.64.3` | `reproduced_run`, `public_doc` |
 <!-- END GENERATED: devmap-parity-overview -->
 
 ## Latest session: DevMap 0.2.5 vs Orbit (2026-11-05)

@@ -224,6 +224,54 @@ export function checkDocumentClaims(docPath, text, { schemas, mcpToolCount }) {
         `${docPath}: still claims the Go Codex adapter is comment-only (live integrate.go delegates to devmap integrate codex)`,
       );
     }
+  } else if (docPath === "docs/parity/devmap.json") {
+    let parsed;
+    try {
+      parsed = JSON.parse(text);
+    } catch (err) {
+      failures.push(`${docPath}: invalid JSON (${err instanceof Error ? err.message : String(err)})`);
+      return failures;
+    }
+    const cells = Array.isArray(parsed?.cells) ? parsed.cells : [];
+    const devmapCells = cells.filter((c) => c && c.tool_id === "devmap");
+    const mcpCell = devmapCells.find((c) => c.dimension_id === "mcp_tool_coverage");
+    if (!mcpCell || typeof mcpCell.summary !== "string") {
+      failures.push(`${docPath}: missing DevMap mcp_tool_coverage cell summary`);
+    } else {
+      const m = /\b(\d+)\s+(?:native\s+)?MCP tools\b/i.exec(mcpCell.summary);
+      if (!m) {
+        failures.push(`${docPath}: DevMap mcp_tool_coverage summary missing MCP tool count`);
+      } else if (Number(m[1]) !== mcpToolCount) {
+        failures.push(
+          `${docPath}: DevMap mcp_tool_coverage reports ${Number(m[1])} MCP tools; live mcp.rs declares ${mcpToolCount}`,
+        );
+      }
+    }
+
+    let schemaMentions = 0;
+    for (const cell of devmapCells) {
+      if (typeof cell.summary !== "string") continue;
+      for (const m of cell.summary.matchAll(/\bschema\s+(\d+)\b/gi)) {
+        schemaMentions++;
+        const found = Number(m[1]);
+        if (found !== schemas.devmapStoreCurrent) {
+          failures.push(
+            `${docPath}: DevMap ${cell.dimension_id} reports store schema ${found}; v1.json has ${schemas.devmapStoreCurrent}`,
+          );
+        }
+      }
+      for (const m of cell.summary.matchAll(/\breader floor\s+(\d+)\b/gi)) {
+        const found = Number(m[1]);
+        if (found !== schemas.devmapStoreMinReader) {
+          failures.push(
+            `${docPath}: DevMap ${cell.dimension_id} reports reader floor ${found}; v1.json has ${schemas.devmapStoreMinReader}`,
+          );
+        }
+      }
+    }
+    if (schemaMentions === 0) {
+      failures.push(`${docPath}: missing expected DevMap devmap-store schema version statement`);
+    }
   }
 
   return failures;
@@ -300,6 +348,7 @@ export const CHECKED_CLAIM_DOCS = [
   "docs/project-status.md",
   "docs/architecture.md",
   "docs/cli-reference.md",
+  "docs/parity/devmap.json",
 ];
 
 /**

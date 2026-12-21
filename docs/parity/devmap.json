@@ -1,6 +1,6 @@
 {
   "schema_version": 4,
-  "updated_date": "2026-12-20",
+  "updated_date": "2026-12-21",
   "tools": [
     {
       "id": "devmap",
@@ -111,74 +111,74 @@
       "tool_id": "devmap",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "Rust, Go, TypeScript, Python, and Swift benchmarked across 4 repositories",
-      "pinned_version": "0.2.2",
-      "verified_date": "2026-09-14",
-      "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "summary": "33 linked tree-sitter C/C++ grammars (Rust, Go, TypeScript, Python, Swift, and 28 additional languages)",
+      "pinned_version": "0.2.5",
+      "verified_date": "2026-12-21",
+      "source_type": "public_doc",
+      "source_ref": "rust/fuzz/README.md"
     },
     {
       "tool_id": "devmap",
       "dimension_id": "symbol_reference_accuracy",
       "status": "verified",
-      "summary": "15/15 exact definitions, 5/5 caller pairs, 3/3 edit visibility, clean after revert (DevCouncil 1,098-file corpus)",
-      "pinned_version": "0.2.2",
-      "verified_date": "2026-09-14",
+      "summary": "SCIP-verified caller accuracy (CLI & MCP): 0.457/1.000/0.627 direct, 0.667/1.000/0.800 interface P/R/F1 (9 unverified cells on DevCouncil oracle)",
+      "pinned_version": "0.2.5",
+      "verified_date": "2026-12-18",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261218-scip-accuracy/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261218-scip-accuracy/summary.json"
     },
     {
       "tool_id": "devmap",
       "dimension_id": "impact_affected_test_recall",
       "status": "verified",
-      "summary": "devmap impact 32.7% micro recall (87.6% walk_incomplete); devmap blast 45.4% recall across 113 breaking PRs (ripgrep, zap, zod)",
+      "summary": "devmap impact 33.2% micro recall (85.8% walk_incomplete); devmap blast 45.4% recall across 113 breaking PRs (ripgrep, zap, zod)",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-12-14",
+      "verified_date": "2026-12-17",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/accuracy/20261214-multirepo/REPORT.md"
+      "source_ref": "benchmarks/results/accuracy/20261216-multirepo/REPORT.md",
+      "manifest_ref": "benchmarks/results/accuracy/20261216-multirepo/summary.json"
     },
     {
       "tool_id": "devmap",
       "dimension_id": "index_build_incremental_time",
       "status": "verified",
-      "summary": "3.18 s cold, 0.09 s unchanged refresh, 0.94 s 1-file edit on DevCouncil (schema 29, 2,110 indexed files; min of 5)",
+      "summary": "0.42 s cold, 0.16 s unchanged refresh, 0.25 s 1-file edit on DevCouncil-fixture (schema 45, 846 files; min of 5)",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-11-05",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261105-orbit/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261105-orbit/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "devmap",
       "dimension_id": "query_latency",
       "status": "verified",
-      "summary": "79.7-81.8 ms cold CLI symbol query median on DevCouncil (schema 29; median of 5)",
+      "summary": "63.7-87.4 ms search (med 68.4 ms) on DevCouncil-fixture (schema 45, CLI)",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-11-05",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261105-orbit/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261105-orbit/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "devmap",
       "dimension_id": "store_size",
       "status": "verified",
-      "summary": "176 MiB SQLite store on DevCouncil (schema 29; 44-432 MiB across 5 benchmarked repos)",
+      "summary": "3 MiB SQLite store on DevCouncil-fixture (schema 45)",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-11-05",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261105-orbit/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261105-orbit/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "devmap",
       "dimension_id": "mcp_tool_coverage",
       "status": "verified",
-      "summary": "35 native MCP tools served via devmap mcp over stdio",
+      "summary": "39 native MCP tools served via devmap mcp over stdio",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-12-17",
+      "verified_date": "2026-12-21",
       "source_type": "public_doc",
       "source_ref": "docs/STACK.md"
     },
@@ -186,12 +186,12 @@
       "tool_id": "devmap",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Single native devmap binary; 1,267 MiB cold peak RSS on DevCouncil (schema 29; 447-2,982 MiB across 5 repos)",
+      "summary": "Single native devmap binary; 52 MiB cold peak RSS on DevCouncil-fixture (schema 45)",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-11-05",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261105-orbit/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261105-orbit/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "devmap",
@@ -199,7 +199,7 @@
       "status": "verified",
       "summary": "Embeddable Rust crates (read-side store/query/analyze crates vendored by Waylode), standalone CLI binary, and stdio MCP server",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-12-20",
+      "verified_date": "2026-12-21",
       "source_type": "public_doc",
       "source_ref": "docs/STACK.md"
     },
@@ -582,23 +582,23 @@
       "tool_id": "codegraph",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "Rust, Go, TypeScript, Python, and Swift benchmarked across 4 repositories",
+      "summary": "Rust, Go, TypeScript, Python benchmarked on DevCouncil-fixture (CLI)",
       "pinned_version": "1.6.0",
-      "verified_date": "2026-09-14",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "codegraph",
       "dimension_id": "symbol_reference_accuracy",
       "status": "verified",
-      "summary": "15/15 exact definitions, 3/5 caller pairs, 3/3 edit visibility, clean after revert (DevCouncil corpus)",
+      "summary": "4/4 fixture definitions, 2/2 edit visibility checks on DevCouncil-fixture",
       "pinned_version": "1.6.0",
-      "verified_date": "2026-09-14",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "codegraph",
@@ -611,34 +611,34 @@
       "tool_id": "codegraph",
       "dimension_id": "index_build_incremental_time",
       "status": "verified",
-      "summary": "3.294 s cold, 0.235 s unchanged refresh, 0.512 s 1-file edit on DevCouncil (min of 3; fastest 1-file edit across all 4 repos)",
+      "summary": "3.31 s cold, 0.83 s unchanged refresh, 0.83 s 1-file edit on DevCouncil-fixture (CLI; min of 1)",
       "pinned_version": "1.6.0",
-      "verified_date": "2026-09-14",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "codegraph",
       "dimension_id": "query_latency",
       "status": "verified",
-      "summary": "101.0-105.8 ms search, 101.6-105.2 ms callers on DevCouncil (standalone CLI median of 5)",
+      "summary": "293.6-343.9 ms search (med 306.8 ms) on DevCouncil-fixture (CLI)",
       "pinned_version": "1.6.0",
-      "verified_date": "2026-09-14",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "codegraph",
       "dimension_id": "store_size",
       "status": "verified",
-      "summary": "73 MiB on DevCouncil (49-295 MiB across 4 repos)",
+      "summary": "6 MiB on DevCouncil-fixture",
       "pinned_version": "1.6.0",
-      "verified_date": "2026-09-14",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "codegraph",
@@ -654,12 +654,12 @@
       "tool_id": "codegraph",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Standalone native binary; 2,430 MiB cold peak RSS on DevCouncil (940-2,884 MiB across 4 repos)",
+      "summary": "Standalone native binary; 836 MiB cold peak RSS on DevCouncil-fixture",
       "pinned_version": "1.6.0",
-      "verified_date": "2026-09-14",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "codegraph",
@@ -675,23 +675,23 @@
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "Rust, Go, TypeScript, Python, and Swift benchmarked across 4 repositories",
+      "summary": "Rust, Go, TypeScript, Python benchmarked on DevCouncil-fixture (CLI (--persistence true))",
       "pinned_version": "0.10.8",
-      "verified_date": "2026-09-14",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "symbol_reference_accuracy",
       "status": "verified",
-      "summary": "15/15 exact definitions, 5/5 caller pairs, 3/3 edit visibility, clean after revert (DevCouncil corpus)",
+      "summary": "4/4 fixture definitions, 2/2 edit visibility checks on DevCouncil-fixture",
       "pinned_version": "0.10.8",
-      "verified_date": "2026-09-14",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "codebase-memory-mcp",
@@ -704,30 +704,34 @@
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "index_build_incremental_time",
       "status": "verified",
-      "summary": "9.357 s cold, 5.726 s unchanged refresh, 8.894 s 1-file edit on DevCouncil (standalone CLI, --persistence false; min of 3)",
+      "summary": "15.69 s cold, 13.29 s unchanged refresh, 17.71 s 1-file edit on DevCouncil-fixture (CLI (--persistence true); min of 1)",
       "pinned_version": "0.10.8",
-      "verified_date": "2026-09-14",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "query_latency",
       "status": "verified",
-      "summary": "3,937.6-3,948.5 ms search, 3,931.4-3,937.7 ms callers on DevCouncil (standalone CLI process startup; persistent MCP unmeasured)",
+      "summary": "8362.8-8491.4 ms search (med 8428.0 ms) on DevCouncil-fixture (CLI (--persistence true))",
       "pinned_version": "0.10.8",
-      "verified_date": "2026-09-14",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "codebase-memory-mcp",
       "dimension_id": "store_size",
-      "status": "unverified",
-      "verification_path": "competition_bench",
-      "blocker_reason": "20260914-v0.2.2 ran codebase-memory-mcp with --persistence false; requires re-running benchmarks/competition_bench.py --cbm-persistence with pinned binary"
+      "status": "verified",
+      "summary": "19 MiB on DevCouncil-fixture",
+      "pinned_version": "0.10.8",
+      "verified_date": "2026-12-21",
+      "source_type": "reproduced_run",
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "codebase-memory-mcp",
@@ -763,23 +767,23 @@
       "tool_id": "graphify",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "Rust, Go, TypeScript, Python, and Swift benchmarked across 4 repositories (AST-only, --no-cluster)",
+      "summary": "Rust, Go, TypeScript, Python benchmarked on DevCouncil-fixture (CLI (AST-only, --no-cluster))",
       "pinned_version": "0.9.59",
-      "verified_date": "2026-09-14",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "graphify",
       "dimension_id": "symbol_reference_accuracy",
       "status": "verified",
-      "summary": "15/15 exact definitions, 3/5 caller pairs, 3/3 edit visibility, clean after revert (DevCouncil corpus)",
+      "summary": "2/4 fixture definitions, 2/2 edit visibility checks on DevCouncil-fixture",
       "pinned_version": "0.9.59",
-      "verified_date": "2026-09-14",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "graphify",
@@ -792,34 +796,34 @@
       "tool_id": "graphify",
       "dimension_id": "index_build_incremental_time",
       "status": "verified",
-      "summary": "14.989 s cold, 5.080 s unchanged refresh, 4.883 s 1-file edit on DevCouncil (AST-only, --no-cluster; min of 3)",
+      "summary": "6.12 s cold, 4.63 s unchanged refresh, 4.67 s 1-file edit on DevCouncil-fixture (CLI (AST-only, --no-cluster); min of 1)",
       "pinned_version": "0.9.59",
-      "verified_date": "2026-09-14",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "graphify",
       "dimension_id": "query_latency",
       "status": "verified",
-      "summary": "557.0-571.7 ms search, 254.8-267.2 ms callers on DevCouncil (standalone CLI median of 5)",
+      "summary": "704.6-752.1 ms search (med 718.6 ms) on DevCouncil-fixture (CLI (AST-only, --no-cluster))",
       "pinned_version": "0.9.59",
-      "verified_date": "2026-09-14",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "graphify",
       "dimension_id": "store_size",
       "status": "verified",
-      "summary": "49 MiB on DevCouncil (18-167 MiB across 4 repos; smallest in v0.2.2 set)",
+      "summary": "5 MiB on DevCouncil-fixture",
       "pinned_version": "0.9.59",
-      "verified_date": "2026-09-14",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "graphify",
@@ -835,12 +839,12 @@
       "tool_id": "graphify",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Python package (venv); 3,417 MiB cold peak RSS on DevCouncil (1,100-3,417 MiB across 4 repos; 1,458 MiB on scholarlm)",
+      "summary": "Python package (venv); 55 MiB cold peak RSS on DevCouncil-fixture",
       "pinned_version": "0.9.59",
-      "verified_date": "2026-09-14",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "graphify",
@@ -856,23 +860,23 @@
       "tool_id": "gitnexus",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "Rust, Go, TypeScript, Python, and Swift benchmarked across 4 repositories",
+      "summary": "Rust, Go, TypeScript, Python benchmarked on DevCouncil-fixture (CLI)",
       "pinned_version": "1.6.9",
-      "verified_date": "2026-09-14",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "gitnexus",
       "dimension_id": "symbol_reference_accuracy",
       "status": "verified",
-      "summary": "15/15 exact definitions, 3/5 caller pairs, 3/3 edit visibility, stale after revert (DevCouncil corpus)",
+      "summary": "4/4 fixture definitions, 2/2 edit visibility checks on DevCouncil-fixture",
       "pinned_version": "1.6.9",
-      "verified_date": "2026-09-14",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "gitnexus",
@@ -885,34 +889,34 @@
       "tool_id": "gitnexus",
       "dimension_id": "index_build_incremental_time",
       "status": "verified",
-      "summary": "33.689 s cold, 0.699 s unchanged refresh, 31.841 s 1-file edit on DevCouncil (full analyze path; min of 3)",
+      "summary": "24.96 s cold, 20.27 s unchanged refresh, 20.17 s 1-file edit on DevCouncil-fixture (CLI; min of 1)",
       "pinned_version": "1.6.9",
-      "verified_date": "2026-09-14",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "gitnexus",
       "dimension_id": "query_latency",
       "status": "verified",
-      "summary": "791.5-808.0 ms search, 796.7-800.1 ms callers on DevCouncil (standalone CLI median of 5)",
+      "summary": "2840.6-3026.6 ms search (med 2906.7 ms) on DevCouncil-fixture (CLI)",
       "pinned_version": "1.6.9",
-      "verified_date": "2026-09-14",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "gitnexus",
       "dimension_id": "store_size",
       "status": "verified",
-      "summary": "470 MiB on DevCouncil (254-743 MiB across 4 repos)",
+      "summary": "51 MiB on DevCouncil-fixture",
       "pinned_version": "1.6.9",
-      "verified_date": "2026-09-14",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "gitnexus",
@@ -928,12 +932,12 @@
       "tool_id": "gitnexus",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Homebrew CLI binary; 3,355 MiB cold peak RSS on DevCouncil (2,931-4,814 MiB across 4 repos)",
+      "summary": "Node.js CLI package; 633 MiB cold peak RSS on DevCouncil-fixture",
       "pinned_version": "1.6.9",
-      "verified_date": "2026-09-14",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "gitnexus",
@@ -949,23 +953,23 @@
       "tool_id": "gortex",
       "dimension_id": "languages_covered",
       "status": "verified",
-      "summary": "Rust, Go, TypeScript, Python, and Swift benchmarked across 4 repositories",
-      "pinned_version": "0.64.3",
-      "verified_date": "2026-09-14",
+      "summary": "Rust, Go, TypeScript, Python benchmarked on DevCouncil-fixture (CLI/daemon)",
+      "pinned_version": "0.64.3+56a1c29d",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "gortex",
       "dimension_id": "symbol_reference_accuracy",
       "status": "verified",
-      "summary": "15/15 exact definitions, 4/5 default caller pairs (5/5 with name-only), 3/3 edit visibility; revert staleness unmeasured",
-      "pinned_version": "0.64.3",
-      "verified_date": "2026-09-14",
+      "summary": "2/4 fixture definitions, 2/2 edit visibility checks on DevCouncil-fixture",
+      "pinned_version": "0.64.3+56a1c29d",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "gortex",
@@ -978,34 +982,34 @@
       "tool_id": "gortex",
       "dimension_id": "index_build_incremental_time",
       "status": "verified",
-      "summary": "16.51 s query-ready, 36.88 s enrichment complete on DevCouncil (resident daemon log gates, n=1; refresh/edit not CLI-comparable)",
-      "pinned_version": "0.64.3",
-      "verified_date": "2026-09-14",
+      "summary": "21.95 s cold, 2.29 s unchanged refresh, 2.27 s 1-file edit on DevCouncil-fixture (CLI/daemon; min of 1)",
+      "pinned_version": "0.64.3+56a1c29d",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "gortex",
       "dimension_id": "query_latency",
       "status": "verified",
-      "summary": "91.6-103.5 ms search, 75.3-92.7 ms callers on DevCouncil (client-to-daemon median of 5)",
-      "pinned_version": "0.64.3",
-      "verified_date": "2026-09-14",
+      "summary": "109.5-5930.0 ms search (med 820.4 ms) on DevCouncil-fixture (CLI/daemon)",
+      "pinned_version": "0.64.3+56a1c29d",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "gortex",
       "dimension_id": "store_size",
       "status": "verified",
-      "summary": "398 MiB on DevCouncil (188-2,334 MiB across 4 repos)",
-      "pinned_version": "0.64.3",
-      "verified_date": "2026-09-14",
+      "summary": "0 MiB on DevCouncil-fixture",
+      "pinned_version": "0.64.3+56a1c29d",
+      "verified_date": "2026-12-21",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20260914-v0.2.2/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20260914-v0.2.2/summary.json"
+      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
     },
     {
       "tool_id": "gortex",

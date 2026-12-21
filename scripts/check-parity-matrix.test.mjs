@@ -215,6 +215,7 @@ test("validation cross-checks manifest_ref version and run_date against summary.
     for (const c of data.cells) {
       if (c.status === "verified" && typeof c.source_ref === "string" && !c.source_ref.startsWith("https://")) {
         c.source_ref = "benchmarks/results/competition/20261201-sample/REPORT.md";
+        c.source_type = "public_doc";
         delete c.manifest_ref;
       }
     }
@@ -429,12 +430,11 @@ test("renderer outputs grouped peer tables and detects drift in both devmap.md a
     assert.ok(md.includes("### Local Code-Graph Peers"));
     assert.ok(md.includes("| Dimension | DevMap | Sourcegraph/SCIP | GitHub CodeQL | Semgrep | Aider repo-map | Serena |"));
     assert.ok(md.includes("| Dimension | DevMap | CodeGraph | codebase-memory-mcp | Graphify | GitNexus | Gortex |"));
-    assert.ok(md.includes("## Stale Cells"));
     assert.ok(md.includes("## Unverified Cells"));
     assert.ok(md.includes("`accuracy_harness`"));
     assert.ok(md.includes("`competition_bench`"));
     assert.ok(md.includes("## Verified Citations"));
-    assert.ok(md.includes("../../benchmarks/results/competition/20261105-orbit/REPORT.md"));
+    assert.ok(md.includes("../../benchmarks/results/competition/20261221-parity-refresh/REPORT.md"));
 
     const comp = fs.readFileSync(tmpComp, "utf8");
     assert.ok(comp.includes("untouched benchmark summary"), "unrelated gen-benchmark-docs block must be preserved");
@@ -553,46 +553,101 @@ test("validation rejects missing embeddability dimension or missing embeddabilit
   );
 });
 
-test("staleness check flags 29 cells from 2026-09-14 at 90-day policy and supports warning vs fail-on-stale", () => {
+test("staleness check passes on refreshed checked-in matrix and flags synthetic stale cells", () => {
   assert.equal(DEFAULT_STALENESS_DAYS, 90);
   assert.equal(ageInDays("2026-09-14", "2026-12-20"), 97);
   assert.equal(ageInDays("2026-12-20", "2026-12-20"), 0);
 
-  const stale = findStaleCells(checkedInData, { maxAgeDays: 90, asOfDate: "2026-12-20" });
-  assert.equal(stale.length, 29);
-  assert.ok(stale.every((s) => s.verified_date === "2026-09-14" && s.age_days === 97));
+  // Checked-in matrix has 0 stale cells and passes strict --fail-on-stale
+  const checkedInStale = findStaleCells(checkedInData, { maxAgeDays: 90 });
+  assert.equal(checkedInStale.length, 0);
+  assert.deepEqual(
+    validateParityMatrix(checkedInData, { repoRoot: REPO_ROOT, failOnStale: true }),
+    []
+  );
+  const res = runParityMatrix({ check: true, failOnStale: true });
+  assert.equal(res.ok, true, res.errors.join("\n"));
+  assert.equal(res.staleCells.length, 0);
+  assert.equal(res.warnings.length, 0);
 
-  // Wider threshold clears staleness
-  assert.equal(findStaleCells(checkedInData, { maxAgeDays: 120, asOfDate: "2026-12-20" }).length, 0);
+  // CLI --check --fail-on-stale exits 0 on refreshed checked-in matrix
+  const out = execFileSync(
+    process.execPath,
+    [path.join(REPO_ROOT, "scripts", "check-parity-matrix.mjs"), "--check", "--fail-on-stale"],
+    { encoding: "utf8", stdio: "pipe" }
+  );
+  assert.ok(out.includes("up to date"));
 
-  // Default validation does not fail on stale cells
-  assert.deepEqual(validateParityMatrix(checkedInData, { repoRoot: REPO_ROOT }), []);
-
-  // Opt-in failOnStale reports all 29 stale cells as errors
-  const strictErrs = validateParityMatrix(checkedInData, {
+  // Synthetic stale cell is warned by default, rendered under ## Stale Cells, and rejected by failOnStale
+  const synthetic = cloneCheckedIn();
+  const target = synthetic.cells.find(
+    (c) => c.tool_id === "devmap" && c.dimension_id === "embeddability"
+  );
+  target.verified_date = "2026-09-14";
+  const stale = findStaleCells(synthetic, { maxAgeDays: 90, asOfDate: "2026-12-20" });
+  assert.equal(stale.length, 1);
+  assert.equal(stale[0].age_days, 97);
+  assert.equal(findStaleCells(synthetic, { maxAgeDays: 120, asOfDate: "2026-12-20" }).length, 0);
+  assert.deepEqual(validateParityMatrix(synthetic, { repoRoot: REPO_ROOT }), []);
+  const strictErrs = validateParityMatrix(synthetic, {
     repoRoot: REPO_ROOT,
     failOnStale: true,
     maxAgeDays: 90,
     asOfDate: "2026-12-20",
   });
-  assert.equal(strictErrs.length, 29);
-  assert.ok(strictErrs.every((e) => e.includes('stale "verified_date" 2026-09-14')));
+  assert.equal(strictErrs.length, 1);
+  assert.ok(strictErrs[0].includes('stale "verified_date" 2026-09-14'));
+  const staleMd = renderParityMatrixMarkdown(synthetic, { staleCells: stale, maxAgeDays: 90 });
+  assert.ok(staleMd.includes("## Stale Cells"));
+});
 
-  // runParityMatrix returns warnings without failing by default
-  const res = runParityMatrix({ check: true });
-  assert.equal(res.ok, true);
-  assert.equal(res.staleCells.length, 29);
-  assert.equal(res.warnings.length, 29);
-
-  // CLI --check --fail-on-stale exits non-zero
-  assert.throws(
-    () => {
-      execFileSync(
-        process.execPath,
-        [path.join(REPO_ROOT, "scripts", "check-parity-matrix.mjs"), "--check", "--fail-on-stale"],
-        { encoding: "utf8", stdio: "pipe" }
-      );
-    },
-    (err) => err.status === 1 && String(err.stderr).includes('stale "verified_date" 2026-09-14')
+test("validation requires manifest_ref on every reproduced_run cell", () => {
+  const data = cloneCheckedIn();
+  const cell = data.cells.find(
+    (c) => c.tool_id === "devmap" && c.dimension_id === "index_build_incremental_time"
   );
+  assert.equal(cell.source_type, "reproduced_run");
+  delete cell.manifest_ref;
+  const errors = validateParityMatrix(data, { repoRoot: REPO_ROOT });
+  assert.ok(
+    errors.some((e) => e.includes("DevMap") && e.includes("manifest_ref")),
+    `expected missing manifest_ref error, got: ${errors.join("; ")}`
+  );
+});
+
+test("validation supports accuracy-harness and SCIP-accuracy manifests read-only", () => {
+  const data = cloneCheckedIn();
+  const scipCell = data.cells.find(
+    (c) => c.tool_id === "devmap" && c.dimension_id === "symbol_reference_accuracy"
+  );
+  Object.assign(scipCell, {
+    status: "verified",
+    summary: "SCIP-verified caller accuracy: 0.457/1.000/0.627 direct, 0.667/1.000/0.800 interface (9 unverified cells)",
+    pinned_version: "0.2.5",
+    verified_date: "2026-12-18",
+    source_type: "reproduced_run",
+    source_ref: "benchmarks/results/competition/20261218-scip-accuracy/REPORT.md",
+    manifest_ref: "benchmarks/results/competition/20261218-scip-accuracy/summary.json",
+  });
+
+  const impactCell = data.cells.find(
+    (c) => c.tool_id === "devmap" && c.dimension_id === "impact_affected_test_recall"
+  );
+  Object.assign(impactCell, {
+    status: "verified",
+    summary: "devmap impact 33.2% micro recall (85.8% walk_incomplete); devmap blast 45.4% recall across 113 breaking PRs",
+    pinned_version: "0.2.5",
+    verified_date: "2026-12-17",
+    source_type: "reproduced_run",
+    source_ref: "benchmarks/results/accuracy/20261216-multirepo/REPORT.md",
+    manifest_ref: "benchmarks/results/accuracy/20261216-multirepo/summary.json",
+  });
+
+  const errors = validateParityMatrix(data, { repoRoot: REPO_ROOT });
+  const relevant = errors.filter(
+    (e) =>
+      e.includes("symbol_reference_accuracy") ||
+      e.includes("impact_affected_test_recall")
+  );
+  assert.deepEqual(relevant, []);
 });
