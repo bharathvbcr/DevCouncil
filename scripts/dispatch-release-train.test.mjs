@@ -22,6 +22,11 @@ function makeTempManifestDir() {
     path.join(REPO_ROOT, "protocols/release-train/v1.json"),
     path.join(dstDir, "v1.json"),
   );
+  fs.cpSync(
+    path.join(REPO_ROOT, "packages/shared-contracts"),
+    path.join(tmp, "packages/shared-contracts"),
+    { recursive: true },
+  );
   return tmp;
 }
 
@@ -119,6 +124,25 @@ test("dispatchReleaseTrain verifies assets, updates manifest, and dispatches in 
     assert.equal(res.dispatched, true);
     assert.equal(res.targets.length, 1);
     assert.equal(res.targets[0].repo, "bharathvbcr/Manvi");
+    assert.equal(res.contracts.package, "@bharathvbcr/shared-contracts");
+    assert.match(res.contracts.manifest_digest, /^[0-9a-f]{64}$/);
+    assert.match(res.contracts.schema_versions_digest, /^[0-9a-f]{64}$/);
+    assert.ok(
+      res.targets[0].args.includes(`client_payload[contracts_package]=${res.contracts.package}`),
+    );
+    assert.ok(
+      res.targets[0].args.includes(`client_payload[contracts_version]=${res.contracts.version}`),
+    );
+    assert.ok(
+      res.targets[0].args.includes(
+        `client_payload[contracts_manifest_digest]=${res.contracts.manifest_digest}`,
+      ),
+    );
+    assert.ok(
+      res.targets[0].args.includes(
+        `client_payload[schema_versions_digest]=${res.contracts.schema_versions_digest}`,
+      ),
+    );
 
     const updated = JSON.parse(
       fs.readFileSync(path.join(tmp, "protocols/release-train/v1.json"), "utf8"),
@@ -126,6 +150,39 @@ test("dispatchReleaseTrain verifies assets, updates manifest, and dispatches in 
     assert.equal(updated.repositories.DevCouncil.published_tag, "v0.2.5");
     assert.equal(updated.repositories.DevCouncil.published_installers_available, true);
     assert.equal(updated.repositories.DevCouncil.published_assets_complete, true);
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test("dispatchReleaseTrain fails closed when shared-contracts manifest is tampered", () => {
+  const tmp = makeTempManifestDir();
+  try {
+    const manifestPath = path.join(tmp, "packages/shared-contracts/manifest.json");
+    const tampered = JSON.parse(fs.readFileSync(manifestPath, "utf8"));
+    tampered.digest = "0".repeat(64);
+    fs.writeFileSync(manifestPath, `${JSON.stringify(tampered, null, 2)}\n`, "utf8");
+
+    assert.throws(
+      () =>
+        dispatchReleaseTrain({
+          root: tmp,
+          repoName: "DevCouncil",
+          tag: "v0.2.5",
+          dryRun: true,
+          releaseObj: {
+            tag_name: "v0.2.5",
+            draft: false,
+            assets: [
+              { name: "devmap-cli-installer.sh" },
+              { name: "devmap-cli-installer.ps1" },
+              { name: "release-compat.json" },
+              { name: "SHA256SUMS" },
+            ],
+          },
+        }),
+      /shared-contracts manifest verification failed/,
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

@@ -420,3 +420,91 @@ fn probes_run_in_neutral_temp_dir_and_enforce_bounded_timeout() {
         resp.results[1].detail
     );
 }
+
+#[cfg(unix)]
+#[test]
+fn golden_vectors_match_canonical_dc_compat_verdicts() {
+    #[derive(serde::Deserialize)]
+    struct GoldenFile {
+        vectors: Vec<GoldenVector>,
+    }
+    #[derive(serde::Deserialize)]
+    struct GoldenVector {
+        id: String,
+        binary: String,
+        exit_code: i32,
+        stdout: String,
+        stderr: String,
+        expect_ok: bool,
+        expect_status: String,
+        expect_mismatch_fields: Vec<String>,
+        expect_missing_fields: Vec<String>,
+    }
+
+    let vectors_path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("..")
+        .join("..")
+        .join("protocols")
+        .join("schema-versions")
+        .join("compat-golden-vectors.json");
+    let raw = std::fs::read_to_string(&vectors_path).expect("read compat-golden-vectors.json");
+    let golden: GoldenFile = serde_json::from_str(&raw).expect("parse compat-golden-vectors.json");
+    assert!(
+        !golden.vectors.is_empty(),
+        "golden vectors must not be empty"
+    );
+
+    let dir = std::env::temp_dir().join(format!("dc-compat-golden-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("mkdir");
+
+    for v in &golden.vectors {
+        let out_file = dir.join(format!("{}.stdout", v.id));
+        let err_file = dir.join(format!("{}.stderr", v.id));
+        std::fs::write(&out_file, &v.stdout).expect("write stdout fixture");
+        std::fs::write(&err_file, &v.stderr).expect("write stderr fixture");
+        let stub = write_stub(
+            &dir,
+            &v.id,
+            &format!(
+                "cat '{}'\ncat '{}' >&2\nexit {}",
+                out_file.display(),
+                err_file.display(),
+                v.exit_code
+            ),
+        );
+        let req = CheckRequest {
+            protocol_version: PROTOCOL_VERSION,
+            timeout_ms: Some(5000),
+            binaries: vec![BinaryTarget {
+                name: v.binary.clone(),
+                path: stub.display().to_string(),
+            }],
+        };
+        let resp = dc_compat::run_check(&req).expect("run_check");
+        assert_eq!(resp.results.len(), 1);
+        let res = &resp.results[0];
+        assert_eq!(res.ok, v.expect_ok, "vector {}: {res:?}", v.id);
+        let status_str = serde_json::to_value(res.status)
+            .expect("serialize status")
+            .as_str()
+            .expect("status str")
+            .to_string();
+        assert_eq!(status_str, v.expect_status, "vector {}: {res:?}", v.id);
+
+        let mut got_mismatches: Vec<String> =
+            res.mismatches.iter().map(|m| m.field.clone()).collect();
+        got_mismatches.sort();
+        let mut want_mismatches = v.expect_mismatch_fields.clone();
+        want_mismatches.sort();
+        assert_eq!(got_mismatches, want_mismatches, "vector {}: {res:?}", v.id);
+
+        let mut got_missing = res.missing_fields.clone();
+        got_missing.sort();
+        let mut want_missing = v.expect_missing_fields.clone();
+        want_missing.sort();
+        assert_eq!(got_missing, want_missing, "vector {}: {res:?}", v.id);
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
