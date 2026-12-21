@@ -4437,3 +4437,209 @@ fn non_lsp_builds_do_not_emit_legacy_json_zst_reuse_blobs() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// A 1-file delta edit must NOT rewrite `delta_resolution_meta.resolver_snapshot_blob`,
+/// must populate `delta_bucket_deps` and `delta_resolver_patches`, must replay
+/// patches accurately across consecutive edits, must compact cleanly back to
+/// zero patch rows at `DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD`, and must match
+/// a cold `--full` build on every query.
+#[test]
+fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_cold() {
+    let root = scratch("indexed-delta-patches-compact");
+    let src = root.join("src");
+    write_fixture(&src, 20);
+
+    let cold = build_json(&root);
+    assert_eq!(cold["delta_index_used"].as_bool(), Some(false));
+    let cold_gen = cold["generation_id"].as_u64().unwrap() as i64;
+
+    let db = db_path(&root);
+    let (base_meta_gen, base_snapshot_blob, base_bucket_rows): (i64, Vec<u8>, i64) = {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let (g, blob): (i64, Vec<u8>) = conn
+            .query_row(
+                "SELECT generation_id, resolver_snapshot_blob FROM delta_resolution_meta WHERE singleton = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        let patches: i64 = conn
+            .query_row("SELECT COUNT(*) FROM delta_resolver_patches", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(patches, 0, "cold build must start with 0 resolver patches");
+        let buckets: i64 = conn
+            .query_row("SELECT COUNT(*) FROM delta_bucket_deps", [], |r| r.get(0))
+            .unwrap();
+        assert!(
+            buckets > 0,
+            "cold build must populate delta_bucket_deps inverted index"
+        );
+        (g, blob, buckets)
+    };
+    assert_eq!(base_meta_gen, cold_gen);
+
+    // Edit 1..(threshold - 1): each 1-file edit appends a patch row and leaves
+    // `delta_resolution_meta` (and its `resolver_snapshot_blob`) untouched.
+    let threshold = devmap_store::DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD;
+    for step in 1..threshold {
+        let idx = 19 - (step % 5);
+        std::fs::write(
+            src.join(format!("mod_{idx}.py")),
+            format!(
+                "def leaf_{idx}():\n    return {val}\n\n\ndef caller_{idx}():\n    return leaf_{idx}() + {step}\n",
+                val = idx + step * 100
+            ),
+        )
+        .unwrap();
+        let out = build_json(&root);
+        assert_eq!(
+            out["delta_index_used"].as_bool(),
+            Some(true),
+            "step {step} must use SQLite delta fast path: {out}"
+        );
+        assert_eq!(
+            out["files_resolved"].as_u64(),
+            Some(1),
+            "step {step} should only re-resolve the 1 edited file: {out}"
+        );
+
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let (meta_gen, blob): (i64, Vec<u8>) = conn
+            .query_row(
+                "SELECT generation_id, resolver_snapshot_blob FROM delta_resolution_meta WHERE singleton = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            meta_gen, base_meta_gen,
+            "step {step} must not update delta_resolution_meta before compaction"
+        );
+        assert_eq!(
+            blob, base_snapshot_blob,
+            "step {step} must not rewrite delta_resolution_meta.resolver_snapshot_blob"
+        );
+        let patch_count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM delta_resolver_patches", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            patch_count as usize, step,
+            "step {step} must record exactly {step} pending resolver patch(es)"
+        );
+        drop(conn);
+
+        if step <= 3 || step == threshold - 1 {
+            assert_full_build_and_query_parity_with_cold(
+                &root,
+                &format!("indexed-delta-step-{step}"),
+            );
+        }
+    }
+
+    // Step == threshold: compaction must rewrite `delta_resolution_meta` to the
+    // new generation and clear `delta_resolver_patches` back to 0 rows.
+    std::fs::write(
+        src.join("mod_19.py"),
+        "def leaf_19():\n    return 99999\n\n\ndef caller_19():\n    return leaf_19() + 16\n",
+    )
+    .unwrap();
+    let compacted = build_json(&root);
+    assert_eq!(
+        compacted["delta_index_used"].as_bool(),
+        Some(true),
+        "compaction step must still use delta fast path: {compacted}"
+    );
+    let compacted_gen = compacted["generation_id"].as_u64().unwrap() as i64;
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        let meta_gen: i64 = conn
+            .query_row(
+                "SELECT generation_id FROM delta_resolution_meta WHERE singleton = 1",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(
+            meta_gen, compacted_gen,
+            "compaction must advance delta_resolution_meta.generation_id"
+        );
+        let patches_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM delta_resolver_patches", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            patches_after, 0,
+            "compaction must clear delta_resolver_patches back to 0 rows"
+        );
+        let patch_meta_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM delta_patch_meta", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            patch_meta_after, 0,
+            "compaction must clear delta_patch_meta"
+        );
+        let buckets_after: i64 = conn
+            .query_row("SELECT COUNT(*) FROM delta_bucket_deps", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(
+            buckets_after, base_bucket_rows,
+            "delta_bucket_deps row count must remain bounded across edits"
+        );
+    }
+    assert_full_build_and_query_parity_with_cold(&root, "indexed-delta-post-compaction");
+
+    // Verify clean fallback if `delta_bucket_deps` is emptied or
+    // `delta_resolver_patches` is corrupted.
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute("DELETE FROM delta_bucket_deps", []).unwrap();
+    }
+    std::fs::write(
+        src.join("mod_18.py"),
+        "def leaf_18():\n    return 1818\n\n\ndef caller_18():\n    return leaf_18() + 1\n",
+    )
+    .unwrap();
+    let fallback_buckets = build_json(&root);
+    assert_eq!(
+        fallback_buckets["delta_index_used"].as_bool(),
+        Some(false),
+        "empty delta_bucket_deps must fall back cleanly to full build: {fallback_buckets}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "indexed-delta-empty-buckets-fallback");
+
+    // Corrupt a pending patch row's JSON and verify clean fallback.
+    std::fs::write(
+        src.join("mod_17.py"),
+        "def leaf_17():\n    return 1717\n\n\ndef caller_17():\n    return leaf_17() + 1\n",
+    )
+    .unwrap();
+    let patched = build_json(&root);
+    assert_eq!(patched["delta_index_used"].as_bool(), Some(true));
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute(
+            "UPDATE delta_resolver_patches SET prior_hashes_json = '{not-json'",
+            [],
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        src.join("mod_16.py"),
+        "def leaf_16():\n    return 1616\n\n\ndef caller_16():\n    return leaf_16() + 1\n",
+    )
+    .unwrap();
+    let fallback_patch = build_json(&root);
+    assert_eq!(
+        fallback_patch["delta_index_used"].as_bool(),
+        Some(false),
+        "corrupt delta_resolver_patches row must fall back cleanly: {fallback_patch}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "indexed-delta-corrupt-patch-fallback");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

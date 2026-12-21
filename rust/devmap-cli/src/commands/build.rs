@@ -16,7 +16,8 @@ use devmap_store::reuse_cache::{
 use devmap_store::{
     current_git_head, encode_resolver_snapshot_zst, encode_seam_state_zst,
     serialize_delta_limits_json, serialize_delta_usage_json, DeltaGenerationPersist,
-    GenerationWriteOpts, Store, GENERATION_RETENTION,
+    DeltaResolverPatchPersist, GenerationWriteOpts, Store, DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD,
+    GENERATION_RETENTION,
 };
 
 use crate::cli::{
@@ -979,12 +980,12 @@ fn run_build(
                         DeltaIndexOutcome::Applied {
                             mutated_buckets, ..
                         } => {
-                            match load_resolution_meta_from_store(&store) {
-                                Ok(mut res_meta) => {
-                                    let invalidated_paths = res_meta.invalidated_files(
-                                        &mutated_buckets,
-                                        &scanned_change.changed,
-                                    );
+                            match load_resolution_meta_from_store(
+                                &store,
+                                &mutated_buckets,
+                                &scanned_change.changed,
+                            ) {
+                                Ok((mut res_meta, invalidated_paths)) => {
                                     match devmap_store::load_cached_extractions_by_hash(
                                         &store,
                                         &invalidated_paths,
@@ -1032,13 +1033,35 @@ fn run_build(
                                                                 .map(|deps| (p.clone(), deps.clone()))
                                                         })
                                                         .collect();
+                                                    let pending_patches = store
+                                                        .delta_resolver_patch_count()
+                                                        .unwrap_or(0);
+                                                    let should_compact_resolver = pending_patches
+                                                        .saturating_add(1)
+                                                        >= DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD;
                                                     let delta_persist = if delta_resolver
                                                         .can_snapshot()
                                                     {
+                                                        let snapshot_or_patch =
+                                                            if should_compact_resolver {
+                                                                encode_resolver_snapshot_zst(
+                                                                    &delta_resolver,
+                                                                )
+                                                                .map(|blob| (Some(blob), None))
+                                                            } else {
+                                                                Ok((
+                                                                None,
+                                                                Some(DeltaResolverPatchPersist {
+                                                                    changed_paths: changed_paths
+                                                                        .clone(),
+                                                                    prior_hashes:
+                                                                        previous_changed_hashes
+                                                                            .clone(),
+                                                                }),
+                                                            ))
+                                                            };
                                                         match (
-                                                            encode_resolver_snapshot_zst(
-                                                                &delta_resolver,
-                                                            ),
+                                                            snapshot_or_patch,
                                                             encode_seam_state_zst(
                                                                 &res_meta.seam_state,
                                                             ),
@@ -1046,12 +1069,16 @@ fn run_build(
                                                             serialize_delta_usage_json(delta_usage),
                                                         ) {
                                                             (
-                                                                Ok(resolver_snapshot_blob),
+                                                                Ok((
+                                                                    resolver_snapshot_blob,
+                                                                    resolver_patch,
+                                                                )),
                                                                 Ok(seam_state_blob),
                                                                 Ok(limits_json),
                                                                 Ok(usage_json),
                                                             ) => Some(DeltaGenerationPersist {
                                                                 resolver_snapshot_blob,
+                                                                resolver_patch,
                                                                 seam_state_blob,
                                                                 limits_json,
                                                                 usage_json,
@@ -1548,7 +1575,8 @@ fn run_build(
             ) {
                 (Ok(seam_state_blob), Ok(limits_json), Ok(usage_json)) => {
                     Some(DeltaGenerationPersist {
-                        resolver_snapshot_blob,
+                        resolver_snapshot_blob: Some(resolver_snapshot_blob),
+                        resolver_patch: None,
                         seam_state_blob,
                         limits_json,
                         usage_json,

@@ -1061,6 +1061,59 @@ impl Store {
                 .collect::<Result<Vec<_>>>()?;
             ids
         };
+        if !orphans.is_empty()
+            && Self::relation_is_table(tx, "delta_resolver_patches")?
+            && Self::relation_is_table(tx, "delta_patch_prior_payloads")?
+        {
+            let patch_jsons: Vec<String> = {
+                let mut stmt =
+                    tx.prepare("SELECT prior_hashes_json FROM delta_resolver_patches")?;
+                let rows = stmt.query_map([], |row| row.get::<_, String>(0))?;
+                rows.collect::<Result<Vec<_>>>()?
+            };
+            if !patch_jsons.is_empty() {
+                let mut needed: std::collections::HashSet<(String, i64)> =
+                    std::collections::HashSet::new();
+                for json in &patch_jsons {
+                    if let Ok(map) =
+                        serde_json::from_str::<std::collections::BTreeMap<String, u64>>(json)
+                    {
+                        for (path, hash) in map {
+                            needed.insert((path, hash as i64));
+                        }
+                    }
+                }
+                if !needed.is_empty() {
+                    let mut lookup = tx.prepare_cached(
+                        "SELECT p.path, fp.content_hash, fp.extraction_json
+                           FROM file_payloads fp
+                           JOIN paths p ON p.id = fp.file_id
+                          WHERE fp.payload_id = ?1",
+                    )?;
+                    let mut archive = tx.prepare_cached(
+                        "INSERT OR IGNORE INTO delta_patch_prior_payloads
+                            (path, content_hash, extraction_blob)
+                         VALUES (?1, ?2, ?3)",
+                    )?;
+                    for payload_id in &orphans {
+                        if let Some((path, content_hash, extraction_blob)) = lookup
+                            .query_row(params![payload_id], |row| {
+                                Ok((
+                                    row.get::<_, String>(0)?,
+                                    row.get::<_, i64>(1)?,
+                                    row.get::<_, rusqlite::types::Value>(2)?,
+                                ))
+                            })
+                            .optional()?
+                        {
+                            if needed.contains(&(path.clone(), content_hash)) {
+                                archive.execute(params![path, content_hash, extraction_blob])?;
+                            }
+                        }
+                    }
+                }
+            }
+        }
         let mut fts_rows = 0;
         for payload_id in &orphans {
             fts_rows += Self::delete_payload_rows(tx, *payload_id)?;

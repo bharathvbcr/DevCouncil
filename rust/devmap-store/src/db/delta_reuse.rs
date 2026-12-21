@@ -2,19 +2,39 @@
 //!
 //! Replaces the external `resolution-delta-*/` `.bin.zst` sidecars and legacy
 //! per-file `resolution-reuse-*/` `.json.zst` blobs with transactional SQLite
-//! tables (`delta_resolution_meta` and `delta_file_state`) inside `devmap.sqlite`.
+//! tables (`delta_resolution_meta`, `delta_file_state`, `delta_bucket_deps`,
+//! `delta_resolver_patches`, `delta_patch_meta`, and
+//! `delta_patch_prior_payloads`) inside `devmap.sqlite`.
 //!
 //! - On full builds, `save_generation_timed_with_policy` populates
-//!   `delta_resolution_meta` and all per-file rows in `delta_file_state`.
-//! - On incremental/delta builds, only changed/invalidated files are updated in
-//!   `delta_file_state` (and deleted files removed), eliminating full-corpus
-//!   sidecar re-serialization and write amplification.
+//!   `delta_resolution_meta`, all per-file rows in `delta_file_state`, and the
+//!   inverted `(bucket_id, file_id)` index in `delta_bucket_deps`, while
+//!   clearing any pending `delta_resolver_patches`.
+//! - On narrow incremental/delta builds below
+//!   [`DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD`], only changed/invalidated files
+//!   are updated in `delta_file_state` and `delta_bucket_deps`, and a small
+//!   patch row is appended to `delta_resolver_patches` (with tiny mutable meta
+//!   in `delta_patch_meta`) instead of re-encoding and overwriting the
+//!   multi-megabyte `delta_resolution_meta.resolver_snapshot_blob`.
+//! - On delta load, `load_delta_resolver` replays pending
+//!   `delta_resolver_patches` via `Resolver::update_extractions_delta` using
+//!   cached `file_payloads` rows, and `load_delta_resolution_meta` queries only
+//!   `mutated_buckets` in `delta_bucket_deps` without scanning
+//!   `delta_file_state.deps_blob`.
+//! - Once pending patches reach [`DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD`],
+//!   the updated `Resolver` is compacted back into
+//!   `delta_resolution_meta.resolver_snapshot_blob` and the patch tables are
+//!   cleared.
 //! - Compatibility is keyed on `(generation_id, extraction_schema_version,
 //!   resolution_reuse_epoch, analyzer_version, codec_version, limits)` rather
 //!   than `binary_identity`, so compatible binary rebuilds keep reusing cached
 //!   state.
 
 use std::collections::BTreeMap;
+#[cfg(feature = "parse")]
+use std::collections::{BTreeSet, HashMap, HashSet};
+#[cfg(feature = "parse")]
+use std::path::Path;
 
 #[cfg(feature = "parse")]
 use super::Store;
@@ -23,11 +43,15 @@ use super::{lock_conn, refusal};
 #[cfg(feature = "parse")]
 use devmap_analyze::AnalysisStatus;
 #[cfg(feature = "parse")]
+use devmap_extract::cache::CacheKey;
+#[cfg(feature = "parse")]
+use devmap_extract::detect_language;
+#[cfg(feature = "parse")]
 use devmap_extract::model::{EdgeKind, Extraction};
 #[cfg(feature = "parse")]
 use devmap_resolve::resolver::{
-    ResolutionBudgetUsage, ResolutionEdgesSnapshot, ResolutionMetaSnapshot, ReuseBudgetReceipt,
-    RESOLUTION_REUSE_EPOCH,
+    DeltaIndexOutcome, ResolutionBudgetUsage, ResolutionEdgesSnapshot, ResolutionMetaSnapshot,
+    ReuseBudgetReceipt, RESOLUTION_REUSE_EPOCH,
 };
 #[cfg(feature = "parse")]
 use devmap_resolve::{
@@ -36,10 +60,29 @@ use devmap_resolve::{
 #[cfg(feature = "parse")]
 use rayon::prelude::*;
 #[cfg(feature = "parse")]
-use rusqlite::{params, OptionalExtension, Transaction};
+use rusqlite::{params, params_from_iter, OptionalExtension, Transaction};
+
+/// Number of incremental edits accumulated in `delta_resolver_patches` before
+/// compacting the updated [`Resolver`] back into
+/// `delta_resolution_meta.resolver_snapshot_blob`.
+pub const DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD: usize = 16;
 
 #[cfg(feature = "parse")]
 const DELTA_ZSTD_LEVEL: i32 = 1;
+
+#[cfg(feature = "parse")]
+const BUCKET_QUERY_CHUNK_SIZE: usize = 500;
+
+/// Compact per-edit metadata recorded in `delta_resolver_patches` when a narrow
+/// delta build skips rewriting `delta_resolution_meta.resolver_snapshot_blob`.
+#[derive(Debug, Clone)]
+pub struct DeltaResolverPatchPersist {
+    /// Changed file paths for this incremental edit.
+    pub changed_paths: Vec<String>,
+    /// Content hashes of each changed file *before* this edit, used to load
+    /// prior extractions during patch replay.
+    pub prior_hashes: BTreeMap<String, u64>,
+}
 
 /// Pre-encoded delta reuse payload passed into [`crate::GenerationWriteOpts`]
 /// so `save_generation_timed_with_policy` can persist delta metadata atomically
@@ -48,7 +91,14 @@ const DELTA_ZSTD_LEVEL: i32 = 1;
 #[derive(Debug, Clone)]
 pub struct DeltaGenerationPersist {
     /// Zstd-compressed [`Resolver::write_snapshot`] bytes.
-    pub resolver_snapshot_blob: Vec<u8>,
+    /// `Some(blob)` on full builds and compaction builds (updates
+    /// `delta_resolution_meta.resolver_snapshot_blob` and clears
+    /// `delta_resolver_patches`). `None` on narrow delta builds that append a
+    /// `resolver_patch` without rewriting the base snapshot blob.
+    pub resolver_snapshot_blob: Option<Vec<u8>>,
+    /// Compact resolver patch to append to `delta_resolver_patches` when
+    /// `resolver_snapshot_blob` is `None`.
+    pub resolver_patch: Option<DeltaResolverPatchPersist>,
     /// Zstd-compressed bincode bytes of `SeamIndexState`.
     pub seam_state_blob: Vec<u8>,
     /// JSON-serialized [`ReuseBudgetReceipt`] describing the active limits.
@@ -56,10 +106,12 @@ pub struct DeltaGenerationPersist {
     /// JSON-serialized [`ResolutionBudgetUsage`].
     pub usage_json: String,
     /// Per-file resolver index bucket dependencies to upsert into
-    /// `delta_file_state`. On full builds this covers every resolved file; on
-    /// delta builds this covers only the changed/invalidated files.
+    /// `delta_file_state` and `delta_bucket_deps`. On full builds this covers
+    /// every resolved file; on delta builds this covers only the
+    /// changed/invalidated files.
     pub affected_file_deps: BTreeMap<String, Vec<u64>>,
-    /// When `true`, replace all rows in `delta_file_state` (cold/full build).
+    /// When `true`, replace all rows in `delta_file_state` and
+    /// `delta_bucket_deps` (cold/full build).
     /// When `false`, update only rows in `affected_file_deps` and delete rows
     /// in `deleted_paths`.
     pub full_replace_file_state: bool,
@@ -177,25 +229,36 @@ fn previous_resolution_was_capped_or_degraded(status: &AnalysisStatus) -> bool {
 
 #[cfg(feature = "parse")]
 impl Store {
+    fn all_delta_tables_present(conn: &rusqlite::Connection) -> rusqlite::Result<bool> {
+        Ok(Self::relation_is_table(conn, "delta_resolution_meta")?
+            && Self::relation_is_table(conn, "delta_file_state")?
+            && Self::relation_is_table(conn, "delta_bucket_deps")?
+            && Self::relation_is_table(conn, "delta_resolver_patches")?
+            && Self::relation_is_table(conn, "delta_patch_meta")?
+            && Self::relation_is_table(conn, "delta_patch_prior_payloads")?)
+    }
+
     /// Persist or clear SQLite delta reuse metadata inside the active
     /// generation commit transaction.
     pub(super) fn persist_delta_state_in_tx(
         tx: &Transaction<'_>,
         gen_id: u32,
-        path_ids: &mut std::collections::HashMap<String, u32>,
+        path_ids: &mut HashMap<String, u32>,
         resolution: &ResolutionResult,
         delta_state: Option<&DeltaGenerationPersist>,
         deleted_paths: &[String],
     ) -> rusqlite::Result<()> {
-        if !Self::relation_is_table(tx, "delta_resolution_meta")?
-            || !Self::relation_is_table(tx, "delta_file_state")?
-        {
+        if !Self::all_delta_tables_present(tx)? {
             tx.execute_batch(crate::schema::DELTA_REUSE_TABLES)?;
         }
 
         let Some(delta) = delta_state else {
             tx.execute("DELETE FROM delta_resolution_meta", [])?;
             tx.execute("DELETE FROM delta_file_state", [])?;
+            tx.execute("DELETE FROM delta_bucket_deps", [])?;
+            tx.execute("DELETE FROM delta_resolver_patches", [])?;
+            tx.execute("DELETE FROM delta_patch_meta", [])?;
+            tx.execute("DELETE FROM delta_patch_prior_payloads", [])?;
             return Ok(());
         };
 
@@ -206,54 +269,122 @@ impl Store {
             .collect();
         let wired_to_blob = encode_zst_bincode(&wired_to_edges).map_err(refusal)?;
 
-        tx.execute(
-            "INSERT INTO delta_resolution_meta (
-                singleton,
-                generation_id,
-                extraction_schema_version,
-                resolution_reuse_epoch,
-                analyzer_version,
-                codec_version,
-                limits_json,
-                usage_json,
-                seam_state_blob,
-                resolver_snapshot_blob,
-                wired_to_edges_blob
-             ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-             ON CONFLICT(singleton) DO UPDATE SET
-                generation_id = excluded.generation_id,
-                extraction_schema_version = excluded.extraction_schema_version,
-                resolution_reuse_epoch = excluded.resolution_reuse_epoch,
-                analyzer_version = excluded.analyzer_version,
-                codec_version = excluded.codec_version,
-                limits_json = excluded.limits_json,
-                usage_json = excluded.usage_json,
-                seam_state_blob = excluded.seam_state_blob,
-                resolver_snapshot_blob = excluded.resolver_snapshot_blob,
-                wired_to_edges_blob = excluded.wired_to_edges_blob",
-            params![
-                i64::from(gen_id),
-                devmap_extract::cache::EXTRACTION_SCHEMA_VERSION,
-                RESOLUTION_REUSE_EPOCH,
-                devmap_extract::cache::ANALYZER_VERSION,
-                i64::from(devmap_resolve::resolver::bincodec::BINCODEC_FORMAT_VERSION),
-                delta.limits_json.as_str(),
-                delta.usage_json.as_str(),
-                delta.seam_state_blob.as_slice(),
-                delta.resolver_snapshot_blob.as_slice(),
-                wired_to_blob.as_slice(),
-            ],
-        )?;
+        if let Some(resolver_snapshot_blob) = delta.resolver_snapshot_blob.as_deref() {
+            // Full build or compaction: update the singleton base snapshot and
+            // clear any accumulated resolver patch rows.
+            tx.execute(
+                "INSERT INTO delta_resolution_meta (
+                    singleton,
+                    generation_id,
+                    extraction_schema_version,
+                    resolution_reuse_epoch,
+                    analyzer_version,
+                    codec_version,
+                    limits_json,
+                    usage_json,
+                    seam_state_blob,
+                    resolver_snapshot_blob,
+                    wired_to_edges_blob
+                 ) VALUES (1, ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(singleton) DO UPDATE SET
+                    generation_id = excluded.generation_id,
+                    extraction_schema_version = excluded.extraction_schema_version,
+                    resolution_reuse_epoch = excluded.resolution_reuse_epoch,
+                    analyzer_version = excluded.analyzer_version,
+                    codec_version = excluded.codec_version,
+                    limits_json = excluded.limits_json,
+                    usage_json = excluded.usage_json,
+                    seam_state_blob = excluded.seam_state_blob,
+                    resolver_snapshot_blob = excluded.resolver_snapshot_blob,
+                    wired_to_edges_blob = excluded.wired_to_edges_blob",
+                params![
+                    i64::from(gen_id),
+                    devmap_extract::cache::EXTRACTION_SCHEMA_VERSION,
+                    RESOLUTION_REUSE_EPOCH,
+                    devmap_extract::cache::ANALYZER_VERSION,
+                    i64::from(devmap_resolve::resolver::bincodec::BINCODEC_FORMAT_VERSION),
+                    delta.limits_json.as_str(),
+                    delta.usage_json.as_str(),
+                    delta.seam_state_blob.as_slice(),
+                    resolver_snapshot_blob,
+                    wired_to_blob.as_slice(),
+                ],
+            )?;
+            tx.execute("DELETE FROM delta_resolver_patches", [])?;
+            tx.execute("DELETE FROM delta_patch_meta", [])?;
+            tx.execute("DELETE FROM delta_patch_prior_payloads", [])?;
+        } else if let Some(patch) = &delta.resolver_patch {
+            // Narrow delta edit: leave `delta_resolution_meta` untouched so
+            // SQLite never rewrites the multi-megabyte `resolver_snapshot_blob`
+            // row into the WAL or freelist.
+            let changed_paths_json = serde_json::to_string(&patch.changed_paths).map_err(|e| {
+                refusal(format!(
+                    "serialize delta_resolver_patches changed_paths: {e}"
+                ))
+            })?;
+            let prior_hashes_json = serde_json::to_string(&patch.prior_hashes).map_err(|e| {
+                refusal(format!(
+                    "serialize delta_resolver_patches prior_hashes: {e}"
+                ))
+            })?;
+            tx.execute(
+                "INSERT INTO delta_resolver_patches
+                    (generation_id, changed_paths_json, prior_hashes_json)
+                 VALUES (?1, ?2, ?3)",
+                params![i64::from(gen_id), changed_paths_json, prior_hashes_json],
+            )?;
+            tx.execute(
+                "INSERT INTO delta_patch_meta (
+                    singleton,
+                    generation_id,
+                    usage_json,
+                    seam_state_blob,
+                    wired_to_edges_blob
+                 ) VALUES (1, ?1, ?2, ?3, ?4)
+                 ON CONFLICT(singleton) DO UPDATE SET
+                    generation_id = excluded.generation_id,
+                    usage_json = excluded.usage_json,
+                    seam_state_blob = excluded.seam_state_blob,
+                    wired_to_edges_blob = excluded.wired_to_edges_blob",
+                params![
+                    i64::from(gen_id),
+                    delta.usage_json.as_str(),
+                    delta.seam_state_blob.as_slice(),
+                    wired_to_blob.as_slice(),
+                ],
+            )?;
+        } else {
+            return Err(refusal(
+                "DeltaGenerationPersist must supply either resolver_snapshot_blob or resolver_patch",
+            ));
+        }
 
         if delta.full_replace_file_state {
             tx.execute("DELETE FROM delta_file_state", [])?;
+            tx.execute("DELETE FROM delta_bucket_deps", [])?;
         } else if !deleted_paths.is_empty() {
-            let mut del_stmt = tx.prepare(
-                "DELETE FROM delta_file_state
-                  WHERE file_id = (SELECT id FROM paths WHERE path = ?1)",
+            let mut read_old_stmt = tx.prepare(
+                "SELECT d.file_id, d.deps_blob
+                   FROM delta_file_state d
+                   JOIN paths p ON p.id = d.file_id
+                  WHERE p.path = ?1",
             )?;
+            let mut del_bucket_stmt =
+                tx.prepare("DELETE FROM delta_bucket_deps WHERE bucket_id = ?1 AND file_id = ?2")?;
+            let mut del_state_stmt =
+                tx.prepare("DELETE FROM delta_file_state WHERE file_id = ?1")?;
             for path in deleted_paths {
-                del_stmt.execute(params![path])?;
+                let row: Option<(i64, Vec<u8>)> = read_old_stmt
+                    .query_row(params![path], |r| Ok((r.get(0)?, r.get(1)?)))
+                    .optional()?;
+                if let Some((file_id, old_deps_blob)) = row {
+                    if let Ok(old_deps) = decode_deps_blob(&old_deps_blob) {
+                        for bucket in old_deps {
+                            del_bucket_stmt.execute(params![bucket as i64, file_id])?;
+                        }
+                    }
+                    del_state_stmt.execute(params![file_id])?;
+                }
             }
         }
 
@@ -263,10 +394,10 @@ impl Store {
 
         // Group edges (excluding WiredTo) and unresolved references by source_file
         // only for the target files being written in this transaction.
-        let mut edges_by_file: std::collections::HashMap<&str, Vec<&ResolvedEdge>> =
-            std::collections::HashMap::with_capacity(delta.affected_file_deps.len());
-        let mut unresolved_by_file: std::collections::HashMap<&str, Vec<&UnresolvedReference>> =
-            std::collections::HashMap::with_capacity(delta.affected_file_deps.len());
+        let mut edges_by_file: HashMap<&str, Vec<&ResolvedEdge>> =
+            HashMap::with_capacity(delta.affected_file_deps.len());
+        let mut unresolved_by_file: HashMap<&str, Vec<&UnresolvedReference>> =
+            HashMap::with_capacity(delta.affected_file_deps.len());
         for path in delta.affected_file_deps.keys() {
             edges_by_file.insert(path.as_str(), Vec::new());
             unresolved_by_file.insert(path.as_str(), Vec::new());
@@ -291,7 +422,7 @@ impl Store {
             .map(|(path, deps)| (path.as_str(), deps.as_slice()))
             .collect();
 
-        type EncodedFileRow<'a> = (&'a str, Vec<u8>, Vec<u8>, Vec<u8>);
+        type EncodedFileRow<'a> = (&'a str, &'a [u64], Vec<u8>, Vec<u8>, Vec<u8>);
         let encoded: Result<Vec<EncodedFileRow<'_>>, String> = work
             .into_par_iter()
             .map(|(path, deps)| {
@@ -300,7 +431,7 @@ impl Store {
                 let file_unresolved = unresolved_by_file.get(path).map_or(&[][..], Vec::as_slice);
                 let edges_blob = encode_zst_bincode(&file_edges)?;
                 let unresolved_blob = encode_zst_bincode(&file_unresolved)?;
-                Ok((path, deps_blob, edges_blob, unresolved_blob))
+                Ok((path, deps, deps_blob, edges_blob, unresolved_blob))
             })
             .collect();
         let encoded = encoded.map_err(refusal)?;
@@ -315,15 +446,74 @@ impl Store {
                 edges_blob = excluded.edges_blob,
                 unresolved_blob = excluded.unresolved_blob",
         )?;
-        for (path, deps_blob, edges_blob, unresolved_blob) in encoded {
-            let file_id = Self::ensure_path_id_cached(tx, path_ids, path)?;
-            upsert_stmt.execute(params![
-                file_id,
-                i64::from(gen_id),
-                deps_blob.as_slice(),
-                edges_blob.as_slice(),
-                unresolved_blob.as_slice(),
-            ])?;
+
+        if delta.full_replace_file_state {
+            // Full build: collect `(bucket_id, file_id)` pairs, sort in primary
+            // key order, and bulk-insert sequentially into the WITHOUT ROWID
+            // B-tree for minimal page splits and bounded storage overhead.
+            let total_pairs: usize = encoded.iter().map(|(_, deps, ..)| deps.len()).sum();
+            let mut pairs: Vec<(i64, u32)> = Vec::with_capacity(total_pairs);
+            for (path, deps, deps_blob, edges_blob, unresolved_blob) in encoded {
+                let file_id = Self::ensure_path_id_cached(tx, path_ids, path)?;
+                upsert_stmt.execute(params![
+                    file_id,
+                    i64::from(gen_id),
+                    deps_blob.as_slice(),
+                    edges_blob.as_slice(),
+                    unresolved_blob.as_slice(),
+                ])?;
+                for &bucket in deps {
+                    pairs.push((bucket as i64, file_id));
+                }
+            }
+            pairs.sort_unstable();
+            pairs.dedup();
+            let mut ins_bucket_stmt =
+                tx.prepare("INSERT INTO delta_bucket_deps (bucket_id, file_id) VALUES (?1, ?2)")?;
+            for (bucket_id, file_id) in pairs {
+                ins_bucket_stmt.execute(params![bucket_id, file_id])?;
+            }
+        } else {
+            // Incremental build: read ONLY each affected file's previous
+            // `deps_blob` via PK lookup and apply the minimal bucket diff to
+            // `delta_bucket_deps`.
+            let mut old_deps_stmt =
+                tx.prepare("SELECT deps_blob FROM delta_file_state WHERE file_id = ?1")?;
+            let mut del_bucket_stmt =
+                tx.prepare("DELETE FROM delta_bucket_deps WHERE bucket_id = ?1 AND file_id = ?2")?;
+            let mut ins_bucket_stmt = tx.prepare(
+                "INSERT OR IGNORE INTO delta_bucket_deps (bucket_id, file_id) VALUES (?1, ?2)",
+            )?;
+            for (path, new_deps, deps_blob, edges_blob, unresolved_blob) in encoded {
+                let file_id = Self::ensure_path_id_cached(tx, path_ids, path)?;
+                let old_deps: Vec<u64> = old_deps_stmt
+                    .query_row(params![file_id], |r| r.get::<_, Vec<u8>>(0))
+                    .optional()?
+                    .map(|blob| decode_deps_blob(&blob).map_err(refusal))
+                    .transpose()?
+                    .unwrap_or_default();
+
+                let old_set: HashSet<u64> = old_deps.iter().copied().collect();
+                let new_set: HashSet<u64> = new_deps.iter().copied().collect();
+                for &bucket in &old_set {
+                    if !new_set.contains(&bucket) {
+                        del_bucket_stmt.execute(params![bucket as i64, file_id])?;
+                    }
+                }
+                for &bucket in &new_set {
+                    if !old_set.contains(&bucket) {
+                        ins_bucket_stmt.execute(params![bucket as i64, file_id])?;
+                    }
+                }
+
+                upsert_stmt.execute(params![
+                    file_id,
+                    i64::from(gen_id),
+                    deps_blob.as_slice(),
+                    edges_blob.as_slice(),
+                    unresolved_blob.as_slice(),
+                ])?;
+            }
         }
         Ok(())
     }
@@ -358,10 +548,7 @@ impl Store {
         else {
             return Err("store has no committed generation".to_string());
         };
-        if !Self::relation_is_table(&snapshot, "delta_resolution_meta")
-            .map_err(|e| e.to_string())?
-            || !Self::relation_is_table(&snapshot, "delta_file_state").map_err(|e| e.to_string())?
-        {
+        if !Self::all_delta_tables_present(&snapshot).map_err(|e| e.to_string())? {
             return Err("delta reuse tables absent (pre-migration store)".to_string());
         }
 
@@ -386,12 +573,57 @@ impl Store {
             .optional()
             .map_err(|e| e.to_string())?;
 
-        let Some((gen_id, ext_ver, epoch, analyzer_ver, codec_ver, limits_json)) = row else {
+        let Some((base_gen_id, ext_ver, epoch, analyzer_ver, codec_ver, limits_json)) = row else {
             return Err("no persisted SQLite delta metadata for latest generation".to_string());
         };
-        if gen_id != i64::from(latest_gen) {
+
+        // Reconcile base snapshot generation against any pending
+        // `delta_resolver_patches` + `delta_patch_meta`.
+        let (patch_count, min_patch_gen, max_patch_gen): (i64, Option<i64>, Option<i64>) = snapshot
+            .query_row(
+                "SELECT COUNT(*), MIN(generation_id), MAX(generation_id)
+                   FROM delta_resolver_patches",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .map_err(|e| e.to_string())?;
+        let patch_meta_gen: Option<i64> = snapshot
+            .query_row(
+                "SELECT generation_id FROM delta_patch_meta WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+
+        let effective_gen = if patch_count > 0 {
+            let Some(meta_gen) = patch_meta_gen else {
+                return Err(
+                    "delta_resolver_patches present without matching delta_patch_meta".to_string(),
+                );
+            };
+            let Some(min_g) = min_patch_gen else {
+                return Err("delta_resolver_patches missing generation_id".to_string());
+            };
+            let Some(max_g) = max_patch_gen else {
+                return Err("delta_resolver_patches missing generation_id".to_string());
+            };
+            if min_g <= base_gen_id || max_g != meta_gen {
+                return Err(format!(
+                    "delta_resolver_patches generation range ({min_g}..={max_g}) inconsistent with base ({base_gen_id}) and patch meta ({meta_gen})"
+                ));
+            }
+            meta_gen
+        } else {
+            if patch_meta_gen.is_some() {
+                return Err("delta_patch_meta present with zero delta_resolver_patches".to_string());
+            }
+            base_gen_id
+        };
+
+        if effective_gen != i64::from(latest_gen) {
             return Err(format!(
-                "delta metadata bound to generation {gen_id}, expected {latest_gen}"
+                "delta metadata bound to generation {effective_gen}, expected {latest_gen}"
             ));
         }
         if ext_ver != devmap_extract::cache::EXTRACTION_SCHEMA_VERSION {
@@ -439,73 +671,329 @@ impl Store {
                 "delta_file_state row count ({delta_rows}) disagrees with generation {latest_gen} file count ({gen_files})"
             ));
         }
+        // Pre-migration stores opened by a newer writer gain an empty
+        // `delta_bucket_deps` table while `delta_file_state` still holds prior
+        // rows. Detect that in O(1) and fall back cleanly to a full build.
+        let has_deps_blobs: bool = snapshot
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM delta_file_state WHERE length(deps_blob) > 0)",
+                [],
+                |row| row.get::<_, i64>(0),
+            )
+            .map_err(|e| e.to_string())?
+            != 0;
+        if has_deps_blobs {
+            let has_bucket_rows: bool = snapshot
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM delta_bucket_deps)",
+                    [],
+                    |row| row.get::<_, i64>(0),
+                )
+                .map_err(|e| e.to_string())?
+                != 0;
+            if !has_bucket_rows {
+                return Err(
+                    "delta_bucket_deps is empty while delta_file_state has deps (pre-migration store)"
+                        .to_string(),
+                );
+            }
+        }
         Ok(())
     }
 
+    /// Load a cached extraction for `(path, content_hash)` from `file_payloads`
+    /// / `extraction_cache`, falling back to `delta_patch_prior_payloads` if
+    /// the prior generation was already pruned.
+    fn load_patch_prior_extraction(
+        &self,
+        path: &str,
+        content_hash: u64,
+    ) -> Result<Option<Extraction>, String> {
+        let language = detect_language(Path::new(path));
+        let key = CacheKey::for_content_hash(language, content_hash);
+        if let Some(ext) = self
+            .try_get_cached_extraction_for_path(path, &key)
+            .map_err(|e| format!("read cached prior extraction for {path}: {e}"))?
+            .filter(|ext| ext.file_path == path)
+        {
+            return Ok(Some(ext));
+        }
+        let archived: Option<crate::payload_codec::StoredDocument> = {
+            let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
+            if !Self::relation_is_table(&conn, "delta_patch_prior_payloads")
+                .map_err(|e| e.to_string())?
+            {
+                return Ok(None);
+            }
+            let what = format!("delta_patch_prior_payloads({path}, {content_hash:#018x})");
+            conn.query_row(
+                "SELECT extraction_blob
+                   FROM delta_patch_prior_payloads
+                  WHERE path = ?1 AND content_hash = ?2",
+                params![path, content_hash as i64],
+                |row| crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, &what),
+            )
+            .optional()
+            .map_err(|e| format!("read archived prior extraction for {path}: {e}"))?
+        };
+        let Some(doc) = archived else {
+            return Ok(None);
+        };
+        let json = doc
+            .into_json(&format!("delta_patch_prior_payloads({path})"))
+            .map_err(|e| format!("decompress archived prior extraction for {path}: {e}"))?;
+        let ext: Extraction = serde_json::from_str(&json)
+            .map_err(|e| format!("parse archived prior extraction for {path}: {e}"))?;
+        Ok((ext.file_path == path).then_some(ext))
+    }
+
+    /// Load the latest generation's extraction for `path` directly from
+    /// `file_rows JOIN file_payloads`.
+    fn load_latest_extraction_for_path(&self, path: &str) -> Result<Option<Extraction>, String> {
+        let doc: Option<crate::payload_codec::StoredDocument> = {
+            let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
+            let what = format!("latest file_payloads({path})");
+            conn.query_row(
+                "SELECT fp.extraction_json
+                   FROM file_rows fr
+                   JOIN paths p ON p.id = fr.file_id
+                   JOIN file_payloads fp ON fp.payload_id = fr.payload_id
+                  WHERE p.path = ?1 AND fr.valid_to IS NULL",
+                params![path],
+                |row| crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, &what),
+            )
+            .optional()
+            .map_err(|e| format!("read latest extraction for {path}: {e}"))?
+        };
+        let Some(doc) = doc else {
+            return Ok(None);
+        };
+        let json = doc
+            .into_json(&format!("latest file_payloads({path})"))
+            .map_err(|e| format!("decompress latest extraction for {path}: {e}"))?;
+        let ext: Extraction = serde_json::from_str(&json)
+            .map_err(|e| format!("parse latest extraction for {path}: {e}"))?;
+        Ok((ext.file_path == path).then_some(ext))
+    }
+
     /// Load and verify the persisted [`Resolver`] snapshot from SQLite
-    /// `delta_resolution_meta`.
+    /// `delta_resolution_meta`, replaying any pending rows from
+    /// `delta_resolver_patches` via [`Resolver::update_extractions_delta`].
     pub fn load_delta_resolver(
         &self,
         manifests: &devmap_extract::ProjectManifests,
     ) -> Result<Resolver, String> {
-        let blob: Vec<u8> = {
+        let (blob, raw_patches): (Vec<u8>, Vec<(String, String)>) = {
             let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
-            conn.query_row(
-                "SELECT resolver_snapshot_blob FROM delta_resolution_meta WHERE singleton = 1",
-                [],
-                |row| row.get(0),
-            )
-            .map_err(|e| format!("read delta resolver snapshot from SQLite: {e}"))?
+            let blob: Vec<u8> = conn
+                .query_row(
+                    "SELECT resolver_snapshot_blob FROM delta_resolution_meta WHERE singleton = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("read delta resolver snapshot from SQLite: {e}"))?;
+            let patches = if Self::relation_is_table(&conn, "delta_resolver_patches")
+                .map_err(|e| e.to_string())?
+            {
+                let mut stmt = conn
+                    .prepare(
+                        "SELECT changed_paths_json, prior_hashes_json
+                           FROM delta_resolver_patches
+                          ORDER BY patch_seq ASC",
+                    )
+                    .map_err(|e| format!("prepare delta_resolver_patches query: {e}"))?;
+                let rows = stmt
+                    .query_map([], |row| {
+                        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+                    })
+                    .map_err(|e| format!("query delta_resolver_patches: {e}"))?;
+                let mut out = Vec::new();
+                for row in rows {
+                    out.push(row.map_err(|e| e.to_string())?);
+                }
+                out
+            } else {
+                Vec::new()
+            };
+            (blob, patches)
         };
+
         let decoder = zstd::stream::Decoder::new(blob.as_slice())
             .map_err(|e| format!("zstd decoder init for delta resolver: {e}"))?;
-        Resolver::read_snapshot(decoder, manifests)
+        let mut resolver = Resolver::read_snapshot(decoder, manifests)?;
+
+        if raw_patches.is_empty() {
+            return Ok(resolver);
+        }
+
+        // Collapse pending patches into `(earliest_prior_hash, latest_extraction)`
+        // per touched path so repeated edits to the same file replay in one
+        // `update_extractions_delta` call.
+        let mut earliest_prior_hashes: BTreeMap<String, u64> = BTreeMap::new();
+        let mut touched_paths: BTreeSet<String> = BTreeSet::new();
+        for (changed_json, prior_json) in raw_patches {
+            let changed_paths: Vec<String> = serde_json::from_str(&changed_json)
+                .map_err(|e| format!("decode delta_resolver_patches.changed_paths_json: {e}"))?;
+            let prior_hashes: BTreeMap<String, u64> = serde_json::from_str(&prior_json)
+                .map_err(|e| format!("decode delta_resolver_patches.prior_hashes_json: {e}"))?;
+            for path in changed_paths {
+                let Some(&prior_hash) = prior_hashes.get(&path) else {
+                    return Err(format!(
+                        "delta_resolver_patches row missing prior hash for {path}"
+                    ));
+                };
+                earliest_prior_hashes
+                    .entry(path.clone())
+                    .or_insert(prior_hash);
+                touched_paths.insert(path);
+            }
+        }
+
+        let mut changed_extractions = Vec::with_capacity(touched_paths.len());
+        let mut prior_extractions = Vec::with_capacity(touched_paths.len());
+        for path in touched_paths {
+            let prior_hash = earliest_prior_hashes[&path];
+            let Some(prior_ext) = self.load_patch_prior_extraction(&path, prior_hash)? else {
+                return Err(format!(
+                    "missing cached prior extraction for patch replay of {path}"
+                ));
+            };
+            let Some(current_ext) = self.load_latest_extraction_for_path(&path)? else {
+                return Err(format!(
+                    "missing latest extraction for patch replay of {path}"
+                ));
+            };
+            if prior_ext.content_hash == current_ext.content_hash {
+                // File was edited and reverted back to the exact base snapshot
+                // content; no resolver mutation required.
+                continue;
+            }
+            prior_extractions.push(prior_ext);
+            changed_extractions.push(current_ext);
+        }
+
+        if !changed_extractions.is_empty() {
+            match resolver.update_extractions_delta(&changed_extractions, &prior_extractions, &[]) {
+                DeltaIndexOutcome::Applied { .. } => {}
+                DeltaIndexOutcome::FallbackRequired(reason) => {
+                    return Err(format!(
+                        "delta_resolver_patches replay requires full rebuild: {reason}"
+                    ));
+                }
+            }
+        }
+
+        Ok(resolver)
     }
 
-    /// Load lightweight [`ResolutionMetaSnapshot`] (`file_index_deps`,
-    /// `seam_state`, `usage`) from SQLite without touching heavy edge blobs.
-    pub fn load_delta_resolution_meta(&self) -> Result<ResolutionMetaSnapshot, String> {
-        type RawMetaRows = (Vec<u8>, String, Vec<(String, Vec<u8>)>);
-        let (seam_blob, usage_json, raw_deps): RawMetaRows = {
+    /// Load lightweight [`ResolutionMetaSnapshot`] (`seam_state`, `usage`) and
+    /// resolve invalidated file paths for `mutated_buckets` via targeted
+    /// indexed queries against `delta_bucket_deps`, without scanning
+    /// `delta_file_state.deps_blob`.
+    pub fn load_delta_resolution_meta(
+        &self,
+        mutated_buckets: &BTreeSet<u64>,
+        changed_or_deleted: &BTreeSet<String>,
+    ) -> Result<(ResolutionMetaSnapshot, Vec<String>), String> {
+        let (seam_blob, base_seam_blob, usage_json, invalidated_paths): (
+            Vec<u8>,
+            Option<Vec<u8>>,
+            String,
+            Vec<String>,
+        ) = {
             let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
-            let (seam_blob, usage_json): (Vec<u8>, String) = conn
-                .query_row(
-                    "SELECT seam_state_blob, usage_json FROM delta_resolution_meta WHERE singleton = 1",
+            let patch_meta: Option<(Vec<u8>, String)> =
+                if Self::relation_is_table(&conn, "delta_patch_meta").map_err(|e| e.to_string())? {
+                    conn.query_row(
+                    "SELECT seam_state_blob, usage_json FROM delta_patch_meta WHERE singleton = 1",
                     [],
                     |row| Ok((row.get(0)?, row.get(1)?)),
                 )
-                .map_err(|e| format!("read delta resolution meta from SQLite: {e}"))?;
-            let mut stmt = conn
-                .prepare(
-                    "SELECT p.path, d.deps_blob
-                       FROM delta_file_state d
-                       JOIN paths p ON p.id = d.file_id",
-                )
-                .map_err(|e| format!("prepare delta_file_state deps query: {e}"))?;
-            let rows = stmt
-                .query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-                })
-                .map_err(|e| format!("query delta_file_state deps: {e}"))?;
-            let mut raw = Vec::new();
-            for row in rows {
-                raw.push(row.map_err(|e| e.to_string())?);
+                .optional()
+                .map_err(|e| format!("read delta_patch_meta from SQLite: {e}"))?
+                } else {
+                    None
+                };
+
+            let (seam_blob, base_seam_blob, usage_json) = if let Some((p_seam, p_usage)) =
+                patch_meta
+            {
+                let base_seam: Vec<u8> = conn
+                    .query_row(
+                        "SELECT seam_state_blob FROM delta_resolution_meta WHERE singleton = 1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| format!("read base seam_state_blob from SQLite: {e}"))?;
+                (p_seam, Some(base_seam), p_usage)
+            } else {
+                let (b_seam, b_usage): (Vec<u8>, String) = conn
+                    .query_row(
+                        "SELECT seam_state_blob, usage_json FROM delta_resolution_meta WHERE singleton = 1",
+                        [],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )
+                    .map_err(|e| format!("read delta resolution meta from SQLite: {e}"))?;
+                (b_seam, None, b_usage)
+            };
+
+            let mut invalidated = BTreeSet::new();
+            if !mutated_buckets.is_empty() {
+                if !Self::relation_is_table(&conn, "delta_bucket_deps")
+                    .map_err(|e| e.to_string())?
+                {
+                    return Err("delta_bucket_deps table absent".to_string());
+                }
+                let bucket_ids: Vec<i64> = mutated_buckets.iter().map(|&b| b as i64).collect();
+                for chunk in bucket_ids.chunks(BUCKET_QUERY_CHUNK_SIZE) {
+                    let placeholders = (1..=chunk.len())
+                        .map(|idx| format!("?{idx}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    let sql = format!(
+                        "SELECT DISTINCT p.path
+                           FROM delta_bucket_deps b
+                           JOIN paths p ON p.id = b.file_id
+                          WHERE b.bucket_id IN ({placeholders})"
+                    );
+                    let mut stmt = conn
+                        .prepare(&sql)
+                        .map_err(|e| format!("prepare delta_bucket_deps query: {e}"))?;
+                    let rows = stmt
+                        .query_map(params_from_iter(chunk.iter()), |row| {
+                            row.get::<_, String>(0)
+                        })
+                        .map_err(|e| format!("query delta_bucket_deps: {e}"))?;
+                    for row in rows {
+                        let path = row.map_err(|e| e.to_string())?;
+                        if !changed_or_deleted.contains(&path) {
+                            invalidated.insert(path);
+                        }
+                    }
+                }
             }
-            (seam_blob, usage_json, raw)
+            (
+                seam_blob,
+                base_seam_blob,
+                usage_json,
+                invalidated.into_iter().collect(),
+            )
         };
 
+        if let Some(base_seam) = base_seam_blob {
+            let _: devmap_resolve::resolver::SeamIndexState = decode_zst_bincode(&base_seam)?;
+        }
         let seam_state: devmap_resolve::resolver::SeamIndexState = decode_zst_bincode(&seam_blob)?;
         let usage: ResolutionBudgetUsage = serde_json::from_str(&usage_json)
             .map_err(|e| format!("decode delta usage_json: {e}"))?;
-        let mut file_index_deps = BTreeMap::new();
-        for (path, deps_blob) in raw_deps {
-            file_index_deps.insert(path, decode_deps_blob(&deps_blob)?);
-        }
-        Ok(ResolutionMetaSnapshot {
-            file_index_deps,
-            seam_state,
-            usage,
-        })
+        Ok((
+            ResolutionMetaSnapshot {
+                file_index_deps: BTreeMap::new(),
+                seam_state,
+                usage,
+            },
+            invalidated_paths,
+        ))
     }
 
     /// Load [`ResolutionEdgesSnapshot`] (non-`WiredTo` edges and unresolved
@@ -518,13 +1006,28 @@ impl Store {
         type RawEdgeBlobs = Vec<(Vec<u8>, Vec<u8>)>;
         let (wired_to_blob, raw_rows): (Vec<u8>, RawEdgeBlobs) = {
             let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
-            let wired_to_blob: Vec<u8> = conn
-                .query_row(
-                    "SELECT wired_to_edges_blob FROM delta_resolution_meta WHERE singleton = 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|e| format!("read delta wired_to_edges_blob from SQLite: {e}"))?;
+            let patch_wired_to: Option<Vec<u8>> =
+                if Self::relation_is_table(&conn, "delta_patch_meta").map_err(|e| e.to_string())? {
+                    conn.query_row(
+                        "SELECT wired_to_edges_blob FROM delta_patch_meta WHERE singleton = 1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .optional()
+                    .map_err(|e| format!("read delta_patch_meta wired_to_edges_blob: {e}"))?
+                } else {
+                    None
+                };
+            let wired_to_blob: Vec<u8> = match patch_wired_to {
+                Some(blob) => blob,
+                None => conn
+                    .query_row(
+                        "SELECT wired_to_edges_blob FROM delta_resolution_meta WHERE singleton = 1",
+                        [],
+                        |row| row.get(0),
+                    )
+                    .map_err(|e| format!("read delta wired_to_edges_blob from SQLite: {e}"))?,
+            };
             let mut stmt = conn
                 .prepare(
                     "SELECT d.edges_blob, d.unresolved_blob
@@ -602,6 +1105,32 @@ impl Store {
             params![i64::from(generation_id)],
             |r| r.get(0),
         )?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// Count how many pending resolver patch rows currently exist in
+    /// `delta_resolver_patches`.
+    pub fn delta_resolver_patch_count(&self) -> rusqlite::Result<usize> {
+        let conn = lock_conn(&self.conn)?;
+        if !Self::relation_is_table(&conn, "delta_resolver_patches")? {
+            return Ok(0);
+        }
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM delta_resolver_patches", [], |r| {
+                r.get(0)
+            })?;
+        Ok(usize::try_from(count).unwrap_or(0))
+    }
+
+    /// Count how many `(bucket_id, file_id)` rows currently exist in
+    /// `delta_bucket_deps`.
+    pub fn delta_bucket_deps_count(&self) -> rusqlite::Result<usize> {
+        let conn = lock_conn(&self.conn)?;
+        if !Self::relation_is_table(&conn, "delta_bucket_deps")? {
+            return Ok(0);
+        }
+        let count: i64 =
+            conn.query_row("SELECT COUNT(*) FROM delta_bucket_deps", [], |r| r.get(0))?;
         Ok(usize::try_from(count).unwrap_or(0))
     }
 }
