@@ -276,3 +276,41 @@ func TestBuildServerAndCacheWiresCacheMaxBytes(t *testing.T) {
 		t.Fatalf("expected RepoCacheManager.MaxBytes()=%d, got %d", wantMaxBytes, repoCache.MaxBytes())
 	}
 }
+
+func TestBuildServerRepoCacheConfigFailClosed(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(key),
+	})
+	keyPath := filepath.Join(t.TempDir(), "app.pem")
+	if err := os.WriteFile(keyPath, pemBytes, 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	t.Setenv("DEVCOUNCIL_WEBHOOK_SECRET", "whsec_repocache_cfg")
+	t.Setenv("DEVCOUNCIL_REPOCACHE_INGRESS_SECRET", "")
+
+	// --repo-cache-url without DEVCOUNCIL_REPOCACHE_INGRESS_SECRET must fail closed.
+	if _, err := buildServerFromEnv(appConfig{
+		appID:          "999",
+		privateKeyFile: keyPath,
+		repoCacheURL:   "https://repocache.internal",
+	}); err == nil {
+		t.Fatalf("expected fail-closed error when --repo-cache-url is set without DEVCOUNCIL_REPOCACHE_INGRESS_SECRET")
+	}
+
+	// With secret set, build succeeds.
+	t.Setenv("DEVCOUNCIL_REPOCACHE_INGRESS_SECRET", "ingress-secret")
+	srv, err := buildServerFromEnv(appConfig{
+		appID:          "999",
+		privateKeyFile: keyPath,
+		repoCacheURL:   "https://repocache.internal",
+	})
+	if err != nil {
+		t.Fatalf("expected valid repo-cache config to succeed, got %v", err)
+	}
+	defer srv.Shutdown(t.Context())
+}

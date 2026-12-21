@@ -17,6 +17,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/repocache"
 )
 
 const (
@@ -30,6 +31,13 @@ const (
 	DefaultRateLimitPerMinute = 30
 )
 
+// RepoCacheCheckoutLeaser refreshes a tenant-isolated warm bare mirror in the
+// sandboxed repo-cache service and mints a single-job, short-lived checkout
+// lease token for `manvi-review-worker`.
+type RepoCacheCheckoutLeaser interface {
+	SyncAndLease(ctx context.Context, req repocache.SyncAndLeaseRequest) (repocache.SyncAndLeaseResponse, error)
+}
+
 // ServerConfig configures the hosted DevCouncil PR Gate GitHub App server.
 type ServerConfig struct {
 	WebhookSecret        string
@@ -38,6 +46,7 @@ type ServerConfig struct {
 	Runner               Runner
 	Notifier             RelayNotifier
 	ReviewDispatcher     ReviewDispatcher
+	RepoCache            RepoCacheCheckoutLeaser
 	ReviewCallbackSecret string
 	ReviewCallbackURL    string
 	ReviewSigners        dc.ReviewSigners
@@ -777,6 +786,30 @@ func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken stri
 		devMapSlices = BuildReviewDispatchSlices(sliceArtifact)
 	}
 
+	var (
+		checkoutLeaseToken     string
+		checkoutLeaseExpiresAt string
+	)
+	if s.cfg.RepoCache != nil {
+		leaseResp, leaseErr := s.cfg.RepoCache.SyncAndLease(ctx, repocache.SyncAndLeaseRequest{
+			JobID:          job.deliveryID,
+			InstallationID: job.installation.ID,
+			Owner:          job.owner,
+			Repo:           job.repoName,
+			CloneURL:       cloneURL,
+			InstallToken:   installToken,
+			BaseSHA:        job.baseSHA,
+			HeadSHA:        job.headSHA,
+		})
+		if leaseErr != nil || strings.TrimSpace(leaseResp.LeaseToken) == "" {
+			// Fail closed: do not dispatch metered review without a valid
+			// checkout lease token when a repo-cache service is configured.
+			return
+		}
+		checkoutLeaseToken = strings.TrimSpace(leaseResp.LeaseToken)
+		checkoutLeaseExpiresAt = strings.TrimSpace(leaseResp.ExpiresAt)
+	}
+
 	reviewCheckResp, err := s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, buildInProgressManviReviewCheckRun(job.headSHA))
 	if err != nil || reviewCheckResp == nil {
 		// Fail closed: do not dispatch metered review if Check Run creation fails.
@@ -788,24 +821,26 @@ func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken stri
 		nowFn = time.Now
 	}
 	dispatchReq := ReviewDispatchRequest{
-		Schema:            ReviewDispatchSchema,
-		JobID:             job.deliveryID,
-		InstallationID:    job.installation.ID,
-		CheckRunID:        reviewCheckResp.ID,
-		Owner:             job.owner,
-		Repo:              job.repoName,
-		PullNumber:        job.pullNumber,
-		BaseSHA:           job.baseSHA,
-		HeadSHA:           job.headSHA,
-		HeadRef:           job.headRef,
-		IsCrossRepository: job.crossRepository,
-		Title:             job.prTitle,
-		Description:       job.prBody,
-		DevMapSlices:      devMapSlices,
-		BudgetEnvelope:    reviewEnt.BudgetEnvelope,
-		EgressConsent:     reviewEnt.EgressConsent,
-		CallbackURL:       strings.TrimSpace(s.cfg.ReviewCallbackURL),
-		DispatchedAt:      nowFn().UTC().Format(time.RFC3339),
+		Schema:                 ReviewDispatchSchema,
+		JobID:                  job.deliveryID,
+		InstallationID:         job.installation.ID,
+		CheckRunID:             reviewCheckResp.ID,
+		Owner:                  job.owner,
+		Repo:                   job.repoName,
+		PullNumber:             job.pullNumber,
+		BaseSHA:                job.baseSHA,
+		HeadSHA:                job.headSHA,
+		HeadRef:                job.headRef,
+		IsCrossRepository:      job.crossRepository,
+		Title:                  job.prTitle,
+		Description:            job.prBody,
+		DevMapSlices:           devMapSlices,
+		CheckoutLeaseToken:     checkoutLeaseToken,
+		CheckoutLeaseExpiresAt: checkoutLeaseExpiresAt,
+		BudgetEnvelope:         reviewEnt.BudgetEnvelope,
+		EgressConsent:          reviewEnt.EgressConsent,
+		CallbackURL:            strings.TrimSpace(s.cfg.ReviewCallbackURL),
+		DispatchedAt:           nowFn().UTC().Format(time.RFC3339),
 	}
 
 	dispatchCtx, dispatchCancel := context.WithTimeout(ctx, 15*time.Second)

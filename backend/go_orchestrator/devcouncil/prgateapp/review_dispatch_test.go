@@ -20,6 +20,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/repocache"
 )
 
 type fakeReviewSliceRunner struct {
@@ -864,4 +865,123 @@ type staticEntitlementChecker struct {
 
 func (s staticEntitlementChecker) CheckPrivateRepo(_ context.Context, _ EntitlementRequest) (EntitlementResult, error) {
 	return s.res, s.err
+}
+
+type fakeRepoCacheLeaser struct {
+	mu      sync.Mutex
+	calls   int
+	lastReq repocache.SyncAndLeaseRequest
+	resp    repocache.SyncAndLeaseResponse
+	err     error
+}
+
+func (f *fakeRepoCacheLeaser) SyncAndLease(_ context.Context, req repocache.SyncAndLeaseRequest) (repocache.SyncAndLeaseResponse, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.calls++
+	f.lastReq = req
+	if f.err != nil {
+		return repocache.SyncAndLeaseResponse{}, f.err
+	}
+	return f.resp, nil
+}
+
+func TestDispatchManviReviewAttachesCheckoutLeaseAndFailsClosed(t *testing.T) {
+	baseSHA := strings.Repeat("a", 40)
+	headSHA := strings.Repeat("b", 40)
+	now := time.Date(2026, 12, 21, 16, 0, 0, 0, time.UTC)
+
+	leaseTok, _, err := repocache.MintLeaseToken("lease-test-secret", repocache.CheckoutLeaseClaims{
+		JobID:          "deliv-lease-1",
+		InstallationID: 77,
+		Owner:          "acme",
+		Repo:           "payments",
+		BaseSHA:        baseSHA,
+		HeadSHA:        headSHA,
+	}, now)
+	if err != nil {
+		t.Fatalf("MintLeaseToken: %v", err)
+	}
+	expiresAt := now.Add(repocache.DefaultCheckoutLeaseTTL).UTC().Format(time.RFC3339)
+
+	var (
+		mu         sync.Mutex
+		dispatched []ReviewDispatchRequest
+	)
+	gh := &recordingGitHubClient{}
+	leaser := &fakeRepoCacheLeaser{
+		resp: repocache.SyncAndLeaseResponse{
+			LeaseToken: leaseTok,
+			LeaseID:    "lease-1",
+			ExpiresAt:  expiresAt,
+		},
+	}
+
+	srv := NewServer(ServerConfig{
+		WebhookSecret: "whsec",
+		GitHub:        gh,
+		RepoCache:     leaser,
+		ReviewDispatcher: reviewDispatchFunc(func(_ context.Context, req ReviewDispatchRequest) error {
+			mu.Lock()
+			dispatched = append(dispatched, req)
+			mu.Unlock()
+			return nil
+		}),
+		Now: func() time.Time { return now },
+	})
+	defer srv.Shutdown(context.Background())
+
+	job := prGateJob{
+		deliveryID:   "deliv-lease-1",
+		eventType:    "pull_request",
+		baseRef:      "main",
+		baseSHA:      baseSHA,
+		headSHA:      headSHA,
+		pullNumber:   42,
+		owner:        "acme",
+		repoName:     "payments",
+		installation: InstallationRef{ID: 77},
+		repository:   RepositoryBody{FullName: "acme/payments", Private: true},
+	}
+	ent := &EntitlementResult{
+		Allowed: true,
+		Review: &ReviewEntitlement{
+			Allowed:        true,
+			BudgetEnvelope: BudgetEnvelope{MaxSpendNanoUSD: 500_000_000, EnvelopeToken: "gpbe_signed"},
+			EgressConsent:  EgressConsent{Approved: true, Provider: EgressProviderAWSBedrock},
+		},
+	}
+
+	srv.maybeDispatchManviReview(context.Background(), "ghs_install_tok", job, ent)
+
+	mu.Lock()
+	gotCount := len(dispatched)
+	var gotReq ReviewDispatchRequest
+	if gotCount > 0 {
+		gotReq = dispatched[0]
+	}
+	mu.Unlock()
+
+	if gotCount != 1 {
+		t.Fatalf("expected 1 dispatched review, got %d", gotCount)
+	}
+	if gotReq.CheckoutLeaseToken != leaseTok {
+		t.Fatalf("expected checkout_lease_token=%q, got %q", leaseTok, gotReq.CheckoutLeaseToken)
+	}
+	if gotReq.CheckoutLeaseExpiresAt != expiresAt {
+		t.Fatalf("expected checkout_lease_expires_at=%q, got %q", expiresAt, gotReq.CheckoutLeaseExpiresAt)
+	}
+	if leaser.lastReq.InstallToken != "ghs_install_tok" {
+		t.Fatalf("expected SyncAndLease to receive installation token for mirror refresh")
+	}
+
+	// Fail closed when repo-cache returns an error: zero dispatch.
+	leaser.err = io.ErrUnexpectedEOF
+	srv.maybeDispatchManviReview(context.Background(), "ghs_install_tok", job, ent)
+	mu.Lock()
+	afterErrCount := len(dispatched)
+	mu.Unlock()
+	if afterErrCount != 1 {
+		t.Fatalf("expected fail-closed skip when repo-cache fails, got %d dispatches", afterErrCount)
+	}
 }

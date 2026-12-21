@@ -1,6 +1,6 @@
 //go:build !linux
 
-package prgateapp
+package repocache
 
 import "os"
 

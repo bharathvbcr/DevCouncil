@@ -178,10 +178,10 @@ func (c *ephemeralCheckout) cleanup() {
 	}
 	if c.lease != nil && c.mirrorDir != "" && c.repoDir != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		c.lease.entry.mu.Lock()
+		c.lease.Lock()
 		_, _ = runHardenedGit(ctx, c.mirrorDir, c.noAuthGitEnv, "worktree", "remove", "--force", c.repoDir)
 		_, _ = runHardenedGit(ctx, c.mirrorDir, c.noAuthGitEnv, "worktree", "prune")
-		c.lease.entry.mu.Unlock()
+		c.lease.Unlock()
 		cancel()
 		c.lease.Release()
 		c.lease = nil
@@ -257,10 +257,10 @@ func (r *CLIRunner) prepareCheckout(runCtx context.Context, req RunRequest) (*ep
 			if lease != nil {
 				if mirrorDir != "" {
 					cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
-					lease.entry.mu.Lock()
+					lease.Lock()
 					_, _ = runHardenedGit(cleanCtx, mirrorDir, noAuthGitEnv, "worktree", "remove", "--force", repoDir)
 					_, _ = runHardenedGit(cleanCtx, mirrorDir, noAuthGitEnv, "worktree", "prune")
-					lease.entry.mu.Unlock()
+					lease.Unlock()
 					cleanCancel()
 				}
 				lease.Release()
@@ -337,7 +337,7 @@ func (r *CLIRunner) prepareCheckout(runCtx context.Context, req RunRequest) (*ep
 		if err != nil {
 			return nil, err
 		}
-		mirrorDir = lease.entry.mirrorDir
+		mirrorDir = lease.MirrorDir()
 
 		fetchedSiblings, dedupDegraded, err = r.prepareWarmMirrorWorktree(
 			runCtx, lease, mirrorDir, repoDir, req,
@@ -392,8 +392,8 @@ func (r *CLIRunner) prepareWarmMirrorWorktree(
 	maxDepth int,
 	maxDeepenAttempts int,
 ) ([]SiblingPR, []string, error) {
-	lease.entry.mu.Lock()
-	defer lease.entry.mu.Unlock()
+	lease.Lock()
+	defer lease.Unlock()
 
 	mirrorGit := func(env []string, args ...string) (string, error) {
 		return runHardenedGit(runCtx, mirrorDir, env, args...)
@@ -1166,7 +1166,7 @@ func (r *CLIRunner) snapshotKeyForBase(ctx context.Context, checkout *ephemeralC
 		DevMapVersion:  binVer,
 		SchemaVersion:  schemaVer,
 	}
-	if !key.valid() {
+	if !key.Valid() {
 		return SnapshotKey{}, false
 	}
 	return key, true
