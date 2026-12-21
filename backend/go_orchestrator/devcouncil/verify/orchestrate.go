@@ -154,7 +154,7 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 		if resolved, err := ParseSandbox(in.Sandbox); err == nil {
 			meta.Sandbox = resolved
 			if (resolved == SandboxSeatbeltRO || resolved == SandboxBwrapRO) && in.RunCommand == nil && in.Root != "" {
-				in.RunCommand = RunSandboxedCommandWithEnv(ctx, in.Root, in.EnvPolicy)
+				in.RunCommand = RunSandboxedCommandWithEnvAndTimeout(ctx, in.Root, in.EnvPolicy, in.VerificationConfig.Execution.CommandTimeoutDuration())
 			}
 		} else {
 			meta.Sandbox = in.Sandbox
@@ -1387,7 +1387,7 @@ func VerifyTask(ctx context.Context, root string, client *store.Client, taskID s
 	}
 	runCmd := RunCommandWithEnvAndTimeout(ctx, root, envPolicy, verifyCfg.Execution.CommandTimeoutDuration())
 	if resolvedSandbox == SandboxSeatbeltRO || resolvedSandbox == SandboxBwrapRO {
-		runCmd = RunSandboxedCommandWithEnv(ctx, root, envPolicy)
+		runCmd = RunSandboxedCommandWithEnvAndTimeout(ctx, root, envPolicy, verifyCfg.Execution.CommandTimeoutDuration())
 	}
 	// Pass every declared ChangeReadOnly file unconditionally into OraclePaths
 	// without pre-filtering by existence or regular-file mode. Pre-filtering

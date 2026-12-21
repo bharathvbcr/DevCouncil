@@ -302,8 +302,17 @@ func ComputeGoTestClosure(ctx context.Context, root string, pkgPatterns []string
 // RunSandboxedCommandWithEnv binds RunSandboxedVerificationCommand to CommandTimeout
 // for use as Input.RunCommand when SandboxSeatbeltRO or SandboxBwrapRO is selected.
 func RunSandboxedCommandWithEnv(ctx context.Context, root string, envPolicy EnvPolicy) func(string) CommandOutcome {
+	return RunSandboxedCommandWithEnvAndTimeout(ctx, root, envPolicy, CommandTimeout)
+}
+
+// RunSandboxedCommandWithEnvAndTimeout is RunSandboxedCommandWithEnv with an explicit
+// per-command timeout (e.g. from execution.command_timeout in .devcouncil/config.yaml).
+func RunSandboxedCommandWithEnvAndTimeout(ctx context.Context, root string, envPolicy EnvPolicy, timeout time.Duration) func(string) CommandOutcome {
+	if timeout <= 0 {
+		timeout = CommandTimeout
+	}
 	return func(command string) CommandOutcome {
-		return RunSandboxedVerificationCommand(ctx, root, command, CommandTimeout, envPolicy)
+		return RunSandboxedVerificationCommand(ctx, root, command, timeout, envPolicy)
 	}
 }
 
