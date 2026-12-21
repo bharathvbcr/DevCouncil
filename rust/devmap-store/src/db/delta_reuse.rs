@@ -15,6 +15,9 @@
 //!   state.
 
 use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+#[cfg(feature = "parse")]
+use std::sync::atomic::{AtomicU64, Ordering};
 
 #[cfg(feature = "parse")]
 use super::Store;
@@ -41,6 +44,170 @@ use rusqlite::{params, OptionalExtension, Transaction};
 #[cfg(feature = "parse")]
 const DELTA_ZSTD_LEVEL: i32 = 1;
 
+#[cfg(feature = "parse")]
+static DELTA_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Allocate a unique temporary file path inside `std::env::temp_dir()`.
+#[cfg(feature = "parse")]
+pub(crate) fn unique_temp_path(prefix: &str, suffix: &str) -> PathBuf {
+    let pid = std::process::id();
+    let seq = DELTA_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    std::env::temp_dir().join(format!(".{prefix}.{pid}.{seq}.{suffix}"))
+}
+
+/// Hint the system allocator on Linux/glibc to return freed heap pages
+/// (including non-main-arena pages from short-lived streaming reader threads)
+/// back to the OS at Stage 4 sub-phase boundaries.
+#[cfg(all(feature = "parse", target_os = "linux", target_env = "gnu"))]
+pub(crate) fn release_freed_heap_pages() {
+    extern "C" {
+        fn malloc_trim(pad: usize) -> i32;
+    }
+    unsafe {
+        let _ = malloc_trim(0);
+    }
+}
+
+#[cfg(all(feature = "parse", not(all(target_os = "linux", target_env = "gnu"))))]
+pub(crate) fn release_freed_heap_pages() {}
+
+/// RAII temporary file in `std::env::temp_dir()` holding a pre-encoded blob
+/// (such as the compressed `resolver_snapshot_blob`) so large buffers do not
+/// stay resident in RAM across Stage 3/4.
+///
+/// Unlinks the backing file automatically on [`Drop`].
+#[derive(Debug)]
+pub struct TempBlobFile {
+    path: PathBuf,
+}
+
+impl TempBlobFile {
+    #[cfg(feature = "parse")]
+    pub(crate) fn from_path(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    pub fn read_all(&self) -> Result<Vec<u8>, String> {
+        std::fs::read(&self.path)
+            .map_err(|e| format!("read temp blob {}: {e}", self.path.display()))
+    }
+}
+
+impl Drop for TempBlobFile {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+/// RAII temporary zstd sidecar holding pre-encoded per-file `(file_path,
+/// deps_blob, unresolved_blob)` chunks produced by Stage 2 streaming resolution
+/// for `delta_file_state`.
+///
+/// Unlinks the backing file automatically on [`Drop`].
+#[derive(Debug)]
+pub struct StreamedDeltaFileState {
+    path: PathBuf,
+}
+
+impl StreamedDeltaFileState {
+    #[cfg(feature = "parse")]
+    pub(crate) fn from_path(path: PathBuf) -> Self {
+        Self { path }
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Stream framed chunks of `(file_path, deps_blob, unresolved_blob)` from
+    /// the temporary zstd sidecar without loading all rows into memory at once,
+    /// pipelining decompression on a background thread.
+    #[cfg(feature = "parse")]
+    pub(crate) fn for_each_chunk<F>(&self, mut on_chunk: F) -> Result<(), String>
+    where
+        F: FnMut(Vec<(String, Vec<u8>, Vec<u8>)>) -> Result<(), String>,
+    {
+        use std::io::Read;
+        let file = std::fs::File::open(&self.path).map_err(|e| {
+            format!(
+                "open streamed delta file state {}: {e}",
+                self.path.display()
+            )
+        })?;
+        let decoder = zstd::stream::Decoder::new(file).map_err(|e| {
+            format!(
+                "zstd decoder init for streamed delta file state {}: {e}",
+                self.path.display()
+            )
+        })?;
+        let path = &self.path;
+        let (tx, rx) =
+            std::sync::mpsc::sync_channel::<Result<Vec<(String, Vec<u8>, Vec<u8>)>, String>>(0);
+        let res = std::thread::scope(|scope| {
+            scope.spawn(move || {
+                let mut decoder = decoder;
+                let mut len_buf = [0u8; 4];
+                let mut payload = Vec::new();
+                loop {
+                    if let Err(e) = decoder.read_exact(&mut len_buf) {
+                        let _ = tx.send(Err(format!(
+                            "read chunk length from streamed delta file state {}: {e}",
+                            path.display()
+                        )));
+                        return;
+                    }
+                    let len = u32::from_le_bytes(len_buf) as usize;
+                    if len == 0 {
+                        return;
+                    }
+                    payload.resize(len, 0);
+                    if let Err(e) = decoder.read_exact(&mut payload) {
+                        let _ = tx.send(Err(format!(
+                            "read chunk payload from streamed delta file state {}: {e}",
+                            path.display()
+                        )));
+                        return;
+                    }
+                    match devmap_resolve::resolver::bincodec::from_bytes::<
+                        Vec<(String, Vec<u8>, Vec<u8>)>,
+                    >(&payload)
+                    {
+                        Ok(decoded) => {
+                            if tx.send(Ok(decoded)).is_err() {
+                                return;
+                            }
+                        }
+                        Err(e) => {
+                            let _ = tx.send(Err(format!(
+                                "decode chunk from streamed delta file state {}: {e}",
+                                path.display()
+                            )));
+                            return;
+                        }
+                    }
+                }
+            });
+            for item in rx {
+                let decoded = item?;
+                on_chunk(decoded)?;
+            }
+            Ok(())
+        });
+        release_freed_heap_pages();
+        res
+    }
+}
+
+impl Drop for StreamedDeltaFileState {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
 /// Pre-encoded delta reuse payload passed into [`crate::GenerationWriteOpts`]
 /// so `save_generation_timed_with_policy` can persist delta metadata atomically
 /// alongside the committed generation without keeping `Resolver` alive during
@@ -66,7 +233,7 @@ pub struct DeltaGenerationPersist {
 }
 
 #[cfg(feature = "parse")]
-fn encode_deps_blob(deps: &[u64]) -> Vec<u8> {
+pub(crate) fn encode_deps_blob(deps: &[u64]) -> Vec<u8> {
     let mut out = Vec::with_capacity(deps.len().saturating_mul(8));
     for &bucket in deps {
         out.extend_from_slice(&bucket.to_le_bytes());
@@ -90,7 +257,7 @@ fn decode_deps_blob(bytes: &[u8]) -> Result<Vec<u64>, String> {
 }
 
 #[cfg(feature = "parse")]
-fn encode_zst_bincode<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, String> {
+pub(crate) fn encode_zst_bincode<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, String> {
     let mut encoder = zstd::stream::Encoder::new(Vec::new(), DELTA_ZSTD_LEVEL)
         .map_err(|e| format!("zstd encoder init failed: {e}"))?;
     encoder
@@ -124,6 +291,39 @@ pub fn encode_resolver_snapshot_zst(resolver: &Resolver) -> Result<Vec<u8>, Stri
     encoder
         .finish()
         .map_err(|e| format!("zstd encoder finish failed: {e}"))
+}
+
+/// Stream-compress a [`Resolver`] snapshot directly into a checksummed zstd
+/// temporary file in `std::env::temp_dir()` so the ~58 MiB compressed blob does
+/// not remain resident in heap memory across Stage 3/4.
+#[cfg(feature = "parse")]
+pub fn encode_resolver_snapshot_zst_to_temp_file(
+    resolver: &Resolver,
+) -> Result<TempBlobFile, String> {
+    use std::io::Write;
+    let path = unique_temp_path("devmap-resolver-snapshot", "bin.zst.tmp");
+    let write_res = (|| -> Result<(), String> {
+        let file = std::fs::File::create(&path)
+            .map_err(|e| format!("create resolver snapshot temp {}: {e}", path.display()))?;
+        let buf = std::io::BufWriter::with_capacity(64 * 1024, file);
+        let mut encoder = zstd::stream::Encoder::new(buf, DELTA_ZSTD_LEVEL)
+            .map_err(|e| format!("zstd encoder init failed: {e}"))?;
+        encoder
+            .include_checksum(true)
+            .map_err(|e| format!("zstd checksum enable failed: {e}"))?;
+        resolver.write_snapshot(&mut encoder)?;
+        let mut buf = encoder
+            .finish()
+            .map_err(|e| format!("zstd encoder finish failed: {e}"))?;
+        buf.flush()
+            .map_err(|e| format!("flush resolver snapshot temp {}: {e}", path.display()))?;
+        Ok(())
+    })();
+    if let Err(err) = write_res {
+        let _ = std::fs::remove_file(&path);
+        return Err(err);
+    }
+    Ok(TempBlobFile::from_path(path))
 }
 
 /// Compress a `SeamIndexState` into a checksummed zstd byte buffer for
@@ -179,12 +379,15 @@ fn previous_resolution_was_capped_or_degraded(status: &AnalysisStatus) -> bool {
 impl Store {
     /// Persist or clear SQLite delta reuse metadata inside the active
     /// generation commit transaction.
+    #[allow(clippy::too_many_arguments)]
     pub(super) fn persist_delta_state_in_tx(
         tx: &Transaction<'_>,
         gen_id: u32,
         path_ids: &mut std::collections::HashMap<String, u32>,
         resolution: &ResolutionResult,
         delta_state: Option<&DeltaGenerationPersist>,
+        resolver_snapshot_file: Option<&TempBlobFile>,
+        streamed_file_state: Option<&StreamedDeltaFileState>,
         deleted_paths: &[String],
     ) -> rusqlite::Result<()> {
         if !Self::relation_is_table(tx, "delta_resolution_meta")?
@@ -205,6 +408,17 @@ impl Store {
             .filter(|e| e.edge_kind == EdgeKind::WiredTo)
             .collect();
         let wired_to_blob = encode_zst_bincode(&wired_to_edges).map_err(refusal)?;
+        drop(wired_to_edges);
+
+        let resolver_snapshot_owned: Option<Vec<u8>> =
+            if let Some(temp_file) = resolver_snapshot_file {
+                Some(temp_file.read_all().map_err(refusal)?)
+            } else {
+                None
+            };
+        let resolver_snapshot_slice: &[u8] = resolver_snapshot_owned
+            .as_deref()
+            .unwrap_or(delta.resolver_snapshot_blob.as_slice());
 
         tx.execute(
             "INSERT INTO delta_resolution_meta (
@@ -240,10 +454,14 @@ impl Store {
                 delta.limits_json.as_str(),
                 delta.usage_json.as_str(),
                 delta.seam_state_blob.as_slice(),
-                delta.resolver_snapshot_blob.as_slice(),
+                resolver_snapshot_slice,
                 wired_to_blob.as_slice(),
             ],
         )?;
+        // Free the ~58 MiB resolver snapshot buffer and wired_to blob immediately
+        // after binding them to SQLite.
+        drop(resolver_snapshot_owned);
+        drop(wired_to_blob);
 
         if delta.full_replace_file_state {
             tx.execute("DELETE FROM delta_file_state", [])?;
@@ -255,6 +473,72 @@ impl Store {
             for path in deleted_paths {
                 del_stmt.execute(params![path])?;
             }
+        }
+
+        if let Some(streamed) = streamed_file_state {
+            let mut edges_by_file: std::collections::HashMap<&str, Vec<&ResolvedEdge>> =
+                std::collections::HashMap::new();
+            for edge in &resolution.edges {
+                if edge.edge_kind == EdgeKind::WiredTo {
+                    continue;
+                }
+                edges_by_file
+                    .entry(edge.source_file.as_str())
+                    .or_default()
+                    .push(edge);
+            }
+
+            let mut upsert_stmt = tx.prepare(
+                "INSERT INTO delta_file_state
+                    (file_id, generation_id, deps_blob, edges_blob, unresolved_blob)
+                 VALUES (?1, ?2, ?3, ?4, ?5)
+                 ON CONFLICT(file_id) DO UPDATE SET
+                    generation_id = excluded.generation_id,
+                    deps_blob = excluded.deps_blob,
+                    edges_blob = excluded.edges_blob,
+                    unresolved_blob = excluded.unresolved_blob",
+            )?;
+
+            type EncodedDeltaRow = (String, Vec<u8>, Vec<u8>, Vec<u8>);
+            let mut sql_err: Option<rusqlite::Error> = None;
+            let stream_res = streamed.for_each_chunk(|chunk| {
+                let encoded: Result<Vec<EncodedDeltaRow>, String> = chunk
+                    .into_par_iter()
+                    .map(|(path, deps_blob, unresolved_blob)| {
+                        let file_edges = edges_by_file
+                            .get(path.as_str())
+                            .map_or(&[][..], Vec::as_slice);
+                        let edges_blob = encode_zst_bincode(&file_edges)?;
+                        Ok((path, deps_blob, edges_blob, unresolved_blob))
+                    })
+                    .collect();
+                let encoded = encoded?;
+                for (path, deps_blob, edges_blob, unresolved_blob) in encoded {
+                    let file_id = match Self::ensure_path_id_cached(tx, path_ids, &path) {
+                        Ok(id) => id,
+                        Err(err) => {
+                            sql_err = Some(err);
+                            return Err("sqlite path_id error".to_string());
+                        }
+                    };
+                    if let Err(err) = upsert_stmt.execute(params![
+                        file_id,
+                        i64::from(gen_id),
+                        deps_blob.as_slice(),
+                        edges_blob.as_slice(),
+                        unresolved_blob.as_slice(),
+                    ]) {
+                        sql_err = Some(err);
+                        return Err("sqlite upsert error".to_string());
+                    }
+                }
+                Ok(())
+            });
+            if let Some(err) = sql_err {
+                return Err(err);
+            }
+            stream_res.map_err(refusal)?;
+            return Ok(());
         }
 
         if delta.affected_file_deps.is_empty() {

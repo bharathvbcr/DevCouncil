@@ -124,13 +124,57 @@ pub fn analyze_with_packages(
     discovery: DiscoveryCoverage,
     packages: Option<&devmap_extract::PackageManifestSet>,
 ) -> AnalysisSummary {
+    analyze_with_packages_inner(extractions, resolution, None, None, discovery, packages)
+}
+
+/// Streaming variant of [`analyze_with_packages`] that consumes a compact
+/// [`devmap_resolve::UnresolvedAnalysisSummary`] instead of requiring the full
+/// `resolution.unresolved` vector in heap memory.
+pub fn analyze_with_packages_streaming(
+    extractions: &[Extraction],
+    resolution: &ResolutionResult,
+    unresolved_summary: &devmap_resolve::UnresolvedAnalysisSummary,
+    site_byte_lookup: Option<liveness::SiteByteLookup<'_>>,
+    discovery: DiscoveryCoverage,
+    packages: Option<&devmap_extract::PackageManifestSet>,
+) -> AnalysisSummary {
+    analyze_with_packages_inner(
+        extractions,
+        resolution,
+        Some(unresolved_summary),
+        site_byte_lookup,
+        discovery,
+        packages,
+    )
+}
+
+fn analyze_with_packages_inner(
+    extractions: &[Extraction],
+    resolution: &ResolutionResult,
+    unresolved_summary: Option<&devmap_resolve::UnresolvedAnalysisSummary>,
+    site_byte_lookup: Option<liveness::SiteByteLookup<'_>>,
+    discovery: DiscoveryCoverage,
+    packages: Option<&devmap_extract::PackageManifestSet>,
+) -> AnalysisSummary {
     let discovery_refused_files = discovery.refused_files();
     let over_limit_files = discovery.over_limit_files();
-    let liveness = analyze_liveness_with_coverage(extractions, resolution, discovery);
+    let liveness = match unresolved_summary {
+        Some(summary) => liveness::analyze_liveness_with_coverage_streaming(
+            extractions,
+            resolution,
+            summary,
+            site_byte_lookup,
+            discovery,
+        ),
+        None => analyze_liveness_with_coverage(extractions, resolution, discovery),
+    };
     let dead_symbols = liveness.reports;
     let detection = detect_communities_with_packages(extractions, resolution, packages);
     let clone_coverage = clone_coverage(extractions);
-    let budget_reason = resolution_budget_reason(resolution);
+    let budget_reason = match unresolved_summary {
+        Some(summary) => resolution_budget_reason_from_gaps(&summary.budget_gaps),
+        None => resolution_budget_reason(resolution),
+    };
     let corpus_wide = detection.degraded.is_some() || budget_reason.is_some();
     let status = match combine_reasons(
         combine_reasons(
@@ -153,6 +197,15 @@ pub fn analyze_with_packages(
     });
 
     let total_symbols = extractions.iter().map(|e| e.symbols.len()).sum();
+    let unresolved_calls = unresolved_summary
+        .map(|s| s.total_unresolved)
+        .unwrap_or_else(|| resolution.unresolved.len());
+    let resolution_rate = match unresolved_summary {
+        Some(summary) => {
+            crate::resolution_rate::resolution_rate_with_summary(extractions, resolution, summary)
+        }
+        None => crate::resolution_rate::resolution_rate(extractions, resolution),
+    };
 
     AnalysisSummary {
         total_files: extractions.len(),
@@ -160,47 +213,13 @@ pub fn analyze_with_packages(
         total_edges: resolution.edges.len(),
         dead_symbols,
         communities: detection.communities,
-        // Computed, not asserted. This field was a literal `Ok` on every path,
-        // which made `AnalysisStatus::Partial` and `Timeout` unconstructible
-        // and the two arms rendering them unreachable — so N4's acceptance
-        // ("a check that could not run never reports as one that passed") was
-        // satisfied by a type that existed and a value that never varied.
-        //
-        // Two independent reasons now reach it, and both must. Clustering
-        // convergence answers "did the partition settle"; extraction coverage
-        // answers "was every file's calls looked for" — the second was the
-        // half nothing folded in, so a generation missing whole files' call
-        // edges reported `ok` and drove `graph_degraded = false`, which is what
-        // let a maximum-confidence proposal to delete working code out of a
-        // check that could not run. Concatenated rather than ranked because a
-        // reader acting on `Partial` needs every reason it holds, not the
-        // first one that happened to fire.
-        //
-        // A resolution budget that cut candidate lists is the third reason, and
-        // it rides this same status rather than a flag of its own: it was in the
-        // stderr line, the build JSON, the coverage-gap row and `status`, while
-        // `repo_map.json` said `graph_degraded: false` and `code_graph.json` said
-        // `analysis_status: ok`. Derived from the ledger rows (`budget_gaps`), so
-        // the daemon, which resolves under the default budgets and has no flags,
-        // reports it identically.
         status,
         partial_causes,
-        unresolved_calls: resolution.unresolved.len(),
+        unresolved_calls,
         clone_coverage,
-        // Recorded verbatim, unmeasured included. A caller that walked a tree
-        // reports what it refused; one that supplied its own corpus reports
-        // `None`, and the difference is what lets the daemon carry a real
-        // measurement forward without inventing one.
         discovery_refused_files,
-        // The whole list, charged or not: which of them cap the dead-code pass
-        // is liveness's decision, while `repo_map.json` names every file the
-        // graph is missing.
         over_limit_files,
-        // Computed here rather than in the CLI so every consumer of a summary
-        // reads one number: the CLI renders it, the store persists it, and the
-        // Python ratchet fences it. A rate computed at the point of printing is
-        // a rate nothing else can ratchet.
-        resolution_rate: crate::resolution_rate::resolution_rate(extractions, resolution),
+        resolution_rate,
         // Under a *stricter* coverage ceiling than every other verdict, because
         // the claim is stronger: a cluster finding is wrong outright if one
         // call edge into the component was missed, where the same missed edge
@@ -268,6 +287,12 @@ pub fn analyze_with_packages(
 /// differently.
 fn resolution_budget_reason(resolution: &ResolutionResult) -> Option<String> {
     let gaps = resolution.budget_gaps();
+    resolution_budget_reason_from_gaps(&gaps)
+}
+
+fn resolution_budget_reason_from_gaps(
+    gaps: &[devmap_resolve::ResolutionBudgetGap],
+) -> Option<String> {
     if gaps.is_empty() {
         return None;
     }

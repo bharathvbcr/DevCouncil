@@ -2584,9 +2584,16 @@ fn swift_member_may_witness(
 /// confident tier. The first site is the lexically smallest `(path, enclosing
 /// symbol)`, located to a byte by the call or reference that produced it, so a
 /// reader can jump straight to it and the choice is stable across builds.
+/// Optional callback to resolve the byte offsets of a batch of first call
+/// sites `(file_path, enclosing_symbol, callee_name)` when `Extraction::calls`
+/// was shed after Stage 2.
+pub type SiteByteLookup<'a> = &'a dyn Fn(&[(&str, &str, &str)]) -> Vec<Option<u32>>;
+
 fn attach_site_evidence(
     extractions: &[Extraction],
     resolution: &ResolutionResult,
+    unresolved_summary: Option<&UnresolvedAnalysisSummary>,
+    site_byte_lookup: Option<SiteByteLookup<'_>>,
     reports: &mut [DeadSymbolReport],
     pending: &[(usize, &str, &ExtractedSymbol)],
 ) {
@@ -2638,21 +2645,41 @@ fn attach_site_evidence(
             record_namesake_site(&mut found[slot], site);
         }
     }
-    for row in resolution
-        .unresolved
-        .iter()
-        .filter(|row| is_namesake_veto_row(row))
-    {
-        let Some(slots) = by_name.get(row.callee_name.as_str()) else {
-            continue;
-        };
-        for &slot in slots {
-            let site = (
-                row.source_file.as_str(),
-                row.source_symbol.as_str(),
-                row.callee_name.as_str(),
-            );
-            record_namesake_site(&mut found[slot], site);
+    if let Some(summary) = unresolved_summary {
+        for (&callee_name, slots) in &by_name {
+            let Some((count, (source_file, source_symbol))) =
+                summary.namesake_veto_sites.get(callee_name)
+            else {
+                continue;
+            };
+            let site = (source_file.as_str(), source_symbol.as_str(), callee_name);
+            for &slot in slots {
+                found[slot].0 = found[slot]
+                    .0
+                    .saturating_add(u32::try_from(*count).unwrap_or(u32::MAX));
+                match found[slot].1 {
+                    Some(prev) if prev <= site => {}
+                    _ => found[slot].1 = Some(site),
+                }
+            }
+        }
+    } else {
+        for row in resolution
+            .unresolved
+            .iter()
+            .filter(|row| is_namesake_veto_row(row))
+        {
+            let Some(slots) = by_name.get(row.callee_name.as_str()) else {
+                continue;
+            };
+            for &slot in slots {
+                let site = (
+                    row.source_file.as_str(),
+                    row.source_symbol.as_str(),
+                    row.callee_name.as_str(),
+                );
+                record_namesake_site(&mut found[slot], site);
+            }
         }
     }
 
@@ -2660,13 +2687,40 @@ fn attach_site_evidence(
         .iter()
         .map(|ext| (ext.file_path.as_str(), ext))
         .collect();
+    let mut batch_slots: Vec<usize> = Vec::new();
+    let mut batch_queries: Vec<(&str, &str, &str)> = Vec::new();
+    if site_byte_lookup.is_some() {
+        for (slot, _) in pending.iter().enumerate() {
+            if let Some((path, enclosing, callee)) = found[slot].1 {
+                if by_path.get(path).is_some_and(|ext| ext.calls.is_empty()) {
+                    batch_slots.push(slot);
+                    batch_queries.push((path, enclosing, callee));
+                }
+            }
+        }
+    }
+    let mut batch_results: HashMap<usize, u32> = HashMap::new();
+    if let Some(lookup) = site_byte_lookup {
+        if !batch_queries.is_empty() {
+            let resolved = lookup(&batch_queries);
+            for (slot, byte_opt) in batch_slots.into_iter().zip(resolved) {
+                if let Some(byte) = byte_opt {
+                    batch_results.insert(slot, byte);
+                }
+            }
+        }
+    }
     for (slot, (index, _, _)) in pending.iter().enumerate() {
         let (sites, first) = found[slot];
         let Some(report) = reports.get_mut(*index) else {
             continue;
         };
         let first_byte = first.and_then(|(path, enclosing, callee)| {
-            site_byte(by_path.get(path).copied()?, enclosing, callee)
+            if let Some(&byte) = batch_results.get(&slot) {
+                return Some(byte);
+            }
+            let ext = by_path.get(path).copied()?;
+            site_byte(ext, enclosing, callee)
         });
         report.evidence = Some(DeadEvidence {
             sites,
@@ -3653,6 +3707,14 @@ fn called_and_ambiguous_symbols(
     resolution: &ResolutionResult,
     test_scope: &TestScopeIndex,
 ) -> CallIndex {
+    called_and_ambiguous_symbols_with_summary(resolution, None, test_scope)
+}
+
+fn called_and_ambiguous_symbols_with_summary(
+    resolution: &ResolutionResult,
+    unresolved_summary: Option<&UnresolvedAnalysisSummary>,
+    test_scope: &TestScopeIndex,
+) -> CallIndex {
     // File-scoped called symbols: (target_file, symbol_name_or_qualified_name)
     let mut called_symbols: HashSet<(String, String)> = HashSet::new();
     let mut ambiguous_symbols: HashSet<(String, String)> = HashSet::new();
@@ -3696,31 +3758,60 @@ fn called_and_ambiguous_symbols(
         }
     }
 
-    for (row, candidates) in ambiguous_ledger_rows(resolution) {
-        if test_scope.is_test_source(&row.source_file, &row.source_symbol) {
-            continue;
+    if let Some(summary) = unresolved_summary {
+        for site in &summary.ambiguous_call_sites {
+            if test_scope.is_test_source(&site.source_file, &site.source_symbol) {
+                continue;
+            }
+            match site.resolution.as_ref() {
+                Resolution::AmbiguousGlobal { candidates, .. }
+                | Resolution::CappedGlobal { candidates, .. } => {
+                    for (file, symbol) in candidates.iter() {
+                        record_ambiguous(&mut ambiguous_symbols, file, symbol);
+                    }
+                }
+                _ => {}
+            }
         }
-        for (file, symbol) in candidates {
-            record_ambiguous(&mut ambiguous_symbols, file, symbol);
+        for (source_file, source_symbol, callee_name) in &summary.implicit_override_sites {
+            if test_scope.is_test_source(source_file, source_symbol) {
+                continue;
+            }
+            if let Some(short_caller) = source_symbol.rsplit("::").next() {
+                if let Some((type_name, _)) = short_caller.rsplit_once('.') {
+                    called_symbols
+                        .insert((source_file.clone(), format!("{type_name}.{callee_name}")));
+                    called_symbols.insert((source_file.clone(), callee_name.clone()));
+                }
+            }
         }
-    }
+    } else {
+        for (row, candidates) in ambiguous_ledger_rows(resolution) {
+            if test_scope.is_test_source(&row.source_file, &row.source_symbol) {
+                continue;
+            }
+            for (file, symbol) in candidates {
+                record_ambiguous(&mut ambiguous_symbols, file, symbol);
+            }
+        }
 
-    for u in &resolution.unresolved {
-        if u.kind != UnresolvedKind::Call {
-            continue;
-        }
-        if test_scope.is_test_source(&u.source_file, &u.source_symbol) {
-            continue;
-        }
-        if let Resolution::Unresolved { ref reason } = *u.resolution {
-            if reason == "implicit receiver method is overridden by an indexed subtype" {
-                if let Some(short_caller) = u.source_symbol.rsplit("::").next() {
-                    if let Some((type_name, _)) = short_caller.rsplit_once('.') {
-                        called_symbols.insert((
-                            u.source_file.clone(),
-                            format!("{type_name}.{}", u.callee_name),
-                        ));
-                        called_symbols.insert((u.source_file.clone(), u.callee_name.clone()));
+        for u in &resolution.unresolved {
+            if u.kind != UnresolvedKind::Call {
+                continue;
+            }
+            if test_scope.is_test_source(&u.source_file, &u.source_symbol) {
+                continue;
+            }
+            if let Resolution::Unresolved { ref reason } = *u.resolution {
+                if reason == "implicit receiver method is overridden by an indexed subtype" {
+                    if let Some(short_caller) = u.source_symbol.rsplit("::").next() {
+                        if let Some((type_name, _)) = short_caller.rsplit_once('.') {
+                            called_symbols.insert((
+                                u.source_file.clone(),
+                                format!("{type_name}.{}", u.callee_name),
+                            ));
+                            called_symbols.insert((u.source_file.clone(), u.callee_name.clone()));
+                        }
                     }
                 }
             }
@@ -4483,9 +4574,24 @@ pub(crate) fn peeled_dead_symbol_names(
 
 fn implicit_override_called_symbols(
     resolution: &ResolutionResult,
+    unresolved_summary: Option<&UnresolvedAnalysisSummary>,
     test_scope: &TestScopeIndex,
 ) -> HashSet<(String, String)> {
     let mut called = HashSet::new();
+    if let Some(summary) = unresolved_summary {
+        for (source_file, source_symbol, callee_name) in &summary.implicit_override_sites {
+            if test_scope.is_test_source(source_file, source_symbol) {
+                continue;
+            }
+            if let Some(short_caller) = source_symbol.rsplit("::").next() {
+                if let Some((type_name, _)) = short_caller.rsplit_once('.') {
+                    called.insert((source_file.clone(), format!("{type_name}.{callee_name}")));
+                    called.insert((source_file.clone(), callee_name.clone()));
+                }
+            }
+        }
+        return called;
+    }
     for u in &resolution.unresolved {
         if u.kind != UnresolvedKind::Call {
             continue;
@@ -4515,6 +4621,32 @@ pub fn analyze_liveness_with_coverage(
     resolution: &ResolutionResult,
     discovery: DiscoveryCoverage,
 ) -> LivenessOutcome {
+    analyze_liveness_inner(extractions, resolution, None, None, discovery)
+}
+
+pub fn analyze_liveness_with_coverage_streaming(
+    extractions: &[Extraction],
+    resolution: &ResolutionResult,
+    unresolved_summary: &UnresolvedAnalysisSummary,
+    site_byte_lookup: Option<SiteByteLookup<'_>>,
+    discovery: DiscoveryCoverage,
+) -> LivenessOutcome {
+    analyze_liveness_inner(
+        extractions,
+        resolution,
+        Some(unresolved_summary),
+        site_byte_lookup,
+        discovery,
+    )
+}
+
+fn analyze_liveness_inner(
+    extractions: &[Extraction],
+    resolution: &ResolutionResult,
+    unresolved_summary: Option<&UnresolvedAnalysisSummary>,
+    site_byte_lookup: Option<SiteByteLookup<'_>>,
+    discovery: DiscoveryCoverage,
+) -> LivenessOutcome {
     let mut coverage = extraction_coverage(extractions);
     // Folded in before the cap is applied, not after the reports are built: a
     // file discovery never read may hold the only call to a symbol here, so a
@@ -4532,10 +4664,19 @@ pub fn analyze_liveness_with_coverage(
     }
     // Computed once for the whole corpus: the join is name-only, so it has no
     // per-file component to recompute.
-    let unresolved_names = unresolved_namesake_names(resolution);
+    let unresolved_names: HashSet<&str> = if let Some(summary) = unresolved_summary {
+        summary
+            .namesake_veto_sites
+            .keys()
+            .map(String::as_str)
+            .collect()
+    } else {
+        unresolved_namesake_names(resolution)
+    };
 
     let test_scope = TestScopeIndex::from_extractions(extractions);
-    let (called_symbols, ambiguous_symbols) = called_and_ambiguous_symbols(resolution, &test_scope);
+    let (called_symbols, ambiguous_symbols) =
+        called_and_ambiguous_symbols_with_summary(resolution, unresolved_summary, &test_scope);
     // The exemptions, computed ahead of the cascade rather than inside it, so
     // `dead_clusters` can read the same set. See `symbol_exemption_index`: the
     // cluster pass seeded its live set from `is_exported` and wiring alone and
@@ -4853,7 +4994,8 @@ pub fn analyze_liveness_with_coverage(
         && !peel_candidates.is_empty()
         && peel_candidates.len() <= crate::dead_clusters::DEAD_CLUSTER_MAX_NODES
     {
-        let implicit_override = implicit_override_called_symbols(resolution, &test_scope);
+        let implicit_override =
+            implicit_override_called_symbols(resolution, unresolved_summary, &test_scope);
         let mut by_qualified: HashMap<&str, usize> = HashMap::with_capacity(peel_candidates.len());
         let mut by_file_name: HashMap<(&str, &str), Vec<usize>> = HashMap::new();
         for (idx, cand) in peel_candidates.iter().enumerate() {
@@ -5077,7 +5219,14 @@ pub fn analyze_liveness_with_coverage(
         }
     }
 
-    attach_site_evidence(extractions, resolution, &mut reports, &pending);
+    attach_site_evidence(
+        extractions,
+        resolution,
+        unresolved_summary,
+        site_byte_lookup,
+        &mut reports,
+        &pending,
+    );
 
     // Pass 2 (test reachability): classify every production-unreachable
     // non-exempt symbol as `unreferenced` or `tested_only` with its exact

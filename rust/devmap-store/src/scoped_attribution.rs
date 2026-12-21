@@ -297,3 +297,173 @@ pub fn build_scoped_attribution_buckets(
         .map(|(k, b)| (k, b.finish(unresolved)))
         .collect()
 }
+
+/// Owned bounded bucket builder used when streaming unresolved references in
+/// chunks without retaining the full-generation `Vec<UnresolvedReference>`.
+#[derive(Default)]
+struct BoundedOwnedBucketBuilder {
+    entries: Vec<(usize, ScopedAttributionSite)>,
+    overflow_count: u32,
+}
+
+impl BoundedOwnedBucketBuilder {
+    fn key_of(ord: usize, s: &ScopedAttributionSite) -> (&str, &str, usize) {
+        (s.source_file.as_str(), s.source_symbol.as_str(), ord)
+    }
+
+    fn push(&mut self, ord: usize, site: &UnresolvedReference) {
+        let new_key = (site.source_file.as_str(), site.source_symbol.as_str(), ord);
+        if self.entries.len() == SUMMARY_UNATTRIBUTED_SITES_PER_KEY {
+            self.overflow_count = self.overflow_count.saturating_add(1);
+            if let Some((last_ord, last_site)) = self.entries.last() {
+                if new_key >= Self::key_of(*last_ord, last_site) {
+                    return;
+                }
+            }
+            let pos = self
+                .entries
+                .binary_search_by(|(existing_ord, existing_site)| {
+                    Self::key_of(*existing_ord, existing_site).cmp(&new_key)
+                })
+                .unwrap_or_else(|p| p);
+            if pos < SUMMARY_UNATTRIBUTED_SITES_PER_KEY {
+                self.entries.insert(pos, (ord, owned_site(site)));
+                self.entries.truncate(SUMMARY_UNATTRIBUTED_SITES_PER_KEY);
+            }
+        } else {
+            let pos = self
+                .entries
+                .binary_search_by(|(existing_ord, existing_site)| {
+                    Self::key_of(*existing_ord, existing_site).cmp(&new_key)
+                })
+                .unwrap_or_else(|p| p);
+            self.entries.insert(pos, (ord, owned_site(site)));
+        }
+    }
+
+    fn finish(self) -> ScopedAttributionBucket {
+        let sites = self.entries.into_iter().map(|(_, s)| s).collect();
+        ScopedAttributionBucket {
+            sites,
+            overflow_count: self.overflow_count,
+        }
+    }
+}
+
+fn owned_site(u: &UnresolvedReference) -> ScopedAttributionSite {
+    ScopedAttributionSite {
+        source_file: u.source_file.clone(),
+        source_symbol: u.source_symbol.clone(),
+        callee_name: u.callee_name.clone(),
+        receiver: u.receiver.clone(),
+        classification: u.class.label().to_string(),
+    }
+}
+
+/// Streaming builder for `generation_scoped_attribution_buckets`.
+///
+/// Consumes unresolved references in bounded chunks, flushing per-file buckets
+/// at the end of each chunk while accumulating `Package` and `Lang` outer
+/// buckets until [`Self::finish`]. Produces byte-identical buckets to
+/// [`build_scoped_attribution_buckets`].
+pub struct ScopedAttributionStreamBuilder<'a> {
+    live_symbol_names: &'a HashSet<&'a str>,
+    package_manifests: Option<&'a devmap_extract::PackageManifestSet>,
+    outer_builders: BTreeMap<ScopedBucketKey, BoundedOwnedBucketBuilder>,
+    file_scope_cache: HashMap<String, (AttributionScopeKind, String)>,
+    next_ord: usize,
+}
+
+impl<'a> ScopedAttributionStreamBuilder<'a> {
+    pub fn new(
+        live_symbol_names: &'a HashSet<&'a str>,
+        package_manifests: Option<&'a devmap_extract::PackageManifestSet>,
+    ) -> Self {
+        Self {
+            live_symbol_names,
+            package_manifests,
+            outer_builders: BTreeMap::new(),
+            file_scope_cache: HashMap::new(),
+            next_ord: 0,
+        }
+    }
+
+    /// Ingest a chunk of unresolved references belonging to a disjoint set of
+    /// source files and return the completed `File`-scoped buckets for this
+    /// chunk.
+    pub fn push_chunk(
+        &mut self,
+        chunk: &[UnresolvedReference],
+    ) -> BTreeMap<ScopedBucketKey, ScopedAttributionBucket> {
+        let mut file_builders: BTreeMap<ScopedBucketKey, BoundedOwnedBucketBuilder> =
+            BTreeMap::new();
+        for site in chunk {
+            let ord = self.next_ord;
+            self.next_ord += 1;
+
+            if site.class.is_explained()
+                || !devmap_resolve::UNATTRIBUTED_LABELS.contains(&site.class.label())
+            {
+                continue;
+            }
+            if site.receiver.is_some()
+                && !self.live_symbol_names.contains(site.callee_name.as_str())
+            {
+                continue;
+            }
+
+            file_builders
+                .entry(ScopedBucketKey::new(
+                    AttributionScopeKind::File,
+                    site.source_file.as_str(),
+                    site.callee_name.as_str(),
+                ))
+                .or_default()
+                .push(ord, site);
+
+            let (outer_kind, outer_id) = if let Some(cached) =
+                self.file_scope_cache.get(site.source_file.as_str())
+            {
+                (cached.0, cached.1.as_str())
+            } else {
+                let computed = if let Some(pkg) = self
+                    .package_manifests
+                    .and_then(|m| m.owner_of(&site.source_file))
+                {
+                    (AttributionScopeKind::Package, pkg.package_id.clone())
+                } else {
+                    let family = LangFamily::from_lang(devmap_extract::languages::detect_language(
+                        Path::new(&site.source_file),
+                    ));
+                    (AttributionScopeKind::Lang, family.scope_id().to_string())
+                };
+                self.file_scope_cache
+                    .insert(site.source_file.clone(), computed);
+                let cached = &self.file_scope_cache[site.source_file.as_str()];
+                (cached.0, cached.1.as_str())
+            };
+
+            self.outer_builders
+                .entry(ScopedBucketKey::new(
+                    outer_kind,
+                    outer_id,
+                    site.callee_name.as_str(),
+                ))
+                .or_default()
+                .push(ord, site);
+        }
+
+        file_builders
+            .into_iter()
+            .map(|(k, b)| (k, b.finish()))
+            .collect()
+    }
+
+    /// Finish streaming and return all `Package` and `Lang` outer buckets.
+    pub fn finish(self) -> BTreeMap<ScopedBucketKey, ScopedAttributionBucket> {
+        self.outer_builders
+            .into_iter()
+            .map(|(k, b)| (k, b.finish()))
+            .collect()
+    }
+}

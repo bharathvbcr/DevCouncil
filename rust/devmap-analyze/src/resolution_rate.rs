@@ -77,6 +77,18 @@ impl UnresolvedTaxonomy {
         }
     }
 
+    pub fn add_tier_counts(&mut self, tiers: &devmap_resolve::UnresolvedTierCounts) {
+        self.builtin += tiers.builtin;
+        self.host_global += tiers.host_global;
+        self.local_binding += tiers.local_binding;
+        self.external += tiers.external;
+        self.uninferred_receiver += tiers.uninferred_receiver;
+        self.unresolved_member += tiers.unresolved_member;
+        self.no_namesake += tiers.no_namesake;
+        self.module_path += tiers.module_path;
+        self.unresolved += tiers.unattributed;
+    }
+
     pub fn total(&self) -> usize {
         self.builtin
             + self.host_global
@@ -349,6 +361,25 @@ pub fn resolution_rate(
     extractions: &[Extraction],
     resolution: &ResolutionResult,
 ) -> ResolutionRate {
+    resolution_rate_inner(extractions, resolution, None)
+}
+
+/// Compute the rate over one generation's resolution using a compact
+/// [`devmap_resolve::UnresolvedAnalysisSummary`] instead of scanning
+/// `resolution.unresolved`.
+pub fn resolution_rate_with_summary(
+    extractions: &[Extraction],
+    resolution: &ResolutionResult,
+    unresolved_summary: &devmap_resolve::UnresolvedAnalysisSummary,
+) -> ResolutionRate {
+    resolution_rate_inner(extractions, resolution, Some(unresolved_summary))
+}
+
+fn resolution_rate_inner(
+    extractions: &[Extraction],
+    resolution: &ResolutionResult,
+    unresolved_summary: Option<&devmap_resolve::UnresolvedAnalysisSummary>,
+) -> ResolutionRate {
     // Keyed by the language a file is written in, not the grammar that read
     // it: Metal is parsed by the C++ grammar and reported as Metal.
     let language_of: HashMap<&str, &str> = extractions
@@ -364,31 +395,55 @@ pub fn resolution_rate(
     let mut vendored_unresolved = 0usize;
     let mut unresolved_by_language: BTreeMap<String, (usize, usize)> = BTreeMap::new();
     let mut taxonomy_by_language: BTreeMap<String, UnresolvedTaxonomy> = BTreeMap::new();
-    for row in &resolution.unresolved {
-        unresolved_sites += 1;
-        let explained = is_explained(row);
-        if explained {
-            explained_sites += 1;
+    if let Some(summary) = unresolved_summary {
+        for (source_file, counts) in &summary.per_file_rates {
+            unresolved_sites += counts.total;
+            explained_sites += counts.explained;
+            if is_vendored_path(source_file) {
+                vendored_unresolved += counts.total;
+                continue;
+            }
+            let language = language_of
+                .get(source_file.as_str())
+                .copied()
+                .unwrap_or("unknown");
+            let entry = unresolved_by_language
+                .entry(language.to_string())
+                .or_default();
+            entry.0 += counts.total;
+            entry.1 += counts.explained;
+            taxonomy_by_language
+                .entry(language.to_string())
+                .or_default()
+                .add_tier_counts(&counts.tiers);
         }
-        if is_vendored_path(&row.source_file) {
-            vendored_unresolved += 1;
-            continue;
+    } else {
+        for row in &resolution.unresolved {
+            unresolved_sites += 1;
+            let explained = is_explained(row);
+            if explained {
+                explained_sites += 1;
+            }
+            if is_vendored_path(&row.source_file) {
+                vendored_unresolved += 1;
+                continue;
+            }
+            let language = language_of
+                .get(row.source_file.as_str())
+                .copied()
+                .unwrap_or("unknown");
+            let entry = unresolved_by_language
+                .entry(language.to_string())
+                .or_default();
+            entry.0 += 1;
+            if explained {
+                entry.1 += 1;
+            }
+            taxonomy_by_language
+                .entry(language.to_string())
+                .or_default()
+                .record(&row.class);
         }
-        let language = language_of
-            .get(row.source_file.as_str())
-            .copied()
-            .unwrap_or("unknown");
-        let entry = unresolved_by_language
-            .entry(language.to_string())
-            .or_default();
-        entry.0 += 1;
-        if explained {
-            entry.1 += 1;
-        }
-        taxonomy_by_language
-            .entry(language.to_string())
-            .or_default()
-            .record(&row.class);
     }
 
     let mut by_language: BTreeMap<String, LanguageResolution> = BTreeMap::new();
