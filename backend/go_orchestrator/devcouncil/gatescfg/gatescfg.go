@@ -24,6 +24,7 @@ const (
 
 	OriginDefault = "default"
 	OriginConfig  = "config"
+	OriginEnv     = "env"
 	OriginInvalid = "invalid"
 )
 
