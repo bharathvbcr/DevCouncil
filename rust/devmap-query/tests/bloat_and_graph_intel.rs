@@ -287,3 +287,143 @@ fn interactive_graph_intel_matches_code_graph_json_rankings() {
     assert!(scoped_gods.circular_imports.items.is_empty());
     assert!(scoped_gods.hotspots.items.is_empty());
 }
+
+#[test]
+fn bloat_and_graph_intel_surface_partial_corpus_caveats_on_precomputed_and_live_paths() {
+    let (_, extractions, resolution, mut analysis) = build_fixture();
+    analysis.status = devmap_analyze::model::AnalysisStatus::Partial {
+        reason: "2 files failed to parse".to_string(),
+    };
+
+    // 1. Persisted store with precomputed intel (exercises bloat + precomputed graph_intel).
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock after epoch")
+        .as_nanos();
+    let db = std::env::temp_dir().join(format!(
+        "devmap-bloat-intel-partial-{}-{stamp}.sqlite",
+        std::process::id()
+    ));
+    let precomputed_store = Store::open(&db).expect("open precomputed store");
+    precomputed_store
+        .save_generation(&extractions, &resolution, &analysis)
+        .expect("persist partial generation");
+
+    let gen_id = precomputed_store
+        .latest_generation_id()
+        .expect("gen id")
+        .expect("persisted generation");
+    assert!(
+        precomputed_store
+            .precomputed_intel_meta(gen_id)
+            .expect("precomputed meta")
+            .is_some(),
+        "generation must start on the precomputed intel path"
+    );
+
+    let precomputed_engine = StoreQueryEngine::new(&precomputed_store);
+    let bloat = precomputed_engine
+        .bloat(8000, None, None, None, false)
+        .expect("bloat on partial corpus");
+    assert!(
+        bloat
+            .oversized_symbols
+            .walk_incomplete
+            .as_deref()
+            .is_some_and(|s| s.contains("2 files failed to parse")),
+        "bloat.oversized_symbols must carry corpus gap: {:?}",
+        bloat.oversized_symbols.walk_incomplete
+    );
+    assert!(
+        bloat
+            .god_files
+            .walk_incomplete
+            .as_deref()
+            .is_some_and(|s| s.contains("2 files failed to parse")),
+        "bloat.god_files must carry corpus gap: {:?}",
+        bloat.god_files.walk_incomplete
+    );
+    assert_eq!(
+        bloat.completeness.honesty.caveats.len(),
+        1,
+        "top-level bloat completeness must deduplicate corpus gap across sections: {:?}",
+        bloat.completeness.honesty
+    );
+    assert!(bloat
+        .completeness
+        .walk_incomplete
+        .as_deref()
+        .is_some_and(|s| s.contains("2 files failed to parse")));
+
+    let intel_precomputed = precomputed_engine
+        .graph_intel(8000, None, None)
+        .expect("precomputed graph_intel on partial corpus");
+    for (label, resp_walk) in [
+        (
+            "god_nodes",
+            intel_precomputed.god_nodes.walk_incomplete.as_deref(),
+        ),
+        (
+            "circular_imports",
+            intel_precomputed
+                .circular_imports
+                .walk_incomplete
+                .as_deref(),
+        ),
+        (
+            "hotspots",
+            intel_precomputed.hotspots.walk_incomplete.as_deref(),
+        ),
+    ] {
+        assert!(
+            resp_walk.is_some_and(|s| s.contains("2 files failed to parse")),
+            "precomputed graph_intel.{label} must carry corpus gap: {resp_walk:?}"
+        );
+    }
+    assert_eq!(
+        intel_precomputed.completeness.honesty.caveats.len(),
+        1,
+        "precomputed graph_intel completeness must deduplicate corpus gap: {:?}",
+        intel_precomputed.completeness.honesty
+    );
+
+    // 2. Delete generation_intel_meta so graph_intel exercises the live fallback path.
+    {
+        let conn = rusqlite::Connection::open(&db).expect("open sqlite for live path");
+        conn.execute("DELETE FROM generation_intel_meta", [])
+            .expect("delete generation_intel_meta");
+    }
+    assert!(
+        precomputed_store
+            .precomputed_intel_meta(gen_id)
+            .expect("precomputed meta after delete")
+            .is_none(),
+        "live fallback path must be active after deleting generation_intel_meta"
+    );
+    let intel_live = precomputed_engine
+        .graph_intel(8000, None, None)
+        .expect("live graph_intel on partial corpus");
+    for (label, resp_walk) in [
+        ("god_nodes", intel_live.god_nodes.walk_incomplete.as_deref()),
+        (
+            "circular_imports",
+            intel_live.circular_imports.walk_incomplete.as_deref(),
+        ),
+        ("hotspots", intel_live.hotspots.walk_incomplete.as_deref()),
+    ] {
+        assert!(
+            resp_walk.is_some_and(|s| s.contains("2 files failed to parse")),
+            "live graph_intel.{label} must carry corpus gap: {resp_walk:?}"
+        );
+    }
+    assert_eq!(
+        intel_live.completeness.honesty.caveats.len(),
+        1,
+        "live graph_intel completeness must deduplicate corpus gap: {:?}",
+        intel_live.completeness.honesty
+    );
+
+    drop(precomputed_engine);
+    drop(precomputed_store);
+    let _ = std::fs::remove_file(&db);
+}

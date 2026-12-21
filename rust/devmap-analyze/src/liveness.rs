@@ -1,6 +1,7 @@
 use crate::model::*;
 use devmap_extract::languages::{capabilities_for_language, Capability};
 use devmap_extract::model::*;
+use devmap_resolve::interned::{EdgeRef, ResolutionView, UnresolvedClassRef, UnresolvedRef};
 use devmap_resolve::model::*;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
@@ -2137,14 +2138,16 @@ fn heritage_override_reason(supertype: &str) -> String {
 /// Ambiguous edges are excluded for the same reason the call join excludes
 /// them: an unresolved supertype is evidence that a base *might* exist, not
 /// proof of which one, and a speculative edge must not exempt a symbol.
-fn supertypes_by_type(resolution: &ResolutionResult) -> HashMap<(&str, &str), Vec<(&str, &str)>> {
+fn supertypes_by_type<R: ResolutionView>(
+    resolution: &R,
+) -> HashMap<(&str, &str), Vec<(&str, &str)>> {
     let mut by_type: HashMap<(&str, &str), Vec<(&str, &str)>> = HashMap::new();
-    for edge in &resolution.edges {
+    for edge in resolution.edges_iter() {
         if !matches!(edge.edge_kind, EdgeKind::Extends | EdgeKind::Implements) {
             continue;
         }
         if matches!(
-            edge.resolution.as_deref(),
+            edge.resolution,
             Some(Resolution::AmbiguousGlobal { .. })
                 | Some(Resolution::LanguageServerDispatch { .. })
                 | Some(Resolution::Unresolved { .. })
@@ -2158,9 +2161,9 @@ fn supertypes_by_type(resolution: &ResolutionResult) -> HashMap<(&str, &str), Ve
             continue;
         };
         by_type
-            .entry((edge.source_file.as_str(), declarer))
+            .entry((edge.source_file, declarer))
             .or_default()
-            .push((edge.target_file.as_str(), supertype));
+            .push((edge.target_file, supertype));
     }
     by_type
 }
@@ -2285,12 +2288,11 @@ pub const UNRESOLVED_NAMESAKE_REASON: &str =
 /// the call graph at all, so an unbound one leaves a live handler looking dead.
 /// `Import` is excluded because its `callee_name` is a *module specifier*, not
 /// a symbol name, and matching specifiers against symbols is noise.
-pub(crate) fn unresolved_namesake_names(resolution: &ResolutionResult) -> HashSet<&str> {
+pub(crate) fn unresolved_namesake_names<R: ResolutionView>(resolution: &R) -> HashSet<&str> {
     resolution
-        .unresolved
-        .iter()
+        .unresolved_iter()
         .filter(|row| is_namesake_veto_row(row))
-        .map(|row| row.callee_name.as_str())
+        .map(|row| row.callee_name)
         .filter(|name| !name.is_empty())
         .collect()
 }
@@ -2298,20 +2300,20 @@ pub(crate) fn unresolved_namesake_names(resolution: &ResolutionResult) -> HashSe
 /// The one predicate for "this ledger row may be a call to a symbol of its
 /// name", shared by the veto and by the site evidence an unconfirmed row
 /// carries — so the count a reader sees is the count that demoted the row.
-fn is_namesake_veto_row(row: &UnresolvedReference) -> bool {
+fn is_namesake_veto_row(row: &UnresolvedRef<'_>) -> bool {
     matches!(
         row.kind,
         UnresolvedKind::Call | UnresolvedKind::Reference | UnresolvedKind::Route
     ) && matches!(
         row.class,
-        UnresolvedClass::UninferredReceiver
-            | UnresolvedClass::UnresolvedMember
-            | UnresolvedClass::Unresolved
-            | UnresolvedClass::LocalBinding
-    ) && match row.resolution.as_ref() {
+        UnresolvedClassRef::UninferredReceiver
+            | UnresolvedClassRef::UnresolvedMember
+            | UnresolvedClassRef::Unresolved
+            | UnresolvedClassRef::LocalBinding
+    ) && match row.resolution {
         Resolution::Unresolved { reason } => {
             reason != "implicit receiver method is overridden by an indexed subtype"
-                && !(row.class == UnresolvedClass::LocalBinding
+                && !(row.class == UnresolvedClassRef::LocalBinding
                     && reason.starts_with("no resolution rung matched Type reference "))
         }
         _ => true,
@@ -2322,13 +2324,12 @@ fn is_namesake_veto_row(row: &UnresolvedReference) -> bool {
 ///
 /// Shared by the liveness join and the site evidence, so an edge counted as an
 /// ambiguous caller is exactly an edge that made the row `only_ambiguous_callers`.
-fn is_ambiguous_edge(edge: &ResolvedEdge) -> bool {
+fn is_ambiguous_edge(edge: &EdgeRef<'_>) -> bool {
     !matches!(
         edge.edge_kind,
         EdgeKind::Contains | EdgeKind::Defines | EdgeKind::MemberOf
     ) && edge
         .resolution
-        .as_deref()
         .is_some_and(Resolution::is_unproven_candidate_set)
 }
 
@@ -2342,35 +2343,31 @@ pub const REACHED_BY_DISPATCH: &str = "reached_by_dispatch";
 /// the symbol *implements* what was called — and the reason says which. Keyed
 /// the way [`called_and_ambiguous_symbols`] keys its sets (qualified, short and
 /// member spellings), so the join cannot miss on spelling.
-fn dispatch_only_symbols(resolution: &ResolutionResult) -> HashSet<(String, String)> {
-    let spellings = |edge: &ResolvedEdge| -> Vec<(String, String)> {
+fn dispatch_only_symbols<R: ResolutionView>(resolution: &R) -> HashSet<(String, String)> {
+    let spellings = |edge: &EdgeRef<'_>| -> Vec<(String, String)> {
         let short = edge
             .target_symbol
             .rsplit("::")
             .next()
-            .unwrap_or(edge.target_symbol.as_str());
+            .unwrap_or(edge.target_symbol);
         let member = short.rsplit('.').next().unwrap_or(short);
-        [edge.target_symbol.as_str(), short, member]
+        [edge.target_symbol, short, member]
             .into_iter()
-            .map(|form| (edge.target_file.clone(), form.to_string()))
+            .map(|form| (edge.target_file.to_string(), form.to_string()))
             .collect()
     };
     let mut dispatched: HashSet<(String, String)> = HashSet::new();
     let mut other: HashSet<(String, String)> = HashSet::new();
     for edge in resolution
-        .edges
-        .iter()
+        .edges_iter()
         .filter(|edge| is_ambiguous_edge(edge))
     {
-        let bucket = if matches!(
-            edge.resolution.as_deref(),
-            Some(Resolution::Dispatch { .. })
-        ) {
+        let bucket = if matches!(edge.resolution, Some(Resolution::Dispatch { .. })) {
             &mut dispatched
         } else {
             &mut other
         };
-        bucket.extend(spellings(edge));
+        bucket.extend(spellings(&edge));
     }
     dispatched.retain(|key| !other.contains(key));
     dispatched
@@ -2589,9 +2586,9 @@ fn swift_member_may_witness(
 /// was shed after Stage 2.
 pub type SiteByteLookup<'a> = &'a dyn Fn(&[(&str, &str, &str)]) -> Vec<Option<u32>>;
 
-fn attach_site_evidence(
+fn attach_site_evidence<R: ResolutionView>(
     extractions: &[Extraction],
-    resolution: &ResolutionResult,
+    resolution: &R,
     unresolved_summary: Option<&UnresolvedAnalysisSummary>,
     site_byte_lookup: Option<SiteByteLookup<'_>>,
     reports: &mut [DeadSymbolReport],
@@ -2618,30 +2615,25 @@ fn attach_site_evidence(
     let mut found: Vec<NamesakeSites> = vec![(0, None); pending.len()];
 
     for edge in resolution
-        .edges
-        .iter()
+        .edges_iter()
         .filter(|edge| is_ambiguous_edge(edge))
     {
         let short = edge
             .target_symbol
             .rsplit("::")
             .next()
-            .unwrap_or(edge.target_symbol.as_str());
+            .unwrap_or(edge.target_symbol);
         let member = short.rsplit('.').next().unwrap_or(short);
         let mut slots: Vec<usize> = Vec::new();
-        for form in [edge.target_symbol.as_str(), short, member] {
-            if let Some(hit) = by_target.get(&(edge.target_file.as_str(), form)) {
+        for form in [edge.target_symbol, short, member] {
+            if let Some(hit) = by_target.get(&(edge.target_file, form)) {
                 slots.extend(hit.iter().copied());
             }
         }
         slots.sort_unstable();
         slots.dedup();
         for slot in slots {
-            let site = (
-                edge.source_file.as_str(),
-                edge.source_symbol.as_str(),
-                member,
-            );
+            let site = (edge.source_file, edge.source_symbol, member);
             record_namesake_site(&mut found[slot], site);
         }
     }
@@ -2665,19 +2657,14 @@ fn attach_site_evidence(
         }
     } else {
         for row in resolution
-            .unresolved
-            .iter()
+            .unresolved_iter()
             .filter(|row| is_namesake_veto_row(row))
         {
-            let Some(slots) = by_name.get(row.callee_name.as_str()) else {
+            let Some(slots) = by_name.get(row.callee_name) else {
                 continue;
             };
             for &slot in slots {
-                let site = (
-                    row.source_file.as_str(),
-                    row.source_symbol.as_str(),
-                    row.callee_name.as_str(),
-                );
+                let site = (row.source_file, row.source_symbol, row.callee_name);
                 record_namesake_site(&mut found[slot], site);
             }
         }
@@ -3405,14 +3392,14 @@ fn record_ambiguous(set: &mut HashSet<(String, String)>, file: &str, symbol: &st
 /// none of them (S2). A bare-name site with in-repo namesakes is carried by its
 /// ledger row — `Resolution::AmbiguousGlobal` with the complete candidate list
 /// — and never by edges, so liveness reads the ambiguity from the ledger.
-fn ambiguous_ledger_rows(
-    resolution: &ResolutionResult,
-) -> impl Iterator<Item = (&UnresolvedReference, &[(String, String)])> {
-    resolution.unresolved.iter().filter_map(|row| {
+fn ambiguous_ledger_rows<R: ResolutionView>(
+    resolution: &R,
+) -> impl Iterator<Item = (UnresolvedRef<'_>, &[(String, String)])> {
+    resolution.unresolved_iter().filter_map(|row| {
         if row.kind != UnresolvedKind::Call {
             return None;
         }
-        match row.resolution.as_ref() {
+        match row.resolution {
             Resolution::AmbiguousGlobal { candidates, .. }
             | Resolution::CappedGlobal { candidates, .. } => Some((row, &candidates[..])),
             _ => None,
@@ -3481,8 +3468,8 @@ pub(crate) struct TestReachabilityGraph {
 }
 
 impl TestReachabilityGraph {
-    pub(crate) fn build(
-        resolution: &ResolutionResult,
+    pub(crate) fn build<R: ResolutionView>(
+        resolution: &R,
         test_scope: &TestScopeIndex,
         dead_prod_qualified: &HashSet<&str>,
         dead_prod_by_file_name: &HashMap<(&str, &str), Vec<&str>>,
@@ -3515,43 +3502,39 @@ impl TestReachabilityGraph {
             Some(id)
         };
 
-        for edge in &resolution.edges {
+        for edge in resolution.edges_iter() {
             if matches!(
                 edge.edge_kind,
                 EdgeKind::Contains | EdgeKind::Defines | EdgeKind::MemberOf | EdgeKind::Imports
             ) {
                 continue;
             }
-            if is_ambiguous_edge(edge)
-                || matches!(
-                    edge.resolution.as_deref(),
-                    Some(Resolution::Unresolved { .. })
-                )
+            if is_ambiguous_edge(&edge)
+                || matches!(edge.resolution, Some(Resolution::Unresolved { .. }))
             {
                 continue;
             }
 
-            let src_is_test = test_scope.is_test_source(&edge.source_file, &edge.source_symbol);
-            let src_is_dead =
-                !src_is_test && dead_prod_qualified.contains(edge.source_symbol.as_str());
+            let src_is_test = test_scope.is_test_source(edge.source_file, edge.source_symbol);
+            let src_is_dead = !src_is_test && dead_prod_qualified.contains(edge.source_symbol);
             if !src_is_test && !src_is_dead {
                 continue;
             }
 
-            let tgt_is_test = test_scope.is_test_source(&edge.target_file, &edge.target_symbol);
+            let tgt_is_test = test_scope.is_test_source(edge.target_file, edge.target_symbol);
             let mut targets: Vec<(&str, bool)> = Vec::new();
             if tgt_is_test {
-                targets.push((edge.target_symbol.as_str(), true));
+                targets.push((edge.target_symbol, true));
             } else {
-                if dead_prod_qualified.contains(edge.target_symbol.as_str()) {
-                    targets.push((edge.target_symbol.as_str(), false));
+                if dead_prod_qualified.contains(edge.target_symbol) {
+                    targets.push((edge.target_symbol, false));
                 }
                 if let Some(short_name) = edge.target_symbol.rsplit("::").next() {
                     if let Some(qnames) =
-                        dead_prod_by_file_name.get(&(edge.target_file.as_str(), short_name))
+                        dead_prod_by_file_name.get(&(edge.target_file, short_name))
                     {
                         for &qname in qnames {
-                            if qname != edge.target_symbol.as_str() {
+                            if qname != edge.target_symbol {
                                 targets.push((qname, false));
                             }
                         }
@@ -3564,7 +3547,7 @@ impl TestReachabilityGraph {
             }
 
             let Some(src_id) = intern(
-                edge.source_symbol.as_str(),
+                edge.source_symbol,
                 src_is_test,
                 &mut id_of,
                 &mut names,
@@ -3703,15 +3686,15 @@ impl TestReachabilityGraph {
     }
 }
 
-fn called_and_ambiguous_symbols(
-    resolution: &ResolutionResult,
+fn called_and_ambiguous_symbols<R: ResolutionView>(
+    resolution: &R,
     test_scope: &TestScopeIndex,
 ) -> CallIndex {
     called_and_ambiguous_symbols_with_summary(resolution, None, test_scope)
 }
 
-fn called_and_ambiguous_symbols_with_summary(
-    resolution: &ResolutionResult,
+fn called_and_ambiguous_symbols_with_summary<R: ResolutionView>(
+    resolution: &R,
     unresolved_summary: Option<&UnresolvedAnalysisSummary>,
     test_scope: &TestScopeIndex,
 ) -> CallIndex {
@@ -3719,7 +3702,7 @@ fn called_and_ambiguous_symbols_with_summary(
     let mut called_symbols: HashSet<(String, String)> = HashSet::new();
     let mut ambiguous_symbols: HashSet<(String, String)> = HashSet::new();
 
-    for edge in &resolution.edges {
+    for edge in resolution.edges_iter() {
         // Structural edges describe where a symbol *lives*, not that anything
         // uses it. A file containing a symbol, or a type owning its method, is
         // not a call: counting it would mark every declared symbol as reached
@@ -3732,29 +3715,22 @@ fn called_and_ambiguous_symbols_with_summary(
         }
         // Pass 1 (production reachability): edges originating from test-scoped
         // files or symbols do not establish production liveness.
-        if test_scope.is_test_source(&edge.source_file, &edge.source_symbol) {
+        if test_scope.is_test_source(edge.source_file, edge.source_symbol) {
             continue;
         }
         // An ambiguous or explicitly unresolved edge is evidence that a
         // symbol may be called, not proof that any one candidate is called.
         // Do not turn speculative resolution into a false liveness negative.
-        if is_ambiguous_edge(edge) {
-            record_ambiguous(
-                &mut ambiguous_symbols,
-                &edge.target_file,
-                &edge.target_symbol,
-            );
+        if is_ambiguous_edge(&edge) {
+            record_ambiguous(&mut ambiguous_symbols, edge.target_file, edge.target_symbol);
             continue;
         }
-        if matches!(
-            edge.resolution.as_deref(),
-            Some(Resolution::Unresolved { .. })
-        ) {
+        if matches!(edge.resolution, Some(Resolution::Unresolved { .. })) {
             continue;
         }
-        called_symbols.insert((edge.target_file.clone(), edge.target_symbol.clone()));
+        called_symbols.insert((edge.target_file.to_string(), edge.target_symbol.to_string()));
         if let Some(short_name) = edge.target_symbol.rsplit("::").next() {
-            called_symbols.insert((edge.target_file.clone(), short_name.to_string()));
+            called_symbols.insert((edge.target_file.to_string(), short_name.to_string()));
         }
     }
 
@@ -3787,7 +3763,7 @@ fn called_and_ambiguous_symbols_with_summary(
         }
     } else {
         for (row, candidates) in ambiguous_ledger_rows(resolution) {
-            if test_scope.is_test_source(&row.source_file, &row.source_symbol) {
+            if test_scope.is_test_source(row.source_file, row.source_symbol) {
                 continue;
             }
             for (file, symbol) in candidates {
@@ -3795,11 +3771,11 @@ fn called_and_ambiguous_symbols_with_summary(
             }
         }
 
-        for u in &resolution.unresolved {
+        for u in resolution.unresolved_iter() {
             if u.kind != UnresolvedKind::Call {
                 continue;
             }
-            if test_scope.is_test_source(&u.source_file, &u.source_symbol) {
+            if test_scope.is_test_source(u.source_file, u.source_symbol) {
                 continue;
             }
             if let Resolution::Unresolved { ref reason } = *u.resolution {
@@ -3807,10 +3783,11 @@ fn called_and_ambiguous_symbols_with_summary(
                     if let Some(short_caller) = u.source_symbol.rsplit("::").next() {
                         if let Some((type_name, _)) = short_caller.rsplit_once('.') {
                             called_symbols.insert((
-                                u.source_file.clone(),
+                                u.source_file.to_string(),
                                 format!("{type_name}.{}", u.callee_name),
                             ));
-                            called_symbols.insert((u.source_file.clone(), u.callee_name.clone()));
+                            called_symbols
+                                .insert((u.source_file.to_string(), u.callee_name.to_string()));
                         }
                     }
                 }
@@ -3918,9 +3895,9 @@ fn python_classes_with_bases(extractions: &[Extraction]) -> HashSet<String> {
         .collect()
 }
 
-fn symbol_exemption_index(
+fn symbol_exemption_index<R: ResolutionView>(
     extractions: &[Extraction],
-    resolution: &ResolutionResult,
+    resolution: &R,
     called: &HashSet<(String, String)>,
     ambiguous: &HashSet<(String, String)>,
 ) -> HashMap<(String, String), String> {
@@ -4505,9 +4482,9 @@ pub(crate) struct CorpusEligibility {
     pub(crate) module_private: BTreeMap<String, String>,
 }
 
-pub(crate) fn corpus_symbol_eligibility(
+pub(crate) fn corpus_symbol_eligibility<R: ResolutionView>(
     extractions: &[Extraction],
-    resolution: &ResolutionResult,
+    resolution: &R,
     exempt_names: &BTreeSet<String>,
 ) -> CorpusEligibility {
     let mut excluded = exempt_names.clone();
@@ -4572,8 +4549,8 @@ pub(crate) fn peeled_dead_symbol_names(
         .peeled_dead_names
 }
 
-fn implicit_override_called_symbols(
-    resolution: &ResolutionResult,
+fn implicit_override_called_symbols<R: ResolutionView>(
+    resolution: &R,
     unresolved_summary: Option<&UnresolvedAnalysisSummary>,
     test_scope: &TestScopeIndex,
 ) -> HashSet<(String, String)> {
@@ -4592,11 +4569,11 @@ fn implicit_override_called_symbols(
         }
         return called;
     }
-    for u in &resolution.unresolved {
+    for u in resolution.unresolved_iter() {
         if u.kind != UnresolvedKind::Call {
             continue;
         }
-        if test_scope.is_test_source(&u.source_file, &u.source_symbol) {
+        if test_scope.is_test_source(u.source_file, u.source_symbol) {
             continue;
         }
         if let Resolution::Unresolved { ref reason } = *u.resolution {
@@ -4604,10 +4581,10 @@ fn implicit_override_called_symbols(
                 if let Some(short_caller) = u.source_symbol.rsplit("::").next() {
                     if let Some((type_name, _)) = short_caller.rsplit_once('.') {
                         called.insert((
-                            u.source_file.clone(),
+                            u.source_file.to_string(),
                             format!("{type_name}.{}", u.callee_name),
                         ));
-                        called.insert((u.source_file.clone(), u.callee_name.clone()));
+                        called.insert((u.source_file.to_string(), u.callee_name.to_string()));
                     }
                 }
             }
@@ -4624,9 +4601,18 @@ pub fn analyze_liveness_with_coverage(
     analyze_liveness_inner(extractions, resolution, None, None, discovery)
 }
 
-pub fn analyze_liveness_with_coverage_streaming(
+/// [`analyze_liveness_with_coverage`] generalized over any [`ResolutionView`].
+pub fn analyze_liveness_with_coverage_view<R: ResolutionView>(
     extractions: &[Extraction],
-    resolution: &ResolutionResult,
+    resolution: &R,
+    discovery: DiscoveryCoverage,
+) -> LivenessOutcome {
+    analyze_liveness_inner(extractions, resolution, None, None, discovery)
+}
+
+pub fn analyze_liveness_with_coverage_streaming<R: ResolutionView>(
+    extractions: &[Extraction],
+    resolution: &R,
     unresolved_summary: &UnresolvedAnalysisSummary,
     site_byte_lookup: Option<SiteByteLookup<'_>>,
     discovery: DiscoveryCoverage,
@@ -4640,9 +4626,9 @@ pub fn analyze_liveness_with_coverage_streaming(
     )
 }
 
-fn analyze_liveness_inner(
+fn analyze_liveness_inner<R: ResolutionView>(
     extractions: &[Extraction],
-    resolution: &ResolutionResult,
+    resolution: &R,
     unresolved_summary: Option<&UnresolvedAnalysisSummary>,
     site_byte_lookup: Option<SiteByteLookup<'_>>,
     discovery: DiscoveryCoverage,
@@ -5007,31 +4993,28 @@ fn analyze_liveness_inner(
         }
 
         let mut callers_of: Vec<HashSet<&str>> = vec![HashSet::new(); peel_candidates.len()];
-        for edge in &resolution.edges {
+        for edge in resolution.edges_iter() {
             if matches!(
                 edge.edge_kind,
                 EdgeKind::Contains | EdgeKind::Defines | EdgeKind::MemberOf | EdgeKind::Imports
             ) {
                 continue;
             }
-            if test_scope.is_test_source(&edge.source_file, &edge.source_symbol) {
+            if test_scope.is_test_source(edge.source_file, edge.source_symbol) {
                 continue;
             }
-            if is_ambiguous_edge(edge)
-                || matches!(
-                    edge.resolution.as_deref(),
-                    Some(Resolution::Unresolved { .. })
-                )
+            if is_ambiguous_edge(&edge)
+                || matches!(edge.resolution, Some(Resolution::Unresolved { .. }))
             {
                 continue;
             }
-            if let Some(&idx) = by_qualified.get(edge.target_symbol.as_str()) {
-                callers_of[idx].insert(edge.source_symbol.as_str());
+            if let Some(&idx) = by_qualified.get(edge.target_symbol) {
+                callers_of[idx].insert(edge.source_symbol);
             }
             if let Some(short_name) = edge.target_symbol.rsplit("::").next() {
-                if let Some(indices) = by_file_name.get(&(edge.target_file.as_str(), short_name)) {
+                if let Some(indices) = by_file_name.get(&(edge.target_file, short_name)) {
                     for &idx in indices {
-                        callers_of[idx].insert(edge.source_symbol.as_str());
+                        callers_of[idx].insert(edge.source_symbol);
                     }
                 }
             }

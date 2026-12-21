@@ -251,6 +251,32 @@ fn vacuum_policy_triggers_only_above_the_freelist_ratio() {
         !Store::should_vacuum(1, 100_000),
         "one free page in 100k must not vacuum; the ratio must be a division"
     );
+
+    // Absolute 16 MiB byte floor: on a large DB (~1.38 GiB = 88,649 x 16 KiB
+    // pages), 3,729 free pages (58.27 MiB, 4.21%) misses the 5% ratio gate but
+    // MUST trigger via `should_vacuum_with_page_size`.
+    let page_size = 16 * 1024;
+    let pages_for_16_mib = Store::VACUUM_FREELIST_MIN_BYTES / page_size;
+    assert!(!Store::should_vacuum_with_page_size(0, 88_649, page_size));
+    assert!(!Store::should_vacuum_with_page_size(
+        pages_for_16_mib,
+        0,
+        page_size
+    ));
+    assert!(!Store::should_vacuum_with_page_size(
+        pages_for_16_mib - 1,
+        88_649,
+        page_size
+    ));
+    assert!(Store::should_vacuum_with_page_size(
+        pages_for_16_mib,
+        88_649,
+        page_size
+    ));
+    assert!(Store::should_vacuum_with_page_size(
+        3_729, 88_649, page_size
+    ));
+    assert!(Store::should_vacuum_with_page_size(100, 1000, page_size));
 }
 
 /// S-10: a backslash is a legal character in a Unix filename, not a separator.

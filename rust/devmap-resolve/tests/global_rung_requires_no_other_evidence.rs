@@ -155,7 +155,7 @@ fn a_rust_item_that_is_not_pub_is_invisible_to_another_crate() {
         ),
         (
             "b/src/lib.rs",
-            "pub fn go() -> i32 {\n    secret() + open_api()\n}\n",
+            "use a::*;\npub fn go() -> i32 {\n    secret() + open_api()\n}\n",
         ),
     ]);
     assert!(

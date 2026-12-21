@@ -1604,7 +1604,7 @@ impl ResolutionChunkSink for DiskResolutionChunkSink {
                 .par_iter()
                 .map(|file| {
                     let bucket_ids: Vec<u64> = file.index_deps.iter().map(|(b, _)| *b).collect();
-                    let deps_blob = crate::db::encode_deps_blob(&bucket_ids);
+                    let deps_blob = crate::db::encode_raw_deps_blob(&bucket_ids);
                     let unresolved_blob = crate::db::encode_zst_bincode(&file.unresolved)?;
                     Ok((file.file_path.to_string(), deps_blob, unresolved_blob))
                 })
@@ -1715,9 +1715,14 @@ pub fn load_resolver_snapshot_from_store(
     store.load_delta_resolver(manifests)
 }
 
-/// Load the lightweight [`ResolutionMetaSnapshot`] from SQLite `store`.
-pub fn load_resolution_meta_from_store(store: &Store) -> Result<ResolutionMetaSnapshot, String> {
-    store.load_delta_resolution_meta()
+/// Load the lightweight [`ResolutionMetaSnapshot`] and invalidated file paths
+/// for `mutated_buckets` from SQLite `store` using `delta_bucket_deps`.
+pub fn load_resolution_meta_from_store(
+    store: &Store,
+    mutated_buckets: &BTreeSet<u64>,
+    changed_or_deleted: &BTreeSet<String>,
+) -> Result<(ResolutionMetaSnapshot, Vec<String>), String> {
+    store.load_delta_resolution_meta(mutated_buckets, changed_or_deleted)
 }
 
 /// Load [`ResolutionEdgesSnapshot`] and `WiredTo` edges from SQLite `store`.
@@ -1725,6 +1730,15 @@ pub fn load_resolution_edges_from_store(
     store: &Store,
 ) -> Result<(ResolutionEdgesSnapshot, Vec<ResolvedEdge>), String> {
     store.load_delta_resolution_edges()
+}
+
+/// Load [`ResolutionEdgesSnapshot`] only for `paths` plus all `WiredTo` edges
+/// from SQLite `store`, avoiding decoding unaffected rows in `delta_file_state`.
+pub fn load_resolution_edges_for_paths_from_store(
+    store: &Store,
+    paths: &BTreeSet<String>,
+) -> Result<(ResolutionEdgesSnapshot, Vec<ResolvedEdge>), String> {
+    store.load_delta_resolution_edges_for_paths(paths)
 }
 
 /// Load the latest generation's extractions from SQLite `store` for analysis.

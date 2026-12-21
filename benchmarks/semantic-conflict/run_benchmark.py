@@ -45,6 +45,7 @@ ARMS: list[tuple[str, str | None]] = [
     ("exp_alias", "alias"),
     ("exp_hybrid", "1"),
 ]
+ARM_MAP: dict[str, str | None] = dict(ARMS)
 
 
 @dataclass
@@ -58,6 +59,32 @@ class CaseEval:
     degraded: bool
     relation: str | None
     latency_ms: float
+    advisory_links_count: int = 0
+
+
+def resolve_arms(requested: list[str] | None) -> list[tuple[str, str | None]]:
+    """Resolve requested --arm values (repeatable or comma-separated) in canonical order."""
+    if not requested:
+        return list(ARMS)
+    names: list[str] = []
+    for raw in requested:
+        for part in raw.split(","):
+            name = part.strip()
+            if name:
+                names.append(name)
+    if not names:
+        return list(ARMS)
+    unknown = [n for n in names if n not in ARM_MAP]
+    if unknown:
+        valid = ", ".join(ARM_MAP.keys())
+        raise ValueError(f"Unknown arm(s): {', '.join(unknown)}. Valid arms: {valid}")
+    seen: set[str] = set()
+    selected: list[tuple[str, str | None]] = []
+    for n in names:
+        if n not in seen:
+            seen.add(n)
+            selected.append((n, ARM_MAP[n]))
+    return selected
 
 
 def offline_env(extra: dict[str, str] | None = None) -> dict[str, str]:
@@ -171,7 +198,7 @@ def eval_devmap_arm(
     base_sha: str,
     flag_val: str,
     timeout_s: float = 15.0,
-) -> tuple[bool, bool, bool, str | None, float]:
+) -> tuple[bool, bool, bool, str | None, float, int]:
     env = offline_env({"DEVMAP_EXP_SEMANTIC_CONFLICT": flag_val})
     rc, out, _err, timed_out, elapsed_ms = run_cmd(
         [
@@ -190,28 +217,32 @@ def eval_devmap_arm(
         timeout_s=timeout_s,
     )
     if timed_out:
-        return False, True, True, None, elapsed_ms
+        return False, True, True, None, elapsed_ms, 0
     try:
         payload = json.loads(out)
     except json.JSONDecodeError:
-        return False, False, True, None, elapsed_ms
+        return False, False, True, None, elapsed_ms, 0
     # Handle envelope (`{answer: ...}` or direct report).
     report = payload.get("answer", payload) if isinstance(payload, dict) else {}
     status = report.get("status")
     degraded = status == "degraded"
     sem_status = report.get("experimental_semantic_conflict_status")
     if sem_status == "degraded_timeout":
-        return False, True, True, None, elapsed_ms
+        return False, True, True, None, elapsed_ms, 0
     has_conflicts = bool(report.get("has_conflicts"))
     matrix = report.get("conflict_matrix") or []
     relation = matrix[0].get("relation") if matrix else None
-    return has_conflicts, False, degraded, relation, elapsed_ms
+    advisory_links = report.get("advisory_links") or []
+    advisory_links_count = len(advisory_links) if isinstance(advisory_links, list) else 0
+    return has_conflicts, False, degraded, relation, elapsed_ms, advisory_links_count
 
 
 def compute_metrics(evals: list[CaseEval]) -> dict[str, Any]:
     tp = fp = tn = fn = 0
     timeouts = 0
     degraded = 0
+    advisory_links_total = 0
+    advisory_cases_count = 0
     latencies = []
     for e in evals:
         latencies.append(e.latency_ms)
@@ -219,6 +250,9 @@ def compute_metrics(evals: list[CaseEval]) -> dict[str, Any]:
             timeouts += 1
         if e.degraded:
             degraded += 1
+        advisory_links_total += e.advisory_links_count
+        if e.advisory_links_count > 0:
+            advisory_cases_count += 1
         is_pos = e.label == "semantic_conflict"
         if is_pos and e.predicted_conflict:
             tp += 1
@@ -250,6 +284,8 @@ def compute_metrics(evals: list[CaseEval]) -> dict[str, Any]:
         "fpr": round(fpr, 4),
         "timeout_rate": round(timeout_rate, 4),
         "degraded_count": degraded,
+        "advisory_links_total": advisory_links_total,
+        "advisory_cases_count": advisory_cases_count,
         "median_latency_ms": round(median_ms, 2),
         "p95_latency_ms": round(p95_ms, 2),
     }
@@ -269,9 +305,67 @@ def resolve_devmap_bin(explicit: str | None) -> Path:
     )
 
 
-def run_study(corpus_path: Path, devmap_bin: Path, repeats: int) -> dict[str, Any]:
+def compute_deltas(arm_results: dict[str, dict[str, Any]]) -> dict[str, float]:
+    deltas: dict[str, float] = {}
+    if "baseline" in arm_results and "exp_hybrid" in arm_results:
+        base_m = arm_results["baseline"]["overall"]
+        hyb_m = arm_results["exp_hybrid"]["overall"]
+        deltas["hybrid_vs_baseline_f1"] = round(hyb_m["f1"] - base_m["f1"], 4)
+        deltas["hybrid_vs_baseline_fpr_pp"] = round((hyb_m["fpr"] - base_m["fpr"]) * 100.0, 2)
+    if "exp_hybrid" in arm_results and "exp_callgraph" in arm_results:
+        hyb_m = arm_results["exp_hybrid"]["overall"]
+        cg_m = arm_results["exp_callgraph"]["overall"]
+        deltas["hybrid_vs_callgraph_fpr_pp"] = round((hyb_m["fpr"] - cg_m["fpr"]) * 100.0, 2)
+    if "exp_alias" in arm_results and "exp_callgraph" in arm_results:
+        deltas["alias_vs_callgraph_recall_delta"] = round(
+            arm_results["exp_alias"]["overall"]["recall"]
+            - arm_results["exp_callgraph"]["overall"]["recall"],
+            4,
+        )
+    return deltas
+
+
+def evaluate_thresholds(
+    report: dict[str, Any],
+    max_fpr: float | None = None,
+    min_recall: float | None = None,
+    max_timeout_rate: float | None = None,
+) -> list[str]:
+    """Check evaluated devmap arms against optional FPR, recall, and timeout-rate gates."""
+    if max_fpr is None and min_recall is None and max_timeout_rate is None:
+        return []
+    arms = report.get("arms") or {}
+    gated_arms = [name for name in arms if name != "git_merge_tree"]
+    if not gated_arms:
+        gated_arms = list(arms.keys())
+    violations: list[str] = []
+    for arm_name in gated_arms:
+        overall = arms[arm_name]["overall"]
+        if max_fpr is not None and overall["fpr"] > max_fpr:
+            violations.append(
+                f"arm={arm_name}: blocking FPR {overall['fpr']:.4f} exceeds --max-fpr {max_fpr:.4f}"
+            )
+        if min_recall is not None and overall["recall"] < min_recall:
+            violations.append(
+                f"arm={arm_name}: recall {overall['recall']:.4f} is below --min-recall {min_recall:.4f}"
+            )
+        if max_timeout_rate is not None and overall["timeout_rate"] > max_timeout_rate:
+            violations.append(
+                f"arm={arm_name}: timeout_rate {overall['timeout_rate']:.4f} exceeds --max-timeout-rate {max_timeout_rate:.4f}"
+            )
+    return violations
+
+
+def run_study(
+    corpus_path: Path,
+    devmap_bin: Path,
+    repeats: int,
+    arms: list[tuple[str, str | None]] | None = None,
+) -> dict[str, Any]:
     corpus = json.loads(corpus_path.read_text(encoding="utf-8"))
     cases = corpus["cases"]
+    selected_arms = arms if arms is not None else list(ARMS)
+    needs_devmap_index = any(flag_val is not None for _, flag_val in selected_arms)
 
     tmp_root = Path(tempfile.mkdtemp(prefix="devmap-semconflict-bench-"))
     try:
@@ -280,12 +374,13 @@ def run_study(corpus_path: Path, devmap_bin: Path, repeats: int) -> dict[str, An
         for case in cases:
             repo, base_sha = materialize_case_repo(case, tmp_root / "repos")
             db_path = tmp_root / "dbs" / f"{case['id']}.sqlite"
-            db_path.parent.mkdir(parents=True, exist_ok=True)
-            build_scratch_index(devmap_bin, repo, db_path)
+            if needs_devmap_index:
+                db_path.parent.mkdir(parents=True, exist_ok=True)
+                build_scratch_index(devmap_bin, repo, db_path)
             materialized.append((case, repo, db_path, base_sha))
 
         arm_results: dict[str, dict[str, Any]] = {}
-        for arm_name, flag_val in ARMS:
+        for arm_name, flag_val in selected_arms:
             repeat_medians: list[float] = []
             last_evals: list[CaseEval] = []
             for _rep in range(repeats):
@@ -295,8 +390,9 @@ def run_study(corpus_path: Path, devmap_bin: Path, repeats: int) -> dict[str, An
                         pred, timed_out, lat_ms = eval_git_merge_tree(repo)
                         degraded = False
                         relation = "git_merge_tree" if pred else None
+                        advisory_count = 0
                     else:
-                        pred, timed_out, degraded, relation, lat_ms = eval_devmap_arm(
+                        pred, timed_out, degraded, relation, lat_ms, advisory_count = eval_devmap_arm(
                             devmap_bin, repo, db_path, base_sha, flag_val
                         )
                     rep_evals.append(
@@ -310,6 +406,7 @@ def run_study(corpus_path: Path, devmap_bin: Path, repeats: int) -> dict[str, An
                             degraded=degraded,
                             relation=relation,
                             latency_ms=lat_ms,
+                            advisory_links_count=advisory_count,
                         )
                     )
                 repeat_medians.append(statistics.median([e.latency_ms for e in rep_evals]))
@@ -337,6 +434,7 @@ def run_study(corpus_path: Path, devmap_bin: Path, repeats: int) -> dict[str, An
                         "category": e.category,
                         "predicted_conflict": e.predicted_conflict,
                         "relation": e.relation,
+                        "advisory_links_count": e.advisory_links_count,
                         "timed_out": e.timed_out,
                         "latency_ms": round(e.latency_ms, 2),
                     }
@@ -344,20 +442,7 @@ def run_study(corpus_path: Path, devmap_bin: Path, repeats: int) -> dict[str, An
                 ],
             }
 
-        base_m = arm_results["baseline"]["overall"]
-        hyb_m = arm_results["exp_hybrid"]["overall"]
-        deltas = {
-            "hybrid_vs_baseline_f1": round(hyb_m["f1"] - base_m["f1"], 4),
-            "hybrid_vs_baseline_fpr_pp": round((hyb_m["fpr"] - base_m["fpr"]) * 100.0, 2),
-            "hybrid_vs_callgraph_fpr_pp": round(
-                (hyb_m["fpr"] - arm_results["exp_callgraph"]["overall"]["fpr"]) * 100.0, 2
-            ),
-            "alias_vs_callgraph_recall_delta": round(
-                arm_results["exp_alias"]["overall"]["recall"]
-                - arm_results["exp_callgraph"]["overall"]["recall"],
-                4,
-            ),
-        }
+        deltas = compute_deltas(arm_results)
 
         return {
             "corpus_id": corpus["corpus_id"],
@@ -376,41 +461,84 @@ def print_summary_table(report: dict[str, Any]) -> None:
         f"Corpus: {report['corpus_id']} (n={report['cases_total']}, repeats={report['repeats']})"
     )
     print(
-        f"{'Arm':<16} {'Prec':>6} {'Rec':>6} {'F1':>6} {'FPR':>6} {'TO%':>6} "
+        f"{'Arm':<16} {'Prec':>6} {'Rec':>6} {'F1':>6} {'FPR':>6} {'Adv':>5} {'TO%':>6} "
         f"{'Med(ms)':>8} {'MAD(ms)':>8} {'p95(ms)':>8}"
     )
-    print("-" * 82)
-    for arm_name, _ in ARMS:
-        m = report["arms"][arm_name]["overall"]
+    print("-" * 88)
+    for arm_name, arm_data in report["arms"].items():
+        m = arm_data["overall"]
+        adv_total = m.get("advisory_links_total", 0)
         print(
             f"{arm_name:<16} {m['precision']:>6.4f} {m['recall']:>6.4f} {m['f1']:>6.4f} "
-            f"{m['fpr']:>6.4f} {m['timeout_rate']*100:>5.1f}% "
+            f"{m['fpr']:>6.4f} {adv_total:>5d} {m['timeout_rate']*100:>5.1f}% "
             f"{m['repeated_median_latency_ms']:>8.2f} {m['latency_noise_floor_mad_ms']:>8.2f} "
             f"{m['p95_latency_ms']:>8.2f}"
         )
-    d = report["deltas"]
-    print("-" * 82)
-    print(
-        f"Hybrid vs Baseline F1 gain: {d['hybrid_vs_baseline_f1']:+.4f} | "
-        f"FPR delta: {d['hybrid_vs_baseline_fpr_pp']:+.2f} pp | "
-        f"Hybrid vs CallGraph FPR delta: {d['hybrid_vs_callgraph_fpr_pp']:+.2f} pp"
-    )
+    d = report.get("deltas") or {}
+    if "hybrid_vs_baseline_f1" in d:
+        print("-" * 88)
+        print(
+            f"Hybrid vs Baseline F1 gain: {d['hybrid_vs_baseline_f1']:+.4f} | "
+            f"FPR delta: {d['hybrid_vs_baseline_fpr_pp']:+.2f} pp | "
+            f"Hybrid vs CallGraph FPR delta: {d.get('hybrid_vs_callgraph_fpr_pp', 0.0):+.2f} pp"
+        )
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="Offline semantic conflict study benchmark")
     parser.add_argument("--corpus", type=Path, default=DEFAULT_CORPUS)
     parser.add_argument("--devmap", type=str, default=None)
     parser.add_argument("--repeats", type=int, default=5)
+    parser.add_argument(
+        "--arm",
+        action="append",
+        default=None,
+        help="Arm(s) to evaluate (repeatable or comma-separated). Default: all arms.",
+    )
+    parser.add_argument(
+        "--max-fpr",
+        type=float,
+        default=None,
+        help="Fail with exit code 1 if any gated arm exceeds this blocking FPR ceiling (0.0-1.0).",
+    )
+    parser.add_argument(
+        "--min-recall",
+        type=float,
+        default=None,
+        help="Fail with exit code 1 if any gated arm drops below this recall floor (0.0-1.0).",
+    )
+    parser.add_argument(
+        "--max-timeout-rate",
+        type=float,
+        default=None,
+        help="Fail with exit code 1 if any gated arm exceeds this timeout-rate ceiling (0.0-1.0).",
+    )
     parser.add_argument("--json-out", type=Path, default=None)
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+
+    try:
+        selected_arms = resolve_arms(args.arm)
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 2
 
     devmap_bin = resolve_devmap_bin(args.devmap)
-    report = run_study(args.corpus, devmap_bin, max(1, args.repeats))
+    report = run_study(args.corpus, devmap_bin, max(1, args.repeats), arms=selected_arms)
     print_summary_table(report)
     if args.json_out:
         args.json_out.parent.mkdir(parents=True, exist_ok=True)
         args.json_out.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+
+    violations = evaluate_thresholds(
+        report,
+        max_fpr=args.max_fpr,
+        min_recall=args.min_recall,
+        max_timeout_rate=args.max_timeout_rate,
+    )
+    if violations:
+        for v in violations:
+            print(f"THRESHOLD GATE FAILED: {v}", file=sys.stderr)
+        return 1
     return 0
 
 

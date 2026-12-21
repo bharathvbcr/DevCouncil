@@ -13,6 +13,8 @@ pub mod index_state;
 pub mod extract_cache;
 pub(crate) mod payload_codec;
 #[cfg(feature = "parse")]
+pub mod payload_stage;
+#[cfg(feature = "parse")]
 pub mod reuse_cache;
 pub mod schema;
 pub mod scoped_attribution;
@@ -22,8 +24,8 @@ pub mod summary_snapshot;
 pub use payload_codec::{compress_json_frame, inflate_json_frame};
 
 pub use architecture::{
-    derive_generation_architecture, StoredArchitecture, StoredFileSubsystem, StoredLayer,
-    StoredSubsystem, StoredSubsystemEdge,
+    derive_generation_architecture, derive_generation_architecture_view, StoredArchitecture,
+    StoredFileSubsystem, StoredLayer, StoredSubsystem, StoredSubsystemEdge,
 };
 pub use delta::{
     DeltaArchitectureOverrides, DeltaBatchOp, DeltaBusy, DeltaDamaged, DeltaEdgeRecord,
@@ -44,10 +46,11 @@ pub use csr::{
     IncrementalDigestEngine, CSR_FLAG_HASH_INDICES, DC_GRAPH_MAGIC, DC_GRAPH_VERSION,
 };
 pub use db::{
-    checked_min_confidence, current_git_head, resolve_base_branch_head_shas, AskFtsCandidate,
-    AskFtsOptions, AskFtsPage, BuildHistoryRow, CallersPage, CypherEdgeRow, CypherNodeRow,
-    DeadFilter, DeadPage, DeltaGenerationPersist, FileEdges, FileSymbolsPage, GenerationKindStats,
-    GenerationSidecars, GenerationWriteOpts, KeywordNarrowing, LiteralPage, MissingDeclaredIndexes,
+    checked_min_confidence, current_git_head, resolve_base_branch_head_shas,
+    resolver_snapshot_sidecar_path, AskFtsCandidate, AskFtsOptions, AskFtsPage, BuildHistoryRow,
+    CallersPage, CypherEdgeRow, CypherNodeRow, DeadFilter, DeadPage, DeltaGenerationPersist,
+    DeltaResolverPatchPersist, FileEdges, FileSymbolsPage, GenerationKindStats, GenerationSidecars,
+    GenerationWriteOpts, KeywordNarrowing, LiteralPage, MissingDeclaredIndexes,
     MultiFileSymbolsPage, PageSizeConversion, PendingClaim, PendingEnqueueReport, PendingReconcile,
     PendingSupersede, PendingWatermark, PersistFastPathStats, PrecomputedIntelMeta,
     QuerySourceFreshness, ReaderMemory, ResolverStamp, SearchNarrowing, SearchPage,
@@ -56,8 +59,9 @@ pub use db::{
     StoredSnapshotFile, StoredSnapshotSymbol, StoredSymbol, StoredSymbolDefinition,
     StreamedDeltaFileState, TempBlobFile, UnresolvedSiteRow, UnresolvedSitesByName,
     UnsupportedSchema, VacuumAction, VacuumOutcome, WalCheckpointMode, WalCheckpointResult,
-    WriteBreakdown, WriterLock, WriterLockHeld, WriterLockWait, MAX_PENDING_ATTEMPTS,
-    RESOLVER_NEWER_REASON, UNAVAILABLE_HEAD,
+    WriteBreakdown, WriterLock, WriterLockHeld, WriterLockWait,
+    DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON,
+    RESOLVER_SNAPSHOT_SIDECAR_NAME, UNAVAILABLE_HEAD,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use db::{count_query_reads, QueryReadCounts};
@@ -81,8 +85,9 @@ pub use extract_cache::{
 pub use index_state::{IndexError, IndexState, RecoveryAction};
 pub use schema::*;
 pub use scoped_attribution::{
-    build_scoped_attribution_buckets, AttributionScopeKind, ScopedAttributionBucket,
-    ScopedAttributionIndex, ScopedAttributionSite, ScopedAttributionStreamBuilder, ScopedBucketKey,
+    build_scoped_attribution_buckets, build_scoped_attribution_buckets_view, AttributionScopeKind,
+    ScopedAttributionBucket, ScopedAttributionIndex, ScopedAttributionSite,
+    ScopedAttributionStreamBuilder, ScopedBucketKey,
 };
 pub use summary_snapshot::{
     GenerationSummarySnapshot, GenerationSummarySnapshotBuilder, SummaryFileInput, SummaryFileMeta,

@@ -12,6 +12,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 )
 
@@ -28,12 +29,35 @@ const (
 )
 
 // GitHubClient is a pure-stdlib net/http client for GitHub REST API operations
-// used by `devcouncil pr-gate` (commit statuses, sticky PR comments, and PR lookup).
+// used by `devcouncil pr-gate` (commit statuses, sticky PR comments, PR reviews, and PR lookup).
 type GitHubClient struct {
 	APIBase    string
 	Token      string
 	BotLogin   string
 	HTTPClient *http.Client
+	Scrubber   *redact.Scrubber
+}
+
+// PullRequestReviewComment is one inline diff comment submitted via
+// `POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews`.
+type PullRequestReviewComment struct {
+	Path string `json:"path"`
+	Line int    `json:"line"`
+	Side string `json:"side,omitempty"` // LEFT or RIGHT (defaults to RIGHT)
+	Body string `json:"body"`
+}
+
+// PullRequestReviewRequest is the payload for CreatePullRequestReview.
+type PullRequestReviewRequest struct {
+	CommitID string                     `json:"commit_id"`
+	Body     string                     `json:"body,omitempty"`
+	Event    string                     `json:"event,omitempty"` // COMMENT (default)
+	Comments []PullRequestReviewComment `json:"comments,omitempty"`
+}
+
+// PullRequestReviewResponse holds the GitHub Pull Request Review response fields.
+type PullRequestReviewResponse struct {
+	ID int64 `json:"id"`
 }
 
 // PullRequestInfo holds the verified pull request fields used by PR Gate workflows.
@@ -286,6 +310,114 @@ func (c *GitHubClient) UpsertStickyComment(ctx context.Context, owner, repo stri
 	}
 	_ = json.Unmarshal(raw, &created)
 	return created.ID, true, nil
+}
+
+func containsReviewRedactionMarker(s string) bool {
+	return strings.Contains(s, "[REDACTED") ||
+		strings.Contains(s, "[withheld-secret-path]") ||
+		strings.Contains(s, "… (")
+}
+
+// ScrubPullRequestReviewRequest validates and scrubs a PullRequestReviewRequest
+// fail-closed via scrubber (falling back to built-in pure-Go redaction when
+// scrubber is nil). Any inline comment whose path mutates under redaction,
+// contains redaction markers, fails gitrev.CheckRepoPath, has line <= 0, or
+// scrubs to an empty body is dropped.
+func ScrubPullRequestReviewRequest(ctx context.Context, req PullRequestReviewRequest, scrubber *redact.Scrubber) (PullRequestReviewRequest, error) {
+	if !gitrev.IsSHA40(req.CommitID) {
+		return PullRequestReviewRequest{}, fmt.Errorf("refusing to post pull request review without a valid 40-hex commit_id (got %q)", req.CommitID)
+	}
+	event := strings.TrimSpace(req.Event)
+	if event == "" {
+		event = "COMMENT"
+	}
+	switch event {
+	case "COMMENT", "APPROVE", "REQUEST_CHANGES":
+	default:
+		return PullRequestReviewRequest{}, fmt.Errorf("refusing invalid pull request review event %q", event)
+	}
+
+	body := req.Body
+	if body != "" {
+		var err error
+		body, err = scrubber.Scrub(ctx, body)
+		if err != nil {
+			return PullRequestReviewRequest{}, fmt.Errorf("scrub pull request review body: %w", err)
+		}
+	}
+
+	var scrubbedComments []PullRequestReviewComment
+	for _, cm := range req.Comments {
+		if cm.Line <= 0 {
+			continue
+		}
+		scrubbedPath, err := scrubber.Scrub(ctx, cm.Path)
+		if err != nil {
+			return PullRequestReviewRequest{}, fmt.Errorf("scrub pull request review comment path: %w", err)
+		}
+		if scrubbedPath == "" || scrubbedPath != cm.Path || containsReviewRedactionMarker(scrubbedPath) || gitrev.CheckRepoPath(scrubbedPath) != nil {
+			continue
+		}
+		scrubbedBody, err := scrubber.Scrub(ctx, cm.Body)
+		if err != nil {
+			return PullRequestReviewRequest{}, fmt.Errorf("scrub pull request review comment body: %w", err)
+		}
+		scrubbedBody = strings.TrimSpace(scrubbedBody)
+		if scrubbedBody == "" {
+			continue
+		}
+		side := strings.ToUpper(strings.TrimSpace(cm.Side))
+		if side == "" {
+			side = "RIGHT"
+		}
+		if side != "LEFT" && side != "RIGHT" {
+			side = "RIGHT"
+		}
+		scrubbedComments = append(scrubbedComments, PullRequestReviewComment{
+			Path: scrubbedPath,
+			Line: cm.Line,
+			Side: side,
+			Body: scrubbedBody,
+		})
+	}
+
+	return PullRequestReviewRequest{
+		CommitID: req.CommitID,
+		Body:     body,
+		Event:    event,
+		Comments: scrubbedComments,
+	}, nil
+}
+
+// CreatePullRequestReview posts a scrubbed pull request review with inline diff
+// comments via `POST /repos/{owner}/{repo}/pulls/{pull_number}/reviews`.
+// Fails closed if commit_id is not a 40-hex SHA or if egress scrubbing fails.
+func (c *GitHubClient) CreatePullRequestReview(ctx context.Context, owner, repo string, prNumber int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
+	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
+		return nil, errors.New("owner and repo are required")
+	}
+	if prNumber <= 0 {
+		return nil, fmt.Errorf("invalid pull request number: %d", prNumber)
+	}
+	scrubbed, err := ScrubPullRequestReviewRequest(ctx, req, c.Scrubber)
+	if err != nil {
+		return nil, err
+	}
+	base, err := c.baseURL()
+	if err != nil {
+		return nil, err
+	}
+	endpoint := fmt.Sprintf("%s/repos/%s/%s/pulls/%d/reviews", base, url.PathEscape(owner), url.PathEscape(repo), prNumber)
+	raw, _, status, err := c.doRequest(ctx, http.MethodPost, endpoint, scrubbed)
+	if err != nil {
+		return nil, err
+	}
+	if status < 200 || status >= 300 {
+		return nil, fmt.Errorf("github POST pull request review failed (HTTP %d)", status)
+	}
+	var created PullRequestReviewResponse
+	_ = json.Unmarshal(raw, &created)
+	return &created, nil
 }
 
 // GetPullRequest fetches authoritative pull request metadata from GitHub.

@@ -63,6 +63,7 @@ type MergeQueueConflictEdge struct {
 	CallerCalleeEdges    []MergeQueueSymbolLink `json:"caller_callee_edges,omitempty"`
 	MergeTreePaths       []string               `json:"merge_tree_paths,omitempty"`
 	DependencyDirection  string                 `json:"dependency_direction,omitempty"`
+	CycleBreakEdge       bool                   `json:"cycle_break_edge,omitempty"`
 }
 
 // MergeQueueTargetRisk holds the per-target merge risk breakdown and rank.

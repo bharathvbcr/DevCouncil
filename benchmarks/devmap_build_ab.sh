@@ -98,11 +98,17 @@ peak_rss_kib = open(rss_path).read().strip() if os.path.exists(rss_path) else ""
 peak_rss_mib = "%.2f" % (int(peak_rss_kib) / 1024.0) if peak_rss_kib else ""
 sidecar_names = ("resolver-index.bin.zst", "resolution-meta.bin.zst", "resolution-state.bin.zst", "analysis-extractions.bin.zst")
 sidecar_bytes = 0
+db_resolver_sidecar = os.path.join(os.path.dirname(db) or ".", "resolver-snapshot.bin.zst")
+if os.path.isfile(db_resolver_sidecar):
+    sidecar_bytes += os.path.getsize(db_resolver_sidecar)
 state_dirs = [os.environ["DEVMAP_STATE_DIR"]] if os.environ.get("DEVMAP_STATE_DIR") else [
     os.path.join(corpus, ".devcouncil"),
     os.path.join(corpus, ".devmap"),
 ]
 for state_dir in state_dirs:
+    codeintel_sidecar = os.path.join(state_dir, "codeintel", "resolver-snapshot.bin.zst")
+    if os.path.isfile(codeintel_sidecar) and os.path.abspath(codeintel_sidecar) != os.path.abspath(db_resolver_sidecar):
+        sidecar_bytes += os.path.getsize(codeintel_sidecar)
     for pattern in ("resolution-delta-*", "resolution-reuse-*"):
         for dpath in glob.glob(os.path.join(state_dir, pattern)):
             if not os.path.isdir(dpath):
@@ -189,7 +195,7 @@ for ((rep = 1; rep <= REPS; rep++)); do
     db="$OUT/$arm-$rep.sqlite"
     sock=""
     dpid=""
-    rm -f "$db" "$db"-wal "$db"-shm "$db".writer.lock
+    rm -f "$db" "$db"-wal "$db"-shm "$db".writer.lock "$(dirname "$db")/resolver-snapshot.bin.zst"
     rm -rf "$CORPUS/.devmap/resolution-delta-"* "$CORPUS/.devcouncil/resolution-delta-"*
     if ((warm_mode == 1)); then
       sock="$OUT/$arm-$rep.sock"
@@ -225,7 +231,7 @@ for ((rep = 1; rep <= REPS; rep++)); do
       rm -f "$sock"
     fi
     (cd "$CORPUS" && git checkout -q -- "$EDIT1" "$EDIT2")
-    rm -f "$db" "$db"-wal "$db"-shm "$db".writer.lock
+    rm -f "$db" "$db"-wal "$db"-shm "$db".writer.lock "$(dirname "$db")/resolver-snapshot.bin.zst"
     rm -rf "$CORPUS/.devmap/resolution-delta-"* "$CORPUS/.devcouncil/resolution-delta-"*
   done
 done

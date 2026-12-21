@@ -195,10 +195,22 @@ fn pub_in_path_two_levels_down_binds_inside_that_subtree_only() {
             "pkg/src/x/y/z.rs",
             "pub(in crate::x) fn scoped() -> i32 {\n    1\n}\n",
         ),
-        ("pkg/src/x/sib.rs", "pub fn go() {\n    scoped();\n}\n"),
-        ("pkg/src/x/y/deep.rs", "pub fn go() {\n    scoped();\n}\n"),
-        ("pkg/src/w.rs", "pub fn go() {\n    scoped();\n}\n"),
-        ("pkg/src/xtra.rs", "pub fn go() {\n    scoped();\n}\n"),
+        (
+            "pkg/src/x/sib.rs",
+            "use crate::x::y::z::*;\npub fn go() {\n    scoped();\n}\n",
+        ),
+        (
+            "pkg/src/x/y/deep.rs",
+            "use crate::x::y::z::*;\npub fn go() {\n    scoped();\n}\n",
+        ),
+        (
+            "pkg/src/w.rs",
+            "use crate::x::y::z::*;\npub fn go() {\n    scoped();\n}\n",
+        ),
+        (
+            "pkg/src/xtra.rs",
+            "use crate::x::y::z::*;\npub fn go() {\n    scoped();\n}\n",
+        ),
     ]);
     for caller in ["pkg/src/x/sib.rs", "pkg/src/x/y/deep.rs"] {
         assert_eq!(
@@ -565,7 +577,10 @@ fn a_function_call_and_a_same_named_macro_stay_apart() {
             "pkg/src/fns.rs",
             "pub(crate) fn helper() -> i32 {\n    2\n}\n",
         ),
-        ("pkg/src/user.rs", "pub fn go() {\n    helper();\n}\n"),
+        (
+            "pkg/src/user.rs",
+            "use crate::fns::*;\npub fn go() {\n    helper();\n}\n",
+        ),
     ]);
     assert_eq!(
         call_targets(&resolution, "pkg/src/user.rs"),
@@ -628,7 +643,7 @@ fn src_bin_targets_do_not_see_each_others_pub_crate_names() {
         ),
         (
             "pkg/src/bin/tool/main.rs",
-            "mod cli;\nfn main() {\n    tool_cli();\n}\n",
+            "mod cli;\nuse cli::*;\nfn main() {\n    tool_cli();\n}\n",
         ),
         (
             "pkg/src/bin/tool/cli.rs",
@@ -662,7 +677,7 @@ fn src_bin_targets_do_not_see_each_others_pub_crate_names() {
 /// to those two crates and not to a third binary that never declares it.
 #[test]
 fn a_path_module_declared_by_two_bins_is_not_visible_to_a_third() {
-    let decl = "#[path = \"../support.rs\"]\nmod support;\nfn main() {\n    shared_helper();\n}\n";
+    let decl = "#[path = \"../support.rs\"]\nmod support;\nuse support::*;\nfn main() {\n    shared_helper();\n}\n";
     let resolution = resolve(&[
         (
             "pkg/src/support.rs",
@@ -702,7 +717,7 @@ fn a_mod_declared_inside_an_inline_module_does_not_claim_the_sibling_file() {
         ),
         (
             "pkg/src/main.rs",
-            "mod inner;\nfn main() {\n    only_bin();\n}\n",
+            "mod inner;\nuse inner::*;\nfn main() {\n    only_bin();\n}\n",
         ),
         (
             "pkg/src/inner.rs",

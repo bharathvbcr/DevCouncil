@@ -110,7 +110,7 @@ fn incremental_cli_build_uses_sqlite_delta_and_incremental_analysis_with_zero_si
     );
 
     // Verify only the 1 affected row in delta_file_state was bumped to gen 2.
-    let store = devmap_store::Store::open(&devmap_extract::paths::store_path(&root)).unwrap();
+    let store = devmap_store::Store::open(devmap_extract::paths::store_path(&root)).unwrap();
     let gen_id = inc["generation_id"].as_u64().unwrap() as u32;
     assert_eq!(store.delta_file_state_count().unwrap(), 25);
     assert_eq!(
@@ -142,8 +142,8 @@ fn cache_pack_and_unpack_into_fresh_worktree_executes_incremental_delta_build() 
             archive.to_str().unwrap(),
         ],
     );
-    // Confirm the packed manifest contains NO external resolution-delta-* or
-    // resolution-reuse-* entries.
+    // Confirm the packed manifest contains NO external resolution-delta-*,
+    // resolution-reuse-*, or local resolver-snapshot.bin.zst entries.
     let entries = pack["entries"]
         .as_array()
         .map(|arr| {
@@ -153,10 +153,12 @@ fn cache_pack_and_unpack_into_fresh_worktree_executes_incremental_delta_build() 
         })
         .unwrap_or_default();
     assert!(
-        !entries
-            .iter()
-            .any(|p| p.starts_with("resolution-delta-") || p.starts_with("resolution-reuse-")),
-        "cache pack must not package external delta/reuse sidecar dirs: {entries:?}"
+        !entries.iter().any(|p| {
+            p.starts_with("resolution-delta-")
+                || p.starts_with("resolution-reuse-")
+                || p.contains(devmap_store::RESOLVER_SNAPSHOT_SIDECAR_NAME)
+        }),
+        "cache pack must not package external delta/reuse sidecar dirs or resolver-snapshot.bin.zst: {entries:?}"
     );
 
     // Plant a stale resolution-delta-* dir in target_repo to verify unpack cleans it.
@@ -179,24 +181,51 @@ fn cache_pack_and_unpack_into_fresh_worktree_executes_incremental_delta_build() 
         !stale_delta.exists(),
         "cache unpack must remove stale external resolution-delta-* directories"
     );
+    let target_sidecar = devmap_store::resolver_snapshot_sidecar_path(
+        &devmap_extract::paths::store_path(&target_repo),
+    )
+    .unwrap();
+    assert!(
+        !target_sidecar.exists(),
+        "cache unpack must omit local resolver-snapshot.bin.zst"
+    );
 
-    // Edit one file in target_repo and run `devmap build`: must execute
-    // incrementally directly from the unpacked `devmap.sqlite`.
+    // First local build after unpack cleanly falls back to full resolution
+    // (still reusing cached extractions from devmap.sqlite) and populates the
+    // local `resolver-snapshot.bin.zst` sidecar.
     std::fs::write(
         target_repo.join("src/mod_11.py"),
         "def leaf_11(x):\n    return x + 999\n\n\ndef caller_11(x):\n    return leaf_11(x) * 2\n",
+    )
+    .unwrap();
+    let first_local = run_devmap_json(&target_repo, &["build", "."]);
+    assert_eq!(
+        first_local["delta_index_used"].as_bool(),
+        Some(false),
+        "first build after unpack without local sidecar must fall back cleanly: {first_local}"
+    );
+    assert!(
+        target_sidecar.is_file(),
+        "first local build after unpack must populate resolver-snapshot.bin.zst"
+    );
+
+    // Second edit in target_repo executes the incremental delta fast path using
+    // the freshly populated local sidecar.
+    std::fs::write(
+        target_repo.join("src/mod_11.py"),
+        "def leaf_11(x):\n    return x + 1000\n\n\ndef caller_11(x):\n    return leaf_11(x) * 3\n",
     )
     .unwrap();
     let inc = run_devmap_json(&target_repo, &["build", "."]);
     assert_eq!(
         inc["delta_index_used"].as_bool(),
         Some(true),
-        "devmap.sqlite-only unpacked snapshot must run incremental delta build: {inc}"
+        "subsequent build after populating local sidecar must run incremental delta build: {inc}"
     );
     assert_eq!(
         inc["incremental_analysis"].as_bool(),
         Some(true),
-        "devmap.sqlite-only unpacked snapshot must run incremental analysis: {inc}"
+        "subsequent build after populating local sidecar must run incremental analysis: {inc}"
     );
     assert_eq!(inc["files_resolved"].as_u64(), Some(1));
 

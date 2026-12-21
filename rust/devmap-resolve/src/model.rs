@@ -1211,7 +1211,7 @@ impl ResolutionBudgetGap {
     /// on the raw text would let the sentence outgrow it. Fewer names than that
     /// is reported as such by [`Self::describe`]'s "sample of N", so a sample cut
     /// short says so.
-    fn bounded_sample<'a>(names: impl IntoIterator<Item = &'a String>) -> Vec<String> {
+    pub(crate) fn bounded_sample<'a>(names: impl IntoIterator<Item = &'a String>) -> Vec<String> {
         let mut sample = Vec::new();
         let mut bytes = 0usize;
         for name in names.into_iter().take(Self::SAMPLE) {

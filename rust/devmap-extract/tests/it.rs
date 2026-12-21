@@ -182,6 +182,8 @@ mod python_source_roots_collect;
 mod receiver_aware_shadowing;
 #[cfg(feature = "parse")]
 mod receiver_is_an_identity;
+#[cfg(feature = "parse")]
+mod receiver_metadata_and_dom_typing;
 mod reliability_source_reads;
 #[cfg(feature = "parse")]
 mod retry_phase_deadline_is_a_hard_bound;

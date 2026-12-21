@@ -56,6 +56,7 @@ on:
       - "backend/go_orchestrator/policy/**"
       - "backend/go_orchestrator/fnmatch/**"
       - "tests/synthetic_benchmarks/**"
+      - "benchmarks/semantic-conflict/**"
   pull_request:
     paths:
       - "rust/devmap-*/**"
@@ -103,6 +104,7 @@ on:
       - "backend/go_orchestrator/policy/**"
       - "backend/go_orchestrator/fnmatch/**"
       - "tests/synthetic_benchmarks/**"
+      - "benchmarks/semantic-conflict/**"
   workflow_dispatch:
   # The macOS and Windows legs are off pull requests; this keeps them checked
   # even on a day nothing lands.
@@ -494,4 +496,36 @@ jobs:
             echo "::error::Synthetic benchmarks passed with a missing DEVMAP_BIN"
             exit 1
           fi
+
+  semantic-conflict-gate:
+    name: semantic-conflict regression gate (v3 historical corpus)
+    timeout-minutes: 15
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: .
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: ./.github/actions/setup-rust
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          cache-on-failure: true
+          workspaces: rust
+      - name: Run semantic-conflict benchmark unit tests
+        run: python3 -m unittest benchmarks/semantic-conflict/test_semantic_conflict.py
+      - name: Build devmap binary
+        working-directory: rust
+        run: cargo build --locked -p devmap-cli --bin devmap
+      - name: Run offline v3 historical baseline regression gate
+        run: |
+          set -euo pipefail
+          python3 benchmarks/semantic-conflict/run_benchmark.py \
+            --corpus benchmarks/semantic-conflict/corpus_v3_historical.json \
+            --devmap rust/target/debug/devmap \
+            --arm baseline \
+            --repeats 1 \
+            --max-fpr 0.1250 \
+            --min-recall 1.0000 \
+            --max-timeout-rate 0.0
 

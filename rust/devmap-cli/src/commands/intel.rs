@@ -2,8 +2,8 @@ use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
 use crate::output::{
-    emit_text_footer, emit_truncation, emit_unavailable, open_for_read, ReadStore, TextFooter,
-    WIDEN_BUDGET,
+    emit_honesty_summary, emit_text_footer, emit_truncation, emit_unavailable, open_for_read,
+    ReadStore, TextFooter, WIDEN_BUDGET,
 };
 
 #[derive(clap::Args)]
@@ -108,8 +108,44 @@ fn emit_intel(
             report.hotspots_unavailable_reason
         );
     }
+    if let Some(warning) = intel_churn_warning(report) {
+        outln!("{warning}");
+    }
+    emit_honesty_summary(&report.completeness.honesty, verbose);
     emit_text_footer(
-        &TextFooter::freshness_and_lane(Some(&report.god_nodes.source_freshness), Some(store)),
+        &TextFooter::freshness_and_lane(Some(&report.completeness.source_freshness), Some(store)),
         verbose,
     )
+}
+
+fn intel_churn_warning(report: &devmap_query::GraphIntelReport) -> Option<&'static str> {
+    if report.hotspots_computed && report.hotspots_churn_truncated {
+        Some("churn: truncated history window (counts are a lower bound)")
+    } else {
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::intel_churn_warning;
+
+    #[test]
+    fn intel_churn_warning_matches_bloat_when_hotspots_churn_is_truncated() {
+        let store = devmap_store::Store::open_in_memory().expect("in-memory store");
+        let engine = devmap_query::StoreQueryEngine::new(&store);
+        let mut report = engine.graph_intel(2000, None, None).expect("graph_intel");
+
+        assert_eq!(intel_churn_warning(&report), None);
+
+        report.hotspots_computed = true;
+        report.hotspots_churn_truncated = false;
+        assert_eq!(intel_churn_warning(&report), None);
+
+        report.hotspots_churn_truncated = true;
+        assert_eq!(
+            intel_churn_warning(&report),
+            Some("churn: truncated history window (counts are a lower bound)")
+        );
+    }
 }

@@ -18,9 +18,8 @@
 
 use devmap_extract::model::{EdgeKind, Extraction};
 use devmap_extract::wiring::is_vendored_path;
-use devmap_resolve::model::{
-    Resolution, ResolutionResult, ResolvedEdge, UnresolvedClass, UnresolvedReference,
-};
+use devmap_resolve::interned::{ResolutionView, UnresolvedClassRef, UnresolvedRef};
+use devmap_resolve::model::{Resolution, ResolutionResult, UnresolvedClass};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -87,6 +86,20 @@ impl UnresolvedTaxonomy {
         self.no_namesake += tiers.no_namesake;
         self.module_path += tiers.module_path;
         self.unresolved += tiers.unattributed;
+    }
+
+    pub fn record_ref(&mut self, class: UnresolvedClassRef<'_>) {
+        match class {
+            UnresolvedClassRef::Builtin => self.builtin += 1,
+            UnresolvedClassRef::HostGlobal { .. } => self.host_global += 1,
+            UnresolvedClassRef::LocalBinding => self.local_binding += 1,
+            UnresolvedClassRef::External { .. } => self.external += 1,
+            UnresolvedClassRef::UninferredReceiver => self.uninferred_receiver += 1,
+            UnresolvedClassRef::UnresolvedMember => self.unresolved_member += 1,
+            UnresolvedClassRef::NoNamesake => self.no_namesake += 1,
+            UnresolvedClassRef::ModulePath => self.module_path += 1,
+            UnresolvedClassRef::Unresolved => self.unresolved += 1,
+        }
     }
 
     pub fn total(&self) -> usize {
@@ -292,8 +305,8 @@ fn is_attribution(kind: EdgeKind) -> bool {
 /// thing that shares one.
 ///
 /// A non-ambiguous edge is its own site and is counted directly.
-fn resolved_sites_by_language<'a>(
-    edges: &'a [ResolvedEdge],
+fn resolved_sites_by_language<'a, R: ResolutionView>(
+    resolution: &'a R,
     language_of: &HashMap<&str, &'a str>,
 ) -> (usize, BTreeMap<String, usize>, usize) {
     let mut total = 0usize;
@@ -301,34 +314,34 @@ fn resolved_sites_by_language<'a>(
     let mut by_language: BTreeMap<String, usize> = BTreeMap::new();
     let mut seen_fanouts: HashSet<*const Resolution> = HashSet::new();
 
-    for edge in edges {
+    for edge in resolution.edges_iter() {
         if !is_attribution(edge.edge_kind) {
             continue;
         }
-        if let Some(resolution) = &edge.resolution {
-            if matches!(**resolution, Resolution::Unresolved { .. }) {
+        if let Some(resolution) = edge.resolution {
+            if matches!(*resolution, Resolution::Unresolved { .. }) {
                 // Recorded as an edge but not an attribution: the ladder ran
                 // and bound nothing. The matching row is in `unresolved`, so
                 // counting it here as well would double it.
                 continue;
             }
             if matches!(
-                **resolution,
+                *resolution,
                 Resolution::AmbiguousGlobal { .. }
                     | Resolution::LanguageServerDispatch { .. }
                     | Resolution::Dispatch { .. }
-            ) && !seen_fanouts.insert(std::sync::Arc::as_ptr(resolution))
+            ) && !seen_fanouts.insert(std::ptr::from_ref(resolution))
             {
                 continue;
             }
         }
         total += 1;
-        if is_vendored_path(&edge.source_file) {
+        if is_vendored_path(edge.source_file) {
             vendored += 1;
             continue;
         }
         let language = language_of
-            .get(edge.source_file.as_str())
+            .get(edge.source_file)
             .copied()
             .unwrap_or("unknown");
         *by_language.entry(language.to_string()).or_default() += 1;
@@ -337,7 +350,7 @@ fn resolved_sites_by_language<'a>(
 }
 
 /// Whether this miss has affirmative evidence that no edge was ever findable.
-fn is_explained(row: &UnresolvedReference) -> bool {
+fn is_explained(row: &UnresolvedRef<'_>) -> bool {
     row.class.is_explained()
 }
 
@@ -364,20 +377,28 @@ pub fn resolution_rate(
     resolution_rate_inner(extractions, resolution, None)
 }
 
+/// Compute the rate over any [`ResolutionView`].
+pub fn resolution_rate_view<R: ResolutionView>(
+    extractions: &[Extraction],
+    resolution: &R,
+) -> ResolutionRate {
+    resolution_rate_inner(extractions, resolution, None)
+}
+
 /// Compute the rate over one generation's resolution using a compact
 /// [`devmap_resolve::UnresolvedAnalysisSummary`] instead of scanning
 /// `resolution.unresolved`.
-pub fn resolution_rate_with_summary(
+pub fn resolution_rate_with_summary<R: ResolutionView>(
     extractions: &[Extraction],
-    resolution: &ResolutionResult,
+    resolution: &R,
     unresolved_summary: &devmap_resolve::UnresolvedAnalysisSummary,
 ) -> ResolutionRate {
     resolution_rate_inner(extractions, resolution, Some(unresolved_summary))
 }
 
-fn resolution_rate_inner(
+fn resolution_rate_inner<R: ResolutionView>(
     extractions: &[Extraction],
-    resolution: &ResolutionResult,
+    resolution: &R,
     unresolved_summary: Option<&devmap_resolve::UnresolvedAnalysisSummary>,
 ) -> ResolutionRate {
     // Keyed by the language a file is written in, not the grammar that read
@@ -388,7 +409,7 @@ fn resolution_rate_inner(
         .collect();
 
     let (resolved_sites, resolved_by_language, vendored_resolved) =
-        resolved_sites_by_language(&resolution.edges, &language_of);
+        resolved_sites_by_language(resolution, &language_of);
 
     let mut unresolved_sites = 0usize;
     let mut explained_sites = 0usize;
@@ -418,18 +439,18 @@ fn resolution_rate_inner(
                 .add_tier_counts(&counts.tiers);
         }
     } else {
-        for row in &resolution.unresolved {
+        for row in resolution.unresolved_iter() {
             unresolved_sites += 1;
-            let explained = is_explained(row);
+            let explained = is_explained(&row);
             if explained {
                 explained_sites += 1;
             }
-            if is_vendored_path(&row.source_file) {
+            if is_vendored_path(row.source_file) {
                 vendored_unresolved += 1;
                 continue;
             }
             let language = language_of
-                .get(row.source_file.as_str())
+                .get(row.source_file)
                 .copied()
                 .unwrap_or("unknown");
             let entry = unresolved_by_language
@@ -442,7 +463,7 @@ fn resolution_rate_inner(
             taxonomy_by_language
                 .entry(language.to_string())
                 .or_default()
-                .record(&row.class);
+                .record_ref(row.class);
         }
     }
 

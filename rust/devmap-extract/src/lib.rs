@@ -23,6 +23,7 @@ pub mod gomod;
 pub mod gradle;
 #[cfg(feature = "parse")]
 pub mod heritage;
+pub mod intern;
 #[cfg(feature = "parse")]
 pub mod langcalls;
 #[cfg(feature = "parse")]

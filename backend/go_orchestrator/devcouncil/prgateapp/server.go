@@ -17,6 +17,7 @@ import (
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/repocache"
 )
 
 const (
@@ -30,6 +31,13 @@ const (
 	DefaultRateLimitPerMinute = 30
 )
 
+// RepoCacheCheckoutLeaser refreshes a tenant-isolated warm bare mirror in the
+// sandboxed repo-cache service and mints a single-job, short-lived checkout
+// lease token for `manvi-review-worker`.
+type RepoCacheCheckoutLeaser interface {
+	SyncAndLease(ctx context.Context, req repocache.SyncAndLeaseRequest) (repocache.SyncAndLeaseResponse, error)
+}
+
 // ServerConfig configures the hosted DevCouncil PR Gate GitHub App server.
 type ServerConfig struct {
 	WebhookSecret        string
@@ -38,6 +46,7 @@ type ServerConfig struct {
 	Runner               Runner
 	Notifier             RelayNotifier
 	ReviewDispatcher     ReviewDispatcher
+	RepoCache            RepoCacheCheckoutLeaser
 	ReviewCallbackSecret string
 	ReviewCallbackURL    string
 	ReviewSigners        dc.ReviewSigners
@@ -52,6 +61,7 @@ type ServerConfig struct {
 	JobTimeout           time.Duration
 	RateLimitPerMinute   int
 	Now                  func() time.Time
+	EnableInlineReviewComments bool
 }
 
 type prGateJob struct {
@@ -502,9 +512,11 @@ func (s *Server) processJob(job prGateJob) {
 	siblingFP := siblingSetFingerprint(siblings, inspectedCount, dedupDegraded, job.eventType, job.pullNumber)
 
 	var (
-		prGateReq CheckRunRequest
-		verifyReq CheckRunRequest
-		dedupReq  CheckRunRequest
+		prGateReq      CheckRunRequest
+		verifyReq      CheckRunRequest
+		dedupReq       CheckRunRequest
+		reviewSummary  string
+		reviewComments []PRReviewComment
 	)
 
 	var (
@@ -668,6 +680,9 @@ func (s *Server) processJob(job prGateJob) {
 						SiblingFingerprint: siblingFP,
 					})
 				}
+
+				reviewSummary = suite.ReviewSummary
+				reviewComments = suite.ReviewComments
 			}
 		} else {
 			report, runErr := s.cfg.Runner.Run(ctx, runReq)
@@ -712,9 +727,25 @@ func (s *Server) processJob(job prGateJob) {
 		intent = &built
 	}
 
+	// Phase 1 staged inline review delivery: when EnableInlineReviewComments is
+	// false (default), map Manvi review comments into scrubbed CheckRunAnnotation
+	// entries capped at MaxCheckRunAnnotations (50) and report any omitted count
+	// honestly in the Check Run summary without requiring pull_requests: write.
+	if !s.cfg.EnableInlineReviewComments && len(reviewComments) > 0 {
+		appendReviewCommentAnnotations(&prGateReq, reviewComments)
+	}
+
 	publishPRGateFinal(prGateReq)
 	publishAuxiliaryCheckRun(verifyReq)
 	publishAuxiliaryCheckRun(dedupReq)
+
+	// Phase 2 opt-in native Pull Request Reviews: only runs when the operator
+	// explicitly sets EnableInlineReviewComments (which requests pull_requests: write).
+	if s.cfg.EnableInlineReviewComments && job.eventType == "pull_request" && job.pullNumber > 0 && (len(reviewComments) > 0 || strings.TrimSpace(reviewSummary) != "") {
+		if reviewReq, ok := buildPullRequestReviewRequest(job.headSHA, reviewSummary, reviewComments); ok {
+			_, _ = s.cfg.GitHub.CreatePullRequestReview(ctx, installToken, job.owner, job.repoName, job.pullNumber, reviewReq)
+		}
+	}
 
 	if intent != nil && s.cfg.Notifier != nil {
 		// Best-effort relay notification: never fail Check Run delivery if the
@@ -777,6 +808,30 @@ func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken stri
 		devMapSlices = BuildReviewDispatchSlices(sliceArtifact)
 	}
 
+	var (
+		checkoutLeaseToken     string
+		checkoutLeaseExpiresAt string
+	)
+	if s.cfg.RepoCache != nil {
+		leaseResp, leaseErr := s.cfg.RepoCache.SyncAndLease(ctx, repocache.SyncAndLeaseRequest{
+			JobID:          job.deliveryID,
+			InstallationID: job.installation.ID,
+			Owner:          job.owner,
+			Repo:           job.repoName,
+			CloneURL:       cloneURL,
+			InstallToken:   installToken,
+			BaseSHA:        job.baseSHA,
+			HeadSHA:        job.headSHA,
+		})
+		if leaseErr != nil || strings.TrimSpace(leaseResp.LeaseToken) == "" {
+			// Fail closed: do not dispatch metered review without a valid
+			// checkout lease token when a repo-cache service is configured.
+			return
+		}
+		checkoutLeaseToken = strings.TrimSpace(leaseResp.LeaseToken)
+		checkoutLeaseExpiresAt = strings.TrimSpace(leaseResp.ExpiresAt)
+	}
+
 	reviewCheckResp, err := s.cfg.GitHub.CreateCheckRun(ctx, installToken, job.owner, job.repoName, buildInProgressManviReviewCheckRun(job.headSHA))
 	if err != nil || reviewCheckResp == nil {
 		// Fail closed: do not dispatch metered review if Check Run creation fails.
@@ -788,24 +843,26 @@ func (s *Server) maybeDispatchManviReview(ctx context.Context, installToken stri
 		nowFn = time.Now
 	}
 	dispatchReq := ReviewDispatchRequest{
-		Schema:            ReviewDispatchSchema,
-		JobID:             job.deliveryID,
-		InstallationID:    job.installation.ID,
-		CheckRunID:        reviewCheckResp.ID,
-		Owner:             job.owner,
-		Repo:              job.repoName,
-		PullNumber:        job.pullNumber,
-		BaseSHA:           job.baseSHA,
-		HeadSHA:           job.headSHA,
-		HeadRef:           job.headRef,
-		IsCrossRepository: job.crossRepository,
-		Title:             job.prTitle,
-		Description:       job.prBody,
-		DevMapSlices:      devMapSlices,
-		BudgetEnvelope:    reviewEnt.BudgetEnvelope,
-		EgressConsent:     reviewEnt.EgressConsent,
-		CallbackURL:       strings.TrimSpace(s.cfg.ReviewCallbackURL),
-		DispatchedAt:      nowFn().UTC().Format(time.RFC3339),
+		Schema:                 ReviewDispatchSchema,
+		JobID:                  job.deliveryID,
+		InstallationID:         job.installation.ID,
+		CheckRunID:             reviewCheckResp.ID,
+		Owner:                  job.owner,
+		Repo:                   job.repoName,
+		PullNumber:             job.pullNumber,
+		BaseSHA:                job.baseSHA,
+		HeadSHA:                job.headSHA,
+		HeadRef:                job.headRef,
+		IsCrossRepository:      job.crossRepository,
+		Title:                  job.prTitle,
+		Description:            job.prBody,
+		DevMapSlices:           devMapSlices,
+		CheckoutLeaseToken:     checkoutLeaseToken,
+		CheckoutLeaseExpiresAt: checkoutLeaseExpiresAt,
+		BudgetEnvelope:         reviewEnt.BudgetEnvelope,
+		EgressConsent:          reviewEnt.EgressConsent,
+		CallbackURL:            strings.TrimSpace(s.cfg.ReviewCallbackURL),
+		DispatchedAt:           nowFn().UTC().Format(time.RFC3339),
 	}
 
 	dispatchCtx, dispatchCancel := context.WithTimeout(ctx, 15*time.Second)
@@ -1318,6 +1375,106 @@ func buildCheckAnnotations(scrubbed prgate.ScrubbedReport) []CheckRunAnnotation 
 		})
 	}
 	return out
+}
+
+// appendReviewCommentAnnotations maps Manvi PR review comments into Phase 1
+// Check Run annotations capped at MaxCheckRunAnnotations (50) and appends an
+// honest omission notice to the Check Run summary whenever comments exceed the
+// remaining annotation budget.
+func appendReviewCommentAnnotations(req *CheckRunRequest, comments []PRReviewComment) {
+	if req == nil || len(comments) == 0 {
+		return
+	}
+	omitted := 0
+	for _, c := range comments {
+		if err := gitrev.CheckRepoPath(c.Path); err != nil {
+			omitted++
+			continue
+		}
+		if len(req.Output.Annotations) >= MaxCheckRunAnnotations {
+			omitted++
+			continue
+		}
+		line := c.Line
+		if line <= 0 {
+			line = 1
+		}
+		level := "warning"
+		switch strings.ToLower(strings.TrimSpace(c.Severity)) {
+		case "error", "failure", "high", "critical":
+			level = "failure"
+		case "notice", "info", "low":
+			level = "notice"
+		}
+		title := "manvi/review"
+		if sev := sanitizeCode(c.Severity); sev != "" && sev != "unknown" {
+			title = "manvi/" + sev
+		}
+		msg := sanitizeAnnotationText(c.Body)
+		if msg == "" {
+			msg = "Manvi PR review comment"
+		}
+		req.Output.Annotations = append(req.Output.Annotations, CheckRunAnnotation{
+			Path:            c.Path,
+			StartLine:       line,
+			EndLine:         line,
+			AnnotationLevel: level,
+			Title:           title,
+			Message:         msg,
+		})
+	}
+	if omitted > 0 {
+		notice := fmt.Sprintf("\n\n_Note: %d additional Manvi inline review comment(s) were omitted from Check Run annotations due to the %d-annotation limit or invalid paths._", omitted, MaxCheckRunAnnotations)
+		req.Output.Summary += notice
+	}
+}
+
+// buildPullRequestReviewRequest builds a Phase 2 Pull Request review payload
+// from Manvi PR review comments. Only valid repo paths with positive line
+// numbers are included, bounded by MaxPullRequestReviewComments.
+func buildPullRequestReviewRequest(headSHA, summary string, comments []PRReviewComment) (PullRequestReviewRequest, bool) {
+	if !gitrev.IsSHA40(headSHA) || len(comments) == 0 {
+		return PullRequestReviewRequest{}, false
+	}
+	out := make([]PullRequestReviewComment, 0, len(comments))
+	omitted := 0
+	for _, c := range comments {
+		if err := gitrev.CheckRepoPath(c.Path); err != nil || c.Line <= 0 {
+			omitted++
+			continue
+		}
+		body := strings.TrimSpace(c.Body)
+		if body == "" {
+			omitted++
+			continue
+		}
+		if len(out) >= MaxPullRequestReviewComments {
+			omitted++
+			continue
+		}
+		out = append(out, PullRequestReviewComment{
+			Path: c.Path,
+			Line: c.Line,
+			Side: "RIGHT",
+			Body: body,
+		})
+	}
+	if len(out) == 0 {
+		return PullRequestReviewRequest{}, false
+	}
+	reviewBody := strings.TrimSpace(summary)
+	if reviewBody == "" {
+		reviewBody = "Manvi automated pull request review."
+	}
+	if omitted > 0 {
+		reviewBody += fmt.Sprintf("\n\n_Note: %d additional review comment(s) were omitted due to limits or invalid paths._", omitted)
+	}
+	return PullRequestReviewRequest{
+		CommitID: headSHA,
+		Event:    "COMMENT",
+		Body:     reviewBody,
+		Comments: out,
+	}, true
 }
 
 func sanitizeAnnotationText(raw string) string {

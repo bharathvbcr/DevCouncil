@@ -24,13 +24,14 @@ pub mod unwired;
 pub use scoping::*;
 
 pub use arch::{
-    analyze_architecture, analyze_architecture_with_context, diff_architecture,
-    diff_architecture_with_context, infer_layer, infer_subsystem, is_architectural_edge_kind,
-    is_excluded_cycle_path, is_module_barrel, layer_rank, normalize_go_package_target,
-    resolve_subsystem_with_context, ArchAnalysis, ArchContext, ArchDiff, BoundaryConfig,
-    BoundaryDefaults, BoundaryRule, BoundaryViolation, RuleAction, SubsystemCycle, SubsystemDef,
-    SubsystemEdge, SubsystemGranularity, DEFAULT_LAYER_DIRECTION_ACTION,
-    DEFAULT_SUBSYSTEM_MIN_CONFIDENCE, SUBSYSTEM_CYCLE_CAP, SUBSYSTEM_CYCLE_EDGE_CAP,
+    analyze_architecture, analyze_architecture_with_context,
+    analyze_architecture_with_context_view, diff_architecture, diff_architecture_with_context,
+    infer_layer, infer_subsystem, is_architectural_edge_kind, is_excluded_cycle_path,
+    is_module_barrel, layer_rank, normalize_go_package_target, resolve_subsystem_with_context,
+    ArchAnalysis, ArchContext, ArchDiff, BoundaryConfig, BoundaryDefaults, BoundaryRule,
+    BoundaryViolation, RuleAction, SubsystemCycle, SubsystemDef, SubsystemEdge,
+    SubsystemGranularity, DEFAULT_LAYER_DIRECTION_ACTION, DEFAULT_SUBSYSTEM_MIN_CONFIDENCE,
+    SUBSYSTEM_CYCLE_CAP, SUBSYSTEM_CYCLE_EDGE_CAP,
 };
 pub use bloat::{
     analyze_bloat, analyze_bloat_with_context, symbol_sizes_from_extractions, BloatOptions,
@@ -53,14 +54,16 @@ pub use dead_clusters::{
     DEAD_CLUSTER_QUALIFIED_CONFIDENCE,
 };
 pub use graph_intel::{
-    compute_precomputed_intel, god_node_path_and_name, graph_intel, graph_intel_with_options,
-    graph_intel_with_sizes, score_hotspots_from_coupling, FileChurn, FileCouplingRecord, GodNode,
-    GraphIntel, GraphIntelCaps, Hotspot, ImportCycle, PrecomputedGraphIntel, GOD_NODE_CAP,
-    HOTSPOT_CAP, IMPORT_CYCLE_CAP,
+    compute_precomputed_intel, compute_precomputed_intel_view, god_node_path_and_name, graph_intel,
+    graph_intel_with_options, graph_intel_with_sizes, score_hotspots_from_coupling, FileChurn,
+    FileCouplingRecord, GodNode, GraphIntel, GraphIntelCaps, Hotspot, ImportCycle,
+    PrecomputedGraphIntel, GOD_NODE_CAP, HOTSPOT_CAP, IMPORT_CYCLE_CAP,
 };
 pub use incremental::{
-    analyze_incremental, update_precomputed_intel_incremental, update_resolution_rate_incremental,
+    analyze_incremental, analyze_incremental_view, try_analyze_incremental_scoped,
+    update_precomputed_intel_incremental, update_resolution_rate_incremental,
     IncrementalAnalysisInput, IncrementalAnalysisOutcome, IncrementalFallbackReason,
+    ScopedIncrementalAnalysisInput,
 };
 pub use liveness::{
     analyze_liveness, analyze_liveness_with_coverage, classify_confident_scope,
@@ -88,6 +91,7 @@ pub use unwired::{
 };
 
 use devmap_extract::model::*;
+use devmap_resolve::interned::ResolutionView;
 use devmap_resolve::model::*;
 
 /// Analyse a corpus that was handed to us directly, with no discovery step.
@@ -124,15 +128,44 @@ pub fn analyze_with_packages(
     discovery: DiscoveryCoverage,
     packages: Option<&devmap_extract::PackageManifestSet>,
 ) -> AnalysisSummary {
-    analyze_with_packages_inner(extractions, resolution, None, None, discovery, packages)
+    analyze_with_packages_inner(
+        extractions,
+        resolution,
+        None,
+        None,
+        discovery,
+        packages,
+        None,
+    )
+}
+
+/// Analyse a corpus over any [`ResolutionView`], with optional precomputed
+/// [`CloneCoverage`] (for builds whose Stage 1 already computed clone coverage
+/// before projecting extractions).
+pub fn analyze_with_packages_view<R: ResolutionView>(
+    extractions: &[Extraction],
+    resolution: &R,
+    discovery: DiscoveryCoverage,
+    packages: Option<&devmap_extract::PackageManifestSet>,
+    precomputed_clone_coverage: Option<CloneCoverage>,
+) -> AnalysisSummary {
+    analyze_with_packages_inner(
+        extractions,
+        resolution,
+        None,
+        None,
+        discovery,
+        packages,
+        precomputed_clone_coverage,
+    )
 }
 
 /// Streaming variant of [`analyze_with_packages`] that consumes a compact
 /// [`devmap_resolve::UnresolvedAnalysisSummary`] instead of requiring the full
 /// `resolution.unresolved` vector in heap memory.
-pub fn analyze_with_packages_streaming(
+pub fn analyze_with_packages_streaming<R: ResolutionView>(
     extractions: &[Extraction],
-    resolution: &ResolutionResult,
+    resolution: &R,
     unresolved_summary: &devmap_resolve::UnresolvedAnalysisSummary,
     site_byte_lookup: Option<liveness::SiteByteLookup<'_>>,
     discovery: DiscoveryCoverage,
@@ -145,16 +178,18 @@ pub fn analyze_with_packages_streaming(
         site_byte_lookup,
         discovery,
         packages,
+        None,
     )
 }
 
-fn analyze_with_packages_inner(
+fn analyze_with_packages_inner<R: ResolutionView>(
     extractions: &[Extraction],
-    resolution: &ResolutionResult,
+    resolution: &R,
     unresolved_summary: Option<&devmap_resolve::UnresolvedAnalysisSummary>,
     site_byte_lookup: Option<liveness::SiteByteLookup<'_>>,
     discovery: DiscoveryCoverage,
     packages: Option<&devmap_extract::PackageManifestSet>,
+    precomputed_clone_coverage: Option<CloneCoverage>,
 ) -> AnalysisSummary {
     let discovery_refused_files = discovery.refused_files();
     let over_limit_files = discovery.over_limit_files();
@@ -166,11 +201,14 @@ fn analyze_with_packages_inner(
             site_byte_lookup,
             discovery,
         ),
-        None => analyze_liveness_with_coverage(extractions, resolution, discovery),
+        None => {
+            crate::liveness::analyze_liveness_with_coverage_view(extractions, resolution, discovery)
+        }
     };
     let dead_symbols = liveness.reports;
-    let detection = detect_communities_with_packages(extractions, resolution, packages);
-    let clone_coverage = clone_coverage(extractions);
+    let detection =
+        crate::clustering::detect_communities_with_packages_view(extractions, resolution, packages);
+    let clone_coverage = precomputed_clone_coverage.unwrap_or_else(|| clone_coverage(extractions));
     let budget_reason = match unresolved_summary {
         Some(summary) => resolution_budget_reason_from_gaps(&summary.budget_gaps),
         None => resolution_budget_reason(resolution),
@@ -199,18 +237,18 @@ fn analyze_with_packages_inner(
     let total_symbols = extractions.iter().map(|e| e.symbols.len()).sum();
     let unresolved_calls = unresolved_summary
         .map(|s| s.total_unresolved)
-        .unwrap_or_else(|| resolution.unresolved.len());
+        .unwrap_or_else(|| resolution.unresolved_len());
     let resolution_rate = match unresolved_summary {
         Some(summary) => {
             crate::resolution_rate::resolution_rate_with_summary(extractions, resolution, summary)
         }
-        None => crate::resolution_rate::resolution_rate(extractions, resolution),
+        None => crate::resolution_rate::resolution_rate_view(extractions, resolution),
     };
 
     AnalysisSummary {
         total_files: extractions.len(),
         total_symbols,
-        total_edges: resolution.edges.len(),
+        total_edges: resolution.edges_len(),
         dead_symbols,
         communities: detection.communities,
         status,
@@ -219,6 +257,10 @@ fn analyze_with_packages_inner(
         clone_coverage,
         discovery_refused_files,
         over_limit_files,
+        // Computed here rather than in the CLI so every consumer of a summary
+        // reads one number: the CLI renders it, the store persists it, and the
+        // Python ratchet fences it. A rate computed at the point of printing is
+        // a rate nothing else can ratchet.
         resolution_rate,
         // Under a *stricter* coverage ceiling than every other verdict, because
         // the claim is stronger: a cluster finding is wrong outright if one
@@ -272,9 +314,9 @@ fn analyze_with_packages_inner(
             }
             scan
         },
-        unwired: Some(crate::unwired::unwired_candidates(
+        unwired: Some(crate::unwired::unwired_candidates_view(
             extractions,
-            &resolution.edges,
+            resolution,
         )),
     }
 }
@@ -285,8 +327,8 @@ fn analyze_with_packages_inner(
 /// [`devmap_resolve::ResolutionBudgetGap::describe`] the stored coverage-gap row
 /// and the build's stderr line use, so the three cannot word the loss
 /// differently.
-fn resolution_budget_reason(resolution: &ResolutionResult) -> Option<String> {
-    let gaps = resolution.budget_gaps();
+fn resolution_budget_reason<R: ResolutionView>(resolution: &R) -> Option<String> {
+    let gaps = resolution.budget_gaps_view();
     resolution_budget_reason_from_gaps(&gaps)
 }
 
