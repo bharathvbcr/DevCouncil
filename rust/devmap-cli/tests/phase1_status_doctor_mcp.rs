@@ -150,3 +150,208 @@ fn mcp_print_config_keeps_explicit_db_override() {
     assert_eq!(args[0], "--db", "{payload}");
     assert_eq!(args[2], "mcp", "{payload}");
 }
+
+#[test]
+fn mcp_print_config_forwards_root_flag() {
+    let root = scratch("mcp-print-root");
+    let out = run(
+        &root,
+        &[
+            "--json",
+            "--root",
+            root.to_str().unwrap(),
+            "mcp",
+            "--print-config",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload = one_json(&out, "mcp --print-config with --root");
+    let args = payload["mcpServers"]["devmap"]["args"]
+        .as_array()
+        .expect("args");
+    assert_eq!(
+        args,
+        &vec![json!("--root"), json!(root.to_str().unwrap()), json!("mcp")],
+        "{payload}"
+    );
+    assert_eq!(
+        payload["mcpServers"]["devmap"]["env"]["DEVMAP_MCP_TOOLS"],
+        json!("core"),
+        "{payload}"
+    );
+}
+
+#[test]
+fn mcp_print_config_forwards_root_and_workspace_tools() {
+    let root = scratch("mcp-print-root-ws");
+    let out = run(
+        &root,
+        &[
+            "--json",
+            "--root",
+            root.to_str().unwrap(),
+            "mcp",
+            "--workspace-tools",
+            "--print-config",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload = one_json(&out, "mcp --print-config with --root and --workspace-tools");
+    let args = payload["mcpServers"]["devmap"]["args"]
+        .as_array()
+        .expect("args");
+    assert_eq!(
+        args,
+        &vec![
+            json!("--root"),
+            json!(root.to_str().unwrap()),
+            json!("mcp"),
+            json!("--workspace-tools"),
+        ],
+        "{payload}"
+    );
+    assert_eq!(
+        payload["mcpServers"]["devmap"]["env"]["DEVMAP_MCP_TOOLS"],
+        json!("core"),
+        "{payload}"
+    );
+}
+
+#[test]
+fn mcp_print_config_forwards_db_and_workspace_tools() {
+    let root = scratch("mcp-print-db-ws");
+    let db = root.join("custom.sqlite");
+    let out = run(
+        &root,
+        &[
+            "--json",
+            "--db",
+            db.to_str().unwrap(),
+            "mcp",
+            "--workspace-tools",
+            "--print-config",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload = one_json(&out, "mcp --print-config with --db and --workspace-tools");
+    let args = payload["mcpServers"]["devmap"]["args"]
+        .as_array()
+        .expect("args");
+    assert_eq!(
+        args,
+        &vec![
+            json!("--db"),
+            json!(db.to_str().unwrap()),
+            json!("mcp"),
+            json!("--workspace-tools"),
+        ],
+        "{payload}"
+    );
+    assert_eq!(
+        payload["mcpServers"]["devmap"]["env"]["DEVMAP_MCP_TOOLS"],
+        json!("core"),
+        "{payload}"
+    );
+}
+
+#[test]
+fn mcp_print_config_preserves_db_precedence_over_root() {
+    let root = scratch("mcp-print-db-over-root");
+    let db = root.join("custom.sqlite");
+    let out = run(
+        &root,
+        &[
+            "--json",
+            "--db",
+            db.to_str().unwrap(),
+            "--root",
+            root.to_str().unwrap(),
+            "mcp",
+            "--print-config",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload = one_json(&out, "mcp --print-config with --db and --root");
+    let args = payload["mcpServers"]["devmap"]["args"]
+        .as_array()
+        .expect("args");
+    assert_eq!(
+        args,
+        &vec![json!("--db"), json!(db.to_str().unwrap()), json!("mcp")],
+        "--db must take precedence over --root: {payload}"
+    );
+}
+
+#[test]
+fn mcp_print_config_http_ignores_stdio_flags() {
+    let root = scratch("mcp-print-http");
+    let out = run(
+        &root,
+        &[
+            "--json",
+            "--root",
+            root.to_str().unwrap(),
+            "mcp",
+            "--http",
+            "127.0.0.1:8080",
+            "--workspace-tools",
+            "--print-config",
+        ],
+    );
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let payload = one_json(&out, "mcp --print-config with --http");
+    let server = &payload["mcpServers"]["devmap"];
+    assert_eq!(server["type"], json!("http"), "{payload}");
+    assert_eq!(server["url"], json!("http://127.0.0.1:8080"), "{payload}");
+    assert!(server.get("args").is_none(), "{payload}");
+    assert!(server.get("env").is_none(), "{payload}");
+}
+
+#[test]
+fn mcp_help_lists_all_five_workspace_tools() {
+    let root = scratch("mcp-help");
+    let out = run(&root, &["mcp", "--help"]);
+    assert!(
+        out.status.success(),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    let help = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        help.contains("five workspace tools"),
+        "help should mention five workspace tools:\n{help}"
+    );
+    assert!(
+        !help.contains("three workspace tools"),
+        "help must not contain stale three workspace tools wording:\n{help}"
+    );
+    for tool in [
+        "devmap_workspace_search",
+        "devmap_workspace_links",
+        "devmap_federate_impact",
+        "devmap_workspace_clones",
+        "devmap_workspace_dead",
+    ] {
+        assert!(help.contains(tool), "help should mention {tool}:\n{help}");
+    }
+}
