@@ -2048,13 +2048,45 @@ pub fn changed_file_state_from_scanned(
     BTreeMap<String, u64>,
     Vec<String>,
 )> {
-    let previous_hashes = store.latest_file_hashes()?;
     let hashed: Vec<(String, u64)> = scanned
         .sources
         .par_iter()
         .map(|(path, src)| (path.clone(), devmap_extract::source_identity(src)))
         .collect();
     let current_hashes: BTreeMap<String, u64> = hashed.into_iter().collect();
+    changed_file_state_from_hash_map(store, current_hashes)
+}
+
+/// Hash-only counterpart of [`changed_file_state_from_scanned`] that operates
+/// directly on [`devmap_extract::ScannedTreeHashes`] without buffering source
+/// bytes in memory.
+pub fn changed_file_state_from_hashes(
+    store: &Store,
+    scanned: &devmap_extract::ScannedTreeHashes,
+) -> anyhow::Result<(
+    ChangedFileState,
+    BTreeMap<String, u64>,
+    BTreeMap<String, u64>,
+    Vec<String>,
+)> {
+    let current_hashes: BTreeMap<String, u64> = scanned
+        .hashes
+        .iter()
+        .map(|(path, hash)| (path.clone(), *hash))
+        .collect();
+    changed_file_state_from_hash_map(store, current_hashes)
+}
+
+fn changed_file_state_from_hash_map(
+    store: &Store,
+    current_hashes: BTreeMap<String, u64>,
+) -> anyhow::Result<(
+    ChangedFileState,
+    BTreeMap<String, u64>,
+    BTreeMap<String, u64>,
+    Vec<String>,
+)> {
+    let previous_hashes = store.latest_file_hashes()?;
 
     if previous_hashes.is_empty() || !store.latest_generation_payload_is_current()? {
         return Ok((

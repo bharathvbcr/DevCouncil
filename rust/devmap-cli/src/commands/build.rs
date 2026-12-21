@@ -1,12 +1,11 @@
 use std::path::PathBuf;
 
-use devmap_extract::collect_project_manifests;
 use devmap_resolve::resolver::{
     DeltaIndexOutcome, ResolutionChunkSink, DEFAULT_RESOLUTION_CHUNK_SIZE,
 };
 use devmap_resolve::{ResolutionLimits, Resolver, UnresolvedClass};
 use devmap_store::reuse_cache::{
-    apply_reused_lsp_blobs, changed_file_state, changed_file_state_from_scanned,
+    apply_reused_lsp_blobs, changed_file_state, changed_file_state_from_hashes,
     check_delta_sidecars_eligible, finalize_delta_sidecars, load_analysis_extractions_snapshot,
     load_resolution_edges_snapshot, load_resolution_meta_snapshot, load_resolution_reuse,
     load_resolver_snapshot, persist_analysis_extractions_snapshot,
@@ -428,7 +427,7 @@ fn run_build(
     // "unchanged" nor written to. An owner or an index that cannot be read is a
     // refusal, never a pass.
     store.refuse_a_live_foreign_owner(path)?;
-    if let Some(damage) = store.search_index_unreadable()? {
+    if let Some(damage) = progress.timed("store:fts_check", || store.search_index_unreadable())? {
         return Err(damaged_store_refusal(&active_db, damage));
     }
     if let Some(previous) = store.bind_repo_root(path)? {
@@ -526,21 +525,23 @@ fn run_build(
 
     // Discovery, once, before anything decides whether to extract.
     //
-    // The unchanged check below needs only `(path, content_hash)`, and
-    // that is a pure function of the bytes discovery already read — so
-    // scanning first lets a no-change build answer without paying for
-    // an extraction round-trip per file (measured on this repository:
-    // 213–254 ms of a ~300 ms no-op scan, every byte of it discarded).
-    // `--full` reuses the same scan rather than walking and reading the
-    // corpus a second time.
+    // The unchanged check below needs only `(path, content_hash)` plus project
+    // manifests, so streaming file hashes and collecting manifests in one
+    // directory walk keeps unchanged builds in O(files) memory without
+    // buffering the corpus or walking the tree a second time. Source bytes are
+    // read only when files actually change (or `--full` / `--lsp` is passed).
     progress.display.detail("discovering source files");
     let scan_progress = std::sync::Arc::new(devmap_extract::progress::FileProgress::default());
     progress
         .display
         .files("reading", std::sync::Arc::clone(&scan_progress));
-    let scanned = progress.timed("scan:read", || {
-        devmap_extract::scan_tree_with_progress(path, Some(&scan_progress))
+    let scanned_combined = progress.timed("scan:read", || {
+        devmap_extract::scan_tree_hashes_and_manifests_with_progress(path, Some(&scan_progress))
     })?;
+    let devmap_extract::ScannedTreeHashesAndManifests {
+        hashes: scanned_hashes,
+        manifests,
+    } = scanned_combined;
     let scan_snapshot = scan_progress.snapshot();
     progress.display.detail("checking content hashes");
     // Under `--json` none of the three listings below is printed: the same
@@ -555,7 +556,7 @@ fn run_build(
     // and nowhere else — the daemon reads the same report and must reach
     // the same verdict, and it cannot do that against a copy of the rule.
     let refused: Vec<&(String, devmap_extract::model::DiscoverySkipReason)> =
-        scanned.report.refusals().collect();
+        scanned_hashes.report.refusals().collect();
     if !refused.is_empty() && !cli.json {
         // Both numbers in the header. A bare list of twenty under a
         // count of two hundred is a capped sample presented as the set,
@@ -583,7 +584,7 @@ fn run_build(
     // the refusal sense, and never retried, but absent from the graph all the
     // same — and a file that grew past the limit used to show up only as a
     // `-1` in the change count, read by everyone as a deletion.
-    let over_limit: Vec<(&String, u64, u64)> = scanned.report.over_limit().collect();
+    let over_limit: Vec<(&String, u64, u64)> = scanned_hashes.report.over_limit().collect();
     if !over_limit.is_empty() && !cli.json {
         let shown = over_limit.len().min(REFUSAL_SAMPLE);
         progress.display.diagnostic(format_args!(
@@ -604,14 +605,6 @@ fn run_build(
             ));
         }
     }
-    // The build's other walk of the tree, taken here rather than beside
-    // the resolver so the warm path below can compare its refusals too.
-    // A manifest that broke while no source moved is a change in what
-    // this generation could read, and the warm path used to answer
-    // "still current" for it.
-    let manifests = progress.timed("discovering project manifests", || {
-        collect_project_manifests(path)
-    })?;
     let package_manifests = devmap_extract::PackageManifestSet::from_project_manifests(&manifests);
     let manifest_refused: Vec<&(String, devmap_extract::model::DiscoverySkipReason)> = manifests
         .refusals
@@ -642,8 +635,9 @@ fn run_build(
     // `COUNT(*)` over these rows once they are persisted, and the
     // daemon's drain carries them forward path by path rather than
     // carrying a number it can only ever raise.
-    let discovery_inventory = devmap_store::DiscoveryInventory::of(&scanned.report, &manifests);
-    let excluded_by_policy = devmap_store::excluded_by_policy_inventory(&scanned.report);
+    let discovery_inventory =
+        devmap_store::DiscoveryInventory::of(&scanned_hashes.report, &manifests);
+    let excluded_by_policy = devmap_store::excluded_by_policy_inventory(&scanned_hashes.report);
     let policy_rule_set = devmap_extract::PathPolicy::from_env().rule_set_stamp();
     let refused_count = discovery_inventory.refusals.len();
     let refusals_doc = refusals_json(&discovery_inventory);
@@ -668,7 +662,7 @@ fn run_build(
     // while every row in it came from `extract-v23`.
     //
     // The comparison itself is made against the scan rather than
-    // against extractions. `ScannedTree::matches_file_hashes` compares
+    // against extractions. `ScannedTreeHashes::file_delta` compares
     // the same `(path, content_hash)` pairs the extractions carry —
     // every `Extraction` is built with `source_identity(source)` over the
     // bytes discovery read, and a cached payload is only ever served
@@ -676,7 +670,7 @@ fn run_build(
     // — so the verdict is the one extraction would have produced, for
     // the cost of an FNV pass instead of 1,311 store round-trips.
     let previous = progress.timed("scan:previous_hashes", || store.latest_file_hashes())?;
-    let file_delta = scanned.file_delta(&previous);
+    let file_delta = scanned_hashes.file_delta(&previous);
     // The latest generation has to describe *this* root as well as these
     // bytes. A store rebound after the repository moved still holds a
     // generation stamped with the old root, and every reader that walks the
@@ -691,7 +685,7 @@ fn run_build(
         && !*lsp
         && generation_root_matches
         && !previous.is_empty()
-        && previous.len() == scanned.sources.len()
+        && previous.len() == scanned_hashes.hashes.len()
         && store.latest_generation_payload_is_current()?
         // Equal hashes do not make a budget-refused file current: its stored
         // payload is the machine's load at that build, not the file. Falling
@@ -717,7 +711,7 @@ fn run_build(
             && store.latest_policy_rule_set()?.as_deref() == Some(policy_rule_set.as_str())
             && store.latest_package_manifests()?.fingerprint == package_manifests.fingerprint;
         if unchanged {
-            let file_count = scanned.sources.len();
+            let file_count = scanned_hashes.hashes.len();
             progress.stage(
                 2,
                 format_args!("{} unchanged", progress::count(file_count, "file")),
@@ -918,7 +912,7 @@ fn run_build(
     {
         let (scanned_change, current_hashes, previous_changed_hashes, deleted_paths) = progress
             .timed("affected:changes", || {
-                changed_file_state_from_scanned(&store, &scanned)
+                changed_file_state_from_hashes(&store, &scanned_hashes)
             })?;
         if scanned_change.can_reuse
             && scanned_change.can_narrow_write
@@ -937,11 +931,15 @@ fn run_build(
                         .display
                         .files("extracting", std::sync::Arc::clone(&delta_extract_progress));
                     let delta_interrupt = crate::interrupt::InterruptWatch::install();
+                    let changed_paths_vec: Vec<String> =
+                        scanned_change.changed.iter().cloned().collect();
+                    let changed_sources = progress.timed("scan:read_changed", || {
+                        devmap_extract::read_sources_for_paths(path, &changed_paths_vec)
+                    })?;
                     let changed_extractions = progress.timed("extract:files", || {
-                        devmap_store::extract_selective_for_generation(
+                        devmap_store::extract_selective_from_sources(
                             &store,
-                            &scanned,
-                            &scanned_change.changed,
+                            &changed_sources,
                             Some(&delta_extract_progress),
                             Some(delta_interrupt.cancel().flag()),
                         )
@@ -1188,7 +1186,7 @@ fn run_build(
         delta_narrowed_paths,
         all_blobs_match_binding,
     ) = if let Some(delta) = delta_output {
-        drop(scanned);
+        drop(scanned_hashes);
         drop(manifests);
         let parse_budget = delta.extraction_snapshot.budget_retry;
         if let Some(line) = parse_budget_diagnostic(&parse_budget) {
@@ -1231,8 +1229,11 @@ fn run_build(
             true,
         )
     } else {
-        // Only now, with the tree known to have moved, is extraction worth
-        // its cost.
+        // Only now, with the tree known to have moved, read source bytes and
+        // pay for extraction.
+        let scanned = progress.timed("scan:materialize_sources", || {
+            scanned_hashes.materialize_tree(path)
+        })?;
         //
         // K4: `--full` re-parses rather than consulting the extraction
         // cache. Reading the cache would defeat the point — a cache hit

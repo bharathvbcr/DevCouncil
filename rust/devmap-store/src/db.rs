@@ -1085,6 +1085,9 @@ pub struct Store {
     /// Number of [`Store::latest_extraction_for_path`] decodes performed on
     /// this handle.
     latest_extraction_for_path_calls: std::sync::atomic::AtomicU64,
+    /// Number of deep [`Store::check_full_text_index_integrity`] scans run on
+    /// this handle (incremented only when the FTS5 watermark is absent or stale).
+    fts_deep_check_calls: std::sync::atomic::AtomicU64,
     /// Number of uncached [`Store::store_health`] probes performed on this
     /// handle (cache misses that inspected SQLite tables).
     store_health_probe_calls: std::sync::atomic::AtomicU64,
@@ -1745,6 +1748,10 @@ pub struct StoreStatus {
     /// Whether the recorded policy rule-set stamp matches the current
     /// `DEVMAP_INDEX_EXCLUDES` policy. `None` when no generation or no stamp.
     pub policy_stamp_current: Option<bool>,
+    /// Whether the full-text search index was found damaged during the status
+    /// snapshot (`fts_health_locked` returned `Some(_)`). Reused by CLI and
+    /// MCP status handlers so status runs at most one FTS5 health check per call.
+    pub search_index_damaged: bool,
 }
 
 impl StoreStatus {
@@ -3406,7 +3413,12 @@ struct StoredPayload<'a> {
 /// Only the relation gate's test reads this list, so it exists only in test
 /// builds; a release build would otherwise warn that it is never used.
 #[cfg(test)]
-pub(crate) const OPTIONAL_RELATIONS: &[&str] = &["reader_compat", "seed_rebind"];
+pub(crate) const OPTIONAL_RELATIONS: &[&str] = &[
+    "reader_compat",
+    "seed_rebind",
+    "fts_integrity_watermark",
+    "generation_analysis_meta",
+];
 
 /// Serialise `ExtractedRoute::middleware` into the JSON array shape that
 /// `code_graph.rs` and `api_routes.rs` consume, or `None` when no middleware
@@ -4076,6 +4088,11 @@ mod git_head_tests;
 #[cfg(feature = "parse")]
 #[path = "db/tests/delta_bucket_tests.rs"]
 mod delta_bucket_tests;
+
+#[cfg(test)]
+#[cfg(feature = "parse")]
+#[path = "db/tests/fts_watermark_tests.rs"]
+mod fts_watermark_tests;
 
 #[cfg(test)]
 #[cfg(feature = "parse")]
