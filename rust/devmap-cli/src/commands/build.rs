@@ -916,7 +916,7 @@ fn run_build(
         && !env_disabled_rung
         && check_delta_sidecars_eligible(path, &store, &limits).is_ok()
     {
-        let (scanned_change, current_hashes, deleted_paths) = progress
+        let (scanned_change, current_hashes, previous_changed_hashes, deleted_paths) = progress
             .timed("affected:changes", || {
                 changed_file_state_from_scanned(&store, &scanned)
             })?;
@@ -949,12 +949,26 @@ fn run_build(
                     if !delta_interrupt.settle() {
                         return Err(anyhow::Error::new(devmap_extract::BuildCancelled));
                     }
+                    let changed_paths: Vec<String> =
+                        scanned_change.changed.iter().cloned().collect();
+                    let prior_changed_extractions = devmap_store::load_cached_extractions_by_hash(
+                        &store,
+                        &changed_paths,
+                        &previous_changed_hashes,
+                    )?;
                     let delta_outcome = progress.timed("resolver:index", || {
-                        Ok::<_, !>(
-                            delta_resolver
-                                .update_extractions_delta(&changed_extractions, &deleted_paths),
-                        )
+                        Ok::<_, !>(match prior_changed_extractions.as_deref() {
+                            Some(prior_extractions) => delta_resolver.update_extractions_delta(
+                                &changed_extractions,
+                                prior_extractions,
+                                &deleted_paths,
+                            ),
+                            None => DeltaIndexOutcome::FallbackRequired(
+                                "prior cached extraction unavailable for changed file".to_string(),
+                            ),
+                        })
                     })?;
+                    drop(prior_changed_extractions);
                     match delta_outcome {
                         DeltaIndexOutcome::Applied {
                             mutated_buckets, ..
