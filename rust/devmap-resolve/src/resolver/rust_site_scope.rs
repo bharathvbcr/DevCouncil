@@ -1728,9 +1728,9 @@ impl Resolver {
     }
 
     /// Whether the corpus-unique rung must not bind a bare Rust call to a
-    /// declaration of `target_file`: declines `Unknown` (subject to the
-    /// `rs.s35c` sole-block-glob exception) while keeping `Absent` available for
-    /// call-site visibility and `include!`-style unowned callees.
+    /// declaration of `target_file`: declines `Absent` (proven not in scope,
+    /// except when the caller file is an unowned `include!` fragment) and
+    /// `Unknown` (subject to the `rs.s35c` sole-block-glob exception).
     pub(super) fn rust_call_unique_rung_declines(
         &self,
         family: super::LangFamily,
@@ -1742,10 +1742,13 @@ impl Resolver {
         if family != super::LangFamily::Rust {
             return false;
         }
-        if self.rust_origin_at(file, name, site) != Some(RustOrigin::Unknown) {
-            return false;
+        match self.rust_origin_at(file, name, site) {
+            Some(RustOrigin::Absent) => !self.rust_module_graph.is_unowned(file),
+            Some(RustOrigin::Unknown) => {
+                !self.rust_sole_block_glob_provides(file, name, target_file, site)
+            }
+            _ => false,
         }
-        !self.rust_sole_block_glob_provides(file, name, target_file, site)
     }
 
     /// Whether the corpus-unique rung must not bind a bare Rust type or
@@ -3838,6 +3841,10 @@ impl RustModuleGraph {
         }
 
         graph
+    }
+
+    pub(super) fn is_unowned(&self, file: &str) -> bool {
+        self.crate_set_of.get(file).is_none()
     }
 
     pub(super) fn crate_view_key(&self, file: &str) -> String {

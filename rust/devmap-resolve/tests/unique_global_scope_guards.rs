@@ -432,3 +432,47 @@ pub fn make_with_trait(b: WiredBuilder) -> u32 {
         result.edges
     );
 }
+
+#[test]
+fn rust_absent_bare_call_declines_in_owned_file_but_allows_unowned_include_fragment() {
+    // `tauri/src/ipc/channel.rs` declares `pub fn plugin()`.
+    // An owned file in another crate (or even the same crate) that has a bare
+    // call/attribute `#![plugin(app)]` or `plugin()` with `RustOrigin::Absent`
+    // must NOT bind via `UniqueGlobal`.
+    // Meanwhile, an unowned `include!` fragment (outside `src/` and not
+    // declared via `mod`) preserves the explicit unowned-fragment exception.
+    let result = resolve_files(&[
+        ("tauri/src/lib.rs", "pub mod ipc;\n"),
+        ("tauri/src/ipc/mod.rs", "pub mod channel;\n"),
+        (
+            "tauri/src/ipc/channel.rs",
+            "pub fn plugin() {}\n",
+        ),
+        (
+            "other/src/lib.rs",
+            "#![plugin(app)]\npub fn boot() { plugin(); }\n",
+        ),
+        (
+            "fragments/included.rs",
+            "pub fn from_fragment() { plugin(); }\n",
+        ),
+    ]);
+
+    let has_call = |from_file: &str, to: &str| {
+        result.edges.iter().any(|e| {
+            e.source_file == from_file
+                && e.edge_kind == EdgeKind::Calls
+                && e.target_symbol == to
+        })
+    };
+    assert!(
+        !has_call("other/src/lib.rs", "tauri/src/ipc/channel.rs::plugin"),
+        "owned Rust file with RustOrigin::Absent bare call must abstain; edges={:?}",
+        result.edges
+    );
+    assert!(
+        has_call("fragments/included.rs", "tauri/src/ipc/channel.rs::plugin"),
+        "unowned include! fragment must preserve the bare-call UniqueGlobal exception; edges={:?}",
+        result.edges
+    );
+}
