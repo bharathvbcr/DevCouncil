@@ -22,9 +22,10 @@ pub use daemon::{
 pub use mcp::{serve_stdio, tool_for_command, tool_specs, StoreSlot};
 pub use mcp_http::serve_http;
 pub use protocol::{
-    coverage_gaps_json, coverage_gaps_json_with_summary, freshness_degraded_reason, handle_stream,
-    index_is_fresh, source_delta_json, store_degraded_reason, IpcCommand, IpcRequest,
-    PROTOCOL_VERSION,
+    apply_optional_budget, check_blast_cursor_generation, coverage_gaps_json,
+    coverage_gaps_json_with_summary, freshness_degraded_reason, handle_stream, index_is_fresh,
+    paginate_blast_report, source_delta_json, store_degraded_reason, validate_blast_cursor_input,
+    IpcCommand, IpcRequest, PROTOCOL_VERSION,
 };
 pub use root_resolve::{rebuild_required_reason, RootResolveInput};
 pub use warm_state::{WarmStateConfig, WarmWorkspaceCache, WarmWorkspaceStats};

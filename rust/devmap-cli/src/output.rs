@@ -877,6 +877,11 @@ pub(crate) fn emit_blast_radius(radius: &devmap_query::BlastRadius, verbose: boo
         radius.layers.truncated,
         Some(WIDEN_BUDGET),
     );
+    if let Some(cursor) = &radius.next_cursor {
+        if let Ok(json) = serde_json::to_string(cursor) {
+            outln!("next_cursor: {json}");
+        }
+    }
     emit_honesty_summary(&radius.layers.effective_honesty(), verbose);
 }
 

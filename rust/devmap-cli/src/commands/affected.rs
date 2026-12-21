@@ -1,6 +1,7 @@
 use devmap_query::ResolutionAvailability;
 
 use crate::cli::Cli;
+use crate::commands::BlastCursorArgs;
 use crate::daemon_client::{try_query, DaemonQueryOutcome};
 use crate::output::{
     emit_blast_radius, emit_daemon_answer, emit_text_footer, emit_truncation, emit_unavailable,
@@ -18,6 +19,8 @@ pub(crate) struct Args {
     pub(crate) depth: usize,
     #[arg(long, default_value_t = 0.0)]
     pub(crate) min_confidence: f32,
+    #[command(flatten)]
+    pub(crate) cursor: BlastCursorArgs,
 }
 
 pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
@@ -26,7 +29,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         budget,
         depth,
         min_confidence,
+        cursor,
     } = args;
+    let parsed_cursor = cursor.parse().map_err(anyhow::Error::msg)?;
     match try_query(
         cli,
         serde_json::json!({
@@ -36,6 +41,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
             "budget": *budget,
             "depth": *depth,
             "min_confidence": *min_confidence,
+            "cursor": parsed_cursor,
         }),
     ) {
         DaemonQueryOutcome::Answered(value) => {
@@ -52,9 +58,13 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         DaemonQueryOutcome::Fallback => {}
     }
     let store = open_for_read(cli)?;
-    let report = store
-        .engine()
-        .affected_tests(targets, *budget, *min_confidence, *depth)?;
+    let report = store.engine().affected_tests_with_cursor(
+        targets,
+        *budget,
+        *min_confidence,
+        *depth,
+        parsed_cursor.as_ref(),
+    )?;
     if cli.json {
         store.emit_answer(cli, serde_json::to_value(&report)?)?;
     } else {
