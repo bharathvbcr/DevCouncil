@@ -444,10 +444,7 @@ fn rust_absent_bare_call_declines_in_owned_file_but_allows_unowned_include_fragm
     let result = resolve_files(&[
         ("tauri/src/lib.rs", "pub mod ipc;\n"),
         ("tauri/src/ipc/mod.rs", "pub mod channel;\n"),
-        (
-            "tauri/src/ipc/channel.rs",
-            "pub fn plugin() {}\n",
-        ),
+        ("tauri/src/ipc/channel.rs", "pub fn plugin() {}\n"),
         (
             "other/src/lib.rs",
             "#![plugin(app)]\npub fn boot() { plugin(); }\n",
@@ -460,9 +457,7 @@ fn rust_absent_bare_call_declines_in_owned_file_but_allows_unowned_include_fragm
 
     let has_call = |from_file: &str, to: &str| {
         result.edges.iter().any(|e| {
-            e.source_file == from_file
-                && e.edge_kind == EdgeKind::Calls
-                && e.target_symbol == to
+            e.source_file == from_file && e.edge_kind == EdgeKind::Calls && e.target_symbol == to
         })
     };
     assert!(

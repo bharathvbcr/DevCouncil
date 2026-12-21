@@ -1261,21 +1261,21 @@ impl Resolver {
         scope: Option<&str>,
         method: &str,
     ) -> Option<&(String, String)> {
-        let mut eligible = self
-            .rust_blanket_methods
-            .get(method)?
-            .iter()
-            .filter(|(target_file, target_symbol)| {
-                self.rust_blanket_target_in_crate_scope(caller_file, target_file)
-                    && self.rust_blanket_trait_in_scope(
-                        caller_file,
-                        site_pos,
-                        scope,
-                        target_file,
-                        target_symbol,
-                        method,
-                    )
-            });
+        let mut eligible =
+            self.rust_blanket_methods
+                .get(method)?
+                .iter()
+                .filter(|(target_file, target_symbol)| {
+                    self.rust_blanket_target_in_crate_scope(caller_file, target_file)
+                        && self.rust_blanket_trait_in_scope(
+                            caller_file,
+                            site_pos,
+                            scope,
+                            target_file,
+                            target_symbol,
+                            method,
+                        )
+                });
         let first = eligible.next()?;
         if eligible.next().is_some() {
             return None;

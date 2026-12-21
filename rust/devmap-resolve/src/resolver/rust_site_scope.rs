@@ -1753,7 +1753,8 @@ impl Resolver {
                 // module graph directly.
                 let parts: Vec<&str> = spec.split("::").filter(|s| !s.is_empty()).collect();
                 if !parts.is_empty() {
-                    for (resolved, inline) in self.rust_module_graph.resolve_rel_path(file, 0, &parts)
+                    for (resolved, inline) in
+                        self.rust_module_graph.resolve_rel_path(file, 0, &parts)
                     {
                         if inline.is_empty() {
                             if resolved == target_file {
@@ -1781,7 +1782,10 @@ impl Resolver {
                     queue.push_back(next.clone());
                 }
             }
-            if self.rust_module_graph.shares_crate_or_unowned(file, &current) {
+            if self
+                .rust_module_graph
+                .shares_crate_or_unowned(file, &current)
+            {
                 for next in self.rust_scope_globs.get(&current).into_iter().flatten() {
                     if next == target_file {
                         return true;

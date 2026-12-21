@@ -80,8 +80,14 @@ fn a_test_target_is_not_the_library_when_the_manifest_roots_the_package_at_its_d
     let extractions = extract(&owned(&[
         ("pkg/lib.rs", "pub mod util;\npub mod user;\n"),
         ("pkg/util.rs", "pub(crate) fn helper() -> i32 {\n    1\n}\n"),
-        ("pkg/user.rs", "use crate::util::*;\npub fn go() {\n    helper();\n}\n"),
-        ("pkg/tests/a.rs", "use pkg::util::*;\n#[test]\nfn t() {\n    helper();\n}\n"),
+        (
+            "pkg/user.rs",
+            "use crate::util::*;\npub fn go() {\n    helper();\n}\n",
+        ),
+        (
+            "pkg/tests/a.rs",
+            "use pkg::util::*;\n#[test]\nfn t() {\n    helper();\n}\n",
+        ),
     ]));
     let mut resolver = Resolver::new();
     resolver.index_project_manifests(&ProjectManifests {
