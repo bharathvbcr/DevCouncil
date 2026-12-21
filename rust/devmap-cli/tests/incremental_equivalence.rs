@@ -4149,6 +4149,234 @@ fn corrupt_or_header_mismatched_delta_sidecar_falls_back_cleanly_and_matches_col
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Multi-generation single-file edits must use the append-only delta journal
+/// (without rewriting the 4 immutable base sidecars), activate
+/// `analyze_incremental`, compact cleanly at `DELTA_JOURNAL_MAX_FRAMES`, and
+/// match a `--full` build across every query.
+#[test]
+fn delta_journal_and_incremental_analysis_parity_across_consecutive_generations() {
+    let root = scratch("delta-journal-parity");
+    let src = root.join("src");
+    write_fixture(&src, 20);
+
+    let cold = build_json(&root);
+    assert_eq!(cold["delta_index_used"].as_bool(), Some(false));
+    assert_eq!(cold["analysis_incremental"].as_bool(), Some(false));
+    assert_eq!(cold["delta_journal_frames"].as_u64(), Some(0));
+
+    let delta_dir = devmap_store::reuse_cache::delta_reuse_dir(&root);
+    let base_sidecars = [
+        devmap_store::reuse_cache::RESOLVER_INDEX_SIDECAR,
+        devmap_store::reuse_cache::RESOLUTION_META_SIDECAR,
+        devmap_store::reuse_cache::RESOLUTION_STATE_SIDECAR,
+        devmap_store::reuse_cache::ANALYSIS_EXTRACTIONS_SIDECAR,
+    ];
+    let base_meta: Vec<(u64, std::time::SystemTime)> = base_sidecars
+        .iter()
+        .map(|name| {
+            let m = std::fs::metadata(delta_dir.join(name)).unwrap();
+            (m.len(), m.modified().unwrap())
+        })
+        .collect();
+    let total_base_bytes: u64 = base_meta.iter().map(|(len, _)| *len).sum();
+
+    // Sleep briefly so any accidental rewrite of a base sidecar would advance mtime.
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    // Consecutive single-file edits across 3 generations: must append compact
+    // journal frames, leave base sidecars untouched, run analyze_incremental,
+    // and match cold `--full` query answers identically.
+    for step in 1..=3usize {
+        let idx = 19 - (step - 1);
+        std::fs::write(
+            src.join(format!("mod_{idx}.py")),
+            format!(
+                "def leaf_{idx}():\n    return {val}\n\n\ndef caller_{idx}():\n    return leaf_{idx}() + {step}\n",
+                val = idx + step * 10
+            ),
+        )
+        .unwrap();
+        let out = build_json(&root);
+        assert_eq!(
+            out["delta_index_used"].as_bool(),
+            Some(true),
+            "step {step} must use delta fast path: {out}"
+        );
+        assert_eq!(
+            out["analysis_incremental"].as_bool(),
+            Some(true),
+            "step {step} must run analyze_incremental: {out}"
+        );
+        assert_eq!(
+            out["delta_journal_frames"].as_u64(),
+            Some(step as u64),
+            "step {step} must append journal frame {step}: {out}"
+        );
+
+        let frame_path = delta_dir.join(format!(
+            "{}{step:06}{}",
+            devmap_store::reuse_cache::DELTA_JOURNAL_PREFIX,
+            devmap_store::reuse_cache::DELTA_JOURNAL_SUFFIX,
+        ));
+        let frame_len = std::fs::metadata(&frame_path)
+            .expect("delta journal frame must exist")
+            .len();
+        assert!(
+            frame_len < total_base_bytes,
+            "delta journal frame ({frame_len} B) must be smaller than base snapshots ({total_base_bytes} B)"
+        );
+
+        // Immutable base sidecars must NOT have been rewritten.
+        for (name, (orig_len, orig_mtime)) in base_sidecars.iter().zip(base_meta.iter()) {
+            let m = std::fs::metadata(delta_dir.join(name)).unwrap();
+            assert_eq!(
+                (m.len(), m.modified().unwrap()),
+                (*orig_len, *orig_mtime),
+                "base sidecar {name} must not be rewritten during journaled delta step {step}"
+            );
+        }
+
+        assert_full_build_and_query_parity_with_cold(&root, &format!("delta-journal-step-{step}"));
+    }
+
+    // Continue editing until DELTA_JOURNAL_MAX_FRAMES triggers compaction back
+    // into fresh base snapshots and clears all journal frames.
+    for step in 4..=devmap_store::reuse_cache::DELTA_JOURNAL_MAX_FRAMES {
+        std::fs::write(
+            src.join("mod_15.py"),
+            format!(
+                "def leaf_15():\n    return {step}\n\n\ndef caller_15():\n    return leaf_15() + {step}\n"
+            ),
+        )
+        .unwrap();
+        let out = build_json(&root);
+        assert_eq!(out["delta_index_used"].as_bool(), Some(true));
+        if step == devmap_store::reuse_cache::DELTA_JOURNAL_MAX_FRAMES {
+            assert_eq!(
+                out["delta_journal_frames"].as_u64(),
+                Some(0),
+                "reaching DELTA_JOURNAL_MAX_FRAMES must compact journal back to 0 frames: {out}"
+            );
+        } else {
+            assert_eq!(out["delta_journal_frames"].as_u64(), Some(step as u64));
+        }
+    }
+
+    let remaining_frames: Vec<_> = std::fs::read_dir(&delta_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| n.starts_with(devmap_store::reuse_cache::DELTA_JOURNAL_PREFIX))
+        })
+        .collect();
+    assert!(
+        remaining_frames.is_empty(),
+        "compaction must clear all delta journal frames, found {remaining_frames:?}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "delta-journal-post-compaction");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Corrupted or truncated delta journal frames must trigger a clean fallback to
+/// full resolution without damaging `devmap.sqlite`.
+#[test]
+fn corrupted_or_truncated_delta_journal_frame_falls_back_cleanly_without_damaging_store() {
+    let root = scratch("delta-journal-corrupt");
+    let src = root.join("src");
+    write_fixture(&src, 10);
+
+    build_json(&root);
+
+    // inc1 writes delta-journal-000001.bin.zst.
+    std::fs::write(
+        src.join("mod_9.py"),
+        "def leaf_9():\n    return 99\n\n\ndef caller_9():\n    return leaf_9() + 1\n",
+    )
+    .unwrap();
+    let inc1 = build_json(&root);
+    assert_eq!(inc1["delta_index_used"].as_bool(), Some(true));
+    assert_eq!(inc1["delta_journal_frames"].as_u64(), Some(1));
+
+    // Truncate the journal frame to simulate an interrupted/corrupted write.
+    let delta_dir = devmap_store::reuse_cache::delta_reuse_dir(&root);
+    let frame1 = delta_dir.join(format!(
+        "{}000001{}",
+        devmap_store::reuse_cache::DELTA_JOURNAL_PREFIX,
+        devmap_store::reuse_cache::DELTA_JOURNAL_SUFFIX,
+    ));
+    let bytes = std::fs::read(&frame1).unwrap();
+    assert!(bytes.len() > 16);
+    std::fs::write(&frame1, &bytes[..bytes.len() / 2]).unwrap();
+
+    // Next edit must fall back cleanly without damaging devmap.sqlite.
+    std::fs::write(
+        src.join("mod_8.py"),
+        "def leaf_8():\n    return 88\n\n\ndef caller_8():\n    return leaf_8() + 2\n",
+    )
+    .unwrap();
+    let recovered = build_json(&root);
+    assert_eq!(
+        recovered["delta_index_used"].as_bool(),
+        Some(false),
+        "truncated journal frame must fall back cleanly to full resolution: {recovered}"
+    );
+    assert_eq!(
+        recovered["delta_journal_frames"].as_u64(),
+        Some(0),
+        "full fallback must clear stale journal frames: {recovered}"
+    );
+
+    let conn = rusqlite::Connection::open(db_path(&root)).unwrap();
+    let integrity: String = conn
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok", "devmap.sqlite must remain intact");
+    drop(conn);
+
+    assert_full_build_and_query_parity_with_cold(&root, "delta-journal-corrupt-recovered");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Deleting a `.json.zst` blob in `reuse_dir` externally changes directory
+/// metadata, triggering full per-blob fingerprint validation and a clean
+/// fallback to full resolution.
+#[test]
+fn external_reuse_dir_tampering_triggers_full_validation_and_fallback() {
+    let root = scratch("reuse-dir-tamper");
+    let src = root.join("src");
+    write_fixture(&src, 10);
+
+    build_json(&root);
+    let reuse_dir = devmap_store::reuse_cache::reuse_dir(&root);
+    let blob = std::fs::read_dir(&reuse_dir)
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .find(|p| p.to_str().is_some_and(|s| s.ends_with(".json.zst")))
+        .expect("cold build must write .json.zst reuse blobs");
+
+    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::fs::remove_file(&blob).unwrap();
+
+    std::fs::write(
+        src.join("mod_9.py"),
+        "def leaf_9():\n    return 123\n\n\ndef caller_9():\n    return leaf_9() + 3\n",
+    )
+    .unwrap();
+    let out = build_json(&root);
+    assert_eq!(
+        out["delta_index_used"].as_bool(),
+        Some(false),
+        "external deletion in reuse_dir must fall back cleanly: {out}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "reuse-dir-tamper-recovered");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Old `DMRSLV02` snapshots (from before `FileIndexMeta` was removed from
 /// `Resolver`) must trigger a clean fallback to full indexing without errors
 /// or corrupt graphs, and the subsequent `DMRSLV03` delta build must achieve
