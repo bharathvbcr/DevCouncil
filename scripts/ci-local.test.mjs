@@ -10,6 +10,7 @@ import {
   chainOf,
   devmapAvailable,
   exitCode,
+  goModLanguageFloorProblems,
   goModToolchain,
   gussetPin,
   gussetPinVerdict,
@@ -116,6 +117,25 @@ describe("ci:local go toolchain", () => {
     assert.equal(goModToolchain("module m\n\ngo 1.26.6\n"), "go1.26.6");
     assert.equal(goModToolchain("module m\n\ngo 1.26.0\ntoolchain go1.26.6\n"), "go1.26.6");
     assert.equal(goModToolchain("module m\n"), undefined);
+  });
+
+  it("rejects patch-pinned go directive and missing toolchain on Go 1.27+ modules", () => {
+    const patchPinned = goModLanguageFloorProblems("module m\n\ngo 1.27.5\n");
+    assert.ok(patchPinned.some((e) => e.includes("must not patch-pin the language floor")));
+    assert.ok(patchPinned.some((e) => e.includes("must declare a patch-pinned 'toolchain")));
+
+    const missingToolchain = goModLanguageFloorProblems("module m\n\ngo 1.27.0\n");
+    assert.equal(missingToolchain.length, 1);
+    assert.match(missingToolchain[0], /must declare a patch-pinned 'toolchain/);
+
+    assert.deepEqual(goModLanguageFloorProblems("module m\n\ngo 1.27.0\n\ntoolchain go1.27.5\n"), []);
+  });
+
+  it("enforces .0 language floor and patch-pinned toolchain in backend/go_orchestrator/go.mod", () => {
+    const goModPath = path.join(GO_MODULE, "go.mod");
+    const content = readFileSync(goModPath, "utf8");
+    assert.deepEqual(goModLanguageFloorProblems(content, "backend/go_orchestrator/go.mod"), []);
+    assert.equal(goModToolchain(content), "go1.27.5");
   });
 });
 

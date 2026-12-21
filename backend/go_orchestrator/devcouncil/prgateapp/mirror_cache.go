@@ -21,6 +21,11 @@ import (
 const (
 	// DefaultMaxCachedMirrors caps the number of warm per-repo git mirrors kept on disk.
 	DefaultMaxCachedMirrors = 64
+	// DefaultCacheMaxBytes caps total disk usage across all warm bare git mirrors
+	// under CacheRoot (16 GiB).
+	DefaultCacheMaxBytes int64 = 16 << 30
+	// DefaultCacheJanitorInterval is the background cadence for RepoCacheManager.StartJanitor.
+	DefaultCacheJanitorInterval = 5 * time.Minute
 )
 
 // RepoCacheConfig configures persistent per-repository warm bare git mirrors
@@ -29,6 +34,9 @@ const (
 type RepoCacheConfig struct {
 	CacheRoot  string
 	MaxMirrors int
+	// MaxBytes caps total disk bytes across all warm bare git mirrors under
+	// CacheRoot. Defaults to DefaultCacheMaxBytes when <= 0.
+	MaxBytes int64
 	// ToolVersion optionally overrides `devmap --version` probing when
 	// ResolveToolVersion is called.
 	ToolVersion string
@@ -41,6 +49,7 @@ type mirrorEntry struct {
 	mu        sync.Mutex // serializes mutating git ops on mirror.git
 	pins      int
 	lastUsed  time.Time
+	sizeBytes int64
 }
 
 // RepoCacheManager manages bounded, tenant-isolated warm bare git mirrors per
@@ -48,6 +57,7 @@ type mirrorEntry struct {
 type RepoCacheManager struct {
 	root        string
 	maxMirrors  int
+	maxBytes    int64
 	toolVersion string
 
 	mu      sync.Mutex
@@ -79,27 +89,70 @@ func NewRepoCacheManager(cfg RepoCacheConfig) (*RepoCacheManager, error) {
 	if maxMirrors <= 0 {
 		maxMirrors = DefaultMaxCachedMirrors
 	}
+	maxBytes := cfg.MaxBytes
+	if maxBytes <= 0 {
+		maxBytes = DefaultCacheMaxBytes
+	}
 	m := &RepoCacheManager{
 		root:          absRoot,
 		maxMirrors:    maxMirrors,
+		maxBytes:      maxBytes,
 		toolVersion:   strings.TrimSpace(cfg.ToolVersion),
 		now:           time.Now,
 		mirrors:       make(map[string]*mirrorEntry),
 		probedVersion: make(map[string]string),
 	}
-	if err := m.scanExistingMirrors(reposRoot); err != nil {
+	if err := m.RunJanitor(context.Background()); err != nil {
 		return nil, err
 	}
 	return m, nil
 }
 
-func (m *RepoCacheManager) scanExistingMirrors(reposRoot string) error {
+// StartJanitor launches a background goroutine that periodically runs RunJanitor
+// until ctx is cancelled.
+func (m *RepoCacheManager) StartJanitor(ctx context.Context, interval time.Duration) {
+	if m == nil {
+		return
+	}
+	if interval <= 0 {
+		interval = DefaultCacheJanitorInterval
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				_ = m.RunJanitor(ctx)
+			}
+		}
+	}()
+}
+
+// RunJanitor scans <CacheRoot>/repos/, removes leftover legacy bases/ directories
+// and orphaned tenant directories without mirror.git, runs `git worktree prune`
+// on each discovered mirror, refreshes disk sizes, and enforces both MaxMirrors
+// and MaxBytes via LRU eviction.
+func (m *RepoCacheManager) RunJanitor(ctx context.Context) error {
+	if m == nil {
+		return nil
+	}
+	reposRoot := filepath.Join(m.root, "repos")
 	dirEntries, err := os.ReadDir(reposRoot)
 	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
 		return fmt.Errorf("scan cache repos dir: %w", err)
 	}
 	noAuthEnv := startupNoAuthGitEnv()
+	seen := make(map[string]struct{}, len(dirEntries))
 	for _, de := range dirEntries {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if !de.IsDir() {
 			continue
 		}
@@ -114,27 +167,64 @@ func (m *RepoCacheManager) scanExistingMirrors(reposRoot string) error {
 		mirrorDir := filepath.Join(repoDir, "mirror.git")
 		info, statErr := os.Stat(mirrorDir)
 		if statErr != nil || !info.IsDir() {
-			// Remove orphaned tenant directory that has no mirror.git.
-			removeAllWritable(repoDir)
+			m.mu.Lock()
+			entry, exists := m.mirrors[tenantKey]
+			pinned := exists && entry.pins > 0
+			if !pinned {
+				delete(m.mirrors, tenantKey)
+			}
+			m.mu.Unlock()
+			if !pinned {
+				// Remove orphaned tenant directory that has no mirror.git.
+				removeAllWritable(repoDir)
+			}
 			continue
 		}
 
-		pruneCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		m.mu.Lock()
+		entry, ok := m.mirrors[tenantKey]
+		if !ok {
+			lastUsed := info.ModTime()
+			if lastUsed.IsZero() {
+				lastUsed = m.now()
+			}
+			entry = &mirrorEntry{
+				tenantKey: tenantKey,
+				repoDir:   repoDir,
+				mirrorDir: mirrorDir,
+				lastUsed:  lastUsed,
+			}
+			m.mirrors[tenantKey] = entry
+		}
+		m.mu.Unlock()
+
+		// Prune stale worktrees under the per-mirror mutex (never holding m.mu).
+		pruneCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+		entry.mu.Lock()
 		_, _ = runHardenedGit(pruneCtx, mirrorDir, noAuthEnv, "worktree", "prune")
+		sizeBytes := dirSizeBytes(repoDir)
+		entry.mu.Unlock()
 		cancel()
 
-		lastUsed := info.ModTime()
-		if lastUsed.IsZero() {
-			lastUsed = m.now()
+		m.mu.Lock()
+		if cur, stillThere := m.mirrors[tenantKey]; stillThere && cur == entry {
+			cur.sizeBytes = sizeBytes
 		}
-		m.mirrors[tenantKey] = &mirrorEntry{
-			tenantKey: tenantKey,
-			repoDir:   repoDir,
-			mirrorDir: mirrorDir,
-			lastUsed:  lastUsed,
+		m.mu.Unlock()
+		seen[tenantKey] = struct{}{}
+	}
+
+	m.mu.Lock()
+	for k, e := range m.mirrors {
+		if _, ok := seen[k]; !ok && e.pins == 0 {
+			if _, statErr := os.Stat(e.mirrorDir); os.IsNotExist(statErr) {
+				delete(m.mirrors, k)
+			}
 		}
 	}
-	m.evictMirrorsLocked()
+	evicted := m.evictMirrorsLocked()
+	m.mu.Unlock()
+	m.cleanupEvictedMirrors(evicted)
 	return nil
 }
 
@@ -168,6 +258,32 @@ func (m *RepoCacheManager) MirrorCount() int {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return len(m.mirrors)
+}
+
+// MaxBytes returns the configured disk byte budget for warm bare git mirrors.
+func (m *RepoCacheManager) MaxBytes() int64 {
+	if m == nil {
+		return 0
+	}
+	return m.maxBytes
+}
+
+// TotalBytes returns the tracked total disk bytes across all warm bare git mirrors.
+func (m *RepoCacheManager) TotalBytes() int64 {
+	if m == nil {
+		return 0
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.totalBytesLocked()
+}
+
+func (m *RepoCacheManager) totalBytesLocked() int64 {
+	var total int64
+	for _, e := range m.mirrors {
+		total += e.sizeBytes
+	}
+	return total
 }
 
 // repoTenantKey computes a collision-resistant, path-safe tenant partition key
@@ -240,13 +356,20 @@ func (l *repoLease) Release() {
 	if l == nil || l.mgr == nil || l.entry == nil {
 		return
 	}
+	entry := l.entry
+	entry.mu.Lock()
+	sizeBytes := dirSizeBytes(entry.repoDir)
+	entry.mu.Unlock()
+
 	l.mgr.mu.Lock()
-	if l.entry.pins > 0 {
-		l.entry.pins--
+	if entry.pins > 0 {
+		entry.pins--
 	}
-	l.entry.lastUsed = l.mgr.now()
-	l.mgr.evictMirrorsLocked()
+	entry.lastUsed = l.mgr.now()
+	entry.sizeBytes = sizeBytes
+	evicted := l.mgr.evictMirrorsLocked()
 	l.mgr.mu.Unlock()
+	l.mgr.cleanupEvictedMirrors(evicted)
 	l.entry = nil
 }
 
@@ -275,8 +398,9 @@ func (m *RepoCacheManager) AcquireRepo(installationID int64, owner, repo string)
 	}
 	entry.pins++
 	entry.lastUsed = m.now()
-	m.evictMirrorsLocked()
+	evicted := m.evictMirrorsLocked()
 	m.mu.Unlock()
+	m.cleanupEvictedMirrors(evicted)
 
 	return &repoLease{mgr: m, entry: entry}, nil
 }
@@ -292,11 +416,16 @@ func (m *RepoCacheManager) DiscardMirror(lease *repoLease) {
 	removeAllWritable(entry.mirrorDir)
 	removeAllWritable(filepath.Join(entry.repoDir, "bases"))
 	entry.mu.Unlock()
+	m.mu.Lock()
+	entry.sizeBytes = 0
+	m.mu.Unlock()
 }
 
-func (m *RepoCacheManager) evictMirrorsLocked() {
-	if len(m.mirrors) <= m.maxMirrors {
-		return
+func (m *RepoCacheManager) evictMirrorsLocked() []*mirrorEntry {
+	overCount := len(m.mirrors) > m.maxMirrors
+	overBytes := m.maxBytes > 0 && m.totalBytesLocked() > m.maxBytes
+	if !overCount && !overBytes {
+		return nil
 	}
 	type cand struct {
 		key      string
@@ -312,13 +441,38 @@ func (m *RepoCacheManager) evictMirrorsLocked() {
 	sort.Slice(cands, func(i, j int) bool {
 		return cands[i].lastUsed.Before(cands[j].lastUsed)
 	})
+	var evicted []*mirrorEntry
 	for _, c := range cands {
-		if len(m.mirrors) <= m.maxMirrors {
+		if len(m.mirrors) <= m.maxMirrors && (m.maxBytes <= 0 || m.totalBytesLocked() <= m.maxBytes) {
 			break
 		}
 		delete(m.mirrors, c.key)
-		removeAllWritable(c.entry.repoDir)
+		evicted = append(evicted, c.entry)
 	}
+	return evicted
+}
+
+func (m *RepoCacheManager) cleanupEvictedMirrors(evicted []*mirrorEntry) {
+	for _, entry := range evicted {
+		entry.mu.Lock()
+		removeAllWritable(entry.repoDir)
+		entry.mu.Unlock()
+	}
+}
+
+// dirSizeBytes sums the sizes of regular files under root without following symlinks.
+func dirSizeBytes(root string) int64 {
+	var total int64
+	_ = filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+		if err != nil || info == nil {
+			return nil
+		}
+		if info.Mode().IsRegular() {
+			total += info.Size()
+		}
+		return nil
+	})
+	return total
 }
 
 // removeAllWritable restores owner write bits before os.RemoveAll so read-only

@@ -19,6 +19,7 @@ import (
 	_ "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 	_ "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/durablelog"
 	_ "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy"
+	_ "github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/secretredact"
 )
 
 var optimizedInitPackages = map[string]bool{
@@ -29,6 +30,7 @@ var optimizedInitPackages = map[string]bool{
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify":    true,
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/durablelog":           true,
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/policy":               true,
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/secretredact":         true,
 }
 
 type pkgInitCost struct {

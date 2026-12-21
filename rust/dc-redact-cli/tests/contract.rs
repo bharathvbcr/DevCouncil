@@ -388,3 +388,106 @@ fn redacts_json_escaped_inline_and_multiline_header_line_pem_keys() {
     assert!(!out3.contains(rsa_end), "leaked footer: {out3}");
     assert!(out3.ends_with("\nafter\n"), "{out3}");
 }
+
+#[test]
+fn redacts_encoded_composed_and_vendor_tokens_with_kinds_and_convergence() {
+    let cases: Vec<(&str, String, &str, &str)> = vec![
+        (
+            "url_encoded_openai",
+            format!(
+                "https://api.example.com/?k={}%2D{}%2D{}",
+                "sk", "proj", "Fx7Qa9Lm2Zt4Wc8Rk3Vn6Yb1Hd5Gj0PsFx7Qa9Lm"
+            ),
+            "Fx7Qa9Lm2Zt4Wc8Rk3Vn6Yb1Hd5Gj0PsFx7Qa9Lm",
+            "openai project api key",
+        ),
+        (
+            "json_escaped_github",
+            format!(
+                r#"{{"token":"{}\u005f{}"}}"#,
+                "ghp", "0123456789abcdefghijklmnopqrstuvwxyzAB"
+            ),
+            "0123456789abcdefghijklmnopqrstuvwxyzAB",
+            "github personal access token",
+        ),
+        (
+            "composed_json_url_openai",
+            format!(
+                r#"{{"url":"https://api.example.com/?k={}\u00252D{}\u00252D{}"}}"#,
+                "sk", "proj", "Fx7Qa9Lm2Zt4Wc8Rk3Vn6Yb1Hd5Gj0PsFx7Qa9Lm"
+            ),
+            "Fx7Qa9Lm2Zt4Wc8Rk3Vn6Yb1Hd5Gj0PsFx7Qa9Lm",
+            "openai project api key",
+        ),
+        (
+            "vault_hvs",
+            format!("v={}{}", "hvs.", "CAESIJAbCdEf0123456789AbCdEf0123456789"),
+            "CAESIJAbCdEf0123456789AbCdEf0123456789",
+            "hashicorp vault service token",
+        ),
+        (
+            "planetscale",
+            format!(
+                "p={}{}",
+                "pscale_tkn_", "AbCdEf0123456789GhIjKl0123456789MnOpQrStUv"
+            ),
+            "AbCdEf0123456789GhIjKl0123456789MnOpQrStUv",
+            "planetscale token",
+        ),
+        (
+            "doppler",
+            format!(
+                "d={}{}",
+                "dp.st.prd.", "AbCdEf0123456789GhIjKl0123456789MnOpQrSt"
+            ),
+            "AbCdEf0123456789GhIjKl0123456789MnOpQrSt",
+            "doppler token",
+        ),
+        (
+            "mailgun",
+            format!("m={}{}", "key-", "0123456789abcdef0123456789abcdef"),
+            "0123456789abcdef0123456789abcdef",
+            "mailgun api key",
+        ),
+        (
+            "twilio",
+            format!("t={}{}", "SK", "0123456789abcdef0123456789abcdef"),
+            "0123456789abcdef0123456789abcdef",
+            "twilio api key",
+        ),
+        (
+            "discord",
+            format!(
+                "dc={}.{}.{}",
+                "MTIzNDU2Nzg5MDEyMzQ1Njc4", "GhIjKl", "MnOpQrStUvWxYz0123456789abcdefg"
+            ),
+            "MnOpQrStUvWxYz0123456789abcdefg",
+            "discord bot token",
+        ),
+        (
+            "telegram",
+            format!(
+                "https://api.telegram.org/bot{}:{}/getMe",
+                "123456789", "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsawX"
+            ),
+            "AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsawX",
+            "telegram bot token",
+        ),
+    ];
+
+    for (label, input, leak, expected_kind) in cases {
+        let r = run(&["redact"], &request(&input));
+        assert_eq!(r.code, Some(0), "{label}: stderr={}", r.stderr);
+        assert_eq!(r.json["ok"], true, "{label}: {}", r.stdout);
+        assert_eq!(r.json["redaction_ran"], true, "{label}: {}", r.stdout);
+        let spans = r.json["redacted_spans"].as_u64().unwrap_or(0);
+        assert!(spans >= 1, "{label}: expected >= 1 spans: {}", r.stdout);
+        let out = r.json["text"].as_str().expect("text");
+        assert!(!out.contains(leak), "{label}: leaked {leak:?} in {out:?}");
+        let kinds = r.json["kinds"].as_array().expect("kinds array");
+        assert!(
+            kinds.iter().any(|k| k.as_str() == Some(expected_kind)),
+            "{label}: expected kind {expected_kind:?} in {kinds:?}"
+        );
+    }
+}

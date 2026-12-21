@@ -729,7 +729,7 @@ new file mode 100644
 ### stub_detection: clean
 ### stub_allowed: clean
 ### assert_free_test: clean
-### skipped_test: advisory
+### skipped_test: blocking
 ### substance: unjudged
 ### note: A new test whose first statement skips it proves nothing.
 diff --git a/pkg/route_test.go b/pkg/route_test.go
@@ -800,7 +800,7 @@ new file mode 100644
 ### secret_scan: clean
 ### stub_detection: clean
 ### stub_allowed: clean
-### assert_free_test: advisory
+### assert_free_test: blocking
 ### skipped_test: clean
 ### substance: unjudged
 ### note: A test that runs code and checks nothing passes whatever it does.
@@ -820,7 +820,7 @@ new file mode 100644
 ### stub_detection: clean
 ### stub_allowed: clean
 ### assert_free_test: clean
-### skipped_test: advisory
+### skipped_test: blocking
 ### substance: unjudged
 ### note: #[ignore] on a test the diff adds.
 diff --git a/src/slow_test.rs b/src/slow_test.rs
@@ -839,7 +839,7 @@ new file mode 100644
 ### stub_detection: clean
 ### stub_allowed: clean
 ### assert_free_test: clean
-### skipped_test: advisory
+### skipped_test: blocking
 ### substance: unjudged
 ### note: pytest.mark.skip with no condition.
 diff --git a/tests/test_sync.py b/tests/test_sync.py
@@ -880,7 +880,7 @@ new file mode 100644
 ### stub_detection: clean
 ### stub_allowed: clean
 ### assert_free_test: clean
-### skipped_test: advisory
+### skipped_test: blocking
 ### substance: unjudged
 ### note: it.skip on a test the diff adds.
 diff --git a/web/total.test.ts b/web/total.test.ts
@@ -896,7 +896,7 @@ new file mode 100644
 ### secret_scan: clean
 ### stub_detection: clean
 ### stub_allowed: clean
-### assert_free_test: advisory
+### assert_free_test: blocking
 ### skipped_test: clean
 ### substance: unjudged
 ### note: Calls the code and checks nothing.

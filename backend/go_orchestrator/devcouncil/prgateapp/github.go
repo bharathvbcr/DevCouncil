@@ -33,6 +33,8 @@ const (
 	VerifyCheckRunName = "devcouncil/verify"
 	// DedupCheckRunName is the GitHub Checks API check name posted for pre-CI PR dedup/collision checks.
 	DedupCheckRunName = "devcouncil/pr-dedup"
+	// ManviReviewCheckRunName is the GitHub Checks API check name posted for hosted metered Manvi PR reviews.
+	ManviReviewCheckRunName = "devcouncil/manvi-review"
 	// MaxCheckRunAnnotations matches GitHub's per-request Checks API ceiling.
 	MaxCheckRunAnnotations = 50
 	// MaxCheckRunSummaryBytes stays safely below GitHub's 65,535-byte summary cap.

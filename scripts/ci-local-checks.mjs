@@ -132,6 +132,85 @@ export function goModToolchain(goMod) {
   return v ? `go${v}` : undefined;
 }
 
+/**
+ * Validates that a Go 1.27+ go.mod declares a `.0` or minor-only `go` language
+ * floor paired with a patch-pinned `toolchain goX.Y.Z` directive on the same
+ * minor series so downstream consumers (such as Manvi) do not fail with
+ * `go: updates to go.mod needed` or `GOTOOLCHAIN=local` version mismatches.
+ *
+ * @param {string} goMod
+ * @param {string} [label]
+ * @returns {string[]}
+ */
+export function goModLanguageFloorProblems(goMod, label = "backend/go_orchestrator/go.mod") {
+  /** @type {string[]} */
+  const errors = [];
+  let goDirective = null;
+  let toolchainDirective = null;
+  for (const rawLine of goMod.split(/\r?\n/)) {
+    const idx = rawLine.indexOf("//");
+    const line = (idx === -1 ? rawLine : rawLine.slice(0, idx)).trim();
+    if (!line) continue;
+    const goMatch = /^go\s+(\S+)$/.exec(line);
+    if (goMatch) {
+      goDirective = goMatch[1];
+      continue;
+    }
+    const tcMatch = /^toolchain\s+(\S+)$/.exec(line);
+    if (tcMatch) {
+      toolchainDirective = tcMatch[1];
+    }
+  }
+  if (!goDirective) {
+    return [`${label}: missing 'go' directive`];
+  }
+  const goVer = /^(0|[1-9]\d*)\.(0|[1-9]\d*)(?:\.(0|[1-9]\d*))?$/.exec(goDirective);
+  if (!goVer) {
+    return [`${label}: invalid 'go' directive '${goDirective}'`];
+  }
+  const major = Number(goVer[1]);
+  const minor = Number(goVer[2]);
+  const hasPatch = goVer[3] !== undefined;
+  const patch = hasPatch ? Number(goVer[3]) : 0;
+
+  if (hasPatch && patch > 0) {
+    errors.push(
+      `${label}: 'go ${goDirective}' must not patch-pin the language floor; ` +
+        `use 'go ${major}.${minor}.0' with 'toolchain go${goDirective}'`,
+    );
+  }
+  const requiresToolchain = major > 1 || (major === 1 && minor >= 27);
+  if (!toolchainDirective) {
+    if (requiresToolchain) {
+      errors.push(
+        `${label}: Go ${major}.${minor} module must declare a patch-pinned ` +
+          `'toolchain go${major}.${minor}.<patch>' directive`,
+      );
+    }
+    return errors;
+  }
+  const tcVer = /^go(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/.exec(toolchainDirective);
+  if (!tcVer) {
+    errors.push(
+      `${label}: 'toolchain ${toolchainDirective}' must be a patch-pinned Go release ` +
+        `(expected 'toolchain go${major}.${minor}.<patch>')`,
+    );
+    return errors;
+  }
+  const tcMajor = Number(tcVer[1]);
+  const tcMinor = Number(tcVer[2]);
+  const tcPatch = Number(tcVer[3]);
+  if (tcMajor !== major || tcMinor !== minor) {
+    errors.push(`${label}: 'toolchain ${toolchainDirective}' must match 'go ${major}.${minor}' minor series`);
+  } else if (tcPatch <= patch) {
+    errors.push(
+      `${label}: 'toolchain ${toolchainDirective}' must be newer than 'go ${goDirective}' ` +
+        `so 'go mod tidy' preserves both directives`,
+    );
+  }
+  return errors;
+}
+
 const ANSI = /\u001b\[[0-9;]*[A-Za-z]/g;
 const NESTED_HEADER = /^ {2}── rust\/verify\.sh ─+$/;
 const NESTED_ROW = /^ {4}(PASS|FAIL|SKIP|N\/A) {2,3}\S.*$/;

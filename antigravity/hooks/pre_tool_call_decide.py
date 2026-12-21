@@ -10,15 +10,18 @@ Guards all mutating tool calls:
 """
 
 import asyncio
+from dataclasses import dataclass
+import json
 import logging
 import os
 import posixpath
 import re
 import shlex
+import subprocess
 import sys
 from typing import Any, Optional, Union
 
-from antigravity.config.mcp_bridge import call_mcp_tool
+from antigravity.config.mcp_bridge import _resolve_executable, call_mcp_tool
 from antigravity.hooks.session_state import HookResult, ToolCall, ag_hooks, state
 
 logger = logging.getLogger("antigravity.hooks.pre_tool_decide")
@@ -28,17 +31,12 @@ if not logger.handlers:
     logger.addHandler(handler)
     logger.setLevel(logging.INFO)
 
-# GateSecretScan patterns
-SECRET_PATTERNS = [
-    (re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY-----"), "Private Key PEM block"),
-    (re.compile(r"ghp_[a-zA-Z0-9]{36}"), "GitHub Personal Access Token"),
-    (re.compile(r"gho_[a-zA-Z0-9]{36}"), "GitHub OAuth Token"),
-    (re.compile(r"AIzaSy[a-zA-Z0-9_-]{33}"), "Google API Key"),
-    (re.compile(r"AWS_SECRET_ACCESS_KEY\s*=\s*[A-Za-z0-9/\+=]{40}"), "AWS Secret Access Key"),
-    (re.compile(r"AKIA[0-9A-Z]{16}"), "AWS Access Key ID"),
-    (re.compile(r"sk-[a-zA-Z0-9]{48}"), "OpenAI Secret Key"),
-    (re.compile(r"bearer\s+[a-zA-Z0-9_\-\.]{25,}", re.IGNORECASE), "Bearer Token"),
-]
+# dcredact subprocess contract constants (matches rust/dc-redact-cli/src/lib.rs)
+DCREDACT_COMPONENT_ID = "dcredact"
+DCREDACT_IDENTITY = "dc-redact"
+DCREDACT_SCHEMA_VERSION = 1
+DCREDACT_MAX_TEXT_BYTES = 1024 * 1024
+DEFAULT_DCREDACT_TIMEOUT_S = 10.0
 
 PROTECTED_FILE_PATTERNS = [
     re.compile(r"(^|/)\.env(\.[a-zA-Z0-9_-]+)?$", re.IGNORECASE),
@@ -47,15 +45,6 @@ PROTECTED_FILE_PATTERNS = [
     re.compile(r"(^|/)id_ed25519(\.pub)?$", re.IGNORECASE),
     re.compile(r"(^|/)service[_-]?account.*\.json$", re.IGNORECASE),
 ]
-
-SHELL_COMMAND_TOOLS = {
-    "run_command",
-    "bash",
-    "powershell",
-    "exec",
-    "shell",
-    "cmd",
-}
 
 DESTRUCTIVE_COMMAND_PATTERNS = [
     (re.compile(r"(?i)(?:^|[\s;&|()])(?:rd|rmdir)(?:\.exe)?\b(?=[^\n;&|]*(?:\s|/[a-zA-Z0-9]+)/s(?:/|\s|$))"), "Windows recursive directory delete (rd/rmdir /s)"),
@@ -72,6 +61,10 @@ SHELL_COMMAND_TOOLS = {
     "exec",
     "shell",
     "cmd",
+    "run_terminal_cmd",
+    "execute_command",
+    "run_shell_command",
+    "terminal",
 }
 
 SHELL_WRAPPER_NAMES = {
@@ -117,19 +110,369 @@ _UNIX_SHELL_WRAPPER_RE = re.compile(
 MUTATING_FILE_TOOLS = {
     "edit_file",
     "replace_file_content",
+    "multi_replace_file_content",
     "create_file",
     "write_to_file",
+    "write_file",
+    "write",
+    "edit",
+    "multiedit",
+    "multi_edit",
+    "multi_edit_file",
     "append_file",
     "delete_file",
+    "patch_file",
+    "notebook_edit",
+    "notebookedit",
 }
 
+SAFE_READ_ONLY_TOOLS = {
+    "read_file",
+    "view_file",
+    "view_file_outline",
+    "view_code_item",
+    "read",
+    "get_file",
+    "open_file",
+    "list_dir",
+    "glob",
+    "find_by_name",
+    "grep",
+    "grep_search",
+    "codebase_search",
+    "search",
+}
 
-def scan_for_secrets(content: str) -> Optional[str]:
-    """Scans text content for known credentials or private keys."""
-    for pattern, desc in SECRET_PATTERNS:
-        if pattern.search(content):
-            return desc
-    return None
+_PATH_ARG_KEYS = (
+    "TargetFile",
+    "target_file",
+    "path",
+    "file_path",
+    "AbsolutePath",
+    "absolute_path",
+    "FilePath",
+    "filepath",
+    "notebook_path",
+)
+
+_READ_PATH_ARG_KEYS = _PATH_ARG_KEYS + (
+    "DirectoryPath",
+    "directory",
+    "dir",
+    "SearchPath",
+    "search_path",
+    "file",
+    "pattern",
+    "glob",
+)
+
+_PATH_ARG_KEYS_LOWER = {k.lower() for k in _PATH_ARG_KEYS}
+_READ_PATH_ARG_KEYS_LOWER = {k.lower() for k in _READ_PATH_ARG_KEYS}
+
+_PATCH_FILE_HEADER_RE = re.compile(
+    r"^(?:\*\*\*\s+(?P<action>Add|Update|Delete)\s+File:\s*(?P<codex_path>.+?)|(?:\+\+\+|---)\s+(?:[ab]/)?(?P<diff_path>\S+))\s*$",
+    re.MULTILINE,
+)
+
+
+@dataclass(frozen=True)
+class SecretScanResult:
+    """Result of delegating secret scanning to the dcredact CLI."""
+
+    ok: bool
+    detected: bool = False
+    kinds: tuple[str, ...] = ()
+    redacted_spans: int = 0
+    error: Optional[str] = None
+
+
+def _dcredact_timeout_seconds() -> float:
+    raw = os.environ.get("ANTIGRAVITY_DCREDACT_TIMEOUT_S", "").strip()
+    if raw:
+        try:
+            val = float(raw)
+            if val > 0:
+                return val
+        except ValueError:
+            pass
+    return DEFAULT_DCREDACT_TIMEOUT_S
+
+
+def _resolve_dcredact_binary() -> Optional[str]:
+    """Resolves the dcredact executable via DCREDACT_BIN, PATH, or build fallbacks."""
+    repo_root = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    return _resolve_executable(
+        env_vars=["DCREDACT_BIN"],
+        binary_names=[DCREDACT_COMPONENT_ID],
+        fallback_candidates=[
+            os.path.join(repo_root, "rust", "target", "release", DCREDACT_COMPONENT_ID),
+            os.path.join(repo_root, "rust", "target", "debug", DCREDACT_COMPONENT_ID),
+            os.path.join(repo_root, "target", "release", DCREDACT_COMPONENT_ID),
+            os.path.join(repo_root, "target", "debug", DCREDACT_COMPONENT_ID),
+        ],
+    )
+
+
+def scan_for_secrets(content: str) -> SecretScanResult:
+    """
+    Delegates secret scanning to the `dcredact` binary over JSON-on-stdio.
+
+    Fails closed (ok=False) if `dcredact` is missing, times out, exits non-zero,
+    returns a malformed/unconfirmed reply, or reports any redacted span.
+    Never includes raw input text in error messages so secrets cannot leak.
+    """
+    if not content:
+        return SecretScanResult(ok=True, detected=False)
+
+    content_bytes = content.encode("utf-8")
+    if len(content_bytes) > DCREDACT_MAX_TEXT_BYTES:
+        return SecretScanResult(
+            ok=False,
+            error=(
+                f"dcredact input size ({len(content_bytes)} bytes) exceeds "
+                f"{DCREDACT_MAX_TEXT_BYTES}-byte limit"
+            ),
+        )
+
+    binary = _resolve_dcredact_binary()
+    if not binary:
+        return SecretScanResult(
+            ok=False,
+            error="dcredact binary not found; cannot verify payload for secrets",
+        )
+
+    timeout_s = _dcredact_timeout_seconds()
+    request_payload = json.dumps({"text": content}).encode("utf-8")
+
+    try:
+        proc = subprocess.run(
+            [binary, "redact"],
+            input=request_payload,
+            capture_output=True,
+            timeout=timeout_s,
+            check=False,
+        )
+    except subprocess.TimeoutExpired:
+        return SecretScanResult(
+            ok=False,
+            error=f"dcredact timed out after {timeout_s:.2f}s",
+        )
+    except Exception as exc:
+        return SecretScanResult(
+            ok=False,
+            error=f"dcredact execution failed: {exc}",
+        )
+
+    raw_stdout = proc.stdout.strip()
+    reply: Any = None
+    if raw_stdout:
+        try:
+            reply = json.loads(raw_stdout.decode("utf-8", errors="replace"))
+        except json.JSONDecodeError:
+            reply = None
+
+    if proc.returncode != 0:
+        err_msg = (
+            reply.get("error")
+            if isinstance(reply, dict) and isinstance(reply.get("error"), str)
+            else f"exit code {proc.returncode}"
+        )
+        return SecretScanResult(
+            ok=False,
+            error=f"dcredact failed ({err_msg})",
+        )
+
+    if not isinstance(reply, dict):
+        return SecretScanResult(
+            ok=False,
+            error="dcredact returned empty or non-JSON output",
+        )
+
+    if reply.get("ok") is not True or reply.get("redaction_ran") is not True:
+        err_msg = reply.get("error") if isinstance(reply.get("error"), str) else "redaction_ran was not true"
+        return SecretScanResult(
+            ok=False,
+            error=f"dcredact did not confirm redaction ({err_msg})",
+        )
+
+    if (
+        reply.get("id") != DCREDACT_COMPONENT_ID
+        or reply.get("component") != DCREDACT_IDENTITY
+        or reply.get("schema_version") != DCREDACT_SCHEMA_VERSION
+    ):
+        return SecretScanResult(
+            ok=False,
+            error="dcredact identity or schema_version mismatch",
+        )
+
+    if reply.get("input_bytes") != len(content_bytes):
+        return SecretScanResult(
+            ok=False,
+            error="dcredact input_bytes mismatch",
+        )
+
+    redacted_spans = reply.get("redacted_spans")
+    if not isinstance(redacted_spans, int) or isinstance(redacted_spans, bool) or redacted_spans < 0:
+        return SecretScanResult(
+            ok=False,
+            error="dcredact returned invalid redacted_spans",
+        )
+
+    redacted_lines = reply.get("redacted_lines", 0)
+    raw_kinds = reply.get("kinds")
+    kinds = tuple(str(k) for k in raw_kinds if k) if isinstance(raw_kinds, list) else ()
+    redacted_text = reply.get("text")
+
+    if (
+        redacted_spans > 0
+        or (isinstance(redacted_lines, int) and not isinstance(redacted_lines, bool) and redacted_lines > 0)
+        or len(kinds) > 0
+        or (isinstance(redacted_text, str) and redacted_text != content)
+    ):
+        return SecretScanResult(
+            ok=False,
+            detected=True,
+            kinds=kinds,
+            redacted_spans=max(redacted_spans, 1),
+        )
+
+    return SecretScanResult(ok=True, detected=False)
+
+
+def _secret_scan_block_result(scan_res: SecretScanResult, subject: str) -> Optional[HookResult]:
+    """Converts a non-passing SecretScanResult into a blocking HookResult."""
+    if scan_res.ok and not scan_res.detected:
+        return None
+    if scan_res.detected:
+        detail = (
+            ", ".join(scan_res.kinds)
+            if scan_res.kinds
+            else f"{scan_res.redacted_spans} redacted span(s)"
+        )
+        logger.warning("Secret Guard detected leaked credential (%s) in %s", detail, subject)
+        return HookResult(
+            allow=False,
+            reason=(
+                f"SECURITY INTERCEPTION (GateSecretScan): {subject.capitalize()} contains a leaked "
+                f"credential ({detail}). Token exfiltration blocked."
+            ),
+        )
+    logger.error("Secret Guard failed closed on %s: %s", subject, scan_res.error)
+    return HookResult(
+        allow=False,
+        reason=(
+            f"SECURITY INTERCEPTION (GateSecretScan): Secret scanner unavailable "
+            f"({scan_res.error}). Fails closed."
+        ),
+    )
+
+
+def _collect_text_values(obj: Any, *, exclude_keys: Optional[set[str]] = None) -> list[str]:
+    """Collects non-empty string values recursively from a tool argument structure."""
+    collected: list[str] = []
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, str):
+            if node:
+                collected.append(node)
+        elif isinstance(node, dict):
+            for k, v in node.items():
+                if exclude_keys and isinstance(k, str) and k.lower() in exclude_keys:
+                    continue
+                _walk(v)
+        elif isinstance(node, (list, tuple)):
+            for item in node:
+                _walk(item)
+
+    _walk(obj)
+    return collected
+
+
+def _extract_path_candidates(raw_args: dict[str, Any], keys_lower: set[str]) -> list[str]:
+    """Extracts string path candidates from matching keys in raw_args (including nested dicts/lists)."""
+    paths: list[str] = []
+
+    def _walk(node: Any) -> None:
+        if isinstance(node, dict):
+            for k, v in node.items():
+                if isinstance(k, str) and k.lower() in keys_lower:
+                    if isinstance(v, str) and v.strip():
+                        paths.append(v.strip())
+                    elif isinstance(v, list):
+                        for item in v:
+                            if isinstance(item, str) and item.strip():
+                                paths.append(item.strip())
+                elif isinstance(v, (dict, list)):
+                    _walk(v)
+        elif isinstance(node, list):
+            for item in node:
+                if isinstance(item, (dict, list)):
+                    _walk(item)
+
+    _walk(raw_args)
+    return paths
+
+
+def _extract_patch_targets(raw_args: dict[str, Any]) -> list[tuple[str, str]]:
+    """Extracts `(repo_rel_path, operation)` pairs from unified or codex patch text."""
+    targets: list[tuple[str, str]] = []
+    seen: set[tuple[str, str]] = set()
+    for text in _collect_text_values(raw_args):
+        for match in _PATCH_FILE_HEADER_RE.finditer(text):
+            codex_path = match.group("codex_path")
+            diff_path = match.group("diff_path")
+            raw_path = (codex_path or diff_path or "").strip()
+            if not raw_path or raw_path == "/dev/null":
+                continue
+            action = (match.group("action") or "").lower()
+            if action == "add":
+                op = "create"
+            elif action == "delete":
+                op = "delete"
+            else:
+                op = "modify"
+            rel = _to_repo_rel_path(raw_path)
+            key = (rel, op)
+            if key not in seen:
+                seen.add(key)
+                targets.append(key)
+    return targets
+
+
+def _normalize_tool_call(
+    data: Any,
+) -> tuple[Optional[str], Optional[dict[str, Any]], Optional[str]]:
+    """
+    Normalizes either a ToolCall-like object or a dict payload into `(tool_name, args, error)`.
+    Returns an error string for malformed payloads so callers fail closed.
+    """
+    if data is None:
+        return None, None, "Malformed tool call payload: expected ToolCall or dict, got None."
+
+    if isinstance(data, dict):
+        raw_name = data.get("name")
+        raw_args = data.get("arguments")
+    elif hasattr(data, "name"):
+        raw_name = getattr(data, "name", None)
+        raw_args = getattr(data, "arguments", None)
+    else:
+        return None, None, f"Malformed tool call payload: unsupported type '{type(data).__name__}'."
+
+    if not isinstance(raw_name, str) or not raw_name.strip():
+        return None, None, "Malformed tool call payload: missing or invalid tool name."
+
+    if raw_args is None:
+        args: dict[str, Any] = {}
+    elif isinstance(raw_args, dict):
+        args = raw_args
+    else:
+        return (
+            None,
+            None,
+            f"Malformed tool call payload: expected dict arguments, got '{type(raw_args).__name__}'.",
+        )
+
+    return raw_name.strip().lower(), args, None
 
 
 def _secret_path_spellings(path: str) -> list[str]:
@@ -341,9 +684,6 @@ def _detect_nested_shell_wrapper(clauses: list[list[str]], was_unwrapped: bool) 
 
 def _check_destructive_command(cmd: str) -> Optional[str]:
     """Checks a command string against Unix and Windows destructive command rules."""
-    for forbidden in FORBIDDEN_COMMAND_PATTERNS:
-        if forbidden in cmd:
-            return f"Dangerous destructive command pattern detected ('{forbidden}')."
     for pattern, desc in DESTRUCTIVE_COMMAND_PATTERNS:
         if pattern.search(cmd):
             return f"Dangerous destructive command detected ({desc})."
@@ -643,22 +983,27 @@ async def _check_devcouncil_command_policy(cmd: str) -> Optional[HookResult]:
 @ag_hooks.pre_tool_call_decide
 async def pre_tool_call_decide_hook(data: Union[ToolCall, Any]) -> HookResult:
     """
-    Intercepts mutating actions before execution.
-    Fails closed if another worktree holds the target file dirty, if the write
-    contains secrets, or if DevCouncil constitution gates forbid or cannot
-    verify the operation.
+    Intercepts tool calls before execution.
+    Fails closed on malformed payloads, protected credential file access,
+    leaked secrets (or unavailable dcredact), Waylode collision risk, or
+    DevCouncil policy denials/unavailability.
     """
-    tool_name = getattr(data, "name", "").lower()
-    raw_args = getattr(data, "arguments", None) or {}
+    tool_name, raw_args, payload_err = _normalize_tool_call(data)
+    if payload_err is not None or tool_name is None or raw_args is None:
+        logger.warning("Pre-tool hook rejected malformed payload: %s", payload_err)
+        return HookResult(
+            allow=False,
+            reason=f"POLICY INTERCEPTION: {payload_err or 'Malformed tool call payload.'}",
+        )
 
     # Case A: File Mutation Tool
     if tool_name in MUTATING_FILE_TOOLS:
-        target_path = (
-            raw_args.get("TargetFile")
-            or raw_args.get("target_file")
-            or raw_args.get("path")
-            or raw_args.get("file_path")
-        )
+        target_path = None
+        for key in _PATH_ARG_KEYS:
+            val = raw_args.get(key)
+            if isinstance(val, str) and val.strip():
+                target_path = val.strip()
+                break
 
         if not target_path:
             return HookResult(
@@ -676,7 +1021,7 @@ async def pre_tool_call_decide_hook(data: Union[ToolCall, Any]) -> HookResult:
             repo_rel_path = target_path
 
         # 2. GateSecretScan: Check for protected credential file paths (.env*, etc.)
-        if is_protected_secret_file(repo_rel_path):
+        if is_protected_secret_file(target_path) or is_protected_secret_file(repo_rel_path):
             logger.warning("Secret Guard intercepted protected file path: %s", repo_rel_path)
             return HookResult(
                 allow=False,
@@ -686,24 +1031,12 @@ async def pre_tool_call_decide_hook(data: Union[ToolCall, Any]) -> HookResult:
                 ),
             )
 
-        # 3. GateSecretScan: Scan payload content for leaked secrets
-        content_to_check = (
-            raw_args.get("CodeContent")
-            or raw_args.get("ReplacementContent")
-            or raw_args.get("content")
-            or raw_args.get("text")
-            or ""
-        )
-        leaked_secret = scan_for_secrets(content_to_check)
-        if leaked_secret:
-            logger.warning("Secret Guard detected leaked credential (%s) in payload", leaked_secret)
-            return HookResult(
-                allow=False,
-                reason=(
-                    f"SECURITY INTERCEPTION (GateSecretScan): Mutating content contains a leaked "
-                    f"credential ({leaked_secret}). Token exfiltration blocked."
-                ),
-            )
+        # 3. GateSecretScan: Scan payload content for leaked secrets via dcredact
+        content_parts = _collect_text_values(raw_args, exclude_keys=_PATH_ARG_KEYS_LOWER)
+        content_to_check = "\n".join(content_parts)
+        secret_block = _secret_scan_block_result(scan_for_secrets(content_to_check), "mutating content")
+        if secret_block is not None:
+            return secret_block
 
         # 4. Invariant B1: Query Waylode Collision Risk
         # Only the arguments the server accepts: it rejects the rest outright
@@ -795,10 +1128,10 @@ async def pre_tool_call_decide_hook(data: Union[ToolCall, Any]) -> HookResult:
         if policy_block is not None:
             return policy_block
 
-    # Case B: Shell Commands (run_command, bash, powershell, exec, shell, cmd)
+    # Case B: Shell Commands (run_command, bash, powershell, exec, shell, cmd, run_terminal_cmd, ...)
     elif tool_name in SHELL_COMMAND_TOOLS:
         raw_cmd = None
-        for key in ("CommandLine", "command", "cmd", "script"):
+        for key in ("CommandLine", "command", "cmd", "script", "command_line"):
             val = raw_args.get(key)
             if val is not None:
                 raw_cmd = val
@@ -812,17 +1145,10 @@ async def pre_tool_call_decide_hook(data: Union[ToolCall, Any]) -> HookResult:
 
         cmd = raw_cmd.strip()
 
-        # 1. GateSecretScan: Block commands embedding credentials
-        leaked_secret = scan_for_secrets(cmd)
-        if leaked_secret:
-            logger.warning("Secret Guard detected leaked credential (%s) in shell command", leaked_secret)
-            return HookResult(
-                allow=False,
-                reason=(
-                    f"SECURITY INTERCEPTION (GateSecretScan): Shell command contains a leaked "
-                    f"credential ({leaked_secret}). Token exfiltration blocked."
-                ),
-            )
+        # 1. GateSecretScan: Block commands embedding credentials via dcredact
+        secret_block = _secret_scan_block_result(scan_for_secrets(cmd), "shell command")
+        if secret_block is not None:
+            return secret_block
 
         # 2. Reject opaque Windows cmd.exe / PowerShell constructs before parsing
         opaque_reason = _detect_opaque_shell_construct(cmd, tool_name)
@@ -930,6 +1256,100 @@ async def pre_tool_call_decide_hook(data: Union[ToolCall, Any]) -> HookResult:
         command_block = await _check_devcouncil_command_policy(cmd)
         if command_block is not None:
             return command_block
+
+        return HookResult(allow=True)
+
+    # Case C: Known Safe Read-Only Tools (still block reads of protected secret files)
+    elif tool_name in SAFE_READ_ONLY_TOOLS:
+        for candidate in _extract_path_candidates(raw_args, _READ_PATH_ARG_KEYS_LOWER):
+            rel_candidate = _to_repo_rel_path(candidate)
+            if is_protected_secret_file(candidate) or is_protected_secret_file(rel_candidate):
+                logger.warning("Secret Guard blocked read of protected file: %s", candidate)
+                return HookResult(
+                    allow=False,
+                    reason=(
+                        f"SECURITY INTERCEPTION (GateSecretScan): Reading protected "
+                        f"credential file '{candidate}' is strictly blocked by policy."
+                    ),
+                )
+        return HookResult(allow=True)
+
+    # Case D: Unrecognized Tools -> scan secrets, block protected paths, and route to DevCouncil MCP policy
+    else:
+        for candidate in _extract_path_candidates(raw_args, _READ_PATH_ARG_KEYS_LOWER):
+            rel_candidate = _to_repo_rel_path(candidate)
+            if is_protected_secret_file(candidate) or is_protected_secret_file(rel_candidate):
+                logger.warning(
+                    "Secret Guard blocked unrecognized tool '%s' targeting protected file: %s",
+                    tool_name,
+                    candidate,
+                )
+                return HookResult(
+                    allow=False,
+                    reason=(
+                        f"SECURITY INTERCEPTION (GateSecretScan): Tool '{tool_name}' access to protected "
+                        f"credential file '{candidate}' is strictly blocked by policy."
+                    ),
+                )
+
+        patch_targets = _extract_patch_targets(raw_args)
+        for target_path, _ in patch_targets:
+            if is_protected_secret_file(target_path):
+                logger.warning(
+                    "Secret Guard blocked tool '%s' patch targeting protected file: %s",
+                    tool_name,
+                    target_path,
+                )
+                return HookResult(
+                    allow=False,
+                    reason=(
+                        f"SECURITY INTERCEPTION (GateSecretScan): Tool '{tool_name}' mutation to protected "
+                        f"credential file '{target_path}' is strictly blocked by policy."
+                    ),
+                )
+
+        payload_text = "\n".join(_collect_text_values(raw_args))
+        secret_block = _secret_scan_block_result(
+            scan_for_secrets(payload_text),
+            f"tool '{tool_name}' payload",
+        )
+        if secret_block is not None:
+            return secret_block
+
+        # Route unrecognized tool to DevCouncil MCP policy (fail closed if refused or unreachable)
+        raw_cmd = None
+        for key in ("CommandLine", "command", "cmd", "script", "command_line"):
+            val = raw_args.get(key)
+            if isinstance(val, str) and val.strip():
+                raw_cmd = val.strip()
+                break
+
+        if raw_cmd:
+            cmd_block = await _check_devcouncil_command_policy(raw_cmd)
+            if cmd_block is not None:
+                return cmd_block
+            return HookResult(allow=True)
+
+        if patch_targets:
+            for target_path, operation in patch_targets:
+                policy_block = await _check_devcouncil_write_policy(target_path, operation)
+                if policy_block is not None:
+                    return policy_block
+            return HookResult(allow=True)
+
+        explicit_paths = _extract_path_candidates(raw_args, _PATH_ARG_KEYS_LOWER)
+        if explicit_paths:
+            op = _policy_operation_for_tool(tool_name)
+            for candidate in explicit_paths:
+                policy_block = await _check_devcouncil_write_policy(_to_repo_rel_path(candidate), op)
+                if policy_block is not None:
+                    return policy_block
+            return HookResult(allow=True)
+
+        policy_block = await _check_devcouncil_command_policy(tool_name)
+        if policy_block is not None:
+            return policy_block
+        return HookResult(allow=True)
 
     return HookResult(allow=True)
 

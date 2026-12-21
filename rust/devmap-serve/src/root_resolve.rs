@@ -602,7 +602,7 @@ Run `devmap seed --stacked` or `devmap build --manifest` in {} to repair it.",
             shown(root)
         )
     })?;
-    let base_sqlite = lease.base_sqlite_path();
+    let base_sqlite = lease.base_sqlite_path_for_root(root);
     if !base_sqlite.is_file() {
         return Err(format!(
             "stacked worktree lease {} points to missing base snapshot {}. \
@@ -612,6 +612,16 @@ Run `devmap seed --stacked` or `devmap build --manifest` in {} to repair it.",
             shown(root)
         ));
     }
+    lease.verify_base_content(&base_sqlite).map_err(|err| {
+        format!(
+            "stacked worktree lease {} failed base snapshot verification for {}: {}. \
+Run `devmap seed --stacked` or `devmap build --manifest` in {} to repair it.",
+            shown(&lease_path),
+            shown(&base_sqlite),
+            devmap_query::bounded_reason(&err.to_string()),
+            shown(root)
+        )
+    })?;
     Ok(Some(base_sqlite))
 }
 
@@ -1314,6 +1324,8 @@ mod tests {
             "head_sha": "a".repeat(40),
             "source_repo_root": "/nowhere",
             "base": record,
+            "base_blob_sha256": "0".repeat(64),
+            "common_git_dir": root.join(".git").to_str().unwrap(),
             "worktree_root": root.to_str().unwrap(),
             "leased_at_unix_ms": 1,
             "rebases_after_dirty_files": 1,
@@ -1336,6 +1348,8 @@ mod tests {
             "format_version": devmap_query::stacked::STACK_FORMAT_VERSION,
             "generation_id": 1, "head_sha": "a".repeat(40), "source_repo_root": "/nowhere",
             "base": {"sha256": "0".repeat(64), "len": 1, "mtime_ns": 1, "ctime_ns": 1, "ino": 1, "dev": 1},
+            "base_blob_sha256": "0".repeat(64),
+            "common_git_dir": root.join(".git").to_str().unwrap(),
             "worktree_root": root.to_str().unwrap(), "leased_at_unix_ms": 1,
             "rebases_after_dirty_files": 1, "rebases_after_delta_bytes": 1,
         });
@@ -1465,5 +1479,56 @@ mod tests {
         .expect_err("indexed repo without registry must fail workspace resolution");
         assert!(err.contains("workspace registry"), "{err}");
         assert!(err.contains("devmap workspace add"), "{err}");
+    }
+
+    #[test]
+    fn effective_store_for_root_opens_migrated_stacked_worktree_by_sha256_and_fails_closed_on_mismatch(
+    ) {
+        let migrated = scratch("stacked-migrated");
+        let lease_path = paths::stack_lease_path(&migrated);
+        let stack_dir = lease_path.parent().unwrap().join("stack");
+        fs::create_dir_all(&stack_dir).unwrap();
+        let base_sqlite = stack_dir.join("base.sqlite");
+        let payload = b"migrated-base-sqlite-bytes-v1";
+        fs::write(&base_sqlite, payload).unwrap();
+        let sha = devmap_query::stacked::sha256_file_hex(&base_sqlite).unwrap();
+
+        // Lease records an old host path and old ino/dev that no longer exist.
+        let lease = devmap_query::stacked::StackLease {
+            format_version: 2,
+            generation_id: 1,
+            head_sha: "a".repeat(40),
+            source_repo_root: "/old-vm/mount/donor".to_owned(),
+            source_repo_id: Some("repo:550e8400-e29b-41d4-a716-446655440000".to_owned()),
+            base: devmap_query::stacked::FileRecord {
+                sha256: sha,
+                len: payload.len() as u64,
+                mtime_ns: 1,
+                ctime_ns: 1,
+                ino: 999_999,
+                dev: 888_888,
+                ino_hi: 0,
+            },
+            csr: None,
+            worktree_root: "/old-vm/mount/worktree".to_owned(),
+            worktree_rel_path: Some(".gitpulse/worktrees/lane".to_owned()),
+            leased_at_unix_ms: 1_700_000_000_000,
+            rebases_after_dirty_files: 64,
+            rebases_after_delta_bytes: 1024 * 1024,
+        };
+        fs::write(&lease_path, serde_json::to_vec_pretty(&lease).unwrap()).unwrap();
+
+        let resolved = effective_store_for_root(&migrated)
+            .expect("matching sha256 base.sqlite must open after mount path and inode change")
+            .expect("must return Some(base_sqlite)");
+        assert_eq!(resolved, base_sqlite);
+
+        // Tampering with base.sqlite (same length, different byte) must fail closed.
+        let mut tampered = payload.to_vec();
+        tampered[0] ^= 0xff;
+        fs::write(&base_sqlite, &tampered).unwrap();
+        let err = effective_store_for_root(&migrated)
+            .expect_err("tampered base.sqlite must fail closed on sha256 mismatch");
+        assert!(err.contains("sha256 mismatch"), "unexpected error: {err}");
     }
 }

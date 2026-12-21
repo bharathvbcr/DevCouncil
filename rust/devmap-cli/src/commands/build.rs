@@ -1,18 +1,20 @@
 use std::path::PathBuf;
 
-use devmap_extract::collect_project_manifests;
-use devmap_resolve::resolver::DeltaIndexOutcome;
+use devmap_resolve::resolver::{
+    DeltaIndexOutcome, ResolutionChunkSink, DEFAULT_RESOLUTION_CHUNK_SIZE,
+};
 use devmap_resolve::{ResolutionLimits, Resolver, UnresolvedClass};
 use devmap_store::reuse_cache::{
-    apply_reused_lsp_blobs, changed_file_state, changed_file_state_from_scanned,
+    apply_reused_lsp_blobs, changed_file_state, changed_file_state_from_hashes,
     check_delta_sidecars_eligible, finalize_delta_sidecars, load_analysis_extractions_snapshot,
     load_resolution_edges_snapshot, load_resolution_meta_snapshot, load_resolution_reuse,
     load_resolver_snapshot, persist_analysis_extractions_snapshot,
-    persist_analysis_extractions_snapshot_streaming, persist_lsp_reuse,
+    persist_analysis_extractions_snapshot_streaming, persist_lsp_reuse_with_deps,
     persist_resolution_edges_snapshot, persist_resolution_edges_snapshot_borrowed,
     persist_resolution_meta_snapshot, persist_resolution_meta_snapshot_borrowed,
-    persist_resolution_reuse, persist_resolver_snapshot, previous_resolution_disabled_rung,
-    reuse_must_fall_back, unbind_reuse_cache, LoadedReuse,
+    persist_resolution_reuse_prewritten, persist_resolver_snapshot,
+    previous_resolution_disabled_rung, read_prior_reuse_digests, reuse_must_fall_back_streamed,
+    unbind_reuse_cache, DiskResolutionChunkSink, LoadedReuse, StreamedReuseMetadata,
 };
 use devmap_store::{current_git_head, GenerationWriteOpts, Store, GENERATION_RETENTION};
 
@@ -425,7 +427,7 @@ fn run_build(
     // "unchanged" nor written to. An owner or an index that cannot be read is a
     // refusal, never a pass.
     store.refuse_a_live_foreign_owner(path)?;
-    if let Some(damage) = store.search_index_unreadable()? {
+    if let Some(damage) = progress.timed("store:fts_check", || store.search_index_unreadable())? {
         return Err(damaged_store_refusal(&active_db, damage));
     }
     if let Some(previous) = store.bind_repo_root(path)? {
@@ -523,21 +525,23 @@ fn run_build(
 
     // Discovery, once, before anything decides whether to extract.
     //
-    // The unchanged check below needs only `(path, content_hash)`, and
-    // that is a pure function of the bytes discovery already read — so
-    // scanning first lets a no-change build answer without paying for
-    // an extraction round-trip per file (measured on this repository:
-    // 213–254 ms of a ~300 ms no-op scan, every byte of it discarded).
-    // `--full` reuses the same scan rather than walking and reading the
-    // corpus a second time.
+    // The unchanged check below needs only `(path, content_hash)` plus project
+    // manifests, so streaming file hashes and collecting manifests in one
+    // directory walk keeps unchanged builds in O(files) memory without
+    // buffering the corpus or walking the tree a second time. Source bytes are
+    // read only when files actually change (or `--full` / `--lsp` is passed).
     progress.display.detail("discovering source files");
     let scan_progress = std::sync::Arc::new(devmap_extract::progress::FileProgress::default());
     progress
         .display
         .files("reading", std::sync::Arc::clone(&scan_progress));
-    let scanned = progress.timed("scan:read", || {
-        devmap_extract::scan_tree_with_progress(path, Some(&scan_progress))
+    let scanned_combined = progress.timed("scan:read", || {
+        devmap_extract::scan_tree_hashes_and_manifests_with_progress(path, Some(&scan_progress))
     })?;
+    let devmap_extract::ScannedTreeHashesAndManifests {
+        hashes: scanned_hashes,
+        manifests,
+    } = scanned_combined;
     let scan_snapshot = scan_progress.snapshot();
     progress.display.detail("checking content hashes");
     // Under `--json` none of the three listings below is printed: the same
@@ -552,7 +556,7 @@ fn run_build(
     // and nowhere else — the daemon reads the same report and must reach
     // the same verdict, and it cannot do that against a copy of the rule.
     let refused: Vec<&(String, devmap_extract::model::DiscoverySkipReason)> =
-        scanned.report.refusals().collect();
+        scanned_hashes.report.refusals().collect();
     if !refused.is_empty() && !cli.json {
         // Both numbers in the header. A bare list of twenty under a
         // count of two hundred is a capped sample presented as the set,
@@ -580,7 +584,7 @@ fn run_build(
     // the refusal sense, and never retried, but absent from the graph all the
     // same — and a file that grew past the limit used to show up only as a
     // `-1` in the change count, read by everyone as a deletion.
-    let over_limit: Vec<(&String, u64, u64)> = scanned.report.over_limit().collect();
+    let over_limit: Vec<(&String, u64, u64)> = scanned_hashes.report.over_limit().collect();
     if !over_limit.is_empty() && !cli.json {
         let shown = over_limit.len().min(REFUSAL_SAMPLE);
         progress.display.diagnostic(format_args!(
@@ -601,14 +605,6 @@ fn run_build(
             ));
         }
     }
-    // The build's other walk of the tree, taken here rather than beside
-    // the resolver so the warm path below can compare its refusals too.
-    // A manifest that broke while no source moved is a change in what
-    // this generation could read, and the warm path used to answer
-    // "still current" for it.
-    let manifests = progress.timed("discovering project manifests", || {
-        collect_project_manifests(path)
-    })?;
     let package_manifests = devmap_extract::PackageManifestSet::from_project_manifests(&manifests);
     let manifest_refused: Vec<&(String, devmap_extract::model::DiscoverySkipReason)> = manifests
         .refusals
@@ -639,8 +635,9 @@ fn run_build(
     // `COUNT(*)` over these rows once they are persisted, and the
     // daemon's drain carries them forward path by path rather than
     // carrying a number it can only ever raise.
-    let discovery_inventory = devmap_store::DiscoveryInventory::of(&scanned.report, &manifests);
-    let excluded_by_policy = devmap_store::excluded_by_policy_inventory(&scanned.report);
+    let discovery_inventory =
+        devmap_store::DiscoveryInventory::of(&scanned_hashes.report, &manifests);
+    let excluded_by_policy = devmap_store::excluded_by_policy_inventory(&scanned_hashes.report);
     let policy_rule_set = devmap_extract::PathPolicy::from_env().rule_set_stamp();
     let refused_count = discovery_inventory.refusals.len();
     let refusals_doc = refusals_json(&discovery_inventory);
@@ -665,7 +662,7 @@ fn run_build(
     // while every row in it came from `extract-v23`.
     //
     // The comparison itself is made against the scan rather than
-    // against extractions. `ScannedTree::matches_file_hashes` compares
+    // against extractions. `ScannedTreeHashes::file_delta` compares
     // the same `(path, content_hash)` pairs the extractions carry —
     // every `Extraction` is built with `source_identity(source)` over the
     // bytes discovery read, and a cached payload is only ever served
@@ -673,7 +670,7 @@ fn run_build(
     // — so the verdict is the one extraction would have produced, for
     // the cost of an FNV pass instead of 1,311 store round-trips.
     let previous = progress.timed("scan:previous_hashes", || store.latest_file_hashes())?;
-    let file_delta = scanned.file_delta(&previous);
+    let file_delta = scanned_hashes.file_delta(&previous);
     // The latest generation has to describe *this* root as well as these
     // bytes. A store rebound after the repository moved still holds a
     // generation stamped with the old root, and every reader that walks the
@@ -688,7 +685,7 @@ fn run_build(
         && !*lsp
         && generation_root_matches
         && !previous.is_empty()
-        && previous.len() == scanned.sources.len()
+        && previous.len() == scanned_hashes.hashes.len()
         && store.latest_generation_payload_is_current()?
         // Equal hashes do not make a budget-refused file current: its stored
         // payload is the machine's load at that build, not the file. Falling
@@ -714,7 +711,7 @@ fn run_build(
             && store.latest_policy_rule_set()?.as_deref() == Some(policy_rule_set.as_str())
             && store.latest_package_manifests()?.fingerprint == package_manifests.fingerprint;
         if unchanged {
-            let file_count = scanned.sources.len();
+            let file_count = scanned_hashes.hashes.len();
             progress.stage(
                 2,
                 format_args!("{} unchanged", progress::count(file_count, "file")),
@@ -913,9 +910,9 @@ fn run_build(
         && !env_disabled_rung
         && check_delta_sidecars_eligible(path, &store, &limits).is_ok()
     {
-        let (scanned_change, current_hashes, deleted_paths) = progress
+        let (scanned_change, current_hashes, previous_changed_hashes, deleted_paths) = progress
             .timed("affected:changes", || {
-                changed_file_state_from_scanned(&store, &scanned)
+                changed_file_state_from_hashes(&store, &scanned_hashes)
             })?;
         if scanned_change.can_reuse
             && scanned_change.can_narrow_write
@@ -934,11 +931,15 @@ fn run_build(
                         .display
                         .files("extracting", std::sync::Arc::clone(&delta_extract_progress));
                     let delta_interrupt = crate::interrupt::InterruptWatch::install();
+                    let changed_paths_vec: Vec<String> =
+                        scanned_change.changed.iter().cloned().collect();
+                    let changed_sources = progress.timed("scan:read_changed", || {
+                        devmap_extract::read_sources_for_paths(path, &changed_paths_vec)
+                    })?;
                     let changed_extractions = progress.timed("extract:files", || {
-                        devmap_store::extract_selective_for_generation(
+                        devmap_store::extract_selective_from_sources(
                             &store,
-                            &scanned,
-                            &scanned_change.changed,
+                            &changed_sources,
                             Some(&delta_extract_progress),
                             Some(delta_interrupt.cancel().flag()),
                         )
@@ -946,12 +947,26 @@ fn run_build(
                     if !delta_interrupt.settle() {
                         return Err(anyhow::Error::new(devmap_extract::BuildCancelled));
                     }
+                    let changed_paths: Vec<String> =
+                        scanned_change.changed.iter().cloned().collect();
+                    let prior_changed_extractions = devmap_store::load_cached_extractions_by_hash(
+                        &store,
+                        &changed_paths,
+                        &previous_changed_hashes,
+                    )?;
                     let delta_outcome = progress.timed("resolver:index", || {
-                        Ok::<_, !>(
-                            delta_resolver
-                                .update_extractions_delta(&changed_extractions, &deleted_paths),
-                        )
+                        Ok::<_, !>(match prior_changed_extractions.as_deref() {
+                            Some(prior_extractions) => delta_resolver.update_extractions_delta(
+                                &changed_extractions,
+                                prior_extractions,
+                                &deleted_paths,
+                            ),
+                            None => DeltaIndexOutcome::FallbackRequired(
+                                "prior cached extraction unavailable for changed file".to_string(),
+                            ),
+                        })
                     })?;
+                    drop(prior_changed_extractions);
                     match delta_outcome {
                         DeltaIndexOutcome::Applied {
                             mutated_buckets, ..
@@ -1157,7 +1172,8 @@ fn run_build(
         parse_failed_files,
         resolution,
         files_resolved,
-        produced,
+        streamed_reuse_meta,
+        prior_reuse_digests,
         full_resolve,
         usage,
         change_state,
@@ -1170,7 +1186,7 @@ fn run_build(
         delta_narrowed_paths,
         all_blobs_match_binding,
     ) = if let Some(delta) = delta_output {
-        drop(scanned);
+        drop(scanned_hashes);
         drop(manifests);
         let parse_budget = delta.extraction_snapshot.budget_retry;
         if let Some(line) = parse_budget_diagnostic(&parse_budget) {
@@ -1198,6 +1214,7 @@ fn run_build(
             delta.parse_failed_files,
             delta.resolution,
             delta.files_resolved,
+            StreamedReuseMetadata::default(),
             std::collections::BTreeMap::new(),
             false,
             delta.usage,
@@ -1212,8 +1229,11 @@ fn run_build(
             true,
         )
     } else {
-        // Only now, with the tree known to have moved, is extraction worth
-        // its cost.
+        // Only now, with the tree known to have moved, read source bytes and
+        // pay for extraction.
+        let scanned = progress.timed("scan:materialize_sources", || {
+            scanned_hashes.materialize_tree(path)
+        })?;
         //
         // K4: `--full` re-parses rather than consulting the extraction
         // cache. Reading the cache would defeat the point — a cache hit
@@ -1337,10 +1357,36 @@ fn run_build(
         }
         drop(reuse_diagnostics);
         let mut reused_any = !reused_files.is_empty();
-        let mut outcome =
-            resolver.resolve_all_with_limits_reusing(&extractions, limits, reused_files)?;
-        if reuse_must_fall_back(reused_any, saved_usage.as_ref(), &outcome, &limits) {
-            let why = if outcome.result.budget_gaps().is_empty() {
+        // Capture prior reuse-blob digests before unbinding so unchanged files
+        // carry forward their authenticated SHA-256 digests without re-reading
+        // disk after Stage 2 streams freshly resolved blobs chunk-by-chunk.
+        let prior_reuse_digests = if !disabled_rung {
+            let digests = read_prior_reuse_digests(path);
+            let _ = unbind_reuse_cache(path);
+            digests
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        let mut chunk_sink = DiskResolutionChunkSink::new(path, !disabled_rung, *lsp)
+            .map_err(|err| anyhow::anyhow!("stage 2 sidecar stream init failed: {err}"))?;
+        let mut summary = resolver
+            .resolve_all_streaming_with_limits_reusing(
+                &extractions,
+                limits,
+                &reused_files,
+                DEFAULT_RESOLUTION_CHUNK_SIZE,
+                &mut chunk_sink,
+            )
+            .map_err(|err| anyhow::anyhow!("{err}"))?;
+        drop(reused_files);
+        if reuse_must_fall_back_streamed(
+            reused_any,
+            saved_usage.as_ref(),
+            summary.has_budget_gaps,
+            summary.budget,
+            &limits,
+        ) {
+            let why = if !summary.has_budget_gaps {
                 "reused files were not charged against the budget, and the last full \
                  resolve plus this edit can exceed it"
             } else {
@@ -1349,44 +1395,68 @@ fn run_build(
             progress.display.diagnostic(format_args!(
                 "resolution reuse: {why}, so every file is resolved again"
             ));
-            drop(outcome);
+            drop(summary);
             reused_any = false;
             reused_lsp_files.clear();
-            outcome = resolver.resolve_all_with_limits_reusing(
-                &extractions,
-                limits,
-                std::collections::BTreeMap::new(),
-            )?;
+            chunk_sink
+                .reset_for_retry()
+                .map_err(|err| anyhow::anyhow!("stage 2 sidecar stream reset failed: {err}"))?;
+            let empty_reused = std::collections::BTreeMap::new();
+            summary = resolver
+                .resolve_all_streaming_with_limits_reusing(
+                    &extractions,
+                    limits,
+                    &empty_reused,
+                    DEFAULT_RESOLUTION_CHUNK_SIZE,
+                    &mut chunk_sink,
+                )
+                .map_err(|err| anyhow::anyhow!("{err}"))?;
         }
-        let files_resolved = outcome.produced.len();
-        let produced = outcome.produced;
-        let file_index_deps = outcome.file_index_deps;
-        let full_resolve = !reused_any;
-        let usage = outcome.budget;
-        let mut resolution = outcome.result;
-        let budget_gaps = resolution.budget_gaps();
+        let mut streamed_sidecars = chunk_sink
+            .finish()
+            .map_err(|err| anyhow::anyhow!("stage 2 sidecar stream finish failed: {err}"))?;
 
-        // Persist resolver + resolution-meta + resolution-state sidecars BEFORE
-        // dropping `resolver` so the next incremental build activates the delta
-        // fast path while keeping `resolver` out of memory during analysis and
-        // SQLite persist.
-        if !disabled_rung && !*lsp && resolver.can_snapshot() && budget_gaps.is_empty() {
-            let _ = unbind_reuse_cache(path);
+        let files_resolved = summary.files_resolved;
+        let full_resolve = !reused_any;
+        let usage = summary.budget;
+        let total_edges_streamed = summary.total_edges_streamed;
+        let total_unresolved_streamed = summary.total_unresolved_streamed;
+        let can_persist_delta =
+            !disabled_rung && !*lsp && resolver.can_snapshot() && !summary.has_budget_gaps;
+
+        // Persist `resolver-index.bin.zst` and DROP `resolver` IMMEDIATELY as
+        // soon as the final chunk finishes — BEFORE reading back the streamed
+        // edges/unresolved arrays — so `Resolver` and the full resolved graph
+        // never coexist in memory.
+        if can_persist_delta {
             let _ = persist_resolver_snapshot(path, &resolver);
+        }
+        drop(resolver);
+
+        if can_persist_delta {
+            let file_index_deps = streamed_sidecars
+                .read_file_index_deps()
+                .map_err(|err| anyhow::anyhow!("stage 2 streamed deps read failed: {err}"))?;
             let _ = persist_resolution_meta_snapshot_borrowed(
                 path,
                 &extractions,
                 &file_index_deps,
                 usage,
             );
+            drop(file_index_deps);
+        }
+        let (raw_edges, raw_unresolved, streamed_reuse_meta) = streamed_sidecars
+            .read_edges_and_unresolved(total_edges_streamed, total_unresolved_streamed)
+            .map_err(|err| anyhow::anyhow!("stage 2 streamed edges read failed: {err}"))?;
+        let mut resolution = summary.finalize(raw_edges, raw_unresolved);
+        let budget_gaps = resolution.budget_gaps();
+        if can_persist_delta && budget_gaps.is_empty() {
             let _ = persist_resolution_edges_snapshot_borrowed(
                 path,
                 &resolution.edges,
                 &resolution.unresolved,
             );
         }
-        drop(file_index_deps);
-        drop(resolver);
 
         for gap in &budget_gaps {
             progress
@@ -1463,7 +1533,8 @@ fn run_build(
             parse_failed_files,
             resolution,
             files_resolved,
-            produced,
+            streamed_reuse_meta,
+            prior_reuse_digests,
             full_resolve,
             usage,
             change_state,
@@ -1515,10 +1586,10 @@ fn run_build(
         && change_state
             .as_ref()
             .is_some_and(|state| state.can_narrow_write)
-        && !produced.is_empty()
-        && produced.len() * 2 < extractions.len()
+        && !streamed_reuse_meta.produced_paths.is_empty()
+        && streamed_reuse_meta.produced_paths.len() * 2 < extractions.len()
     {
-        produced.keys().cloned().collect()
+        streamed_reuse_meta.produced_paths.clone()
     } else {
         Vec::new()
     };
@@ -1644,12 +1715,14 @@ fn run_build(
         if !*lsp && budget_gaps.is_empty() {
             let _ = persist_analysis_extractions_snapshot(path, &extractions);
         }
-        persist_resolution_reuse(
+        persist_resolution_reuse_prewritten(
             path,
             &store,
             gen_id,
             &extractions,
-            &produced,
+            &prior_reuse_digests,
+            &streamed_reuse_meta.written_digests,
+            streamed_reuse_meta.reuse_blob_error.as_deref(),
             full_resolve,
             &limits,
             usage,
@@ -1658,7 +1731,12 @@ fn run_build(
             let _ = finalize_delta_sidecars(path, &store, gen_id);
         }
         if *lsp {
-            persist_lsp_reuse(path, &extractions, &produced, &lsp_file_enrichments)?;
+            persist_lsp_reuse_with_deps(
+                path,
+                &extractions,
+                &streamed_reuse_meta.lsp_index_deps,
+                &lsp_file_enrichments,
+            )?;
         }
         Ok::<(), String>(())
     }) {
@@ -1666,7 +1744,8 @@ fn run_build(
             "resolution reuse: the generation was committed but the reuse cache was not updated: {error}"
         ));
     }
-    drop(produced);
+    drop(streamed_reuse_meta);
+    drop(prior_reuse_digests);
 
     // Every generation carries a full carry-forward copy of the
     // repository. Without this the store grows by O(repository size)

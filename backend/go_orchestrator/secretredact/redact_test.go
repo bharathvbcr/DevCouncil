@@ -1,0 +1,69 @@
+package secretredact
+
+import (
+	"strings"
+	"testing"
+)
+
+func TestScrubAndContains(t *testing.T) {
+	googleOAuth := "ya29." + "a0AfH6SMC_" + strings.Repeat("AbCd1234", 4)
+	sendgridKey := "SG." + "aB12cD34eF56gH78iJ90kL" + "." + "mN12oP34qR56sT78uV90wX12yZ34aB56cD78eF90gH1"
+	pypiTok := "pypi-" + "AgEIcHlwaS5vcmc" + strings.Repeat("CjAxMjM0NTY3ODk", 5)
+	doTok := "dop_v1_" + strings.Repeat("0123456789abcdef", 4)
+	linearTok := "lin_api_" + strings.Repeat("AbCdEf0123456789", 2) + "abcdefgh"
+	groqKey := "gsk_" + strings.Repeat("AbCdEf0123456789", 3) + "abcd"
+	vaultTok := "hvs." + "CAESIJ" + strings.Repeat("AbCdEf0123456789", 2)
+	azureKey := strings.Repeat("AbCdEf0123456789+/aB", 4) + "abcdef=="
+	jwtAlgNone := "ey" + "JhbGciOiJub25lIn0." + "ey" + "JzdWIiOiIxMjM0NTY3ODkwIn0."
+
+	cases := []struct {
+		name   string
+		input  string
+		secret string
+		marker string
+	}{
+		{"google_oauth", "tok=" + googleOAuth, googleOAuth, "[REDACTED:google-oauth-token]"},
+		{"sendgrid", "sg=" + sendgridKey, sendgridKey, "[REDACTED:sendgrid-key]"},
+		{"pypi", "pypi=" + pypiTok, pypiTok, "[REDACTED:pypi-token]"},
+		{"digitalocean", "do=" + doTok, doTok, "[REDACTED:digitalocean-token]"},
+		{"linear", "lin=" + linearTok, linearTok, "[REDACTED:linear-token]"},
+		{"groq", "groq=" + groqKey, groqKey, "[REDACTED:groq-key]"},
+		{"vault", "vault=" + vaultTok, vaultTok, "[REDACTED:vault-token]"},
+		{"azure_account_key", "AccountKey=" + azureKey + ";EndpointSuffix=core.windows.net", azureKey, "[REDACTED:azure-account-key]"},
+		{"cookie", "Cookie: session_id=s3cr3tVal99; theme=dark", "s3cr3tVal99", "[REDACTED:cookie]"},
+		{"jwt_alg_none", "jwt=" + jwtAlgNone, "eyJhbGciOiJub25lIn0", "[REDACTED:jwt]"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if !Contains(tc.input) {
+				t.Fatalf("Contains(%q) = false, want true", tc.input)
+			}
+			got, err := Scrub(tc.input)
+			if err != nil {
+				t.Fatalf("Scrub error: %v", err)
+			}
+			if strings.Contains(got, tc.secret) {
+				t.Fatalf("Scrub leaked %q in %q", tc.secret, got)
+			}
+			if !strings.Contains(got, tc.marker) {
+				t.Fatalf("Scrub = %q, want marker %q", got, tc.marker)
+			}
+			if Contains(got) {
+				t.Fatalf("Contains(%q) = true after Scrub", got)
+			}
+			again, err := Scrub(got)
+			if err != nil || again != got {
+				t.Fatalf("Scrub not idempotent: got %q, err=%v (want %q)", again, err, got)
+			}
+		})
+	}
+
+	if got, err := Scrub(""); err != nil || got != "" {
+		t.Fatalf("Scrub(\"\") = (%q, %v), want (\"\", nil)", got, err)
+	}
+	benign := "usage input_tokens=1234 output_tokens=56 commit=0123456789abcdef0123456789abcdef01234567"
+	if got, err := Scrub(benign); err != nil || got != benign {
+		t.Fatalf("Scrub altered benign text: got (%q, %v), want %q", got, err, benign)
+	}
+}

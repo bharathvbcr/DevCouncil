@@ -1219,3 +1219,122 @@ func TestQualifyBlastBenignNonSymbolKindEdits(t *testing.T) {
 		}
 	})
 }
+
+func TestEvaluatePreviewsErrFailClosedAndRedacts(t *testing.T) {
+	rawErr := errors.New("RAW_PREVIEWS_STAGE_ERR_SENTINEL /private/repo/secret.go")
+
+	// 1. Stage-level PreviewsErr with nil Previews -> OutcomeError (exit 2),
+	//    devmap_preview check is not_run (preview_unavailable), raw error redacted.
+	rep := Evaluate(EvalInput{
+		Mode:         "enforce",
+		BaseSHA:      testBase,
+		HeadSHA:      testHead,
+		MergeBaseSHA: testBase,
+		Range:        cleanRange(),
+		Blast:        cleanBlast(),
+		PreviewsErr:  rawErr,
+	})
+	if rep.Outcome != OutcomeError || rep.ExitCode != ExitError {
+		t.Fatalf("PreviewsErr: got outcome=%q exit=%d, want error/2", rep.Outcome, rep.ExitCode)
+	}
+	if len(rep.Degraded) != 1 || rep.Degraded[0].Code != "preview_unavailable" {
+		t.Fatalf("PreviewsErr degraded = %+v, want single preview_unavailable", rep.Degraded)
+	}
+	if rep.Degraded[0].Message != FixedDegradedMessage("preview_unavailable") {
+		t.Fatalf("PreviewsErr degraded message = %q, want fixed message %q", rep.Degraded[0].Message, FixedDegradedMessage("preview_unavailable"))
+	}
+
+	var previewCheck *CheckStatus
+	for i := range rep.Checks {
+		if rep.Checks[i].Name == "devmap_preview" {
+			previewCheck = &rep.Checks[i]
+			break
+		}
+	}
+	if previewCheck == nil || previewCheck.Status != verify.CheckStatusNotRun || previewCheck.Reason != "preview_unavailable" {
+		t.Fatalf("devmap_preview check = %+v, want not_run/preview_unavailable", previewCheck)
+	}
+
+	foundGate := false
+	for _, g := range rep.GatesRun {
+		if g == "devmap_preview" {
+			foundGate = true
+			break
+		}
+	}
+	if !foundGate {
+		t.Fatalf("expected devmap_preview in GatesRun, got %v", rep.GatesRun)
+	}
+
+	js, err := RenderJSON(rep)
+	if err != nil {
+		t.Fatalf("RenderJSON: %v", err)
+	}
+	md := RenderMarkdown(rep)
+	sarifBytes, err := RenderSARIF(rep)
+	if err != nil {
+		t.Fatalf("RenderSARIF: %v", err)
+	}
+	anns := strings.Join(RenderAnnotations(rep), "\n")
+	for _, forbidden := range []string{"RAW_PREVIEWS_STAGE_ERR_SENTINEL", "/private/repo/secret.go"} {
+		if strings.Contains(string(js), forbidden) || strings.Contains(md, forbidden) || strings.Contains(string(sarifBytes), forbidden) || strings.Contains(anns, forbidden) {
+			t.Fatalf("leaked raw PreviewsErr token %q in rendered output", forbidden)
+		}
+	}
+
+	// 2. Both per-file Previews and stage-level PreviewsErr: process per-file
+	//    entries and still record stage-level preview_unavailable deterministically.
+	combined := Evaluate(EvalInput{
+		Mode:         "enforce",
+		BaseSHA:      testBase,
+		HeadSHA:      testHead,
+		MergeBaseSHA: testBase,
+		Range:        cleanRange(),
+		Blast:        cleanBlast(),
+		Previews: []PreviewCheckResult{
+			{
+				Path: "pkg/a.go",
+				Report: &devmap.PreviewReport{
+					FilePath:        "pkg/a.go",
+					ParseStatus:     "Clean",
+					DeltaAvailable:  true,
+					FileIsIndexed:   true,
+					ComparedAgainst: "disk",
+					Symbols: []devmap.PreviewSymbol{
+						{SymbolName: "RemovedFn", QualifiedName: "pkg/a.go::RemovedFn", Kind: "function", Change: devmap.PreviewChangeRemoved},
+					},
+				},
+			},
+		},
+		PreviewsErr: rawErr,
+	})
+	if combined.Summary.BlockingFindings != 1 {
+		t.Fatalf("combined blocking findings = %d, want 1", combined.Summary.BlockingFindings)
+	}
+	if len(combined.Degraded) != 1 || combined.Degraded[0].Code != "preview_unavailable" {
+		t.Fatalf("combined degraded = %+v, want preview_unavailable", combined.Degraded)
+	}
+	for _, c := range combined.Checks {
+		if c.Name == "devmap_preview" && (c.Status != verify.CheckStatusNotRun || c.Reason != "preview_unavailable") {
+			t.Fatalf("combined devmap_preview check = %+v, want not_run/preview_unavailable", c)
+		}
+	}
+
+	// 3. Clean empty Previews with nil PreviewsErr remains not_applicable/not_configured.
+	clean := Evaluate(EvalInput{
+		Mode:         "enforce",
+		BaseSHA:      testBase,
+		HeadSHA:      testHead,
+		MergeBaseSHA: testBase,
+		Range:        cleanRange(),
+		Blast:        cleanBlast(),
+	})
+	if clean.Outcome != OutcomeSuccess || clean.ExitCode != ExitPass {
+		t.Fatalf("clean empty previews: got outcome=%q exit=%d, want success/0", clean.Outcome, clean.ExitCode)
+	}
+	for _, c := range clean.Checks {
+		if c.Name == "devmap_preview" && (c.Status != verify.CheckStatusNotApplicable || c.Reason != "not_configured") {
+			t.Fatalf("clean devmap_preview check = %+v, want not_applicable/not_configured", c)
+		}
+	}
+}

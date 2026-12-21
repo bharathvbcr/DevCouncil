@@ -370,3 +370,97 @@ func TestDurationBoundDeclarationsAreChecked(t *testing.T) {
 		}
 	}
 }
+
+func TestRepositoryConfigCannotLoosenGrantAndScopeSafetyFlags(t *testing.T) {
+	t.Run("grants.human.max_ttl refuses longer duration", func(t *testing.T) {
+		reg := testRegistry(t)
+		path := writeRepoConfig(t, "# repo config\n"+GrantsHumanMaxTTL+": 87600h\n")
+		_, err := LoadConfigFile(reg, path)
+		if err == nil {
+			v, _ := reg.Lookup(GrantsHumanMaxTTL)
+			t.Fatalf("%s: 87600h was accepted from repository config (value=%q, origin=%s)", GrantsHumanMaxTTL, v.Raw, v.Origin)
+		}
+		for _, want := range []string{path, GrantsHumanMaxTTL + " (line 2)", "only tighten"} {
+			if !strings.Contains(err.Error(), want) {
+				t.Errorf("refusal %q does not name %q", err, want)
+			}
+		}
+	})
+
+	t.Run("grants.human.max_ttl allows shorter duration", func(t *testing.T) {
+		reg := testRegistry(t)
+		path := writeRepoConfig(t, GrantsHumanMaxTTL+": 1h\n")
+		if _, err := LoadConfigFile(reg, path); err != nil {
+			t.Fatalf("tightening %s to 1h was refused: %v", GrantsHumanMaxTTL, err)
+		}
+		if d, origin, err := reg.Duration(GrantsHumanMaxTTL); err != nil || d != time.Hour || origin != OriginConfig {
+			t.Fatalf("%s = %s (%s, err %v), want 1h from config", GrantsHumanMaxTTL, d, origin, err)
+		}
+	})
+
+	boolFlags := []string{PolicyNeighborScope, PolicyScopeSameDir, GrantsEnabled}
+	for _, key := range boolFlags {
+		t.Run(key+" refuses loosening false to true", func(t *testing.T) {
+			reg := testRegistry(t)
+			if err := reg.LoadLayer(ConfigLayer{
+				Values: map[string]string{key: "false"},
+				Scope:  ScopeOperator,
+			}); err != nil {
+				t.Fatalf("operator tightening %s to false failed: %v", key, err)
+			}
+			path := writeRepoConfig(t, "# repo config\n"+key+": true\n")
+			_, err := LoadConfigFile(reg, path)
+			if err == nil {
+				v, _ := reg.Lookup(key)
+				t.Fatalf("%s: true was accepted from repository config over operator false (value=%q, origin=%s)", key, v.Raw, v.Origin)
+			}
+			for _, want := range []string{path, key + " (line 2)", "only tighten"} {
+				if !strings.Contains(err.Error(), want) {
+					t.Errorf("refusal %q does not name %q", err, want)
+				}
+			}
+		})
+
+		t.Run(key+" allows tightening true to false", func(t *testing.T) {
+			reg := testRegistry(t)
+			path := writeRepoConfig(t, key+": false\n")
+			if _, err := LoadConfigFile(reg, path); err != nil {
+				t.Fatalf("tightening %s to false was refused: %v", key, err)
+			}
+			if b, origin, err := reg.Bool(key); err != nil || b || origin != OriginConfig {
+				t.Fatalf("%s = %v (%s, err %v), want false from config", key, b, origin, err)
+			}
+		})
+	}
+
+	t.Run("operator scope and env still allow loosening", func(t *testing.T) {
+		op := testRegistry(t)
+		if err := op.LoadLayer(ConfigLayer{
+			Values: map[string]string{
+				GrantsHumanMaxTTL:   "24h",
+				PolicyNeighborScope: "false",
+			},
+			Scope: ScopeOperator,
+		}); err != nil {
+			t.Fatalf("operator scope setting 24h failed: %v", err)
+		}
+		if err := op.LoadLayer(ConfigLayer{
+			Values: map[string]string{PolicyNeighborScope: "true"},
+			Scope:  ScopeOperator,
+		}); err != nil {
+			t.Fatalf("operator scope loosening %s back to true failed: %v", PolicyNeighborScope, err)
+		}
+		if d, origin, err := op.Duration(GrantsHumanMaxTTL); err != nil || d != 24*time.Hour || origin != OriginConfig {
+			t.Fatalf("%s = %s (%s, err %v), want 24h from operator config", GrantsHumanMaxTTL, d, origin, err)
+		}
+
+		t.Setenv(EnvKey(GrantsHumanMaxTTL), "48h")
+		envReg, err := NewHarnessRegistry(writeRepoConfig(t, GrantsHumanMaxTTL+": 2h\n"))
+		if err != nil {
+			t.Fatalf("NewHarnessRegistry with env override failed: %v", err)
+		}
+		if d, origin, err := envReg.Duration(GrantsHumanMaxTTL); err != nil || d != 48*time.Hour || origin != OriginEnv {
+			t.Fatalf("%s = %s (%s, err %v), want 48h from env", GrantsHumanMaxTTL, d, origin, err)
+		}
+	})
+}

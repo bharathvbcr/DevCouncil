@@ -6,6 +6,8 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/flags"
 )
 
 func TestLoadRejectsUnknownNestedAndEmptyGateConfig(t *testing.T) {
@@ -354,6 +356,116 @@ func TestResolveWorkbenchDBSymlinkContainment(t *testing.T) {
 	})
 }
 
+func TestResolveWorkbenchDBStateDirEnvOverride(t *testing.T) {
+	t.Run("isolates per-repo database deterministically under DEVCOUNCIL_STATE_DIR", func(t *testing.T) {
+		stateDir := t.TempDir()
+		repoA := t.TempDir()
+		repoB := t.TempDir()
+		t.Setenv(WorkbenchStateDirEnv, stateDir)
+
+		locA1, err := ResolveWorkbenchDB(repoA)
+		if err != nil {
+			t.Fatalf("ResolveWorkbenchDB(repoA) errored: %v", err)
+		}
+		locA2, err := ResolveWorkbenchDB(repoA)
+		if err != nil {
+			t.Fatalf("second ResolveWorkbenchDB(repoA) errored: %v", err)
+		}
+		locB, err := ResolveWorkbenchDB(repoB)
+		if err != nil {
+			t.Fatalf("ResolveWorkbenchDB(repoB) errored: %v", err)
+		}
+		if locA1.Origin != OriginEnv || locB.Origin != OriginEnv {
+			t.Fatalf("origins = (%q, %q), want %q", locA1.Origin, locB.Origin, OriginEnv)
+		}
+		if locA1.Path != locA2.Path {
+			t.Fatalf("non-deterministic path for repoA: %q vs %q", locA1.Path, locA2.Path)
+		}
+		if locA1.Path == locB.Path {
+			t.Fatalf("distinct repos collided on %q", locA1.Path)
+		}
+		if filepath.Base(locA1.Path) != "state.sqlite" {
+			t.Fatalf("expected state.sqlite basename, got %q", locA1.Path)
+		}
+		if err := lexicallyInside(stateDir, locA1.Path); err != nil {
+			t.Fatalf("expected path inside %q, got %q: %v", stateDir, locA1.Path, err)
+		}
+	})
+
+	t.Run("rejects relative DEVCOUNCIL_STATE_DIR", func(t *testing.T) {
+		root := t.TempDir()
+		t.Setenv(WorkbenchStateDirEnv, "relative/state-dir")
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected relative DEVCOUNCIL_STATE_DIR to be rejected")
+		}
+	})
+
+	t.Run("rejects symlinked DEVCOUNCIL_STATE_DIR", func(t *testing.T) {
+		root := t.TempDir()
+		realDir := t.TempDir()
+		linkDir := filepath.Join(t.TempDir(), "state-link")
+		if err := os.Symlink(realDir, linkDir); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(WorkbenchStateDirEnv, linkDir)
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected symlinked DEVCOUNCIL_STATE_DIR to be rejected")
+		}
+	})
+
+	t.Run("rejects symlinked per-repo parent directory inside DEVCOUNCIL_STATE_DIR", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := t.TempDir()
+		outside := t.TempDir()
+		t.Setenv(WorkbenchStateDirEnv, stateDir)
+
+		loc, err := ResolveWorkbenchDB(root)
+		if err != nil {
+			t.Fatalf("initial resolve failed: %v", err)
+		}
+		repoSubDir := filepath.Dir(loc.Path)
+		if err := os.Symlink(outside, repoSubDir); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected symlinked per-repo parent dir to be rejected")
+		}
+	})
+
+	t.Run("rejects symlinked target database file inside DEVCOUNCIL_STATE_DIR", func(t *testing.T) {
+		root := t.TempDir()
+		stateDir := t.TempDir()
+		outsideFile := filepath.Join(t.TempDir(), "evil.sqlite")
+		if err := os.WriteFile(outsideFile, []byte("x"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv(WorkbenchStateDirEnv, stateDir)
+
+		loc, err := ResolveWorkbenchDB(root)
+		if err != nil {
+			t.Fatalf("initial resolve failed: %v", err)
+		}
+		if err := os.MkdirAll(filepath.Dir(loc.Path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideFile, loc.Path); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected symlinked state.sqlite to be rejected")
+		}
+	})
+
+	t.Run("hostile config.yaml still rejected when DEVCOUNCIL_STATE_DIR is unset", func(t *testing.T) {
+		root := t.TempDir()
+		t.Setenv(WorkbenchStateDirEnv, "")
+		writeCfg(t, root, "workbench:\n  db: ../escape.sqlite\n")
+		if _, err := ResolveWorkbenchDB(root); err == nil {
+			t.Fatal("expected hostile config.yaml outside .devcouncil/ to be rejected")
+		}
+	})
+}
+
 func TestLoadRejectsInvalidVerificationExecutionAndVerifySections(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -463,5 +575,44 @@ verification:
 	snap := Load(root)
 	if snap.VerificationMode != ModeOff || snap.VerificationOrigin != OriginConfig || snap.Error != "" {
 		t.Fatalf("valid full config = %+v, want off/config with no error", snap)
+	}
+}
+
+func TestRetiredHookGateModeIsRefusedWithPathKeyAndLine(t *testing.T) {
+	body := "gates:\n  mode: off\nexecution:\n  hook_gate:\n    mode: enforce\n"
+
+	layer, err := flags.ParseConfigLayer(strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("ParseConfigLayer: %v", err)
+	}
+	cfgPath := "/tmp/repo/.devcouncil/config.yaml"
+	_, err = ParseVerificationLayer(cfgPath, layer)
+	if err == nil {
+		t.Fatal("ParseVerificationLayer accepted retired execution.hook_gate.mode: enforce")
+	}
+	for _, want := range []string{cfgPath, "execution.hook_gate.mode", "line 5", "retired", "remove"} {
+		if !strings.Contains(err.Error(), want) {
+			t.Errorf("ParseVerificationLayer error %q does not contain %q", err.Error(), want)
+		}
+	}
+
+	root := t.TempDir()
+	writeCfg(t, root, body)
+	expectedPath := filepath.Join(root, ".devcouncil", "config.yaml")
+	for _, snap := range []Snapshot{Load(root), Resolve(root)} {
+		if snap.VerificationMode != ModeEnforce {
+			t.Errorf("VerificationMode = %q, want %q (snap=%+v)", snap.VerificationMode, ModeEnforce, snap)
+		}
+		if snap.VerificationOrigin != OriginInvalid {
+			t.Errorf("VerificationOrigin = %q, want %q (snap=%+v)", snap.VerificationOrigin, OriginInvalid, snap)
+		}
+		if snap.Error == "" {
+			t.Fatalf("Load/Resolve accepted retired execution.hook_gate.mode: enforce (snap=%+v)", snap)
+		}
+		for _, want := range []string{expectedPath, "execution.hook_gate.mode", "line 5", "retired", "remove"} {
+			if !strings.Contains(snap.Error, want) {
+				t.Errorf("snap.Error %q does not contain %q", snap.Error, want)
+			}
+		}
 	}
 }

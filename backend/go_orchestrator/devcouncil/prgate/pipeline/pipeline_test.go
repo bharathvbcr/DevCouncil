@@ -374,3 +374,119 @@ func TestRunTerminatesStalledChildWithinTimeout(t *testing.T) {
 		}
 	}
 }
+
+func writeFakeDevMapBundlePreviewsErrorScript(t *testing.T, previewsErrMsg string) string {
+	t.Helper()
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script fakes require unix")
+	}
+	dir := t.TempDir()
+	bin := filepath.Join(dir, "devmap")
+	errJSON, err := json.Marshal(previewsErrMsg)
+	if err != nil {
+		t.Fatalf("marshal previews_error: %v", err)
+	}
+	script := fmt.Sprintf(`#!/bin/sh
+set -eu
+subcmd=""
+is_help=0
+since="base"
+head="head"
+for arg in "$@"; do
+  case "$arg" in
+    --help) is_help=1 ;;
+    --since=*) since="${arg#--since=}" ;;
+    --head=*) head="${arg#--head=}" ;;
+    manifest|build|prgate-bundle) subcmd="$arg" ;;
+  esac
+done
+if [ "$subcmd" = "manifest" ] && [ "$is_help" = "1" ]; then
+  echo "Usage: devmap manifest --graph-output <PATH>"
+  exit 0
+fi
+case "$subcmd" in
+  build)
+    echo '{"ok":true}'
+    ;;
+  prgate-bundle)
+    cat <<EOF
+{"schema":"dc.prgate_bundle/v1","generation_id":1,"indexed_head":"$head","blast":{"change":"$since..$head","complete":true,"changed_files":[{"path":"app.go","status":{"kind":"modified"}}],"seeds":[{"file_path":"app.go","qualified_name":"app.Hello","start_line":3,"end_line":3}],"impacted":[],"tests":[],"unattributed":[],"unavailable":[]},"blast_error":null,"diff_check":{"change":"$since..$head","base_sha":"$since","head_sha":"$head","complete":true,"findings":[],"degraded":[]},"diff_check_error":null,"breaking_check":{"schema":"dc.breaking_check/v1","base_sha":"$since","head_sha":"$head","verdict":"pass","findings":[],"degraded":[],"cache_stats":{"extractor_mode":"ast"}},"breaking_check_error":null,"diagnostics":{"schema_version":1,"generation_id":1,"resolution":{},"dead":{"total":0,"items":[]},"unwired":{"total":0,"items":[]},"clones":{"groups":{"total":0,"items":[]}},"graph_intel":{"cycles":0,"hotspots_computed":true}},"diagnostics_error":null,"previews":null,"previews_error":%s,"shape_check":null,"shape_check_error":null,"access_provenance":null,"access_provenance_error":null}
+EOF
+    ;;
+  *)
+    echo "unexpected devmap command: $*" >&2
+    exit 1
+    ;;
+esac
+`, string(errJSON))
+	if err := os.WriteFile(bin, []byte(script), 0o755); err != nil {
+		t.Fatalf("write fake devmap: %v", err)
+	}
+	return bin
+}
+
+func TestRunPropagatesBundlePreviewsError(t *testing.T) {
+	root, baseSHA, headSHA := setupTestGitRepo(t)
+	rawErrSentinel := "RAW_PREVIEW_WORKER_CRASH_SENTINEL /internal/secret.go"
+
+	res := Run(context.Background(), Options{
+		Root:        root,
+		BaseSHA:     baseSHA,
+		HeadSHA:     headSHA,
+		Mode:        "enforce",
+		DCVerifyBin: writeFakeDCVerifyScript(t, "", ""),
+		DevMapBin:   writeFakeDevMapBundlePreviewsErrorScript(t, rawErrSentinel),
+		BuildIndex:  false,
+		Timeout:     30 * time.Second,
+	})
+
+	if res.Report.Outcome != prgate.OutcomeError {
+		t.Fatalf("Outcome = %q, want %q (degraded=%+v checks=%+v)", res.Report.Outcome, prgate.OutcomeError, res.Report.Degraded, res.Report.Checks)
+	}
+	if res.Report.ExitCode != prgate.ExitError {
+		t.Fatalf("ExitCode = %d, want %d", res.Report.ExitCode, prgate.ExitError)
+	}
+
+	foundDegraded := false
+	for _, d := range res.Report.Degraded {
+		if d.Code == "preview_unavailable" {
+			foundDegraded = true
+			break
+		}
+	}
+	if !foundDegraded {
+		t.Fatalf("expected preview_unavailable in Report.Degraded, got %+v", res.Report.Degraded)
+	}
+
+	foundCheck := false
+	for _, c := range res.Report.Checks {
+		if c.Name == "devmap_preview" {
+			foundCheck = true
+			if c.Status != "not_run" || c.Reason != "preview_unavailable" {
+				t.Fatalf("devmap_preview check = %+v, want status=not_run reason=preview_unavailable", c)
+			}
+		}
+	}
+	if !foundCheck {
+		t.Fatalf("expected devmap_preview check in Report.Checks, got %+v", res.Report.Checks)
+	}
+
+	foundGate := false
+	for _, g := range res.Report.GatesRun {
+		if g == "devmap_preview" {
+			foundGate = true
+			break
+		}
+	}
+	if !foundGate {
+		t.Fatalf("expected devmap_preview in Report.GatesRun, got %v", res.Report.GatesRun)
+	}
+
+	js, err := prgate.RenderJSON(res.Report)
+	if err != nil {
+		t.Fatalf("RenderJSON: %v", err)
+	}
+	if strings.Contains(string(js), "RAW_PREVIEW_WORKER_CRASH_SENTINEL") || strings.Contains(string(js), "/internal/secret.go") {
+		t.Fatalf("Report JSON leaked raw previews_error text:\n%s", js)
+	}
+}
