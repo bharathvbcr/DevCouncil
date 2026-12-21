@@ -1,7 +1,8 @@
 // Package durablelog is a small, app-agnostic, durable file log for the
 // background modes of a command-line tool (an MCP server on stdio, an agent
 // hook) whose stderr is discarded by the host that launched it. DevCouncil,
-// Manvi and Jarvis share it; it imports only the standard library.
+// Manvi and Jarvis share it; it depends only on the standard library and the
+// stdlib-only secretredact package.
 //
 // # Behaviour
 //
