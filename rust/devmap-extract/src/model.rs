@@ -4074,6 +4074,29 @@ impl Extraction {
             http_client_calls: Vec::new(),
         }
     }
+
+    /// Strip heavy payload fields not read by `Resolver::index_extractions`
+    /// (`source_code`, `literals`, `diagnostics`, `routes`, `clone_blocks`,
+    /// seam-only fields, and symbol docstrings/body signatures/declaration
+    /// hashes) after the full `Extraction` has been staged to SQLite and
+    /// ingested into `SeamIndexState`.
+    pub fn into_index_projection(mut self) -> Self {
+        self.source_code = None;
+        self.literals = Vec::new();
+        self.diagnostics = Vec::new();
+        self.routes = Vec::new();
+        self.clone_blocks = Vec::new();
+        self.process_invocations = Vec::new();
+        self.go_binary_hints = Vec::new();
+        self.embedded_assets = Vec::new();
+        self.http_client_calls = Vec::new();
+        for sym in &mut self.symbols {
+            sym.docstring = None;
+            sym.body_signature = None;
+            sym.declaration_hash = None;
+        }
+        self
+    }
 }
 
 /// The body of [`Extraction::file_liveness`], lifted out so a stored file

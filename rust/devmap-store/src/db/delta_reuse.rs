@@ -23,16 +23,23 @@ use super::{lock_conn, refusal};
 #[cfg(feature = "parse")]
 use devmap_analyze::AnalysisStatus;
 #[cfg(feature = "parse")]
-use devmap_extract::model::{EdgeKind, Extraction};
+use devmap_extract::intern::CorpusInterner;
+#[cfg(feature = "parse")]
+use devmap_extract::model::{Confidence, EdgeKind, Extraction};
+#[cfg(feature = "parse")]
+use devmap_resolve::interned::{
+    EdgeRef, InternedResolutionResult, InternedResolvedEdge, InternedUnresolvedReference,
+    ResolutionPool, ResolutionView, UnresolvedClassRef, UnresolvedRef,
+};
+#[cfg(feature = "parse")]
+use devmap_resolve::model::{AccessMode, Evidence, Resolution, UnresolvedKind};
 #[cfg(feature = "parse")]
 use devmap_resolve::resolver::{
     ResolutionBudgetUsage, ResolutionEdgesSnapshot, ResolutionMetaSnapshot, ReuseBudgetReceipt,
     RESOLUTION_REUSE_EPOCH,
 };
 #[cfg(feature = "parse")]
-use devmap_resolve::{
-    LimitPolicy, ResolutionLimits, ResolutionResult, ResolvedEdge, Resolver, UnresolvedReference,
-};
+use devmap_resolve::{LimitPolicy, ResolutionLimits, ResolvedEdge, Resolver, UnresolvedReference};
 #[cfg(feature = "parse")]
 use rayon::prelude::*;
 #[cfg(feature = "parse")]
@@ -40,6 +47,110 @@ use rusqlite::{params, OptionalExtension, Transaction};
 
 #[cfg(feature = "parse")]
 const DELTA_ZSTD_LEVEL: i32 = 1;
+
+#[cfg(feature = "parse")]
+const DELTA_STREAM_BATCH_FILES: usize = 256;
+
+/// Zero-copy wire wrapper matching [`ResolvedEdge`] field order and Serde
+/// attributes for byte-for-byte identical `bincodec` serialization.
+#[cfg(feature = "parse")]
+#[derive(serde::Serialize)]
+struct WireResolvedEdge<'a> {
+    source_file: &'a str,
+    target_file: &'a str,
+    source_symbol: &'a str,
+    target_symbol: &'a str,
+    edge_kind: EdgeKind,
+    confidence: Confidence,
+    resolution: Option<&'a Resolution>,
+    evidence: Option<Evidence>,
+    details: Option<&'a str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    access_mode: Option<AccessMode>,
+}
+
+#[cfg(feature = "parse")]
+impl<'a> From<EdgeRef<'a>> for WireResolvedEdge<'a> {
+    #[inline]
+    fn from(edge: EdgeRef<'a>) -> Self {
+        Self {
+            source_file: edge.source_file,
+            target_file: edge.target_file,
+            source_symbol: edge.source_symbol,
+            target_symbol: edge.target_symbol,
+            edge_kind: edge.edge_kind,
+            confidence: edge.confidence,
+            resolution: edge.resolution,
+            evidence: edge.evidence,
+            details: edge.details,
+            access_mode: edge.access_mode,
+        }
+    }
+}
+
+/// Zero-copy wire wrapper matching [`devmap_resolve::model::UnresolvedClass`]
+/// variant order for byte-for-byte identical `bincodec` serialization.
+#[cfg(feature = "parse")]
+#[derive(serde::Serialize)]
+enum WireUnresolvedClass<'a> {
+    Builtin,
+    HostGlobal { environment: &'a str },
+    LocalBinding,
+    External { module: &'a str },
+    UninferredReceiver,
+    UnresolvedMember,
+    NoNamesake,
+    ModulePath,
+    Unresolved,
+}
+
+#[cfg(feature = "parse")]
+impl<'a> From<UnresolvedClassRef<'a>> for WireUnresolvedClass<'a> {
+    #[inline]
+    fn from(class: UnresolvedClassRef<'a>) -> Self {
+        match class {
+            UnresolvedClassRef::Builtin => Self::Builtin,
+            UnresolvedClassRef::HostGlobal { environment } => Self::HostGlobal { environment },
+            UnresolvedClassRef::LocalBinding => Self::LocalBinding,
+            UnresolvedClassRef::External { module } => Self::External { module },
+            UnresolvedClassRef::UninferredReceiver => Self::UninferredReceiver,
+            UnresolvedClassRef::UnresolvedMember => Self::UnresolvedMember,
+            UnresolvedClassRef::NoNamesake => Self::NoNamesake,
+            UnresolvedClassRef::ModulePath => Self::ModulePath,
+            UnresolvedClassRef::Unresolved => Self::Unresolved,
+        }
+    }
+}
+
+/// Zero-copy wire wrapper matching [`UnresolvedReference`] field order
+/// (`site` is `#[serde(skip)]` on `UnresolvedReference`).
+#[cfg(feature = "parse")]
+#[derive(serde::Serialize)]
+struct WireUnresolvedReference<'a> {
+    source_file: &'a str,
+    source_symbol: &'a str,
+    callee_name: &'a str,
+    kind: UnresolvedKind,
+    resolution: &'a Resolution,
+    class: WireUnresolvedClass<'a>,
+    receiver: Option<&'a str>,
+}
+
+#[cfg(feature = "parse")]
+impl<'a> From<UnresolvedRef<'a>> for WireUnresolvedReference<'a> {
+    #[inline]
+    fn from(u: UnresolvedRef<'a>) -> Self {
+        Self {
+            source_file: u.source_file,
+            source_symbol: u.source_symbol,
+            callee_name: u.callee_name,
+            kind: u.kind,
+            resolution: u.resolution,
+            class: WireUnresolvedClass::from(u.class),
+            receiver: u.receiver,
+        }
+    }
+}
 
 /// Pre-encoded delta reuse payload passed into [`crate::GenerationWriteOpts`]
 /// so `save_generation_timed_with_policy` can persist delta metadata atomically
@@ -179,11 +290,11 @@ fn previous_resolution_was_capped_or_degraded(status: &AnalysisStatus) -> bool {
 impl Store {
     /// Persist or clear SQLite delta reuse metadata inside the active
     /// generation commit transaction.
-    pub(super) fn persist_delta_state_in_tx(
+    pub(super) fn persist_delta_state_in_tx<R: ResolutionView + Sync>(
         tx: &Transaction<'_>,
         gen_id: u32,
         path_ids: &mut std::collections::HashMap<String, u32>,
-        resolution: &ResolutionResult,
+        resolution: &R,
         delta_state: Option<&DeltaGenerationPersist>,
         deleted_paths: &[String],
     ) -> rusqlite::Result<()> {
@@ -199,10 +310,10 @@ impl Store {
             return Ok(());
         };
 
-        let wired_to_edges: Vec<&ResolvedEdge> = resolution
-            .edges
-            .iter()
+        let wired_to_edges: Vec<WireResolvedEdge<'_>> = resolution
+            .edges_iter()
             .filter(|e| e.edge_kind == EdgeKind::WiredTo)
+            .map(WireResolvedEdge::from)
             .collect();
         let wired_to_blob = encode_zst_bincode(&wired_to_edges).map_err(refusal)?;
 
@@ -261,27 +372,27 @@ impl Store {
             return Ok(());
         }
 
-        // Group edges (excluding WiredTo) and unresolved references by source_file
-        // only for the target files being written in this transaction.
-        let mut edges_by_file: std::collections::HashMap<&str, Vec<&ResolvedEdge>> =
+        // Group edge indices (excluding WiredTo) and unresolved indices by
+        // source_file only for the target files being written in this transaction.
+        let mut edges_by_file: std::collections::HashMap<&str, Vec<usize>> =
             std::collections::HashMap::with_capacity(delta.affected_file_deps.len());
-        let mut unresolved_by_file: std::collections::HashMap<&str, Vec<&UnresolvedReference>> =
+        let mut unresolved_by_file: std::collections::HashMap<&str, Vec<usize>> =
             std::collections::HashMap::with_capacity(delta.affected_file_deps.len());
         for path in delta.affected_file_deps.keys() {
             edges_by_file.insert(path.as_str(), Vec::new());
             unresolved_by_file.insert(path.as_str(), Vec::new());
         }
-        for edge in &resolution.edges {
+        for (idx, edge) in resolution.edges_iter().enumerate() {
             if edge.edge_kind == EdgeKind::WiredTo {
                 continue;
             }
-            if let Some(bucket) = edges_by_file.get_mut(edge.source_file.as_str()) {
-                bucket.push(edge);
+            if let Some(bucket) = edges_by_file.get_mut(edge.source_file) {
+                bucket.push(idx);
             }
         }
-        for unresolved in &resolution.unresolved {
-            if let Some(bucket) = unresolved_by_file.get_mut(unresolved.source_file.as_str()) {
-                bucket.push(unresolved);
+        for (idx, unresolved) in resolution.unresolved_iter().enumerate() {
+            if let Some(bucket) = unresolved_by_file.get_mut(unresolved.source_file) {
+                bucket.push(idx);
             }
         }
 
@@ -290,20 +401,6 @@ impl Store {
             .iter()
             .map(|(path, deps)| (path.as_str(), deps.as_slice()))
             .collect();
-
-        type EncodedFileRow<'a> = (&'a str, Vec<u8>, Vec<u8>, Vec<u8>);
-        let encoded: Result<Vec<EncodedFileRow<'_>>, String> = work
-            .into_par_iter()
-            .map(|(path, deps)| {
-                let deps_blob = encode_deps_blob(deps);
-                let file_edges = edges_by_file.get(path).map_or(&[][..], Vec::as_slice);
-                let file_unresolved = unresolved_by_file.get(path).map_or(&[][..], Vec::as_slice);
-                let edges_blob = encode_zst_bincode(&file_edges)?;
-                let unresolved_blob = encode_zst_bincode(&file_unresolved)?;
-                Ok((path, deps_blob, edges_blob, unresolved_blob))
-            })
-            .collect();
-        let encoded = encoded.map_err(refusal)?;
 
         let mut upsert_stmt = tx.prepare(
             "INSERT INTO delta_file_state
@@ -315,15 +412,41 @@ impl Store {
                 edges_blob = excluded.edges_blob,
                 unresolved_blob = excluded.unresolved_blob",
         )?;
-        for (path, deps_blob, edges_blob, unresolved_blob) in encoded {
-            let file_id = Self::ensure_path_id_cached(tx, path_ids, path)?;
-            upsert_stmt.execute(params![
-                file_id,
-                i64::from(gen_id),
-                deps_blob.as_slice(),
-                edges_blob.as_slice(),
-                unresolved_blob.as_slice(),
-            ])?;
+
+        type EncodedFileRow<'a> = (&'a str, Vec<u8>, Vec<u8>, Vec<u8>);
+        // Encode and upsert in bounded batches of DELTA_STREAM_BATCH_FILES so
+        // compressed per-file buffers never accumulate for the entire corpus.
+        for batch in work.chunks(DELTA_STREAM_BATCH_FILES) {
+            let encoded: Result<Vec<EncodedFileRow<'_>>, String> = batch
+                .par_iter()
+                .map(|&(path, deps)| {
+                    let deps_blob = encode_deps_blob(deps);
+                    let edge_indices = edges_by_file.get(path).map_or(&[][..], Vec::as_slice);
+                    let file_edges: Vec<WireResolvedEdge<'_>> = edge_indices
+                        .iter()
+                        .map(|&idx| WireResolvedEdge::from(resolution.edge_at(idx)))
+                        .collect();
+                    let unres_indices = unresolved_by_file.get(path).map_or(&[][..], Vec::as_slice);
+                    let file_unresolved: Vec<WireUnresolvedReference<'_>> = unres_indices
+                        .iter()
+                        .map(|&idx| WireUnresolvedReference::from(resolution.unresolved_at(idx)))
+                        .collect();
+                    let edges_blob = encode_zst_bincode(&file_edges)?;
+                    let unresolved_blob = encode_zst_bincode(&file_unresolved)?;
+                    Ok((path, deps_blob, edges_blob, unresolved_blob))
+                })
+                .collect();
+            let encoded = encoded.map_err(refusal)?;
+            for (path, deps_blob, edges_blob, unresolved_blob) in encoded {
+                let file_id = Self::ensure_path_id_cached(tx, path_ids, path)?;
+                upsert_stmt.execute(params![
+                    file_id,
+                    i64::from(gen_id),
+                    deps_blob.as_slice(),
+                    edges_blob.as_slice(),
+                    unresolved_blob.as_slice(),
+                ])?;
+            }
         }
         Ok(())
     }
@@ -569,10 +692,218 @@ impl Store {
         Ok((ResolutionEdgesSnapshot { edges, unresolved }, wired_to))
     }
 
+    /// Stream non-`WiredTo` edges and unresolved references from SQLite
+    /// `delta_file_state` in bounded 256-file batches, skipping any path in
+    /// `exclude_paths`, and intern them directly into an
+    /// [`InternedResolutionResult`] so owned `Vec<ResolvedEdge>` /
+    /// `Vec<UnresolvedReference>` never accumulate for the full corpus.
+    pub fn load_delta_resolution_edges_interned(
+        &self,
+        exclude_paths: &std::collections::HashSet<String>,
+    ) -> Result<(InternedResolutionResult, Vec<ResolvedEdge>), String> {
+        let (wired_to_blob, ordered_file_ids): (Vec<u8>, Vec<i64>) = {
+            let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
+            let wired_to_blob: Vec<u8> = conn
+                .query_row(
+                    "SELECT wired_to_edges_blob FROM delta_resolution_meta WHERE singleton = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("read delta wired_to_edges_blob from SQLite: {e}"))?;
+            let mut stmt = conn
+                .prepare(
+                    "SELECT d.file_id, p.path
+                       FROM delta_file_state d
+                       JOIN paths p ON p.id = d.file_id
+                      ORDER BY p.path",
+                )
+                .map_err(|e| format!("prepare delta_file_state file list query: {e}"))?;
+            let rows = stmt
+                .query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| format!("query delta_file_state file list: {e}"))?;
+            let mut ids = Vec::new();
+            for row in rows {
+                let (file_id, path) = row.map_err(|e| e.to_string())?;
+                if !exclude_paths.contains(&path) {
+                    ids.push(file_id);
+                }
+            }
+            (wired_to_blob, ids)
+        };
+
+        let wired_to: Vec<ResolvedEdge> = decode_zst_bincode(&wired_to_blob)?;
+        let mut interner = CorpusInterner::new();
+        let mut pool = ResolutionPool::new();
+        let mut interned_edges: Vec<InternedResolvedEdge> = Vec::new();
+        let mut interned_unresolved: Vec<InternedUnresolvedReference> = Vec::new();
+
+        for chunk in ordered_file_ids.chunks(DELTA_STREAM_BATCH_FILES) {
+            let raw_batch: Vec<(Vec<u8>, Vec<u8>)> = {
+                let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT edges_blob, unresolved_blob
+                           FROM delta_file_state
+                          WHERE file_id = ?1",
+                    )
+                    .map_err(|e| format!("prepare delta_file_state batch query: {e}"))?;
+                let mut out = Vec::with_capacity(chunk.len());
+                for &file_id in chunk {
+                    let row = stmt
+                        .query_row(params![file_id], |r| {
+                            Ok((r.get::<_, Vec<u8>>(0)?, r.get::<_, Vec<u8>>(1)?))
+                        })
+                        .map_err(|e| format!("read delta_file_state row {file_id}: {e}"))?;
+                    out.push(row);
+                }
+                out
+            };
+
+            type DecodedFileEdges = (Vec<ResolvedEdge>, Vec<UnresolvedReference>);
+            let decoded: Result<Vec<DecodedFileEdges>, String> = raw_batch
+                .into_par_iter()
+                .map(|(edges_blob, unresolved_blob)| {
+                    let file_edges: Vec<ResolvedEdge> = decode_zst_bincode(&edges_blob)?;
+                    let file_unresolved: Vec<UnresolvedReference> =
+                        decode_zst_bincode(&unresolved_blob)?;
+                    Ok((file_edges, file_unresolved))
+                })
+                .collect();
+            for (file_edges, file_unresolved) in decoded? {
+                interned_edges.reserve(file_edges.len());
+                for edge in &file_edges {
+                    interned_edges.push(InternedResolvedEdge::from_resolved(
+                        edge,
+                        &mut interner,
+                        &mut pool,
+                    ));
+                }
+                interned_unresolved.reserve(file_unresolved.len());
+                for u in &file_unresolved {
+                    interned_unresolved.push(InternedUnresolvedReference::from_unresolved(
+                        u,
+                        &mut interner,
+                        &mut pool,
+                    ));
+                }
+            }
+        }
+
+        let result = InternedResolutionResult {
+            interner,
+            edges: interned_edges,
+            unresolved: interned_unresolved,
+            receiver_types: BTreeMap::new(),
+            reexport_chains: BTreeMap::new(),
+        };
+        Ok((result, wired_to))
+    }
+
     /// Load the latest generation's extractions from SQLite `file_payloads`
     /// for incremental analysis.
     pub fn load_delta_analysis_extractions(&self) -> Result<Vec<Extraction>, String> {
         self.latest_extractions().map_err(|e| e.to_string())
+    }
+
+    /// Stream the latest generation's extractions from SQLite `file_payloads`
+    /// in bounded 256-file batches, accumulating [`devmap_analyze::CloneCoverage`]
+    /// and projecting unchanged files via [`Extraction::into_liveness_projection`]
+    /// before releasing the batch so full `Extraction` structs never reside in
+    /// memory simultaneously. Paths in `keep_full_paths` retain their full
+    /// unprojected `Extraction` for incremental diffing and persistence.
+    pub fn load_delta_analysis_extractions_projected(
+        &self,
+        keep_full_paths: &std::collections::BTreeSet<String>,
+    ) -> Result<(Vec<Extraction>, devmap_analyze::CloneCoverage), String> {
+        let ordered_payloads: Vec<(i64, String)> = {
+            let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
+            let Some((snapshot, gen)) = Self::latest_snapshot(&conn).map_err(|e| e.to_string())?
+            else {
+                return Ok((Vec::new(), devmap_analyze::CloneCoverage::default()));
+            };
+            let mut stmt = snapshot
+                .prepare(
+                    "SELECT r.payload_id, p.path
+                       FROM file_rows r
+                       JOIN paths p ON p.id = r.file_id
+                      WHERE r.valid_from <= ?1
+                        AND (r.valid_to IS NULL OR r.valid_to > ?1)
+                      ORDER BY p.path",
+                )
+                .map_err(|e| format!("prepare delta projected payload list: {e}"))?;
+            let rows = stmt
+                .query_map(params![gen], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })
+                .map_err(|e| format!("query delta projected payload list: {e}"))?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|e| e.to_string())?);
+            }
+            out
+        };
+
+        let mut projected = Vec::with_capacity(ordered_payloads.len());
+        let mut signed_symbols: usize = 0;
+        let mut unsigned_symbols: usize = 0;
+
+        for chunk in ordered_payloads.chunks(DELTA_STREAM_BATCH_FILES) {
+            let raw_batch: Vec<(crate::payload_codec::StoredDocument, String)> = {
+                let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
+                let mut stmt = conn
+                    .prepare_cached(
+                        "SELECT extraction_json FROM file_payloads WHERE payload_id = ?1",
+                    )
+                    .map_err(|e| format!("prepare delta projected payload fetch: {e}"))?;
+                let mut out = Vec::with_capacity(chunk.len());
+                for (payload_id, path) in chunk {
+                    let doc = stmt
+                        .query_row(params![payload_id], |row| {
+                            crate::payload_codec::StoredDocument::from_value(row.get_ref(0)?, path)
+                        })
+                        .map_err(|e| format!("read payload {payload_id} for {path}: {e}"))?;
+                    out.push((doc, path.clone()));
+                }
+                out
+            };
+
+            let decoded: Result<Vec<(Extraction, usize, usize)>, String> = raw_batch
+                .into_par_iter()
+                .map(|(doc, path)| {
+                    let json = doc.into_json(&path).map_err(|e| e.to_string())?;
+                    let ext: Extraction = serde_json::from_str(&json)
+                        .map_err(|e| format!("decode extraction JSON for {path}: {e}"))?;
+                    let mut signed = 0usize;
+                    let mut unsigned = 0usize;
+                    for sym in &ext.symbols {
+                        if sym.body_signature.is_some() {
+                            signed += 1;
+                        } else {
+                            unsigned += 1;
+                        }
+                    }
+                    let kept = if keep_full_paths.contains(&path) {
+                        ext
+                    } else {
+                        ext.into_liveness_projection()
+                    };
+                    Ok((kept, signed, unsigned))
+                })
+                .collect();
+            for (ext, signed, unsigned) in decoded? {
+                signed_symbols += signed;
+                unsigned_symbols += unsigned;
+                projected.push(ext);
+            }
+        }
+
+        let coverage = devmap_analyze::CloneCoverage {
+            signed_symbols,
+            unsigned_symbols,
+        };
+        Ok((projected, coverage))
     }
 
     /// Count how many per-file rows currently exist in `delta_file_state` (for
@@ -603,5 +934,115 @@ impl Store {
             |r| r.get(0),
         )?;
         Ok(usize::try_from(count).unwrap_or(0))
+    }
+}
+
+#[cfg(all(test, feature = "parse"))]
+mod tests {
+    use super::*;
+    use devmap_resolve::model::{SiteBytes, UnresolvedClass};
+    use std::sync::Arc;
+
+    #[test]
+    fn wire_resolved_edge_matches_owned_bincode_bytes() {
+        let res = Arc::new(Resolution::SameFile {
+            target_symbol: "callee".to_string(),
+            target_file: "src/a.rs".to_string(),
+        });
+        let mut edge_none = ResolvedEdge::resolved(
+            "src/a.rs".to_string(),
+            "src/a.rs".to_string(),
+            "caller".to_string(),
+            "callee".to_string(),
+            EdgeKind::Calls,
+            Arc::clone(&res),
+            Some("detail".to_string()),
+        );
+        edge_none.access_mode = None;
+
+        let mut edge_some = ResolvedEdge::resolved(
+            "src/a.rs".to_string(),
+            "src/b.rs".to_string(),
+            "reader".to_string(),
+            "FIELD".to_string(),
+            EdgeKind::References,
+            Arc::clone(&res),
+            None,
+        );
+        edge_some.access_mode = Some(AccessMode::Read);
+
+        let owned = vec![edge_none.clone(), edge_some.clone()];
+        let wire: Vec<WireResolvedEdge<'_>> = owned
+            .iter()
+            .map(|e| WireResolvedEdge::from(EdgeRef::from_resolved(e)))
+            .collect();
+
+        let owned_bytes = encode_zst_bincode(&owned).expect("encode owned");
+        let wire_bytes = encode_zst_bincode(&wire).expect("encode wire");
+        assert_eq!(owned_bytes, wire_bytes);
+
+        let decoded: Vec<ResolvedEdge> = decode_zst_bincode(&wire_bytes).expect("decode wire");
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0].access_mode, None);
+        assert_eq!(decoded[1].access_mode, Some(AccessMode::Read));
+        assert_eq!(decoded[0].details.as_deref(), Some("detail"));
+    }
+
+    #[test]
+    fn wire_unresolved_reference_matches_owned_bincode_bytes() {
+        let res = Arc::new(Resolution::Unresolved {
+            reason: "no match".to_string(),
+        });
+        let classes = [
+            UnresolvedClass::Builtin,
+            UnresolvedClass::HostGlobal {
+                environment: "node".to_string(),
+            },
+            UnresolvedClass::LocalBinding,
+            UnresolvedClass::External {
+                module: "lodash".to_string(),
+            },
+            UnresolvedClass::UninferredReceiver,
+            UnresolvedClass::UnresolvedMember,
+            UnresolvedClass::NoNamesake,
+            UnresolvedClass::ModulePath,
+            UnresolvedClass::Unresolved,
+        ];
+        let owned: Vec<UnresolvedReference> = classes
+            .into_iter()
+            .enumerate()
+            .map(|(i, class)| UnresolvedReference {
+                source_file: format!("src/f{i}.ts"),
+                source_symbol: "fnA".to_string(),
+                callee_name: "missing".to_string(),
+                kind: UnresolvedKind::Call,
+                resolution: Arc::clone(&res),
+                class,
+                receiver: if i % 2 == 0 {
+                    Some("obj".to_string())
+                } else {
+                    None
+                },
+                site: Some(SiteBytes { start: 10, end: 20 }),
+            })
+            .collect();
+        let wire: Vec<WireUnresolvedReference<'_>> = owned
+            .iter()
+            .map(|u| WireUnresolvedReference::from(UnresolvedRef::from_unresolved(u)))
+            .collect();
+
+        let owned_bytes = encode_zst_bincode(&owned).expect("encode owned");
+        let wire_bytes = encode_zst_bincode(&wire).expect("encode wire");
+        assert_eq!(owned_bytes, wire_bytes);
+
+        let decoded: Vec<UnresolvedReference> =
+            decode_zst_bincode(&wire_bytes).expect("decode wire");
+        assert_eq!(decoded.len(), owned.len());
+        for (a, b) in owned.iter().zip(decoded.iter()) {
+            assert_eq!(a.source_file, b.source_file);
+            assert_eq!(a.class, b.class);
+            assert_eq!(a.receiver, b.receiver);
+            assert_eq!(b.site, None);
+        }
     }
 }

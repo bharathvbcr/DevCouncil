@@ -107,6 +107,7 @@ mod hook_conformance;
 mod hotspots_are_churn_times_coupling;
 mod impact_no_tests_flag;
 mod incremental_equivalence;
+mod interned_staging_parity;
 mod kernel_defects;
 mod lean_tcb_cli;
 mod license_declarations_agree;

@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use devmap_analyze::model::AnalysisSummary;
 use devmap_extract::model::{Extraction, WiringKind};
+use devmap_resolve::interned::ResolutionView;
 use devmap_resolve::model::ResolutionResult;
 use serde::{Deserialize, Serialize};
 
@@ -183,6 +184,17 @@ pub fn derive_generation_architecture(
     resolution: &ResolutionResult,
     analysis: &AnalysisSummary,
 ) -> StoredArchitecture {
+    derive_generation_architecture_view(generation_id, extractions, resolution, analysis)
+}
+
+/// Derive all normalized architecture table rows for a generation from any
+/// [`ResolutionView`].
+pub fn derive_generation_architecture_view<R: ResolutionView>(
+    generation_id: u32,
+    extractions: &[Extraction],
+    resolution: &R,
+    analysis: &AnalysisSummary,
+) -> StoredArchitecture {
     // Map file_path -> (subsystem_id, symbol_count, is_entry_point)
     let mut sub_files: BTreeMap<String, Vec<&Extraction>> = BTreeMap::new();
     let mut file_to_subsystem: BTreeMap<String, String> = BTreeMap::new();
@@ -299,11 +311,11 @@ pub fn derive_generation_architecture(
 
     // Cross-subsystem edges from resolved edges.
     let mut edge_counts: BTreeMap<(String, String), (u32, BTreeSet<String>)> = BTreeMap::new();
-    for edge in &resolution.edges {
-        let Some(src_sub) = file_to_subsystem.get(&edge.source_file) else {
+    for edge in resolution.edges_iter() {
+        let Some(src_sub) = file_to_subsystem.get(edge.source_file) else {
             continue;
         };
-        let Some(dst_sub) = file_to_subsystem.get(&edge.target_file) else {
+        let Some(dst_sub) = file_to_subsystem.get(edge.target_file) else {
             continue;
         };
         if src_sub == dst_sub {
@@ -361,13 +373,40 @@ pub fn derive_generation_architecture_incremental(
     deleted_files: &BTreeSet<String>,
     communities_changed: bool,
 ) -> StoredArchitecture {
+    derive_generation_architecture_incremental_view(
+        generation_id,
+        prev_arch,
+        prev_extractions,
+        new_extractions,
+        prev_resolution,
+        new_resolution,
+        analysis,
+        affected_files,
+        deleted_files,
+        communities_changed,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn derive_generation_architecture_incremental_view<R: ResolutionView>(
+    generation_id: u32,
+    prev_arch: &StoredArchitecture,
+    prev_extractions: &[Extraction],
+    new_extractions: &[Extraction],
+    prev_resolution: &ResolutionResult,
+    new_resolution: &R,
+    analysis: &AnalysisSummary,
+    affected_files: &BTreeSet<String>,
+    deleted_files: &BTreeSet<String>,
+    communities_changed: bool,
+) -> StoredArchitecture {
     let _ = prev_extractions;
     if communities_changed
         || !deleted_files.is_empty()
         || prev_arch.files.len() != new_extractions.len()
         || affected_files.len() > (new_extractions.len() / 4).max(32)
     {
-        return derive_generation_architecture(
+        return derive_generation_architecture_view(
             generation_id,
             new_extractions,
             new_resolution,
@@ -398,20 +437,19 @@ pub fn derive_generation_architecture_incremental(
         .collect();
     prev_cross_edges.sort_unstable();
     let mut new_cross_edges: Vec<(&str, &str)> = new_resolution
-        .edges
-        .iter()
+        .edges_iter()
         .filter(|e| {
-            affected_files.contains(&e.source_file) || affected_files.contains(&e.target_file)
+            affected_files.contains(e.source_file) || affected_files.contains(e.target_file)
         })
-        .filter(|e| subsystem_id_for_path(&e.source_file) != subsystem_id_for_path(&e.target_file))
-        .map(|e| (e.source_file.as_str(), e.target_file.as_str()))
+        .filter(|e| subsystem_id_for_path(e.source_file) != subsystem_id_for_path(e.target_file))
+        .map(|e| (e.source_file, e.target_file))
         .collect();
     new_cross_edges.sort_unstable();
 
     if prev_cross_edges != new_cross_edges {
         // Cross-subsystem handoff edges changed; derive cleanly so sample_edges
         // and edge_count match full derivation byte-for-byte.
-        return derive_generation_architecture(
+        return derive_generation_architecture_view(
             generation_id,
             new_extractions,
             new_resolution,
