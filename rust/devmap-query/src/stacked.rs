@@ -246,15 +246,92 @@ pub struct StackLease {
     pub generation_id: u32,
     pub head_sha: String,
     pub source_repo_root: String,
+    /// Portable repository ID (`repo:<uuid>` or `repo:root:<sha256>`) anchored
+    /// in `<common_git_dir>/waylode-repo-id`, allowing a migrated worktree to
+    /// authenticate its donor across host path and inode changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_repo_id: Option<String>,
     /// The private `base.sqlite`: sha256 and `(len, mtime_ns, ctime_ns, ino, dev)`.
     pub base: FileRecord,
     /// The private CSR sidecar, when the donor had one.
     #[serde(default)]
     pub csr: Option<FileRecord>,
     pub worktree_root: String,
+    /// Worktree path relative to the donor repository root (`.` for main checkout).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub worktree_rel_path: Option<String>,
     pub leased_at_unix_ms: u64,
     pub rebases_after_dirty_files: usize,
     pub rebases_after_delta_bytes: u64,
+}
+
+/// Filename inside `<common_git_dir>` storing the portable repository ID.
+const PORTABLE_REPO_ID_FILE: &str = "waylode-repo-id";
+
+/// Read a validated portable repository ID from `<common_git_dir>/waylode-repo-id`
+/// without spawning Git.
+pub fn read_portable_repo_id(common_git_dir: &Path) -> Option<String> {
+    let path = common_git_dir.join(PORTABLE_REPO_ID_FILE);
+    let meta = fs::symlink_metadata(&path).ok()?;
+    if !meta.file_type().is_file() || meta.len() > 128 {
+        return None;
+    }
+    let raw = fs::read_to_string(&path).ok()?;
+    let trimmed = raw.trim();
+    if is_valid_portable_repo_id(trimmed) {
+        Some(trimmed.to_owned())
+    } else {
+        None
+    }
+}
+
+fn is_valid_portable_repo_id(id: &str) -> bool {
+    let Some(rest) = id.strip_prefix("repo:") else {
+        return false;
+    };
+    if let Some(hex) = rest.strip_prefix("root:") {
+        return hex.len() == 64 && hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'));
+    }
+    !rest.is_empty()
+        && rest.len() <= 64
+        && rest
+            .bytes()
+            .all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f' | b'-'))
+}
+
+fn relative_worktree_path(donor_root: &Path, worktree_root: &Path) -> String {
+    if donor_root == worktree_root {
+        return ".".to_owned();
+    }
+    if let Ok(rel) = worktree_root.strip_prefix(donor_root) {
+        let joined: Vec<String> = rel
+            .components()
+            .map(|c| c.as_os_str().to_string_lossy().into_owned())
+            .collect();
+        if !joined.is_empty() {
+            return joined.join("/");
+        }
+    }
+    // Compute relative path with `..` segments when worktree is a sibling.
+    let donor_comps: Vec<_> = donor_root.components().collect();
+    let wt_comps: Vec<_> = worktree_root.components().collect();
+    let common = donor_comps
+        .iter()
+        .zip(wt_comps.iter())
+        .take_while(|(a, b)| a == b)
+        .count();
+    let mut parts = Vec::new();
+    for _ in common..donor_comps.len() {
+        parts.push("..".to_owned());
+    }
+    for comp in &wt_comps[common..] {
+        parts.push(comp.as_os_str().to_string_lossy().into_owned());
+    }
+    if parts.is_empty() {
+        ".".to_owned()
+    } else {
+        parts.join("/")
+    }
 }
 
 impl StackLease {
@@ -265,6 +342,47 @@ impl StackLease {
 
     pub fn base_sqlite_path(&self) -> PathBuf {
         self.base_dir().join(BASE_SQLITE)
+    }
+
+    /// Resolve `base.sqlite` relative to `worktree_root` instead of the
+    /// persisted absolute `self.worktree_root`, so a migrated worktree opens
+    /// its own local copy after a mount-path change.
+    pub fn base_sqlite_path_for_root(&self, worktree_root: &Path) -> PathBuf {
+        stack_dir(worktree_root).join(BASE_SQLITE)
+    }
+
+    /// Verify that `base_sqlite` matches this lease's recorded byte length and
+    /// `sha256` content digest. Fails closed on any mismatch or I/O error.
+    pub fn verify_base_content(&self, base_sqlite: &Path) -> Result<()> {
+        let file = File::open(base_sqlite)
+            .with_context(|| format!("cannot open base snapshot {}", base_sqlite.display()))?;
+        let meta = file
+            .metadata()
+            .with_context(|| format!("cannot stat base snapshot {}", base_sqlite.display()))?;
+        if !meta.is_file() {
+            bail!(
+                "base snapshot {} is not a regular file",
+                base_sqlite.display()
+            );
+        }
+        if meta.len() != self.base.len {
+            bail!(
+                "base snapshot {} length mismatch: recorded {} bytes, found {} bytes",
+                base_sqlite.display(),
+                self.base.len,
+                meta.len()
+            );
+        }
+        let actual_sha = sha256_of_open_file(&file)?;
+        if actual_sha != self.base.sha256 {
+            bail!(
+                "base snapshot {} sha256 mismatch: recorded {}, found {}",
+                base_sqlite.display(),
+                self.base.sha256,
+                actual_sha
+            );
+        }
+        Ok(())
     }
 
     pub fn read_from(path: &Path) -> Result<Self> {
@@ -836,35 +954,52 @@ fn file_record(file: &File, sha256: String) -> Result<FileRecord> {
     }
 }
 
-/// Refuse `file` unless it is the one the lease recorded: same length, times,
-/// inode and device. An in-place edit that restores `mtime` still moves
-/// `ctime`, which user space cannot set.
+/// Refuse `file` unless it matches the admitted file: fast-path on identical
+/// `(len, mtime_ns, ctime_ns, ino, dev, ino_hi)`. When host device or inode
+/// changed (such as after a filesystem copy, archive unpack, or VM rebuild),
+/// verify byte length and `sha256` content digest before admitting. Same-inode
+/// metadata changes (such as an in-place rename swap) and any length or
+/// content mismatch fail closed.
 fn check_identity(file: &File, record: &FileRecord, what: &str, lease_path: &Path) -> Result<()> {
     let now = file_record(file, record.sha256.clone())?;
-    if now != *record {
+    if now == *record {
+        return Ok(());
+    }
+    let same_inode = now.dev == record.dev && now.ino == record.ino && now.ino_hi == record.ino_hi;
+    if !same_inode && now.len == record.len {
+        let actual_sha = sha256_of_open_file(file)?;
+        if actual_sha == record.sha256 {
+            return Ok(());
+        }
         bail!(
             "the lane's {what} was replaced or modified after it was admitted \
-             (recorded len/mtime_ns/ctime_ns/ino/dev/ino_hi {:?}, now {:?}); {}",
-            (
-                record.len,
-                record.mtime_ns,
-                record.ctime_ns,
-                record.ino,
-                record.dev,
-                record.ino_hi
-            ),
-            (
-                now.len,
-                now.mtime_ns,
-                now.ctime_ns,
-                now.ino,
-                now.dev,
-                now.ino_hi
-            ),
+             (recorded sha256 {}, now {}); {}",
+            record.sha256,
+            actual_sha,
             restack_hint(lease_path)
         );
     }
-    Ok(())
+    bail!(
+        "the lane's {what} was replaced or modified after it was admitted \
+         (recorded len/mtime_ns/ctime_ns/ino/dev/ino_hi {:?}, now {:?}); {}",
+        (
+            record.len,
+            record.mtime_ns,
+            record.ctime_ns,
+            record.ino,
+            record.dev,
+            record.ino_hi
+        ),
+        (
+            now.len,
+            now.mtime_ns,
+            now.ctime_ns,
+            now.ino,
+            now.dev,
+            now.ino_hi
+        ),
+        restack_hint(lease_path)
+    );
 }
 
 /// Open `name` in `dir` by descriptor and refuse it unless it is sealed. With
@@ -1145,7 +1280,12 @@ fn check_store_holds_key(store: &Store, key: &BaseKey, what: &str) -> Result<()>
 /// `Path::components` normalises it away, so it resolves to the same root.
 ///
 /// Every lease value this echoes goes through [`lease_text`].
-fn check_lease_matches_base(store: &Store, lease: &StackLease, lease_path: &Path) -> Result<()> {
+fn check_lease_matches_base(
+    store: &Store,
+    lease: &StackLease,
+    lease_path: &Path,
+    wt_canon: &Path,
+) -> Result<()> {
     let held = StoredIdentity::read(store)?;
     let mismatch = |field: &str, lease_says: &str, store_holds: String| {
         anyhow::anyhow!(
@@ -1178,11 +1318,18 @@ fn check_lease_matches_base(store: &Store, lease: &StackLease, lease_path: &Path
                 std::path::Component::CurDir | std::path::Component::ParentDir
             )
         });
-    let root_matches = !not_canonical_shape
+    let portable_id_matches = lease.source_repo_id.as_deref().is_some_and(|lease_id| {
+        registered_common_git_dir(wt_canon)
+            .and_then(|common| read_portable_repo_id(&common))
+            .as_deref()
+            == Some(lease_id)
+    });
+    let root_matches = (!not_canonical_shape
         && held
             .root
             .as_deref()
-            .is_some_and(|stored| same_root(Path::new(stored), claimed));
+            .is_some_and(|stored| same_root(Path::new(stored), claimed)))
+        || (portable_id_matches && held.root.is_some());
     if !root_matches {
         return Err(mismatch(
             "source_repo_root",
@@ -1775,9 +1922,11 @@ pub fn provision_stacked_worktree_with_gc(
         generation_id: key.generation_id,
         head_sha: key.head_sha.clone(),
         source_repo_root: key.source_repo_root.clone(),
+        source_repo_id: read_portable_repo_id(&common_git_dir),
         base: admitted.sqlite,
         csr: admitted.csr,
         worktree_root: wt_canon.to_string_lossy().into_owned(),
+        worktree_rel_path: Some(relative_worktree_path(&source_canon, &wt_canon)),
         leased_at_unix_ms: now_unix_ms(),
         rebases_after_dirty_files: DEFAULT_REBASE_DIRTY_FILES,
         rebases_after_delta_bytes: DEFAULT_REBASE_DELTA_BYTES,
@@ -2313,9 +2462,17 @@ fn open_lane_base(wt_canon: &Path, repo_root_override: Option<String>) -> Result
     let lease = parse_lease(&read_lease_bytes(&lease_path)?, &lease_path)?;
 
     // The lease must belong to the lane being opened: one copied in from
-    // another lane or repository records another root.
+    // another lane or repository records another root. When a worktree moved
+    // to a new mount path, accept it if the portable repository ID anchored in
+    // `<common_git_dir>/waylode-repo-id` matches `lease.source_repo_id`.
     let lease_root = Path::new(&lease.worktree_root).canonicalize().ok();
-    if lease_root.as_deref() != Some(wt_canon) {
+    let portable_match = lease.source_repo_id.as_deref().is_some_and(|lease_id| {
+        registered_common_git_dir(wt_canon)
+            .and_then(|common| read_portable_repo_id(&common))
+            .as_deref()
+            == Some(lease_id)
+    });
+    if lease_root.as_deref() != Some(wt_canon) && !portable_match {
         bail!(
             "stack lease in {} was issued for {} (refusing a lease that belongs to another lane); {hint}",
             wt_canon.display(),
@@ -2345,7 +2502,7 @@ fn open_lane_base(wt_canon: &Path, repo_root_override: Option<String>) -> Result
                     base_sqlite_path.display()
                 )
             })?;
-    check_lease_matches_base(&base, &lease, &lease_path)?;
+    check_lease_matches_base(&base, &lease, &lease_path, wt_canon)?;
     Ok(LaneBase {
         lease,
         lease_path,
@@ -2370,23 +2527,34 @@ pub fn open_lane_base_store(base_sqlite: &Path) -> Result<Store> {
             )
         })?;
     let lease = StackLease::read_from(&lease_path)?;
-    let wt_canon = Path::new(&lease.worktree_root)
-        .canonicalize()
-        .with_context(|| {
-            format!(
-                "cannot canonicalize {}; {}",
-                lease_text(&lease.worktree_root),
-                restack_hint(&lease_path)
-            )
-        })?;
-    if stack_lease_path(&wt_canon) != lease_path {
-        bail!(
-            "{} is not the lane's own base for lease {}; {}",
-            base_sqlite.display(),
-            lease_path.display(),
-            restack_hint(&lease_path)
-        );
-    }
+    let wt_canon = match Path::new(&lease.worktree_root).canonicalize() {
+        Ok(canon) if stack_lease_path(&canon) == lease_path => canon,
+        _ => {
+            // Migrated worktree: derive the live worktree root from
+            // `<worktree_root>/<state>/codeintel/stack_lease.json`.
+            let derived = lease_path
+                .parent()
+                .and_then(Path::parent)
+                .and_then(Path::parent)
+                .and_then(|p| p.canonicalize().ok())
+                .with_context(|| {
+                    format!(
+                        "cannot canonicalize {}; {}",
+                        lease_text(&lease.worktree_root),
+                        restack_hint(&lease_path)
+                    )
+                })?;
+            if stack_lease_path(&derived) != lease_path {
+                bail!(
+                    "{} is not the lane's own base for lease {}; {}",
+                    base_sqlite.display(),
+                    lease_path.display(),
+                    restack_hint(&lease_path)
+                );
+            }
+            derived
+        }
+    };
     open_lane_base(&wt_canon, None).map(|lane| lane.base)
 }
 
@@ -8827,18 +8995,29 @@ mod tests {
         let lease = provision_stacked_worktree(&anchor, &lane).unwrap();
         let base_sqlite = lease.base_sqlite_path();
 
-        // An identical-looking, valid, 0444 file under another inode is refused.
+        // A same-content 0444 copy under another inode (as after a filesystem
+        // copy or VM rebuild) is admitted via content sha256 + byte length.
+        let migrated_copy = lease.base_dir().join("migrated.sqlite");
+        fs::copy(&base_sqlite, &migrated_copy).unwrap();
+        set_file_readonly(&migrated_copy).unwrap();
+        set_file_writable(&base_sqlite).unwrap();
+        fs::rename(&migrated_copy, &base_sqlite).unwrap();
+        let reopened = StackedStore::open(&lane)
+            .expect("a copied base.sqlite with matching sha256 must open after inode change");
+        drop(reopened);
+
+        // A modified 0444 file (same length, flipped byte) under another inode
+        // MUST still be refused (fail closed on sha256 mismatch).
         let impostor = lease.base_dir().join("impostor.sqlite");
-        fs::copy(&base_sqlite, &impostor).unwrap();
+        let mut bytes = fs::read(&base_sqlite).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        fs::write(&impostor, &bytes).unwrap();
         set_file_readonly(&impostor).unwrap();
-        // Windows refuses to rename over a read-only file (os error 5); Unix
-        // ignores the target's mode. Clearing the sealed original's flag is
-        // the attacker's first step there and changes nothing being tested:
-        // the file that ends up named base.sqlite is the sealed impostor.
         set_file_writable(&base_sqlite).unwrap();
         fs::rename(&impostor, &base_sqlite).unwrap();
         let err = StackedStore::open(&lane)
-            .expect_err("a swapped base.sqlite must be refused")
+            .expect_err("a tampered base.sqlite must be refused")
             .to_string();
         assert!(
             err.contains("replaced or modified"),
@@ -11253,13 +11432,27 @@ mod tests {
             Some(lease.head_sha.as_str())
         );
         drop(store);
-        // A same-content file under another inode is not the admitted file.
+        // A same-content copy under another inode opens via sha256 + length verification.
+        let migrated = lease.base_dir().join("migrated.sqlite");
+        fs::copy(&base, &migrated).unwrap();
+        set_file_readonly(&migrated).unwrap();
+        set_file_writable(&base).unwrap();
+        fs::rename(&migrated, &base).unwrap();
+        let reopened = open_lane_base_store(&base)
+            .expect("a same-content copied base opens after inode change");
+        drop(reopened);
+
+        // A modified file under another inode is refused (sha256 mismatch).
         let impostor = lease.base_dir().join("impostor.sqlite");
-        fs::copy(&base, &impostor).unwrap();
+        let mut bytes = fs::read(&base).unwrap();
+        let last = bytes.len() - 1;
+        bytes[last] ^= 0xff;
+        fs::write(&impostor, &bytes).unwrap();
         set_file_readonly(&impostor).unwrap();
+        set_file_writable(&base).unwrap();
         fs::rename(&impostor, &base).unwrap();
         let Err(err) = open_lane_base_store(&base) else {
-            panic!("a swapped base is refused")
+            panic!("a tampered base is refused")
         };
         let err = format!("{err:#}");
         assert!(err.contains("replaced or modified"), "{err}");
@@ -13660,8 +13853,9 @@ mod tests {
                 "{tag}: stored root = {:?}",
                 store.stored_latest_generation_repo_root()
             );
-            let lease_path = stack_lease_path(lane.canonicalize().unwrap());
-            let res = check_lease_matches_base(&store, &lease, &lease_path);
+            let lane_canon = lane.canonicalize().unwrap();
+            let lease_path = stack_lease_path(&lane_canon);
+            let res = check_lease_matches_base(&store, &lease, &lease_path, &lane_canon);
             assert!(
                 res.is_err(),
                 "{tag}: a base with no recorded root passed the claim check"
