@@ -44,19 +44,20 @@ pub use csr::{
     IncrementalDigestEngine, CSR_FLAG_HASH_INDICES, DC_GRAPH_MAGIC, DC_GRAPH_VERSION,
 };
 pub use db::{
-    checked_min_confidence, current_git_head, resolve_base_branch_head_shas, AskFtsCandidate,
-    AskFtsOptions, AskFtsPage, BuildHistoryRow, CallersPage, CypherEdgeRow, CypherNodeRow,
-    DeadFilter, DeadPage, DeltaGenerationPersist, FileEdges, FileSymbolsPage, GenerationKindStats,
-    GenerationWriteOpts, KeywordNarrowing, LiteralPage, MissingDeclaredIndexes,
-    MultiFileSymbolsPage, PageSizeConversion, PendingClaim, PendingEnqueueReport, PendingReconcile,
-    PendingSupersede, PendingWatermark, PersistFastPathStats, PrecomputedIntelMeta,
-    QuerySourceFreshness, ReaderMemory, ResolverStamp, SearchNarrowing, SearchPage,
-    SourceTreeDelta, Store, StoreHealthSummary, StoreStatus, StoredEdge, StoredFile,
-    StoredGraphNode, StoredGraphRoute, StoredLiteral, StoredRouteSite, StoredRouteSiteScan,
-    StoredSnapshotFile, StoredSnapshotSymbol, StoredSymbol, StoredSymbolDefinition,
-    UnresolvedSiteRow, UnresolvedSitesByName, UnsupportedSchema, VacuumAction, VacuumOutcome,
-    WalCheckpointMode, WalCheckpointResult, WriteBreakdown, WriterLock, WriterLockHeld,
-    WriterLockWait, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON, UNAVAILABLE_HEAD,
+    checked_min_confidence, current_git_head, resolve_base_branch_head_shas,
+    resolver_snapshot_sidecar_path, AskFtsCandidate, AskFtsOptions, AskFtsPage, BuildHistoryRow,
+    CallersPage, CypherEdgeRow, CypherNodeRow, DeadFilter, DeadPage, DeltaGenerationPersist,
+    FileEdges, FileSymbolsPage, GenerationKindStats, GenerationWriteOpts, KeywordNarrowing,
+    LiteralPage, MissingDeclaredIndexes, MultiFileSymbolsPage, PageSizeConversion, PendingClaim,
+    PendingEnqueueReport, PendingReconcile, PendingSupersede, PendingWatermark,
+    PersistFastPathStats, PrecomputedIntelMeta, QuerySourceFreshness, ReaderMemory, ResolverStamp,
+    SearchNarrowing, SearchPage, SourceTreeDelta, Store, StoreHealthSummary, StoreStatus,
+    StoredEdge, StoredFile, StoredGraphNode, StoredGraphRoute, StoredLiteral, StoredRouteSite,
+    StoredRouteSiteScan, StoredSnapshotFile, StoredSnapshotSymbol, StoredSymbol,
+    StoredSymbolDefinition, UnresolvedSiteRow, UnresolvedSitesByName, UnsupportedSchema,
+    VacuumAction, VacuumOutcome, WalCheckpointMode, WalCheckpointResult, WriteBreakdown,
+    WriterLock, WriterLockHeld, WriterLockWait, MAX_PENDING_ATTEMPTS, RESOLVER_NEWER_REASON,
+    RESOLVER_SNAPSHOT_SIDECAR_NAME, UNAVAILABLE_HEAD,
 };
 #[cfg(any(test, feature = "test-hooks"))]
 pub use db::{count_query_reads, QueryReadCounts};

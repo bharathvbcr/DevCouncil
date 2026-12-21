@@ -672,6 +672,12 @@ fn place_staged(staged_db: &Path, final_db: &Path) -> anyhow::Result<()> {
     for suffix in seed::SQLITE_SIDECARS {
         seed::remove_file_if_present(&seed::sidecar(final_db, suffix))?;
     }
+    // Never carry the local resolver snapshot sidecar across worktree seeds;
+    // sweep any stale file beside `final_db` so the first local build populates
+    // its own sidecar cleanly.
+    if let Some(resolver_sidecar) = devmap_store::resolver_snapshot_sidecar_path(final_db) {
+        seed::remove_file_if_present(&resolver_sidecar)?;
+    }
     let mut placed: Vec<PathBuf> = Vec::new();
     for suffix in seed::STORE_SIDECARS {
         let staged_side = seed::sidecar(staged_db, suffix);
@@ -751,6 +757,9 @@ mod tests {
         for suffix in seed::STORE_SIDECARS {
             std::fs::write(seed::sidecar(&final_db, suffix), b"orphan").unwrap();
         }
+        let orphan_resolver_sidecar =
+            devmap_store::resolver_snapshot_sidecar_path(&final_db).unwrap();
+        std::fs::write(&orphan_resolver_sidecar, b"orphan resolver snapshot").unwrap();
 
         place_staged(&staged, &final_db).unwrap();
 
@@ -761,6 +770,10 @@ mod tests {
                 "the orphan {suffix} survived placement"
             );
         }
+        assert!(
+            !orphan_resolver_sidecar.exists(),
+            "orphan resolver-snapshot.bin.zst must be swept on worktree seed placement"
+        );
         let _ = std::fs::remove_dir_all(dir);
     }
 

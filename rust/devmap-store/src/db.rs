@@ -14,11 +14,13 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod breaking_cache;
 mod delta_reuse;
-pub use delta_reuse::DeltaGenerationPersist;
 #[cfg(feature = "parse")]
 pub use delta_reuse::{
     encode_resolver_snapshot_zst, encode_seam_state_zst, serialize_delta_limits_json,
     serialize_delta_usage_json,
+};
+pub use delta_reuse::{
+    resolver_snapshot_sidecar_path, DeltaGenerationPersist, RESOLVER_SNAPSHOT_SIDECAR_NAME,
 };
 mod generation;
 pub use generation::{ResolverStamp, RESOLVER_NEWER_REASON};

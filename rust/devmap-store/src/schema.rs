@@ -352,8 +352,9 @@ pub const GENERATION_RETENTION: usize = 2;
 
 /// High-water generation count below which narrow single-file delta CLI builds
 /// defer `prune_generations_keeping` and `vacuum_if_needed` to avoid per-edit
-/// maintenance overhead while still keeping total store size bounded.
-pub const DELTA_PRUNE_HIGH_WATER: usize = GENERATION_RETENTION + 1;
+/// maintenance overhead while enforcing [`GENERATION_RETENTION`] (2) as soon as
+/// a third generation is committed.
+pub const DELTA_PRUNE_HIGH_WATER: usize = GENERATION_RETENTION;
 
 /// Maximum number of extra baseline-branch generations pinned alongside the
 /// rolling [`GENERATION_RETENTION`] window so `--since <base> --delta` can

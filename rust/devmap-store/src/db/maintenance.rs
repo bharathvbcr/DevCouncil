@@ -211,6 +211,14 @@ impl Store {
     /// its exclusive lock and whole-file rewrite.
     pub const VACUUM_FREELIST_RATIO: f64 = 0.05;
 
+    /// Absolute free-byte floor above which incremental vacuum runs even when
+    /// `freelist_count / page_count` is still below [`Self::VACUUM_FREELIST_RATIO`].
+    ///
+    /// On large stores (> 1 GiB), a 5% ratio leaves > 50 MiB of dead pages
+    /// unreclaimed. Bounding the freelist at 16 MiB keeps steady-state waste
+    /// small without triggering vacuum on tiny churn.
+    pub const VACUUM_FREELIST_MIN_BYTES: i64 = 16 * 1024 * 1024;
+
     /// Whether the current page accounting justifies a `VACUUM`.
     ///
     /// Split out from [`Store::vacuum_if_needed`] because the decision and the
@@ -226,6 +234,23 @@ impl Store {
         page_count > 0 && (freelist_count as f64 / page_count as f64) > Self::VACUUM_FREELIST_RATIO
     }
 
+    /// Whether the current page accounting justifies reclaiming free pages,
+    /// considering both [`Self::VACUUM_FREELIST_RATIO`] and the absolute byte
+    /// floor [`Self::VACUUM_FREELIST_MIN_BYTES`].
+    pub fn should_vacuum_with_page_size(
+        freelist_count: i64,
+        page_count: i64,
+        page_size: i64,
+    ) -> bool {
+        if page_count <= 0 || freelist_count <= 0 {
+            return false;
+        }
+        if Self::should_vacuum(freelist_count, page_count) {
+            return true;
+        }
+        page_size > 0 && freelist_count.saturating_mul(page_size) >= Self::VACUUM_FREELIST_MIN_BYTES
+    }
+
     /// Return the current number of rows in `generations` without opening a
     /// write transaction.
     pub fn generation_count(&self) -> Result<usize> {
@@ -235,8 +260,9 @@ impl Store {
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
-    /// Check `PRAGMA freelist_count` / `PRAGMA page_count` against
-    /// [`Self::should_vacuum`] without running a WAL checkpoint.
+    /// Check `PRAGMA freelist_count`, `PRAGMA page_count`, and `PRAGMA page_size`
+    /// against [`Self::should_vacuum_with_page_size`] without running a WAL
+    /// checkpoint.
     ///
     /// Used on narrow delta builds that skipped pruning to avoid paying a
     /// full WAL checkpoint when no pages were freed.
@@ -244,7 +270,12 @@ impl Store {
         let conn = lock_conn(&self.conn)?;
         let freelist_count: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
         let page_count: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
-        Ok(Self::should_vacuum(freelist_count, page_count))
+        let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+        Ok(Self::should_vacuum_with_page_size(
+            freelist_count,
+            page_count,
+            page_size,
+        ))
     }
 
     /// Rewrite an existing store at [`Self::PAGE_SIZE`].
@@ -396,7 +427,8 @@ impl Store {
         let conn = lock_conn(&self.conn)?;
         let freelist_count: i64 = conn.query_row("PRAGMA freelist_count", [], |row| row.get(0))?;
         let page_count: i64 = conn.query_row("PRAGMA page_count", [], |row| row.get(0))?;
-        if !Self::should_vacuum(freelist_count, page_count) {
+        let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
+        if !Self::should_vacuum_with_page_size(freelist_count, page_count, page_size) {
             return Ok(VacuumOutcome {
                 freelist_before: freelist_count,
                 page_count_before: page_count,
@@ -410,7 +442,6 @@ impl Store {
         // 0 = NONE, 1 = FULL, 2 = INCREMENTAL. Only 2 supports the pragma.
         let auto_vacuum: i64 = conn.query_row("PRAGMA auto_vacuum", [], |row| row.get(0))?;
         if auto_vacuum == 2 {
-            let page_size: i64 = conn.query_row("PRAGMA page_size", [], |row| row.get(0))?;
             let requested = freelist_count.min(Self::incremental_vacuum_max_pages(page_size));
             // Step the pragma to exhaustion, and count what it moved.
             //

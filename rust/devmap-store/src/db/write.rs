@@ -5071,18 +5071,28 @@ impl Store {
             }
         }
 
+        let staged_resolver_sidecar = self
+            .stage_delta_resolver_sidecar(opts.delta_state.as_ref())
+            .map_err(refusal)?;
+
         Self::persist_delta_state_in_tx(
             &tx,
             gen_id,
             &mut path_ids,
             resolution,
             opts.delta_state.as_ref(),
+            staged_resolver_sidecar.as_ref().map(|s| s.sha256_hex()),
             &opts.deleted_paths,
         )?;
 
         {
             let _charge = charge(&mut spent.commit);
             tx.commit()?;
+        }
+        if let Some(staged_sidecar) = staged_resolver_sidecar {
+            staged_sidecar.commit().map_err(refusal)?;
+        } else {
+            self.remove_delta_resolver_sidecar_if_present();
         }
         if let Ok(mut guard) = self.last_persist_stats.lock() {
             *guard = Some(fast_path_stats);

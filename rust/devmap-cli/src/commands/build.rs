@@ -1892,9 +1892,9 @@ fn run_build(
                 (gen_id, parts)
             })
     })?;
-    // Standard builds persist all delta reuse state atomically inside SQLite
-    // (`delta_resolution_meta` + `delta_file_state`) during the transaction
-    // above, writing zero external `.bin.zst` or `.json.zst` sidecars.
+    // Standard builds persist SQLite delta metadata (`delta_resolution_meta` +
+    // `delta_file_state`) inside the transaction above and atomically write the
+    // digest-bound `resolver-snapshot.bin.zst` sidecar beside `devmap.sqlite`.
     if disabled_rung {
         // Never write or bind degraded blobs from a `DEVMAP_DISABLE_RUNG` run
         // into the reuse cache; unbind any prior binding so the next build
