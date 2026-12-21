@@ -4376,3 +4376,68 @@ fn external_reuse_dir_tampering_triggers_full_validation_and_fallback() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// Old `DMRSLV02` snapshots (from before `FileIndexMeta` was removed from
+/// `Resolver`) must trigger a clean fallback to full indexing without errors
+/// or corrupt graphs, and the subsequent `DMRSLV03` delta build must achieve
+/// exact query parity with a cold `--full` build.
+#[test]
+fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
+    let root = scratch("delta-dmrslv02-fallback");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 1; }\n",
+    )
+    .unwrap();
+    std::fs::write(src.join("barrel.ts"), "export { compute } from './math';\n").unwrap();
+    std::fs::write(
+        src.join("consumer.ts"),
+        "import { compute } from './barrel';\nexport function run(x: number): number { return compute(x); }\n",
+    )
+    .unwrap();
+
+    build_json(&root);
+    let delta_dir = devmap_store::reuse_cache::delta_reuse_dir(&root);
+
+    // Simulate an older DMRSLV02 resolver snapshot on disk.
+    let old_v2_frame =
+        zstd::stream::encode_all(&b"DMRSLV02\x01\x00\x00\x00\x01\x000"[..], 1).unwrap();
+    std::fs::write(
+        delta_dir.join(devmap_store::reuse_cache::RESOLVER_INDEX_SIDECAR),
+        &old_v2_frame,
+    )
+    .unwrap();
+
+    // Edit math.ts: must fall back cleanly from DMRSLV02 and write a fresh DMRSLV03 snapshot.
+    std::fs::write(
+        src.join("math.ts"),
+        "export function compute(x: number): number { return x + 10; }\n",
+    )
+    .unwrap();
+    let fallback = build_json(&root);
+    assert_eq!(
+        fallback["delta_index_used"].as_bool(),
+        Some(false),
+        "DMRSLV02 snapshot must fall back cleanly to full indexing: {fallback}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "dmrslv02-fallback");
+
+    // Subsequent edit must take the DMRSLV03 delta fast path (computing prior
+    // shared-table keys on demand from SQLite) and match a cold build on every query.
+    std::fs::write(
+        src.join("math.ts"),
+        "function helper(x: number): number { return x * 2; }\nexport function compute(x: number): number { return helper(x) + 10; }\n",
+    )
+    .unwrap();
+    let delta_build = build_json(&root);
+    assert_eq!(
+        delta_build["delta_index_used"].as_bool(),
+        Some(true),
+        "DMRSLV03 delta fast path should activate after fallback rebuild: {delta_build}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "dmrslv03-delta-parity");
+
+    let _ = std::fs::remove_dir_all(&root);
+}

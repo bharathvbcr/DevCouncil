@@ -49,15 +49,16 @@ func (k VerdictCommitKey) valid() bool {
 		k.BaseSHA != "" && k.HeadSHA != "" && k.ToolVersion != ""
 }
 
-// VerdictPatchKey uniquely identifies a deterministic verdict by canonical
-// `git patch-id --stable` on a target base branch, strictly partitioned by
-// tenant (installationID, owner, repo) and salted with toolVersion.
+// VerdictPatchKey uniquely identifies a deterministic verdict by an exact,
+// whitespace-sensitive SHA-256 diff digest on a target base branch, strictly
+// partitioned by tenant (installationID, owner, repo) and salted with
+// toolVersion.
 type VerdictPatchKey struct {
 	InstallationID int64
 	Owner          string
 	Repo           string
 	BaseRef        string
-	TargetPatchID  string
+	DiffDigest     string
 	ToolVersion    string
 }
 
@@ -67,14 +68,14 @@ func (k VerdictPatchKey) normalize() VerdictPatchKey {
 		Owner:          strings.ToLower(strings.TrimSpace(k.Owner)),
 		Repo:           strings.ToLower(strings.TrimSpace(k.Repo)),
 		BaseRef:        strings.TrimSpace(k.BaseRef),
-		TargetPatchID:  strings.ToLower(strings.TrimSpace(k.TargetPatchID)),
+		DiffDigest:     strings.ToLower(strings.TrimSpace(k.DiffDigest)),
 		ToolVersion:    strings.TrimSpace(k.ToolVersion),
 	}
 }
 
 func (k VerdictPatchKey) valid() bool {
 	return k.InstallationID > 0 && k.Owner != "" && k.Repo != "" &&
-		k.BaseRef != "" && k.TargetPatchID != "" && k.ToolVersion != ""
+		k.BaseRef != "" && k.DiffDigest != "" && k.ToolVersion != ""
 }
 
 // CachedVerdict holds deterministic, non-degraded PR Gate and Verify reports
@@ -91,6 +92,9 @@ type CachedVerdict struct {
 	BaseSHA            string        `json:"base_sha"`
 	HeadSHA            string        `json:"head_sha"`
 	ChangedFiles       []string      `json:"changed_files,omitempty"`
+	BlastComplete      bool          `json:"blast_complete,omitempty"`
+	ImpactedFiles      []string      `json:"impacted_files,omitempty"`
+	TouchedSymbols     []string      `json:"touched_symbols,omitempty"`
 	SiblingFingerprint string        `json:"sibling_fingerprint,omitempty"`
 }
 
@@ -173,7 +177,7 @@ func (c *VerdictCache) GetByCommit(key VerdictCommitKey) (CachedVerdict, bool) {
 	return cloneCachedVerdict(entry.verdict), true
 }
 
-// GetByPatchID returns a cloned CachedVerdict for a (baseRef, targetPatchID)
+// GetByPatchID returns a cloned CachedVerdict for a (baseRef, diffDigest)
 // entry if present and unexpired.
 func (c *VerdictCache) GetByPatchID(key VerdictPatchKey) (CachedVerdict, bool) {
 	if c == nil {
@@ -217,6 +221,18 @@ func (c *VerdictCache) Put(commitKey VerdictCommitKey, patchKey VerdictPatchKey,
 	cloned := cloneCachedVerdict(verdict)
 	if len(cloned.ChangedFiles) > 0 {
 		cloned.ChangedFiles = dedupAndSortStrings(cloned.ChangedFiles)
+	}
+	if cloned.BlastComplete && cloned.PRGate.Blast.Complete && !cloned.PRGate.Blast.Error && len(cloned.PRGate.Blast.Degraded) == 0 {
+		if len(cloned.ImpactedFiles) > 0 {
+			cloned.ImpactedFiles = dedupAndSortStrings(cloned.ImpactedFiles)
+		}
+		if len(cloned.TouchedSymbols) > 0 {
+			cloned.TouchedSymbols = dedupAndSortStrings(cloned.TouchedSymbols)
+		}
+	} else {
+		cloned.BlastComplete = false
+		cloned.ImpactedFiles = nil
+		cloned.TouchedSymbols = nil
 	}
 
 	c.mu.Lock()

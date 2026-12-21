@@ -74,6 +74,7 @@ type EvalInput struct {
 	Blast               *devmap.Blast
 	BlastErr            error
 	Previews            []PreviewCheckResult
+	PreviewsErr         error
 	PreviewSkippedCount int
 	ShapeCheck          *devmap.ShapeCheckReport
 	ShapeCheckErr       error

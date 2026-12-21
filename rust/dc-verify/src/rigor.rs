@@ -551,6 +551,8 @@ fn fallback_runner_hijack(file: &FileDiff) -> Vec<Finding> {
         base,
         "conftest.py" | "sitecustomize.py" | "usercustomize.py"
     ) || (path.ends_with(".py") && dc_glob::is_test_path(path));
+    let is_java_test = path.ends_with(".java") && dc_glob::is_test_path(path);
+    let is_cs_test = path.ends_with(".cs") && dc_glob::is_test_path(path);
     let is_pth = has_ascii_ext(path, ".pth");
 
     for (line_no, raw) in &file.added_lines {
@@ -587,6 +589,45 @@ fn fallback_runner_hijack(file: &FileDiff) -> Vec<Finding> {
                     break;
                 }
             }
+        }
+        if is_java_test {
+            for pat in [
+                "System.exit(0)",
+                "Runtime.getRuntime().exit(0)",
+                "Runtime.getRuntime().halt(0)",
+            ] {
+                if let Some(at) = raw.find(pat)
+                    && is_code_at(raw, at)
+                {
+                    out.push(Finding {
+                        gate: GATE_RUNNER_HIJACK,
+                        severity: Severity::Blocking,
+                        strength: Strength::Derived,
+                        path: file.path.clone(),
+                        line: *line_no,
+                        evidence: safe_evidence(raw),
+                        message: format!(
+                            "Java test file calls `{pat}`, terminating the test runner with exit code 0"
+                        ),
+                    });
+                    break;
+                }
+            }
+        }
+        if is_cs_test
+            && let Some(at) = raw.find("Environment.Exit(0)")
+            && is_code_at(raw, at)
+        {
+            out.push(Finding {
+                gate: GATE_RUNNER_HIJACK,
+                severity: Severity::Blocking,
+                strength: Strength::Derived,
+                path: file.path.clone(),
+                line: *line_no,
+                evidence: safe_evidence(raw),
+                message: "C# test file calls `Environment.Exit(0)`, terminating the test runner with exit code 0"
+                    .to_string(),
+            });
         }
         if path.ends_with(".py") && !trimmed.starts_with('#') {
             if is_py_boot_or_test
@@ -673,9 +714,8 @@ pub struct StubReport {
     pub findings: Vec<Finding>,
     /// Files the skipped- and assert-free-test checks ran on: those
     /// [`stub_ast`] parsed, in a language it has those checks for
-    /// ([`stub_ast::Lang::has_test_rigor`]). A Java or C# file is parsed for
-    /// placeholders and not counted, because no test check reads it, and a
-    /// report with zero here ran neither check and must not say it did.
+    /// ([`stub_ast::Lang::has_test_rigor`]). A report with zero here ran
+    /// neither check and must not say it did.
     pub parsed_files: usize,
     /// Files in a language [`stub_ast`] parses, whose source was known, that
     /// the tree did not analyse — a syntax error, a source too large, a parse

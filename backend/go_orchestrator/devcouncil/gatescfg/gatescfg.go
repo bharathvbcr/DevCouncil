@@ -24,6 +24,7 @@ const (
 
 	OriginDefault = "default"
 	OriginConfig  = "config"
+	OriginEnv     = "env"
 	OriginInvalid = "invalid"
 )
 
@@ -186,15 +187,9 @@ func Load(root string) Snapshot {
 	// retired lifecycle hooks ever installed, and `contain` was a mode that
 	// contained nothing — a status line reading `hook_gate: contain` or
 	// `write_gate: true` reported enforcement that did not exist, which is
-	// worse than reporting none. Copies left in an existing config.yaml are
-	// inert and need no migration.
-	//
-	// Detail on the removed keys. It named a
-	// pre-tool-use write gate that DevCouncil's retired lifecycle hooks used to
-	// install; nothing enforces it now. Publishing it in this snapshot let
-	// `gate status` print a knob that did nothing, which is the shape of a
-	// setting that reads as enforcement without being any. A key left in an
-	// existing config.yaml is inert and needs no migration.
+	// worse than reporting none. `execution.hook_gate.mode` is retired and
+	// refused above by ParseVerificationLayer so stale configs fail closed
+	// with a removal hint instead of offering false assurance.
 	return snap
 }
 

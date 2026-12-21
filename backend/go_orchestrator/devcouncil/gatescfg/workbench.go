@@ -1,6 +1,8 @@
 package gatescfg
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -19,11 +21,16 @@ import (
 // the same file, so this is the whole store.
 const WorkbenchDBKey = "workbench.db"
 
+// WorkbenchStateDirEnv is the operator-level environment variable that places
+// per-repository DevCouncil SQLite state on an external directory (such as a
+// persistent volume mount in an ephemeral VM) instead of `<repo>/.devcouncil/`.
+const WorkbenchStateDirEnv = "DEVCOUNCIL_STATE_DIR"
+
 // WorkbenchDB says which database the host reads and where that was decided.
 type WorkbenchDB struct {
 	// Path is the absolute path of the database file.
 	Path string `json:"path"`
-	// Origin is OriginDefault (no key) or OriginConfig.
+	// Origin is OriginDefault (no key), OriginConfig, or OriginEnv.
 	Origin     string `json:"origin"`
 	ConfigPath string `json:"config_path"`
 }
@@ -33,12 +40,17 @@ func DefaultWorkbenchDB(root string) string {
 	return filepath.Join(root, ".devcouncil", "state.sqlite")
 }
 
-// ResolveWorkbenchDB reads `workbench.db` from `.devcouncil/config.yaml` and
-// returns the database the host opens.
+// ResolveWorkbenchDB resolves the database the host opens.
 //
-// The host reads only a repo-local store. The key exists so a repository can
-// name another file, but the file must be inside the repository's `.devcouncil/`
-// directory: never GitPulse's profile database, never anything an operator's
+// When the operator sets `DEVCOUNCIL_STATE_DIR` to an absolute, non-symlink
+// directory, the database is placed deterministically at
+// `<DEVCOUNCIL_STATE_DIR>/<repo-hash>/state.sqlite` with OriginEnv. Symlinks on
+// the state directory, parent directories, or database file are rejected.
+//
+// Otherwise it reads `workbench.db` from `.devcouncil/config.yaml`. The host
+// reads only a repo-local store: the key exists so a repository can name
+// another file, but the file must be inside the repository's `.devcouncil/`
+// directory — never GitPulse's profile database, never anything an operator's
 // typo or a hostile config could point at. Items reach this store by being
 // synced into it (see docs/quickstart.md), so the host and the board are never
 // two writers on one SQLite file.
@@ -49,6 +61,9 @@ func DefaultWorkbenchDB(root string) string {
 // different store than the one configured is the failure this check exists for.
 func ResolveWorkbenchDB(root string) (WorkbenchDB, error) {
 	configPath := filepath.Join(root, ".devcouncil", "config.yaml")
+	if rawEnv := strings.TrimSpace(os.Getenv(WorkbenchStateDirEnv)); rawEnv != "" {
+		return resolveEnvWorkbenchDB(root, configPath, rawEnv)
+	}
 	out := WorkbenchDB{Path: DefaultWorkbenchDB(root), Origin: OriginDefault, ConfigPath: configPath}
 	f, err := flags.OpenRegular(configPath)
 	if err != nil {
@@ -257,6 +272,84 @@ func lexicallyInside(dir, path string) error {
 	rel, err := filepath.Rel(dir, path)
 	if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
 		return fmt.Errorf("%q is not inside %s; the host reads only a repo-local store", path, dir)
+	}
+	return nil
+}
+
+func resolveEnvWorkbenchDB(root, configPath, rawEnv string) (WorkbenchDB, error) {
+	out := WorkbenchDB{Origin: OriginEnv, ConfigPath: configPath}
+	if strings.ContainsRune(rawEnv, 0) {
+		return out, fmt.Errorf("%s contains NUL byte", WorkbenchStateDirEnv)
+	}
+	if !filepath.IsAbs(rawEnv) {
+		return out, fmt.Errorf("%s %q must be an absolute directory path", WorkbenchStateDirEnv, rawEnv)
+	}
+	stateDir := filepath.Clean(rawEnv)
+	repoKey := repoStateHash(root)
+	dbPath := filepath.Join(stateDir, repoKey, "state.sqlite")
+	out.Path = dbPath
+	if err := checkEnvStateDir(stateDir, dbPath); err != nil {
+		return out, fmt.Errorf("%s: %w", WorkbenchStateDirEnv, err)
+	}
+	return out, nil
+}
+
+func repoStateHash(root string) string {
+	canonical := filepath.Clean(root)
+	if abs, err := filepath.Abs(canonical); err == nil {
+		canonical = abs
+	}
+	if resolved, err := safefile.ResolvePath(canonical); err == nil {
+		canonical = resolved
+	}
+	sum := sha256.Sum256([]byte(canonical))
+	return hex.EncodeToString(sum[:8])
+}
+
+// checkEnvStateDir verifies that the operator-configured state directory, its
+// per-repo parent directory, and the target database file do not traverse or
+// terminate in symlinks.
+func checkEnvStateDir(stateDir, dbPath string) error {
+	dbPath = filepath.Clean(dbPath)
+	if err := lexicallyInside(stateDir, dbPath); err != nil {
+		return err
+	}
+	dirInfo, err := os.Lstat(stateDir)
+	if err != nil {
+		if errors.Is(err, fs.ErrNotExist) {
+			return nil
+		}
+		return err
+	}
+	if safefile.IsReparsePoint(dirInfo) {
+		return fmt.Errorf("%q is a symlink; %s must be a real directory", stateDir, WorkbenchStateDirEnv)
+	}
+	if !dirInfo.IsDir() {
+		return fmt.Errorf("%q is not a directory", stateDir)
+	}
+	realDir, err := safefile.ResolvePath(stateDir)
+	if err != nil {
+		return err
+	}
+	parent, err := resolveExistingParent(stateDir, filepath.Dir(dbPath))
+	if err != nil {
+		return err
+	}
+	if err := lexicallyInside(realDir, filepath.Join(parent, filepath.Base(dbPath))); err != nil {
+		return fmt.Errorf("%q resolves outside %s through a symlink", dbPath, stateDir)
+	}
+	info, err := os.Lstat(dbPath)
+	if err != nil {
+		if !errors.Is(err, fs.ErrNotExist) {
+			return err
+		}
+		return nil
+	}
+	if safefile.IsReparsePoint(info) {
+		return fmt.Errorf("%q is a symlink; the store must be a regular file inside %s", dbPath, stateDir)
+	}
+	if info.IsDir() {
+		return fmt.Errorf("%q is a directory, not a database file", dbPath)
 	}
 	return nil
 }

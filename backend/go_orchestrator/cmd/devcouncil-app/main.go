@@ -4,8 +4,12 @@
 // Secrets are read strictly from environment variables or mode-restricted key
 // files (never from CLI argv):
 //   - DEVCOUNCIL_WEBHOOK_SECRET:        GitHub App webhook HMAC-SHA256 secret
-//   - GITPULSE_PR_GATE_APP_SECRET:      shared HMAC secret for gitpulse-relay /v1/pr-gate/app-authorize
+//   - GITPULSE_PR_GATE_APP_SECRET:      shared HMAC secret for gitpulse-relay /v1/pr-gate/app-authorize and review dispatch
+//   - DEVCOUNCIL_REVIEW_CALLBACK_SECRET: HMAC-SHA256 secret for verifying /callbacks/manvi-review completions
 //   - DEVCOUNCIL_APP_PRIVATE_KEY_FILE:  path to PEM RSA private key (or --private-key-file)
+//
+// Credential isolation: devcouncil-app holds GitHub App signing keys and holds
+// zero LLM provider credentials.
 package main
 
 import (
@@ -21,6 +25,7 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgateapp"
 )
@@ -31,6 +36,11 @@ type appConfig struct {
 	privateKeyFile         string
 	githubAPIBase          string
 	relayURL               string
+	enableManviReview      bool
+	relayReviewPath        string
+	reviewCallbackURL      string
+	reviewSignersFile      string
+	reviewSliceBudget      int
 	devcouncilBin          string
 	devmapBin              string
 	dcverifyBin            string
@@ -42,6 +52,7 @@ type appConfig struct {
 	rateLimitPerMinute     int
 	cacheDir               string
 	maxCachedRepos         int
+	cacheMaxBytes          int64
 	snapshotCacheDir       string
 	snapshotCacheMaxBytes  int64
 	verdictCacheMaxEntries int
@@ -49,24 +60,29 @@ type appConfig struct {
 }
 
 func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
+	srv, _, err := buildServerAndCacheFromEnv(cfg)
+	return srv, err
+}
+
+func buildServerAndCacheFromEnv(cfg appConfig) (*prgateapp.Server, *prgateapp.RepoCacheManager, error) {
 	webhookSecret := strings.TrimSpace(os.Getenv("DEVCOUNCIL_WEBHOOK_SECRET"))
 	if webhookSecret == "" {
-		return nil, errors.New("DEVCOUNCIL_WEBHOOK_SECRET environment variable must be set (fail-closed)")
+		return nil, nil, errors.New("DEVCOUNCIL_WEBHOOK_SECRET environment variable must be set (fail-closed)")
 	}
 	if strings.TrimSpace(cfg.appID) == "" {
-		return nil, errors.New("--app-id (or DEVCOUNCIL_APP_ID) is required")
+		return nil, nil, errors.New("--app-id (or DEVCOUNCIL_APP_ID) is required")
 	}
 	keyFile := strings.TrimSpace(cfg.privateKeyFile)
 	if keyFile == "" {
-		return nil, errors.New("--private-key-file (or DEVCOUNCIL_APP_PRIVATE_KEY_FILE) is required")
+		return nil, nil, errors.New("--private-key-file (or DEVCOUNCIL_APP_PRIVATE_KEY_FILE) is required")
 	}
 	pemBytes, err := os.ReadFile(keyFile)
 	if err != nil {
-		return nil, fmt.Errorf("read GitHub App private key file: %w", err)
+		return nil, nil, fmt.Errorf("read GitHub App private key file: %w", err)
 	}
 	privKey, err := prgateapp.ParseRSAPrivateKeyPEM(pemBytes)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	ghClient := &prgateapp.HTTPGitHubClient{
@@ -75,9 +91,12 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		APIBase:    cfg.githubAPIBase,
 	}
 
-	var entChecker prgateapp.EntitlementChecker
+	var (
+		entChecker  prgateapp.EntitlementChecker
+		relaySecret string
+	)
 	if strings.TrimSpace(cfg.relayURL) != "" {
-		relaySecret := strings.TrimSpace(os.Getenv("GITPULSE_PR_GATE_APP_SECRET"))
+		relaySecret = strings.TrimSpace(os.Getenv("GITPULSE_PR_GATE_APP_SECRET"))
 		if relaySecret == "" {
 			relaySecret = strings.TrimSpace(os.Getenv("DEVCOUNCIL_RELAY_TOKEN"))
 		}
@@ -91,9 +110,48 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 	if bin := strings.TrimSpace(cfg.dcredactBin); bin != "" {
 		info, err := os.Stat(bin)
 		if err != nil || info.IsDir() {
-			return nil, fmt.Errorf("resolve --dcredact-bin %q: executable not found", bin)
+			return nil, nil, fmt.Errorf("resolve --dcredact-bin %q: executable not found", bin)
 		}
 		scrubber = &redact.Scrubber{Client: redact.New(bin), RequireBinary: true}
+	}
+
+	var (
+		reviewDispatcher     prgateapp.ReviewDispatcher
+		reviewCallbackSecret string
+		reviewSigners        dc.ReviewSigners
+	)
+	if cfg.enableManviReview {
+		if strings.TrimSpace(cfg.relayURL) == "" {
+			return nil, errors.New("--enable-manvi-review requires --relay-url (or DEVCOUNCIL_RELAY_URL)")
+		}
+		if relaySecret == "" {
+			return nil, errors.New("--enable-manvi-review requires GITPULSE_PR_GATE_APP_SECRET (or DEVCOUNCIL_RELAY_TOKEN)")
+		}
+		if scrubber == nil || !scrubber.RequireBinary {
+			return nil, errors.New("--enable-manvi-review requires pinned --dcredact-bin (or DCREDACT_BIN) with fail-closed redaction")
+		}
+		reviewCallbackSecret = strings.TrimSpace(os.Getenv("DEVCOUNCIL_REVIEW_CALLBACK_SECRET"))
+		if reviewCallbackSecret == "" {
+			return nil, errors.New("--enable-manvi-review requires DEVCOUNCIL_REVIEW_CALLBACK_SECRET environment variable")
+		}
+		signersPath := strings.TrimSpace(cfg.reviewSignersFile)
+		if signersPath == "" {
+			return nil, errors.New("--enable-manvi-review requires --review-signers-file (or DEVCOUNCIL_REVIEW_SIGNERS_FILE)")
+		}
+		var signersErr error
+		reviewSigners, signersErr = dc.LoadReviewSignersFile(signersPath)
+		if signersErr != nil {
+			return nil, fmt.Errorf("load --review-signers-file %q: %w", signersPath, signersErr)
+		}
+		if reviewSigners.Count() == 0 {
+			return nil, fmt.Errorf("--review-signers-file %q defines no trusted review signing keys", signersPath)
+		}
+		reviewDispatcher = &prgateapp.HTTPRelayReviewDispatcher{
+			BaseURL:      strings.TrimSpace(cfg.relayURL),
+			EndpointPath: strings.TrimSpace(cfg.relayReviewPath),
+			ServiceToken: relaySecret,
+			Scrubber:     scrubber,
+		}
 	}
 
 	var repoCache *prgateapp.RepoCacheManager
@@ -102,9 +160,10 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		repoCache, cacheErr = prgateapp.NewRepoCacheManager(prgateapp.RepoCacheConfig{
 			CacheRoot:  dir,
 			MaxMirrors: cfg.maxCachedRepos,
+			MaxBytes:   cfg.cacheMaxBytes,
 		})
 		if cacheErr != nil {
-			return nil, fmt.Errorf("configure --cache-dir %q: %w", dir, cacheErr)
+			return nil, nil, fmt.Errorf("configure --cache-dir %q: %w", dir, cacheErr)
 		}
 	}
 
@@ -112,7 +171,7 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 	if dir := strings.TrimSpace(cfg.snapshotCacheDir); dir != "" {
 		sc, err := prgateapp.NewSnapshotCache(dir, cfg.snapshotCacheMaxBytes)
 		if err != nil {
-			return nil, fmt.Errorf("initialize snapshot cache at %q: %w", dir, err)
+			return nil, nil, fmt.Errorf("initialize snapshot cache at %q: %w", dir, err)
 		}
 		snapshotCache = sc
 	}
@@ -131,17 +190,22 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 	}
 
 	return prgateapp.NewServer(prgateapp.ServerConfig{
-		WebhookSecret:      webhookSecret,
-		GitHub:             ghClient,
-		Entitlements:       entChecker,
-		Runner:             runner,
-		Scrubber:           scrubber,
-		Verdicts:           verdictCache,
-		WorkerCount:        cfg.workers,
-		QueueCapacity:      cfg.queueCapacity,
-		JobTimeout:         cfg.gateTimeout,
-		RateLimitPerMinute: cfg.rateLimitPerMinute,
-	}), nil
+		WebhookSecret:        webhookSecret,
+		GitHub:               ghClient,
+		Entitlements:         entChecker,
+		Runner:               runner,
+		ReviewDispatcher:     reviewDispatcher,
+		ReviewCallbackSecret: reviewCallbackSecret,
+		ReviewCallbackURL:    strings.TrimSpace(cfg.reviewCallbackURL),
+		ReviewSigners:        reviewSigners,
+		ReviewSliceBudget:    cfg.reviewSliceBudget,
+		Scrubber:             scrubber,
+		Verdicts:             verdictCache,
+		WorkerCount:          cfg.workers,
+		QueueCapacity:        cfg.queueCapacity,
+		JobTimeout:           cfg.gateTimeout,
+		RateLimitPerMinute:   cfg.rateLimitPerMinute,
+	}), repoCache, nil
 }
 
 func run(args []string) int {
@@ -152,6 +216,11 @@ func run(args []string) int {
 	fs.StringVar(&cfg.privateKeyFile, "private-key-file", os.Getenv("DEVCOUNCIL_APP_PRIVATE_KEY_FILE"), "Path to GitHub App RSA private key PEM file")
 	fs.StringVar(&cfg.githubAPIBase, "github-api-base", envOr("DEVCOUNCIL_GITHUB_API_BASE", prgateapp.DefaultGitHubAPIBase), "GitHub REST API base URL")
 	fs.StringVar(&cfg.relayURL, "relay-url", os.Getenv("DEVCOUNCIL_RELAY_URL"), "GitPulse Relay base URL for private-repo entitlement enforcement")
+	fs.BoolVar(&cfg.enableManviReview, "enable-manvi-review", envBoolOr("DEVCOUNCIL_ENABLE_MANVI_REVIEW", false), "Enable metered Manvi work.review.pr dispatch via gitpulse-relay")
+	fs.StringVar(&cfg.relayReviewPath, "relay-review-path", envOr("DEVCOUNCIL_RELAY_REVIEW_PATH", prgateapp.DefaultReviewDispatchPath), "GitPulse Relay endpoint path for metered Manvi PR review dispatch")
+	fs.StringVar(&cfg.reviewCallbackURL, "review-callback-url", os.Getenv("DEVCOUNCIL_REVIEW_CALLBACK_URL"), "Optional callback URL for gitpulse-relay review completions")
+	fs.StringVar(&cfg.reviewSignersFile, "review-signers-file", os.Getenv("DEVCOUNCIL_REVIEW_SIGNERS_FILE"), "Path to JSON file of trusted Ed25519 public keys for verifying dc.ReviewRecord attestations")
+	fs.IntVar(&cfg.reviewSliceBudget, "review-slice-budget", envIntOr("DEVCOUNCIL_REVIEW_SLICE_BUDGET", prgateapp.DefaultReviewSliceBudget), "Token budget for InternalReviewSlice built via devmap slice-pr")
 	fs.StringVar(&cfg.devcouncilBin, "devcouncil-bin", os.Getenv("DEVCOUNCIL_BIN"), "Deprecated (ignored): PR gate now executes in-process")
 	fs.StringVar(&cfg.devmapBin, "devmap-bin", os.Getenv("DEVMAP_BIN"), "Path to pinned devmap binary")
 	fs.StringVar(&cfg.dcverifyBin, "dcverify-bin", os.Getenv("DCVERIFY_BIN"), "Path to pinned dcverify binary")
@@ -165,6 +234,7 @@ func run(args []string) int {
 	fs.StringVar(&cfg.cacheDir, "cache-dir", os.Getenv("DEVCOUNCIL_APP_CACHE_DIR"), "Persistent cache root directory for warm per-repo bare git mirrors")
 	fs.IntVar(&cfg.maxCachedRepos, "max-cached-repos", prgateapp.DefaultMaxCachedMirrors, "Maximum warm per-repository git mirrors retained under --cache-dir (LRU)")
 	fs.IntVar(&deprecatedMaxBaseSnapshots, "max-base-snapshots", 0, "Deprecated (ignored): BaseSHA snapshots are now governed by --snapshot-cache-max-bytes")
+	fs.Int64Var(&cfg.cacheMaxBytes, "cache-max-bytes", envInt64Or("DEVCOUNCIL_APP_CACHE_MAX_BYTES", prgateapp.DefaultCacheMaxBytes), "Maximum disk budget in bytes across all warm bare git mirrors under --cache-dir")
 	fs.StringVar(&cfg.snapshotCacheDir, "snapshot-cache-dir", os.Getenv("DEVCOUNCIL_SNAPSHOT_CACHE_DIR"), "Optional directory for read-only standalone BaseSHA devmap.sqlite snapshot cache")
 	fs.Int64Var(&cfg.snapshotCacheMaxBytes, "snapshot-cache-max-bytes", envInt64Or("DEVCOUNCIL_SNAPSHOT_CACHE_MAX_BYTES", prgateapp.DefaultSnapshotCacheMaxBytes), "Maximum disk budget in bytes for the BaseSHA snapshot LRU cache")
 	fs.IntVar(&cfg.verdictCacheMaxEntries, "verdict-cache-max-entries", envIntOr("DEVCOUNCIL_VERDICT_CACHE_MAX_ENTRIES", prgateapp.DefaultVerdictMaxEntries), "Maximum entries in the in-memory PR Gate verdict cache")
@@ -177,7 +247,7 @@ func run(args []string) int {
 		return 64
 	}
 
-	srv, err := buildServerFromEnv(cfg)
+	srv, repoCache, err := buildServerAndCacheFromEnv(cfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "devcouncil-app: %v\n", err)
 		return 2
@@ -196,6 +266,10 @@ func run(args []string) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if repoCache != nil {
+		repoCache.StartJanitor(ctx, prgateapp.DefaultCacheJanitorInterval)
+	}
 
 	errCh := make(chan error, 1)
 	go func() {
@@ -226,6 +300,15 @@ func run(args []string) int {
 func envOr(key, fallback string) string {
 	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
 		return v
+	}
+	return fallback
+}
+
+func envBoolOr(key string, fallback bool) bool {
+	if v := strings.TrimSpace(os.Getenv(key)); v != "" {
+		if b, err := strconv.ParseBool(v); err == nil {
+			return b
+		}
 	}
 	return fallback
 }
