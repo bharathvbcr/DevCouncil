@@ -1044,16 +1044,21 @@ pub fn analyze_incremental(input: IncrementalAnalysisInput<'_>) -> IncrementalAn
 
     // Splice updated dead_symbols for `component_files` into `prev_analysis.dead_symbols`.
     // `analyze_liveness_with_coverage` emits direct dead symbols first (in extraction
-    // order), followed by peeled `only_dead_callers` symbols. Preserve that two-tier
-    // ordering so incremental output matches full analysis byte-for-byte.
+    // order), followed by peeled `only_dead_callers` symbols (in peel-wave then
+    // extraction order). Preserve that exact ordering so incremental output matches
+    // full analysis byte-for-byte.
     let is_peeled = |r: &crate::model::DeadSymbolReport| {
         r.exemption_reason.as_deref() == Some("only_dead_callers")
     };
     let mut new_direct: BTreeMap<String, Vec<crate::model::DeadSymbolReport>> = BTreeMap::new();
-    let mut new_peeled: Vec<crate::model::DeadSymbolReport> = Vec::new();
+    let mut new_peeled_order: Vec<(String, String)> = Vec::new();
+    let mut new_peeled_map: BTreeMap<(String, String), crate::model::DeadSymbolReport> =
+        BTreeMap::new();
     for report in component_liveness.reports {
         if is_peeled(&report) {
-            new_peeled.push(report);
+            let key = (report.file_path.clone(), report.symbol_name.clone());
+            new_peeled_order.push(key.clone());
+            new_peeled_map.insert(key, report);
         } else {
             new_direct
                 .entry(report.file_path.clone())
@@ -1063,17 +1068,27 @@ pub fn analyze_incremental(input: IncrementalAnalysisInput<'_>) -> IncrementalAn
     }
     let mut prev_direct: BTreeMap<String, Vec<crate::model::DeadSymbolReport>> = BTreeMap::new();
     let mut prev_peeled: Vec<crate::model::DeadSymbolReport> = Vec::new();
+    let mut prev_comp_peeled_order: Vec<(String, String)> = Vec::new();
     for report in &input.prev_analysis.dead_symbols {
-        if !component_files.contains(&report.file_path) {
-            if is_peeled(report) {
-                prev_peeled.push(report.clone());
+        if is_peeled(report) {
+            if component_files.contains(&report.file_path) {
+                let key = (report.file_path.clone(), report.symbol_name.clone());
+                prev_comp_peeled_order.push(key.clone());
+                if let Some(updated) = new_peeled_map.remove(&key) {
+                    prev_peeled.push(updated);
+                }
             } else {
-                prev_direct
-                    .entry(report.file_path.clone())
-                    .or_default()
-                    .push(report.clone());
+                prev_peeled.push(report.clone());
             }
+        } else if !component_files.contains(&report.file_path) {
+            prev_direct
+                .entry(report.file_path.clone())
+                .or_default()
+                .push(report.clone());
         }
+    }
+    if prev_comp_peeled_order != new_peeled_order || !new_peeled_map.is_empty() {
+        return fallback_full(&input, IncrementalFallbackReason::GlobalExemptionChanged);
     }
     let mut merged_dead = Vec::with_capacity(input.prev_analysis.dead_symbols.len());
     for ext in input.new_extractions {
@@ -1084,7 +1099,6 @@ pub fn analyze_incremental(input: IncrementalAnalysisInput<'_>) -> IncrementalAn
         }
     }
     merged_dead.extend(prev_peeled);
-    merged_dead.extend(new_peeled);
 
     let mut summary = input.prev_analysis.clone();
     summary.total_files = input.new_extractions.len();

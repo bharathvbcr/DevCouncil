@@ -403,6 +403,7 @@ impl ResolutionMetaSnapshot {
 
 /// Compact delta resolution patch computed while [`Resolver`] is alive, then
 /// applied to [`ResolutionEdgesSnapshot`] AFTER [`Resolver`] has been dropped.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DeltaResolutionPatch {
     pub removed_or_target: BTreeSet<String>,
     pub new_edges: Vec<ResolvedEdge>,

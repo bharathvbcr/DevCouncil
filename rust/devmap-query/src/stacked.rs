@@ -2074,7 +2074,9 @@ pub fn seed_derived_artifacts_and_reuse_caches(
         for entry in entries.flatten() {
             let name = entry.file_name();
             if let Some(s) = name.to_str() {
-                if s.starts_with("resolution-reuse-") && entry.path().is_dir() {
+                if (s.starts_with("resolution-reuse-") || s.starts_with("resolution-delta-"))
+                    && entry.path().is_dir()
+                {
                     let _ = seed_reuse_directory(&entry.path(), &dst_state.join(s))?;
                 }
             }

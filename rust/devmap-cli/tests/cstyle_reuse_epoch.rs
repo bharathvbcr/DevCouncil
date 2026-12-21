@@ -199,7 +199,7 @@ fn status_json(root: &Path, extra: &[&str]) -> serde_json::Value {
 
 fn stage_store(label: &str, older_extractor: bool) -> ScratchDir {
     let root = scratch(label);
-    build(&root, &[]);
+    build(&root, &["--lsp"]);
     assert!(
         !has_stale_edge(&root),
         "this tree must not itself produce a Java -> C edge"

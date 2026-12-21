@@ -5,16 +5,18 @@ use devmap_resolve::resolver::{
 };
 use devmap_resolve::{ResolutionLimits, Resolver, UnresolvedClass};
 use devmap_store::reuse_cache::{
-    apply_reused_lsp_blobs, changed_file_state, changed_file_state_from_hashes,
-    check_delta_sidecars_eligible, finalize_delta_sidecars, load_analysis_extractions_snapshot,
-    load_resolution_edges_snapshot, load_resolution_meta_snapshot, load_resolution_reuse,
-    load_resolver_snapshot, persist_analysis_extractions_snapshot,
-    persist_analysis_extractions_snapshot_streaming, persist_lsp_reuse_with_deps,
-    persist_resolution_edges_snapshot, persist_resolution_edges_snapshot_borrowed,
-    persist_resolution_meta_snapshot, persist_resolution_meta_snapshot_borrowed,
-    persist_resolution_reuse_prewritten, persist_resolver_snapshot,
-    previous_resolution_disabled_rung, read_prior_reuse_digests, reuse_must_fall_back_streamed,
-    unbind_reuse_cache, DiskResolutionChunkSink, LoadedReuse, StreamedReuseMetadata,
+    append_delta_journal_frame, apply_reused_lsp_blobs, changed_file_state,
+    changed_file_state_from_hashes, check_delta_sidecars_eligible, clear_delta_journal,
+    delta_journal_frame_count, finalize_delta_sidecars, finalize_delta_sidecars_with_budget,
+    load_analysis_extractions_snapshot, load_resolution_edges_snapshot,
+    load_resolution_meta_snapshot, load_resolution_reuse, load_resolver_snapshot,
+    persist_analysis_extractions_snapshot, persist_analysis_extractions_snapshot_streaming,
+    persist_lsp_reuse_with_deps, persist_resolution_edges_snapshot,
+    persist_resolution_edges_snapshot_borrowed, persist_resolution_meta_snapshot,
+    persist_resolution_meta_snapshot_borrowed, persist_resolution_reuse_prewritten,
+    persist_resolver_snapshot, previous_resolution_disabled_rung, read_prior_reuse_digests,
+    reuse_must_fall_back_streamed, unbind_reuse_cache, DeltaJournalEntry, DiskResolutionChunkSink,
+    LoadedReuse, StreamedReuseMetadata, DELTA_JOURNAL_COMPACTION_LIMIT,
 };
 use devmap_store::{current_git_head, GenerationWriteOpts, Store, GENERATION_RETENTION};
 
@@ -893,14 +895,17 @@ fn run_build(
     // `DEVMAP_DISABLE_RUNG`) falls back cleanly to the full path below.
     struct DeltaFastPathOutput {
         extractions: Vec<devmap_extract::Extraction>,
+        prev_extractions: Option<Vec<devmap_extract::Extraction>>,
         extraction_snapshot: devmap_extract::progress::FileSnapshot,
         parse_failed_files: serde_json::Value,
         resolution: devmap_resolve::ResolutionResult,
+        prev_resolution: Option<devmap_resolve::ResolutionResult>,
         files_resolved: usize,
         usage: devmap_resolve::resolver::ResolutionBudgetUsage,
         change_state: devmap_store::reuse_cache::ChangedFileState,
         resolver_degraded_reason: Option<String>,
         narrowed_paths: Vec<String>,
+        delta_sidecars_updated: bool,
     }
 
     let mut delta_output: Option<DeltaFastPathOutput> = None;
@@ -966,7 +971,6 @@ fn run_build(
                             ),
                         })
                     })?;
-                    drop(prior_changed_extractions);
                     match delta_outcome {
                         DeltaIndexOutcome::Applied {
                             mutated_buckets, ..
@@ -1004,28 +1008,88 @@ fn run_build(
                                                     let delta_usage = patch.usage;
                                                     let resolver_degraded_reason =
                                                         delta_resolver.degraded_reason();
-                                                    let _ = unbind_reuse_cache(path);
-                                                    let _ = persist_resolver_snapshot(
-                                                        path,
-                                                        &delta_resolver,
-                                                    );
-                                                    let _ = persist_resolution_meta_snapshot(
-                                                        path, &res_meta,
-                                                    );
+                                                    let journal_depth =
+                                                        delta_journal_frame_count(path)
+                                                            .unwrap_or(0);
+                                                    let should_compact = journal_depth + 1
+                                                        >= DELTA_JOURNAL_COMPACTION_LIMIT;
+                                                    let mut delta_sidecars_updated = true;
+                                                    let journal_updated_deps = if should_compact {
+                                                        let _ = unbind_reuse_cache(path);
+                                                        delta_sidecars_updated &=
+                                                            persist_resolver_snapshot(
+                                                                path,
+                                                                &delta_resolver,
+                                                            )
+                                                            .is_ok();
+                                                        delta_sidecars_updated &=
+                                                            persist_resolution_meta_snapshot(
+                                                                path, &res_meta,
+                                                            )
+                                                            .is_ok();
+                                                        std::collections::BTreeMap::new()
+                                                    } else {
+                                                        patch
+                                                            .removed_or_target
+                                                            .iter()
+                                                            .filter_map(|p| {
+                                                                res_meta.file_index_deps.get(p).map(
+                                                                    |deps| {
+                                                                        (p.clone(), deps.clone())
+                                                                    },
+                                                                )
+                                                            })
+                                                            .collect()
+                                                    };
                                                     // Drop Resolver & metadata BEFORE loading
                                                     // heavy edges + analysis extractions to
                                                     // keep peak RSS minimal.
                                                     drop(res_meta);
                                                     drop(delta_resolver);
 
+                                                    let want_incremental_analysis =
+                                                        resolver_degraded_reason.is_none();
+
                                                     match load_resolution_edges_snapshot(path) {
                                                         Ok(mut res_edges) => {
+                                                            let prev_resolution =
+                                                                want_incremental_analysis.then(
+                                                                    || {
+                                                                        devmap_resolve::ResolutionResult {
+                                                                            edges: res_edges
+                                                                                .edges
+                                                                                .clone(),
+                                                                            unresolved: res_edges
+                                                                                .unresolved
+                                                                                .clone(),
+                                                                            receiver_types:
+                                                                                std::collections::BTreeMap::new(),
+                                                                            reexport_chains:
+                                                                                std::collections::BTreeMap::new(),
+                                                                        }
+                                                                    },
+                                                                );
+                                                            let journal_patch_parts =
+                                                                (!should_compact).then(|| {
+                                                                    (
+                                                                        patch
+                                                                            .removed_or_target
+                                                                            .clone(),
+                                                                        patch.new_edges.clone(),
+                                                                        patch
+                                                                            .new_unresolved
+                                                                            .clone(),
+                                                                    )
+                                                                });
                                                             let partial_res =
                                                                 res_edges.apply_delta(patch);
-                                                            let _ =
-                                                                persist_resolution_edges_snapshot(
-                                                                    path, &res_edges,
-                                                                );
+                                                            if should_compact {
+                                                                delta_sidecars_updated &=
+                                                                    persist_resolution_edges_snapshot(
+                                                                        path, &res_edges,
+                                                                    )
+                                                                    .is_ok();
+                                                            }
                                                             let resolution =
                                                                 res_edges.finish_into(partial_res);
 
@@ -1033,6 +1097,19 @@ fn run_build(
                                                                 path,
                                                             ) {
                                                                 Ok(mut analysis_extractions) => {
+                                                                    let prev_extractions =
+                                                                        want_incremental_analysis
+                                                                            .then(|| {
+                                                                                analysis_extractions
+                                                                                    .clone()
+                                                                            });
+                                                                    let journal_changed_extractions =
+                                                                        (!should_compact).then(
+                                                                            || {
+                                                                                changed_extractions
+                                                                                    .clone()
+                                                                            },
+                                                                        );
                                                                     let mut changed_by_path: std::collections::HashMap<
                                                                             String,
                                                                             devmap_extract::Extraction,
@@ -1064,11 +1141,55 @@ fn run_build(
                                                                                     .into_values(),
                                                                             );
                                                                     }
-                                                                    let _ = persist_analysis_extractions_snapshot_streaming(
+                                                                    if should_compact {
+                                                                        delta_sidecars_updated &= persist_analysis_extractions_snapshot_streaming(
                                                                             path,
                                                                             &analysis_extractions,
                                                                             Some(&scanned_change.changed),
+                                                                        )
+                                                                        .is_ok();
+                                                                        if delta_sidecars_updated {
+                                                                            delta_sidecars_updated &=
+                                                                                clear_delta_journal(path)
+                                                                                    .is_ok();
+                                                                        }
+                                                                    } else if let (
+                                                                        Some(journal_changed),
+                                                                        Some((
+                                                                            removed_or_target,
+                                                                            new_edges,
+                                                                            new_unresolved,
+                                                                        )),
+                                                                    ) = (
+                                                                        journal_changed_extractions,
+                                                                        journal_patch_parts,
+                                                                    ) {
+                                                                        let _ = unbind_reuse_cache(
+                                                                            path,
                                                                         );
+                                                                        let entry =
+                                                                            DeltaJournalEntry {
+                                                                                changed_extractions:
+                                                                                    journal_changed,
+                                                                                prior_changed_extractions:
+                                                                                    prior_changed_extractions
+                                                                                        .unwrap_or_default(),
+                                                                                deleted_paths,
+                                                                                updated_file_index_deps:
+                                                                                    journal_updated_deps,
+                                                                                removed_or_target,
+                                                                                new_edges,
+                                                                                new_unresolved,
+                                                                            };
+                                                                        delta_sidecars_updated =
+                                                                            append_delta_journal_frame(
+                                                                                path, &entry,
+                                                                            )
+                                                                            .is_ok();
+                                                                    } else {
+                                                                        delta_sidecars_updated =
+                                                                            false;
+                                                                    }
                                                                     let extraction_snapshot =
                                                                         delta_extract_progress
                                                                             .snapshot();
@@ -1096,9 +1217,11 @@ fn run_build(
                                                                         DeltaFastPathOutput {
                                                                             extractions:
                                                                                 analysis_extractions,
+                                                                            prev_extractions,
                                                                             extraction_snapshot,
                                                                             parse_failed_files,
                                                                             resolution,
+                                                                            prev_resolution,
                                                                             files_resolved:
                                                                                 target_count,
                                                                             usage: delta_usage,
@@ -1106,6 +1229,7 @@ fn run_build(
                                                                                 scanned_change,
                                                                             resolver_degraded_reason,
                                                                             narrowed_paths,
+                                                                            delta_sidecars_updated,
                                                                         },
                                                                     );
                                                                 }
@@ -1167,10 +1291,12 @@ fn run_build(
     let delta_index_used = delta_output.is_some();
     let (
         extractions,
+        prev_extractions,
         extraction_snapshot,
         parse_budget,
         parse_failed_files,
         resolution,
+        prev_resolution,
         files_resolved,
         streamed_reuse_meta,
         prior_reuse_digests,
@@ -1185,6 +1311,9 @@ fn run_build(
         lsp_file_enrichments,
         delta_narrowed_paths,
         all_blobs_match_binding,
+        can_persist_delta,
+        write_legacy_reuse_blobs,
+        delta_sidecars_updated,
     ) = if let Some(delta) = delta_output {
         drop(scanned_hashes);
         drop(manifests);
@@ -1209,10 +1338,12 @@ fn run_build(
             .collect();
         (
             delta.extractions,
+            delta.prev_extractions,
             delta.extraction_snapshot,
             parse_budget,
             delta.parse_failed_files,
             delta.resolution,
+            delta.prev_resolution,
             delta.files_resolved,
             StreamedReuseMetadata::default(),
             std::collections::BTreeMap::new(),
@@ -1227,6 +1358,9 @@ fn run_build(
             std::collections::BTreeMap::new(),
             delta.narrowed_paths,
             true,
+            true,
+            false,
+            delta.delta_sidecars_updated,
         )
     } else {
         // Only now, with the tree known to have moved, read source bytes and
@@ -1357,17 +1491,25 @@ fn run_build(
         }
         drop(reuse_diagnostics);
         let mut reused_any = !reused_files.is_empty();
+        // Standard non-LSP builds with delta sidecars active do not emit
+        // legacy per-file `.json.zst` reuse blobs. Keep writing them when
+        // `--lsp` is requested or when the resolver cannot snapshot.
+        let write_legacy_reuse_blobs = !disabled_rung && (*lsp || !resolver.can_snapshot());
         // Capture prior reuse-blob digests before unbinding so unchanged files
         // carry forward their authenticated SHA-256 digests without re-reading
         // disk after Stage 2 streams freshly resolved blobs chunk-by-chunk.
         let prior_reuse_digests = if !disabled_rung {
-            let digests = read_prior_reuse_digests(path);
+            let digests = if write_legacy_reuse_blobs {
+                read_prior_reuse_digests(path)
+            } else {
+                std::collections::BTreeMap::new()
+            };
             let _ = unbind_reuse_cache(path);
             digests
         } else {
             std::collections::BTreeMap::new()
         };
-        let mut chunk_sink = DiskResolutionChunkSink::new(path, !disabled_rung, *lsp)
+        let mut chunk_sink = DiskResolutionChunkSink::new(path, write_legacy_reuse_blobs, *lsp)
             .map_err(|err| anyhow::anyhow!("stage 2 sidecar stream init failed: {err}"))?;
         let mut summary = resolver
             .resolve_all_streaming_with_limits_reusing(
@@ -1528,10 +1670,12 @@ fn run_build(
         }
         (
             extractions,
+            None,
             extraction_snapshot,
             parse_budget,
             parse_failed_files,
             resolution,
+            None,
             files_resolved,
             streamed_reuse_meta,
             prior_reuse_digests,
@@ -1546,6 +1690,9 @@ fn run_build(
             lsp_file_enrichments,
             Vec::new(),
             all_blobs_match_binding,
+            can_persist_delta,
+            write_legacy_reuse_blobs,
+            false,
         )
     };
     progress.stage(
@@ -1564,12 +1711,91 @@ fn run_build(
     // a later `devmap manifest` reading the store inherits it rather
     // than recomputing a clean answer. The inventory is the one taken
     // beside the scan, manifests included.
-    let mut analysis = devmap_analyze::analyze_with_packages(
-        &extractions,
-        &resolution,
-        discovery_inventory.coverage(),
-        Some(&package_manifests),
-    );
+    let (mut analysis, architecture, incremental_analysis_used) =
+        if delta_index_used && !*full && !*lsp && resolver_degraded_reason.is_none() {
+            let prev_analysis = store.latest_analysis().ok().flatten();
+            let prev_architecture = store.latest_architecture().ok().flatten();
+            match (prev_extractions, prev_resolution, prev_analysis) {
+                (Some(prev_exts), Some(prev_res), Some(prev_analysis)) => {
+                    let affected_set: std::collections::BTreeSet<String> =
+                        delta_narrowed_paths.iter().cloned().collect();
+                    let deleted_set = std::collections::BTreeSet::new();
+                    let inc = devmap_analyze::analyze_incremental(
+                        devmap_analyze::IncrementalAnalysisInput {
+                            prev_extractions: &prev_exts,
+                            prev_resolution: &prev_res,
+                            prev_analysis: &prev_analysis,
+                            new_extractions: &extractions,
+                            new_resolution: &resolution,
+                            discovery: discovery_inventory.coverage(),
+                            packages: Some(&package_manifests),
+                            affected_files: &affected_set,
+                            deleted_files: &deleted_set,
+                            full: *full,
+                            manifest_changed: false,
+                        },
+                    );
+                    let architecture = match prev_architecture {
+                        Some(prev_arch) => {
+                            devmap_store::architecture::derive_generation_architecture_incremental(
+                                0,
+                                &prev_arch,
+                                &prev_exts,
+                                &extractions,
+                                &prev_res,
+                                &resolution,
+                                &inc.summary,
+                                &affected_set,
+                                &deleted_set,
+                                inc.communities_changed || *full,
+                            )
+                        }
+                        None => devmap_store::architecture::derive_generation_architecture(
+                            0,
+                            &extractions,
+                            &resolution,
+                            &inc.summary,
+                        ),
+                    };
+                    drop(prev_exts);
+                    drop(prev_res);
+                    (inc.summary, architecture, inc.incremental)
+                }
+                (prev_exts, prev_res, _) => {
+                    drop(prev_exts);
+                    drop(prev_res);
+                    let analysis = devmap_analyze::analyze_with_packages(
+                        &extractions,
+                        &resolution,
+                        discovery_inventory.coverage(),
+                        Some(&package_manifests),
+                    );
+                    let architecture = devmap_store::architecture::derive_generation_architecture(
+                        0,
+                        &extractions,
+                        &resolution,
+                        &analysis,
+                    );
+                    (analysis, architecture, false)
+                }
+            }
+        } else {
+            drop(prev_extractions);
+            drop(prev_resolution);
+            let analysis = devmap_analyze::analyze_with_packages(
+                &extractions,
+                &resolution,
+                discovery_inventory.coverage(),
+                Some(&package_manifests),
+            );
+            let architecture = devmap_store::architecture::derive_generation_architecture(
+                0,
+                &extractions,
+                &resolution,
+                &analysis,
+            );
+            (analysis, architecture, false)
+        };
     // What the resolver knows about its own run and the analysis cannot see: a
     // rung switched off (`DEVMAP_DISABLE_RUNG`) makes a measurement, not a map,
     // and Rust files that carry payloads from before the scope facts abstain.
@@ -1593,12 +1819,6 @@ fn run_build(
     } else {
         Vec::new()
     };
-    let architecture = devmap_store::architecture::derive_generation_architecture(
-        0,
-        &extractions,
-        &resolution,
-        &analysis,
-    );
     let explicit_affected = split_csv(affected_flag);
     let trust_affected_resolution_scope = !*full
         && !full_resolve
@@ -1704,39 +1924,43 @@ fn run_build(
             ));
         }
     } else if delta_index_used {
-        if let Err(error) = progress.timed("persist:reuse_cache", || {
-            finalize_delta_sidecars(path, &store, gen_id)
-        }) {
-            progress.display.diagnostic(format_args!(
-                "resolution reuse: the generation was committed but the delta reuse binding was not updated: {error}"
-            ));
+        if delta_sidecars_updated {
+            if let Err(error) = progress.timed("persist:reuse_cache", || {
+                finalize_delta_sidecars(path, &store, gen_id)
+            }) {
+                progress.display.diagnostic(format_args!(
+                    "resolution reuse: the generation was committed but the delta reuse binding was not updated: {error}"
+                ));
+            }
         }
     } else if let Err(error) = progress.timed("persist:reuse_cache", || {
-        if !*lsp && budget_gaps.is_empty() {
-            let _ = persist_analysis_extractions_snapshot(path, &extractions);
-        }
-        persist_resolution_reuse_prewritten(
-            path,
-            &store,
-            gen_id,
-            &extractions,
-            &prior_reuse_digests,
-            &streamed_reuse_meta.written_digests,
-            streamed_reuse_meta.reuse_blob_error.as_deref(),
-            full_resolve,
-            &limits,
-            usage,
-        )?;
-        if !*lsp && budget_gaps.is_empty() {
-            let _ = finalize_delta_sidecars(path, &store, gen_id);
-        }
-        if *lsp {
-            persist_lsp_reuse_with_deps(
-                path,
-                &extractions,
-                &streamed_reuse_meta.lsp_index_deps,
-                &lsp_file_enrichments,
-            )?;
+        if can_persist_delta && budget_gaps.is_empty() {
+            persist_analysis_extractions_snapshot(path, &extractions)?;
+            let _ = clear_delta_journal(path);
+            finalize_delta_sidecars_with_budget(path, &store, gen_id, &limits, usage)?;
+        } else {
+            if write_legacy_reuse_blobs {
+                persist_resolution_reuse_prewritten(
+                    path,
+                    &store,
+                    gen_id,
+                    &extractions,
+                    &prior_reuse_digests,
+                    &streamed_reuse_meta.written_digests,
+                    streamed_reuse_meta.reuse_blob_error.as_deref(),
+                    full_resolve,
+                    &limits,
+                    usage,
+                )?;
+            }
+            if *lsp {
+                persist_lsp_reuse_with_deps(
+                    path,
+                    &extractions,
+                    &streamed_reuse_meta.lsp_index_deps,
+                    &lsp_file_enrichments,
+                )?;
+            }
         }
         Ok::<(), String>(())
     }) {
@@ -1881,6 +2105,7 @@ fn run_build(
                 "files_indexed": analysis.total_files,
                 "files_resolved": files_resolved,
                 "delta_index_used": delta_index_used,
+                "incremental_analysis_used": incremental_analysis_used,
                 // Its own number, never folded into the parse-failure
                 // count: a refused file is fixed by making it smaller or
                 // readable, a parse failure by a grammar, and an operator

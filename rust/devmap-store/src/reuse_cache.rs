@@ -19,9 +19,10 @@ use devmap_resolve::lsp::{
     LspSiteKey, LSP_SERVERS,
 };
 use devmap_resolve::resolver::{
-    resolution_reuse_dir_name, ChunkFileOutput, ResolutionBudgetUsage, ResolutionChunkSink,
-    ResolutionEdgesSnapshot, ResolutionMetaSnapshot, ResolutionStateSnapshot, ResolveReuse,
-    ReuseBudgetReceipt, ReusedFileResolution, RESOLUTION_REUSE_EPOCH,
+    resolution_reuse_dir_name, ChunkFileOutput, DeltaIndexOutcome, DeltaResolutionPatch,
+    ResolutionBudgetUsage, ResolutionChunkSink, ResolutionEdgesSnapshot, ResolutionMetaSnapshot,
+    ResolutionStateSnapshot, ResolveReuse, ReuseBudgetReceipt, ReusedFileResolution,
+    RESOLUTION_REUSE_EPOCH,
 };
 use devmap_resolve::{
     LimitPolicy, ResolutionLimits, ResolutionResult, ResolvedEdge, Resolver, UnresolvedReference,
@@ -43,8 +44,15 @@ pub const RESOLVER_INDEX_SIDECAR: &str = "resolver-index.bin.zst";
 pub const RESOLUTION_META_SIDECAR: &str = "resolution-meta.bin.zst";
 pub const RESOLUTION_STATE_SIDECAR: &str = "resolution-state.bin.zst";
 pub const ANALYSIS_EXTRACTIONS_SIDECAR: &str = "analysis-extractions.bin.zst";
+pub const DELTA_JOURNAL_PREFIX: &str = "delta-journal-";
+pub const DELTA_JOURNAL_SUFFIX: &str = ".bin.zst";
+/// Maximum number of delta journal frames before compacting back into the four
+/// base sidecar snapshots.
+pub const DELTA_JOURNAL_COMPACTION_LIMIT: usize = 8;
+const DELTA_BUDGET_FILE: &str = "budget.json";
 const BLOBS_FINGERPRINT_FILE: &str = "blobs-fingerprint.json";
 pub const SIDECAR_STAMP_FILE: &str = "sidecar-stamp.json";
+const DELTA_JOURNAL_MAGIC: &[u8; 8] = b"DMDJRN01";
 /// Fast zstd compression level for generation-bound delta sidecars.
 const SIDECAR_ZSTD_LEVEL: i32 = 1;
 
@@ -316,6 +324,7 @@ pub struct StreamedSidecarFiles {
     edges_path: Option<PathBuf>,
     unresolved_path: Option<PathBuf>,
     deps_path: Option<PathBuf>,
+    unresolved_sites: Vec<Option<devmap_resolve::model::SiteBytes>>,
     pub reuse_meta: StreamedReuseMetadata,
 }
 
@@ -368,6 +377,11 @@ impl StreamedSidecarFiles {
             let _ = std::fs::remove_file(&path);
             res?;
         }
+        if self.unresolved_sites.len() == unresolved.len() {
+            for (u, site) in unresolved.iter_mut().zip(self.unresolved_sites.drain(..)) {
+                u.site = site;
+            }
+        }
         if let Some(path) = self.deps_path.take() {
             let _ = std::fs::remove_file(&path);
         }
@@ -405,6 +419,7 @@ pub struct DiskResolutionChunkSink {
     unresolved_enc: Option<ZstdFileEncoder>,
     deps_enc: Option<ZstdFileEncoder>,
     scratch: Vec<u8>,
+    unresolved_sites: Vec<Option<devmap_resolve::model::SiteBytes>>,
     reuse_meta: StreamedReuseMetadata,
 }
 
@@ -439,6 +454,7 @@ impl DiskResolutionChunkSink {
             unresolved_enc: None,
             deps_enc: None,
             scratch: Vec::with_capacity(256 * 1024),
+            unresolved_sites: Vec::new(),
             reuse_meta: StreamedReuseMetadata::default(),
         };
         sink.open_encoders()?;
@@ -486,6 +502,7 @@ impl DiskResolutionChunkSink {
             edges_path: self.edges_path.take(),
             unresolved_path: self.unresolved_path.take(),
             deps_path: self.deps_path.take(),
+            unresolved_sites: std::mem::take(&mut self.unresolved_sites),
             reuse_meta: std::mem::take(&mut self.reuse_meta),
         })
     }
@@ -498,6 +515,7 @@ impl ResolutionChunkSink for DiskResolutionChunkSink {
         self.reuse_meta.produced_paths.clear();
         self.reuse_meta.lsp_index_deps.clear();
         self.reuse_meta.reuse_blob_error = None;
+        self.unresolved_sites.clear();
         self.open_encoders()
     }
 
@@ -556,6 +574,10 @@ impl ResolutionChunkSink for DiskResolutionChunkSink {
                 }
             }
             chunk_edges.extend(file.edges);
+            if self.retain_lsp_index_deps {
+                self.unresolved_sites
+                    .extend(file.unresolved.iter().map(|u| u.site));
+            }
             chunk_unresolved.extend(file.unresolved);
         }
 
@@ -601,10 +623,170 @@ impl Drop for DiskResolutionChunkSink {
     }
 }
 
+/// Compact per-build delta payload persisted in an append-only journal frame
+/// inside [`delta_reuse_dir`] so consecutive delta builds avoid rewriting all
+/// four monolithic `.bin.zst` base sidecars.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DeltaJournalEntry {
+    pub changed_extractions: Vec<Extraction>,
+    pub prior_changed_extractions: Vec<Extraction>,
+    pub deleted_paths: Vec<String>,
+    pub updated_file_index_deps: BTreeMap<String, Vec<u64>>,
+    pub removed_or_target: BTreeSet<String>,
+    pub new_edges: Vec<ResolvedEdge>,
+    pub new_unresolved: Vec<UnresolvedReference>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DeltaJournalFrame {
+    seq: u32,
+    stamp: DeltaSidecarStamp,
+    entry: DeltaJournalEntry,
+}
+
+fn delta_journal_file_name(seq: u32) -> String {
+    format!("{DELTA_JOURNAL_PREFIX}{seq:04}{DELTA_JOURNAL_SUFFIX}")
+}
+
+/// Remove all `delta-journal-*.bin.zst` files from `delta_reuse_dir(repo)`.
+pub fn clear_delta_journal(repo: &Path) -> std::io::Result<()> {
+    let delta_dir = delta_reuse_dir(repo);
+    let entries = match std::fs::read_dir(&delta_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        if name_str.starts_with(DELTA_JOURNAL_PREFIX) && name_str.ends_with(DELTA_JOURNAL_SUFFIX) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
+    Ok(())
+}
+
+fn list_delta_journal_paths(repo: &Path) -> Result<Vec<(u32, PathBuf)>, String> {
+    let delta_dir = delta_reuse_dir(repo);
+    let entries = match std::fs::read_dir(&delta_dir) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(error) => return Err(format!("read {}: {error}", delta_dir.display())),
+    };
+    let mut frames: Vec<(u32, PathBuf)> = Vec::new();
+    for entry in entries {
+        let entry = entry.map_err(|e| format!("read delta dir entry: {e}"))?;
+        let name = entry.file_name();
+        let Some(name_str) = name.to_str() else {
+            continue;
+        };
+        let Some(rest) = name_str.strip_prefix(DELTA_JOURNAL_PREFIX) else {
+            continue;
+        };
+        let Some(seq_str) = rest.strip_suffix(DELTA_JOURNAL_SUFFIX) else {
+            continue;
+        };
+        let Ok(seq) = seq_str.parse::<u32>() else {
+            let _ = clear_delta_journal(repo);
+            return Err(format!("malformed delta journal file name {name_str}"));
+        };
+        if seq == 0 {
+            let _ = clear_delta_journal(repo);
+            return Err(format!("invalid delta journal sequence 0 in {name_str}"));
+        }
+        frames.push((seq, entry.path()));
+    }
+    frames.sort_unstable_by_key(|(seq, _)| *seq);
+    for (idx, (seq, path)) in frames.iter().enumerate() {
+        let expected = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+        if *seq != expected {
+            let _ = clear_delta_journal(repo);
+            return Err(format!(
+                "delta journal sequence gap: expected {expected}, found {seq} at {}",
+                path.display()
+            ));
+        }
+    }
+    Ok(frames)
+}
+
+/// Number of valid contiguous delta journal frames currently stored in
+/// `delta_reuse_dir(repo)`. Clears the journal and returns `Err` if the
+/// sequence is corrupt or non-contiguous.
+pub fn delta_journal_frame_count(repo: &Path) -> Result<usize, String> {
+    Ok(list_delta_journal_paths(repo)?.len())
+}
+
+/// Atomically append a checksummed zstd delta journal frame into
+/// `delta_reuse_dir(repo)`, returning the new journal frame count.
+pub fn append_delta_journal_frame(repo: &Path, entry: &DeltaJournalEntry) -> Result<usize, String> {
+    let current_count = delta_journal_frame_count(repo)?;
+    let next_seq = u32::try_from(current_count + 1)
+        .map_err(|_| "delta journal sequence overflow".to_string())?;
+    let frame = DeltaJournalFrame {
+        seq: next_seq,
+        stamp: current_delta_sidecar_stamp()?,
+        entry: entry.clone(),
+    };
+    let target = delta_reuse_dir(repo).join(delta_journal_file_name(next_seq));
+    write_sidecar_zst_atomic(&target, |enc| {
+        devmap_resolve::resolver::bincodec::write_sidecar_header(enc, DELTA_JOURNAL_MAGIC)?;
+        devmap_resolve::resolver::bincodec::to_writer(enc, &frame).map_err(|e| e.to_string())
+    })?;
+    Ok(current_count + 1)
+}
+
+fn load_delta_journal_frames(repo: &Path) -> Result<Vec<DeltaJournalFrame>, String> {
+    let paths = list_delta_journal_paths(repo)?;
+    if paths.is_empty() {
+        return Ok(Vec::new());
+    }
+    let expected_stamp = current_delta_sidecar_stamp()?;
+    let mut frames = Vec::with_capacity(paths.len());
+    for (expected_seq, path) in paths {
+        let decoded = (|| -> Result<DeltaJournalFrame, String> {
+            let mut decoder = open_sidecar_zst_reader(&path)?;
+            devmap_resolve::resolver::bincodec::verify_sidecar_header(
+                &mut decoder,
+                DELTA_JOURNAL_MAGIC,
+            )?;
+            let frame: DeltaJournalFrame = devmap_resolve::resolver::bincodec::from_reader(decoder)
+                .map_err(|e| {
+                    format!("delta journal frame {} decode failed: {e}", path.display())
+                })?;
+            if frame.seq != expected_seq {
+                return Err(format!(
+                    "delta journal sequence mismatch in {}: expected {expected_seq}, got {}",
+                    path.display(),
+                    frame.seq
+                ));
+            }
+            if frame.stamp != expected_stamp {
+                return Err(format!(
+                    "delta journal stamp mismatch in {}",
+                    path.display()
+                ));
+            }
+            Ok(frame)
+        })();
+        match decoded {
+            Ok(frame) => frames.push(frame),
+            Err(err) => {
+                let _ = clear_delta_journal(repo);
+                return Err(err);
+            }
+        }
+    }
+    Ok(frames)
+}
+
 /// Check whether the persisted delta sidecars (`resolver-index.bin.zst`,
 /// `resolution-meta.bin.zst`, `resolution-state.bin.zst`,
-/// `analysis-extractions.bin.zst`) are present, bound to `store`'s latest
-/// generation, and compatible with `limits`.
+/// `analysis-extractions.bin.zst`) and any appended delta journal frames are
+/// present, bound to `store`'s latest generation, and compatible with `limits`.
 pub fn check_delta_sidecars_eligible(
     repo: &Path,
     store: &Store,
@@ -629,7 +811,6 @@ pub fn check_delta_sidecars_eligible(
     }
     let dir = reuse_dir(repo);
     let delta_dir = delta_reuse_dir(repo);
-    check_reuse_binding(&dir, store)?;
     check_reuse_binding(&delta_dir, store)?;
     let expected_stamp = current_delta_sidecar_stamp()?;
     let stamp_bytes = std::fs::read(delta_dir.join(SIDECAR_STAMP_FILE))
@@ -641,8 +822,12 @@ pub fn check_delta_sidecars_eligible(
             "delta sidecar stamp mismatch (schema/epoch/analyzer/codec/binary changed): saved={saved_stamp:?}, expected={expected_stamp:?}"
         ));
     }
-    let receipt_bytes = std::fs::read(dir.join("budget.json"))
-        .map_err(|e| format!("budget.json unreadable: {e}"))?;
+    let delta_budget_path = delta_dir.join(DELTA_BUDGET_FILE);
+    let receipt_bytes = match std::fs::read(&delta_budget_path) {
+        Ok(bytes) => bytes,
+        Err(_) => std::fs::read(dir.join(DELTA_BUDGET_FILE))
+            .map_err(|e| format!("budget.json unreadable: {e}"))?,
+    };
     let receipt: ReuseBudgetReceipt = serde_json::from_slice(&receipt_bytes)
         .map_err(|e| format!("budget.json malformed: {e}"))?;
     if !limits_match(&receipt, limits) {
@@ -658,23 +843,47 @@ pub fn check_delta_sidecars_eligible(
             return Err(format!("missing sidecar {name}"));
         }
     }
-    let saved_fp = std::fs::read_to_string(delta_dir.join(BLOBS_FINGERPRINT_FILE))
-        .map_err(|e| format!("{BLOBS_FINGERPRINT_FILE} unreadable: {e}"))?;
-    let current_fp = reuse_blobs_fingerprint(&dir)?;
-    if saved_fp.trim() != current_fp {
-        return Err("reuse cache blobs changed externally".to_string());
+    let fp_path = delta_dir.join(BLOBS_FINGERPRINT_FILE);
+    if fp_path.is_file() && dir.is_dir() {
+        let saved_fp = std::fs::read_to_string(&fp_path)
+            .map_err(|e| format!("{BLOBS_FINGERPRINT_FILE} unreadable: {e}"))?;
+        let current_fp = reuse_blobs_fingerprint(&dir)?;
+        if saved_fp.trim() != current_fp {
+            return Err("reuse cache blobs changed externally".to_string());
+        }
     }
+    // Validate contiguous delta journal sequence (clears journal on corruption).
+    let _ = delta_journal_frame_count(repo)?;
     Ok(())
 }
 
-/// Stream-load and verify the persisted [`Resolver`] snapshot from `delta_reuse_dir(repo)`.
+/// Stream-load and verify the persisted [`Resolver`] snapshot from `delta_reuse_dir(repo)`,
+/// replaying any appended delta journal frames on top of the base snapshot.
 pub fn load_resolver_snapshot(
     repo: &Path,
     manifests: &devmap_extract::ProjectManifests,
 ) -> Result<Resolver, String> {
     let path = delta_reuse_dir(repo).join(RESOLVER_INDEX_SIDECAR);
     let decoder = open_sidecar_zst_reader(&path)?;
-    Resolver::read_snapshot(decoder, manifests)
+    let mut resolver = Resolver::read_snapshot(decoder, manifests)?;
+    let frames = load_delta_journal_frames(repo)?;
+    for frame in frames {
+        match resolver.update_extractions_delta(
+            &frame.entry.changed_extractions,
+            &frame.entry.prior_changed_extractions,
+            &frame.entry.deleted_paths,
+        ) {
+            DeltaIndexOutcome::Applied { .. } => {}
+            DeltaIndexOutcome::FallbackRequired(reason) => {
+                let _ = clear_delta_journal(repo);
+                return Err(format!(
+                    "delta journal resolver replay fallback at seq {}: {reason}",
+                    frame.seq
+                ));
+            }
+        }
+    }
+    Ok(resolver)
 }
 
 /// Stream-persist the [`Resolver`] snapshot atomically into `delta_reuse_dir(repo)`.
@@ -683,11 +892,24 @@ pub fn persist_resolver_snapshot(repo: &Path, resolver: &Resolver) -> Result<(),
     write_sidecar_zst_atomic(&target, |enc| resolver.write_snapshot(enc))
 }
 
-/// Stream-load the lightweight [`ResolutionMetaSnapshot`] from `delta_reuse_dir(repo)`.
+/// Stream-load the lightweight [`ResolutionMetaSnapshot`] from `delta_reuse_dir(repo)`,
+/// replaying any appended delta journal frames on top of the base snapshot.
 pub fn load_resolution_meta_snapshot(repo: &Path) -> Result<ResolutionMetaSnapshot, String> {
     let path = delta_reuse_dir(repo).join(RESOLUTION_META_SIDECAR);
     let decoder = open_sidecar_zst_reader(&path)?;
-    ResolutionMetaSnapshot::read_from(decoder)
+    let mut meta = ResolutionMetaSnapshot::read_from(decoder)?;
+    let frames = load_delta_journal_frames(repo)?;
+    for frame in frames {
+        for deleted in &frame.entry.deleted_paths {
+            meta.file_index_deps.remove(deleted);
+        }
+        for (file_path, deps) in frame.entry.updated_file_index_deps {
+            meta.file_index_deps.insert(file_path, deps);
+        }
+        meta.seam_state
+            .apply_delta(&frame.entry.changed_extractions, &frame.entry.deleted_paths);
+    }
+    Ok(meta)
 }
 
 /// Stream-persist [`ResolutionMetaSnapshot`] from borrowed slices into `delta_reuse_dir(repo)`.
@@ -712,11 +934,24 @@ pub fn persist_resolution_meta_snapshot(
     write_sidecar_zst_atomic(&target, |enc| meta.write_to(enc))
 }
 
-/// Stream-load [`ResolutionEdgesSnapshot`] from `delta_reuse_dir(repo)`.
+/// Stream-load [`ResolutionEdgesSnapshot`] from `delta_reuse_dir(repo)`,
+/// replaying any appended delta journal frames on top of the base snapshot.
 pub fn load_resolution_edges_snapshot(repo: &Path) -> Result<ResolutionEdgesSnapshot, String> {
     let path = delta_reuse_dir(repo).join(RESOLUTION_STATE_SIDECAR);
     let decoder = open_sidecar_zst_reader(&path)?;
-    ResolutionEdgesSnapshot::read_from(decoder)
+    let mut edges = ResolutionEdgesSnapshot::read_from(decoder)?;
+    let frames = load_delta_journal_frames(repo)?;
+    for frame in frames {
+        let _ = edges.apply_delta(DeltaResolutionPatch {
+            removed_or_target: frame.entry.removed_or_target,
+            new_edges: frame.entry.new_edges,
+            new_unresolved: frame.entry.new_unresolved,
+            receiver_types: BTreeMap::new(),
+            reexport_chains: BTreeMap::new(),
+            usage: ResolutionBudgetUsage::default(),
+        });
+    }
+    Ok(edges)
 }
 
 /// Stream-persist [`ResolutionEdgesSnapshot`] from borrowed slices (zero edge cloning).
@@ -763,7 +998,8 @@ pub fn persist_resolution_state_snapshot(
     })
 }
 
-/// Stream-load the persisted slim analysis `Vec<Extraction>` from `delta_reuse_dir(repo)`.
+/// Stream-load the persisted slim analysis `Vec<Extraction>` from `delta_reuse_dir(repo)`,
+/// replaying any appended delta journal frames on top of the base snapshot.
 pub fn load_analysis_extractions_snapshot(repo: &Path) -> Result<Vec<Extraction>, String> {
     let path = delta_reuse_dir(repo).join(ANALYSIS_EXTRACTIONS_SIDECAR);
     let mut decoder = open_sidecar_zst_reader(&path)?;
@@ -771,8 +1007,35 @@ pub fn load_analysis_extractions_snapshot(repo: &Path) -> Result<Vec<Extraction>
         &mut decoder,
         ANALYSIS_EXTRACTIONS_MAGIC,
     )?;
-    devmap_resolve::resolver::bincodec::from_reader(decoder)
-        .map_err(|e| format!("analysis extractions sidecar decode failed: {e}"))
+    let mut extractions: Vec<Extraction> = devmap_resolve::resolver::bincodec::from_reader(decoder)
+        .map_err(|e| format!("analysis extractions sidecar decode failed: {e}"))?;
+    let frames = load_delta_journal_frames(repo)?;
+    for frame in frames {
+        if !frame.entry.deleted_paths.is_empty() {
+            let deleted: BTreeSet<&str> = frame
+                .entry
+                .deleted_paths
+                .iter()
+                .map(String::as_str)
+                .collect();
+            extractions.retain(|ext| !deleted.contains(ext.file_path.as_str()));
+        }
+        let mut changed_by_path: BTreeMap<String, Extraction> = frame
+            .entry
+            .changed_extractions
+            .iter()
+            .map(|ext| (ext.file_path.clone(), ext.for_analysis_cache()))
+            .collect();
+        for slot in &mut extractions {
+            if let Some(updated) = changed_by_path.remove(&slot.file_path) {
+                *slot = updated;
+            }
+        }
+        if !changed_by_path.is_empty() {
+            extractions.extend(changed_by_path.into_values());
+        }
+    }
+    Ok(extractions)
 }
 
 /// Stream-persist slim analysis projections of `extractions` into `delta_reuse_dir(repo)`
@@ -828,9 +1091,57 @@ pub fn persist_analysis_extractions_snapshot(
     persist_analysis_extractions_snapshot_streaming(repo, extractions, None)
 }
 
-/// Bind `reuse_dir(repo)` and `delta_reuse_dir(repo)` to `generation_id`,
-/// record the current per-file reuse blob fingerprint, and remove old reuse
-/// epochs after all delta sidecars have been atomically persisted.
+/// Bind `delta_reuse_dir(repo)` to `generation_id`, persist its self-contained
+/// `budget.json` and `sidecar-stamp.json`, and remove old reuse epochs without
+/// writing legacy per-file `.json.zst` blobs in `reuse_dir(repo)`.
+pub fn finalize_delta_sidecars_with_budget(
+    repo: &Path,
+    store: &Store,
+    generation_id: u32,
+    limits: &ResolutionLimits,
+    usage: ResolutionBudgetUsage,
+) -> Result<(), String> {
+    let delta_dir = delta_reuse_dir(repo);
+    std::fs::create_dir_all(&delta_dir)
+        .map_err(|e| format!("could not create {}: {e}", delta_dir.display()))?;
+    let receipt = ReuseBudgetReceipt {
+        candidate_visits: limits.candidate_visits,
+        retained_candidate_bytes: limits.retained_candidate_bytes,
+        ambiguity_evidence_bytes: limits.ambiguity_evidence_bytes,
+        degraded_candidates: limits.degraded_candidates,
+        refuse: matches!(limits.on_exceed, LimitPolicy::Refuse),
+        usage,
+    };
+    let receipt_bytes =
+        serde_json::to_vec(&receipt).map_err(|e| format!("encode {DELTA_BUDGET_FILE}: {e}"))?;
+    write_atomic(&delta_dir.join(DELTA_BUDGET_FILE), &receipt_bytes)
+        .map_err(|e| format!("write {DELTA_BUDGET_FILE}: {e}"))?;
+    // Delta-only builds do not maintain legacy per-file `.json.zst` blobs.
+    match std::fs::remove_file(delta_dir.join(BLOBS_FINGERPRINT_FILE)) {
+        Ok(()) => {}
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => return Err(format!("remove stale {BLOBS_FINGERPRINT_FILE}: {error}")),
+    }
+    let stamp = current_delta_sidecar_stamp()?;
+    let stamp_bytes =
+        serde_json::to_vec(&stamp).map_err(|e| format!("encode {SIDECAR_STAMP_FILE}: {e}"))?;
+    write_atomic(&delta_dir.join(SIDECAR_STAMP_FILE), &stamp_bytes)
+        .map_err(|e| format!("write {SIDECAR_STAMP_FILE}: {e}"))?;
+    bind_reuse_cache(&delta_dir, store, generation_id)?;
+    remove_old_reuse_epochs(repo).map_err(|error| {
+        format!(
+            "the current reuse cache was written, but an older epoch could not be removed: {error}"
+        )
+    })
+}
+
+/// Bind `delta_reuse_dir(repo)` to `generation_id`, update `sidecar-stamp.json`,
+/// and remove old reuse epochs after delta sidecars or journal frames have been
+/// atomically persisted.
+///
+/// If legacy per-file reuse blobs exist in `reuse_dir(repo)` (e.g. from a
+/// caller that explicitly ran `persist_resolution_reuse_prewritten`), this also
+/// updates the legacy binding and blob fingerprint for backward compatibility.
 pub fn finalize_delta_sidecars(
     repo: &Path,
     store: &Store,
@@ -840,15 +1151,22 @@ pub fn finalize_delta_sidecars(
     let delta_dir = delta_reuse_dir(repo);
     std::fs::create_dir_all(&delta_dir)
         .map_err(|e| format!("could not create {}: {e}", delta_dir.display()))?;
-    let fp = reuse_blobs_fingerprint(&dir)?;
-    write_atomic(&delta_dir.join(BLOBS_FINGERPRINT_FILE), fp.as_bytes())
-        .map_err(|e| format!("write {BLOBS_FINGERPRINT_FILE}: {e}"))?;
+    if !delta_dir.join(DELTA_BUDGET_FILE).is_file() && dir.join(DELTA_BUDGET_FILE).is_file() {
+        if let Ok(bytes) = std::fs::read(dir.join(DELTA_BUDGET_FILE)) {
+            let _ = write_atomic(&delta_dir.join(DELTA_BUDGET_FILE), &bytes);
+        }
+    }
+    if dir.is_dir() && reuse_binding_path(&dir).is_file() {
+        let fp = reuse_blobs_fingerprint(&dir)?;
+        write_atomic(&delta_dir.join(BLOBS_FINGERPRINT_FILE), fp.as_bytes())
+            .map_err(|e| format!("write {BLOBS_FINGERPRINT_FILE}: {e}"))?;
+        bind_reuse_cache(&dir, store, generation_id)?;
+    }
     let stamp = current_delta_sidecar_stamp()?;
     let stamp_bytes =
         serde_json::to_vec(&stamp).map_err(|e| format!("encode {SIDECAR_STAMP_FILE}: {e}"))?;
     write_atomic(&delta_dir.join(SIDECAR_STAMP_FILE), &stamp_bytes)
         .map_err(|e| format!("write {SIDECAR_STAMP_FILE}: {e}"))?;
-    bind_reuse_cache(&dir, store, generation_id)?;
     bind_reuse_cache(&delta_dir, store, generation_id)?;
     remove_old_reuse_epochs(repo).map_err(|error| {
         format!(
@@ -2507,6 +2825,258 @@ mod tests {
             !after_upgrade.files.contains_key("src/caller.py"),
             "file with invalidated LSP blob must re-run syntax resolution to populate site spans"
         );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn delta_journal_appends_compact_frames_without_rewriting_base_sidecars_and_compacts_at_limit()
+    {
+        let root = std::env::temp_dir().join(format!(
+            "devmap-delta-journal-compaction-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let store = Store::open(root.join("devmap.sqlite")).unwrap();
+        let manifests = devmap_extract::ProjectManifests::default();
+        let limits = ResolutionLimits::default();
+
+        let base_a = "def helper(x):\n    return x + 1\n";
+        let base_b = "from a import helper\ndef caller(x):\n    return helper(x)\n";
+        let mut exts = vec![
+            devmap_extract::extract_file("src/a.py", base_a),
+            devmap_extract::extract_file("src/b.py", base_b),
+        ];
+
+        // Cold build: persist base 4 sidecars + self-contained delta budget/binding.
+        let mut resolver = Resolver::new();
+        resolver.index_project_manifests(&manifests);
+        resolver.index_extractions(&exts);
+        let outcome = resolver
+            .resolve_all_with_limits_reusing(&exts, limits, BTreeMap::new())
+            .unwrap();
+        let file_index_deps: BTreeMap<String, Vec<u64>> = outcome
+            .produced
+            .iter()
+            .map(|(k, v)| (k.clone(), v.index_deps.iter().map(|(b, _)| *b).collect()))
+            .collect();
+        let analysis = devmap_analyze::analyze(&exts, &outcome.result);
+        let gen_id = store
+            .save_generation(&exts, &outcome.result, &analysis)
+            .unwrap();
+        persist_resolver_snapshot(&repo, &resolver).unwrap();
+        persist_resolution_meta_snapshot_borrowed(&repo, &exts, &file_index_deps, outcome.budget)
+            .unwrap();
+        persist_resolution_edges_snapshot_borrowed(
+            &repo,
+            &outcome.result.edges,
+            &outcome.result.unresolved,
+        )
+        .unwrap();
+        persist_analysis_extractions_snapshot(&repo, &exts).unwrap();
+        clear_delta_journal(&repo).unwrap();
+        finalize_delta_sidecars_with_budget(&repo, &store, gen_id, &limits, outcome.budget)
+            .unwrap();
+
+        assert_eq!(delta_journal_frame_count(&repo).unwrap(), 0);
+        check_delta_sidecars_eligible(&repo, &store, &limits).unwrap();
+
+        // Snapshot exact bytes of all 4 base sidecars so we can prove they are
+        // untouched while appending journal frames 1..(DELTA_JOURNAL_COMPACTION_LIMIT - 1).
+        let delta_dir = delta_reuse_dir(&repo);
+        let base_sidecars = [
+            RESOLVER_INDEX_SIDECAR,
+            RESOLUTION_META_SIDECAR,
+            RESOLUTION_STATE_SIDECAR,
+            ANALYSIS_EXTRACTIONS_SIDECAR,
+        ];
+        let base_bytes_before: Vec<Vec<u8>> = base_sidecars
+            .iter()
+            .map(|name| std::fs::read(delta_dir.join(name)).unwrap())
+            .collect();
+
+        // Apply DELTA_JOURNAL_COMPACTION_LIMIT - 1 consecutive delta edits via journal frames.
+        for step in 1..DELTA_JOURNAL_COMPACTION_LIMIT {
+            let prior_a = exts[0].clone();
+            let updated_a_src = format!("def helper(x):\n    return x + {}\n", step + 1);
+            let updated_a = devmap_extract::extract_file("src/a.py", &updated_a_src);
+            exts[0] = updated_a.clone();
+
+            let mut loaded_resolver = load_resolver_snapshot(&repo, &manifests).unwrap();
+            let mut loaded_meta = load_resolution_meta_snapshot(&repo).unwrap();
+            match loaded_resolver.update_extractions_delta(
+                std::slice::from_ref(&updated_a),
+                std::slice::from_ref(&prior_a),
+                &[],
+            ) {
+                DeltaIndexOutcome::Applied { .. } => {}
+                DeltaIndexOutcome::FallbackRequired(reason) => {
+                    panic!("expected delta apply at step {step}, got fallback: {reason}");
+                }
+            }
+            let patch = loaded_resolver
+                .compute_delta_resolution_patch(
+                    std::slice::from_ref(&updated_a),
+                    &[],
+                    &[],
+                    &mut loaded_meta,
+                    limits,
+                )
+                .unwrap();
+            let updated_deps: BTreeMap<String, Vec<u64>> = patch
+                .removed_or_target
+                .iter()
+                .filter_map(|p| {
+                    loaded_meta
+                        .file_index_deps
+                        .get(p)
+                        .map(|deps| (p.clone(), deps.clone()))
+                })
+                .collect();
+            let entry = DeltaJournalEntry {
+                changed_extractions: vec![updated_a],
+                prior_changed_extractions: vec![prior_a],
+                deleted_paths: Vec::new(),
+                updated_file_index_deps: updated_deps,
+                removed_or_target: patch.removed_or_target.clone(),
+                new_edges: patch.new_edges.clone(),
+                new_unresolved: patch.new_unresolved.clone(),
+            };
+            let new_depth = append_delta_journal_frame(&repo, &entry).unwrap();
+            assert_eq!(new_depth, step);
+            assert_eq!(delta_journal_frame_count(&repo).unwrap(), step);
+
+            // Base sidecars must NOT have been rewritten.
+            for (name, before) in base_sidecars.iter().zip(&base_bytes_before) {
+                assert_eq!(
+                    std::fs::read(delta_dir.join(name)).unwrap(),
+                    *before,
+                    "base sidecar {name} must not be rewritten on journaled delta step {step}"
+                );
+            }
+        }
+
+        // Verify journal replay matches a fresh full resolve.
+        let replayed_edges = load_resolution_edges_snapshot(&repo).unwrap();
+        let replayed_exts = load_analysis_extractions_snapshot(&repo).unwrap();
+        let mut fresh_resolver = Resolver::new();
+        fresh_resolver.index_project_manifests(&manifests);
+        fresh_resolver.index_extractions(&exts);
+        let fresh_res = fresh_resolver
+            .resolve_all_with_limits(&exts, limits)
+            .unwrap();
+        assert_eq!(
+            serde_json::to_value(&replayed_edges.edges).unwrap(),
+            serde_json::to_value(&fresh_res.edges).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&replayed_edges.unresolved).unwrap(),
+            serde_json::to_value(&fresh_res.unresolved).unwrap()
+        );
+        assert_eq!(replayed_exts.len(), exts.len());
+        assert_eq!(replayed_exts[0].content_hash, exts[0].content_hash);
+
+        // Compaction step: rewrite base sidecars and clear journal cleanly.
+        let mut compact_resolver = load_resolver_snapshot(&repo, &manifests).unwrap();
+        let mut compact_meta = load_resolution_meta_snapshot(&repo).unwrap();
+        let prior_a = exts[0].clone();
+        let final_a =
+            devmap_extract::extract_file("src/a.py", "def helper(x):\n    return x + 999\n");
+        exts[0] = final_a.clone();
+        assert!(matches!(
+            compact_resolver.update_extractions_delta(
+                std::slice::from_ref(&final_a),
+                std::slice::from_ref(&prior_a),
+                &[],
+            ),
+            DeltaIndexOutcome::Applied { .. }
+        ));
+        let patch = compact_resolver
+            .compute_delta_resolution_patch(
+                std::slice::from_ref(&final_a),
+                &[],
+                &[],
+                &mut compact_meta,
+                limits,
+            )
+            .unwrap();
+        persist_resolver_snapshot(&repo, &compact_resolver).unwrap();
+        persist_resolution_meta_snapshot(&repo, &compact_meta).unwrap();
+        let mut compact_edges = load_resolution_edges_snapshot(&repo).unwrap();
+        let _ = compact_edges.apply_delta(patch);
+        persist_resolution_edges_snapshot(&repo, &compact_edges).unwrap();
+        persist_analysis_extractions_snapshot(&repo, &exts).unwrap();
+        clear_delta_journal(&repo).unwrap();
+        assert_eq!(delta_journal_frame_count(&repo).unwrap(), 0);
+
+        let after_compact_edges = load_resolution_edges_snapshot(&repo).unwrap();
+        assert_eq!(
+            serde_json::to_value(&after_compact_edges.edges).unwrap(),
+            serde_json::to_value(&compact_edges.edges).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&after_compact_edges.unresolved).unwrap(),
+            serde_json::to_value(&compact_edges.unresolved).unwrap()
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn corrupt_delta_journal_frame_invalidates_journal_and_returns_err() {
+        let root = std::env::temp_dir().join(format!(
+            "devmap-delta-journal-corrupt-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let repo = root.join("repo");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let manifests = devmap_extract::ProjectManifests::default();
+        let limits = ResolutionLimits::default();
+
+        let exts = vec![devmap_extract::extract_file(
+            "src/a.py",
+            "def helper(x):\n    return x + 1\n",
+        )];
+        let mut resolver = Resolver::new();
+        resolver.index_project_manifests(&manifests);
+        resolver.index_extractions(&exts);
+        let outcome = resolver
+            .resolve_all_with_limits_reusing(&exts, limits, BTreeMap::new())
+            .unwrap();
+        persist_resolver_snapshot(&repo, &resolver).unwrap();
+        persist_resolution_edges_snapshot_borrowed(
+            &repo,
+            &outcome.result.edges,
+            &outcome.result.unresolved,
+        )
+        .unwrap();
+
+        // Write a corrupt frame at seq 1.
+        let delta_dir = delta_reuse_dir(&repo);
+        let frame_path = delta_dir.join(delta_journal_file_name(1));
+        std::fs::write(&frame_path, b"not-a-valid-zstd-journal-frame").unwrap();
+
+        let err = load_resolver_snapshot(&repo, &manifests)
+            .err()
+            .expect("corrupt journal frame must fail cleanly");
+        assert!(
+            !err.is_empty(),
+            "error message should describe journal corruption"
+        );
+        assert!(
+            !frame_path.exists(),
+            "corrupt journal frame must be cleared on decode failure"
+        );
+        assert_eq!(delta_journal_frame_count(&repo).unwrap(), 0);
+
+        // Sequence gap (seq 2 without seq 1) must also invalidate and clear.
+        let gap_path = delta_dir.join(delta_journal_file_name(2));
+        std::fs::write(&gap_path, b"gap").unwrap();
+        assert!(delta_journal_frame_count(&repo).is_err());
+        assert!(!gap_path.exists());
 
         let _ = std::fs::remove_dir_all(&root);
     }
