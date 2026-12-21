@@ -248,7 +248,10 @@ impl Cli {
                     &["--limit", "--source-repo", "--max-json-bytes"],
                 ),
             },
-            Commands::Blast(_) => spec("blast", &["--depth", "--max-json-bytes"]),
+            Commands::Blast(_) => spec(
+                "blast",
+                &["--budget", "--cursor", "--depth", "--max-json-bytes"],
+            ),
             Commands::Suspects(_) => spec("suspects", &["--depth", "--max-json-bytes"]),
             Commands::Search(_) => spec(
                 "search",
@@ -269,6 +272,7 @@ impl Cli {
                     "--path",
                     "--language",
                     "--kind",
+                    "--cursor",
                     "--max-json-bytes",
                 ],
             ),
@@ -280,6 +284,7 @@ impl Cli {
                     "--depth",
                     "--min-rung",
                     "--no-tests",
+                    "--cursor",
                     "--max-json-bytes",
                 ],
             ),
@@ -346,6 +351,7 @@ impl Cli {
                     "--budget",
                     "--depth",
                     "--min-confidence",
+                    "--cursor",
                     "--max-json-bytes",
                 ],
             ),
@@ -1403,7 +1409,9 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             since,
             at,
             depth,
+            budget,
             format: _,
+            cursor,
         }) => {
             match (since.as_deref(), at.as_deref()) {
                 (None, None) => {
@@ -1437,6 +1445,10 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
                 }
                 (Some(_), None) => {}
             }
+            if let Some(tokens) = budget {
+                check_budget(*tokens)?;
+            }
+            cursor.parse()?;
             check_depth(*depth as usize)
         }
         Commands::SlicePr(commands::slice_pr::Args {
@@ -1480,6 +1492,8 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             min_rung,
             access_modes,
             layers,
+            no_tests,
+            cursor,
             ..
         }) => {
             check_rung(min_rung)?;
@@ -1506,6 +1520,20 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
                         .to_string(),
                 );
             }
+            if cursor.is_some() && !*layers {
+                return Err(
+                    "--cursor requires --layers: pagination applies to blast_radius depth bands"
+                        .to_string(),
+                );
+            }
+            if cursor.is_some() && *no_tests {
+                return Err(
+                    "--cursor cannot be combined with --no-tests: client-side test filtering \
+                     invalidates blast_radius pagination cursors"
+                        .to_string(),
+                );
+            }
+            cursor.parse()?;
             check_depth(*depth)
         }
         Commands::Trace(commands::trace::Args {
@@ -1547,6 +1575,7 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             budget,
             depth,
             min_confidence,
+            cursor,
             ..
         }) => {
             if *limit == 0 {
@@ -1554,17 +1583,20 @@ pub(crate) fn validate_limits(command: &Commands) -> Result<(), String> {
             }
             check_budget(*budget)?;
             check_depth(*depth)?;
-            check_confidence(*min_confidence)
+            check_confidence(*min_confidence)?;
+            cursor.parse().map(|_| ())
         }
         Commands::Affected(commands::affected::Args {
             budget,
             depth,
             min_confidence,
+            cursor,
             ..
         }) => {
             check_budget(*budget)?;
             check_depth(*depth)?;
-            check_confidence(*min_confidence)
+            check_confidence(*min_confidence)?;
+            cursor.parse().map(|_| ())
         }
         Commands::Preview(commands::preview::Args {
             budget,
@@ -2444,5 +2476,134 @@ mod tests {
             checked >= 40,
             "expected at least 40 devmap invocations across manifest and skills, checked {checked}"
         );
+    }
+
+    #[test]
+    fn blast_cursor_args_parse_and_validate() {
+        let none = commands::BlastCursorArgs { cursor: None };
+        assert_eq!(none.parse(), Ok(None));
+
+        let valid = commands::BlastCursorArgs {
+            cursor: Some(
+                r#"{"depth":2,"after_symbol":"src/a.rs::foo","page_limit":10,"generation_id":3}"#
+                    .to_string(),
+            ),
+        };
+        let parsed = valid
+            .parse()
+            .expect("valid cursor JSON")
+            .expect("Some cursor");
+        assert_eq!(parsed.depth, 2);
+        assert_eq!(parsed.after_symbol.as_deref(), Some("src/a.rs::foo"));
+        assert_eq!(parsed.page_limit, Some(10));
+        assert_eq!(parsed.generation_id, Some(3));
+
+        let malformed = commands::BlastCursorArgs {
+            cursor: Some("{not-json".to_string()),
+        };
+        assert!(malformed
+            .parse()
+            .unwrap_err()
+            .contains("invalid --cursor JSON"));
+
+        let zero_depth = commands::BlastCursorArgs {
+            cursor: Some(r#"{"depth":0}"#.to_string()),
+        };
+        assert!(zero_depth
+            .parse()
+            .unwrap_err()
+            .contains("depth must be at least 1"));
+
+        let zero_page_limit = commands::BlastCursorArgs {
+            cursor: Some(r#"{"depth":1,"page_limit":0}"#.to_string()),
+        };
+        assert!(zero_page_limit
+            .parse()
+            .unwrap_err()
+            .contains("page_limit must be at least 1"));
+    }
+
+    #[test]
+    fn cli_validate_refuses_invalid_cursor_and_blast_budget() {
+        // impact --cursor without --layers is refused before opening any store.
+        let cli = Cli::try_parse_from(["devmap", "impact", "target", "--cursor", r#"{"depth":1}"#])
+            .expect("clap parses impact --cursor");
+        let err = validate_limits(&cli.command).unwrap_err();
+        assert!(err.contains("--cursor requires --layers"), "{err}");
+
+        // impact --layers --no-tests --cursor is refused.
+        let cli = Cli::try_parse_from([
+            "devmap",
+            "impact",
+            "target",
+            "--layers",
+            "--no-tests",
+            "--cursor",
+            r#"{"depth":1}"#,
+        ])
+        .expect("clap parses impact --layers --no-tests --cursor");
+        let err = validate_limits(&cli.command).unwrap_err();
+        assert!(
+            err.contains("--cursor cannot be combined with --no-tests"),
+            "{err}"
+        );
+
+        // explore and affected refuse invalid cursor JSON / bounds.
+        let cli =
+            Cli::try_parse_from(["devmap", "explore", "target", "--cursor", r#"{"depth":0}"#])
+                .expect("clap parses explore --cursor");
+        let err = validate_limits(&cli.command).unwrap_err();
+        assert!(err.contains("depth must be at least 1"), "{err}");
+
+        let cli = Cli::try_parse_from([
+            "devmap",
+            "affected",
+            "target",
+            "--cursor",
+            r#"{"depth":1,"page_limit":0}"#,
+        ])
+        .expect("clap parses affected --cursor");
+        let err = validate_limits(&cli.command).unwrap_err();
+        assert!(err.contains("page_limit must be at least 1"), "{err}");
+
+        // blast refuses --budget 0 and oversized --budget.
+        let cli = Cli::try_parse_from(["devmap", "blast", "--since", "HEAD~1", "--budget", "0"])
+            .expect("clap parses blast --budget 0");
+        let err = validate_limits(&cli.command).unwrap_err();
+        assert!(err.contains("--budget must be at least 1"), "{err}");
+
+        let cli = Cli::try_parse_from([
+            "devmap", "blast", "--since", "HEAD~1", "--budget", "9999999",
+        ])
+        .expect("clap parses blast --budget huge");
+        let err = validate_limits(&cli.command).unwrap_err();
+        assert!(err.contains("--budget must be at most"), "{err}");
+
+        // blast refusal order: missing --since/--at fails before --budget / --cursor.
+        let cli = Cli::try_parse_from(["devmap", "blast", "--budget", "0", "--cursor", "{bad"])
+            .expect("clap parses blast without selector");
+        let err = validate_limits(&cli.command).unwrap_err();
+        assert!(err.contains("blast needs a starting point"), "{err}");
+
+        // command_budget_spec exposes --budget and --cursor on blast, and --cursor on impact/explore/affected.
+        let blast_cli =
+            Cli::try_parse_from(["devmap", "blast", "--since", "HEAD~1"]).expect("blast cli");
+        let blast_spec = blast_cli.command_budget_spec();
+        assert!(blast_spec.narrowing_params.contains(&"--budget"));
+        assert!(blast_spec.narrowing_params.contains(&"--cursor"));
+
+        for argv in [
+            vec!["devmap", "impact", "target", "--layers"],
+            vec!["devmap", "explore", "target"],
+            vec!["devmap", "affected", "target"],
+        ] {
+            let parsed = Cli::try_parse_from(argv).expect("cli parses");
+            let spec = parsed.command_budget_spec();
+            assert!(
+                spec.narrowing_params.contains(&"--cursor"),
+                "expected --cursor in narrowing_params for {}",
+                spec.name
+            );
+        }
     }
 }

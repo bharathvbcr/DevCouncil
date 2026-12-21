@@ -2750,7 +2750,7 @@ fn check_optional_budget(budget: Option<u32>) -> Result<(), String> {
 /// Apply an optional caller-specified token budget to a tool JSON payload via
 /// [`devmap_wire_budget::fit_json`], charging [`devmap_query::BYTES_PER_TOKEN`]
 /// bytes per token and preserving tool-accurate `retry_guidance`.
-pub(crate) fn apply_optional_budget(
+pub fn apply_optional_budget(
     tool_name: &str,
     value: Value,
     budget: Option<u32>,
@@ -2764,7 +2764,7 @@ pub(crate) fn apply_optional_budget(
         .map_err(|refusal| anyhow::anyhow!(refusal))
 }
 
-fn validate_blast_cursor_input(
+pub fn validate_blast_cursor_input(
     cursor: Option<&devmap_query::BlastBandCursor>,
 ) -> Result<(), String> {
     let Some(cursor) = cursor else {
@@ -2786,6 +2786,30 @@ fn validate_blast_cursor_input(
     Ok(())
 }
 
+/// Fail closed when an incoming blast pagination cursor is bound to a
+/// different store generation than the currently persisted generation.
+pub fn check_blast_cursor_generation(
+    cursor: Option<&devmap_query::BlastBandCursor>,
+    current_generation: Option<u32>,
+) -> anyhow::Result<()> {
+    if let Some(expected_gen) = cursor.and_then(|c| c.generation_id) {
+        match current_generation {
+            Some(actual) if actual == expected_gen => {}
+            Some(actual) => {
+                anyhow::bail!(
+                    "blast pagination cursor generation mismatch: cursor expects generation {expected_gen}, store is at generation {actual}"
+                );
+            }
+            None => {
+                anyhow::bail!(
+                    "blast pagination cursor generation mismatch: cursor expects generation {expected_gen}, store has no persisted generation"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Paginate a [`dc_regress::BlastReport`]'s `impacted` list deterministically in
 /// `(distance ASC, qualified_name ASC)` order using [`devmap_query::BlastBandCursor`]
 /// semantics.
@@ -2793,7 +2817,7 @@ fn validate_blast_cursor_input(
 /// Single-page calls without `cursor` whose bands all fit within
 /// [`devmap_query::BLAST_LAYER_NODE_SAMPLE`] leave `report.impacted` untouched
 /// and return `(0, None)` for full backward compatibility.
-fn paginate_blast_report(
+pub fn paginate_blast_report(
     report: &mut dc_regress::BlastReport,
     cursor: Option<&devmap_query::BlastBandCursor>,
     generation_id: Option<u32>,
@@ -3924,21 +3948,7 @@ pub(crate) fn dispatch_with_stacked(
             validate_blast_cursor_input(cursor.as_ref())
                 .map_err(|error| anyhow::anyhow!(error))?;
             let current_generation = store.latest_generation_id()?;
-            if let Some(expected_gen) = cursor.as_ref().and_then(|c| c.generation_id) {
-                match current_generation {
-                    Some(actual) if actual == expected_gen => {}
-                    Some(actual) => {
-                        anyhow::bail!(
-                            "blast pagination cursor generation mismatch: cursor expects generation {expected_gen}, store is at generation {actual}"
-                        );
-                    }
-                    None => {
-                        anyhow::bail!(
-                            "blast pagination cursor generation mismatch: cursor expects generation {expected_gen}, store has no persisted generation"
-                        );
-                    }
-                }
-            }
+            check_blast_cursor_generation(cursor.as_ref(), current_generation)?;
             let graph = git_joined_graph(store, stacked)?;
             let root = graph.indexed_repo().to_path_buf();
             let until = indexed_head_of(&graph)?;
