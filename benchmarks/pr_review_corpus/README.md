@@ -12,7 +12,7 @@ commercial PR review agents on public forks).
 
 ## Coverage
 
-- **Languages**: Go, Rust, TypeScript, Python, Java (5 languages).
+- **Languages**: Rust, Go, TypeScript, Swift, Python (5 languages in active `v3` corpus; frozen `v1` used Java instead of Swift).
 - **Categories per language**:
   - `injected`: synthetic defect injected into a pinned public OSS baseline.
   - `historical`: historical regression bug pattern pinned to a public OSS repo.

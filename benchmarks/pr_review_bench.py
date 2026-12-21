@@ -26,6 +26,7 @@ import argparse
 import base64
 import datetime as dt
 import hashlib
+import ipaddress
 import json
 import math
 import os
@@ -36,6 +37,7 @@ import subprocess
 import sys
 import tempfile
 import time
+import urllib.parse
 import uuid
 from pathlib import Path
 from typing import Any
@@ -877,6 +879,105 @@ def adapt_prgate_findings(payload: dict[str, Any]) -> tuple[list[dict[str, Any]]
     return adapted, rejected, reasons
 
 
+def adapt_dcverify_findings(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], int, list[str]]:
+    """Translate `dcverify check` WireFinding list into benchmark findings."""
+    raw_findings = payload.get("findings") if isinstance(payload.get("findings"), list) else []
+    adapted: list[dict[str, Any]] = []
+    rejected = 0
+    reasons: list[str] = []
+
+    for item in raw_findings:
+        if not isinstance(item, dict):
+            rejected += 1
+            reasons.append("finding is not a JSON object")
+            continue
+        mapped_sev = map_manvi_severity(item.get("severity"))
+        if mapped_sev is None:
+            sev_raw = str(item.get("severity") or "").strip().lower()
+            mapped_sev = "high" if sev_raw in ("error", "blocking") else "medium" if sev_raw in ("warning", "advisory") else "low"
+        evidence = str(item.get("evidence_snippet") or item.get("evidence") or item.get("message") or "").strip()
+        candidate: dict[str, Any] = {
+            "file": item.get("file") or item.get("path"),
+            "line": item.get("line"),
+            "end_line": item.get("end_line"),
+            "severity": mapped_sev,
+            "bug_class": str(item.get("bug_class") or item.get("gate") or "dcverify"),
+            "evidence_snippet": evidence,
+        }
+        ok, reason = validate_finding(candidate)
+        if not ok:
+            rejected += 1
+            reasons.append(reason)
+            continue
+        fpath, start_line, end_line = _normalize_finding_location(candidate)
+        assert fpath is not None and start_line is not None and end_line is not None
+        candidate["file"] = fpath
+        candidate["line"] = start_line
+        candidate["end_line"] = end_line
+        adapted.append(candidate)
+
+    return adapted, rejected, reasons
+
+
+def _validate_loopback_url(url: str) -> str:
+    """Validate that a local model endpoint uses http(s) on a strict loopback host."""
+    cleaned = url.strip()
+    if not cleaned:
+        raise ValueError("local model base_url must not be empty")
+    parsed = urllib.parse.urlparse(cleaned)
+    if parsed.scheme not in ("http", "https"):
+        raise ValueError(f"local model base_url must use http/https scheme (got {parsed.scheme!r})")
+    host = (parsed.hostname or "").strip().lower()
+    if not host:
+        raise ValueError(f"local model base_url missing host: {cleaned!r}")
+    if host != "localhost":
+        try:
+            addr = ipaddress.ip_address(host)
+        except ValueError as exc:
+            raise ValueError(f"local model base_url host {host!r} is not a loopback address") from exc
+        if not addr.is_loopback:
+            raise ValueError(f"local model base_url host {host!r} is not loopback (refusing outbound egress)")
+    return cleaned
+
+
+def _write_manvi_local_config(
+    sandbox_home: Path,
+    *,
+    base_url: str,
+    model: str,
+    context_window: int,
+) -> tuple[Path, dict[str, str]]:
+    """Write an isolated loopback Manvi user config.yaml inside sandbox_home.
+
+    Manvi's `loadUserConfig` (`Manvi/manvi/cmd/manvi/tiers.go`) allows only
+    operator-scope keys (`llm.local.base_url`, `llm.local.model`, etc.) in the
+    user config file; `llm.local.context_window` is passed via environment
+    (`MANVI_LLM_LOCAL_CONTEXT_WINDOW`).
+    """
+    validated_url = _validate_loopback_url(base_url)
+    if context_window <= 0:
+        raise ValueError(f"manvi local context_window must be > 0 (got {context_window})")
+
+    xdg_config_home = sandbox_home / ".config"
+    config_dir = xdg_config_home / "manvi"
+    config_dir.mkdir(parents=True, exist_ok=True)
+    config_path = config_dir / "config.yaml"
+
+    lines = [f"llm.local.base_url: {validated_url}"]
+    if model.strip():
+        lines.append(f"llm.local.model: {model.strip()}")
+    config_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+    os.chmod(config_path, 0o600)
+
+    extra_env = {
+        "XDG_CONFIG_HOME": str(xdg_config_home),
+        "MANVI_USER_CONFIG": str(config_path),
+        "MANVI_LLM_LOCAL_CONTEXT_WINDOW": str(context_window),
+        "MANVI_PR_REVIEW_ALLOW_EGRESS": "",
+    }
+    return config_path, extra_env
+
+
 def score_pr_findings(
     findings: list[dict[str, Any]],
     ground_truth_defects: list[dict[str, Any]],
@@ -1136,6 +1237,12 @@ def _run_live_manvi(
     manvi_provider: str = "local",
     no_devmap: bool = False,
     no_devcouncil: bool = False,
+    manvi_local_base_url: str = "http://127.0.0.1:8000/v1",
+    manvi_local_model: str = "",
+    manvi_local_context_window: int = 32768,
+    devmap_bin: str | None = None,
+    dcverify_bin: str | None = None,
+    devcouncil_bin: str | None = None,
 ) -> dict[str, Any]:
     """Invoke live `manvi review --json` inside an isolated sandbox with zero regex fallback."""
     t0 = time.perf_counter()
@@ -1157,8 +1264,40 @@ def _run_live_manvi(
     if no_devcouncil:
         cmd.append("--no-devcouncil")
 
+    extra_env: dict[str, str] = {
+        "MANVI_PR_REVIEW_PROVIDER": manvi_provider,
+        "MANVI_PR_REVIEW_ALLOW_EGRESS": "",
+    }
+    if str(manvi_provider or "").strip().lower() == "local":
+        try:
+            _, local_env = _write_manvi_local_config(
+                sandbox_home=sandbox_home,
+                base_url=manvi_local_base_url,
+                model=manvi_local_model,
+                context_window=manvi_local_context_window,
+            )
+            extra_env.update(local_env)
+        except ValueError as exc:
+            return _make_error_record(
+                arm=arm,
+                execution_mode="live",
+                case=case,
+                rep=rep,
+                rng_seed=rng_seed,
+                status="infra_error",
+                stop_reason="error:NonLoopbackLocalEndpoint",
+                errors=[str(exc)],
+                elapsed_s=time.perf_counter() - t0,
+            )
+    if devmap_bin and os.path.isfile(devmap_bin):
+        extra_env["MANVI_MAP_BINARY"] = os.path.abspath(devmap_bin)
+    if dcverify_bin and os.path.isfile(dcverify_bin):
+        extra_env["MANVI_VERIFY_BINARY"] = os.path.abspath(dcverify_bin)
+    if devcouncil_bin and os.path.isfile(devcouncil_bin):
+        extra_env["MANVI_DEVCOUNCIL_BINARY"] = os.path.abspath(devcouncil_bin)
+
     env = _isolated_subprocess_env(
-        extra_env={"MANVI_PR_REVIEW_PROVIDER": manvi_provider},
+        extra_env=extra_env,
         sandbox_home=sandbox_home,
     )
     try:
@@ -1337,8 +1476,10 @@ def _run_live_prgate(
         )
 
     elapsed_s = time.perf_counter() - t0
-    # pr-gate exit codes: 0 (passed), 1 (blocked), 2 (error/degraded), 64 (usage)
-    if proc.returncode not in (0, 1):
+    # pr-gate exit codes: 0 (passed), 1 (blocked), 2 (error/degraded), 64 (usage).
+    # In `--mode advisory`, exit code 2 with valid JSON and error_code == "degraded"
+    # still emits advisory findings that must be scored while recording degradation metadata.
+    if proc.returncode not in (0, 1, 2):
         return _make_error_record(
             arm="devcouncil_prgate",
             execution_mode="live",
@@ -1356,6 +1497,18 @@ def _run_live_prgate(
         if not isinstance(payload, dict):
             raise ValueError("pr-gate JSON must be an object")
     except ValueError as exc:
+        if proc.returncode == 2:
+            return _make_error_record(
+                arm="devcouncil_prgate",
+                execution_mode="live",
+                case=case,
+                rep=rep,
+                rng_seed=rng_seed,
+                status="infra_error",
+                stop_reason="error:ExitCode2",
+                errors=[proc.stderr.strip() or proc.stdout.strip() or f"pr-gate invalid JSON: {exc}"],
+                elapsed_s=elapsed_s,
+            )
         return _make_error_record(
             arm="devcouncil_prgate",
             execution_mode="live",
@@ -1368,7 +1521,11 @@ def _run_live_prgate(
             elapsed_s=elapsed_s,
         )
 
-    if str(payload.get("outcome") or "").lower() == "error":
+    outcome = str(payload.get("outcome") or "").lower()
+    error_code = str(payload.get("error_code") or "").lower()
+    is_degraded_advisory = error_code == "degraded" and str(payload.get("mode") or "advisory").lower() == "advisory"
+
+    if (proc.returncode == 2 or outcome == "error") and not is_degraded_advisory:
         return _make_error_record(
             arm="devcouncil_prgate",
             execution_mode="live",
@@ -1376,10 +1533,20 @@ def _run_live_prgate(
             rep=rep,
             rng_seed=rng_seed,
             status="infra_error",
-            stop_reason=f"error:PRGateDegraded:{payload.get('error_code') or 'degraded'}",
-            errors=[str(d.get("message", "")) for d in (payload.get("degraded") or []) if isinstance(d, dict)],
+            stop_reason=f"error:PRGateError:{error_code or f'ExitCode{proc.returncode}'}",
+            errors=[
+                str(d.get("message", "")) for d in (payload.get("degraded") or []) if isinstance(d, dict)
+            ]
+            or [proc.stderr.strip() or f"pr-gate outcome={outcome or 'error'} exit={proc.returncode}"],
             elapsed_s=elapsed_s,
         )
+
+    degraded_entries = [d for d in (payload.get("degraded") or []) if isinstance(d, dict)]
+    summary_obj = payload.get("summary") if isinstance(payload.get("summary"), dict) else {}
+    degraded_count = int(summary_obj.get("degraded", len(degraded_entries)) or len(degraded_entries))
+    degraded_checks = [
+        str(d.get("code") or d.get("check") or d.get("message") or "degraded") for d in degraded_entries
+    ]
 
     adapted, pre_rejected, pre_reasons = adapt_prgate_findings(payload)
     scored = score_pr_findings(adapted, case["ground_truth_defects"])
@@ -1395,8 +1562,11 @@ def _run_live_prgate(
         "rep": rep,
         "seed": rng_seed + rep,
         "status": "ok",
-        "stop_reason": "ok",
+        "stop_reason": "ok_degraded" if is_degraded_advisory else "ok",
         "errors": [],
+        "degraded": is_degraded_advisory,
+        "degraded_count": degraded_count,
+        "degraded_checks": degraded_checks,
         "tokens_used": 1,
         "wall_clock_latency_s": round(elapsed_s, 6),
         "cost_usd": 0.0,
@@ -1650,6 +1820,12 @@ def _run_live_lappi_plus_manvi(
     timeout_s: float,
     sandbox_home: Path,
     manvi_provider: str = "local",
+    manvi_local_base_url: str = "http://127.0.0.1:8000/v1",
+    manvi_local_model: str = "",
+    manvi_local_context_window: int = 32768,
+    devmap_bin: str | None = None,
+    dcverify_bin: str | None = None,
+    devcouncil_bin: str | None = None,
 ) -> dict[str, Any]:
     """Run Lappi-PR first pass; escalate to live `manvi_full` only when Lappi does not clear the PR."""
     lappi_rec, escalated = _run_live_lappi_first_pass(
@@ -1678,6 +1854,12 @@ def _run_live_lappi_plus_manvi(
         timeout_s=timeout_s,
         sandbox_home=sandbox_home,
         manvi_provider=manvi_provider,
+        manvi_local_base_url=manvi_local_base_url,
+        manvi_local_model=manvi_local_model,
+        manvi_local_context_window=manvi_local_context_window,
+        devmap_bin=devmap_bin,
+        dcverify_bin=dcverify_bin,
+        devcouncil_bin=devcouncil_bin,
     )
     manvi_rec["wall_clock_latency_s"] = round(
         float(lappi_rec["wall_clock_latency_s"]) + float(manvi_rec["wall_clock_latency_s"]), 6
@@ -1697,7 +1879,15 @@ def _run_live_dcverify(
     worktree_dir: Path | None = None,
     sandbox_home: Path | None = None,
 ) -> dict[str, Any]:
-    """Invoke live `dcverify check` subprocess and classify timeouts/infra failures explicitly."""
+    """Invoke live `dcverify check` subprocess and classify timeouts/infra failures explicitly.
+
+    Note on v3 corpus recall: `dcverify check --root <worktree>` reads the unified diff on stdin
+    and executes deterministic rigor/hygiene gates (`scan_secrets`, `detect_stubs_report`,
+    `detect_runner_hijack_with`, `detect_lean_tcb_report_with_root`, `scan_binary_paths`, and
+    `substance::measure`). It legitimately emits 0 findings on the 15 v3 real-OSS PR cases
+    because those cases contain semantic/logic/security defects rather than secrets, stubs,
+    skipped/assert-free tests, runner hijacks, or Lean 4 TCB holes.
+    """
     t0 = time.perf_counter()
     root_arg = str(worktree_dir) if worktree_dir is not None else "."
     env = _isolated_subprocess_env(sandbox_home=sandbox_home)
@@ -1761,15 +1951,40 @@ def _run_live_dcverify(
             elapsed_s=elapsed_s,
         )
 
-    findings: list[dict[str, Any]] = []
     try:
         payload = json.loads(proc.stdout)
-        for item in payload.get("findings", []):
-            findings.append(item)
-    except ValueError:
-        pass
+        if not isinstance(payload, dict):
+            raise ValueError("dcverify JSON must be an object")
+    except ValueError as exc:
+        return _make_error_record(
+            arm="devcouncil_dcverify",
+            execution_mode="live",
+            case=case,
+            rep=rep,
+            rng_seed=rng_seed,
+            status="infra_error",
+            stop_reason="error:InvalidJSON",
+            errors=[f"dcverify invalid JSON: {exc}"],
+            elapsed_s=elapsed_s,
+        )
 
-    scored = score_pr_findings(findings, case["ground_truth_defects"])
+    if payload.get("ok") is False:
+        return _make_error_record(
+            arm="devcouncil_dcverify",
+            execution_mode="live",
+            case=case,
+            rep=rep,
+            rng_seed=rng_seed,
+            status="infra_error",
+            stop_reason="error:DCVerifyFailed",
+            errors=[str(payload.get("error") or "dcverify returned ok=false")],
+            elapsed_s=elapsed_s,
+        )
+
+    adapted, pre_rejected, pre_reasons = adapt_dcverify_findings(payload)
+    scored = score_pr_findings(adapted, case["ground_truth_defects"])
+    scored["rejected_findings"] += pre_rejected
+    scored["rejection_reasons"] = pre_reasons + list(scored["rejection_reasons"])
     return {
         "arm": "devcouncil_dcverify",
         "execution_mode": "live",
@@ -1784,7 +1999,7 @@ def _run_live_dcverify(
         "tokens_used": max(1, len(diff_text) // 4),
         "wall_clock_latency_s": round(elapsed_s, 6),
         "cost_usd": 0.0,
-        "findings_count": len(findings),
+        "findings_count": len(adapted),
         **scored,
     }
 
@@ -2229,6 +2444,24 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="local",
         help="MANVI_PR_REVIEW_PROVIDER for live Manvi runs (default: local loopback)",
     )
+    parser.add_argument(
+        "--manvi-local-base-url",
+        type=str,
+        default=os.environ.get("MANVI_LLM_LOCAL_BASE_URL", "http://127.0.0.1:8000/v1"),
+        help="Loopback OpenAI-compatible base URL written to sandbox_home config.yaml for local Manvi runs",
+    )
+    parser.add_argument(
+        "--manvi-local-model",
+        type=str,
+        default=os.environ.get("MANVI_LLM_LOCAL_MODEL", ""),
+        help="Default local model name written to sandbox_home config.yaml for local Manvi runs",
+    )
+    parser.add_argument(
+        "--manvi-local-context-window",
+        type=int,
+        default=int(os.environ.get("MANVI_LLM_LOCAL_CONTEXT_WINDOW", "32768")),
+        help="Context window passed via MANVI_LLM_LOCAL_CONTEXT_WINDOW for local Manvi runs (default: 32768)",
+    )
     parser.add_argument("--devcouncil-bin", type=str, default="devcouncil", help="Path to devcouncil binary (live mode)")
     parser.add_argument("--devmap-bin", type=str, default="", help="Optional path to devmap binary (live mode)")
     parser.add_argument("--dcverify-bin", type=str, default="dcverify", help="Path to dcverify binary (live mode)")
@@ -2284,6 +2517,12 @@ def _dispatch_live_arm(
             manvi_provider=args.manvi_provider,
             no_devmap=False,
             no_devcouncil=False,
+            manvi_local_base_url=args.manvi_local_base_url,
+            manvi_local_model=args.manvi_local_model,
+            manvi_local_context_window=args.manvi_local_context_window,
+            devmap_bin=args.devmap_bin or None,
+            dcverify_bin=args.dcverify_bin if os.path.isfile(args.dcverify_bin) else None,
+            devcouncil_bin=args.devcouncil_bin if os.path.isfile(args.devcouncil_bin) else None,
         )
     if arm == "manvi_no_devmap":
         return _run_live_manvi(
@@ -2298,6 +2537,12 @@ def _dispatch_live_arm(
             manvi_provider=args.manvi_provider,
             no_devmap=True,
             no_devcouncil=False,
+            manvi_local_base_url=args.manvi_local_base_url,
+            manvi_local_model=args.manvi_local_model,
+            manvi_local_context_window=args.manvi_local_context_window,
+            devmap_bin=args.devmap_bin or None,
+            dcverify_bin=args.dcverify_bin if os.path.isfile(args.dcverify_bin) else None,
+            devcouncil_bin=args.devcouncil_bin if os.path.isfile(args.devcouncil_bin) else None,
         )
     if arm == "manvi_no_devcouncil":
         return _run_live_manvi(
@@ -2312,6 +2557,12 @@ def _dispatch_live_arm(
             manvi_provider=args.manvi_provider,
             no_devmap=False,
             no_devcouncil=True,
+            manvi_local_base_url=args.manvi_local_base_url,
+            manvi_local_model=args.manvi_local_model,
+            manvi_local_context_window=args.manvi_local_context_window,
+            devmap_bin=args.devmap_bin or None,
+            dcverify_bin=args.dcverify_bin if os.path.isfile(args.dcverify_bin) else None,
+            devcouncil_bin=args.devcouncil_bin if os.path.isfile(args.devcouncil_bin) else None,
         )
     if arm == "manvi_bare_llm":
         return _run_live_manvi(
@@ -2326,6 +2577,12 @@ def _dispatch_live_arm(
             manvi_provider=args.manvi_provider,
             no_devmap=True,
             no_devcouncil=True,
+            manvi_local_base_url=args.manvi_local_base_url,
+            manvi_local_model=args.manvi_local_model,
+            manvi_local_context_window=args.manvi_local_context_window,
+            devmap_bin=args.devmap_bin or None,
+            dcverify_bin=args.dcverify_bin if os.path.isfile(args.dcverify_bin) else None,
+            devcouncil_bin=args.devcouncil_bin if os.path.isfile(args.devcouncil_bin) else None,
         )
     if arm == "devcouncil_prgate":
         return _run_live_prgate(
@@ -2373,6 +2630,12 @@ def _dispatch_live_arm(
             timeout_s=args.timeout,
             sandbox_home=sandbox_home,
             manvi_provider=args.manvi_provider,
+            manvi_local_base_url=args.manvi_local_base_url,
+            manvi_local_model=args.manvi_local_model,
+            manvi_local_context_window=args.manvi_local_context_window,
+            devmap_bin=args.devmap_bin or None,
+            dcverify_bin=args.dcverify_bin if os.path.isfile(args.dcverify_bin) else None,
+            devcouncil_bin=args.devcouncil_bin if os.path.isfile(args.devcouncil_bin) else None,
         )
     return _make_error_record(
         arm=arm,
