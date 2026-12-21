@@ -1468,16 +1468,66 @@ pub fn absolute_executable(executable: &Path) -> anyhow::Result<PathBuf> {
     )
 }
 
-/// The leading executable word of a shell-form hook command: the single- or
-/// double-quoted path, else the first whitespace-delimited word.
-pub(crate) fn command_executable_word(command: &str) -> &str {
+/// The leading executable word of a shell-form hook command: PowerShell
+/// `& '...'` (with `''` apostrophe escaping), POSIX `'...'` (with `'\''`
+/// apostrophe escaping), `"..."`, or the first whitespace-delimited word.
+pub(crate) fn command_executable_word(command: &str) -> String {
     let trimmed = command.trim();
-    for quote in ['\'', '"'] {
-        if let Some(rest) = trimmed.strip_prefix(quote) {
-            return rest.split(quote).next().unwrap_or("");
+    if let Some(after_amp) = trimmed.strip_prefix('&') {
+        let after_ws = after_amp.trim_start();
+        if let Some(mut rest) = after_ws.strip_prefix('\'') {
+            let mut value = String::new();
+            loop {
+                match rest.find('\'') {
+                    Some(end) => {
+                        value.push_str(&rest[..end]);
+                        rest = &rest[end + 1..];
+                        if let Some(after_escaped) = rest.strip_prefix('\'') {
+                            value.push('\'');
+                            rest = after_escaped;
+                        } else {
+                            return value;
+                        }
+                    }
+                    None => {
+                        value.push_str(rest);
+                        return value;
+                    }
+                }
+            }
+        }
+        if let Some(rest) = after_ws.strip_prefix('"') {
+            return rest.split('"').next().unwrap_or("").to_string();
+        }
+        if !after_ws.is_empty() {
+            return after_ws.split_whitespace().next().unwrap_or("").to_string();
         }
     }
-    trimmed.split_whitespace().next().unwrap_or("")
+    if let Some(mut rest) = trimmed.strip_prefix('\'') {
+        let mut value = String::new();
+        loop {
+            match rest.find('\'') {
+                Some(end) => {
+                    value.push_str(&rest[..end]);
+                    rest = &rest[end + 1..];
+                    if let Some(after_escaped) = rest.strip_prefix("\\''") {
+                        value.push('\'');
+                        rest = after_escaped;
+                    } else {
+                        return value;
+                    }
+                }
+                None => {
+                    value.push_str(rest);
+                    return value;
+                }
+            }
+        }
+    }
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        return rest.split('"').next().unwrap_or("").to_string();
+    }
+    trimmed.split_whitespace().next().unwrap_or("").to_string()
 }
 
 /// How one command word fares as an executable a host will run.
@@ -1557,7 +1607,7 @@ pub(crate) fn command_word_defect(command: &str) -> Option<String> {
         return None;
     }
     let home = std::env::var_os("HOME").map(PathBuf::from);
-    match judge_command_word(word, home.as_deref(), None) {
+    match judge_command_word(&word, home.as_deref(), None) {
         Ok(verdict) => verdict.defect().map(str::to_string),
         Err(error) => Some(format!("could not be judged: {error}")),
     }
@@ -1684,24 +1734,43 @@ pub fn reachable_command(
     }
 }
 
-/// One shell-form hook command: `'<abs>' hook <event>`.
-fn hook_shell_command(exe_text: &str, event: &str) -> anyhow::Result<String> {
-    let quoted = crate::hook::shell_quote_hook_executable(exe_text)?;
+/// One shell-form hook command quoted for `dialect`.
+fn hook_shell_command(
+    exe_text: &str,
+    event: &str,
+    dialect: crate::hook::HookShellDialect,
+) -> anyhow::Result<String> {
+    let quoted = crate::hook::shell_quote_hook_executable(exe_text, dialect)?;
     Ok(format!("{quoted} hook {event}"))
 }
 
-/// Build the `{"hooks": {...}}` block Dev Map installs.
+/// Build the `{"hooks": {...}}` block Dev Map installs for Claude Code using
+/// the host's default Claude Code shell dialect.
 ///
 /// `subcommands` is the parser's own list; a missing `hook` subcommand is
 /// refused rather than written.
 ///
-/// Shell-form only: `"command": "'<abs>' hook <event>"`. The executable is
-/// single-quoted so a shell does not expand `$(...)` or backticks in the
-/// path. No `args`, no `async`, no `${CLAUDE_PROJECT_DIR}` — Cursor drops
-/// args, Codex ignores async, and root selection happens inside the hook
-/// from stdin.
+/// Shell-form only: `"command": "'<abs>' hook <event>"` on Unix (`PosixSh`) or
+/// `"& '<abs>' hook <event>"` with `"shell": "powershell"` on Windows
+/// (`WindowsPowerShell`). No `args`, no `async`, no `${CLAUDE_PROJECT_DIR}` —
+/// Cursor drops args, Codex ignores async, and root selection happens inside
+/// the hook from stdin.
 pub fn hooks_block(executable: &Path, subcommands: &[String]) -> anyhow::Result<Value> {
-    hooks_block_without(executable, subcommands, &[])
+    hooks_block_with_dialect(
+        executable,
+        subcommands,
+        crate::hook::HookShellDialect::default_for_claude_host(),
+    )
+}
+
+/// Build the `{"hooks": {...}}` block Dev Map installs for Claude Code using
+/// an explicit shell dialect.
+pub fn hooks_block_with_dialect(
+    executable: &Path,
+    subcommands: &[String],
+    dialect: crate::hook::HookShellDialect,
+) -> anyhow::Result<Value> {
+    hooks_block_without(executable, subcommands, &[], dialect)
 }
 
 /// Events in [`DEVMAP_HOOKS`] omitted from Codex's `hooks.json`:
@@ -1739,13 +1808,35 @@ pub(crate) const CODEX_DOCUMENTED_EVENTS: &[&str] = &[
 /// Codex does not document. Both Codex writers (the plugin bundle and
 /// `devmap integrate`) call this, so they cannot drift.
 pub fn codex_hooks_block(executable: &Path, subcommands: &[String]) -> anyhow::Result<Value> {
-    hooks_block_without(executable, subcommands, CODEX_UNSUPPORTED_EVENTS)
+    codex_hooks_block_with_dialect(
+        executable,
+        subcommands,
+        crate::hook::HookShellDialect::default_for_host(),
+    )
+}
+
+/// [`codex_hooks_block`] in an explicit shell dialect. Refuses
+/// `WindowsPowerShell` because Codex does not document PowerShell shell
+/// selection and `cmd.exe` rejects a leading `&`.
+pub fn codex_hooks_block_with_dialect(
+    executable: &Path,
+    subcommands: &[String],
+    dialect: crate::hook::HookShellDialect,
+) -> anyhow::Result<Value> {
+    if dialect == crate::hook::HookShellDialect::WindowsPowerShell {
+        anyhow::bail!(
+            "Codex hooks do not support the WindowsPowerShell dialect; \
+             use WindowsCmd on Windows or PosixSh on Unix"
+        );
+    }
+    hooks_block_without(executable, subcommands, CODEX_UNSUPPORTED_EVENTS, dialect)
 }
 
 fn hooks_block_without(
     executable: &Path,
     subcommands: &[String],
     omit: &[&str],
+    dialect: crate::hook::HookShellDialect,
 ) -> anyhow::Result<Value> {
     if !subcommands.iter().any(|name| name == "hook") {
         anyhow::bail!(
@@ -1774,11 +1865,14 @@ fn hooks_block_without(
                 PERMISSION_DECIDING_EVENTS.join(", ")
             );
         }
-        let command = hook_shell_command(&exe_text, spec.hook_event)?;
+        let command = hook_shell_command(&exe_text, spec.hook_event, dialect)?;
 
         let mut handler = Map::new();
         handler.insert("type".into(), json!("command"));
         handler.insert("command".into(), json!(command));
+        if dialect == crate::hook::HookShellDialect::WindowsPowerShell {
+            handler.insert("shell".into(), json!("powershell"));
+        }
         if let Some(secs) = spec.timeout_secs {
             handler.insert("timeout".into(), json!(secs));
         }
@@ -2002,15 +2096,34 @@ pub fn plugin_binary_assets() -> Vec<(PathBuf, &'static [u8])> {
 /// `postToolUse` entry, matcher `Shell` (Cursor's name for the terminal tool),
 /// is the shell-write refresh; `afterFileEdit` never fires for a shell write.
 pub fn cursor_hooks_document(executable: &Path) -> anyhow::Result<Value> {
+    cursor_hooks_document_with_dialect(
+        executable,
+        crate::hook::HookShellDialect::default_for_host(),
+    )
+}
+
+/// [`cursor_hooks_document`] in an explicit shell dialect. Refuses
+/// `WindowsPowerShell` because Cursor does not document PowerShell shell
+/// selection and `cmd.exe` rejects a leading `&`.
+pub fn cursor_hooks_document_with_dialect(
+    executable: &Path,
+    dialect: crate::hook::HookShellDialect,
+) -> anyhow::Result<Value> {
+    if dialect == crate::hook::HookShellDialect::WindowsPowerShell {
+        anyhow::bail!(
+            "Cursor hooks do not support the WindowsPowerShell dialect; \
+             use WindowsCmd on Windows or PosixSh on Unix"
+        );
+    }
     let exe = utf8_path(
         "the devmap executable path",
         &absolute_executable(executable)?,
     )?;
-    let session_start = hook_shell_command(&exe, "session-start")?;
-    let after_file_edit = hook_shell_command(&exe, "post-tool-use")?;
+    let session_start = hook_shell_command(&exe, "session-start", dialect)?;
+    let after_file_edit = hook_shell_command(&exe, "post-tool-use", dialect)?;
     let shell_write = after_file_edit.clone();
-    let post_tool_use = hook_shell_command(&exe, "pre-tool-use")?;
-    let session_end = hook_shell_command(&exe, "session-end")?;
+    let post_tool_use = hook_shell_command(&exe, "pre-tool-use", dialect)?;
+    let session_end = hook_shell_command(&exe, "session-end", dialect)?;
     Ok(json!({
         "version": 1,
         "generatedBy": "devmap",
@@ -4122,10 +4235,12 @@ mod tests {
             .filter(|entry| entry["matcher"] == "Shell")
             .collect();
         assert_eq!(shell.len(), 1, "{entries:?}");
-        assert_eq!(
-            shell[0]["command"],
+        let expected_cmd = if cfg!(windows) {
+            format!("\"{}\" hook post-tool-use", exe.display())
+        } else {
             format!("'{}' hook post-tool-use", exe.display())
-        );
+        };
+        assert_eq!(shell[0]["command"], expected_cmd);
         assert!(doc["hooks"].get("afterShellExecution").is_none());
     }
 
@@ -4796,7 +4911,118 @@ mod tests {
         assert!(judge_command_word("~/devmap", None, None).is_err());
         assert!(command_word_defect("'$CLAUDE_PROJECT_DIR'/devmap hook x").is_some());
         assert!(command_word_defect(&format!("'{usr_bin}' hook x")).is_none());
+        assert!(command_word_defect(&format!("\"{usr_bin}\" hook x")).is_none());
+        assert!(command_word_defect(&format!("& '{usr_bin}' hook x")).is_none());
         assert!(command_word_defect("devmap hook x").is_some());
+        assert!(command_word_defect("& 'devmap' hook x").is_some());
+        assert!(command_word_defect("& './devmap' hook x").is_some());
+        assert!(command_word_defect("& '$CLAUDE_PROJECT_DIR/devmap' hook x").is_some());
+        assert_eq!(
+            command_executable_word(r"& 'C:\Users\O''Brien\100%dev\devmap.exe' hook session-start"),
+            r"C:\Users\O'Brien\100%dev\devmap.exe"
+        );
+        assert_eq!(
+            command_executable_word("'/opt/O'\\''Brien/devmap' hook session-start"),
+            "/opt/O'Brien/devmap"
+        );
+    }
+
+    #[test]
+    fn hooks_block_emits_and_validates_all_three_shell_dialects() {
+        use crate::hook::HookShellDialect;
+
+        let subcommands = vec!["hook".to_string()];
+        let amp_exe = absolute_fixture("/opt/R&D/O'Brien/devmap");
+        let amp_text = amp_exe.to_str().unwrap();
+
+        // PosixSh: single-quoted with '\'' escaping, no "shell" field.
+        let posix = hooks_block_with_dialect(&amp_exe, &subcommands, HookShellDialect::PosixSh)
+            .expect("PosixSh emits and validates");
+        assert!(validate_hooks(&posix).is_empty(), "{posix}");
+        let posix_handler = &posix["hooks"]["SessionStart"][0]["hooks"][0];
+        assert!(posix_handler.get("shell").is_none());
+        assert_eq!(
+            posix_handler["command"].as_str().unwrap(),
+            format!("'{}' hook session-start", amp_text.replace('\'', "'\\''"))
+        );
+
+        // WindowsCmd: double-quoted, no "shell" field, zero validation diagnostics.
+        let cmd = hooks_block_with_dialect(&amp_exe, &subcommands, HookShellDialect::WindowsCmd)
+            .expect("WindowsCmd emits and validates");
+        assert!(validate_hooks(&cmd).is_empty(), "{cmd}");
+        let cmd_handler = &cmd["hooks"]["SessionStart"][0]["hooks"][0];
+        assert!(cmd_handler.get("shell").is_none());
+        assert_eq!(
+            cmd_handler["command"].as_str().unwrap(),
+            format!("\"{amp_text}\" hook session-start")
+        );
+
+        // WindowsPowerShell: `& '...'` with `''` escaping, `"shell": "powershell"`,
+        // accepts `%` and `&`, zero validation diagnostics.
+        let pct_exe = absolute_fixture("/opt/100%dev/R&D/O'Brien/devmap");
+        let pct_text = pct_exe.to_str().unwrap();
+        let ps =
+            hooks_block_with_dialect(&pct_exe, &subcommands, HookShellDialect::WindowsPowerShell)
+                .expect("WindowsPowerShell emits and validates");
+        assert!(validate_hooks(&ps).is_empty(), "{ps}");
+        for groups in ps["hooks"].as_object().unwrap().values() {
+            for group in groups.as_array().unwrap() {
+                for handler in group["hooks"].as_array().unwrap() {
+                    assert_eq!(handler["shell"].as_str(), Some("powershell"), "{handler}");
+                    let command = handler["command"].as_str().unwrap();
+                    assert!(
+                        command.starts_with(&format!("& '{}' hook ", pct_text.replace('\'', "''"))),
+                        "{command}"
+                    );
+                    assert_eq!(command_word_defect(command), None, "{command}");
+                }
+            }
+        }
+
+        // WindowsCmd refuses `%` in paths for Claude, Codex, and Cursor.
+        assert!(
+            hooks_block_with_dialect(&pct_exe, &subcommands, HookShellDialect::WindowsCmd).is_err()
+        );
+        assert!(codex_hooks_block_with_dialect(
+            &pct_exe,
+            &subcommands,
+            HookShellDialect::WindowsCmd
+        )
+        .is_err());
+        assert!(
+            cursor_hooks_document_with_dialect(&pct_exe, HookShellDialect::WindowsCmd).is_err()
+        );
+
+        // Cursor and Codex emit WindowsCmd cleanly and never allow WindowsPowerShell.
+        let codex_cmd =
+            codex_hooks_block_with_dialect(&amp_exe, &subcommands, HookShellDialect::WindowsCmd)
+                .expect("Codex WindowsCmd emits");
+        let codex_handler = &codex_cmd["hooks"]["SessionStart"][0]["hooks"][0];
+        assert!(codex_handler.get("shell").is_none());
+        assert_eq!(
+            codex_handler["command"].as_str().unwrap(),
+            format!("\"{amp_text}\" hook session-start")
+        );
+        assert!(codex_hooks_block_with_dialect(
+            &amp_exe,
+            &subcommands,
+            HookShellDialect::WindowsPowerShell
+        )
+        .is_err());
+
+        let cursor_cmd = cursor_hooks_document_with_dialect(&amp_exe, HookShellDialect::WindowsCmd)
+            .expect("Cursor WindowsCmd emits");
+        assert_eq!(
+            cursor_cmd["hooks"]["sessionStart"][0]["command"].as_str(),
+            Some(format!("\"{amp_text}\" hook session-start").as_str())
+        );
+        assert!(cursor_cmd["hooks"]["sessionStart"][0]
+            .get("shell")
+            .is_none());
+        assert!(
+            cursor_hooks_document_with_dialect(&amp_exe, HookShellDialect::WindowsPowerShell)
+                .is_err()
+        );
     }
 
     #[test]

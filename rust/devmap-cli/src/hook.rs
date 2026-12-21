@@ -3975,6 +3975,39 @@ impl Drop for OwnedLock {
     }
 }
 
+/// Shell dialect used to quote a hook executable path in host config files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HookShellDialect {
+    /// POSIX `/bin/sh`-compatible single quotes (`'...'` with `'\''`).
+    PosixSh,
+    /// Windows `cmd.exe` double quotes (`"..."`), refusing `%` and `"`.
+    WindowsCmd,
+    /// Windows PowerShell call operator with single quotes (`& '...'` with `''`).
+    WindowsPowerShell,
+}
+
+impl HookShellDialect {
+    /// Default hook shell dialect for generic hosts on the current platform
+    /// (`cmd.exe` on Windows, POSIX `sh` elsewhere).
+    pub const fn default_for_host() -> Self {
+        if cfg!(windows) {
+            Self::WindowsCmd
+        } else {
+            Self::PosixSh
+        }
+    }
+
+    /// Default hook shell dialect for Claude Code on the current platform
+    /// (PowerShell with `"shell": "powershell"` on Windows, POSIX `sh` elsewhere).
+    pub const fn default_for_claude_host() -> Self {
+        if cfg!(windows) {
+            Self::WindowsPowerShell
+        } else {
+            Self::PosixSh
+        }
+    }
+}
+
 /// Quote one shell word with single quotes. `'` becomes `'\''`.
 ///
 /// Single quotes suppress `$(...)` and backticks. They do not contain a
@@ -3983,16 +4016,32 @@ pub(crate) fn shell_single_quote(text: &str) -> String {
     format!("'{}'", text.replace('\'', "'\\''"))
 }
 
-/// Single-quote an executable path for a host shell command, or refuse a
-/// path single quotes cannot hold.
-pub(crate) fn shell_quote_hook_executable(text: &str) -> anyhow::Result<String> {
+/// Quote an executable path for a host shell command in `dialect`, or refuse a
+/// path that dialect cannot hold safely.
+pub(crate) fn shell_quote_hook_executable(
+    text: &str,
+    dialect: HookShellDialect,
+) -> anyhow::Result<String> {
     if text.bytes().any(|byte| matches!(byte, b'\n' | b'\r' | 0)) {
         bail!(
             "the devmap executable path contains a newline, carriage return, or NUL \
-             and cannot be placed in a single-quoted shell command"
+             and cannot be placed in a quoted shell command"
         );
     }
-    Ok(shell_single_quote(text))
+    match dialect {
+        HookShellDialect::PosixSh => Ok(shell_single_quote(text)),
+        HookShellDialect::WindowsCmd => {
+            if text.bytes().any(|byte| matches!(byte, b'"' | b'%')) {
+                bail!(
+                    "the devmap executable path contains `\"` or `%`, which cannot be \
+                     quoted safely for cmd.exe; install devmap at a path without `\"` \
+                     or `%` (or use PowerShell hooks where supported)"
+                );
+            }
+            Ok(format!("\"{text}\""))
+        }
+        HookShellDialect::WindowsPowerShell => Ok(format!("& '{}'", text.replace('\'', "''"))),
+    }
 }
 
 /// What to do about a hook executable that sits inside the repository it
@@ -4614,9 +4663,20 @@ pub fn read_stdin_limited(limit: usize) -> io::Result<Vec<u8>> {
     Ok(buf)
 }
 
-/// Absolute-path shell-form command for a hook handler.
+/// Absolute-path shell-form command for a hook handler using the host's
+/// default shell dialect.
 #[allow(dead_code)]
 pub fn shell_command(executable: &Path, event: HookEvent) -> anyhow::Result<String> {
+    shell_command_for_dialect(executable, event, HookShellDialect::default_for_host())
+}
+
+/// Absolute-path shell-form command for a hook handler in an explicit shell
+/// dialect.
+pub fn shell_command_for_dialect(
+    executable: &Path,
+    event: HookEvent,
+    dialect: HookShellDialect,
+) -> anyhow::Result<String> {
     let abs = if executable.is_absolute() {
         executable.to_path_buf()
     } else {
@@ -4627,7 +4687,7 @@ pub fn shell_command(executable: &Path, event: HookEvent) -> anyhow::Result<Stri
     let text = abs
         .to_str()
         .ok_or_else(|| anyhow!("executable path is not UTF-8"))?;
-    let quoted = shell_quote_hook_executable(text)?;
+    let quoted = shell_quote_hook_executable(text, dialect)?;
     Ok(format!("{quoted} hook {}", event.as_str()))
 }
 
@@ -4744,6 +4804,190 @@ mod tests {
         assert_eq!(shell_single_quote("a'b"), "'a'\\''b'");
         assert_eq!(shell_single_quote("$(touch x)"), "'$(touch x)'");
         assert_eq!(shell_single_quote("`touch x`"), "'`touch x`'");
+    }
+
+    #[test]
+    fn shell_quote_hook_executable_formats_all_three_dialects() {
+        let cases = [
+            (
+                r"C:\Program Files\DevMap\devmap.exe",
+                r"'C:\Program Files\DevMap\devmap.exe'",
+                r#""C:\Program Files\DevMap\devmap.exe""#,
+                r"& 'C:\Program Files\DevMap\devmap.exe'",
+            ),
+            (
+                r"C:\Users\O'Brien\R&D\devmap.exe",
+                r"'C:\Users\O'\''Brien\R&D\devmap.exe'",
+                r#""C:\Users\O'Brien\R&D\devmap.exe""#,
+                r"& 'C:\Users\O''Brien\R&D\devmap.exe'",
+            ),
+            (
+                r"C:\tools\a|b^c<d>e\$(x)\devmap.exe",
+                r"'C:\tools\a|b^c<d>e\$(x)\devmap.exe'",
+                r#""C:\tools\a|b^c<d>e\$(x)\devmap.exe""#,
+                r"& 'C:\tools\a|b^c<d>e\$(x)\devmap.exe'",
+            ),
+        ];
+        for (path, posix, cmd, ps) in cases {
+            assert_eq!(
+                shell_quote_hook_executable(path, HookShellDialect::PosixSh).unwrap(),
+                posix,
+                "PosixSh for {path:?}"
+            );
+            assert_eq!(
+                shell_quote_hook_executable(path, HookShellDialect::WindowsCmd).unwrap(),
+                cmd,
+                "WindowsCmd for {path:?}"
+            );
+            assert_eq!(
+                shell_quote_hook_executable(path, HookShellDialect::WindowsPowerShell).unwrap(),
+                ps,
+                "WindowsPowerShell for {path:?}"
+            );
+        }
+
+        // `%VAR%` is accepted by PosixSh and WindowsPowerShell, refused by WindowsCmd.
+        let pct_path = r"C:\Users\100%VAR%\O'Brien\devmap.exe";
+        assert_eq!(
+            shell_quote_hook_executable(pct_path, HookShellDialect::PosixSh).unwrap(),
+            r"'C:\Users\100%VAR%\O'\''Brien\devmap.exe'"
+        );
+        assert_eq!(
+            shell_quote_hook_executable(pct_path, HookShellDialect::WindowsPowerShell).unwrap(),
+            r"& 'C:\Users\100%VAR%\O''Brien\devmap.exe'"
+        );
+        assert!(
+            shell_quote_hook_executable(pct_path, HookShellDialect::WindowsCmd).is_err(),
+            "WindowsCmd must refuse `%`"
+        );
+        assert!(
+            shell_quote_hook_executable(r#"C:\Users\a"b\devmap.exe"#, HookShellDialect::WindowsCmd)
+                .is_err(),
+            "WindowsCmd must refuse double quotes"
+        );
+        // WindowsPowerShell accepts `"` inside single quotes.
+        assert_eq!(
+            shell_quote_hook_executable(
+                r#"C:\Users\a"b\devmap.exe"#,
+                HookShellDialect::WindowsPowerShell
+            )
+            .unwrap(),
+            r#"& 'C:\Users\a"b\devmap.exe'"#
+        );
+
+        // All three dialects refuse LF, CR, and NUL.
+        for bad in ["/tmp/a\nb/devmap", "/tmp/a\rb/devmap", "/tmp/a\0b/devmap"] {
+            for dialect in [
+                HookShellDialect::PosixSh,
+                HookShellDialect::WindowsCmd,
+                HookShellDialect::WindowsPowerShell,
+            ] {
+                let err = shell_quote_hook_executable(bad, dialect)
+                    .expect_err("control byte must be refused");
+                let text = err.to_string();
+                assert!(
+                    text.contains("newline") && text.contains("NUL"),
+                    "{dialect:?} on {bad:?} -> {text}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn shell_command_for_dialect_emits_expected_forms() {
+        let exe = crate::claude::absolute_fixture("/opt/R&D/O'Brien/devmap");
+        let exe_text = exe.to_str().unwrap();
+        assert_eq!(
+            shell_command_for_dialect(&exe, HookEvent::SessionStart, HookShellDialect::PosixSh)
+                .unwrap(),
+            format!("'{}' hook session-start", exe_text.replace('\'', "'\\''"))
+        );
+        assert_eq!(
+            shell_command_for_dialect(&exe, HookEvent::SessionStart, HookShellDialect::WindowsCmd)
+                .unwrap(),
+            format!("\"{exe_text}\" hook session-start")
+        );
+        assert_eq!(
+            shell_command_for_dialect(
+                &exe,
+                HookEvent::SessionStart,
+                HookShellDialect::WindowsPowerShell
+            )
+            .unwrap(),
+            format!("& '{}' hook session-start", exe_text.replace('\'', "''"))
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_cmd_and_powershell_execute_quoted_hook_commands_without_injection() {
+        let base = std::env::temp_dir().join(format!(
+            "devmap-win-quote-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let cmd_dir = base.join("R&D O'Brien");
+        let ps_dir = base.join("100%dev O'Brien & Co");
+        let out_file = base.join("ran.txt");
+        let marker = base.join("injected.txt");
+        fs::create_dir_all(&cmd_dir).unwrap();
+        fs::create_dir_all(&ps_dir).unwrap();
+
+        let cmd_script = cmd_dir.join("devmap.cmd");
+        fs::write(
+            &cmd_script,
+            format!("@echo off\r\necho %* > \"{}\"\r\n", out_file.display()),
+        )
+        .unwrap();
+        let cmd_line = shell_command_for_dialect(
+            &cmd_script,
+            HookEvent::SessionStart,
+            HookShellDialect::WindowsCmd,
+        )
+        .unwrap();
+        let status = Command::new("cmd.exe")
+            .args(["/d", "/c", &cmd_line])
+            .status()
+            .expect("cmd.exe runs");
+        assert!(status.success(), "cmd.exe failed for {cmd_line}: {status}");
+        assert!(!marker.exists(), "cmd.exe executed injected command");
+        let recorded = fs::read_to_string(&out_file).unwrap();
+        assert_eq!(recorded.trim(), "hook session-start");
+
+        let _ = fs::remove_file(&out_file);
+        let ps_script = ps_dir.join("devmap.cmd");
+        fs::write(
+            &ps_script,
+            format!("@echo off\r\necho %* > \"{}\"\r\n", out_file.display()),
+        )
+        .unwrap();
+        let ps_line = shell_command_for_dialect(
+            &ps_script,
+            HookEvent::PostToolUse,
+            HookShellDialect::WindowsPowerShell,
+        )
+        .unwrap();
+        let ps_shell = if Command::new("pwsh").arg("-Version").status().is_ok() {
+            "pwsh"
+        } else {
+            "powershell.exe"
+        };
+        let status = Command::new(ps_shell)
+            .args(["-NoProfile", "-NonInteractive", "-Command", &ps_line])
+            .status()
+            .expect("PowerShell runs");
+        assert!(
+            status.success(),
+            "{ps_shell} failed for {ps_line}: {status}"
+        );
+        assert!(!marker.exists(), "PowerShell executed injected command");
+        let recorded = fs::read_to_string(&out_file).unwrap();
+        assert_eq!(recorded.trim(), "hook post-tool-use");
+
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[cfg(unix)]
