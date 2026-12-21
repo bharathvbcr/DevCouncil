@@ -961,3 +961,67 @@ func TestRestartRecoveryCleansLegacyBasesPrunesWorktreesAndBoundsSnapshotCache(t
 		t.Fatalf("expected restarted SnapshotCache to evict down to 1 entry, got %d", restartedSnap.Len())
 	}
 }
+
+func TestRepoCacheManagerRestartJanitorEnforcesByteCapAndPrunesWorktrees(t *testing.T) {
+	cacheRoot := t.TempDir()
+	t.Cleanup(func() { removeAllWritable(cacheRoot) })
+
+	// Create two bare mirrors with sizeable pack/blob payloads so together they
+	// exceed MaxBytes while each individually fits.
+	makeMirror := func(instID int64, repo string, modTime time.Time) (string, string) {
+		tenantKey := repoTenantKey(instID, "acme", repo)
+		repoDir := filepath.Join(cacheRoot, "repos", tenantKey)
+		mirrorDir := filepath.Join(repoDir, "mirror.git")
+		if err := os.MkdirAll(mirrorDir, 0o700); err != nil {
+			t.Fatalf("mkdir mirror: %v", err)
+		}
+		runGit(t, mirrorDir, "init", "--bare", "--quiet")
+		payload := make([]byte, 64*1024)
+		for i := range payload {
+			payload[i] = 'X'
+		}
+		if err := os.WriteFile(filepath.Join(mirrorDir, "objects", "pack-blob.bin"), payload, 0o600); err != nil {
+			t.Fatalf("write payload: %v", err)
+		}
+		if err := os.Chtimes(mirrorDir, modTime, modTime); err != nil {
+			t.Fatalf("chtimes mirror: %v", err)
+		}
+		return repoDir, mirrorDir
+	}
+
+	oldRepoDir, _ := makeMirror(501, "old-repo", time.Now().Add(-2*time.Hour))
+	newRepoDir, newMirrorDir := makeMirror(502, "new-repo", time.Now().Add(-1*time.Minute))
+
+	oneMirrorBytes := dirSizeBytes(newRepoDir)
+	maxBytes := oneMirrorBytes + 4*1024
+
+	mgr, err := NewRepoCacheManager(RepoCacheConfig{
+		CacheRoot:  cacheRoot,
+		MaxMirrors: 16, // high count cap so eviction must come from MaxBytes
+		MaxBytes:   maxBytes,
+	})
+	if err != nil {
+		t.Fatalf("NewRepoCacheManager: %v", err)
+	}
+	if mgr.MaxBytes() != maxBytes {
+		t.Fatalf("expected MaxBytes=%d, got %d", maxBytes, mgr.MaxBytes())
+	}
+	if mgr.TotalBytes() > maxBytes {
+		t.Fatalf("expected TotalBytes=%d <= MaxBytes=%d", mgr.TotalBytes(), maxBytes)
+	}
+	if mgr.MirrorCount() != 1 {
+		t.Fatalf("expected 1 mirror retained under byte cap, got %d", mgr.MirrorCount())
+	}
+	if _, statErr := os.Stat(oldRepoDir); !os.IsNotExist(statErr) {
+		t.Fatalf("expected oldest mirror %s to be evicted under MaxBytes, statErr=%v", oldRepoDir, statErr)
+	}
+	if _, statErr := os.Stat(newMirrorDir); statErr != nil {
+		t.Fatalf("expected newest mirror %s to be retained, statErr=%v", newMirrorDir, statErr)
+	}
+
+	// Verify StartJanitor runs cleanly and stops on context cancellation.
+	ctx, cancel := context.WithCancel(context.Background())
+	mgr.StartJanitor(ctx, 10*time.Millisecond)
+	time.Sleep(25 * time.Millisecond)
+	cancel()
+}

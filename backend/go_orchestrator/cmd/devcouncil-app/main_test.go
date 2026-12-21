@@ -162,3 +162,39 @@ func TestBuildServerManviReviewRequiresFailClosedConfig(t *testing.T) {
 	}
 	defer srv.Shutdown(t.Context())
 }
+
+func TestBuildServerAndCacheWiresCacheMaxBytes(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatalf("generate rsa key: %v", err)
+	}
+	pemBytes := pem.EncodeToMemory(&pem.Block{
+		Type:  "RSA PRIVATE KEY",
+		Bytes: x509.MarshalPKCS1PrivateKey(key),
+	})
+	keyPath := filepath.Join(t.TempDir(), "app.pem")
+	if err := os.WriteFile(keyPath, pemBytes, 0o600); err != nil {
+		t.Fatalf("write key: %v", err)
+	}
+	t.Setenv("DEVCOUNCIL_WEBHOOK_SECRET", "whsec_cmd_repo_cache_test")
+
+	repoCacheDir := filepath.Join(t.TempDir(), "repo-cache")
+	const wantMaxBytes int64 = 128 << 20
+	srv, repoCache, err := buildServerAndCacheFromEnv(appConfig{
+		appID:          "999",
+		privateKeyFile: keyPath,
+		cacheDir:       repoCacheDir,
+		cacheMaxBytes:  wantMaxBytes,
+	})
+	if err != nil {
+		t.Fatalf("buildServerAndCacheFromEnv: %v", err)
+	}
+	defer srv.Shutdown(t.Context())
+
+	if repoCache == nil {
+		t.Fatalf("expected non-nil RepoCacheManager when cacheDir is configured")
+	}
+	if repoCache.MaxBytes() != wantMaxBytes {
+		t.Fatalf("expected RepoCacheManager.MaxBytes()=%d, got %d", wantMaxBytes, repoCache.MaxBytes())
+	}
+}

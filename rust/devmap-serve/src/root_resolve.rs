@@ -1324,6 +1324,8 @@ mod tests {
             "head_sha": "a".repeat(40),
             "source_repo_root": "/nowhere",
             "base": record,
+            "base_blob_sha256": "0".repeat(64),
+            "common_git_dir": root.join(".git").to_str().unwrap(),
             "worktree_root": root.to_str().unwrap(),
             "leased_at_unix_ms": 1,
             "rebases_after_dirty_files": 1,
@@ -1346,6 +1348,8 @@ mod tests {
             "format_version": devmap_query::stacked::STACK_FORMAT_VERSION,
             "generation_id": 1, "head_sha": "a".repeat(40), "source_repo_root": "/nowhere",
             "base": {"sha256": "0".repeat(64), "len": 1, "mtime_ns": 1, "ctime_ns": 1, "ino": 1, "dev": 1},
+            "base_blob_sha256": "0".repeat(64),
+            "common_git_dir": root.join(".git").to_str().unwrap(),
             "worktree_root": root.to_str().unwrap(), "leased_at_unix_ms": 1,
             "rebases_after_dirty_files": 1, "rebases_after_delta_bytes": 1,
         });

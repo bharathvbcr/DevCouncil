@@ -52,6 +52,7 @@ type appConfig struct {
 	rateLimitPerMinute     int
 	cacheDir               string
 	maxCachedRepos         int
+	cacheMaxBytes          int64
 	snapshotCacheDir       string
 	snapshotCacheMaxBytes  int64
 	verdictCacheMaxEntries int
@@ -59,24 +60,29 @@ type appConfig struct {
 }
 
 func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
+	srv, _, err := buildServerAndCacheFromEnv(cfg)
+	return srv, err
+}
+
+func buildServerAndCacheFromEnv(cfg appConfig) (*prgateapp.Server, *prgateapp.RepoCacheManager, error) {
 	webhookSecret := strings.TrimSpace(os.Getenv("DEVCOUNCIL_WEBHOOK_SECRET"))
 	if webhookSecret == "" {
-		return nil, errors.New("DEVCOUNCIL_WEBHOOK_SECRET environment variable must be set (fail-closed)")
+		return nil, nil, errors.New("DEVCOUNCIL_WEBHOOK_SECRET environment variable must be set (fail-closed)")
 	}
 	if strings.TrimSpace(cfg.appID) == "" {
-		return nil, errors.New("--app-id (or DEVCOUNCIL_APP_ID) is required")
+		return nil, nil, errors.New("--app-id (or DEVCOUNCIL_APP_ID) is required")
 	}
 	keyFile := strings.TrimSpace(cfg.privateKeyFile)
 	if keyFile == "" {
-		return nil, errors.New("--private-key-file (or DEVCOUNCIL_APP_PRIVATE_KEY_FILE) is required")
+		return nil, nil, errors.New("--private-key-file (or DEVCOUNCIL_APP_PRIVATE_KEY_FILE) is required")
 	}
 	pemBytes, err := os.ReadFile(keyFile)
 	if err != nil {
-		return nil, fmt.Errorf("read GitHub App private key file: %w", err)
+		return nil, nil, fmt.Errorf("read GitHub App private key file: %w", err)
 	}
 	privKey, err := prgateapp.ParseRSAPrivateKeyPEM(pemBytes)
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	ghClient := &prgateapp.HTTPGitHubClient{
@@ -104,7 +110,7 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 	if bin := strings.TrimSpace(cfg.dcredactBin); bin != "" {
 		info, err := os.Stat(bin)
 		if err != nil || info.IsDir() {
-			return nil, fmt.Errorf("resolve --dcredact-bin %q: executable not found", bin)
+			return nil, nil, fmt.Errorf("resolve --dcredact-bin %q: executable not found", bin)
 		}
 		scrubber = &redact.Scrubber{Client: redact.New(bin), RequireBinary: true}
 	}
@@ -154,9 +160,10 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		repoCache, cacheErr = prgateapp.NewRepoCacheManager(prgateapp.RepoCacheConfig{
 			CacheRoot:  dir,
 			MaxMirrors: cfg.maxCachedRepos,
+			MaxBytes:   cfg.cacheMaxBytes,
 		})
 		if cacheErr != nil {
-			return nil, fmt.Errorf("configure --cache-dir %q: %w", dir, cacheErr)
+			return nil, nil, fmt.Errorf("configure --cache-dir %q: %w", dir, cacheErr)
 		}
 	}
 
@@ -164,7 +171,7 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 	if dir := strings.TrimSpace(cfg.snapshotCacheDir); dir != "" {
 		sc, err := prgateapp.NewSnapshotCache(dir, cfg.snapshotCacheMaxBytes)
 		if err != nil {
-			return nil, fmt.Errorf("initialize snapshot cache at %q: %w", dir, err)
+			return nil, nil, fmt.Errorf("initialize snapshot cache at %q: %w", dir, err)
 		}
 		snapshotCache = sc
 	}
@@ -198,7 +205,7 @@ func buildServerFromEnv(cfg appConfig) (*prgateapp.Server, error) {
 		QueueCapacity:        cfg.queueCapacity,
 		JobTimeout:           cfg.gateTimeout,
 		RateLimitPerMinute:   cfg.rateLimitPerMinute,
-	}), nil
+	}), repoCache, nil
 }
 
 func run(args []string) int {
@@ -227,6 +234,7 @@ func run(args []string) int {
 	fs.StringVar(&cfg.cacheDir, "cache-dir", os.Getenv("DEVCOUNCIL_APP_CACHE_DIR"), "Persistent cache root directory for warm per-repo bare git mirrors")
 	fs.IntVar(&cfg.maxCachedRepos, "max-cached-repos", prgateapp.DefaultMaxCachedMirrors, "Maximum warm per-repository git mirrors retained under --cache-dir (LRU)")
 	fs.IntVar(&deprecatedMaxBaseSnapshots, "max-base-snapshots", 0, "Deprecated (ignored): BaseSHA snapshots are now governed by --snapshot-cache-max-bytes")
+	fs.Int64Var(&cfg.cacheMaxBytes, "cache-max-bytes", envInt64Or("DEVCOUNCIL_APP_CACHE_MAX_BYTES", prgateapp.DefaultCacheMaxBytes), "Maximum disk budget in bytes across all warm bare git mirrors under --cache-dir")
 	fs.StringVar(&cfg.snapshotCacheDir, "snapshot-cache-dir", os.Getenv("DEVCOUNCIL_SNAPSHOT_CACHE_DIR"), "Optional directory for read-only standalone BaseSHA devmap.sqlite snapshot cache")
 	fs.Int64Var(&cfg.snapshotCacheMaxBytes, "snapshot-cache-max-bytes", envInt64Or("DEVCOUNCIL_SNAPSHOT_CACHE_MAX_BYTES", prgateapp.DefaultSnapshotCacheMaxBytes), "Maximum disk budget in bytes for the BaseSHA snapshot LRU cache")
 	fs.IntVar(&cfg.verdictCacheMaxEntries, "verdict-cache-max-entries", envIntOr("DEVCOUNCIL_VERDICT_CACHE_MAX_ENTRIES", prgateapp.DefaultVerdictMaxEntries), "Maximum entries in the in-memory PR Gate verdict cache")
@@ -239,7 +247,7 @@ func run(args []string) int {
 		return 64
 	}
 
-	srv, err := buildServerFromEnv(cfg)
+	srv, repoCache, err := buildServerAndCacheFromEnv(cfg)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "devcouncil-app: %v\n", err)
 		return 2
@@ -258,6 +266,10 @@ func run(args []string) int {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+
+	if repoCache != nil {
+		repoCache.StartJanitor(ctx, prgateapp.DefaultCacheJanitorInterval)
+	}
 
 	errCh := make(chan error, 1)
 	go func() {

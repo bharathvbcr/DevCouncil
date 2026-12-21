@@ -19,7 +19,7 @@ use devmap_extract::paths::{
 use devmap_query::{
     gc_bases_with_policy, provision_stacked_worktree_with_gc,
     seed_derived_artifacts_and_reuse_caches, GcBasesPolicy, GcBasesReport, StackedStore,
-    SyncTarget,
+    SyncTarget, DEFAULT_BASES_MAX_BYTES,
 };
 use devmap_store::seed::{self, SeedMethod};
 use devmap_store::Store;
@@ -46,16 +46,18 @@ pub(crate) struct Args {
     pub(crate) sync_delta: bool,
 
     /// Garbage-collect base snapshots under `<common_git_dir>/devmap/bases/`:
-    /// superseded generations (the newest per live donor stays), every entry of a
-    /// donor checkout that is gone, entries past 7 days or the byte budget
-    /// (default 4 GiB, overridable via `--bases-max-bytes`), and abandoned staging
-    /// directories. Lanes keep their own clones.
+    /// expires dead worktree leases, removes unreferenced superseded generations
+    /// and orphaned donors, enforces `--bases-max-bytes` (default 4 GiB) while
+    /// exempting actively leased blobs and live donors' newest generations, and
+    /// cleans abandoned staging directories.
     #[arg(long)]
     pub(crate) gc_bases: bool,
 
-    /// Maximum total bytes retained under `<common_git_dir>/devmap/bases/`
-    /// during `--gc-bases` or automatic `--stacked` base GC (defaults to 4 GiB).
-    #[arg(long)]
+    /// Maximum total byte budget for `<common_git_dir>/devmap/bases/` during
+    /// `--gc-bases` or automatic `--stacked` GC (default: 4 GiB). Blobs pinned
+    /// by live worktree leases or a live donor's newest generation are exempt
+    /// from over-budget eviction.
+    #[arg(long, value_name = "BYTES")]
     pub(crate) bases_max_bytes: Option<u64>,
 
     /// With `--stacked`: skip the bounded base-snapshot collection that runs
@@ -81,19 +83,20 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 root.display()
             )
         })?;
-        let mut policy = GcBasesPolicy::default();
-        if let Some(max_bytes) = args.bases_max_bytes {
-            policy.max_bytes = Some(max_bytes);
-        }
+        let policy = GcBasesPolicy {
+            max_bytes: Some(args.bases_max_bytes.unwrap_or(DEFAULT_BASES_MAX_BYTES)),
+            ..GcBasesPolicy::default()
+        };
         let report = gc_bases_with_policy(&common, &policy)?;
         if cli.json {
             emit_json(cli, &serde_json::to_value(&report)?)?;
         } else {
             outln!(
-                "removed={} retained={} orphaned_donors={} stale_stages={} deferred={} reclaimed_bytes={}",
+                "removed={} retained={} orphaned_donors={} expired_leases={} stale_stages={} deferred={} reclaimed_bytes={}",
                 report.removed_generations.len(),
                 report.retained_generations.len(),
                 report.removed_orphaned_donors,
+                report.removed_expired_leases,
                 report.removed_stale_stages,
                 report.deferred,
                 report.reclaimed_bytes,
