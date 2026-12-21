@@ -225,7 +225,15 @@ use super::*;
 /// exclusion for derived `Clone::clone`/`clone_from` and external crate types
 /// inherited via `use super::*` or Cargo external roots; stored Rust edges and
 /// unresolved classes are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "39";
+/// 40: Rust `UniqueGlobal` scope guards: `rust_blanket_method` requires the
+/// target crate to be the caller's crate or a declared Cargo dependency and the
+/// blanket trait to be in scope; `rust_call_unique_rung_declines` declines
+/// `RustOrigin::Absent` on bare calls (except unowned `include!` fragments);
+/// and `rust_unique_rung_declines` / `rust_type_unique_rung_declines` /
+/// `rust_call_unique_rung_declines` decline `RustOrigin::Glob` when no in-repo
+/// glob import in scope resolves to `target_file`. Stored Rust edges and
+/// unresolved rows are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "40";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -2119,7 +2127,14 @@ impl Resolver {
                         && own.is_none()
                         && inherited.is_none()
                         && !self.type_methods.contains_key(&key))
-                    .then(|| self.rust_blanket_method(&call.callee_name))
+                    .then(|| {
+                        self.rust_blanket_method(
+                            &ext.file_path,
+                            Some(call.span.start_byte),
+                            call.caller_symbol.as_deref(),
+                            &call.callee_name,
+                        )
+                    })
                     .flatten();
                     // The type is known and declares nothing by that
                     // name: a miss about the member, not the receiver.
@@ -2347,9 +2362,12 @@ impl Resolver {
                         // No impl for the primitive itself: a blanket
                         // impl (`impl<T: Display> Describe for T`) is
                         // the one that can supply it.
-                        if let Some((target_f, target_symbol)) =
-                            self.rust_blanket_method(&call.callee_name)
-                        {
+                        if let Some((target_f, target_symbol)) = self.rust_blanket_method(
+                            &ext.file_path,
+                            Some(call.span.start_byte),
+                            call.caller_symbol.as_deref(),
+                            &call.callee_name,
+                        ) {
                             resolution = Some(Arc::new(Resolution::UniqueGlobal {
                                 target_symbol: target_symbol.clone(),
                                 target_file: target_f.clone(),
