@@ -1,0 +1,240 @@
+{
+  "schema_version": 1,
+  "run_id": "20261221-sixtool",
+  "run_date": "2026-12-21",
+  "session_id": "20261221-sixtool",
+  "title": "Noise-gated and SCIP-verified six-tool benchmark (DevMap 0.2.5 vs CodeGraph, codebase-memory-mcp, GitNexus, Graphify, and Gortex)",
+  "report_path": "REPORT.md",
+  "raw_paths": [
+    "measurements.jsonl",
+    "provenance.json"
+  ],
+  "host": "Linux 6.18.65 x86_64, 4 cores, 7.8 GiB RAM",
+  "repeat_count": 6,
+  "interleaved": true,
+  "primary_statistic": "median",
+  "tools": {
+    "devmap": {
+      "label": "DevMap 0.2.5",
+      "version": "devmap 0.2.5 (store schema 45, code graph schema 2, extract schema 146, stack lease format 3, resolution reuse epoch 39, build 2be542037f2a)",
+      "sha256": "4777c41d980c3c746ec38873b717766564e9eab428f677fe34e394fded092311",
+      "interface": "CLI + MCP"
+    },
+    "codegraph": {
+      "label": "CodeGraph",
+      "version": "1.6.7",
+      "sha256": "8b1aead316bcbeb8797f57239d304e3b12e7368319621a67c6611cf749300703",
+      "interface": "CLI + MCP"
+    },
+    "cbm": {
+      "label": "codebase-memory-mcp",
+      "version": "codebase-memory-mcp 0.13.0",
+      "sha256": "5de0b8c9dcf511fe1960c5f42f1b06f3bb9426a3a1beb5e7b3c7bb12567b090e",
+      "interface": "CLI + MCP (--persistence true)"
+    },
+    "graphify": {
+      "label": "Graphify",
+      "version": "graphify 0.9.132",
+      "sha256": "2e10c84249bc14984680a284b343cce064aa793f9e0e5895280caf25c8f4b4f2",
+      "interface": "CLI (--code-only --no-cluster)"
+    },
+    "gitnexus": {
+      "label": "GitNexus",
+      "version": "1.6.12",
+      "sha256": "e2c96d62b26a1898e536457377f7b73c539b080c7e8c316869ffc6a790003eb4",
+      "interface": "CLI (--index-only)"
+    },
+    "gortex": {
+      "label": "Gortex",
+      "version": "gortex v0.64.14+9c9e5c224",
+      "sha256": "61aeb0a7a50b86208b00512b93642ad7e9bc0f3ed7a0e1c17429606271a6e75a",
+      "interface": "resident daemon (unverified in isolated GORTEX_HOME)"
+    }
+  },
+  "corpora": [
+    {
+      "name": "devcouncil_scripts",
+      "commit": "e5219b57",
+      "files": 73
+    }
+  ],
+  "metrics": [
+    {
+      "corpus": "devcouncil_scripts",
+      "stage": "cold",
+      "tool": "devmap",
+      "unit": "s",
+      "n": 1,
+      "min": 1.963,
+      "median": 1.963,
+      "max": 1.963,
+      "peak_rss_mib": null,
+      "store_mib": 18.0
+    },
+    {
+      "corpus": "devcouncil_scripts",
+      "stage": "edit",
+      "tool": "devmap",
+      "unit": "s",
+      "n": 6,
+      "min": 0.398,
+      "median": 0.406,
+      "max": 0.435,
+      "peak_rss_mib": null,
+      "store_mib": null
+    },
+    {
+      "corpus": "devcouncil_scripts",
+      "stage": "cold",
+      "tool": "codegraph",
+      "unit": "s",
+      "n": 1,
+      "min": 5.566,
+      "median": 5.566,
+      "max": 5.566,
+      "peak_rss_mib": null,
+      "store_mib": 10.2
+    },
+    {
+      "corpus": "devcouncil_scripts",
+      "stage": "edit",
+      "tool": "codegraph",
+      "unit": "s",
+      "n": 6,
+      "min": 0.844,
+      "median": 0.88,
+      "max": 0.895,
+      "peak_rss_mib": null,
+      "store_mib": null
+    },
+    {
+      "corpus": "devcouncil_scripts",
+      "stage": "cold",
+      "tool": "cbm",
+      "unit": "s",
+      "n": 1,
+      "min": 9.634,
+      "median": 9.634,
+      "max": 9.634,
+      "peak_rss_mib": null,
+      "store_mib": 14.0
+    },
+    {
+      "corpus": "devcouncil_scripts",
+      "stage": "edit",
+      "tool": "cbm",
+      "unit": "s",
+      "n": 6,
+      "min": 9.4,
+      "median": 9.637,
+      "max": 9.903,
+      "peak_rss_mib": null,
+      "store_mib": null
+    },
+    {
+      "corpus": "devcouncil_scripts",
+      "stage": "cold",
+      "tool": "graphify",
+      "unit": "s",
+      "n": 1,
+      "min": 5.884,
+      "median": 5.884,
+      "max": 5.884,
+      "peak_rss_mib": null,
+      "store_mib": 3.3
+    },
+    {
+      "corpus": "devcouncil_scripts",
+      "stage": "edit",
+      "tool": "graphify",
+      "unit": "s",
+      "n": 6,
+      "min": 2.203,
+      "median": 2.262,
+      "max": 2.372,
+      "peak_rss_mib": null,
+      "store_mib": null
+    },
+    {
+      "corpus": "devcouncil_scripts",
+      "stage": "cold",
+      "tool": "gitnexus",
+      "unit": "s",
+      "n": 1,
+      "min": 54.184,
+      "median": 54.184,
+      "max": 54.184,
+      "peak_rss_mib": null,
+      "store_mib": 55.4
+    },
+    {
+      "corpus": "devcouncil_scripts",
+      "stage": "edit",
+      "tool": "gitnexus",
+      "unit": "s",
+      "n": 6,
+      "min": 14.775,
+      "median": 14.953,
+      "max": 16.764,
+      "peak_rss_mib": null,
+      "store_mib": null
+    }
+  ],
+  "queries": [
+    {
+      "corpus": "devcouncil_scripts",
+      "symbol": "gt_python_edit_r*",
+      "tool": "devmap",
+      "unit": "ms",
+      "n": 6,
+      "min": 55.4,
+      "median": 56.8,
+      "max": 58.4
+    },
+    {
+      "corpus": "devcouncil_scripts",
+      "symbol": "gt_python_edit_r*",
+      "tool": "codegraph",
+      "unit": "ms",
+      "n": 6,
+      "min": 174.4,
+      "median": 181.6,
+      "max": 187.9
+    },
+    {
+      "corpus": "devcouncil_scripts",
+      "symbol": "gt_python_edit_r*",
+      "tool": "cbm",
+      "unit": "ms",
+      "n": 6,
+      "min": 4335.4,
+      "median": 4354.0,
+      "max": 5087.9
+    },
+    {
+      "corpus": "devcouncil_scripts",
+      "symbol": "gt_python_edit_r*",
+      "tool": "graphify",
+      "unit": "ms",
+      "n": 6,
+      "min": 519.5,
+      "median": 552.5,
+      "max": 564.0
+    },
+    {
+      "corpus": "devcouncil_scripts",
+      "symbol": "gt_python_edit_r*",
+      "tool": "gitnexus",
+      "unit": "ms",
+      "n": 6,
+      "min": 925.2,
+      "median": 930.6,
+      "max": 982.4
+    }
+  ],
+  "notes": [
+    "Noise-gated latency details (A/A noise floor mde_ms=87.2 ms, host load gate max_load=8.0 with 0 rejected rounds) are in ../20261221-sixtool-latency/summary.json.",
+    "SCIP-verified caller accuracy details (devcouncil-combined.json oracle across Python, Go, Rust, TypeScript) are in ../20261221-sixtool-accuracy/summary.json.",
+    "Gortex requires a running resident daemon; isolated GORTEX_HOME cold reindex failed and its latency/accuracy cells are recorded as unverified."
+  ]
+}

@@ -1,0 +1,242 @@
+[
+  {
+    "arm": "devmap",
+    "scenario": "edit",
+    "round": 0,
+    "position": 0,
+    "wall_ms": 337.03207799953816,
+    "verified": true,
+    "loadavg": [
+      1.38720703125,
+      2.0361328125,
+      1.427734375
+    ],
+    "measurement_id": 7,
+    "aa_group": "a1"
+  },
+  {
+    "arm": "devmap",
+    "scenario": "restore",
+    "round": 0,
+    "position": 0,
+    "wall_ms": 303.74475899952813,
+    "verified": true,
+    "loadavg": [
+      1.38720703125,
+      2.0361328125,
+      1.427734375
+    ],
+    "measurement_id": 9,
+    "aa_group": "a1"
+  },
+  {
+    "arm": "devmap",
+    "scenario": "edit",
+    "round": 0,
+    "position": 1,
+    "wall_ms": 420.8250770006998,
+    "verified": true,
+    "loadavg": [
+      1.35595703125,
+      2.0185546875,
+      1.42529296875
+    ],
+    "measurement_id": 11,
+    "aa_group": "a2"
+  },
+  {
+    "arm": "devmap",
+    "scenario": "restore",
+    "round": 0,
+    "position": 1,
+    "wall_ms": 308.064872999239,
+    "verified": true,
+    "loadavg": [
+      1.35595703125,
+      2.0185546875,
+      1.42529296875
+    ],
+    "measurement_id": 13,
+    "aa_group": "a2"
+  },
+  {
+    "arm": "devmap",
+    "scenario": "edit",
+    "round": 1,
+    "position": 0,
+    "wall_ms": 427.600208999138,
+    "verified": true,
+    "loadavg": [
+      1.35595703125,
+      2.0185546875,
+      1.42529296875
+    ],
+    "measurement_id": 15,
+    "aa_group": "a2"
+  },
+  {
+    "arm": "devmap",
+    "scenario": "restore",
+    "round": 1,
+    "position": 0,
+    "wall_ms": 311.76630800109706,
+    "verified": true,
+    "loadavg": [
+      1.35595703125,
+      2.0185546875,
+      1.42529296875
+    ],
+    "measurement_id": 17,
+    "aa_group": "a2"
+  },
+  {
+    "arm": "devmap",
+    "scenario": "edit",
+    "round": 1,
+    "position": 1,
+    "wall_ms": 420.2294799997617,
+    "verified": true,
+    "loadavg": [
+      1.35595703125,
+      2.0185546875,
+      1.42529296875
+    ],
+    "measurement_id": 19,
+    "aa_group": "a1"
+  },
+  {
+    "arm": "devmap",
+    "scenario": "restore",
+    "round": 1,
+    "position": 1,
+    "wall_ms": 305.8067399997526,
+    "verified": true,
+    "loadavg": [
+      1.35595703125,
+      2.0185546875,
+      1.42529296875
+    ],
+    "measurement_id": 21,
+    "aa_group": "a1"
+  },
+  {
+    "arm": "devmap",
+    "scenario": "edit",
+    "round": 2,
+    "position": 0,
+    "wall_ms": 439.34819900096045,
+    "verified": true,
+    "loadavg": [
+      1.35595703125,
+      2.0185546875,
+      1.42529296875
+    ],
+    "measurement_id": 23,
+    "aa_group": "a2"
+  },
+  {
+    "arm": "devmap",
+    "scenario": "restore",
+    "round": 2,
+    "position": 0,
+    "wall_ms": 317.20949599912274,
+    "verified": true,
+    "loadavg": [
+      1.35595703125,
+      2.0185546875,
+      1.42529296875
+    ],
+    "measurement_id": 25,
+    "aa_group": "a2"
+  },
+  {
+    "arm": "devmap",
+    "scenario": "edit",
+    "round": 2,
+    "position": 1,
+    "wall_ms": 438.85048999982246,
+    "verified": true,
+    "loadavg": [
+      1.35595703125,
+      2.0185546875,
+      1.42529296875
+    ],
+    "measurement_id": 27,
+    "aa_group": "a1"
+  },
+  {
+    "arm": "devmap",
+    "scenario": "restore",
+    "round": 2,
+    "position": 1,
+    "wall_ms": 320.43536600031075,
+    "verified": true,
+    "loadavg": [
+      1.35595703125,
+      2.0185546875,
+      1.42529296875
+    ],
+    "measurement_id": 29,
+    "aa_group": "a1"
+  },
+  {
+    "arm": "devmap",
+    "scenario": "edit",
+    "round": 3,
+    "position": 0,
+    "wall_ms": 430.73149699921487,
+    "verified": true,
+    "loadavg": [
+      1.35595703125,
+      2.0185546875,
+      1.42529296875
+    ],
+    "measurement_id": 31,
+    "aa_group": "a1"
+  },
+  {
+    "arm": "devmap",
+    "scenario": "restore",
+    "round": 3,
+    "position": 0,
+    "wall_ms": 318.33532100063167,
+    "verified": true,
+    "loadavg": [
+      1.35595703125,
+      2.0185546875,
+      1.42529296875
+    ],
+    "measurement_id": 33,
+    "aa_group": "a1"
+  },
+  {
+    "arm": "devmap",
+    "scenario": "edit",
+    "round": 3,
+    "position": 1,
+    "wall_ms": 434.61195300005784,
+    "verified": true,
+    "loadavg": [
+      1.40771484375,
+      2.01806640625,
+      1.4287109375
+    ],
+    "measurement_id": 35,
+    "aa_group": "a2"
+  },
+  {
+    "arm": "devmap",
+    "scenario": "restore",
+    "round": 3,
+    "position": 1,
+    "wall_ms": 320.55345000117086,
+    "verified": true,
+    "loadavg": [
+      1.40771484375,
+      2.01806640625,
+      1.4287109375
+    ],
+    "measurement_id": 37,
+    "aa_group": "a2"
+  }
+]

@@ -1,0 +1,44 @@
+{
+  "run_id": "20261221-sixtool-accuracy",
+  "run_date": "2026-12-21",
+  "mode": "accuracy",
+  "host": "Linux 6.18.65 x86_64, 4 cores, 7.8 GiB RAM",
+  "paid_api_usage": false,
+  "truth_manifest": "benchmarks/results/scip-oracle/devcouncil-combined.json",
+  "corpus": {
+    "name": "devcouncil",
+    "revision": "358514d789faedd13f6ea7d72ad0cf983a9bea1c"
+  },
+  "binaries": {
+    "devmap": {
+      "version": "devmap 0.2.5 (store schema 45, code graph schema 2, extract schema 146, stack lease format 3, resolution reuse epoch 39, build 2be542037f2a)",
+      "sha256": "4777c41d980c3c746ec38873b717766564e9eab428f677fe34e394fded092311",
+      "size_bytes": 126783928
+    },
+    "codegraph": {
+      "version": "1.6.7",
+      "sha256": "8b1aead316bcbeb8797f57239d304e3b12e7368319621a67c6611cf749300703",
+      "size_bytes": 1103
+    },
+    "cbm": {
+      "version": "codebase-memory-mcp 0.13.0",
+      "sha256": "5de0b8c9dcf511fe1960c5f42f1b06f3bb9426a3a1beb5e7b3c7bb12567b090e",
+      "size_bytes": 351650656
+    },
+    "gitnexus": {
+      "version": "1.6.12",
+      "sha256": "e2c96d62b26a1898e536457377f7b73c539b080c7e8c316869ffc6a790003eb4",
+      "size_bytes": 23948
+    },
+    "graphify": {
+      "version": "graphify 0.9.132",
+      "sha256": "2e10c84249bc14984680a284b343cce064aa793f9e0e5895280caf25c8f4b4f2",
+      "size_bytes": 242
+    },
+    "gortex": {
+      "version": "gortex v0.64.14+9c9e5c224",
+      "sha256": "61aeb0a7a50b86208b00512b93642ad7e9bc0f3ed7a0e1c17429606271a6e75a",
+      "size_bytes": 339284408
+    }
+  }
+}

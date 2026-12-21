@@ -46,9 +46,10 @@ pub(crate) struct Args {
     #[arg(long, value_enum, env = "DEVMAP_MCP_TOOLS", default_value_t = Tools::Core)]
     pub(crate) tools: Tools,
 
-    /// Let a server pinned with `--root` answer the three workspace tools
+    /// Let a server pinned with `--root` answer the five workspace tools
     /// (`devmap_workspace_search`, `devmap_workspace_links`,
-    /// `devmap_federate_impact`), which read every repository the pinned
+    /// `devmap_federate_impact`, `devmap_workspace_clones`,
+    /// `devmap_workspace_dead`), which read every repository the pinned
     /// repository's own untracked registry lists.
     ///
     /// Off by default: a pinned registration otherwise answers for its one
@@ -104,12 +105,25 @@ pub(crate) async fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         // `display()`'s replacement characters into a `command` that
         // then names no file on disk.
         //
-        // Global registration: no `--db`. The server resolves the store
-        // from MCP roots/list, then cwd. Passing `--db` only when the
-        // flag was explicit keeps legacy per-project configs working.
-        let mut entry = claude::mcp_entry(&executable, cli.db.as_deref(), http.as_deref())?;
+        // Global registration: no `--db` or `--root`. The server resolves the
+        // store from MCP roots/list, then cwd. Forward `--db` (taking
+        // precedence over `--root`) or `--root` when explicit, and append
+        // `--workspace-tools` for stdio configs so `--print-config` matches
+        // live `devmap mcp` startup.
+        let mut entry = match (http.as_deref(), cli.db.as_deref(), cli.root.as_deref()) {
+            (None, None, Some(root)) => claude::mcp_entry_with_root(&executable, root, None)?,
+            _ => claude::mcp_entry(&executable, cli.db.as_deref(), http.as_deref())?,
+        };
         if http.is_none() {
             if let Some(object) = entry.as_object_mut() {
+                if *workspace_tools {
+                    if let Some(args) = object
+                        .get_mut("args")
+                        .and_then(serde_json::Value::as_array_mut)
+                    {
+                        args.push(serde_json::Value::String("--workspace-tools".to_string()));
+                    }
+                }
                 let tools_env = match tools {
                     Tools::Core => "core",
                     Tools::All => "all",

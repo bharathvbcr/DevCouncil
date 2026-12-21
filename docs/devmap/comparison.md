@@ -24,10 +24,10 @@ see the [DevMap parity matrix](../parity/devmap.md) or the generated coverage
 summary below.
 
 <!-- BEGIN GENERATED: devmap-comparison-summary -->
-**Short answer (two separate sessions — do not mix numbers across sessions or corpora):**
+**Short answer (separate dated sessions — do not mix numbers across sessions or corpora):**
 
+- **Latest gated six-tool session (2026-12-21, DevMap 0.2.5 vs CodeGraph, codebase-memory-mcp, GitNexus, Graphify, and Gortex, 6 counterbalanced rounds on `devcouncil_scripts`):** Under A/A noise-floor calibration (`mde_ms=87.2` ms) and quiescent host load gate (passed, 0 rejected), DevMap 0.2.5 led one-file edit median at **406.0 ms** vs CodeGraph (880.0 ms), Graphify (2,262.0 ms), codebase-memory-mcp (9,636.7 ms), and GitNexus (14953.0 ms; Gortex unverified without daemon), while Graphify (3.3 MiB) and CodeGraph (10.2 MiB) kept smaller stores than DevMap (18.0 MiB). On SCIP-verified caller accuracy (`devcouncil`), Graphify CLI led F1 (**0.688**, 16 unverified) ahead of DevMap CLI/MCP (**0.639**, 9 unverified) and CodeGraph CLI (**0.092**, 0 unverified), while `cbm`, `gitnexus`, and `gortex` were unverified. Sources: [REPORT.md](../../benchmarks/results/competition/20261221-sixtool/REPORT.md) · [summary.json](../../benchmarks/results/competition/20261221-sixtool/summary.json) · [provenance.json](../../benchmarks/results/competition/20261221-sixtool/provenance.json) · [latency](../../benchmarks/results/competition/20261221-sixtool-latency/REPORT.md) · [accuracy](../../benchmarks/results/competition/20261221-sixtool-accuracy/REPORT.md).
 - **Latest Orbit session (2026-11-05, DevMap 0.2.5 schema 29 vs `orbit 0.163.0-38-g3d379c2`, 5 repositories, min of 5 interleaved reps):** Orbit beat DevMap 0.2.5 on **4/5 cold indexes** (1.7×–2.7× faster), **4/5 one-file edits** (1.3×–3.2× faster), **4/8 symbol queries** (median of 5), **5/5 store sizes** (3.4×–4.7× smaller), and **3/5 cold peak RSS** cells. DevMap 0.2.5 led **4/5 unchanged refreshes** (Orbit led `scholarlm` 0.17 s vs 0.34 s) and `scholarlm` cold index (7.39 s vs 10.70 s) and one-file edit (3.20 s vs 18.08 s). In the 2026-11-19 follow-up (4 repos), DevMap `main` retired **2.3×–9.9×** Orbit's instructions on one-file edits. Sources: [REPORT.md](../../benchmarks/results/competition/20261105-orbit/REPORT.md) · [summary.json](../../benchmarks/results/competition/20261105-orbit/summary.json) · [provenance.json](../../benchmarks/results/competition/20261105-orbit/provenance.json).
-- **Six-tool session (2026-09-14, DevMap 0.2.2 vs CodeGraph, codebase-memory-mcp, GitNexus, Graphify, and Gortex, 4 repositories, min of 3 interleaved reps):** Among the five standalone CLIs (Gortex is a resident daemon measured at its own log gates), DevMap 0.2.2 led cold indexing and unchanged refresh on all four repositories, had the lowest median in all six symbol-query cells, and found 5/5 inspected caller pairs (matched by codebase-memory-mcp). **CodeGraph beat DevMap on one-file edits on every corpus**, Graphify and CodeGraph shipped smaller stores, and Graphify used less cold peak RSS on the largest repository. Sources: [REPORT.md](../../benchmarks/results/competition/20260914-v0.2.2/REPORT.md) · [summary.json](../../benchmarks/results/competition/20260914-v0.2.2/summary.json) · [comparison.json](../../benchmarks/results/competition/20260914-v0.2.2/comparison.json).
 <!-- END GENERATED: devmap-comparison-summary -->
 
 Every figure here is measured from reproducible runs whose raw output is
@@ -37,21 +37,21 @@ caveats, and limits before quoting any figure.
 ## 10-Peer Parity Coverage
 
 <!-- BEGIN GENERATED: devmap-parity-overview -->
-Source of truth: [`docs/parity/devmap.json`](../parity/devmap.json) (updated 2026-12-21) · **Coverage:** 69/99 total cells verified · 60/90 competitor cells verified · **Stale (>90d):** 0 · **Unverified paths:** 10 `accuracy_harness`, 20 `competition_bench` ([Unverified Cells](../parity/devmap.md#unverified-cells)). Full grouped matrices and citations: [DevMap Parity Matrix](../parity/devmap.md) · [Verified Citations](../parity/devmap.md#verified-citations).
+Source of truth: [`docs/parity/devmap.json`](../parity/devmap.json) (updated 2026-12-21) · **Coverage:** 65/99 total cells verified · 56/90 competitor cells verified · **Stale (>90d):** 0 · **Unverified paths:** 10 `accuracy_harness`, 24 `competition_bench` ([Unverified Cells](../parity/devmap.md#unverified-cells)). Full grouped matrices and citations: [DevMap Parity Matrix](../parity/devmap.md) · [Verified Citations](../parity/devmap.md#verified-citations).
 
 | Tool | Peer group | Verified cells | Stale cells | Pinned versions | Source types |
 | --- | --- | ---: | ---: | --- | --- |
-| **DevMap** | `internal` | 9/9 | 0 | `0.2.5` | `public_doc`, `reproduced_run` |
+| **DevMap** | `internal` | 9/9 | 0 | `0.2.5` | `reproduced_run`, `public_doc` |
 | Sourcegraph/SCIP | `code_intelligence` | 4/9 | 0 | `v0.10.0` | `public_doc` |
 | GitHub CodeQL | `code_intelligence` | 4/9 | 0 | `v2.27.7` | `public_doc` |
 | Semgrep | `code_intelligence` | 4/9 | 0 | `v1.190.0` | `public_doc` |
 | Aider repo-map | `code_intelligence` | 4/9 | 0 | `v0.86.0` | `public_doc` |
 | Serena | `code_intelligence` | 4/9 | 0 | `v2.1.0` | `public_doc` |
-| CodeGraph | `local_graph` | 8/9 | 0 | `1.6.0`, `v1.6.0` | `reproduced_run`, `public_doc` |
-| codebase-memory-mcp | `local_graph` | 8/9 | 0 | `0.10.8`, `v0.10.8` | `reproduced_run`, `public_doc` |
-| Graphify | `local_graph` | 8/9 | 0 | `0.9.59` | `reproduced_run`, `public_doc` |
-| GitNexus | `local_graph` | 8/9 | 0 | `1.6.9` | `reproduced_run`, `public_doc` |
-| Gortex | `local_graph` | 8/9 | 0 | `0.64.3+56a1c29d`, `v0.64.3` | `reproduced_run`, `public_doc` |
+| CodeGraph | `local_graph` | 8/9 | 0 | `1.6.7`, `v1.6.0`, `v1.6.7` | `reproduced_run`, `public_doc` |
+| codebase-memory-mcp | `local_graph` | 8/9 | 0 | `0.13.0`, `v0.10.8` | `reproduced_run`, `public_doc` |
+| Graphify | `local_graph` | 8/9 | 0 | `0.9.132`, `0.9.59` | `reproduced_run`, `public_doc` |
+| GitNexus | `local_graph` | 8/9 | 0 | `1.6.12`, `1.6.9` | `reproduced_run`, `public_doc` |
+| Gortex | `local_graph` | 4/9 | 0 | `v0.64.14`, `v0.64.3` | `public_doc` |
 <!-- END GENERATED: devmap-parity-overview -->
 
 ## Latest session: DevMap 0.2.5 vs Orbit (2026-11-05)
@@ -211,14 +211,24 @@ rules so malformed or missing responses are counted as `unverified_cells` rather
 than empty sets (while unsupported transports are recorded as `not_supported`):
 
 <!-- BEGIN GENERATED: devmap-scip-accuracy -->
-Session: `20261218-scip-accuracy` (2026-12-18, corpus: `devcouncil`, measured: `devmap`). Raw data: [REPORT.md](../../benchmarks/results/competition/20261218-scip-accuracy/REPORT.md) · [summary.json](../../benchmarks/results/competition/20261218-scip-accuracy/summary.json) · [accuracy.json](../../benchmarks/results/competition/20261218-scip-accuracy/accuracy.json).
+Session: `20261221-sixtool-accuracy` (2026-12-21, corpus: `devcouncil`, measured: `devmap`, `codegraph`, `cbm`, `gitnexus`, `graphify`, `gortex`). Raw data: [REPORT.md](../../benchmarks/results/competition/20261221-sixtool-accuracy/REPORT.md) · [summary.json](../../benchmarks/results/competition/20261221-sixtool-accuracy/summary.json) · [accuracy.json](../../benchmarks/results/competition/20261221-sixtool-accuracy/accuracy.json).
 
 | Tool | Transport | Direct P / R / F1 | Namesake P / R / F1 | Interface P / R / F1 | Unverified cells |
 |---|---|---|---|---|---:|
+| codebase-memory-mcp | CLI | — (26 unverified) | — (1 unverified) | — (1 unverified) | 27 |
+| codebase-memory-mcp | MCP | — (26 unverified) | — (1 unverified) | — (1 unverified) | 27 |
+| CodeGraph | CLI | 0.046 / 0.914 / 0.088 | 0.000 / 0.000 / 0.000 | 1.000 / 1.000 / 1.000 | 0 |
+| CodeGraph | MCP | — (26 unverified) | — (1 unverified) | — (1 unverified) | 27 |
 | **DevMap** | CLI | 0.457 / 1.000 / 0.627 | — (1 unverified) | 0.667 / 1.000 / 0.800 | 9 |
 | **DevMap** | MCP | 0.457 / 1.000 / 0.627 | — (1 unverified) | 0.667 / 1.000 / 0.800 | 9 |
+| GitNexus | CLI | — (26 unverified) | — (1 unverified) | — (1 unverified) | 27 |
+| GitNexus | MCP | not supported | not supported | not supported | 0 |
+| Gortex | CLI | — (26 unverified) | — (1 unverified) | — (1 unverified) | 27 |
+| Gortex | MCP | not supported | not supported | not supported | 0 |
+| Graphify | CLI | 0.500 / 0.900 / 0.643 | — (1 unverified) | 1.000 / 1.000 / 1.000 | 16 |
+| Graphify | MCP | not supported | not supported | not supported | 0 |
 
-*Skipped peers (not installed on host):* `codegraph`, `cbm`, `gitnexus`, `graphify`, `gortex`, `serena`, `aider`, `scip`, `codeql`, `semgrep`.
+*Skipped peers (not installed on host):* `serena`, `aider`, `scip`, `codeql`, `semgrep`.
 <!-- END GENERATED: devmap-scip-accuracy -->
 
 ## Noise-gated latency and host quiescence
@@ -234,14 +244,22 @@ accepted:
 4. **Bootstrapped 95% confidence intervals & retired instructions**: `summary.json` reports bootstrapped 95% CIs for every cell median and arm delta, alongside optional user-space retired instructions (`--collect-instructions` via `perf stat`). Any difference whose 95% CI crosses zero or whose magnitude falls within `mde_ms` is flagged **`indistinguishable`**.
 
 <!-- BEGIN GENERATED: devmap-noise-gated-latency -->
-Session: `20261218-noise-gated-latency` (2026-12-18, corpus: `devcouncil_scripts`, arms: `devmap`, `devmap_b`, A/A noise floor: calibrated (`mde_ms=21.9`, `mde_pct=5.99%`)). Raw data: [REPORT.md](../../benchmarks/results/competition/20261218-noise-gated-latency/REPORT.md) · [summary.json](../../benchmarks/results/competition/20261218-noise-gated-latency/summary.json) · [latency.json](../../benchmarks/results/competition/20261218-noise-gated-latency/latency.json).
+Session: `20261221-sixtool-latency` (2026-12-21, corpus: `devcouncil_scripts`, arms: `devmap`, `codegraph`, `cbm`, `gitnexus`, `graphify`, `gortex`, A/A noise floor: calibrated (`mde_ms=87.2`, `mde_pct=20.49%`)). Raw data: [REPORT.md](../../benchmarks/results/competition/20261221-sixtool-latency/REPORT.md) · [summary.json](../../benchmarks/results/competition/20261221-sixtool-latency/summary.json) · [latency.json](../../benchmarks/results/competition/20261221-sixtool-latency/latency.json).
 
 | Arm comparison | Scenario | Delta (ms) | 95% CI (ms) | A/A Noise Floor (mde_ms) | Load gate | Verdict |
 |---|---|---:|---:|---:|---|---|
-| devmap_b vs devmap | `edit` | -6.1 | [-26.4, 9.4] | 21.9 | passed (max 8, 0 rejected) | **indistinguishable** (`ci_crosses_zero`) |
-| devmap_b vs devmap | `restore` | -17.8 | [-42.7, 16.6] | 21.9 | passed (max 8, 0 rejected) | **indistinguishable** (`ci_crosses_zero`) |
+| cbm vs devmap | `edit` | +9230.8 | [9085.0, 9473.1] | 87.2 | passed (max 8, 0 rejected) | **slower** (`exceeds_noise_floor_and_ci`) |
+| cbm vs devmap | `restore` | +9281.4 | [9074.9, 9333.4] | 87.2 | passed (max 8, 0 rejected) | **slower** (`exceeds_noise_floor_and_ci`) |
+| codegraph vs devmap | `edit` | +474.4 | [429.3, 488.2] | 87.2 | passed (max 8, 0 rejected) | **slower** (`exceeds_noise_floor_and_ci`) |
+| codegraph vs devmap | `restore` | +554.8 | [529.1, 579.0] | 87.2 | passed (max 8, 0 rejected) | **slower** (`exceeds_noise_floor_and_ci`) |
+| gitnexus vs devmap | `edit` | +14546.9 | [14441.6, 15466.6] | 87.2 | passed (max 8, 0 rejected) | **slower** (`exceeds_noise_floor_and_ci`) |
+| gitnexus vs devmap | `restore` | — | — | 87.2 | passed (max 8, 0 rejected) | **unverified** (`insufficient_samples`) |
+| gortex vs devmap | `edit` | — | — | 87.2 | passed (max 8, 0 rejected) | **unverified** (`insufficient_samples`) |
+| gortex vs devmap | `restore` | — | — | 87.2 | passed (max 8, 0 rejected) | **unverified** (`insufficient_samples`) |
+| graphify vs devmap | `edit` | +1856.1 | [1800.5, 1928.3] | 87.2 | passed (max 8, 0 rejected) | **slower** (`exceeds_noise_floor_and_ci`) |
+| graphify vs devmap | `restore` | — | — | 87.2 | passed (max 8, 0 rejected) | **unverified** (`insufficient_samples`) |
 
-*Skipped edit-capable peers (not installed on host):* `codegraph`, `cbm`, `gitnexus`, `graphify`, `gortex`.
+*Skipped edit-capable peers (not installed on host):* `devmap_b`.
 <!-- END GENERATED: devmap-noise-gated-latency -->
 
 ## Where each tool stands
@@ -345,13 +363,14 @@ The query row matters for anyone reading across reports: raw cross-report number
   population-level accuracy or noise-gated latency verdicts.
 - **The speed campaign is not an accuracy benchmark.** Population-level
   precision, recall and incomplete-walk rates are in the separate
-  [multi-repo accuracy benchmark](../../benchmarks/results/accuracy/20261214-multirepo/REPORT.md)
+  [multi-repo accuracy benchmark](../../benchmarks/results/accuracy/20261216-multirepo/REPORT.md)
   (113 real breaking PRs and 55 `git bisect` regressions across `BurntSushi/ripgrep`,
   `uber-go/zap`, and `colinhacks/zod`). On that external corpus,
-  blast-radius completeness is **refuted** (`devmap impact` 32.7% micro recall /
-  87.6% `walk_incomplete`; `devmap blast` 45.4% recall / 100% `complete: false`
-  vs `rg` 84.9% recall), while `devmap suspects` **passed** against `git blame`
-  recency (78.2% vs 40.0% Hit@1; 85.5% vs 81.8% Hit@5; 0.816 vs 0.566 MRR).
+  blast-radius completeness is **refuted** (`devmap impact` 33.2% micro recall /
+  85.8% `walk_incomplete`; `devmap blast` 45.4% recall / 97.4% `complete: false`
+  vs `rg` 84.9% recall), and `devmap suspects` is also **refuted** against
+  `git blame` recency (69.1% vs 40.0% Hit@1; 74.6% vs 81.8% Hit@5; 0.715 vs
+  0.566 MRR; 16.4% fatal `symptom_not_found` refusal).
 - **Latency is not analysis.** Output scopes differ: DevMap `explore` returns a
   broader neighbourhood, GitNexus returns source, CodeGraph and Gortex return
   narrower traversals. Equal milliseconds are not equal answers.

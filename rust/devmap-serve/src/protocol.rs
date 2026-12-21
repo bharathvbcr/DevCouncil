@@ -2750,7 +2750,7 @@ fn check_optional_budget(budget: Option<u32>) -> Result<(), String> {
 /// Apply an optional caller-specified token budget to a tool JSON payload via
 /// [`devmap_wire_budget::fit_json`], charging [`devmap_query::BYTES_PER_TOKEN`]
 /// bytes per token and preserving tool-accurate `retry_guidance`.
-pub(crate) fn apply_optional_budget(
+pub fn apply_optional_budget(
     tool_name: &str,
     value: Value,
     budget: Option<u32>,
@@ -2764,7 +2764,7 @@ pub(crate) fn apply_optional_budget(
         .map_err(|refusal| anyhow::anyhow!(refusal))
 }
 
-fn validate_blast_cursor_input(
+pub fn validate_blast_cursor_input(
     cursor: Option<&devmap_query::BlastBandCursor>,
 ) -> Result<(), String> {
     let Some(cursor) = cursor else {
@@ -2786,6 +2786,30 @@ fn validate_blast_cursor_input(
     Ok(())
 }
 
+/// Fail closed when an incoming blast pagination cursor is bound to a
+/// different store generation than the currently persisted generation.
+pub fn check_blast_cursor_generation(
+    cursor: Option<&devmap_query::BlastBandCursor>,
+    current_generation: Option<u32>,
+) -> anyhow::Result<()> {
+    if let Some(expected_gen) = cursor.and_then(|c| c.generation_id) {
+        match current_generation {
+            Some(actual) if actual == expected_gen => {}
+            Some(actual) => {
+                anyhow::bail!(
+                    "blast pagination cursor generation mismatch: cursor expects generation {expected_gen}, store is at generation {actual}"
+                );
+            }
+            None => {
+                anyhow::bail!(
+                    "blast pagination cursor generation mismatch: cursor expects generation {expected_gen}, store has no persisted generation"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
 /// Paginate a [`dc_regress::BlastReport`]'s `impacted` list deterministically in
 /// `(distance ASC, qualified_name ASC)` order using [`devmap_query::BlastBandCursor`]
 /// semantics.
@@ -2793,7 +2817,7 @@ fn validate_blast_cursor_input(
 /// Single-page calls without `cursor` whose bands all fit within
 /// [`devmap_query::BLAST_LAYER_NODE_SAMPLE`] leave `report.impacted` untouched
 /// and return `(0, None)` for full backward compatibility.
-fn paginate_blast_report(
+pub fn paginate_blast_report(
     report: &mut dc_regress::BlastReport,
     cursor: Option<&devmap_query::BlastBandCursor>,
     generation_id: Option<u32>,
@@ -3924,21 +3948,7 @@ pub(crate) fn dispatch_with_stacked(
             validate_blast_cursor_input(cursor.as_ref())
                 .map_err(|error| anyhow::anyhow!(error))?;
             let current_generation = store.latest_generation_id()?;
-            if let Some(expected_gen) = cursor.as_ref().and_then(|c| c.generation_id) {
-                match current_generation {
-                    Some(actual) if actual == expected_gen => {}
-                    Some(actual) => {
-                        anyhow::bail!(
-                            "blast pagination cursor generation mismatch: cursor expects generation {expected_gen}, store is at generation {actual}"
-                        );
-                    }
-                    None => {
-                        anyhow::bail!(
-                            "blast pagination cursor generation mismatch: cursor expects generation {expected_gen}, store has no persisted generation"
-                        );
-                    }
-                }
-            }
+            check_blast_cursor_generation(cursor.as_ref(), current_generation)?;
             let graph = git_joined_graph(store, stacked)?;
             let root = graph.indexed_repo().to_path_buf();
             let until = indexed_head_of(&graph)?;
@@ -3981,7 +3991,16 @@ pub(crate) fn dispatch_with_stacked(
             apply_optional_budget("devmap_blast", value, budget)
         }
         IpcCommand::Routes { filter, budget } => {
-            let root = route_scan_root(store, stacked)?;
+            let root = if stacked.is_none() && store.latest_generation_id()?.is_none() {
+                store
+                    .path()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_default()
+            } else {
+                route_scan_root(store, stacked)?
+            };
             let mut mapped = match stacked {
                 Some(stacked) => {
                     let graph = devmap_query::graph_core_for_stacked_cancellable(stacked, cancel)?;
@@ -4012,7 +4031,16 @@ pub(crate) fn dispatch_with_stacked(
             Ok(mapped)
         }
         IpcCommand::ApiImpact { route, budget } => {
-            let root = route_scan_root(store, stacked)?;
+            let root = if stacked.is_none() && store.latest_generation_id()?.is_none() {
+                store
+                    .path()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_default()
+            } else {
+                route_scan_root(store, stacked)?
+            };
             let impact = match stacked {
                 Some(stacked) => {
                     let graph = devmap_query::graph_core_for_stacked_cancellable(stacked, cancel)?;
@@ -4089,7 +4117,16 @@ pub(crate) fn dispatch_with_stacked(
             max_file_bytes,
             budget,
         } => {
-            let root = route_scan_root(store, stacked)?;
+            let root = if stacked.is_none() && store.latest_generation_id()?.is_none() {
+                store
+                    .path()
+                    .and_then(|p| p.parent())
+                    .and_then(|p| p.parent())
+                    .map(std::path::Path::to_path_buf)
+                    .unwrap_or_default()
+            } else {
+                route_scan_root(store, stacked)?
+            };
             let mut scan_budget = route_scan_budget(cancel);
             scan_budget.max_files = max_files;
             scan_budget.max_file_bytes = max_file_bytes;
@@ -4679,7 +4716,6 @@ fn load_graph_health_from_store(
 
     Ok(json!({
         "check": "graph_health",
-        "index_state": devmap_store::IndexState::Ready,
         "available": true,
         "reason": null,
         "path": path_str,
@@ -9130,6 +9166,12 @@ mod workspace_socket_tests {
                 "resolved_from": "explicit"
             }),
         );
+        devmap_query::contract::stamp_json_index_health(&mut mcp_health, &lane, None);
+        assert_eq!(
+            mcp_health["index_state"],
+            json!("stale"),
+            "dirty stacked graph_health must stamp index_state=stale: {mcp_health}"
+        );
         let violation = crate::mcp::structured_content_violation("devmap_diagnostics", &mcp_health);
         assert!(
             violation.is_none(),
@@ -9562,4 +9604,172 @@ mod workspace_socket_tests {
         };
         assert!(validate_request(&bad_req).is_err());
     }
+
+    #[test]
+    fn parse_ipc_command_variant_fields_extracts_variants_and_detects_new_fields() {
+        let synthetic = r#"
+#[derive(Debug, Deserialize)]
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum IpcCommand {
+    Status {
+        #[serde(default)]
+        summary: bool,
+        #[serde(default)]
+        dummy_flag: bool,
+    },
+    MergeQueuePlan {
+        targets: Vec<String>,
+        #[serde(rename = "custom_wire_name")]
+        internal_name: Option<String>,
+    },
+}
+"#;
+        let parsed = super::parse_ipc_command_variant_fields(synthetic);
+        assert_eq!(parsed.len(), 2);
+        let status_fields = parsed.get("status").expect("status variant");
+        assert!(status_fields.contains("summary"));
+        assert!(status_fields.contains("dummy_flag"));
+        let mq_fields = parsed
+            .get("merge_queue_plan")
+            .expect("merge_queue_plan variant");
+        assert!(mq_fields.contains("targets"));
+        assert!(mq_fields.contains("custom_wire_name"));
+        assert!(!mq_fields.contains("internal_name"));
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn ipc_command_variant_fields(
+) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+    let variants = parse_ipc_command_variant_fields(include_str!("protocol.rs"));
+    assert!(
+        variants.len() >= 30,
+        "IpcCommand parser found only {} variants; check enum layout",
+        variants.len()
+    );
+    variants
+}
+
+#[cfg(test)]
+pub(crate) fn parse_ipc_command_variant_fields(
+    source: &str,
+) -> std::collections::BTreeMap<String, std::collections::BTreeSet<String>> {
+    use std::collections::{BTreeMap, BTreeSet};
+
+    fn pascal_to_snake(name: &str) -> String {
+        let mut out = String::with_capacity(name.len() + 4);
+        for (i, ch) in name.chars().enumerate() {
+            if ch.is_uppercase() {
+                if i > 0 {
+                    out.push('_');
+                }
+                out.push(ch.to_ascii_lowercase());
+            } else {
+                out.push(ch);
+            }
+        }
+        out
+    }
+
+    fn extract_serde_rename(line: &str) -> Option<String> {
+        let idx = line.find("rename")?;
+        let after = line[idx + "rename".len()..].trim_start();
+        let after = after.strip_prefix('=')?.trim_start();
+        let after = after.strip_prefix('"')?;
+        let end = after.find('"')?;
+        Some(after[..end].to_string())
+    }
+
+    let body = source
+        .split_once("pub enum IpcCommand {")
+        .expect("pub enum IpcCommand must be findable")
+        .1;
+
+    let mut variants: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+    let mut current_variant: Option<String> = None;
+    let mut pending_rename: Option<String> = None;
+    let mut depth: usize = 1;
+
+    for raw_line in body.lines() {
+        let line = raw_line.split("//").next().unwrap_or("").trim();
+        if line.is_empty() {
+            continue;
+        }
+
+        if line.starts_with("#[serde(") {
+            if let Some(rename) = extract_serde_rename(line) {
+                pending_rename = Some(rename);
+            }
+            continue;
+        }
+        if line.starts_with('#') {
+            continue;
+        }
+
+        if depth == 1 {
+            if line == "}" {
+                break;
+            }
+            if let Some(name) = line
+                .strip_suffix('{')
+                .map(str::trim)
+                .filter(|n| n.chars().next().is_some_and(char::is_uppercase))
+            {
+                let cmd = pending_rename
+                    .take()
+                    .unwrap_or_else(|| pascal_to_snake(name));
+                assert!(
+                    variants.insert(cmd.clone(), BTreeSet::new()).is_none(),
+                    "duplicate IpcCommand variant `{cmd}`"
+                );
+                current_variant = Some(cmd);
+                depth = 2;
+                continue;
+            }
+            if let Some(name) = line
+                .strip_suffix(',')
+                .map(str::trim)
+                .filter(|n| n.chars().next().is_some_and(char::is_uppercase))
+            {
+                let cmd = pending_rename
+                    .take()
+                    .unwrap_or_else(|| pascal_to_snake(name));
+                assert!(
+                    variants.insert(cmd.clone(), BTreeSet::new()).is_none(),
+                    "duplicate IpcCommand variant `{cmd}`"
+                );
+                continue;
+            }
+        } else if depth == 2 {
+            if line == "}," || line == "}" {
+                current_variant = None;
+                pending_rename = None;
+                depth = 1;
+                continue;
+            }
+            if let Some((field_raw, rest)) = line.split_once(':') {
+                if rest.starts_with(':') {
+                    continue;
+                }
+                let field_ident = field_raw.trim();
+                if !field_ident.is_empty()
+                    && field_ident
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_')
+                {
+                    let field_name = pending_rename
+                        .take()
+                        .unwrap_or_else(|| field_ident.to_string());
+                    let cmd = current_variant.as_deref().expect("inside variant");
+                    let fields = variants.get_mut(cmd).expect("variant entry");
+                    assert!(
+                        fields.insert(field_name.clone()),
+                        "duplicate field `{field_name}` on IpcCommand variant `{cmd}`"
+                    );
+                }
+            }
+        }
+    }
+
+    variants
 }

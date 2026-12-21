@@ -845,11 +845,18 @@ class PeerRegistryAndCapabilitiesTests(unittest.TestCase):
             root.mkdir()
             state.mkdir()
             # CLI-only peers do not expose persistent MCP server
-            for cli_only in ("gitnexus", "graphify", "gortex", "aider", "scip", "codeql", "semgrep"):
+            for cli_only in ("aider", "scip", "codeql", "semgrep"):
                 adapter = cb.Adapter(cli_only, f"/usr/bin/{cli_only}", root, state, "proj")
                 self.assertFalse(cb.PEER_REGISTRY[cli_only].capabilities.mcp_server)
                 self.assertIsNone(adapter.server())
                 self.assertIsNone(adapter.callers_call("target"))
+            # Native MCP peers expose stdio MCP servers and tool calls
+            for mcp_peer in ("devmap", "codegraph", "cbm", "gitnexus", "graphify", "gortex", "serena"):
+                adapter = cb.Adapter(mcp_peer, f"/usr/bin/{mcp_peer}", root, state, "proj")
+                self.assertTrue(cb.PEER_REGISTRY[mcp_peer].capabilities.mcp_server, mcp_peer)
+                self.assertIsNotNone(adapter.server(), mcp_peer)
+                self.assertIsNotNone(adapter.search_call("target"), mcp_peer)
+                self.assertIsNotNone(adapter.callers_call("target"), mcp_peer)
             # Search-only peers do not expose CLI callers
             for no_callers in ("aider", "semgrep"):
                 adapter = cb.Adapter(no_callers, f"/usr/bin/{no_callers}", root, state, "proj")
@@ -1031,17 +1038,40 @@ class MultiPeerEndToEndTests(unittest.TestCase):
                 ],
             }))
 
-            stub_scip = root / "stub_scip.py"
+            stub_scip = root / "stub_scip_python.py"
             stub_scip.write_text(
                 "#!/usr/bin/env python3\n"
-                "import json, sys\n"
+                "import json, pathlib, sys\n"
                 "args = sys.argv[1:]\n"
                 "if '--version' in args:\n"
-                "    print('stub-scip 0.1.0')\n"
-                "elif 'index' in args:\n"
-                "    print(json.dumps({'ok': True}))\n"
-                "elif 'callers' in args:\n"
-                "    print(json.dumps({'callers': [{'file': 'a.py', 'symbol': 'c1'}], 'truncated': False}))\n"
+                "    print('scip-python 0.6.48')\n"
+                "elif args[:2] == ['index', '.'] and '--output' in args:\n"
+                "    out_path = pathlib.Path(args[args.index('--output') + 1])\n"
+                "    doc = {\n"
+                "        'language': 'python',\n"
+                "        'relative_path': 'a.py',\n"
+                "        'symbols': [\n"
+                "            {'symbol': 'scip-python python demo 0.1 `a`/c1().', 'kind': 17, 'display_name': 'c1'},\n"
+                "            {'symbol': 'scip-python python demo 0.1 `b`/direct_fn().', 'kind': 17, 'display_name': 'direct_fn'},\n"
+                "        ],\n"
+                "        'occurrences': [\n"
+                "            {'range': [0, 4, 6], 'enclosing_range': [0, 0, 2, 0], 'symbol': 'scip-python python demo 0.1 `a`/c1().', 'symbol_roles': 1},\n"
+                "            {'range': [1, 11, 20], 'symbol': 'scip-python python demo 0.1 `b`/direct_fn().', 'symbol_roles': 0},\n"
+                "        ],\n"
+                "    }\n"
+                "    doc_b = {\n"
+                "        'language': 'python',\n"
+                "        'relative_path': 'b.py',\n"
+                "        'symbols': [\n"
+                "            {'symbol': 'scip-python python demo 0.1 `b`/direct_fn().', 'kind': 17, 'display_name': 'direct_fn'},\n"
+                "        ],\n"
+                "        'occurrences': [\n"
+                "            {'range': [0, 4, 13], 'enclosing_range': [0, 0, 2, 0], 'symbol': 'scip-python python demo 0.1 `b`/direct_fn().', 'symbol_roles': 1},\n"
+                "        ],\n"
+                "    }\n"
+                "    out_path.write_text(json.dumps({'documents': [doc, doc_b]}))\n"
+                "else:\n"
+                "    sys.exit(2)\n"
             )
             stub_scip.chmod(stub_scip.stat().st_mode | stat.S_IEXEC)
 
@@ -1051,10 +1081,10 @@ class MultiPeerEndToEndTests(unittest.TestCase):
                 "import json, sys\n"
                 "args = sys.argv[1:]\n"
                 "if '--version' in args:\n"
-                "    print('stub-serena 0.1.0')\n"
-                "elif 'index' in args:\n"
+                "    print('stub-serena 2.1.0')\n"
+                "elif args[:2] == ['project', 'index']:\n"
                 "    print(json.dumps({'ok': True}))\n"
-                "else:\n"
+                "elif args and args[0] == 'start-mcp-server':\n"
                 "    for line in sys.stdin:\n"
                 "        req = json.loads(line)\n"
                 "        if 'id' not in req:\n"
@@ -1063,12 +1093,14 @@ class MultiPeerEndToEndTests(unittest.TestCase):
                 "        if m == 'initialize':\n"
                 "            res = {'protocolVersion': '2025-11-25', 'capabilities': {}}\n"
                 "        elif m == 'tools/list':\n"
-                "            res = {'tools': [{'name': 'find_referencing_symbols'}]}\n"
+                "            res = {'tools': [{'name': 'find_symbol'}, {'name': 'find_referencing_symbols'}]}\n"
                 "        elif m == 'tools/call':\n"
                 "            res = {'structuredContent': {'references': [{'relative_path': 'a.py', 'caller_symbol': 'c1'}], 'truncated': False}}\n"
                 "        else:\n"
                 "            res = {}\n"
                 "        print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)\n"
+                "else:\n"
+                "    sys.exit(2)\n"
             )
             stub_serena.chmod(stub_serena.stat().st_mode | stat.S_IEXEC)
 
@@ -1185,7 +1217,7 @@ class LocalPeersAdapterAndProjectionTests(unittest.TestCase):
             env = bench_env(state)
             self.assertEqual(env["GITNEXUS_HOME"], str(state / "gitnexus-home"))
 
-    def test_adapter_cli_commands_and_cli_only_mcp_for_local_peers(self):
+    def test_adapter_cli_commands_and_mcp_servers_for_local_peers(self):
         root = Path("/tmp/fake-repo")
         state = Path("/tmp/fake-state")
 
@@ -1193,22 +1225,26 @@ class LocalPeersAdapterAndProjectionTests(unittest.TestCase):
         self.assertEqual(gn.build(True), ["/usr/bin/gitnexus", "analyze", str(root), "--index-only", "--name", "proj"])
         self.assertEqual(gn.search("foo"), ["/usr/bin/gitnexus", "context", "foo", "-r", str(root), "-l", "100", "--content"])
         self.assertEqual(gn.callers("foo"), ["/usr/bin/gitnexus", "context", "foo", "-r", str(root), "-l", "1000", "--content"])
-        self.assertIsNone(gn.server())
-        self.assertIsNone(gn.search_call("foo"))
-        self.assertIsNone(gn.callers_call("foo"))
+        self.assertEqual(gn.server(), ["/usr/bin/gitnexus", "mcp"])
+        self.assertEqual(gn.search_call("foo")[0], "context")
+        self.assertEqual(gn.callers_call("foo")[0], "impact")
 
         gr = Adapter("graphify", "/usr/bin/graphify", root, state, "proj")
         self.assertEqual(gr.build(True), ["/usr/bin/graphify", "extract", str(root), "--code-only", "--no-cluster"])
         graph_path = str(root / "graphify-out" / "graph.json")
         self.assertEqual(gr.search("foo"), ["/usr/bin/graphify", "explain", "foo", "--graph", graph_path])
         self.assertEqual(gr.callers("foo"), ["/usr/bin/graphify", "affected", "foo", "--relation", "calls", "--depth", "1", "--graph", graph_path])
-        self.assertIsNone(gr.server())
+        self.assertEqual(gr.server(), ["/usr/bin/graphify", "mcp", "--graph", graph_path])
+        self.assertEqual(gr.search_call("foo")[0], "get_node")
+        self.assertEqual(gr.callers_call("foo")[0], "get_neighbors")
 
         gx = Adapter("gortex", "/usr/bin/gortex", root, state, "proj")
         self.assertEqual(gx.build(True), ["/usr/bin/gortex", "call", "reindex_repository", "--arg", f"path={root}"])
         self.assertEqual(gx.search("foo"), ["/usr/bin/gortex", "query", "symbol", "foo", "--index", str(root), "--format", "json", "--limit", "100"])
         self.assertEqual(gx.callers("foo"), ["/usr/bin/gortex", "query", "callers", "foo", "--index", str(root), "--format", "json", "--depth", "1", "--limit", "1000"])
-        self.assertIsNone(gx.server())
+        self.assertEqual(gx.server(), ["/usr/bin/gortex", "mcp"])
+        self.assertEqual(gx.search_call("foo")[0], "search_symbols")
+        self.assertEqual(gx.callers_call("foo")[0], "get_callers")
 
     def test_gitnexus_search_and_callers_projections_and_refusals(self):
         found = {
@@ -1382,17 +1418,41 @@ class LocalPeersAdapterAndProjectionTests(unittest.TestCase):
                 "elif args[0] == 'context':\n"
                 "    sym = args[1]\n"
                 "    print(json.dumps({'status': 'found', 'symbol': {'name': sym, 'filePath': 'b.py'}, "
-                "'incoming': {'calls': [{'name': 'c1', 'filePath': 'a.py'}]}}))\n",
+                "'incoming': {'calls': [{'name': 'c1', 'filePath': 'a.py'}]}}))\n"
+                "elif args[0] == 'mcp':\n"
+                "    for line in sys.stdin:\n"
+                "        req = json.loads(line)\n"
+                "        if 'id' not in req: continue\n"
+                "        m = req['method']\n"
+                "        if m == 'initialize': res = {'protocolVersion': '2025-11-25', 'capabilities': {}}\n"
+                "        elif m == 'tools/list': res = {'tools': [{'name': 'context'}, {'name': 'impact'}]}\n"
+                "        elif m == 'tools/call':\n"
+                "            sym = req['params']['arguments']['target']\n"
+                "            res = {'structuredContent': {'status': 'found', 'symbol': {'name': sym, 'filePath': 'b.py'}, "
+                "'incoming': {'calls': [{'name': 'c1', 'filePath': 'a.py'}]}}}\n"
+                "        else: res = {}\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)\n",
             )
             gr_stub = make_stub(
                 "graphify",
-                "import sys\n"
+                "import json, sys\n"
                 "args = sys.argv[1:]\n"
                 "if '--version' in args: print('graphify 0.9.59')\n"
                 "elif args[0] == 'extract': print('extracted')\n"
                 "elif args[0] == 'affected':\n"
                 "    sym = args[1]\n"
-                "    print(f'Affected nodes for {sym}():\\n- c1() [calls] a.py:L1')\n",
+                "    print(f'Affected nodes for {sym}():\\n- c1() [calls] a.py:L1')\n"
+                "elif args[0] == 'mcp':\n"
+                "    for line in sys.stdin:\n"
+                "        req = json.loads(line)\n"
+                "        if 'id' not in req: continue\n"
+                "        m = req['method']\n"
+                "        if m == 'initialize': res = {'protocolVersion': '2025-11-25', 'capabilities': {}}\n"
+                "        elif m == 'tools/list': res = {'tools': [{'name': 'get_node'}, {'name': 'get_neighbors'}]}\n"
+                "        elif m == 'tools/call':\n"
+                "            res = {'structuredContent': {'affected': [{'file': 'a.py', 'name': 'c1', 'relation': 'calls'}], 'truncated': False}}\n"
+                "        else: res = {}\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)\n",
             )
             gx_stub = make_stub(
                 "gortex",
@@ -1403,7 +1463,20 @@ class LocalPeersAdapterAndProjectionTests(unittest.TestCase):
                 "elif args[:2] == ['query', 'callers']:\n"
                 "    sym = args[2]\n"
                 "    print(json.dumps({'repo_prefix': 'demo-gortex', 'edges': ["
-                "{'kind': 'calls', 'from': 'demo-gortex/a.py::c1', 'to': f'demo-gortex/b.py::{sym}'}]}))\n",
+                "{'kind': 'calls', 'from': 'demo-gortex/a.py::c1', 'to': f'demo-gortex/b.py::{sym}'}]}))\n"
+                "elif args[0] == 'mcp':\n"
+                "    for line in sys.stdin:\n"
+                "        req = json.loads(line)\n"
+                "        if 'id' not in req: continue\n"
+                "        m = req['method']\n"
+                "        if m == 'initialize': res = {'protocolVersion': '2025-11-25', 'capabilities': {}}\n"
+                "        elif m == 'tools/list': res = {'tools': [{'name': 'search_symbols'}, {'name': 'get_callers'}]}\n"
+                "        elif m == 'tools/call':\n"
+                "            sym = req['params']['arguments']['symbol']\n"
+                "            res = {'structuredContent': {'repo_prefix': 'demo-gortex', 'edges': ["
+                "{'kind': 'calls', 'from': 'demo-gortex/a.py::c1', 'to': f'demo-gortex/b.py::{sym}'}]}}\n"
+                "        else: res = {}\n"
+                "        print(json.dumps({'jsonrpc': '2.0', 'id': req['id'], 'result': res}), flush=True)\n",
             )
             custom_stub = make_stub(
                 "semgrep",
@@ -1434,12 +1507,16 @@ class LocalPeersAdapterAndProjectionTests(unittest.TestCase):
             accuracy_mode(args, cfg, out_dir, Recorder(out_dir))
             summary = json.loads((out_dir / "summary.json").read_text())
             self.assertEqual(summary["mode"], "accuracy")
-            for peer in ("gitnexus", "graphify", "gortex", "semgrep"):
+            for peer in ("gitnexus", "graphify", "gortex"):
                 cli_cell = summary["cells"][f"demo/{peer}/cli"]
                 self.assertEqual(cli_cell["by_stratum"]["direct"]["f1"], 1.0, peer)
                 self.assertEqual(cli_cell["unverified_cells"], 0, peer)
                 mcp_cell = summary["cells"][f"demo/{peer}/mcp"]
-                self.assertEqual(mcp_cell["status"], "not_supported", peer)
+                self.assertEqual(mcp_cell["status"], "measured", peer)
+                self.assertEqual(mcp_cell["by_stratum"]["direct"]["f1"], 1.0, peer)
+            custom_cli = summary["cells"]["demo/semgrep/cli"]
+            self.assertEqual(custom_cli["by_stratum"]["direct"]["f1"], 1.0)
+            self.assertEqual(summary["cells"]["demo/semgrep/mcp"]["status"], "not_supported")
 
     def test_latency_mode_runs_local_peer_and_custom_peer_under_gates(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1517,17 +1594,18 @@ class CbmPersistenceTests(unittest.TestCase):
     def test_cbm_adapter_persistence_flag(self):
         root = Path("/tmp/demo-repo")
         state = Path("/tmp/demo-state")
+        # Persistent store is enabled by default so separate CLI/MCP invocations see the index.
         default_adapter = Adapter("cbm", "/usr/bin/cbm", root, state, "proj")
-        self.assertFalse(default_adapter.cbm_persistence)
+        self.assertTrue(default_adapter.cbm_persistence)
         default_cmd = default_adapter.build(True)
         self.assertIn("--persistence", default_cmd)
-        self.assertEqual(default_cmd[default_cmd.index("--persistence") + 1], "false")
+        self.assertEqual(default_cmd[default_cmd.index("--persistence") + 1], "true")
 
-        persist_adapter = Adapter("cbm", "/usr/bin/cbm", root, state, "proj", cbm_persistence=True)
-        self.assertTrue(persist_adapter.cbm_persistence)
-        persist_cmd = persist_adapter.build(True)
-        self.assertIn("--persistence", persist_cmd)
-        self.assertEqual(persist_cmd[persist_cmd.index("--persistence") + 1], "true")
+        disabled_adapter = Adapter("cbm", "/usr/bin/cbm", root, state, "proj", cbm_persistence=False)
+        self.assertFalse(disabled_adapter.cbm_persistence)
+        disabled_cmd = disabled_adapter.build(True)
+        self.assertIn("--persistence", disabled_cmd)
+        self.assertEqual(disabled_cmd[disabled_cmd.index("--persistence") + 1], "false")
 
     def test_parse_args_cbm_persistence_flag(self):
         default_args = parse_args(["--config", "c.json", "--out", "o"])

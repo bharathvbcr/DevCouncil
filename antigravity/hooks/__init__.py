@@ -9,6 +9,7 @@ Provides the 5 complete Antigravity agent lifecycle hooks:
 - on_session_end_hook (on_session_end.py)
 """
 
+from .devmap_hook_bridge import DevMapHookResult, run_devmap_hook
 from .on_session_start import on_session_start_hook
 from .pre_tool_call_decide import pre_tool_call_decide_hook
 from .post_tool_call import post_tool_call_hook
@@ -23,8 +24,18 @@ from .session_state import (
     ToolCall,
     state,
 )
+from .tool_taxonomy import (
+    COMMAND_ARG_KEYS,
+    MUTATING_FILE_TOOLS,
+    PATH_ARG_KEYS,
+    SHELL_COMMAND_TOOLS,
+    extract_shell_command,
+    extract_target_path,
+)
 
 __all__ = [
+    "DevMapHookResult",
+    "run_devmap_hook",
     "on_session_start_hook",
     "pre_tool_call_decide_hook",
     "post_tool_call_hook",
@@ -37,4 +48,10 @@ __all__ = [
     "StopHookResult",
     "ToolCall",
     "state",
+    "COMMAND_ARG_KEYS",
+    "MUTATING_FILE_TOOLS",
+    "PATH_ARG_KEYS",
+    "SHELL_COMMAND_TOOLS",
+    "extract_shell_command",
+    "extract_target_path",
 ]

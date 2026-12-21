@@ -73,6 +73,34 @@ pub(crate) mod version;
 pub(crate) mod workspace;
 pub(crate) mod writers;
 
+/// Shared `--cursor <JSON>` argument flattened into blast-radius CLI commands
+/// (`impact`, `explore`, `affected`, and `blast`).
+#[derive(clap::Args, Debug, Clone, Default)]
+pub(crate) struct BlastCursorArgs {
+    /// Pagination cursor JSON returned in `next_cursor` (or
+    /// `blast_radius.next_cursor`) to fetch the next page of symbols.
+    #[arg(long, value_name = "JSON")]
+    pub(crate) cursor: Option<String>,
+}
+
+impl BlastCursorArgs {
+    pub(crate) fn is_some(&self) -> bool {
+        self.cursor.is_some()
+    }
+
+    /// Parse `--cursor` JSON into a validated [`devmap_query::BlastBandCursor`]
+    /// using the shared server validator.
+    pub(crate) fn parse(&self) -> Result<Option<devmap_query::BlastBandCursor>, String> {
+        let Some(raw) = self.cursor.as_deref() else {
+            return Ok(None);
+        };
+        let parsed: devmap_query::BlastBandCursor =
+            serde_json::from_str(raw).map_err(|err| format!("invalid --cursor JSON: {err}"))?;
+        devmap_serve::validate_blast_cursor_input(Some(&parsed))?;
+        Ok(Some(parsed))
+    }
+}
+
 /// Resolve the MCP tool name for a CLI query tag, falling back to `devmap_<tag>`
 /// for CLI-only query commands that have no MCP twin.
 pub(crate) fn tool_label_for_tag(tag: &str) -> String {

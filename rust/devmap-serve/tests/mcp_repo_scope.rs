@@ -2911,7 +2911,10 @@ async fn pinned_and_db_slots_reject_cross_repository_repo_path() {
         let foreign_reply = call(&slot, "devmap_status", json!({"repo_path": repo_b_str})).await;
         let text = tool_error_text(&foreign_reply);
         assert!(
-            text.contains("does not match this server's") && names(&text, &repo_b),
+            text.contains("does not match this server's")
+                && text.contains("the five workspace tools")
+                && !text.contains("three workspace tools")
+                && names(&text, &repo_b),
             "{label}: foreign repo_path must be rejected by pin: {text}"
         );
         let open_err = slot

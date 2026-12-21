@@ -3,6 +3,7 @@ use std::collections::HashSet;
 use devmap_query::Request;
 
 use crate::cli::Cli;
+use crate::commands::BlastCursorArgs;
 use crate::daemon_client::{daemon_answer_honored_access_modes, try_query, DaemonQueryOutcome};
 use crate::output::{
     emit_blast_radius, emit_daemon_answer, emit_edges, emit_edges_section, emit_text_footer,
@@ -54,6 +55,8 @@ pub(crate) struct Args {
     /// short list is never mistaken for the whole population.
     #[arg(long)]
     pub(crate) no_tests: bool,
+    #[command(flatten)]
+    pub(crate) cursor: BlastCursorArgs,
 }
 
 /// Whether `file`/`symbol` is a test, by path or by the index's test entries.
@@ -99,6 +102,10 @@ fn drop_test_nodes(radius: &mut devmap_query::BlastRadius, test_symbols: &HashSe
         let gone = u32::try_from(before - layer.nodes.len()).unwrap_or(u32::MAX);
         layer.node_count = layer.node_count.saturating_sub(gone);
         dropped = dropped.saturating_add(gone);
+    }
+    if dropped > 0 {
+        radius.total_impacted = radius.total_impacted.saturating_sub(dropped);
+        radius.next_cursor = None;
     }
     dropped
 }
@@ -163,7 +170,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         access_modes,
         layers,
         no_tests,
+        cursor,
     } = args;
+    let parsed_cursor = cursor.parse().map_err(anyhow::Error::msg)?;
     let parsed_modes = if access_modes.is_empty() {
         None
     } else {
@@ -188,6 +197,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
                 "min_rung": min_rung,
                 "access_modes": access_modes_param,
                 "layers": *layers,
+                "cursor": parsed_cursor,
             }),
         ) {
             DaemonQueryOutcome::Answered(value) => {
@@ -238,7 +248,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         // `--min-rung` with `--layers` was refused in validation, so
         // dropping the floor here cannot silently widen an answer a
         // caller asked to narrow.
-        let mut resp = engine.impact_layered(req)?;
+        let mut resp = engine.impact_layered_with_cursor(req, parsed_cursor.as_ref())?;
         let (mut dropped, mut band_nodes, mut unclassified) = (0, 0, 0);
         if *no_tests {
             let tests = engine.latest_test_entry_symbols()?;
@@ -295,4 +305,117 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_blast_radius(
+        nodes: Vec<String>,
+        next_cursor: Option<devmap_query::BlastBandCursor>,
+    ) -> devmap_query::BlastRadius {
+        let count = u32::try_from(nodes.len()).unwrap_or(u32::MAX);
+        devmap_query::BlastRadius {
+            seeds: vec!["src/lib.rs::target".to_string()],
+            seeds_total: 1,
+            seeds_omitted: 0,
+            unmatched_targets: Vec::new(),
+            layers: devmap_query::Response {
+                index_state: devmap_query::IndexState::Ready,
+                recovery_action: None,
+                source_freshness: devmap_query::SourceFreshness::unverified("test"),
+                items: vec![devmap_query::BlastLayer {
+                    depth: 1,
+                    node_count: count,
+                    nodes,
+                    nodes_omitted: 0,
+                    lowest_confidence: Some(1.0),
+                    node_confidences: std::collections::BTreeMap::new(),
+                    direct: Vec::new(),
+                    dispatch: Vec::new(),
+                }],
+                shown: 1,
+                hidden: 0,
+                total: 1,
+                truncated: false,
+                tokens_used: 10,
+                resolution: devmap_query::ResolutionAvailability::Available,
+                walk_incomplete: None,
+                honesty: devmap_query::HonestySummary::default(),
+                rungs: None,
+                dead_clusters: None,
+                dead_clusters_truncated: 0,
+                dead_clusters_incomplete: None,
+                unreachable_files: None,
+                unreachable_files_detailed: None,
+                unwired_candidates: None,
+                unwired_candidates_detailed: None,
+                unwired_excluded: None,
+                unwired_incomplete: None,
+                excluded: None,
+                unresolved_namesakes: None,
+                note: None,
+                scope: None,
+                recovery: None,
+                access_accounting: None,
+                delta_basis: None,
+            },
+            total_impacted: count,
+            nodes_omitted: 0,
+            next_cursor,
+        }
+    }
+
+    #[test]
+    fn drop_test_nodes_decrements_total_impacted_and_clears_next_cursor() {
+        let cursor = devmap_query::BlastBandCursor {
+            depth: 1,
+            after_symbol: Some("tests/a.rs::test_one".to_string()),
+            page_limit: Some(2),
+            generation_id: Some(1),
+        };
+        let mut radius = sample_blast_radius(
+            vec![
+                "src/app.rs::prod_caller".to_string(),
+                "src/lib.rs::inline_test".to_string(),
+                "tests/a.rs::test_one".to_string(),
+            ],
+            Some(cursor),
+        );
+        let tests: HashSet<String> = ["src/lib.rs::inline_test".to_string()]
+            .into_iter()
+            .collect();
+
+        let dropped = drop_test_nodes(&mut radius, &tests);
+        assert_eq!(dropped, 2);
+        assert_eq!(
+            radius.layers.items[0].nodes,
+            vec!["src/app.rs::prod_caller"]
+        );
+        assert_eq!(radius.layers.items[0].node_count, 1);
+        assert_eq!(radius.total_impacted, 1);
+        assert_eq!(radius.next_cursor, None);
+    }
+
+    #[test]
+    fn drop_test_nodes_keeps_counts_and_cursor_when_nothing_dropped() {
+        let cursor = devmap_query::BlastBandCursor {
+            depth: 1,
+            after_symbol: Some("src/app.rs::prod_caller".to_string()),
+            page_limit: Some(1),
+            generation_id: Some(1),
+        };
+        let mut radius = sample_blast_radius(
+            vec!["src/app.rs::prod_caller".to_string()],
+            Some(cursor.clone()),
+        );
+        let tests: HashSet<String> = HashSet::new();
+
+        let dropped = drop_test_nodes(&mut radius, &tests);
+        assert_eq!(dropped, 0);
+        assert_eq!(radius.layers.items[0].node_count, 1);
+        assert_eq!(radius.total_impacted, 1);
+        assert_eq!(radius.next_cursor, Some(cursor));
+    }
 }

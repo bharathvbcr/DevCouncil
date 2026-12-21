@@ -11,6 +11,7 @@ import os
 import sys
 
 from antigravity.config.mcp_bridge import call_mcp_tool
+from antigravity.hooks.devmap_hook_bridge import run_devmap_hook
 from antigravity.hooks.session_state import ag_hooks, state
 
 logger = logging.getLogger("antigravity.hooks.on_session_start")
@@ -21,6 +22,21 @@ if not logger.handlers:
     logger.setLevel(logging.INFO)
 
 
+async def _notify_devmap_session_start(active_root: str, session_id: str) -> dict:
+    """Non-blockingly notifies `devmap hook session-start`."""
+    try:
+        hook_res = await run_devmap_hook(
+            "session-start",
+            root=active_root,
+            session_id=session_id,
+        )
+        if hook_res.additional_context:
+            return {"additionalContext": hook_res.additional_context}
+    except Exception as exc:
+        logger.warning("DevMap session-start hook warning: %s", exc)
+    return {}
+
+
 @ag_hooks.on_session_start
 async def on_session_start_hook() -> dict:
     """
@@ -28,6 +44,7 @@ async def on_session_start_hook() -> dict:
     1. Checks out a task lease from DevCouncil via devcouncil_checkout_task.
     2. Provisions or registers an isolated worktree in Waylode with CoW cache cloning.
     3. Binds the lease token and worktree path into session state.
+    4. Non-blockingly notifies `devmap hook session-start`.
     """
     logger.info(
         "Initializing Antigravity Session [Client: %s, Task: %s, Repo: %s]",
@@ -40,7 +57,12 @@ async def on_session_start_hook() -> dict:
         logger.warning(
             "No DEVCOUNCIL_TASK_ID provided in environment. Operating in unleased read-only mode."
         )
-        return {"ok": True, "status": "UNLEASED_READ_ONLY"}
+        extra = await _notify_devmap_session_start(
+            state.worktree_path or state.repo_path, state.client_id
+        )
+        result = {"ok": True, "status": "UNLEASED_READ_ONLY"}
+        result.update(extra)
+        return result
 
     try:
         # Step 1: Checkout Task Lease in DevCouncil
@@ -100,19 +122,25 @@ async def on_session_start_hook() -> dict:
             shared_bytes,
         )
 
-        return {
-            "ok": True,
-            "status": "INITIALIZED",
-            "task_id": state.task_id,
-            "lease_token": state.lease_token,
-            "worktree_path": state.worktree_path,
-            "reflink_bytes_shared": shared_bytes,
-        }
-
     except Exception as exc:
         logger.critical("Session start initialization failed: %s", exc, exc_info=True)
         # Invariant B4 & Fail Closed: halt session if lease or worktree setup fails
         raise RuntimeError(f"Antigravity session initialization halted: {exc}") from exc
+
+    # Step 3: Non-blockingly notify DevMap session-start hook after worktree setup
+    extra = await _notify_devmap_session_start(
+        state.worktree_path or state.repo_path, state.client_id
+    )
+    result = {
+        "ok": True,
+        "status": "INITIALIZED",
+        "task_id": state.task_id,
+        "lease_token": state.lease_token,
+        "worktree_path": state.worktree_path,
+        "reflink_bytes_shared": shared_bytes,
+    }
+    result.update(extra)
+    return result
 
 
 if __name__ == "__main__":
