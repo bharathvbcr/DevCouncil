@@ -422,6 +422,23 @@ impl Store {
         if !limits_match_receipt(&receipt, limits) {
             return Err("resolution limits changed since last full resolve".to_string());
         }
+        let delta_rows: i64 = snapshot
+            .query_row("SELECT COUNT(*) FROM delta_file_state", [], |row| {
+                row.get(0)
+            })
+            .map_err(|e| e.to_string())?;
+        let gen_files: i64 = snapshot
+            .query_row(
+                "SELECT COUNT(*) FROM generation_files WHERE generation_id = ?1",
+                [i64::from(latest_gen)],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if delta_rows != gen_files {
+            return Err(format!(
+                "delta_file_state row count ({delta_rows}) disagrees with generation {latest_gen} file count ({gen_files})"
+            ));
+        }
         Ok(())
     }
 

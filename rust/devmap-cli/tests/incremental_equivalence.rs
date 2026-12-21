@@ -4143,6 +4143,179 @@ fn corrupt_or_header_mismatched_delta_sidecar_falls_back_cleanly_and_matches_col
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// Multi-generation single-file edits must use SQLite delta reuse (writing
+/// zero external `resolution-delta-*` sidecars), activate
+/// `analyze_incremental`, and match a `--full` build across every query.
+#[test]
+fn delta_journal_and_incremental_analysis_parity_across_consecutive_generations() {
+    let root = scratch("delta-journal-parity");
+    let src = root.join("src");
+    write_fixture(&src, 20);
+
+    let cold = build_json(&root);
+    assert_eq!(cold["delta_index_used"].as_bool(), Some(false));
+    assert_eq!(cold["incremental_analysis"].as_bool(), Some(false));
+
+    let delta_dir = devmap_store::reuse_cache::delta_reuse_dir(&root);
+    assert!(
+        !delta_dir.exists(),
+        "SQLite delta reuse must not create external resolution-delta sidecar directory"
+    );
+
+    // Consecutive single-file edits across 3 generations: must update only the
+    // affected rows in SQLite `delta_file_state`, run `analyze_incremental`,
+    // and match cold `--full` query answers identically.
+    for step in 1..=3usize {
+        let idx = 19 - (step - 1);
+        std::fs::write(
+            src.join(format!("mod_{idx}.py")),
+            format!(
+                "def leaf_{idx}():\n    return {val}\n\n\ndef caller_{idx}():\n    return leaf_{idx}() + {step}\n",
+                val = idx + step * 10
+            ),
+        )
+        .unwrap();
+        let out = build_json(&root);
+        assert_eq!(
+            out["delta_index_used"].as_bool(),
+            Some(true),
+            "step {step} must use delta fast path: {out}"
+        );
+        assert_eq!(
+            out["incremental_analysis"].as_bool(),
+            Some(true),
+            "step {step} must run analyze_incremental: {out}"
+        );
+        assert!(
+            !delta_dir.exists(),
+            "step {step} must not create external resolution-delta sidecar directory"
+        );
+
+        assert_full_build_and_query_parity_with_cold(&root, &format!("delta-journal-step-{step}"));
+    }
+
+    // Continue editing across several more generations to verify repeated
+    // SQLite delta reuse and deferred maintenance stay in exact parity.
+    for step in 4..=6usize {
+        std::fs::write(
+            src.join("mod_15.py"),
+            format!(
+                "def leaf_15():\n    return {step}\n\n\ndef caller_15():\n    return leaf_15() + {step}\n"
+            ),
+        )
+        .unwrap();
+        let out = build_json(&root);
+        assert_eq!(out["delta_index_used"].as_bool(), Some(true));
+        assert_eq!(out["incremental_analysis"].as_bool(), Some(true));
+    }
+
+    assert!(
+        !delta_dir.exists(),
+        "repeated SQLite delta builds must never create external delta sidecars"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "delta-journal-post-compaction");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Corrupted or truncated SQLite delta state (`seam_state_blob`) must trigger
+/// a clean fallback to full resolution without damaging `devmap.sqlite`.
+#[test]
+fn corrupted_or_truncated_delta_journal_frame_falls_back_cleanly_without_damaging_store() {
+    let root = scratch("delta-journal-corrupt");
+    let src = root.join("src");
+    write_fixture(&src, 10);
+
+    build_json(&root);
+
+    std::fs::write(
+        src.join("mod_9.py"),
+        "def leaf_9():\n    return 99\n\n\ndef caller_9():\n    return leaf_9() + 1\n",
+    )
+    .unwrap();
+    let inc1 = build_json(&root);
+    assert_eq!(inc1["delta_index_used"].as_bool(), Some(true));
+
+    // Truncate `seam_state_blob` in `delta_resolution_meta` to simulate a
+    // corrupted SQLite delta payload.
+    {
+        let conn = rusqlite::Connection::open(db_path(&root)).unwrap();
+        let bytes: Vec<u8> = conn
+            .query_row(
+                "SELECT seam_state_blob FROM delta_resolution_meta WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(bytes.len() > 16);
+        conn.execute(
+            "UPDATE delta_resolution_meta SET seam_state_blob = ?1 WHERE singleton = 1",
+            rusqlite::params![&bytes[..bytes.len() / 2]],
+        )
+        .unwrap();
+    }
+
+    // Next edit must fall back cleanly without damaging devmap.sqlite.
+    std::fs::write(
+        src.join("mod_8.py"),
+        "def leaf_8():\n    return 88\n\n\ndef caller_8():\n    return leaf_8() + 2\n",
+    )
+    .unwrap();
+    let recovered = build_json(&root);
+    assert_eq!(
+        recovered["delta_index_used"].as_bool(),
+        Some(false),
+        "truncated seam_state_blob must fall back cleanly to full resolution: {recovered}"
+    );
+
+    let conn = rusqlite::Connection::open(db_path(&root)).unwrap();
+    let integrity: String = conn
+        .query_row("PRAGMA integrity_check", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(integrity, "ok", "devmap.sqlite must remain intact");
+    drop(conn);
+
+    assert_full_build_and_query_parity_with_cold(&root, "delta-journal-corrupt-recovered");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Externally deleting a per-file row from SQLite `delta_file_state` must
+/// trigger eligibility validation failure and a clean fallback to full
+/// resolution with exact cold parity.
+#[test]
+fn external_reuse_dir_tampering_triggers_full_validation_and_fallback() {
+    let root = scratch("reuse-dir-tamper");
+    let src = root.join("src");
+    write_fixture(&src, 10);
+
+    build_json(&root);
+    {
+        let conn = rusqlite::Connection::open(db_path(&root)).unwrap();
+        let deleted = conn
+            .execute(
+                "DELETE FROM delta_file_state WHERE file_id = (SELECT file_id FROM delta_file_state LIMIT 1)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(deleted, 1, "cold build must populate delta_file_state rows");
+    }
+
+    std::fs::write(
+        src.join("mod_9.py"),
+        "def leaf_9():\n    return 123\n\n\ndef caller_9():\n    return leaf_9() + 3\n",
+    )
+    .unwrap();
+    let out = build_json(&root);
+    assert_eq!(
+        out["delta_index_used"].as_bool(),
+        Some(false),
+        "missing delta_file_state row must fall back cleanly: {out}"
+    );
+    assert_full_build_and_query_parity_with_cold(&root, "reuse-dir-tamper-recovered");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 /// Old `DMRSLV02` snapshots (from before `FileIndexMeta` was removed from
 /// `Resolver`) stored in `delta_resolution_meta.resolver_snapshot_blob` must
 /// trigger a clean fallback to full indexing without errors or corrupt graphs,
