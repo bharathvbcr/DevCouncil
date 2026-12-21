@@ -14,9 +14,9 @@
 use crate::engine::StoreQueryEngine;
 use crate::model::{IndexState, RecoveryAction, SourceFreshness};
 use crate::overlay::{
-    compare_dirty_bitmaps_with_csr_and_deltas, CsrDigestLookup, RoaringBitmap, SemanticSymbolLink,
-    SemanticSymbolRef, TargetConflictDelta, DEFAULT_SEMANTIC_CONFLICTS_LIMIT,
-    MAX_SEMANTIC_CONFLICTS_LIMIT,
+    compare_dirty_bitmaps_with_csr_and_deltas, delta_target_matches_symbol, symbol_leaf_name,
+    CsrDigestLookup, RoaringBitmap, SemanticSymbolLink, SemanticSymbolRef, TargetConflictDelta,
+    DEFAULT_SEMANTIC_CONFLICTS_LIMIT, MAX_SEMANTIC_CONFLICTS_LIMIT,
 };
 use crate::stacked::{collect_target_dirty_nodes, run_git_checked, verify_store_matches_base_sha};
 use anyhow::Result;
@@ -244,6 +244,7 @@ pub struct PrecollectedMergeTarget {
     pub target: String,
     pub merge_base: Option<String>,
     pub dirty: RoaringBitmap,
+    pub declaration_changed: RoaringBitmap,
     pub node_symbols: HashMap<u32, SemanticSymbolRef>,
     pub delta: TargetConflictDelta,
     pub touched_files: BTreeSet<String>,
@@ -473,6 +474,7 @@ pub(crate) fn plan_merge_queue_inner_with_git_program(
             target: target.clone(),
             merge_base: Some(col.merge_base_sha),
             dirty: col.dirty,
+            declaration_changed: col.declaration_changed,
             node_symbols: col.node_symbols,
             delta: col.delta,
             touched_files: col.touched_files,
@@ -920,7 +922,14 @@ pub fn plan_merge_queue_from_targets(
             let direct_symbol_count = pair_report
                 .direct_dirty_node_overlap
                 .saturating_sub(path_add_add_count);
-            let caller_callee_count = pair_report.caller_callee_linked_nodes;
+            // Every 1-hop caller-callee link between the pair. Without `block_on_1hop`
+            // these are soft ordering advisories.
+            let ungated_1hop_count = pair_report.caller_callee_linked_nodes;
+            // The subset whose callee declaration drifted (signature change, missing or
+            // deleted declaration). Those stay hard conflicts even without `block_on_1hop`.
+            let gated_1hop = collect_declaration_gated_1hop_links(a, b, csr, cap);
+            let drifted_1hop = gated_1hop.count > 0;
+            let hard_1hop = drifted_1hop || (opts.block_on_1hop && ungated_1hop_count > 0);
 
             let ext_paths = external_by_pair.get(&(i, j));
             let has_merge_tree_conflict = ext_paths.is_some();
@@ -928,13 +937,22 @@ pub fn plan_merge_queue_from_targets(
             let has_hard_conflict = direct_symbol_count > 0
                 || path_add_add_count > 0
                 || has_merge_tree_conflict
-                || (opts.block_on_1hop && caller_callee_count > 0);
+                || hard_1hop;
 
-            if !has_hard_conflict && caller_callee_count == 0 {
+            if !has_hard_conflict && ungated_1hop_count == 0 {
                 continue;
             }
 
-            let direction = detect_1hop_direction(a, b, csr);
+            // A drift-gated pair reports the drifted links; otherwise report every link.
+            let (caller_callee_count, caller_callee_edges, direction) = if drifted_1hop {
+                (gated_1hop.count, gated_1hop.links, gated_1hop.direction)
+            } else {
+                (
+                    ungated_1hop_count,
+                    pair_report.caller_callee_links,
+                    detect_1hop_direction(a, b, csr),
+                )
+            };
             match direction.as_deref() {
                 Some("a_calls_b") => {
                     // b is callee, a is caller => prefer b before a in recommended_order.
@@ -957,7 +975,7 @@ pub fn plan_merge_queue_from_targets(
                 "same_csr_node"
             } else if path_add_add_count > 0 {
                 "path_add_add_collision"
-            } else if has_merge_tree_conflict && !opts.block_on_1hop {
+            } else if has_merge_tree_conflict && !hard_1hop {
                 "git_merge_tree"
             } else if caller_callee_count > 0 {
                 "caller_callee_1hop"
@@ -985,7 +1003,7 @@ pub fn plan_merge_queue_from_targets(
                 git_merge_tree_conflict: has_merge_tree_conflict,
                 direct_symbols,
                 added_path_collisions: added_collisions.into_iter().take(cap).collect(),
-                caller_callee_edges: pair_report.caller_callee_links,
+                caller_callee_edges,
                 merge_tree_paths,
                 dependency_direction: direction,
             };
@@ -1233,6 +1251,151 @@ fn detect_1hop_direction(
     }
 }
 
+struct DeclarationGated1Hop {
+    count: usize,
+    links: Vec<SemanticSymbolLink>,
+    direction: Option<String>,
+}
+
+/// Collects 1-hop caller-callee links between `a` and `b` where at least one callee CSR
+/// node is in `declaration_changed` (covering signature drift, missing declaration hashes,
+/// deleted callees, and fail-closed fallbacks), including newly added delta call edges
+/// targeting declaration-changed or deleted callees.
+fn collect_declaration_gated_1hop_links(
+    a: &PrecollectedMergeTarget,
+    b: &PrecollectedMergeTarget,
+    csr: &CsrGraphReader,
+    cap: usize,
+) -> DeclarationGated1Hop {
+    let resolve_sym = |nid: u32,
+                       primary: &HashMap<u32, SemanticSymbolRef>,
+                       secondary: &HashMap<u32, SemanticSymbolRef>| {
+        primary
+            .get(&nid)
+            .or_else(|| secondary.get(&nid))
+            .cloned()
+            .unwrap_or_else(|| SemanticSymbolRef {
+                file_path: String::new(),
+                qualified_name: format!("node#{nid}"),
+            })
+    };
+
+    let mut count = 0usize;
+    let mut link_set: BTreeSet<SemanticSymbolLink> = BTreeSet::new();
+    let mut a_calls_b = false;
+    let mut b_calls_a = false;
+
+    if !a.dirty.is_empty() && !b.dirty.is_empty() {
+        for u in a.dirty.to_vec() {
+            for &target in csr.outgoing_edges(u) {
+                if target != u && b.dirty.contains(target) && b.declaration_changed.contains(target)
+                {
+                    a_calls_b = true;
+                    count += 1;
+                    let caller = resolve_sym(u, &a.node_symbols, &b.node_symbols);
+                    let callee = resolve_sym(target, &b.node_symbols, &a.node_symbols);
+                    link_set.insert(SemanticSymbolLink {
+                        caller_file: caller.file_path,
+                        caller_symbol: caller.qualified_name,
+                        callee_file: callee.file_path,
+                        callee_symbol: callee.qualified_name,
+                    });
+                }
+            }
+        }
+        for v in b.dirty.to_vec() {
+            for &target in csr.outgoing_edges(v) {
+                if target != v && a.dirty.contains(target) && a.declaration_changed.contains(target)
+                {
+                    b_calls_a = true;
+                    count += 1;
+                    let caller = resolve_sym(v, &b.node_symbols, &a.node_symbols);
+                    let callee = resolve_sym(target, &a.node_symbols, &b.node_symbols);
+                    link_set.insert(SemanticSymbolLink {
+                        caller_file: caller.file_path,
+                        caller_symbol: caller.qualified_name,
+                        callee_file: callee.file_path,
+                        callee_symbol: callee.qualified_name,
+                    });
+                }
+            }
+        }
+    }
+
+    if !a.delta.delta_call_edges.is_empty() && !b.declaration_changed.is_empty() {
+        let decl_changed_syms_b: Vec<&SemanticSymbolRef> = b
+            .node_symbols
+            .iter()
+            .filter(|(&nid, _)| b.declaration_changed.contains(nid))
+            .map(|(_, sym)| sym)
+            .collect();
+        for edge in &a.delta.delta_call_edges {
+            for callee in &decl_changed_syms_b {
+                if callee.file_path == edge.caller_file
+                    && symbol_leaf_name(&callee.qualified_name)
+                        == symbol_leaf_name(&edge.caller_symbol)
+                {
+                    continue;
+                }
+                if delta_target_matches_symbol(&edge.callee_target, callee) {
+                    a_calls_b = true;
+                    if link_set.insert(SemanticSymbolLink {
+                        caller_file: edge.caller_file.clone(),
+                        caller_symbol: edge.caller_symbol.clone(),
+                        callee_file: callee.file_path.clone(),
+                        callee_symbol: callee.qualified_name.clone(),
+                    }) {
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    if !b.delta.delta_call_edges.is_empty() && !a.declaration_changed.is_empty() {
+        let decl_changed_syms_a: Vec<&SemanticSymbolRef> = a
+            .node_symbols
+            .iter()
+            .filter(|(&nid, _)| a.declaration_changed.contains(nid))
+            .map(|(_, sym)| sym)
+            .collect();
+        for edge in &b.delta.delta_call_edges {
+            for callee in &decl_changed_syms_a {
+                if callee.file_path == edge.caller_file
+                    && symbol_leaf_name(&callee.qualified_name)
+                        == symbol_leaf_name(&edge.caller_symbol)
+                {
+                    continue;
+                }
+                if delta_target_matches_symbol(&edge.callee_target, callee) {
+                    b_calls_a = true;
+                    if link_set.insert(SemanticSymbolLink {
+                        caller_file: edge.caller_file.clone(),
+                        caller_symbol: edge.caller_symbol.clone(),
+                        callee_file: callee.file_path.clone(),
+                        callee_symbol: callee.qualified_name.clone(),
+                    }) {
+                        count += 1;
+                    }
+                }
+            }
+        }
+    }
+
+    let direction = match (a_calls_b, b_calls_a) {
+        (true, true) => Some("bidirectional".to_string()),
+        (true, false) => Some("a_calls_b".to_string()),
+        (false, true) => Some("b_calls_a".to_string()),
+        (false, false) => None,
+    };
+
+    DeclarationGated1Hop {
+        count,
+        links: link_set.into_iter().take(cap).collect(),
+        direction,
+    }
+}
+
 fn compute_priority_topological_order(
     n: usize,
     edges: &[BTreeSet<usize>],
@@ -1362,6 +1525,7 @@ mod tests {
         PrecollectedMergeTarget {
             target: name.to_string(),
             merge_base: Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa".to_string()),
+            declaration_changed: dirty.clone(),
             dirty,
             node_symbols,
             delta,
@@ -1369,6 +1533,22 @@ mod tests {
             blast_radius,
             truncated: false,
         }
+    }
+
+    fn make_target_with_decl_changed(
+        name: &str,
+        nodes: &[u32],
+        decl_changed_nodes: &[u32],
+        files: &[&str],
+        blast_radius: usize,
+    ) -> PrecollectedMergeTarget {
+        let mut t = make_target(name, nodes, files, &[], blast_radius);
+        let mut dc = RoaringBitmap::new();
+        for &n in decl_changed_nodes {
+            dc.insert(n);
+        }
+        t.declaration_changed = dc;
+        t
     }
 
     #[test]
@@ -2413,13 +2593,186 @@ pub fn beta() -> i32 {
     }
 
     #[test]
+    fn caller_callee_1hop_batches_in_parallel_when_callee_declaration_unchanged_and_splits_when_changed(
+    ) {
+        // Node 1 (caller) calls Node 2 (callee).
+        let csr = build_csr(4, &[(1, 2)]);
+        let opts = MergeQueuePlanOptions::default();
+
+        // 1. Callee body-only edit (declaration_changed is empty on callee) -> parallel batch.
+        let parallel_targets = vec![
+            make_target_with_decl_changed("pr_caller", &[1], &[], &["src/caller.rs"], 1),
+            make_target_with_decl_changed("pr_callee", &[2], &[], &["src/callee.rs"], 1),
+        ];
+        let parallel_report =
+            plan_merge_queue_from_targets(&parallel_targets, &csr, None, &opts, None);
+        assert_eq!(parallel_report.status, "clean");
+        assert_eq!(parallel_report.has_conflicts, Some(false));
+        assert!(parallel_report.conflict_matrix.is_empty());
+        assert_eq!(
+            parallel_report.compatible_batches.len(),
+            1,
+            "unchanged callee declaration must allow parallel batching: {:?}",
+            parallel_report.compatible_batches
+        );
+
+        // 2. Callee signature change (node 2 in declaration_changed) -> blocking caller_callee_1hop,
+        //    callee ordered strictly ahead of caller in separate batches.
+        let drift_targets = vec![
+            make_target_with_decl_changed("pr_caller", &[1], &[], &["src/caller.rs"], 0),
+            make_target_with_decl_changed("pr_callee", &[2], &[2], &["src/callee.rs"], 5),
+        ];
+        let drift_report = plan_merge_queue_from_targets(&drift_targets, &csr, None, &opts, None);
+        assert_eq!(drift_report.status, "conflicts");
+        assert_eq!(drift_report.has_conflicts, Some(true));
+        assert_eq!(drift_report.conflict_matrix.len(), 1);
+        assert_eq!(
+            drift_report.conflict_matrix[0].relation,
+            "caller_callee_1hop"
+        );
+        assert_eq!(
+            drift_report.conflict_matrix[0]
+                .dependency_direction
+                .as_deref(),
+            Some("a_calls_b")
+        );
+        assert_eq!(drift_report.compatible_batches.len(), 2);
+        assert_eq!(
+            drift_report.compatible_batches[0].targets,
+            vec!["pr_callee"]
+        );
+        assert_eq!(
+            drift_report.compatible_batches[1].targets,
+            vec!["pr_caller"]
+        );
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn plan_merge_queue_gates_1hop_on_real_declaration_hash_drift() {
+        let repo = scratch_path("mq-decl-hash-gating");
+        std::fs::create_dir_all(repo.join("src")).unwrap();
+        let callee_base = "\
+pub fn compute(x: i32) -> i32 {
+    let a = x + 1;
+    let b = a * 2;
+    if b > 10 { b - 1 } else { b + 1 }
+}
+";
+        let caller_base = "\
+use crate::callee::compute;
+
+pub fn handle(v: i32) -> i32 {
+    let res = compute(v);
+    res + 10
+}
+";
+        std::fs::write(repo.join("src/callee.rs"), callee_base).unwrap();
+        std::fs::write(repo.join("src/caller.rs"), caller_base).unwrap();
+        run_git_ok(&repo, &["init", "-b", "main"]);
+        run_git_ok(&repo, &["add", "."]);
+        run_git_ok(&repo, &["commit", "-m", "base"]);
+        let (db_path, base_sha) =
+            index_git_tree_at_head(&repo, &["src/callee.rs", "src/caller.rs"]);
+
+        // PR caller edits caller body.
+        run_git_ok(&repo, &["checkout", "-b", "pr-caller"]);
+        std::fs::write(
+            repo.join("src/caller.rs"),
+            caller_base.replace("res + 10", "res + 20"),
+        )
+        .unwrap();
+        run_git_ok(&repo, &["commit", "-am", "edit caller body"]);
+
+        // PR callee-body edits callee body only (signature intact).
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "pr-callee-body"]);
+        std::fs::write(
+            repo.join("src/callee.rs"),
+            callee_base.replace("b - 1", "b - 2"),
+        )
+        .unwrap();
+        run_git_ok(&repo, &["commit", "-am", "edit callee body"]);
+
+        // PR callee-sig changes callee signature (adds parameter).
+        run_git_ok(&repo, &["checkout", &base_sha]);
+        run_git_ok(&repo, &["checkout", "-b", "pr-callee-sig"]);
+        std::fs::write(
+            repo.join("src/callee.rs"),
+            callee_base.replace(
+                "pub fn compute(x: i32) -> i32",
+                "pub fn compute(x: i32, scale: i32) -> i32",
+            ),
+        )
+        .unwrap();
+        run_git_ok(&repo, &["commit", "-am", "change callee signature"]);
+        run_git_ok(&repo, &["checkout", "main"]);
+
+        let store = Store::open(&db_path).expect("open store");
+
+        // Body-only callee edit + caller edit -> clean parallel batch.
+        let clean_report = plan_merge_queue(
+            &repo,
+            &store,
+            &["pr-caller".to_string(), "pr-callee-body".to_string()],
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha.clone()),
+                ..Default::default()
+            },
+        )
+        .expect("plan clean");
+        assert_eq!(
+            clean_report.status, "clean",
+            "clean_report={clean_report:?}"
+        );
+        assert_eq!(clean_report.compatible_batches.len(), 1);
+
+        // Signature-changing callee edit + caller edit -> caller_callee_1hop conflict, callee first.
+        let conflict_report = plan_merge_queue(
+            &repo,
+            &store,
+            &["pr-caller".to_string(), "pr-callee-sig".to_string()],
+            &MergeQueuePlanOptions {
+                base_ref: Some(base_sha),
+                ..Default::default()
+            },
+        )
+        .expect("plan conflict");
+        let _ = std::fs::remove_dir_all(&repo);
+
+        assert_eq!(
+            conflict_report.status, "conflicts",
+            "conflict_report={conflict_report:?}"
+        );
+        assert!(
+            conflict_report
+                .conflict_matrix
+                .iter()
+                .any(|e| e.relation == "caller_callee_1hop"),
+            "expected caller_callee_1hop conflict: {:?}",
+            conflict_report.conflict_matrix
+        );
+        assert_eq!(conflict_report.compatible_batches.len(), 2);
+        assert_eq!(
+            conflict_report.compatible_batches[0].targets,
+            vec!["pr-callee-sig"]
+        );
+        assert_eq!(
+            conflict_report.compatible_batches[1].targets,
+            vec!["pr-caller"]
+        );
+    }
+
+    #[test]
     fn soft_1hop_advisory_keeps_same_batch_clean_status_and_callee_first_order() {
         // Node 1 (caller) calls Node 2 (callee).
         // Callee has higher blast_radius so its risk_score > caller's risk_score.
+        // Neither declaration drifted: a drifted callee is a hard conflict even
+        // without `block_on_1hop` (see the declaration-gating tests).
         let csr = build_csr(6, &[(1, 2)]);
         let targets = vec![
-            make_target("a_caller", &[1], &["src/caller.rs"], &[], 0),
-            make_target("z_callee", &[2], &["src/callee.rs"], &[], 4),
+            make_target_with_decl_changed("a_caller", &[1], &[], &["src/caller.rs"], 0),
+            make_target_with_decl_changed("z_callee", &[2], &[], &["src/callee.rs"], 4),
         ];
 
         let opts = MergeQueuePlanOptions::default();
