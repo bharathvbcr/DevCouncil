@@ -2455,6 +2455,7 @@ fn edge_tuple_ref<'a>(
     }
 }
 
+#[cfg(feature = "parse")]
 #[allow(dead_code)]
 fn edge_tuple<'a>(
     edge: &'a ResolvedEdge,

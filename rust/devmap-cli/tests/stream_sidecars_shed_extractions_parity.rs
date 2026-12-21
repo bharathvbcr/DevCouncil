@@ -301,7 +301,8 @@ fn streaming_sidecars_and_early_shedding_match_in_memory_and_leave_no_orphans() 
 
     let seam_state = SeamIndexState::from_extractions(&slim_extractions);
     let delta_persist = DeltaGenerationPersist {
-        resolver_snapshot_blob: Vec::new(),
+        resolver_snapshot_blob: None,
+        resolver_patch: None,
         seam_state_blob: encode_seam_state_zst(&seam_state).expect("encode seam"),
         limits_json: serialize_delta_limits_json(&limits).expect("limits json"),
         usage_json: serialize_delta_usage_json(summary.budget).expect("usage json"),
@@ -371,6 +372,10 @@ fn streaming_sidecars_and_early_shedding_match_in_memory_and_leave_no_orphans() 
             None,
         )
         .expect("save stream generation");
+    assert!(
+        stream_store.delta_bucket_deps_count().expect("bucket rows") > 0,
+        "streamed delta state must populate the invalidation index"
+    );
     drop(stream_store);
 
     // All temporary sidecars must be unlinked automatically on Drop.

@@ -179,7 +179,12 @@ fn pre_migration_store_heals_delta_tables_falls_back_cleanly_and_updates_only_af
             )
             .unwrap();
         assert_eq!(meta_gen, i64::from(gen2));
-        assert_eq!(stored_blob, base_snapshot_blob);
+        assert!(
+            stored_blob.is_empty(),
+            "resolver_snapshot_blob must stay empty: the snapshot lives in the sidecar"
+        );
+        let sidecar_bytes = std::fs::read(store.resolver_snapshot_sidecar_path().unwrap()).unwrap();
+        assert_eq!(sidecar_bytes, base_snapshot_blob);
 
         // Confirm `EXPLAIN QUERY PLAN` for `delta_bucket_deps` uses PRIMARY KEY search.
         let mut stmt = conn
@@ -762,6 +767,7 @@ fn scoped_delta_edge_loader_and_preserved_resolver_snapshot() {
         )
         .unwrap();
     assert!(store.check_delta_state_eligible(&limits).is_ok());
+    let sidecar_path = store.resolver_snapshot_sidecar_path().unwrap();
     drop(store);
 
     let conn = Connection::open(&db).unwrap();
@@ -773,10 +779,90 @@ fn scoped_delta_edge_loader_and_preserved_resolver_snapshot() {
         )
         .unwrap();
     assert_eq!(saved_gen, i64::from(gen2));
+    assert!(
+        saved_blob.is_empty(),
+        "resolver_snapshot_blob must stay empty: the snapshot lives in the sidecar"
+    );
     assert_eq!(
-        saved_blob, initial_blob,
-        "resolver_snapshot_blob: None must preserve existing blob bytes verbatim"
+        std::fs::read(&sidecar_path).unwrap(),
+        initial_blob,
+        "resolver_snapshot_blob: None must preserve existing sidecar bytes verbatim"
     );
 
+    let _ = std::fs::remove_dir_all(db.parent().unwrap());
+}
+
+/// A build whose edit leaves the resolver unchanged records neither a snapshot
+/// nor a patch. After an earlier patched build that advances `delta_patch_meta`
+/// past the newest patch row, and the stored state must still be reusable.
+#[test]
+fn an_unmutated_build_after_a_patched_one_keeps_delta_state_eligible() {
+    let db = scratch_db("unmutated-after-patched");
+    let store = Store::open(&db).unwrap();
+    let limits = ResolutionLimits::default();
+    let ext_a1 = extract_file("src/a.py", "def fa():\n    return 1\n");
+    let ext_a2 = extract_file("src/a.py", "def fa():\n    return 2\n");
+    let ext_b = extract_file("src/b.py", "def fb():\n    return 3\n");
+
+    let save = |a: &devmap_extract::Extraction,
+                full: bool,
+                patch: Option<DeltaResolverPatchPersist>| {
+        let exts = vec![a.clone(), ext_b.clone()];
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&exts);
+        let res = resolver.resolve_all(&exts).unwrap();
+        let ana = analyze(&exts, &res);
+        let mut deps = BTreeMap::from([("src/a.py".to_string(), vec![11u64])]);
+        if full {
+            deps.insert("src/b.py".to_string(), vec![11]);
+        }
+        let seam = SeamIndexState::from_extractions(&exts);
+        store
+            .save_generation_with_opts(
+                &exts,
+                &res,
+                &ana,
+                GenerationWriteOpts {
+                    affected_paths: if full {
+                        Vec::new()
+                    } else {
+                        vec!["src/a.py".to_string()]
+                    },
+                    architecture: Some(devmap_store::derive_generation_architecture(
+                        0, &exts, &res, &ana,
+                    )),
+                    delta_state: Some(DeltaGenerationPersist {
+                        resolver_snapshot_blob: full
+                            .then(|| encode_resolver_snapshot_zst(&resolver).unwrap()),
+                        resolver_patch: patch,
+                        seam_state_blob: encode_seam_state_zst(&seam).unwrap(),
+                        limits_json: serialize_delta_limits_json(&limits).unwrap(),
+                        usage_json: serialize_delta_usage_json(Default::default()).unwrap(),
+                        affected_file_deps: deps,
+                        full_replace_file_state: full,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap()
+    };
+
+    save(&ext_a1, true, None);
+    save(
+        &ext_a2,
+        false,
+        Some(DeltaResolverPatchPersist {
+            changed_paths: vec!["src/a.py".to_string()],
+            prior_hashes: BTreeMap::from([("src/a.py".to_string(), ext_a1.content_hash)]),
+        }),
+    );
+    store.check_delta_state_eligible(&limits).unwrap();
+
+    save(&ext_a2, false, None);
+    assert_eq!(store.delta_resolver_patch_count().unwrap(), 1);
+    assert!(store.resolver_snapshot_sidecar_path().unwrap().exists());
+    store.check_delta_state_eligible(&limits).unwrap();
+
+    drop(store);
     let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
