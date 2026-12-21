@@ -15,9 +15,12 @@ use crate::schema::BUILD_HISTORY_RETENTION;
 #[cfg(feature = "parse")]
 use devmap_analyze::model::AnalysisSummary;
 #[cfg(feature = "parse")]
-use devmap_extract::model::{confidence_millis, EdgeKind, Extraction};
+use devmap_extract::model::{confidence_millis, Confidence, EdgeKind, Extraction};
 #[cfg(feature = "parse")]
-use devmap_resolve::model::ResolutionResult;
+use devmap_resolve::model::{
+    Resolution, ResolutionResult, ResolvedEdge, UnresolvedClass, UnresolvedKind,
+    UnresolvedReference,
+};
 #[cfg(feature = "parse")]
 use rusqlite::OptionalExtension;
 #[cfg(feature = "parse")]
@@ -2023,6 +2026,9 @@ impl Store {
         let trust_affected_resolution_scope = self
             .trust_affected_resolution_scope
             .swap(false, std::sync::atomic::Ordering::AcqRel);
+        let scoped_resolution_slice = self
+            .scoped_resolution_slice
+            .swap(false, std::sync::atomic::Ordering::AcqRel);
         let can_try_scoped_digests =
             scope_by_digest && trust_affected_resolution_scope && stale_identity.is_empty();
         let mut scoped_paths: std::collections::HashSet<&str> = std::collections::HashSet::new();
@@ -2077,6 +2083,7 @@ impl Store {
             if actual_live_edges == expected_live_edges {
                 let mut scoped_entries: Vec<(usize, u32, u32)> = Vec::new();
                 let mut scoped_ord: u32 = 0;
+                let mut unexpected_out_of_scope_edge = false;
                 for (index, edge) in resolution.edges.iter().enumerate() {
                     if !deleted.is_empty()
                         && (deleted.contains(&edge.source_file)
@@ -2096,6 +2103,8 @@ impl Store {
                             .entry(src_f_id)
                             .or_default()
                             .absorb(&edge_tuple(edge, &kind_labels, src_f_id, tgt_f_id));
+                    } else if scoped_resolution_slice && edge.edge_kind != EdgeKind::WiredTo {
+                        unexpected_out_of_scope_edge = true;
                     }
                 }
                 let stored_scoped_edges: u64 = scoped_file_ids
@@ -2110,9 +2119,18 @@ impl Store {
                 let expected_total_edges = expected_live_edges
                     .saturating_sub(stored_scoped_edges)
                     .saturating_add(fresh_scoped_edges);
-                if u64::from(scoped_ord) == expected_total_edges {
+                let scoped_edge_count_matches = if scoped_resolution_slice {
+                    !unexpected_out_of_scope_edge && u32::try_from(expected_total_edges).is_ok()
+                } else {
+                    u64::from(scoped_ord) == expected_total_edges
+                };
+                if scoped_edge_count_matches {
                     used_scoped_edge_digests = true;
-                    edge_ord = scoped_ord;
+                    edge_ord = if scoped_resolution_slice {
+                        u32::try_from(expected_total_edges).unwrap_or(u32::MAX)
+                    } else {
+                        scoped_ord
+                    };
                     let mut changed_scoped_files: Vec<u32> = Vec::new();
                     for &fid in &scoped_file_ids {
                         let stored = stored_edge_digests.get(&fid).copied().unwrap_or_default();
@@ -2239,6 +2257,11 @@ impl Store {
         }
 
         if !used_scoped_edge_digests {
+            if scoped_resolution_slice {
+                return Err(refusal(
+                    "scoped resolution slice cannot fall back to full edge diff without full corpus edges",
+                ));
+            }
             // Which edges are in this generation at all, and under which path ids.
             //
             // `None` is the one owner of "not in this generation": deleted paths are
@@ -3070,7 +3093,12 @@ impl Store {
                     let expected_total_unresolved = expected_live_unresolved
                         .saturating_sub(stored_scoped_unresolved)
                         .saturating_add(fresh_scoped_unresolved);
-                    if resolution.unresolved.len() as u64 == expected_total_unresolved {
+                    let scoped_unresolved_count_matches = if scoped_resolution_slice {
+                        fresh_scoped_unresolved == resolution.unresolved.len() as u64
+                    } else {
+                        resolution.unresolved.len() as u64 == expected_total_unresolved
+                    };
+                    if scoped_unresolved_count_matches {
                         used_scoped_unresolved_digests = true;
                         let mut changed_scoped_files: Vec<u32> = Vec::new();
                         for &fid in &scoped_file_ids {
@@ -3315,6 +3343,11 @@ impl Store {
             }
 
             if !used_scoped_unresolved_digests {
+                if scoped_resolution_slice {
+                    return Err(refusal(
+                        "scoped resolution slice cannot fall back to full unresolved diff without full corpus unresolved list",
+                    ));
+                }
                 // 12,424 ledger tuples of this repository occur more than once in
                 // one generation (36,600 rows), so this is a multiset too — and
                 // `matched`, one bit a row, is what makes it one.
@@ -4245,6 +4278,9 @@ impl Store {
                 .and_then(|cfg| cfg.defaults.default_layer_checks)
                 .unwrap_or(true),
         };
+        let mut live_edges_for_scoped: Option<Vec<ResolvedEdge>> = None;
+        let mut live_unresolved_for_scoped: Option<Vec<UnresolvedReference>> = None;
+
         let (subsystem_cycles_total, boundary_violations_total, cross_subsystem_edges_total) = {
             let carried_arch_history = if fast_path_stats.architecture_carried
                 && boundary_cfg.is_none()
@@ -4273,8 +4309,17 @@ impl Store {
             if let Some(counts) = carried_arch_history {
                 counts
             } else {
+                let edges_slice: &[ResolvedEdge] = if scoped_resolution_slice {
+                    if live_edges_for_scoped.is_none() {
+                        live_edges_for_scoped =
+                            Some(Self::load_live_resolved_edges_in_tx(&tx, &kind_labels)?);
+                    }
+                    live_edges_for_scoped.as_deref().unwrap_or(&[])
+                } else {
+                    &resolution.edges
+                };
                 let arch_summary = devmap_analyze::analyze_architecture_with_context(
-                    &resolution.edges,
+                    edges_slice,
                     boundary_cfg.as_ref(),
                     arch_min_conf,
                     usize::MAX,
@@ -4412,6 +4457,47 @@ impl Store {
                 if let Some((blob, len, mismatches)) = patched_snapshot {
                     fast_path_stats.edge_snapshot_patched = true;
                     (blob, len, mismatches)
+                } else if scoped_resolution_slice {
+                    let mut snapshot_builder =
+                        crate::edge_index::GenerationEdgesBuilder::with_capacity(edge_ord as usize);
+                    let mut stmt = tx.prepare(
+                        "SELECT sp.path, tp.path, e.source_symbol, e.target_symbol,
+                                e.edge_kind, e.confidence, e.resolution
+                           FROM edge_rows e
+                           JOIN paths sp ON sp.id = e.source_file_id
+                           JOIN paths tp ON tp.id = e.target_file_id
+                          WHERE e.valid_to IS NULL
+                          ORDER BY e.edge_id",
+                    )?;
+                    let mut rows = stmt.query([])?;
+                    while let Some(row) = rows.next()? {
+                        let source_file: String = row.get(0)?;
+                        let target_file: String = row.get(1)?;
+                        let source_symbol: String = row.get(2)?;
+                        let target_symbol: String = row.get(3)?;
+                        let kind_label: String = row.get(4)?;
+                        let confidence: f64 = row.get(5)?;
+                        let res_label: Option<String> = row.get(6)?;
+                        let sf = snapshot_builder.intern_file(&source_file);
+                        let tf = snapshot_builder.intern_file(&target_file);
+                        snapshot_builder
+                            .push_ranked(
+                                sf,
+                                tf,
+                                &source_symbol,
+                                &target_symbol,
+                                &kind_label,
+                                confidence,
+                                res_label.as_deref(),
+                            )
+                            .map_err(|err| refusal(err.to_string()))?;
+                    }
+                    let edge_index = snapshot_builder
+                        .finish_with_stored_evidence(None, crate::edge_index::EdgeOrder::ReadOrder)
+                        .map_err(|err| refusal(err.to_string()))?
+                        .with_generation(gen_id);
+                    let blob = edge_index.encode_snapshot(gen_id).map_err(refusal)?;
+                    (blob, edge_index.len(), edge_index.confidence_mismatches())
                 } else {
                     let mut snapshot_builder =
                         crate::edge_index::GenerationEdgesBuilder::with_capacity(edge_ord as usize);
@@ -4708,12 +4794,20 @@ impl Store {
                     }
                     (files, sym_names)
                 };
+                let unresolved_slice: &[UnresolvedReference] = if scoped_resolution_slice {
+                    if live_unresolved_for_scoped.is_none() {
+                        live_unresolved_for_scoped = Some(Self::load_live_unresolved_in_tx(&tx)?);
+                    }
+                    live_unresolved_for_scoped.as_deref().unwrap_or(&[])
+                } else {
+                    &resolution.unresolved
+                };
                 {
                     let live_sym_refs: std::collections::HashSet<&str> =
                         live_symbol_names.iter().map(String::as_str).collect();
                     let scoped_buckets =
                         crate::scoped_attribution::build_scoped_attribution_buckets(
-                            &resolution.unresolved,
+                            unresolved_slice,
                             &live_sym_refs,
                             opts.package_manifests.as_ref(),
                         );
@@ -4742,8 +4836,7 @@ impl Store {
                     }
                 }
                 let unresolved_inputs: Vec<crate::summary_snapshot::SummaryUnresolvedInput<'_>> =
-                    resolution
-                        .unresolved
+                    unresolved_slice
                         .iter()
                         .map(|u| crate::summary_snapshot::SummaryUnresolvedInput {
                             source_file: u.source_file.as_str(),
@@ -4921,8 +5014,17 @@ impl Store {
                         known_files_owned = paths_out;
                         known_files_owned.iter().map(String::as_str).collect()
                     };
+                    let intel_edges: &[ResolvedEdge] = if scoped_resolution_slice {
+                        if live_edges_for_scoped.is_none() {
+                            live_edges_for_scoped =
+                                Some(Self::load_live_resolved_edges_in_tx(&tx, &kind_labels)?);
+                        }
+                        live_edges_for_scoped.as_deref().unwrap_or(&[])
+                    } else {
+                        &resolution.edges
+                    };
                     devmap_analyze::compute_precomputed_intel(
-                        &resolution.edges,
+                        intel_edges,
                         &known_files_set,
                         &live_symbol_sizes,
                     )
@@ -5088,6 +5190,139 @@ impl Store {
             *guard = Some(fast_path_stats);
         }
         Ok(gen_id)
+    }
+
+    /// Load all live resolved edges from `edge_rows WHERE valid_to IS NULL`
+    /// inside an active commit transaction. Only called when
+    /// `scoped_resolution_slice` is active and a secondary summary/intel
+    /// carry-forward fast path could not be reused.
+    #[cfg(feature = "parse")]
+    fn load_live_resolved_edges_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+        kind_labels: &std::collections::HashMap<EdgeKind, String>,
+    ) -> Result<Vec<ResolvedEdge>> {
+        let label_to_kind: std::collections::HashMap<&str, EdgeKind> =
+            kind_labels.iter().map(|(k, v)| (v.as_str(), *k)).collect();
+        let mut stmt = tx.prepare(
+            "SELECT sp.path, tp.path, e.source_symbol, e.target_symbol,
+                    e.edge_kind, e.confidence
+               FROM edge_rows e
+               JOIN paths sp ON sp.id = e.source_file_id
+               JOIN paths tp ON tp.id = e.target_file_id
+              WHERE e.valid_to IS NULL
+              ORDER BY e.edge_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let source_file: String = row.get(0)?;
+            let target_file: String = row.get(1)?;
+            let source_symbol: String = row.get(2)?;
+            let target_symbol: String = row.get(3)?;
+            let kind_str: String = row.get(4)?;
+            let confidence: f64 = row.get(5)?;
+            let edge_kind =
+                match label_to_kind.get(kind_str.as_str()).copied() {
+                    Some(kind) => kind,
+                    None => serde_json::from_str::<EdgeKind>(&format!("\"{kind_str}\"")).map_err(
+                        |err| refusal(format!("invalid persisted edge_kind '{kind_str}': {err}")),
+                    )?,
+                };
+            out.push(ResolvedEdge {
+                source_file,
+                target_file,
+                source_symbol,
+                target_symbol,
+                edge_kind,
+                confidence: Confidence(confidence as f32),
+                resolution: None,
+                evidence: None,
+                details: None,
+                access_mode: None,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Load all live unresolved references from `unresolved_rows WHERE valid_to IS NULL`
+    /// inside an active commit transaction. Only called when
+    /// `scoped_resolution_slice` is active and the summary snapshot carry-forward
+    /// fast path could not be reused.
+    #[cfg(feature = "parse")]
+    fn load_live_unresolved_in_tx(
+        tx: &rusqlite::Transaction<'_>,
+    ) -> Result<Vec<UnresolvedReference>> {
+        let mut stmt = tx.prepare(
+            "SELECT p.path, u.source_symbol, u.callee_name, c.text, u.receiver
+               FROM unresolved_rows u
+               JOIN paths p ON p.id = u.source_file_id
+               JOIN unresolved_texts c ON c.id = u.classification_id
+              WHERE u.valid_to IS NULL
+              ORDER BY u.unresolved_id",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        let placeholder_res = std::sync::Arc::new(Resolution::Unresolved {
+            reason: String::new(),
+        });
+        while let Some(row) = rows.next()? {
+            let source_file: String = row.get(0)?;
+            let source_symbol: String = row.get(1)?;
+            let callee_name: String = row.get(2)?;
+            let class_str: String = row.get(3)?;
+            let receiver: Option<String> = row.get(4)?;
+            let class = match class_str.as_str() {
+                "builtin" => UnresolvedClass::Builtin,
+                "host_global" => UnresolvedClass::HostGlobal {
+                    environment: String::new(),
+                },
+                "local_binding" => UnresolvedClass::LocalBinding,
+                "external" => UnresolvedClass::External {
+                    module: String::new(),
+                },
+                "uninferred_receiver" => UnresolvedClass::UninferredReceiver,
+                "unresolved_member" => UnresolvedClass::UnresolvedMember,
+                "no_namesake" => UnresolvedClass::NoNamesake,
+                "module_path" => UnresolvedClass::ModulePath,
+                _ => UnresolvedClass::Unresolved,
+            };
+            out.push(UnresolvedReference {
+                source_file,
+                source_symbol,
+                callee_name,
+                kind: UnresolvedKind::Call,
+                resolution: std::sync::Arc::clone(&placeholder_res),
+                class,
+                receiver,
+                site: None,
+            });
+        }
+        Ok(out)
+    }
+
+    /// Count live unresolved references grouped by persisted classification
+    /// label (`builtin`, `host_global`, etc.) for the latest committed
+    /// generation.
+    #[cfg(feature = "parse")]
+    pub fn latest_unresolved_class_counts(
+        &self,
+    ) -> Result<std::collections::BTreeMap<String, usize>> {
+        let conn = lock_conn(&self.conn)?;
+        let mut stmt = conn.prepare(
+            "SELECT c.text, COUNT(*)
+               FROM unresolved_rows u
+               JOIN unresolved_texts c ON c.id = u.classification_id
+              WHERE u.valid_to IS NULL
+              GROUP BY c.text",
+        )?;
+        let mut rows = stmt.query([])?;
+        let mut out = std::collections::BTreeMap::new();
+        while let Some(row) = rows.next()? {
+            let label: String = row.get(0)?;
+            let count: i64 = row.get(1)?;
+            out.insert(label, usize::try_from(count).unwrap_or(0));
+        }
+        Ok(out)
     }
 }
 

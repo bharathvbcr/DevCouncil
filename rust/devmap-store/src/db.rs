@@ -1106,6 +1106,17 @@ pub struct Store {
     /// unresolved calls are unchanged from the prior generation. Consumed and
     /// reset by the next `save_generation_*` call.
     trust_affected_resolution_scope: std::sync::atomic::AtomicBool,
+    /// One-shot hint set by incremental builders when `resolution` passed to
+    /// `save_generation_*` contains only the affected-file slice (plus all
+    /// `WiredTo` edges) rather than the full corpus. Consumed and reset by
+    /// the next `save_generation_*` call.
+    scoped_resolution_slice: std::sync::atomic::AtomicBool,
+    /// Number of `delta_file_state` rows decoded by
+    /// `load_delta_resolution_edges*` on this handle.
+    delta_file_state_rows_decoded: std::sync::atomic::AtomicU64,
+    /// Number of `file_payloads.extraction_json` rows decoded by
+    /// `latest_extractions_until` on this handle.
+    latest_extractions_rows_decoded: std::sync::atomic::AtomicU64,
     /// The latest generation's full edge set, kept for the life of that
     /// generation.
     ///

@@ -77,6 +77,23 @@ pub struct IncrementalAnalysisInput<'a> {
     pub manifest_changed: bool,
 }
 
+/// Inputs required to incrementally update an [`AnalysisSummary`] using only
+/// affected-file extractions and affected-file resolution slices plus stored
+/// corpus counts, avoiding full-corpus reloads on the fast path.
+pub struct ScopedIncrementalAnalysisInput<'a> {
+    pub prev_extractions: &'a [Extraction],
+    pub prev_resolution: &'a ResolutionResult,
+    pub prev_analysis: &'a AnalysisSummary,
+    pub new_extractions: &'a [Extraction],
+    pub new_resolution: &'a ResolutionResult,
+    pub total_files: usize,
+    pub discovery: DiscoveryCoverage,
+    pub affected_files: &'a BTreeSet<String>,
+    pub deleted_files: &'a BTreeSet<String>,
+    pub full: bool,
+    pub manifest_changed: bool,
+}
+
 /// Result of [`analyze_incremental`].
 #[derive(Debug, Clone)]
 pub struct IncrementalAnalysisOutcome {
@@ -255,16 +272,7 @@ fn file_rate_contrib(
     out
 }
 
-/// Incrementally update [`ResolutionRate`] by subtracting the old contributions
-/// of `affected_files ∪ deleted_files` and adding the new contributions of
-/// `affected_files`.
-///
-/// Produces results identical to [`crate::resolution_rate::resolution_rate`]
-/// whenever the set of present grammar-read languages and their unioned
-/// capabilities did not change (e.g. no language was newly introduced or
-/// completely removed). When a language is added or removed, falls back to
-/// [`crate::resolution_rate::resolution_rate`] directly.
-pub fn update_resolution_rate_incremental(
+fn try_update_resolution_rate_incremental(
     prev_rate: &ResolutionRate,
     prev_extractions: &[Extraction],
     prev_resolution: &ResolutionResult,
@@ -272,7 +280,7 @@ pub fn update_resolution_rate_incremental(
     new_resolution: &ResolutionResult,
     affected_files: &BTreeSet<String>,
     deleted_files: &BTreeSet<String>,
-) -> ResolutionRate {
+) -> Option<ResolutionRate> {
     let mut old_targets = affected_files.clone();
     old_targets.extend(deleted_files.iter().cloned());
 
@@ -300,7 +308,7 @@ pub fn update_resolution_rate_incremental(
         }
     }
     if old_langs != new_langs {
-        return crate::resolution_rate::resolution_rate(new_extractions, new_resolution);
+        return None;
     }
 
     let old_c = file_rate_contrib(&old_targets, prev_extractions, prev_resolution);
@@ -317,7 +325,7 @@ pub fn update_resolution_rate_incremental(
         .chain(new_c.unresolved_by_lang.keys())
     {
         if !by_language.contains_key(lang) {
-            return crate::resolution_rate::resolution_rate(new_extractions, new_resolution);
+            return None;
         }
     }
 
@@ -408,7 +416,7 @@ pub fn update_resolution_rate_incremental(
     let vendored_files =
         prev_rate.vendored_files.saturating_sub(old_vendored_files) + new_vendored_files;
 
-    ResolutionRate {
+    Some(ResolutionRate {
         resolved_sites,
         unresolved_sites,
         explained_sites,
@@ -425,7 +433,37 @@ pub fn update_resolution_rate_incremental(
         measured_unresolved_sites: measured_unresolved,
         measured_explained_sites: measured_explained,
         taxonomy: corpus_taxonomy,
-    }
+    })
+}
+
+/// Incrementally update [`ResolutionRate`] by subtracting the old contributions
+/// of `affected_files ∪ deleted_files` and adding the new contributions of
+/// `affected_files`.
+///
+/// Produces results identical to [`crate::resolution_rate::resolution_rate`]
+/// whenever the set of present grammar-read languages and their unioned
+/// capabilities did not change (e.g. no language was newly introduced or
+/// completely removed). When a language is added or removed, falls back to
+/// [`crate::resolution_rate::resolution_rate`] directly.
+pub fn update_resolution_rate_incremental(
+    prev_rate: &ResolutionRate,
+    prev_extractions: &[Extraction],
+    prev_resolution: &ResolutionResult,
+    new_extractions: &[Extraction],
+    new_resolution: &ResolutionResult,
+    affected_files: &BTreeSet<String>,
+    deleted_files: &BTreeSet<String>,
+) -> ResolutionRate {
+    try_update_resolution_rate_incremental(
+        prev_rate,
+        prev_extractions,
+        prev_resolution,
+        new_extractions,
+        new_resolution,
+        affected_files,
+        deleted_files,
+    )
+    .unwrap_or_else(|| crate::resolution_rate::resolution_rate(new_extractions, new_resolution))
 }
 
 fn update_clone_coverage_incremental(
@@ -753,6 +791,197 @@ fn affected_file_component(
         }
     }
     Some(visited)
+}
+
+/// Attempt to incrementally update [`AnalysisSummary`] using ONLY affected-file
+/// extractions and affected-file resolution slices (`prev_resolution` and
+/// `new_resolution` contain non-`WiredTo` edges for `affected_files` plus all
+/// `WiredTo` edges, and unresolved references for `affected_files`), together
+/// with the stored corpus counts on `prev_analysis`.
+///
+/// Returns `Ok(IncrementalAnalysisOutcome)` when the edit qualifies for the
+/// scoped fast path (body-local / formatting / comment edits with unchanged
+/// cross-file topology and liveness inputs). Returns `Err(reason)` whenever
+/// full-corpus data is required (e.g. symbol declarations changed, cross-file
+/// edges changed, global exemptions changed, or a fallback flag is set) so the
+/// caller can lazily load the full corpus from SQLite only for that run.
+pub fn try_analyze_incremental_scoped(
+    input: ScopedIncrementalAnalysisInput<'_>,
+) -> Result<IncrementalAnalysisOutcome, IncrementalFallbackReason> {
+    if input.full {
+        return Err(IncrementalFallbackReason::FullRequested);
+    }
+    if input.manifest_changed {
+        return Err(IncrementalFallbackReason::ManifestChanged);
+    }
+    if !matches!(input.prev_analysis.status, AnalysisStatus::Ok)
+        || input.discovery.charged() > 0
+        || input.discovery.charged_over_limit().next().is_some()
+        || input.discovery.refused_files() != input.prev_analysis.discovery_refused_files
+        || input.discovery.over_limit_files() != input.prev_analysis.over_limit_files
+    {
+        return Err(IncrementalFallbackReason::CoverageOrStatusChanged);
+    }
+    if !input.new_resolution.budget_gaps().is_empty() {
+        return Err(IncrementalFallbackReason::BudgetGapPresent);
+    }
+    if !input.deleted_files.is_empty() || input.prev_analysis.total_files != input.total_files {
+        return Err(IncrementalFallbackReason::FileUniverseChanged);
+    }
+    let max_affected =
+        (input.total_files / MAX_INCREMENTAL_AFFECTED_DIVISOR).max(MIN_INCREMENTAL_AFFECTED_CAP);
+    if input.affected_files.len() > max_affected {
+        return Err(IncrementalFallbackReason::TooManyAffectedFiles);
+    }
+    if input.affected_files.is_empty() {
+        return Ok(IncrementalAnalysisOutcome {
+            summary: input.prev_analysis.clone(),
+            incremental: true,
+            fallback_reason: None,
+            communities_changed: false,
+        });
+    }
+
+    let prev_map: HashMap<&str, &Extraction> = input
+        .prev_extractions
+        .iter()
+        .map(|e| (e.file_path.as_str(), e))
+        .collect();
+    let new_map: HashMap<&str, &Extraction> = input
+        .new_extractions
+        .iter()
+        .map(|e| (e.file_path.as_str(), e))
+        .collect();
+
+    if input
+        .affected_files
+        .iter()
+        .any(|p| !prev_map.contains_key(p.as_str()) || !new_map.contains_key(p.as_str()))
+    {
+        return Err(IncrementalFallbackReason::FileUniverseChanged);
+    }
+
+    if global_exemption_inputs_changed(&prev_map, &new_map, input.affected_files) {
+        return Err(IncrementalFallbackReason::GlobalExemptionChanged);
+    }
+
+    let prev_unresolved_names: BTreeSet<&str> = input
+        .prev_resolution
+        .unresolved
+        .iter()
+        .filter(|u| input.affected_files.contains(&u.source_file))
+        .map(|u| u.callee_name.as_str())
+        .collect();
+    let new_unresolved_names: BTreeSet<&str> = input
+        .new_resolution
+        .unresolved
+        .iter()
+        .filter(|u| input.affected_files.contains(&u.source_file))
+        .map(|u| u.callee_name.as_str())
+        .collect();
+    if prev_unresolved_names != new_unresolved_names {
+        return Err(IncrementalFallbackReason::GlobalExemptionChanged);
+    }
+
+    // If any WiredTo edge outside `affected_files` changed, fall back to a lazy
+    // full-corpus load so unaffected files' edges and digests stay exact.
+    let mut prev_external_wired: Vec<EdgeSignature<'_>> = input
+        .prev_resolution
+        .edges
+        .iter()
+        .filter(|e| {
+            e.edge_kind == EdgeKind::WiredTo && !input.affected_files.contains(&e.source_file)
+        })
+        .map(edge_sig)
+        .collect();
+    prev_external_wired.sort_unstable();
+    let mut new_external_wired: Vec<EdgeSignature<'_>> = input
+        .new_resolution
+        .edges
+        .iter()
+        .filter(|e| {
+            e.edge_kind == EdgeKind::WiredTo && !input.affected_files.contains(&e.source_file)
+        })
+        .map(edge_sig)
+        .collect();
+    new_external_wired.sort_unstable();
+    if prev_external_wired != new_external_wired {
+        return Err(IncrementalFallbackReason::CrossSubsystemBoundaryChanged);
+    }
+
+    let prev_cross = cross_file_edges_for(&input.prev_resolution.edges, input.affected_files);
+    let new_cross = cross_file_edges_for(&input.new_resolution.edges, input.affected_files);
+    if prev_cross != new_cross {
+        return Err(IncrementalFallbackReason::CrossSubsystemBoundaryChanged);
+    }
+
+    if !liveness_inputs_unchanged(
+        &prev_map,
+        &new_map,
+        input.prev_resolution,
+        input.new_resolution,
+        input.affected_files,
+    ) {
+        return Err(IncrementalFallbackReason::ComponentTooLarge);
+    }
+
+    let Some(resolution_rate) = try_update_resolution_rate_incremental(
+        &input.prev_analysis.resolution_rate,
+        input.prev_extractions,
+        input.prev_resolution,
+        input.new_extractions,
+        input.new_resolution,
+        input.affected_files,
+        input.deleted_files,
+    ) else {
+        return Err(IncrementalFallbackReason::GlobalExemptionChanged);
+    };
+
+    let prev_affected_symbols: usize = input
+        .affected_files
+        .iter()
+        .filter_map(|p| prev_map.get(p.as_str()))
+        .map(|e| e.symbols.len())
+        .sum();
+    let new_affected_symbols: usize = input
+        .affected_files
+        .iter()
+        .filter_map(|p| new_map.get(p.as_str()))
+        .map(|e| e.symbols.len())
+        .sum();
+
+    let mut summary = input.prev_analysis.clone();
+    summary.total_files = input.total_files;
+    summary.total_symbols = input
+        .prev_analysis
+        .total_symbols
+        .saturating_sub(prev_affected_symbols)
+        .saturating_add(new_affected_symbols);
+    summary.total_edges = input
+        .prev_analysis
+        .total_edges
+        .saturating_sub(input.prev_resolution.edges.len())
+        .saturating_add(input.new_resolution.edges.len());
+    summary.unresolved_calls = input
+        .prev_analysis
+        .unresolved_calls
+        .saturating_sub(input.prev_resolution.unresolved.len())
+        .saturating_add(input.new_resolution.unresolved.len());
+    summary.clone_coverage = update_clone_coverage_incremental(
+        &input.prev_analysis.clone_coverage,
+        input.prev_extractions,
+        input.new_extractions,
+        input.affected_files,
+        input.deleted_files,
+    );
+    summary.resolution_rate = resolution_rate;
+
+    Ok(IncrementalAnalysisOutcome {
+        summary,
+        incremental: true,
+        fallback_reason: None,
+        communities_changed: false,
+    })
 }
 
 /// Incrementally update an [`AnalysisSummary`] from the previous generation's

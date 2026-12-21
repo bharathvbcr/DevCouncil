@@ -59,8 +59,9 @@ pub use graph_intel::{
     HOTSPOT_CAP, IMPORT_CYCLE_CAP,
 };
 pub use incremental::{
-    analyze_incremental, update_precomputed_intel_incremental, update_resolution_rate_incremental,
-    IncrementalAnalysisInput, IncrementalAnalysisOutcome, IncrementalFallbackReason,
+    analyze_incremental, try_analyze_incremental_scoped, update_precomputed_intel_incremental,
+    update_resolution_rate_incremental, IncrementalAnalysisInput, IncrementalAnalysisOutcome,
+    IncrementalFallbackReason, ScopedIncrementalAnalysisInput,
 };
 pub use liveness::{
     analyze_liveness, analyze_liveness_with_coverage, classify_confident_scope,
