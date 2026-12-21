@@ -253,6 +253,30 @@ fn vacuum_policy_triggers_only_above_the_freelist_ratio() {
     );
 }
 
+#[test]
+fn vacuum_byte_floor_triggers_at_16_mib_even_below_ratio_threshold() {
+    let page_size = 16 * 1024; // 16 KiB pages
+    let floor_pages = Store::INCREMENTAL_VACUUM_MIN_BYTES / page_size; // 1024 pages = 16 MiB
+                                                                       // Large store (~1.4 GiB = 90,000 pages): 1024 free pages is 1.14% (< 5% ratio),
+                                                                       // but hits the 16 MiB absolute byte floor.
+    assert!(
+        !Store::should_vacuum(floor_pages, 90_000),
+        "1.14% must be below the 5% ratio check"
+    );
+    assert!(
+        Store::should_vacuum_bytes(floor_pages, 90_000, page_size),
+        "exactly 16 MiB free must trigger incremental vacuum"
+    );
+    assert!(
+        !Store::should_vacuum_bytes(floor_pages - 1, 90_000, page_size),
+        "one page below 16 MiB and below 5% ratio must not vacuum"
+    );
+    // Zero/negative guards.
+    assert!(!Store::should_vacuum_bytes(0, 90_000, page_size));
+    assert!(!Store::should_vacuum_bytes(floor_pages, 0, page_size));
+    assert!(!Store::should_vacuum_bytes(floor_pages, 90_000, 0));
+}
+
 /// S-10: a backslash is a legal character in a Unix filename, not a separator.
 ///
 /// `canonical_pending_entry` normalised `\` to `/` unconditionally, so the

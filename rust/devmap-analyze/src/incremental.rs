@@ -14,9 +14,7 @@ use devmap_extract::languages::{is_test_path, report_language};
 use devmap_extract::model::{EdgeKind, Extraction, ExtractionEngine};
 use devmap_extract::wiring::is_vendored_path;
 use devmap_extract::PackageManifestSet;
-use devmap_resolve::model::{
-    Resolution, ResolutionResult, ResolvedEdge, UnresolvedClass, UnresolvedReference,
-};
+use devmap_resolve::model::{Resolution, ResolutionResult, ResolvedEdge, UnresolvedReference};
 
 use crate::arch::{infer_subsystem, is_excluded_cycle_path, DEFAULT_SUBSYSTEM_MIN_CONFIDENCE};
 use crate::bloat::SymbolSizeRecord;
@@ -526,7 +524,7 @@ fn all_edges_for<'a>(
 fn unresolved_sig_for<'a>(
     unresolved: &'a [UnresolvedReference],
     files: &BTreeSet<String>,
-) -> Vec<(&'a str, &'a str, &'a str, &'a UnresolvedClass)> {
+) -> Vec<(&'a str, &'a str, &'a str, &'static str)> {
     let mut out: Vec<_> = unresolved
         .iter()
         .filter(|u| files.contains(&u.source_file))
@@ -535,7 +533,7 @@ fn unresolved_sig_for<'a>(
                 u.source_file.as_str(),
                 u.source_symbol.as_str(),
                 u.callee_name.as_str(),
-                &u.class,
+                u.class.label(),
             )
         })
         .collect();
