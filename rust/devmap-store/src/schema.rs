@@ -2367,6 +2367,39 @@ CREATE TABLE IF NOT EXISTS generation_analysis_meta (
 );
 "#;
 
+/// Compact SQLite-backed delta reuse tables replacing external `.bin.zst`
+/// delta sidecars and legacy per-file `.json.zst` resolution reuse blobs.
+///
+/// Added without a `user_version` bump (preserving `MIN_READER_SCHEMA_VERSION = 30`),
+/// following [`READER_COMPAT_TABLE`], [`SEED_REBIND_TABLE`],
+/// [`FTS_INTEGRITY_WATERMARK_TABLE`], and [`GENERATION_ANALYSIS_META_TABLE`]:
+/// pre-existing stores open cleanly, create the empty tables on writer open,
+/// fall back cleanly to a full build on first write, and populate delta state
+/// atomically during `save_generation_timed_with_policy`.
+pub const DELTA_REUSE_TABLES: &str = r#"
+CREATE TABLE IF NOT EXISTS delta_resolution_meta (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    generation_id INTEGER NOT NULL,
+    extraction_schema_version TEXT NOT NULL,
+    resolution_reuse_epoch TEXT NOT NULL,
+    analyzer_version TEXT NOT NULL,
+    codec_version INTEGER NOT NULL,
+    limits_json TEXT NOT NULL,
+    usage_json TEXT NOT NULL,
+    seam_state_blob BLOB NOT NULL,
+    resolver_snapshot_blob BLOB NOT NULL,
+    wired_to_edges_blob BLOB NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS delta_file_state (
+    file_id INTEGER PRIMARY KEY REFERENCES paths(id) ON DELETE CASCADE,
+    generation_id INTEGER NOT NULL,
+    deps_blob BLOB NOT NULL,
+    edges_blob BLOB NOT NULL,
+    unresolved_blob BLOB NOT NULL
+);
+"#;
+
 /// The `user_version` the Python engine's `index.sqlite` carries — a database
 /// this kernel never wrote and cannot read. Named once, here, so the store's
 /// refusal and the CLI's `status` report the same number for the same file
@@ -2457,6 +2490,7 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     SEED_REBIND_TABLE,
     FTS_INTEGRITY_WATERMARK_TABLE,
     GENERATION_ANALYSIS_META_TABLE,
+    DELTA_REUSE_TABLES,
 ];
 
 /// The name in the body of a `CREATE [UNIQUE] INDEX [IF NOT EXISTS] <name> ...`

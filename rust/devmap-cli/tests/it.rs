@@ -146,6 +146,7 @@ mod seed_stacked_collects_bases;
 mod semantic_conflicts_cli;
 mod shipped_skills_name_only_real_devmap_surface;
 mod small_native_stack;
+mod sqlite_delta_reuse;
 mod standalone_namespace;
 mod state_discovery_contract;
 mod status_names_budget_refused_files;

@@ -49,6 +49,7 @@ fn build_repo(root: &Path, files: &[(&str, &str)]) {
                 architecture: None,
                 verify_every_row: false,
                 precomputed_intel: None,
+                delta_state: None,
             },
         )
         .unwrap();

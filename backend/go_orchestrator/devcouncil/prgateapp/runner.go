@@ -1180,9 +1180,18 @@ func (r *CLIRunner) seedCheckoutFromBaseSnapshot(ctx context.Context, checkout *
 	if err != nil || !seeded {
 		return false
 	}
-	// Remove portable archive copy from Stage 3 checkout so only standalone
-	// devmap.sqlite + sidecars remain before incremental `devmap build`.
+	// Remove portable archive copy and any stale external `resolution-delta-*`
+	// sidecar directories from the Stage 3 checkout so `devmap.sqlite` (which
+	// carries its own `delta_resolution_meta` and `delta_file_state` tables)
+	// drives the incremental `devmap build` directly.
 	_ = os.Remove(filepath.Join(dstStoreDir, snapshotArchiveFileName))
+	if entries, readErr := os.ReadDir(dstStoreDir); readErr == nil {
+		for _, entry := range entries {
+			if entry.IsDir() && strings.HasPrefix(entry.Name(), "resolution-delta-") {
+				_ = os.RemoveAll(filepath.Join(dstStoreDir, entry.Name()))
+			}
+		}
+	}
 	return true
 }
 

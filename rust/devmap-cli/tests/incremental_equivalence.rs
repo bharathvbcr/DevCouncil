@@ -3843,32 +3843,31 @@ fn persisted_delta_sidecars_multi_language_incremental_build_matches_cold_rebuil
     )
     .unwrap();
 
-    // 1. Cold build writes all 4 persisted delta sidecars + stamp under the
-    //    schema-and-epoch-keyed directory.
+    // 1. Cold build populates SQLite delta reuse tables (`delta_resolution_meta`
+    //    and `delta_file_state`) and writes ZERO external `.bin.zst` or legacy
+    //    `.json.zst` sidecars.
     let cold_build = build_json(&root);
     assert_eq!(
         cold_build["delta_index_used"].as_bool(),
         Some(false),
-        "initial cold build cannot use delta sidecars: {cold_build}"
+        "initial cold build cannot use delta state: {cold_build}"
     );
     let delta_dir = devmap_store::reuse_cache::delta_reuse_dir(&root);
-    let dir_name = delta_dir.file_name().unwrap().to_str().unwrap();
     assert!(
-        dir_name.contains(devmap_resolve::resolver::RESOLUTION_REUSE_EPOCH)
-            && dir_name.contains(devmap_extract::cache::EXTRACTION_SCHEMA_VERSION),
-        "delta sidecar dir name must embed both RESOLUTION_REUSE_EPOCH and EXTRACTION_SCHEMA_VERSION: {dir_name}"
+        !delta_dir.exists(),
+        "standard cold build must not create external delta_reuse_dir at {}",
+        delta_dir.display()
     );
-    for sidecar in [
-        devmap_store::reuse_cache::RESOLVER_INDEX_SIDECAR,
-        devmap_store::reuse_cache::RESOLUTION_META_SIDECAR,
-        devmap_store::reuse_cache::RESOLUTION_STATE_SIDECAR,
-        devmap_store::reuse_cache::ANALYSIS_EXTRACTIONS_SIDECAR,
-        devmap_store::reuse_cache::SIDECAR_STAMP_FILE,
-    ] {
+    assert!(
+        !reuse_dir(&root).exists(),
+        "standard cold build must not create legacy reuse_dir at {}",
+        reuse_dir(&root).display()
+    );
+    {
+        let store = devmap_store::Store::open(&devmap_extract::paths::store_path(&root)).unwrap();
         assert!(
-            delta_dir.join(sidecar).is_file(),
-            "cold build must persist {sidecar} in {}",
-            delta_dir.display()
+            store.delta_file_state_count().unwrap() > 0,
+            "cold build must populate SQLite delta_file_state"
         );
     }
 
@@ -3908,13 +3907,17 @@ fn persisted_delta_sidecars_multi_language_incremental_build_matches_cold_rebuil
     assert_eq!(
         inc1["delta_index_used"].as_bool(),
         Some(true),
-        "inc1 must activate the persisted delta sidecar fast path: {inc1}"
+        "inc1 must activate the SQLite delta fast path: {inc1}"
+    );
+    assert!(
+        !delta_dir.exists() && !reuse_dir(&root).exists(),
+        "incremental delta build must not write external sidecars"
     );
     assert_full_build_and_query_parity_with_cold(&root, "delta-sidecar-inc1");
 
-    // 3. inc2: chained edit on top of inc1-updated sidecars (adding a new
-    //    non-exported TS helper, adding a new Python symbol + cross-function
-    //    call, and editing a Rust body) must still activate delta sidecars and
+    // 3. inc2: chained edit on top of inc1-updated SQLite delta state (adding a
+    //    new non-exported TS helper, adding a new Python symbol + cross-function
+    //    call, and editing a Rust body) must still activate delta state and
     //    match a cold rebuild identically.
     std::fs::write(
         src.join("filler.ts"),
@@ -3940,7 +3943,7 @@ fn persisted_delta_sidecars_multi_language_incremental_build_matches_cold_rebuil
     assert_eq!(
         inc2["delta_index_used"].as_bool(),
         Some(true),
-        "inc2 must activate the persisted delta sidecar fast path: {inc2}"
+        "inc2 must activate the SQLite delta fast path: {inc2}"
     );
     assert_full_build_and_query_parity_with_cold(&root, "delta-sidecar-inc2");
 
@@ -3964,9 +3967,11 @@ fn persisted_delta_sidecars_multi_language_incremental_build_matches_cold_rebuil
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Persisted delta sidecars must be invalidated whenever the extraction schema
-/// version, stored generation payload identity, or binary identity changes, and
-/// older `resolution-delta-*` directories must be pruned automatically.
+/// SQLite delta reuse metadata must be invalidated whenever the extraction
+/// schema version or stored generation payload identity changes, while
+/// compatible schema versions continue reusing cached state without a
+/// `binary_identity` stamp, and older `resolution-delta-*` directories are
+/// pruned automatically.
 #[test]
 fn delta_sidecars_are_invalidated_on_extraction_schema_and_binary_stamp_mismatch() {
     let root = scratch("delta-sidecar-invalidation");
@@ -3984,11 +3989,10 @@ fn delta_sidecars_are_invalidated_on_extraction_schema_and_binary_stamp_mismatch
     .unwrap();
 
     build_json(&root);
-    let delta_dir = devmap_store::reuse_cache::delta_reuse_dir(&root);
-    let stamp_path = delta_dir.join(devmap_store::reuse_cache::SIDECAR_STAMP_FILE);
+    let db_path = devmap_extract::paths::store_path(&root);
     assert!(
-        stamp_path.is_file(),
-        "cold build must write sidecar-stamp.json"
+        !devmap_store::reuse_cache::delta_reuse_dir(&root).exists(),
+        "standard build must not create external resolution-delta-* dir"
     );
 
     // 1. Stale directory from an older EXTRACTION_SCHEMA_VERSION is removed on build.
@@ -4007,18 +4011,22 @@ fn delta_sidecars_are_invalidated_on_extraction_schema_and_binary_stamp_mismatch
     assert_eq!(
         after_stale["delta_index_used"].as_bool(),
         Some(true),
-        "current schema sidecar dir remains valid while stale dir is pruned: {after_stale}"
+        "SQLite delta state remains valid while stale dir is pruned: {after_stale}"
     );
     assert!(
         !stale_dir.exists(),
         "stale resolution-delta-*-ext0-zst1 directory must be pruned"
     );
 
-    // 2. Tampering extraction_schema_version in sidecar-stamp.json invalidates delta path.
-    let mut stamp: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&stamp_path).unwrap()).unwrap();
-    stamp["extraction_schema_version"] = serde_json::json!("0");
-    std::fs::write(&stamp_path, serde_json::to_vec(&stamp).unwrap()).unwrap();
+    // 2. Tampering extraction_schema_version in delta_resolution_meta invalidates delta path.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE delta_resolution_meta SET extraction_schema_version = '0' WHERE singleton = 1",
+            [],
+        )
+        .unwrap();
+    }
     std::fs::write(
         src.join("math.ts"),
         "export function compute(x: number): number { return x + 3; }\n",
@@ -4028,30 +4036,12 @@ fn delta_sidecars_are_invalidated_on_extraction_schema_and_binary_stamp_mismatch
     assert_eq!(
         schema_mismatch["delta_index_used"].as_bool(),
         Some(false),
-        "extraction_schema_version mismatch in sidecar-stamp.json must invalidate delta path: {schema_mismatch}"
+        "extraction_schema_version mismatch in delta_resolution_meta must invalidate delta path: {schema_mismatch}"
     );
     assert_full_build_and_query_parity_with_cold(&root, "delta-invalidated-schema");
 
-    // 3. Tampering binary_identity in sidecar-stamp.json invalidates delta path,
-    //    and the rebuild re-stamps it so the following edit re-activates delta.
-    let mut stamp: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&stamp_path).unwrap()).unwrap();
-    stamp["binary_identity"] = serde_json::json!("0:0:0:0");
-    std::fs::write(&stamp_path, serde_json::to_vec(&stamp).unwrap()).unwrap();
-    std::fs::write(
-        src.join("math.ts"),
-        "export function compute(x: number): number { return x + 4; }\n",
-    )
-    .unwrap();
-    let binary_mismatch = build_json(&root);
-    assert_eq!(
-        binary_mismatch["delta_index_used"].as_bool(),
-        Some(false),
-        "binary_identity mismatch in sidecar-stamp.json must invalidate delta path: {binary_mismatch}"
-    );
-    assert_full_build_and_query_parity_with_cold(&root, "delta-invalidated-binary");
-
-    // Subsequent edit with the freshly rewritten stamp activates delta again.
+    // 3. Subsequent edit with the freshly rewritten SQLite delta state activates
+    //    delta again (no binary_identity stamp required across compatible builds).
     std::fs::write(
         src.join("math.ts"),
         "export function compute(x: number): number { return x + 5; }\n",
@@ -4061,11 +4051,11 @@ fn delta_sidecars_are_invalidated_on_extraction_schema_and_binary_stamp_mismatch
     assert_eq!(
         recovered["delta_index_used"].as_bool(),
         Some(true),
-        "after full fallback rewrites sidecars, subsequent edit must reactivate delta: {recovered}"
+        "after full fallback rewrites SQLite delta state, subsequent edit must reactivate delta: {recovered}"
     );
 
     // 4. Aging stored generation payloads to an older EXTRACTION_SCHEMA_VERSION
-    //    must invalidate delta sidecars and rebuild cleanly.
+    //    must invalidate SQLite delta state and rebuild cleanly.
     age_stored_payloads(&root, Some("0.0.0:extract-v1"));
     std::fs::write(
         src.join("math.ts"),
@@ -4083,8 +4073,8 @@ fn delta_sidecars_are_invalidated_on_extraction_schema_and_binary_stamp_mismatch
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Corrupt or header-mismatched sidecars (`resolver-index.bin.zst` and
-/// `analysis-extractions.bin.zst`) must cause a clean fallback to full build
+/// Corrupt or header-mismatched SQLite delta blobs (`resolver_snapshot_blob`
+/// and `delta_file_state.edges_blob`) must cause a clean fallback to full build
 /// with exact cold-build parity.
 #[test]
 fn corrupt_or_header_mismatched_delta_sidecar_falls_back_cleanly_and_matches_cold() {
@@ -4103,15 +4093,18 @@ fn corrupt_or_header_mismatched_delta_sidecar_falls_back_cleanly_and_matches_col
     .unwrap();
 
     build_json(&root);
-    let delta_dir = devmap_store::reuse_cache::delta_reuse_dir(&root);
+    let db_path = devmap_extract::paths::store_path(&root);
 
-    // Corrupt resolver-index.bin.zst with a mismatched header.
+    // Corrupt resolver_snapshot_blob with a mismatched header.
     let bad_frame = zstd::stream::encode_all(&b"DMRSLV01\x01\x00\x00\x00\x01\x000"[..], 1).unwrap();
-    std::fs::write(
-        delta_dir.join(devmap_store::reuse_cache::RESOLVER_INDEX_SIDECAR),
-        &bad_frame,
-    )
-    .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE delta_resolution_meta SET resolver_snapshot_blob = ?1 WHERE singleton = 1",
+            rusqlite::params![bad_frame],
+        )
+        .unwrap();
+    }
     std::fs::write(
         src.join("math.ts"),
         "export function compute(x: number): number { return x + 2; }\n",
@@ -4121,18 +4114,19 @@ fn corrupt_or_header_mismatched_delta_sidecar_falls_back_cleanly_and_matches_col
     assert_eq!(
         fallback1["delta_index_used"].as_bool(),
         Some(false),
-        "header-mismatched resolver-index sidecar must fall back cleanly: {fallback1}"
+        "header-mismatched resolver_snapshot_blob must fall back cleanly: {fallback1}"
     );
     assert_full_build_and_query_parity_with_cold(&root, "delta-corrupt-resolver");
 
-    // Corrupt analysis-extractions.bin.zst with a mismatched header.
-    let bad_analysis =
-        zstd::stream::encode_all(&b"DMEXAN01\x01\x00\x00\x00\x01\x000"[..], 1).unwrap();
-    std::fs::write(
-        delta_dir.join(devmap_store::reuse_cache::ANALYSIS_EXTRACTIONS_SIDECAR),
-        &bad_analysis,
-    )
-    .unwrap();
+    // Corrupt delta_file_state.edges_blob with garbage bytes.
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE delta_file_state SET edges_blob = ?1",
+            rusqlite::params![b"not-valid-zstd".as_slice()],
+        )
+        .unwrap();
+    }
     std::fs::write(
         src.join("math.ts"),
         "export function compute(x: number): number { return x + 3; }\n",
@@ -4142,17 +4136,16 @@ fn corrupt_or_header_mismatched_delta_sidecar_falls_back_cleanly_and_matches_col
     assert_eq!(
         fallback2["delta_index_used"].as_bool(),
         Some(false),
-        "header-mismatched analysis-extractions sidecar must fall back cleanly: {fallback2}"
+        "corrupt delta_file_state.edges_blob must fall back cleanly: {fallback2}"
     );
-    assert_full_build_and_query_parity_with_cold(&root, "delta-corrupt-analysis");
+    assert_full_build_and_query_parity_with_cold(&root, "delta-corrupt-edges");
 
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Multi-generation single-file edits must use the append-only delta journal
-/// (without rewriting the 4 immutable base sidecars), activate
-/// `analyze_incremental`, compact cleanly at `DELTA_JOURNAL_MAX_FRAMES`, and
-/// match a `--full` build across every query.
+/// Multi-generation single-file edits must use SQLite delta reuse (writing
+/// zero external `resolution-delta-*` sidecars), activate
+/// `analyze_incremental`, and match a `--full` build across every query.
 #[test]
 fn delta_journal_and_incremental_analysis_parity_across_consecutive_generations() {
     let root = scratch("delta-journal-parity");
@@ -4161,30 +4154,16 @@ fn delta_journal_and_incremental_analysis_parity_across_consecutive_generations(
 
     let cold = build_json(&root);
     assert_eq!(cold["delta_index_used"].as_bool(), Some(false));
-    assert_eq!(cold["analysis_incremental"].as_bool(), Some(false));
-    assert_eq!(cold["delta_journal_frames"].as_u64(), Some(0));
+    assert_eq!(cold["incremental_analysis"].as_bool(), Some(false));
 
     let delta_dir = devmap_store::reuse_cache::delta_reuse_dir(&root);
-    let base_sidecars = [
-        devmap_store::reuse_cache::RESOLVER_INDEX_SIDECAR,
-        devmap_store::reuse_cache::RESOLUTION_META_SIDECAR,
-        devmap_store::reuse_cache::RESOLUTION_STATE_SIDECAR,
-        devmap_store::reuse_cache::ANALYSIS_EXTRACTIONS_SIDECAR,
-    ];
-    let base_meta: Vec<(u64, std::time::SystemTime)> = base_sidecars
-        .iter()
-        .map(|name| {
-            let m = std::fs::metadata(delta_dir.join(name)).unwrap();
-            (m.len(), m.modified().unwrap())
-        })
-        .collect();
-    let total_base_bytes: u64 = base_meta.iter().map(|(len, _)| *len).sum();
+    assert!(
+        !delta_dir.exists(),
+        "SQLite delta reuse must not create external resolution-delta sidecar directory"
+    );
 
-    // Sleep briefly so any accidental rewrite of a base sidecar would advance mtime.
-    std::thread::sleep(std::time::Duration::from_millis(20));
-
-    // Consecutive single-file edits across 3 generations: must append compact
-    // journal frames, leave base sidecars untouched, run analyze_incremental,
+    // Consecutive single-file edits across 3 generations: must update only the
+    // affected rows in SQLite `delta_file_state`, run `analyze_incremental`,
     // and match cold `--full` query answers identically.
     for step in 1..=3usize {
         let idx = 19 - (step - 1);
@@ -4203,45 +4182,21 @@ fn delta_journal_and_incremental_analysis_parity_across_consecutive_generations(
             "step {step} must use delta fast path: {out}"
         );
         assert_eq!(
-            out["analysis_incremental"].as_bool(),
+            out["incremental_analysis"].as_bool(),
             Some(true),
             "step {step} must run analyze_incremental: {out}"
         );
-        assert_eq!(
-            out["delta_journal_frames"].as_u64(),
-            Some(step as u64),
-            "step {step} must append journal frame {step}: {out}"
-        );
-
-        let frame_path = delta_dir.join(format!(
-            "{}{step:06}{}",
-            devmap_store::reuse_cache::DELTA_JOURNAL_PREFIX,
-            devmap_store::reuse_cache::DELTA_JOURNAL_SUFFIX,
-        ));
-        let frame_len = std::fs::metadata(&frame_path)
-            .expect("delta journal frame must exist")
-            .len();
         assert!(
-            frame_len < total_base_bytes,
-            "delta journal frame ({frame_len} B) must be smaller than base snapshots ({total_base_bytes} B)"
+            !delta_dir.exists(),
+            "step {step} must not create external resolution-delta sidecar directory"
         );
-
-        // Immutable base sidecars must NOT have been rewritten.
-        for (name, (orig_len, orig_mtime)) in base_sidecars.iter().zip(base_meta.iter()) {
-            let m = std::fs::metadata(delta_dir.join(name)).unwrap();
-            assert_eq!(
-                (m.len(), m.modified().unwrap()),
-                (*orig_len, *orig_mtime),
-                "base sidecar {name} must not be rewritten during journaled delta step {step}"
-            );
-        }
 
         assert_full_build_and_query_parity_with_cold(&root, &format!("delta-journal-step-{step}"));
     }
 
-    // Continue editing until DELTA_JOURNAL_MAX_FRAMES triggers compaction back
-    // into fresh base snapshots and clears all journal frames.
-    for step in 4..=devmap_store::reuse_cache::DELTA_JOURNAL_MAX_FRAMES {
+    // Continue editing across several more generations to verify repeated
+    // SQLite delta reuse and deferred maintenance stay in exact parity.
+    for step in 4..=6usize {
         std::fs::write(
             src.join("mod_15.py"),
             format!(
@@ -4251,37 +4206,20 @@ fn delta_journal_and_incremental_analysis_parity_across_consecutive_generations(
         .unwrap();
         let out = build_json(&root);
         assert_eq!(out["delta_index_used"].as_bool(), Some(true));
-        if step == devmap_store::reuse_cache::DELTA_JOURNAL_MAX_FRAMES {
-            assert_eq!(
-                out["delta_journal_frames"].as_u64(),
-                Some(0),
-                "reaching DELTA_JOURNAL_MAX_FRAMES must compact journal back to 0 frames: {out}"
-            );
-        } else {
-            assert_eq!(out["delta_journal_frames"].as_u64(), Some(step as u64));
-        }
+        assert_eq!(out["incremental_analysis"].as_bool(), Some(true));
     }
 
-    let remaining_frames: Vec<_> = std::fs::read_dir(&delta_dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| {
-            e.file_name()
-                .to_str()
-                .is_some_and(|n| n.starts_with(devmap_store::reuse_cache::DELTA_JOURNAL_PREFIX))
-        })
-        .collect();
     assert!(
-        remaining_frames.is_empty(),
-        "compaction must clear all delta journal frames, found {remaining_frames:?}"
+        !delta_dir.exists(),
+        "repeated SQLite delta builds must never create external delta sidecars"
     );
     assert_full_build_and_query_parity_with_cold(&root, "delta-journal-post-compaction");
 
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Corrupted or truncated delta journal frames must trigger a clean fallback to
-/// full resolution without damaging `devmap.sqlite`.
+/// Corrupted or truncated SQLite delta state (`seam_state_blob`) must trigger
+/// a clean fallback to full resolution without damaging `devmap.sqlite`.
 #[test]
 fn corrupted_or_truncated_delta_journal_frame_falls_back_cleanly_without_damaging_store() {
     let root = scratch("delta-journal-corrupt");
@@ -4290,7 +4228,6 @@ fn corrupted_or_truncated_delta_journal_frame_falls_back_cleanly_without_damagin
 
     build_json(&root);
 
-    // inc1 writes delta-journal-000001.bin.zst.
     std::fs::write(
         src.join("mod_9.py"),
         "def leaf_9():\n    return 99\n\n\ndef caller_9():\n    return leaf_9() + 1\n",
@@ -4298,18 +4235,25 @@ fn corrupted_or_truncated_delta_journal_frame_falls_back_cleanly_without_damagin
     .unwrap();
     let inc1 = build_json(&root);
     assert_eq!(inc1["delta_index_used"].as_bool(), Some(true));
-    assert_eq!(inc1["delta_journal_frames"].as_u64(), Some(1));
 
-    // Truncate the journal frame to simulate an interrupted/corrupted write.
-    let delta_dir = devmap_store::reuse_cache::delta_reuse_dir(&root);
-    let frame1 = delta_dir.join(format!(
-        "{}000001{}",
-        devmap_store::reuse_cache::DELTA_JOURNAL_PREFIX,
-        devmap_store::reuse_cache::DELTA_JOURNAL_SUFFIX,
-    ));
-    let bytes = std::fs::read(&frame1).unwrap();
-    assert!(bytes.len() > 16);
-    std::fs::write(&frame1, &bytes[..bytes.len() / 2]).unwrap();
+    // Truncate `seam_state_blob` in `delta_resolution_meta` to simulate a
+    // corrupted SQLite delta payload.
+    {
+        let conn = rusqlite::Connection::open(db_path(&root)).unwrap();
+        let bytes: Vec<u8> = conn
+            .query_row(
+                "SELECT seam_state_blob FROM delta_resolution_meta WHERE singleton = 1",
+                [],
+                |row| row.get(0),
+            )
+            .unwrap();
+        assert!(bytes.len() > 16);
+        conn.execute(
+            "UPDATE delta_resolution_meta SET seam_state_blob = ?1 WHERE singleton = 1",
+            rusqlite::params![&bytes[..bytes.len() / 2]],
+        )
+        .unwrap();
+    }
 
     // Next edit must fall back cleanly without damaging devmap.sqlite.
     std::fs::write(
@@ -4321,12 +4265,7 @@ fn corrupted_or_truncated_delta_journal_frame_falls_back_cleanly_without_damagin
     assert_eq!(
         recovered["delta_index_used"].as_bool(),
         Some(false),
-        "truncated journal frame must fall back cleanly to full resolution: {recovered}"
-    );
-    assert_eq!(
-        recovered["delta_journal_frames"].as_u64(),
-        Some(0),
-        "full fallback must clear stale journal frames: {recovered}"
+        "truncated seam_state_blob must fall back cleanly to full resolution: {recovered}"
     );
 
     let conn = rusqlite::Connection::open(db_path(&root)).unwrap();
@@ -4340,9 +4279,9 @@ fn corrupted_or_truncated_delta_journal_frame_falls_back_cleanly_without_damagin
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// Deleting a `.json.zst` blob in `reuse_dir` externally changes directory
-/// metadata, triggering full per-blob fingerprint validation and a clean
-/// fallback to full resolution.
+/// Externally deleting a per-file row from SQLite `delta_file_state` must
+/// trigger eligibility validation failure and a clean fallback to full
+/// resolution with exact cold parity.
 #[test]
 fn external_reuse_dir_tampering_triggers_full_validation_and_fallback() {
     let root = scratch("reuse-dir-tamper");
@@ -4350,16 +4289,16 @@ fn external_reuse_dir_tampering_triggers_full_validation_and_fallback() {
     write_fixture(&src, 10);
 
     build_json(&root);
-    let reuse_dir = devmap_store::reuse_cache::reuse_dir(&root);
-    let blob = std::fs::read_dir(&reuse_dir)
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .find(|p| p.to_str().is_some_and(|s| s.ends_with(".json.zst")))
-        .expect("cold build must write .json.zst reuse blobs");
-
-    std::thread::sleep(std::time::Duration::from_millis(20));
-    std::fs::remove_file(&blob).unwrap();
+    {
+        let conn = rusqlite::Connection::open(db_path(&root)).unwrap();
+        let deleted = conn
+            .execute(
+                "DELETE FROM delta_file_state WHERE file_id = (SELECT file_id FROM delta_file_state LIMIT 1)",
+                [],
+            )
+            .unwrap();
+        assert_eq!(deleted, 1, "cold build must populate delta_file_state rows");
+    }
 
     std::fs::write(
         src.join("mod_9.py"),
@@ -4370,7 +4309,7 @@ fn external_reuse_dir_tampering_triggers_full_validation_and_fallback() {
     assert_eq!(
         out["delta_index_used"].as_bool(),
         Some(false),
-        "external deletion in reuse_dir must fall back cleanly: {out}"
+        "missing delta_file_state row must fall back cleanly: {out}"
     );
     assert_full_build_and_query_parity_with_cold(&root, "reuse-dir-tamper-recovered");
 
@@ -4378,9 +4317,10 @@ fn external_reuse_dir_tampering_triggers_full_validation_and_fallback() {
 }
 
 /// Old `DMRSLV02` snapshots (from before `FileIndexMeta` was removed from
-/// `Resolver`) must trigger a clean fallback to full indexing without errors
-/// or corrupt graphs, and the subsequent `DMRSLV03` delta build must achieve
-/// exact query parity with a cold `--full` build.
+/// `Resolver`) stored in `delta_resolution_meta.resolver_snapshot_blob` must
+/// trigger a clean fallback to full indexing without errors or corrupt graphs,
+/// and the subsequent `DMRSLV03` delta build must achieve exact query parity
+/// with a cold `--full` build.
 #[test]
 fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
     let root = scratch("delta-dmrslv02-fallback");
@@ -4399,16 +4339,19 @@ fn dmrslv02_resolver_snapshot_falls_back_cleanly_then_delta_matches_cold() {
     .unwrap();
 
     build_json(&root);
-    let delta_dir = devmap_store::reuse_cache::delta_reuse_dir(&root);
+    let db_path = devmap_extract::paths::store_path(&root);
 
-    // Simulate an older DMRSLV02 resolver snapshot on disk.
+    // Simulate an older DMRSLV02 resolver snapshot inside SQLite.
     let old_v2_frame =
         zstd::stream::encode_all(&b"DMRSLV02\x01\x00\x00\x00\x01\x000"[..], 1).unwrap();
-    std::fs::write(
-        delta_dir.join(devmap_store::reuse_cache::RESOLVER_INDEX_SIDECAR),
-        &old_v2_frame,
-    )
-    .unwrap();
+    {
+        let conn = rusqlite::Connection::open(&db_path).unwrap();
+        conn.execute(
+            "UPDATE delta_resolution_meta SET resolver_snapshot_blob = ?1 WHERE singleton = 1",
+            rusqlite::params![old_v2_frame],
+        )
+        .unwrap();
+    }
 
     // Edit math.ts: must fall back cleanly from DMRSLV02 and write a fresh DMRSLV03 snapshot.
     std::fs::write(
