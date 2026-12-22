@@ -136,6 +136,27 @@ _STOPWORDS = frozenset(
 # ===========================================================================
 
 _TIMEOUT_TOKENS = ("timed out", "timeouterror", "wall_timeout")
+_SHALLOW_BUNDLE_DEGRADED_CODES = frozenset(
+    {
+        "diagnostics_dead_incomplete",
+        "diagnostics_graph_intel_incomplete",
+        "diagnostics_clones_incomplete",
+        "blast_impact_incomplete",
+        "blast_affected_tests_incomplete",
+        "blast_file_not_indexed",
+    }
+)
+
+
+def is_degraded_run(row: Any) -> bool:
+    """True when an invocation completed in a degraded state (e.g. ok_degraded or degraded=True)."""
+    if not isinstance(row, dict):
+        return False
+    if bool(row.get("degraded")):
+        return True
+    status = str(row.get("status") or "").lower()
+    stop = str(row.get("stop_reason") or "").lower()
+    return status == "degraded" or stop == "ok_degraded" or stop.startswith("degraded:")
 
 
 def is_starved_episode(row: Any) -> bool:
@@ -193,7 +214,7 @@ def is_skipped_run(row: Any) -> bool:
 
 
 def usable_rows(rows: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
-    """Drop starved/timed-out/skipped rows and infra failures so unrun checks never score as passes."""
+    """Drop starved/timed-out/skipped/degraded rows and infra failures so invalid runs never enter verified denominators."""
     return [
         r
         for r in (rows or [])
@@ -202,6 +223,7 @@ def usable_rows(rows: list[dict[str, Any]] | None) -> list[dict[str, Any]]:
         and not is_infra_failure(r)
         and not is_timeout_failure(r)
         and not is_skipped_run(r)
+        and not is_degraded_run(r)
         and str(r.get("status") or "ok").lower() == "ok"
     ]
 
@@ -776,8 +798,10 @@ def map_manvi_severity(severity: Any, category: str = "", confidence: str = "") 
     return None
 
 
-def adapt_manvi_findings(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], int, list[str]]:
-    """Translate `manvi review --json` PRReviewResult into benchmark findings with strict citation & quote checks."""
+def _adapt_manvi_findings_detailed(
+    payload: dict[str, Any],
+) -> tuple[list[dict[str, Any]], int, list[str], list[dict[str, Any]]]:
+    """Translate `manvi review --json` PRReviewResult into benchmark findings with structured rejection diagnostics."""
     unanchored_ids = {str(fid) for fid in (payload.get("unanchored_findings") or []) if fid}
     review_record = payload.get("review_record") if isinstance(payload.get("review_record"), dict) else {}
     raw_findings = review_record.get("findings")
@@ -787,16 +811,40 @@ def adapt_manvi_findings(payload: dict[str, Any]) -> tuple[list[dict[str, Any]],
     adapted: list[dict[str, Any]] = []
     rejected = 0
     reasons: list[str] = []
+    rejected_details: list[dict[str, Any]] = []
+
+    def _record_rejection(item: Any, reason: str) -> None:
+        nonlocal rejected
+        rejected += 1
+        reasons.append(reason)
+        if not isinstance(item, dict):
+            rejected_details.append({"id": None, "raw_path": None, "raw_line": None, "quote": None, "reason": reason})
+            return
+        raw_loc = item.get("location") or item.get("citation")
+        raw_path = item.get("path") or item.get("file") or raw_loc
+        raw_line = item.get("line")
+        if raw_line is None and isinstance(raw_loc, str):
+            m = CITATION_RE.match(raw_loc.strip())
+            if m:
+                raw_path = m.group(1)
+                raw_line = int(m.group(2))
+        rejected_details.append(
+            {
+                "id": item.get("id"),
+                "raw_path": raw_path,
+                "raw_line": raw_line,
+                "quote": item.get("quote"),
+                "reason": reason,
+            }
+        )
 
     for item in raw_findings:
         if not isinstance(item, dict):
-            rejected += 1
-            reasons.append("finding is not a JSON object")
+            _record_rejection(item, "finding is not a JSON object")
             continue
         fid = str(item.get("id") or "")
         if fid and fid in unanchored_ids:
-            rejected += 1
-            reasons.append(f"unanchored_finding:{fid}")
+            _record_rejection(item, f"unanchored_finding:{fid}")
             continue
 
         mapped_sev = map_manvi_severity(
@@ -805,14 +853,12 @@ def adapt_manvi_findings(payload: dict[str, Any]) -> tuple[list[dict[str, Any]],
             confidence=str(item.get("confidence") or ""),
         )
         if mapped_sev is None:
-            rejected += 1
-            reasons.append(f"invalid_severity:{item.get('severity')!r}")
+            _record_rejection(item, f"invalid_severity:{item.get('severity')!r}")
             continue
 
         quote = item.get("quote")
         if not isinstance(quote, str) or not quote.strip():
-            rejected += 1
-            reasons.append("missing_quote_evidence")
+            _record_rejection(item, "missing_quote_evidence")
             continue
 
         candidate: dict[str, Any] = {
@@ -826,8 +872,7 @@ def adapt_manvi_findings(payload: dict[str, Any]) -> tuple[list[dict[str, Any]],
         }
         ok, reason = validate_finding(candidate)
         if not ok:
-            rejected += 1
-            reasons.append(reason)
+            _record_rejection(item, reason)
             continue
         fpath, start_line, end_line = _normalize_finding_location(candidate)
         assert fpath is not None and start_line is not None and end_line is not None
@@ -837,20 +882,45 @@ def adapt_manvi_findings(payload: dict[str, Any]) -> tuple[list[dict[str, Any]],
         candidate["citation"] = f"{fpath}:{start_line}" if start_line == end_line else f"{fpath}:{start_line}-{end_line}"
         adapted.append(candidate)
 
+    return adapted, rejected, reasons, rejected_details
+
+
+def adapt_manvi_findings(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], int, list[str]]:
+    """Translate `manvi review --json` PRReviewResult into benchmark findings with strict citation & quote checks."""
+    adapted, rejected, reasons, _ = _adapt_manvi_findings_detailed(payload)
     return adapted, rejected, reasons
 
 
-def adapt_prgate_findings(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], int, list[str]]:
-    """Translate `devcouncil pr-gate --format json` FindingItem list into benchmark findings."""
+def _adapt_prgate_findings_detailed(
+    payload: dict[str, Any],
+) -> tuple[list[dict[str, Any]], int, list[str], list[dict[str, Any]]]:
+    """Translate `devcouncil pr-gate --format json` FindingItem list into benchmark findings with structured diagnostics."""
     raw_findings = payload.get("findings") if isinstance(payload.get("findings"), list) else []
     adapted: list[dict[str, Any]] = []
     rejected = 0
     reasons: list[str] = []
+    rejected_details: list[dict[str, Any]] = []
+
+    def _record_rejection(item: Any, reason: str) -> None:
+        nonlocal rejected
+        rejected += 1
+        reasons.append(reason)
+        if not isinstance(item, dict):
+            rejected_details.append({"id": None, "raw_path": None, "raw_line": None, "quote": None, "reason": reason})
+            return
+        rejected_details.append(
+            {
+                "id": item.get("id"),
+                "raw_path": item.get("path"),
+                "raw_line": item.get("line"),
+                "quote": item.get("evidence_redacted") or item.get("message"),
+                "reason": reason,
+            }
+        )
 
     for item in raw_findings:
         if not isinstance(item, dict):
-            rejected += 1
-            reasons.append("finding is not a JSON object")
+            _record_rejection(item, "finding is not a JSON object")
             continue
         mapped_sev = map_manvi_severity(item.get("severity"))
         if mapped_sev is None:
@@ -866,8 +936,7 @@ def adapt_prgate_findings(payload: dict[str, Any]) -> tuple[list[dict[str, Any]]
         }
         ok, reason = validate_finding(candidate)
         if not ok:
-            rejected += 1
-            reasons.append(reason)
+            _record_rejection(item, reason)
             continue
         fpath, start_line, end_line = _normalize_finding_location(candidate)
         assert fpath is not None and start_line is not None and end_line is not None
@@ -876,6 +945,12 @@ def adapt_prgate_findings(payload: dict[str, Any]) -> tuple[list[dict[str, Any]]
         candidate["end_line"] = end_line
         adapted.append(candidate)
 
+    return adapted, rejected, reasons, rejected_details
+
+
+def adapt_prgate_findings(payload: dict[str, Any]) -> tuple[list[dict[str, Any]], int, list[str]]:
+    """Translate `devcouncil pr-gate --format json` FindingItem list into benchmark findings."""
+    adapted, rejected, reasons, _ = _adapt_prgate_findings_detailed(payload)
     return adapted, rejected, reasons
 
 
@@ -1371,10 +1446,16 @@ def _run_live_manvi(
             elapsed_s=elapsed_s,
         )
 
-    adapted, pre_rejected, pre_reasons = adapt_manvi_findings(payload)
+    adapted, pre_rejected, pre_reasons, rejected_details = _adapt_manvi_findings_detailed(payload)
     scored = score_pr_findings(adapted, case["ground_truth_defects"])
     scored["rejected_findings"] += pre_rejected
     scored["rejection_reasons"] = pre_reasons + list(scored["rejection_reasons"])
+
+    degraded_entries = [d for d in (payload.get("degraded") or []) if isinstance(d, dict)]
+    degraded_checks = [
+        str(d.get("code") or d.get("detail") or "degraded") for d in degraded_entries
+    ]
+    is_degraded = len(degraded_entries) > 0
 
     budget = payload.get("budget") if isinstance(payload.get("budget"), dict) else {}
     tokens_used = int(budget.get("input_tokens", 0) or 0) + int(budget.get("output_tokens", 0) or 0)
@@ -1390,12 +1471,18 @@ def _run_live_manvi(
         "rep": rep,
         "seed": rng_seed + rep,
         "status": "ok",
-        "stop_reason": "ok",
+        "stop_reason": "ok_degraded" if is_degraded else "ok",
         "errors": [],
+        "degraded": is_degraded,
+        "degraded_count": len(degraded_entries),
+        "degraded_checks": degraded_checks,
+        "degraded_details": degraded_entries,
         "tokens_used": max(1, tokens_used),
         "wall_clock_latency_s": round(elapsed_s, 6),
         "cost_usd": round(cost_usd, 8),
+        "raw_findings_count": len(adapted) + pre_rejected,
         "findings_count": len(adapted),
+        "rejected_finding_details": rejected_details,
         **scored,
     }
 
@@ -1547,8 +1634,10 @@ def _run_live_prgate(
     degraded_checks = [
         str(d.get("code") or d.get("check") or d.get("message") or "degraded") for d in degraded_entries
     ]
+    is_degraded = is_degraded_advisory or degraded_count > 0 or len(degraded_checks) > 0
+    shallow_degraded_checks = sorted({c for c in degraded_checks if c in _SHALLOW_BUNDLE_DEGRADED_CODES})
 
-    adapted, pre_rejected, pre_reasons = adapt_prgate_findings(payload)
+    adapted, pre_rejected, pre_reasons, rejected_details = _adapt_prgate_findings_detailed(payload)
     scored = score_pr_findings(adapted, case["ground_truth_defects"])
     scored["rejected_findings"] += pre_rejected
     scored["rejection_reasons"] = pre_reasons + list(scored["rejection_reasons"])
@@ -1562,15 +1651,20 @@ def _run_live_prgate(
         "rep": rep,
         "seed": rng_seed + rep,
         "status": "ok",
-        "stop_reason": "ok_degraded" if is_degraded_advisory else "ok",
+        "stop_reason": "ok_degraded" if is_degraded else "ok",
         "errors": [],
-        "degraded": is_degraded_advisory,
+        "degraded": is_degraded,
         "degraded_count": degraded_count,
         "degraded_checks": degraded_checks,
+        "degraded_details": degraded_entries,
+        "shallow_bundle_degraded": bool(shallow_degraded_checks),
+        "shallow_bundle_degraded_checks": shallow_degraded_checks,
         "tokens_used": 1,
         "wall_clock_latency_s": round(elapsed_s, 6),
         "cost_usd": 0.0,
+        "raw_findings_count": len(adapted) + pre_rejected,
         "findings_count": len(adapted),
+        "rejected_finding_details": rejected_details,
         **scored,
     }
 
@@ -2149,19 +2243,56 @@ def summarize_arm(
     rng_seed: int = 0,
     n_boot: int = 2000,
 ) -> dict[str, Any]:
-    """Summarize one arm across repeats, separating infra failures & skipped runs from usable denominators."""
+    """Summarize one arm across repeats, separating infra failures, skipped, and degraded runs from verified denominators."""
     arm_rows = [r for r in records if r.get("arm") == arm]
     usable = usable_rows(arm_rows)
     infra_list = [r for r in arm_rows if is_infra_failure(r) or is_timeout_failure(r)]
     skipped_list = [r for r in arm_rows if is_skipped_run(r) and not is_timeout_failure(r)]
+    degraded_list = [
+        r
+        for r in arm_rows
+        if is_degraded_run(r)
+        and not is_infra_failure(r)
+        and not is_timeout_failure(r)
+        and not is_skipped_run(r)
+    ]
+
+    degraded_checks_all = sorted(
+        {str(chk) for r in degraded_list for chk in (r.get("degraded_checks") or []) if chk}
+    )
+    shallow_degraded_count = sum(
+        1
+        for r in degraded_list
+        if bool(r.get("shallow_bundle_degraded"))
+        or any(str(c) in _SHALLOW_BUNDLE_DEGRADED_CODES for c in (r.get("degraded_checks") or []))
+    )
+    degraded_summary = {
+        "count": len(degraded_list),
+        "shallow_bundle_degraded_runs": shallow_degraded_count,
+        "checks": degraded_checks_all,
+        "cases": [
+            {"case_id": r.get("case_id"), "rep": r.get("rep"), "stop_reason": r.get("stop_reason")}
+            for r in degraded_list
+        ],
+    }
 
     if not usable:
+        arm_status = "degraded" if degraded_list else "unverified"
+        if degraded_list:
+            unverified_reason = (
+                "shallow_bundle_degraded"
+                if shallow_degraded_count == len(degraded_list)
+                else "all_runs_degraded"
+            )
+        else:
+            unverified_reason = "no_usable_runs"
         return {
             "arm": arm,
-            "status": "unverified",
-            "unverified_reason": "no_usable_runs",
+            "status": arm_status,
+            "unverified_reason": unverified_reason,
             "total_records": len(arm_rows),
             "usable_runs": 0,
+            "degraded_runs": degraded_summary,
             "infra_failures": {
                 "count": len(infra_list),
                 "timeouts": sum(1 for r in infra_list if is_timeout_failure(r)),
@@ -2260,15 +2391,49 @@ def summarize_arm(
     all_latencies = [float(r.get("wall_clock_latency_s", 0.0)) for r in usable]
     execution_modes = sorted({str(r.get("execution_mode", "unknown")) for r in usable})
 
-    return {
+    total_accepted = sum(
+        int(r["findings_count"])
+        if "findings_count" in r and r["findings_count"] is not None
+        else int(r.get("tp", 0)) + int(r.get("fp", 0))
+        for r in usable
+    )
+    total_rejected = sum(int(r.get("rejected_findings", 0)) for r in usable)
+    total_emitted = total_accepted + total_rejected
+    total_tp = sum(int(r.get("tp", 0)) for r in usable)
+    total_fn = sum(int(r.get("fn", 0)) for r in usable)
+
+    validity_failures: list[str] = []
+    if degraded_list:
+        validity_failures.append(
+            "shallow_bundle_degraded"
+            if shallow_degraded_count == len(degraded_list)
+            else "degraded_runs_present"
+        )
+    if total_emitted > 0 and total_accepted == 0:
+        validity_failures.append("all_findings_rejected")
+    if (total_tp + total_fn) > 0 and total_tp == 0:
+        validity_failures.append("zero_true_positives_on_defective_corpus")
+
+    if degraded_list:
+        arm_status = "degraded"
+        unverified_reason: str | None = validity_failures[0]
+    elif validity_failures:
+        arm_status = "unverified"
+        unverified_reason = validity_failures[0]
+    else:
+        arm_status = "verified"
+        unverified_reason = None
+
+    summary_out: dict[str, Any] = {
         "arm": arm,
-        "status": "verified",
+        "status": arm_status,
         "execution_modes": execution_modes,
         "requested_repeats": repeats,
         "completed_repeats": len(by_rep),
         "total_records": len(arm_rows),
         "usable_runs": len(usable),
-        "rejected_findings_total": sum(int(r.get("rejected_findings", 0)) for r in usable),
+        "rejected_findings_total": total_rejected,
+        "degraded_runs": degraded_summary,
         "infra_failures": {
             "count": len(infra_list),
             "timeouts": sum(1 for r in infra_list if is_timeout_failure(r)),
@@ -2313,6 +2478,10 @@ def summarize_arm(
         },
         "per_repeat": per_repeat,
     }
+    if unverified_reason is not None:
+        summary_out["unverified_reason"] = unverified_reason
+        summary_out["validity_failures"] = validity_failures
+    return summary_out
 
 
 _DELTA_METRICS = (
@@ -2385,11 +2554,16 @@ def compute_ablation_lifts(
         base_arm = arm_summaries.get(base_name)
         if not full_arm or not base_arm:
             continue
-        if full_arm.get("status") != "verified" or base_arm.get("status") != "verified":
+        full_status = str(full_arm.get("status") or "unverified")
+        base_status = str(base_arm.get("status") or "unverified")
+        if full_status != "verified" or base_status != "verified":
             lifts[label] = {
                 "full_arm": full_name,
                 "baseline_arm": base_name,
                 "status": "unverified",
+                "full_arm_status": full_status,
+                "baseline_arm_status": base_status,
+                "unverified_reason": f"paired_arm_not_verified:{full_name}={full_status},{base_name}={base_status}",
             }
             continue
         pair_deltas = _compute_arm_pair_deltas(full_arm, base_arm, n_boot=n_boot, rng_seed=rng_seed + idx * 16)

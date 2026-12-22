@@ -1241,7 +1241,15 @@ def test_run_live_prgate_scores_degraded_advisory_exit2_and_fails_closed_on_erro
     assert rec["fp"] == 0
     assert rec["fn"] == 0
     assert rec["findings_count"] == 1
-    assert bench.usable_rows([rec]) == [rec]
+    assert rec["shallow_bundle_degraded"] is True
+    assert rec["shallow_bundle_degraded_checks"] == ["blast_impact_incomplete"]
+    assert rec["rejected_finding_details"] == []
+    assert bench.usable_rows([rec]) == []
+    arm_sum = bench.summarize_arm("devcouncil_prgate", [rec], repeats=1, rng_seed=0)
+    assert arm_sum["status"] == "degraded"
+    assert arm_sum["usable_runs"] == 0
+    assert arm_sum["degraded_runs"]["count"] == 1
+    assert arm_sum["degraded_runs"]["shallow_bundle_degraded_runs"] == 1
 
     # 2. Exit code 64 (usage error) must still fail with infra_error
     monkeypatch.setattr(
@@ -1460,5 +1468,263 @@ def test_v3_corpus_readme_lists_swift_and_injected_cases_clear_upstream_head_sha
     for c in injected:
         assert c["upstream_head_sha"] is None, f"{c['id']}: synthetic injected case must not set upstream_head_sha"
         assert SHA40_RE.match(c["upstream_base_sha"]), f"{c['id']}: upstream_base_sha must remain pinned"
+
+
+def test_degraded_runs_excluded_from_usable_and_block_verified_lifts() -> None:
+    bench = _import_harness()
+    ok_rows = [
+        {
+            "arm": "manvi_full",
+            "case_id": "go-1",
+            "rep": rep,
+            "status": "ok",
+            "stop_reason": "ok",
+            "degraded": False,
+            "errors": [],
+            "tokens_used": 100,
+            "tp": 1,
+            "fp": 0,
+            "fn": 0,
+            "severity_matches": 1,
+            "findings_count": 1,
+            "rejected_findings": 0,
+            "wall_clock_latency_s": 1.0 + rep * 0.1,
+            "cost_usd": 0.0,
+        }
+        for rep in range(3)
+    ]
+    degraded_rows = [
+        {
+            "arm": "manvi_no_devmap",
+            "case_id": "go-1",
+            "rep": rep,
+            "status": "ok",
+            "stop_reason": "ok_degraded",
+            "degraded": True,
+            "degraded_checks": ["diagnostics_dead_incomplete"],
+            "errors": [],
+            "tokens_used": 100,
+            "tp": 1,
+            "fp": 0,
+            "fn": 0,
+            "severity_matches": 1,
+            "findings_count": 1,
+            "rejected_findings": 0,
+            "wall_clock_latency_s": 1.0,
+            "cost_usd": 0.0,
+        }
+        for rep in range(3)
+    ]
+
+    assert bench.usable_rows(degraded_rows) == []
+    full_sum = bench.summarize_arm("manvi_full", ok_rows, repeats=3, rng_seed=0, n_boot=100)
+    deg_sum = bench.summarize_arm("manvi_no_devmap", degraded_rows, repeats=3, rng_seed=0, n_boot=100)
+    assert full_sum["status"] == "verified"
+    assert deg_sum["status"] == "degraded"
+    assert deg_sum["usable_runs"] == 0
+    assert deg_sum["unverified_reason"] == "shallow_bundle_degraded"
+
+    # Partial degradation (1 degraded + 1 clean) must still mark arm degraded
+    mixed_rows = [degraded_rows[0], {**degraded_rows[1], "stop_reason": "ok", "degraded": False, "degraded_checks": []}]
+    mixed_sum = bench.summarize_arm("manvi_no_devmap", mixed_rows, repeats=2, rng_seed=0, n_boot=100)
+    assert mixed_sum["status"] == "degraded"
+    assert mixed_sum["usable_runs"] == 1
+    assert mixed_sum["degraded_runs"]["count"] == 1
+
+    lifts = bench.compute_ablation_lifts(
+        {"manvi_full": full_sum, "manvi_no_devmap": deg_sum},
+        n_boot=100,
+        rng_seed=0,
+    )
+    assert lifts["devmap"]["status"] == "unverified"
+    assert lifts["devmap"]["baseline_arm_status"] == "degraded"
+
+
+def test_hundred_percent_rejected_and_zero_tp_arms_are_unverified_and_block_lifts() -> None:
+    bench = _import_harness()
+    good_rows = [
+        {
+            "arm": "manvi_full",
+            "case_id": "go-1",
+            "rep": rep,
+            "status": "ok",
+            "stop_reason": "ok",
+            "errors": [],
+            "tokens_used": 100,
+            "tp": 1,
+            "fp": 0,
+            "fn": 0,
+            "severity_matches": 1,
+            "findings_count": 1,
+            "rejected_findings": 0,
+            "wall_clock_latency_s": 1.0,
+            "cost_usd": 0.0,
+        }
+        for rep in range(3)
+    ]
+    all_rejected_rows = [
+        {
+            "arm": "manvi_no_devcouncil",
+            "case_id": "go-1",
+            "rep": rep,
+            "status": "ok",
+            "stop_reason": "ok",
+            "errors": [],
+            "tokens_used": 100,
+            "tp": 0,
+            "fp": 0,
+            "fn": 1,
+            "severity_matches": 0,
+            "findings_count": 0,
+            "rejected_findings": 3,
+            "wall_clock_latency_s": 1.0,
+            "cost_usd": 0.0,
+        }
+        for rep in range(3)
+    ]
+    zero_tp_rows = [
+        {
+            "arm": "manvi_bare_llm",
+            "case_id": "go-1",
+            "rep": rep,
+            "status": "ok",
+            "stop_reason": "ok",
+            "errors": [],
+            "tokens_used": 100,
+            "tp": 0,
+            "fp": 2,
+            "fn": 1,
+            "severity_matches": 0,
+            "findings_count": 2,
+            "rejected_findings": 0,
+            "wall_clock_latency_s": 1.0,
+            "cost_usd": 0.0,
+        }
+        for rep in range(3)
+    ]
+
+    full_sum = bench.summarize_arm("manvi_full", good_rows, repeats=3, rng_seed=0, n_boot=100)
+    rej_sum = bench.summarize_arm("manvi_no_devcouncil", all_rejected_rows, repeats=3, rng_seed=0, n_boot=100)
+    ztp_sum = bench.summarize_arm("manvi_bare_llm", zero_tp_rows, repeats=3, rng_seed=0, n_boot=100)
+
+    assert full_sum["status"] == "verified"
+    assert rej_sum["status"] == "unverified"
+    assert rej_sum["unverified_reason"] == "all_findings_rejected"
+    assert "all_findings_rejected" in rej_sum["validity_failures"]
+    assert "zero_true_positives_on_defective_corpus" in rej_sum["validity_failures"]
+
+    assert ztp_sum["status"] == "unverified"
+    assert ztp_sum["unverified_reason"] == "zero_true_positives_on_defective_corpus"
+
+    lifts = bench.compute_ablation_lifts(
+        {
+            "manvi_full": full_sum,
+            "manvi_no_devcouncil": rej_sum,
+            "manvi_bare_llm": ztp_sum,
+        },
+        n_boot=100,
+        rng_seed=0,
+    )
+    assert lifts["devcouncil"]["status"] == "unverified"
+    assert lifts["full_vs_bare_llm"]["status"] == "unverified"
+
+
+def test_live_manvi_and_prgate_preserve_rejection_and_degradation_diagnostics(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    bench = _import_harness()
+    case = _sample_case()
+
+    manvi_payload = {
+        "ok": True,
+        "review_record": {
+            "findings": [
+                {
+                    "id": "f-1",
+                    "severity": "major",
+                    "category": "correctness",
+                    "confidence": "high",
+                    "location": "src/lib.rs:43",
+                    "quote": "raw.parse().unwrap()",
+                    "summary": "Unanchored finding",
+                }
+            ]
+        },
+        "comments": [],
+        "unanchored_findings": ["f-1"],
+        "degraded": [
+            {"code": "response_format_dropped", "reviewer_id": "r1", "detail": "fallback unconstrained"}
+        ],
+        "budget": {"input_tokens": 50, "output_tokens": 20, "unpriced": True},
+    }
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 10, stdout=json.dumps(manvi_payload), stderr=""),
+    )
+    mrec = bench._run_live_manvi(
+        arm="manvi_full",
+        manvi_bin="manvi",
+        worktree_dir=tmp_path,
+        case=case,
+        rep=0,
+        rng_seed=1,
+        timeout_s=10.0,
+        sandbox_home=tmp_path / "manvi_home",
+        manvi_provider="local",
+        manvi_local_base_url="http://127.0.0.1:8000/v1",
+        manvi_local_model="qwen",
+        manvi_local_context_window=8192,
+    )
+    assert mrec["degraded"] is True
+    assert mrec["stop_reason"] == "ok_degraded"
+    assert mrec["degraded_count"] == 1
+    assert mrec["degraded_checks"] == ["response_format_dropped"]
+    assert mrec["raw_findings_count"] == 1
+    assert mrec["findings_count"] == 0
+    assert len(mrec["rejected_finding_details"]) == 1
+    assert mrec["rejected_finding_details"][0]["raw_path"] == "src/lib.rs"
+    assert mrec["rejected_finding_details"][0]["raw_line"] == 43
+    assert mrec["rejected_finding_details"][0]["quote"] == "raw.parse().unwrap()"
+    assert mrec["rejected_finding_details"][0]["reason"] == "unanchored_finding:f-1"
+
+    prgate_payload = {
+        "schema": "devcouncil.pr_gate/v1",
+        "outcome": "passed",
+        "exit_code": 0,
+        "mode": "advisory",
+        "summary": {"degraded": 0, "advisory_findings": 1},
+        "degraded": [],
+        "findings": [
+            {
+                "id": "GAP-MISSING-LINE",
+                "gap_type": "unwired_file",
+                "severity": "high",
+                "path": "src/lib.rs",
+                "message": "Changed or added file is not imported.",
+            }
+        ],
+    }
+    monkeypatch.setattr(
+        subprocess,
+        "run",
+        lambda *a, **kw: subprocess.CompletedProcess(a[0], 0, stdout=json.dumps(prgate_payload), stderr=""),
+    )
+    prec = bench._run_live_prgate(
+        devcouncil_bin="devcouncil",
+        worktree_dir=tmp_path,
+        case=case,
+        rep=0,
+        rng_seed=1,
+        timeout_s=10.0,
+        sandbox_home=tmp_path / "prgate_home",
+    )
+    assert prec["raw_findings_count"] == 1
+    assert prec["findings_count"] == 0
+    assert len(prec["rejected_finding_details"]) == 1
+    assert prec["rejected_finding_details"][0]["raw_path"] == "src/lib.rs"
+    assert prec["rejected_finding_details"][0]["raw_line"] is None
+    assert "missing or invalid line number" in prec["rejected_finding_details"][0]["reason"]
+
 
 

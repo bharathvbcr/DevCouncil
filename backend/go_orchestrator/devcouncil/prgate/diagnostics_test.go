@@ -1,6 +1,7 @@
 package prgate
 
 import (
+	"encoding/json"
 	"errors"
 	"strings"
 	"testing"
@@ -208,5 +209,105 @@ func TestPRGateDiagnosticsSkipsLegacyStructuralGapsNoDuplicates(t *testing.T) {
 	}
 	if ev.Structural == nil || ev.Structural.GenerationID != 11 || ev.Structural.UnwiredFiles != 1 {
 		t.Fatalf("expected Report.Structural derived from structEval (gen=11, unwired=1), got %+v", ev.Structural)
+	}
+}
+
+func TestPRGateFindingsPopulatePositiveLineInJSON(t *testing.T) {
+	gen := 12
+	diag := &devmap.Diagnostics{
+		SchemaVersion: 1,
+		Resolution:    []byte(`"Resolved"`),
+		GenerationID:  &gen,
+		ScopedPaths:   []string{"pkg/a.go"},
+		Unwired:       devmap.DiagnosticsUnwired{Paths: []string{"pkg/a.go"}, Total: 1},
+		Dead: devmap.DiagnosticsDead{
+			Items: []devmap.DeadSymbol{{Name: "Unused", FilePath: "pkg/a.go", Confidence: 0.9}},
+			DeadClusters: []devmap.DeadCluster{
+				{ClusterID: 1, Size: 2, Members: []string{"pkg/a.go::A"}, Confidence: 0.9},
+			},
+		},
+		Clones: devmap.DiagnosticsClones{
+			Groups: devmap.DiagnosticsCloneGroups{
+				Items: []devmap.CloneGroup{{
+					Kind:      "exact",
+					Signature: 77,
+					Members:   []devmap.CloneMember{{FilePath: "pkg/a.go", SpanStart: 25, SpanEnd: 35}},
+				}},
+				Total: 1,
+			},
+		},
+		GraphIntel: devmap.DiagnosticsGraphIntel{
+			GodNodes:         []devmap.GodNode{{ID: "g1", Name: "Hub", Path: "pkg/a.go", Degree: 10}},
+			Hotspots:         []devmap.Hotspot{{Path: "pkg/a.go", Churn: 5, FanIn: 5, Score: 25}},
+			CircularImports:  []devmap.ImportCycle{{Nodes: []string{"pkg/a.go", "pkg/b.go"}, Length: 2}},
+			HotspotsComputed: true,
+		},
+	}
+	rng := cleanRange()
+	rng.FirstChangedLines = map[string]int{"pkg/a.go": 17}
+	blast := cleanBlast()
+	blast.Seeds = []devmap.BlastSeed{{FilePath: "pkg/a.go", QualifiedName: "pkg.RemovedFn", StartLine: 33, EndLine: 40}}
+
+	rep := Evaluate(EvalInput{
+		Mode:        "advisory",
+		HeadSHA:     testHead,
+		Range:       rng,
+		Blast:       blast,
+		Diagnostics: diag,
+		Collisions: &CollisionCheckResult{
+			Checked: true,
+			Collisions: []SymbolCollisionMatch{
+				{Path: "pkg/a.go", PeerBranch: "feat/other", SymbolHash: "sha256:abcdef1234567890"},
+			},
+		},
+		Previews: []PreviewCheckResult{{
+			Path: "pkg/a.go",
+			Report: &devmap.PreviewReport{
+				FilePath:        "pkg/a.go",
+				ParseStatus:     "Ok",
+				DeltaAvailable:  true,
+				ComparedAgainst: "base",
+				Symbols: []devmap.PreviewSymbol{
+					{SymbolName: "RemovedFn", QualifiedName: "pkg.RemovedFn", Change: devmap.PreviewChangeRemoved},
+				},
+			},
+		}},
+		ShapeCheck: &devmap.ShapeCheckReport{
+			Scan: devmap.RouteScanStatus{Complete: true},
+			Mismatches: []devmap.ShapeCheckItem{
+				{RouteID: "GET /items", Verb: "GET", Route: "/items", Mismatch: true},
+			},
+		},
+		MergeTree: &MergeTreeSummary{
+			Results: []MergeTreeSiblingResult{
+				{Ref: "origin/other", HasConflict: true, ConflictPaths: []string{"pkg/a.go"}},
+			},
+		},
+	})
+
+	raw, err := json.Marshal(rep)
+	if err != nil {
+		t.Fatalf("json.Marshal(rep): %v", err)
+	}
+	var decoded struct {
+		Findings []map[string]any `json:"findings"`
+	}
+	if err := json.Unmarshal(raw, &decoded); err != nil {
+		t.Fatalf("json.Unmarshal: %v", err)
+	}
+	if len(decoded.Findings) < 10 {
+		t.Fatalf("expected >= 10 findings across structural/collision/preview/shape/merge_tree, got %d", len(decoded.Findings))
+	}
+	for _, f := range decoded.Findings {
+		ln, ok := f["line"].(float64)
+		if !ok || ln < 1 {
+			t.Fatalf("finding %v omitted or had non-positive JSON line", f)
+		}
+		if f["gap_type"] == "breaking_symbol_removed" && int(ln) != 33 {
+			t.Fatalf("breaking_symbol_removed expected seed line 33, got %v", ln)
+		}
+		if f["gap_type"] == "duplicate_code" && int(ln) != 25 {
+			t.Fatalf("duplicate_code expected SpanStart 25, got %v", ln)
+		}
 	}
 }
