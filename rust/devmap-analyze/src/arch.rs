@@ -766,9 +766,14 @@ fn resolve_layer_for_subsystem<'a>(
         return layer.as_str();
     }
     // The edge's own file is the only evidence at hand for the subsystem's
-    // contents; a synthetic Go `package:*` target is not a file.
-    let evidence: Vec<&str> = file_path
-        .filter(|path| normalize_go_package_target(path).is_none())
+    // contents. A synthetic Go `package:*` target is not a file, but it does
+    // say the subsystem holds Go source, so it stands in as one.
+    let go_package_file = file_path
+        .and_then(normalize_go_package_target)
+        .map(|dir| format!("{dir}/pkg.go"));
+    let evidence: Vec<&str> = go_package_file
+        .as_deref()
+        .or(file_path)
         .into_iter()
         .collect();
     let inferred = infer_layer(subsystem, &evidence).0;
@@ -1964,6 +1969,21 @@ action = "deny"
         let go_edges = vec![edge(
             "backend/svc/internal/run.go",
             "package:backend/svc/components/components",
+            EdgeKind::Imports,
+            1.0,
+        )];
+        let analysis = analyze_architecture(&go_edges, None, 0.9, 30);
+        assert_eq!(
+            analysis.boundary_violations_total, 0,
+            "{:?}",
+            analysis.boundary_violations
+        );
+
+        // Nor outside a backend root: the package target itself says the
+        // `components` directory holds Go source.
+        let go_edges = vec![edge(
+            "svc/internal/run.go",
+            "package:svc/components/components",
             EdgeKind::Imports,
             1.0,
         )];
