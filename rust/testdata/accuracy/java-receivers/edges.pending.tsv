@@ -1,0 +1,25 @@
+# Receivers DevMap cannot type yet: the rows a receiver-inference change must turn green, with the
+# decoys it must not bind. Hand-written from the language's semantics before any resolver change.
+# Columns are those of a fixture's edges.tsv (see ../README.md, "The gates").
+#
+# The file is named edges.pending.tsv, not edges.tsv, so `common::fixture_dirs` does not collect it:
+# registering failing rows would grow known_failing.tsv, which the ratchet refuses. The change that
+# makes the rows pass renames it to edges.tsv.
+jx.C1	constant	src/main/java/rx/Uses.java::Uses.constant	src/main/java/rx/Model.java::Signal.RED	edge	must		enum constant read through its type
+jx.C1.not	constant	src/main/java/rx/Uses.java::Uses.constant	src/main/java/rx/Model.java::Lamp.RED	forbid	must		a sibling enum's constant
+jx.C2.not	constant	src/main/java/rx/Uses.java::Uses.shadowedConstant	src/main/java/rx/Model.java::Signal.RED	forbid	must		a parameter shadows the type name
+jx.I1	inherited	src/main/java/rx/Uses.java::Uses.inherited	src/main/java/rx/Model.java::Node.ready	edge	must		method the superclass declares, on a typed local
+jx.I1.not	inherited	src/main/java/rx/Uses.java::Uses.inherited	src/main/java/rx/Model.java::Pane.ready	forbid	must		an unrelated namesake
+jx.I2	inherited	src/main/java/rx/Uses.java::Uses.inheritedField	src/main/java/rx/Model.java::Node.ready	edge	must		the same through a field
+jx.I3	inherited	src/main/java/rx/Uses.java::Uses.inheritedOverload	src/main/java/rx/Model.java::Node.pick	edge	must		the superclass overloads it
+jx.I4.not	inherited	src/main/java/rx/Uses.java::Uses.inheritedExternal	src/main/java/rx/Model.java::Pane.isEmpty	forbid	must		the supertype is java.util.ArrayList
+jx.O1	overload	src/main/java/rx/Uses.java::Uses.sameReturnOverload	src/main/java/rx/Model.java::Chain.done	edge	must		every overload returns the same type
+jx.O2.not	overload	src/main/java/rx/Uses.java::Uses.splitReturnOverload	src/main/java/rx/Model.java::Mixed.done	forbid	must		the overloads return different types
+jx.N1	nested	src/main/java/rx/Uses.java::Uses.nestedBuilder	src/main/java/rx/Model.java::Builder.step	edge	must		Outer.Builder, with Second.Builder beside it
+jx.N1.not	nested	src/main/java/rx/Uses.java::Uses.nestedBuilder	src/main/java/rx/Other.java::Builder.step	forbid	must		not Second.Builder
+jx.N2	nested	src/main/java/rx/Uses.java::Uses.nestedBuilder	src/main/java/rx/Model.java::Builder.build	edge	must		the end of the chain
+jx.L1	loop	src/main/java/rx/Uses.java::Uses.loopElement	src/main/java/rx/Model.java::Node.ready	edge	must		for (var x : recv.method()) over List<T>
+jx.H1	head	src/main/java/rx/Uses.java::Uses.headOwn	src/main/java/rx/Model.java::Dial.size	edge	must		T.make() returns T
+jx.H2	head	src/main/java/rx/Uses.java::Uses.headOther	src/main/java/rx/Model.java::Pane.size	edge	must		T.pane() returns Pane
+jx.H2.not	head	src/main/java/rx/Uses.java::Uses.headOther	src/main/java/rx/Model.java::Dial.size	forbid	must		the leading type of a chain is not its receiver
+jx.H3.not	head	src/main/java/rx/Uses.java::Uses.headExternal	src/main/java/rx/Model.java::Dial.length	forbid	must		T.label() returns java.lang.String

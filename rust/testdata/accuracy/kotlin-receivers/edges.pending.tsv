@@ -1,0 +1,29 @@
+# Receivers DevMap cannot type yet: the rows a receiver-inference change must turn green, with the
+# decoys it must not bind. Hand-written from the language's semantics before any resolver change.
+# Columns are those of a fixture's edges.tsv (see ../README.md, "The gates").
+#
+# The file is named edges.pending.tsv, not edges.tsv, so `common::fixture_dirs` does not collect it:
+# registering failing rows would grow known_failing.tsv, which the ratchet refuses. The change that
+# makes the rows pass renames it to edges.tsv.
+kx.C1	constant	src/main/kotlin/rx/Uses.kt::Uses.constant	src/main/kotlin/rx/Model.kt::Signal.RED	edge	must		enum entry read through its type
+kx.C1.not	constant	src/main/kotlin/rx/Uses.kt::Uses.constant	src/main/kotlin/rx/Model.kt::Lamp.RED	forbid	must		a sibling enum's entry
+kx.C2	constant	src/main/kotlin/rx/Uses.kt::Uses.objectConst	src/main/kotlin/rx/Model.kt::Limits.CAP	edge	must		const val on an object
+kx.C2.not	constant	src/main/kotlin/rx/Uses.kt::Uses.objectConst	src/main/kotlin/rx/Model.kt::Quotas.CAP	forbid	must		another object's const
+kx.C3	constant	src/main/kotlin/rx/Uses.kt::Uses.shadowedConst	src/main/kotlin/rx/Model.kt::Holder.CAP	edge	must		the parameter is the receiver
+kx.C3.not	constant	src/main/kotlin/rx/Uses.kt::Uses.shadowedConst	src/main/kotlin/rx/Model.kt::Limits.CAP	forbid	must		a parameter shadows the object name
+kx.I1	inherited	src/main/kotlin/rx/Uses.kt::Uses.inherited	src/main/kotlin/rx/Model.kt::Node.ready	edge	must		method the superclass declares, on a typed local
+kx.I1.not	inherited	src/main/kotlin/rx/Uses.kt::Uses.inherited	src/main/kotlin/rx/Model.kt::Pane.ready	forbid	must		an unrelated namesake
+kx.K1	lambda-local	src/main/kotlin/rx/Uses.kt::Uses.lambdaLocal	src/main/kotlin/rx/Model.kt::Recorder.offer	edge	must		val constructed inside a lambda body
+kx.K1.not	lambda-local	src/main/kotlin/rx/Uses.kt::Uses.lambdaLocal	src/main/kotlin/rx/Model.kt::Pane.offer	forbid	must		an unrelated namesake
+kx.K2	lambda-local	src/main/kotlin/rx/Uses.kt::Uses.lambdaAnnotated	src/main/kotlin/rx/Model.kt::Recorder.offer	edge	must		val with a written type inside a lambda body
+kx.K3	lambda-local	src/main/kotlin/rx/Uses.kt::Uses.lambdaSiblings	src/main/kotlin/rx/Model.kt::Recorder.offer	edge	must		the first lambda's local
+kx.K3.not	lambda-local	src/main/kotlin/rx/Uses.kt::Uses.lambdaSiblings	src/main/kotlin/rx/Model.kt::Dial.length	forbid	must		the second lambda's local is a String
+kx.K4	lambda-local	src/main/kotlin/rx/Uses.kt::Uses.lambdaShadow	src/main/kotlin/rx/Model.kt::Pane.offer	edge	must		the inner val shadows the outer one
+kx.K4.not	lambda-local	src/main/kotlin/rx/Uses.kt::Uses.lambdaShadow	src/main/kotlin/rx/Model.kt::Recorder.offer	forbid	must		not the outer val
+kx.N1	nested	src/main/kotlin/rx/Uses.kt::Uses.nestedBuilder	src/main/kotlin/rx/Specs.kt::Builder.note	edge	must		FileSpec.Builder, with TypeSpec.Builder beside it
+kx.N1.not	nested	src/main/kotlin/rx/Uses.kt::Uses.nestedBuilder	src/main/kotlin/rx/TypeSpecs.kt::Builder.note	forbid	must		not TypeSpec.Builder
+kx.L1	loop	src/main/kotlin/rx/Uses.kt::Uses.loopElement	src/main/kotlin/rx/Model.kt::Recorder.offer	edge	must		for (x in recv.method()) over List<T>
+kx.H1	head	src/main/kotlin/rx/Uses.kt::Uses.headOwn	src/main/kotlin/rx/Model.kt::Dial.size	edge	must		T.make() returns T
+kx.H2	head	src/main/kotlin/rx/Uses.kt::Uses.headOther	src/main/kotlin/rx/Model.kt::Pane.size	edge	must		T.pane() returns Pane
+kx.H2.not	head	src/main/kotlin/rx/Uses.kt::Uses.headOther	src/main/kotlin/rx/Model.kt::Dial.size	forbid	must		the leading type of a chain is not its receiver
+kx.H3.not	head	src/main/kotlin/rx/Uses.kt::Uses.headExternal	src/main/kotlin/rx/Model.kt::Dial.trim	forbid	must		T.label() returns kotlin.String

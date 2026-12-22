@@ -1,0 +1,20 @@
+# Receivers DevMap cannot type yet: the rows a receiver-inference change must turn green, with the
+# decoys it must not bind. Hand-written from the language's semantics before any resolver change.
+# Columns are those of a fixture's edges.tsv (see ../README.md, "The gates").
+#
+# The file is named edges.pending.tsv, not edges.tsv, so `common::fixture_dirs` does not collect it:
+# registering failing rows would grow known_failing.tsv, which the ratchet refuses. The change that
+# makes the rows pass renames it to edges.tsv.
+px.B1	identity	uses.py::imported_factory	rx/rows.py::Report.render	edge	must		x = imported(): annotated return, class name declared twice
+px.B1.not	identity	uses.py::imported_factory	vendored/rx/rows.py::Report.render	forbid	must		not the vendored copy
+px.L1	loop	uses.py::loop_element	rx/rows.py::Report.render	edge	must		for x in f() -> list[T]
+px.E1	element	uses.py::index_element	rx/rows.py::Report.render	edge	must		f()[0] over list[T]
+px.T1	tuple	uses.py::tuple_element	rx/rows.py::Report.render	edge	must		a, _ = f() -> tuple[T, int]
+px.X1.not	external	uses.py::external_return	uses.py::Banner.upper|uses.py::Dial.upper	forbid	must		f() returns str
+px.R1	rebound	uses.py::rebound	uses.py::Banner.render	edge	must		the last assignment types the name
+px.R1.not	rebound	uses.py::rebound	rx/rows.py::Report.render	forbid	must		the earlier assignment does not
+px.A1	self-field	uses.py::Holder.held	rx/rows.py::Report.render	edge	must		self.x = x with an annotated parameter
+px.H1	head	uses.py::head_own	uses.py::Dial.render	edge	must		T.make() returns T
+px.H2	head	uses.py::head_other	rx/rows.py::Report.render	edge	must		T.report() returns Report
+px.H2.not	head	uses.py::head_other	uses.py::Dial.render	forbid	must		the leading type of a chain is not its receiver
+px.H3.not	head	uses.py::head_external	uses.py::Dial.upper	forbid	must		T.label() returns str

@@ -1,0 +1,17 @@
+# Receivers DevMap cannot type yet: the rows a receiver-inference change must turn green, with the
+# decoys it must not bind. Hand-written from the language's semantics before any resolver change.
+# Columns are those of a fixture's edges.tsv (see ../README.md, "The gates").
+#
+# The file is named edges.pending.tsv, not edges.tsv, so `common::fixture_dirs` does not collect it:
+# registering failing rows would grow known_failing.tsv, which the ratchet refuses. The change that
+# makes the rows pass renames it to edges.tsv.
+tx.E1	element	src/uses.ts::indexElement	src/model.ts::Rec.touch	edge	must		recv.array[0]!.m()
+tx.E2	element	src/uses.ts::localIndex	src/model.ts::Rec.touch	edge	must		const x = array[0]!
+tx.E2.not	element	src/uses.ts::localIndex	src/model.ts::Tile.touch	forbid	must		an unrelated namesake
+tx.E3	element	src/uses.ts::mapValue	src/model.ts::Rec.touch	edge	must		map.get(k)!.m()
+tx.S1	inline	src/uses.ts::inlineObject	src/model.ts::Rec.touch	edge	must		property of an inline object type
+tx.O1	optional	src/uses.ts::optionalResult	src/model.ts::Rec.touch	edge	must		const x = recv.find() -> T | undefined
+tx.H1	head	src/uses.ts::headOwn	src/model.ts::Dial.touch	edge	must		T.make() returns T
+tx.H2	head	src/uses.ts::headOther	src/model.ts::Rec.touch	edge	must		T.rec() returns Rec
+tx.H2.not	head	src/uses.ts::headOther	src/model.ts::Dial.touch	forbid	must		the leading type of a chain is not its receiver
+tx.H3.not	head	src/uses.ts::headExternal	src/model.ts::Dial.trim	forbid	must		T.label() returns string

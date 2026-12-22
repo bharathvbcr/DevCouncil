@@ -1,0 +1,42 @@
+# Receivers DevMap cannot type yet: the rows a receiver-inference change must turn green, with the
+# decoys it must not bind. Hand-written from the language's semantics before any resolver change.
+# Columns are those of a fixture's edges.tsv (see ../README.md, "The gates").
+#
+# The file is named edges.pending.tsv, not edges.tsv, so `common::fixture_dirs` does not collect it:
+# registering failing rows would grow known_failing.tsv, which the ratchet refuses. The change that
+# makes the rows pass renames it to edges.tsv.
+rx.M1	chain-let	src/binders.rs::chain_plain	src/model.rs::Rec.touch	edge	must		let x = recv.method()
+rx.M2	chain-let	src/binders.rs::chain_question	src/model.rs::Rec.touch	edge	must		let x = recv.method()?
+rx.M3	chain-let	src/binders.rs::chain_unwrap	src/model.rs::Rec.touch	edge	must		let x = recv.method().unwrap()
+rx.M4	chain-let	src/binders.rs::chain_field	src/model.rs::Rec.width	edge	must		field read on a chain-initialised local
+rx.M5	chain-let	src/binders.rs::chain_shadowed	src/model.rs::Tile.touch	edge	must		the second let of the name wins
+rx.M5.not	chain-let	src/binders.rs::chain_shadowed	src/model.rs::Rec.touch	forbid	must		the shadowed let is not the receiver
+rx.M6.not	chain-let	src/binders.rs::chain_external	src/model.rs::Rec.len	forbid	must		the method returns std String
+rx.M7	chain-let	src/binders.rs::chain_generic	src/model.rs::Tile.touch	edge	must		the written let type decides
+rx.M7.not	chain-let	src/binders.rs::chain_generic	src/model.rs::Rec.touch	forbid	must		a return type that is the method's own type parameter types nothing
+rx.P1	pattern	src/binders.rs::if_let_some	src/model.rs::Rec.touch	edge	must		if let Some(x) = recv.method()
+rx.P2	pattern	src/binders.rs::let_else	src/model.rs::Rec.touch	edge	must		let Some(x) = recv.method() else
+rx.P3	pattern	src/binders.rs::match_ok	src/model.rs::Rec.touch	edge	must		match recv.method() { Ok(x) => }
+rx.P4	pattern	src/binders.rs::match_err	src/model.rs::Fault.touch	edge	must		Err(x) is the error type
+rx.P4.not	pattern	src/binders.rs::match_err	src/model.rs::Rec.touch	forbid	must		Err(x) is not the success type
+rx.T1	tuple	src/binders.rs::tuple_first	src/model.rs::Rec.touch	edge	must		let (a, _) = recv.method()
+rx.T1.not	tuple	src/binders.rs::tuple_first	src/model.rs::Tile.touch	forbid	must		not the second element
+rx.T2	tuple	src/binders.rs::tuple_second	src/model.rs::Tile.touch	edge	must		let (_, b) = recv.method()
+rx.T2.not	tuple	src/binders.rs::tuple_second	src/model.rs::Rec.touch	forbid	must		not the first element
+rx.L1	loop	src/binders.rs::loop_over_call	src/model.rs::Rec.rank	edge	must		for x in recv.method() -> Vec<T>
+rx.L2	loop	src/binders.rs::loop_enumerate	src/model.rs::Rec.rank	edge	must		for (i, x) in recv.field.iter().enumerate()
+rx.D1	closure	src/binders.rs::closure_sort	src/model.rs::Rec.rank	edge	must		sort_by_key(|x| x.m()) on Vec<T>
+rx.D2	closure	src/binders.rs::closure_option	src/model.rs::Rec.touch	edge	must		is_some_and(|x| x.m()) on Option<&T>
+rx.S1	element	src/binders.rs::index_element	src/model.rs::Rec.touch	edge	must		vec[0].m()
+rx.S2	element	src/binders.rs::map_value	src/model.rs::Rec.touch	edge	must		map.get(&k).unwrap().m()
+rx.B1	identity	src/twins.rs::callee_scope	src/dup_a.rs::Store.save	edge	must		return type read in the callee's file, name declared twice
+rx.B1.not	identity	src/twins.rs::callee_scope	src/dup_b.rs::Store.save	forbid	must		the caller's own import of Store is another type
+rx.B2	identity	src/twins.rs::caller_scope	src/dup_b.rs::Store.save	edge	must		imported factory of a type name declared twice
+rx.B2.not	identity	src/twins.rs::caller_scope	src/dup_a.rs::Store.save	forbid	must		not the other Store
+rx.B3	identity	src/twins.rs::written	src/dup_b.rs::Store.save	edge	must		written let type through the import
+rx.F1	self-field	src/dup_a_ext.rs::Store.doubled	src/dup_a.rs::Store.rows	edge	must		self.field in an impl in a sibling file, type name declared twice
+rx.F1.not	self-field	src/dup_a_ext.rs::Store.doubled	src/dup_b.rs::Store.rows	forbid	must		not the other Store
+rx.H1	head	src/head.rs::head_own	src/head.rs::Dial.size	edge	must		T::new() returns Self
+rx.H2	head	src/head.rs::head_other	src/head.rs::Lane.size	edge	must		T::f() returns another type
+rx.H2.not	head	src/head.rs::head_other	src/head.rs::Dial.size	forbid	must		the leading type of a chain is not its receiver
+rx.H3.not	head	src/head.rs::head_external	src/head.rs::Dial.len	forbid	must		T::f() returns std String
