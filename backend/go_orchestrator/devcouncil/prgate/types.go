@@ -47,6 +47,11 @@ const (
 	MaxEvidenceBytes     = 256
 	MaxMarkdownRows      = 100
 
+	// MaxBlastDetailItems caps each blast detail list in the JSON report, and
+	// MaxBlastDetailRows caps each blast detail table in the PR comment.
+	MaxBlastDetailItems = 100
+	MaxBlastDetailRows  = 20
+
 	BlastCompletenessTierDefault = "tiered"
 	BlastCompletenessTierStrict  = "strict_unattributed"
 
@@ -193,7 +198,39 @@ type StructuralSummary struct {
 	DegradedCodes    []string `json:"degraded_codes,omitempty"`
 }
 
+// BlastModuleItem is one impacted directory ("." for the repository root) and
+// whether the tests that reach it moved with the change. TestSignal is one of
+// the devmap.BlastTestSignal constants.
+type BlastModuleItem struct {
+	Path            string `json:"path"`
+	Files           int    `json:"files"`
+	Symbols         int    `json:"symbols"`
+	NearestDistance int    `json:"nearest_distance"`
+	Changed         bool   `json:"changed"`
+	TestSignal      string `json:"test_signal"`
+}
+
+// BlastFileItem is one impacted file.
+type BlastFileItem struct {
+	Path            string `json:"path"`
+	Symbols         int    `json:"symbols"`
+	NearestDistance int    `json:"nearest_distance"`
+	Changed         bool   `json:"changed"`
+}
+
+// BlastTestItem is one affected test file and its shortest hop distance from a
+// changed symbol.
+type BlastTestItem struct {
+	Path     string `json:"path"`
+	Distance int    `json:"distance"`
+}
+
 // BlastQualification is the qualified blast summary and its completeness signals.
+//
+// AffectedTestDetails, ImpactedModules and ImpactedFiles are nearest first and
+// capped at MaxBlastDetailItems. Their uncapped totals are len(AffectedTests),
+// ImpactedModulesCount and ImpactedFilesCount. ModuleTestSignals counts every
+// impacted module by TestSignal, also uncapped.
 type BlastQualification struct {
 	Available            bool                               `json:"available"`
 	Complete             bool                               `json:"complete"`
@@ -208,6 +245,12 @@ type BlastQualification struct {
 	SeedsCount           int                                `json:"seeds_count"`
 	ImpactedCount        int                                `json:"impacted_count"`
 	AffectedTests        []string                           `json:"affected_tests"`
+	AffectedTestDetails  []BlastTestItem                    `json:"affected_test_details,omitempty"`
+	ImpactedModules      []BlastModuleItem                  `json:"impacted_modules,omitempty"`
+	ImpactedModulesCount int                                `json:"impacted_modules_count,omitempty"`
+	ModuleTestSignals    map[string]int                     `json:"module_test_signals,omitempty"`
+	ImpactedFiles        []BlastFileItem                    `json:"impacted_files,omitempty"`
+	ImpactedFilesCount   int                                `json:"impacted_files_count,omitempty"`
 	AffectedSubsystems   []SubsystemBlast                   `json:"affected_subsystems,omitempty"`
 	AffectedLayers       []string                           `json:"affected_layers,omitempty"`
 	UnattributedCount    int                                `json:"unattributed_count"`

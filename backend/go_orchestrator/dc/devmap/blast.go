@@ -48,6 +48,11 @@ type Blast struct {
 	Seeds []BlastSeed
 	// Impacted is the inbound walk's reach, distance 1 being a direct caller.
 	Impacted []BlastImpact
+	// Files and Modules roll the changed and reached symbols up per file and
+	// per directory. They only describe the answer, so a document without them
+	// still decodes, and nil means the producer did not say.
+	Files   []BlastFile
+	Modules []BlastModule
 	// Tests are paths only. A path may be a file under tests/ or a source file
 	// that holds #[cfg(test)] code; it does not name test symbols.
 	Tests []BlastTest
@@ -85,7 +90,49 @@ type BlastSeed struct {
 	QualifiedName string `json:"qualified_name"`
 	StartLine     int    `json:"start_line"`
 	EndLine       int    `json:"end_line"`
+	// ChangedLines is how many of the change's lines fell inside the symbol,
+	// and DeletionOnly is true when all of them came from a deletion boundary.
+	// Both are zero when the producer omits them.
+	ChangedLines int  `json:"changed_lines"`
+	DeletionOnly bool `json:"deletion_only"`
 }
+
+// BlastFile is one file the change touched or the walk reached.
+type BlastFile struct {
+	Path            string `json:"path"`
+	Symbols         int    `json:"symbols"`
+	NearestDistance int    `json:"nearest_distance"`
+	Changed         bool   `json:"changed"`
+}
+
+// BlastModule is one directory the change touched or the walk reached. Path is
+// "." for files at the repository root.
+type BlastModule struct {
+	Path            string `json:"path"`
+	Files           int    `json:"files"`
+	Symbols         int    `json:"symbols"`
+	NearestDistance int    `json:"nearest_distance"`
+	Changed         bool   `json:"changed"`
+	// TestSignal is one of the BlastTestSignal constants. DecodeBlast turns a
+	// missing or unrecognized value into BlastTestSignalUnavailable, so it is
+	// never read as "tested" or as "no tests".
+	TestSignal string `json:"test_signal"`
+}
+
+// The producer's test_signal values: whether the tests that reach a module
+// moved with the change.
+const (
+	// BlastTestSignalChanged: a reached test file is in the diff.
+	BlastTestSignalChanged = "changed"
+	// BlastTestSignalStale: tests are reached and none of them changed.
+	BlastTestSignalStale = "stale"
+	// BlastTestSignalNone: no test file was reached.
+	BlastTestSignalNone = "none"
+	// BlastTestSignalNA: nothing behavioral changed, so tests were not asked about.
+	BlastTestSignalNA = "na"
+	// BlastTestSignalUnavailable: the test walk could not answer.
+	BlastTestSignalUnavailable = "unavailable"
+)
 
 // BlastImpact is one symbol the walk reached.
 type BlastImpact struct {
@@ -218,7 +265,9 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 			QualifiedName string          `json:"qualified_name"`
 			Confidence    json.RawMessage `json:"confidence"`
 		} `json:"impacted"`
-		Tests        *[]BlastTest `json:"tests"`
+		Files        []BlastFile   `json:"files"`
+		Modules      []BlastModule `json:"modules"`
+		Tests        *[]BlastTest  `json:"tests"`
 		Unattributed *[]struct {
 			Path   string `json:"path"`
 			Reason *struct {
@@ -258,6 +307,8 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 		Complete:    *w.Complete,
 		Seeds:       *w.Seeds,
 		Impacted:    make([]BlastImpact, 0, len(*w.Impacted)),
+		Files:       w.Files,
+		Modules:     w.Modules,
 		Tests:       *w.Tests,
 		WalkCaveats: w.WalkCaveats,
 	}
@@ -297,8 +348,29 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 		b.ChangedFiles = append(b.ChangedFiles, BlastChangedFile{Path: f.Path, Status: f.Status.Kind, RenamedFrom: f.RenamedFrom})
 	}
 	for i, s := range b.Seeds {
-		if err := checkRepoPath(s.FilePath); err != nil || s.QualifiedName == "" {
+		if err := checkRepoPath(s.FilePath); err != nil || s.QualifiedName == "" || s.ChangedLines < 0 {
 			return nil, fmt.Errorf("devmap blast seeds[%d] is not an identified symbol: %+v", i, s)
+		}
+	}
+	for i, f := range b.Files {
+		if err := checkRepoPath(f.Path); err != nil || f.Symbols < 0 || f.NearestDistance < 0 {
+			return nil, fmt.Errorf("devmap blast files[%d] is not a usable file roll-up: %+v", i, f)
+		}
+	}
+	for i := range b.Modules {
+		m := &b.Modules[i]
+		if m.Path != "." {
+			if err := checkRepoPath(m.Path); err != nil {
+				return nil, fmt.Errorf("devmap blast modules[%d]: %w", i, err)
+			}
+		}
+		if m.Files < 0 || m.Symbols < 0 || m.NearestDistance < 0 {
+			return nil, fmt.Errorf("devmap blast modules[%d] is not a usable module roll-up: %+v", i, *m)
+		}
+		switch m.TestSignal {
+		case BlastTestSignalChanged, BlastTestSignalStale, BlastTestSignalNone, BlastTestSignalNA:
+		default:
+			m.TestSignal = BlastTestSignalUnavailable
 		}
 	}
 	for i, t := range b.Tests {

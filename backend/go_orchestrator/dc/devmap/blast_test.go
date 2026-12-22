@@ -412,3 +412,87 @@ func TestClientBlastRefusesADepthTheProducerWould(t *testing.T) {
 		t.Errorf("devmap ran for a refused depth (stat err = %v)", err)
 	}
 }
+
+// rollUpDoc is blastDoc with its empty files, modules and seeds replaced.
+func rollUpDoc(files, modules, seeds string) string {
+	doc := blastDoc("[]", "[]")
+	doc = strings.Replace(doc, `"files": [], "modules": [],`, `"files": `+files+`, "modules": `+modules+`,`, 1)
+	at := strings.Index(doc, `"seeds": `)
+	end := at + strings.Index(doc[at:], "\n")
+	return doc[:at] + `"seeds": ` + seeds + "," + doc[end:]
+}
+
+func TestBlastDecodesFileAndModuleRollUpsAndSeedDetail(t *testing.T) {
+	b, err := DecodeBlast([]byte(rollUpDoc(
+		`[{"path":"pkg/a/core.go","symbols":2,"nearest_distance":0,"changed":true},{"path":"main.go","symbols":1,"nearest_distance":2,"changed":false}]`,
+		`[{"path":"pkg/a","files":1,"symbols":2,"nearest_distance":0,"changed":true,"test_signal":"stale"},
+		  {"path":".","files":1,"symbols":1,"nearest_distance":2,"changed":false,"test_signal":"none"},
+		  {"path":"c","files":1,"symbols":1,"nearest_distance":2,"changed":false,"test_signal":"changed"},
+		  {"path":"d","files":1,"symbols":0,"nearest_distance":0,"changed":true,"test_signal":"na"},
+		  {"path":"e","files":1,"symbols":1,"nearest_distance":1,"changed":false,"test_signal":"a_later_signal"},
+		  {"path":"f","files":1,"symbols":1,"nearest_distance":1,"changed":false}]`,
+		`[{"qualified_name":"pkg/a/core.go::Old","file_path":"pkg/a/core.go","start_line":3,"end_line":5,"changed_lines":2,"deletion_only":true}]`)))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(b.Files) != 2 || b.Files[0] != (BlastFile{Path: "pkg/a/core.go", Symbols: 2, Changed: true}) || b.Files[1].NearestDistance != 2 {
+		t.Errorf("files = %+v", b.Files)
+	}
+	want := []string{"pkg/a=stale", ".=none", "c=changed", "d=na", "e=unavailable", "f=unavailable"}
+	var got []string
+	for _, m := range b.Modules {
+		got = append(got, m.Path+"="+m.TestSignal)
+	}
+	if strings.Join(got, " ") != strings.Join(want, " ") {
+		t.Errorf("modules = %v, want %v", got, want)
+	}
+	if len(b.Seeds) != 1 || b.Seeds[0].ChangedLines != 2 || !b.Seeds[0].DeletionOnly {
+		t.Errorf("seeds = %+v", b.Seeds)
+	}
+}
+
+func TestBlastDecodesWithoutTheRollUps(t *testing.T) {
+	doc := strings.Replace(blastDoc("[]", "[]"), `"files": [], "modules": [],`, "", 1)
+	doc = strings.Replace(doc, `"changed_lines": 3, "deletion_only": false, "end_line": 9`, `"end_line": 9`, 1)
+	if strings.Contains(doc, `"modules"`) || strings.Contains(doc, `"changed_lines"`) {
+		t.Fatalf("the fixture still holds the optional keys:\n%s", doc)
+	}
+	b, err := DecodeBlast([]byte(doc))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b.Files != nil || b.Modules != nil || b.Seeds[0].ChangedLines != 0 {
+		t.Errorf("files=%+v modules=%+v seeds=%+v", b.Files, b.Modules, b.Seeds)
+	}
+}
+
+func TestBlastRefusesUnusableRollUps(t *testing.T) {
+	file := func(path, tail string) string {
+		return rollUpDoc(`[{"path":"`+path+`","changed":true,`+tail+`}]`, "[]", "[]")
+	}
+	module := func(path, tail string) string {
+		return rollUpDoc("[]", `[{"path":"`+path+`","test_signal":"none",`+tail+`}]`, "[]")
+	}
+	const ok = `"symbols":1,"nearest_distance":0`
+	for name, doc := range map[string]string{
+		"file traversal":           file("../x.go", ok),
+		"file absolute":            file("/etc/passwd", ok),
+		"file backslash":           file(`pkg\\a.go`, ok),
+		"file at root dir":         file(".", ok),
+		"file negative symbols":    file("a.go", `"symbols":-1,"nearest_distance":0`),
+		"file negative distance":   file("a.go", `"symbols":1,"nearest_distance":-1`),
+		"module traversal":         module("pkg/../etc", ok),
+		"module dot prefix":        module("./pkg", ok),
+		"module absolute":          module("/etc", ok),
+		"module empty":             module("", ok),
+		"module negative distance": module("pkg", `"files":1,"nearest_distance":-1`),
+		"module negative files":    module("pkg", `"files":-1,"nearest_distance":0`),
+		"seed negative lines":      rollUpDoc("[]", "[]", `[{"qualified_name":"a.go::F","file_path":"a.go","changed_lines":-1}]`),
+	} {
+		if b, err := DecodeBlast([]byte(doc)); err == nil {
+			t.Errorf("%s decoded: %+v", name, b)
+		} else if strings.Contains(err.Error(), "unparseable") {
+			t.Errorf("%s: the fixture is not valid JSON: %v", name, err)
+		}
+	}
+}
