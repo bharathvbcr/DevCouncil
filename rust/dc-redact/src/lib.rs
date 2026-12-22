@@ -1782,9 +1782,9 @@ impl ShadowSegment {
         Self {
             dst_start,
             src_start: src.start,
-            src_end_and_flags: src.end << 2
-                | usize::from(identity) * Self::IDENTITY
-                | usize::from(is_piece) * Self::IS_PIECE,
+            src_end_and_flags: (src.end << 2)
+                | (usize::from(identity) * Self::IDENTITY)
+                | (usize::from(is_piece) * Self::IS_PIECE),
         }
     }
 
@@ -1794,7 +1794,7 @@ impl ShadowSegment {
 
     fn set_src_end(&mut self, src_end: usize) {
         assert!(src_end <= usize::MAX >> 2, "line too long to map");
-        self.src_end_and_flags = src_end << 2 | self.src_end_and_flags & Self::FLAGS;
+        self.src_end_and_flags = (src_end << 2) | (self.src_end_and_flags & Self::FLAGS);
     }
 
     fn identity(&self) -> bool {
