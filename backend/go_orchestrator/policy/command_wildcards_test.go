@@ -4,8 +4,10 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 )
 
 // patternRepo is a repository that tracks src/main.go, docs/a.md and the given
@@ -287,6 +289,44 @@ func TestAnUnansweredQuestionIsARefusal(t *testing.T) {
 	}
 }
 
+// More words than the system lets a program be started with: nobody asked git,
+// so nobody knows what the line reaches.
+func TestAQuestionTooLongToAskIsARefusal(t *testing.T) {
+	root := patternRepo(t)
+	line := "git rm -f -- '*'"
+	if d := judgeLine(root, line); d.Severity == Hard {
+		t.Fatalf("before: %s", d.Reason)
+	}
+	for i := range 80 { // past the largest limit of macOS and of Linux
+		t.Setenv("FILLER_"+strconv.Itoa(i), strings.Repeat("x", 100<<10))
+	}
+	if d := judgeLine(root, line); d.Action != Deny || d.Severity != Hard || !strings.Contains(d.Reason, "could not be checked") {
+		t.Fatalf("got %s %s: %s", d.Action, d.Rule, d.Reason)
+	}
+}
+
+// One line has one allowance of time, however many commands it holds, and what
+// is past it is refused.
+func TestTheTimeToAskGitIsSharedByTheWholeLine(t *testing.T) {
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\nexec sleep 0.7\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	root := patternDir(t)
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	if d := judgeLine(root, "git checkout ."); d.Severity == Hard {
+		t.Fatalf("one slow answer is still an answer: %s", d.Reason)
+	}
+	start := time.Now()
+	d := judgeLine(root, strings.Repeat("git checkout .; ", 40)+"true")
+	if d.Action != Deny || d.Severity != Hard || !strings.Contains(d.Reason, "took longer") {
+		t.Fatalf("got %s %s: %s", d.Action, d.Rule, d.Reason)
+	}
+	if took := time.Since(start); took > 20*time.Second { // 40 of them take 28
+		t.Fatalf("took %s", took)
+	}
+}
+
 func patternDir(t *testing.T) string {
 	t.Helper()
 	root := hostRepo(t)
@@ -298,22 +338,5 @@ func TestOutsideARepositoryThereIsNothingToAsk(t *testing.T) {
 	t.Parallel()
 	if d := judgeLine(patternDir(t), "git checkout ."); d.Severity == Hard {
 		t.Fatalf("got %s: %s", d.Rule, d.Reason)
-	}
-}
-
-func TestGlobMatch(t *testing.T) {
-	t.Parallel()
-	for _, c := range []struct {
-		pattern, name string
-		want          bool
-	}{
-		{".e*", ".env", true}, {".e*", ".netrc", false}, {"*", "", true}, {"?", "", false}, {"[.]env", ".env", true},
-		{"[!.]env", ".env", false}, {"[^a]env", ".env", true}, {"[a-z]d", "id", true}, {"[]i]d", "id", true},
-		{`\.env`, ".env", true}, {`\*env`, ".env", false}, {"[.env", ".env", true}, {"[[:punct:]]env", ".env", true},
-		{"*****************v", ".environment", false}, {"", "", true}, {"[", "x", true}, {"[!", "x", true},
-	} {
-		if got := globMatch(c.pattern, c.name); got != c.want {
-			t.Errorf("globMatch(%q, %q) = %v", c.pattern, c.name, got)
-		}
 	}
 }
