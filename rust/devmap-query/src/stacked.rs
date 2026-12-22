@@ -6599,6 +6599,99 @@ fn go_specifier_matches_file(specifier: &str, candidate_path: &str) -> bool {
     spec == cand_dir || spec.ends_with(&format!("/{cand_dir}"))
 }
 
+/// Whether `path` is a `.go` file an importer of its package sees: `_test.go`
+/// files belong to the package's own test binary only.
+fn is_importable_go_file(path: &str) -> bool {
+    path.ends_with(".go") && !path.ends_with("_test.go")
+}
+
+/// Live importable Go files grouped by their directory.
+fn live_go_package_dirs<'a>(live_files: &HashSet<&'a str>) -> BTreeMap<&'a str, Vec<&'a str>> {
+    let mut dirs: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    for &path in live_files {
+        if is_importable_go_file(path) {
+            dirs.entry(parent_dir_str(path)).or_default().push(path);
+        }
+    }
+    for files in dirs.values_mut() {
+        files.sort_unstable();
+    }
+    dirs
+}
+
+/// The `Imports` edge targets a Go import resolves to over the live files.
+///
+/// A full build points a Go import at `package:<dir>/<pkg>`, the package node,
+/// where `<pkg>` is the name the package's files declare (which need not be the
+/// directory's name), or at the file itself for a `main` package. This reads
+/// the same shape off the stacked view: the declared name comes from the
+/// overlay extraction of a dirty file and from the base generation's
+/// `MemberOf` edge for a clean one.
+///
+/// Only the lookups that need no `go.mod` are mirrored: the `vendor/` tree and
+/// the unique longest directory suffix of the import path. An import that a
+/// full build resolves through a module prefix or a `replace` directive, and
+/// whose directory is not a suffix of the import path, yields nothing here.
+fn resolve_go_import_targets(
+    from_path: &str,
+    specifier: &str,
+    go_dirs: &BTreeMap<&str, Vec<&str>>,
+    overlay: &WorktreeOverlay,
+    affected_extractions: &BTreeMap<String, Extraction>,
+    base: &Store,
+) -> Result<BTreeSet<String>> {
+    let mut targets = BTreeSet::new();
+    let spec = specifier.trim().trim_matches('"').trim();
+    if spec.is_empty() || spec == "C" {
+        return Ok(targets);
+    }
+    let vendor_dir = format!("vendor/{spec}");
+    let dir = if go_dirs.contains_key(vendor_dir.as_str()) {
+        vendor_dir.as_str()
+    } else if spec.contains('/') {
+        let mut matches: Vec<&str> = go_dirs
+            .keys()
+            .copied()
+            .filter(|dir| {
+                dir.split('/').filter(|part| !part.is_empty()).count() >= 2
+                    && (spec == *dir || spec.ends_with(&format!("/{dir}")))
+            })
+            .collect();
+        matches.sort_by(|left, right| right.len().cmp(&left.len()).then_with(|| left.cmp(right)));
+        match matches.as_slice() {
+            [best, rest @ ..] if rest.iter().all(|other| other.len() < best.len()) => *best,
+            _ => return Ok(targets),
+        }
+    } else {
+        return Ok(targets);
+    };
+    for &file in go_dirs.get(dir).into_iter().flatten() {
+        let dirty_ext = overlay
+            .added_extractions
+            .get(file)
+            .or_else(|| affected_extractions.get(file));
+        let package_node = match dirty_ext {
+            Some(ext) => devmap_resolve::resolver::go_package_name_of(ext)
+                .filter(|pkg| pkg != "main")
+                .map(|pkg| format!("package:{dir}/{pkg}")),
+            None => base
+                .latest_edges_for_file(file, 0.0)?
+                .into_iter()
+                .find(|edge| {
+                    edge.edge_kind == "MemberOf"
+                        && edge.source_file == file
+                        && edge.target_file.starts_with("package:")
+                })
+                .map(|edge| edge.target_file),
+        };
+        let target = package_node.unwrap_or_else(|| file.to_string());
+        if target != from_path {
+            targets.insert(target);
+        }
+    }
+    Ok(targets)
+}
+
 fn resolve_module_specifier_to_live_file(
     from_path: &str,
     language: &str,
@@ -7329,6 +7422,8 @@ fn resolve_delta_stored_edges_with_affected(
         }
     }
 
+    // Built on the first Go import: the live Go files grouped by directory.
+    let mut go_dirs: Option<BTreeMap<&str, Vec<&str>>> = None;
     for (imp_idx, imp) in ext.imports.iter().enumerate() {
         cancel.check_every(imp_idx)?;
         let spec = imp.module_specifier.trim();
@@ -7354,7 +7449,29 @@ fn resolve_delta_stored_edges_with_affected(
             });
             continue;
         }
-        if matches!(ext.language.as_str(), "rust" | "go")
+        if ext.language == "go" {
+            let go_dirs = go_dirs.get_or_insert_with(|| live_go_package_dirs(live_files));
+            for target in resolve_go_import_targets(
+                rel_path,
+                spec,
+                go_dirs,
+                overlay,
+                affected_extractions,
+                base,
+            )? {
+                out.push(StoredEdge {
+                    source_file: rel_path.to_string(),
+                    target_file: target.clone(),
+                    source_symbol: rel_path.to_string(),
+                    target_symbol: target,
+                    edge_kind: "Imports".to_string(),
+                    confidence: 1.0,
+                    resolution: Some("ImportScoped".to_string()),
+                });
+            }
+            continue;
+        }
+        if ext.language == "rust"
             || (LangFamily::from_lang(&ext.language) == LangFamily::JsTs
                 && (spec.starts_with("./") || spec.starts_with("../") || spec.starts_with('@')))
         {
@@ -16378,6 +16495,88 @@ mod tests {
             .collect();
         sig.sort();
         sig
+    }
+
+    /// A dirty Go file's package import reaches the architecture view as the
+    /// same `package:<dir>/<pkg>` edge a full build writes, named after the
+    /// package the files declare and not after the directory.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn stacked_go_package_import_uses_the_declared_package_name() {
+        const DB_SRC: &str = "package storage\n\nfunc FetchRow() int { return 42 }\n";
+        // A blank import: only the package edge is under test, not call binding.
+        const HANDLER_SRC: &str = "package api\n\nimport (\n\t\"encoding/json\"\n\t_ \"example.com/app/internal/store\"\n)\n\nfunc Handle() int {\n\t_, _ = json.Marshal(1)\n\treturn 0\n}\n";
+        const PACKAGE_SAMPLE: &str = "api/handler.go -> package:internal/store/storage";
+        let files = ["internal/store/db.go", "api/handler.go"];
+
+        let root = temp_repo_dir("arch-go-package-name");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("api")).unwrap();
+        fs::create_dir_all(anchor.join("internal/store")).unwrap();
+        fs::write(anchor.join("internal/store/db.go"), DB_SRC).unwrap();
+        fs::write(
+            anchor.join("api/handler.go"),
+            "package api\n\nfunc Handle() int { return 0 }\n",
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &files);
+
+        let lane = add_lane(&anchor, &root, "lane-go-pkg");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+        let architecture = |lane: &Path| {
+            let mut stacked = StackedStore::open(lane).unwrap();
+            stacked.sync_worktree().unwrap();
+            let report = crate::StoreQueryEngine::new(&stacked.base)
+                .with_stacked(Some(&stacked))
+                .architecture(&crate::ArchitectureQuery {
+                    budget: 50_000,
+                    ..Default::default()
+                })
+                .expect("live go architecture");
+            report
+        };
+        let samples = |report: &crate::ArchitectureReport| -> Vec<String> {
+            report
+                .edges
+                .iter()
+                .filter(|e| e.source_subsystem == "api" && e.target_subsystem == "internal/store")
+                .flat_map(|e| e.sample_edges.clone())
+                .collect()
+        };
+
+        // 1. Only the importer is dirty: the package name is read from the
+        //    base generation.
+        fs::write(lane.join("api/handler.go"), HANDLER_SRC).unwrap();
+        let live = architecture(&lane);
+        let full = full_build_architecture_report(&lane, &files);
+        assert_eq!(edge_signature(&live), edge_signature(&full));
+        assert_eq!(samples(&live), samples(&full));
+        assert!(
+            samples(&live).iter().any(|s| s == PACKAGE_SAMPLE),
+            "expected the declared package name in {:?}",
+            samples(&live)
+        );
+
+        // 2. The imported package's file is dirty too: the name is read from
+        //    its overlay extraction.
+        fs::write(
+            lane.join("internal/store/db.go"),
+            format!("{DB_SRC}\nfunc Count() int {{ return 1 }}\n"),
+        )
+        .unwrap();
+        let live = architecture(&lane);
+        let full = full_build_architecture_report(&lane, &files);
+        assert_eq!(edge_signature(&live), edge_signature(&full));
+        assert_eq!(samples(&live), samples(&full));
+        assert!(
+            samples(&live).iter().any(|s| s == PACKAGE_SAMPLE),
+            "expected the declared package name in {:?}",
+            samples(&live)
+        );
+        let _ = remove_readonly_tree(&root);
     }
 
     #[cfg(feature = "parse")]
