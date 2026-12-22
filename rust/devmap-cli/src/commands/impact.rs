@@ -342,6 +342,8 @@ mod tests {
                 tokens_used: 10,
                 resolution: devmap_query::ResolutionAvailability::Available,
                 walk_incomplete: None,
+                repo_coverage_gap: None,
+                scope_coverage_gap: None,
                 honesty: devmap_query::HonestySummary::default(),
                 rungs: None,
                 dead_clusters: None,

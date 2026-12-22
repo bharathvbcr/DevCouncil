@@ -276,6 +276,8 @@ fn dead_symbol_candidates_rank_by_confidence_before_truncating() {
             delta_status: None,
             test_reachability: None,
             test_caller_count: None,
+            span_start: None,
+            span_end: None,
         })
         .collect();
     dead_symbols.extend((0..5).map(|i| DeadSymbolReport {
@@ -290,6 +292,8 @@ fn dead_symbol_candidates_rank_by_confidence_before_truncating() {
         delta_status: None,
         test_reachability: None,
         test_caller_count: None,
+        span_start: None,
+        span_end: None,
     }));
     // An exempt finding must stay out of the list and out of both histograms.
     dead_symbols.push(DeadSymbolReport {
@@ -302,6 +306,8 @@ fn dead_symbol_candidates_rank_by_confidence_before_truncating() {
         delta_status: None,
         test_reachability: None,
         test_caller_count: None,
+        span_start: None,
+        span_end: None,
     });
 
     let analysis = AnalysisSummary {

@@ -281,6 +281,17 @@ pub struct Response<T> {
     /// form, so nothing changes for a query that ran to completion.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub walk_incomplete: Option<String>,
+    /// Repository-wide coverage gap disclosure (parse failures and unresolved
+    /// attribution sites anywhere in the repository). Always populated when the
+    /// repository graph has coverage gaps so no incomplete graph answer is ever
+    /// hidden, even when the query is scoped to clean paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub repo_coverage_gap: Option<String>,
+    /// PR/path-scoped coverage gap disclosure, set only when parse failures or
+    /// unresolved attribution sites touch the requested scoped paths or their
+    /// radius ledger. Absent when the scoped paths are clean or unscoped.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scope_coverage_gap: Option<String>,
     /// Typed honesty caveats backing `walk_incomplete`. Empty and omitted from
     /// JSON on clean queries so existing envelopes are unchanged.
     #[serde(
@@ -677,6 +688,13 @@ pub struct PreviewSymbol {
     /// on-disk declaration text (`was`) was withheld. Absent otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub withheld: Option<String>,
+    /// 1-based AST start line of the symbol declaration (in the candidate buffer
+    /// for added/changed symbols, or in the pre-image file for removed symbols).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_start: Option<u32>,
+    /// 1-based AST end line of the symbol declaration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_end: Option<u32>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1007,9 +1025,16 @@ pub struct DiagnosticsGraphIntel {
     pub hotspots_total: usize,
     pub hotspots_truncated: bool,
     pub hotspots_computed: bool,
+    /// Explicit status of the optional hotspots pass (`"computed"` or `"not_run"`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hotspots_status: Option<String>,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub hotspots_unavailable_reason: String,
     pub hotspots_churn_truncated: bool,
+    /// True when any display cap trimmed `god_nodes`, `circular_imports`,
+    /// `hotspots`, or `hotspots_churn`, distinct from `incomplete_reason`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub display_truncated: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub incomplete_reason: Option<String>,
 }
@@ -1589,6 +1614,8 @@ mod composite_completeness_tests {
             tokens_used: 0,
             resolution: ResolutionAvailability::Available,
             walk_incomplete: None,
+            repo_coverage_gap: None,
+            scope_coverage_gap: None,
             honesty: HonestySummary::default(),
             note: None,
             rungs: None,

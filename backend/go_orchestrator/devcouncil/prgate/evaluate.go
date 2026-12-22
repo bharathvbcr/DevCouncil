@@ -132,6 +132,48 @@ func FixedDegradedMessage(code string) string {
 	}
 }
 
+// FixedNoticeMessage returns the fixed, privacy-safe description for a
+// non-blocking structural diagnostics notice code.
+func FixedNoticeMessage(code string) string {
+	switch code {
+	case verify.NoticeDiagnosticsRepoCoverageGap:
+		return "Repository-wide unresolved call or parse coverage gap exists outside the changed PR scope."
+	case verify.NoticeDiagnosticsDeadTruncated:
+		return "DevMap dead-code results were truncated by a display cap."
+	case verify.NoticeDiagnosticsClonesTruncated:
+		return "DevMap duplicate-code results were truncated by a display cap."
+	case verify.NoticeDiagnosticsHotspotsNotRun:
+		return "DevMap churn-coupling hotspot analysis did not run (status: not_run)."
+	case verify.NoticeDiagnosticsGraphIntelTruncated:
+		return "DevMap graph intelligence results were truncated by a display cap."
+	default:
+		return "Verification notice recorded."
+	}
+}
+
+// fallbackAnchorLine returns a deterministic 1-based anchor line for filePath
+// when an exact AST symbol span is unavailable: the earliest Blast.Seeds start
+// line for filePath when present, or line 1 for inherently file-level findings.
+func fallbackAnchorLine(filePath string, in EvalInput) int {
+	norm := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(filePath), "\\", "/"), "./")
+	if norm == "" {
+		return 0
+	}
+	if in.Blast != nil {
+		best := 0
+		for _, seed := range in.Blast.Seeds {
+			seedPath := strings.TrimPrefix(strings.ReplaceAll(strings.TrimSpace(seed.FilePath), "\\", "/"), "./")
+			if seedPath == norm && seed.StartLine > 0 && (best == 0 || seed.StartLine < best) {
+				best = seed.StartLine
+			}
+		}
+		if best > 0 {
+			return best
+		}
+	}
+	return 1
+}
+
 // Evaluate combines range verification and blast qualification into a single
 // deterministic, fail-closed Report.
 func Evaluate(in EvalInput) Report {
@@ -205,6 +247,9 @@ func Evaluate(in EvalInput) Report {
 		if g.Line != nil {
 			line = *g.Line
 		}
+		if line <= 0 && path != "" {
+			line = fallbackAnchorLine(path, in)
+		}
 		if g.GapType == "stub_declared" {
 			stubAllowed = append(stubAllowed, StubAllowedItem{
 				Path: redactSecretPath(path),
@@ -247,6 +292,9 @@ func Evaluate(in EvalInput) Report {
 			if g.Line != nil {
 				line = *g.Line
 			}
+			if line <= 0 && path != "" {
+				line = fallbackAnchorLine(path, in)
+			}
 			// Structural findings default to advisory mode in PR gate and always
 			// use privacy-safe FixedGapMessage text and redacted paths.
 			item := FindingItem{
@@ -279,6 +327,7 @@ func Evaluate(in EvalInput) Report {
 				Blocking:   blocking,
 				HardSafety: false,
 				Path:       redactedPath,
+				Line:       fallbackAnchorLine(c.Path, in),
 				Message:    FixedGapMessage(GapTypeSymbolCollision),
 			}
 			findings = append(findings, item)
@@ -476,12 +525,17 @@ func Evaluate(in EvalInput) Report {
 				continue
 			}
 			previewFindingSeq++
+			line := sym.SpanStart
+			if line <= 0 {
+				line = fallbackAnchorLine(path, in)
+			}
 			item := FindingItem{
 				ID:       fmt.Sprintf("%s_%d", gapType, previewFindingSeq),
 				GapType:  gapType,
 				Severity: "high",
 				Blocking: blockingBreaking,
 				Path:     redactedPath,
+				Line:     line,
 				Message:  FixedGapMessage(gapType),
 			}
 			findings = append(findings, item)
@@ -525,7 +579,7 @@ func Evaluate(in EvalInput) Report {
 				Message: FixedDegradedMessage("shape_check_incomplete"),
 			})
 		}
-		seenMismatch := make(map[string]struct{})
+		seenMismatch := make(map[string]devmap.ShapeCheckItem)
 		var mismatchKeys []string
 		collectMismatch := func(c devmap.ShapeCheckItem) {
 			if !c.Mismatch && len(c.MissingInHandler) == 0 {
@@ -536,7 +590,7 @@ func Evaluate(in EvalInput) Report {
 				key = c.Verb + " " + c.Route
 			}
 			if _, dup := seenMismatch[key]; !dup {
-				seenMismatch[key] = struct{}{}
+				seenMismatch[key] = c
 				mismatchKeys = append(mismatchKeys, key)
 			}
 		}
@@ -548,12 +602,19 @@ func Evaluate(in EvalInput) Report {
 		}
 		sort.Strings(mismatchKeys)
 		shapeMismatchCount = len(mismatchKeys)
-		for i := range mismatchKeys {
+		for i, key := range mismatchKeys {
+			c := seenMismatch[key]
+			line := c.SpanStart
+			if line <= 0 && c.File != "" {
+				line = fallbackAnchorLine(c.File, in)
+			}
 			item := FindingItem{
 				ID:       fmt.Sprintf("api_shape_mismatch_%d", i+1),
 				GapType:  "api_shape_mismatch",
 				Severity: "high",
 				Blocking: blockingBreaking,
+				Path:     redactSecretPath(c.File),
+				Line:     line,
 				Message:  FixedGapMessage("api_shape_mismatch"),
 			}
 			findings = append(findings, item)
@@ -596,6 +657,7 @@ func Evaluate(in EvalInput) Report {
 					Severity: "error",
 					Blocking: mode == "enforce",
 					Path:     redactSecretPath(p),
+					Line:     fallbackAnchorLine(p, in),
 					Message:  FixedGapMessage("merge_tree_conflict"),
 				}
 				findings = append(findings, item)
@@ -634,6 +696,13 @@ func Evaluate(in EvalInput) Report {
 		notices = append(notices, NoticeItem{
 			Code:    "stub_ast_not_applicable",
 			Message: "AST stub/test rigor checks are not applicable to the changed file types.",
+		})
+	}
+	for _, n := range structEval.Notices {
+		notices = append(notices, NoticeItem{
+			Code:    n.Code,
+			Path:    redactSecretPath(n.Path),
+			Message: FixedNoticeMessage(n.Code),
 		})
 	}
 	var structuralSummary *StructuralSummary

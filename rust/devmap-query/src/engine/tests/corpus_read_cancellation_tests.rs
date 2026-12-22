@@ -239,6 +239,8 @@ fn locating_dead_evidence_stops_between_source_reads() {
         delta_status: None,
         test_reachability: None,
         test_caller_count: None,
+        span_start: None,
+        span_end: None,
     };
     let mut rows = vec![row("a.py"), row("b.py"), row("z.py")];
 

@@ -76,12 +76,27 @@ pub const DEAD_CLUSTER_CONFIDENCE: f32 = 0.5;
 /// `ExtractionCoverage::cap_cluster`, which compounds over the membership.
 pub const DEAD_CLUSTER_QUALIFIED_CONFIDENCE: f32 = 0.4;
 
+/// One member symbol of a [`DeadClusterReport`] with its resolved 1-based AST line span.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DeadClusterMember {
+    pub id: String,
+    pub file_path: String,
+    pub symbol_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_start: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_end: Option<u32>,
+}
+
 /// A group of symbols that reference only each other, reachable from nothing.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct DeadClusterReport {
     pub cluster_id: u32,
     /// Graph ids of the members, sorted, capped at [`DEAD_CLUSTER_MEMBER_CAP`].
     pub members: Vec<String>,
+    /// Resolved member entries carrying exact 1-based AST line spans when available.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub member_spans: Vec<DeadClusterMember>,
     /// The real membership count, never the length of `members`.
     pub size: usize,
     pub confidence: f32,
@@ -701,6 +716,7 @@ pub(crate) fn dead_clusters_with_peeled<R: ResolutionView>(
         found.push(DeadClusterReport {
             cluster_id: pending.cluster_id,
             members: pending.member_names.into_iter().take(shown).collect(),
+            member_spans: Vec::new(),
             size,
             confidence,
             reason,
@@ -1497,6 +1513,7 @@ pub fn summarize_repo_scc(
             local_dead_clusters.push(DeadClusterReport {
                 cluster_id: idx as u32,
                 members: p.sample_members.into_iter().take(shown).collect(),
+                member_spans: Vec::new(),
                 size: p.size,
                 confidence,
                 reason,
@@ -2286,6 +2303,7 @@ pub fn merge_partitioned_dead_clusters(
             DeadClusterReport {
                 cluster_id: 0,
                 members: p.sample_members.into_iter().take(shown).collect(),
+                member_spans: Vec::new(),
                 size: p.size,
                 confidence,
                 reason,

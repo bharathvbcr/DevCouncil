@@ -571,9 +571,10 @@ struct RouteRow {
     /// older than route nodes — which still groups by verb and path because
     /// that is all such an edge carries.
     node_id: Option<String>,
-    /// The declaring file and the line it is declared on, from the node.
+    /// The declaring file and the line range it is declared on, from the node.
     file: Option<String>,
     line: Option<u64>,
+    end_line: Option<u64>,
     /// The framework the node declared. `None` on an edge-only row, which is
     /// what keeps a null `framework` meaning "not seen" rather than "none".
     framework: Option<String>,
@@ -735,6 +736,7 @@ fn routes_from_graph(graph: &Value) -> (Vec<RouteRow>, RouteProvenance) {
             node_id,
             file: accum.file,
             line: accum.line,
+            end_line: None,
             framework: accum.framework,
             middleware: accum.middleware,
             registered: accum.registered.into_iter().collect(),
@@ -949,6 +951,10 @@ pub fn route_map(root: &Path, graph: &Value, budget: &ScanBudget) -> Value {
                 Some(line) => Value::from(line),
                 None => Value::Null,
             },
+            "end_line": match row.end_line {
+                Some(end_line) => Value::from(end_line),
+                None => Value::Null,
+            },
             "handlers": handlers,
             "handler_keys": if handler_keys_available { json!(handler_keys.into_iter().collect::<Vec<_>>()) } else { Value::Null },
             "handler_keys_available": handler_keys_available,
@@ -1159,10 +1165,15 @@ pub fn shape_check_over(mapped: &Value, route_filter: Option<&str>) -> Value {
             "agrees_on_what_was_scanned"
         };
 
+        let span_start = route["line"].as_u64().filter(|&n| n > 0);
+        let span_end = route["end_line"].as_u64().filter(|&n| n > 0).or(span_start);
         checks.push(json!({
             "route": route["path"],
             "verb": route["verb"],
             "route_id": route["id"],
+            "file": route["file"],
+            "span_start": span_start,
+            "span_end": span_end,
             "handler_keys": route["handler_keys"],
             "handler_keys_available": available,
             "consumer_keys": consumer_keys.iter().collect::<Vec<_>>(),
@@ -1494,6 +1505,7 @@ fn routes_from_store(
         handlers: BTreeSet<String>,
         file: Option<String>,
         line: Option<u64>,
+        end_line: Option<u64>,
         framework: Option<String>,
         middleware: Option<Vec<Value>>,
         registered: BTreeSet<String>,
@@ -1533,9 +1545,13 @@ fn routes_from_store(
             start_byte: route.span_start,
             end_byte: route.span_end,
         };
-        let line = cached_line_index(root, &route.path, route.content_hash, &mut line_cache)
-            .map(|lines| crate::engine::byte_span_to_line_range_in(lines, &span).0 as u64)
-            .unwrap_or(0);
+        let (line, end_line) =
+            cached_line_index(root, &route.path, route.content_hash, &mut line_cache)
+                .map(|lines| {
+                    let (start, end) = crate::engine::byte_span_to_line_range_in(lines, &span);
+                    (start as u64, end as u64)
+                })
+                .unwrap_or((0, 0));
         let middleware = route
             .middleware_json
             .as_deref()
@@ -1544,6 +1560,7 @@ fn routes_from_store(
         let entry = by_route.entry(key.clone()).or_default();
         entry.file = Some(route.path);
         entry.line = Some(line);
+        entry.end_line = (end_line > 0).then_some(end_line);
         entry.framework = (!route.framework.is_empty()).then_some(route.framework);
         if middleware.is_some() {
             provenance.routes_with_middleware_producer += 1;
@@ -1598,6 +1615,7 @@ fn routes_from_store(
             node_id,
             file: accum.file,
             line: accum.line,
+            end_line: accum.end_line,
             framework: accum.framework,
             middleware: accum.middleware,
             registered: accum.registered.into_iter().collect(),

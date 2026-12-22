@@ -208,7 +208,9 @@ func TestEvaluateStructuralDiagnosticsFailsClosedOnIncomplete(t *testing.T) {
 		},
 		GraphIntel: devmap.DiagnosticsGraphIntel{
 			HotspotsComputed:          false,
+			HotspotsStatus:            "not_run",
 			HotspotsUnavailableReason: "churn disabled",
+			IncompleteReason:          "graph intel torn snapshot",
 		},
 	}
 	res := EvaluateStructuralDiagnostics("T-1", diag, nil, []string{"pkg/a.go"}, "enforce")
@@ -219,7 +221,6 @@ func TestEvaluateStructuralDiagnosticsFailsClosedOnIncomplete(t *testing.T) {
 	for _, want := range []string{
 		DegradedDiagnosticsDeadIncomplete,
 		DegradedDiagnosticsDeadClustersIncomplete,
-		DegradedDiagnosticsDeadTruncated,
 		DegradedDiagnosticsUnwiredIncomplete,
 		DegradedDiagnosticsClonesIncomplete,
 		DegradedDiagnosticsGraphIntelIncomplete,
@@ -228,8 +229,139 @@ func TestEvaluateStructuralDiagnosticsFailsClosedOnIncomplete(t *testing.T) {
 			t.Fatalf("expected degraded code %q, got %+v", want, res.Degraded)
 		}
 	}
-	if !res.Report.Available || !res.Report.Degraded || res.Report.GenerationID != 1 || len(res.Report.DegradedReasons) != 6 {
-		t.Fatalf("expected degraded report with 6 reasons, got %+v", res.Report)
+	noticeCodes := map[string]bool{}
+	for _, n := range res.Notices {
+		noticeCodes[n.Code] = true
+	}
+	for _, want := range []string{
+		NoticeDiagnosticsDeadTruncated,
+		NoticeDiagnosticsHotspotsNotRun,
+	} {
+		if !noticeCodes[want] {
+			t.Fatalf("expected notice code %q, got %+v", want, res.Notices)
+		}
+	}
+	if !res.Report.Available || !res.Report.Degraded || res.Report.GenerationID != 1 || len(res.Report.DegradedReasons) != 5 || len(res.Report.NoticeReasons) != 2 {
+		t.Fatalf("expected degraded report with 5 degraded reasons and 2 notice reasons, got %+v", res.Report)
+	}
+}
+
+func TestEvaluateStructuralDiagnosticsRepoGapVsScopeGapAndExactSpans(t *testing.T) {
+	gen := 7
+	// 1. Repo-wide gap outside PR scope + display truncation + hotspots not_run
+	//    must be notices (Report.Degraded == false), never hard degraded.
+	diagRepoOnly := &devmap.Diagnostics{
+		SchemaVersion: 1,
+		Resolution:    []byte(`"Available"`),
+		GenerationID:  &gen,
+		Dead: devmap.DiagnosticsDead{
+			WalkIncomplete:        "42 unresolved calls repo-wide",
+			RepoCoverageGap:       "42 unresolved calls repo-wide",
+			ScopeCoverageGap:      "",
+			DeadClustersTruncated: 3,
+			Items: []devmap.DeadSymbol{
+				{
+					FilePath:   "pkg/a.go",
+					Name:       "unusedHelper",
+					Confidence: 0.9,
+					SpanStart:  14,
+					SpanEnd:    20,
+				},
+			},
+			DeadClusters: []devmap.DeadCluster{
+				{
+					ClusterID:  1,
+					Members:    []string{"pkg/a.go::cycleA", "pkg/a.go::cycleB"},
+					MemberSpans: []devmap.DeadClusterMember{
+						{ID: "pkg/a.go::cycleA", FilePath: "pkg/a.go", SymbolName: "cycleA", SpanStart: 28, SpanEnd: 31},
+						{ID: "pkg/a.go::cycleB", FilePath: "pkg/a.go", SymbolName: "cycleB", SpanStart: 33, SpanEnd: 36},
+					},
+					Size:       2,
+					Confidence: 0.5,
+				},
+			},
+		},
+		Clones: devmap.DiagnosticsClones{
+			Groups: devmap.DiagnosticsCloneGroups{
+				Truncated: true,
+				Hidden:    4,
+				Items: []devmap.CloneGroup{
+					{
+						Kind:      "Exact",
+						Signature: 0xabc,
+						MinNodes:  20,
+						Members: []devmap.CloneMember{
+							{FilePath: "pkg/a.go", SymbolName: "dupA", SpanStart: 400, SpanEnd: 520, StartLine: 45, EndLine: 55},
+							{FilePath: "pkg/b.go", SymbolName: "dupB", SpanStart: 100, SpanEnd: 220, StartLine: 10, EndLine: 20},
+						},
+					},
+				},
+			},
+		},
+		GraphIntel: devmap.DiagnosticsGraphIntel{
+			HotspotsComputed:          false,
+			HotspotsStatus:            "not_run",
+			HotspotsUnavailableReason: "churn skipped by caller (--no-churn)",
+			DisplayTruncated:          true,
+			GodNodesTruncated:         true,
+			GodNodes: []devmap.GodNode{
+				{ID: "pkg/a.go::Hub", Path: "pkg/a.go", Name: "Hub", Degree: 50, FanIn: 25, FanOut: 25, SpanStart: 72, SpanEnd: 110},
+			},
+		},
+	}
+	res := EvaluateStructuralDiagnostics("T-2", diagRepoOnly, nil, []string{"pkg/a.go"}, "enforce")
+	if res.Report.Degraded || len(res.Degraded) != 0 {
+		t.Fatalf("expected zero degraded signals for repo-only gap + display truncations + hotspots not_run, got degraded=%+v", res.Degraded)
+	}
+	gotNotices := map[string]bool{}
+	for _, n := range res.Notices {
+		gotNotices[n.Code] = true
+	}
+	for _, want := range []string{
+		NoticeDiagnosticsRepoCoverageGap,
+		NoticeDiagnosticsDeadTruncated,
+		NoticeDiagnosticsClonesTruncated,
+		NoticeDiagnosticsHotspotsNotRun,
+		NoticeDiagnosticsGraphIntelTruncated,
+	} {
+		if !gotNotices[want] {
+			t.Fatalf("expected notice %q, got %+v", want, res.Notices)
+		}
+	}
+	lineByType := map[string]int{}
+	for _, g := range res.Gaps {
+		if g.Line != nil {
+			lineByType[g.GapType] = *g.Line
+		}
+	}
+	if lineByType["dead_symbol"] != 14 {
+		t.Fatalf("expected dead_symbol line 14, got %d", lineByType["dead_symbol"])
+	}
+	if lineByType["stranded_code"] != 28 {
+		t.Fatalf("expected stranded_code line 28, got %d", lineByType["stranded_code"])
+	}
+	if lineByType["duplicate_code"] != 45 {
+		t.Fatalf("expected duplicate_code line 45 (StartLine, not byte offset), got %d", lineByType["duplicate_code"])
+	}
+	if lineByType["structural_bloat"] != 72 {
+		t.Fatalf("expected god_node structural_bloat line 72, got %d", lineByType["structural_bloat"])
+	}
+
+	// 2. Scope-touching coverage gap MUST fail closed as DegradedDiagnosticsDeadIncomplete.
+	diagScoped := &devmap.Diagnostics{
+		SchemaVersion: 1,
+		Resolution:    []byte(`"Available"`),
+		GenerationID:  &gen,
+		Dead: devmap.DiagnosticsDead{
+			WalkIncomplete:   "1 unresolved call in pkg/a.go",
+			RepoCoverageGap:  "1 unresolved call in pkg/a.go",
+			ScopeCoverageGap: "1 unresolved call touches scoped files",
+		},
+		GraphIntel: devmap.DiagnosticsGraphIntel{HotspotsComputed: true, HotspotsStatus: "computed"},
+	}
+	resScoped := EvaluateStructuralDiagnostics("T-3", diagScoped, nil, []string{"pkg/a.go"}, "enforce")
+	if !resScoped.Report.Degraded || len(resScoped.Degraded) != 1 || resScoped.Degraded[0].Code != DegradedDiagnosticsDeadIncomplete {
+		t.Fatalf("expected scope_coverage_gap to degrade fail-closed, got degraded=%+v notices=%+v", resScoped.Degraded, resScoped.Notices)
 	}
 }
 

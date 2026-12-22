@@ -802,6 +802,8 @@ fn build_history_separates_confident_ambiguous_and_unmeasured_values() {
             delta_status: None,
             test_reachability: None,
             test_caller_count: None,
+            span_start: None,
+            span_end: None,
         },
         DeadSymbolReport {
             symbol_name: "ambiguous".into(),
@@ -813,6 +815,8 @@ fn build_history_separates_confident_ambiguous_and_unmeasured_values() {
             delta_status: None,
             test_reachability: None,
             test_caller_count: None,
+            span_start: None,
+            span_end: None,
         },
         DeadSymbolReport {
             symbol_name: "namesake".into(),
@@ -829,6 +833,8 @@ fn build_history_separates_confident_ambiguous_and_unmeasured_values() {
             delta_status: None,
             test_reachability: None,
             test_caller_count: None,
+            span_start: None,
+            span_end: None,
         },
         DeadSymbolReport {
             symbol_name: "exempt".into(),
@@ -840,6 +846,8 @@ fn build_history_separates_confident_ambiguous_and_unmeasured_values() {
             delta_status: None,
             test_reachability: None,
             test_caller_count: None,
+            span_start: None,
+            span_end: None,
         },
     ];
 

@@ -186,6 +186,8 @@ pub fn semantic_snapshots_from_store(
         items,
         resolution: ResolutionAvailability::Available,
         walk_incomplete: None,
+        repo_coverage_gap: None,
+        scope_coverage_gap: None,
         honesty: crate::honesty::HonestySummary::default(),
         rungs: None,
         dead_clusters: None,
@@ -282,6 +284,8 @@ pub fn semantic_snapshots(
         items: resp.items,
         resolution: resp.resolution,
         walk_incomplete: None,
+        repo_coverage_gap: None,
+        scope_coverage_gap: None,
         honesty: crate::honesty::HonestySummary::default(),
         rungs: None,
         // A snapshot re-frames one answer's counters; it does not produce a

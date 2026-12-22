@@ -1184,6 +1184,177 @@ impl StoreQueryEngine<'_> {
         Ok(holes.into_iter().any(matters).then_some(corpus))
     }
 
+    /// Compute repository-wide and PR/path-scoped coverage gaps for `dead_symbols`.
+    ///
+    /// Returns `(repo_coverage_gap, scope_coverage_gap)`:
+    /// - `repo_coverage_gap` always carries the full repository-wide analysis
+    ///   status, unresolved attribution disclosure, and parse-failure note so no
+    ///   incomplete graph answer is ever hidden.
+    /// - `scope_coverage_gap` is `None` when `scoped_paths` is empty. When
+    ///   `scoped_paths` is non-empty, it is populated only when a fatal/corpus-wide
+    ///   analysis failure occurred, a parse failure touches a scoped path, or
+    ///   unresolved attribution sites touch the scoped files or their radius ledger.
+    pub(super) fn scoped_dead_coverage_gaps(
+        &self,
+        generation: u32,
+        analysis: Option<&devmap_analyze::model::AnalysisDisclosure>,
+        scoped_paths: &[String],
+    ) -> anyhow::Result<(Option<String>, Option<String>)> {
+        let (failed_total, failed_paths) = if let Some(stacked) = self.stacked {
+            stacked.latest_parse_failures()?
+        } else {
+            self.store.latest_parse_failures()?
+        };
+        let repo_failed = failed_parse_note(failed_total, &failed_paths);
+        let repo_gap =
+            devmap_analyze::combine_reasons(analysis_coverage_gap(analysis), repo_failed);
+
+        if scoped_paths.is_empty() {
+            return Ok((repo_gap, None));
+        }
+
+        let mut scope_gap: Option<String> = None;
+
+        // 1. Corpus-wide / fatal analysis status failure affects every scope.
+        if let Some(status_gap) = analysis_status_gap(analysis) {
+            let is_corpus_wide = match analysis {
+                Some(a) => match &a.status {
+                    devmap_analyze::model::AnalysisStatus::Timeout { .. } => true,
+                    devmap_analyze::model::AnalysisStatus::Partial { .. } => a
+                        .partial_causes
+                        .as_ref()
+                        .is_none_or(|causes| causes.corpus_wide),
+                    _ => false,
+                },
+                None => true,
+            };
+            if is_corpus_wide {
+                scope_gap = devmap_analyze::combine_reasons(scope_gap, Some(status_gap));
+            }
+        }
+
+        // 2. Parse failures touching scoped paths.
+        if failed_total > 0 {
+            let scoped_failed: Vec<String> = failed_paths
+                .iter()
+                .filter(|p| {
+                    scoped_paths
+                        .iter()
+                        .any(|scope| devmap_analyze::path_is_under(p, scope))
+                })
+                .cloned()
+                .collect();
+            if !scoped_failed.is_empty() {
+                scope_gap = devmap_analyze::combine_reasons(
+                    scope_gap,
+                    failed_parse_note(scoped_failed.len(), &scoped_failed),
+                );
+            } else if failed_total > failed_paths.len() {
+                // Parse failure list was capped; check full generation coverage gap rows
+                // for parse failures under scoped paths, failing closed if unreadable/capped.
+                let label = devmap_analyze::ExtractionGap::ParseFailed.label();
+                match self
+                    .store
+                    .coverage_gap_rows_in(generation, &[label], MAX_SCOPED_GAP_ROWS)?
+                {
+                    Some((rows, total)) if total <= rows.len() => {
+                        let matched: Vec<String> = rows
+                            .into_iter()
+                            .map(|(_, path, _)| path)
+                            .filter(|p| {
+                                scoped_paths
+                                    .iter()
+                                    .any(|scope| devmap_analyze::path_is_under(p, scope))
+                            })
+                            .collect();
+                        if !matched.is_empty() {
+                            scope_gap = devmap_analyze::combine_reasons(
+                                scope_gap,
+                                failed_parse_note(matched.len(), &matched),
+                            );
+                        }
+                    }
+                    _ => {
+                        scope_gap = devmap_analyze::combine_reasons(
+                            scope_gap,
+                            Some(format!(
+                                "{failed_total} file(s) failed to parse and the failure list exceeded the scoped check cap; whether a scoped file failed to parse is unknown"
+                            )),
+                        );
+                    }
+                }
+            }
+        }
+
+        // 3. Unresolved attribution sites touching scoped files or their radius ledger.
+        let has_repo_unresolved = analysis.is_some_and(|a| {
+            attribution_coverage_gap(a.unresolved_calls, a.resolution_rate.as_ref()).is_some()
+        });
+        if has_repo_unresolved {
+            match self.store.symbols_in_paths_in_generation(
+                generation,
+                scoped_paths,
+                MAX_RADIUS_LEDGER_KEYS,
+            )? {
+                None => {
+                    scope_gap = devmap_analyze::combine_reasons(
+                        scope_gap,
+                        Some(format!(
+                            "generation {generation} was pruned before scoped coverage could be verified"
+                        )),
+                    );
+                }
+                Some((syms, truncated)) => {
+                    if truncated {
+                        scope_gap = devmap_analyze::combine_reasons(
+                            scope_gap,
+                            Some(format!(
+                                "scoped paths declare more than {MAX_RADIUS_LEDGER_KEYS} symbols, exceeding the scoped attribution ledger check cap"
+                            )),
+                        );
+                    }
+                    let mut reached_symbols: BTreeSet<(String, String)> = BTreeSet::new();
+                    let mut reached_files: BTreeSet<(String, String)> = BTreeSet::new();
+                    for sym in &syms {
+                        if sym.kind != "file" {
+                            reached_symbols.insert((sym.qualified_name.clone(), sym.path.clone()));
+                        }
+                        reached_files.insert((sym.path.clone(), sym.path.clone()));
+                    }
+                    for path in scoped_paths {
+                        reached_files.insert((path.clone(), path.clone()));
+                    }
+                    let summary = self.generation_summary(Some(generation))?;
+                    if !reached_symbols.is_empty() {
+                        if let Some(caller_gap) = self.radius_attribution_gap_with_summary(
+                            Some(generation),
+                            analysis,
+                            &reached_symbols,
+                            RadiusSide::Callers,
+                            summary.as_deref(),
+                        )? {
+                            scope_gap =
+                                devmap_analyze::combine_reasons(scope_gap, Some(caller_gap));
+                        }
+                    }
+                    if !reached_files.is_empty() {
+                        if let Some(file_gap) = self.radius_attribution_gap_with_summary(
+                            Some(generation),
+                            analysis,
+                            &reached_files,
+                            RadiusSide::FileCallees,
+                            summary.as_deref(),
+                        )? {
+                            scope_gap = devmap_analyze::combine_reasons(scope_gap, Some(file_gap));
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok((repo_gap, scope_gap))
+    }
+
     /// Falls back to the repository-wide sentence wherever the specific check
     /// cannot run — no generation on the index, a classification breakdown
     /// that is missing or inconsistent — because a check that could not run

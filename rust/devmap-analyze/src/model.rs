@@ -71,6 +71,12 @@ pub struct DeadSymbolReport {
     /// for `TestedOnly`, `None` for exempt or legacy rows).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub test_caller_count: Option<u32>,
+    /// 1-based AST start line of the symbol declaration, populated at query time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_start: Option<u32>,
+    /// 1-based AST end line of the symbol declaration, populated at query time.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_end: Option<u32>,
 }
 
 impl DeadEvidence {
@@ -492,6 +498,8 @@ mod disclosure_tests {
                     delta_status: None,
                     test_reachability: None,
                     test_caller_count: None,
+                    span_start: None,
+                    span_end: None,
                 })
                 .collect(),
             communities: Vec::new(),

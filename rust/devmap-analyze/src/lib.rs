@@ -48,10 +48,10 @@ pub use clones::{
 };
 pub use clustering::{detect_communities, detect_communities_with_packages, CommunityDetection};
 pub use dead_clusters::{
-    dead_clusters, merge_partitioned_dead_clusters, summarize_repo_scc, DeadClusterReport,
-    DeadClusterScan, FileDeclDep, QuotientNode, RepoFileDeclSummary, RepoSccSummary, SinkSccNode,
-    UnreachableFileEntry, DEAD_CLUSTER_CAP, DEAD_CLUSTER_CONFIDENCE, DEAD_CLUSTER_MEMBER_CAP,
-    DEAD_CLUSTER_QUALIFIED_CONFIDENCE,
+    dead_clusters, merge_partitioned_dead_clusters, summarize_repo_scc, DeadClusterMember,
+    DeadClusterReport, DeadClusterScan, FileDeclDep, QuotientNode, RepoFileDeclSummary,
+    RepoSccSummary, SinkSccNode, UnreachableFileEntry, DEAD_CLUSTER_CAP, DEAD_CLUSTER_CONFIDENCE,
+    DEAD_CLUSTER_MEMBER_CAP, DEAD_CLUSTER_QUALIFIED_CONFIDENCE,
 };
 pub use graph_intel::{
     compute_precomputed_intel, compute_precomputed_intel_view, god_node_path_and_name, graph_intel,
@@ -232,7 +232,9 @@ fn analyze_with_packages_inner<R: ResolutionView>(
         .unwrap_or_else(|| resolution.unresolved_len());
     let resolution_rate = match unresolved_summary {
         Some(summary) => crate::resolution_rate::resolution_rate_with_summary_view(
-            extractions, resolution, summary,
+            extractions,
+            resolution,
+            summary,
         ),
         None => crate::resolution_rate::resolution_rate_view(extractions, resolution),
     };

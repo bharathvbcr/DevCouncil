@@ -21,12 +21,26 @@ const (
 	DegradedDiagnosticsGraphIntelIncomplete   = "diagnostics_graph_intel_incomplete"
 )
 
+// Structured notice codes for DevMap structural diagnostics that disclose
+// repository-wide coverage gaps outside PR scope, display-cap truncations,
+// or optional passes that did not run (status: not_run).
+const (
+	NoticeDiagnosticsRepoCoverageGap     = "diagnostics_repo_coverage_gap"
+	NoticeDiagnosticsDeadTruncated       = "diagnostics_dead_truncated"
+	NoticeDiagnosticsClonesTruncated     = "diagnostics_clones_truncated"
+	NoticeDiagnosticsHotspotsNotRun      = "diagnostics_hotspots_not_run"
+	NoticeDiagnosticsGraphIntelTruncated = "diagnostics_graph_intel_truncated"
+)
+
 // StructuralEvalResult holds the canonical gaps, fail-closed degraded
-// signals, and summary report produced from one DevMap diagnostics envelope.
+// signals, non-blocking notices, and summary report produced from one
+// DevMap diagnostics envelope.
 type StructuralEvalResult struct {
 	Gaps            []Gap
 	Degraded        []RangeDegraded
 	DegradedReasons []string
+	Notices         []RangeDegraded
+	NoticeReasons   []string
 	Report          StructuralReport
 }
 
@@ -103,6 +117,18 @@ func EvaluateStructuralDiagnostics(
 		out.Report.Degraded = true
 		out.Report.DegradedReasons = append(out.Report.DegradedReasons, reason)
 	}
+	addNotice := func(code, detail string) {
+		out.Notices = append(out.Notices, RangeDegraded{
+			Code:   code,
+			Detail: detail,
+		})
+		reason := code
+		if detail != "" {
+			reason = code + ": " + detail
+		}
+		out.NoticeReasons = append(out.NoticeReasons, reason)
+		out.Report.NoticeReasons = append(out.Report.NoticeReasons, reason)
+	}
 
 	if diagErr != nil {
 		addDegraded(DegradedDiagnosticsUnavailable, diagErr.Error())
@@ -135,47 +161,56 @@ func EvaluateStructuralDiagnostics(
 		return false
 	}
 
-	// Fail-closed completeness checks across all four diagnostic passes.
-	if strings.TrimSpace(diag.Dead.WalkIncomplete) != "" {
+	// Fail-closed completeness checks vs. non-blocking disclosure notices.
+	// - scope_coverage_gap (or legacy walk_incomplete without repo/scope split)
+	//   degrades fail-closed.
+	// - repo_coverage_gap (when scope_coverage_gap is empty), display-cap
+	//   truncations, and hotspots not_run are disclosed as notices.
+	if strings.TrimSpace(diag.Dead.ScopeCoverageGap) != "" {
+		addDegraded(DegradedDiagnosticsDeadIncomplete, diag.Dead.ScopeCoverageGap)
+	} else if strings.TrimSpace(diag.Dead.RepoCoverageGap) != "" {
+		addNotice(NoticeDiagnosticsRepoCoverageGap, diag.Dead.RepoCoverageGap)
+	} else if strings.TrimSpace(diag.Dead.WalkIncomplete) != "" {
 		addDegraded(DegradedDiagnosticsDeadIncomplete, diag.Dead.WalkIncomplete)
 	}
 	if strings.TrimSpace(diag.Dead.DeadClustersIncomplete) != "" {
 		addDegraded(DegradedDiagnosticsDeadClustersIncomplete, diag.Dead.DeadClustersIncomplete)
 	}
 	if diag.Dead.DeadClustersTruncated > 0 || diag.Dead.Truncated {
-		addDegraded(
-			DegradedDiagnosticsDeadTruncated,
+		addNotice(
+			NoticeDiagnosticsDeadTruncated,
 			fmt.Sprintf("dead items truncated=%t, dead_clusters_truncated=%d", diag.Dead.Truncated, diag.Dead.DeadClustersTruncated),
 		)
 	}
 	if strings.TrimSpace(diag.Unwired.IncompleteReason) != "" {
 		addDegraded(DegradedDiagnosticsUnwiredIncomplete, diag.Unwired.IncompleteReason)
 	}
-	if strings.TrimSpace(diag.Clones.Groups.WalkIncomplete) != "" || diag.Clones.Groups.Truncated {
-		detail := diag.Clones.Groups.WalkIncomplete
-		if detail == "" {
-			detail = fmt.Sprintf("clones truncated (hidden=%d)", diag.Clones.Groups.Hidden)
-		}
-		addDegraded(DegradedDiagnosticsClonesIncomplete, detail)
+	if strings.TrimSpace(diag.Clones.Groups.WalkIncomplete) != "" {
+		addDegraded(DegradedDiagnosticsClonesIncomplete, diag.Clones.Groups.WalkIncomplete)
+	}
+	if diag.Clones.Groups.Truncated {
+		addNotice(
+			NoticeDiagnosticsClonesTruncated,
+			fmt.Sprintf("clones truncated (hidden=%d)", diag.Clones.Groups.Hidden),
+		)
 	}
 	gi := diag.GraphIntel
-	if strings.TrimSpace(gi.IncompleteReason) != "" ||
-		!gi.HotspotsComputed ||
+	if strings.TrimSpace(gi.IncompleteReason) != "" {
+		addDegraded(DegradedDiagnosticsGraphIntelIncomplete, gi.IncompleteReason)
+	}
+	if !gi.HotspotsComputed || strings.EqualFold(strings.TrimSpace(gi.HotspotsStatus), "not_run") {
+		reason := gi.HotspotsUnavailableReason
+		if reason == "" {
+			reason = "hotspots_status=not_run"
+		}
+		addNotice(NoticeDiagnosticsHotspotsNotRun, reason)
+	}
+	if gi.DisplayTruncated ||
 		gi.GodNodesTruncated ||
 		gi.CircularImportsTruncated ||
 		gi.HotspotsTruncated ||
 		gi.HotspotsChurnTruncated {
 		var parts []string
-		if gi.IncompleteReason != "" {
-			parts = append(parts, gi.IncompleteReason)
-		}
-		if !gi.HotspotsComputed {
-			reason := gi.HotspotsUnavailableReason
-			if reason == "" {
-				reason = "hotspots_computed=false"
-			}
-			parts = append(parts, reason)
-		}
 		if gi.GodNodesTruncated {
 			parts = append(parts, "god_nodes truncated")
 		}
@@ -188,7 +223,10 @@ func EvaluateStructuralDiagnostics(
 		if gi.HotspotsChurnTruncated {
 			parts = append(parts, "hotspots churn truncated")
 		}
-		addDegraded(DegradedDiagnosticsGraphIntelIncomplete, strings.Join(parts, "; "))
+		if len(parts) == 0 {
+			parts = append(parts, "graph_intel display truncated")
+		}
+		addNotice(NoticeDiagnosticsGraphIntelTruncated, strings.Join(parts, "; "))
 	}
 
 	// 1. Unwired files -> unwired_file
@@ -232,7 +270,10 @@ func EvaluateStructuralDiagnostics(
 			evidence = append(evidence, "note:"+*sym.ExemptionReason)
 		}
 		var linePtr *int
-		if sym.Evidence != nil && sym.Evidence.FirstLine != nil && *sym.Evidence.FirstLine > 0 {
+		if sym.SpanStart > 0 {
+			l := sym.SpanStart
+			linePtr = &l
+		} else if sym.Evidence != nil && sym.Evidence.FirstLine != nil && *sym.Evidence.FirstLine > 0 {
 			l := *sym.Evidence.FirstLine
 			linePtr = &l
 		}
@@ -253,14 +294,27 @@ func EvaluateStructuralDiagnostics(
 	// 3. Abandoned dead clusters -> stranded_code
 	for _, cluster := range diag.Dead.DeadClusters {
 		matchedFile := ""
-		for _, member := range cluster.Members {
-			file := member
-			if idx := strings.Index(member, "::"); idx >= 0 {
-				file = member[:idx]
-			}
-			if inScope(file) {
-				matchedFile = file
+		var matchedLine *int
+		for _, ms := range cluster.MemberSpans {
+			if ms.FilePath != "" && inScope(ms.FilePath) {
+				matchedFile = ms.FilePath
+				if ms.SpanStart > 0 {
+					l := ms.SpanStart
+					matchedLine = &l
+				}
 				break
+			}
+		}
+		if matchedFile == "" {
+			for _, member := range cluster.Members {
+				file := member
+				if idx := strings.Index(member, "::"); idx >= 0 {
+					file = member[:idx]
+				}
+				if inScope(file) {
+					matchedFile = file
+					break
+				}
 			}
 		}
 		if matchedFile == "" {
@@ -290,15 +344,21 @@ func EvaluateStructuralDiagnostics(
 			RecommendedFix: "Restore the import or call that keeps this component reachable, or review whether the stranded component is intentionally unused.",
 			Blocking:       enforce && confident,
 			File:           filePtr(matchedFile),
+			Line:           matchedLine,
 		})
 	}
 
 	// 4. Duplicate bodies -> duplicate_code (advisory)
 	for _, group := range diag.Clones.Groups.Items {
 		matchedFile := ""
+		var matchedLine *int
 		for _, member := range group.Members {
 			if inScope(member.FilePath) {
 				matchedFile = member.FilePath
+				if member.StartLine > 0 {
+					l := member.StartLine
+					matchedLine = &l
+				}
 				break
 			}
 		}
@@ -322,6 +382,7 @@ func EvaluateStructuralDiagnostics(
 			RecommendedFix: "Extract shared logic or consolidate duplicated symbol bodies in " + matchedFile + ", or document why duplication is intentional.",
 			Blocking:       false,
 			File:           filePtr(matchedFile),
+			Line:           matchedLine,
 		})
 	}
 
@@ -355,6 +416,11 @@ func EvaluateStructuralDiagnostics(
 			continue
 		}
 		out.Report.StructuralBloat++
+		var linePtr *int
+		if node.SpanStart > 0 {
+			l := node.SpanStart
+			linePtr = &l
+		}
 		out.Gaps = append(out.Gaps, Gap{
 			ID:             StableGapID(taskID, "BLOAT-GOD-"+node.ID),
 			Severity:       "low",
@@ -365,6 +431,7 @@ func EvaluateStructuralDiagnostics(
 			RecommendedFix: "Review coupling around " + node.Path + " and consider decomposing responsibilities.",
 			Blocking:       false,
 			File:           filePtr(node.Path),
+			Line:           linePtr,
 		})
 	}
 	for _, spot := range gi.Hotspots {

@@ -36,6 +36,7 @@ type StructuralReport struct {
 	GenerationID     int                        `json:"generation_id,omitempty"`
 	Degraded         bool                       `json:"degraded"`
 	DegradedReasons  []string                   `json:"degraded_reasons,omitempty"`
+	NoticeReasons    []string                   `json:"notice_reasons,omitempty"`
 	GenerationDrift  bool                       `json:"generation_drift,omitempty"`
 	ScopedFiles      int                        `json:"scoped_files"`
 	UnwiredFiles     int                        `json:"unwired_files"`

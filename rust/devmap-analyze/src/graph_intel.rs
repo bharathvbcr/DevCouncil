@@ -85,6 +85,10 @@ pub struct GodNode {
     pub body_nodes: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub byte_span: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_start: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub span_end: Option<u32>,
 }
 
 /// One strongly connected component of the file import graph.
@@ -504,6 +508,8 @@ fn compute_god_nodes_iter<'a>(
                 fan_out: fan_out.get(id).copied().unwrap_or(0),
                 body_nodes,
                 byte_span,
+                span_start: None,
+                span_end: None,
             }
         })
         .collect()

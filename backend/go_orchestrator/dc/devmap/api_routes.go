@@ -22,6 +22,9 @@ type ShapeCheckItem struct {
 	Route                string   `json:"route"`
 	Verb                 string   `json:"verb"`
 	RouteID              string   `json:"route_id"`
+	File                 string   `json:"file,omitempty"`
+	SpanStart            int      `json:"span_start,omitempty"`
+	SpanEnd              int      `json:"span_end,omitempty"`
 	HandlerKeys          []string `json:"handler_keys"`
 	HandlerKeysAvailable bool     `json:"handler_keys_available"`
 	ConsumerKeys         []string `json:"consumer_keys"`

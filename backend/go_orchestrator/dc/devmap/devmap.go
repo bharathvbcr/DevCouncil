@@ -380,16 +380,29 @@ type DeadSymbol struct {
 	IsExempt        bool          `json:"is_exempt"`
 	ExemptionReason *string       `json:"exemption_reason"`
 	Evidence        *DeadEvidence `json:"evidence,omitempty"`
+	SpanStart       int           `json:"span_start,omitempty"`
+	SpanEnd         int           `json:"span_end,omitempty"`
+}
+
+// DeadClusterMember is one member symbol of a DeadCluster with its resolved
+// 1-based AST line span when available.
+type DeadClusterMember struct {
+	ID         string `json:"id"`
+	FilePath   string `json:"file_path"`
+	SymbolName string `json:"symbol_name"`
+	SpanStart  int    `json:"span_start,omitempty"`
+	SpanEnd    int    `json:"span_end,omitempty"`
 }
 
 // DeadCluster is a strongly-connected component of symbols reachable from
 // nothing outside the component.
 type DeadCluster struct {
-	ClusterID  uint32   `json:"cluster_id"`
-	Members    []string `json:"members"`
-	Size       int      `json:"size"`
-	Confidence float64  `json:"confidence"`
-	Reason     string   `json:"reason"`
+	ClusterID   uint32              `json:"cluster_id"`
+	Members     []string            `json:"members"`
+	MemberSpans []DeadClusterMember `json:"member_spans,omitempty"`
+	Size        int                 `json:"size"`
+	Confidence  float64             `json:"confidence"`
+	Reason      string              `json:"reason"`
 }
 
 // ExcludedLanguage summarizes uncalled symbols spared for one language.
@@ -1200,6 +1213,8 @@ type DiagnosticsDead struct {
 	TokensUsed             int                 `json:"tokens_used"`
 	Resolution             json.RawMessage     `json:"resolution"`
 	WalkIncomplete         string              `json:"walk_incomplete,omitempty"`
+	RepoCoverageGap        string              `json:"repo_coverage_gap,omitempty"`
+	ScopeCoverageGap       string              `json:"scope_coverage_gap,omitempty"`
 	Note                   string              `json:"note,omitempty"`
 	DeadClusters           []DeadCluster       `json:"dead_clusters"`
 	DeadClustersTruncated  int                 `json:"dead_clusters_truncated,omitempty"`
@@ -1255,8 +1270,10 @@ type DiagnosticsGraphIntel struct {
 	HotspotsTotal             int           `json:"hotspots_total"`
 	HotspotsTruncated         bool          `json:"hotspots_truncated"`
 	HotspotsComputed          bool          `json:"hotspots_computed"`
+	HotspotsStatus            string        `json:"hotspots_status,omitempty"`
 	HotspotsUnavailableReason string        `json:"hotspots_unavailable_reason,omitempty"`
 	HotspotsChurnTruncated    bool          `json:"hotspots_churn_truncated"`
+	DisplayTruncated          bool          `json:"display_truncated,omitempty"`
 	IncompleteReason          string        `json:"incomplete_reason,omitempty"`
 }
 

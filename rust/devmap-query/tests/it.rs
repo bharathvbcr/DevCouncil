@@ -135,6 +135,8 @@ mod paired_reads_are_one_generation;
 #[cfg(feature = "parse")]
 mod persisted_engine_answers;
 #[cfg(feature = "parse")]
+mod pr_scoped_completeness_and_spans;
+#[cfg(feature = "parse")]
 mod preview_containment;
 #[cfg(feature = "parse")]
 mod preview_unreadable_file;

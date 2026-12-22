@@ -2889,6 +2889,8 @@ impl Store {
                 } else {
                     None
                 },
+                span_start: None,
+                span_end: None,
             })
         };
 
@@ -3238,6 +3240,8 @@ impl Store {
                     .as_deref()
                     .and_then(devmap_analyze::TestReachability::from_str_opt),
                 test_caller_count: callers.and_then(|c| u32::try_from(c).ok()),
+                span_start: None,
+                span_end: None,
             })
         })?;
         rows.collect()
@@ -3345,6 +3349,8 @@ impl Store {
                     .as_deref()
                     .and_then(devmap_analyze::TestReachability::from_str_opt),
                 test_caller_count: callers.and_then(|c| u32::try_from(c).ok()),
+                span_start: None,
+                span_end: None,
             })
         })?;
         rows.collect()
@@ -3428,6 +3434,8 @@ impl Store {
                     .as_deref()
                     .and_then(devmap_analyze::TestReachability::from_str_opt),
                 test_caller_count: callers.and_then(|c| u32::try_from(c).ok()),
+                span_start: None,
+                span_end: None,
             })
         })?;
         rows.collect()
@@ -5330,6 +5338,89 @@ impl Store {
             }
         }
         Ok(out)
+    }
+
+    /// Look up `StoredSymbol` rows in a specific `generation` whose `path` matches
+    /// or is under any prefix in `paths`, capped at `limit` symbols.
+    ///
+    /// Returns `Ok(None)` if `generation` is no longer present, or
+    /// `Ok(Some((symbols, truncated)))` where `truncated` is true when more than
+    /// `limit` symbols exist under `paths`.
+    pub fn symbols_in_paths_in_generation(
+        &self,
+        generation: u32,
+        paths: &[String],
+        limit: usize,
+    ) -> Result<Option<(Vec<StoredSymbol>, bool)>> {
+        if paths.is_empty() || limit == 0 {
+            return Ok(Some((Vec::new(), false)));
+        }
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(None);
+        };
+        let mut clauses: Vec<String> = Vec::with_capacity(paths.len());
+        let mut bind: Vec<Box<dyn ToSql>> = Vec::with_capacity(paths.len() * 3 + 2);
+        bind.push(Box::new(i64::from(generation)));
+        for raw in paths {
+            let trimmed = raw.trim_start_matches("./").trim_end_matches('/');
+            if trimmed.is_empty() {
+                continue;
+            }
+            let p_idx = bind.len() + 1;
+            let lo_idx = p_idx + 1;
+            let hi_idx = p_idx + 2;
+            clauses.push(format!(
+                "(p.path = ?{p_idx} OR (p.path >= ?{lo_idx} AND p.path < ?{hi_idx}))"
+            ));
+            bind.push(Box::new(trimmed.to_string()));
+            bind.push(Box::new(format!("{trimmed}/")));
+            bind.push(Box::new(format!("{trimmed}0")));
+        }
+        if clauses.is_empty() {
+            return Ok(Some((Vec::new(), false)));
+        }
+        let lim_idx = bind.len() + 1;
+        bind.push(Box::new(sqlite_limit(limit.saturating_add(1))));
+        let sql = format!(
+            "SELECT n.name, n.qualified_name, n.kind, p.path,
+                    n.span_start, n.span_end, n.is_exported, fp.content_hash
+               FROM file_rows r
+               JOIN payload_nodes n ON n.payload_id = r.payload_id
+               JOIN file_payloads fp ON fp.payload_id = r.payload_id
+               JOIN paths p ON p.id = r.file_id
+              WHERE r.valid_from <= ?1
+                AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+                AND ({})
+              ORDER BY p.path ASC, n.span_start ASC, n.qualified_name ASC
+              LIMIT ?{lim_idx}",
+            clauses.join(" OR ")
+        );
+        let mut stmt = snapshot.prepare(&sql)?;
+        let rows = stmt.query_map(params_from_iter(bind.iter().map(|p| p.as_ref())), |row| {
+            let name: String = row.get(0)?;
+            let path: String = row.get(3)?;
+            let (span_start, span_end) = checked_span(&path, &name, row.get(4)?, row.get(5)?)?;
+            Ok(StoredSymbol {
+                name,
+                qualified_name: row.get(1)?,
+                kind: row.get(2)?,
+                path,
+                span_start,
+                span_end,
+                is_exported: row.get::<_, i64>(6)? != 0,
+                content_hash: row.get::<_, i64>(7)? as u64,
+            })
+        })?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        let truncated = out.len() > limit;
+        if truncated {
+            out.truncate(limit);
+        }
+        Ok(Some((out, truncated)))
     }
 
     /// All symbol nodes of the latest generation from `payload_nodes` without

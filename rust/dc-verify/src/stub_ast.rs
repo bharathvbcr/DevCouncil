@@ -51,6 +51,7 @@ pub enum Lang {
     Jsx,
     Java,
     CSharp,
+    Swift,
 }
 
 impl Lang {
@@ -68,6 +69,7 @@ impl Lang {
             "jsx" => Some(Lang::Jsx),
             "java" => Some(Lang::Java),
             "cs" => Some(Lang::CSharp),
+            "swift" => Some(Lang::Swift),
             _ => None,
         }
     }
@@ -89,6 +91,7 @@ impl Lang {
             Lang::JavaScript | Lang::Jsx => tree_sitter_javascript::LANGUAGE.into(),
             Lang::Java => tree_sitter_java::LANGUAGE.into(),
             Lang::CSharp => tree_sitter_c_sharp::LANGUAGE.into(),
+            Lang::Swift => tree_sitter_swift::LANGUAGE.into(),
         }
     }
 
@@ -1308,7 +1311,138 @@ impl<'a> Walker<'a> {
             Lang::Python => self.visit_python(node),
             Lang::TypeScript | Lang::Tsx | Lang::JavaScript | Lang::Jsx => self.visit_ts(node),
             Lang::Java | Lang::CSharp => self.visit_c_family(node),
+            Lang::Swift => self.visit_swift(node),
         }
+    }
+
+    // ---- Swift ----
+
+    fn visit_swift(&mut self, node: Node<'_>) {
+        match node.kind() {
+            "call_expression" => {
+                if !self.is_added(node) {
+                    return;
+                }
+                let callee = node
+                    .child(0)
+                    .map(|c| last_segment(self.text(c)))
+                    .unwrap_or("");
+                if matches!(
+                    callee,
+                    "fatalError" | "preconditionFailure" | "assertionFailure"
+                ) {
+                    let call_text = self.text(node);
+                    let lower = call_text.to_ascii_lowercase();
+                    let has_marker = contains_marker(&lower);
+                    let empty_fatal = callee == "fatalError"
+                        && call_text
+                            .split_once('(')
+                            .and_then(|(_, rest)| rest.rsplit_once(')'))
+                            .is_some_and(|(args, _)| args.trim().is_empty());
+                    if has_marker || empty_fatal {
+                        self.placeholder(node, &format!("{callee}(...)"));
+                    }
+                }
+            }
+            "function_declaration" => self.swift_function(node),
+            _ => {}
+        }
+    }
+
+    fn swift_function(&mut self, func: Node<'_>) {
+        let Some(body) = func.child_by_field_name("body").or_else(|| {
+            let mut cursor = func.walk();
+            func.named_children(&mut cursor)
+                .find(|c| c.kind() == "function_body")
+        }) else {
+            return;
+        };
+        let name_node = func.child_by_field_name("name").or_else(|| {
+            let mut cursor = func.walk();
+            func.named_children(&mut cursor)
+                .find(|c| c.kind() == "simple_identifier")
+        });
+        let anchor = name_node.unwrap_or(func);
+        let name = name_node.map(|n| self.text(n)).unwrap_or("");
+        let mut cursor = func.walk();
+        let attrs: Vec<Node<'_>> = func
+            .named_children(&mut cursor)
+            .filter(|c| c.kind() == "modifiers")
+            .flat_map(|m| {
+                let mut mc = m.walk();
+                m.named_children(&mut mc)
+                    .filter(|c| c.kind() == "attribute")
+                    .collect::<Vec<_>>()
+            })
+            .collect();
+        let has_swift_testing_attr = attrs.iter().any(|a| {
+            let t = self.text(*a).trim();
+            t == "@Test" || t.starts_with("@Test(")
+        });
+        let is_xctest_method = name.starts_with("test")
+            && name.len() > 4
+            && !func
+                .named_children(&mut func.walk())
+                .any(|c| c.kind() == "parameter");
+        let is_test = has_swift_testing_attr || is_xctest_method;
+
+        if !is_test {
+            if body_is_empty(body) {
+                self.empty_body(anchor, body, "empty");
+            }
+            return;
+        }
+
+        for attr in &attrs {
+            let t = self.text(*attr);
+            if t.contains(".disabled") && (self.is_added(*attr) || self.is_added(anchor)) {
+                self.skipped(*attr, "@Test(.disabled)");
+            }
+        }
+        for desc in descendants(body) {
+            if desc.kind() == "call_expression" {
+                let callee = desc
+                    .child(0)
+                    .map(|c| last_segment(self.text(c)))
+                    .unwrap_or("");
+                if callee == "XCTSkip" && (self.is_added(desc) || self.is_added(anchor)) {
+                    self.skipped(desc, "XCTSkip");
+                    return;
+                }
+            }
+        }
+        if self.is_added(anchor) && !self.swift_asserts(body) {
+            self.assert_free(anchor);
+        }
+    }
+
+    fn swift_asserts(&self, body: Node<'_>) -> bool {
+        descendants(body).into_iter().any(|n| match n.kind() {
+            "call_expression" => {
+                let callee = n.child(0).map(|c| last_segment(self.text(c))).unwrap_or("");
+                callee.starts_with("XCTAssert")
+                    || matches!(
+                        callee,
+                        "XCTFail"
+                            | "XCTUnwrap"
+                            | "XCTExpectFailure"
+                            | "expect"
+                            | "require"
+                            | "assert"
+                            | "precondition"
+                    )
+                    || asserting_name(callee)
+            }
+            "macro_invocation" | "directive" => {
+                let text = self.text(n);
+                text.starts_with("#expect") || text.starts_with("#require")
+            }
+            _ => {
+                let text = self.text(n);
+                (n.kind() == "simple_identifier" || n.kind() == "identifier")
+                    && (text == "#expect" || text == "#require")
+            }
+        })
     }
 
     // ---- Rust ----
@@ -2271,6 +2405,7 @@ fn enclosing_function(node: Node<'_>) -> Option<Node<'_>> {
                 | "operator_declaration"
                 | "conversion_operator_declaration"
                 | "destructor_declaration"
+                | "init_declaration"
         ) {
             return Some(n);
         }
@@ -2393,6 +2528,9 @@ pub fn analyze_runner_hijack(
         }
         Lang::Java => source.contains("exit") || source.contains("halt"),
         Lang::CSharp => source.contains("Exit") || source.contains("FailFast"),
+        Lang::Swift => {
+            dc_glob::is_test_path(path) && (source.contains("exit(") || source.contains("_exit("))
+        }
     };
     if !may_contain_hijack {
         return Ok(Vec::new());
@@ -2446,6 +2584,7 @@ pub fn analyze_runner_hijack(
             }
             Lang::Java => visit_java_hijack(node, path, src, added, &mut out),
             Lang::CSharp => visit_csharp_hijack(node, path, src, added, &mut out),
+            Lang::Swift => visit_swift_hijack(node, path, src, added, &mut out),
         }
         let mut cursor = node.walk();
         stack.extend(node.named_children(&mut cursor));
@@ -3274,6 +3413,42 @@ fn visit_csharp_hijack(
     }
 }
 
+fn visit_swift_hijack(
+    node: Node<'_>,
+    path: &str,
+    src: &[u8],
+    added: &HashSet<u32>,
+    out: &mut Vec<AstFinding>,
+) {
+    if !dc_glob::is_test_path(path) || node.kind() != "call_expression" {
+        return;
+    }
+    if !added.contains(&line_of(node)) {
+        return;
+    }
+    let callee = node
+        .child(0)
+        .map(|c| last_segment(node_text(c, src)))
+        .unwrap_or("");
+    if matches!(callee, "exit" | "_exit") {
+        let text = node_text(node, src);
+        let arg = text
+            .split_once('(')
+            .and_then(|(_, rest)| rest.rsplit_once(')'))
+            .map(|(inner, _)| inner.trim())
+            .unwrap_or("");
+        if arg == "0" {
+            push_hijack(
+                out,
+                line_of(node),
+                format!(
+                    "Swift test file calls `{callee}(0)` unconditionally, terminating the test runner with exit code 0"
+                ),
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod scope_check_cap_tests {
     use super::*;
@@ -3896,5 +4071,94 @@ fn hollow_case() {
         assert_eq!(hollow.len(), 1, "{findings:?}");
         assert_eq!(hollow[0].severity, Severity::Blocking);
         assert_eq!(hollow[0].strength, Strength::Derived);
+    }
+
+    #[test]
+    fn swift_extension_and_clean_source_parse_without_degrading() {
+        assert_eq!(
+            Lang::for_path("Sources/App/Service.swift"),
+            Some(Lang::Swift)
+        );
+        let src = "\
+struct Calculator {
+    func add(_ a: Int, _ b: Int) -> Int {
+        return a + b
+    }
+}
+";
+        let added: HashSet<u32> = (1..=5).collect();
+        let findings =
+            analyze_outcome(Lang::Swift, src, &added).expect("valid Swift file must parse cleanly");
+        assert!(
+            findings.is_empty(),
+            "expected no findings, got {findings:?}"
+        );
+    }
+
+    #[test]
+    fn swift_detects_placeholders_empty_bodies_and_test_rigor() {
+        let src = "\
+func notDone() {
+    fatalError(\"TODO: implement\")
+}
+
+func emptyHelper() {}
+
+class CalculatorTests {
+    func testHollow() {
+        let value = 1 + 1
+        _ = value
+    }
+
+    func testPassing() {
+        XCTAssertEqual(1 + 1, 2)
+    }
+
+    func testSkipped() throws {
+        throw XCTSkip(\"pending\")
+    }
+
+    @Test
+    func modernTestWithExpect() {
+        #expect(1 + 1 == 2)
+    }
+}
+";
+        let added: HashSet<u32> = (1..=25).collect();
+        let findings = analyze_outcome(Lang::Swift, src, &added)
+            .expect("valid Swift test file must parse cleanly");
+
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.gate == "stub_detection" && f.line == 2),
+            "expected fatalError placeholder on line 2, got {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.gate == "stub_detection" && f.line == 5),
+            "expected empty function body on line 5, got {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.gate == GATE_ASSERT_FREE_TEST && f.line == 8),
+            "expected assert_free_test on line 8, got {findings:?}"
+        );
+        assert!(
+            !findings.iter().any(|f| f.line == 13),
+            "testPassing with XCTAssertEqual must not be flagged: {findings:?}"
+        );
+        assert!(
+            findings
+                .iter()
+                .any(|f| f.gate == GATE_SKIPPED_TEST && f.line == 18),
+            "expected skipped_test on line 18, got {findings:?}"
+        );
+        assert!(
+            !findings.iter().any(|f| f.line == 22),
+            "@Test with #expect must not be flagged: {findings:?}"
+        );
     }
 }

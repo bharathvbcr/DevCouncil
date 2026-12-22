@@ -1135,6 +1135,8 @@ fn v42_generation_dead_symbols_persists_test_reachability_with_min_reader_unchan
                 delta_status: None,
                 test_reachability: Some(TestReachability::TestedOnly),
                 test_caller_count: Some(2),
+                span_start: None,
+                span_end: None,
             },
             DeadSymbolReport {
                 symbol_name: "orphan_helper".to_string(),
@@ -1146,6 +1148,8 @@ fn v42_generation_dead_symbols_persists_test_reachability_with_min_reader_unchan
                 delta_status: None,
                 test_reachability: Some(TestReachability::Unreferenced),
                 test_caller_count: Some(0),
+                span_start: None,
+                span_end: None,
             },
             DeadSymbolReport {
                 symbol_name: "tests::builder".to_string(),
@@ -1157,6 +1161,8 @@ fn v42_generation_dead_symbols_persists_test_reachability_with_min_reader_unchan
                 delta_status: None,
                 test_reachability: None,
                 test_caller_count: None,
+                span_start: None,
+                span_end: None,
             },
         ],
         ..Default::default()

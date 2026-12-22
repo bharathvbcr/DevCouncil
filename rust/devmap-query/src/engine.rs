@@ -60,8 +60,7 @@ use self::traversal::{
     indexed_traversed_edges, node_id_of, reached_by, refuse_ambiguous_endpoint,
     sort_traversed_edges_by_hop_depth, stratify_edges_by_depth, symbol_not_indexed_reason,
     BlastBand, BlastWalk, NamesakeRead, AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS,
-    EXPLORE_DEFINITION_OVERHEAD_TOKENS, MAX_NEAR_MATCH_CANDIDATES, NO_TARGET_MATCHED_REASON,
-    TRAVERSAL_MAX_NODES,
+    EXPLORE_DEFINITION_OVERHEAD_TOKENS, MAX_NEAR_MATCH_CANDIDATES, TRAVERSAL_MAX_NODES,
 };
 pub use self::traversal::{traversal_starts, traversed_resolution_edges, BLAST_LAYER_NODE_SAMPLE};
 
@@ -4381,6 +4380,7 @@ path, or `file::symbol` for both `from` and `to`"
                 return Ok(resp);
             }
 
+            let scoped_paths_for_gaps = effective_paths.clone();
             let dead_filter = if effective_paths.is_empty()
                 && languages.is_empty()
                 && kinds.is_empty()
@@ -4479,6 +4479,42 @@ path, or `file::symbol` for both `from` and `to`"
 
             self.locate_dead_evidence(&mut rows)?;
             let mut response = budget_take(rows, token_budget, |_| DEAD_SYMBOL_TOKENS);
+            let mut span_names: Vec<String> = response
+                .items
+                .iter()
+                .map(|row| {
+                    if row.symbol_name.starts_with(&row.file_path)
+                        && row.symbol_name[row.file_path.len()..].starts_with("::")
+                    {
+                        row.symbol_name.clone()
+                    } else {
+                        format!("{}::{}", row.file_path, row.symbol_name)
+                    }
+                })
+                .collect();
+            if let Some(ref scan) = dead_clusters {
+                if !scan.refused_oversized_graph {
+                    for cluster in &scan.clusters {
+                        for member in &cluster.members {
+                            span_names.push(member.clone());
+                        }
+                    }
+                }
+            }
+            let line_spans = self.resolve_symbol_line_spans(head_gen, &span_names)?;
+            for item in &mut response.items {
+                let qname = if item.symbol_name.starts_with(&item.file_path)
+                    && item.symbol_name[item.file_path.len()..].starts_with("::")
+                {
+                    item.symbol_name.clone()
+                } else {
+                    format!("{}::{}", item.file_path, item.symbol_name)
+                };
+                if let Some(&(start, end)) = line_spans.get(&qname) {
+                    item.span_start = Some(start);
+                    item.span_end = Some(end);
+                }
+            }
             response.excluded = Some(page.excluded);
             response.total = u32::try_from(total_non_exempt)
                 .unwrap_or(u32::MAX)
@@ -4486,8 +4522,15 @@ path, or `file::symbol` for both `from` and `to`"
             response.hidden = response.total.saturating_sub(response.shown);
             response.truncated = response.hidden > 0;
             response.walk_incomplete = analysis_coverage_gap(page.analysis.as_ref());
+            let (repo_coverage_gap, scope_coverage_gap) = self.scoped_dead_coverage_gaps(
+                head_gen,
+                page.analysis.as_ref(),
+                &scoped_paths_for_gaps,
+            )?;
+            response.repo_coverage_gap = repo_coverage_gap;
+            response.scope_coverage_gap = scope_coverage_gap;
             self.note_failed_parses(&mut response)?;
-            if let Some(scan) = dead_clusters {
+            if let Some(mut scan) = dead_clusters {
                 if scan.refused_oversized_graph {
                     response.dead_clusters_incomplete = Some(format!(
                         "the call graph exceeded {} distinct symbols, so no \
@@ -4495,6 +4538,30 @@ path, or `file::symbol` for both `from` and `to`"
                         devmap_analyze::dead_clusters::DEAD_CLUSTER_MAX_NODES
                     ));
                 } else {
+                    for cluster in &mut scan.clusters {
+                        cluster.member_spans = cluster
+                            .members
+                            .iter()
+                            .map(|member| {
+                                let (span_start, span_end) = line_spans
+                                    .get(member)
+                                    .copied()
+                                    .map(|(s, e)| (Some(s), Some(e)))
+                                    .unwrap_or((None, None));
+                                let (file_path, symbol_name) = member
+                                    .split_once("::")
+                                    .map(|(f, s)| (f.to_string(), s.to_string()))
+                                    .unwrap_or_else(|| (String::new(), member.clone()));
+                                devmap_analyze::DeadClusterMember {
+                                    id: member.clone(),
+                                    file_path,
+                                    symbol_name,
+                                    span_start,
+                                    span_end,
+                                }
+                            })
+                            .collect();
+                    }
                     response.dead_clusters_truncated = scan.truncated_clusters;
                     let unreachable_detailed = scan.resolved_unreachable_files();
                     response.dead_clusters = Some(scan.clusters);
@@ -4568,6 +4635,95 @@ path, or `file::symbol` for both `from` and `to`"
                 .get(path)
                 .and_then(Option::as_ref)
                 .map(|index| index.line_at(byte as usize));
+        }
+        Ok(())
+    }
+
+    /// Resolve 1-based `(start_line, end_line)` spans for a set of qualified
+    /// symbol names in `generation`, reading each distinct source file at most
+    /// once. Unreadable files or missing symbols are omitted rather than guessed.
+    fn resolve_symbol_line_spans(
+        &self,
+        generation: u32,
+        qualified_names: &[String],
+    ) -> anyhow::Result<BTreeMap<String, (u32, u32)>> {
+        if qualified_names.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let mut unique: Vec<String> = qualified_names.to_vec();
+        unique.sort();
+        unique.dedup();
+        let stored = self
+            .store
+            .symbols_by_qualified_names_in_generation(generation, &unique)?;
+        if stored.is_empty() {
+            return Ok(BTreeMap::new());
+        }
+        let source_root = self.latest_repo_root()?;
+        let mut indexes: BTreeMap<String, Option<LineIndex>> = BTreeMap::new();
+        let mut out = BTreeMap::new();
+        for sym in stored {
+            if !indexes.contains_key(&sym.path) {
+                self.cancel.check()?;
+                let index = devmap_extract::safe_fs::read_repo_source(
+                    source_root.as_deref().map(Path::new),
+                    &sym.path,
+                    devmap_extract::MAX_SOURCE_BYTES,
+                )
+                .ok()
+                .map(|source| LineIndex::new(&source));
+                indexes.insert(sym.path.clone(), index);
+            }
+            if let Some(Some(index)) = indexes.get(&sym.path) {
+                let (start, end) = byte_span_to_line_range_in(
+                    index,
+                    &Span {
+                        start_byte: sym.span_start,
+                        end_byte: sym.span_end,
+                    },
+                );
+                out.insert(sym.qualified_name, (start, end));
+            }
+        }
+        Ok(out)
+    }
+
+    /// Populate 1-based `start_line` and `end_line` on each clone member from
+    /// its stored byte span, reading each distinct source file at most once.
+    fn locate_clone_member_lines(
+        &self,
+        groups: &mut [devmap_analyze::CloneGroup],
+    ) -> anyhow::Result<()> {
+        if groups.is_empty() {
+            return Ok(());
+        }
+        let source_root = self.latest_repo_root()?;
+        let mut indexes: BTreeMap<String, Option<LineIndex>> = BTreeMap::new();
+        for group in groups {
+            for member in &mut group.members {
+                if !indexes.contains_key(&member.file_path) {
+                    self.cancel.check()?;
+                    let index = devmap_extract::safe_fs::read_repo_source(
+                        source_root.as_deref().map(Path::new),
+                        &member.file_path,
+                        devmap_extract::MAX_SOURCE_BYTES,
+                    )
+                    .ok()
+                    .map(|source| LineIndex::new(&source));
+                    indexes.insert(member.file_path.clone(), index);
+                }
+                if let Some(Some(index)) = indexes.get(&member.file_path) {
+                    let (start, end) = byte_span_to_line_range_in(
+                        index,
+                        &Span {
+                            start_byte: member.span_start,
+                            end_byte: member.span_end,
+                        },
+                    );
+                    member.start_line = Some(start);
+                    member.end_line = Some(end);
+                }
+            }
         }
         Ok(())
     }
@@ -4964,6 +5120,7 @@ path, or `file::symbol` for both `from` and `to`"
             }
 
             let mut groups = budget_take(matching, token_budget, clone_group_tokens);
+            self.locate_clone_member_lines(&mut groups.items)?;
             let mut envelope = crate::honesty::HonestyEnvelope::with_freshness(
                 crate::model::SourceFreshness::default(),
             )
@@ -5586,6 +5743,7 @@ path, or `file::symbol` for both `from` and `to`"
                     },
                     graph_intel: DiagnosticsGraphIntel {
                         hotspots_computed: false,
+                        hotspots_status: Some("not_run".to_string()),
                         hotspots_unavailable_reason: reason.clone(),
                         incomplete_reason: Some(reason),
                         ..DiagnosticsGraphIntel::default()
@@ -5737,11 +5895,35 @@ path, or `file::symbol` for both `from` and `to`"
                 };
                 let hotspots_truncated = hotspots_total > top_hotspots.len();
 
+                let mut scoped_god_nodes: Vec<devmap_analyze::GodNode> = top_gods
+                    .into_iter()
+                    .filter(|node| in_scope(&node.path))
+                    .collect();
+                let god_names: Vec<String> = scoped_god_nodes
+                    .iter()
+                    .map(|node| node.id.clone())
+                    .collect();
+                let god_spans = self.resolve_symbol_line_spans(gen_before, &god_names)?;
+                for node in &mut scoped_god_nodes {
+                    if let Some(&(start, end)) = god_spans.get(&node.id) {
+                        node.span_start = Some(start);
+                        node.span_end = Some(end);
+                    }
+                }
+                let hotspots_status = Some(
+                    if churn.computed {
+                        "computed"
+                    } else {
+                        "not_run"
+                    }
+                    .to_string(),
+                );
+                let display_truncated = god_nodes_truncated
+                    || circular_imports_truncated
+                    || hotspots_truncated
+                    || churn.truncated;
                 let graph_intel = DiagnosticsGraphIntel {
-                    god_nodes: top_gods
-                        .into_iter()
-                        .filter(|node| in_scope(&node.path))
-                        .collect(),
+                    god_nodes: scoped_god_nodes,
                     god_nodes_total,
                     god_nodes_truncated,
                     circular_imports: top_cycles
@@ -5759,8 +5941,10 @@ path, or `file::symbol` for both `from` and `to`"
                     hotspots_total,
                     hotspots_truncated,
                     hotspots_computed: churn.computed,
+                    hotspots_status,
                     hotspots_unavailable_reason: churn.unavailable_reason,
                     hotspots_churn_truncated: churn.truncated,
+                    display_truncated,
                     incomplete_reason: None,
                 };
                 (unwired, graph_intel)
@@ -5796,12 +5980,36 @@ path, or `file::symbol` for both `from` and `to`"
                 let god_nodes_truncated = intel.god_nodes_truncated();
                 let circular_imports_truncated = intel.circular_imports_truncated();
                 let hotspots_truncated = intel.hotspots_truncated();
+                let mut scoped_god_nodes: Vec<devmap_analyze::GodNode> = intel
+                    .god_nodes
+                    .into_iter()
+                    .filter(|node| in_scope(&node.path))
+                    .collect();
+                let god_names: Vec<String> = scoped_god_nodes
+                    .iter()
+                    .map(|node| node.id.clone())
+                    .collect();
+                let god_spans = self.resolve_symbol_line_spans(gen_before, &god_names)?;
+                for node in &mut scoped_god_nodes {
+                    if let Some(&(start, end)) = god_spans.get(&node.id) {
+                        node.span_start = Some(start);
+                        node.span_end = Some(end);
+                    }
+                }
+                let hotspots_status = Some(
+                    if intel.hotspots_computed {
+                        "computed"
+                    } else {
+                        "not_run"
+                    }
+                    .to_string(),
+                );
+                let display_truncated = god_nodes_truncated
+                    || circular_imports_truncated
+                    || hotspots_truncated
+                    || intel.hotspots_churn_truncated;
                 let graph_intel = DiagnosticsGraphIntel {
-                    god_nodes: intel
-                        .god_nodes
-                        .into_iter()
-                        .filter(|node| in_scope(&node.path))
-                        .collect(),
+                    god_nodes: scoped_god_nodes,
                     god_nodes_total: intel.god_nodes_total,
                     god_nodes_truncated,
                     circular_imports: intel
@@ -5821,8 +6029,10 @@ path, or `file::symbol` for both `from` and `to`"
                     hotspots_total: intel.hotspots_total,
                     hotspots_truncated,
                     hotspots_computed: intel.hotspots_computed,
+                    hotspots_status,
                     hotspots_unavailable_reason: intel.hotspots_unavailable_reason,
                     hotspots_churn_truncated: intel.hotspots_churn_truncated,
+                    display_truncated,
                     incomplete_reason: None,
                 };
                 (unwired, graph_intel)
@@ -7597,6 +7807,8 @@ path, or `file::symbol` for both `from` and `to`"
                 tokens_used: 0,
                 resolution: ResolutionAvailability::Available,
                 walk_incomplete: None,
+                repo_coverage_gap: None,
+                scope_coverage_gap: None,
                 honesty: crate::honesty::HonestySummary::default(),
                 rungs: None,
                 dead_clusters: None,
@@ -7699,9 +7911,13 @@ path, or `file::symbol` for both `from` and `to`"
             let withheld = devmap_extract::secret::is_secret_path(canonical_path)
                 .then(|| devmap_extract::secret::WITHHELD_SECRET_PATH.to_string());
 
+            let new_lines = LineIndex::new(new_source);
+            let old_lines = on_disk.as_deref().map(LineIndex::new);
+
             let mut symbols: Vec<PreviewSymbol> = Vec::new();
             let mut bodies_not_compared = 0usize;
             for (qualified, now) in &new_by_name {
+                let (span_start, span_end) = byte_span_to_line_range_in(&new_lines, &now.span);
                 match old_by_name.get(qualified) {
                     None => symbols.push(PreviewSymbol {
                         file_path: canonical_path.to_string(),
@@ -7712,6 +7928,8 @@ path, or `file::symbol` for both `from` and `to`"
                         was: None,
                         now: now.signature.clone(),
                         withheld: None,
+                        span_start: Some(span_start),
+                        span_end: Some(span_end),
                     }),
                     Some(was) => {
                         // Declaration first: that is what a caller binds to, and a
@@ -7765,6 +7983,8 @@ path, or `file::symbol` for both `from` and `to`"
                             },
                             now: now.signature.clone(),
                             withheld: withheld.clone(),
+                            span_start: Some(span_start),
+                            span_end: Some(span_end),
                         });
                     }
                 }
@@ -7773,6 +7993,11 @@ path, or `file::symbol` for both `from` and `to`"
                 if new_by_name.contains_key(qualified) {
                     continue;
                 }
+                let (span_start, span_end) = old_lines
+                    .as_ref()
+                    .map(|idx| byte_span_to_line_range_in(idx, &was.span))
+                    .map(|(s, e)| (Some(s), Some(e)))
+                    .unwrap_or((None, None));
                 symbols.push(PreviewSymbol {
                     file_path: canonical_path.to_string(),
                     symbol_name: was.name.clone(),
@@ -7786,6 +8011,8 @@ path, or `file::symbol` for both `from` and `to`"
                     },
                     now: None,
                     withheld: withheld.clone(),
+                    span_start,
+                    span_end,
                 });
             }
             symbols.sort_by(|a, b| {

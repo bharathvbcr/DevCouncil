@@ -210,3 +210,199 @@ func TestPRGateDiagnosticsSkipsLegacyStructuralGapsNoDuplicates(t *testing.T) {
 		t.Fatalf("expected Report.Structural derived from structEval (gen=11, unwired=1), got %+v", ev.Structural)
 	}
 }
+
+func TestPRGateRepoCoverageGapAndDisplayTruncationAreNotices(t *testing.T) {
+	gen := 21
+	diag := &devmap.Diagnostics{
+		SchemaVersion: 1,
+		Resolution:    []byte(`"Available"`),
+		GenerationID:  &gen,
+		ScopedPaths:   []string{"pkg/a.go"},
+		Dead: devmap.DiagnosticsDead{
+			WalkIncomplete:        "SECRET_RAW_REPO_GAP_DETAIL",
+			RepoCoverageGap:       "SECRET_RAW_REPO_GAP_DETAIL",
+			ScopeCoverageGap:      "",
+			DeadClustersTruncated: 2,
+		},
+		Clones: devmap.DiagnosticsClones{
+			Groups: devmap.DiagnosticsCloneGroups{
+				Truncated: true,
+				Hidden:    3,
+			},
+		},
+		GraphIntel: devmap.DiagnosticsGraphIntel{
+			HotspotsComputed:          false,
+			HotspotsStatus:            "not_run",
+			HotspotsUnavailableReason: "SECRET_HOTSPOTS_DETAIL",
+			DisplayTruncated:          true,
+			GodNodesTruncated:         true,
+		},
+	}
+	for _, mode := range []string{"advisory", "enforce"} {
+		rep := Evaluate(EvalInput{
+			Range:       cleanRange(),
+			Blast:       cleanBlast(),
+			Diagnostics: diag,
+			HeadSHA:     testHead,
+			Mode:        mode,
+		})
+		if rep.Outcome != OutcomeSuccess || rep.ExitCode != ExitPass {
+			t.Fatalf("mode=%s: expected OutcomeSuccess/ExitPass for repo-only gap + display truncations + hotspots not_run, got outcome=%s exit=%d degraded=%+v", mode, rep.Outcome, rep.ExitCode, rep.Degraded)
+		}
+		if len(rep.Degraded) != 0 {
+			t.Fatalf("mode=%s: expected zero degraded items, got %+v", mode, rep.Degraded)
+		}
+		gotNotices := map[string]bool{}
+		for _, n := range rep.Notices {
+			gotNotices[n.Code] = true
+			if strings.Contains(n.Message, "SECRET_") {
+				t.Fatalf("mode=%s: notice message leaked raw detail: %+v", mode, n)
+			}
+		}
+		for _, want := range []string{
+			verify.NoticeDiagnosticsRepoCoverageGap,
+			verify.NoticeDiagnosticsDeadTruncated,
+			verify.NoticeDiagnosticsClonesTruncated,
+			verify.NoticeDiagnosticsHotspotsNotRun,
+			verify.NoticeDiagnosticsGraphIntelTruncated,
+		} {
+			if !gotNotices[want] {
+				t.Fatalf("mode=%s: expected notice %q, got %+v", mode, want, rep.Notices)
+			}
+		}
+		md := RenderMarkdown(rep)
+		if strings.Contains(md, "SECRET_") {
+			t.Fatalf("mode=%s: markdown leaked raw notice detail:\n%s", mode, md)
+		}
+	}
+
+	// Scope-touching coverage gap MUST still fail closed in enforce mode.
+	scopedDiag := &devmap.Diagnostics{
+		SchemaVersion: 1,
+		Resolution:    []byte(`"Available"`),
+		GenerationID:  &gen,
+		ScopedPaths:   []string{"pkg/a.go"},
+		Dead: devmap.DiagnosticsDead{
+			WalkIncomplete:   "SECRET_SCOPE_GAP",
+			RepoCoverageGap:  "SECRET_SCOPE_GAP",
+			ScopeCoverageGap: "SECRET_SCOPE_GAP",
+		},
+		GraphIntel: devmap.DiagnosticsGraphIntel{HotspotsComputed: true, HotspotsStatus: "computed"},
+	}
+	scopedRep := Evaluate(EvalInput{
+		Range:       cleanRange(),
+		Blast:       cleanBlast(),
+		Diagnostics: scopedDiag,
+		HeadSHA:     testHead,
+		Mode:        "enforce",
+	})
+	if scopedRep.Outcome != OutcomeError || scopedRep.ExitCode != ExitError {
+		t.Fatalf("expected OutcomeError/ExitError for scope_coverage_gap in enforce mode, got outcome=%s exit=%d", scopedRep.Outcome, scopedRep.ExitCode)
+	}
+	if len(scopedRep.Degraded) != 1 || scopedRep.Degraded[0].Code != verify.DegradedDiagnosticsDeadIncomplete {
+		t.Fatalf("expected diagnostics_dead_incomplete in Degraded, got %+v", scopedRep.Degraded)
+	}
+}
+
+func TestPRGateExactSpansAndFallbackLineAnchors(t *testing.T) {
+	gen := 22
+	blast := cleanBlast()
+	blast.Seeds = []devmap.BlastSeed{
+		{FilePath: "pkg/a.go", QualifiedName: "pkg/a.go::Fn", StartLine: 9, EndLine: 15},
+	}
+	diag := &devmap.Diagnostics{
+		SchemaVersion: 1,
+		Resolution:    []byte(`"Available"`),
+		GenerationID:  &gen,
+		ScopedPaths:   []string{"pkg/a.go"},
+		Unwired: devmap.DiagnosticsUnwired{
+			Paths: []string{"pkg/a.go"},
+			Total: 1,
+		},
+		Dead: devmap.DiagnosticsDead{
+			Items: []devmap.DeadSymbol{
+				{FilePath: "pkg/a.go", Name: "orphan", Confidence: 0.9, SpanStart: 22, SpanEnd: 25},
+			},
+			DeadClusters: []devmap.DeadCluster{
+				{
+					ClusterID: 1,
+					Members:   []string{"pkg/a.go::cycA"},
+					MemberSpans: []devmap.DeadClusterMember{
+						{ID: "pkg/a.go::cycA", FilePath: "pkg/a.go", SymbolName: "cycA", SpanStart: 31, SpanEnd: 35},
+					},
+					Size:       2,
+					Confidence: 0.5,
+				},
+			},
+		},
+		Clones: devmap.DiagnosticsClones{
+			Groups: devmap.DiagnosticsCloneGroups{
+				Items: []devmap.CloneGroup{
+					{
+						Kind:      "Exact",
+						Signature: 0x1234,
+						MinNodes:  12,
+						Members: []devmap.CloneMember{
+							{FilePath: "pkg/a.go", SymbolName: "dupA", SpanStart: 900, SpanEnd: 1000, StartLine: 44, EndLine: 52},
+						},
+					},
+				},
+			},
+		},
+		GraphIntel: devmap.DiagnosticsGraphIntel{
+			HotspotsComputed: true,
+			HotspotsStatus:   "computed",
+			GodNodes: []devmap.GodNode{
+				{ID: "pkg/a.go::Hub", Path: "pkg/a.go", Name: "Hub", Degree: 30, SpanStart: 63, SpanEnd: 80},
+			},
+		},
+	}
+	rep := Evaluate(EvalInput{
+		Range:       cleanRange(),
+		Blast:       blast,
+		Diagnostics: diag,
+		Previews: []PreviewCheckResult{
+			{
+				Path: "pkg/a.go",
+				Report: &devmap.PreviewReport{
+					FilePath:       "pkg/a.go",
+					ParseStatus:    "Ok",
+					DeltaAvailable: true,
+					Symbols: []devmap.PreviewSymbol{
+						{SymbolName: "OldAPI", QualifiedName: "pkg/a.go::OldAPI", Change: devmap.PreviewChangeRemoved, SpanStart: 88, SpanEnd: 92},
+					},
+				},
+			},
+		},
+		ShapeCheck: &devmap.ShapeCheckReport{
+			Scan: devmap.RouteScanStatus{Complete: true},
+			Mismatches: []devmap.ShapeCheckItem{
+				{Route: "/v1/items", Verb: "GET", RouteID: "GET /v1/items", File: "pkg/routes.go", SpanStart: 105, SpanEnd: 112, Mismatch: true, MissingInHandler: []string{"id"}},
+			},
+		},
+		HeadSHA: testHead,
+		Mode:    "advisory",
+	})
+
+	wantLines := map[string]int{
+		"unwired_file":            9,   // fallback to Blast.Seeds StartLine for pkg/a.go
+		"dead_symbol":             22,  // exact DeadSymbol.SpanStart
+		"stranded_code":           31,  // exact DeadCluster.MemberSpans[0].SpanStart
+		"duplicate_code":          44,  // exact CloneMember.StartLine
+		"structural_bloat":        63,  // exact GodNode.SpanStart
+		"breaking_symbol_removed": 88,  // exact PreviewSymbol.SpanStart
+		"api_shape_mismatch":      105, // exact ShapeCheckItem.SpanStart
+	}
+	gotLines := map[string]int{}
+	for _, f := range rep.Findings {
+		if f.Path != "" && f.Line <= 0 {
+			t.Fatalf("finding %s with path %q must have Line >= 1, got %+v", f.GapType, f.Path, f)
+		}
+		gotLines[f.GapType] = f.Line
+	}
+	for gapType, want := range wantLines {
+		if gotLines[gapType] != want {
+			t.Fatalf("gapType %s: expected Line=%d, got %d (all findings: %+v)", gapType, want, gotLines[gapType], rep.Findings)
+		}
+	}
+}

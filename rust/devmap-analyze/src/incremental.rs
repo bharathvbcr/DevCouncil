@@ -464,7 +464,9 @@ pub fn update_resolution_rate_incremental<R: ResolutionView>(
         affected_files,
         deleted_files,
     )
-    .unwrap_or_else(|| crate::resolution_rate::resolution_rate_view(new_extractions, new_resolution))
+    .unwrap_or_else(|| {
+        crate::resolution_rate::resolution_rate_view(new_extractions, new_resolution)
+    })
 }
 
 fn update_clone_coverage_incremental(
@@ -1632,6 +1634,8 @@ pub fn update_precomputed_intel_incremental(
                     fan_out: 0,
                     body_nodes: None,
                     byte_span: None,
+                    span_start: None,
+                    span_end: None,
                 });
                 entry.degree += 1;
                 entry.fan_out += 1;
@@ -1648,6 +1652,8 @@ pub fn update_precomputed_intel_incremental(
                     fan_out: 0,
                     body_nodes: None,
                     byte_span: None,
+                    span_start: None,
+                    span_end: None,
                 });
                 entry.degree += 1;
                 entry.fan_in += 1;

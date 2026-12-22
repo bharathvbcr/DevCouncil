@@ -3786,10 +3786,8 @@ fn called_and_ambiguous_symbols_with_summary<R: ResolutionView>(
                                 u.source_file.to_string(),
                                 format!("{type_name}.{}", u.callee_name),
                             ));
-                            called_symbols.insert((
-                                u.source_file.to_string(),
-                                u.callee_name.to_string(),
-                            ));
+                            called_symbols
+                                .insert((u.source_file.to_string(), u.callee_name.to_string()));
                         }
                     }
                 }
@@ -4850,6 +4848,8 @@ fn analyze_liveness_inner<R: ResolutionView>(
                     delta_status: None,
                     test_reachability: None,
                     test_caller_count: None,
+                    span_start: None,
+                    span_end: None,
                 });
             } else if !is_exported && unspared && unresolved_names.contains(sym.name.as_str()) {
                 caller_uncertain = true;
@@ -4864,6 +4864,8 @@ fn analyze_liveness_inner<R: ResolutionView>(
                     delta_status: None,
                     test_reachability: None,
                     test_caller_count: None,
+                    span_start: None,
+                    span_end: None,
                 });
             } else if let Some(reason) = dispatch_reason {
                 caller_uncertain = true;
@@ -4878,6 +4880,8 @@ fn analyze_liveness_inner<R: ResolutionView>(
                     delta_status: None,
                     test_reachability: None,
                     test_caller_count: None,
+                    span_start: None,
+                    span_end: None,
                 });
             } else if !is_exported && unspared {
                 let confidence = cap(0.9);
@@ -4898,6 +4902,8 @@ fn analyze_liveness_inner<R: ResolutionView>(
                         delta_status: None,
                         test_reachability: None,
                         test_caller_count: None,
+                        span_start: None,
+                        span_end: None,
                     });
                 } else {
                     reports.push(DeadSymbolReport {
@@ -4919,6 +4925,8 @@ fn analyze_liveness_inner<R: ResolutionView>(
                         delta_status: None,
                         test_reachability: None,
                         test_caller_count: None,
+                        span_start: None,
+                        span_end: None,
                     });
                 }
             } else if let Some(proof) = module_private {
@@ -4933,6 +4941,8 @@ fn analyze_liveness_inner<R: ResolutionView>(
                     delta_status: None,
                     test_reachability: None,
                     test_caller_count: None,
+                    span_start: None,
+                    span_end: None,
                 });
             } else {
                 reports.push(DeadSymbolReport {
@@ -4964,6 +4974,8 @@ fn analyze_liveness_inner<R: ResolutionView>(
                     delta_status: None,
                     test_reachability: None,
                     test_caller_count: None,
+                    span_start: None,
+                    span_end: None,
                 });
             }
 
@@ -5131,6 +5143,8 @@ fn analyze_liveness_inner<R: ResolutionView>(
                         delta_status: None,
                         test_reachability: None,
                         test_caller_count: None,
+                        span_start: None,
+                        span_end: None,
                     }
                 } else if !cand.sym.is_exported && unresolved_names.contains(cand.sym.name.as_str())
                 {
@@ -5146,6 +5160,8 @@ fn analyze_liveness_inner<R: ResolutionView>(
                         delta_status: None,
                         test_reachability: None,
                         test_caller_count: None,
+                        span_start: None,
+                        span_end: None,
                     }
                 } else if let Some(reason) = dispatch_reason {
                     caller_uncertain = true;
@@ -5160,6 +5176,8 @@ fn analyze_liveness_inner<R: ResolutionView>(
                         delta_status: None,
                         test_reachability: None,
                         test_caller_count: None,
+                        span_start: None,
+                        span_end: None,
                     }
                 } else if let Some(proof) = cand.module_private {
                     pending.push((report_idx, cand.ext.file_path.as_str(), cand.sym));
@@ -5173,6 +5191,8 @@ fn analyze_liveness_inner<R: ResolutionView>(
                         delta_status: None,
                         test_reachability: None,
                         test_caller_count: None,
+                        span_start: None,
+                        span_end: None,
                     }
                 } else {
                     let confidence = cap(TRANSITIVE_DEAD_CONFIDENCE).min(upstream_cap);
@@ -5192,6 +5212,8 @@ fn analyze_liveness_inner<R: ResolutionView>(
                         delta_status: None,
                         test_reachability: None,
                         test_caller_count: None,
+                        span_start: None,
+                        span_end: None,
                     }
                 };
 

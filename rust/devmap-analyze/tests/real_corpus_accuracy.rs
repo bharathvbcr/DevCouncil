@@ -2501,6 +2501,8 @@ fn the_scorer_buckets_a_coverage_capped_dead_row_with_the_confident_tier() {
         delta_status: None,
         test_reachability: None,
         test_caller_count: None,
+        span_start: None,
+        span_end: None,
     };
     assert_eq!(tier_label(&row(0.663, Some(COVERAGE_LOSS_REASON))), "0.9");
     assert_eq!(tier_label(&row(0.4, Some(COVERAGE_LOSS_REASON))), "0.9");

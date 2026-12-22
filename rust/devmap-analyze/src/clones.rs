@@ -96,6 +96,10 @@ pub struct CloneMember {
     pub qualified_name: String,
     pub span_start: usize,
     pub span_end: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub start_line: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub end_line: Option<u32>,
     #[serde(skip)]
     pub nodes: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
@@ -839,6 +843,8 @@ fn build_group(
                 qualified_name: candidate.qualified_name.clone(),
                 span_start: candidate.span_start,
                 span_end: candidate.span_end,
+                start_line: None,
+                end_line: None,
                 nodes: candidate.nodes,
                 is_block: candidate.is_block,
                 block_kind: candidate.block_kind.clone(),

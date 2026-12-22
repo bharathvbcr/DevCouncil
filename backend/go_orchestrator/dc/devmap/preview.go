@@ -27,6 +27,8 @@ type PreviewSymbol struct {
 	Change        string `json:"change"`
 	Was           string `json:"was,omitempty"`
 	Now           string `json:"now,omitempty"`
+	SpanStart     int    `json:"span_start,omitempty"`
+	SpanEnd       int    `json:"span_end,omitempty"`
 }
 
 // PreviewCaller is one caller edge affected by a removed or re-declared symbol.

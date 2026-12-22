@@ -38,6 +38,8 @@ type CloneMember struct {
 	QualifiedName string `json:"qualified_name"`
 	SpanStart     int    `json:"span_start"`
 	SpanEnd       int    `json:"span_end"`
+	StartLine     int    `json:"start_line,omitempty"`
+	EndLine       int    `json:"end_line,omitempty"`
 }
 
 // CloneGroup is a group of exact or structural duplicate symbol bodies,
@@ -92,12 +94,14 @@ func (r ClonesResult) Clean() bool {
 // GodNode is a heavily-connected symbol in the code graph, matching
 // rust/devmap-analyze/src/graph_intel.rs.
 type GodNode struct {
-	ID     string `json:"id"`
-	Path   string `json:"path"`
-	Name   string `json:"name"`
-	Degree uint32 `json:"degree"`
-	FanIn  uint32 `json:"fan_in"`
-	FanOut uint32 `json:"fan_out"`
+	ID        string `json:"id"`
+	Path      string `json:"path"`
+	Name      string `json:"name"`
+	Degree    uint32 `json:"degree"`
+	FanIn     uint32 `json:"fan_in"`
+	FanOut    uint32 `json:"fan_out"`
+	SpanStart int    `json:"span_start,omitempty"`
+	SpanEnd   int    `json:"span_end,omitempty"`
 }
 
 // ImportCycle is a strongly-connected component in the file import graph,

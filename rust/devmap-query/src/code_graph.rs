@@ -2064,6 +2064,8 @@ mod tests {
             delta_status: None,
             test_reachability: None,
             test_caller_count: None,
+            span_start: None,
+            span_end: None,
         }];
         let value = graph(
             &[extract_file("k.py", "def a(): pass\n")],
@@ -2219,6 +2221,8 @@ mod tests {
                 delta_status: None,
                 test_reachability: None,
                 test_caller_count: None,
+                span_start: None,
+                span_end: None,
             },
             DeadSymbolReport {
                 symbol_name: "a1".to_string(),
@@ -2230,6 +2234,8 @@ mod tests {
                 delta_status: None,
                 test_reachability: None,
                 test_caller_count: None,
+                span_start: None,
+                span_end: None,
             },
         ];
         let edges = vec![
@@ -2450,6 +2456,8 @@ mod tests {
                 delta_status: None,
                 test_reachability: None,
                 test_caller_count: None,
+                span_start: None,
+                span_end: None,
             },
             DeadSymbolReport {
                 symbol_name: "gone".to_string(),
@@ -2461,6 +2469,8 @@ mod tests {
                 delta_status: None,
                 test_reachability: None,
                 test_caller_count: None,
+                span_start: None,
+                span_end: None,
             },
         ];
         let value = graph(
@@ -2506,6 +2516,8 @@ mod tests {
                 delta_status: None,
                 test_reachability: None,
                 test_caller_count: None,
+                span_start: None,
+                span_end: None,
             },
             DeadSymbolReport {
                 symbol_name: "ghost".to_string(),
@@ -2517,6 +2529,8 @@ mod tests {
                 delta_status: None,
                 test_reachability: None,
                 test_caller_count: None,
+                span_start: None,
+                span_end: None,
             },
         ];
         let source = "def a(): pass\ndef gone(): pass\n";

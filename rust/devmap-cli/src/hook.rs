@@ -13607,6 +13607,8 @@ mod attack_hook_trust {
                     delta_status: None,
                     test_reachability: None,
                     test_caller_count: None,
+                    span_start: None,
+                    span_end: None,
                 });
         }
         store
