@@ -3978,6 +3978,45 @@ struct ValueEnds {
     quotes: [NextStop; 3],
     /// (where the last comma chain began, where it ended).
     chain: Option<(usize, usize)>,
+    /// Which quotes are open at the value being read.
+    open_quotes: OpenQuotes,
+}
+
+/// Which quote characters are open at a position of a line: an unescaped one
+/// was seen an odd number of times before it.
+///
+/// [`literal_after`] asks at positions that only move forward, so the count
+/// is carried on from the last one rather than restarted from the line's
+/// start, which on a line of unclosed quotes would be quadratic.
+#[derive(Default)]
+struct OpenQuotes {
+    scanned: usize,
+    escaped: bool,
+    /// `"`, `'` and `` ` ``, in the order [`literal_after`] indexes them.
+    open: [bool; 3],
+}
+
+impl OpenQuotes {
+    fn before(&mut self, line: &str, at: usize) -> [bool; 3] {
+        if at < self.scanned {
+            *self = Self::default();
+        }
+        for &b in &line.as_bytes()[self.scanned..at] {
+            if self.escaped {
+                self.escaped = false;
+                continue;
+            }
+            match b {
+                b'\\' => self.escaped = true,
+                b'"' => self.open[0] ^= true,
+                b'\'' => self.open[1] ^= true,
+                b'`' => self.open[2] ^= true,
+                _ => {}
+            }
+        }
+        self.scanned = at;
+        self.open
+    }
 }
 
 impl ValueEnds {
@@ -4040,8 +4079,31 @@ fn literal_after(
             }
             // A quote that never closes has no end to judge the value by:
             // whatever follows it on the line is withheld, short or spaced.
-            if close == line.len() && !line[span.clone()].trim_start().is_empty() {
-                return Some(span);
+            //
+            // Only when the quote opens a value, though. In `"token=")`, a
+            // Markdown `` `token:` `` and `re.compile('password=')` the
+            // quote after the separator closes the string the key sits in:
+            // one of its kind is already open. That one is judged below
+            // exactly as the default profile judges it.
+            if close == line.len() {
+                let open = ends.open_quotes.before(line, start);
+                if !open[q] {
+                    // `{"msg": "password='abc"}`: the value sits inside a
+                    // double-quoted string and ends where that string does,
+                    // so the document around it keeps its shape.
+                    let end = if q != 0 && open[0] {
+                        ends.quotes[0].closing_quote(line, start, b'"')
+                    } else {
+                        close
+                    };
+                    let span = start + 1..end;
+                    if is_redaction_marker_at(line, &span) {
+                        return None;
+                    }
+                    if !line[span.clone()].trim().is_empty() {
+                        return Some(span);
+                    }
+                }
             }
         }
         return is_literal_secret(&line[span.clone()], true, options).then_some(span);
@@ -8106,6 +8168,138 @@ mod redaction_tests {
                 redact_secrets_with_mode(&once, STRICT),
                 once,
                 "strict rewrote a default marker for {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_egress_reads_a_quote_that_closes_an_enclosing_string_as_the_default_does() {
+        // The quote after the separator closes the string or code span the
+        // key sits in. It opens no value, so nothing after it is withheld.
+        for line in [
+            fixture("Docs: the `to¦ken:` field is required for all calls"),
+            fixture("if s.startswith(\"to¦ken=\") and x:"),
+            fixture("strings.HasPrefix(s, \"to¦ken=\") && isReady(user)"),
+            fixture("pattern = re.compile('pass¦word=')"),
+            fixture("{\"message\": \"the `to¦ken:` field is required\", \"line\": 12}"),
+            fixture("{\"message\": \"starts with 'pass¦word='\", \"line\": 12}"),
+        ] {
+            assert_eq!(
+                redact_secrets_with_mode(line, STRICT),
+                redact_secrets(line),
+                "strict and default disagree on {line:?}"
+            );
+            assert_eq!(
+                redact_secrets_with_mode(line, STRICT),
+                line,
+                "strict changed {line:?}"
+            );
+            assert!(
+                !contains_secret_with_mode(line, STRICT),
+                "strict flagged {line:?}"
+            );
+        }
+        // A value quoted inside a double-quoted string ends where that string
+        // does, so the JSON around it still parses.
+        let input = fixture("{\"msg\": \"pass¦word='abc\", \"next\": \"keep\"}");
+        let out = assert_strict_withholds("unclosed value in a JSON string", input, "abc");
+        assert!(out.ends_with("\", \"next\": \"keep\"}"), "{out:?}");
+        // Opening quotes are still withheld to the end of the line.
+        for (input, needle) in [
+            (fixture("pass¦word=\"abc"), "abc"),
+            (fixture("pass¦word='Secret Value456"), "Secret Value456"),
+            (fixture("\"pass¦word\": \"abc"), "abc"),
+        ] {
+            assert_strict_withholds("opening quote", input, needle);
+        }
+    }
+
+    #[test]
+    fn strict_egress_header_scanners_leave_document_structure_and_code_standing() {
+        for line in [
+            fixture("{\"authori¦zation\":null,\"next\":\"keep\"}"),
+            fixture("{\"authori¦zation\": {\"type\":\"x\"}, \"next\": \"keep\"}"),
+            fixture("{\"coo¦kie\":null,\"next\":\"a=b\"}"),
+            fixture("headers = {'Authori¦zation': auth_header, 'X': y}"),
+            fixture("headers = {\"Authori¦zation\": build_auth(user), \"X\": y}"),
+            fixture("    authori¦zation: Option<String>,"),
+            fixture("let authori¦zation: String = header.to_string();"),
+            fixture("{\"coo¦kie\": jar.header, \"x\": \"a=b\"}"),
+        ] {
+            assert_eq!(
+                redact_secrets_with_mode(line, STRICT),
+                line,
+                "strict changed {line:?}"
+            );
+            assert!(
+                !contains_secret_with_mode(line, STRICT),
+                "strict flagged {line:?}"
+            );
+        }
+        let cases = [
+            (
+                "list of header values",
+                fixture("{\"Authori¦zation\":[\"Opaque abc123\"],\"next\":\"keep\"}"),
+                "abc123",
+                "\"],\"next\":\"keep\"}",
+            ),
+            (
+                "bare value of a quoted name",
+                fixture("{\"Authori¦zation\": Opaque abc123, \"next\": \"keep\"}"),
+                "abc123",
+                ", \"next\": \"keep\"}",
+            ),
+            (
+                "bare cookie of a quoted name",
+                fixture("{\"Coo¦kie\": sid=abc123, \"next\": \"keep\"}"),
+                "abc123",
+                ", \"next\": \"keep\"}",
+            ),
+            (
+                "escaped JSON authorization",
+                fixture("{\"a\":\"{\\\"Authori¦zation\\\": \\\"Opaque abc123\\\"}\"}"),
+                "abc123",
+                "\\\"}\"}",
+            ),
+            (
+                "escaped JSON cookie",
+                fixture("{\"a\":\"{\\\"Coo¦kie\\\": \\\"sid=abc123\\\"}\"}"),
+                "abc123",
+                "\\\"}\"}",
+            ),
+        ];
+        for (label, input, needle, tail) in cases {
+            let out = assert_strict_withholds(label, input, needle);
+            assert!(out.ends_with(tail), "{label}: lost its tail: {out:?}");
+        }
+    }
+
+    #[test]
+    fn strict_egress_marker_excuse_covers_one_marker_not_what_precedes_it() {
+        let cases = [
+            (
+                "cookie pair before a redacted one",
+                fixture("Coo¦kie: session=realsecret; x=y… (3 chars)"),
+                "realsecret",
+            ),
+            (
+                "authorization text before a marker",
+                fixture("Authori¦zation: realsecret abc… (3 chars)"),
+                "realsecret",
+            ),
+        ];
+        for (label, input, needle) in cases {
+            assert_strict_withholds(label, input, needle);
+        }
+        for line in [
+            fixture("Set-Coo¦kie: sid=abcd… (20 chars); HttpOnly; Path=/; SameSite=Lax"),
+            fixture("Coo¦kie: a=… (9 chars); b=xy… (12 chars)"),
+            fixture("Authori¦zation: \"Bea¦rer ghp_… (40 chars)\""),
+        ] {
+            assert_eq!(
+                redact_secrets_with_mode(line, STRICT),
+                line,
+                "strict rewrote a marker in {line:?}"
             );
         }
     }
