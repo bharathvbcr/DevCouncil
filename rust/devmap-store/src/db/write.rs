@@ -3736,12 +3736,6 @@ impl Store {
                     fresh_unresolved_digests = fold_unresolved_digests(&source_ids, resolution);
                 }
 
-                // Global live-row count check via covering indexes (`idx_unresolved_rows_callee`
-                // via SQLite's fast `Count` opcode minus `idx_unresolved_rows_closed`),
-                // falling back to a per-file live-row count scan only on mismatch.
-                let mut unresolved_global_count_matches = false;
-                let mut live_unresolved_rows: std::collections::HashMap<u32, u64> =
-                    std::collections::HashMap::new();
                 if let Some(ref streamed_unresolved) = sidecars.streamed_unresolved {
                     let ledger_table_empty: bool = tx.query_row(
                         "SELECT NOT EXISTS(SELECT 1 FROM unresolved_rows)",
