@@ -117,6 +117,7 @@ pub fn ambiguous_candidate_total(
     match resolution? {
         devmap_resolve::model::Resolution::AmbiguousGlobal { candidates, .. }
         | devmap_resolve::model::Resolution::LanguageServerDispatch { candidates, .. }
+        | devmap_resolve::model::Resolution::ScipDispatch { candidates, .. }
         | devmap_resolve::model::Resolution::Dispatch { candidates, .. } => {
             i64::try_from(candidates.len()).ok()
         }

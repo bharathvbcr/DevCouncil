@@ -329,6 +329,7 @@ fn resolved_sites_by_language<'a, R: ResolutionView>(
                 *resolution,
                 Resolution::AmbiguousGlobal { .. }
                     | Resolution::LanguageServerDispatch { .. }
+                    | Resolution::ScipDispatch { .. }
                     | Resolution::Dispatch { .. }
             ) && !seen_fanouts.insert(std::ptr::from_ref(resolution))
             {

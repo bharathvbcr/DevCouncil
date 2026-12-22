@@ -377,7 +377,8 @@ impl ResolutionPool {
             Resolution::AmbiguousGlobal { .. }
             | Resolution::CappedGlobal { .. }
             | Resolution::Dispatch { .. }
-            | Resolution::LanguageServerDispatch { .. } => Arc::clone(res),
+            | Resolution::LanguageServerDispatch { .. }
+            | Resolution::ScipDispatch { .. } => Arc::clone(res),
             other => {
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 std::mem::discriminant(other).hash(&mut hasher);
