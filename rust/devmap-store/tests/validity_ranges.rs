@@ -774,7 +774,7 @@ fn a_row_whose_validity_range_is_inverted_cannot_be_written() {
         ),
         (
             "an inverted range on the ledger",
-            "UPDATE unresolved_rows SET valid_to = valid_from
+            "UPDATE ledger_rows SET valid_to = valid_from
               WHERE unresolved_id = (SELECT MIN(unresolved_id) FROM unresolved_rows)",
         ),
     ] {

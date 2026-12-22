@@ -1,3 +1,6 @@
+#[path = "../../devmap-store/tests/support/v45_shape.rs"]
+mod v45_shape;
+
 use std::process::Command;
 
 fn devmap() -> String {
@@ -835,16 +838,17 @@ fn assert_unchanged_attribution_upgrade(
         // and matching the file through its path id. The fixture is unchanged
         // in intent -- it still writes one wrong live classification and still
         // requires the rebuild to recompute it.
+        conn.execute_batch(v45_shape::PLANT_BY_V45_NAMES).unwrap();
         conn.execute(
-            "INSERT OR IGNORE INTO unresolved_texts (text) VALUES (?1)",
+            "INSERT INTO unresolved_texts (text) VALUES (?1)",
             [old_class],
         )
         .unwrap();
         let changed = conn
             .execute(
-                "UPDATE unresolved_rows \
+                "UPDATE ledger_rows \
              SET classification_id = (SELECT id FROM unresolved_texts WHERE text = ?1) \
-             WHERE callee_name = ?2 \
+             WHERE callee_id = (SELECT id FROM symbol_texts WHERE text = ?2) \
                AND source_file_id = (SELECT id FROM paths WHERE path = ?3) \
                AND valid_to IS NULL",
                 [old_class, callee, relative_path],

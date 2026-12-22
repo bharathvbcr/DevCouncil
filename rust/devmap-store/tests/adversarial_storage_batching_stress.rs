@@ -322,7 +322,7 @@ fn test_unresolved_call_chunked_batching_remainders() {
                      FROM unresolved_rows u
                      JOIN unresolved_texts ur ON ur.id = u.reason_id
                      JOIN unresolved_texts uc ON uc.id = u.classification_id
-                     ORDER BY u.rowid ASC",
+                     ORDER BY u.unresolved_id ASC",
                 )
                 .unwrap();
             let mut rows = stmt.query([]).unwrap();

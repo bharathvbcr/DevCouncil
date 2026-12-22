@@ -72,7 +72,7 @@ fn main() {
             )
             .expect("close edges");
             conn.execute(
-                "UPDATE unresolved_rows SET valid_to = ?1 WHERE valid_to IS NULL",
+                "UPDATE ledger_rows SET valid_to = ?1 WHERE valid_to IS NULL",
                 [gen],
             )
             .expect("close unresolved");

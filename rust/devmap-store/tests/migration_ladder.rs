@@ -41,6 +41,9 @@ use rusqlite::Connection;
 #[path = "support/v27_shape.rs"]
 mod v27_shape;
 
+#[path = "support/v45_shape.rs"]
+mod v45_shape;
+
 fn tmp_dir(label: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let stamp = SystemTime::now()
@@ -78,6 +81,7 @@ fn seed_current_store(db_path: &Path) {
     let store = Store::open(db_path).expect("a fresh store must open");
     drop(store);
     let conn = Connection::open(db_path).unwrap();
+    conn.execute_batch(v45_shape::PLANT_BY_V45_NAMES).unwrap();
     conn.execute_batch(
         r#"
         INSERT INTO paths (id, path) VALUES (1, 'a.py'), (2, 'twin.py'), (3, 'b.py');
@@ -189,6 +193,8 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
+        // `Store::migrate_to_v46`: row text moved into dictionaries.
+        46 => v45_shape::REDUCE_V46_TO_V45,
         // MIGRATION_V44_TO_V45: `ask_body_fts` virtual table.
         45 => "DROP TABLE IF EXISTS ask_body_fts;",
         // MIGRATION_V43_TO_V44: precomputed graph-intelligence summary tables.
@@ -1495,12 +1501,10 @@ fn migrating_the_ledger_preserves_every_column_and_not_only_the_count() {
         )
         .unwrap();
 
+        conn.execute_batch(v45_shape::PLANT_BY_V45_NAMES).unwrap();
         let intern = |text: &str| -> i64 {
-            conn.execute(
-                "INSERT OR IGNORE INTO unresolved_texts (text) VALUES (?1)",
-                [text],
-            )
-            .unwrap();
+            conn.execute("INSERT INTO unresolved_texts (text) VALUES (?1)", [text])
+                .unwrap();
             conn.query_row(
                 "SELECT id FROM unresolved_texts WHERE text = ?1",
                 [text],

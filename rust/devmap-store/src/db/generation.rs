@@ -176,7 +176,13 @@ pub(super) fn keyed_ledger_sql(
             LedgerReceiverFilter::ReceiverNullOnly => "\n                   AND u.receiver IS NULL",
         };
         format!(
-            "AND u.classification_id IN (SELECT id FROM unresolved_texts WHERE text IN ({})){recv_clause}",
+            // Straight to the label rows: `unresolved_texts` is a view, and a
+            // filter on its `text` would build every reason to compare it.
+            "AND u.classification_id IN (
+                       SELECT t.id FROM ledger_text_shapes h
+                       JOIN ledger_texts t
+                         ON t.symbol_id = 0 AND t.file_id = 0 AND t.shape_id = h.id
+                       WHERE h.head IN ({}) AND h.mid = '' AND h.tail = ''){recv_clause}",
             vec!["?"; devmap_resolve::UNATTRIBUTED_LABELS.len()].join(", ")
         )
     } else {

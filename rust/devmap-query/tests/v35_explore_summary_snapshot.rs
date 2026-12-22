@@ -175,7 +175,7 @@ fn explore_answers_without_reading_unresolved_rows_or_payload_nodes_when_summary
     // If `explore` queried `unresolved_rows`, the attribution caveats would vanish.
     {
         let conn = Connection::open(&db).unwrap();
-        conn.execute("DELETE FROM unresolved_rows", []).unwrap();
+        conn.execute("DELETE FROM ledger_rows", []).unwrap();
     }
 
     let after_wipe = {

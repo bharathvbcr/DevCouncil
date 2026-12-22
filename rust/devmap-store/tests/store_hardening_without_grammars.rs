@@ -14,6 +14,8 @@ use devmap_store::{Store, CURRENT_SCHEMA_VERSION};
 
 #[path = "support/v27_shape.rs"]
 mod v27_shape;
+#[path = "support/v45_shape.rs"]
+mod v45_shape;
 
 /// A 1 us `SystemTime` tick is not a unique key: same-microsecond callers used
 /// to collide on one path, and the `remove_dir_all` below then deleted a live
@@ -283,8 +285,8 @@ fn vacuum_policy_triggers_only_above_the_freelist_ratio() {
 fn vacuum_byte_floor_triggers_at_16_mib_even_below_ratio_threshold() {
     let page_size = 16 * 1024; // 16 KiB pages
     let floor_pages = Store::VACUUM_FREELIST_MIN_BYTES / page_size; // 1024 pages = 16 MiB
-                                                                       // Large store (~1.4 GiB = 90,000 pages): 1024 free pages is 1.14% (< 5% ratio),
-                                                                       // but hits the 16 MiB absolute byte floor.
+                                                                    // Large store (~1.4 GiB = 90,000 pages): 1024 free pages is 1.14% (< 5% ratio),
+                                                                    // but hits the 16 MiB absolute byte floor.
     assert!(
         !Store::should_vacuum(floor_pages, 90_000),
         "1.14% must be below the 5% ratio check"
@@ -299,7 +301,11 @@ fn vacuum_byte_floor_triggers_at_16_mib_even_below_ratio_threshold() {
     );
     // Zero/negative guards.
     assert!(!Store::should_vacuum_with_page_size(0, 90_000, page_size));
-    assert!(!Store::should_vacuum_with_page_size(floor_pages, 0, page_size));
+    assert!(!Store::should_vacuum_with_page_size(
+        floor_pages,
+        0,
+        page_size
+    ));
     assert!(!Store::should_vacuum_with_page_size(floor_pages, 90_000, 0));
 }
 
@@ -896,6 +902,7 @@ fn a_v16_store_migrates_to_the_payload_split_and_keeps_its_rows() {
             .unwrap();
         }
         // Put the flat v27 tables back, then collapse to the pre-split shape.
+        conn.execute_batch(v45_shape::REDUCE_V46_TO_V45).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V39_TO_V38).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V34_TO_V33).unwrap();
         conn.execute_batch(v27_shape::REDUCE_V33_TO_V32).unwrap();
@@ -1205,7 +1212,7 @@ fn every_sql_statement_the_gate_scripts_embed_parses_against_the_current_schema(
 /// `generation_file_digests` folds a per-file digest of the edge rows and the
 /// ledger rows, and since v22 the ledger tuple that digest is taken over
 /// carries `source_file_id`, `reason_id` and `classification_id` — ids into
-/// `paths` and `unresolved_texts` — rather than the path and the two texts.
+/// `paths` and `ledger_texts` — rather than the path and the two texts.
 /// That is only sound while an id means one thing forever. SQLite's default
 /// rowid is `max(rowid) + 1`, so deleting the highest row hands its id to the
 /// next insert; `AUTOINCREMENT` is what stops that, and both tables declare it.
@@ -1232,7 +1239,22 @@ fn an_id_these_tables_hand_out_is_never_handed_out_again() {
     drop(Store::open(&db_path).expect("a fresh store must open"));
     let conn = rusqlite::Connection::open(&db_path).unwrap();
 
-    for (table, column) in [("paths", "path"), ("unresolved_texts", "text")] {
+    conn.execute_batch(
+        "INSERT INTO ledger_text_shapes (id, head, mid, tail) VALUES (1, 'a', '', ''), (2, 'b', '', '')",
+    )
+    .unwrap();
+    for (table, first_row, second_row) in [
+        (
+            "paths",
+            "(path) VALUES ('first')",
+            "(path) VALUES ('second')",
+        ),
+        (
+            "ledger_texts",
+            "(shape_id, symbol_id, file_id) VALUES (1, 0, 0)",
+            "(shape_id, symbol_id, file_id) VALUES (2, 0, 0)",
+        ),
+    ] {
         // A fresh store has both tables empty, so the row inserted here is the
         // highest -- which is the only case where a default rowid would be
         // reused, and therefore the case that tells the two schemes apart.
@@ -1246,19 +1268,13 @@ fn an_id_these_tables_hand_out_is_never_handed_out_again() {
             "{table} must start empty or this test cannot distinguish a reused id"
         );
 
-        conn.execute(
-            &format!("INSERT INTO {table} ({column}) VALUES ('id-reuse-probe-first')"),
-            [],
-        )
-        .unwrap();
+        conn.execute(&format!("INSERT INTO {table} {first_row}"), [])
+            .unwrap();
         let first = conn.last_insert_rowid();
         conn.execute(&format!("DELETE FROM {table} WHERE id = ?1"), [first])
             .unwrap();
-        conn.execute(
-            &format!("INSERT INTO {table} ({column}) VALUES ('id-reuse-probe-second')"),
-            [],
-        )
-        .unwrap();
+        conn.execute(&format!("INSERT INTO {table} {second_row}"), [])
+            .unwrap();
         let second = conn.last_insert_rowid();
 
         assert!(

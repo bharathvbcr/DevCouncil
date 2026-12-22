@@ -1346,7 +1346,7 @@ impl Store {
             params![cutoff],
         )?;
         let ledger_rows_deleted = tx.execute(
-            "DELETE FROM unresolved_rows WHERE valid_to IS NOT NULL AND valid_to <= ?1",
+            "DELETE FROM ledger_rows WHERE valid_to IS NOT NULL AND valid_to <= ?1",
             params![cutoff],
         )?;
 
@@ -1376,36 +1376,8 @@ impl Store {
         // the anti-join is one index scan either way.
         let fts_rows_removed = Self::delete_unreferenced_payloads(&tx)?;
 
-        // Interned paths are shared by every retained generation and by edge
-        // endpoints that need not have an extraction payload. Retire an id
-        // only after every persisted reference has gone. Otherwise repeated
-        // renames grow this table forever, and PathRanks reads and sorts the
-        // entire history on every edge load. Keep this inside the same
-        // transaction so a failed retirement also rolls back the prune.
-        //
-        // One `NOT IN` per relation, ANDed, not one over a `UNION` of them: the
-        // union makes SQLite build and sort a de-duplicated temp b-tree of every
-        // id in every relation before it can answer the first membership test,
-        // where separate tests each probe an ephemeral index that is filled the
-        // first time it is consulted, so a path the earlier tests already keep
-        // never reaches the later ones. `file_payloads` goes first because
-        // nearly every live path is named there. Every column is `NOT NULL`
-        // (`file_id` and the edge endpoints by their declarations, the ledger's
-        // `source_file_id` by v22's), so `NOT IN` has no NULL trap. The lazy
-        // filling is planner behaviour the A/B in `benchmarks/` measures; the
-        // plan can only show that the sort is gone.
-        let paths_retired = tx.execute(
-            "DELETE FROM paths WHERE id NOT IN (SELECT file_id FROM file_payloads)
-                AND id NOT IN (SELECT file_id FROM file_rows)
-                AND id NOT IN (SELECT file_id FROM digest_rows)
-                AND id NOT IN (SELECT source_file_id FROM edge_rows)
-                AND id NOT IN (SELECT target_file_id FROM edge_rows)
-                AND id NOT IN (SELECT source_file_id FROM unresolved_rows)",
-            [],
-        )?;
-
-        // The ledger's interning pool, retired the same way and for the same
-        // reason. Since v22 `reason` and `classification` are ids into
+        // The ledger's interning pool, retired because nothing else
+        // would. Since v22 `reason` and `classification` are ids into
         // `unresolved_texts`, and a reason text names the file and symbol it is
         // about — so the pool churns as the tree does and would grow for the
         // life of the store if nothing retired it.
@@ -1432,13 +1404,43 @@ impl Store {
         // contract.
         let texts_retired = if ledger_rows_deleted > 0 {
             tx.execute(
-                "DELETE FROM unresolved_texts WHERE id NOT IN (SELECT reason_id FROM unresolved_rows)
-                    AND id NOT IN (SELECT classification_id FROM unresolved_rows)",
+                "DELETE FROM ledger_texts WHERE id NOT IN (SELECT reason_id FROM ledger_rows)
+                    AND id NOT IN (SELECT classification_id FROM ledger_rows)",
                 [],
             )?
         } else {
             0
         };
+
+        // Interned paths are shared by every retained generation and by edge
+        // endpoints that need not have an extraction payload. Retire an id
+        // only after every persisted reference has gone. Otherwise repeated
+        // renames grow this table forever, and PathRanks reads and sorts the
+        // entire history on every edge load. A reason text names its path by
+        // id too, so this follows the pool's retirement. Keep this inside the same
+        // transaction so a failed retirement also rolls back the prune.
+        //
+        // One `NOT IN` per relation, ANDed, not one over a `UNION` of them: the
+        // union makes SQLite build and sort a de-duplicated temp b-tree of every
+        // id in every relation before it can answer the first membership test,
+        // where separate tests each probe an ephemeral index that is filled the
+        // first time it is consulted, so a path the earlier tests already keep
+        // never reaches the later ones. `file_payloads` goes first because
+        // nearly every live path is named there. Every column is `NOT NULL`
+        // (`file_id` and the edge endpoints by their declarations, the ledger's
+        // `source_file_id` by v22's), so `NOT IN` has no NULL trap. The lazy
+        // filling is planner behaviour the A/B in `benchmarks/` measures; the
+        // plan can only show that the sort is gone.
+        let paths_retired = tx.execute(
+            "DELETE FROM paths WHERE id NOT IN (SELECT file_id FROM file_payloads)
+                AND id NOT IN (SELECT file_id FROM file_rows)
+                AND id NOT IN (SELECT file_id FROM digest_rows)
+                AND id NOT IN (SELECT source_file_id FROM edge_rows)
+                AND id NOT IN (SELECT target_file_id FROM edge_rows)
+                AND id NOT IN (SELECT source_file_id FROM ledger_rows)
+                AND id NOT IN (SELECT file_id FROM ledger_texts)",
+            [],
+        )?;
 
         // Foreign keys are off, so nothing has refused a retirement that left a
         // row pointing at what it deleted: ask, once, before committing. Only
@@ -1450,8 +1452,15 @@ impl Store {
             refuse_dangling_references(&tx, "paths")?;
         }
         if texts_retired > 0 {
-            refuse_dangling_references(&tx, "unresolved_texts")?;
+            refuse_dangling_references(&tx, "ledger_texts")?;
+            tx.execute(
+                "DELETE FROM ledger_text_shapes WHERE id NOT IN (SELECT shape_id FROM ledger_texts)",
+                [],
+            )?;
+            refuse_dangling_references(&tx, "ledger_text_shapes")?;
         }
+
+        Self::retire_symbol_texts(&tx)?;
 
         // FTS5 deletes only tombstone their postings; without a merge the freed
         // space stays inside the index and the prune reclaims nothing there.

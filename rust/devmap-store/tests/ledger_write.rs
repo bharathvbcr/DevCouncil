@@ -411,7 +411,7 @@ fn the_ledger_carries_only_the_indexes_its_readers_use() {
     let mut stmt = conn
         .prepare(
             "SELECT name FROM sqlite_master
-              WHERE type = 'index' AND tbl_name = 'unresolved_rows'
+              WHERE type = 'index' AND tbl_name = 'ledger_rows'
                 AND name NOT LIKE 'sqlite_%'
               ORDER BY name",
         )
@@ -889,7 +889,7 @@ fn ledger_index_names(db: &Path) -> Vec<String> {
     let mut stmt = conn
         .prepare(
             "SELECT name FROM sqlite_master
-              WHERE type = 'index' AND tbl_name = 'unresolved_rows'
+              WHERE type = 'index' AND tbl_name = 'ledger_rows'
                 AND name NOT LIKE 'sqlite_%'
               ORDER BY name",
         )

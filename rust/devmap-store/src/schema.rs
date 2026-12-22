@@ -2233,7 +2233,130 @@ CREATE VIRTUAL TABLE IF NOT EXISTS ask_body_fts USING fts5(
 );
 "#;
 
-pub const CURRENT_SCHEMA_VERSION: i32 = 45;
+/// v46: rows name symbols, reasons and paths by id.
+///
+/// Measured on a cold DevCouncil store at v45 (3,538 files, 631 MiB): the
+/// ledger and its indexes were 169 MiB, of which 46 MiB was one partial index
+/// repeating `source_symbol` text (40,201 distinct values over 572,108 rows) and
+/// 33 MiB was reason text of 25 shapes. The rows are integers now, over
+/// `symbol_texts` and `ledger_texts`.
+///
+/// Compatibility views keep the old relation names, columns and ids, so the
+/// reader floor stays at 30. They are written for the planner as well as the
+/// result: a symbol is left-joined by its integer key, so `callee_name = ?`
+/// still drives from an index and `COUNT(*)` still omits the join.
+///
+/// The tables and the swap are separate batches because the rung copies rows
+/// between them (`Store::migrate_to_v46`).
+pub const V46_LEDGER_TABLES: &str = r#"
+CREATE TABLE IF NOT EXISTS symbol_texts (
+    id   INTEGER PRIMARY KEY,
+    text TEXT NOT NULL UNIQUE
+);
+
+-- How large `symbol_texts` was when unnamed rows were last deleted from it.
+CREATE TABLE IF NOT EXISTS symbol_text_sweep (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    swept_at  INTEGER NOT NULL
+);
+
+-- A ledger text is `head || symbol || mid || path || tail`. A text that quotes
+-- no symbol and path is a shape of its own: whole in `head`, with ids 0.
+CREATE TABLE IF NOT EXISTS ledger_text_shapes (
+    id   INTEGER PRIMARY KEY,
+    head TEXT NOT NULL,
+    mid  TEXT NOT NULL,
+    tail TEXT NOT NULL,
+    UNIQUE (head, mid, tail)
+);
+
+CREATE TABLE IF NOT EXISTS ledger_texts (
+    id        INTEGER PRIMARY KEY AUTOINCREMENT,
+    shape_id  INTEGER NOT NULL REFERENCES ledger_text_shapes(id),
+    symbol_id INTEGER NOT NULL,
+    file_id   INTEGER NOT NULL,
+    UNIQUE (symbol_id, file_id, shape_id)
+);
+
+CREATE TABLE IF NOT EXISTS ledger_rows (
+    unresolved_id     INTEGER PRIMARY KEY,
+    source_file_id    INTEGER NOT NULL REFERENCES paths(id),
+    source_id         INTEGER NOT NULL,
+    callee_id         INTEGER NOT NULL,
+    reason_id         INTEGER NOT NULL REFERENCES ledger_texts(id),
+    classification_id INTEGER NOT NULL REFERENCES ledger_texts(id),
+    receiver_id       INTEGER,
+    valid_from        INTEGER NOT NULL,
+    valid_to          INTEGER,
+    CHECK (valid_to IS NULL OR valid_to > valid_from)
+);
+"#;
+
+/// The ledger's secondary indexes, under the names v18, v24 and v31 gave them.
+/// A cold write drops them and runs this again after its inserts.
+pub const V46_LEDGER_INDEXES: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_callee ON ledger_rows(callee_id);
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_live_source ON ledger_rows(source_file_id);
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_source_symbol
+    ON ledger_rows(source_id) WHERE valid_to IS NULL;
+CREATE INDEX IF NOT EXISTS idx_unresolved_rows_closed
+    ON ledger_rows(valid_to) WHERE valid_to IS NOT NULL;
+"#;
+
+/// Replace the v22 ledger tables with views of the v46 ones.
+pub const V46_LEDGER_SWAP: &str = r#"
+DROP VIEW IF EXISTS generation_unresolved;
+DROP TABLE unresolved_rows;
+DROP TABLE unresolved_texts;
+
+CREATE VIEW unresolved_texts AS
+SELECT t.id AS id,
+       CASE WHEN t.symbol_id = 0 THEN h.head
+            ELSE h.head || (SELECT s.text FROM symbol_texts s WHERE s.id = t.symbol_id)
+                 || h.mid || (SELECT p.path FROM paths p WHERE p.id = t.file_id) || h.tail
+       END AS text
+  FROM ledger_texts t
+  LEFT JOIN ledger_text_shapes h ON h.id = t.shape_id;
+
+CREATE VIEW unresolved_rows AS
+SELECT u.unresolved_id     AS unresolved_id,
+       u.source_file_id    AS source_file_id,
+       s.text              AS source_symbol,
+       c.text              AS callee_name,
+       u.reason_id         AS reason_id,
+       u.classification_id AS classification_id,
+       (SELECT r.text FROM symbol_texts r WHERE r.id = u.receiver_id) AS receiver,
+       u.valid_from        AS valid_from,
+       u.valid_to          AS valid_to
+  FROM ledger_rows u
+  LEFT JOIN symbol_texts s ON s.id = u.source_id
+  LEFT JOIN symbol_texts c ON c.id = u.callee_id;
+
+CREATE VIEW generation_unresolved AS
+SELECT g.id             AS generation_id,
+       u.unresolved_id  AS ordinal,
+       p.path           AS source_file,
+       u.source_symbol  AS source_symbol,
+       u.callee_name    AS callee_name,
+       r.text           AS reason,
+       c.text           AS classification,
+       u.receiver       AS receiver
+  FROM unresolved_rows u
+  JOIN generations g
+    ON g.id >= u.valid_from
+   AND (u.valid_to IS NULL OR g.id < u.valid_to)
+  JOIN paths p            ON p.id = u.source_file_id
+  JOIN unresolved_texts r ON r.id = u.reason_id
+  JOIN unresolved_texts c ON c.id = u.classification_id;
+"#;
+
+/// Relations earlier batches create as tables and index, and that v46 turned
+/// into views. Their old `CREATE INDEX` text is still in those batches; it is
+/// neither demanded by the index gate nor replayed against the view. Each name
+/// is declared again on the table that replaced it.
+pub const RELATIONS_MOVED_BY_V46: &[&str] = &["unresolved_rows"];
+
+pub const CURRENT_SCHEMA_VERSION: i32 = 46;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2292,6 +2415,7 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (43, 30),
     (44, 30),
     (45, 30),
+    (46, 30),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2513,6 +2637,10 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V43_TO_V44,
     // v45 adds `ask_body_fts` for bounded symbol body-token BM25 seeding.
     MIGRATION_V44_TO_V45,
+    // v46 replaces the row tables' text with ids (see `Store::migrate_to_v46`).
+    V46_LEDGER_TABLES,
+    V46_LEDGER_SWAP,
+    V46_LEDGER_INDEXES,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
@@ -2532,6 +2660,18 @@ fn index_name_of(body: &str) -> &str {
         .trim_start();
     let end = rest
         .find(|c: char| c.is_whitespace() || c == '(' || c == ';')
+        .unwrap_or(rest.len());
+    &rest[..end]
+}
+
+/// The relation the same chunk indexes: the word after ` ON `.
+fn indexed_relation_of(body: &str) -> &str {
+    let Some((_, rest)) = body.split_once(" ON ") else {
+        return "";
+    };
+    let rest = rest.trim_start();
+    let end = rest
+        .find(|c: char| c.is_whitespace() || c == '(')
         .unwrap_or(rest.len());
     &rest[..end]
 }
@@ -2562,6 +2702,25 @@ fn without_sql_comments(sql: &str) -> String {
 /// scanned is the text executed, in this crate, and
 /// `the_index_gate_reads_every_index_the_schema_creates` pins the parse against
 /// a store SQLite actually built.
+/// `batch` without its `CREATE INDEX` statements on relations v46 turned into
+/// views, for a rung re-run over a store that already has them.
+pub fn without_indexes_on_views(batch: &str) -> String {
+    let sql = without_sql_comments(batch);
+    let mut kept = String::with_capacity(sql.len());
+    for statement in sql.split_inclusive(';') {
+        let body = statement
+            .trim_start()
+            .trim_prefix("CREATE ")
+            .trim_prefix("UNIQUE ");
+        if !(body.starts_with("INDEX ")
+            && RELATIONS_MOVED_BY_V46.contains(&indexed_relation_of(body)))
+        {
+            kept.push_str(statement);
+        }
+    }
+    kept
+}
+
 /// Every `CREATE [UNIQUE] INDEX IF NOT EXISTS …;` statement the fresh schema
 /// runs, as text, so an open can *recreate* what [`declared_index_names`] lets
 /// the gate *demand*.
@@ -2608,9 +2767,8 @@ pub fn declared_index_statements() -> Vec<String> {
                 continue;
             };
             let statement = format!("CREATE {};", chunk[..end].trim());
-            if INDEXES_REMOVED_BY_V28
-                .iter()
-                .any(|removed| index_name_of(body) == *removed)
+            if INDEXES_REMOVED_BY_V28.contains(&index_name_of(body))
+                || RELATIONS_MOVED_BY_V46.contains(&indexed_relation_of(body))
             {
                 continue;
             }
@@ -2623,29 +2781,13 @@ pub fn declared_index_statements() -> Vec<String> {
 }
 
 pub fn declared_index_names() -> Vec<String> {
-    let mut names = Vec::new();
-    for batch in FRESH_SCHEMA_BATCHES {
-        let sql = without_sql_comments(batch);
-        for chunk in sql.split("CREATE ").skip(1) {
-            let rest = match chunk.strip_prefix("UNIQUE ") {
-                Some(rest) => rest,
-                None => chunk,
-            };
-            let Some(rest) = rest.strip_prefix("INDEX ") else {
-                continue;
-            };
-            let rest = rest.trim_start();
-            let rest = rest.trim_prefix("IF NOT EXISTS ");
-            let name: String = rest
-                .trim_start()
-                .chars()
-                .take_while(|c| !c.is_whitespace() && *c != '(' && *c != ';')
-                .collect();
-            if !name.is_empty() && !INDEXES_REMOVED_BY_V28.contains(&name.as_str()) {
-                names.push(name);
-            }
-        }
-    }
+    let mut names: Vec<String> = declared_index_statements()
+        .iter()
+        .map(|statement| {
+            let body = statement.trim_prefix("CREATE ").trim_prefix("UNIQUE ");
+            index_name_of(body).to_string()
+        })
+        .collect();
     names.sort();
     names.dedup();
     names

@@ -31,6 +31,7 @@ pub use delta_reuse::{
 mod generation;
 pub use generation::{ResolverStamp, RESOLVER_NEWER_REASON};
 mod integrity;
+mod interned;
 mod maintenance;
 mod migrate;
 mod open;
@@ -3705,6 +3706,25 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     // built the pool with the wrong columns would pass the gate and fail at the
     // first write.
     ("unresolved_texts", &["id", "text"]),
+    // v46's base tables, for the same reason.
+    ("symbol_texts", &["id", "text"]),
+    ("symbol_text_sweep", &["singleton", "swept_at"]),
+    ("ledger_text_shapes", &["id", "head", "mid", "tail"]),
+    ("ledger_texts", &["id", "shape_id", "symbol_id", "file_id"]),
+    (
+        "ledger_rows",
+        &[
+            "unresolved_id",
+            "source_file_id",
+            "source_id",
+            "callee_id",
+            "reason_id",
+            "classification_id",
+            "receiver_id",
+            "valid_from",
+            "valid_to",
+        ],
+    ),
     (
         "generation_coverage_gaps",
         &["generation_id", "gap", "path", "reason"],

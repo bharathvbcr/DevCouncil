@@ -1,3 +1,7 @@
+#[cfg(feature = "parse")]
+use super::interned::{
+    close_ledger_rows, intern_ledger_texts, LedgerInsert, LedgerRow, SymbolTexts,
+};
 use super::Store;
 #[cfg(feature = "parse")]
 use super::{
@@ -1532,6 +1536,7 @@ impl Store {
         // `ensure_path_id_cached`: the edge loop alone asks for two ids per
         // edge drawn from a file set two orders of magnitude smaller.
         let mut path_ids: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        let mut symbols = SymbolTexts::open(&tx, false)?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -3366,9 +3371,9 @@ impl Store {
                     .map(|digest| digest.rows)
                     .fold(0u64, u64::saturating_add);
                 let total_unresolved: i64 =
-                    tx.query_row("SELECT COUNT(*) FROM unresolved_rows", [], |row| row.get(0))?;
+                    tx.query_row("SELECT COUNT(*) FROM ledger_rows", [], |row| row.get(0))?;
                 let closed_unresolved: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM unresolved_rows WHERE valid_to IS NOT NULL",
+                    "SELECT COUNT(*) FROM ledger_rows WHERE valid_to IS NOT NULL",
                     [],
                     |row| row.get(0),
                 )?;
@@ -3432,7 +3437,6 @@ impl Store {
                         } else {
                             let changed_set: std::collections::HashSet<u32> =
                                 changed_scoped_files.iter().copied().collect();
-                            const UNASSIGNED: i64 = i64::MIN;
                             const UNASSIGNED_SLOT: u32 = u32::MAX;
                             let mut slot_of_text: std::collections::HashMap<std::rc::Rc<str>, u32> =
                                 std::collections::HashMap::new();
@@ -3518,41 +3522,7 @@ impl Store {
                                     )?;
                                 }
                             }
-                            let mut slot_ids: Vec<i64> = vec![UNASSIGNED; slot_text.len()];
-                            if !slot_text.is_empty() {
-                                if slot_text.len() <= INCREMENTAL_TEXT_LOOKUP_LIMIT {
-                                    let mut lookup = tx.prepare_cached(
-                                        "SELECT id FROM unresolved_texts WHERE text = ?1",
-                                    )?;
-                                    for (slot, text) in slot_text.iter().enumerate() {
-                                        if let Some(id) = lookup
-                                            .query_row(params![text.as_ref()], |row| {
-                                                row.get::<_, i64>(0)
-                                            })
-                                            .optional()?
-                                        {
-                                            slot_ids[slot] = id;
-                                        }
-                                    }
-                                } else {
-                                    let mut stmt =
-                                        tx.prepare("SELECT id, text FROM unresolved_texts")?;
-                                    let mut rows = stmt.query([])?;
-                                    while let Some(row) = rows.next()? {
-                                        let text = row.get_ref(1)?.as_str()?;
-                                        if let Some(slot) = slot_of_text.get(text) {
-                                            slot_ids[*slot as usize] = row.get(0)?;
-                                        }
-                                    }
-                                }
-                                let mut fresh_slots: Vec<u32> = (0..slot_text.len() as u32)
-                                    .filter(|slot| slot_ids[*slot as usize] == UNASSIGNED)
-                                    .collect();
-                                fresh_slots.sort_unstable_by(|left, right| {
-                                    slot_text[*left as usize].cmp(&slot_text[*right as usize])
-                                });
-                                insert_fresh_texts(&tx, &slot_text, &fresh_slots, &mut slot_ids)?;
-                            }
+                            let slot_ids = intern_slot_texts(&tx, &mut symbols, &slot_text)?;
                             let scoped_identity = |slot_idx: usize| -> Option<UnresolvedTuple<'_>> {
                                 let (unres_idx, fid) = scoped_entries[slot_idx];
                                 if !changed_set.contains(&fid) {
@@ -3612,37 +3582,25 @@ impl Store {
                                     }
                                 }
                             }
-                            let mut close = tx.prepare_cached(
-                                "UPDATE unresolved_rows SET valid_to = ?2
-                                  WHERE unresolved_id = ?1 AND valid_to IS NULL",
-                            )?;
-                            for unresolved_id in &close_rows {
-                                close.execute(params![unresolved_id, gen_id])?;
-                            }
-                            let mut inserted_count = 0usize;
-                            let stmt = BoundStmt::prepare(&tx, UNRESOLVED_INSERT_SQL)?;
-                            let valid_from = i64::from(gen_id);
-                            for (slot_idx, still_valid) in ledger_matched.iter().enumerate() {
-                                if *still_valid {
-                                    continue;
-                                }
-                                let Some(tuple) = scoped_identity(slot_idx) else {
-                                    continue;
-                                };
-                                stmt.bind_i64(1, i64::from(tuple.source_file_id))?;
-                                stmt.bind_text(2, tuple.source_symbol.as_ref())?;
-                                stmt.bind_text(3, tuple.callee_name.as_ref())?;
-                                stmt.bind_i64(4, tuple.reason_id)?;
-                                stmt.bind_i64(5, tuple.classification_id)?;
-                                match tuple.receiver.as_deref() {
-                                    Some(receiver) => stmt.bind_text(6, receiver)?,
-                                    None => stmt.bind_null(6)?,
-                                }
-                                stmt.bind_i64(7, valid_from)?;
-                                stmt.step_done()?;
-                                inserted_count += 1;
-                            }
-                            unresolved_changed = !close_rows.is_empty() || inserted_count > 0;
+                            close_ledger_rows(&tx, &close_rows, gen_id)?;
+                            let rows = ledger_matched
+                                .iter()
+                                .enumerate()
+                                .filter(|(_, still_valid)| !**still_valid)
+                                .map(|(slot_idx, _)| {
+                                    let (unres_idx, fid) = scoped_entries[slot_idx];
+                                    let unresolved = resolution.unresolved_at(unres_idx);
+                                    LedgerRow {
+                                        source_file_id: fid,
+                                        source_symbol: unresolved.source_symbol,
+                                        callee_name: unresolved.callee_name,
+                                        receiver: unresolved.receiver,
+                                        reason_id: slot_ids[reason_slots[slot_idx] as usize],
+                                        classification_id: slot_ids[class_slots[slot_idx] as usize],
+                                    }
+                                });
+                            let inserted = insert_ledger_rows(&tx, &mut symbols, rows, gen_id)?;
+                            unresolved_changed = !close_rows.is_empty() || inserted > 0;
                         }
                     } else {
                         fresh_unresolved_digests.clear();
@@ -3751,443 +3709,54 @@ impl Store {
                     fresh_unresolved_digests = fold_unresolved_digests(&source_ids, resolution);
                 }
 
-                // Global live-row count check via covering indexes (`idx_unresolved_rows_callee`
-                // via SQLite's fast `Count` opcode minus `idx_unresolved_rows_closed`),
-                // falling back to a per-file live-row count scan only on mismatch.
-                let mut unresolved_global_count_matches = false;
-                let mut live_unresolved_rows: std::collections::HashMap<u32, u64> =
-                    std::collections::HashMap::new();
                 if let Some(ref streamed_unresolved) = sidecars.streamed_unresolved {
-                    let ledger_table_empty: bool = tx.query_row(
-                        "SELECT NOT EXISTS(SELECT 1 FROM unresolved_rows)",
-                        [],
-                        |row| row.get(0),
-                    )?;
-                    let distinct_texts =
-                        &streamed_unresolved.analysis_summary().distinct_ledger_texts;
-                    let mut text_id_of: std::collections::HashMap<&str, i64> =
-                        std::collections::HashMap::with_capacity(distinct_texts.len());
-                    if !distinct_texts.is_empty() {
-                        if !ledger_table_empty {
-                            let mut stmt = tx.prepare("SELECT id, text FROM unresolved_texts")?;
-                            let mut rows = stmt.query([])?;
-                            while let Some(row) = rows.next()? {
-                                let text = row.get_ref(1)?.as_str()?;
-                                if let Some(key) = distinct_texts.get(text) {
-                                    text_id_of.insert(key.as_str(), row.get(0)?);
-                                }
-                            }
-                        }
-                        // `distinct_texts` is a `BTreeSet<String>`, so missing
-                        // texts are inserted in strictly sorted order, matching
-                        // the non-streaming path's `unresolved_texts.id` order.
-                        let insert_text = BoundStmt::prepare(
-                            &tx,
-                            "INSERT INTO unresolved_texts (text) VALUES (?1)",
-                        )?;
-                        for text in distinct_texts {
-                            if !text_id_of.contains_key(text.as_str()) {
-                                insert_text.bind_text(1, text.as_str())?;
-                                insert_text.step_done()?;
-                                text_id_of.insert(text.as_str(), insert_text.last_insert_rowid());
-                            }
-                        }
+                    let ledger_table_empty: bool =
+                        tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM ledger_rows)", [], |row| {
+                            row.get(0)
+                        })?;
+                    symbols.load(&tx)?;
+                    // A `BTreeSet<String>`, so already in the order ids are given in.
+                    let distinct_texts: Vec<&str> = streamed_unresolved
+                        .analysis_summary()
+                        .distinct_ledger_texts
+                        .iter()
+                        .map(String::as_str)
+                        .collect();
+                    let text_id_of: std::collections::HashMap<&str, i64> = distinct_texts
+                        .iter()
+                        .copied()
+                        .zip(intern_ledger_texts(&tx, &mut symbols, &distinct_texts)?)
+                        .collect();
+                    let text_id = |text: &str, what: &str, file: &str| -> Result<i64> {
+                        text_id_of.get(text).copied().ok_or_else(|| {
+                            refusal(format!("missing interned {what} text for {file}"))
+                        })
+                    };
+
+                    let rebuild_ledger_indexes =
+                        ledger_table_empty && streamed_unresolved.total_unresolved() > 0;
+                    if rebuild_ledger_indexes {
+                        drop_ledger_indexes(&tx)?;
                     }
 
-                    let total_unresolved = streamed_unresolved.total_unresolved();
-                    let valid_from = i64::from(gen_id);
-                    if ledger_table_empty {
-                        let rebuild_ledger_indexes = total_unresolved > 0;
-                        if rebuild_ledger_indexes {
-                            tx.prepare_cached(UNRESOLVED_INSERT_SQL)?.discard();
-                            tx.execute_batch(
-                                "DROP INDEX IF EXISTS idx_unresolved_rows_callee;
-                                 DROP INDEX IF EXISTS idx_unresolved_rows_live_source;
-                                 DROP INDEX IF EXISTS idx_unresolved_rows_source_symbol;",
-                            )?;
-                        }
-                        if total_unresolved > 0 {
-                            let insert_stmt = BoundStmt::prepare(&tx, UNRESOLVED_INSERT_SQL)?;
-                            let mut reason_scratch = String::new();
-                            let mut digest_scratch = String::new();
-                            let mut last_path: Option<(String, u32)> = None;
-                            let mut sql_err: Option<rusqlite::Error> = None;
-
-                            let stream_res = streamed_unresolved.for_each_chunk(|chunk| {
-                                use std::fmt::Write as _;
-                                for unresolved in &chunk {
-                                    let file_id = match last_path.as_ref() {
-                                        Some((seen, id)) if seen == &unresolved.source_file => *id,
-                                        _ => match Self::ensure_path_id_cached(
-                                            &tx,
-                                            &mut path_ids,
-                                            &unresolved.source_file,
-                                        ) {
-                                            Ok(id) => {
-                                                last_path =
-                                                    Some((unresolved.source_file.clone(), id));
-                                                id
-                                            }
-                                            Err(err) => {
-                                                sql_err = Some(err);
-                                                return Err("sqlite path_id error".to_string());
-                                            }
-                                        },
-                                    };
-                                    reason_scratch.clear();
-                                    match unresolved.resolution.as_ref() {
-                                        devmap_resolve::model::Resolution::Unresolved {
-                                            reason,
-                                        } => {
-                                            let _ = write!(
-                                                reason_scratch,
-                                                "Unresolved {{ reason: {reason:?} }}"
-                                            );
-                                        }
-                                        other => {
-                                            let _ = write!(reason_scratch, "{other:?}");
-                                        }
-                                    }
-                                    let Some(&reason_id) = text_id_of.get(reason_scratch.as_str())
-                                    else {
-                                        return Err(format!(
-                                            "missing interned reason text for {}",
-                                            unresolved.source_file
-                                        ));
-                                    };
-                                    let Some(&class_id) = text_id_of.get(unresolved.class.label())
-                                    else {
-                                        return Err(format!(
-                                            "missing interned class text {}",
-                                            unresolved.class.label()
-                                        ));
-                                    };
-                                    let step_res = (|| -> Result<()> {
-                                        insert_stmt.bind_i64(1, i64::from(file_id))?;
-                                        insert_stmt
-                                            .bind_text(2, unresolved.source_symbol.as_str())?;
-                                        insert_stmt
-                                            .bind_text(3, unresolved.callee_name.as_str())?;
-                                        insert_stmt.bind_i64(4, reason_id)?;
-                                        insert_stmt.bind_i64(5, class_id)?;
-                                        match unresolved.receiver.as_deref() {
-                                            Some(receiver) => insert_stmt.bind_text(6, receiver)?,
-                                            None => insert_stmt.bind_null(6)?,
-                                        }
-                                        insert_stmt.bind_i64(7, valid_from)?;
-                                        insert_stmt.step_done()
-                                    })();
-                                    if let Err(err) = step_res {
-                                        sql_err = Some(err);
-                                        return Err("sqlite unresolved insert error".to_string());
-                                    }
-                                    absorb_unresolved_digest(
-                                        &mut fresh_unresolved_digests,
-                                        file_id,
-                                        UnresolvedRef::from_unresolved(unresolved),
-                                        &mut digest_scratch,
-                                    );
-                                }
-                                Ok(())
-                            });
-                            drop(insert_stmt);
-                            if let Some(err) = sql_err {
-                                return Err(err);
-                            }
-                            stream_res.map_err(refusal)?;
-                        }
-                        drop(text_id_of);
-                        if rebuild_ledger_indexes {
-                            tx.execute_batch(crate::schema::MIGRATION_V23_TO_V24)?;
-                            tx.execute_batch(crate::schema::MIGRATION_V30_TO_V31)?;
-                        }
-                        unresolved_changed = total_unresolved > 0;
-                    } else {
-                        // Non-empty `unresolved_rows` (e.g. `devmap build --full`
-                        // against an existing database): diff chunk-by-chunk per
-                        // source file so unchanged rows keep their `unresolved_id`
-                        // without materializing all rows in RAM.
-                        let mut seen_file_ids: std::collections::HashSet<u32> =
-                            std::collections::HashSet::new();
-                        let mut close_rows: Vec<i64> = Vec::new();
-                        let mut inserted_any = false;
-                        let insert_stmt = BoundStmt::prepare(&tx, UNRESOLVED_INSERT_SQL)?;
-                        let mut reason_scratch = String::new();
-                        let mut digest_scratch = String::new();
-                        let mut sql_err: Option<rusqlite::Error> = None;
-
-                        let stream_res = streamed_unresolved.for_each_chunk(|chunk| {
-                            use std::fmt::Write as _;
-                            if chunk.is_empty() {
-                                return Ok(());
-                            }
-                            let mut chunk_source_ids: Vec<u32> = Vec::with_capacity(chunk.len());
-                            let mut chunk_reason_ids: Vec<i64> = Vec::with_capacity(chunk.len());
-                            let mut chunk_class_ids: Vec<i64> = Vec::with_capacity(chunk.len());
-                            let mut chunk_file_set: std::collections::BTreeSet<u32> =
-                                std::collections::BTreeSet::new();
-                            let mut last_path: Option<(&str, u32)> = None;
-
-                            for unresolved in &chunk {
-                                let file_id = match last_path {
-                                    Some((seen, id)) if seen == unresolved.source_file.as_str() => {
-                                        id
-                                    }
-                                    _ => match Self::ensure_path_id_cached(
-                                        &tx,
-                                        &mut path_ids,
-                                        &unresolved.source_file,
-                                    ) {
-                                        Ok(id) => {
-                                            last_path = Some((unresolved.source_file.as_str(), id));
-                                            id
-                                        }
-                                        Err(err) => {
-                                            sql_err = Some(err);
-                                            return Err("sqlite path_id error".to_string());
-                                        }
-                                    },
-                                };
-                                seen_file_ids.insert(file_id);
-                                chunk_file_set.insert(file_id);
-                                chunk_source_ids.push(file_id);
-                                reason_scratch.clear();
-                                match unresolved.resolution.as_ref() {
-                                    devmap_resolve::model::Resolution::Unresolved { reason } => {
-                                        let _ = write!(
-                                            reason_scratch,
-                                            "Unresolved {{ reason: {reason:?} }}"
-                                        );
-                                    }
-                                    other => {
-                                        let _ = write!(reason_scratch, "{other:?}");
-                                    }
-                                }
-                                let Some(&reason_id) = text_id_of.get(reason_scratch.as_str())
-                                else {
-                                    return Err(format!(
-                                        "missing interned reason text for {}",
-                                        unresolved.source_file
-                                    ));
-                                };
-                                let Some(&class_id) = text_id_of.get(unresolved.class.label())
-                                else {
-                                    return Err(format!(
-                                        "missing interned class text {}",
-                                        unresolved.class.label()
-                                    ));
-                                };
-                                chunk_reason_ids.push(reason_id);
-                                chunk_class_ids.push(class_id);
-                                absorb_unresolved_digest(
-                                    &mut fresh_unresolved_digests,
-                                    file_id,
-                                    UnresolvedRef::from_unresolved(unresolved),
-                                    &mut digest_scratch,
-                                );
-                            }
-
-                            let chunk_identity = |idx: usize| -> Option<UnresolvedTuple<'_>> {
-                                let u = &chunk[idx];
-                                Some(UnresolvedTuple {
-                                    source_file_id: chunk_source_ids[idx],
-                                    source_symbol: std::borrow::Cow::Borrowed(
-                                        u.source_symbol.as_str(),
-                                    ),
-                                    callee_name: std::borrow::Cow::Borrowed(u.callee_name.as_str()),
-                                    reason_id: chunk_reason_ids[idx],
-                                    classification_id: chunk_class_ids[idx],
-                                    receiver: u
-                                        .receiver
-                                        .as_deref()
-                                        .map(std::borrow::Cow::Borrowed),
-                                })
-                            };
-                            let mut chunk_matched = vec![false; chunk.len()];
-                            let mut chunk_index: Option<(
-                                std::collections::HashMap<u64, u32>,
-                                Vec<u32>,
-                            )> = None;
-                            let chunk_files: Vec<u32> = chunk_file_set.into_iter().collect();
-
-                            let diff_res = (|| -> Result<()> {
-                                for file_chunk in chunk_files.chunks(SCOPED_IN_CHUNK_SIZE) {
-                                    let sql = format!(
-                                        "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
-                                                reason_id, classification_id, receiver
-                                           FROM unresolved_rows
-                                          WHERE source_file_id IN ({}) AND valid_to IS NULL",
-                                        placeholders(file_chunk.len()),
-                                    );
-                                    let mut stmt = tx.prepare(&sql)?;
-                                    let mut rows = stmt
-                                        .query(params_from_iter(file_chunk.iter().copied()))?;
-                                    while let Some(row) = rows.next()? {
-                                        let unresolved_id: i64 = row.get(0)?;
-                                        let live = UnresolvedTuple {
-                                            source_file_id: row.get(1)?,
-                                            source_symbol: std::borrow::Cow::Owned(row.get(2)?),
-                                            callee_name: std::borrow::Cow::Owned(row.get(3)?),
-                                            reason_id: row.get(4)?,
-                                            classification_id: row.get(5)?,
-                                            receiver: row
-                                                .get::<_, Option<String>>(6)?
-                                                .map(std::borrow::Cow::Owned),
-                                        };
-                                        let (buckets, chain) = chunk_index.get_or_insert_with(|| {
-                                            bucket_identities(chunk.len(), chunk_identity)
-                                        });
-                                        if !claim_matching_candidate(
-                                            buckets,
-                                            chain,
-                                            &mut chunk_matched,
-                                            &live,
-                                            chunk_identity,
-                                        ) {
-                                            close_rows.push(unresolved_id);
-                                        }
-                                    }
-                                }
-                                for (idx, matched) in chunk_matched.iter().enumerate() {
-                                    if *matched {
-                                        continue;
-                                    }
-                                    let u = &chunk[idx];
-                                    insert_stmt.bind_i64(1, i64::from(chunk_source_ids[idx]))?;
-                                    insert_stmt.bind_text(2, u.source_symbol.as_str())?;
-                                    insert_stmt.bind_text(3, u.callee_name.as_str())?;
-                                    insert_stmt.bind_i64(4, chunk_reason_ids[idx])?;
-                                    insert_stmt.bind_i64(5, chunk_class_ids[idx])?;
-                                    match u.receiver.as_deref() {
-                                        Some(receiver) => insert_stmt.bind_text(6, receiver)?,
-                                        None => insert_stmt.bind_null(6)?,
-                                    }
-                                    insert_stmt.bind_i64(7, valid_from)?;
-                                    insert_stmt.step_done()?;
-                                    inserted_any = true;
-                                }
-                                Ok(())
-                            })();
-                            if let Err(err) = diff_res {
-                                sql_err = Some(err);
-                                return Err("sqlite chunk diff error".to_string());
-                            }
-                            Ok(())
-                        });
-                        drop(insert_stmt);
-                        drop(text_id_of);
-                        if let Some(err) = sql_err {
-                            return Err(err);
-                        }
-                        stream_res.map_err(refusal)?;
-
-                        // Close any open rows belonging to files that produced no
-                        // unresolved rows in this generation.
-                        {
-                            let mut stmt = tx.prepare(
-                                "SELECT unresolved_id, source_file_id
-                                   FROM unresolved_rows WHERE valid_to IS NULL",
-                            )?;
-                            let mut rows = stmt.query([])?;
-                            while let Some(row) = rows.next()? {
-                                let unresolved_id: i64 = row.get(0)?;
-                                let source_file_id: u32 = row.get(1)?;
-                                if !seen_file_ids.contains(&source_file_id) {
-                                    close_rows.push(unresolved_id);
-                                }
-                            }
-                        }
-                        let mut close = tx.prepare_cached(
-                            "UPDATE unresolved_rows SET valid_to = ?2
-                              WHERE unresolved_id = ?1 AND valid_to IS NULL",
-                        )?;
-                        for unresolved_id in &close_rows {
-                            close.execute(params![unresolved_id, gen_id])?;
-                        }
-                        unresolved_changed = !close_rows.is_empty() || inserted_any;
-                    }
-                } else {
-                    if scoped_resolution_slice {
-                        return Err(refusal(
-                            "scoped resolution slice cannot fall back to full unresolved diff without full corpus unresolved list",
-                        ));
-                    }
-                    // 12,424 ledger tuples of this repository occur more than once in
-                    // one generation (36,600 rows), so this is a multiset too — and
-                    // `matched`, one bit a row, is what makes it one.
-                    //
-                    // The row's identity, as ids.
-                    //
-                    // Three of its six columns are interned since v22 — the path into
-                    // `paths`, the reason and the classification into
-                    // `unresolved_texts` — so this resolves each distinct text to its
-                    // id once, here, and everything downstream compares integers.
-                    //
-                    // The reason text stored is `format!("{:?}", resolution)`, once
-                    // per distinct value. `Resolution::Unresolved` is almost every
-                    // row of a cold DevCouncil build (about 72,000 distinct reasons
-                    // across 291,500 rows). Formatting that variant's derive spelling
-                    // on every duplicate was about 40 ms of this span. The common
-                    // variant is written `Unresolved { reason: {reason:?} }`, which
-                    // is what the derive emits, and every other variant still goes
-                    // through `{:?}`. A miss inserts the formatted text; a hit
-                    // reuses the slot and does not format again.
-                    //
-                    // Interning against the *persisted* pool, not a fresh one per
-                    // write: the id has to mean the same text as it did in the stored
-                    // rows this write is about to compare against, so the pool is read
-                    // in once and only genuinely new texts are inserted. On this
-                    // repository that is 46,978 rows read and, on an incremental build,
-                    // a handful written.
-                    //
-                    // The pool is streamed against the slot map built below, and is
-                    // not first copied into a map of its own. It used to be: every
-                    // pool row became an owned `String`, an `Rc<str>` and a hash
-                    // entry, 140,380 of them on the GitPulse corpus, to answer a
-                    // question the slot map can answer from the borrowed row text.
-                    // Measured on that corpus (N=5, interleaved, same-binary noise
-                    // arm, two independent runs) streaming made the incremental
-                    // `unresolved` span faster in 9 of 10 paired reps, by about
-                    // 17-20% at the median (0.65-0.70 s against 0.77-0.87 s). The
-                    // gap in the minimum is not resolvable: one quiet-host run of the
-                    // noise arm landed below both.
-
-                    // Per-row ids, in `resolution.unresolved` order.
-                    //
-                    // Two passes, not one. The obvious shape — resolve each row's text
-                    // to an id as the row is reached, inserting on a miss — makes the
-                    // pool's inserts arrive in the order the rows happen to mention
-                    // them, which for a `UNIQUE(text)` index is random order. Measured
-                    // on the cold self-build, where every one of 46,978 reasons is a
-                    // miss, that cost 1.55 us an insert against 0.54 us for a ledger
-                    // row: the index is over 130-byte text, so a random insertion order
-                    // pays a page split and a string comparison at every level.
-                    //
-                    // The first pass therefore only *slots* each row against a distinct
-                    // text; the second inserts the genuinely new slots in sorted order,
-                    // which is the order the index wants. Per-row cost is unchanged —
-                    // one hash of the text either way — and the insert becomes
-                    // append-mostly.
-                    //
-                    // `Rc<str>` so a distinct text is stored once and the map's key is a
-                    // refcount bump rather than a second copy.
-                    //
-                    // Sized at a quarter of the rows as a hint only (140,380 distinct
-                    // texts over 605,844 rows on the GitPulse corpus), so the map does
-                    // not rehash its way up from empty; a corpus with more distinct
-                    // texts than that still grows normally.
-                    // Resolve `source_file_id` for every unresolved entry first so that
-                    // incremental writes can fold per-file digests directly from
-                    // in-memory strings and skip touching `unresolved_texts` for
-                    // unchanged files.
-                    let mut source_ids: Vec<u32> = Vec::with_capacity(resolution.unresolved_len());
-                    {
-                        // Consecutive rows overwhelmingly share a source file — the
-                        // resolver emits per file — so one remembered path answers
-                        // almost every lookup without hashing forty bytes again.
+                    // Chunk by chunk, so the ledger is never whole in memory. Over
+                    // a non-empty table (`devmap build --full` on an existing
+                    // store) each chunk is compared with its files' open rows and
+                    // an unchanged row keeps its `unresolved_id`.
+                    let mut seen_file_ids: std::collections::HashSet<u32> =
+                        std::collections::HashSet::new();
+                    let mut close_rows: Vec<i64> = Vec::new();
+                    let mut inserted = 0usize;
+                    let mut reason_scratch = String::new();
+                    let mut digest_scratch = String::new();
+                    let mut write_chunk = |chunk: &[UnresolvedReference]| -> Result<()> {
+                        use std::fmt::Write as _;
+                        let mut chunk_source_ids: Vec<u32> = Vec::with_capacity(chunk.len());
+                        let mut chunk_reason_ids: Vec<i64> = Vec::with_capacity(chunk.len());
+                        let mut chunk_class_ids: Vec<i64> = Vec::with_capacity(chunk.len());
                         let mut last_path: Option<(&str, u32)> = None;
-                        for unresolved in resolution.unresolved_iter() {
-                            let path = unresolved.source_file;
+                        for unresolved in chunk {
+                            let path = unresolved.source_file.as_str();
                             let file_id = match last_path {
                                 Some((seen, id)) if seen == path => id,
                                 _ => {
@@ -4196,17 +3765,138 @@ impl Store {
                                     id
                                 }
                             };
-                            source_ids.push(file_id);
+                            seen_file_ids.insert(file_id);
+                            chunk_source_ids.push(file_id);
+                            reason_scratch.clear();
+                            match unresolved.resolution.as_ref() {
+                                devmap_resolve::model::Resolution::Unresolved { reason } => {
+                                    let _ = write!(
+                                        reason_scratch,
+                                        "Unresolved {{ reason: {reason:?} }}"
+                                    );
+                                }
+                                other => {
+                                    let _ = write!(reason_scratch, "{other:?}");
+                                }
+                            }
+                            chunk_reason_ids.push(text_id(&reason_scratch, "reason", path)?);
+                            chunk_class_ids.push(text_id(unresolved.class.label(), "class", path)?);
+                            absorb_unresolved_digest(
+                                &mut fresh_unresolved_digests,
+                                file_id,
+                                UnresolvedRef::from_unresolved(unresolved),
+                                &mut digest_scratch,
+                            );
+                        }
+
+                        let mut chunk_matched = vec![false; chunk.len()];
+                        if !ledger_table_empty {
+                            let chunk_identity = |idx: usize| -> Option<UnresolvedTuple<'_>> {
+                                let u = &chunk[idx];
+                                Some(UnresolvedTuple {
+                                    source_file_id: chunk_source_ids[idx],
+                                    source_symbol: std::borrow::Cow::Borrowed(&u.source_symbol),
+                                    callee_name: std::borrow::Cow::Borrowed(&u.callee_name),
+                                    reason_id: chunk_reason_ids[idx],
+                                    classification_id: chunk_class_ids[idx],
+                                    receiver: u.receiver.as_deref().map(std::borrow::Cow::Borrowed),
+                                })
+                            };
+                            let mut chunk_index: Option<(
+                                std::collections::HashMap<u64, u32>,
+                                Vec<u32>,
+                            )> = None;
+                            let chunk_files: Vec<u32> = chunk_source_ids
+                                .iter()
+                                .copied()
+                                .collect::<std::collections::BTreeSet<u32>>()
+                                .into_iter()
+                                .collect();
+                            for file_chunk in chunk_files.chunks(SCOPED_IN_CHUNK_SIZE) {
+                                let sql = format!(
+                                    "SELECT unresolved_id, source_file_id, source_symbol, callee_name,
+                                            reason_id, classification_id, receiver
+                                       FROM unresolved_rows
+                                      WHERE source_file_id IN ({}) AND valid_to IS NULL",
+                                    placeholders(file_chunk.len()),
+                                );
+                                let mut stmt = tx.prepare(&sql)?;
+                                let mut rows =
+                                    stmt.query(params_from_iter(file_chunk.iter().copied()))?;
+                                while let Some(row) = rows.next()? {
+                                    let live = UnresolvedTuple {
+                                        source_file_id: row.get(1)?,
+                                        source_symbol: std::borrow::Cow::Owned(row.get(2)?),
+                                        callee_name: std::borrow::Cow::Owned(row.get(3)?),
+                                        reason_id: row.get(4)?,
+                                        classification_id: row.get(5)?,
+                                        receiver: row
+                                            .get::<_, Option<String>>(6)?
+                                            .map(std::borrow::Cow::Owned),
+                                    };
+                                    let (buckets, chain) = chunk_index.get_or_insert_with(|| {
+                                        bucket_identities(chunk.len(), chunk_identity)
+                                    });
+                                    if !claim_matching_candidate(
+                                        buckets,
+                                        chain,
+                                        &mut chunk_matched,
+                                        &live,
+                                        chunk_identity,
+                                    ) {
+                                        close_rows.push(row.get(0)?);
+                                    }
+                                }
+                            }
+                        }
+                        let rows = chunk_matched
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, matched)| !**matched)
+                            .map(|(idx, _)| LedgerRow {
+                                source_file_id: chunk_source_ids[idx],
+                                source_symbol: &chunk[idx].source_symbol,
+                                callee_name: &chunk[idx].callee_name,
+                                receiver: chunk[idx].receiver.as_deref(),
+                                reason_id: chunk_reason_ids[idx],
+                                classification_id: chunk_class_ids[idx],
+                            });
+                        inserted += insert_ledger_rows(&tx, &mut symbols, rows, gen_id)?;
+                        Ok(())
+                    };
+                    let mut sql_err: Option<rusqlite::Error> = None;
+                    let stream_res = streamed_unresolved.for_each_chunk(|chunk| {
+                        write_chunk(&chunk).map_err(|error| {
+                            let message = error.to_string();
+                            sql_err = Some(error);
+                            message
+                        })
+                    });
+                    if let Some(err) = sql_err {
+                        return Err(err);
+                    }
+                    stream_res.map_err(refusal)?;
+
+                    if !ledger_table_empty {
+                        // Close any open rows belonging to files that produced no
+                        // unresolved rows in this generation.
+                        let mut stmt = tx.prepare(
+                            "SELECT unresolved_id, source_file_id
+                               FROM ledger_rows WHERE valid_to IS NULL",
+                        )?;
+                        let mut rows = stmt.query([])?;
+                        while let Some(row) = rows.next()? {
+                            if !seen_file_ids.contains(&row.get::<_, u32>(1)?) {
+                                close_rows.push(row.get(0)?);
+                            }
                         }
                     }
-
-                    // On incremental writes, fold per-file digests directly from
-                    // in-memory `resolution.unresolved` entries before interning any
-                    // texts into `unresolved_texts`.
-                    if scope_by_digest {
-                        fresh_unresolved_digests = fold_unresolved_digests(&source_ids, resolution);
+                    close_ledger_rows(&tx, &close_rows, gen_id)?;
+                    if rebuild_ledger_indexes {
+                        tx.execute_batch(crate::schema::V46_LEDGER_INDEXES)?;
                     }
-
+                    unresolved_changed = !close_rows.is_empty() || inserted > 0;
+                } else {
                     // Global live-row count check via covering indexes (`idx_unresolved_rows_callee`
                     // via SQLite's fast `Count` opcode minus `idx_unresolved_rows_closed`),
                     // falling back to a per-file live-row count scan only on mismatch.
@@ -4219,11 +3909,9 @@ impl Store {
                             .map(|digest| digest.rows)
                             .fold(0u64, u64::saturating_add);
                         let total_unresolved: i64 =
-                            tx.query_row("SELECT COUNT(*) FROM unresolved_rows", [], |row| {
-                                row.get(0)
-                            })?;
+                            tx.query_row("SELECT COUNT(*) FROM ledger_rows", [], |row| row.get(0))?;
                         let closed_unresolved: i64 = tx.query_row(
-                            "SELECT COUNT(*) FROM unresolved_rows WHERE valid_to IS NOT NULL",
+                            "SELECT COUNT(*) FROM ledger_rows WHERE valid_to IS NOT NULL",
                             [],
                             |row| row.get(0),
                         )?;
@@ -4237,7 +3925,7 @@ impl Store {
                                 .map(|file_id| (*file_id, 0))
                                 .collect();
                             let mut stmt = tx.prepare(
-                                "SELECT source_file_id FROM unresolved_rows WHERE valid_to IS NULL",
+                                "SELECT source_file_id FROM ledger_rows WHERE valid_to IS NULL",
                             )?;
                             let mut rows = stmt.query([])?;
                             while let Some(row) = rows.next()? {
@@ -4351,46 +4039,10 @@ impl Store {
                     }
 
                     // Look up or insert only the texts belonging to changed files.
-                    // On incremental writes with a bounded number of distinct texts,
-                    // point-lookup via the `UNIQUE(text)` autoindex avoids scanning
-                    // the entire `unresolved_texts` table.
-                    let mut slot_ids: Vec<i64> = vec![UNASSIGNED; slot_text.len()];
-                    if !slot_text.is_empty() {
-                        if scope_by_digest && slot_text.len() <= INCREMENTAL_TEXT_LOOKUP_LIMIT {
-                            let mut lookup = tx.prepare_cached(
-                                "SELECT id FROM unresolved_texts WHERE text = ?1",
-                            )?;
-                            for (slot, text) in slot_text.iter().enumerate() {
-                                if let Some(id) = lookup
-                                    .query_row(params![text.as_ref()], |row| row.get::<_, i64>(0))
-                                    .optional()?
-                                {
-                                    slot_ids[slot] = id;
-                                }
-                            }
-                        } else {
-                            let mut stmt = tx.prepare("SELECT id, text FROM unresolved_texts")?;
-                            let mut rows = stmt.query([])?;
-                            while let Some(row) = rows.next()? {
-                                let text = row.get_ref(1)?.as_str()?;
-                                if let Some(slot) = slot_of_text.get(text) {
-                                    slot_ids[*slot as usize] = row.get(0)?;
-                                }
-                            }
-                        }
-                        let mut fresh: Vec<u32> = (0..slot_text.len() as u32)
-                            .filter(|slot| slot_ids[*slot as usize] == UNASSIGNED)
-                            .collect();
-                        fresh.sort_unstable_by(|left, right| {
-                            slot_text[*left as usize].cmp(&slot_text[*right as usize])
-                        });
-                        insert_fresh_texts(&tx, &slot_text, &fresh, &mut slot_ids)?;
-                        if slot_ids.contains(&UNASSIGNED) {
-                            return Err(refusal(
-                                "an interned ledger text has no id after its own insert",
-                            ));
-                        }
+                    if !scope_by_digest {
+                        symbols.load(&tx)?;
                     }
+                    let slot_ids = intern_slot_texts(&tx, &mut symbols, &slot_text)?;
                     let reason_ids: Vec<i64> = reason_slots
                         .iter()
                         .map(|&slot| {
@@ -4518,13 +4170,7 @@ impl Store {
                             }
                         }
                     }
-                    let mut close = tx.prepare_cached(
-                        "UPDATE unresolved_rows SET valid_to = ?2
-                  WHERE unresolved_id = ?1 AND valid_to IS NULL",
-                    )?;
-                    for unresolved_id in &close_rows {
-                        close.execute(params![unresolved_id, gen_id])?;
-                    }
+                    close_ledger_rows(&tx, &close_rows, gen_id)?;
                     // One prepared statement for the whole ledger. A repository of this
                     // size produces tens of thousands of unresolved calls per
                     // generation, and re-preparing the INSERT for each one cost seconds
@@ -4591,50 +4237,40 @@ impl Store {
                     // to add a handful, and a write that inserts nothing must leave
                     // the index schema creation already installed.
                     //
-                    // The cold insert binds with `sqlite3_bind_text64` and
-                    // `SQLITE_STATIC`, not rusqlite's `ToSql`. `ToSql` copies every
-                    // string (`SQLITE_TRANSIENT`) and builds a parameter slice per
-                    // row. The bytes bound here are the resolution's own strings,
-                    // which outlive `sqlite3_step`, and the length is passed so an
-                    // embedded NUL is stored whole. A cached statement is discarded
-                    // before the index drop: rusqlite does not reprepare when SQLite
-                    // reports a schema change, and a statement planned while the
-                    // index existed would skip it on the next incremental insert.
-                    // `defer_foreign_keys` is not set. Turning it off before COMMIT
-                    // skips the check. The three foreign keys stay on, and
-                    // `MIGRATION_V23_TO_V24` still runs before this charge ends.
-                    drop(close);
+                    // The insert binds with `sqlite3_bind_*`, not rusqlite's `ToSql`,
+                    // which builds a parameter slice per row. `defer_foreign_keys` is
+                    // not set: turning it off before COMMIT skips the check.
                     let inserting = ledger_matched.iter().any(|kept| !*kept);
-                    let ledger_table_empty: bool = tx.query_row(
-                        "SELECT NOT EXISTS(SELECT 1 FROM unresolved_rows)",
-                        [],
-                        |row| row.get(0),
-                    )?;
+                    let ledger_table_empty: bool =
+                        tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM ledger_rows)", [], |row| {
+                            row.get(0)
+                        })?;
                     let rebuild_ledger_indexes = inserting && ledger_table_empty;
-                    let insert_rows = |tx: &rusqlite::Transaction<'_>| -> Result<()> {
+                    let mut insert_rows = |tx: &rusqlite::Transaction<'_>| -> Result<()> {
                         if !inserting {
                             return Ok(());
                         }
                         if rebuild_ledger_indexes {
-                            tx.prepare_cached(UNRESOLVED_INSERT_SQL)?.discard();
-                            tx.execute_batch(
-                                "DROP INDEX IF EXISTS idx_unresolved_rows_callee;
-                         DROP INDEX IF EXISTS idx_unresolved_rows_live_source;
-                         DROP INDEX IF EXISTS idx_unresolved_rows_source_symbol;",
-                            )?;
+                            drop_ledger_indexes(tx)?;
                         }
-                        write_unresolved_rows(
-                            tx,
-                            &ledger_matched,
-                            &source_ids,
-                            &reason_ids,
-                            &class_ids,
-                            resolution,
-                            gen_id,
-                        )?;
+                        let rows = ledger_matched
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, kept)| !**kept)
+                            .map(|(index, _)| {
+                                let unresolved = resolution.unresolved_at(index);
+                                LedgerRow {
+                                    source_file_id: source_ids[index],
+                                    source_symbol: unresolved.source_symbol,
+                                    callee_name: unresolved.callee_name,
+                                    receiver: unresolved.receiver,
+                                    reason_id: reason_ids[index],
+                                    classification_id: class_ids[index],
+                                }
+                            });
+                        insert_ledger_rows(tx, &mut symbols, rows, gen_id)?;
                         if rebuild_ledger_indexes {
-                            tx.execute_batch(crate::schema::MIGRATION_V23_TO_V24)?;
-                            tx.execute_batch(crate::schema::MIGRATION_V30_TO_V31)?;
+                            tx.execute_batch(crate::schema::V46_LEDGER_INDEXES)?;
                         }
                         Ok(())
                     };
@@ -5712,8 +5348,9 @@ impl Store {
                             ])?;
                         }
                     }
-                    let unresolved_inputs: Vec<crate::summary_snapshot::SummaryUnresolvedInput<'_>> =
-                        if scoped_resolution_slice {
+                    let unresolved_inputs: Vec<
+                        crate::summary_snapshot::SummaryUnresolvedInput<'_>,
+                    > = if scoped_resolution_slice {
                         live_unresolved_for_scoped
                             .as_deref()
                             .unwrap_or(&[])
@@ -5738,16 +5375,17 @@ impl Store {
                             })
                             .collect()
                     };
-                let summary_snapshot = crate::summary_snapshot::GenerationSummarySnapshot::build(
-                    gen_id,
-                    &live_file_inputs,
-                    live_symbol_names,
-                    &unresolved_inputs,
-                )
-                .map_err(refusal)?;
-                let summary_blob = summary_snapshot.encode_snapshot().map_err(refusal)?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO generation_summary_snapshots
+                    let summary_snapshot =
+                        crate::summary_snapshot::GenerationSummarySnapshot::build(
+                            gen_id,
+                            &live_file_inputs,
+                            live_symbol_names,
+                            &unresolved_inputs,
+                        )
+                        .map_err(refusal)?;
+                    let summary_blob = summary_snapshot.encode_snapshot().map_err(refusal)?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO generation_summary_snapshots
                  (generation_id, format_version, snapshot_blob)
                  VALUES (?1, ?2, ?3)",
                         params![
@@ -6748,7 +6386,6 @@ impl Store {
         loop_result
     }
 
-
     /// Load all live resolved edges from `edge_rows WHERE valid_to IS NULL`
     /// inside an active commit transaction. Only called when
     /// `scoped_resolution_slice` is active and a secondary summary/intel
@@ -6890,9 +6527,6 @@ const SCOPED_IN_CHUNK_SIZE: usize = 500;
 const SCOPED_FULL_SCAN_MIN_CHANGED: usize = 50;
 
 #[cfg(feature = "parse")]
-const INCREMENTAL_TEXT_LOOKUP_LIMIT: usize = 20_000;
-
-#[cfg(feature = "parse")]
 fn placeholders(count: usize) -> String {
     debug_assert!(count > 0);
     let mut sql = String::with_capacity(count * 2 - 1);
@@ -6929,12 +6563,6 @@ fn select_changed_live_files(
 fn should_use_full_scan(changed_len: usize, total_stored_live_files: usize) -> bool {
     changed_len > SCOPED_FULL_SCAN_MIN_CHANGED && changed_len * 2 > total_stored_live_files
 }
-
-#[cfg(feature = "parse")]
-const UNRESOLVED_INSERT_SQL: &str = "INSERT INTO unresolved_rows
-                 (source_file_id, source_symbol, callee_name, reason_id, classification_id,
-                  receiver, valid_from, valid_to)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, NULL)";
 
 #[cfg(feature = "parse")]
 fn unresolved_tuple_at<'a, R: ResolutionView>(
@@ -7382,173 +7010,55 @@ fn dead_symbols_match_prev_for_files(
     Ok(true)
 }
 
-/// One SQLite statement bound without rusqlite's per-row `ToSql` copy.
-///
-/// `SQLITE_STATIC` is safe only while every bound pointer stays valid until
-/// `sqlite3_step` returns. Callers pass strings owned by the resolution or by
-/// the intern table for this write, never a temporary.
+/// Ledger-text ids by slot, inserting the texts the store does not hold.
 #[cfg(feature = "parse")]
-struct BoundStmt {
-    db: *mut rusqlite::ffi::sqlite3,
-    stmt: *mut rusqlite::ffi::sqlite3_stmt,
-}
-
-#[cfg(feature = "parse")]
-impl Drop for BoundStmt {
-    fn drop(&mut self) {
-        unsafe { rusqlite::ffi::sqlite3_finalize(self.stmt) };
-    }
-}
-
-#[cfg(feature = "parse")]
-fn sqlite_call_error(
-    db: *mut rusqlite::ffi::sqlite3,
-    rc: i32,
-    what: &'static str,
-) -> rusqlite::Error {
-    let detail = unsafe {
-        let ptr = rusqlite::ffi::sqlite3_errmsg(db);
-        if ptr.is_null() {
-            None
-        } else {
-            Some(std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned())
-        }
-    };
-    let message = match detail {
-        Some(text) if !text.is_empty() => format!("{what}: {text}"),
-        _ => what.to_string(),
-    };
-    rusqlite::Error::SqliteFailure(rusqlite::ffi::Error::new(rc), Some(message))
-}
-
-#[cfg(feature = "parse")]
-impl BoundStmt {
-    fn prepare(tx: &rusqlite::Transaction<'_>, sql: &str) -> Result<Self> {
-        // Safety: this thread is the only one using the connection. The
-        // digest worker hashes row identities and does not touch SQLite.
-        // The handle is not closed here; `Drop` finalizes only the statement.
-        let db = unsafe { tx.handle() };
-        let sql = std::ffi::CString::new(sql)
-            .map_err(|_| refusal("a ledger statement contains an embedded nul"))?;
-        let mut stmt = std::ptr::null_mut();
-        let rc = unsafe {
-            rusqlite::ffi::sqlite3_prepare_v2(db, sql.as_ptr(), -1, &mut stmt, std::ptr::null_mut())
-        };
-        if rc != rusqlite::ffi::SQLITE_OK {
-            return Err(sqlite_call_error(db, rc, "prepare ledger statement"));
-        }
-        Ok(Self { db, stmt })
-    }
-
-    fn fail(&self, rc: i32, what: &'static str) -> rusqlite::Error {
-        sqlite_call_error(self.db, rc, what)
-    }
-
-    fn bind_i64(&self, index: i32, value: i64) -> Result<()> {
-        let rc = unsafe { rusqlite::ffi::sqlite3_bind_int64(self.stmt, index, value) };
-        if rc != rusqlite::ffi::SQLITE_OK {
-            return Err(self.fail(rc, "bind ledger integer"));
-        }
-        Ok(())
-    }
-
-    fn bind_null(&self, index: i32) -> Result<()> {
-        let rc = unsafe { rusqlite::ffi::sqlite3_bind_null(self.stmt, index) };
-        if rc != rusqlite::ffi::SQLITE_OK {
-            return Err(self.fail(rc, "bind ledger null"));
-        }
-        Ok(())
-    }
-
-    fn bind_text(&self, index: i32, text: &str) -> Result<()> {
-        let rc = unsafe {
-            let (ptr, len) = if text.is_empty() {
-                (c"".as_ptr(), 0)
-            } else {
-                (
-                    text.as_ptr().cast::<std::os::raw::c_char>(),
-                    text.len() as rusqlite::ffi::sqlite3_uint64,
-                )
-            };
-            rusqlite::ffi::sqlite3_bind_text64(
-                self.stmt,
-                index,
-                ptr,
-                len,
-                rusqlite::ffi::SQLITE_STATIC(),
-                rusqlite::ffi::SQLITE_UTF8 as std::os::raw::c_uchar,
-            )
-        };
-        if rc != rusqlite::ffi::SQLITE_OK {
-            return Err(self.fail(rc, "bind ledger text"));
-        }
-        Ok(())
-    }
-
-    fn step_done(&self) -> Result<()> {
-        let stepped = unsafe { rusqlite::ffi::sqlite3_step(self.stmt) };
-        let reset = unsafe { rusqlite::ffi::sqlite3_reset(self.stmt) };
-        if stepped != rusqlite::ffi::SQLITE_DONE {
-            return Err(self.fail(stepped, "step ledger insert"));
-        }
-        if reset != rusqlite::ffi::SQLITE_OK {
-            return Err(self.fail(reset, "reset ledger insert"));
-        }
-        Ok(())
-    }
-
-    fn last_insert_rowid(&self) -> i64 {
-        unsafe { rusqlite::ffi::sqlite3_last_insert_rowid(self.db) }
-    }
-}
-
-#[cfg(feature = "parse")]
-fn insert_fresh_texts(
+fn intern_slot_texts(
     tx: &rusqlite::Transaction<'_>,
+    symbols: &mut SymbolTexts,
     slot_text: &[std::rc::Rc<str>],
-    fresh: &[u32],
-    slot_ids: &mut [i64],
-) -> Result<()> {
-    if fresh.is_empty() {
-        return Ok(());
+) -> Result<Vec<i64>> {
+    let mut order: Vec<usize> = (0..slot_text.len()).collect();
+    order.sort_unstable_by(|left, right| slot_text[*left].cmp(&slot_text[*right]));
+    let sorted: Vec<&str> = order.iter().map(|slot| slot_text[*slot].as_ref()).collect();
+    let mut slot_ids = vec![0; slot_text.len()];
+    for (slot, id) in order.iter().zip(intern_ledger_texts(tx, symbols, &sorted)?) {
+        slot_ids[*slot] = id;
     }
-    let stmt = BoundStmt::prepare(tx, "INSERT INTO unresolved_texts (text) VALUES (?1)")?;
-    for slot in fresh {
-        stmt.bind_text(1, slot_text[*slot as usize].as_ref())?;
-        stmt.step_done()?;
-        slot_ids[*slot as usize] = stmt.last_insert_rowid();
-    }
-    Ok(())
+    Ok(slot_ids)
 }
 
+/// Intern the rows' symbols, then insert the rows. Returns how many.
 #[cfg(feature = "parse")]
-fn write_unresolved_rows<R: ResolutionView>(
+fn insert_ledger_rows<'a>(
     tx: &rusqlite::Transaction<'_>,
-    ledger_matched: &[bool],
-    source_ids: &[u32],
-    reason_ids: &[i64],
-    class_ids: &[i64],
-    resolution: &R,
+    symbols: &mut SymbolTexts,
+    rows: impl Iterator<Item = LedgerRow<'a>> + Clone,
     gen_id: u32,
-) -> Result<()> {
-    let stmt = BoundStmt::prepare(tx, UNRESOLVED_INSERT_SQL)?;
-    let valid_from = i64::from(gen_id);
-    for (index, still_valid) in ledger_matched.iter().enumerate() {
-        if *still_valid {
-            continue;
-        }
-        let tuple = unresolved_tuple_at(index, source_ids, reason_ids, class_ids, resolution);
-        stmt.bind_i64(1, i64::from(tuple.source_file_id))?;
-        stmt.bind_text(2, tuple.source_symbol.as_ref())?;
-        stmt.bind_text(3, tuple.callee_name.as_ref())?;
-        stmt.bind_i64(4, tuple.reason_id)?;
-        stmt.bind_i64(5, tuple.classification_id)?;
-        match tuple.receiver.as_deref() {
-            Some(receiver) => stmt.bind_text(6, receiver)?,
-            None => stmt.bind_null(6)?,
-        }
-        stmt.bind_i64(7, valid_from)?;
-        stmt.step_done()?;
+) -> Result<usize> {
+    symbols.intern_all(
+        tx,
+        rows.clone()
+            .map(|row| row.source_symbol)
+            .chain(rows.clone().map(|row| row.callee_name))
+            .chain(rows.clone().filter_map(|row| row.receiver)),
+    )?;
+    let insert = LedgerInsert::prepare(tx)?;
+    let mut inserted = 0;
+    for row in rows {
+        insert.insert(symbols, &row, gen_id)?;
+        inserted += 1;
     }
-    Ok(())
+    Ok(inserted)
+}
+
+/// Drop the ledger's secondary indexes for a write into an empty table, which
+/// recreates them with one sort each after its inserts
+/// ([`crate::schema::V46_LEDGER_INDEXES`]).
+#[cfg(feature = "parse")]
+fn drop_ledger_indexes(tx: &rusqlite::Transaction<'_>) -> Result<()> {
+    tx.execute_batch(
+        "DROP INDEX IF EXISTS idx_unresolved_rows_callee;
+         DROP INDEX IF EXISTS idx_unresolved_rows_live_source;
+         DROP INDEX IF EXISTS idx_unresolved_rows_source_symbol;",
+    )
 }
