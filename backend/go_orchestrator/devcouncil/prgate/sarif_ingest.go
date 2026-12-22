@@ -366,8 +366,23 @@ func sarifSeverity(res sarifIngestResult, rule *sarifIngestRule) string {
 }
 
 func parseSecuritySeverity(props sarifIngestProps) (float64, bool) {
-	v, err := strconv.ParseFloat(strings.Trim(string(props.SecuritySeverity), `" `), 64)
-	return v, err == nil
+	if len(props.SecuritySeverity) == 0 {
+		return 0, false
+	}
+	// The property is a number in some tools and a quoted number in others.
+	// Decode it as JSON so an escaped spelling of a string still counts.
+	var raw any
+	if err := json.Unmarshal(props.SecuritySeverity, &raw); err != nil {
+		return 0, false
+	}
+	switch v := raw.(type) {
+	case float64:
+		return v, true
+	case string:
+		f, err := strconv.ParseFloat(strings.TrimSpace(v), 64)
+		return f, err == nil
+	}
+	return 0, false
 }
 
 // sarifPathResolver turns SARIF artifact locations into repo-relative paths.

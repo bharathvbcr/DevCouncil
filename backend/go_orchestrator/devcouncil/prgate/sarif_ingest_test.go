@@ -282,7 +282,10 @@ func TestSARIFRuleAndSeverity(t *testing.T) {
 		`{"ruleId":"S2"}`:                {"S2", "medium"},
 		`{"ruleId":"other"}`:             {"other", "medium"},
 		`{"ruleId":"a|b\n<script>"}`:     {"abscript", "medium"},
-		`{"ruleId":"x","properties":{"security-severity":"9"}}`: {"x", "high"},
+		`{"ruleId":"x","properties":{"security-severity":"9"}}`:        {"x", "high"},
+		`{"ruleId":"x","properties":{"security-severity":"\u0039.1"}}`: {"x", "high"},
+		`{"ruleId":"x","properties":{"security-severity":null}}`:       {"x", "medium"},
+		`{"ruleId":"x","properties":{"security-severity":[9]}}`:        {"x", "medium"},
 	}
 	for res, want := range cases {
 		got, err := ParseSARIF("", []byte(fmt.Sprintf(doc, res)))
