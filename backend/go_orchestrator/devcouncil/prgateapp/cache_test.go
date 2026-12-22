@@ -1248,6 +1248,158 @@ func TestRebaseVerdictReuseRejectsWhitespaceEditAndCrossFileBaseDrift(t *testing
 	}
 }
 
+// A PR that is behind its base is evaluated on a head tree that lacks the
+// commits between its fork point and the base. Rebasing it brings those commits
+// in, so reuse has to check them even when the base SHA itself did not move.
+func TestRebaseVerdictReuseChecksMergeBaseDrift(t *testing.T) {
+	const (
+		authBase   = "def verify_token(token):\n    if token == \"admin\":\n        return False\n    return False\n"
+		authPR     = "def verify_token(token):\n    if token == \"admin\":\n        return True\n    return False\n"
+		callerEdit = "from auth import verify_token\n\ndef run():\n    return verify_token(\"admin\")\n"
+		policyEdit = "mode: enforce\n"
+		instID     = int64(9191)
+		toolVer    = "merge-base-drift-v1"
+	)
+	fx := newGitHTTPFixture(t, "")
+	_ = fx.commitFile("auth.py", authBase, "base1 auth")
+	_ = fx.commitFile("services/ledger/ledger.py", "def post(amount):\n    return amount\n", "base1 ledger")
+	base1 := fx.commitFile("services/billing/billing.py", "def charge(amount):\n    return amount\n", "base1 billing")
+
+	runGit(t, fx.workDir, "checkout", "-b", "pr-fork", base1)
+	forkHead := fx.commitFile("auth.py", authPR, "pr auth return True")
+
+	// Each line is base1 -> base2 -> base3: base2 carries the edit under test and
+	// base3 a later edit to an unrelated package.
+	type baseLine struct{ base2, base3, headOn2, headOn3 string }
+	rebaseOnto := func(branch, base string) string {
+		runGit(t, fx.workDir, "checkout", "-b", branch, base)
+		runGit(t, fx.workDir, "cherry-pick", forkHead)
+		return runGit(t, fx.workDir, "rev-parse", "HEAD")
+	}
+	newLine := func(name, path, content string) baseLine {
+		runGit(t, fx.workDir, "checkout", "-b", "base-"+name, base1)
+		var l baseLine
+		l.base2 = fx.commitFile(path, content, "base2 edits "+path)
+		l.base3 = fx.commitFile("services/ledger/ledger.py", "def post(amount):\n    return amount + 3\n", "base3 edits ledger")
+		l.headOn2 = rebaseOnto("pr-"+name+"-on-2", l.base2)
+		l.headOn3 = rebaseOnto("pr-"+name+"-on-3", l.base3)
+		return l
+	}
+	policy := newLine("policy", ".devcouncil.yaml", policyEdit)
+	caller := newLine("caller", "caller.py", callerEdit)
+	disjoint := newLine("disjoint", "services/billing/billing.py", "def charge(amount):\n    return amount + 2\n")
+	fx.pushAll()
+
+	devMapBin := testsupport.Devmap(t)
+	snapCache, err := NewSnapshotCache(t.TempDir(), 256<<20)
+	if err != nil {
+		t.Fatalf("NewSnapshotCache: %v", err)
+	}
+	// With every base snapshot present, a miss can only come from the drift itself.
+	publisher := &CLIRunner{DevMapBin: devMapBin, SnapshotCache: snapCache}
+	for _, l := range []baseLine{policy, caller, disjoint} {
+		publishBaseSnapshotForTest(t, publisher, fx.workDir, l.base2, instID, "acme", "drift-demo")
+		publishBaseSnapshotForTest(t, publisher, fx.workDir, l.base3, instID, "acme", "drift-demo")
+	}
+
+	cases := []struct {
+		name             string
+		cachedBase       string // base the un-rebased PR was first evaluated against
+		newBase, newHead string
+		cachedMergeBase  *string // overrides the cached report's merge-base
+		wantReuse        bool
+		wantMergeBase    string
+	}{
+		{name: "policy edit already on cached base", cachedBase: policy.base2, newBase: policy.base2, newHead: policy.headOn2},
+		{name: "caller added on cached base", cachedBase: caller.base2, newBase: caller.base2, newHead: caller.headOn2},
+		{name: "policy edit before a disjoint base move", cachedBase: policy.base2, newBase: policy.base3, newHead: policy.headOn3},
+		{name: "caller added before a disjoint base move", cachedBase: caller.base2, newBase: caller.base3, newHead: caller.headOn3},
+		{name: "fork point moved short of the base", cachedBase: disjoint.base3, newBase: disjoint.base3, newHead: disjoint.headOn2},
+		{name: "cached merge-base missing", cachedBase: disjoint.base2, newBase: disjoint.base2, newHead: disjoint.headOn2, cachedMergeBase: new(string)},
+		{name: "disjoint edit on cached base", cachedBase: disjoint.base2, newBase: disjoint.base2, newHead: disjoint.headOn2, wantReuse: true, wantMergeBase: disjoint.base2},
+		{name: "disjoint edits across both ranges", cachedBase: disjoint.base2, newBase: disjoint.base3, newHead: disjoint.headOn3, wantReuse: true, wantMergeBase: disjoint.base3},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			countFile := filepath.Join(t.TempDir(), "dcverify.count")
+			freshRuns := func() int {
+				b, err := os.ReadFile(countFile)
+				if err != nil {
+					return 0
+				}
+				return len(strings.Fields(string(b)))
+			}
+			runner := &CLIRunner{
+				DevMapBin:     devMapBin,
+				DCVerifyBin:   writeFakeDCVerify(t, countFile),
+				BuildIndex:    true,
+				Timeout:       2 * time.Minute,
+				SnapshotCache: snapCache,
+			}
+			verdicts := NewVerdictCache(30*time.Minute, 16)
+			run := func(baseSHA, headSHA string) SuiteResult {
+				t.Helper()
+				res, err := runner.RunSuite(context.Background(), RunRequest{
+					InstallationID: instID,
+					Owner:          "acme",
+					Repo:           "drift-demo",
+					CloneURL:       fx.cloneURL,
+					BaseRef:        "main",
+					BaseSHA:        baseSHA,
+					HeadSHA:        headSHA,
+					PullNumber:     42,
+					EventType:      "pull_request",
+					VerdictCache:   verdicts,
+					ToolVersion:    toolVer,
+				})
+				if err != nil || res.PRGateErr != nil {
+					t.Fatalf("RunSuite(%s, %s): err=%v prgateErr=%v", baseSHA, headSHA, err, res.PRGateErr)
+				}
+				return res
+			}
+
+			first := run(tc.cachedBase, forkHead)
+			if first.PRGate.MergeBaseSHA != base1 || !first.BlastComplete || first.ExactDiffDigest == "" {
+				t.Fatalf("first run is not a reusable verdict at fork point %s: merge_base=%q blastComplete=%t digest=%q",
+					base1, first.PRGate.MergeBaseSHA, first.BlastComplete, first.ExactDiffDigest)
+			}
+			cachedReport := first.PRGate
+			if tc.cachedMergeBase != nil {
+				cachedReport.MergeBaseSHA = *tc.cachedMergeBase
+			}
+			verdicts.Put(
+				VerdictCommitKey{InstallationID: instID, Owner: "acme", Repo: "drift-demo", BaseSHA: tc.cachedBase, HeadSHA: forkHead, ToolVersion: toolVer},
+				VerdictPatchKey{InstallationID: instID, Owner: "acme", Repo: "drift-demo", BaseRef: "main", ExactDiffDigest: first.ExactDiffDigest, ToolVersion: toolVer},
+				CachedVerdict{
+					PRGate:         cachedReport,
+					Verify:         first.Verify,
+					BaseSHA:        tc.cachedBase,
+					HeadSHA:        forkHead,
+					ChangedFiles:   []string{"auth.py"},
+					BlastComplete:  first.BlastComplete,
+					ImpactedFiles:  first.ImpactedFiles,
+					TouchedSymbols: first.TouchedSymbols,
+				},
+			)
+
+			second := run(tc.newBase, tc.newHead)
+			if second.ExactDiffDigest != first.ExactDiffDigest {
+				t.Fatalf("rebase changed the exact diff digest: %q vs %q", second.ExactDiffDigest, first.ExactDiffDigest)
+			}
+			wantRuns := 2
+			if tc.wantReuse {
+				wantRuns = 1
+				if second.PRGate.MergeBaseSHA != tc.wantMergeBase {
+					t.Fatalf("reused report merge_base_sha = %q, want %q", second.PRGate.MergeBaseSHA, tc.wantMergeBase)
+				}
+			}
+			if got := freshRuns(); got != wantRuns {
+				t.Fatalf("fresh verification runs = %d, want %d (reuse=%t)", got, wantRuns, tc.wantReuse)
+			}
+		})
+	}
+}
+
 func TestRebaseInvalidatingBasePaths(t *testing.T) {
 	mustInvalidate := []string{
 		".devcouncil.yaml",
