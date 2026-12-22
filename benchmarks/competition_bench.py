@@ -914,6 +914,9 @@ def callers_projection(
         rows, other = set(), 0
         for item in value["items"]:
             if item["edge_kind"] == "Calls" and item["target_symbol"].rsplit("::", 1)[-1].rsplit(".", 1)[-1] == symbol:
+                if item["source_symbol"] == item["source_file"]:
+                    other += 1
+                    continue
                 rows.add((item["source_file"], item["source_symbol"].rsplit("::", 1)[-1].rsplit(".", 1)[-1]))
             else:
                 other += 1

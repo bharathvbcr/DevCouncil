@@ -52,6 +52,10 @@ devmap-store = { path = ".", default-features = false, features = ["test-hooks"]
 name = "retention_churn"
 required-features = ["parse"]
 
+[[test]]
+name = "store_size_profiler"
+required-features = ["parse"]
+
 # Builds its generations from extracted source.
 [[test]]
 name = "symbols_for_file"

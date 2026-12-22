@@ -501,6 +501,7 @@ class PeerBlastAdapter:
         def_file: str,
         *,
         language: str | None = None,
+        depth: int = 3,
     ) -> list[str] | None:
         ctx = PeerContext(
             binary=str(binary),
@@ -510,7 +511,7 @@ class PeerBlastAdapter:
             language=language,
             def_file=def_file,
         )
-        return self.plugin.callers(ctx, symbol)
+        return self.plugin.impact(ctx, symbol, depth=depth)
 
 
 def _build_peer_adapter_registry() -> dict[str, PeerBlastAdapter]:
@@ -538,6 +539,16 @@ def parse_peer_adapters(raw_specs: list[str] | None) -> list[tuple[PeerBlastAdap
                 tokens.append(tok)
 
     for token in tokens:
+        if "=" not in token and token.lower() in {"local", "local_graph"}:
+            for canonical, adapter in PEER_ADAPTER_REGISTRY.items():
+                if adapter.peer_group != "local_graph" or canonical in seen:
+                    continue
+                found = shutil.which(adapter.default_binary)
+                if found:
+                    seen.add(canonical)
+                    resolved.append((adapter, Path(found).resolve()))
+            continue
+
         if "=" in token:
             raw_name, raw_path = token.split("=", 1)
             raw_name = raw_name.strip()
@@ -615,7 +626,22 @@ def _collect_paths_from_json(obj: object, out: set[str], worktree: Path) -> None
                 norm = _normalize_peer_path(val, worktree)
                 if norm:
                     out.add(norm)
-        for key in ("files", "callers", "results", "items", "matches", "nodes", "edges", "impacted", "paths", "groups", "data"):
+        for key in (
+            "files",
+            "callers",
+            "results",
+            "items",
+            "matches",
+            "nodes",
+            "edges",
+            "impacted",
+            "affected",
+            "inbound",
+            "call_chain",
+            "paths",
+            "groups",
+            "data",
+        ):
             if key in obj:
                 _collect_paths_from_json(obj[key], out, worktree)
 
@@ -639,9 +665,13 @@ def extract_peer_caller_files(stdout: str, worktree: Path, def_file: str) -> lis
             stripped = line.strip()
             if not stripped:
                 continue
-            norm = _normalize_peer_path(stripped.split()[0], worktree)
-            if norm and (worktree / norm).is_file():
-                candidates.add(norm)
+            for raw_tok in stripped.split():
+                tok = raw_tok.strip("()[]{},;'\"<>")
+                if not tok:
+                    continue
+                norm = _normalize_peer_path(tok, worktree)
+                if norm and (worktree / norm).is_file():
+                    candidates.add(norm)
 
     return sorted(f for f in candidates if f != def_file)
 

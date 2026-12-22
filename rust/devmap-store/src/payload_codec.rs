@@ -61,7 +61,7 @@ use crate::db::refusal;
 /// Level 1 is as small as level 3 on this data and the cheapest to write. The
 /// next ratio gain, level 9's two points, costs six times the write for a store
 /// whose biggest column is already 11x smaller.
-pub(crate) const ZSTD_LEVEL: i32 = 1;
+pub(crate) const ZSTD_LEVEL: i32 = 5;
 
 /// The most a stored document may decompress to, and so the most a writer will
 /// store and a reader will allocate for one.

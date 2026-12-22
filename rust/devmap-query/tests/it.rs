@@ -160,6 +160,8 @@ mod rung_filter;
 #[cfg(feature = "parse")]
 mod rung_filter_under_stress;
 #[cfg(feature = "parse")]
+mod scip_caller_precision_and_gaps;
+#[cfg(feature = "parse")]
 mod search_counts_under_concurrent_writes;
 #[cfg(feature = "parse")]
 mod search_hostile_queries;

@@ -63,11 +63,16 @@ class GraphifyPlugin(PeerAdapterPlugin):
         )
 
     def callers_command(self, ctx: PeerContext, symbol: str) -> CommandSpec:
+        return self.impact_command(ctx, symbol, depth=1)
+
+    def impact_command(
+        self, ctx: PeerContext, symbol: str, *, depth: int = 3
+    ) -> CommandSpec:
         return CommandSpec(
             argv=[
                 ctx.binary, "affected", symbol,
                 "--relation", "calls",
-                "--depth", "1",
+                "--depth", str(max(1, int(depth))),
                 "--graph", str(ctx.root / "graphify-out" / "graph.json"),
             ],
             cwd=ctx.root,
