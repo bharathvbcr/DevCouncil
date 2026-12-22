@@ -442,12 +442,12 @@ fn the_default_alias_table_matches_the_linked_grammars() {
             })
             .map(|(_, name)| name)
             .collect();
-        let listed: BTreeSet<&str> = DEFAULT_ALIASES
-            .iter()
-            .filter(|(key, _)| key == lang)
-            .flat_map(|(_, kinds)| kinds.iter().copied())
-            .collect();
-        assert_eq!(listed, derived, "DEFAULT_ALIASES for {lang}");
+        let derived: BTreeSet<String> = derived.iter().map(|name| name.to_string()).collect();
+        assert_eq!(
+            listed(DEFAULT_ALIASES, lang),
+            derived,
+            "DEFAULT_ALIASES for {lang}"
+        );
     }
 }
 
@@ -484,41 +484,120 @@ fn written_fields(
     }
 }
 
+/// `grammar.json` of every linked grammar that has fields at all.
+fn grammar_rules() -> Vec<(&'static str, serde_json::Value)> {
+    let linked = GRAMMAR_LANGUAGE_KEYS
+        .iter()
+        .filter(|lang| grammar_for(lang).is_some_and(|(_, language)| language.field_count() > 0));
+    linked
+        .map(|lang| {
+            let path = grammar_source(lang).with_file_name("grammar.json");
+            let text = std::fs::read_to_string(&path)
+                .unwrap_or_else(|error| panic!("{} is unreadable: {error}", path.display()));
+            (*lang, serde_json::from_str(&text).expect("a grammar"))
+        })
+        .collect()
+}
+
+fn names_in(value: &serde_json::Value) -> BTreeSet<String> {
+    let names = value.as_array().into_iter().flatten();
+    names
+        .filter_map(|name| Some(name.as_str()?.to_string()))
+        .collect()
+}
+
+/// Whether a rule name is one whose node does not appear in the tree.
+fn hidden_rules(grammar: &serde_json::Value) -> impl Fn(&str) -> bool {
+    let (supertypes, inline) = (
+        names_in(&grammar["supertypes"]),
+        names_in(&grammar["inline"]),
+    );
+    move |name| name.starts_with('_') || inline.contains(name) || supertypes.contains(name)
+}
+
+fn listed(table: &[(&str, &[&str])], lang: &str) -> BTreeSet<String> {
+    let rows = table.iter().filter(|(key, _)| *key == lang);
+    rows.flat_map(|(_, names)| names.iter().map(|name| name.to_string()))
+        .collect()
+}
+
 #[test]
 fn the_supertype_field_table_matches_the_linked_grammars() {
-    let names = |value: &serde_json::Value| -> BTreeSet<String> {
-        let names = value.as_array().into_iter().flatten();
-        names
-            .filter_map(|name| Some(name.as_str()?.to_string()))
-            .collect()
-    };
-    for lang in GRAMMAR_LANGUAGE_KEYS {
-        let Some((_, language)) = grammar_for(lang) else {
-            continue;
-        };
-        if language.field_count() == 0 {
-            continue;
-        }
-        let path = grammar_source(lang).with_file_name("grammar.json");
-        let text = std::fs::read_to_string(&path)
-            .unwrap_or_else(|error| panic!("{} is unreadable: {error}", path.display()));
-        let grammar: serde_json::Value = serde_json::from_str(&text).expect("a grammar");
-        let (supertypes, inline) = (names(&grammar["supertypes"]), names(&grammar["inline"]));
-        let hidden = |name: &str| {
-            name.starts_with('_') || inline.contains(name) || supertypes.contains(name)
-        };
+    for (lang, grammar) in grammar_rules() {
+        let hidden = hidden_rules(&grammar);
+        let rules = &grammar["rules"];
         let mut derived = BTreeSet::new();
         // A rule spelled with an underscore was hidden from the start.
-        for supertype in supertypes.iter().filter(|name| !name.starts_with('_')) {
-            let rules = &grammar["rules"];
+        for supertype in names_in(&grammar["supertypes"])
+            .iter()
+            .filter(|name| !name.starts_with('_'))
+        {
             let mut seen = vec![supertype.clone()];
             written_fields(rules, &rules[supertype], &hidden, &mut seen, &mut derived);
         }
-        let listed: BTreeSet<String> = SUPERTYPE_FIELDS
-            .iter()
-            .filter(|(key, _)| key == lang)
-            .flat_map(|(_, fields)| fields.iter().map(|field| field.to_string()))
-            .collect();
-        assert_eq!(listed, derived, "SUPERTYPE_FIELDS for {lang}");
+        assert_eq!(
+            listed(SUPERTYPE_FIELDS, lang),
+            derived,
+            "SUPERTYPE_FIELDS for {lang}"
+        );
+    }
+}
+
+/// The fields of every hidden rule named under an alias in `rule`.
+fn collect_lent(
+    rules: &serde_json::Value,
+    rule: &serde_json::Value,
+    aliased: bool,
+    hidden: &dyn Fn(&str) -> bool,
+    out: &mut BTreeSet<String>,
+) {
+    if rule["type"] == "SYMBOL" && aliased {
+        let name = rule["name"].as_str().expect("a name");
+        if hidden(name) && !rules[name].is_null() {
+            let mut seen = vec![name.to_string()];
+            every_field(rules, &rules[name], hidden, &mut seen, out);
+        }
+    }
+    let aliased = aliased || rule["type"] == "ALIAS";
+    let members = rule["members"].as_array().into_iter().flatten();
+    for inner in members.chain(rule.get("content")) {
+        collect_lent(rules, inner, aliased, hidden, out);
+    }
+}
+
+/// Every field written in `rule` or in a hidden rule it reaches.
+fn every_field(
+    rules: &serde_json::Value,
+    rule: &serde_json::Value,
+    hidden: &dyn Fn(&str) -> bool,
+    seen: &mut Vec<String>,
+    out: &mut BTreeSet<String>,
+) {
+    if rule["type"] == "FIELD" {
+        out.insert(rule["name"].as_str().expect("a name").to_string());
+    }
+    if rule["type"] == "SYMBOL" {
+        let name = rule["name"].as_str().expect("a name");
+        if hidden(name) && !rules[name].is_null() && !seen.iter().any(|known| known == name) {
+            seen.push(name.to_string());
+            every_field(rules, &rules[name], hidden, seen, out);
+            seen.pop();
+        }
+    }
+    let members = rule["members"].as_array().into_iter().flatten();
+    for inner in members.chain(rule.get("content")) {
+        every_field(rules, inner, hidden, seen, out);
+    }
+}
+
+#[test]
+fn the_lent_field_table_matches_the_linked_grammars() {
+    for (lang, grammar) in grammar_rules() {
+        let hidden = hidden_rules(&grammar);
+        let mut derived = BTreeSet::new();
+        for rule in grammar["rules"].as_object().expect("rules").values() {
+            collect_lent(&grammar["rules"], rule, false, &hidden, &mut derived);
+        }
+        assert_eq!(listed(LENT_FIELDS, lang), derived, "LENT_FIELDS for {lang}");
     }
 }

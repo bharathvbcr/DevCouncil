@@ -75,8 +75,8 @@ use crate::syntax::Node;
 
 use crate::languages::{is_svelte_rune, LANGUAGE_SPECS};
 use crate::model::{
-    ExtractedCall, ExtractedImport, ExtractedReference, Extraction, LocalBinding, ParseOutcome,
-    ReferenceKind, Span, SymbolKind, TextRange,
+    ExtractedCall, ExtractedImport, ExtractedReference, Extraction, LineIndex, LocalBinding,
+    ParseOutcome, ReferenceKind, Span, SymbolKind, TextRange,
 };
 
 /// Most embedded regions read from one file.
@@ -457,6 +457,7 @@ fn absorb_template_expressions(
     let svelte = extraction.language == "svelte";
     let mut walk = TemplateWalk {
         source,
+        lines: LineIndex::new(source),
         file_path: &file_path,
         language,
         deadline,
@@ -765,6 +766,7 @@ impl Scopes {
 /// budget, the scopes, and the running record of what was read and what was not.
 struct TemplateWalk<'a> {
     source: &'a str,
+    lines: LineIndex,
     file_path: &'a str,
     language: &'a str,
     deadline: Instant,
@@ -1631,7 +1633,7 @@ fn record_template_parse(
     };
     match fold {
         Fold::Absorb => {
-            absorb(extraction, inner, offset, walk.source);
+            absorb(extraction, inner, offset, &walk.lines);
             true
         }
         Fold::Drop => {
@@ -1640,7 +1642,7 @@ fn record_template_parse(
         }
         Fold::Partial(ranges) => {
             walk.unparsed.extend(ranges);
-            absorb(extraction, inner, offset, walk.source);
+            absorb(extraction, inner, offset, &walk.lines);
             true
         }
     }
@@ -2818,6 +2820,7 @@ fn merge_located_regions(
     let mut unparsed: Vec<TextRange> = Vec::new();
     let mut diagnostics: Vec<String> = Vec::new();
     let mut parsed_any_script = false;
+    let lines = std::cell::LazyCell::new(|| LineIndex::new(source));
 
     if located.dropped > 0 {
         diagnostics.push(format!(
@@ -2974,7 +2977,7 @@ fn merge_located_regions(
             }
         }
 
-        absorb(extraction, inner, region.content.start_byte, source);
+        absorb(extraction, inner, region.content.start_byte, &lines);
         if outer_grammar == "svelte"
             && push_store_reads(extraction, text, region.content.start_byte, 0, deadline).is_err()
         {
@@ -3007,7 +3010,7 @@ fn merge_located_regions(
 
 /// Merge one region's extraction into the outer one, shifting every span by
 /// `offset` — the region's start byte in the outer file.
-fn absorb(extraction: &mut Extraction, inner: Extraction, offset: usize, source: &str) {
+fn absorb(extraction: &mut Extraction, inner: Extraction, offset: usize, lines: &LineIndex) {
     let file_path = extraction.file_path.clone();
 
     for mut symbol in inner.symbols {
@@ -3097,12 +3100,7 @@ fn absorb(extraction: &mut Extraction, inner: Extraction, offset: usize, source:
     // The inner parse already did, in the region's own coordinates.
     for mut literal in inner.literals {
         literal.start_byte = literal.start_byte.saturating_add(offset);
-        literal.line = Span {
-            start_byte: literal.start_byte,
-            end_byte: literal.start_byte,
-        }
-        .line_range(source)
-        .0;
+        literal.line = lines.line_at(literal.start_byte);
         extraction.literals.push(literal);
     }
 }

@@ -1358,8 +1358,9 @@ pub(super) fn extract_treesitter_before_deadline(
                 // The walk emits symbols from more than thirty grammar-specific
                 // branches; hashing in each is thirty chances to add a grammar
                 // later and silently omit its signatures.
-                crate::clonesig::stamp_signatures(&mut symbols, root, source);
-                let clone_blocks = crate::clonesig::extract_clone_blocks(&symbols, root, source);
+                let mut bodies = crate::clonesig::BodySignatures::new(root, source);
+                crate::clonesig::stamp_signatures(&mut symbols, &mut bodies);
+                let clone_blocks = crate::clonesig::extract_clone_blocks(&symbols, &mut bodies);
                 crate::clonesig::stamp_declaration_hashes(&mut symbols, root, source);
                 crate::returns::stamp_return_types(&mut symbols, root, source);
 

@@ -43,9 +43,10 @@ struct Record {
     /// One past this node's last descendant. A node's first child is the next
     /// index, and its next sibling is this one, when either exists.
     subtree_end: u32,
-    /// What `kind_id` reports, and the symbol whose name `kind` reports. One
-    /// grammar tells them apart; see [`Grammar::misnamed`].
+    /// What `kind_id` reports.
     kind: u16,
+    /// Index into [`Grammar::kinds`] of what `kind` reports: `kind` itself but
+    /// for errors and [`Grammar::misnamed`].
     name: u16,
     /// The field the cursor names this node by, or 0.
     field: u16,
@@ -103,6 +104,8 @@ struct Grammar {
     overlaps: Vec<Vec<u16>>,
     /// By field id. See [`SUPERTYPE_FIELDS`].
     supertype_fields: Vec<bool>,
+    /// By field id. See [`LENT_FIELDS`].
+    lent_fields: Vec<bool>,
     /// `(reported, own)`: symbols reported under another symbol's id though the
     /// names differ. Scala's `(` is reported as the symbol named `arguments`.
     misnamed: Vec<(u16, u16)>,
@@ -216,6 +219,151 @@ pub(crate) const DEFAULT_ALIASES: &[(&str, &[&str])] = &[
     ("swift", &["pattern"]),
 ];
 
+/// The fields of the hidden rules a grammar aliases to something visible: the
+/// only ones a child marked [`LENDS_FIELDS`] can lend its parent. A grammar not
+/// named here lends none.
+///
+/// Held to the grammars' rules by `the_lent_field_table_matches_the_linked_grammars`.
+pub(crate) const LENT_FIELDS: &[(&str, &[&str])] = &[
+    (
+        "shell",
+        &[
+            "alternative",
+            "condition",
+            "consequence",
+            "left",
+            "name",
+            "operator",
+            "right",
+            "value",
+        ],
+    ),
+    ("c", &["body", "declarator", "parameters", "type"]),
+    ("csharp", &["arguments", "function", "name"]),
+    (
+        "cpp",
+        &["declarator", "left", "operator", "parameters", "right"],
+    ),
+    (
+        "cuda",
+        &["declarator", "left", "operator", "parameters", "right"],
+    ),
+    ("dart", &["name"]),
+    (
+        "lua",
+        &[
+            "attribute",
+            "body",
+            "field",
+            "global_declaration",
+            "local_declaration",
+            "method",
+            "name",
+            "operator",
+            "parameters",
+            "table",
+            "value",
+        ],
+    ),
+    (
+        "luau",
+        &[
+            "attribute",
+            "body",
+            "field",
+            "local_declaration",
+            "method",
+            "name",
+            "parameters",
+            "table",
+            "value",
+        ],
+    ),
+    ("nix", &["expression"]),
+    ("objc", &["body", "declarator", "parameters", "type"]),
+    ("php", &["attributes", "name", "object", "scope", "type"]),
+    ("python", &["alternative"]),
+    (
+        "ruby",
+        &[
+            "begin", "end", "left", "method", "name", "operand", "operator", "receiver", "right",
+            "scope",
+        ],
+    ),
+    ("scala", &["body", "name", "parameters", "pattern", "value"]),
+    (
+        "sql",
+        &[
+            "column",
+            "expression",
+            "function",
+            "name",
+            "opclass",
+            "opclass_parameters",
+        ],
+    ),
+    ("solidity", &["location", "type"]),
+    ("svelte", &["tag"]),
+    (
+        "swift",
+        &[
+            "body",
+            "bound_identifier",
+            "computed_value",
+            "declaration_kind",
+            "default_value",
+            "element",
+            "name",
+            "return_type",
+            "value",
+        ],
+    ),
+    (
+        "typescript",
+        &[
+            "argument",
+            "arguments",
+            "function",
+            "index",
+            "object",
+            "operator",
+            "property",
+            "type_arguments",
+        ],
+    ),
+    (
+        "tsx",
+        &[
+            "argument",
+            "arguments",
+            "function",
+            "index",
+            "object",
+            "operator",
+            "property",
+            "type_arguments",
+        ],
+    ),
+    (
+        "liquid",
+        &[
+            "alternative",
+            "body",
+            "condition",
+            "conditions",
+            "consequence",
+            "item",
+            "iterator",
+            "modifier",
+            "parameters",
+            "receiver",
+            "type",
+            "value",
+            "variable",
+        ],
+    ),
+];
+
 /// Fields written on the choices of a *supertype* rule.
 ///
 /// A supertype is hidden in the tree but was not when the generator worked out
@@ -231,8 +379,11 @@ pub(crate) const SUPERTYPE_FIELDS: &[(&str, &[&str])] = &[
 
 impl Grammar {
     fn build(language: &Language) -> Self {
-        let kinds: Vec<&'static str> = (0..language.node_kind_count() as u16)
+        let own_kinds = language.node_kind_count() as u16;
+        let kinds: Vec<&'static str> = (0..own_kinds)
             .map(|id| language.node_kind_for_id(id).unwrap_or(""))
+            // The two symbols tree-sitter defines outside every grammar.
+            .chain(["ERROR", "_ERROR"])
             .collect();
         let fields: Vec<(&'static str, u16)> = (1..=language.field_count() as u16)
             .map(|id| (language.field_name_for_id(id).unwrap_or(""), id))
@@ -245,7 +396,7 @@ impl Grammar {
             }
             field_slots[slot] = at as u16 + 1;
         }
-        let misnamed = (0..kinds.len() as u16)
+        let misnamed = (0..own_kinds)
             .map(|own| {
                 let named = language.node_kind_is_named(own);
                 (language.id_for_node_kind(kinds[own as usize], named), own)
@@ -263,6 +414,7 @@ impl Grammar {
             misnamed,
             overlaps: Vec::new(),
             supertype_fields: Vec::new(),
+            lent_fields: Vec::new(),
             default_aliases: Vec::new(),
         };
         let is_linked = |key: &str| {
@@ -275,13 +427,18 @@ impl Grammar {
             let outer = grammar.field_id(outer) as usize;
             grammar.overlaps[outer] = inner;
         }
-        grammar.supertype_fields = vec![false; grammar.fields.len() + 1];
-        for (_, fields) in SUPERTYPE_FIELDS.iter().filter(|(key, _)| is_linked(key)) {
-            for field in *fields {
-                let field = grammar.field_id(field) as usize;
-                grammar.supertype_fields[field] = true;
+        let marked = |table: &[(&str, &[&str])]| {
+            let mut marked = vec![false; grammar.fields.len() + 1];
+            for (_, fields) in table.iter().filter(|(key, _)| is_linked(key)) {
+                for field in *fields {
+                    marked[grammar.field_id(field) as usize] = true;
+                }
             }
-        }
+            marked
+        };
+        let (supertype, lent) = (marked(SUPERTYPE_FIELDS), marked(LENT_FIELDS));
+        grammar.supertype_fields = supertype;
+        grammar.lent_fields = lent;
         grammar.default_aliases = vec![false; grammar.kinds.len()];
         for (_, kinds) in DEFAULT_ALIASES.iter().filter(|(key, _)| is_linked(key)) {
             for (aliased, kind) in grammar.default_aliases.iter_mut().zip(&grammar.kinds) {
@@ -309,13 +466,14 @@ impl Grammar {
         }
     }
 
+    /// Where symbol `id` sits in `kinds`.
     #[inline]
-    fn kind(&self, id: u16) -> &'static str {
-        match self.kinds.get(id as usize) {
-            Some(name) => name,
-            // The two symbols tree-sitter defines outside every grammar.
-            None if id == u16::MAX => "ERROR",
-            None => "_ERROR",
+    fn kind_slot(&self, id: u16) -> u16 {
+        let own_kinds = self.kinds.len() as u16 - 2;
+        match id {
+            id if id < own_kinds => id,
+            u16::MAX => own_kinds,
+            _ => own_kinds + 1,
         }
     }
 }
@@ -412,28 +570,37 @@ impl Tree {
         cursor.node()
     }
 
+    /// The deepest record at or under `from` that starts by `start`. Records
+    /// are in preorder, so their starts never decrease.
+    fn last_starting_by(&self, from: u32, start: u32) -> u32 {
+        let subtree = from as usize..self.records[from as usize].subtree_end as usize;
+        let starting = self.records[subtree].partition_point(|record| record.start <= start);
+        from + (starting as u32).saturating_sub(1)
+    }
+
     /// The record of `wanted`, which lies at or under `from`.
     fn index_of(&self, from: u32, wanted: tree_sitter::Node<'_>) -> Option<u32> {
         let (start, end) = (wanted.start_byte() as u32, wanted.end_byte() as u32);
         let kind = wanted.kind_id();
-        let mut at = from;
-        let last = self.records[from as usize].subtree_end;
-        while at < last {
+        let same = |at: u32| {
             let record = &self.records[at as usize];
-            if record.start > start || record.end < end {
-                at = record.subtree_end;
-                continue;
+            (record.start, record.end, record.kind) == (start, end, kind)
+        };
+        if start < end {
+            // Every record from `wanted` to the last one starting by its start
+            // is inside it, so it is that record or an ancestor of it.
+            let mut at = self.last_starting_by(from, start);
+            while at > from && !same(at) {
+                at = self.records[at as usize].parent;
             }
-            if record.start == start
-                && record.end == end
-                && record.kind == kind
-                && self.native_node(at).id() == wanted.id()
-            {
+            // Usually alone on this path with its span and kind.
+            let parent = self.records[at as usize].parent;
+            if same(at) && (at == from || !same(parent)) {
                 return Some(at);
             }
-            at += 1;
         }
-        None
+        (from..self.records[from as usize].subtree_end)
+            .find(|&at| same(at) && self.native_node(at).id() == wanted.id())
     }
 }
 
@@ -481,7 +648,7 @@ fn flatten(tree: &tree_sitter::Tree, grammar: &Grammar) -> Vec<Record> {
             prev_sibling,
             subtree_end: index + 1,
             kind,
-            name,
+            name: grammar.kind_slot(name),
             field: cursor.field_id().map_or(0, |id| id.get()),
             flags,
         });
@@ -562,7 +729,18 @@ impl<'tree> Node<'tree> {
 
     #[inline]
     pub fn kind(&self) -> &'static str {
-        self.tree.grammar.kind(self.record().name)
+        self.tree.grammar.kinds[self.record().name as usize]
+    }
+
+    /// Every kind name of this node's grammar. See [`Node::kind_slot`].
+    pub(crate) fn kinds(&self) -> &'static [&'static str] {
+        &self.tree.grammar.kinds
+    }
+
+    /// Where [`Node::kind`] sits in [`Node::kinds`], for tables by kind.
+    #[inline]
+    pub(crate) fn kind_slot(&self) -> usize {
+        self.record().name as usize
     }
 
     #[inline]
@@ -624,6 +802,13 @@ impl<'tree> Node<'tree> {
     #[inline]
     pub fn has_error(&self) -> bool {
         self.flag(HAS_ERROR)
+    }
+
+    /// Position in document order; a subtree is the run of
+    /// [`Node::descendant_count`] positions from its root's.
+    #[inline]
+    pub(crate) fn position(&self) -> usize {
+        self.index as usize
     }
 
     /// Nodes in this subtree, this one included.
@@ -754,14 +939,17 @@ impl<'tree> Node<'tree> {
             return self.native_child_by_field_name(name);
         }
         let inner = &grammar.overlaps[field as usize];
+        let lent = if grammar.lent_fields[field as usize] {
+            LENDS_FIELDS
+        } else {
+            0
+        };
         for child in self.every_child() {
             let record = child.record();
             if record.field == field {
                 return Some(child);
             }
-            if record.flags & LENDS_FIELDS != 0
-                || (record.field != 0 && inner.contains(&record.field))
-            {
+            if record.flags & lent != 0 || (record.field != 0 && inner.contains(&record.field)) {
                 return self.native_child_by_field_name(name);
             }
         }
@@ -805,14 +993,14 @@ impl<'tree> Node<'tree> {
                 .index_of(self.index, native)
                 .map(|index| self.at(index));
         }
-        let mut found = *self;
-        while let Some(child) = found.every_child().find(|child| child.end_byte() >= end) {
-            if child.start_byte() > start {
-                break;
-            }
-            found = child;
+        // Siblings do not overlap, so one path holds the range, and the last
+        // record starting by its start is on it.
+        let (start, end) = (start as u32, end as u32);
+        let mut at = self.tree.last_starting_by(self.index, start);
+        while at > self.index && self.tree.records[at as usize].end < end {
+            at = self.tree.records[at as usize].parent;
         }
-        Some(found)
+        Some(self.at(at))
     }
 
     #[inline]

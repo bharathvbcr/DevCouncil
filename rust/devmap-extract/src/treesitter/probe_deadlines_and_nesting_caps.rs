@@ -313,7 +313,8 @@ fn post_walk_passes_honor_expired_deadline() {
     {
         let _armed = BudgetGuard::arm(Instant::now());
         let mut syms = symbols.clone();
-        crate::clonesig::stamp_signatures(&mut syms, root, text);
+        let mut bodies = crate::clonesig::BodySignatures::new(root, text);
+        crate::clonesig::stamp_signatures(&mut syms, &mut bodies);
         assert!(walk_overran(), "stamp_signatures must latch walk_overran");
     }
     {
