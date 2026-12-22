@@ -31,7 +31,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::model::{
     ExtractedCall, ExtractedReference, ExtractedSymbol, ReferenceKind, Span, SymbolKind,

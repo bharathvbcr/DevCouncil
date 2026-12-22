@@ -513,7 +513,15 @@ thread_local! {
     /// One parser reused for macro-body probes. Creating a `Parser` per macro
     /// invocation would dominate the cost of the recovery below.
     pub(super) static MACRO_PROBE_PARSER: RefCell<Option<Parser>> = const { RefCell::new(None) };
+
+    /// What the macro bodies of one tree hold, by body text: two passes ask
+    /// about every invocation, and a test module repeats many of them. Dropped
+    /// when another tree asks, so it never outgrows a file.
+    static MACRO_CALLS: RefCell<(u64, HashMap<String, MacroCalls>)> = RefCell::default();
 }
+
+/// `(callee, receiver)` of each call in a macro body, sorted, once each.
+type MacroCalls = Vec<(String, Option<String>)>;
 
 /// Recover calls hidden inside a Rust macro invocation (SC13).
 ///
@@ -531,11 +539,7 @@ thread_local! {
 /// Fail-closed: a token tree that is not a valid argument list (a declarative
 /// macro body, a pattern-matching macro) yields nothing rather than a guess.
 /// Spans point at the macro invocation, which is where the call textually is.
-pub(super) fn rust_macro_calls(
-    node: Node,
-    source: &str,
-    file_symbol_name: &str,
-) -> Vec<(String, Option<String>)> {
+pub(super) fn rust_macro_calls(node: Node, source: &str, file_symbol_name: &str) -> MacroCalls {
     let _ = file_symbol_name;
     let mut token_cursor = node.walk();
     let Some(tokens) = node
@@ -548,13 +552,24 @@ pub(super) fn rust_macro_calls(
         return Vec::new();
     };
 
+    let known = MACRO_CALLS.with_borrow_mut(|(tree, known)| {
+        if *tree != node.tree_id() {
+            *tree = node.tree_id();
+            known.clear();
+        }
+        known.get(&inner).cloned()
+    });
+    if let Some(calls) = known {
+        return calls;
+    }
+
     // Macros nest — `assert_eq!(a, format!("{}", b.c()))` hides a call two
     // levels down — so inner macro bodies are queued and probed in turn rather
     // than recursed into, which keeps the thread-local parser borrow scoped to
     // one parse at a time. The depth bound stops a pathological nest from
     // running away.
     const MAX_MACRO_DEPTH: usize = 4;
-    let mut pending = vec![(inner, 0usize)];
+    let mut pending = vec![(inner.clone(), 0usize)];
     let mut found = Vec::new();
     while let Some((body, depth)) = pending.pop() {
         if depth > MAX_MACRO_DEPTH {
@@ -566,6 +581,10 @@ pub(super) fn rust_macro_calls(
     }
     found.sort();
     found.dedup();
+    // A probe the deadline stopped read nothing, which is no fact about the body.
+    if !walk_overran() {
+        MACRO_CALLS.with_borrow_mut(|(_, known)| known.insert(inner, found.clone()));
+    }
     found
 }
 

@@ -15,6 +15,7 @@
 use devmap_extract::extract_treesitter;
 use devmap_extract::langcalls::{scala, swift};
 use devmap_extract::model::{ExtractedCall, ExtractedReference, ReferenceKind};
+use devmap_extract::syntax::Tree;
 use tree_sitter::Parser;
 
 /// Everything one file's call extractor produces, in traversal order.
@@ -89,7 +90,7 @@ fn extract(path: &str, lang: &str, source: &str) -> Extracted {
     parser
         .set_language(&language)
         .expect("the grammar is already linked into this crate");
-    let tree = parser.parse(source, None).expect("parse");
+    let tree = Tree::new(parser.parse(source, None).expect("parse"));
     let mut calls = Vec::new();
     let mut references = Vec::new();
     // The same pre-order walk `extract_treesitter` performs, so call order here

@@ -8,8 +8,9 @@
 //! indexing a bitflag slice by `node.kind_id()`. Lookups are a single bounds-
 //! checked array read with zero string comparisons or UTF-8 decoding.
 
+use crate::syntax::Node;
 use std::sync::OnceLock;
-use tree_sitter::{Language, Node};
+use tree_sitter::Language;
 
 use super::entry::grammar_for;
 
@@ -584,7 +585,7 @@ mod tests {
             let (_, ts_lang) = grammar_for(lang).expect("grammar");
             let mut parser = tree_sitter::Parser::new();
             parser.set_language(&ts_lang).unwrap();
-            let tree = parser.parse(source, None).unwrap();
+            let tree = crate::syntax::Tree::new(parser.parse(source, None).unwrap());
             let root = tree.root_node();
             let leaf_start = source.find("leaf").expect("leaf in source");
             let leaf = root
@@ -594,7 +595,7 @@ mod tests {
 
             let table = kind_table_for(lang).expect("kind table");
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
-            crate::parent_index::with_index(&tree, deadline, || {
+            {
                 let _budget_guard = BudgetGuard::arm(deadline);
                 PARENT_STEPS.with(|steps| steps.set(0));
                 assert!(!is_defining_name_with_table(leaf, table));
@@ -603,7 +604,7 @@ mod tests {
                     steps <= 4,
                     "{lang} identifier at nesting depth {depth} climbed {steps} parent steps in is_defining_name"
                 );
-            });
+            }
         }
     }
 
@@ -625,11 +626,11 @@ fn f(opt: Option<Result<Wrap, u32>>, s: MyStruct) {
         let (_, ts_lang) = grammar_for("rust").expect("rust grammar");
         let mut parser = tree_sitter::Parser::new();
         parser.set_language(&ts_lang).unwrap();
-        let tree = parser.parse(source, None).unwrap();
+        let tree = crate::syntax::Tree::new(parser.parse(source, None).unwrap());
         let table = kind_table_for("rust").expect("rust kind table");
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
 
-        crate::parent_index::with_index(&tree, deadline, || {
+        {
             let _budget_guard = BudgetGuard::arm(deadline);
             let mut stack = vec![tree.root_node()];
             let mut checked_constructors = Vec::new();
@@ -692,6 +693,6 @@ fn f(opt: Option<Result<Wrap, u32>>, s: MyStruct) {
                     "did not visit binding {expected:?}: {checked_bindings:?}"
                 );
             }
-        });
+        }
     }
 }
