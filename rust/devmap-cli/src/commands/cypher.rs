@@ -53,11 +53,20 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
     } else if result["ok"].as_bool() == Some(true) {
         for row in result["rows"].as_array().into_iter().flatten() {
             match row.get("rel").and_then(serde_json::Value::as_str) {
-                Some(rel) => outln!(
-                    "{}  -[{rel}]->  {}",
-                    row["a_id"].as_str().unwrap_or(""),
-                    row["b_id"].as_str().unwrap_or("")
-                ),
+                Some(rel) => {
+                    // How far the edge can be trusted, on the row itself: an
+                    // `ambiguous` edge must not read like an `extracted` one.
+                    let confidence = row
+                        .get("confidence")
+                        .and_then(serde_json::Value::as_str)
+                        .map(|label| format!("  [{label}]"))
+                        .unwrap_or_default();
+                    outln!(
+                        "{}  -[{rel}]->  {}{confidence}",
+                        row["a_id"].as_str().unwrap_or(""),
+                        row["b_id"].as_str().unwrap_or("")
+                    );
+                }
                 None => outln!("{}", row["a_id"].as_str().unwrap_or("")),
             }
         }

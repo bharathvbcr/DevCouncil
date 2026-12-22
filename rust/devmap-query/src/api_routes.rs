@@ -1300,6 +1300,39 @@ fn close_route_names(mapped: &Value, target: &str) -> Vec<String> {
 
 /// What one route change reaches: its callers, its shape, and a risk band.
 pub fn api_impact(root: &Path, graph: &Value, budget: &ScanBudget, target: &str) -> Value {
+    api_impact_with_analysis(root, graph, budget, target, None)
+}
+
+/// [`api_impact`] over a stacked worktree's merged graph.
+///
+/// The graph value carries no analysis status, so the base generation's is
+/// read here: a partial, timed-out or unreadable analysis is stamped on the
+/// answer and keeps a zero-consumer route from reading `none_observed`, the
+/// same as [`api_impact_from_store`]. An unreadable status degrades to the
+/// caveat; it never fails the answer.
+pub fn api_impact_from_stacked(
+    root: &Path,
+    stacked: &crate::StackedStore,
+    graph: &Value,
+    budget: &ScanBudget,
+    target: &str,
+) -> Value {
+    let analysis = stacked
+        .base_store()
+        .latest_analysis_disclosure()
+        .ok()
+        .flatten();
+    let caveat = crate::honesty::analysis_status_caveat(analysis.as_ref());
+    api_impact_with_analysis(root, graph, budget, target, caveat.as_ref())
+}
+
+fn api_impact_with_analysis(
+    root: &Path,
+    graph: &Value,
+    budget: &ScanBudget,
+    target: &str,
+    analysis_caveat: Option<&crate::honesty::HonestyCaveat>,
+) -> Value {
     let (rows, _) = routes_from_graph(graph);
     if !rows.iter().any(|row| route_row_matches_filter(row, target)) {
         // No route can match, so no client scan is needed; the miss still
@@ -1310,19 +1343,54 @@ pub fn api_impact(root: &Path, graph: &Value, budget: &ScanBudget, target: &str)
             ScanReport::default().to_json(),
         );
         if let Some(map) = miss.as_object_mut() {
-            crate::honesty::HonestyEnvelope::unverified(
+            let mut envelope = crate::honesty::HonestyEnvelope::unverified(
                 "in-memory graph value has no store handle to verify working-tree freshness",
-            )
-            .apply_to_json(map);
+            );
+            if let Some(caveat) = analysis_caveat {
+                envelope.push_caveat(caveat.clone());
+            }
+            envelope.apply_to_json(map);
         }
         return miss;
     }
     // One tree scan, not the Python's four.
     let mapped = route_map(root, graph, budget);
-    api_impact_over(&mapped, target)
+    let mut out = api_impact_over(&mapped, target, analysis_caveat);
+    // `route_map` over a bare graph cannot know the analysis status, so its
+    // envelope does not carry this caveat yet.
+    if let Some(caveat) = analysis_caveat {
+        push_caveat_onto_json(&mut out, caveat);
+    }
+    out
 }
 
-fn api_impact_over(mapped: &Value, target: &str) -> Value {
+/// Append one caveat to an answer that already carries a stamped envelope,
+/// keeping `walk_incomplete` derived from the whole summary.
+fn push_caveat_onto_json(target: &mut Value, caveat: &crate::honesty::HonestyCaveat) {
+    let Some(map) = target.as_object_mut() else {
+        return;
+    };
+    let mut summary: crate::honesty::HonestySummary = map
+        .get("honesty")
+        .and_then(|value| serde_json::from_value(value.clone()).ok())
+        .unwrap_or_default();
+    summary.push(caveat.clone());
+    if let Some(reason) = summary.legacy_walk_incomplete() {
+        map.insert("walk_incomplete".to_string(), Value::String(reason));
+    }
+    if let Ok(value) = serde_json::to_value(&summary) {
+        map.insert("honesty".to_string(), value);
+    }
+}
+
+/// `analysis_caveat` is the corpus-analysis caveat of the generation `mapped`
+/// was built from (partial, timed out, or unreadable), or `None` when the
+/// analysis was clean or the caller has no store to ask.
+fn api_impact_over(
+    mapped: &Value,
+    target: &str,
+    analysis_caveat: Option<&crate::honesty::HonestyCaveat>,
+) -> Value {
     let matched: Vec<&Value> = mapped["routes"]
         .as_array()
         .into_iter()
@@ -1365,7 +1433,12 @@ fn api_impact_over(mapped: &Value, target: &str) -> Value {
             "handler source was unavailable or exceeded the analysis budget; absence here is not evidence of no caller or no response keys".to_string(),
         )
     } else {
-        risk_band(consumers.len(), mismatches.len(), scan_complete)
+        risk_band(
+            consumers.len(),
+            mismatches.len(),
+            scan_complete,
+            analysis_caveat.map(crate::honesty::HonestyCaveat::message),
+        )
     };
 
     let mut out = json!({
@@ -1680,6 +1753,18 @@ pub fn route_map_from_store(
     budget: &ScanBudget,
     filter: Option<&str>,
 ) -> anyhow::Result<Value> {
+    route_map_with_analysis_from_store(root, store, budget, filter).map(|(mapped, _)| mapped)
+}
+
+/// [`route_map_from_store`], plus the corpus-analysis caveat it stamped on the
+/// map (`None` when the analysis was clean, or on the early answers that read
+/// no routes and so stamp nothing).
+fn route_map_with_analysis_from_store(
+    root: &Path,
+    store: &devmap_store::Store,
+    budget: &ScanBudget,
+    filter: Option<&str>,
+) -> anyhow::Result<(Value, Option<crate::honesty::HonestyCaveat>)> {
     budget.cancel.check()?;
     if store.latest_generation_id()?.is_none() {
         let mut out = json!({
@@ -1703,7 +1788,7 @@ pub fn route_map_from_store(
         if filter.is_some() {
             out["shown"] = json!(0);
         }
-        return Ok(out);
+        return Ok((out, None));
     }
 
     let (all_rows, provenance, mut line_cache) = routes_from_store(root, store, &budget.cancel)?;
@@ -1743,7 +1828,7 @@ pub fn route_map_from_store(
         if filter.is_some() {
             out["shown"] = json!(0);
         }
-        return Ok(out);
+        return Ok((out, None));
     }
 
     let (by_id, by_name) =
@@ -1905,13 +1990,21 @@ pub fn route_map_from_store(
     if filter.is_some() {
         out["shown"] = json!(kept_rows.len());
     }
+    // Read once: the caveat stamped on the map is the same value
+    // `api_impact_from_store` bands risk on, so the two cannot disagree. An
+    // unreadable status is itself a caveat, never an error.
+    let analysis = store.latest_analysis_disclosure().ok().flatten();
+    let analysis_caveat = crate::honesty::analysis_status_caveat(analysis.as_ref());
     if let Some(map) = out.as_object_mut() {
-        crate::honesty::HonestyEnvelope::from_store(store)
-            .with_store_analysis_status(store)
+        let mut envelope = crate::honesty::HonestyEnvelope::from_store(store);
+        if let Some(caveat) = &analysis_caveat {
+            envelope.push_caveat(caveat.clone());
+        }
+        envelope
             .with_summary(scan_report_caveats(&report))
             .apply_to_json(map);
     }
-    Ok(out)
+    Ok((out, analysis_caveat))
 }
 
 /// Direct store-backed [`shape_check`].
@@ -1947,7 +2040,8 @@ pub fn api_impact_from_store(
         }
         return Ok(miss);
     }
-    let mapped = route_map_from_store(root, store, budget, Some(target))?;
+    let (mapped, analysis_caveat) =
+        route_map_with_analysis_from_store(root, store, budget, Some(target))?;
     let none_matched = mapped["routes"].as_array().is_none_or(Vec::is_empty);
     if none_matched {
         // The filtered map is empty on a miss; the hints need every route.
@@ -1960,7 +2054,7 @@ pub fn api_impact_from_store(
         propagate_honesty_from_mapped(&mapped, &mut miss);
         return Ok(miss);
     }
-    Ok(api_impact_over(&mapped, target))
+    Ok(api_impact_over(&mapped, target, analysis_caveat.as_ref()))
 }
 
 /// Risk, and why.
@@ -1969,20 +2063,38 @@ pub fn api_impact_from_store(
 /// "safe to change", and it is the one conclusion an unbounded, regex-based,
 /// possibly-truncated client scan cannot support. With an incomplete scan the
 /// band is `unknown`; with a complete one, zero consumers is `none_observed`.
-fn risk_band(consumers: usize, mismatches: usize, scan_complete: bool) -> (&'static str, String) {
+///
+/// `corpus_incomplete` is the reason the generation's analysis was partial,
+/// timed out, or unreadable. Routes and their handlers are read from that
+/// generation, so with it set a complete client scan still cannot support
+/// `none_observed`: the band is `unknown` and the reason names why.
+fn risk_band(
+    consumers: usize,
+    mismatches: usize,
+    scan_complete: bool,
+    corpus_incomplete: Option<&str>,
+) -> (&'static str, String) {
     if consumers == 0 {
-        return if scan_complete {
-            (
-                "none_observed",
-                "no client call site matched this route in a complete scan; \
-the scan is pattern-based, so this is not proof of no caller"
-                    .to_string(),
-            )
-        } else {
+        return if !scan_complete {
             (
                 "unknown",
                 "no call site matched, but the scan did not finish — absence here \
 is not evidence"
+                    .to_string(),
+            )
+        } else if let Some(reason) = corpus_incomplete {
+            (
+                "unknown",
+                format!(
+                    "no call site matched, but the corpus analysis is incomplete ({reason}) — \
+absence here is not evidence"
+                ),
+            )
+        } else {
+            (
+                "none_observed",
+                "no client call site matched this route in a complete scan; \
+the scan is pattern-based, so this is not proof of no caller"
                     .to_string(),
             )
         };
@@ -2810,6 +2922,80 @@ async function load() {
             .as_str()
             .unwrap()
             .contains("not proof of no caller"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Zero consumers is `none_observed` only when both the client scan and
+    /// the corpus analysis behind the routes finished. Either one short makes
+    /// it `unknown`; consumers that were found are still banded on what was
+    /// found.
+    #[test]
+    fn zero_consumers_over_an_incomplete_corpus_is_unknown_not_none_observed() {
+        let reason = "the analysis is partial: 2 file(s) failed to parse";
+
+        let (band, why) = risk_band(0, 0, true, Some(reason));
+        assert_eq!(band, "unknown");
+        assert!(why.contains(reason), "{why}");
+        assert!(why.contains("not evidence"), "{why}");
+
+        assert_eq!(risk_band(0, 0, true, None).0, "none_observed");
+        // An unfinished scan is reported as such, whatever the corpus says.
+        let (band, why) = risk_band(0, 0, false, Some(reason));
+        assert_eq!(band, "unknown");
+        assert!(why.contains("scan did not finish"), "{why}");
+
+        assert_eq!(risk_band(1, 0, true, Some(reason)).0, "low");
+        assert_eq!(risk_band(2, 1, true, Some(reason)).0, "high");
+    }
+
+    /// The graph-backed answer a stacked lane uses: handed the base
+    /// generation's analysis caveat, a route nothing calls is `unknown`, and
+    /// the caveat is stamped on the answer beside the band it explains. A
+    /// miss carries it too.
+    #[test]
+    fn a_graph_backed_impact_given_an_analysis_caveat_bands_and_discloses_it() {
+        let root = tempdir("nocaller-partial");
+        write(&root, "a.ts", "export function h() { return {}; }\n");
+        let g = graph(
+            json!([{"id": "h", "name": "h", "path": "a.ts", "line": 1, "end_line": 1, "kind": "function"}]),
+            json!([{"kind": "routes_to", "source": "GET /api/quiet", "target": "h"}]),
+        );
+        let caveat = crate::honesty::HonestyCaveat::coverage_gap(
+            crate::honesty::HonestyCategory::ParseFailure,
+            None,
+            "the analysis is partial: 1 file(s) failed to parse",
+        );
+        let budget = ScanBudget::default();
+
+        let impact = api_impact_with_analysis(&root, &g, &budget, "/api/quiet", Some(&caveat));
+        assert_eq!(impact["scan"]["complete"], true, "{impact}");
+        assert_eq!(impact["risk"], "unknown", "{impact}");
+        assert!(impact["risk_reason"]
+            .as_str()
+            .unwrap()
+            .contains("the analysis is partial: 1 file(s) failed to parse"));
+        assert!(
+            impact["walk_incomplete"]
+                .as_str()
+                .is_some_and(|reason| reason.contains("the analysis is partial")),
+            "{impact}"
+        );
+        assert!(
+            impact["honesty"]["caveats"]
+                .as_array()
+                .is_some_and(|caveats| caveats.iter().any(|c| c["category"] == "parse_failure")),
+            "{impact}"
+        );
+
+        let miss = api_impact_with_analysis(&root, &g, &budget, "/api/nope", Some(&caveat));
+        assert_eq!(miss["found"], json!(false));
+        assert!(miss["walk_incomplete"].is_string(), "{miss}");
+
+        // Without a caveat the answer is what `api_impact` always gave.
+        assert_eq!(
+            api_impact_with_analysis(&root, &g, &budget, "/api/quiet", None),
+            api_impact(&root, &g, &budget, "/api/quiet")
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 

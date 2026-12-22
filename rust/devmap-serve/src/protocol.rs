@@ -4044,8 +4044,9 @@ pub(crate) fn dispatch_with_stacked(
             let impact = match stacked {
                 Some(stacked) => {
                     let graph = devmap_query::graph_core_for_stacked_cancellable(stacked, cancel)?;
-                    devmap_query::api_routes::api_impact(
+                    devmap_query::api_routes::api_impact_from_stacked(
                         &root,
+                        stacked,
                         &graph,
                         &route_scan_budget(cancel),
                         &route,

@@ -8330,10 +8330,15 @@ fn resolve_full_merged_edges(
         }
     }
 
-    Ok(
-        GenerationEdges::build(Arc::new(merged), base_index.analysis().cloned())?
-            .with_generation(generation),
-    )
+    // Base edges carry the label the store recorded and lane edges the tier
+    // the resolver just gave them, so the merged index reads those back rather
+    // than reconstructing every tier from file equality: a lane must not report
+    // an import-scoped edge as a guessed `UniqueGlobal`.
+    Ok(GenerationEdges::build_with_stored_evidence(
+        Arc::new(merged),
+        base_index.analysis().cloned(),
+    )?
+    .with_generation(generation))
 }
 
 /// The base edge index with the delta applied: base edges whose file or symbol
@@ -8744,10 +8749,15 @@ fn merge_generation_edges_with_cap(
         }
     }
 
-    Ok(
-        GenerationEdges::build(Arc::new(merged), base_index.analysis().cloned())?
-            .with_generation(generation),
-    )
+    // Base edges carry the label the store recorded and lane edges the tier
+    // the resolver just gave them, so the merged index reads those back rather
+    // than reconstructing every tier from file equality: a lane must not report
+    // an import-scoped edge as a guessed `UniqueGlobal`.
+    Ok(GenerationEdges::build_with_stored_evidence(
+        Arc::new(merged),
+        base_index.analysis().cloned(),
+    )?
+    .with_generation(generation))
 }
 
 fn delta_edges_to_overlay(edges: &[DeltaEdgeRecord]) -> Vec<OverlayEdge> {

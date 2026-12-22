@@ -34,7 +34,9 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         ReadStore::Stacked(stacked) => {
             let root = stacked.worktree_root().to_path_buf();
             let graph = devmap_query::graph_core_for_stacked(stacked)?;
-            let mut impact = devmap_query::api_routes::api_impact(&root, &graph, &budget, route);
+            let mut impact = devmap_query::api_routes::api_impact_from_stacked(
+                &root, stacked, &graph, &budget, route,
+            );
             stamp_stacked_freshness(&mut impact, stacked);
             impact
         }
