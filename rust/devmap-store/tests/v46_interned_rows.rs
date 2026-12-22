@@ -451,10 +451,10 @@ fn stripping_refuses_a_literal_relation_it_did_not_empty() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-/// Both lookups are keyed by the symbol's file, so what another file holds
-/// under the same reach must not leak in, nor a missing file read as clean.
+/// What one symbol writes and whether it is exported, each read for that symbol
+/// alone.
 #[test]
-fn a_symbol_is_looked_up_in_the_file_it_is_named_with() {
+fn a_symbol_is_looked_up_by_itself() {
     let store = Store::open_in_memory().unwrap();
     let files = vec![
         extract_file(
@@ -477,27 +477,20 @@ fn a_symbol_is_looked_up_in_the_file_it_is_named_with() {
     let (run, note) = (name_in(0), name_in(1));
     commit(&store, &files);
     let generation = store.latest_generation_id().unwrap().unwrap();
-    let writes = |symbols: &[(&str, &str)]| {
+    let writes = |names: &[&str]| {
         store
-            .writes_identifier_literal_in(generation, symbols)
+            .writes_identifier_literal_in(generation, names)
             .unwrap()
     };
-    assert_eq!(writes(&[(&run, "kernel.rs")]), Some(true));
-    assert_eq!(writes(&[(&note, "prose.rs")]), Some(false));
-    assert_eq!(writes(&[(&run, "prose.rs")]), Some(false));
+    assert_eq!(writes(&[&run]), Some(true));
+    assert_eq!(writes(&[&note]), Some(false));
+    assert_eq!(writes(&[&note, "nowhere.rs::gone", &run]), Some(true));
     assert_eq!(
-        writes(&[(&note, "prose.rs"), (&run, "kernel.rs")]),
-        Some(true)
+        store
+            .writes_identifier_literal_in(generation + 1, &[&run])
+            .unwrap(),
+        None
     );
-    assert_eq!(
-        writes(&[(&note, "gone.rs")]),
-        Some(true),
-        "a file that cannot be read is not a file without one"
-    );
-    let pruned = store
-        .writes_identifier_literal_in(generation + 1, &[(&run, "kernel.rs")])
-        .unwrap();
-    assert_eq!(pruned, None);
 
     let exported = |file: usize, path: &str| {
         store
@@ -511,4 +504,34 @@ fn a_symbol_is_looked_up_in_the_file_it_is_named_with() {
     assert_eq!(exported(1, "prose.rs"), Some(function(1).is_exported));
     assert_ne!(exported(0, "kernel.rs"), exported(1, "prose.rs"));
     assert_eq!(exported(0, "prose.rs"), None);
+}
+
+/// A schema-45 reader asks the `payload_literals` view for one symbol's
+/// literals, once per symbol an `explore` reaches. Each must be a seek.
+#[test]
+fn an_older_reader_finds_a_symbols_literals_without_a_scan() {
+    let dir = scratch("old-reader-plan");
+    let db = dir.join("store.sqlite");
+    commit(&Store::open(&db).unwrap(), &extractions(0));
+    let conn = Connection::open(&db).unwrap();
+    let plan = rows(
+        &conn,
+        "EXPLAIN QUERY PLAN
+         SELECT l.value FROM payload_literals l
+           JOIN file_rows r ON r.payload_id = l.payload_id
+           JOIN generations g
+             ON g.id = 1 AND g.id >= r.valid_from
+            AND (r.valid_to IS NULL OR g.id < r.valid_to)
+          WHERE l.qualified_name = 'app.py::helper'",
+    );
+    assert!(
+        plan.iter()
+            .any(|step| step.contains("idx_literal_rows_owner")),
+        "{plan:#?}"
+    );
+    assert!(
+        !plan.iter().any(|step| step.contains("SCAN l")),
+        "{plan:#?}"
+    );
+    let _ = fs::remove_dir_all(&dir);
 }

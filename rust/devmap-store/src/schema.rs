@@ -2425,6 +2425,10 @@ SELECT b.payload_id, b.ord_in_file, q.id, n.id, b.block_kind, b.span_start, b.sp
 pub const V46_LITERAL_INDEXES: &str = r#"
 CREATE UNIQUE INDEX IF NOT EXISTS idx_literal_values_text ON literal_values(text);
 CREATE INDEX IF NOT EXISTS idx_payload_literals_value ON literal_rows(value_id);
+-- For readers up to schema 45, which ask `payload_literals` for one symbol at a
+-- time: without it each asks for a scan, and `explore` cost them 4 to 6 times
+-- what it did.
+CREATE INDEX IF NOT EXISTS idx_literal_rows_owner ON literal_rows(owner_id);
 "#;
 
 /// Replace the v28 literal table and the v37 clone-block table with views.

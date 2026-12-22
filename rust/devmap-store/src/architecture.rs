@@ -753,14 +753,10 @@ pub fn derive_generation_architecture_incremental(
     })
 }
 
-#[cfg(test)]
-#[path = "../tests/support/v45_shape.rs"]
-mod v45_shape;
-
 #[cfg(all(test, feature = "parse"))]
 mod tests {
-    use super::v45_shape;
     use crate::delta::{DeltaEdgeRecord, DeltaStore};
+    use crate::v45_shape;
     use crate::Store;
     use devmap_analyze::analyze;
     use devmap_extract::extract_file;

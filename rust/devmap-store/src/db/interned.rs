@@ -154,7 +154,8 @@ pub(super) const SYMBOL_TEXTS: Dictionary = Dictionary {
 pub(super) const LITERAL_VALUES: Dictionary = Dictionary {
     table: "literal_values",
     drop_indexes: "DROP INDEX IF EXISTS idx_literal_values_text;
-                   DROP INDEX IF EXISTS idx_payload_literals_value;",
+                   DROP INDEX IF EXISTS idx_payload_literals_value;
+                   DROP INDEX IF EXISTS idx_literal_rows_owner;",
     create_indexes: crate::schema::V46_LITERAL_INDEXES,
 };
 

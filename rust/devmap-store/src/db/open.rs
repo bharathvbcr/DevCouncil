@@ -636,7 +636,7 @@ impl Store {
             Self::validate_schema(&conn)?;
             None
         };
-        Ok(Self {
+        let store = Self {
             conn: Mutex::new(conn),
             edge_index: Mutex::new(None),
             summary_snapshot: Mutex::new(None),
@@ -666,7 +666,11 @@ impl Store {
             scoped_resolution_slice: std::sync::atomic::AtomicBool::new(false),
             delta_file_state_rows_decoded: std::sync::atomic::AtomicU64::new(0),
             latest_extractions_rows_decoded: std::sync::atomic::AtomicU64::new(0),
-        })
+        };
+        if !read_only && stamped != 0 && stamped != CURRENT_SCHEMA_VERSION {
+            store.vouch_for_a_migrated_index()?;
+        }
+        Ok(store)
     }
 
     /// Take the store's writer lock for the creation of a store that does not

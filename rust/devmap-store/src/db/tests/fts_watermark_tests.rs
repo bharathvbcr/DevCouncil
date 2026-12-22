@@ -460,3 +460,31 @@ fn a_foreign_commit_during_a_build_is_not_vouched_for() {
     drop(store);
     assert!(read_verdict(&db_path).0);
 }
+
+/// A migration rewrites the file, so its stamp has to be made again, and only
+/// over an index that was looked at: `ask_fts` is carried across unread.
+#[test]
+fn a_migrated_index_is_checked_and_then_stamped() {
+    for damaged in [false, true] {
+        let dir = TestTempDir::new("fts_wm_migrated");
+        let (_repo, db_path, _) = build_sample_store(dir.path());
+        Connection::open(&db_path)
+            .expect("raw open")
+            .execute_batch(crate::v45_shape::REDUCE_V46_TO_V45)
+            .expect("reduce to v45");
+        if damaged {
+            corrupt_ask_segment(&db_path);
+        }
+        drop(Store::open(&db_path).expect("migrate"));
+        let (reported, deep_checks) = read_verdict(&db_path);
+        assert_eq!(reported, damaged);
+        assert_eq!(deep_checks == 0, !damaged, "damaged: {damaged}");
+        let meta: i64 = Connection::open(&db_path)
+            .expect("raw open")
+            .query_row("SELECT COUNT(*) FROM generation_analysis_meta", [], |row| {
+                row.get(0)
+            })
+            .expect("count");
+        assert_eq!(meta == 0, !damaged, "a new stamp must not revive it");
+    }
+}

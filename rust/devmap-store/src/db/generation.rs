@@ -3,8 +3,7 @@ use super::{
     stored_symbol_from_row, validate_head_sha, BuildHistoryRow, CachedSourceFreshness,
     CachedStoreHealth, ConnectionStamp, FileSymbolsPage, Keyed, LedgerKey, MultiFileSymbolsPage,
     QuerySourceFreshness, SourceTreeDelta, Store, StoreHealthSummary, StoreStatus, StoredSymbol,
-    UnresolvedSiteRow, UnresolvedSitesByName, FILE_PAYLOAD_IN, FTS_PAYLOAD_SQL,
-    MAX_PENDING_ATTEMPTS,
+    UnresolvedSiteRow, UnresolvedSitesByName, FTS_PAYLOAD_SQL, MAX_PENDING_ATTEMPTS,
 };
 use crate::coverage::{CoverageGapRow, CoverageGapSample, CoverageGaps, DiscoveryRefusal};
 use crate::edge_index::ResolutionSource;
@@ -4293,53 +4292,25 @@ generation {latest}; run `devmap status` to re-verify",
     /// `.metal` file's unread region can only be missing from such a walk if a
     /// reached symbol names one. `None` when the store no longer holds
     /// `generation`, which the caller must treat as "could not check".
-    ///
-    /// Each symbol comes with its file, so the read is that file's literals and
-    /// not the corpus's. A file the generation does not hold cannot be checked,
-    /// which counts as writing one.
     pub fn writes_identifier_literal_in(
         &self,
         generation: u32,
-        symbols: &[(&str, &str)],
+        qualified_names: &[&str],
     ) -> Result<Option<bool>> {
         let conn = lock_conn(&self.conn)?;
         let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
             return Ok(None);
         };
-        let mut id_of = snapshot.prepare("SELECT id FROM symbol_texts WHERE text = ?1")?;
-        let mut owners: BTreeMap<&str, BTreeSet<i64>> = BTreeMap::new();
-        for (name, file) in symbols {
-            let owned = owners.entry(file).or_default();
-            owned.extend(
-                id_of
-                    .query_row(params![name], |row| row.get::<_, i64>(0))
-                    .optional()?,
-            );
-        }
-        let mut payload_of = snapshot.prepare(FILE_PAYLOAD_IN)?;
-        let mut stmt = snapshot.prepare(
-            "SELECT l.owner_id, v.text FROM literal_rows l
+        let mut stmt = snapshot.prepare(&format!(
+            "SELECT v.text FROM {}
                LEFT JOIN literal_values v ON v.id = l.value_id
-              WHERE l.payload_id = ?1",
-        )?;
-        for (file, owned) in owners {
-            let Some(payload) = payload_of
-                .query_row(params![i64::from(generation), file], |row| {
-                    row.get::<_, i64>(0)
-                })
-                .optional()?
-            else {
-                return Ok(Some(true));
-            };
-            if owned.is_empty() {
-                continue;
-            }
-            let mut rows = stmt.query(params![payload])?;
+              WHERE l.owner_id = (SELECT id FROM symbol_texts WHERE text = ?2)",
+            crate::db::LITERAL_SITES
+        ))?;
+        for name in qualified_names {
+            let mut rows = stmt.query(params![i64::from(generation), name])?;
             while let Some(row) = rows.next()? {
-                if !owned.contains(&row.get(0)?) {
-                    continue;
-                }
-                let value: String = row.get(1)?;
+                let value: String = row.get(0)?;
                 let mut chars = value.chars();
                 let identifier = chars
                     .next()

@@ -1,6 +1,5 @@
 use super::*;
-#[path = "../../../tests/support/v45_shape.rs"]
-mod v45_shape;
+use crate::v45_shape;
 
 use crate::schema::declared_index_names;
 use rusqlite::params;

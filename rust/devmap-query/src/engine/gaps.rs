@@ -1152,10 +1152,10 @@ impl StoreQueryEngine<'_> {
         let reached_host = match side {
             RadiusSide::Callers => false,
             RadiusSide::Callees | RadiusSide::FileCallees => {
-                let hosts: Vec<(&str, &str)> = reached
+                let hosts: Vec<&str> = reached
                     .iter()
                     .filter(|(_, file)| names_metal_kernels(family_of_path(file)))
-                    .map(|(symbol, file)| (symbol.as_str(), file.as_str()))
+                    .map(|(symbol, _)| symbol.as_str())
                     .collect();
                 !hosts.is_empty()
                     && (hosts.len() > MAX_SCOPED_LITERAL_SYMBOLS

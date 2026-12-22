@@ -288,6 +288,30 @@ impl Store {
         Ok(())
     }
 
+    /// Check the index a migration left, and stamp it if it is whole. Nothing
+    /// else would until the next build, and every read before then would repeat
+    /// the check.
+    pub(super) fn vouch_for_a_migrated_index(&self) -> Result<()> {
+        if self.full_text_damage.is_some() {
+            return Ok(());
+        }
+        let conn = super::lock_conn(&self.conn)?;
+        let Some(generation) = Self::latest_generation_id_locked(&conn)? else {
+            return Ok(());
+        };
+        if !self.fts_whole_before_write(&conn)? {
+            self.withhold_fts_vouch();
+            return Ok(());
+        }
+        // A stamp also tells readers that no one has touched the store since
+        // its analysis summary was written. This one cannot know that.
+        conn.execute(
+            "DELETE FROM generation_analysis_meta WHERE generation_id = ?1",
+            [generation],
+        )?;
+        self.vouch_for_fts(&conn, generation)
+    }
+
     /// Record that a write went into an index nothing vouches for.
     pub(super) fn withhold_fts_vouch(&self) {
         self.set_fts_vouch(FtsVouch::Unknown);

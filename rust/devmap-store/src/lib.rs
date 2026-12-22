@@ -20,6 +20,9 @@ pub mod schema;
 pub mod scoped_attribution;
 pub mod seed;
 pub mod summary_snapshot;
+#[cfg(test)]
+#[path = "../tests/support/v45_shape.rs"]
+mod v45_shape;
 
 pub use payload_codec::{compress_json_frame, inflate_json_frame};
 
