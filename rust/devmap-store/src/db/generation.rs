@@ -1374,19 +1374,7 @@ impl Store {
                 return Ok(std::sync::Arc::clone(hashes));
             }
         }
-        let mut stmt = snapshot.prepare(
-            "SELECT p.path, f.content_hash
-             FROM generation_files f
-             JOIN paths p ON p.id = f.file_id
-             WHERE f.generation_id = ?1",
-        )?;
-        let hashes: BTreeMap<String, u64> = stmt
-            .query_map(params![generation], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
-            })?
-            .collect::<Result<_>>()?;
-        drop(stmt);
-        let hashes = std::sync::Arc::new(hashes);
+        let hashes = std::sync::Arc::new(Self::file_hashes_in(&snapshot, generation)?);
         if let Ok(mut checks) = self.generation_checks.lock() {
             checks.file_hashes = Some(Keyed::new(
                 generation,
@@ -1403,18 +1391,42 @@ impl Store {
     /// scanned is the one already committed.
     pub fn latest_file_hashes(&self) -> Result<BTreeMap<String, u64>> {
         let conn = lock_conn(&self.conn)?;
-        let mut stmt = conn.prepare(
-            "SELECT p.path, f.content_hash
-             FROM generation_files f
-             JOIN paths p ON p.id = f.file_id
-             WHERE f.generation_id = (SELECT max(id) FROM generations)",
+        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+            return Ok(BTreeMap::new());
+        };
+        Self::file_hashes_in(&snapshot, generation)
+    }
+
+    /// `(path, content_hash)` of `generation`'s files, read in `snapshot`.
+    ///
+    /// The payload hashes are read as one pass over the whole table, which
+    /// SQLite answers from an index that holds them. Joining them file by file
+    /// reads a page of compressed extraction for each: on a 3.5k-file store that
+    /// was most of what comparing the tree cost once its files were known.
+    fn file_hashes_in(
+        snapshot: &rusqlite::Connection,
+        generation: u32,
+    ) -> Result<BTreeMap<String, u64>> {
+        let by_payload = snapshot
+            .prepare("SELECT payload_id, content_hash FROM file_payloads")?
+            .query_map([], |row| Ok((row.get(0)?, row.get::<_, i64>(1)? as u64)))?
+            .collect::<Result<std::collections::HashMap<i64, u64>>>()?;
+        let mut files = snapshot.prepare(
+            "SELECT p.path, m.payload_id
+             FROM generation_file_rows m
+             JOIN paths p ON p.id = m.file_id
+             WHERE m.generation_id = ?1",
         )?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)? as u64))
-            })?
-            .collect::<Result<BTreeMap<_, _>>>()?;
-        Ok(rows)
+        let mut hashes = BTreeMap::new();
+        let mut rows = files.query(params![generation])?;
+        while let Some(row) = rows.next()? {
+            // A row whose payload is gone is absent here, as from the join: the
+            // file then reads as one the generation never held.
+            if let Some(hash) = by_payload.get(&row.get(1)?) {
+                hashes.insert(row.get(0)?, *hash);
+            }
+        }
+        Ok(hashes)
     }
 
     /// Symbol *names* per file in the latest generation.
@@ -2972,17 +2984,16 @@ generation {latest}; run `devmap status` to re-verify",
         if let Some(error) = stopped() {
             return Err(error);
         }
-        let scan = match (cancel, max_source_bytes) {
-            (Some(flag), Some(limit)) => devmap_extract::scan_tree_hashes_and_manifests_bounded(
-                Path::new(&root),
-                flag,
-                limit,
-            ),
-            (Some(flag), None) => {
-                devmap_extract::scan_tree_hashes_and_manifests_cancellable(Path::new(&root), flag)
-            }
-            (None, _) => devmap_extract::scan_tree_hashes_and_manifests(Path::new(&root)),
-        };
+        let known = self.known_source_hashes(generation, Path::new(&root));
+        let scan = devmap_extract::scan_tree_hashes_and_manifests_with(
+            Path::new(&root),
+            devmap_extract::HashScanOptions {
+                progress: None,
+                cancel,
+                max_source_bytes,
+                known: known.as_ref(),
+            },
+        );
         let (scanned, manifests) = match scan {
             Ok(combined) => (combined.hashes, combined.manifests),
             // A walk the caller stopped is not a walk that found a problem:
@@ -5579,11 +5590,11 @@ mod generation_checks_memo {
     fn file_hashes_are_held_within_the_bound_and_reread_after_it() {
         let store = seeded();
         let first = store.latest_file_hashes_shared().expect("first");
-        drop_view(&store, "generation_files");
+        drop_view(&store, "generation_file_rows");
         advance_to_just_inside_the_bound();
         let second = store
             .latest_file_hashes_shared()
-            .expect("within the bound a repeat must not touch generation_files");
+            .expect("within the bound a repeat must not touch generation_file_rows");
         assert!(
             std::sync::Arc::ptr_eq(&first, &second),
             "the repeat must hand back the held map, not a rebuilt one"
@@ -5684,7 +5695,7 @@ mod generation_checks_memo {
             .execute("DROP VIEW generation_edges", [])
             .expect("drop");
         foreign
-            .execute("DROP VIEW generation_files", [])
+            .execute("DROP VIEW generation_file_rows", [])
             .expect("drop");
         let edges = store.edge_confidence_mismatches();
         let payload = store.latest_generation_payload_is_current();
@@ -5715,7 +5726,7 @@ mod generation_checks_memo {
             .expect("generation");
         }
         drop_view(&store, "generation_edges");
-        drop_view(&store, "generation_files");
+        drop_view(&store, "generation_file_rows");
         assert!(
             store.edge_confidence_mismatches().is_err(),
             "generation 8 is not the memoised generation 7, so it must be read"
