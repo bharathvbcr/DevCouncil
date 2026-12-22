@@ -522,7 +522,7 @@ impl Store {
     /// passive checkpoint when an active reader prevents truncation (S18).
     pub fn checkpoint_wal(&self) -> Result<WalCheckpointResult> {
         let conn = lock_conn(&self.conn)?;
-        let (busy, log_frames, checkpointed_frames) = Self::truncate_wal(&conn)?;
+        let (busy, log_frames, checkpointed_frames) = Self::truncate_wal(&conn, Self::CHECKPOINT_BUSY_TIMEOUT)?;
         if busy == 0 {
             return Ok(WalCheckpointResult {
                 mode: WalCheckpointMode::Truncate,
@@ -548,19 +548,23 @@ impl Store {
     ///
     /// TRUNCATE honors busy_timeout and could otherwise monopolize the store
     /// mutex for seconds while a reader holds a snapshot. Bound the wait instead
-    /// of removing it; the caller falls back on what does not block.
+    /// of removing it; the caller falls back on what does not block. Only the
+    /// watermark passes zero: it can record a WAL it could not empty.
     ///
-    /// K2: the bound used to be zero, which is not a short wait — it is no wait
+    /// K2: `checkpoint_wal`'s bound used to be zero, which is not a short wait — it is no wait
     /// at all, and it loses to any reader that happens to hold the WAL at that
     /// instant. PASSIVE then runs, and PASSIVE *cannot truncate*, so the pages
     /// an incremental vacuum just freed stayed in a WAL that grew to 109 MB
     /// while the main file never moved. A quarter of a second is long enough to
     /// outlast a transient reader and short enough that no build notices it.
-    pub(super) fn truncate_wal(conn: &Connection) -> Result<(i64, i64, i64)> {
+    pub(super) fn truncate_wal(
+        conn: &Connection,
+        wait: std::time::Duration,
+    ) -> Result<(i64, i64, i64)> {
         let previous_ms: i64 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
         let previous_ms = u64::try_from(previous_ms)
             .map_err(|_| refusal("SQLite returned a negative busy_timeout".to_string()))?;
-        conn.busy_timeout(Self::CHECKPOINT_BUSY_TIMEOUT)?;
+        conn.busy_timeout(wait)?;
         let checkpoint = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
         });

@@ -415,6 +415,7 @@ fn the_stamp_survives_the_writes_a_build_makes_after_its_save() {
     let generation = save_edit(&store, 3);
     store.prune_generations_except_latest(1).expect("prune");
     assert!(store.finalize_build_ms(generation, started).expect("close"));
+    store.renew_fts_watermark().expect("renew");
     assert_eq!(
         store.fts_deep_check_calls(),
         0,
@@ -436,6 +437,7 @@ fn a_build_never_vouches_for_damage_that_was_there_before_it() {
     store
         .finalize_build_ms(generation, std::time::Instant::now())
         .expect("close");
+    store.renew_fts_watermark().expect("renew");
     drop(store);
     let (damaged, deep_checks) = read_verdict(&db_path);
     assert!(
@@ -457,6 +459,7 @@ fn a_foreign_commit_during_a_build_is_not_vouched_for() {
     store
         .finalize_build_ms(generation, std::time::Instant::now())
         .expect("close");
+    store.renew_fts_watermark().expect("renew");
     drop(store);
     assert!(read_verdict(&db_path).0);
 }

@@ -317,18 +317,20 @@ impl Store {
         self.set_fts_vouch(FtsVouch::Unknown);
     }
 
-    /// Stamp again after the writes that follow a save. The stamp names the
-    /// file's size and time, so any later write of the same build voids it and
-    /// every reader would repeat the deep check.
-    pub(super) fn restamp_fts_watermark(
-        &self,
-        conn: &rusqlite::Connection,
-        generation: u32,
-    ) -> Result<()> {
-        if Self::latest_generation_id_locked(conn)? == Some(generation)
-            && self.holds_fts_vouch(conn, generation)?
-        {
-            self.vouch_for_fts(conn, generation)?;
+    /// Move the stamp a save made past what this handle wrote after it (prunes,
+    /// the vacuum, the build's own history row). The stamp names the file's size
+    /// and time, so without this every reader and the next build would read the
+    /// whole index again.
+    ///
+    /// Call under the writer lock, after the last write. Does nothing unless
+    /// this handle knows the latest generation's index is whole and no other
+    /// connection has committed since.
+    pub fn renew_fts_watermark(&self) -> Result<()> {
+        let conn = super::lock_conn(&self.conn)?;
+        if let Some(latest) = Self::latest_generation_id_locked(&conn)? {
+            if self.holds_fts_vouch(&conn, latest)? {
+                self.vouch_for_fts(&conn, latest)?;
+            }
         }
         Ok(())
     }
@@ -526,7 +528,9 @@ impl Store {
                     0,
                     0,
                 )?;
-                let (busy, _, _) = Self::truncate_wal(conn)?;
+                // No wait: a reader holds the WAL for as long as it reads, and
+                // that case is handled below.
+                let (busy, _, _) = Self::truncate_wal(conn, std::time::Duration::ZERO)?;
                 if busy != 0 {
                     checkpoint_busy = true;
                     break;

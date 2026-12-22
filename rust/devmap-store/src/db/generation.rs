@@ -470,8 +470,6 @@ impl Store {
              WHERE generation_id = ?1 AND build_ms IS NOT NULL",
             params![generation_id, build_ms],
         )?;
-        // The last write of every build, so the stamp made here survives it.
-        self.restamp_fts_watermark(&conn, generation_id)?;
         Ok(changed > 0)
     }
 
