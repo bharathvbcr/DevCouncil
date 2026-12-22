@@ -8,13 +8,24 @@ import (
 	"fmt"
 	"math"
 	"sort"
+	"strconv"
 	"strings"
+	"unicode"
 )
 
 // maxBlastBytes bounds a blast document read from a file or a pipe. The
 // subprocess path is already capped by Client.invoke; this is the same bound
 // for callers that hand DecodeBlast bytes they read themselves.
 const maxBlastBytes = defaultMaxOutput
+
+// MaxBlastDepth is the deepest walk devmap accepts (MAX_TRAVERSAL_DEPTH in
+// rust/devmap-query). The producer refuses a larger --depth rather than
+// clamping it, and so does BlastWithDepth.
+const MaxBlastDepth = 64
+
+// maxBlastReasonRunes bounds a producer's reason in a one-line message. The
+// whole text stays in BlastUnavailable.Raw.
+const maxBlastReasonRunes = 200
 
 // Blast is `devmap blast --since <rev> --json`: what a change affects.
 //
@@ -127,7 +138,54 @@ type BlastUnavailable struct {
 	// Lines and Ranges are set for change_unattributed.
 	Lines  *uint64
 	Ranges *int
+	// Found is set for affected_tests_incomplete: the tests the walk had found.
+	Found *int
+	// Reason is the producer's own sentence for why the answer is partial, as
+	// it was sent. It is "" when the producer gave none, or gave something that
+	// is not a string. It explains a limit and never decides one: print it
+	// through BlastReasonText.
+	Reason string
 	Raw    json.RawMessage
+}
+
+// BlastReasonText renders a producer's reason for a one-line message: invalid
+// UTF-8, control and other unprintable characters become spaces, runs of space
+// collapse, and the text is cut at maxBlastReasonRunes. A reason quotes symbol
+// names and paths from the tree under test, so it is not trusted to be short,
+// single-line or free of escape sequences.
+func BlastReasonText(reason string) string {
+	clean := strings.Map(func(r rune) rune {
+		if r == unicode.ReplacementChar || !unicode.IsPrint(r) {
+			return ' '
+		}
+		return r
+	}, reason)
+	text := []rune(strings.Join(strings.Fields(clean), " "))
+	if len(text) > maxBlastReasonRunes {
+		return string(text[:maxBlastReasonRunes]) + "..."
+	}
+	return string(text)
+}
+
+// DecodeBlastDetail reads the two optional fields that only explain a limit.
+// They are read apart from the rest, and leniently: a producer that spells one
+// of them differently in a new kind of limit loses the explanation, not the
+// limit.
+func DecodeBlastDetail(entry json.RawMessage) (reason string, found *int) {
+	var w struct {
+		Reason json.RawMessage `json:"reason"`
+		Found  json.RawMessage `json:"found"`
+	}
+	if json.Unmarshal(entry, &w) != nil {
+		return "", nil
+	}
+	if json.Unmarshal(w.Reason, &reason) != nil {
+		reason = ""
+	}
+	if json.Unmarshal(w.Found, &found) != nil {
+		found = nil
+	}
+	return reason, found
 }
 
 // DecodeBlast reads a blast document and refuses one that lacks the
@@ -280,8 +338,10 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 		if err := json.Unmarshal(entry, &u); err != nil || u.Kind == "" {
 			return nil, fmt.Errorf("devmap blast unavailable[%d] carries no kind: %s", i, entry)
 		}
+		reason, found := DecodeBlastDetail(entry)
 		b.Unavailable = append(b.Unavailable, BlastUnavailable{
-			Kind: u.Kind, Depth: u.Depth, Reached: u.Reached, Lines: u.Lines, Ranges: u.Ranges, Raw: entry,
+			Kind: u.Kind, Depth: u.Depth, Reached: u.Reached, Lines: u.Lines, Ranges: u.Ranges,
+			Found: found, Reason: reason, Raw: entry,
 		})
 	}
 	return b, nil
@@ -337,17 +397,33 @@ func (b *Blast) Head() string {
 	return ""
 }
 
-// Blast runs `devmap blast --since <since>` against the client's repository.
+// Blast runs `devmap blast --since <since>` against the client's repository,
+// at devmap's own default depth.
+func (c *Client) Blast(ctx context.Context, since string) (*Blast, error) {
+	return c.BlastWithDepth(ctx, since, 0)
+}
+
+// BlastWithDepth is Blast with the inbound walk bounded at depth hops. Zero
+// leaves the bound to devmap, whose flag it then omits; anything outside
+// 0..MaxBlastDepth is refused, not clamped, because a clamped walk answers a
+// question the caller did not ask.
 //
 // The revision is attached with `=` and refused when it could be read as a
 // flag, because it arrives from CI context and a value of `-x` would otherwise
 // be parsed by clap as an option and answer for a different question.
-func (c *Client) Blast(ctx context.Context, since string) (*Blast, error) {
+func (c *Client) BlastWithDepth(ctx context.Context, since string, depth int) (*Blast, error) {
 	if since == "" || strings.HasPrefix(since, "-") || strings.ContainsAny(since, "\x00\r\n") {
 		return nil, fmt.Errorf("blast --since needs a revision, got %q", since)
 	}
+	if depth < 0 || depth > MaxBlastDepth {
+		return nil, fmt.Errorf("blast --depth must be in 0..%d, got %d", MaxBlastDepth, depth)
+	}
+	args := []string{"blast", "--since", since}
+	if depth > 0 {
+		args = append(args, "--depth", strconv.Itoa(depth))
+	}
 	var raw json.RawMessage
-	if _, err := c.decode(ctx, &raw, c.Timeout, "blast", "--since", since); err != nil {
+	if _, err := c.decode(ctx, &raw, c.Timeout, args...); err != nil {
 		return nil, err
 	}
 	return DecodeBlast(raw)

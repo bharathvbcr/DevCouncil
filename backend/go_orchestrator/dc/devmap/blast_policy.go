@@ -69,6 +69,8 @@ type BlastSignal struct {
 	Status  string          // original status for no_post_image_lines
 	Depth   *int            // depth cap for impact_incomplete
 	Reached *int            // symbols reached for impact_incomplete
+	Found   *int            // tests found for affected_tests_incomplete
+	Reason  string          // producer's reason for an unavailable entry, as sent (see BlastReasonText)
 	Raw     json.RawMessage // raw unavailable entry when present
 }
 
@@ -154,6 +156,8 @@ func ClassifyBlastCompleteness(complete bool, unavailable []BlastUnavailable, un
 				RawKind: u.Kind,
 				Depth:   u.Depth,
 				Reached: u.Reached,
+				Found:   u.Found,
+				Reason:  u.Reason,
 				Raw:     u.Raw,
 			})
 		case "affected_tests_incomplete":
@@ -163,6 +167,8 @@ func ClassifyBlastCompleteness(complete bool, unavailable []BlastUnavailable, un
 				RawKind: u.Kind,
 				Depth:   u.Depth,
 				Reached: u.Reached,
+				Found:   u.Found,
+				Reason:  u.Reason,
 				Raw:     u.Raw,
 			})
 		case "owners_unavailable":
@@ -170,6 +176,8 @@ func ClassifyBlastCompleteness(complete bool, unavailable []BlastUnavailable, un
 				Class:   BlastSignalOwnersUnavailable,
 				Kind:    BlastSignalKindOwnersUnavailable,
 				RawKind: u.Kind,
+				Found:   u.Found,
+				Reason:  u.Reason,
 				Raw:     u.Raw,
 			})
 		case "change_unattributed":
@@ -179,6 +187,8 @@ func ClassifyBlastCompleteness(complete bool, unavailable []BlastUnavailable, un
 				Class:   BlastSignalHardFailure,
 				Kind:    BlastSignalKindPartialCoverage,
 				RawKind: u.Kind,
+				Found:   u.Found,
+				Reason:  u.Reason,
 				Raw:     u.Raw,
 			})
 		default:
@@ -186,6 +196,8 @@ func ClassifyBlastCompleteness(complete bool, unavailable []BlastUnavailable, un
 				Class:   BlastSignalHardFailure,
 				Kind:    BlastSignalKindUnknownUnavailable,
 				RawKind: u.Kind,
+				Found:   u.Found,
+				Reason:  u.Reason,
 				Raw:     u.Raw,
 			})
 		}

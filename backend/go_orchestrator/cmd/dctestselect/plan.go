@@ -527,6 +527,12 @@ func describeLimit(sig devmap.BlastSignal) string {
 	if sig.Reached != nil {
 		parts = append(parts, fmt.Sprintf("reached=%d", *sig.Reached))
 	}
+	if sig.Found != nil {
+		parts = append(parts, fmt.Sprintf("found=%d", *sig.Found))
+	}
+	if why := devmap.BlastReasonText(sig.Reason); why != "" {
+		parts = append(parts, "reason: "+why)
+	}
 	if len(parts) == 0 {
 		return string(sig.Raw)
 	}
