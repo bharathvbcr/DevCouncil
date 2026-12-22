@@ -1035,6 +1035,11 @@ func malformedPath(raw string) (string, bool) {
 				" ends in a dot, which some filesystems strip when opening — " +
 				"it would not name the file the check examined.", true
 		}
+		if i == 0 && strings.HasPrefix(component, ":") {
+			return "Path component " + strconv.Quote(component) +
+				" starts with a colon, which git reads as pathspec magic: name the file itself, " +
+				"so the check examines the path the command uses.", true
+		}
 		if strings.ContainsRune(component, ':') && !(i == 0 && len(parts) > 1 && isWindowsDriveComponent(component)) {
 			return "Path component " + strconv.Quote(component) +
 				" contains a colon, which names an NTFS Alternate Data Stream on Windows — " +

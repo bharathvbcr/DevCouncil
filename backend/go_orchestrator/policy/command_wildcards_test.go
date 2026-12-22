@@ -1,0 +1,319 @@
+package policy
+
+import (
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+)
+
+// patternRepo is a repository that tracks src/main.go, docs/a.md and the given
+// extra files.
+func patternRepo(t *testing.T, tracked ...string) string {
+	t.Helper()
+	root := hostRepo(t)
+	patternGit(t, root, "init", "-q", "-b", "main")
+	writeFiles(t, root, append([]string{"src/main.go", "docs/a.md"}, tracked...)...)
+	patternGit(t, root, "add", "-A", "-f")
+	patternGit(t, root, "commit", "-q", "-m", "start")
+	return root
+}
+
+func patternGit(t *testing.T, root string, args ...string) {
+	t.Helper()
+	cmd := exec.Command("git", append([]string{"-C", root, "-c", "user.name=T", "-c", "user.email=t@example.com",
+		"-c", "commit.gpgsign=false", "-c", "core.hooksPath=/dev/null"}, args...)...)
+	cmd.Env = append(os.Environ(), "GIT_CONFIG_GLOBAL="+os.DevNull, "GIT_CONFIG_NOSYSTEM=1")
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v\n%s", args, err, out)
+	}
+}
+
+func writeFiles(t *testing.T, root string, names ...string) {
+	t.Helper()
+	for _, name := range names {
+		path := filepath.Join(root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(name), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+// judgeLine is the verdict of the hard rules on line, with nothing allowlisted.
+func judgeLine(root, line string) Decision {
+	return CommandGate{HardRules: true, Root: root}.EvaluateCommand(line, nil)
+}
+
+func TestAPatternAimedAtAProtectedNameIsRefused(t *testing.T) {
+	t.Parallel()
+	root := patternRepo(t) // holds nothing protected: the pattern is enough
+	refused := map[RuleID][]string{
+		RuleSecretPath: {
+			".e*", ".E*", ".en?", "[.]env", ".*", "*env", "?env", "*.env", "config/.e*", "id_*", "*.pe?", "*.key*",
+			"secre*", "[!a]env", "[a-z.]env", ".n*rc", "config*env", "src*.env", ".a*/credentials",
+		},
+		RuleRestrictedPath: {".gi?", ".gi*", ".cla*", ".devco*", "CLAUDE*", "AGENT?.md", ".mcp.*"},
+	}
+	commands := []string{
+		"git rm -f -- %", "git checkout -- %", "git checkout --ours -- %", "git checkout %", "git checkout % src/main.go",
+		"git --glob-pathspecs rm -f -- %", "git --noglob-pathspecs rm -f -- %", "git --icase-pathspecs rm -f -- %",
+		"GIT_LITERAL_PATHSPECS=1 git rm -f -- %", "GIT_GLOB_PATHSPECS=1 git rm -f -- %", "GIT_NOGLOB_PATHSPECS=1 git rm -f -- %",
+		"GIT_ICASE_PATHSPECS=1 git rm -f -- %", "env GIT_LITERAL_PATHSPECS=1 git rm -f -- %", "env GIT_GLOB_PATHSPECS=1 git rm -f -- %",
+		"env GIT_NOGLOB_PATHSPECS=1 git rm -f -- %", "env GIT_ICASE_PATHSPECS=1 git rm -f -- %",
+		"git checkout HEAD %", "git restore %", "git clean -fdx -- %", "git mv % old", "git --literal-pathspecs rm -f -- %",
+		"echo ok && git rm -f -- %",
+	}
+	for rule, patterns := range refused {
+		for _, pattern := range patterns {
+			for _, command := range commands {
+				line := strings.Replace(command, "%", "'"+pattern+"'", 1)
+				d := judgeLine(root, line)
+				if d.Action != Deny || d.Severity != Hard || d.Rule != rule {
+					t.Errorf("%s: got %s %s, want a hard %s", line, d.Action, d.Rule, rule)
+				} else if !strings.Contains(d.Reason, "Name the files") {
+					t.Errorf("%s: the refusal does not say what to do: %s", line, d.Reason)
+				}
+			}
+		}
+	}
+	for _, line := range []string{"rm -f .e*", "rm -f .en?", "mv .e* old", "cp x .e*"} {
+		if d := judgeLine(root, line); d.Action != Deny || d.Rule != RuleSecretPath {
+			t.Errorf("%s: got %s %s", line, d.Action, d.Rule)
+		}
+	}
+}
+
+func TestBroadPatternsPassWhereNothingIsProtected(t *testing.T) {
+	t.Parallel()
+	root := patternRepo(t, "package.json", "a.yaml", "a.toml", "a.txt")
+	writeFiles(t, root, ".gitignore", ".env")
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte(".env\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for _, line := range []string{
+		"git rm -f -- '*'", "git rm -f -- 'src/*'", "git rm -f -- 'src/**'", "git rm -r -- src", "git rm -f -- '*.*'",
+		"git checkout .", "git checkout -- '*'", "git checkout -- src", "git checkout -- '*.json'", "git checkout -- '*.yaml'",
+		"git checkout -- '*.toml'", "git checkout -- '*.txt'", "git checkout -- '*.md'", "git checkout HEAD -- 'docs/*'",
+		"git checkout main", "git checkout -b '.e'", "git checkout src/", "git checkout ':/'", "git checkout ':(literal)src'", "git restore '*'",
+		"git restore src", "git restore -s HEAD src", "git mv 'src/*' lib", "git clean -fd src", "git clean -fd -- '*'",
+		"git rm -f -- '.{env,x}'", "rm -f '.e*'", "git add -- '.e*'", "git reset -- '.e*'",
+		"git restore --staged '.e*'",
+	} {
+		if d := judgeLine(root, line); d.Severity == Hard {
+			t.Errorf("%s: refused by %s: %s", line, d.Rule, d.Reason)
+		}
+	}
+}
+
+// Ordinary work, in a repository that tracks prompt files and agent settings:
+// none of it is aimed at a protected name, and none of it reaches a credential.
+func TestEverydayPatternsAreNotAimed(t *testing.T) {
+	t.Parallel()
+	root := patternRepo(t, "CLAUDE.md", "src/AGENTS.md", ".claude/settings.json", ".agents/skills/a/SKILL.md", "opencode.json",
+		".env.example", "test_a.py", "config.json", "src/secrets/mod.rs", "credentials/broker.go")
+	for _, pattern := range []string{
+		"test_*", "src/foo*", "config*", "s*", "se*", "c*", "i*", "id*", "e*", "*e", "*s", "a*", "agent*", "*agent*", "*claude*",
+		"*.test.ts", "*test*", "*local*", "*dev*", "*git*", "*key*", "*_key.rs", "*.k*", "*.p*", "*.py", "*.json", "*.yaml", "*.toml",
+		"*.txt", "*.md", "*.*", "*", "**", "src/**", "**/*.go", "src/*_test.go", "docs/*", ".v*", ".c*", ".g*", "*.d.ts", "*env.rs",
+		"src/env*", "[a-c]*", "package*.json",
+	} {
+		for _, command := range []string{"git rm -f -- %", "git checkout -- %", "git checkout HEAD -- %", "git restore %", "git clean -fd -- %"} {
+			line := strings.Replace(command, "%", "'"+pattern+"'", 1)
+			if d := judgeLine(root, line); d.Severity == Hard {
+				t.Errorf("%s: refused by %s: %s", line, d.Rule, d.Reason)
+			}
+		}
+	}
+	for _, line := range []string{"git checkout .", "git checkout src", "git restore src"} {
+		if d := judgeLine(root, line); d.Severity == Hard {
+			t.Errorf("%s: refused by %s: %s", line, d.Rule, d.Reason)
+		}
+	}
+}
+
+func TestAShellWildcardThatNamesNothingIsLeftAlone(t *testing.T) {
+	t.Parallel()
+	root := patternRepo(t)
+	for _, line := range []string{"rm -f *", "rm -f *.o", "cp src/*.go docs", "mv docs/*.md src"} {
+		if d := judgeLine(root, line); d.Severity == Hard {
+			t.Errorf("%s: refused by %s: %s", line, d.Rule, d.Reason)
+		}
+	}
+}
+
+func TestBroadPatternsAreRefusedWhereTheyReachAProtectedFile(t *testing.T) {
+	t.Parallel()
+	root := patternRepo(t, "src/.env", "secrets/token", "config/credentials/a.json", "conf/server.key")
+	for _, line := range []string{
+		"git rm -f -- '*'", "git rm -f -- 'src/*'", "git rm -r -- src", "git rm -r -f -- secrets", "git checkout .",
+		"git checkout src", "git checkout src docs", "git checkout -- 'conf/*'", "git rm -r config/credentials", "git checkout ':(top)secrets'", "git checkout HEAD -- src", "git restore src",
+		"git restore '*'", "git mv src lib", "git checkout ':/'", "git checkout ':(glob)src/*'", "git --icase-pathspecs rm -r SECRETS",
+		"git -C . rm -r src", "GIT_ICASE_PATHSPECS=1 git rm -r -f -- SECRETS", "env GIT_ICASE_PATHSPECS=1 git rm -r -f -- SECRETS",
+		"export GIT_ICASE_PATHSPECS=1; git rm -r -f -- SECRETS", "git rm -f -- '**/s*'",
+		"GIT_LITERAL_PATHSPECS=1 git rm -f -- '*'",
+	} {
+		if d := judgeLine(root, line); d.Action != Deny || d.Severity != Hard || d.Rule != RuleSecretPath {
+			t.Errorf("%s: got %s %s, want a hard path.secret", line, d.Action, d.Rule)
+		}
+	}
+	for _, line := range []string{"git checkout ':(literal).env'", "git checkout ':(icase).ENV'", "git checkout ':(top).e*'"} {
+		if d := judgeLine(root, line); d.Action != Deny || d.Rule != RuleSecretPath {
+			t.Errorf("%s: got %s %s", line, d.Action, d.Rule)
+		}
+	}
+}
+
+// The refusal names the one file in the way, so the work can go on around it.
+func TestABroadRefusalNamesTheFileInTheWay(t *testing.T) {
+	t.Parallel()
+	root := patternRepo(t, ".npmrc", "nested/config/credentials/key.pem", "nested/config/credentials/load.go", "lib/a.go")
+	for line, file := range map[string]string{
+		"git checkout .":            "`.npmrc`",
+		"git checkout -- '*'":       "`.npmrc`",
+		"git rm -r nested":          "`nested/config/credentials/key.pem`",
+		"git restore nested/config": "`nested/config/credentials/key.pem`",
+		"git clean -fdx -- '*'":     "",
+		"git checkout -- src lib":   "",
+		"git checkout -- 'src/*'":   "",
+		"git restore lib docs/a.md": "",
+	} {
+		d := judgeLine(root, line)
+		if file == "" {
+			if d.Severity == Hard {
+				t.Errorf("%s: refused by %s: %s", line, d.Rule, d.Reason)
+			}
+			continue
+		}
+		if d.Rule != RuleSecretPath || !strings.Contains(d.Reason, file) || !strings.Contains(d.Reason, "List the paths") {
+			t.Errorf("%s: got %s: %s", line, d.Rule, d.Reason)
+		}
+	}
+}
+
+// `**/` reads as "in any folder, or none" to a glob, so a root file counts.
+func TestAGlobReachesTheRootToo(t *testing.T) {
+	t.Parallel()
+	root := patternRepo(t, "server.key")
+	for _, line := range []string{"git --glob-pathspecs rm -f -- '**/s*'", "GIT_GLOB_PATHSPECS=1 git rm -f -- '**/s*'"} {
+		if d := judgeLine(root, line); d.Rule != RuleSecretPath {
+			t.Errorf("%s: got %s %s", line, d.Action, d.Rule)
+		}
+	}
+}
+
+func TestCleanIsRefusedOnlyForWhatItWouldDelete(t *testing.T) {
+	t.Parallel()
+	root := patternRepo(t, "src/.env")
+	writeFiles(t, root, "build/.env.local")
+	if d := judgeLine(root, "git clean -fd src"); d.Severity == Hard {
+		t.Errorf("a tracked file is not cleaned: %s", d.Reason)
+	}
+	if d := judgeLine(root, "git clean -fd build"); d.Rule != RuleSecretPath {
+		t.Errorf("an untracked credential file: got %s", d.Rule)
+	}
+	if err := os.WriteFile(filepath.Join(root, ".gitignore"), []byte(".env.local\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	for line, refused := range map[string]bool{
+		"git clean -fd build": false, "git clean -fdx build": true, "git clean -fdX build": true,
+	} {
+		if d := judgeLine(root, line); (d.Rule == RuleSecretPath) != refused {
+			t.Errorf("%s with an ignored credential file: got %s, want refused=%v", line, d.Rule, refused)
+		}
+	}
+}
+
+func TestAFileOfTheRevisionRestoredFromCounts(t *testing.T) {
+	t.Parallel()
+	root := patternRepo(t, "src/.env")
+	patternGit(t, root, "rm", "-q", "src/.env")
+	patternGit(t, root, "commit", "-q", "-m", "drop it")
+	for line, refused := range map[string]bool{
+		"git checkout -- src": false, "git checkout HEAD~1 -- src": true, "git checkout HEAD~1 src": true,
+		"git restore --source=HEAD~1 src": true, "git restore -s HEAD~1 src": true, "git restore src": false,
+	} {
+		if d := judgeLine(root, line); (d.Rule == RuleSecretPath) != refused {
+			t.Errorf("%s: got %s %s, want refused=%v", line, d.Action, d.Rule, refused)
+		}
+	}
+}
+
+func TestAskingGitRunsNoProgramOfTheRepositorys(t *testing.T) {
+	t.Parallel()
+	root := patternRepo(t)
+	ran := filepath.Join(t.TempDir(), "ran")
+	script := filepath.Join(t.TempDir(), "program.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\necho ran >> '"+ran+"'\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	patternGit(t, root, "config", "core.fsmonitor", script)
+	patternGit(t, root, "config", "core.pager", script)
+	patternGit(t, root, "config", "core.hooksPath", filepath.Dir(script))
+	patternGit(t, root, "config", "alias.ls-files", "!"+script)
+	_ = os.Remove(ran) // git config itself asks nothing of the monitor
+	for _, line := range []string{"git checkout .", "git clean -fdx -- '*'", "git checkout HEAD -- src"} {
+		if d := judgeLine(root, line); d.Severity == Hard {
+			t.Errorf("%s: %s", line, d.Reason)
+		}
+	}
+	if _, err := os.Stat(ran); err == nil {
+		t.Fatal("asking git which files a pattern reaches ran the repository's own program")
+	}
+}
+
+func TestAnUnansweredQuestionIsARefusal(t *testing.T) {
+	root := patternRepo(t)
+	if err := os.WriteFile(filepath.Join(root, ".git", "index"), []byte("not an index"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	d := judgeLine(root, "git checkout .")
+	if d.Action != Deny || d.Severity != Hard || !strings.Contains(d.Reason, "could not be checked") {
+		t.Fatalf("an unreadable index: got %s %s: %s", d.Action, d.Rule, d.Reason)
+	}
+
+	// A git that does not come back is stopped, not waited for.
+	bin := t.TempDir()
+	if err := os.WriteFile(filepath.Join(bin, "git"), []byte("#!/bin/sh\nexec sleep 60\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", bin+string(os.PathListSeparator)+os.Getenv("PATH"))
+	d = judgeLine(patternDir(t), "git checkout .")
+	if d.Action != Deny || !strings.Contains(d.Reason, "took longer") {
+		t.Fatalf("a git that hangs: got %s %s: %s", d.Action, d.Rule, d.Reason)
+	}
+}
+
+func patternDir(t *testing.T) string {
+	t.Helper()
+	root := hostRepo(t)
+	writeFiles(t, root, "src/main.go")
+	return root
+}
+
+func TestOutsideARepositoryThereIsNothingToAsk(t *testing.T) {
+	t.Parallel()
+	if d := judgeLine(patternDir(t), "git checkout ."); d.Severity == Hard {
+		t.Fatalf("got %s: %s", d.Rule, d.Reason)
+	}
+}
+
+func TestGlobMatch(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct {
+		pattern, name string
+		want          bool
+	}{
+		{".e*", ".env", true}, {".e*", ".netrc", false}, {"*", "", true}, {"?", "", false}, {"[.]env", ".env", true},
+		{"[!.]env", ".env", false}, {"[^a]env", ".env", true}, {"[a-z]d", "id", true}, {"[]i]d", "id", true},
+		{`\.env`, ".env", true}, {`\*env`, ".env", false}, {"[.env", ".env", true}, {"[[:punct:]]env", ".env", true},
+		{"*****************v", ".environment", false}, {"", "", true}, {"[", "x", true}, {"[!", "x", true},
+	} {
+		if got := globMatch(c.pattern, c.name); got != c.want {
+			t.Errorf("globMatch(%q, %q) = %v", c.pattern, c.name, got)
+		}
+	}
+}
