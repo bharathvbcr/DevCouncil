@@ -106,9 +106,7 @@ fn cypher_pushdown_matches_code_graph_across_query_shapes() {
         // Store-backed queries report store freshness and corpus-level
         // unresolved-attribution caveats that the graph-only path cannot read.
         // `index_state` describes the store too.
-        if actual["ok"] == serde_json::json!(true) {
-            assert_eq!(actual["index_state"], "ready", "{query}");
-        }
+        assert_eq!(actual["index_state"], "ready", "{query}");
         if let Some(m) = actual.as_object_mut() {
             m.remove("index_state");
             m.remove("source_freshness");
