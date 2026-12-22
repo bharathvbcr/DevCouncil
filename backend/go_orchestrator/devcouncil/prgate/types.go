@@ -27,6 +27,13 @@ const (
 	// Distinct from GitPulse's `devcouncil/verify` so they never overwrite each other.
 	StatusContext = "devcouncil/pr-gate"
 
+	// ManviReviewStatusContext is the dedicated GitHub commit status context for
+	// opt-in Manvi PR reviews (`review-mode: manvi-review`).
+	ManviReviewStatusContext = "devcouncil/manvi-review"
+
+	// ReviewStatusSchemaVersion is the JSON schema identifier for pr-review-status.json.
+	ReviewStatusSchemaVersion = "devcouncil.pr_review_status/v1"
+
 	// StickyMarker is the hidden HTML marker identifying the PR Gate sticky comment.
 	// Callers must match BOTH this marker AND the bot author when updating comments.
 	StickyMarker = "<!-- devcouncil:pr-gate -->"

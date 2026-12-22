@@ -199,11 +199,22 @@ func (c *GitHubClient) doRequest(ctx context.Context, method, endpoint string, b
 // CreateCommitStatus posts a commit status strictly on a 40-hex commit SHA
 // under the dedicated `devcouncil/pr-gate` context.
 func (c *GitHubClient) CreateCommitStatus(ctx context.Context, owner, repo, sha, state, description string) error {
+	return c.CreateCommitStatusWithContext(ctx, owner, repo, sha, StatusContext, state, description)
+}
+
+// CreateCommitStatusWithContext posts a commit status strictly on a 40-hex
+// commit SHA under an explicit GitHub commit status context (for example
+// `devcouncil/pr-gate` or `devcouncil/manvi-review`).
+func (c *GitHubClient) CreateCommitStatusWithContext(ctx context.Context, owner, repo, sha, statusContext, state, description string) error {
 	if strings.TrimSpace(owner) == "" || strings.TrimSpace(repo) == "" {
 		return errors.New("owner and repo are required")
 	}
 	if !gitrev.IsSHA40(sha) {
 		return fmt.Errorf("refusing to post commit status without a valid 40-hex SHA (got %q)", sha)
+	}
+	statusContext = strings.TrimSpace(statusContext)
+	if statusContext == "" {
+		return errors.New("commit status context is required")
 	}
 	switch state {
 	case "success", "failure", "error":
@@ -221,7 +232,7 @@ func (c *GitHubClient) CreateCommitStatus(ctx context.Context, owner, repo, sha,
 		Description string `json:"description"`
 	}{
 		State:       state,
-		Context:     StatusContext,
+		Context:     statusContext,
 		Description: clampDescription(description),
 	}
 	_, _, status, err := c.doRequest(ctx, http.MethodPost, endpoint, payload)

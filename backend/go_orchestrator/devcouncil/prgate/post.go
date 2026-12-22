@@ -24,7 +24,31 @@ const (
 	MaxReportJSONBytes       int64 = 2097152
 	MaxMarkdownArtifactBytes int64 = 65535 // strictly < 65536
 	MaxReviewArtifactBytes   int64 = 2097152
+	MaxReviewStatusBytes     int64 = 65536
 )
+
+// PRReviewStatus is the dedicated `devcouncil.pr_review_status/v1` status
+// manifest written by `manvi-review` runs and validated before publishing the
+// `devcouncil/manvi-review` commit status.
+type PRReviewStatus struct {
+	Schema            string `json:"schema"`
+	HeadSHA           string `json:"head_sha"`
+	Outcome           string `json:"outcome"`
+	StatusState       string `json:"status_state"`
+	StatusDescription string `json:"status_description"`
+}
+
+// MarshalReviewStatus renders a deterministic `devcouncil.pr_review_status/v1` JSON payload.
+func MarshalReviewStatus(s PRReviewStatus) ([]byte, error) {
+	if s.Schema == "" {
+		s.Schema = ReviewStatusSchemaVersion
+	}
+	b, err := json.MarshalIndent(s, "", "  ")
+	if err != nil {
+		return nil, err
+	}
+	return append(b, '\n'), nil
+}
 
 // PRMeta is the canonical `devcouncil.pr_gate_meta/v1` metadata artifact
 // written by the trusted analysis job and validated by the post job.
@@ -53,6 +77,7 @@ func MarshalMeta(m PRMeta) ([]byte, error) {
 type PostClient interface {
 	GetPullRequest(ctx context.Context, owner, repo string, prNumber int) (*PullRequestInfo, error)
 	CreateCommitStatus(ctx context.Context, owner, repo, sha, state, description string) error
+	CreateCommitStatusWithContext(ctx context.Context, owner, repo, sha, statusContext, state, description string) error
 	UpsertStickyComment(ctx context.Context, owner, repo string, prNumber int, body string) (int64, bool, error)
 	CreatePullRequestReview(ctx context.Context, owner, repo string, prNumber int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error)
 }
@@ -66,6 +91,7 @@ type PostConfig struct {
 	WorkflowRunHeadSHA    string
 	WorkflowRunHeadRepoID int64
 	AnalysisResult        string
+	ManviReviewEnabled    bool
 	Scrubber              *redact.Scrubber
 }
 
@@ -181,10 +207,31 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 		return errors.New("devcouncil pr-gate: invalid workflow_run.head_sha")
 	}
 
+	reviewStatusPath := filepath.Join(cfg.ArtifactsDir, "pr-review-status.json")
+	reviewPath := filepath.Join(cfg.ArtifactsDir, "pr-review.json")
+	_, reviewStatusStatErr := os.Lstat(reviewStatusPath)
+	hasReviewStatusFile := reviewStatusStatErr == nil
+	reviewStatusInspectErr := reviewStatusStatErr != nil && !errors.Is(reviewStatusStatErr, os.ErrNotExist)
+	_, reviewStatErr := os.Lstat(reviewPath)
+	hasReviewFile := reviewStatErr == nil
+	reviewInspectErr := reviewStatErr != nil && !errors.Is(reviewStatErr, os.ErrNotExist)
+	wantReviewStatus := cfg.ManviReviewEnabled || hasReviewStatusFile || reviewStatusInspectErr || hasReviewFile || reviewInspectErr
+
 	failClosed := func(desc string) error {
 		statusErr := client.CreateCommitStatus(ctx, cfg.Owner, cfg.Repo, cfg.WorkflowRunHeadSHA, "error", desc)
+		var reviewStatusErr error
+		if wantReviewStatus {
+			reviewStatusErr = client.CreateCommitStatusWithContext(ctx, cfg.Owner, cfg.Repo, cfg.WorkflowRunHeadSHA, ManviReviewStatusContext, "error", desc)
+		}
+		if statusErr != nil || reviewStatusErr != nil {
+			return fmt.Errorf("%s (also failed to post error status: %w)", desc, errors.Join(statusErr, reviewStatusErr))
+		}
+		return errors.New(desc)
+	}
+	failClosedReview := func(desc string) error {
+		statusErr := client.CreateCommitStatusWithContext(ctx, cfg.Owner, cfg.Repo, cfg.WorkflowRunHeadSHA, ManviReviewStatusContext, "error", desc)
 		if statusErr != nil {
-			return fmt.Errorf("%s (also failed to post error status: %w)", desc, statusErr)
+			return fmt.Errorf("%s (also failed to post manvi-review error status: %w)", desc, statusErr)
 		}
 		return errors.New(desc)
 	}
@@ -268,8 +315,104 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 		return failClosed("devcouncil pr-gate: invalid status_state in report")
 	}
 
-	// Defense in depth: never post success if the analysis job itself did not succeed.
-	if rep.StatusState == "success" && cfg.AnalysisResult != "success" {
+	// Validate, SHA-check, and scrub optional Manvi review artifacts
+	// (pr-review-status.json and pr-review.json) BEFORE posting the inline
+	// pull request review or `devcouncil/manvi-review` commit status.
+	var (
+		reviewStatus         PRReviewStatus
+		hasValidReviewStatus bool
+		scrubbedReviewReq    *PullRequestReviewRequest
+		reviewValidationErr  string
+	)
+	if wantReviewStatus {
+		switch {
+		case reviewStatusInspectErr:
+			reviewValidationErr = "devcouncil manvi-review: unable to inspect review status artifact"
+		case hasReviewStatusFile:
+			rsBytes, err := ReadRegularFileBounded(reviewStatusPath, MaxReviewStatusBytes)
+			if err != nil {
+				if errors.Is(err, errArtifactOversized) {
+					reviewValidationErr = "devcouncil manvi-review: review status artifact exceeded size cap"
+				} else {
+					reviewValidationErr = "devcouncil manvi-review: invalid review status artifact"
+				}
+			} else if !isJSONObject(rsBytes) {
+				reviewValidationErr = "devcouncil manvi-review: malformed pr-review-status.json"
+			} else {
+				var rs PRReviewStatus
+				if err := json.Unmarshal(rsBytes, &rs); err != nil {
+					reviewValidationErr = "devcouncil manvi-review: malformed pr-review-status.json"
+				} else if rs.Schema != ReviewStatusSchemaVersion {
+					reviewValidationErr = "devcouncil manvi-review: invalid review status schema"
+				} else if !gitrev.IsSHA40(rs.HeadSHA) || rs.HeadSHA != meta.HeadSHA {
+					reviewValidationErr = "devcouncil manvi-review: review status head_sha does not match metadata head_sha"
+				} else if rs.StatusState != "success" && rs.StatusState != "failure" && rs.StatusState != "error" {
+					reviewValidationErr = "devcouncil manvi-review: invalid status_state in review status"
+				} else if rs.Outcome != OutcomeSuccess && rs.Outcome != OutcomeFailure && rs.Outcome != OutcomeError {
+					reviewValidationErr = "devcouncil manvi-review: invalid outcome in review status"
+				} else {
+					scrubbedDesc, scrubErr := cfg.Scrubber.Scrub(ctx, rs.StatusDescription)
+					if scrubErr != nil {
+						reviewValidationErr = "devcouncil manvi-review: review status egress scrubbing failed"
+					} else {
+						rs.StatusDescription = scrubbedDesc
+						reviewStatus = rs
+						hasValidReviewStatus = true
+					}
+				}
+			}
+		case cfg.ManviReviewEnabled:
+			reviewValidationErr = "devcouncil manvi-review: missing pr-review-status.json"
+		default:
+			// pr-review.json present without pr-review-status.json.
+			reviewStatus = PRReviewStatus{
+				Schema:            ReviewStatusSchemaVersion,
+				HeadSHA:           meta.HeadSHA,
+				Outcome:           OutcomeSuccess,
+				StatusState:       "success",
+				StatusDescription: "devcouncil manvi-review: review completed",
+			}
+			hasValidReviewStatus = true
+		}
+
+		if reviewValidationErr == "" && reviewStatus.StatusState == "success" {
+			switch {
+			case reviewInspectErr:
+				reviewValidationErr = "devcouncil manvi-review: unable to inspect review artifact"
+			case !hasReviewFile:
+				reviewValidationErr = "devcouncil manvi-review: missing pr-review.json"
+			default:
+				reviewBytes, err := ReadRegularFileBounded(reviewPath, MaxReviewArtifactBytes)
+				if err != nil {
+					if errors.Is(err, errArtifactOversized) {
+						reviewValidationErr = "devcouncil manvi-review: review artifact exceeded size cap"
+					} else {
+						reviewValidationErr = "devcouncil manvi-review: invalid review artifact"
+					}
+				} else {
+					reviewReq, reviewedHeadSHA, err := ParseManviReviewArtifact(reviewBytes, meta.HeadSHA)
+					if err != nil {
+						reviewValidationErr = "devcouncil manvi-review: malformed pr-review.json"
+					} else if reviewedHeadSHA != "" && reviewedHeadSHA != meta.HeadSHA {
+						reviewValidationErr = "devcouncil manvi-review: review artifact head_sha does not match metadata head_sha"
+					} else {
+						scrubbedReq, err := ScrubPullRequestReviewRequest(ctx, reviewReq, cfg.Scrubber)
+						if err != nil {
+							reviewValidationErr = "devcouncil manvi-review: review egress scrubbing failed"
+						} else {
+							scrubbedReviewReq = &scrubbedReq
+						}
+					}
+				}
+			}
+		}
+	}
+
+	// Defense in depth: never post success if the analysis job itself did not
+	// succeed, unless a valid pr-review-status.json records a non-success review
+	// outcome that caused the analysis job to exit non-zero.
+	reviewExplainsAnalysisFailure := hasValidReviewStatus && reviewStatus.StatusState != "success"
+	if rep.StatusState == "success" && cfg.AnalysisResult != "success" && !reviewExplainsAnalysisFailure {
 		return failClosed("devcouncil pr-gate: analysis job did not succeed")
 	}
 
@@ -296,7 +439,7 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 		return failClosed("devcouncil pr-gate: live PR head repo ID does not match metadata")
 	}
 
-	// Post commit status on the verified PR head SHA.
+	// Post static gate commit status on the verified PR head SHA.
 	if err := client.CreateCommitStatus(ctx, cfg.Owner, cfg.Repo, meta.HeadSHA, rep.StatusState, rep.StatusDescription); err != nil {
 		return fmt.Errorf("devcouncil pr-gate: post commit status: %w", err)
 	}
@@ -306,35 +449,21 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 		return fmt.Errorf("devcouncil pr-gate: upsert sticky comment: %w", err)
 	}
 
-	// Optional Manvi inline review artifact (pr-review.json). When present,
-	// enforce symlink/size/JSON/SHA/scrubbing checks fail-closed before posting.
-	reviewPath := filepath.Join(cfg.ArtifactsDir, "pr-review.json")
-	if _, statErr := os.Lstat(reviewPath); statErr == nil {
-		reviewBytes, err := ReadRegularFileBounded(reviewPath, MaxReviewArtifactBytes)
-		if err != nil {
-			if errors.Is(err, errArtifactOversized) {
-				return failClosed("devcouncil pr-gate: review artifact exceeded size cap")
-			}
-			return failClosed("devcouncil pr-gate: invalid review artifact")
+	// Publish Manvi inline review and dedicated `devcouncil/manvi-review` commit
+	// status last, failing closed to `error` on `devcouncil/manvi-review` on any
+	// validation, scrubbing, or API error.
+	if wantReviewStatus {
+		if reviewValidationErr != "" {
+			return failClosedReview(reviewValidationErr)
 		}
-		reviewReq, reviewedHeadSHA, err := ParseManviReviewArtifact(reviewBytes, meta.HeadSHA)
-		if err != nil {
-			return failClosed("devcouncil pr-gate: malformed pr-review.json")
-		}
-		if reviewedHeadSHA != "" && reviewedHeadSHA != meta.HeadSHA {
-			return failClosed("devcouncil pr-gate: review artifact head_sha does not match metadata head_sha")
-		}
-		scrubbedReq, err := ScrubPullRequestReviewRequest(ctx, reviewReq, cfg.Scrubber)
-		if err != nil {
-			return failClosed("devcouncil pr-gate: review egress scrubbing failed")
-		}
-		if len(scrubbedReq.Comments) > 0 || scrubbedReq.Body != "" {
-			if _, err := client.CreatePullRequestReview(ctx, cfg.Owner, cfg.Repo, meta.PRNumber, scrubbedReq); err != nil {
-				return fmt.Errorf("devcouncil pr-gate: post pull request review: %w", err)
+		if reviewStatus.StatusState == "success" && scrubbedReviewReq != nil && (len(scrubbedReviewReq.Comments) > 0 || scrubbedReviewReq.Body != "") {
+			if _, err := client.CreatePullRequestReview(ctx, cfg.Owner, cfg.Repo, meta.PRNumber, *scrubbedReviewReq); err != nil {
+				return failClosedReview("devcouncil manvi-review: failed to post pull request review")
 			}
 		}
-	} else if !errors.Is(statErr, os.ErrNotExist) {
-		return failClosed("devcouncil pr-gate: unable to inspect review artifact")
+		if err := client.CreateCommitStatusWithContext(ctx, cfg.Owner, cfg.Repo, meta.HeadSHA, ManviReviewStatusContext, reviewStatus.StatusState, reviewStatus.StatusDescription); err != nil {
+			return fmt.Errorf("devcouncil manvi-review: post commit status: %w", err)
+		}
 	}
 
 	return nil

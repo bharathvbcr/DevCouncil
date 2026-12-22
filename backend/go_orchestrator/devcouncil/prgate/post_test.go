@@ -3,10 +3,13 @@ package prgate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 )
 
 type fakePostClient struct {
@@ -15,7 +18,9 @@ type fakePostClient struct {
 	statusCalls     []statusCall
 	commentCalls    []commentCall
 	reviewCalls     []reviewCall
+	callOrder       []string
 	createStatusErr error
+	createReviewErr error
 }
 
 type reviewCall struct {
@@ -25,7 +30,7 @@ type reviewCall struct {
 }
 
 type statusCall struct {
-	owner, repo, sha, state, desc string
+	owner, repo, sha, context, state, desc string
 }
 
 type commentCall struct {
@@ -42,17 +47,29 @@ func (f *fakePostClient) GetPullRequest(_ context.Context, _, _ string, _ int) (
 }
 
 func (f *fakePostClient) CreateCommitStatus(_ context.Context, owner, repo, sha, state, desc string) error {
-	f.statusCalls = append(f.statusCalls, statusCall{owner, repo, sha, state, desc})
+	f.statusCalls = append(f.statusCalls, statusCall{owner, repo, sha, StatusContext, state, desc})
+	f.callOrder = append(f.callOrder, "status:"+StatusContext+":"+state)
+	return f.createStatusErr
+}
+
+func (f *fakePostClient) CreateCommitStatusWithContext(_ context.Context, owner, repo, sha, statusContext, state, desc string) error {
+	f.statusCalls = append(f.statusCalls, statusCall{owner, repo, sha, statusContext, state, desc})
+	f.callOrder = append(f.callOrder, "status:"+statusContext+":"+state)
 	return f.createStatusErr
 }
 
 func (f *fakePostClient) UpsertStickyComment(_ context.Context, owner, repo string, prNumber int, body string) (int64, bool, error) {
 	f.commentCalls = append(f.commentCalls, commentCall{owner, repo, prNumber, body})
+	f.callOrder = append(f.callOrder, "comment")
 	return 1, true, nil
 }
 
 func (f *fakePostClient) CreatePullRequestReview(_ context.Context, owner, repo string, prNumber int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
 	f.reviewCalls = append(f.reviewCalls, reviewCall{owner, repo, prNumber, req})
+	f.callOrder = append(f.callOrder, "review")
+	if f.createReviewErr != nil {
+		return nil, f.createReviewErr
+	}
 	return &PullRequestReviewResponse{ID: int64(len(f.reviewCalls))}, nil
 }
 
@@ -358,5 +375,222 @@ func TestValidateAndPostArtifactsPostsScrubbedInlineReview(t *testing.T) {
 	}
 	if strings.Contains(got.req.Comments[0].Body, awsKey) {
 		t.Fatalf("inline comment body leaked secret: %q", got.req.Comments[0].Body)
+	}
+	// Verify devcouncil/manvi-review status is posted last, after inline review.
+	wantOrder := []string{
+		"status:" + StatusContext + ":success",
+		"comment",
+		"review",
+		"status:" + ManviReviewStatusContext + ":success",
+	}
+	if strings.Join(client.callOrder, ",") != strings.Join(wantOrder, ",") {
+		t.Fatalf("callOrder = %v, want %v", client.callOrder, wantOrder)
+	}
+}
+
+func TestValidateAndPostArtifactsManviReviewStatusFailureKeepsStaticGateGreen(t *testing.T) {
+	headSHA := strings.Repeat("5", 40)
+	baseSHA := strings.Repeat("6", 40)
+	dir := t.TempDir()
+	writeValidArtifacts(t, dir, headSHA, baseSHA, 99, 500, 100)
+
+	statusBytes, err := MarshalReviewStatus(PRReviewStatus{
+		Schema:            ReviewStatusSchemaVersion,
+		HeadSHA:           headSHA,
+		Outcome:           OutcomeError,
+		StatusState:       "error",
+		StatusDescription: "devcouncil manvi-review: review execution failed",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pr-review-status.json"), statusBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &fakePostClient{
+		livePR: &PullRequestInfo{
+			Number:     99,
+			State:      "open",
+			HeadSHA:    headSHA,
+			BaseSHA:    baseSHA,
+			HeadRepoID: 500,
+			BaseRepoID: 100,
+		},
+	}
+
+	// Analysis job exited non-zero because manvi-review failed, while static gate passed.
+	err = ValidateAndPostArtifacts(context.Background(), client, PostConfig{
+		ArtifactsDir:          dir,
+		Owner:                 "octo",
+		Repo:                  "repo",
+		BaseRepoID:            100,
+		WorkflowRunHeadSHA:    headSHA,
+		WorkflowRunHeadRepoID: 500,
+		AnalysisResult:        "failure",
+		ManviReviewEnabled:    true,
+	})
+	if err != nil {
+		t.Fatalf("ValidateAndPostArtifacts: %v", err)
+	}
+	if len(client.reviewCalls) != 0 {
+		t.Fatalf("expected 0 review calls on review error, got %d", len(client.reviewCalls))
+	}
+	if len(client.statusCalls) != 2 {
+		t.Fatalf("statusCalls = %+v, want 2", client.statusCalls)
+	}
+	if client.statusCalls[0].context != StatusContext || client.statusCalls[0].state != "success" {
+		t.Fatalf("first status = %+v, want %s success", client.statusCalls[0], StatusContext)
+	}
+	if client.statusCalls[1].context != ManviReviewStatusContext || client.statusCalls[1].state != "error" {
+		t.Fatalf("second status = %+v, want %s error", client.statusCalls[1], ManviReviewStatusContext)
+	}
+}
+
+func TestValidateAndPostArtifactsManviReviewFailClosedCases(t *testing.T) {
+	headSHA := strings.Repeat("7", 40)
+	baseSHA := strings.Repeat("8", 40)
+	otherSHA := strings.Repeat("9", 40)
+
+	writeReviewStatus := func(t *testing.T, dir, sha string) {
+		t.Helper()
+		b, err := MarshalReviewStatus(PRReviewStatus{
+			Schema:            ReviewStatusSchemaVersion,
+			HeadSHA:           sha,
+			Outcome:           OutcomeSuccess,
+			StatusState:       "success",
+			StatusDescription: "devcouncil manvi-review: review completed",
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "pr-review-status.json"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	writeValidReview := func(t *testing.T, dir, sha string) {
+		t.Helper()
+		b, err := json.Marshal(map[string]any{
+			"reviewed_head_sha": sha,
+			"summary":           "Manvi review summary",
+			"comments": []map[string]any{
+				{"path": "pkg/a.go", "line": 3, "body": "Check error"},
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "pr-review.json"), b, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	cases := []struct {
+		name           string
+		setup          func(t *testing.T, dir string, client *fakePostClient, cfg *PostConfig)
+		wantErrSub     string
+		wantReviewCall bool
+	}{
+		{
+			name: "invalid pr-review.json posts error to devcouncil/manvi-review",
+			setup: func(t *testing.T, dir string, _ *fakePostClient, _ *PostConfig) {
+				writeReviewStatus(t, dir, headSHA)
+				if err := os.WriteFile(filepath.Join(dir, "pr-review.json"), []byte("{not-json"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErrSub: "malformed pr-review.json",
+		},
+		{
+			name: "mismatched pr-review.json head SHA posts error to devcouncil/manvi-review",
+			setup: func(t *testing.T, dir string, _ *fakePostClient, _ *PostConfig) {
+				writeReviewStatus(t, dir, headSHA)
+				writeValidReview(t, dir, otherSHA)
+			},
+			wantErrSub: "review artifact head_sha does not match",
+		},
+		{
+			name: "mismatched pr-review-status.json head SHA posts error to devcouncil/manvi-review",
+			setup: func(t *testing.T, dir string, _ *fakePostClient, _ *PostConfig) {
+				writeReviewStatus(t, dir, otherSHA)
+				writeValidReview(t, dir, headSHA)
+			},
+			wantErrSub: "review status head_sha does not match",
+		},
+		{
+			name: "scrubbing error with RequireBinary posts error to devcouncil/manvi-review",
+			setup: func(t *testing.T, dir string, _ *fakePostClient, cfg *PostConfig) {
+				writeReviewStatus(t, dir, headSHA)
+				writeValidReview(t, dir, headSHA)
+				cfg.Scrubber = &redact.Scrubber{RequireBinary: true}
+			},
+			wantErrSub: "egress scrubbing failed",
+		},
+		{
+			name: "CreatePullRequestReview API error posts error to devcouncil/manvi-review",
+			setup: func(t *testing.T, dir string, client *fakePostClient, _ *PostConfig) {
+				writeReviewStatus(t, dir, headSHA)
+				writeValidReview(t, dir, headSHA)
+				client.createReviewErr = errors.New("github POST pull request review failed (HTTP 422)")
+			},
+			wantErrSub:     "failed to post pull request review",
+			wantReviewCall: true,
+		},
+		{
+			name: "missing pr-review-status.json when manvi-review enabled posts error",
+			setup: func(t *testing.T, _ string, _ *fakePostClient, cfg *PostConfig) {
+				cfg.ManviReviewEnabled = true
+			},
+			wantErrSub: "missing pr-review-status.json",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeValidArtifacts(t, dir, headSHA, baseSHA, 99, 500, 100)
+			client := &fakePostClient{
+				livePR: &PullRequestInfo{
+					Number:     99,
+					State:      "open",
+					HeadSHA:    headSHA,
+					BaseSHA:    baseSHA,
+					HeadRepoID: 500,
+					BaseRepoID: 100,
+				},
+			}
+			cfg := PostConfig{
+				ArtifactsDir:          dir,
+				Owner:                 "octo",
+				Repo:                  "repo",
+				BaseRepoID:            100,
+				WorkflowRunHeadSHA:    headSHA,
+				WorkflowRunHeadRepoID: 500,
+				AnalysisResult:        "success",
+			}
+			tc.setup(t, dir, client, &cfg)
+
+			err := ValidateAndPostArtifacts(context.Background(), client, cfg)
+			if err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Fatalf("err = %v, want substring %q", err, tc.wantErrSub)
+			}
+			if tc.wantReviewCall {
+				if len(client.reviewCalls) != 1 {
+					t.Fatalf("reviewCalls = %d, want 1", len(client.reviewCalls))
+				}
+			} else if len(client.reviewCalls) != 0 {
+				t.Fatalf("must not post inline review on validation/scrub error, got %+v", client.reviewCalls)
+			}
+			if len(client.statusCalls) != 2 {
+				t.Fatalf("statusCalls = %+v, want 2 (pr-gate + manvi-review)", client.statusCalls)
+			}
+			if client.statusCalls[0].context != StatusContext || client.statusCalls[0].state != "success" {
+				t.Fatalf("first status = %+v, want %s success", client.statusCalls[0], StatusContext)
+			}
+			if client.statusCalls[1].context != ManviReviewStatusContext || client.statusCalls[1].state != "error" {
+				t.Fatalf("second status = %+v, want %s error", client.statusCalls[1], ManviReviewStatusContext)
+			}
+		})
 	}
 }

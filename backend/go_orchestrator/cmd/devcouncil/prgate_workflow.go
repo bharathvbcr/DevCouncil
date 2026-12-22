@@ -569,13 +569,22 @@ func runPRGateAction(args []string) int {
 	}
 
 	// 3b. In manvi-review mode, run `manvi review --json --refresh-devmap-index`
-	// directly (no separate harness) and write bounded `pr-review.json` into outDir.
+	// directly (no separate harness), write bounded `pr-review.json` into outDir,
+	// and always emit a dedicated `pr-review-status.json` manifest for the
+	// `devcouncil/manvi-review` commit status.
 	var (
-		reviewOutPath string
-		reviewReq     *prgate.PullRequestReviewRequest
+		reviewOutPath       string
+		reviewStatusOutPath string
+		reviewReq           *prgate.PullRequestReviewRequest
+		reviewStatus        *prgate.PRReviewStatus
 	)
 	if mode != "off" && reviewMode == "manvi-review" {
 		reviewOut := filepath.Join(outDir, "pr-review.json")
+		reviewStatusOut := filepath.Join(outDir, "pr-review-status.json")
+		rs := prgate.PRReviewStatus{
+			Schema:  prgate.ReviewStatusSchemaVersion,
+			HeadSHA: headFlag,
+		}
 		parsedReq, reviewBytes, revErr := runManviReviewAction(ctx, manviReviewActionOptions{
 			ManviBin:    manviBin,
 			DevmapBin:   devmapBin,
@@ -591,14 +600,41 @@ func runPRGateAction(args []string) int {
 			emitWorkflowError("devcouncil pr-gate: manvi review: " + revErr.Error())
 			outcome = prgate.OutcomeError
 			exitCode = prgate.ExitError
+			rs.Outcome = prgate.OutcomeError
+			rs.StatusState = "error"
+			rs.StatusDescription = "devcouncil manvi-review: review execution failed"
 		} else if err := writeFileAtomic(reviewOut, reviewBytes); err != nil {
 			emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: write pr-review.json: %v", err))
 			outcome = prgate.OutcomeError
 			exitCode = prgate.ExitError
+			rs.Outcome = prgate.OutcomeError
+			rs.StatusState = "error"
+			rs.StatusDescription = "devcouncil manvi-review: failed to write review artifact"
 		} else {
 			reviewOutPath = reviewOut
 			reviewReq = parsedReq
+			rs.Outcome = prgate.OutcomeSuccess
+			rs.StatusState = "success"
+			rs.StatusDescription = "devcouncil manvi-review: review completed"
 		}
+		if statusBytes, err := prgate.MarshalReviewStatus(rs); err != nil {
+			emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: marshal pr-review-status.json: %v", err))
+			outcome = prgate.OutcomeError
+			exitCode = prgate.ExitError
+			rs.Outcome = prgate.OutcomeError
+			rs.StatusState = "error"
+			rs.StatusDescription = "devcouncil manvi-review: failed to encode review status artifact"
+		} else if err := writeFileAtomic(reviewStatusOut, statusBytes); err != nil {
+			emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: write pr-review-status.json: %v", err))
+			outcome = prgate.OutcomeError
+			exitCode = prgate.ExitError
+			rs.Outcome = prgate.OutcomeError
+			rs.StatusState = "error"
+			rs.StatusDescription = "devcouncil manvi-review: failed to write review status artifact"
+		} else {
+			reviewStatusOutPath = reviewStatusOut
+		}
+		reviewStatus = &rs
 	}
 
 	// 4. Write GitHub Job Summary for all PRs (including forks) unless skipped.
@@ -624,14 +660,17 @@ func runPRGateAction(args []string) int {
 		{"report_markdown", mdOut},
 		{"report_sarif", sarifOut},
 		{"review_json", reviewOutPath},
+		{"review_status_json", reviewStatusOutPath},
 	}); err != nil {
 		emitWorkflowError(fmt.Sprintf("devcouncil pr-gate: write GITHUB_OUTPUT: %v", err))
 		return prgate.ExitError
 	}
 
-	// 6. Post commit status, sticky PR comment, and optional Manvi inline PR review for same-repo PRs only.
-	wantPostReview := reviewMode == "manvi-review" && postReview && reviewReq != nil
-	if (rep.ShouldPost && (postComment || postStatus)) || wantPostReview {
+	// 6. Post commit status, sticky PR comment, and optional Manvi inline PR review
+	// + dedicated `devcouncil/manvi-review` commit status for same-repo PRs only.
+	wantPostReview := mode != "off" && reviewMode == "manvi-review" && postReview && reviewReq != nil
+	wantPostReviewStatus := mode != "off" && reviewMode == "manvi-review" && postStatus && reviewStatus != nil
+	if (rep.ShouldPost && (postComment || postStatus)) || wantPostReview || wantPostReviewStatus {
 		ghRepoID, _ := parsePositiveInt64(githubRepoIDFlag)
 		prHeadRepoID, _ := parsePositiveInt64(prHeadRepoIDFlag)
 		if prHeadRepoID <= 0 || ghRepoID <= 0 || prHeadRepoID != ghRepoID {
@@ -648,7 +687,7 @@ func runPRGateAction(args []string) int {
 			}
 			var scrubber *redact.Scrubber
 			if dcredactBin != "" {
-				scrubber, err = resolvePRGateDCRedact(repoReal, dcredactBin)
+				scrubber, err = resolvePRGateDCRedact(repoReal, dcredactBin, false)
 				if err != nil {
 					emitWorkflowError("DevCouncil PR Gate: " + err.Error())
 					return prgate.ExitError
@@ -675,9 +714,34 @@ func runPRGateAction(args []string) int {
 			if wantPostReview && prNumber > 0 {
 				if reqToPost, ok := boundPRGateReviewRequest(*reviewReq); ok {
 					if _, err := client.CreatePullRequestReview(ctx, owner, repoName, prNumber, reqToPost); err != nil {
+						if wantPostReviewStatus {
+							_ = client.CreateCommitStatusWithContext(
+								ctx,
+								owner,
+								repoName,
+								headFlag,
+								prgate.ManviReviewStatusContext,
+								"error",
+								"devcouncil manvi-review: failed to post pull request review",
+							)
+						}
 						emitWorkflowError("DevCouncil PR Gate: " + err.Error())
 						return prgate.ExitError
 					}
+				}
+			}
+			if wantPostReviewStatus {
+				if err := client.CreateCommitStatusWithContext(
+					ctx,
+					owner,
+					repoName,
+					headFlag,
+					prgate.ManviReviewStatusContext,
+					reviewStatus.StatusState,
+					reviewStatus.StatusDescription,
+				); err != nil {
+					emitWorkflowError("DevCouncil PR Gate: " + err.Error())
+					return prgate.ExitError
 				}
 			}
 		}
@@ -798,6 +862,8 @@ func runPRGatePost(args []string) int {
 
 	var (
 		artifactsDir         string
+		dcredactFlag         string
+		reviewModeFlag       string
 		githubRepository     string
 		baseRepoIDFlag       string
 		workflowRunHeadSHA   string
@@ -806,6 +872,8 @@ func runPRGatePost(args []string) int {
 		githubAPIBase        string
 	)
 	fs.StringVar(&artifactsDir, "artifacts-dir", os.Getenv("ART_DIR"), "directory containing downloaded pr-gate-meta.json, pr-gate.json, and pr-gate.md")
+	fs.StringVar(&dcredactFlag, "dcredact", "", "path outside untrusted roots to dcredact binary for fail-closed egress scrubbing (required)")
+	fs.StringVar(&reviewModeFlag, "review-mode", os.Getenv("REVIEW_MODE"), "optional review mode: gate-only or manvi-review")
 	fs.StringVar(&githubRepository, "github-repository", os.Getenv("GITHUB_REPOSITORY"), "owner/repo")
 	fs.StringVar(&baseRepoIDFlag, "base-repo-id", os.Getenv("GITHUB_REPO_ID"), "numeric base repository ID")
 	fs.StringVar(&workflowRunHeadSHA, "workflow-run-head-sha", os.Getenv("WORKFLOW_RUN_HEAD_SHA"), "40-hex workflow_run.head_sha")
@@ -822,6 +890,38 @@ func runPRGatePost(args []string) int {
 	if fs.NArg() > 0 {
 		emitWorkflowError(fmt.Sprintf("DevCouncil PR Gate: unexpected positional argument(s): %s", strings.Join(fs.Args(), " ")))
 		return prgate.ExitUsage
+	}
+
+	reviewMode := strings.TrimSpace(reviewModeFlag)
+	if reviewMode == "" {
+		reviewMode = "gate-only"
+	}
+	if reviewMode != "gate-only" && reviewMode != "manvi-review" {
+		emitWorkflowError(fmt.Sprintf("DevCouncil PR Gate: invalid review-mode '%s' (expected gate-only or manvi-review)", reviewModeFlag))
+		return prgate.ExitUsage
+	}
+
+	dcredactPath := strings.TrimSpace(dcredactFlag)
+	if dcredactPath == "" {
+		emitWorkflowError("DevCouncil PR Gate: --dcredact is required for fail-closed egress scrubbing")
+		return prgate.ExitError
+	}
+	var untrustedRoots []string
+	if trimmedArt := strings.TrimSpace(artifactsDir); trimmedArt != "" {
+		untrustedRoots = append(untrustedRoots, trimmedArt)
+	}
+	if ws := strings.TrimSpace(os.Getenv("GITHUB_WORKSPACE")); ws != "" {
+		untrustedRoots = append(untrustedRoots, ws)
+	}
+	scrubber, err := redact.ResolveStrict(redact.StrictOptions{
+		Root:                strings.TrimSpace(artifactsDir),
+		ExplicitPath:        dcredactPath,
+		ExtraUntrustedRoots: untrustedRoots,
+		AllowLocalFallback:  false,
+	})
+	if err != nil {
+		emitWorkflowError("DevCouncil PR Gate: required dcredact binary could not be resolved: " + err.Error())
+		return prgate.ExitError
 	}
 
 	owner, repoName, err := prgate.SplitRepository(githubRepository)
@@ -844,8 +944,9 @@ func runPRGatePost(args []string) int {
 	defer stop()
 
 	client := &prgate.GitHubClient{
-		APIBase: githubAPIBase,
-		Token:   githubTokenFromEnv(),
+		APIBase:  githubAPIBase,
+		Token:    githubTokenFromEnv(),
+		Scrubber: scrubber,
 	}
 	if err := prgate.ValidateAndPostArtifacts(ctx, client, prgate.PostConfig{
 		ArtifactsDir:          artifactsDir,
@@ -855,6 +956,8 @@ func runPRGatePost(args []string) int {
 		WorkflowRunHeadSHA:    workflowRunHeadSHA,
 		WorkflowRunHeadRepoID: wrHeadRepoID,
 		AnalysisResult:        analysisResult,
+		ManviReviewEnabled:    reviewMode == "manvi-review",
+		Scrubber:              scrubber,
 	}); err != nil {
 		emitWorkflowError(err.Error())
 		return prgate.ExitError
@@ -1162,6 +1265,8 @@ func runManviReviewAction(ctx context.Context, opts manviReviewActionOptions) (*
 		"MANVI_REDACT_BINARY",
 		"DEVMAP_BIN",
 		"DCREDACT_BIN",
+		"GITHUB_TOKEN",
+		"GH_TOKEN",
 	)
 	if opts.DevmapBin != "" {
 		env = append(env, "MANVI_MAP_BINARY="+opts.DevmapBin)

@@ -25,17 +25,26 @@ name: DevCouncil PR Gate (post)
 #   - Job 2 (`post`, `needs: analysis`, `permissions: pull-requests: write,
 #     statuses: write`):
 #       * Checks out NOTHING.
-#       * Downloads Job 1's trusted `pr-gate-artifacts` from THIS run, enforces
-#         symlink/size/schema/SHA/marker/conclusion checks, re-verifies the live
-#         GitHub PR head SHA and head repo ID, and posts the `devcouncil/pr-gate`
-#         commit status and bot-authored sticky PR comment for BOTH same-repo
-#         and fork PRs (failing closed to `error` on missing/corrupt artifacts).
+#       * Downloads Job 1's trusted `pr-gate-artifacts` and `pr-gate-bin`
+#         (`devcouncil` + `dcredact`) from THIS run, verifies SHA-256 checksums
+#         for both binaries, enforces symlink/size/schema/SHA/marker/conclusion
+#         checks, re-verifies the live GitHub PR head SHA and head repo ID,
+#         scrubs review payloads through `dcredact`, and posts the
+#         `devcouncil/pr-gate` commit status, bot-authored sticky PR comment,
+#         and (when `manvi-review` is enabled or `pr-review-status.json` is
+#         present) scrubbed inline review + `devcouncil/manvi-review` commit
+#         status for BOTH same-repo and fork PRs (failing closed to `error` on
+#         missing/corrupt artifacts).
 #
 # Branch-protection guidance:
-#   - Require ONLY the `devcouncil/pr-gate` commit status (never the
-#     `DevCouncil PR Gate (post)` or `(analysis)` job names: `workflow_run`
-#     check runs attach to the default-branch commit, not the PR head, and a PR
-#     could define a same-named job under `pull_request`).
+#   - In default `gate-only` mode, require ONLY the `devcouncil/pr-gate` commit
+#     status.
+#   - In repositories enabling `review-mode: manvi-review`, require BOTH the
+#     `devcouncil/pr-gate` AND `devcouncil/manvi-review` commit statuses so
+#     Manvi review failures block merging independently of static gate checks.
+#   - Never require the `DevCouncil PR Gate (post)` or `(analysis)` job names:
+#     `workflow_run` check runs attach to the default-branch commit, not the PR
+#     head, and a PR could define a same-named job under `pull_request`.
 #   - Protect `.github/workflows/**` with CODEOWNERS so a same-repo collaborator
 #     cannot add a `pull_request` workflow requesting `statuses: write`.
 
@@ -71,6 +80,7 @@ jobs:
       pull-requests: read
     outputs:
       devcouncil_sha256: ${{ steps.build_devcouncil.outputs.devcouncil_sha256 }}
+      dcredact_sha256: ${{ steps.build_devcouncil.outputs.dcredact_sha256 }}
     steps:
       - name: Checkout trusted default-branch commit (workflow_run GITHUB_SHA) for gate build
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
@@ -117,13 +127,17 @@ jobs:
           cp rust/target/debug/dcredact "$BIN_DIR/dcredact"
           chmod +x "$BIN_DIR/devcouncil" "$BIN_DIR/devmap" "$BIN_DIR/dcverify" "$BIN_DIR/dcredact"
           DEVCOUNCIL_SHA256="$(sha256sum "$BIN_DIR/devcouncil" | awk '{print $1}')"
+          DCREDACT_SHA256="$(sha256sum "$BIN_DIR/dcredact" | awk '{print $1}')"
           echo "devcouncil_sha256=$DEVCOUNCIL_SHA256" >> "$GITHUB_OUTPUT"
+          echo "dcredact_sha256=$DCREDACT_SHA256" >> "$GITHUB_OUTPUT"
 
-      - name: Upload trusted devcouncil binary
+      - name: Upload trusted devcouncil and dcredact binaries
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: pr-gate-bin
-          path: ${{ runner.temp }}/devcouncil-pr-gate-bin/devcouncil
+          path: |
+            ${{ runner.temp }}/devcouncil-pr-gate-bin/devcouncil
+            ${{ runner.temp }}/devcouncil-pr-gate-bin/dcredact
           retention-days: 1
 
       - name: Resolve and verify pull request metadata from GitHub API
@@ -194,6 +208,8 @@ jobs:
             ${{ runner.temp }}/devcouncil-pr-gate-out/pr-gate.json
             ${{ runner.temp }}/devcouncil-pr-gate-out/pr-gate.md
             ${{ runner.temp }}/devcouncil-pr-gate-out/pr-gate.sarif
+            ${{ runner.temp }}/devcouncil-pr-gate-out/pr-review-status.json
+            ${{ runner.temp }}/devcouncil-pr-gate-out/pr-review.json
           if-no-files-found: warn
           retention-days: 30
 
@@ -234,8 +250,10 @@ jobs:
           WORKFLOW_RUN_HEAD_REPO_ID: ${{ github.event.workflow_run.head_repository.id }}
           ANALYSIS_RESULT: ${{ needs.analysis.result }}
           EXPECTED_DEVCOUNCIL_SHA256: ${{ needs.analysis.outputs.devcouncil_sha256 }}
+          EXPECTED_DCREDACT_SHA256: ${{ needs.analysis.outputs.dcredact_sha256 }}
           ART_DIR: ${{ runner.temp }}/pr-gate-artifacts
           BIN_PATH: ${{ runner.temp }}/pr-gate-bin/devcouncil
+          DCREDACT_PATH: ${{ runner.temp }}/pr-gate-bin/dcredact
         run: |
           set -euo pipefail
           if ! [[ "$EXPECTED_DEVCOUNCIL_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
@@ -251,5 +269,18 @@ jobs:
             echo "::error::DevCouncil PR Gate: SHA-256 verification failed for devcouncil binary"
             exit 2
           fi
-          chmod +x "$BIN_PATH"
-          exec "$BIN_PATH" pr-gate post
+          if ! [[ "$EXPECTED_DCREDACT_SHA256" =~ ^[0-9a-f]{64}$ ]]; then
+            echo "::error::DevCouncil PR Gate: missing or invalid trusted dcredact binary SHA-256"
+            exit 2
+          fi
+          if [ -L "$DCREDACT_PATH" ] || [ ! -f "$DCREDACT_PATH" ]; then
+            echo "::error::DevCouncil PR Gate: trusted dcredact binary missing from analysis artifact"
+            exit 2
+          fi
+          ACTUAL_DCREDACT_SHA256="$(sha256sum "$DCREDACT_PATH" | awk '{print $1}')"
+          if [ "$ACTUAL_DCREDACT_SHA256" != "$EXPECTED_DCREDACT_SHA256" ]; then
+            echo "::error::DevCouncil PR Gate: SHA-256 verification failed for dcredact binary"
+            exit 2
+          fi
+          chmod +x "$BIN_PATH" "$DCREDACT_PATH"
+          exec "$BIN_PATH" pr-gate post --dcredact "$DCREDACT_PATH"

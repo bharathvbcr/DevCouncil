@@ -52,6 +52,15 @@ func TestCreateCommitStatus(t *testing.T) {
 	if err := client.CreateCommitStatus(context.Background(), "octo", "repo", sha, "neutral", "ok"); err == nil {
 		t.Fatal("expected error for invalid status state")
 	}
+	if err := client.CreateCommitStatusWithContext(context.Background(), "octo", "repo", sha, ManviReviewStatusContext, "error", "manvi review failed"); err != nil {
+		t.Fatalf("CreateCommitStatusWithContext: %v", err)
+	}
+	if gotBody["state"] != "error" || gotBody["context"] != ManviReviewStatusContext {
+		t.Fatalf("body = %+v, want context %q and state error", gotBody, ManviReviewStatusContext)
+	}
+	if err := client.CreateCommitStatusWithContext(context.Background(), "octo", "repo", sha, "   ", "success", "ok"); err == nil {
+		t.Fatal("expected error for empty status context")
+	}
 }
 
 func TestUpsertStickyCommentPaginationAndBotCheck(t *testing.T) {
