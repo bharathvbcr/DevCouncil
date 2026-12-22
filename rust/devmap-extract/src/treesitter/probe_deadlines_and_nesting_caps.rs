@@ -89,6 +89,67 @@ fn a_rust_macro_probe_stops_at_the_file_deadline() {
     assert!(walk_overran(), "the probe's stop must refuse the file");
 }
 
+/// A body is parsed once however many passes and invocations ask, is asked
+/// again for another file, and a probe the clock stopped is not remembered as a
+/// body with no calls.
+#[test]
+fn a_macro_body_is_probed_once_per_file() {
+    thread_local!(static STARTS: std::cell::Cell<u32> = const { std::cell::Cell::new(0) });
+    fn count() {
+        STARTS.with(|starts| starts.set(starts.get() + 1));
+    }
+    let _clear = ClearProbeHook;
+    let source = "fn f() { check!(a.work(), helper(b)); check!(a.work(), helper(b)); }";
+    let invocation = |tree: &crate::syntax::Tree| {
+        let mut cursor = tree.root_node().walk();
+        let mut pending = vec![tree.root_node()];
+        while let Some(node) = pending.pop() {
+            if node.kind() == "macro_invocation" {
+                return node.byte_range();
+            }
+            pending.extend(node.children(&mut cursor));
+        }
+        panic!("no invocation in {source}");
+    };
+    let parse = || {
+        let mut parser = Parser::new();
+        parser
+            .set_language(&tree_sitter_rust::LANGUAGE.into())
+            .expect("the linked grammar");
+        crate::syntax::Tree::new(parser.parse(source, None).expect("a tree"))
+    };
+    let ask = |tree: &crate::syntax::Tree| {
+        PROBE_START_HOOK.with(|hook| hook.set(Some(count)));
+        let range = invocation(tree);
+        let node = tree
+            .root_node()
+            .descendant_for_byte_range(range.start, range.end)
+            .expect("the invocation");
+        rust_macro_calls(node, source, "")
+    };
+    let expected = vec![
+        ("helper".to_string(), None),
+        ("work".to_string(), Some("a".to_string())),
+    ];
+    let first = parse();
+    {
+        let _armed = BudgetGuard::arm(Instant::now());
+        assert!(ask(&first).is_empty(), "past the deadline nothing is read");
+    }
+    let _armed = BudgetGuard::arm(Instant::now() + Duration::from_secs(30));
+    STARTS.with(|starts| starts.set(0));
+    assert_eq!(ask(&first), expected, "a stopped probe is not remembered");
+    assert_eq!(ask(&first), expected);
+    assert_eq!(STARTS.with(|starts| starts.get()), 1, "one body, one probe");
+    let second = parse();
+    assert_eq!(ask(&second), expected);
+    assert_eq!(
+        STARTS.with(|starts| starts.get()),
+        2,
+        "another file asks again"
+    );
+}
+
 fn expire_the_armed_deadline() {
     let deadline = WALK_DEADLINE.with(|slot| slot.get().expect("armed extraction"));
     while let Some(remaining) = deadline.checked_duration_since(Instant::now()) {

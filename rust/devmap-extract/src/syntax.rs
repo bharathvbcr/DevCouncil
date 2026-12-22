@@ -727,6 +727,12 @@ impl<'tree> Node<'tree> {
         self.tree.serial | u64::from(self.index)
     }
 
+    /// Unique to this node's tree in this process, and never zero.
+    #[inline]
+    pub(crate) fn tree_id(&self) -> u64 {
+        self.tree.serial
+    }
+
     #[inline]
     pub fn kind(&self) -> &'static str {
         self.tree.grammar.kinds[self.record().name as usize]
