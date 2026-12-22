@@ -4,8 +4,8 @@ use std::time::Duration;
 use tracing::{debug, info, warn};
 
 use devmap_extract::{
-    collect_project_manifests, collect_sources_with_report, extract_file, source_identity,
-    DiscoverySkipReason, PathPolicy, MAX_SOURCE_BYTES,
+    collect_project_manifests_with_policy, collect_sources_with_report, extract_file,
+    source_identity, DiscoverySkipReason, PathPolicy, MAX_SOURCE_BYTES,
 };
 use devmap_resolve::lsp::{
     enrich_with_language_servers_with_reuse, site_is_lsp_eligible, LspEnrichmentConfig, LSP_SERVERS,
@@ -1872,7 +1872,7 @@ impl Daemon {
         // failure about the pass as a whole is fatal; an unreadable
         // `CACHEDIR.TAG` is charged as a refusal of its directory, as discovery
         // charges it, so it costs the inventory a row and not the drain.
-        let manifests = collect_project_manifests(&self.root)?;
+        let manifests = collect_project_manifests_with_policy(&self.root, &policy)?;
         let package_manifests =
             devmap_extract::PackageManifestSet::from_project_manifests(&manifests);
         // A moved HEAD used to force a full re-extraction because carry-forward
@@ -1927,6 +1927,11 @@ impl Daemon {
                     // every pass, never by the watcher, so its old row goes once
                     // the pass above has read it.
                     .filter(|refusal| !manifests.repaired(&refusal.path))
+                    // Nor is a path inside an excluded directory read by either
+                    // pass, so a row an older build stored for one would be
+                    // carried forever. A config there that a live `extends`
+                    // reaches is refused again by the manifest pass below.
+                    .filter(|refusal| policy.evaluate_dir(&refusal.path).is_none())
                     .map(|refusal| (refusal.path, refusal.reason))
                     .collect();
                 inventory.extend(refused.clone());
