@@ -1213,3 +1213,42 @@ fn runtime_hybrid_fusion_surfaces_body_text_honors_scope_and_degrades_when_lexic
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+/// With no published index `dc_grep` scores a live scan of the tree, which `ask`
+/// discards for its "no published index" caveat: the scan must not be paid for.
+/// With one, the bounds are `dc_grep`'s own.
+#[test]
+fn an_unindexed_repository_is_not_scanned_for_an_answer_that_is_discarded() {
+    let dir = std::env::temp_dir().join(format!("devmap-lexical-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    // Twice as many files without the terms, so the terms carry weight.
+    for n in 0..120 {
+        let source = if n < 40 {
+            "def persist_generation(): pass\n"
+        } else {
+            "def unrelated(): pass\n"
+        };
+        std::fs::write(dir.join(format!("f{n}.py")), source).unwrap();
+    }
+    let lexical = || devmap_query::hybrid::ranked_lexical(&dir, "persist generation").unwrap();
+    let unindexed = lexical();
+
+    dc_grep::build_index(&dc_grep::IndexRequest {
+        root: dir.clone(),
+        ..Default::default()
+    })
+    .expect("dc_grep::build_index");
+    let indexed = lexical();
+    let _ = std::fs::remove_dir_all(&dir);
+
+    // The shape `ask` turns into its caveat, without the walk behind it.
+    assert!(unindexed.fallback_used && unindexed.files_indexed == 0);
+    assert!(
+        unindexed.fallback_files_scanned <= 1,
+        "scanned {} files",
+        unindexed.fallback_files_scanned
+    );
+    assert_eq!(indexed.files_indexed, 120);
+    assert_eq!(indexed.files.len(), 40);
+}
