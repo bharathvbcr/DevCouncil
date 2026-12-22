@@ -362,7 +362,7 @@ devcouncil search QUERY [--type symbol|structural|literal|regex] [--path DIR] [-
 devcouncil grep PATTERN [--json] [--path DIR] [--max N] [--ignore-case] [--project-root DIR]
 ```
 
-- `devcouncil search`: Routes queries across `devmap` and `dcgrep` into a unified `UnifiedSearchResult` envelope (`matches`, `routing_type`, `engine_used`, `total`, `shown`, `truncated`). When `--type` is omitted, identifier-shaped queries (`^[A-Za-z_][A-Za-z0-9_]*$`) try `devmap search` first and fall back to `dcgrep` literal search when no symbol matches; queries containing regex metacharacters route to `dcgrep` regex search; `--type structural` (or `ast`) routes to `devmap ast`.
+- `devcouncil search`: Routes queries across `devmap` and `dcgrep` into a unified `UnifiedSearchResult` envelope (`matches`, `routing_type`, `engine_used`, `total`, `shown`, `truncated`, plus `stale`, `degraded` and `note` when `devmap search` qualifies a symbol answer; text mode prints `note` and `degraded` lines to stderr). When `--type` is omitted, identifier-shaped queries (`^[A-Za-z_][A-Za-z0-9_]*$`) try `devmap search` first and fall back to `dcgrep` literal search when no symbol matches; queries containing regex metacharacters route to `dcgrep` regex search; `--type structural` (or `ast`) routes to `devmap ast`.
 - `devcouncil grep`: Direct `dcgrep` client search (missing binary exits 1 with an explicit error, never an empty match list).
 
 ### Specification Hierarchy (`spec`)

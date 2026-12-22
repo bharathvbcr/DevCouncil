@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -639,5 +640,33 @@ func TestTheNoStorePayloadIsUnavailableNotEmpty(t *testing.T) {
 	}
 	if status == nil || status.GenerationID != 0 {
 		t.Fatalf("the payload decoded to %+v; a null generation must read as none", status)
+	}
+}
+
+func TestNeighborsSurfacesPerDirectionWalkIncompleteAndNote(t *testing.T) {
+	c := fake(t, map[string]string{
+		"status": healthyStatus,
+		"neighbors": `{"neighbors":[` +
+			`{"target":"a.go::Foo",` +
+			`"callers":{"items":[],"hidden":0,"note":"no direct callers","walk_incomplete":"call-blind start file"},` +
+			`"callees":{"items":[],"hidden":0,"note":"leaf function","walk_incomplete":"stopped at depth 2"}},` +
+			`{"target":"a.go::Bar",` +
+			`"callers":{"items":[],"hidden":0,"walk_incomplete":"call-blind start file"},` +
+			`"callees":{"items":[],"hidden":0,"note":"leaf function"}}` +
+			`]}`,
+	})
+	res, err := c.Neighbors(context.Background(), 2, "a.go::Foo", "a.go::Bar")
+	if err != nil {
+		t.Fatalf("Neighbors: %v", err)
+	}
+	if res.Clean() {
+		t.Fatal("a partial walk in one direction must not read as a clean answer")
+	}
+	if want := "no direct callers; leaf function"; res.Note != want {
+		t.Errorf("Note = %q, want %q", res.Note, want)
+	}
+	want := []string{"devmap says the answer is partial: call-blind start file; stopped at depth 2"}
+	if !slices.Equal(res.Degraded, want) {
+		t.Errorf("Degraded = %q, want %q", res.Degraded, want)
 	}
 }
