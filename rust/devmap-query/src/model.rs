@@ -1256,6 +1256,35 @@ pub struct UnsampledBlastWalk {
     pub honesty: crate::honesty::HonestySummary,
 }
 
+/// One test file reached by an unsampled affected-tests walk.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnsampledAffectedTest {
+    pub path: String,
+    pub depth: usize,
+    pub reached_symbols: u32,
+}
+
+/// Complete, unsampled result of a multi-seed programmatic affected-tests walk.
+///
+/// Unlike [`AffectedTestsReport`], this never applies token-budget trimming or
+/// target-count chunking, so callers such as `dc-regress-store` never see
+/// token-budget truncation on affected test walks.
+#[derive(Debug, Clone)]
+pub struct UnsampledAffectedTests {
+    /// Resolved `(symbol, file)` start pairs the walk seeded from.
+    pub seeds: Vec<(String, String)>,
+    /// Targets that matched no indexed traversal start.
+    pub unmatched_targets: Vec<String>,
+    /// Every affected test file in ascending `(depth, path)` order, unsampled.
+    pub tests: Vec<UnsampledAffectedTest>,
+    /// Availability of the walk.
+    pub resolution: ResolutionAvailability,
+    /// Combined legacy fail-closed incompleteness reason.
+    pub walk_incomplete: Option<String>,
+    /// Typed honesty caveats for this walk.
+    pub honesty: crate::honesty::HonestySummary,
+}
+
 /// One matched definition, with its source and both call-graph directions.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExploreDefinition {

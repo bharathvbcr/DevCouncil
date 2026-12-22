@@ -9,8 +9,10 @@ description = "Presents a persisted devmap generation through dc-regress's CodeG
 
 [dependencies]
 # The trait and the analysis. This crate is the adapter between them and a
-# store; it adds no analysis of its own.
-dc-regress = { path = "../dc-regress" }
+# store; it adds no analysis of its own. `default-features = false` keeps the
+# tree-sitter grammars out of query-only embedders; hosts that enable `parse`
+# (such as `devmap-cli`) activate it via feature unification.
+dc-regress = { path = "../dc-regress", default-features = false }
 # `default-features = false` keeps the parsing frontend out. Nothing here
 # builds a graph — it reads one — so the grammars would be linked and never
 # called. A host that wants them turns them on itself; `devmap-cli` does,

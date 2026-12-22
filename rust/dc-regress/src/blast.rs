@@ -365,17 +365,23 @@ pub struct BlastReport {
     /// a lower bound.
     pub unavailable: Vec<Unavailable>,
     /// Structured non-fatal walk diagnostics (for example, indexed seeds with
-    /// no inbound edges or unresolved-namesake candidates) that do not make
-    /// the report incomplete.
+    /// no inbound edges, depth-stop boundaries, or unresolved-namesake
+    /// candidates) that do not make the report incomplete.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub walk_caveats: Vec<WalkCaveat>,
-    /// False whenever anything at all could not be done.
+    /// Per-stage completeness summary separating diff attribution, inbound
+    /// impact walk, and affected test walk (`complete`, `depth_bounded`, or
+    /// `incomplete`).
+    #[serde(default)]
+    pub completeness: crate::CompletenessSummary,
+    /// Legacy boolean completeness flag: false whenever anything in
+    /// `unavailable` fired.
     pub complete: bool,
 }
 
 impl BlastReport {
-    /// Build a report, deriving `complete` from `unavailable` so the flag and
-    /// the list cannot disagree.
+    /// Build a report, deriving `complete` and `completeness` from
+    /// `unavailable` so the flag, summary, and list cannot disagree.
     #[allow(clippy::too_many_arguments)]
     pub fn new(
         change: String,
@@ -390,6 +396,7 @@ impl BlastReport {
         unavailable: Vec<Unavailable>,
     ) -> Self {
         let complete = unavailable.is_empty();
+        let completeness = summarize_completeness(&unavailable, false, false);
         Self {
             index_state: default_index_state(),
             recovery_action: None,
@@ -404,6 +411,7 @@ impl BlastReport {
             owners,
             unavailable,
             walk_caveats: Vec::new(),
+            completeness,
             complete,
         }
     }
@@ -411,6 +419,13 @@ impl BlastReport {
     /// Attach non-fatal structured walk caveats without altering `complete`.
     pub fn with_walk_caveats(mut self, walk_caveats: Vec<WalkCaveat>) -> Self {
         self.walk_caveats = walk_caveats;
+        self
+    }
+
+    /// Override the structured per-stage completeness summary (for example,
+    /// recording `depth_bounded` on walks that stopped cleanly at `max_depth`).
+    pub fn with_completeness(mut self, completeness: crate::CompletenessSummary) -> Self {
+        self.completeness = completeness;
         self
     }
 
@@ -516,7 +531,16 @@ pub fn blast_bounded<G: CodeGraph>(
     // A range between two revisions comes from git and never exceeds its file,
     // so no blob is read just to learn a length.
     blast_change_inner(
-        program, repo, graph, &change, &label, until, depth, budget, false,
+        program,
+        repo,
+        graph,
+        &change,
+        &label,
+        Some(since),
+        until,
+        depth,
+        budget,
+        false,
     )
 }
 
@@ -565,8 +589,18 @@ pub fn blast_commit_bounded<G: CodeGraph>(
             )
         }
     };
+    let parent = format!("{commit}^");
     blast_change_inner(
-        program, repo, graph, &change, commit, commit, depth, budget, false,
+        program,
+        repo,
+        graph,
+        &change,
+        commit,
+        Some(parent.as_str()),
+        commit,
+        depth,
+        budget,
+        false,
     )
 }
 
@@ -614,7 +648,7 @@ pub fn blast_change_bounded<G: CodeGraph>(
     // A change set in hand is a caller's own (`--at`, the hook): its ranges
     // may name lines the file does not have, so they are checked.
     blast_change_inner(
-        program, repo, graph, change, label, until, depth, budget, true,
+        program, repo, graph, change, label, None, until, depth, budget, true,
     )
 }
 
@@ -629,6 +663,7 @@ fn blast_change_inner<G: CodeGraph>(
     graph: &G,
     change: &ChangeSet,
     label: &str,
+    since: Option<&str>,
     until: &str,
     depth: u32,
     budget: &Budget,
@@ -676,7 +711,24 @@ fn blast_change_inner<G: CodeGraph>(
             exhausted = true;
             break;
         }
-        place_file(blobs, graph, file, until, &mut placement, verify_extent);
+        if let Err(stop) = place_file(
+            blobs,
+            graph,
+            file,
+            since,
+            until,
+            budget,
+            &mut placement,
+            verify_extent,
+        ) {
+            unavailable.push(Unavailable::BudgetExhausted {
+                reason: stop.describe(),
+                completed: placed,
+                total: change.files.len(),
+            });
+            exhausted = true;
+            break;
+        }
     }
     let Placement {
         seeds,
@@ -767,9 +819,11 @@ fn blast_change_inner<G: CodeGraph>(
     } else {
         graph.impacted(&seed_names, depth)
     };
+    let impact_depth_bounded = walk_completeness.is_depth_bounded();
     match walk_completeness {
         WalkCompleteness::Complete => {}
-        WalkCompleteness::CompleteWithCaveats { caveats, .. } => {
+        WalkCompleteness::CompleteWithCaveats { caveats, .. }
+        | WalkCompleteness::DepthBounded { caveats, .. } => {
             walk_caveats.extend(caveats);
         }
         WalkCompleteness::Incomplete { reason } => {
@@ -791,10 +845,18 @@ fn blast_change_inner<G: CodeGraph>(
         graph.affected_tests(&seed_names, depth)
     };
     let tests_incomplete = tests_completeness.is_incomplete();
+    let tests_depth_bounded = tests_completeness.is_depth_bounded();
     match tests_completeness {
         WalkCompleteness::Complete => {}
-        WalkCompleteness::CompleteWithCaveats { caveats, .. } => {
-            walk_caveats.extend(caveats);
+        WalkCompleteness::CompleteWithCaveats { caveats, .. }
+        | WalkCompleteness::DepthBounded { caveats, .. } => {
+            for caveat in caveats {
+                if !walk_caveats.iter().any(|existing| {
+                    existing.kind == caveat.kind && existing.message == caveat.message
+                }) {
+                    walk_caveats.push(caveat);
+                }
+            }
         }
         WalkCompleteness::Incomplete { reason } => {
             unavailable.push(Unavailable::AffectedTestsIncomplete {
@@ -828,6 +890,8 @@ fn blast_change_inner<G: CodeGraph>(
     };
     unavailable.extend(owner_gaps);
 
+    let completeness =
+        summarize_completeness(&unavailable, impact_depth_bounded, tests_depth_bounded);
     BlastReport::new(
         label.to_string(),
         changed_files,
@@ -841,6 +905,77 @@ fn blast_change_inner<G: CodeGraph>(
         unavailable,
     )
     .with_walk_caveats(walk_caveats)
+    .with_completeness(completeness)
+}
+
+fn summarize_completeness(
+    unavailable: &[Unavailable],
+    impact_depth_bounded: bool,
+    tests_depth_bounded: bool,
+) -> crate::CompletenessSummary {
+    use crate::CompletenessState;
+    let diff_incomplete = unavailable.iter().any(|u| {
+        matches!(
+            u,
+            Unavailable::ChangeUnreadable { .. }
+                | Unavailable::ChangeUnattributed { .. }
+                | Unavailable::ChangedFilesCapped { .. }
+                | Unavailable::PartialCoverage { .. }
+                | Unavailable::SeedsCapped { .. }
+                | Unavailable::BudgetExhausted { .. }
+        )
+    });
+    let global_abort = unavailable.iter().any(|u| {
+        matches!(
+            u,
+            Unavailable::ChangeUnreadable { .. }
+                | Unavailable::BudgetExhausted { .. }
+                | Unavailable::GraphEmpty { .. }
+        )
+    });
+    let impact_incomplete = global_abort
+        || unavailable
+            .iter()
+            .any(|u| matches!(u, Unavailable::ImpactIncomplete { .. }));
+    let tests_incomplete = global_abort
+        || unavailable
+            .iter()
+            .any(|u| matches!(u, Unavailable::AffectedTestsIncomplete { .. }));
+
+    let diff_attribution = if diff_incomplete {
+        CompletenessState::Incomplete
+    } else {
+        CompletenessState::Complete
+    };
+    let impact_walk = if impact_incomplete {
+        CompletenessState::Incomplete
+    } else if impact_depth_bounded {
+        CompletenessState::DepthBounded
+    } else {
+        CompletenessState::Complete
+    };
+    let affected_tests_walk = if tests_incomplete {
+        CompletenessState::Incomplete
+    } else if tests_depth_bounded {
+        CompletenessState::DepthBounded
+    } else {
+        CompletenessState::Complete
+    };
+    let overall = if !unavailable.is_empty() {
+        CompletenessState::Incomplete
+    } else if impact_walk == CompletenessState::DepthBounded
+        || affected_tests_walk == CompletenessState::DepthBounded
+    {
+        CompletenessState::DepthBounded
+    } else {
+        CompletenessState::Complete
+    };
+    crate::CompletenessSummary {
+        diff_attribution,
+        impact_walk,
+        affected_tests_walk,
+        overall,
+    }
 }
 
 /// What placing every changed file accumulates: the seed symbols, the
@@ -855,14 +990,17 @@ struct Placement {
 }
 
 /// Place one file's changed ranges into the symbols that span them.
+#[allow(clippy::too_many_arguments)]
 fn place_file<G: CodeGraph>(
     blobs: &BlobReader,
     graph: &G,
     file: &FileChange,
+    since: Option<&str>,
     until: &str,
+    budget: &Budget,
     out: &mut Placement,
     verify_extent: bool,
-) {
+) -> Result<(), crate::budget::Exhausted> {
     let Placement {
         seeds,
         unattributed,
@@ -889,7 +1027,7 @@ fn place_file<G: CodeGraph>(
                 },
             },
         });
-        return;
+        return Ok(());
     }
     if let ChangeStatus::Unreadable { reason } = &file.status {
         // Refused alone: the files beside this one are still placed.
@@ -901,7 +1039,7 @@ fn place_file<G: CodeGraph>(
                 reason: reason.clone(),
             },
         });
-        return;
+        return Ok(());
     }
     if file.ranges.is_empty() {
         if let Some(old_path) = &file.renamed_from {
@@ -924,11 +1062,11 @@ fn place_file<G: CodeGraph>(
                     from: old_path.clone(),
                 },
             });
-            return;
+            return Ok(());
         }
         // A mode-only change with no rename. Nothing changed inside the
         // content, so there is nothing to place and nothing missing.
-        return;
+        return Ok(());
     }
 
     let mut ranges = file.ranges.clone();
@@ -959,7 +1097,7 @@ fn place_file<G: CodeGraph>(
                 reason,
             );
         }
-        return;
+        return Ok(());
     }
 
     // A basis that could not be read is a read failure, not a basis that
@@ -973,7 +1111,7 @@ fn place_file<G: CodeGraph>(
                 reason: reason.clone(),
             },
         );
-        return;
+        return Ok(());
     }
 
     let resolved = match blobs.read(until, &file.path) {
@@ -987,7 +1125,7 @@ fn place_file<G: CodeGraph>(
                     reason: refusal.describe(),
                 },
             );
-            return;
+            return Ok(());
         }
     };
     if !spans_basis.comparable_with(&resolved.identity) {
@@ -1000,7 +1138,7 @@ fn place_file<G: CodeGraph>(
                 lines_built_from: resolved.identity.describe(),
             },
         );
-        return;
+        return Ok(());
     }
 
     resolve_ranges(&mut ranges, &resolved.content);
@@ -1027,6 +1165,11 @@ fn place_file<G: CodeGraph>(
         })
         .collect();
 
+    #[cfg(feature = "parse")]
+    let mut since_cache: Option<Option<SinceParsed>> = None;
+    #[cfg(not(feature = "parse"))]
+    let _ = (since, budget);
+
     for range in &ranges {
         if range.start_line > last_line {
             unattributed.push(UnattributedChange {
@@ -1037,6 +1180,37 @@ fn place_file<G: CodeGraph>(
             });
             continue;
         }
+
+        // Dual-revision attribution for pure-deletion hunks: inspect the
+        // pre-image (`since`) blob over `pre_start_line..=pre_end_line` to
+        // seed deleted symbols directly, or verify that deleted lines were
+        // benign trivia/comments/imports without falsely seeding a neighbor.
+        #[cfg(feature = "parse")]
+        if range.deletion_only {
+            if let (Some(since_rev), Some(pre_start), Some(pre_end)) =
+                (since, range.pre_start_line, range.pre_end_line)
+            {
+                let since_path = file.renamed_from.as_deref().unwrap_or(&file.path);
+                let parsed =
+                    load_since_parsed(&mut since_cache, blobs, since_rev, since_path, budget)?;
+                if let Some(since_parsed) = parsed {
+                    if attribute_deleted_range_from_since(
+                        &file.path,
+                        range,
+                        pre_start,
+                        pre_end,
+                        &placed,
+                        since_parsed,
+                        budget,
+                        seeds,
+                        unattributed,
+                    ) {
+                        continue;
+                    }
+                }
+            }
+        }
+
         let mut hit = false;
         for (start, end, symbol) in &placed {
             let overlap_start = (*start).max(range.start_line);
@@ -1046,29 +1220,60 @@ fn place_file<G: CodeGraph>(
             }
             hit = true;
             let lines = overlap_end - overlap_start + 1;
-            seeds
-                .entry(symbol.qualified_name.clone())
-                .and_modify(|held| {
-                    held.changed_lines = held.changed_lines.saturating_add(lines);
-                    // One real edit anywhere in the symbol means it is not a
-                    // bare deletion boundary, however many deletions
-                    // accompanied it.
-                    held.deletion_only = held.deletion_only && range.deletion_only;
-                })
-                .or_insert_with(|| SeedSymbol {
-                    qualified_name: symbol.qualified_name.clone(),
-                    file_path: symbol.file_path.clone(),
-                    start_line: *start,
-                    end_line: *end,
-                    changed_lines: lines,
-                    deletion_only: range.deletion_only,
-                });
+            record_seed(
+                seeds,
+                &symbol.qualified_name,
+                &symbol.file_path,
+                *start,
+                *end,
+                lines,
+                range.deletion_only,
+            );
         }
         if !hit {
             let (nearest_symbol, lines_away) = nearest_to(&placed, range);
+            #[cfg(feature = "parse")]
             let non_symbol_kind = if range.deletion_only {
-                // Pure deletions only give post-image boundary lines; we
-                // cannot verify that the removed lines were benign.
+                None
+            } else {
+                use devmap_extract::ast_classify::{classify_range_ast, AstRangeClassification};
+                match classify_range_ast(
+                    &file.path,
+                    &resolved.content,
+                    range.start_line,
+                    range.end_line,
+                    budget.remaining(),
+                ) {
+                    AstRangeClassification::OwnedBy(owners) => {
+                        let mut matched_any = false;
+                        let lines = range.end_line.saturating_sub(range.start_line) + 1;
+                        for owner in &owners {
+                            if let Some((start, end, sym)) = match_owner_in_placed(&placed, owner) {
+                                matched_any = true;
+                                record_seed(
+                                    seeds,
+                                    &sym.qualified_name,
+                                    &sym.file_path,
+                                    start,
+                                    end,
+                                    lines,
+                                    range.deletion_only,
+                                );
+                            }
+                        }
+                        if matched_any {
+                            continue;
+                        }
+                        None
+                    }
+                    AstRangeClassification::Whitespace => Some(NonSymbolKind::Whitespace),
+                    AstRangeClassification::Comment => Some(NonSymbolKind::Comment),
+                    AstRangeClassification::Import => Some(NonSymbolKind::Import),
+                    AstRangeClassification::Unclassified => None,
+                }
+            };
+            #[cfg(not(feature = "parse"))]
+            let non_symbol_kind = if range.deletion_only {
                 None
             } else {
                 let language = devmap_extract::languages::detect_language(Path::new(&file.path));
@@ -1078,7 +1283,7 @@ fn place_file<G: CodeGraph>(
                     .map(|(_, end, _)| end.saturating_add(1))
                     .max()
                     .unwrap_or(1);
-                classify_outside_symbol_range(
+                lexical_fallback::classify_outside_symbol_range(
                     &resolved.content,
                     language,
                     scan_start,
@@ -1098,6 +1303,278 @@ fn place_file<G: CodeGraph>(
             });
         }
     }
+    Ok(())
+}
+
+fn record_seed(
+    seeds: &mut BTreeMap<String, SeedSymbol>,
+    qualified_name: &str,
+    file_path: &str,
+    start_line: u32,
+    end_line: u32,
+    lines: u32,
+    deletion_only: bool,
+) {
+    seeds
+        .entry(qualified_name.to_string())
+        .and_modify(|held| {
+            held.changed_lines = held.changed_lines.saturating_add(lines);
+            // One real edit anywhere in the symbol means it is not a
+            // bare deletion boundary, however many deletions accompanied it.
+            held.deletion_only = held.deletion_only && deletion_only;
+        })
+        .or_insert_with(|| SeedSymbol {
+            qualified_name: qualified_name.to_string(),
+            file_path: file_path.to_string(),
+            start_line,
+            end_line,
+            changed_lines: lines,
+            deletion_only,
+        });
+}
+
+#[cfg(feature = "parse")]
+struct SinceParsed {
+    content: String,
+    symbols: Vec<(u32, u32, String, String)>, // (start_line, end_line, qualified_name, bare_name)
+}
+
+#[cfg(feature = "parse")]
+fn load_since_parsed<'a>(
+    cache: &'a mut Option<Option<SinceParsed>>,
+    blobs: &BlobReader,
+    since_rev: &str,
+    since_path: &str,
+    budget: &Budget,
+) -> Result<Option<&'a SinceParsed>, crate::budget::Exhausted> {
+    if cache.is_none() {
+        budget.check()?;
+        let parsed = match blobs.read(since_rev, since_path) {
+            Ok(resolved) => {
+                budget.check()?;
+                let remaining = budget.remaining();
+                let index = LineIndex::new(&resolved.content);
+                let symbols = devmap_extract::ast_classify::extract_symbols_from_source(
+                    since_path,
+                    &resolved.content,
+                    remaining,
+                )
+                .map(|syms| {
+                    syms.into_iter()
+                        .filter(|s| s.kind != devmap_extract::model::SymbolKind::File)
+                        .map(|s| {
+                            let (start, end) = index.line_range(&s.span);
+                            let end = end.max(start);
+                            (start, end, s.qualified_name, s.name)
+                        })
+                        .collect()
+                });
+                symbols.map(|symbols| SinceParsed {
+                    content: resolved.content,
+                    symbols,
+                })
+            }
+            Err(_) => None,
+        };
+        *cache = Some(parsed);
+    }
+    Ok(cache.as_ref().and_then(|opt| opt.as_ref()))
+}
+
+#[cfg(feature = "parse")]
+fn match_owner_in_placed<'a>(
+    placed: &[(u32, u32, &'a GraphSymbol)],
+    owner: &devmap_extract::ast_classify::AstOwnerSpan,
+) -> Option<(u32, u32, &'a GraphSymbol)> {
+    // Prefer the narrowest symbol overlapping the owner span (matching bare
+    // name when present, so a method inside a class wins over the enclosing
+    // class).
+    let mut best: Option<(bool, u32, u32, u32, &'a GraphSymbol)> = None;
+    for &(start, end, sym) in placed {
+        let overlap_start = start.max(owner.start_line);
+        let overlap_end = end.min(owner.end_line);
+        if overlap_start > overlap_end {
+            continue;
+        }
+        let name_match = !owner.name.is_empty()
+            && sym
+                .qualified_name
+                .rsplit([':', '.'])
+                .next()
+                .is_some_and(|leaf| leaf == owner.name);
+        let span_len = end.saturating_sub(start);
+        let candidate = (name_match, span_len, start, end, sym);
+        best = match best {
+            None => Some(candidate),
+            Some(prev) => {
+                // Name match wins; on tie, narrower span wins.
+                if (candidate.0 && !prev.0) || (candidate.0 == prev.0 && candidate.1 < prev.1) {
+                    Some(candidate)
+                } else {
+                    Some(prev)
+                }
+            }
+        };
+    }
+    best.map(|(_, _, start, end, sym)| (start, end, sym))
+}
+
+#[cfg(feature = "parse")]
+#[allow(clippy::too_many_arguments)]
+fn attribute_deleted_range_from_since(
+    file_path: &str,
+    range: &ChangedRange,
+    pre_start: u32,
+    pre_end: u32,
+    placed: &[(u32, u32, &GraphSymbol)],
+    since_parsed: &SinceParsed,
+    budget: &Budget,
+    seeds: &mut BTreeMap<String, SeedSymbol>,
+    unattributed: &mut Vec<UnattributedChange>,
+) -> bool {
+    let mut hit = false;
+    for (s_start, s_end, qname, _) in &since_parsed.symbols {
+        let overlap_start = (*s_start).max(pre_start);
+        let overlap_end = (*s_end).min(pre_end);
+        if overlap_start > overlap_end {
+            continue;
+        }
+        hit = true;
+        let lines = overlap_end - overlap_start + 1;
+        // If the symbol still exists in post-image, use its post-image line
+        // span; otherwise use its pre-image line span (deleted symbol).
+        if let Some((p_start, p_end, p_sym)) = placed
+            .iter()
+            .find(|(_, _, sym)| sym.qualified_name == *qname)
+        {
+            record_seed(
+                seeds,
+                &p_sym.qualified_name,
+                &p_sym.file_path,
+                *p_start,
+                *p_end,
+                lines,
+                true,
+            );
+        } else {
+            record_seed(seeds, qname, file_path, *s_start, *s_end, lines, true);
+        }
+    }
+    if hit {
+        return true;
+    }
+
+    // No pre-image symbol overlapped the deleted lines: classify the deleted
+    // lines in the `since` AST (e.g. deleted comment/whitespace/import, or
+    // deleted attribute/doc-comment attached to an AST owner).
+    use devmap_extract::ast_classify::{classify_range_ast, AstRangeClassification};
+    let (nearest_symbol, lines_away) = nearest_to(placed, range);
+    match classify_range_ast(
+        file_path,
+        &since_parsed.content,
+        pre_start,
+        pre_end,
+        budget.remaining(),
+    ) {
+        AstRangeClassification::OwnedBy(owners) => {
+            let lines = pre_end.saturating_sub(pre_start) + 1;
+            let mut matched = false;
+            for owner in &owners {
+                // Match against pre-image symbols first (since lines are in pre-image coords),
+                // then map to post-image span if it still exists.
+                if let Some((s_start, s_end, qname, _)) =
+                    since_parsed.symbols.iter().find(|(s, e, _, name)| {
+                        let overlaps = (*s).max(owner.start_line) <= (*e).min(owner.end_line);
+                        overlaps && (owner.name.is_empty() || name == &owner.name)
+                    })
+                {
+                    matched = true;
+                    if let Some((p_start, p_end, p_sym)) = placed
+                        .iter()
+                        .find(|(_, _, sym)| sym.qualified_name == *qname)
+                    {
+                        record_seed(
+                            seeds,
+                            &p_sym.qualified_name,
+                            &p_sym.file_path,
+                            *p_start,
+                            *p_end,
+                            lines,
+                            true,
+                        );
+                    } else {
+                        record_seed(seeds, qname, file_path, *s_start, *s_end, lines, true);
+                    }
+                }
+            }
+            if matched {
+                return true;
+            }
+            unattributed.push(UnattributedChange {
+                path: file_path.to_string(),
+                start_line: range.start_line,
+                end_line: range.end_line,
+                reason: UnattributedReason::OutsideEverySymbol {
+                    nearest_symbol,
+                    lines_away,
+                    non_symbol_kind: None,
+                },
+            });
+            true
+        }
+        AstRangeClassification::Whitespace => {
+            unattributed.push(UnattributedChange {
+                path: file_path.to_string(),
+                start_line: range.start_line,
+                end_line: range.end_line,
+                reason: UnattributedReason::OutsideEverySymbol {
+                    nearest_symbol,
+                    lines_away,
+                    non_symbol_kind: Some(NonSymbolKind::Whitespace),
+                },
+            });
+            true
+        }
+        AstRangeClassification::Comment => {
+            unattributed.push(UnattributedChange {
+                path: file_path.to_string(),
+                start_line: range.start_line,
+                end_line: range.end_line,
+                reason: UnattributedReason::OutsideEverySymbol {
+                    nearest_symbol,
+                    lines_away,
+                    non_symbol_kind: Some(NonSymbolKind::Comment),
+                },
+            });
+            true
+        }
+        AstRangeClassification::Import => {
+            unattributed.push(UnattributedChange {
+                path: file_path.to_string(),
+                start_line: range.start_line,
+                end_line: range.end_line,
+                reason: UnattributedReason::OutsideEverySymbol {
+                    nearest_symbol,
+                    lines_away,
+                    non_symbol_kind: Some(NonSymbolKind::Import),
+                },
+            });
+            true
+        }
+        AstRangeClassification::Unclassified => {
+            unattributed.push(UnattributedChange {
+                path: file_path.to_string(),
+                start_line: range.start_line,
+                end_line: range.end_line,
+                reason: UnattributedReason::OutsideEverySymbol {
+                    nearest_symbol,
+                    lines_away,
+                    non_symbol_kind: None,
+                },
+            });
+            true
+        }
+    }
 }
 
 /// Whether an unattributed range is benign and should not flip `complete` to
@@ -1112,339 +1589,346 @@ fn is_benign_unattributed(entry: &UnattributedChange, has_seeds: bool) -> bool {
             non_symbol_kind: Some(NonSymbolKind::Import),
             ..
         } => has_seeds,
+        UnattributedReason::FileNotIndexed => {
+            has_seeds && devmap_extract::ast_classify::is_non_code_path(&entry.path)
+        }
         _ => false,
     }
 }
 
-#[derive(Clone, Copy)]
-struct CommentSyntax {
-    slash_slash: bool,
-    hash: bool,
-    dash_dash: bool,
-    c_block: bool,
-    is_go: bool,
-}
+#[cfg(not(feature = "parse"))]
+mod lexical_fallback {
+    use super::NonSymbolKind;
 
-fn comment_syntax_for_language(language: &str) -> CommentSyntax {
-    match language {
-        "rust" | "c" | "cpp" | "objc" | "cuda" | "csharp" | "java" | "kotlin" | "scala"
-        | "swift" | "dart" | "javascript" | "typescript" | "tsx" | "protobuf" | "solidity"
-        | "php" => CommentSyntax {
-            slash_slash: true,
-            hash: false,
-            dash_dash: false,
-            c_block: true,
-            is_go: false,
-        },
-        "go" => CommentSyntax {
-            slash_slash: true,
-            hash: false,
-            dash_dash: false,
-            c_block: true,
-            is_go: true,
-        },
-        "python" | "ruby" | "shell" | "r" | "nix" | "powershell" | "makefile" | "yaml" | "toml" => {
-            CommentSyntax {
+    #[derive(Clone, Copy)]
+    struct CommentSyntax {
+        slash_slash: bool,
+        hash: bool,
+        dash_dash: bool,
+        c_block: bool,
+        is_go: bool,
+    }
+
+    fn comment_syntax_for_language(language: &str) -> CommentSyntax {
+        match language {
+            "rust" | "c" | "cpp" | "objc" | "cuda" | "csharp" | "java" | "kotlin" | "scala"
+            | "swift" | "dart" | "javascript" | "typescript" | "tsx" | "protobuf" | "solidity"
+            | "php" => CommentSyntax {
+                slash_slash: true,
+                hash: false,
+                dash_dash: false,
+                c_block: true,
+                is_go: false,
+            },
+            "go" => CommentSyntax {
+                slash_slash: true,
+                hash: false,
+                dash_dash: false,
+                c_block: true,
+                is_go: true,
+            },
+            "python" | "ruby" | "shell" | "r" | "nix" | "powershell" | "makefile" | "yaml"
+            | "toml" => CommentSyntax {
                 slash_slash: false,
                 hash: true,
                 dash_dash: false,
                 c_block: false,
                 is_go: false,
-            }
+            },
+            "hcl" => CommentSyntax {
+                slash_slash: true,
+                hash: true,
+                dash_dash: false,
+                c_block: true,
+                is_go: false,
+            },
+            "sql" | "lua" | "luau" | "lean" => CommentSyntax {
+                slash_slash: false,
+                hash: false,
+                dash_dash: true,
+                c_block: language == "sql",
+                is_go: false,
+            },
+            "css" => CommentSyntax {
+                slash_slash: false,
+                hash: false,
+                dash_dash: false,
+                c_block: true,
+                is_go: false,
+            },
+            _ => CommentSyntax {
+                slash_slash: false,
+                hash: false,
+                dash_dash: false,
+                c_block: false,
+                is_go: false,
+            },
         }
-        "hcl" => CommentSyntax {
-            slash_slash: true,
-            hash: true,
-            dash_dash: false,
-            c_block: true,
-            is_go: false,
-        },
-        "sql" | "lua" | "luau" | "lean" => CommentSyntax {
-            slash_slash: false,
-            hash: false,
-            dash_dash: true,
-            c_block: language == "sql",
-            is_go: false,
-        },
-        "css" => CommentSyntax {
-            slash_slash: false,
-            hash: false,
-            dash_dash: false,
-            c_block: true,
-            is_go: false,
-        },
-        _ => CommentSyntax {
-            slash_slash: false,
-            hash: false,
-            dash_dash: false,
-            c_block: false,
-            is_go: false,
-        },
     }
-}
 
-/// Classify a 1-based inclusive line range that fell outside every symbol span
-/// as benign whitespace, comment, or non-re-export import lines. Returns `None`
-/// if any line in the range contains executable/declarative code such as a
-/// top-level constant, static, re-export, attribute, preprocessor directive,
-/// or macro invocation.
-fn classify_outside_symbol_range(
-    content: &str,
-    language: &str,
-    scan_start: u32,
-    start_line: u32,
-    end_line: u32,
-) -> Option<NonSymbolKind> {
-    if start_line == 0 || end_line < start_line {
-        return None;
-    }
-    let syntax = comment_syntax_for_language(language);
-    let scan_start = scan_start.max(1).min(start_line);
-    let mut in_block_comment = false;
-    let mut import_block_depth: usize = 0;
-    let mut import_block_open = '(';
-    let mut import_block_close = ')';
-    let mut saw_any = false;
-    let mut saw_comment = false;
-    let mut saw_import = false;
-
-    for (idx, raw_line) in content.lines().enumerate() {
-        let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
-        if line_no < scan_start {
-            continue;
-        }
-        if line_no > end_line {
-            break;
-        }
-        let in_target = line_no >= start_line && line_no <= end_line;
-        let trimmed = raw_line.trim();
-
-        // If a preceding non-comment line in the gap contains a multiline
-        // raw/template string delimiter, lexical context for `/*` scanning is
-        // uncertain; fail closed rather than misclassifying code as a comment.
-        if !in_target
-            && !in_block_comment
-            && !is_single_line_comment(trimmed, syntax)
-            && contains_multiline_string_delimiter(trimmed)
-        {
+    /// Classify a 1-based inclusive line range that fell outside every symbol span
+    /// as benign whitespace, comment, or non-re-export import lines. Returns `None`
+    /// if any line in the range contains executable/declarative code such as a
+    /// top-level constant, static, re-export, attribute, preprocessor directive,
+    /// or macro invocation.
+    pub(super) fn classify_outside_symbol_range(
+        content: &str,
+        language: &str,
+        scan_start: u32,
+        start_line: u32,
+        end_line: u32,
+    ) -> Option<NonSymbolKind> {
+        if start_line == 0 || end_line < start_line {
             return None;
         }
+        let syntax = comment_syntax_for_language(language);
+        let scan_start = scan_start.max(1).min(start_line);
+        let mut in_block_comment = false;
+        let mut import_block_depth: usize = 0;
+        let mut import_block_open = '(';
+        let mut import_block_close = ')';
+        let mut saw_any = false;
+        let mut saw_comment = false;
+        let mut saw_import = false;
 
-        let line_kind = if in_block_comment {
-            if let Some(pos) = trimmed.find("*/") {
-                in_block_comment = false;
-                let rest = trimmed[pos + 2..].trim();
-                if rest.is_empty() || is_single_line_comment(rest, syntax) {
+        for (idx, raw_line) in content.lines().enumerate() {
+            let line_no = u32::try_from(idx + 1).unwrap_or(u32::MAX);
+            if line_no < scan_start {
+                continue;
+            }
+            if line_no > end_line {
+                break;
+            }
+            let in_target = line_no >= start_line && line_no <= end_line;
+            let trimmed = raw_line.trim();
+
+            // If a preceding non-comment line in the gap contains a multiline
+            // raw/template string delimiter, lexical context for `/*` scanning is
+            // uncertain; fail closed rather than misclassifying code as a comment.
+            if !in_target
+                && !in_block_comment
+                && !is_single_line_comment(trimmed, syntax)
+                && contains_multiline_string_delimiter(trimmed)
+            {
+                return None;
+            }
+
+            let line_kind = if in_block_comment {
+                if let Some(pos) = trimmed.find("*/") {
+                    in_block_comment = false;
+                    let rest = trimmed[pos + 2..].trim();
+                    if rest.is_empty() || is_single_line_comment(rest, syntax) {
+                        Some(NonSymbolKind::Comment)
+                    } else {
+                        None
+                    }
+                } else {
                     Some(NonSymbolKind::Comment)
+                }
+            } else if trimmed.is_empty() {
+                Some(NonSymbolKind::Whitespace)
+            } else if is_single_line_comment(trimmed, syntax) {
+                Some(NonSymbolKind::Comment)
+            } else if syntax.c_block && trimmed.starts_with("/*") {
+                let after_open = &trimmed[2..];
+                if let Some(pos) = after_open.find("*/") {
+                    let rest = after_open[pos + 2..].trim();
+                    if rest.is_empty() || is_single_line_comment(rest, syntax) {
+                        Some(NonSymbolKind::Comment)
+                    } else {
+                        None
+                    }
+                } else {
+                    in_block_comment = true;
+                    Some(NonSymbolKind::Comment)
+                }
+            } else if import_block_depth > 0 {
+                if is_side_effect_import_entry(trimmed, language) {
+                    None
+                } else if let Some(valid) = advance_import_block(
+                    trimmed,
+                    &mut import_block_depth,
+                    import_block_open,
+                    import_block_close,
+                    syntax,
+                ) {
+                    if valid {
+                        Some(NonSymbolKind::Import)
+                    } else {
+                        None
+                    }
                 } else {
                     None
                 }
-            } else {
-                Some(NonSymbolKind::Comment)
-            }
-        } else if trimmed.is_empty() {
-            Some(NonSymbolKind::Whitespace)
-        } else if is_single_line_comment(trimmed, syntax) {
-            Some(NonSymbolKind::Comment)
-        } else if syntax.c_block && trimmed.starts_with("/*") {
-            let after_open = &trimmed[2..];
-            if let Some(pos) = after_open.find("*/") {
-                let rest = after_open[pos + 2..].trim();
-                if rest.is_empty() || is_single_line_comment(rest, syntax) {
-                    Some(NonSymbolKind::Comment)
-                } else {
-                    None
-                }
-            } else {
-                in_block_comment = true;
-                Some(NonSymbolKind::Comment)
-            }
-        } else if import_block_depth > 0 {
-            if is_side_effect_import_entry(trimmed, language) {
-                None
-            } else if let Some(valid) = advance_import_block(
-                trimmed,
-                &mut import_block_depth,
-                import_block_open,
-                import_block_close,
-                syntax,
-            ) {
-                if valid {
+            } else if is_import_start(trimmed, language) {
+                // Track multi-line import blocks (with nesting) such as Go
+                // `import ( ... )`, Rust `use foo::{ a::{B, C}, };`, or JS/TS
+                // `import { ... } from '...'`.
+                let paren_net = trimmed
+                    .matches('(')
+                    .count()
+                    .saturating_sub(trimmed.matches(')').count());
+                let brace_net = trimmed
+                    .matches('{')
+                    .count()
+                    .saturating_sub(trimmed.matches('}').count());
+                if paren_net > 0 {
+                    import_block_depth = paren_net;
+                    import_block_open = '(';
+                    import_block_close = ')';
+                    Some(NonSymbolKind::Import)
+                } else if brace_net > 0 {
+                    import_block_depth = brace_net;
+                    import_block_open = '{';
+                    import_block_close = '}';
+                    Some(NonSymbolKind::Import)
+                } else if has_only_import_statement(trimmed, syntax) {
                     Some(NonSymbolKind::Import)
                 } else {
                     None
                 }
             } else {
                 None
+            };
+
+            if in_target {
+                saw_any = true;
+                match line_kind {
+                    Some(NonSymbolKind::Whitespace) => {}
+                    Some(NonSymbolKind::Comment) => saw_comment = true,
+                    Some(NonSymbolKind::Import) => saw_import = true,
+                    None => return None,
+                }
             }
-        } else if is_import_start(trimmed, language) {
-            // Track multi-line import blocks (with nesting) such as Go
-            // `import ( ... )`, Rust `use foo::{ a::{B, C}, };`, or JS/TS
-            // `import { ... } from '...'`.
-            let paren_net = trimmed
-                .matches('(')
-                .count()
-                .saturating_sub(trimmed.matches(')').count());
-            let brace_net = trimmed
-                .matches('{')
-                .count()
-                .saturating_sub(trimmed.matches('}').count());
-            if paren_net > 0 {
-                import_block_depth = paren_net;
-                import_block_open = '(';
-                import_block_close = ')';
-                Some(NonSymbolKind::Import)
-            } else if brace_net > 0 {
-                import_block_depth = brace_net;
-                import_block_open = '{';
-                import_block_close = '}';
-                Some(NonSymbolKind::Import)
-            } else if has_only_import_statement(trimmed, syntax) {
-                Some(NonSymbolKind::Import)
-            } else {
-                None
-            }
+        }
+
+        if !saw_any {
+            return None;
+        }
+        if saw_import {
+            Some(NonSymbolKind::Import)
+        } else if saw_comment {
+            Some(NonSymbolKind::Comment)
         } else {
-            None
-        };
-
-        if in_target {
-            saw_any = true;
-            match line_kind {
-                Some(NonSymbolKind::Whitespace) => {}
-                Some(NonSymbolKind::Comment) => saw_comment = true,
-                Some(NonSymbolKind::Import) => saw_import = true,
-                None => return None,
-            }
+            Some(NonSymbolKind::Whitespace)
         }
     }
 
-    if !saw_any {
-        return None;
+    fn contains_multiline_string_delimiter(trimmed: &str) -> bool {
+        trimmed.contains("r#\"")
+            || trimmed.contains("r##\"")
+            || trimmed.contains("\"\"\"")
+            || trimmed.contains("'''")
+            || trimmed.contains('`')
     }
-    if saw_import {
-        Some(NonSymbolKind::Import)
-    } else if saw_comment {
-        Some(NonSymbolKind::Comment)
-    } else {
-        Some(NonSymbolKind::Whitespace)
-    }
-}
 
-fn contains_multiline_string_delimiter(trimmed: &str) -> bool {
-    trimmed.contains("r#\"")
-        || trimmed.contains("r##\"")
-        || trimmed.contains("\"\"\"")
-        || trimmed.contains("'''")
-        || trimmed.contains('`')
-}
-
-fn is_single_line_comment(trimmed: &str, syntax: CommentSyntax) -> bool {
-    if syntax.slash_slash && trimmed.starts_with("//") {
-        // Go build constraints and compiler directives (`//go:build`,
-        // `// +build`, `//go:embed`, `//go:generate`, `//go:linkname`) affect
-        // compilation and are not benign comments.
-        if syntax.is_go && (trimmed.starts_with("//go:") || trimmed.starts_with("// +build")) {
-            return false;
-        }
-        return true;
-    }
-    if syntax.dash_dash && trimmed.starts_with("--") {
-        return true;
-    }
-    if syntax.hash && trimmed.starts_with('#') && !trimmed.starts_with("#!") {
-        return true;
-    }
-    false
-}
-
-/// Validate that a single-line import statement does not carry a second
-/// statement (e.g. `use std::fmt; pub use crate::inner::Thing;`) after `;`.
-fn has_only_import_statement(trimmed: &str, syntax: CommentSyntax) -> bool {
-    if let Some((_, after_semi)) = trimmed.split_once(';') {
-        let rest = after_semi.trim();
-        return rest.is_empty() || is_single_line_comment(rest, syntax);
-    }
-    true
-}
-
-/// Advance a multi-line import block by one line. Returns `Some(true)` if the
-/// line (and any text after the closing delimiter) is strictly part of the
-/// import statement, or `Some(false)` / `None` if trailing executable code is
-/// present.
-fn advance_import_block(
-    trimmed: &str,
-    depth: &mut usize,
-    open: char,
-    close: char,
-    syntax: CommentSyntax,
-) -> Option<bool> {
-    let mut close_byte_idx: Option<usize> = None;
-    for (byte_idx, ch) in trimmed.char_indices() {
-        if ch == open {
-            *depth = depth.saturating_add(1);
-        } else if ch == close {
-            *depth = depth.saturating_sub(1);
-            if *depth == 0 {
-                close_byte_idx = Some(byte_idx);
-                break;
-            }
-        }
-    }
-    if let Some(idx) = close_byte_idx {
-        let rest = trimmed[idx + close.len_utf8()..].trim();
-        if rest.is_empty() || rest == ";" || is_single_line_comment(rest, syntax) {
-            return Some(true);
-        }
-        // JS/TS closing brace tail: `} from "./mod";`
-        if close == '}' && rest.starts_with("from ") {
-            return Some(has_only_import_statement(rest, syntax));
-        }
-        // Trailing `; // comment` after closing delimiter.
-        if let Some(after_semi) = rest.strip_prefix(';') {
-            let tail = after_semi.trim();
-            return Some(tail.is_empty() || is_single_line_comment(tail, syntax));
-        }
-        return Some(false);
-    }
-    // Still inside the multi-line import block: reject any embedded `;`
-    // followed by non-comment code.
-    Some(has_only_import_statement(trimmed, syntax))
-}
-
-fn is_side_effect_import_entry(trimmed: &str, language: &str) -> bool {
-    language == "go" && (trimmed.starts_with("_ \"") || trimmed.starts_with("_ `"))
-}
-
-fn is_import_start(trimmed: &str, language: &str) -> bool {
-    // Exclude re-exports (`pub use`, `export ...`) and side-effect imports
-    // (`import _ "..."` in Go, bare `import "..."` in JS/TS) so public API and
-    // module-init edits remain unattributed when outside symbol spans.
-    match language {
-        "rust" => trimmed.starts_with("use ") || trimmed.starts_with("extern crate "),
-        "go" => {
-            if trimmed.starts_with("import _ ") || trimmed.starts_with("import _\"") {
+    fn is_single_line_comment(trimmed: &str, syntax: CommentSyntax) -> bool {
+        if syntax.slash_slash && trimmed.starts_with("//") {
+            // Go build constraints and compiler directives (`//go:build`,
+            // `// +build`, `//go:embed`, `//go:generate`, `//go:linkname`) affect
+            // compilation and are not benign comments.
+            if syntax.is_go && (trimmed.starts_with("//go:") || trimmed.starts_with("// +build")) {
                 return false;
             }
-            trimmed.starts_with("import ") || trimmed.starts_with("import(")
+            return true;
         }
-        "javascript" | "typescript" | "tsx" => {
-            if trimmed.starts_with("import \"") || trimmed.starts_with("import '") {
-                return false;
+        if syntax.dash_dash && trimmed.starts_with("--") {
+            return true;
+        }
+        if syntax.hash && trimmed.starts_with('#') && !trimmed.starts_with("#!") {
+            return true;
+        }
+        false
+    }
+
+    /// Validate that a single-line import statement does not carry a second
+    /// statement (e.g. `use std::fmt; pub use crate::inner::Thing;`) after `;`.
+    fn has_only_import_statement(trimmed: &str, syntax: CommentSyntax) -> bool {
+        if let Some((_, after_semi)) = trimmed.split_once(';') {
+            let rest = after_semi.trim();
+            return rest.is_empty() || is_single_line_comment(rest, syntax);
+        }
+        true
+    }
+
+    /// Advance a multi-line import block by one line. Returns `Some(true)` if the
+    /// line (and any text after the closing delimiter) is strictly part of the
+    /// import statement, or `Some(false)` / `None` if trailing executable code is
+    /// present.
+    fn advance_import_block(
+        trimmed: &str,
+        depth: &mut usize,
+        open: char,
+        close: char,
+        syntax: CommentSyntax,
+    ) -> Option<bool> {
+        let mut close_byte_idx: Option<usize> = None;
+        for (byte_idx, ch) in trimmed.char_indices() {
+            if ch == open {
+                *depth = depth.saturating_add(1);
+            } else if ch == close {
+                *depth = depth.saturating_sub(1);
+                if *depth == 0 {
+                    close_byte_idx = Some(byte_idx);
+                    break;
+                }
             }
-            trimmed.starts_with("import ") || trimmed.starts_with("import{")
         }
-        "python" => {
-            trimmed.starts_with("import ")
-                || (trimmed.starts_with("from ") && trimmed.contains(" import "))
+        if let Some(idx) = close_byte_idx {
+            let rest = trimmed[idx + close.len_utf8()..].trim();
+            if rest.is_empty() || rest == ";" || is_single_line_comment(rest, syntax) {
+                return Some(true);
+            }
+            // JS/TS closing brace tail: `} from "./mod";`
+            if close == '}' && rest.starts_with("from ") {
+                return Some(has_only_import_statement(rest, syntax));
+            }
+            // Trailing `; // comment` after closing delimiter.
+            if let Some(after_semi) = rest.strip_prefix(';') {
+                let tail = after_semi.trim();
+                return Some(tail.is_empty() || is_single_line_comment(tail, syntax));
+            }
+            return Some(false);
         }
-        "java" | "kotlin" | "scala" | "dart" | "swift" => trimmed.starts_with("import "),
-        "csharp" => trimmed.starts_with("using "),
-        "c" | "cpp" | "objc" | "cuda" => {
-            trimmed.starts_with("#include ") || trimmed.starts_with("#include<")
+        // Still inside the multi-line import block: reject any embedded `;`
+        // followed by non-comment code.
+        Some(has_only_import_statement(trimmed, syntax))
+    }
+
+    fn is_side_effect_import_entry(trimmed: &str, language: &str) -> bool {
+        language == "go" && (trimmed.starts_with("_ \"") || trimmed.starts_with("_ `"))
+    }
+
+    fn is_import_start(trimmed: &str, language: &str) -> bool {
+        // Exclude re-exports (`pub use`, `export ...`) and side-effect imports
+        // (`import _ "..."` in Go, bare `import "..."` in JS/TS) so public API and
+        // module-init edits remain unattributed when outside symbol spans.
+        match language {
+            "rust" => trimmed.starts_with("use ") || trimmed.starts_with("extern crate "),
+            "go" => {
+                if trimmed.starts_with("import _ ") || trimmed.starts_with("import _\"") {
+                    return false;
+                }
+                trimmed.starts_with("import ") || trimmed.starts_with("import(")
+            }
+            "javascript" | "typescript" | "tsx" => {
+                if trimmed.starts_with("import \"") || trimmed.starts_with("import '") {
+                    return false;
+                }
+                trimmed.starts_with("import ") || trimmed.starts_with("import{")
+            }
+            "python" => {
+                trimmed.starts_with("import ")
+                    || (trimmed.starts_with("from ") && trimmed.contains(" import "))
+            }
+            "java" | "kotlin" | "scala" | "dart" | "swift" => trimmed.starts_with("import "),
+            "csharp" => trimmed.starts_with("using "),
+            "c" | "cpp" | "objc" | "cuda" => {
+                trimmed.starts_with("#include ") || trimmed.starts_with("#include<")
+            }
+            "php" => trimmed.starts_with("use "),
+            _ => false,
         }
-        "php" => trimmed.starts_with("use "),
-        _ => false,
     }
 }
 
@@ -1932,6 +2416,8 @@ mod tests {
             start_line: start,
             end_line: end,
             deletion_only: false,
+            pre_start_line: None,
+            pre_end_line: None,
         }
     }
 

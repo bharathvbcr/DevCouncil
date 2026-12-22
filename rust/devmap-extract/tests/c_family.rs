@@ -636,39 +636,45 @@ fn runtime_entry_points_are_annotated() {
     );
 }
 
-/// A prototype declares; it does not define.
-///
-/// Emitting a symbol for both a header prototype and its definition would put
-/// two nodes carrying one name into the graph, and an ambiguous resolution
-/// downgrades every call to that name to the speculative tier.
+/// A C header prototype is indexed as a `Function` tagged with
+/// `C_HEADER_PROTOTYPE` so header-only API edits can be attributed, while
+/// non-header forward declarations are still omitted.
 #[test]
 fn a_prototype_does_not_become_a_second_symbol() {
     let header = extract_file("api.h", "int publicApi(int);\nstruct Api { int x; };\n");
     let names = symbol_names(&header);
-    assert!(
-        !names.contains(&"api.h::publicApi"),
-        "a prototype is a declaration, not a definition: {names:?}"
+    let proto = header
+        .symbols
+        .iter()
+        .find(|s| s.qualified_name == "api.h::publicApi")
+        .expect("a header prototype must be indexed for header change attribution");
+    assert_eq!(proto.kind, SymbolKind::Function);
+    assert_eq!(
+        proto.signature.as_deref(),
+        Some(devmap_extract::model::C_HEADER_PROTOTYPE)
     );
     assert!(
         names.contains(&"api.h::Api"),
         "a type definition in a header is still a symbol: {names:?}"
     );
+    let impl_fwd = extract_file(
+        "api.c",
+        "int helper(int);\nint helper(int x) { return x; }\n",
+    );
+    assert_eq!(
+        impl_fwd
+            .symbols
+            .iter()
+            .filter(|s| s.qualified_name == "api.c::helper")
+            .count(),
+        1,
+        "a forward declaration in a .c file must not duplicate the definition"
+    );
 }
 
-/// A function-like macro is a callable; an object-like macro is a constant.
-///
-/// SC31 made this observable rather than creating it. Once C-family calls are
-/// extracted, `ACTIONS(1)` is recorded as a call — and with no symbol behind
-/// the `#define`, the graph held a call whose target it had never emitted.
-/// Measured on this repository: **13,630** rows entered the defect tier from
-/// that asymmetry alone, 7,372 of them `ACTIONS` inside a single generated
-/// `parser.c` dispatch table, drowning the signal SC18/SC30 built the tier to
-/// carry.
-///
-/// Both directions are pinned. Emitting *every* `#define` would add a node per
-/// object-like constant for no resolution benefit, so `preproc_def` must stay
-/// out — and a test that only asserted the positive would pass just as well
-/// against a rule that emitted both.
+/// A function-like macro is indexed as a callable `Function`; an object-like
+/// macro (`#define MAXLEN 10`) is indexed as `SymbolKind::Macro` so top-level
+/// macro edits are attributable while remaining excluded from call resolution.
 #[test]
 fn a_function_like_macro_is_a_symbol_and_an_object_like_macro_is_not() {
     let extraction = extract_file(
@@ -677,15 +683,18 @@ fn a_function_like_macro_is_a_symbol_and_an_object_like_macro_is_not() {
          static int table[] = { ACTIONS(1), ACTIONS(2) };\n\
          int use(void) { return table[0] + MAXLEN; }\n",
     );
-    let names = symbol_names(&extraction);
-    assert!(
-        names.contains(&"m.c::ACTIONS"),
-        "a function-like macro is the target of a recorded call, so it must be a symbol: {names:?}"
-    );
-    assert!(
-        !names.contains(&"m.c::MAXLEN"),
-        "an object-like macro is a constant, never a callee: {names:?}"
-    );
+    let actions = extraction
+        .symbols
+        .iter()
+        .find(|s| s.qualified_name == "m.c::ACTIONS")
+        .expect("a function-like macro must be indexed");
+    assert_eq!(actions.kind, SymbolKind::Function);
+    let maxlen = extraction
+        .symbols
+        .iter()
+        .find(|s| s.qualified_name == "m.c::MAXLEN")
+        .expect("an object-like macro must be indexed as SymbolKind::Macro");
+    assert_eq!(maxlen.kind, SymbolKind::Macro);
     assert!(
         callees(&extraction).contains(&"ACTIONS"),
         "the call this symbol exists to join must still be recorded: {:?}",

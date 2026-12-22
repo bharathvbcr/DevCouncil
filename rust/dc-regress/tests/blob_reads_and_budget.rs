@@ -282,6 +282,8 @@ fn change_of(files: usize) -> ChangeSet {
                     start_line: 1,
                     end_line: 1,
                     deletion_only: false,
+                    pre_start_line: None,
+                    pre_end_line: None,
                 }],
             })
             .collect(),

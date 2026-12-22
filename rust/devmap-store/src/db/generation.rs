@@ -4210,6 +4210,27 @@ generation {latest}; run `devmap status` to re-verify",
         Ok((total.max(0) as usize, paths))
     }
 
+    /// Every path recorded as a parse failure in the latest generation, in
+    /// sorted order. Used by scoped blast/test walks to filter parse failures
+    /// to files in the same package or call subgraph.
+    pub fn latest_all_parse_failures(&self) -> Result<Vec<String>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some((snapshot, generation)) = Self::latest_snapshot(&conn)? else {
+            return Ok(Vec::new());
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT path FROM generation_coverage_gaps
+             WHERE generation_id = ?1 AND gap = ?2
+             ORDER BY path ASC",
+        )?;
+        let paths = stmt
+            .query_map(params![generation, parse_failed_gap()], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(paths)
+    }
+
     /// Every coverage-gap row of `generation` filed under one of `labels`, as
     /// `(label, path, reason)` in label-then-path order: at most `limit` of
     /// them, and the true count.

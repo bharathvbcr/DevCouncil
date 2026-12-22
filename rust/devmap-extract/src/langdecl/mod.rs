@@ -83,6 +83,12 @@ pub(crate) struct Declaration {
     /// Optional qualified-name leaf spelling when it differs from the bare
     /// `name` (e.g. Objective-C `-run` / `+run` where `name` stays `"run"`).
     pub qualified_leaf: Option<String>,
+    /// Optional exact byte/line span override when a declaration is keyed on a
+    /// leaf name node (e.g. a top-level property or constant declarator) whose
+    /// full declaration covers a larger parent node.
+    pub span_override: Option<crate::model::Span>,
+    /// Optional signature tag override (e.g. `C_HEADER_PROTOTYPE`).
+    pub signature_override: Option<&'static str>,
 }
 
 impl Declaration {
@@ -103,6 +109,8 @@ impl Declaration {
             owner: owner.filter(|owner| !owner.is_empty()),
             name,
             qualified_leaf: None,
+            span_override: None,
+            signature_override: None,
         })
     }
 
@@ -114,6 +122,16 @@ impl Declaration {
     pub(crate) fn with_qualified_leaf(mut self, leaf: impl Into<String>) -> Self {
         let leaf = leaf.into();
         self.qualified_leaf = (!leaf.is_empty()).then_some(leaf);
+        self
+    }
+
+    pub(crate) fn with_span(mut self, span: crate::model::Span) -> Self {
+        self.span_override = Some(span);
+        self
+    }
+
+    pub(crate) fn with_signature(mut self, signature: &'static str) -> Self {
+        self.signature_override = Some(signature);
         self
     }
 

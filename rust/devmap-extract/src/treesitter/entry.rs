@@ -257,6 +257,29 @@ pub fn extract_treesitter(path: &str, lang: &str, source: &str) -> Extraction {
     extract_treesitter_with_budget(path, lang, source, DEFAULT_PARSE_BUDGET)
 }
 
+/// Parse `source` with the tree-sitter grammar for `lang`, bounded by `budget`.
+/// Returns `None` if no grammar is linked, grammar loading fails, or parsing
+/// exceeds `budget`.
+pub(crate) fn parse_tree_with_budget(
+    lang: &str,
+    source: &str,
+    budget: std::time::Duration,
+) -> Option<tree_sitter::Tree> {
+    if budget.is_zero() {
+        return None;
+    }
+    let (_, ts_lang) = grammar_for(lang)?;
+    let mut parser = Parser::new();
+    parser.set_language(&ts_lang).ok()?;
+    let deadline = std::time::Instant::now() + budget;
+    let (tree, cancelled) = parse_until(&mut parser, source, deadline);
+    if cancelled {
+        None
+    } else {
+        tree
+    }
+}
+
 /// What a bounded parse attempt produced.
 ///
 /// Distinguishing these is the point: before, "no grammar arm for this

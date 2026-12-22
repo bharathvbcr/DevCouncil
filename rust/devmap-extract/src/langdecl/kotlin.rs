@@ -40,7 +40,13 @@ pub(crate) fn declaration(node: Node, source: &str) -> Option<Declaration> {
         // Owned by the class's bare name, as a method is: a read writes
         // `trip.name` against the type. Only an enum entry takes the full path.
         let owner = enclosing_owner(node, source, self_identity);
-        return Declaration::new(SymbolKind::Field, owner, get_node_text(node, source));
+        let mut decl = Declaration::new(SymbolKind::Field, owner, get_node_text(node, source))?;
+        if property.kind() == "property_declaration"
+            && bounded_parent(property).is_some_and(|container| container.kind() == "source_file")
+        {
+            decl = decl.with_span(crate::treesitter::node_span(property));
+        }
+        return Some(decl);
     }
     let (declared_kind, name) = self_identity(node, source)?;
     // An extension function belongs to the type it extends, not to the file:
@@ -282,6 +288,14 @@ pub(crate) fn settle_property_ids(
 fn is_property_symbol(source: &str, symbol: &ExtractedSymbol) -> bool {
     if symbol.kind != SymbolKind::Field {
         return false;
+    }
+    if let Some(span_text) = source.get(symbol.span.start_byte..symbol.span.end_byte) {
+        if span_text
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|tok| matches!(tok, "val" | "var"))
+        {
+            return true;
+        }
     }
     let Some(before) = source.get(..symbol.span.start_byte) else {
         return false;

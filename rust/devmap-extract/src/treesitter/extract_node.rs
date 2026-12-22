@@ -2204,6 +2204,11 @@ pub(super) fn extract_node(
             // Not inside a statement the Kotlin loss detector charged: what the
             // grammar's expression reading made of it is not a declaration.
             if let Some(declaration) = crate::langdecl::declaration_of(lang, node, source)
+                .or_else(|| {
+                    c_family
+                        .then(|| c_family_header_prototype(node, source, file_symbol_name))
+                        .flatten()
+                })
                 .filter(|_| !in_charged_region(node))
             {
                 let qualified = declaration.qualified(file_symbol_name);
@@ -2242,11 +2247,15 @@ pub(super) fn extract_node(
                         details: reason.to_string(),
                     });
                 }
+                let symbol_span = declaration
+                    .span_override
+                    .clone()
+                    .unwrap_or_else(|| span.clone());
                 symbols.push(ExtractedSymbol {
                     name,
                     qualified_name: qualified,
                     kind: declaration.emitted_kind(),
-                    span: span.clone(),
+                    span: symbol_span,
                     is_exported: crate::langdecl::is_exported_of(
                         lang,
                         node,
@@ -2257,10 +2266,15 @@ pub(super) fn extract_node(
                     docstring: None,
                     // A Swift member property says so, and whether it stores a
                     // value: it shares `Field` with an enum case.
-                    signature: (lang == "swift")
-                        .then(|| crate::langdecl::swift::property_signature(node))
-                        .flatten()
+                    signature: declaration
+                        .signature_override
                         .map(str::to_string)
+                        .or_else(|| {
+                            (lang == "swift")
+                                .then(|| crate::langdecl::swift::property_signature(node))
+                                .flatten()
+                                .map(str::to_string)
+                        })
                         .or_else(|| {
                             (lang == "java" && node.kind() == "record_declaration")
                                 .then(|| crate::model::JAVA_RECORD_SIGNATURE.to_string())

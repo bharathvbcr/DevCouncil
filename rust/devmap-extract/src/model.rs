@@ -391,7 +391,7 @@ mod span_tests {
     }
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Span {
     pub start_byte: usize,
     pub end_byte: usize,
@@ -2166,6 +2166,11 @@ pub const CJS_WITHHELD_PREFIX: &str = "\u{1}cjs_withheld:";
 /// The `signature` of a Java `record` class symbol, so a reader can tell a record
 /// from a class (both are `SymbolKind::Class`, and no older reader needs a new kind).
 pub const JAVA_RECORD_SIGNATURE: &str = "record";
+
+/// The `signature` of a C/C++ header function prototype declaration (`.h`/`.hh`/`.hpp`/`.hxx`),
+/// so consumers can distinguish a header declaration from an implementation definition without
+/// introducing a new `SymbolKind`.
+pub const C_HEADER_PROTOTYPE: &str = "c prototype";
 
 /// The leading words of every `ParseOutcome::Failed` reason that records a
 /// parse-budget overrun. See [`Extraction::is_budget_refusal`].

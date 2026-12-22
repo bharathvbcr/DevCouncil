@@ -1375,19 +1375,51 @@ pub(crate) fn c_family_declaration(
             }
             crate::langdecl::Declaration::new(SymbolKind::Function, None, name)
         }
-        // A prototype declares; it does not define. Emitting it alongside the
-        // definition would put two nodes carrying one name into the graph, and
-        // an ambiguous resolution downgrades every call to that name to the
-        // speculative tier — which `analyze_liveness` reports as
-        // `only_ambiguous_callers` rather than as a resolved call. The header
-        // stays the visibility evidence (`c_family_is_exported`) without
-        // becoming a second symbol.
-        //
-        // This is also what the code already did, by accident:
-        // `generic_declaration_name` looks one level too deep for a declarator
-        // that is a bare identifier and returned `None` for every prototype.
-        // Making it explicit keeps the new identity rule from silently
-        // reversing it.
+        // Object-like `#define NAME VALUE` macro constant. Emitted as
+        // `SymbolKind::Macro` so it is indexed for blast/change attribution
+        // while remaining excluded from call-target resolution and dead-code
+        // reporting.
+        "preproc_def" => {
+            let name = get_child_text(node, "name", source)?;
+            if name.is_empty() {
+                return None;
+            }
+            let mut span = node_span(node);
+            while span.end_byte > span.start_byte
+                && matches!(
+                    source.as_bytes().get(span.end_byte - 1),
+                    Some(b'\n' | b'\r')
+                )
+            {
+                span.end_byte -= 1;
+            }
+            crate::langdecl::Declaration::new(SymbolKind::Macro, None, name)
+                .map(|decl| decl.with_span(span))
+        }
+        // File-scope global variable or constant declaration (e.g.
+        // `static const int MAX_TRIES = 3;`). Function prototypes are handled
+        // separately in `c_family_header_prototype` for header files only.
+        "declaration" if is_c_file_scope_container(node) => {
+            let declarator = node.child_by_field_name("declarator")?;
+            if c_declarator_declares_parameters(declarator) {
+                return None;
+            }
+            let inner = if declarator.kind() == "init_declarator" {
+                declarator.child_by_field_name("declarator")?
+            } else {
+                declarator
+            };
+            if c_declarator_declares_parameters(inner) {
+                return None;
+            }
+            let name_node = c_declarator_name_node(inner)?;
+            let name = get_node_text(name_node, source);
+            if name.is_empty() || name_node.kind() == "qualified_identifier" {
+                return None;
+            }
+            crate::langdecl::Declaration::new(SymbolKind::Variable, None, name)
+                .map(|decl| decl.with_namespace(c_enclosing_namespace(node, source)))
+        }
         "function_declarator" => None,
         // `typedef ... Alias;` in C / C++ / Objective-C. Multi-declarator
         // typedefs (`typedef int A, *B;`) emit their first name here and any
@@ -1441,6 +1473,88 @@ pub(crate) fn c_family_declaration(
                 .map(|decl| decl.with_namespace(c_enclosing_namespace(node, source)))
         }
     }
+}
+
+/// Whether `node` sits at file, namespace, linkage-specification, or
+/// preprocessor-conditional scope (not inside a function body or struct body).
+fn is_c_file_scope_container(node: Node) -> bool {
+    let Some(mut parent) = bounded_parent(node) else {
+        return false;
+    };
+    loop {
+        match parent.kind() {
+            "translation_unit" => return true,
+            "declaration_list" => {
+                // `extern "C" { ... }` or `namespace foo { ... }`
+                let Some(grand) = bounded_parent(parent) else {
+                    return false;
+                };
+                if matches!(
+                    grand.kind(),
+                    "linkage_specification" | "namespace_definition"
+                ) {
+                    parent = grand;
+                } else {
+                    return false;
+                }
+            }
+            "linkage_specification"
+            | "namespace_definition"
+            | "preproc_if"
+            | "preproc_ifdef"
+            | "preproc_else"
+            | "preproc_elif"
+            | "preproc_elifdef" => match bounded_parent(parent) {
+                Some(next) => parent = next,
+                None => return false,
+            },
+            _ => return false,
+        }
+    }
+}
+
+/// Header function prototype declaration (`.h`/`.hh`/`.hpp`/`.hxx`) emitted as
+/// `SymbolKind::Function` tagged with [`crate::model::C_HEADER_PROTOTYPE`].
+///
+/// Only emitted for header files so `.c` forward declarations do not duplicate
+/// same-file definitions, and skipped when the header itself defines a function
+/// with the same name.
+pub(crate) fn c_family_header_prototype(
+    node: Node,
+    source: &str,
+    file_symbol_name: &str,
+) -> Option<crate::langdecl::Declaration> {
+    if node.kind() != "declaration"
+        || !is_c_header_path(file_symbol_name)
+        || !is_c_file_scope_container(node)
+    {
+        return None;
+    }
+    let declarator = node.child_by_field_name("declarator")?;
+    if !c_declarator_declares_parameters(declarator) {
+        return None;
+    }
+    let name_node = c_declarator_name_node(declarator)?;
+    let lexical_ns = c_enclosing_namespace(node, source);
+    let (namespace, owner, name) = if name_node.kind() == "qualified_identifier" {
+        let (mut scopes, name) = split_qualified_identifier_parts(name_node, source);
+        let owner = scopes.pop();
+        let qual_ns = (!scopes.is_empty()).then(|| scopes.join("."));
+        (join_dotted(lexical_ns, qual_ns), owner, name)
+    } else {
+        (
+            lexical_ns,
+            c_enclosing_type(node, source),
+            get_node_text(name_node, source),
+        )
+    };
+    if name.is_empty() {
+        return None;
+    }
+    crate::langdecl::Declaration::new(SymbolKind::Function, owner, name).map(|decl| {
+        decl.with_namespace(namespace)
+            .with_signature(crate::model::C_HEADER_PROTOTYPE)
+    })
 }
 
 /// Additional declarations emitted by a single C-family AST node beyond its

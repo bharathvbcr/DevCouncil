@@ -467,6 +467,45 @@ pub struct WalkCaveat {
     pub seed_count: Option<usize>,
 }
 
+/// Completeness state for one stage of a blast analysis.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CompletenessState {
+    /// The stage finished with full coverage.
+    Complete,
+    /// The walk finished cleanly up to the requested hop depth, stopping only
+    /// because edges continued past the depth limit (recorded in `walk_caveats`
+    /// as a `depth_stop` caveat).
+    DepthBounded,
+    /// Coverage was degraded by an unattributed change, walk cap, call-blind
+    /// file, relevant parse failure, budget exhaustion, or unreadable input.
+    Incomplete,
+}
+
+/// Structured per-stage completeness summary on [`blast::BlastReport`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletenessSummary {
+    /// Diff-to-symbol attribution completeness (`complete` or `incomplete`).
+    pub diff_attribution: CompletenessState,
+    /// Inbound impact walk completeness (`complete`, `depth_bounded`, or `incomplete`).
+    pub impact_walk: CompletenessState,
+    /// Affected test walk completeness (`complete`, `depth_bounded`, or `incomplete`).
+    pub affected_tests_walk: CompletenessState,
+    /// Overall completeness state across all stages and global refusals.
+    pub overall: CompletenessState,
+}
+
+impl Default for CompletenessSummary {
+    fn default() -> Self {
+        Self {
+            diff_attribution: CompletenessState::Complete,
+            impact_walk: CompletenessState::Complete,
+            affected_tests_walk: CompletenessState::Complete,
+            overall: CompletenessState::Complete,
+        }
+    }
+}
+
 /// Whether a graph walk ran to completion, or stopped/degraded early with an
 /// optional bounded reason.
 ///
@@ -482,6 +521,15 @@ pub enum WalkCompleteness {
     /// structured non-fatal per-seed caveats (such as known seeds with no
     /// inbound callers or unresolved-namesake diagnostics).
     CompleteWithCaveats {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        caveats: Vec<WalkCaveat>,
+    },
+    /// The walk finished cleanly up to the requested depth limit and stopped
+    /// only because edges continued past that depth. Carries the exact
+    /// `depth_stop` caveat(s) (and any other non-fatal caveats) in `caveats`.
+    DepthBounded {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
         #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -515,6 +563,17 @@ impl WalkCompleteness {
         }
     }
 
+    /// Construct a depth-bounded walk result carrying the `depth_stop` caveat(s).
+    pub fn depth_bounded(reason: Option<String>, caveats: Vec<WalkCaveat>) -> Self {
+        let bounded = reason
+            .map(|r| bound_reason_bytes(&r, MAX_WALK_INCOMPLETE_REASON_BYTES))
+            .filter(|r| !r.is_empty());
+        Self::DepthBounded {
+            reason: bounded,
+            caveats,
+        }
+    }
+
     /// Construct an incomplete walk result with a bounded reason string.
     ///
     /// Empty or whitespace-only reasons normalize to `Incomplete { reason: None }`.
@@ -531,7 +590,15 @@ impl WalkCompleteness {
 
     /// Returns `true` when the walk completed without hard gaps or caps.
     pub fn is_complete(&self) -> bool {
-        matches!(self, Self::Complete | Self::CompleteWithCaveats { .. })
+        matches!(
+            self,
+            Self::Complete | Self::CompleteWithCaveats { .. } | Self::DepthBounded { .. }
+        )
+    }
+
+    /// Returns `true` when the walk stopped cleanly at its requested depth limit.
+    pub fn is_depth_bounded(&self) -> bool {
+        matches!(self, Self::DepthBounded { .. })
     }
 
     /// Returns `true` when the walk was partial or degraded.
@@ -543,9 +610,9 @@ impl WalkCompleteness {
     pub fn reason(&self) -> Option<&str> {
         match self {
             Self::Complete => None,
-            Self::CompleteWithCaveats { reason, .. } | Self::Incomplete { reason } => {
-                reason.as_deref()
-            }
+            Self::CompleteWithCaveats { reason, .. }
+            | Self::DepthBounded { reason, .. }
+            | Self::Incomplete { reason } => reason.as_deref(),
         }
     }
 
@@ -553,14 +620,19 @@ impl WalkCompleteness {
     pub fn into_reason(self) -> Option<String> {
         match self {
             Self::Complete => None,
-            Self::CompleteWithCaveats { reason, .. } | Self::Incomplete { reason } => reason,
+            Self::CompleteWithCaveats { reason, .. }
+            | Self::DepthBounded { reason, .. }
+            | Self::Incomplete { reason } => reason,
         }
     }
 
-    /// Returns any structured non-fatal caveats attached to a complete walk.
+    /// Returns any structured non-fatal caveats attached to a complete or
+    /// depth-bounded walk.
     pub fn caveats(&self) -> &[WalkCaveat] {
         match self {
-            Self::CompleteWithCaveats { caveats, .. } => caveats.as_slice(),
+            Self::CompleteWithCaveats { caveats, .. } | Self::DepthBounded { caveats, .. } => {
+                caveats.as_slice()
+            }
             Self::Complete | Self::Incomplete { .. } => &[],
         }
     }

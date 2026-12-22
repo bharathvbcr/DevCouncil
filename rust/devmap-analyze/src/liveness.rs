@@ -3786,10 +3786,8 @@ fn called_and_ambiguous_symbols_with_summary<R: ResolutionView>(
                                 u.source_file.to_string(),
                                 format!("{type_name}.{}", u.callee_name),
                             ));
-                            called_symbols.insert((
-                                u.source_file.to_string(),
-                                u.callee_name.to_string(),
-                            ));
+                            called_symbols
+                                .insert((u.source_file.to_string(), u.callee_name.to_string()));
                         }
                     }
                 }
@@ -4042,7 +4040,10 @@ fn symbol_exemption_index<R: ResolutionView>(
             };
 
         for sym in &ext.symbols {
-            if is_never_dead_candidate(sym.kind) || sym.name.starts_with('_') {
+            if is_never_dead_candidate(sym.kind)
+                || sym.signature.as_deref() == Some(devmap_extract::model::C_HEADER_PROTOTYPE)
+                || sym.name.starts_with('_')
+            {
                 continue;
             }
             let identity = dead_symbol_identity(sym, &ext.file_path);
@@ -4507,6 +4508,7 @@ pub(crate) fn corpus_symbol_eligibility<R: ResolutionView>(
         for sym in &ext.symbols {
             let identity = guards.canonical_identity(sym.qualified_name.as_str());
             if is_never_dead_candidate(sym.kind)
+                || sym.signature.as_deref() == Some(devmap_extract::model::C_HEADER_PROTOTYPE)
                 || sym.name.starts_with('_')
                 || guards.is_file_exempt
                 || guards.file_is_call_blind
@@ -4756,7 +4758,10 @@ fn analyze_liveness_inner<R: ResolutionView>(
         for sym in &ext.symbols {
             // `starts_with("__")` was also tested here and is subsumed by the
             // single-underscore check — dead code that no mutant could kill.
-            if is_never_dead_candidate(sym.kind) || sym.name.starts_with('_') {
+            if is_never_dead_candidate(sym.kind)
+                || sym.signature.as_deref() == Some(devmap_extract::model::C_HEADER_PROTOTYPE)
+                || sym.name.starts_with('_')
+            {
                 continue; // See `is_never_dead_candidate`; plus underscore-private
             }
             let canonical = guards.canonical_identity(sym.qualified_name.as_str());

@@ -63,9 +63,43 @@ pub(crate) fn declaration(node: Node, source: &str) -> Option<Declaration> {
                 name,
             );
         }
+        "variable_declarator" => {
+            let decl = java_constant_declaration_of(node, source)?;
+            let name = get_child_text(node, "name", source).filter(|name| !name.is_empty())?;
+            return Declaration::new(SymbolKind::Field, enclosing_type_name(node, source), name)
+                .map(|d| d.with_span(crate::treesitter::node_span(decl)));
+        }
         _ => crate::treesitter::generic_declaration(node, source)?,
     };
     Declaration::new(declared_kind, enclosing_type_name(node, source), name)
+}
+
+/// The enclosing `constant_declaration` (interface constant) or `static final`
+/// `field_declaration` (class/enum/record constant) when `node` is its
+/// `variable_declarator`.
+fn java_constant_declaration_of<'t>(node: Node<'t>, source: &str) -> Option<Node<'t>> {
+    let parent = bounded_parent(node)?;
+    match parent.kind() {
+        "constant_declaration" => Some(parent),
+        "field_declaration" => {
+            let mut cursor = parent.walk();
+            let modifiers = parent
+                .named_children(&mut cursor)
+                .find(|child| child.kind() == "modifiers")?;
+            let text = get_node_text(modifiers, source);
+            let mut has_static = false;
+            let mut has_final = false;
+            for token in text.split_whitespace() {
+                if token == "static" {
+                    has_static = true;
+                } else if token == "final" {
+                    has_final = true;
+                }
+            }
+            (has_static && has_final).then_some(parent)
+        }
+        _ => None,
+    }
 }
 
 /// The record whose header declares `node` as a component, or `None` for any

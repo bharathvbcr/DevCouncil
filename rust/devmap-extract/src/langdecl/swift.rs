@@ -63,6 +63,10 @@ pub(crate) fn declaration(node: Node, source: &str) -> Option<Declaration> {
         // that contains it, as an unnamed closure's do.
         "function_declaration" if is_local_function(node) => None,
         _ => {
+            if let Some(prop) = top_level_property_declaration_of(node) {
+                return Declaration::new(SymbolKind::Variable, None, get_node_text(node, source))
+                    .map(|d| d.with_span(crate::treesitter::node_span(prop)));
+            }
             let (declared_kind, name) = self_identity(node, source)?;
             // An enum case belongs to its enum by that enum's *full* identity.
             // Swift nests `enum CodingKeys` inside each Codable type, so the
@@ -129,6 +133,9 @@ fn self_identity(node: Node, source: &str) -> Option<(SymbolKind, String)> {
         "protocol_declaration" => {
             Some((SymbolKind::Interface, get_child_text(node, "name", source)?))
         }
+        "typealias_declaration" => {
+            Some((SymbolKind::Interface, get_child_text(node, "name", source)?))
+        }
         "function_declaration" | "protocol_function_declaration" => {
             Some((SymbolKind::Function, get_child_text(node, "name", source)?))
         }
@@ -181,7 +188,19 @@ pub(crate) fn property_declaration_of(node: Node) -> Option<Node> {
             // no pointer is cast or fabricated.
             Some(unsafe { Node::from_raw(raw) })
         }
-        Role::EnumCase | Role::Other => None,
+        Role::TopLevelProperty(_) | Role::EnumCase | Role::Other => None,
+    }
+}
+
+/// The top-level `property_declaration` (direct child of `source_file`) that
+/// `node` names.
+pub(crate) fn top_level_property_declaration_of(node: Node) -> Option<Node> {
+    match name_role(node) {
+        Role::TopLevelProperty(raw) => {
+            // SAFETY: same lifetime invariant as `property_declaration_of`.
+            Some(unsafe { Node::from_raw(raw) })
+        }
+        Role::Property(_) | Role::EnumCase | Role::Other => None,
     }
 }
 
@@ -190,6 +209,8 @@ pub(crate) fn property_declaration_of(node: Node) -> Option<Node> {
 enum Role {
     /// A bound name of a member property; carries its declaration.
     Property(tree_sitter::ffi::TSNode),
+    /// A bound name of a file-level `let`/`var` property; carries its declaration.
+    TopLevelProperty(tree_sitter::ffi::TSNode),
     /// A name an `enum_entry` declares.
     EnumCase,
     Other,
@@ -249,16 +270,13 @@ fn compute_role(node: Node) -> Role {
             Role::Other
         };
     }
-    match member_property_declaration(node, parent) {
-        Some(declaration) => Role::Property(declaration.into_raw()),
+    match property_declaration_role(node, parent) {
+        Some(role) => role,
         None => Role::Other,
     }
 }
 
-fn member_property_declaration<'tree>(
-    node: Node<'tree>,
-    parent: Node<'tree>,
-) -> Option<Node<'tree>> {
+fn property_declaration_role<'tree>(node: Node<'tree>, parent: Node<'tree>) -> Option<Role> {
     if parent.kind() != "pattern"
         || parent
             .child_by_field_name("bound_identifier")
@@ -280,11 +298,15 @@ fn member_property_declaration<'tree>(
         return None;
     }
     let body = crate::treesitter::bounded_parent(ancestor)?;
-    matches!(
-        body.kind(),
-        "class_body" | "enum_class_body" | "protocol_body"
-    )
-    .then_some(ancestor)
+    match body.kind() {
+        "class_body" | "enum_class_body" | "protocol_body" => {
+            Some(Role::Property(ancestor.into_raw()))
+        }
+        "source_file" if ancestor.kind() == "property_declaration" => {
+            Some(Role::TopLevelProperty(ancestor.into_raw()))
+        }
+        _ => None,
+    }
 }
 
 /// Whether `node` is a name an `enum_entry` declares (`fast` and `slow` in
@@ -447,7 +469,9 @@ fn visibility_modifier(node: Node, source: &str) -> Option<String> {
 fn modifier_nodes(node: Node<'_>) -> Vec<Node<'_>> {
     // A property's modifiers hang off its `property_declaration`, not off the
     // name node that is the symbol.
-    let node = property_declaration_of(node).unwrap_or(node);
+    let node = property_declaration_of(node)
+        .or_else(|| top_level_property_declaration_of(node))
+        .unwrap_or(node);
     let mut cursor = node.walk();
     let modifiers = node
         .named_children(&mut cursor)

@@ -3,6 +3,7 @@
 // go.mod parsing, the ignore rules — does not, and is what a *query* consumer
 // actually uses.
 pub mod androidmanifest;
+pub mod ast_classify;
 pub mod buildfiles;
 pub mod cache;
 pub mod clonesig;

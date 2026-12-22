@@ -60,10 +60,78 @@ use self::traversal::{
     indexed_traversed_edges, node_id_of, reached_by, refuse_ambiguous_endpoint,
     sort_traversed_edges_by_hop_depth, stratify_edges_by_depth, symbol_not_indexed_reason,
     BlastBand, BlastWalk, NamesakeRead, AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS,
-    EXPLORE_DEFINITION_OVERHEAD_TOKENS, MAX_NEAR_MATCH_CANDIDATES, NO_TARGET_MATCHED_REASON,
-    TRAVERSAL_MAX_NODES,
+    EXPLORE_DEFINITION_OVERHEAD_TOKENS, MAX_NEAR_MATCH_CANDIDATES, TRAVERSAL_MAX_NODES,
 };
 pub use self::traversal::{traversal_starts, traversed_resolution_edges, BLAST_LAYER_NODE_SAMPLE};
+
+/// Collect the set of repository-relative file paths reachable in a walk's
+/// scope: target file prefixes, matched seed files, and all reached band files.
+fn collect_walk_scope_files(
+    targets: &[String],
+    seeds: &[(String, String)],
+    bands: &[BlastBand],
+) -> BTreeSet<String> {
+    let mut files = BTreeSet::new();
+    for target in targets {
+        if let Some((file, _)) = target.split_once("::") {
+            if !file.is_empty() {
+                files.insert(file.to_string());
+            }
+        }
+    }
+    for (_, file) in seeds {
+        if !file.is_empty() {
+            files.insert(file.clone());
+        }
+    }
+    for band in bands {
+        for (_, file) in &band.members {
+            if !file.is_empty() {
+                files.insert(file.clone());
+            }
+        }
+    }
+    files
+}
+
+/// If a generation's `AnalysisStatus::Partial` is caused solely by parse
+/// failures (`0 recovered by pattern`, `0 refused by discovery`) and our
+/// package/subgraph-scoped parse-failure check found no relevant parse failures
+/// in scope, drop that corpus-wide parse-failure `CoverageGap` caveat so
+/// unrelated broken files in other packages do not taint this walk.
+fn suppress_unrelated_corpus_parse_gap(
+    honesty: &mut crate::honesty::HonestySummary,
+    analysis: Option<&devmap_analyze::model::AnalysisDisclosure>,
+) {
+    let Some(analysis) = analysis else {
+        return;
+    };
+    let devmap_analyze::model::AnalysisStatus::Partial { reason } = &analysis.status else {
+        return;
+    };
+    // Only suppress when the partial status is purely due to parse failures
+    // (non-zero failed to parse, no partial_parse, no pattern-recovered files,
+    // and no discovery-refused files).
+    let purely_parse_failures = reason.contains("failed to parse")
+        && !reason.contains("0 file(s) failed to parse")
+        && !reason.contains("partial_parse")
+        && reason.contains("0 recovered by pattern")
+        && reason.contains("0 refused by discovery");
+    if !purely_parse_failures {
+        return;
+    }
+    let expected_prefix = format!("the analysis is partial: {reason}");
+    honesty.caveats.retain(|caveat| {
+        !matches!(
+            caveat,
+            crate::honesty::HonestyCaveat::CoverageGap {
+                category: crate::honesty::HonestyCategory::CoverageGap,
+                message,
+                ..
+            } if message == &expected_prefix
+        )
+    });
+}
 
 fn attach_composite_caveats<T>(
     resp: &mut Response<T>,
@@ -1456,12 +1524,15 @@ impl<'a> StoreQueryEngine<'a> {
                 category, count, note,
             ));
         }
-        if let Some(note) = self.note_failed_parses(&mut notes_sink)? {
+        let scope_files = collect_walk_scope_files(targets, &walk.seeds, &walk.bands);
+        if let Some((count, note)) = self.note_failed_parses_for_scope(&scope_files)? {
             honesty.push(crate::honesty::HonestyCaveat::coverage_gap(
                 crate::honesty::HonestyCategory::ParseFailure,
-                None,
+                Some(count),
                 note,
             ));
+        } else {
+            suppress_unrelated_corpus_parse_gap(&mut honesty, index.analysis());
         }
         let walk_incomplete = honesty.legacy_walk_incomplete();
         let bands = walk
@@ -1480,6 +1551,116 @@ impl<'a> StoreQueryEngine<'a> {
             unmatched_targets: walk.unmatched,
             bands,
             total_impacted: walk.total_impacted,
+            resolution,
+            walk_incomplete,
+            honesty,
+        })
+    }
+
+    /// Programmatic, unsampled affected-tests walk across an arbitrary number
+    /// of target symbols in a single pass with no token-budget truncation.
+    ///
+    /// Mirrors [`Self::blast_walk_unsampled_many`] and scopes parse-failure
+    /// caveats to files in the same package or call subgraph.
+    pub fn affected_tests_unsampled_many(
+        &self,
+        targets: &[String],
+        min_confidence: f32,
+        max_depth: usize,
+        preloaded_test_symbols: Option<&std::collections::HashSet<String>>,
+    ) -> anyhow::Result<UnsampledAffectedTests> {
+        devmap_store::checked_min_confidence(min_confidence)?;
+        let empty = |reason: String| UnsampledAffectedTests {
+            seeds: Vec::new(),
+            unmatched_targets: targets.to_vec(),
+            tests: Vec::new(),
+            resolution: ResolutionAvailability::Unavailable { reason },
+            walk_incomplete: None,
+            honesty: crate::honesty::HonestySummary::default(),
+        };
+        if targets.is_empty() {
+            return Ok(empty(
+                "affected_tests_unsampled_many requires at least one target".to_string(),
+            ));
+        }
+        let Some((generation, index)) = self.generation_edges_with_id()? else {
+            return Ok(empty("no persisted generation is available".to_string()));
+        };
+        let walk = self.blast_walk(&index, targets, max_depth, min_confidence)?;
+
+        let loaded_test_symbols;
+        let test_symbols = match preloaded_test_symbols {
+            Some(preloaded) => preloaded,
+            None => {
+                loaded_test_symbols = self.latest_test_entry_symbols()?;
+                &loaded_test_symbols
+            }
+        };
+
+        let mut nearest: BTreeMap<String, (usize, BTreeSet<String>)> = BTreeMap::new();
+        for (symbol, file) in &walk.seeds {
+            record_test_hit(&mut nearest, test_symbols, symbol, file, 0);
+        }
+        for band in &walk.bands {
+            for (symbol, file) in &band.members {
+                record_test_hit(&mut nearest, test_symbols, symbol, file, band.depth);
+            }
+        }
+        let mut tests: Vec<UnsampledAffectedTest> = nearest
+            .into_iter()
+            .map(|(path, (depth, symbols))| UnsampledAffectedTest {
+                path,
+                depth,
+                reached_symbols: u32::try_from(symbols.len()).unwrap_or(u32::MAX),
+            })
+            .collect();
+        tests.sort_by(|a, b| a.depth.cmp(&b.depth).then_with(|| a.path.cmp(&b.path)));
+
+        let resolution = if let Some(reason) = walk.unavailable_reason() {
+            if walk.unresolved_seeds || tests.is_empty() {
+                ResolutionAvailability::Unavailable { reason }
+            } else {
+                ResolutionAvailability::Available
+            }
+        } else {
+            ResolutionAvailability::Available
+        };
+
+        let mut honesty = walk.honesty_summary();
+        let mut notes_sink = budget_take(Vec::<ResolvedEdge>::new(), 0, |_| EDGE_TOKENS);
+        if let Some(note) = self.attach_unresolved_namesakes_for_starts(
+            generation,
+            targets,
+            &walk.seeds,
+            0,
+            &mut notes_sink,
+        )? {
+            let (category, count) = match notes_sink.unresolved_namesakes.as_ref() {
+                Some(n) => (
+                    crate::honesty::HonestyCategory::UnresolvedAttribution,
+                    Some(n.sites.len().saturating_add(n.sites_omitted)),
+                ),
+                None => (crate::honesty::HonestyCategory::CoverageGap, None),
+            };
+            honesty.push(crate::honesty::HonestyCaveat::coverage_gap(
+                category, count, note,
+            ));
+        }
+        let scope_files = collect_walk_scope_files(targets, &walk.seeds, &walk.bands);
+        if let Some((count, note)) = self.note_failed_parses_for_scope(&scope_files)? {
+            honesty.push(crate::honesty::HonestyCaveat::coverage_gap(
+                crate::honesty::HonestyCategory::ParseFailure,
+                Some(count),
+                note,
+            ));
+        } else {
+            suppress_unrelated_corpus_parse_gap(&mut honesty, index.analysis());
+        }
+        let walk_incomplete = honesty.legacy_walk_incomplete();
+        Ok(UnsampledAffectedTests {
+            seeds: walk.seeds,
+            unmatched_targets: walk.unmatched,
+            tests,
             resolution,
             walk_incomplete,
             honesty,
@@ -2226,6 +2407,44 @@ path, or `file::symbol` for both `from` and `to`"
             ));
         }
         Ok(note)
+    }
+
+    /// Scoped parse-failure check: only reports files that failed to parse
+    /// when they are directly in `scope_files` or share a package directory
+    /// with any file in `scope_files`. Unrelated parse failures in untouched
+    /// packages do not trigger `ParseFailure` caveats.
+    fn note_failed_parses_for_scope(
+        &self,
+        scope_files: &BTreeSet<String>,
+    ) -> anyhow::Result<Option<(usize, String)>> {
+        if scope_files.is_empty() {
+            return Ok(None);
+        }
+        let all_failed = if let Some(stacked) = self.stacked {
+            stacked.latest_all_parse_failures()?
+        } else {
+            self.store.latest_all_parse_failures()?
+        };
+        if all_failed.is_empty() {
+            return Ok(None);
+        }
+        let scope_dirs: BTreeSet<&str> = scope_files
+            .iter()
+            .map(|path| path.rsplit_once('/').map_or("", |(dir, _)| dir))
+            .collect();
+        let relevant: Vec<String> = all_failed
+            .into_iter()
+            .filter(|failed| {
+                scope_files.contains(failed)
+                    || scope_dirs.contains(failed.rsplit_once('/').map_or("", |(dir, _)| dir))
+            })
+            .collect();
+        if relevant.is_empty() {
+            return Ok(None);
+        }
+        let total = relevant.len();
+        let listed: Vec<String> = relevant.into_iter().take(8).collect();
+        Ok(failed_parse_note(total, &listed).map(|note| (total, note)))
     }
 
     /// Attach the ledger's unresolved sites that name `target` to an `impact`

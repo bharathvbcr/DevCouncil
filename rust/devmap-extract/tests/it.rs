@@ -242,6 +242,8 @@ mod test_phase2_hardening;
 mod test_scope_tagging;
 mod the_bounded_runner_under_hostile_children;
 #[cfg(feature = "parse")]
+mod top_level_symbols_and_ast_classify;
+#[cfg(feature = "parse")]
 mod ts_import_export_fabrication;
 #[cfg(feature = "parse")]
 mod wiring_port_under_stress;

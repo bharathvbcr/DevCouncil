@@ -111,6 +111,8 @@ fn range(start: u32, end: u32) -> ChangedRange {
         start_line: start,
         end_line: end,
         deletion_only: false,
+        pre_start_line: None,
+        pre_end_line: None,
     }
 }
 
@@ -194,6 +196,8 @@ fn counting_the_widest_possible_range_does_not_overflow() {
                 start_line: 0,
                 end_line: u32::MAX,
                 deletion_only: false,
+                pre_start_line: None,
+                pre_end_line: None,
             }],
         }],
         capped: false,

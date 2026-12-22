@@ -380,6 +380,8 @@ fn a_renamed_test_file_is_unavailable_on_the_module_not_none() {
                     start_line: 2,
                     end_line: 2,
                     deletion_only: false,
+                    pre_start_line: None,
+                    pre_end_line: None,
                 }],
             },
             FileChange {
@@ -453,6 +455,8 @@ fn an_incomplete_test_walk_is_unavailable_on_the_report() {
                 start_line: 2,
                 end_line: 2,
                 deletion_only: false,
+                pre_start_line: None,
+                pre_end_line: None,
             }],
         }],
         capped: false,

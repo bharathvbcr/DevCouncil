@@ -173,6 +173,16 @@ pub struct ChangedRange {
     /// is what is no longer there — and a report that does not say so invites
     /// them to conclude the tool is wrong.
     pub deletion_only: bool,
+    /// One-based inclusive pre-image start line when the hunk removed or
+    /// modified lines in `since`. `None` for pure additions (`-a,0`) or
+    /// location-only `--at` queries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_start_line: Option<u32>,
+    /// One-based inclusive pre-image end line when the hunk removed or
+    /// modified lines in `since`. `None` for pure additions (`-a,0`) or
+    /// location-only `--at` queries.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pre_end_line: Option<u32>,
 }
 
 /// How a file participated in the change.
@@ -284,6 +294,8 @@ impl ChangeSet {
                     start_line,
                     end_line,
                     deletion_only: false,
+                    pre_start_line: None,
+                    pre_end_line: None,
                 }],
             }],
             capped: false,
@@ -1152,7 +1164,7 @@ fn side(rest: &str) -> Side {
     Ok(Some(path.to_string()))
 }
 
-/// Read the post-image range out of `@@ -a,b +c,d @@`.
+/// Read both the pre-image and post-image ranges out of `@@ -a,b +c,d @@`.
 fn parse_hunk(header: &str) -> Result<ChangedRange, ChangeRefusal> {
     let unparsable = || ChangeRefusal::UnparsableHunk {
         header: header.to_string(),
@@ -1162,10 +1174,31 @@ fn parse_hunk(header: &str) -> Result<ChangedRange, ChangeRefusal> {
     // closing marker is the right one.
     let body = header.strip_prefix("@@ ").ok_or_else(unparsable)?;
     let body = body.split(" @@").next().ok_or_else(unparsable)?;
+    let pre = body
+        .split_whitespace()
+        .find_map(|field| field.strip_prefix('-'));
     let post = body
         .split_whitespace()
         .find_map(|field| field.strip_prefix('+'))
         .ok_or_else(unparsable)?;
+
+    let (pre_start_line, pre_end_line) = if let Some(pre) = pre {
+        let (p_start, p_count) = match pre.split_once(',') {
+            Some((s, c)) => (s, c),
+            None => (pre, "1"),
+        };
+        let p_start: u32 = p_start.parse().map_err(|_| unparsable())?;
+        let p_count: u32 = p_count.parse().map_err(|_| unparsable())?;
+        if p_count == 0 {
+            (None, None)
+        } else {
+            let s = p_start.max(1);
+            let e = s.saturating_add(p_count.saturating_sub(1));
+            (Some(s), Some(e))
+        }
+    } else {
+        (None, None)
+    };
 
     let (start, count) = match post.split_once(',') {
         Some((start, count)) => (start, count),
@@ -1188,6 +1221,8 @@ fn parse_hunk(header: &str) -> Result<ChangedRange, ChangeRefusal> {
             start_line,
             end_line,
             deletion_only: true,
+            pre_start_line,
+            pre_end_line,
         });
     }
 
@@ -1207,6 +1242,8 @@ fn parse_hunk(header: &str) -> Result<ChangedRange, ChangeRefusal> {
         // parenthesis cannot produce one.
         end_line: start_line.saturating_add(count.saturating_sub(1)),
         deletion_only: false,
+        pre_start_line,
+        pre_end_line,
     })
 }
 
@@ -1468,6 +1505,16 @@ fn merge_ranges(mut ranges: Vec<ChangedRange>) -> Vec<ChangedRange> {
             Some(last) if range.start_line <= last.end_line.saturating_add(1) => {
                 last.end_line = last.end_line.max(range.end_line);
                 last.deletion_only = last.deletion_only && range.deletion_only;
+                last.pre_start_line = match (last.pre_start_line, range.pre_start_line) {
+                    (Some(a), Some(b)) => Some(a.min(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                };
+                last.pre_end_line = match (last.pre_end_line, range.pre_end_line) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (Some(a), None) | (None, Some(a)) => Some(a),
+                    (None, None) => None,
+                };
             }
             _ => merged.push(range),
         }
@@ -1483,6 +1530,8 @@ mod tests {
             start_line: 1,
             end_line: WHOLE_FILE_END_LINE,
             deletion_only: false,
+            pre_start_line: None,
+            pre_end_line: None,
         };
         let json = serde_json::to_value(&whole).unwrap();
         assert!(json["end_line"].is_null(), "{json}");
@@ -1498,6 +1547,8 @@ mod tests {
                 start_line: 1,
                 end_line: end,
                 deletion_only: false,
+                pre_start_line: None,
+                pre_end_line: None,
             };
             let json = serde_json::to_value(&range).unwrap();
             assert_eq!(json["end_line"], serde_json::json!(end));
@@ -1872,15 +1923,23 @@ mod tests {
                 start_line: 1,
                 end_line: 3,
                 deletion_only: false,
+                pre_start_line: Some(1),
+                pre_end_line: Some(2),
             },
             ChangedRange {
                 start_line: 4,
                 end_line: 6,
                 deletion_only: false,
+                pre_start_line: Some(3),
+                pre_end_line: Some(5),
             },
         ]);
         assert_eq!(merged.len(), 1);
         assert_eq!((merged[0].start_line, merged[0].end_line), (1, 6));
+        assert_eq!(
+            (merged[0].pre_start_line, merged[0].pre_end_line),
+            (Some(1), Some(5))
+        );
     }
 
     /// A merged range that absorbed a real edit is not a bare deletion
@@ -1893,11 +1952,15 @@ mod tests {
                 start_line: 1,
                 end_line: 2,
                 deletion_only: true,
+                pre_start_line: Some(1),
+                pre_end_line: Some(3),
             },
             ChangedRange {
                 start_line: 2,
                 end_line: 4,
                 deletion_only: false,
+                pre_start_line: Some(4),
+                pre_end_line: Some(5),
             },
         ]);
         assert_eq!(merged.len(), 1);
@@ -1908,11 +1971,15 @@ mod tests {
                 start_line: 1,
                 end_line: 2,
                 deletion_only: true,
+                pre_start_line: Some(1),
+                pre_end_line: Some(2),
             },
             ChangedRange {
                 start_line: 3,
                 end_line: 4,
                 deletion_only: true,
+                pre_start_line: Some(3),
+                pre_end_line: Some(4),
             },
         ]);
         assert!(both[0].deletion_only);
@@ -1925,14 +1992,42 @@ mod tests {
                 start_line: 1,
                 end_line: 3,
                 deletion_only: false,
+                pre_start_line: None,
+                pre_end_line: None,
             },
             ChangedRange {
                 start_line: 100,
                 end_line: 101,
                 deletion_only: false,
+                pre_start_line: None,
+                pre_end_line: None,
             },
         ]);
         assert_eq!(merged.len(), 2);
+    }
+
+    #[test]
+    fn parse_hunk_records_pre_and_post_image_line_ranges() {
+        // Pure deletion: lines 10..=14 removed, leaving boundary at post 9..=10
+        let del = parse_hunk("@@ -10,5 +9,0 @@").expect("pure deletion");
+        assert!(del.deletion_only);
+        assert_eq!((del.start_line, del.end_line), (9, 10));
+        assert_eq!((del.pre_start_line, del.pre_end_line), (Some(10), Some(14)));
+
+        // Pure addition: no pre-image lines
+        let add = parse_hunk("@@ -5,0 +6,3 @@").expect("pure addition");
+        assert!(!add.deletion_only);
+        assert_eq!((add.start_line, add.end_line), (6, 8));
+        assert_eq!((add.pre_start_line, add.pre_end_line), (None, None));
+
+        // Modification: single pre line replaced by two post lines
+        let mod_hunk = parse_hunk("@@ -7 +7,2 @@ fn foo()").expect("modification");
+        assert!(!mod_hunk.deletion_only);
+        assert_eq!((mod_hunk.start_line, mod_hunk.end_line), (7, 8));
+        assert_eq!(
+            (mod_hunk.pre_start_line, mod_hunk.pre_end_line),
+            (Some(7), Some(7))
+        );
     }
 
     /// The refusal a caller is most likely to meet, and the only one they can
@@ -2023,11 +2118,15 @@ mod tests {
                         start_line: 1,
                         end_line: 3,
                         deletion_only: false,
+                        pre_start_line: None,
+                        pre_end_line: None,
                     },
                     ChangedRange {
                         start_line: 10,
                         end_line: 10,
                         deletion_only: false,
+                        pre_start_line: None,
+                        pre_end_line: None,
                     },
                 ],
             }],

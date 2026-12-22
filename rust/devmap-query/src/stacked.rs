@@ -5183,6 +5183,32 @@ impl StackedStore {
         Ok((total, paths))
     }
 
+    pub fn latest_all_parse_failures(&self) -> Result<Vec<String>> {
+        let base_paths = self.base.latest_all_parse_failures()?;
+        if !self.has_delta_changes() {
+            return Ok(base_paths);
+        }
+        let mut paths: Vec<String> = base_paths
+            .into_iter()
+            .filter(|p| {
+                let pr = Path::new(p);
+                !self.overlay.is_file_tombstoned(pr)
+                    && !self.overlay.modified_files.contains_key(pr)
+            })
+            .collect();
+        for (path, ext) in &self.overlay.added_extractions {
+            if matches!(
+                ext.parse_outcome,
+                devmap_extract::model::ParseOutcome::Failed { .. }
+            ) {
+                paths.push(path.clone());
+            }
+        }
+        paths.sort();
+        paths.dedup();
+        Ok(paths)
+    }
+
     pub fn merged_extractions_cancellable(
         &self,
         cancel: &crate::cancel::Cancel,
