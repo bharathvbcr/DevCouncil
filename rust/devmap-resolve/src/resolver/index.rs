@@ -2279,7 +2279,10 @@ impl Resolver {
             // initializer for that field, read by `field_initializer_type`.
             if family == LangFamily::Python {
                 if let Some(field) = receiver.strip_prefix("self.") {
-                    self.record_python_field_initializer(ext, reference, field);
+                    match field.strip_suffix(devmap_extract::model::PYTHON_FIELD_TYPE_SLOT) {
+                        Some(field) => self.record_python_field_annotation(ext, reference, field),
+                        None => self.record_python_field_initializer(ext, reference, field),
+                    }
                     continue;
                 }
             }

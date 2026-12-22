@@ -627,6 +627,7 @@ impl Resolver {
                     && !scope.is_some_and(|scope| self.scope_declares_local(file, scope, root)) =>
                 {
                     self.imported_receiver_type(file, name)
+                        .or_else(|| self.swift_type_member_type(file, root, field))
                 }
                 None => None,
             };
@@ -3590,6 +3591,35 @@ impl Resolver {
         self.factory_return_type_with_args(family, file, owner_scope.as_deref(), shape, cta)
     }
 
+    /// Swift: the type of `Owner.member`, `Owner` being the one visible type of
+    /// that name (`Shell.requesting.withLock()`, `static let requesting =
+    /// Mutex(..)`). The member's type is read where `Owner` is declared, and
+    /// handed on only when its name means one type in the corpus.
+    fn swift_type_member_type(&self, file: &str, owner: &str, member: &str) -> Option<String> {
+        if self.family_of_file(file) != Some(LangFamily::Swift) {
+            return None;
+        }
+        let mut owners =
+            self.symbol_index
+                .get(owner)?
+                .iter()
+                .filter(|(path, kind, family, identity)| {
+                    *family == LangFamily::Swift
+                        && matches!(
+                            kind,
+                            SymbolKind::Class | SymbolKind::Struct | SymbolKind::Enum
+                        )
+                        && self.candidate_is_visible_from(LangFamily::Swift, file, path, identity)
+                });
+        let (owner_file, ..) = owners.next()?;
+        if owners.next().is_some() {
+            return None;
+        }
+        let nominal = self.field_type_on(owner_file, owner, member)?;
+        self.unique_indexed_type(LangFamily::Swift, &nominal)
+            .then_some(nominal)
+    }
+
     /// Record `self.<field> = callee(..)` as `field`'s initializer on the class
     /// that owns the method it is written in, however deeply a closure inside
     /// that method nests it.
@@ -3647,6 +3677,31 @@ impl Resolver {
                 self.field_initializers.insert(key, shape);
             }
         }
+    }
+
+    /// Record `self.<field>: T` as the declared type of `field` on the class
+    /// that owns the method it is written in, in the slot a class-body
+    /// annotation fills. Two different annotations declare neither.
+    pub(super) fn record_python_field_annotation(
+        &mut self,
+        ext: &Extraction,
+        reference: &ExtractedReference,
+        field: &str,
+    ) {
+        let file = ext.file_path.as_str();
+        let Some(owner) = reference
+            .enclosing_symbol
+            .as_deref()
+            .and_then(|scope| self.python_owning_class(file, scope))
+        else {
+            return;
+        };
+        Self::bind_receiver(
+            &mut self.declared_types,
+            &mut self.poisoned_receiver_keys,
+            format!("{file}:{file}::{owner}:{field}@type"),
+            &reference.name,
+        );
     }
 
     /// Record `this.<field> = new Foo()` / `this.<field> = makeFoo()` as
@@ -3839,6 +3894,19 @@ impl Resolver {
             return self.field_type_on(file, &owner, field);
         };
         let type_key = identity.rsplit("::").next().unwrap_or(&identity);
+        // `types.ParamType` names a class through the module its file imports;
+        // the bare last segment alone would match any namesake.
+        if let Some(written) = self
+            .declared_slot(&owner_file, type_key, field)
+            .filter(|written| written.contains('.'))
+        {
+            let (_, identity) =
+                self.python_class_named(&owner_file, Some(&owner_file), &written)?;
+            let nominal = Self::python_type_key(&identity).to_string();
+            return self
+                .unique_indexed_type(LangFamily::Python, &nominal)
+                .then_some(nominal);
+        }
         let mut nominal = self.field_type_on(&owner_file, type_key, field)?;
         // The annotation is a name in the owner's file: an alias there is the
         // class it aliases, and an import this walk cannot follow names nothing.

@@ -1113,3 +1113,55 @@ fn interface_with_non_callable_const_does_not_resolve_same_file_call_while_neste
         "nested same-file function with qualified identity must still resolve via SameFile; got {targets:?}"
     );
 }
+
+/// zod keeps two `ZodString`s: v3's class and v4's interface, whose methods sit
+/// on a base interface. The value's type is the one its factory's file names.
+#[test]
+fn a_fluent_chain_uses_the_type_its_factory_declares_not_a_namesake() {
+    let result = resolve(&[
+        (
+            "v3/types.ts",
+            "export class ZodType { describe(): this { return this; } }\n\
+             export class ZodString extends ZodType {\n\
+               regex(r: RegExp): ZodString { return this; }\n\
+               only3(): ZodString { return this; }\n\
+             }\n\
+             export function string(): ZodString { return new ZodString(); }\n",
+        ),
+        (
+            "v4/schemas.ts",
+            "export interface _ZodString { regex(r: RegExp): this; }\n\
+             export interface ZodString extends _ZodString { email(): ZodString; }\n\
+             export function string(): ZodString { return null as any; }\n",
+        ),
+        ("v4/index.ts", "export * from './schemas';\n"),
+        (
+            "use.ts",
+            "import * as z from './v4/index';\nimport * as z3 from './v3/types';\n\
+             export function four() { z.string().regex(/a/); }\n\
+             export function chained() { z.string().email().regex(/a/); }\n\
+             export function local() { const s = z.string(); s.regex(/a/); }\n\
+             export function three() { z3.string().regex(/a/); }\n\
+             export function absent() { z.string().only3(); }\n",
+        ),
+    ]);
+    let regex4 = "v4/schemas.ts::_ZodString.regex".to_string();
+    for caller in ["four", "chained", "local"] {
+        let found = targets(&result, &format!("use.ts::{caller}"));
+        assert!(found.contains(&regex4), "{caller}: {found:?}");
+        assert!(
+            found.iter().all(|target| !target.starts_with("v3/")),
+            "{caller}: {found:?}"
+        );
+    }
+    let three = targets(&result, "use.ts::three");
+    assert!(
+        three.contains(&"v3/types.ts::ZodString.regex".to_string()),
+        "{three:?}"
+    );
+    let absent = targets(&result, "use.ts::absent");
+    assert!(
+        absent.iter().all(|target| !target.starts_with("v3/")),
+        "v4's ZodString has no only3: {absent:?}"
+    );
+}

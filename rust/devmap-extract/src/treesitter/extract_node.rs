@@ -147,6 +147,26 @@ pub(super) fn extract_node(
                     });
                 }
             }
+            // `self.type: types.ParamType = ..` declares the field's type, as a
+            // class-body annotation does. Recorded as a slot under the written
+            // name; the names inside it are referenced by their own nodes.
+            "assignment" => {
+                if let Some((field, written)) = python_self_field_annotation(node, source) {
+                    references.push(ExtractedReference {
+                        name: written,
+                        kind: ReferenceKind::Type,
+                        span: node_span(node),
+                        enclosing_symbol: enclosing_callable_qualified(
+                            node,
+                            source,
+                            file_symbol_name,
+                        ),
+                        assigned_to: Some(field),
+                        receiver_expr: None,
+                        access_mode: None,
+                    });
+                }
+            }
             "class_definition" => {
                 if let Some(n) = get_child_text(node, "name", source) {
                     symbols.push(ExtractedSymbol {

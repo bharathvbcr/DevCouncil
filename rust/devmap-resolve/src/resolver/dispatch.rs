@@ -550,6 +550,118 @@ impl Resolver {
             .then_some((prefix, method))
     }
 
+    /// The one in-repo extension method `method` an array receiver can mean:
+    /// `commands.argumentsForHelp()` with `commands: [Command.Type]`, or
+    /// `[Help.self].getHelpNames()`.
+    ///
+    /// An array has no declaration in the tree, so only an extension of `Array`,
+    /// of a protocol `Array` conforms to, or of the written array type can hold
+    /// the method. A name the standard library also gives arrays, and a name two
+    /// such extensions declare, bind nothing: which one runs is overload
+    /// resolution.
+    pub(super) fn swift_array_extension_method(
+        &self,
+        file: &str,
+        receiver: &str,
+        binding: Option<&LocalBinding>,
+        method: &str,
+    ) -> Option<(String, String)> {
+        const ARRAY_AND_ITS_PROTOCOLS: [&str; 7] = [
+            "Array",
+            "BidirectionalCollection",
+            "Collection",
+            "MutableCollection",
+            "RandomAccessCollection",
+            "RangeReplaceableCollection",
+            "Sequence",
+        ];
+        let array = match binding {
+            Some(local) if local.name == receiver => local.declared_type.as_deref()?,
+            _ => receiver,
+        };
+        // `[a: b]` is a dictionary, and `[a][0]` an element.
+        let inner = array.strip_prefix('[')?.strip_suffix(']')?;
+        if inner.contains([':', '[', ']']) || Self::swift_stdlib_array_method(method) {
+            return None;
+        }
+        let mut found: BTreeSet<&(String, String)> = BTreeSet::new();
+        for owner in ARRAY_AND_ITS_PROTOCOLS.into_iter().chain([array]) {
+            let key = (LangFamily::Swift, owner.to_string(), method.to_string());
+            found.extend(
+                self.type_methods
+                    .get(&key)
+                    .into_iter()
+                    .flatten()
+                    .filter(|hit| {
+                        self.candidate_is_visible_from(LangFamily::Swift, file, &hit.0, &hit.1)
+                    }),
+            );
+        }
+        let mut found = found.into_iter();
+        let only = found.next()?;
+        found.next().is_none().then(|| only.clone())
+    }
+
+    /// The methods the standard library gives every array.
+    fn swift_stdlib_array_method(method: &str) -> bool {
+        matches!(
+            method,
+            "allSatisfy"
+                | "append"
+                | "compactMap"
+                | "contains"
+                | "count"
+                | "difference"
+                | "distance"
+                | "drop"
+                | "dropFirst"
+                | "dropLast"
+                | "elementsEqual"
+                | "enumerated"
+                | "filter"
+                | "first"
+                | "firstIndex"
+                | "flatMap"
+                | "forEach"
+                | "formIndex"
+                | "index"
+                | "indices"
+                | "insert"
+                | "joined"
+                | "last"
+                | "lastIndex"
+                | "lexicographicallyPrecedes"
+                | "makeIterator"
+                | "map"
+                | "max"
+                | "min"
+                | "move"
+                | "partition"
+                | "popLast"
+                | "prefix"
+                | "randomElement"
+                | "reduce"
+                | "remove"
+                | "removeAll"
+                | "removeFirst"
+                | "removeLast"
+                | "removeSubrange"
+                | "replaceSubrange"
+                | "reserveCapacity"
+                | "reverse"
+                | "reversed"
+                | "shuffle"
+                | "shuffled"
+                | "sort"
+                | "sorted"
+                | "split"
+                | "starts"
+                | "suffix"
+                | "swapAt"
+                | "trimmingPrefix"
+        )
+    }
+
     pub(super) fn swift_chained_receiver(
         &self,
         file: &str,

@@ -1265,7 +1265,12 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// host-global property paths from call results, classify regex/array literals,
 /// and resolve DOM-typed local bindings and property chains without matching by
 /// `callee_name` alone. A v146 payload omits those optional fields.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "147";
+///
+/// 148: a Swift type written inside `[..]`, a tuple or a function type no longer
+/// types its parameter (`cs: [Command.Type]` was a `Command`, `m: [String: T]` a
+/// `String`), an array of an unnamed element is recorded as `[_]`, and a Python
+/// `self.field: T` files the field's written type as a receiver slot.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "148";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

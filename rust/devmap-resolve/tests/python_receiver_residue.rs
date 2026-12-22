@@ -832,3 +832,40 @@ fn a_three_segment_import_does_not_bind_the_prefix_module() {
         calls_from(&res, "main.py::g")
     );
 }
+
+/// `self.kind: types.Kind = ..` states the field's class where it is assigned.
+#[test]
+fn an_annotated_self_field_types_its_receiver() {
+    let types = "class Kind:\n    def label(self):\n        return 'k'\n\n\ndef convert(v):\n    return v\n";
+    let core = |annotation: &str| {
+        format!(
+            "import outside\nfrom typing import Optional\nfrom . import types\nfrom .types import Kind\n\n\nclass Param:\n    def __init__(self, v):\n        self.kind: {annotation} = types.convert(v)\n\n    def show(self):\n        return self.kind.label()\n"
+        )
+    };
+    let bound = |annotation: &str| {
+        let res = resolve(&[
+            ("pkg/__init__.py", ""),
+            ("pkg/types.py", types),
+            ("pkg/core.py", &core(annotation)),
+        ]);
+        assert!(
+            res.unresolved
+                .iter()
+                .all(|row| row.callee_name != annotation || !annotation.contains('.')),
+            "the slot is a fact, not a use: {:?}",
+            res.unresolved
+        );
+        reaches(&res, "pkg/core.py::Param.show", "pkg/types.py::Kind.label")
+    };
+    assert!(bound("types.Kind"));
+    assert!(bound("Kind"));
+    // A namesake from outside the repository, and the forms `z6` refuses.
+    for annotation in [
+        "outside.Kind",
+        "Optional[Kind]",
+        "list[Kind]",
+        "Kind | None",
+    ] {
+        assert!(!bound(annotation), "`{annotation}` typed the receiver");
+    }
+}
