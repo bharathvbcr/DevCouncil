@@ -377,11 +377,23 @@ impl StackLease {
         self.base_dir().join(BASE_SQLITE)
     }
 
-    /// Resolve `base.sqlite` relative to `worktree_root` instead of the
-    /// persisted absolute `self.worktree_root`, so a migrated worktree opens
-    /// its own local copy after a mount-path change.
+    /// Resolve `base.sqlite` for the live `worktree_root` instead of the
+    /// persisted absolute `self.worktree_root`, so a migrated worktree finds its
+    /// base after a mount-path change. As [`open_lane_base`] does, a Format-3
+    /// blob is looked up under the git dir the worktree is registered with, never
+    /// under the path the lease records.
     pub fn base_sqlite_path_for_root(&self, worktree_root: &Path) -> PathBuf {
-        stack_dir(worktree_root).join(BASE_SQLITE)
+        let shared = self
+            .base_blob_sha256
+            .as_deref()
+            .filter(|sha| self.format_version == STACK_FORMAT_VERSION && is_sha256_hex(sha))
+            .and_then(|sha| {
+                registered_common_git_dir(worktree_root)
+                    .map(|common| base_blob_dir(&common, sha))
+            });
+        shared
+            .unwrap_or_else(|| stack_dir(worktree_root))
+            .join(BASE_SQLITE)
     }
 
     /// Verify that `base_sqlite` matches this lease's recorded byte length and
