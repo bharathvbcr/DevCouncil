@@ -5,7 +5,10 @@ import path from "node:path";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
 
-import { verifyReleaseTrainManifest } from "../packages/shared-contracts/index.mjs";
+import {
+  verifyReleaseTrainManifest,
+  verifyManifest,
+} from "../packages/shared-contracts/index.mjs";
 import {
   applyVerifiedReleaseToManifest,
   dispatchReleaseTrain,
@@ -216,6 +219,16 @@ test("dispatchReleaseTrain verifies assets, updates manifest, and dispatches in 
     assert.equal(updated.repositories.DevCouncil.published_tag, "v0.2.5");
     assert.equal(updated.repositories.DevCouncil.published_installers_available, true);
     assert.equal(updated.repositories.DevCouncil.published_assets_complete, true);
+
+    // The workflow runs gen-docs next, which refuses a mirror that drifted.
+    const contractsDir = path.join(tmp, "packages/shared-contracts");
+    assert.deepEqual(verifyManifest(contractsDir).errors, []);
+    assert.deepEqual(
+      verifyReleaseTrainManifest(contractsDir, {
+        repoReleaseTrainPath: path.join(tmp, "protocols/release-train/v1.json"),
+      }).errors,
+      [],
+    );
   } finally {
     fs.rmSync(tmp, { recursive: true, force: true });
   }

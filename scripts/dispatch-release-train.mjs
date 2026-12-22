@@ -17,10 +17,11 @@
  */
 
 import { spawnSync } from "node:child_process";
+import { createHash } from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { readManifest, verifyManifest, verifyReleaseTrainManifest } from "../packages/shared-contracts/index.mjs";
+import { computeManifestDigest, readManifest, verifyManifest, verifyReleaseTrainManifest } from "../packages/shared-contracts/index.mjs";
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TAG_RE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$/;
@@ -184,7 +185,15 @@ export function dispatchReleaseTrain({
   if (updateManifest) {
     const updatedTrain = applyVerifiedReleaseToManifest(train, repoName, tag);
     if (!dryRun) {
-      fs.writeFileSync(manifestPath, `${JSON.stringify(updatedTrain, null, 2)}\n`, "utf8");
+      const text = `${JSON.stringify(updatedTrain, null, 2)}\n`;
+      fs.writeFileSync(manifestPath, text, "utf8");
+      // The bundled copy must stay byte-identical, and its digests with it, or
+      // every later manifest check (gen-docs runs next) refuses the promotion.
+      fs.writeFileSync(path.join(contractsDir, "release-train", "v1.json"), text, "utf8");
+      const promoted = readManifest(contractsDir);
+      promoted.files["release-train/v1.json"] = createHash("sha256").update(text).digest("hex");
+      promoted.digest = computeManifestDigest(promoted);
+      fs.writeFileSync(path.join(contractsDir, "manifest.json"), `${JSON.stringify(promoted, null, 2)}\n`, "utf8");
     }
     manifestUpdated = true;
   }
