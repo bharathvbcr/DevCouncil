@@ -4386,6 +4386,37 @@ impl Resolver {
                     }
                 }
             }
+            if !emitted && !implicit_candidate && crate::exp_impact_resolver_enabled() {
+                if let Some(recv) = call.receiver_expr.as_deref() {
+                    if let Some((target_file, target_symbol, receiver_type)) = self
+                        .exp_resolve_uninferred_receiver_target(
+                            family,
+                            &ext.file_path,
+                            call.caller_symbol.as_deref(),
+                            recv,
+                            &call.callee_name,
+                        )
+                    {
+                        let (edge_kind, details) =
+                            self.call_site_edge_kind(family, &target_file, &target_symbol);
+                        let exp_res = Arc::new(Resolution::ReceiverType {
+                            target_symbol: target_symbol.clone(),
+                            target_file: target_file.clone(),
+                            receiver_type,
+                        });
+                        edges.push(ResolvedEdge::resolved(
+                            ext.file_path.clone(),
+                            target_file.clone(),
+                            caller_sym.clone(),
+                            self.qualified_for(&target_file, &target_symbol),
+                            edge_kind,
+                            exp_res,
+                            details,
+                        ));
+                        emitted = true;
+                    }
+                }
+            }
             if !emitted && !implicit_candidate {
                 // D17 / R5: a call the ladder could not resolve is recorded,
                 // never dropped. Silence here is indistinguishable from

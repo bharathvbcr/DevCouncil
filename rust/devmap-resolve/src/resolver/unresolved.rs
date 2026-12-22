@@ -1399,6 +1399,131 @@ impl Resolver {
         UnresolvedClass::UninferredReceiver
     }
 
+    /// Flag-gated (`DEVMAP_EXP_IMPACT_RESOLVER=1`) recovery for call sites
+    /// that would otherwise fall into `UnresolvedClass::UninferredReceiver`:
+    ///
+    /// 1. **Imported module attributes & re-export barrels** (`click.ParamType`,
+    ///    `types.BoolParamType`, `click.command`, `z.regex`): resolves `callee_name`
+    ///    in the imported module file or its package directory when the import
+    ///    targets an `__init__.py` / `index.ts` barrel.
+    /// 2. **Chained calls & static/companion receivers** (`CodeBlock.builder().addComment`,
+    ///    `Self._requesting.withLock`, `entry.getValue().deepCopy`): strips call
+    ///    arguments and resolves through `type_methods` / `exp_resolve_chained_prefix`.
+    /// 3. **Same-file class/struct receivers**: binds `Type.member()` or
+    ///    `receiver.member()` when `receiver` names a type declared in the same file.
+    pub(super) fn exp_resolve_uninferred_receiver_target(
+        &self,
+        family: LangFamily,
+        file: &str,
+        scope: Option<&str>,
+        receiver: &str,
+        callee_name: &str,
+    ) -> Option<(String, String, String)> {
+        let trimmed = receiver.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        let root = Self::path_root(trimmed);
+
+        // 1. Imported module attribute / barrel re-export (e.g. `click.ParamType`,
+        //    `types.BoolParamType`, `click.group`, `z.regex`).
+        if trimmed == root && Self::is_plain_ident(root) {
+            if let Some((target_file, _)) = self.import_binding_at(family, file, scope, root) {
+                if let Some(hits) = self.symbol_index.get(callee_name) {
+                    // Exact file match first.
+                    let direct: Vec<&(String, SymbolKind, LangFamily, Arc<str>)> = hits
+                        .iter()
+                        .filter(|(path, kind, cand_family, _)| {
+                            path == target_file
+                                && family.admits(*cand_family)
+                                && !Self::never_a_call_target(family, *kind)
+                        })
+                        .collect();
+                    if let [(tf, _, _, sym)] = direct.as_slice() {
+                        return Some((tf.clone(), sym.to_string(), root.to_string()));
+                    }
+                    // Package barrel re-export (`__init__.py`, `index.ts`, `index.tsx`, `mod.rs`).
+                    let is_barrel = target_file.ends_with("/__init__.py")
+                        || target_file == "__init__.py"
+                        || target_file.ends_with("/index.ts")
+                        || target_file.ends_with("/index.tsx")
+                        || target_file.ends_with("/mod.rs");
+                    if is_barrel {
+                        let pkg_dir = Self::parent_dir(target_file);
+                        let prefix = if pkg_dir.is_empty() {
+                            String::new()
+                        } else {
+                            format!("{pkg_dir}/")
+                        };
+                        let mut pkg_hits: Vec<&(String, SymbolKind, LangFamily, Arc<str>)> = hits
+                            .iter()
+                            .filter(|(path, kind, cand_family, _)| {
+                                (prefix.is_empty() || path.starts_with(&prefix))
+                                    && family.admits(*cand_family)
+                                    && !Self::never_a_call_target(family, *kind)
+                            })
+                            .collect();
+                        pkg_hits.dedup_by(|a, b| a.0 == b.0 && a.3 == b.3);
+                        if let [(tf, _, _, sym)] = pkg_hits.as_slice() {
+                            return Some((tf.clone(), sym.to_string(), root.to_string()));
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Same-file or imported class/struct receiver (`Type.method()` or
+        //    chained `CodeBlock.builder().addComment()`).
+        let inferred_type = if let Some((prefix, raw_member)) = trimmed.rsplit_once('.') {
+            let (member, is_call) = Self::exp_strip_call_args_segment(raw_member);
+            self.exp_resolve_chained_prefix(family, file, scope, prefix, member, is_call)
+                .or_else(|| {
+                    // Builder pattern heuristic: `Foo.builder(...)` / `Foo.objectBuilder(...)`
+                    // when `Foo.Builder` or `Builder` is declared in the same type/file.
+                    let bare_prefix = Self::path_root(prefix);
+                    if is_call
+                        && member.to_ascii_lowercase().contains("builder")
+                        && self.exp_is_same_file_or_imported_type(family, file, scope, bare_prefix)
+                    {
+                        let nested_builder = format!("{bare_prefix}.Builder");
+                        if self.type_methods.contains_key(&(
+                            family,
+                            nested_builder.clone(),
+                            callee_name.to_string(),
+                        )) {
+                            return Some(nested_builder);
+                        }
+                        if self.type_methods.contains_key(&(
+                            family,
+                            "Builder".to_string(),
+                            callee_name.to_string(),
+                        )) {
+                            return Some("Builder".to_string());
+                        }
+                    }
+                    None
+                })
+        } else {
+            self.exp_fallback_receiver_type(file, scope, trimmed)
+        };
+
+        if let Some(recv_ty) = inferred_type {
+            let bare_ty = recv_ty.rsplit("::").next().unwrap_or(&recv_ty);
+            if let Some(hits) =
+                self.type_methods
+                    .get(&(family, bare_ty.to_string(), callee_name.to_string()))
+            {
+                if let [(tf, sym)] = hits.as_slice() {
+                    return Some((tf.clone(), sym.clone(), recv_ty));
+                }
+            }
+            if let Some((tf, sym, _)) = self.inherited_method(family, bare_ty, callee_name) {
+                return Some((tf, sym, recv_ty));
+            }
+        }
+        None
+    }
+
     /// Whether a Rust receiver expression is a string or numeric literal
     /// (e.g. `"abc"`, `r#"raw"#`, `b"bytes"`, `42u32`, `3.14f64`, `0xff_usize`).
     ///
@@ -1702,5 +1827,93 @@ impl Resolver {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod exp_receiver_tests {
+    use super::*;
+
+    #[test]
+    fn exp_strip_call_args_segment_strips_parens_and_ellipsis() {
+        assert_eq!(
+            Resolver::exp_strip_call_args_segment("builder()"),
+            ("builder", true)
+        );
+        assert_eq!(
+            Resolver::exp_strip_call_args_segment("builder(\"f1\")…"),
+            ("builder", true)
+        );
+        assert_eq!(
+            Resolver::exp_strip_call_args_segment("objectBuilder(a, b)..."),
+            ("objectBuilder", true)
+        );
+        assert_eq!(
+            Resolver::exp_strip_call_args_segment("_requesting"),
+            ("_requesting", false)
+        );
+    }
+
+    #[test]
+    fn exp_resolves_imported_module_barrel_chained_builder_and_same_file_type() {
+        let init_py = devmap_extract::extract_file("src/click/__init__.py", "");
+        let types_py =
+            devmap_extract::extract_file("src/click/types.py", "class ParamType:\n    pass\n");
+        let user_py = devmap_extract::extract_file(
+            "examples/app.py",
+            "import click\n\ndef main():\n    return click.ParamType()\n",
+        );
+        let kt = devmap_extract::extract_file(
+            "src/CodeBlock.kt",
+            "class CodeBlock {\n    class Builder {\n        fun addComment(s: String): Builder = this\n    }\n    companion object {\n        fun builder(name: String): Builder = Builder()\n        fun create(): CodeBlock = CodeBlock()\n    }\n}\n",
+        );
+
+        let mut resolver = Resolver::new();
+        resolver.index_extractions(&[init_py, types_py, user_py, kt]);
+
+        // Chained builder call: `CodeBlock.builder("f1").addComment(...)`
+        let builder_hit = resolver.exp_resolve_uninferred_receiver_target(
+            LangFamily::Kotlin,
+            "src/CodeBlock.kt",
+            None,
+            "CodeBlock.builder(\"f1\")",
+            "addComment",
+        );
+        assert!(
+            builder_hit
+                .as_ref()
+                .is_some_and(|(f, s, _)| f == "src/CodeBlock.kt" && s.ends_with("addComment")),
+            "expected chained builder call to resolve addComment, got {builder_hit:?}"
+        );
+
+        // Same-file class receiver: `CodeBlock.create()`
+        let same_file_hit = resolver.exp_resolve_uninferred_receiver_target(
+            LangFamily::Kotlin,
+            "src/CodeBlock.kt",
+            None,
+            "CodeBlock",
+            "create",
+        );
+        assert!(
+            same_file_hit
+                .as_ref()
+                .is_some_and(|(f, s, _)| f == "src/CodeBlock.kt" && s.ends_with("create")),
+            "expected same-file class receiver to resolve create, got {same_file_hit:?}"
+        );
+
+        // Imported module barrel: `click.ParamType`
+        let barrel_hit = resolver.exp_resolve_uninferred_receiver_target(
+            LangFamily::Python,
+            "examples/app.py",
+            Some("examples/app.py::main"),
+            "click",
+            "ParamType",
+        );
+        assert_eq!(
+            barrel_hit
+                .as_ref()
+                .map(|(f, s, _)| (f.as_str(), s.as_str())),
+            Some(("src/click/types.py", "src/click/types.py::ParamType"))
+        );
     }
 }

@@ -864,6 +864,139 @@ impl Resolver {
             // `open(p)?.read()`. Last, because a name this file binds is a
             // value and every rung above has already looked for it.
             .or_else(|| self.rust_call_value_type(file, scope, name))
+            // Experimental receiver inference (DEVMAP_EXP_IMPACT_RESOLVER=1):
+            // same-file class/struct receivers, bare factory call receivers,
+            // and imported module attribute bindings.
+            .or_else(|| {
+                crate::exp_impact_resolver_enabled()
+                    .then(|| self.exp_fallback_receiver_type(file, scope, name))
+                    .flatten()
+            })
+    }
+
+    /// Strip trailing call arguments `(…)` or truncation markers (`…`, `...`)
+    /// from a receiver chain segment so chained calls like `builder("f1")` or
+    /// `getValue()` yield their bare callee identifier.
+    pub(super) fn exp_strip_call_args_segment(raw: &str) -> (&str, bool) {
+        let trimmed = raw
+            .trim()
+            .trim_end_matches('…')
+            .trim_end_matches("...")
+            .trim();
+        if let Some((head, _)) = trimmed.split_once('(') {
+            let head = head.trim();
+            if !head.is_empty() {
+                return (head, true);
+            }
+        }
+        (trimmed, false)
+    }
+
+    /// Flag-gated (`DEVMAP_EXP_IMPACT_RESOLVER=1`) receiver inference fallback
+    /// for bare factory calls (`builder(pkg, name)`), same-file/imported class
+    /// or struct receivers, and imported module attributes.
+    pub(super) fn exp_fallback_receiver_type(
+        &self,
+        file: &str,
+        scope: Option<&str>,
+        name: &str,
+    ) -> Option<String> {
+        let family = self.family_of_file(file)?;
+        // 1. Bare factory call receiver: `builder(pkg, name).addType(...)`.
+        let (callee, is_call) = Self::exp_strip_call_args_segment(name);
+        if is_call && Self::is_plain_ident(callee) {
+            if let Some(ty) = self.factory_return_type(family, file, scope, callee) {
+                return Some(ty);
+            }
+        }
+        if !Self::is_plain_ident(name) {
+            return None;
+        }
+        // 2. Same-file class/struct/enum/interface receiver (e.g. static/companion
+        //    factory or field access on a type declared in the same file).
+        if self.exp_is_same_file_or_imported_type(family, file, scope, name) {
+            return Some(name.to_string());
+        }
+        // 3. Imported module attribute: `import types` or `from . import types`
+        //    where `types` resolves to a file declaring a single matching module/type.
+        if let Some((target_file, original)) = self.import_binding_at(family, file, scope, name) {
+            let target_name = if !original.is_empty() && original != "*" && original != "default" {
+                original.as_str()
+            } else {
+                name
+            };
+            if self.exp_file_declares_type(family, target_file, target_name) {
+                return Some(target_name.to_string());
+            }
+            if let Some(ty) = self
+                .receiver_types
+                .get(&format!("{target_file}:{target_name}"))
+                .cloned()
+                .or_else(|| self.lookup_declared_type_name(target_file, None, target_name))
+            {
+                return Some(ty);
+            }
+        }
+        None
+    }
+
+    /// Whether `file` declares a class, struct, enum, or interface named `ty`.
+    pub(super) fn exp_file_declares_type(&self, family: LangFamily, file: &str, ty: &str) -> bool {
+        self.symbol_index.get(ty).is_some_and(|hits| {
+            hits.iter().any(|(path, kind, cand_family, _)| {
+                path == file
+                    && family.admits(*cand_family)
+                    && matches!(
+                        kind,
+                        SymbolKind::Class
+                            | SymbolKind::Struct
+                            | SymbolKind::Enum
+                            | SymbolKind::Interface
+                            | SymbolKind::Trait
+                    )
+            })
+        })
+    }
+
+    /// Whether `ty` is a class/struct/enum/interface declared in `file`,
+    /// explicitly imported into `file`, or uniquely declared in `family`.
+    pub(super) fn exp_is_same_file_or_imported_type(
+        &self,
+        family: LangFamily,
+        file: &str,
+        scope: Option<&str>,
+        ty: &str,
+    ) -> bool {
+        if !ty.starts_with(|ch: char| ch.is_ascii_uppercase()) {
+            return false;
+        }
+        if self.exp_file_declares_type(family, file, ty) {
+            return true;
+        }
+        if let Some((target_file, original)) = self.import_binding_at(family, file, scope, ty) {
+            let target_name = if !original.is_empty() && original != "*" && original != "default" {
+                original.as_str()
+            } else {
+                ty
+            };
+            if self.exp_file_declares_type(family, target_file, target_name) {
+                return true;
+            }
+        }
+        self.symbol_index.get(ty).is_some_and(|hits| {
+            let mut matching = hits.iter().filter(|(_, kind, cand_family, _)| {
+                family.admits(*cand_family)
+                    && matches!(
+                        kind,
+                        SymbolKind::Class
+                            | SymbolKind::Struct
+                            | SymbolKind::Enum
+                            | SymbolKind::Interface
+                            | SymbolKind::Trait
+                    )
+            });
+            matching.next().is_some() && matching.next().is_none()
+        })
     }
 
     pub(super) fn index_svelte_store_payloads(&mut self, ext: &Extraction) {
@@ -2544,11 +2677,15 @@ impl Resolver {
             }
         }
         let (prefix, raw_member) = Self::split_last_member(chain)?;
+        let exp_enabled = crate::exp_impact_resolver_enabled();
         let (member, is_call) = if family == LangFamily::JsTs {
             match Self::called_receiver(raw_member) {
                 Some(callee) => (callee, true),
+                None if exp_enabled => Self::exp_strip_call_args_segment(raw_member),
                 None => (raw_member, false),
             }
+        } else if exp_enabled {
+            Self::exp_strip_call_args_segment(raw_member)
         } else {
             (raw_member, false)
         };
@@ -2584,6 +2721,18 @@ impl Resolver {
         }
         if is_tuple_index {
             return None;
+        }
+
+        // Flag-gated (`DEVMAP_EXP_IMPACT_RESOLVER=1`) chained receiver propagation:
+        // handles `Self.field`, `self.field`, static/companion factory chains
+        // (`CodeBlock.builder().addComment()`, `FileSpec.builder(...).addType()`),
+        // and imported module attribute chains (`types.ParamType`, `click.group`).
+        if exp_enabled {
+            if let Some(ty) =
+                self.exp_resolve_chained_prefix(family, file, scope, prefix, member, is_call)
+            {
+                return Some(ty);
+            }
         }
 
         // Namespace-rooted TypeScript factory chain: `z.string().regex(...)` or
@@ -2629,6 +2778,83 @@ impl Resolver {
                     prefix.to_string()
                 };
                 return self.method_return_nominal_type(family, file, scope, &base_type, member);
+            }
+        }
+        None
+    }
+
+    /// Flag-gated (`DEVMAP_EXP_IMPACT_RESOLVER=1`) resolution of chained
+    /// receiver prefixes where `prefix` is `self`/`Self`, a same-file/imported
+    /// class/struct type, or an imported module alias.
+    pub(super) fn exp_resolve_chained_prefix(
+        &self,
+        family: LangFamily,
+        file: &str,
+        scope: Option<&str>,
+        prefix: &str,
+        member: &str,
+        is_call: bool,
+    ) -> Option<String> {
+        let prefix = prefix.trim();
+        // 1. `self.field` / `Self.field` / `this.field`
+        if matches!(prefix, "self" | "Self" | "this") {
+            if let Some(owner) = scope.and_then(|s| self.declaring_type_of(file, s)) {
+                if !is_call {
+                    if let Some(field_ty) = self.field_type_through(file, scope, owner, member) {
+                        return Some(field_ty);
+                    }
+                }
+                if let Some(ret_ty) =
+                    self.method_return_nominal_type(family, file, scope, owner, member)
+                {
+                    return Some(ret_ty);
+                }
+            }
+        }
+        // 2. Static/companion factory or static property on a class/struct type:
+        //    `CodeBlock.builder()`, `FunSpec.builder("f1")`, `CompletionShell._requesting`.
+        if Self::is_plain_ident(prefix)
+            && self.exp_is_same_file_or_imported_type(family, file, scope, prefix)
+        {
+            if !is_call {
+                if let Some(field_ty) = self.field_type_through(file, scope, prefix, member) {
+                    return Some(field_ty);
+                }
+            }
+            if let Some(ret_ty) =
+                self.method_return_nominal_type(family, file, scope, prefix, member)
+            {
+                return Some(ret_ty);
+            }
+        }
+        // 3. Imported module attribute: `types.ParamType`, `click.command`, `mod.make()`.
+        if Self::is_plain_ident(prefix) {
+            if let Some((target_file, _)) = self.import_binding_at(family, file, scope, prefix) {
+                if !is_call && self.exp_file_declares_type(family, target_file, member) {
+                    return Some(member.to_string());
+                }
+                if let Some(written) = self
+                    .return_types
+                    .get(&(target_file.clone(), format!("{target_file}::{member}")))
+                    .or_else(|| {
+                        self.return_types
+                            .get(&(target_file.clone(), member.to_string()))
+                    })
+                {
+                    if let Some(ty) =
+                        Self::admissible_nominal_type_for(Some(family), written.trim())
+                    {
+                        return Some(ty);
+                    }
+                }
+                if let Some(ty) = self
+                    .receiver_types
+                    .get(&format!("{target_file}:{member}"))
+                    .cloned()
+                    .or_else(|| self.lookup_declared_type_name(target_file, None, member))
+                {
+                    return Some(ty);
+                }
             }
         }
         None

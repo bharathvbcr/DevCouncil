@@ -300,7 +300,7 @@ def aggregate_blast_arm(rows: list[dict], arm: str) -> dict:
             "macro_recall": compute_spread(rep_macro_r),
         },
     }
-    if arm in ("devmap_impact", "devmap_impact_legacy"):
+    if arm in ("devmap_impact", "devmap_impact_legacy", "devmap_impact_exp"):
         wi = sum(1 for r in rows if r[arm].get("walk_incomplete"))
         unavail = sum(1 for r in rows if r[arm].get("unavailable"))
         trunc = sum(1 for r in rows if r[arm].get("truncated"))
@@ -438,6 +438,112 @@ def evaluate_verdicts(blast_summary: dict, suspects_summary: dict) -> dict:
             "reasons": suspects_reasons,
         },
     }
+
+
+def evaluate_experimental_verdicts(
+    blast_summary: dict,
+    suspects_summary: dict,
+    suspects_rows: list[dict] | None = None,
+) -> dict | None:
+    """Evaluate flag-gated experimental arms against the pre-stated hypothesis thresholds."""
+    imp_exp = blast_summary.get("devmap_impact_exp")
+    susp_exp = suspects_summary.get("devmap_suspects_exp")
+    if not imp_exp and not susp_exp:
+        return None
+
+    out: dict = {}
+    if imp_exp:
+        imp_base = blast_summary.get("devmap_impact", {})
+        recall = float(imp_exp.get("micro_recall", 0.0))
+        precision = float(imp_exp.get("micro_precision", 0.0))
+        wi_rate = float(imp_exp.get("walk_incomplete_rate", 0.0))
+        med_wall = imp_exp.get("median_wall_s")
+        reasons: list[str] = []
+        if recall < BLAST_RECALL_THRESHOLD:
+            reasons.append(f"micro_recall {recall:.1%} < {BLAST_RECALL_THRESHOLD:.0%}")
+        if wi_rate > BLAST_INCOMPLETE_THRESHOLD:
+            reasons.append(f"walk_incomplete_rate {wi_rate:.1%} > {BLAST_INCOMPLETE_THRESHOLD:.0%}")
+        if precision < 0.151:
+            reasons.append(f"micro_precision {precision:.1%} < 15.1%")
+        if med_wall is not None and float(med_wall) >= 0.500:
+            reasons.append(f"median_wall_s {float(med_wall):.3f}s >= 0.500s")
+        verdict = "PASSED" if not reasons else "REFUTED"
+        if not reasons:
+            decision = "ADOPT"
+        elif recall < 0.700:
+            decision = "DROP"
+        elif recall > float(imp_base.get("micro_recall", 0.0)):
+            decision = "ITERATE"
+        else:
+            decision = "DROP"
+        out["devmap_impact_exp"] = {
+            "flag": "DEVMAP_EXP_IMPACT_RESOLVER=1",
+            "verdict": verdict,
+            "decision": decision,
+            "reasons": reasons,
+            "metrics": {
+                "micro_recall": recall,
+                "micro_precision": precision,
+                "walk_incomplete_rate": wi_rate,
+                "median_wall_s": med_wall,
+            },
+            "baseline_metrics": {
+                "micro_recall": imp_base.get("micro_recall"),
+                "micro_precision": imp_base.get("micro_precision"),
+                "walk_incomplete_rate": imp_base.get("walk_incomplete_rate"),
+                "median_wall_s": imp_base.get("median_wall_s"),
+            },
+        }
+
+    if susp_exp:
+        susp_base = suspects_summary.get("devmap_suspects", {})
+        blame = suspects_summary.get("git_blame_recency", {})
+        hit5 = float(susp_exp.get("hit_at_5", 0.0))
+        mrr = float(susp_exp.get("mrr", 0.0))
+        med_wall = susp_exp.get("median_wall_s")
+        blame_hit5 = float(blame.get("hit_at_5", 0.90))
+        ambig_zero_refusals = 0
+        if suspects_rows is not None:
+            for row in suspects_rows:
+                arm = row.get("devmap_suspects_exp") or {}
+                if "symptom_ambiguous" in (arm.get("unavailable") or []) and int(arm.get("candidates", 0)) == 0:
+                    ambig_zero_refusals += 1
+        reasons = []
+        if hit5 <= max(0.900, blame_hit5):
+            reasons.append(f"hit_at_5 {hit5:.1%} <= {max(0.900, blame_hit5):.1%}")
+        if mrr <= 0.660:
+            reasons.append(f"mrr {mrr:.3f} <= 0.660")
+        if ambig_zero_refusals > 0:
+            reasons.append(f"{ambig_zero_refusals} symptom_ambiguous zero-candidate refusal(s)")
+        if med_wall is not None and float(med_wall) >= 1.000:
+            reasons.append(f"median_wall_s {float(med_wall):.3f}s >= 1.000s")
+        verdict = "PASSED" if not reasons else "REFUTED"
+        if not reasons:
+            decision = "ADOPT"
+        elif hit5 <= 0.900:
+            decision = "ITERATE" if hit5 > float(susp_base.get("hit_at_5", 0.0)) else "DROP"
+        else:
+            decision = "ITERATE"
+        out["devmap_suspects_exp"] = {
+            "flag": "DEVMAP_EXP_SUSPECTS_FUSION=1",
+            "verdict": verdict,
+            "decision": decision,
+            "reasons": reasons,
+            "ambiguous_zero_candidate_refusals": ambig_zero_refusals,
+            "metrics": {
+                "hit_at_1": susp_exp.get("hit_at_1"),
+                "hit_at_5": hit5,
+                "mrr": mrr,
+                "median_wall_s": med_wall,
+            },
+            "baseline_metrics": {
+                "hit_at_1": susp_base.get("hit_at_1"),
+                "hit_at_5": susp_base.get("hit_at_5"),
+                "mrr": susp_base.get("mrr"),
+                "median_wall_s": susp_base.get("median_wall_s"),
+            },
+        }
+    return out
 
 
 @dataclass(frozen=True)
@@ -783,9 +889,16 @@ def _parse_impact_output(data: dict, def_file: str, query: str, wall: float) -> 
     }
 
 
-def _invoke_impact(devmap_bin: Path, db: Path, worktree: Path, query: str) -> tuple[int, dict]:
+def _invoke_impact(
+    devmap_bin: Path,
+    db: Path,
+    worktree: Path,
+    query: str,
+    extra_env: dict[str, str] | None = None,
+) -> tuple[int, dict]:
     proc = run_cmd(
         [str(devmap_bin), "--db", str(db), "--root", str(worktree), "--json", "--progress", "never", "impact", query],
+        extra_env=extra_env,
     )
     data = {}
     if proc.returncode == 0 and proc.stdout.strip():
@@ -804,6 +917,7 @@ def run_devmap_impact(
     def_file: str,
     *,
     qualified_first: bool = True,
+    extra_env: dict[str, str] | None = None,
 ) -> dict:
     t0 = time.perf_counter()
     if qualified_first and def_file:
@@ -814,9 +928,9 @@ def run_devmap_impact(
         fallback = f"{def_file}::{symbol}" if def_file else None
 
     query = primary
-    rc, data = _invoke_impact(devmap_bin, db, worktree, primary)
+    rc, data = _invoke_impact(devmap_bin, db, worktree, primary, extra_env=extra_env)
     if (rc != 0 or data.get("resolution") != "Available") and fallback:
-        rc2, data2 = _invoke_impact(devmap_bin, db, worktree, fallback)
+        rc2, data2 = _invoke_impact(devmap_bin, db, worktree, fallback, extra_env=extra_env)
         if rc2 == 0 and data2.get("resolution") == "Available":
             data = data2
             query = fallback
@@ -899,6 +1013,8 @@ def run_devmap_suspects(
     symptom_symbol: str,
     symptom_file: str,
     since_commit: str,
+    *,
+    extra_env: dict[str, str] | None = None,
 ) -> dict:
     t0 = time.perf_counter()
     primary = f"{symptom_file}::{symptom_symbol}" if symptom_file else symptom_symbol
@@ -907,6 +1023,7 @@ def run_devmap_suspects(
     proc = run_cmd(
         [str(devmap_bin), "--db", str(db), "--root", str(worktree), "--json", "--progress", "never",
          "suspects", query, "--since", since_commit],
+        extra_env=extra_env,
     )
     data = {}
     if proc.returncode == 0 and proc.stdout.strip():
@@ -919,6 +1036,7 @@ def run_devmap_suspects(
         proc2 = run_cmd(
             [str(devmap_bin), "--db", str(db), "--root", str(worktree), "--json", "--progress", "never",
              "suspects", fallback, "--since", since_commit],
+            extra_env=extra_env,
         )
         if proc2.returncode == 0 and proc2.stdout.strip():
             try:
@@ -1014,6 +1132,35 @@ def render_report(summary: dict) -> str:
     if not verdicts["regression_suspects"]["reasons"]:
         lines.append("  - Passed: `devmap suspects` beat `git blame` recency on Hit@5.")
 
+    exp_verdicts = summary.get("experimental_verdicts")
+    if isinstance(exp_verdicts, dict) and exp_verdicts:
+        lines.extend([
+            "",
+            "### Flag-Gated Experimental Study Verdicts",
+            "",
+        ])
+        if "devmap_impact_exp" in exp_verdicts:
+            ev = exp_verdicts["devmap_impact_exp"]
+            em = ev["metrics"]
+            lines.append(
+                f"- **`devmap impact` (`{ev['flag']}`):** **{ev['verdict']}** — Decision: **{ev['decision']}** "
+                f"(micro recall `{em['micro_recall']:.1%}`, micro precision `{em['micro_precision']:.1%}`, "
+                f"`walk_incomplete` `{em['walk_incomplete_rate']:.1%}`, median wall `{em['median_wall_s']:.3f}s`)"
+            )
+            for reason in ev.get("reasons") or []:
+                lines.append(f"  - Trigger: {reason}")
+        if "devmap_suspects_exp" in exp_verdicts:
+            ev = exp_verdicts["devmap_suspects_exp"]
+            em = ev["metrics"]
+            lines.append(
+                f"- **`devmap suspects` (`{ev['flag']}`):** **{ev['verdict']}** — Decision: **{ev['decision']}** "
+                f"(Hit@1 `{em['hit_at_1']:.1%}`, Hit@5 `{em['hit_at_5']:.1%}`, MRR `{em['mrr']:.3f}`, "
+                f"`symptom_ambiguous` zero-candidate refusals `{ev['ambiguous_zero_candidate_refusals']}`, "
+                f"median wall `{em['median_wall_s']:.3f}s`)"
+            )
+            for reason in ev.get("reasons") or []:
+                lines.append(f"  - Trigger: {reason}")
+
     lines.extend([
         "",
         "## 2. Blast-Radius Accuracy (DevMap vs `rg` and LSP)",
@@ -1023,6 +1170,7 @@ def render_report(summary: dict) -> str:
     ])
     arm_rows: list[tuple[str, str]] = [
         ("`devmap impact` (qualified-first)", "devmap_impact"),
+        ("`devmap impact` (`DEVMAP_EXP_IMPACT_RESOLVER=1`)", "devmap_impact_exp"),
         ("`devmap impact` (legacy bare-first)", "devmap_impact_legacy"),
         ("`devmap impact` (+ `unresolved_namesakes`)", "devmap_impact_with_namesakes"),
         ("`devmap blast` (`--since parent`)", "devmap_blast"),
@@ -1117,6 +1265,7 @@ def render_report(summary: dict) -> str:
     ])
     for label, key in [
         ("`devmap suspects` / `waylode_codeintel_suspects`", "devmap_suspects"),
+        ("`devmap suspects` (`DEVMAP_EXP_SUSPECTS_FUSION=1`)", "devmap_suspects_exp"),
         ("`git blame` recency (symptom file)", "git_blame_recency"),
     ]:
         m = susp["overall"].get(key)
@@ -1276,6 +1425,7 @@ def render_report(summary: dict) -> str:
         "  --devmap rust/target/release/devmap \\",
         f"  --cases-dir benchmarks/results/accuracy/{summary['run_id']} \\",
         f"  --repeats {prov['repeats']} \\",
+        *(["  --include-experimental-arms \\"] if prov.get("experimental_arms") else []),
         "  --out /tmp/accuracy-repro",
         "```",
         "",
@@ -1324,6 +1474,18 @@ def main(argv: list[str] | None = None) -> int:
         default=15.0,
         help="Timeout in seconds per adapter preflight probe (default: 15.0)",
     )
+    parser.add_argument(
+        "--include-experimental-arms",
+        action="store_true",
+        default=False,
+        help="Also run flag-gated experimental arms (DEVMAP_EXP_IMPACT_RESOLVER=1 and DEVMAP_EXP_SUSPECTS_FUSION=1)",
+    )
+    parser.add_argument(
+        "--skip-lsp",
+        action="store_true",
+        default=False,
+        help="Skip LSP baseline queries when external language servers are not installed on the host",
+    )
     args = parser.parse_args(argv)
     if args.repeats < 1:
         raise SystemExit("--repeats must be >= 1")
@@ -1365,12 +1527,13 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("rg binary not found on PATH")
 
     lsp_bins: dict[str, str] = {}
-    for r in corpus["repositories"]:
-        srv = r["lsp_server"]
-        b = resolve_lsp_binary(srv)
-        if not b:
-            raise SystemExit(f"LSP binary not found: {srv}")
-        lsp_bins[srv] = b
+    if not args.skip_lsp:
+        for r in corpus["repositories"]:
+            srv = r["lsp_server"]
+            b = resolve_lsp_binary(srv)
+            if not b:
+                raise SystemExit(f"LSP binary not found: {srv}")
+            lsp_bins[srv] = b
 
     binaries_prov: dict[str, dict[str, str]] = {
         "devmap": {
@@ -1430,6 +1593,7 @@ def main(argv: list[str] | None = None) -> int:
             local_susp: list[dict] = []
             local_loads: list[float] = []
             db_parent = scratch_root / f"db-{rname}-parent.sqlite"
+            db_parent_exp = scratch_root / f"db-{rname}-parent-exp.sqlite"
             db_commit = scratch_root / f"db-{rname}-commit.sqlite"
             db_until = scratch_root / f"db-{rname}-until.sqlite"
 
@@ -1449,6 +1613,28 @@ def main(argv: list[str] | None = None) -> int:
                     ),
                     args.repeats,
                 )
+                dm_imp_exp: dict | None = None
+                if args.include_experimental_arms:
+                    db_parent_exp.unlink(missing_ok=True)
+                    exp_env = {"DEVMAP_EXP_IMPACT_RESOLVER": "1"}
+                    build_pe = run_cmd(
+                        [str(devmap_bin), "--db", str(db_parent_exp), "--progress", "never", "build", "--full", str(wt)],
+                        extra_env=exp_env,
+                    )
+                    if build_pe.returncode != 0:
+                        raise RuntimeError(f"devmap exp build failed on {case['case_id']} parent: {build_pe.stderr[-500:]}")
+                    dm_imp_exp = run_repeated(
+                        lambda: run_devmap_impact(
+                            devmap_bin,
+                            db_parent_exp,
+                            wt,
+                            case["symbol"],
+                            case["def_file"],
+                            qualified_first=True,
+                            extra_env=exp_env,
+                        ),
+                        args.repeats,
+                    )
                 dm_imp_legacy = run_repeated(
                     lambda: run_devmap_impact(
                         devmap_bin, db_parent, wt, case["symbol"], case["def_file"], qualified_first=False
@@ -1465,19 +1651,27 @@ def main(argv: list[str] | None = None) -> int:
                     lambda: run_rg_baseline(wt, case["symbol"], case["def_file"], rmeta["extensions"], rg_bin),
                     args.repeats,
                 )
-                lsp_res = run_repeated(
-                    lambda: query_lsp_references(
-                        wt,
-                        case["def_file"],
-                        case["def_line"],
-                        case["def_col"],
-                        rmeta["language"],
-                        rmeta["lsp_server"],
-                        lsp_bins[rmeta["lsp_server"]],
-                        timeout_s=args.lsp_timeout,
-                    ),
-                    args.repeats,
-                )
+                if args.skip_lsp:
+                    lsp_res = {
+                        "ok": False,
+                        "error": "skipped (--skip-lsp)",
+                        "files": [],
+                        **compute_wall_stats([]),
+                    }
+                else:
+                    lsp_res = run_repeated(
+                        lambda: query_lsp_references(
+                            wt,
+                            case["def_file"],
+                            case["def_line"],
+                            case["def_col"],
+                            rmeta["language"],
+                            rmeta["lsp_server"],
+                            lsp_bins[rmeta["lsp_server"]],
+                            timeout_s=args.lsp_timeout,
+                        ),
+                        args.repeats,
+                    )
                 lsp_files = {f for f in lsp_res["files"] if f != case["def_file"]}
 
                 peer_results: dict[str, dict] = {}
@@ -1595,6 +1789,11 @@ def main(argv: list[str] | None = None) -> int:
                     "def_file": case["def_file"],
                     "ground_truth_count": len(gt),
                     "devmap_impact": _blast_arm_row(dm_imp),
+                    **(
+                        {"devmap_impact_exp": _blast_arm_row(dm_imp_exp)}
+                        if dm_imp_exp is not None
+                        else {}
+                    ),
                     "devmap_impact_legacy": _blast_arm_row(dm_imp_legacy),
                     "devmap_impact_with_namesakes": {
                         **compute_prf(set(dm_imp["files_with_namesakes"]), gt),
@@ -1645,6 +1844,20 @@ def main(argv: list[str] | None = None) -> int:
                     ),
                     args.repeats,
                 )
+                dm_susp_exp: dict | None = None
+                if args.include_experimental_arms:
+                    dm_susp_exp = run_repeated(
+                        lambda: run_devmap_suspects(
+                            devmap_bin,
+                            db_until,
+                            wt,
+                            case["symptom_symbol"],
+                            case["symptom_file"],
+                            case["since_commit"],
+                            extra_env={"DEVMAP_EXP_SUSPECTS_FUSION": "1"},
+                        ),
+                        args.repeats,
+                    )
                 blame_res = run_repeated(
                     lambda: run_git_blame_recency(wt, case["symptom_file"], case["since_commit"], case["until_commit"]),
                     args.repeats,
@@ -1658,6 +1871,34 @@ def main(argv: list[str] | None = None) -> int:
                     }
                     for rep in (dm_susp.get("repeat_results") or [dm_susp])
                 ]
+                dm_susp_exp_row: dict | None = None
+                if dm_susp_exp is not None:
+                    dm_exp_rank = compute_rank_metrics(dm_susp_exp["ranked_commits"], case["culprit_commit"])
+                    dm_exp_reps = [
+                        {
+                            **compute_rank_metrics(rep.get("ranked_commits", []), case["culprit_commit"]),
+                            "wall_s": rep.get("wall_s"),
+                        }
+                        for rep in (dm_susp_exp.get("repeat_results") or [dm_susp_exp])
+                    ]
+                    dm_susp_exp_row = {
+                        **dm_exp_rank,
+                        "query": dm_susp_exp["query"],
+                        "complete": dm_susp_exp["complete"],
+                        "refused": dm_susp_exp["refused"],
+                        "waylode_available": dm_susp_exp["waylode_available"],
+                        "waylode_walk_incomplete": dm_susp_exp["waylode_walk_incomplete"],
+                        "unavailable": dm_susp_exp["unavailable"],
+                        "cone_size": dm_susp_exp["cone_size"],
+                        "blamed_symbols": dm_susp_exp["blamed_symbols"],
+                        "wall_s": dm_susp_exp["wall_s"],
+                        "wall_samples_s": dm_susp_exp["wall_samples_s"],
+                        "wall_min_s": dm_susp_exp["wall_min_s"],
+                        "wall_median_s": dm_susp_exp["wall_median_s"],
+                        "wall_max_s": dm_susp_exp["wall_max_s"],
+                        "wall_iqr_s": dm_susp_exp["wall_iqr_s"],
+                        "repeat_metrics": dm_exp_reps,
+                    }
                 blame_repeat_metrics = [
                     {
                         **compute_rank_metrics(rep.get("ranked_commits", []), case["culprit_commit"]),
@@ -1694,6 +1935,11 @@ def main(argv: list[str] | None = None) -> int:
                         "wall_iqr_s": dm_susp["wall_iqr_s"],
                         "repeat_metrics": dm_susp_repeat_metrics,
                     },
+                    **(
+                        {"devmap_suspects_exp": dm_susp_exp_row}
+                        if dm_susp_exp_row is not None
+                        else {}
+                    ),
                     "git_blame_recency": {
                         **bl_rank,
                         "complete": blame_res["complete"],
@@ -1738,6 +1984,7 @@ def main(argv: list[str] | None = None) -> int:
 
     blast_arms = (
         "devmap_impact",
+        *(("devmap_impact_exp",) if args.include_experimental_arms else ()),
         "devmap_impact_legacy",
         "devmap_impact_with_namesakes",
         "devmap_blast",
@@ -1760,9 +2007,14 @@ def main(argv: list[str] | None = None) -> int:
         }
         for rname in repo_by_name
     }
+    suspects_arms = (
+        "devmap_suspects",
+        *(("devmap_suspects_exp",) if args.include_experimental_arms else ()),
+        "git_blame_recency",
+    )
     suspects_overall = {
         arm: aggregate_suspects_arm(suspects_rows, arm)
-        for arm in ("devmap_suspects", "git_blame_recency")
+        for arm in suspects_arms
     }
     suspects_by_repo = {
         rname: {
@@ -1770,12 +2022,13 @@ def main(argv: list[str] | None = None) -> int:
                 [r for r in suspects_rows if r["repo"] == rname],
                 arm,
             )
-            for arm in ("devmap_suspects", "git_blame_recency")
+            for arm in suspects_arms
         }
         for rname in repo_by_name
     }
 
     verdicts = evaluate_verdicts(blast_overall, suspects_overall)
+    exp_verdicts = evaluate_experimental_verdicts(blast_overall, suspects_overall, suspects_rows)
 
     now_utc = datetime.now(timezone.utc)
     summary = {
@@ -1787,6 +2040,7 @@ def main(argv: list[str] | None = None) -> int:
             "timestamp_utc": now_utc.strftime("%Y-%m-%dT%H:%M:%SZ"),
             "repeats": args.repeats,
             "offline_measurement": True,
+            "experimental_arms": bool(args.include_experimental_arms),
             "peer_adapters": [adapter.name for adapter, _ in peer_adapters],
             "excluded_owner_repos": sorted(EXCLUDED_OWNER_REPOS),
             "binaries": binaries_prov,
@@ -1816,6 +2070,7 @@ def main(argv: list[str] | None = None) -> int:
             "by_repo": suspects_by_repo,
         },
         "verdicts": verdicts,
+        **({"experimental_verdicts": exp_verdicts} if exp_verdicts else {}),
     }
 
     # Write outputs

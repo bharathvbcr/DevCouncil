@@ -173,6 +173,8 @@ describe("drift detection (--check)", () => {
         "benchmarks/results/accuracy/20261216-multirepo/summary.json",
         "benchmarks/results/accuracy/20261221-multirepo/REPORT.md",
         "benchmarks/results/accuracy/20261221-multirepo/summary.json",
+        "benchmarks/results/accuracy/20261222-exp-receiver-suspects-fusion/REPORT.md",
+        "benchmarks/results/accuracy/20261222-exp-receiver-suspects-fusion/summary.json",
       ]) {
         const dst = path.join(tmp, rel);
         fs.mkdirSync(path.dirname(dst), { recursive: true });
@@ -396,6 +398,8 @@ describe("validateComparisonClaims", () => {
         "benchmarks/results/accuracy/20261216-multirepo/summary.json",
         "benchmarks/results/accuracy/20261221-multirepo/REPORT.md",
         "benchmarks/results/accuracy/20261221-multirepo/summary.json",
+        "benchmarks/results/accuracy/20261222-exp-receiver-suspects-fusion/REPORT.md",
+        "benchmarks/results/accuracy/20261222-exp-receiver-suspects-fusion/summary.json",
       ]) {
         const dst = path.join(tmp, rel);
         fs.mkdirSync(path.dirname(dst), { recursive: true });

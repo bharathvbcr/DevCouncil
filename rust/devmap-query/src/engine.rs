@@ -1,7 +1,42 @@
 use devmap_analyze::traversal::{traverse_graph_indexed, TraversalLimits, TraversalStop};
 use devmap_extract::model::*;
 use devmap_resolve::model::*;
+pub use devmap_resolve::{exp_impact_resolver_enabled, EXP_IMPACT_RESOLVER_ENV};
 use devmap_store::{GenerationEdges, Store, StoredEdge, StoredSymbol};
+
+/// Optional environment variable overriding the walk depth ceiling when
+/// `DEVMAP_EXP_IMPACT_RESOLVER=1` is enabled (clamped to `1..=12`, default `6`).
+pub const EXP_IMPACT_MAX_DEPTH_ENV: &str = "DEVMAP_EXP_IMPACT_MAX_DEPTH";
+
+/// Default walk depth ceiling when `DEVMAP_EXP_IMPACT_RESOLVER=1` and the
+/// caller requested the default depth of 3.
+pub const EXP_IMPACT_DEFAULT_MAX_DEPTH: usize = 6;
+
+/// Hard upper bound on `DEVMAP_EXP_IMPACT_MAX_DEPTH`.
+pub const EXP_IMPACT_MAX_DEPTH_CEILING: usize = 12;
+
+/// Maximum ranked unresolved namesake sites promoted into `impact` edges
+/// under `DEVMAP_EXP_IMPACT_RESOLVER=1`.
+pub const EXP_MAX_PROMOTED_NAMESAKES: usize = 128;
+
+/// Resolve the configured experimental walk depth ceiling.
+pub fn exp_impact_max_depth() -> usize {
+    std::env::var(EXP_IMPACT_MAX_DEPTH_ENV)
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .map(|d| d.clamp(1, EXP_IMPACT_MAX_DEPTH_CEILING))
+        .unwrap_or(EXP_IMPACT_DEFAULT_MAX_DEPTH)
+}
+
+/// Compute effective inbound walk depth: unchanged when experimental mode is
+/// off, or raised from the default depth 3 to the experimental ceiling.
+pub(crate) fn effective_impact_max_depth(requested: usize, exp_enabled: bool) -> usize {
+    if exp_enabled && requested == 3 {
+        exp_impact_max_depth()
+    } else {
+        requested
+    }
+}
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -84,6 +119,56 @@ fn attach_composite_caveats<T>(
             note,
         ));
     }
+}
+
+/// Deterministically rank unresolved namesake sites for flag-gated promotion
+/// (`DEVMAP_EXP_IMPACT_RESOLVER=1`) using pure integer priority buckets:
+/// locality relative to `target_file`, classification strength, and lexical
+/// tie-breaking.
+pub(crate) fn rank_namesake_sites(sites: &mut [UnresolvedSite], target_file: &str) {
+    let target_parent = (!target_file.is_empty())
+        .then(|| Path::new(target_file).parent())
+        .flatten();
+    let target_top = (!target_file.is_empty())
+        .then(|| target_file.split('/').next())
+        .flatten();
+
+    sites.sort_by(|a, b| {
+        let key_of = |site: &UnresolvedSite| -> (u8, u8) {
+            let locality: u8 = if !target_file.is_empty() && site.source_file == target_file {
+                0
+            } else if target_parent.is_some()
+                && Path::new(&site.source_file).parent() == target_parent
+            {
+                1
+            } else if target_top.is_some() && site.source_file.split('/').next() == target_top {
+                2
+            } else {
+                3
+            };
+            let class_rank: u8 = match site.classification.as_str() {
+                "uninferred_receiver" | "unresolved_member" => 0,
+                "unresolved" | "ambiguous" => 1,
+                "dynamic_dispatch" | "dynamic" => 2,
+                _ => 3,
+            };
+            (locality, class_rank)
+        };
+        key_of(a).cmp(&key_of(b)).then_with(|| {
+            (
+                a.source_file.as_str(),
+                a.source_symbol.as_str(),
+                a.callee_name.as_str(),
+                a.receiver.as_deref().unwrap_or(""),
+            )
+                .cmp(&(
+                    b.source_file.as_str(),
+                    b.source_symbol.as_str(),
+                    b.callee_name.as_str(),
+                    b.receiver.as_deref().unwrap_or(""),
+                ))
+        })
+    });
 }
 
 fn validate_blast_cursor_bounds(cursor: Option<&BlastBandCursor>) -> anyhow::Result<()> {
@@ -1243,6 +1328,10 @@ impl<'a> StoreQueryEngine<'a> {
                 Request {
                     query: target.clone(),
                     token_budget: edge_budget,
+                    max_depth: effective_impact_max_depth(
+                        req.max_depth,
+                        exp_impact_resolver_enabled(),
+                    ),
                     ..req
                 },
                 None,
@@ -2182,16 +2271,22 @@ path, or `file::symbol` for both `from` and `to`"
         let target = normalized_query;
         let min_confidence = normalized_req.min_confidence;
         let token_budget = normalized_req.token_budget;
+        let exp_enabled = exp_impact_resolver_enabled();
+        let normalized_req = Request {
+            max_depth: effective_impact_max_depth(normalized_req.max_depth, exp_enabled),
+            ..normalized_req
+        };
         let mut response =
             self.traverse_over(&index, &direction, normalized_req, min_rung, access_modes)?;
         attach_component_note(&mut response, component);
-        self.attach_unresolved_namesakes(
+        self.attach_unresolved_namesakes_with_promotion(
             generation,
             &index,
             &target,
             min_confidence,
             token_budget,
             &mut response,
+            exp_enabled,
         )?;
         if let (Some(accounting), Some(namesakes)) = (
             response.access_accounting.as_mut(),
@@ -2263,6 +2358,168 @@ path, or `file::symbol` for both `from` and `to`"
             token_budget,
             response,
         )
+    }
+
+    /// Flag-gated (`DEVMAP_EXP_IMPACT_RESOLVER=1`) namesake attachment that
+    /// deterministically ranks unresolved namesake sites, promotes top-ranked
+    /// candidates into `response.items` as speculative edges, and preserves
+    /// structured honesty caveats while only flagging `walk_incomplete` when
+    /// sites were omitted/truncated or unchecked.
+    #[allow(clippy::too_many_arguments)]
+    fn attach_unresolved_namesakes_with_promotion(
+        &self,
+        generation: u32,
+        index: &GenerationEdges,
+        target: &str,
+        min_confidence: f32,
+        token_budget: u32,
+        response: &mut Response<ResolvedEdge>,
+        exp_promote: bool,
+    ) -> anyhow::Result<Option<String>> {
+        if !exp_promote {
+            return self.attach_unresolved_namesakes(
+                generation,
+                index,
+                target,
+                min_confidence,
+                token_budget,
+                response,
+            );
+        }
+        let starts = indexed_traversal_starts(index, target, true, min_confidence, &self.cancel)
+            .unwrap_or_default();
+        let mut namesakes = match self.unresolved_namesakes_many(
+            generation,
+            &[target.to_string()],
+            &starts,
+        )? {
+            NamesakeRead::NotApplicable => return Ok(None),
+            NamesakeRead::GenerationGone => {
+                let note = format!(
+                        "the unresolved ledger could not be read at generation {generation}, the one \
+                         these edges came from (it was pruned mid-query); callers the resolver could \
+                         not bind are not listed — ask again"
+                    );
+                response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                    crate::honesty::HonestyCategory::CoverageGap,
+                    None,
+                    note.clone(),
+                ));
+                return Ok(Some(note));
+            }
+            NamesakeRead::Read(namesakes) => namesakes,
+        };
+
+        let target_file = starts
+            .first()
+            .map(|(_, f)| f.clone())
+            .or_else(|| query_file(target).map(str::to_string))
+            .unwrap_or_default();
+        let target_symbol = starts
+            .first()
+            .map(|(s, _)| s.clone())
+            .unwrap_or_else(|| target.to_string());
+
+        rank_namesake_sites(&mut namesakes.sites, &target_file);
+
+        let mut existing: BTreeSet<(String, String)> = response
+            .items
+            .iter()
+            .map(|e| (e.source_file.clone(), e.source_symbol.clone()))
+            .collect();
+        let mut promoted = 0usize;
+        let mut omitted_from_promotion = 0usize;
+        for site in &namesakes.sites {
+            if !existing.insert((site.source_file.clone(), site.source_symbol.clone())) {
+                continue;
+            }
+            if promoted >= EXP_MAX_PROMOTED_NAMESAKES {
+                omitted_from_promotion += 1;
+                continue;
+            }
+            let resolution = std::sync::Arc::new(Resolution::AmbiguousGlobal {
+                candidates: vec![(target_file.clone(), target_symbol.clone())].into(),
+                family: family_of_path(&site.source_file),
+            });
+            response.items.push(ResolvedEdge::resolved(
+                site.source_file.clone(),
+                target_file.clone(),
+                site.source_symbol.clone(),
+                target_symbol.clone(),
+                EdgeKind::Calls,
+                resolution,
+                Some(format!("promoted_namesake:{}", site.classification)),
+            ));
+            promoted += 1;
+        }
+        if promoted > 0 {
+            let add = u32::try_from(promoted).unwrap_or(u32::MAX);
+            response.shown = response.shown.saturating_add(add);
+            response.total = response.total.saturating_add(add);
+        }
+
+        let full_len = namesakes.sites.len();
+        let site_budget = token_budget / 4;
+        let mut used = 0u32;
+        let mut keep = 0usize;
+        for site in &namesakes.sites {
+            let bytes = site.source_file.len()
+                + site.source_symbol.len()
+                + site.callee_name.len()
+                + site.receiver.as_deref().map_or(0, str::len)
+                + site.classification.len();
+            let cost = u32::try_from(bytes / BYTES_PER_TOKEN as usize)
+                .unwrap_or(u32::MAX)
+                .saturating_add(24);
+            if used.saturating_add(cost) > site_budget {
+                break;
+            }
+            used = used.saturating_add(cost);
+            keep += 1;
+        }
+        namesakes.sites.truncate(keep);
+        namesakes.sites_omitted = full_len.saturating_sub(keep);
+
+        // Preserve structured honesty caveats for promoted sites; only mark
+        // `walk_incomplete` when sites were truncated/omitted or unchecked.
+        let mut incomplete_note = None;
+        if promoted > 0 {
+            response.honesty.push(crate::honesty::HonestyCaveat::note(
+                crate::honesty::HonestyCategory::UnresolvedAttribution,
+                format!(
+                    "promoted {promoted} ranked unresolved namesake site(s) naming {} as speculative callers",
+                    namesakes.names.join(", ")
+                ),
+            ));
+        }
+        if namesakes.truncated || omitted_from_promotion > 0 {
+            let msg = format!(
+                "unresolved namesake promotion capped at {promoted} site(s) for {} ({} additional site(s) omitted)",
+                namesakes.names.join(", "),
+                omitted_from_promotion
+            );
+            incomplete_note = devmap_analyze::combine_reasons(incomplete_note, Some(msg.clone()));
+            response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                crate::honesty::HonestyCategory::UnresolvedAttribution,
+                Some(full_len),
+                msg,
+            ));
+        }
+        if namesakes.names_not_checked > 0 {
+            let msg = format!(
+                "the unresolved ledger was checked for {} name(s) only; {} more were not looked up (`unresolved_namesakes.names_not_checked`)",
+                namesakes.names.len(),
+                namesakes.names_not_checked,
+            );
+            incomplete_note = devmap_analyze::combine_reasons(incomplete_note, Some(msg.clone()));
+            response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                crate::honesty::HonestyCategory::UnresolvedAttribution,
+                Some(namesakes.names_not_checked),
+                msg,
+            ));
+        }
+        response.unresolved_namesakes = Some(namesakes);
+        Ok(incomplete_note)
     }
 
     fn attach_unresolved_namesakes_for_starts<T>(
@@ -9044,6 +9301,71 @@ mod conflict_and_merge_queue_verdict_tests {
         assert!(!empty.truncated);
         assert!(empty.candidates.is_empty());
         assert!(empty.paths.is_empty());
+    }
+
+    #[test]
+    fn exp_impact_depth_ceiling_is_flag_gated() {
+        // Default mode never alters requested depth.
+        assert_eq!(super::effective_impact_max_depth(3, false), 3);
+        assert_eq!(super::effective_impact_max_depth(1, false), 1);
+        assert_eq!(super::effective_impact_max_depth(5, false), 5);
+
+        // Experimental mode raises default depth 3 to the configured ceiling,
+        // while preserving explicit non-default depths.
+        let exp_default = super::effective_impact_max_depth(3, true);
+        assert!((1..=super::EXP_IMPACT_MAX_DEPTH_CEILING).contains(&exp_default));
+        assert_eq!(super::effective_impact_max_depth(2, true), 2);
+        assert_eq!(super::effective_impact_max_depth(9, true), 9);
+    }
+
+    #[test]
+    fn exp_rank_namesake_sites_orders_by_locality_and_classification() {
+        let mut sites = vec![
+            crate::model::UnresolvedSite {
+                source_file: "other/pkg/z.py".into(),
+                source_symbol: "f_other".into(),
+                callee_name: "run".into(),
+                receiver: Some("obj".into()),
+                classification: "dynamic_dispatch".into(),
+                withheld: None,
+            },
+            crate::model::UnresolvedSite {
+                source_file: "src/pkg/b.py".into(),
+                source_symbol: "f_sibling_unresolved".into(),
+                callee_name: "run".into(),
+                receiver: None,
+                classification: "unresolved".into(),
+                withheld: None,
+            },
+            crate::model::UnresolvedSite {
+                source_file: "src/pkg/c.py".into(),
+                source_symbol: "f_sibling_receiver".into(),
+                callee_name: "run".into(),
+                receiver: Some("ctx".into()),
+                classification: "uninferred_receiver".into(),
+                withheld: None,
+            },
+            crate::model::UnresolvedSite {
+                source_file: "src/pkg/target.py".into(),
+                source_symbol: "f_same_file".into(),
+                callee_name: "run".into(),
+                receiver: Some("self".into()),
+                classification: "uninferred_receiver".into(),
+                withheld: None,
+            },
+        ];
+
+        super::rank_namesake_sites(&mut sites, "src/pkg/target.py");
+        let ordered: Vec<&str> = sites.iter().map(|s| s.source_symbol.as_str()).collect();
+        assert_eq!(
+            ordered,
+            vec![
+                "f_same_file",
+                "f_sibling_receiver",
+                "f_sibling_unresolved",
+                "f_other",
+            ]
+        );
     }
 }
 
