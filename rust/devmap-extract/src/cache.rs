@@ -1265,7 +1265,10 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// host-global property paths from call results, classify regex/array literals,
 /// and resolve DOM-typed local bindings and property chains without matching by
 /// `callee_name` alone. A v146 payload omits those optional fields.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "147";
+/// v148 visits Rust `union_item` nodes, so a `union` emits a `Struct` symbol
+/// and its `Field` symbols have a parent that exists. A v147 Rust payload holds
+/// the fields alone.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "148";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

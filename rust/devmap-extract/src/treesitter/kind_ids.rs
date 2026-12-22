@@ -389,6 +389,7 @@ fn specialized_extract_kinds(lang: &str) -> Option<&'static [&'static str]> {
             "function_signature_item",
             "struct_item",
             "enum_item",
+            "union_item",
             "trait_item",
             "type_item",
             "const_item",
