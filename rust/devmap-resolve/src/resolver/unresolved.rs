@@ -1854,6 +1854,7 @@ mod exp_receiver_tests {
         );
     }
 
+    #[cfg(feature = "parse")]
     #[test]
     fn exp_resolves_imported_module_barrel_chained_builder_and_same_file_type() {
         let init_py = devmap_extract::extract_file("src/click/__init__.py", "");
