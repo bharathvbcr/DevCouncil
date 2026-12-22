@@ -226,13 +226,24 @@ fn host_code_naming_a_kernel_keeps_the_clause_for_its_callees() {
 /// The sites here are unreadable: a read of them fails the walk.
 #[test]
 fn literal_sites_are_not_read_when_no_metal_file_is_unread() {
-    let db = std::env::temp_dir().join(format!("devmap-literal-{}.sqlite", std::process::id()));
-    let _ = std::fs::remove_file(&db);
+    // Its own directory: the store writes sidecars beside the database.
+    let dir = std::env::temp_dir().join(format!("devmap-literal-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let db = dir.join("devmap.sqlite");
     let store = Store::open(&db).expect("store");
     write_corpus(
         &store,
-        &["tools/gen.py"],
-        &[("tools/gen.py", "def gen():\n    return 1\n")],
+        // A second, clean Go file: a language with no read file at all leaves
+        // the analysis `Ok`.
+        &["src/gen.go"],
+        &[
+            (
+                "src/gen.go",
+                "package tools\n\nfunc Gen() int { return 1 }\n",
+            ),
+            ("src/ok.go", "package tools\n\nfunc Ok() int { return 2 }\n"),
+        ],
         |_| {},
     );
     let changed = rusqlite::Connection::open(&db)
@@ -244,7 +255,7 @@ fn literal_sites_are_not_read_when_no_metal_file_is_unread() {
     let neighbors = engine.neighbors(&["src/lib.rs::entry".to_string()], 20_000, 0.0, 3);
     drop(engine);
     drop(store);
-    let _ = std::fs::remove_file(&db);
+    let _ = std::fs::remove_dir_all(&dir);
     let neighbors = neighbors.expect("no literal site is read");
     assert!(neighbors[0].callees.shown > 0, "entry calls helper");
     assert!(!carries_corpus_clause(
