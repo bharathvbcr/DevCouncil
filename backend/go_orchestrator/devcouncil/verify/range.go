@@ -122,11 +122,11 @@ type RangeResult struct {
 	ChangedFiles      []string             `json:"changed_files,omitempty"`
 	FirstChangedLines map[string]int       `json:"first_changed_lines,omitempty"`
 	UnscannedPaths    []string             `json:"unscanned_paths,omitempty"`
-	SensitiveFiles   []string             `json:"sensitive_files,omitempty"`
-	DependencyFiles  []string             `json:"dependency_files,omitempty"`
-	BinarySuppressed []string             `json:"binary_suppressed,omitempty"`
-	BinaryPaths      []string             `json:"binary_paths,omitempty"`
-	MovedGitlinks    []proc.GitlinkChange `json:"moved_gitlinks,omitempty"`
+	SensitiveFiles    []string             `json:"sensitive_files,omitempty"`
+	DependencyFiles   []string             `json:"dependency_files,omitempty"`
+	BinarySuppressed  []string             `json:"binary_suppressed,omitempty"`
+	BinaryPaths       []string             `json:"binary_paths,omitempty"`
+	MovedGitlinks     []proc.GitlinkChange `json:"moved_gitlinks,omitempty"`
 
 	Gaps             []Gap `json:"gaps,omitempty"`
 	BlockingGapCount int   `json:"blocking_gap_count"`
@@ -795,16 +795,16 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 		ChangedFiles:      copySorted(in.State.Changed),
 		FirstChangedLines: ParseFirstChangedLines(in.State.Diff),
 		UnscannedPaths:    copySorted(in.State.UnscannedPaths),
-		SensitiveFiles:   copySorted(in.State.SensitiveFiles),
-		DependencyFiles:  copySorted(in.State.DependencyFiles),
-		BinarySuppressed: copySorted(in.State.BinarySuppressed),
-		BinaryPaths:      copySorted(in.State.BinaryPaths),
-		MovedGitlinks:    append([]proc.GitlinkChange(nil), in.State.MovedGitlinks...),
-		Gaps:             []Gap{},
-		StubAllowed:      []Gap{},
-		RigorApplied:     []string{},
-		Degraded:         []RangeDegraded{},
-		Checks:           []CheckStatus{},
+		SensitiveFiles:    copySorted(in.State.SensitiveFiles),
+		DependencyFiles:   copySorted(in.State.DependencyFiles),
+		BinarySuppressed:  copySorted(in.State.BinarySuppressed),
+		BinaryPaths:       copySorted(in.State.BinaryPaths),
+		MovedGitlinks:     append([]proc.GitlinkChange(nil), in.State.MovedGitlinks...),
+		Gaps:              []Gap{},
+		StubAllowed:       []Gap{},
+		RigorApplied:      []string{},
+		Degraded:          []RangeDegraded{},
+		Checks:            []CheckStatus{},
 	}
 
 	if mode == "off" {
