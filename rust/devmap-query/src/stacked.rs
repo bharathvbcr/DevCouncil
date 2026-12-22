@@ -4864,8 +4864,7 @@ impl StackedStore {
         extractions.sort_by(|a, b| a.file_path.cmp(&b.file_path));
         cancel.check()?;
 
-        let mut resolver = resolver_with_manifests(&self.worktree_root)?;
-        cancel.check()?;
+        let mut resolver = resolver_with_manifests(&self.worktree_root, cancel)?;
         resolver.index_extractions(&extractions);
         cancel.check()?;
         let resolution = resolver.resolve_all(&extractions)?;
@@ -7419,9 +7418,16 @@ fn resolve_delta_stored_edges_with_affected(
 /// A resolver that knows the worktree's manifests, as a build's does. Without
 /// them a call by package name (a Rust integration test's `my_crate::api::f()`),
 /// a tsconfig path or a Go module path binds to nothing.
-fn resolver_with_manifests(root: &Path) -> Result<devmap_resolve::Resolver> {
+fn resolver_with_manifests(
+    root: &Path,
+    cancel: &crate::cancel::Cancel,
+) -> Result<devmap_resolve::Resolver> {
     let mut resolver = devmap_resolve::Resolver::new();
-    resolver.index_project_manifests(&devmap_extract::collect_project_manifests(root)?);
+    let manifests =
+        devmap_extract::gomod::collect_project_manifests_cancellable(root, cancel.flag());
+    // A walk stopped by the flag reports it as the query's own cancellation.
+    cancel.check()?;
+    resolver.index_project_manifests(&manifests?);
     Ok(resolver)
 }
 
@@ -7467,8 +7473,7 @@ fn resolve_full_merged_edges(
     extractions.sort_by(|a, b| a.file_path.cmp(&b.file_path));
 
     cancel.check()?;
-    let mut resolver = resolver_with_manifests(root)?;
-    cancel.check()?;
+    let mut resolver = resolver_with_manifests(root, cancel)?;
     resolver.index_extractions(&extractions);
     cancel.check()?;
     let res = resolver.resolve_all(&extractions)?;
