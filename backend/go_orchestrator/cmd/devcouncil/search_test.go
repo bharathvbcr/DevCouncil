@@ -364,3 +364,68 @@ exit 2
 		t.Fatalf("devmap argv = %v, want %v", invocations, wantArgs)
 	}
 }
+
+const qualifiedSearchDevmap = `
+if [ "$2" = "search" ]; then
+  printf '%s\n' "{\"items\":$SEARCH_ITEMS,\"hidden\":0,\"note\":\"file shadows a symbol\",\"walk_incomplete\":\"partial corpus\"}"
+  exit 0
+fi
+if [ "$2" = "status" ]; then
+  printf '%s\n' '{"generation_id":1,"node_count":10,"is_fresh":false}'
+  exit 0
+fi
+exit 2
+`
+
+const oneSearchItem = `[{"file_path":"a.go","kind":"Function","score":1.0,"source_span":"fn Foo","symbol_name":"Foo"}]`
+
+func TestSearchSymbolCarriesCompletenessMetadataInJSON(t *testing.T) {
+	root, _ := installFakeDevmapForSearch(t, qualifiedSearchDevmap)
+	t.Setenv("SEARCH_ITEMS", oneSearchItem)
+	stdout, restoreOut := swapStdout(t)
+	stderr, restoreErr := swapStderr(t)
+	code := dispatch([]string{"search", "Foo", "--type", "symbol", "--project-root", root, "--json"})
+	restoreErr()
+	restoreOut()
+
+	if code != 0 {
+		t.Fatalf("exit %d, want 0; stderr=%s stdout=%s", code, stderr.String(), stdout.String())
+	}
+	var res UnifiedSearchResult
+	if err := json.Unmarshal(stdout.Bytes(), &res); err != nil {
+		t.Fatalf("invalid json stdout %q: %v", stdout.String(), err)
+	}
+	if !res.Stale || res.Note != "file shadows a symbol" || !strings.Contains(strings.Join(res.Degraded, "\n"), "partial corpus") {
+		t.Fatalf("completeness metadata dropped: %s", stdout.String())
+	}
+}
+
+func TestSearchSymbolTextModeReportsQualificationsOnStderr(t *testing.T) {
+	for name, items := range map[string]string{"matches": oneSearchItem, "no matches": `[]`} {
+		t.Run(name, func(t *testing.T) {
+			root, _ := installFakeDevmapForSearch(t, qualifiedSearchDevmap)
+			t.Setenv("SEARCH_ITEMS", items)
+			stdout, restoreOut := swapStdout(t)
+			stderr, restoreErr := swapStderr(t)
+			code := dispatch([]string{"search", "Foo", "--type", "symbol", "--project-root", root})
+			restoreErr()
+			restoreOut()
+
+			if code != 0 {
+				t.Fatalf("exit %d, want 0; stderr=%s", code, stderr.String())
+			}
+			for _, want := range []string{
+				"note: file shadows a symbol\n",
+				"degraded: devmap says the answer is partial: partial corpus\n",
+				"degraded: the index is older than the working tree",
+			} {
+				if !strings.Contains(stderr.String(), want) {
+					t.Errorf("stderr lacks %q: %s", want, stderr.String())
+				}
+			}
+			if strings.Contains(stdout.String(), "degraded:") || strings.Contains(stdout.String(), "note:") {
+				t.Errorf("qualifications leaked to stdout: %s", stdout.String())
+			}
+		})
+	}
+}

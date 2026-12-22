@@ -3,6 +3,8 @@ package main
 import (
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/verify"
 )
 
 // `--coverage` is what makes the diff∩coverage gate reachable at all from a
@@ -106,5 +108,84 @@ func TestVerifyRefusesUnknownFlags(t *testing.T) {
 	}
 	if !strings.Contains(stderr.String(), "unknown flag") {
 		t.Errorf("stderr=%q", stderr.String())
+	}
+}
+
+func completeEvidenceFlags() []string {
+	return []string{
+		"--evidence-contract", "c.json", "--evidence-bundle", "b.json", "--evidence-artifacts-root", "artifacts",
+		"--expected-contract-sha256", strings.Repeat("a", 64), "--expected-capability-sha256", strings.Repeat("b", 64),
+		"--expected-run-id", "run-1", "--expected-session-id", "sess-1", "--expected-epoch", "3",
+	}
+}
+
+// The evidence flags go together. A partial set that ran anyway would report a
+// proof other than the one the operator asked for.
+func TestVerifyRefusesAnIncompleteEvidenceBundle(t *testing.T) {
+	complete := completeEvidenceFlags()
+	refused := map[string][]string{}
+	for i := 0; i < len(complete); i += 2 {
+		name := complete[i]
+		without := append(append([]string{}, complete[:i]...), complete[i+2:]...)
+		refused["without "+name] = append(without, "|"+name)
+		refused["valueless "+name] = []string{name, "|" + name}
+		// The next flag is not this one's value.
+		refused["flag for a value "+name] = []string{name, "--json", "|" + name}
+	}
+	for _, epoch := range []string{"0", "-1", "x"} {
+		args := completeEvidenceFlags()
+		args[len(args)-1] = epoch
+		refused["epoch "+epoch] = append(args, "|--expected-epoch")
+	}
+	for name, args := range refused {
+		t.Run(name, func(t *testing.T) {
+			want := strings.TrimPrefix(args[len(args)-1], "|")
+			stderr, restore := swapStderr(t)
+			code := dispatch(append([]string{"verify", "TASK-1"}, args[:len(args)-1]...))
+			restore()
+			if code != 2 || !strings.Contains(stderr.String(), want) {
+				t.Errorf("exit %d, want 2 naming %s; stderr=%s", code, want, stderr.String())
+			}
+		})
+	}
+}
+
+func TestVerifyEvidenceFlagsFillTheBundle(t *testing.T) {
+	var flags verifyEvidenceFlags
+	if bundle, err := flags.bundle(); bundle != nil || err != nil {
+		t.Fatalf("no flags gave a bundle: %+v, %v", bundle, err)
+	}
+	args := completeEvidenceFlags()
+	for i := 0; i < len(args); i += 2 {
+		if !flags.known(args[i]) {
+			t.Fatalf("%s is not an evidence flag", args[i])
+		}
+		flags.set(args[i], args[i+1])
+	}
+	got, err := flags.bundle()
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := verify.EvidenceBundle{
+		ContractPath: "c.json", BundlePath: "b.json", ArtifactsRoot: "artifacts",
+		ExpectedContractSHA256: strings.Repeat("a", 64), ExpectedCapabilitySHA256: strings.Repeat("b", 64),
+		ExpectedRunID: "run-1", ExpectedSessionID: "sess-1", ExpectedEpoch: 3,
+	}
+	if *got != want {
+		t.Errorf("bundle = %+v, want %+v", *got, want)
+	}
+}
+
+func TestVerifyUsageTextsNameTheEvidenceFlags(t *testing.T) {
+	help, restore := swapStderr(t)
+	dispatch([]string{"verify", "--help"})
+	restore()
+	top, restoreTop := swapStderr(t)
+	usage()
+	restoreTop()
+	for _, name := range verifyEvidenceFlagNames {
+		if !strings.Contains(help.String(), name) || !strings.Contains(top.String(), name) {
+			t.Errorf("a usage text does not name %s", name)
+		}
 	}
 }
