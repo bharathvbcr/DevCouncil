@@ -3800,8 +3800,10 @@ impl Daemon {
                                 if self.freshness_walk_blocked() {
                                     cache_push_due = Some(now + self.cache_push_debounce);
                                 } else {
-                                    cache_push_due = None;
+                                    // Without a relay it stays due: the store may settle
+                                    // before the client that configures one attaches.
                                     if let Some(creds) = state.cache_sync.credentials() {
+                                        cache_push_due = None;
                                         let latest_gen = self
                                             .store
                                             .status("daemon")
