@@ -705,6 +705,36 @@ impl Store {
         Ok(())
     }
 
+    /// Let each full-text index gather 4 MiB of postings before it writes a
+    /// segment, instead of FTS5's 1 MiB. A first load then writes and merges
+    /// fewer segments: 5.9 G instructions against 7.5 G for this repository's
+    /// three indexes. 16 and 64 MiB save 0.1 G more.
+    ///
+    /// The index keeps the setting. It is a ceiling on what one transaction
+    /// buffers, so a small write still uses little, and a search is unaffected.
+    #[cfg(feature = "parse")]
+    fn widen_fts_buffers_of_an_empty_store(tx: &Connection) -> Result<()> {
+        const POSTINGS_BYTES: i64 = 4 << 20;
+        let empty: bool =
+            tx.query_row("SELECT NOT EXISTS (SELECT 1 FROM file_payloads)", [], |row| {
+                row.get(0)
+            })?;
+        if !empty {
+            return Ok(());
+        }
+        let mut indexes = vec!["nodes_fts", "ask_fts"];
+        if Self::has_ask_body_fts(tx)? {
+            indexes.push("ask_body_fts");
+        }
+        for index in indexes {
+            tx.execute(
+                &format!("INSERT INTO {index} ({index}, rank) VALUES ('hashsize', ?1)"),
+                [POSTINGS_BYTES],
+            )?;
+        }
+        Ok(())
+    }
+
     /// Writes the symbols, full-text entries and literals of a payload.
     ///
     /// Called for every extraction that reaches a payload row. A
@@ -1805,6 +1835,10 @@ impl Store {
             .collect();
 
         let mut values = TextIds::open(&tx, LITERAL_VALUES)?;
+        {
+            let _charge = charge(&mut spent.fts);
+            Self::widen_fts_buffers_of_an_empty_store(&tx)?;
+        }
 
         if let Some(ref spilled_sidecar) = sidecars.streamed_extraction_payloads {
             let mut spilled_file = std::fs::File::open(spilled_sidecar.path()).map_err(|err| {
