@@ -139,7 +139,6 @@ func TestCLIRunnerStage4BuildsIsolatedBaseWorktreeWithoutClobberingHead(t *testi
 		t.Fatalf("prepareCheckout: %v", err)
 	}
 	workDir := checkout.workDir
-	baseWorktreeDir := filepath.Join(workDir, "base-worktree")
 
 	headClient := devmap.New(devmapBin, checkout.repoDir)
 	headClient.Env = append(append([]string(nil), checkout.baseEnv...), "GOTOOLCHAIN=local")
@@ -163,6 +162,13 @@ func TestCLIRunnerStage4BuildsIsolatedBaseWorktreeWithoutClobberingHead(t *testi
 		checkout.cleanup()
 		t.Fatalf("expected verified Stage 4 plan, got %+v", stage4Plan)
 	}
+
+	baseWorktrees, err := filepath.Glob(filepath.Join(workDir, "base-worktree-*"))
+	if err != nil || len(baseWorktrees) != 1 {
+		checkout.cleanup()
+		t.Fatalf("expected 1 base-worktree-* dir under %q, got %v (err=%v)", workDir, baseWorktrees, err)
+	}
+	baseWorktreeDir := baseWorktrees[0]
 
 	// Confirm checkout.repoDir is still at req.HeadSHA and its store was not modified.
 	repoHeadAfter := runGit(t, checkout.repoDir, "rev-parse", "HEAD")
