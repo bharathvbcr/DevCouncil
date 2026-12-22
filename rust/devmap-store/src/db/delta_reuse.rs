@@ -111,12 +111,6 @@ impl Store {
 #[cfg(feature = "parse")]
 const DELTA_ZSTD_LEVEL: i32 = 1;
 
-/// For the per-file blobs, which are small and encoded in parallel. Over 6,262
-/// files level 6 takes them from 31.4 to 24.1 MiB for 1.3 s of CPU; level 9
-/// saves 0.4 MiB more.
-#[cfg(feature = "parse")]
-const DELTA_FILE_ZSTD_LEVEL: i32 = 6;
-
 #[cfg(feature = "parse")]
 /// How much of a bucket's 64-bit fingerprint a dependency keeps.
 ///
@@ -1207,7 +1201,7 @@ fn decode_deps_blob(bytes: &[u8], dict: &[u64]) -> Result<Vec<u64>, String> {
 
 #[cfg(feature = "parse")]
 pub(crate) fn encode_zst_bincode<T: serde::Serialize>(value: &T) -> Result<Vec<u8>, String> {
-    let mut encoder = zstd::stream::Encoder::new(Vec::new(), DELTA_FILE_ZSTD_LEVEL)
+    let mut encoder = zstd::stream::Encoder::new(Vec::new(), DELTA_ZSTD_LEVEL)
         .map_err(|e| format!("zstd encoder init failed: {e}"))?;
     encoder
         .include_checksum(true)
