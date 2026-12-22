@@ -213,3 +213,36 @@ test("getDownstreamRepos follows DevCouncil -> Manvi -> GitPulse -> Jarvis order
   const promoted = applyVerifiedReleaseToManifest(train, "GitPulse", "v0.2.0-beta.2");
   assert.deepEqual(promoted.repositories.GitPulse.published_platforms, ["macos", "windows", "linux"]);
 });
+
+test("dispatchReleaseTrain fails closed when protocols/release-train/v1.json drifts from shared-contracts", () => {
+  const tmp = makeTempManifestDir();
+  try {
+    const rtPath = path.join(tmp, "protocols/release-train/v1.json");
+    const drifted = JSON.parse(fs.readFileSync(rtPath, "utf8"));
+    drifted.repositories.Manvi.required_schema_keys.push("unknown_key");
+    fs.writeFileSync(rtPath, `${JSON.stringify(drifted, null, 2)}\n`, "utf8");
+
+    assert.throws(
+      () =>
+        dispatchReleaseTrain({
+          root: tmp,
+          repoName: "DevCouncil",
+          tag: "v0.2.5",
+          dryRun: true,
+          releaseObj: {
+            tag_name: "v0.2.5",
+            draft: false,
+            assets: [
+              { name: "devmap-cli-installer.sh" },
+              { name: "devmap-cli-installer.ps1" },
+              { name: "release-compat.json" },
+              { name: "SHA256SUMS" },
+            ],
+          },
+        }),
+      /release-train\/v1\.json verification failed/,
+    );
+  } finally {
+    fs.rmSync(tmp, { recursive: true, force: true });
+  }
+});

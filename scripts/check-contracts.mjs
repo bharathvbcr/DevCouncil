@@ -12,7 +12,7 @@
 import { existsSync, readFileSync } from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { readDevmapTools, readSchemaVersions, verifyManifest } from "../packages/shared-contracts/index.mjs";
+import { readDevmapTools, readSchemaVersions, verifyManifest, verifyReleaseTrainManifest } from "../packages/shared-contracts/index.mjs";
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 
@@ -51,6 +51,11 @@ export function checkContracts(root = DEFAULT_ROOT) {
   } else if (readFileSync(repoV1Path, "utf8") !== readFileSync(pkgV1Path, "utf8")) {
     errors.push("protocols/schema-versions/v1.json differs from packages/shared-contracts/schema-versions/v1.json");
   }
+
+  const releaseTrainResult = verifyReleaseTrainManifest(pkgDir, {
+    repoReleaseTrainPath: path.join(root, "protocols", "release-train", "v1.json"),
+  });
+  errors.push(...releaseTrainResult.errors);
 
   const v1 = readSchemaVersions(pkgDir);
   /** @type {Array<{ file: string, constant: string, expected: number | string }>} */
