@@ -14,6 +14,7 @@
 # One row per step in <out>/runs.tsv: arm rep step ginstr wall_s peak_mb disk_mb
 #   disk_mb  db + wal + csr + every sidecar in the state directory, after the step
 # summary.txt gives min and median per step and each arm's ratio to the first.
+# IMPACT_TARGET names the exact symbol for q:impact (default: DevCouncil's Store).
 # SKIP_QUERIES=1 / SKIP_BUILDS_AFTER_COLD=1 narrow the run. A failing step is
 # reported and the script exits 1; it never writes a row for a failed step.
 set -u
@@ -54,7 +55,7 @@ for ((rep=1; rep<=REPS; rep++)); do
       run q:status status
       run q:search search resolve
       run q:explore explore save_generation_tx
-      run q:impact impact Store
+      run q:impact impact "${IMPACT_TARGET:-rust/devmap-store/src/db.rs::Store}"
       run q:dead dead
       run q:literals literals devmap
       run q:clones clones
