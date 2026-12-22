@@ -58,10 +58,12 @@ use crate::db::refusal;
 ///     9     13.29x        886 ms                 50 ms
 /// ```
 ///
-/// Level 1 is as small as level 3 on this data and the cheapest to write. The
-/// next ratio gain, level 9's two points, costs six times the write for a store
-/// whose biggest column is already 11x smaller.
-pub(crate) const ZSTD_LEVEL: i32 = 1;
+/// Level 9 since schema 46: with the row tables keyed by id, these documents
+/// are the largest table in the store, and level 9 takes 15% off them
+/// (109.6 to 92.6 MiB over 6,262 documents). It costs 1.3 ms a document on the
+/// serializer threads and nothing to read; level 12 costs twice that again for
+/// another 1%.
+pub(crate) const ZSTD_LEVEL: i32 = 9;
 
 /// The most a stored document may decompress to, and so the most a writer will
 /// store and a reader will allocate for one.
