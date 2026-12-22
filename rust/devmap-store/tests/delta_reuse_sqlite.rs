@@ -54,7 +54,6 @@ fn pre_migration_store_heals_delta_tables_falls_back_cleanly_and_updates_only_af
             "DROP TABLE IF EXISTS delta_patch_prior_payloads;
              DROP TABLE IF EXISTS delta_patch_meta;
              DROP TABLE IF EXISTS delta_resolver_patches;
-             DROP TABLE IF EXISTS delta_bucket_deps;
              DROP TABLE IF EXISTS delta_file_state;
              DROP TABLE IF EXISTS delta_resolution_meta;",
         )
@@ -70,11 +69,11 @@ fn pre_migration_store_heals_delta_tables_falls_back_cleanly_and_updates_only_af
         "pre-migration store without delta metadata must fall back to full build"
     );
     assert_eq!(store.delta_file_state_count().unwrap(), 0);
-    assert_eq!(store.delta_bucket_deps_count().unwrap(), 0);
+    assert_eq!(store.delta_dependency_count().unwrap(), 0);
     assert_eq!(store.delta_resolver_patch_count().unwrap(), 0);
 
     // Full build populates delta_resolution_meta, all 3 delta_file_state rows,
-    // and all 6 delta_bucket_deps rows.
+    // and all 6 dependencies.
     let mut deps_all: BTreeMap<String, Vec<u64>> = BTreeMap::new();
     for ext in &exts1 {
         deps_all.insert(ext.file_path.clone(), vec![101, 202]);
@@ -107,12 +106,11 @@ fn pre_migration_store_heals_delta_tables_falls_back_cleanly_and_updates_only_af
     );
     assert_eq!(store.delta_file_state_count().unwrap(), 3);
     assert_eq!(store.delta_file_state_count_at_generation(gen2).unwrap(), 3);
-    assert_eq!(store.delta_bucket_deps_count().unwrap(), 6);
+    assert_eq!(store.delta_dependency_count().unwrap(), 6);
     assert_eq!(store.delta_resolver_patch_count().unwrap(), 0);
 
     // Incremental build touching only `src/a.py` updates ONLY 1 row in
-    // `delta_file_state`, updates `delta_bucket_deps` only for `src/a.py`,
-    // appends 1 patch row to `delta_resolver_patches`, and does NOT rewrite
+    // `delta_file_state`, appends 1 patch row to `delta_resolver_patches`, and does NOT rewrite
     // `delta_resolution_meta.resolver_snapshot_blob`.
     let ext_a2 = extract_file("src/a.py", "def fa():\n    return 42\n");
     let exts2 = vec![ext_a2.clone(), ext_b, ext_c];
@@ -164,7 +162,7 @@ fn pre_migration_store_heals_delta_tables_falls_back_cleanly_and_updates_only_af
         "unaffected delta_file_state rows must stay untouched at the prior generation"
     );
     // `src/a.py` moved from [101, 202] -> [303] (1 row); b and c keep [101, 202] (4 rows).
-    assert_eq!(store.delta_bucket_deps_count().unwrap(), 5);
+    assert_eq!(store.delta_dependency_count().unwrap(), 5);
     assert_eq!(store.delta_resolver_patch_count().unwrap(), 1);
     assert!(store.check_delta_state_eligible(&limits).is_ok());
 
@@ -185,31 +183,6 @@ fn pre_migration_store_heals_delta_tables_falls_back_cleanly_and_updates_only_af
         );
         let sidecar_bytes = std::fs::read(store.resolver_snapshot_sidecar_path().unwrap()).unwrap();
         assert_eq!(sidecar_bytes, base_snapshot_blob);
-
-        // Confirm `EXPLAIN QUERY PLAN` for `delta_bucket_deps` uses PRIMARY KEY search.
-        let mut stmt = conn
-            .prepare(
-                "EXPLAIN QUERY PLAN
-                 SELECT DISTINCT p.path
-                   FROM delta_bucket_deps b
-                   JOIN paths p ON p.id = b.file_id
-                  WHERE b.bucket_id IN (?1)",
-            )
-            .unwrap();
-        let plan: Vec<String> = stmt
-            .query_map([303i64], |r| r.get::<_, String>(3))
-            .unwrap()
-            .map(|r| r.unwrap())
-            .collect();
-        let joined = plan.join(" | ");
-        assert!(
-            joined.contains("SEARCH b USING PRIMARY KEY"),
-            "delta_bucket_deps query must use PRIMARY KEY search, got: {joined}"
-        );
-        assert!(
-            !joined.contains("delta_file_state"),
-            "delta_bucket_deps query must never scan delta_file_state, got: {joined}"
-        );
     }
 
     // Verify targeted bucket lookup returns ONLY files depending on mutated buckets.
@@ -622,7 +595,7 @@ fn resolver_snapshot_sidecar_enforces_empty_sql_blob_retention_vacuum_and_fail_c
         );
     }
 
-    // Verify indexed delta_bucket_deps + seam_state_blob decode cleanly via load_delta_resolution_meta.
+    // Verify deps_blob + seam_state_blob decode cleanly via load_delta_resolution_meta.
     let (_meta, invalidated) = store
         .load_delta_resolution_meta(
             &std::collections::BTreeSet::from([11u64]),

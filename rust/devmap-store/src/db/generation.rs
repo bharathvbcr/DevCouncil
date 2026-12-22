@@ -1756,7 +1756,8 @@ impl Store {
                     |row| row.get::<_, i64>(0).map(|n| n as usize),
                 )?;
                 let edges: usize = snapshot.query_row(
-                    "SELECT COUNT(*) FROM generation_edges WHERE generation_id = ?1",
+                    "SELECT COUNT(*) FROM edge_facts
+                      WHERE valid_from <= ?1 AND (valid_to IS NULL OR valid_to > ?1)",
                     params![generation],
                     |row| row.get::<_, i64>(0).map(|n| n as usize),
                 )?;
@@ -4289,7 +4290,9 @@ generation {latest}; run `devmap status` to re-verify",
             return Ok(None);
         };
         let mut stmt = snapshot.prepare(&format!(
-            "SELECT l.value FROM {} WHERE l.qualified_name = ?2",
+            "SELECT v.text FROM {}
+               LEFT JOIN literal_values v ON v.id = l.value_id
+              WHERE l.owner_id = (SELECT id FROM symbol_texts WHERE text = ?2)",
             crate::db::LITERAL_SITES
         ))?;
         for name in qualified_names {
@@ -5862,7 +5865,7 @@ mod generation_checks_staleness {
         let changed = write(
             &f,
             writer,
-            "UPDATE edge_rows SET confidence = 0.2
+            "UPDATE edge_facts SET confidence = 0.2
               WHERE valid_to IS NULL AND resolution IS NOT NULL",
         );
         assert!(changed > 0, "the fixture must hold a resolved edge");

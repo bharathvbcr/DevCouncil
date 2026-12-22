@@ -1,3 +1,4 @@
+use super::interned::{literal_values_of, retire_literal_values};
 use super::{
     lock_conn, refusal, PageSizeConversion, Store, VacuumAction, VacuumOutcome, WalCheckpointMode,
     WalCheckpointResult,
@@ -127,6 +128,16 @@ fn refuse_dangling_references(tx: &Connection, parent: &str) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// What [`Store::delete_payload_rows`] removed that a caller acts on.
+pub(super) struct DeletedPayloadRows {
+    pub(super) fts: usize,
+    /// Dictionary texts that went with their last row: a [`TextIds`] that read
+    /// them must forget.
+    ///
+    /// [`TextIds`]: super::interned::TextIds
+    pub(super) literal_values: usize,
 }
 
 impl Store {
@@ -510,64 +521,58 @@ impl Store {
     /// Attempt to truncate the WAL and explicitly fall back to a non-blocking
     /// passive checkpoint when an active reader prevents truncation (S18).
     pub fn checkpoint_wal(&self) -> Result<WalCheckpointResult> {
-        fn run(conn: &Connection, pragma: &str) -> Result<(i64, i64, i64)> {
-            conn.query_row(pragma, [], |row| {
-                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-            })
-        }
-
         let conn = lock_conn(&self.conn)?;
-        let previous_busy_ms: i64 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
-        let previous_busy_ms = u64::try_from(previous_busy_ms)
-            .map_err(|_| refusal("SQLite returned a negative busy_timeout".to_string()))?;
-
-        // TRUNCATE honors busy_timeout and could otherwise monopolize the
-        // store mutex for seconds while a reader holds a snapshot. Bound the
-        // wait instead of removing it, then use PASSIVE as the non-blocking
-        // fallback.
-        //
-        // K2: the bound used to be zero, which is not a short wait — it is no
-        // wait at all, and it loses to any reader that happens to hold the WAL
-        // at that instant. PASSIVE then runs, and PASSIVE *cannot truncate*, so
-        // the pages an incremental vacuum just freed stayed in a WAL that grew
-        // to 109 MB while the main file never moved. A quarter of a second is
-        // long enough to outlast a transient reader and short enough that no
-        // build notices it.
-        conn.busy_timeout(Self::CHECKPOINT_BUSY_TIMEOUT)?;
-        let checkpoint = (|| {
-            let (busy, log_frames, checkpointed_frames) =
-                run(&conn, "PRAGMA wal_checkpoint(TRUNCATE)")?;
-            if busy == 0 {
-                return Ok(WalCheckpointResult {
-                    mode: WalCheckpointMode::Truncate,
-                    busy,
-                    log_frames,
-                    checkpointed_frames,
-                });
-            }
-
-            let (busy, log_frames, checkpointed_frames) =
-                run(&conn, "PRAGMA wal_checkpoint(PASSIVE)")?;
-            Ok(WalCheckpointResult {
-                mode: WalCheckpointMode::Passive,
+        let (busy, log_frames, checkpointed_frames) = Self::truncate_wal(&conn)?;
+        if busy == 0 {
+            return Ok(WalCheckpointResult {
+                mode: WalCheckpointMode::Truncate,
                 busy,
                 log_frames,
                 checkpointed_frames,
-            })
-        })();
-        let restored = conn.busy_timeout(std::time::Duration::from_millis(previous_busy_ms));
-        match (checkpoint, restored) {
-            (Err(error), _) => Err(error),
-            (Ok(_), Err(error)) => Err(error),
-            (Ok(result), Ok(())) => Ok(result),
+            });
         }
+        let (busy, log_frames, checkpointed_frames) =
+            conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
+                Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+            })?;
+        Ok(WalCheckpointResult {
+            mode: WalCheckpointMode::Passive,
+            busy,
+            log_frames,
+            checkpointed_frames,
+        })
+    }
+
+    /// `PRAGMA wal_checkpoint(TRUNCATE)` with a bounded wait: `(busy, frames in
+    /// the log, frames checkpointed)`.
+    ///
+    /// TRUNCATE honors busy_timeout and could otherwise monopolize the store
+    /// mutex for seconds while a reader holds a snapshot. Bound the wait instead
+    /// of removing it; the caller falls back on what does not block.
+    ///
+    /// K2: the bound used to be zero, which is not a short wait — it is no wait
+    /// at all, and it loses to any reader that happens to hold the WAL at that
+    /// instant. PASSIVE then runs, and PASSIVE *cannot truncate*, so the pages
+    /// an incremental vacuum just freed stayed in a WAL that grew to 109 MB
+    /// while the main file never moved. A quarter of a second is long enough to
+    /// outlast a transient reader and short enough that no build notices it.
+    pub(super) fn truncate_wal(conn: &Connection) -> Result<(i64, i64, i64)> {
+        let previous_ms: i64 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+        let previous_ms = u64::try_from(previous_ms)
+            .map_err(|_| refusal("SQLite returned a negative busy_timeout".to_string()))?;
+        conn.busy_timeout(Self::CHECKPOINT_BUSY_TIMEOUT)?;
+        let checkpoint = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        });
+        conn.busy_timeout(std::time::Duration::from_millis(previous_ms))?;
+        checkpoint
     }
 
     /// Populate `nodes_fts` from every retained payload's symbols in `tx`.
     ///
     /// Separated so in-place repair and the clean-clone fallback share the
     /// exact same symbol query and rowid encoding.
-    fn populate_fts_in_tx(tx: &Connection) -> Result<()> {
+    pub(super) fn populate_fts_in_tx(tx: &Connection) -> Result<()> {
         let collected = Self::read_fts_source_rows(tx)?;
         Self::insert_fts_rows(tx, &collected)
     }
@@ -634,19 +639,15 @@ impl Store {
         };
 
         let mut conn = lock_conn(&self.conn)?;
-        let definition: String = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'nodes_fts'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| {
-                refusal(
-                    "this store has no `nodes_fts` table to repair; it is not a current \
-                     DevMap store — run `devmap build`",
-                )
-            })?;
+        if !Self::relation_is_table(&conn, "nodes_fts")? {
+            return Err(refusal(
+                "this store has no `nodes_fts` table to repair; it is not a current \
+                 DevMap store — run `devmap build`",
+            ));
+        }
+        // The declared layout, not the stored one: a store whose index was too
+        // damaged to rebuild when it migrated still has the old one.
+        let definition = crate::schema::V46_NODES_FTS;
 
         let is_corrupt = |error: &rusqlite::Error| {
             error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt)
@@ -680,14 +681,7 @@ impl Store {
 
         let in_place = (|| -> Result<InPlaceOutcome> {
             let tx = conn.transaction()?;
-            if let Err(error) = tx.execute_batch("DROP TABLE nodes_fts") {
-                return if is_corrupt(&error) {
-                    Ok(InPlaceOutcome::NeedsCleanClone(error))
-                } else {
-                    Err(error)
-                };
-            }
-            if let Err(error) = tx.execute_batch(&definition) {
+            if let Err(error) = tx.execute_batch(definition) {
                 return if is_corrupt(&error) {
                     Ok(InPlaceOutcome::NeedsCleanClone(error))
                 } else {
@@ -752,7 +746,7 @@ impl Store {
             self.repair_fts_by_clean_clone(
                 &mut conn,
                 db_path,
-                &definition,
+                definition,
                 ask_definition.as_deref(),
                 ask_body_definition.as_deref(),
             )?;
@@ -1022,7 +1016,10 @@ impl Store {
     /// replacement of a budget refusal, by the reconciliation of a reused
     /// payload whose symbols no longer match the extraction in hand, and --
     /// through [`Store::delete_unreferenced_payloads`] -- by retention.
-    pub(super) fn delete_payload_rows(tx: &Connection, payload_id: i64) -> Result<usize> {
+    pub(super) fn delete_payload_rows(
+        tx: &Connection,
+        payload_id: i64,
+    ) -> Result<DeletedPayloadRows> {
         let low = payload_id << crate::schema::NODE_ORD_BITS;
         let high = low + i64::from(crate::schema::MAX_NODES_PER_PAYLOAD);
         let fts = tx
@@ -1034,15 +1031,20 @@ impl Store {
             .execute(params![low, high])?;
         tx.prepare_cached("DELETE FROM payload_nodes WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
-        tx.prepare_cached("DELETE FROM payload_clone_blocks WHERE payload_id = ?1")?
+        tx.prepare_cached("DELETE FROM clone_block_rows WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
-        tx.prepare_cached("DELETE FROM payload_literals WHERE payload_id = ?1")?
+        let values = literal_values_of(tx, "payload_id = ?1", &[&payload_id])?;
+        tx.prepare_cached("DELETE FROM literal_rows WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
+        let literal_values = retire_literal_values(tx, &values)?;
         tx.prepare_cached("DELETE FROM payload_routes WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM payload_route_sites WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
-        Ok(fts)
+        Ok(DeletedPayloadRows {
+            fts,
+            literal_values,
+        })
     }
 
     /// The identity of one symbol: its payload and its place in that payload,
@@ -1147,7 +1149,7 @@ impl Store {
         }
         let mut fts_rows = 0;
         for payload_id in &orphans {
-            fts_rows += Self::delete_payload_rows(tx, *payload_id)?;
+            fts_rows += Self::delete_payload_rows(tx, *payload_id)?.fts;
             tx.prepare_cached("DELETE FROM file_payloads WHERE payload_id = ?1")?
                 .execute(params![payload_id])?;
         }
@@ -1342,7 +1344,7 @@ impl Store {
         // lookups and cost a cold `impact` 40 ms — see `VALIDITY_RANGE_TABLES`.
         let cutoff = *retained.iter().min().expect("retained is non-empty");
         tx.execute(
-            "DELETE FROM edge_rows WHERE valid_to IS NOT NULL AND valid_to <= ?1",
+            "DELETE FROM edge_facts WHERE valid_to IS NOT NULL AND valid_to <= ?1",
             params![cutoff],
         )?;
         let ledger_rows_deleted = tx.execute(
@@ -1435,8 +1437,8 @@ impl Store {
             "DELETE FROM paths WHERE id NOT IN (SELECT file_id FROM file_payloads)
                 AND id NOT IN (SELECT file_id FROM file_rows)
                 AND id NOT IN (SELECT file_id FROM digest_rows)
-                AND id NOT IN (SELECT source_file_id FROM edge_rows)
-                AND id NOT IN (SELECT target_file_id FROM edge_rows)
+                AND id NOT IN (SELECT source_file_id FROM edge_facts)
+                AND id NOT IN (SELECT target_file_id FROM edge_facts)
                 AND id NOT IN (SELECT source_file_id FROM ledger_rows)
                 AND id NOT IN (SELECT file_id FROM ledger_texts)",
             [],

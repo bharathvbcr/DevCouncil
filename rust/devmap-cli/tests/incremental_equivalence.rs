@@ -312,7 +312,12 @@ fn age_payloads(conn: &rusqlite::Connection, analyzer: Option<&str>) -> usize {
         )
         .unwrap();
     }
-    for table in ["payload_nodes", "payload_literals", "file_payloads"] {
+    for table in [
+        "payload_nodes",
+        "literal_rows",
+        "clone_block_rows",
+        "file_payloads",
+    ] {
         conn.execute(&format!("DELETE FROM {table} WHERE {ORPHAN}"), [])
             .unwrap();
     }
@@ -373,7 +378,7 @@ fn drop_stored_edges(root: &std::path::Path, keep_source: &str, drop_count: usiz
             // `edge_id`. Only currently-valid rows are removed — a closed row
             // is already invisible to the latest generation, so deleting one
             // would not reproduce anything.
-            "DELETE FROM edge_rows
+            "DELETE FROM edge_facts
              WHERE valid_to IS NULL
                AND edge_id IN (
                  SELECT e.edge_id FROM edge_rows e
@@ -633,7 +638,7 @@ fn an_incremental_build_equals_a_cold_build_under_random_churn() {
                 let index = live[rng.pick(live.len())];
                 let conn = rusqlite::Connection::open(db_path(&root)).unwrap();
                 conn.execute(
-                    "DELETE FROM edge_rows
+                    "DELETE FROM edge_facts
                       WHERE valid_to IS NULL
                         AND edge_id IN (
                           SELECT edge_id FROM edge_rows WHERE valid_to IS NULL LIMIT 2
@@ -4442,8 +4447,13 @@ fn non_lsp_builds_do_not_emit_legacy_json_zst_reuse_blobs() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+fn recorded_dependencies(db: &std::path::Path) -> usize {
+    let store = devmap_store::Store::open_read_only(db).unwrap();
+    store.delta_dependency_count().unwrap()
+}
+
 /// A 1-file delta edit must NOT rewrite `delta_resolution_meta.resolver_snapshot_blob`,
-/// must populate `delta_bucket_deps` and `delta_resolver_patches`, must replay
+/// must record each file's dependencies and `delta_resolver_patches`, must replay
 /// patches accurately across consecutive edits, must compact cleanly back to
 /// zero patch rows at `DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD`, and must match
 /// a cold `--full` build on every query.
@@ -4458,7 +4468,7 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
     let cold_gen = cold["generation_id"].as_u64().unwrap() as i64;
 
     let db = db_path(&root);
-    let (base_meta_gen, base_snapshot_blob, base_bucket_rows): (i64, Vec<u8>, i64) = {
+    let (base_meta_gen, base_snapshot_blob, base_dependencies): (i64, Vec<u8>, usize) = {
         let conn = rusqlite::Connection::open(&db).unwrap();
         let (g, blob): (i64, Vec<u8>) = conn
             .query_row(
@@ -4473,12 +4483,10 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
             })
             .unwrap();
         assert_eq!(patches, 0, "cold build must start with 0 resolver patches");
-        let buckets: i64 = conn
-            .query_row("SELECT COUNT(*) FROM delta_bucket_deps", [], |r| r.get(0))
-            .unwrap();
+        let buckets = recorded_dependencies(&db);
         assert!(
             buckets > 0,
-            "cold build must populate delta_bucket_deps inverted index"
+            "cold build must record what each file depends on"
         );
         (g, blob, buckets)
     };
@@ -4587,34 +4595,40 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
             patch_meta_after, 0,
             "compaction must clear delta_patch_meta"
         );
-        let buckets_after: i64 = conn
-            .query_row("SELECT COUNT(*) FROM delta_bucket_deps", [], |r| r.get(0))
-            .unwrap();
         assert_eq!(
-            buckets_after, base_bucket_rows,
-            "delta_bucket_deps row count must remain bounded across edits"
+            recorded_dependencies(&db),
+            base_dependencies,
+            "the recorded dependencies must remain bounded across edits"
         );
     }
     assert_full_build_and_query_parity_with_cold(&root, "indexed-delta-post-compaction");
 
-    // Verify clean fallback if `delta_bucket_deps` is emptied or
+    // Verify clean fallback if a `deps_blob` is cut short or
     // `delta_resolver_patches` is corrupted.
     {
         let conn = rusqlite::Connection::open(&db).unwrap();
-        conn.execute("DELETE FROM delta_bucket_deps", []).unwrap();
+        let cut = conn
+            .execute(
+                "UPDATE delta_file_state
+                    SET deps_blob = substr(deps_blob, 1, length(deps_blob) - 2)
+                  WHERE length(deps_blob) > 8",
+                [],
+            )
+            .unwrap();
+        assert!(cut > 0);
     }
     std::fs::write(
         src.join("mod_18.py"),
         "def leaf_18():\n    return 1818\n\n\ndef caller_18():\n    return leaf_18() + 1\n",
     )
     .unwrap();
-    let fallback_buckets = build_json(&root);
+    let fallback_deps = build_json(&root);
     assert_eq!(
-        fallback_buckets["delta_index_used"].as_bool(),
+        fallback_deps["delta_index_used"].as_bool(),
         Some(false),
-        "empty delta_bucket_deps must fall back cleanly to full build: {fallback_buckets}"
+        "a truncated deps_blob must fall back cleanly to full build: {fallback_deps}"
     );
-    assert_full_build_and_query_parity_with_cold(&root, "indexed-delta-empty-buckets-fallback");
+    assert_full_build_and_query_parity_with_cold(&root, "indexed-delta-truncated-deps-fallback");
 
     // Corrupt a pending patch row's JSON and verify clean fallback.
     std::fs::write(
@@ -4647,7 +4661,6 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
 
     let _ = std::fs::remove_dir_all(&root);
 }
-
 
 /// A 1-file body-only delta build must keep Stage 2 and Stage 3 scoped to
 /// affected files: it decodes only the affected `delta_file_state` and

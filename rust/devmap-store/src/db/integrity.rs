@@ -396,8 +396,7 @@ impl Store {
                     0,
                     0,
                 )?;
-                let busy: i64 =
-                    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+                let (busy, _, _) = Self::truncate_wal(conn)?;
                 if busy != 0 {
                     checkpoint_busy = true;
                     break;

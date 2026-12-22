@@ -3136,7 +3136,7 @@ fn append_kinds(sql: &mut String, params: &mut Vec<Box<dyn ToSql>>, kinds: &[Str
 /// The literal sites of one generation, as `l`, under the file row `r` that
 /// brings each payload into it. Binds the generation with the first `?`; a
 /// caller adds `JOIN paths p ON p.id = r.file_id` for the path.
-pub(crate) const LITERAL_SITES: &str = "payload_literals l
+pub(crate) const LITERAL_SITES: &str = "literal_rows l
      JOIN file_rows r ON r.payload_id = l.payload_id
      JOIN generations g
        ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)";
@@ -3268,10 +3268,12 @@ fn distinct_kinds(
 fn literal_predicate(generation: u32, query: &str, exact: bool) -> (String, Vec<Box<dyn ToSql>>) {
     let params: Vec<Box<dyn ToSql>> =
         vec![Box::new(i64::from(generation)), Box::new(query.to_string())];
+    // Over the dictionary, so each distinct value is compared once and the rows
+    // are reached by its id.
     let predicate = if exact {
-        "l.value = ?"
+        "l.value_id = (SELECT v.id FROM literal_values v WHERE v.text = ?)"
     } else {
-        "instr(l.value, ?) > 0"
+        "l.value_id IN (SELECT v.id FROM literal_values v WHERE instr(v.text, ?) > 0)"
     };
     (predicate.to_string(), params)
 }
@@ -3496,7 +3498,6 @@ pub(crate) const OPTIONAL_RELATIONS: &[&str] = &[
     "generation_analysis_meta",
     "delta_resolution_meta",
     "delta_file_state",
-    "delta_bucket_deps",
     "delta_resolver_patches",
     "delta_patch_meta",
     "delta_patch_prior_payloads",
@@ -3711,6 +3712,50 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
     ("symbol_text_sweep", &["singleton", "swept_at"]),
     ("ledger_text_shapes", &["id", "head", "mid", "tail"]),
     ("ledger_texts", &["id", "shape_id", "symbol_id", "file_id"]),
+    ("literal_values", &["id", "text"]),
+    (
+        "literal_rows",
+        &[
+            "payload_id",
+            "span_start",
+            "value_id",
+            "owner_id",
+            "name_id",
+            "line",
+        ],
+    ),
+    (
+        "clone_block_rows",
+        &[
+            "payload_id",
+            "ord_in_file",
+            "owner_id",
+            "name_id",
+            "block_kind",
+            "span_start",
+            "span_end",
+            "body_exact",
+            "body_structural",
+            "body_nodes",
+            "body_sketch",
+        ],
+    ),
+    (
+        "edge_facts",
+        &[
+            "edge_id",
+            "source_file_id",
+            "target_file_id",
+            "source_id",
+            "target_id",
+            "edge_kind",
+            "confidence",
+            "resolution",
+            "candidate_total",
+            "valid_from",
+            "valid_to",
+        ],
+    ),
     (
         "ledger_rows",
         &[

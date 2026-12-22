@@ -76,6 +76,15 @@ impl BoundStmt {
         Ok(())
     }
 
+    #[cfg(feature = "parse")]
+    pub(super) fn bind_f64(&self, index: i32, value: f64) -> Result<()> {
+        let rc = unsafe { rusqlite::ffi::sqlite3_bind_double(self.stmt, index, value) };
+        if rc != rusqlite::ffi::SQLITE_OK {
+            return Err(self.fail(rc, "bind ledger real"));
+        }
+        Ok(())
+    }
+
     pub(super) fn bind_null(&self, index: i32) -> Result<()> {
         let rc = unsafe { rusqlite::ffi::sqlite3_bind_null(self.stmt, index) };
         if rc != rusqlite::ffi::SQLITE_OK {
@@ -126,36 +135,82 @@ impl BoundStmt {
     }
 }
 
-/// `symbol_texts` ids for one write.
-pub(super) struct SymbolTexts {
-    ids: HashMap<Box<str>, i64>,
-    /// Every stored text is in `ids`, so a miss is a new text.
-    complete: bool,
+/// A text dictionary and the indexes a bulk load builds after its rows.
+pub(super) struct Dictionary {
+    table: &'static str,
+    drop_indexes: &'static str,
+    create_indexes: &'static str,
 }
 
-impl SymbolTexts {
-    /// `expect_many` reads the whole dictionary up front; otherwise a miss is a
-    /// point lookup. An empty dictionary is complete either way.
-    pub(super) fn open(tx: &Connection, expect_many: bool) -> Result<Self> {
-        let empty: bool =
-            tx.query_row("SELECT NOT EXISTS(SELECT 1 FROM symbol_texts)", [], |row| {
-                row.get(0)
-            })?;
-        let mut symbols = Self {
+pub(super) const SYMBOL_TEXTS: Dictionary = Dictionary {
+    table: "symbol_texts",
+    drop_indexes: "DROP INDEX IF EXISTS idx_symbol_texts_text;",
+    create_indexes: crate::schema::V46_SYMBOL_TEXTS,
+};
+
+/// `literal_rows` is only written through this dictionary, so its value index
+/// is loaded with it.
+#[cfg(feature = "parse")]
+pub(super) const LITERAL_VALUES: Dictionary = Dictionary {
+    table: "literal_values",
+    drop_indexes: "DROP INDEX IF EXISTS idx_literal_values_text;
+                   DROP INDEX IF EXISTS idx_payload_literals_value;",
+    create_indexes: crate::schema::V46_LITERAL_INDEXES,
+};
+
+/// The ids of one text dictionary for one write.
+pub(super) struct TextIds {
+    dictionary: Dictionary,
+    ids: HashMap<Box<str>, i64>,
+    /// `ids` holds the whole dictionary, so a miss is a new text.
+    complete: bool,
+    /// The dictionary was empty when opened and nothing has been added yet.
+    empty: bool,
+    /// The indexes are dropped until [`Self::finish`].
+    bulk: bool,
+}
+
+impl TextIds {
+    /// An empty dictionary is known whole; otherwise a miss is a point lookup
+    /// until [`Self::load`] reads the rest.
+    pub(super) fn open(tx: &Connection, dictionary: Dictionary) -> Result<Self> {
+        let empty: bool = tx.query_row(
+            &format!("SELECT NOT EXISTS(SELECT 1 FROM {})", dictionary.table),
+            [],
+            |row| row.get(0),
+        )?;
+        Ok(Self {
+            dictionary,
             ids: HashMap::new(),
             complete: empty,
-        };
-        if expect_many {
-            symbols.load(tx)?;
+            empty,
+            bulk: false,
+        })
+    }
+
+    /// Build the indexes a first load dropped. Returns whether it had.
+    ///
+    /// One sort of the finished rows replaces a random b-tree insert for each.
+    /// A write that fails before this rolls the drop back with everything else.
+    pub(super) fn finish(self, tx: &Connection) -> Result<bool> {
+        if self.bulk {
+            tx.execute_batch(self.dictionary.create_indexes)?;
         }
-        Ok(symbols)
+        Ok(self.bulk)
+    }
+
+    /// Forget what was read, after texts were deleted behind this map.
+    #[cfg(feature = "parse")]
+    pub(super) fn forget(&mut self) {
+        self.ids.clear();
+        self.complete = false;
     }
 
     pub(super) fn load(&mut self, tx: &Connection) -> Result<()> {
         if self.complete {
             return Ok(());
         }
-        let mut stmt = tx.prepare("SELECT id, text FROM symbol_texts")?;
+        let mut stmt = tx.prepare(&format!("SELECT id, text FROM {}", self.dictionary.table))?;
         let mut rows = stmt.query([])?;
         while let Some(row) = rows.next()? {
             self.ids
@@ -173,7 +228,10 @@ impl SymbolTexts {
             return Ok(None);
         }
         let id: Option<i64> = tx
-            .prepare_cached("SELECT id FROM symbol_texts WHERE text = ?1")?
+            .prepare_cached(&format!(
+                "SELECT id FROM {} WHERE text = ?1",
+                self.dictionary.table
+            ))?
             .query_row(params![text], |row| row.get(0))
             .optional()?;
         if let Some(id) = id {
@@ -204,9 +262,17 @@ impl SymbolTexts {
         if fresh.is_empty() {
             return Ok(());
         }
+        if self.empty {
+            tx.execute_batch(self.dictionary.drop_indexes)?;
+            self.empty = false;
+            self.bulk = true;
+        }
         let mut fresh: Vec<&str> = fresh.into_iter().collect();
         fresh.sort_unstable();
-        let insert = BoundStmt::prepare(tx, "INSERT INTO symbol_texts (text) VALUES (?1)")?;
+        let insert = BoundStmt::prepare(
+            tx,
+            &format!("INSERT INTO {} (text) VALUES (?1)", self.dictionary.table),
+        )?;
         for text in fresh {
             insert.bind_text(1, text)?;
             insert.step_done()?;
@@ -219,7 +285,8 @@ impl SymbolTexts {
     pub(super) fn id(&self, text: &str) -> Result<i64> {
         self.ids.get(text).copied().ok_or_else(|| {
             refusal(format!(
-                "symbol text {text:?} was written before it was interned"
+                "a `{}` text was written before it was interned",
+                self.dictionary.table
             ))
         })
     }
@@ -306,7 +373,7 @@ impl LedgerTexts {
 #[cfg(feature = "parse")]
 pub(super) fn intern_ledger_texts(
     tx: &Connection,
-    symbols: &mut SymbolTexts,
+    symbols: &mut TextIds,
     texts: &[&str],
 ) -> Result<Vec<i64>> {
     debug_assert!(texts.windows(2).all(|pair| pair[0] < pair[1]));
@@ -382,7 +449,8 @@ pub(super) fn backfill_ledger(conn: &Connection) -> Result<()> {
         [],
     )?;
     {
-        let mut symbols = SymbolTexts::open(conn, true)?;
+        let mut symbols = TextIds::open(conn, SYMBOL_TEXTS)?;
+        symbols.load(conn)?;
         let mut pool = LedgerTexts::open(conn)?;
         let mut path_id = conn.prepare("SELECT id FROM paths WHERE path = ?1")?;
         let insert = BoundStmt::prepare(
@@ -469,7 +537,7 @@ impl LedgerInsert {
 
     pub(super) fn insert(
         &self,
-        symbols: &SymbolTexts,
+        symbols: &TextIds,
         row: &LedgerRow<'_>,
         valid_from: u32,
     ) -> Result<()> {
@@ -485,6 +553,194 @@ impl LedgerInsert {
         self.0.bind_i64(7, i64::from(valid_from))?;
         self.0.step_done()
     }
+}
+
+/// One literal site, as the payload writers hold it.
+#[cfg(feature = "parse")]
+#[derive(Clone, Copy)]
+pub(super) struct LiteralRow<'a> {
+    pub(super) line: i64,
+    pub(super) span_start: i64,
+    pub(super) value: &'a str,
+    pub(super) qualified_name: &'a str,
+    pub(super) symbol_name: &'a str,
+}
+
+/// Write one payload's literals. Two sites that agree on span, value and owner
+/// are one row.
+#[cfg(feature = "parse")]
+pub(super) fn insert_literals(
+    tx: &Connection,
+    symbols: &mut TextIds,
+    values: &mut TextIds,
+    payload_id: i64,
+    rows: &[LiteralRow<'_>],
+) -> Result<()> {
+    values.intern_all(tx, rows.iter().map(|row| row.value))?;
+    symbols.intern_all(
+        tx,
+        rows.iter()
+            .map(|row| row.qualified_name)
+            .chain(rows.iter().map(|row| row.symbol_name)),
+    )?;
+    let mut insert = tx.prepare_cached(
+        "INSERT OR IGNORE INTO literal_rows
+             (payload_id, span_start, value_id, owner_id, name_id, line)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+    )?;
+    for row in rows {
+        insert.execute([
+            payload_id,
+            row.span_start,
+            values.id(row.value)?,
+            symbols.id(row.qualified_name)?,
+            symbols.id(row.symbol_name)?,
+            row.line,
+        ])?;
+    }
+    Ok(())
+}
+
+/// One clone block, as the payload writers hold it.
+#[cfg(feature = "parse")]
+pub(super) struct CloneBlockRow<'a> {
+    pub(super) ord_in_file: i64,
+    pub(super) owner_name: &'a str,
+    pub(super) owner_qualified_name: &'a str,
+    pub(super) block_kind: &'a str,
+    pub(super) span_start: i64,
+    pub(super) span_end: i64,
+    pub(super) body_exact: i64,
+    pub(super) body_structural: i64,
+    pub(super) body_nodes: i64,
+    pub(super) body_sketch: Option<Vec<u8>>,
+}
+
+#[cfg(feature = "parse")]
+pub(super) fn insert_clone_block(
+    tx: &Connection,
+    symbols: &mut TextIds,
+    payload_id: i64,
+    row: &CloneBlockRow<'_>,
+) -> Result<()> {
+    symbols.intern_all(tx, [row.owner_name, row.owner_qualified_name].into_iter())?;
+    tx.prepare_cached(
+        "INSERT INTO clone_block_rows
+             (payload_id, ord_in_file, owner_id, name_id, block_kind, span_start, span_end,
+              body_exact, body_structural, body_nodes, body_sketch)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+    )?
+    .execute(params![
+        payload_id,
+        row.ord_in_file,
+        symbols.id(row.owner_qualified_name)?,
+        symbols.id(row.owner_name)?,
+        row.block_kind,
+        row.span_start,
+        row.span_end,
+        row.body_exact,
+        row.body_structural,
+        row.body_nodes,
+        row.body_sketch,
+    ])?;
+    Ok(())
+}
+
+/// The values the literal rows `selected` picks, to hand to
+/// [`retire_literal_values`] once those rows are gone.
+pub(super) fn literal_values_of(
+    tx: &Connection,
+    selected: &str,
+    bind: &[&dyn rusqlite::ToSql],
+) -> Result<Vec<i64>> {
+    let mut stmt = tx.prepare_cached(&format!(
+        "SELECT DISTINCT value_id FROM literal_rows WHERE {selected}"
+    ))?;
+    let values = stmt.query_map(bind, |row| row.get(0))?.collect();
+    values
+}
+
+/// Delete each value no row names any more. Returns how many went.
+///
+/// A value must go with its last row: the dictionary would otherwise keep a
+/// string its file no longer holds.
+pub(super) fn retire_literal_values(tx: &Connection, values: &[i64]) -> Result<usize> {
+    let mut retire = tx.prepare_cached(
+        "DELETE FROM literal_values
+          WHERE id = ?1 AND NOT EXISTS (SELECT 1 FROM literal_rows WHERE value_id = ?1)",
+    )?;
+    let mut retired = 0;
+    for value in values {
+        retired += retire.execute(params![value])?;
+    }
+    Ok(retired)
+}
+
+/// One resolved edge, by content.
+#[cfg(feature = "parse")]
+pub(super) struct EdgeRow<'a> {
+    pub(super) source_file_id: u32,
+    pub(super) target_file_id: u32,
+    pub(super) source_symbol: &'a str,
+    pub(super) target_symbol: &'a str,
+    pub(super) edge_kind: &'a str,
+    pub(super) confidence: f64,
+    pub(super) resolution: Option<&'a str>,
+    pub(super) candidate_total: Option<i64>,
+}
+
+/// The prepared edge insert. Both symbols must be interned first.
+#[cfg(feature = "parse")]
+pub(super) struct EdgeInsert(BoundStmt);
+
+#[cfg(feature = "parse")]
+impl EdgeInsert {
+    pub(super) fn prepare(tx: &Connection) -> Result<Self> {
+        BoundStmt::prepare(
+            tx,
+            "INSERT INTO edge_facts
+                 (source_file_id, target_file_id, source_id, target_id, edge_kind, confidence,
+                  resolution, candidate_total, valid_from, valid_to)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+        )
+        .map(Self)
+    }
+
+    pub(super) fn insert(
+        &self,
+        symbols: &TextIds,
+        row: &EdgeRow<'_>,
+        valid_from: u32,
+    ) -> Result<()> {
+        self.0.bind_i64(1, i64::from(row.source_file_id))?;
+        self.0.bind_i64(2, i64::from(row.target_file_id))?;
+        self.0.bind_i64(3, symbols.id(row.source_symbol)?)?;
+        self.0.bind_i64(4, symbols.id(row.target_symbol)?)?;
+        self.0.bind_text(5, row.edge_kind)?;
+        self.0.bind_f64(6, row.confidence)?;
+        match row.resolution {
+            Some(resolution) => self.0.bind_text(7, resolution)?,
+            None => self.0.bind_null(7)?,
+        }
+        match row.candidate_total {
+            Some(total) => self.0.bind_i64(8, total)?,
+            None => self.0.bind_null(8)?,
+        }
+        self.0.bind_i64(9, i64::from(valid_from))?;
+        self.0.step_done()
+    }
+}
+
+/// Close open edges at `gen_id`.
+#[cfg(feature = "parse")]
+pub(super) fn close_edges(tx: &Connection, rows: &[i64], gen_id: u32) -> Result<()> {
+    let mut close = tx.prepare_cached(
+        "UPDATE edge_facts SET valid_to = ?2 WHERE edge_id = ?1 AND valid_to IS NULL",
+    )?;
+    for id in rows {
+        close.execute(params![id, gen_id])?;
+    }
+    Ok(())
 }
 
 /// Close open ledger rows at `gen_id`.
@@ -506,6 +762,12 @@ pub(super) const SYMBOL_TEXT_REFERENCES: &[(&str, &str)] = &[
     ("ledger_rows", "callee_id"),
     ("ledger_rows", "receiver_id"),
     ("ledger_texts", "symbol_id"),
+    ("literal_rows", "owner_id"),
+    ("literal_rows", "name_id"),
+    ("clone_block_rows", "owner_id"),
+    ("clone_block_rows", "name_id"),
+    ("edge_facts", "source_id"),
+    ("edge_facts", "target_id"),
 ];
 
 impl Store {
@@ -544,12 +806,19 @@ impl Store {
         if let Some(lost) = Self::dangling_symbol_text(tx)? {
             return Err(refusal(format!("{lost}; the prune is rolled back")));
         }
-        tx.execute(
-            "INSERT INTO symbol_text_sweep (singleton, swept_at) VALUES (1, ?1)
-             ON CONFLICT (singleton) DO UPDATE SET swept_at = excluded.swept_at",
-            params![high],
-        )?;
+        Self::record_symbol_sweep(tx)?;
         Ok(retired)
+    }
+
+    /// Every symbol text is named as of now; measure growth from here.
+    pub(super) fn record_symbol_sweep(tx: &Connection) -> Result<()> {
+        tx.execute(
+            "INSERT INTO symbol_text_sweep (singleton, swept_at)
+             SELECT 1, COALESCE(MAX(id), 0) FROM symbol_texts WHERE true
+             ON CONFLICT (singleton) DO UPDATE SET swept_at = excluded.swept_at",
+            [],
+        )?;
+        Ok(())
     }
 
     /// The first dictionary id a row names that the dictionary does not hold.
@@ -582,7 +851,89 @@ impl Store {
 
 #[cfg(test)]
 mod tests {
-    use super::split_reason;
+    use super::{split_reason, Store};
+
+    fn store_with_symbols(count: i64) -> rusqlite::Connection {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        for batch in [
+            crate::schema::V46_SYMBOL_TEXTS,
+            crate::schema::V46_LEDGER_TABLES,
+            crate::schema::V46_PAYLOAD_TABLES,
+            crate::schema::V46_EDGE_TABLES,
+        ] {
+            conn.execute_batch(batch).unwrap();
+        }
+        conn.execute(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < ?1)
+             INSERT INTO symbol_texts (id, text) SELECT i, 's' || i FROM n",
+            [count],
+        )
+        .unwrap();
+        // Off, as a prune has it: the fixture rows name no files or payloads.
+        conn.execute_batch("PRAGMA foreign_keys = OFF;").unwrap();
+        conn
+    }
+
+    /// One row per column that names a symbol, each naming its own.
+    const NAME_ONE_THROUGH_TEN: &str = "
+        INSERT INTO ledger_rows (source_file_id, source_id, callee_id, reason_id,
+                                 classification_id, receiver_id, valid_from)
+            VALUES (1, 1, 2, 1, 1, 3, 1);
+        INSERT INTO ledger_texts (shape_id, symbol_id, file_id) VALUES (1, 4, 1);
+        INSERT INTO literal_rows VALUES (1, 1, 1, 5, 6, 1);
+        INSERT INTO clone_block_rows VALUES (1, 0, 7, 8, 'for', 0, 1, 1, 1, 1, NULL);
+        INSERT INTO edge_facts (source_file_id, target_file_id, source_id, target_id,
+                                edge_kind, confidence, valid_from)
+            VALUES (1, 1, 9, 10, 'Calls', 1.0, 1);";
+
+    #[test]
+    fn a_sweep_keeps_every_named_symbol_and_only_those() {
+        let conn = store_with_symbols(5000);
+        conn.execute_batch(NAME_ONE_THROUGH_TEN).unwrap();
+        assert_eq!(Store::retire_symbol_texts(&conn).unwrap(), 4990);
+        let kept: Vec<i64> = conn
+            .prepare("SELECT id FROM symbol_texts ORDER BY id")
+            .unwrap()
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(kept, (1..=10).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn a_sweep_waits_for_growth() {
+        let conn = store_with_symbols(100);
+        Store::record_symbol_sweep(&conn).unwrap();
+        for (highest, sweeps) in [(100 + 4096, false), (100 + 4097, true)] {
+            conn.execute(
+                "INSERT INTO symbol_texts (id, text) VALUES (?1, 'high' || ?1)",
+                [highest],
+            )
+            .unwrap();
+            assert_eq!(
+                Store::retire_symbol_texts(&conn).unwrap() > 0,
+                sweeps,
+                "highest id {highest}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_lost_symbol_is_named_whichever_column_lost_it() {
+        for lost in 1..=10 {
+            let conn = store_with_symbols(10);
+            conn.execute_batch(NAME_ONE_THROUGH_TEN).unwrap();
+            assert_eq!(Store::dangling_symbol_text(&conn).unwrap(), None);
+            conn.execute("DELETE FROM symbol_texts WHERE id = ?1", [lost])
+                .unwrap();
+            let found = Store::dangling_symbol_text(&conn).unwrap();
+            assert!(
+                found.is_some_and(|text| text.contains(&format!("symbol text {lost},"))),
+                "symbol {lost}"
+            );
+        }
+    }
 
     #[test]
     fn a_split_reason_concatenates_back_to_its_text() {

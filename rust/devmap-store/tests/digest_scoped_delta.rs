@@ -1048,7 +1048,7 @@ fn rows_deleted_behind_the_write_path_are_written_again() {
         let conn = Connection::open(&db).unwrap();
         let edges = conn
             .execute(
-                "DELETE FROM edge_rows WHERE edge_id IN (
+                "DELETE FROM edge_facts WHERE edge_id IN (
                    SELECT e.edge_id FROM edge_rows e
                     JOIN paths p ON p.id = e.source_file_id
                    WHERE e.valid_to IS NULL AND p.path <> 'mod_1.py' LIMIT 5)",
@@ -1228,7 +1228,7 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
         "expected unresolved diff query to use idx_unresolved_rows_live_source, got: {unresolved_diff_plan}"
     );
 
-    let edge_total_plan = explain_plan(&conn, "SELECT COUNT(*) FROM edge_rows", &[]);
+    let edge_total_plan = explain_plan(&conn, "SELECT COUNT(*) FROM edge_facts", &[]);
     assert!(
         edge_total_plan.contains("USING COVERING INDEX"),
         "expected edge_rows total count to use a covering index, got: {edge_total_plan}"
@@ -1236,7 +1236,7 @@ fn incremental_queries_use_expected_indexes_without_table_scans() {
 
     let edge_closed_plan = explain_plan(
         &conn,
-        "SELECT COUNT(*) FROM edge_rows WHERE valid_to IS NOT NULL",
+        "SELECT COUNT(*) FROM edge_facts WHERE valid_to IS NOT NULL",
         &[],
     );
     assert!(
@@ -1358,7 +1358,7 @@ fn isolated_edge_or_unresolved_deletions_trigger_mismatch_fallback() {
             let conn = Connection::open(&db).unwrap();
             let deleted = if delete_edges_only {
                 conn.execute(
-                    "DELETE FROM edge_rows WHERE edge_id IN (
+                    "DELETE FROM edge_facts WHERE edge_id IN (
                        SELECT e.edge_id FROM edge_rows e
                         JOIN paths p ON p.id = e.source_file_id
                        WHERE e.valid_to IS NULL AND p.path <> 'mod_0.py' LIMIT 2)",

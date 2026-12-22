@@ -94,7 +94,7 @@ fn doctor_counts_edges_whose_confidence_contradicts_their_evidence() {
     let changed = rusqlite::Connection::open(&db)
         .unwrap()
         .execute(
-            "UPDATE edge_rows SET confidence = 0.2
+            "UPDATE edge_facts SET confidence = 0.2
              WHERE valid_to IS NULL
                AND edge_kind = 'Calls'
                AND resolution IN ('ImportScoped', 'SameFile', 'UniqueGlobal', 'ReceiverType')",

@@ -19,8 +19,9 @@ use crate::schema::{
     MIGRATION_V43_TO_V44, MIGRATION_V44_TO_V45, MIGRATION_V4_TO_V5,
     MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8,
     MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE,
-    SEED_REBIND_TABLE, V46_LEDGER_INDEXES, V46_LEDGER_SWAP, V46_LEDGER_TABLES,
-    VALIDITY_RANGE_TABLES,
+    SEED_REBIND_TABLE, V46_EDGE_BACKFILL, V46_EDGE_SWAP, V46_EDGE_TABLES, V46_LEDGER_INDEXES,
+    V46_LEDGER_SWAP, V46_LEDGER_TABLES, V46_LITERAL_INDEXES, V46_NODES_FTS, V46_PAYLOAD_BACKFILL,
+    V46_PAYLOAD_SWAP, V46_PAYLOAD_TABLES, V46_SYMBOL_TEXTS, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -429,7 +430,7 @@ impl Store {
     /// The v33 rung: create the precomputed edge-snapshot and generation status
     /// summary tables ([`MIGRATION_V32_TO_V33`]).
     fn migrate_to_v33(conn: &Connection) -> Result<()> {
-        conn.execute_batch(MIGRATION_V32_TO_V33)?;
+        Self::index_row_tables(conn, MIGRATION_V32_TO_V33)?;
         Ok(())
     }
 
@@ -599,30 +600,85 @@ impl Store {
     /// difference refuses the migration, whose one transaction then leaves the
     /// v45 store whole.
     fn migrate_to_v46(conn: &Connection) -> Result<()> {
-        if Self::relation_is_table(conn, "unresolved_rows")? {
-            let counts = |rows: &str, texts: &str| -> Result<(i64, i64)> {
-                conn.query_row(
-                    &format!(
-                        "SELECT (SELECT COUNT(*) FROM {rows}), (SELECT COUNT(*) FROM {texts})"
-                    ),
+        let refuse_lost_rows = |moved: &[(&str, &str)]| -> Result<()> {
+            for (old, new) in moved {
+                let (before, after): (i64, i64) = conn.query_row(
+                    &format!("SELECT (SELECT COUNT(*) FROM {old}), (SELECT COUNT(*) FROM {new})"),
                     [],
                     |row| Ok((row.get(0)?, row.get(1)?)),
-                )
-            };
-            let before = counts("unresolved_rows", "unresolved_texts")?;
+                )?;
+                if before != after {
+                    return Err(refusal(format!(
+                        "moving `{old}` to schema 46 changed its row count: {before} before, \
+                         {after} after; the store has been left unmigrated"
+                    )));
+                }
+            }
+            Ok(())
+        };
+        conn.execute_batch(V46_SYMBOL_TEXTS)?;
+        if Self::relation_is_table(conn, "unresolved_rows")? {
             conn.execute_batch(V46_LEDGER_TABLES)?;
             super::interned::backfill_ledger(conn)?;
-            let after = counts("ledger_rows", "ledger_texts")?;
-            if before != after {
-                return Err(refusal(format!(
-                    "moving the unresolved-call ledger to schema 46 changed its (rows, texts): \
-                     {before:?} before, {after:?} after; the store has been left unmigrated"
-                )));
-            }
+            refuse_lost_rows(&[
+                ("unresolved_rows", "ledger_rows"),
+                ("unresolved_texts", "ledger_texts"),
+            ])?;
             conn.execute_batch(V46_LEDGER_SWAP)?;
             conn.execute_batch(V46_LEDGER_INDEXES)?;
         }
+        if Self::relation_is_table(conn, "payload_literals")? {
+            conn.execute_batch(V46_PAYLOAD_TABLES)?;
+            conn.execute_batch(V46_PAYLOAD_BACKFILL)?;
+            refuse_lost_rows(&[
+                ("payload_literals", "literal_rows"),
+                ("payload_clone_blocks", "clone_block_rows"),
+            ])?;
+            conn.execute_batch(V46_PAYLOAD_SWAP)?;
+            conn.execute_batch(V46_LITERAL_INDEXES)?;
+        }
+        if Self::relation_is_table(conn, "edge_rows")? {
+            conn.execute_batch(V46_EDGE_TABLES)?;
+            conn.execute_batch(V46_EDGE_BACKFILL)?;
+            refuse_lost_rows(&[("edge_rows", "edge_facts")])?;
+            conn.execute_batch(V46_EDGE_SWAP)?;
+        }
+        // Every pair it held is in `delta_file_state.deps_blob` too.
+        conn.execute_batch("DROP TABLE IF EXISTS delta_bucket_deps;")?;
+        Self::drop_fts_content(conn)?;
         Self::release_free_pages(conn)
+    }
+
+    /// Rebuild `nodes_fts` as [`V46_NODES_FTS`] declares it.
+    ///
+    /// A damaged index cannot be dropped. It is left as it is, in the layout
+    /// every reader still accepts, for `repair_fts` to replace: the damage must
+    /// not cost the reads that never touch it.
+    fn drop_fts_content(conn: &Connection) -> Result<()> {
+        let stored: Option<String> = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE name = 'nodes_fts'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if stored.is_some_and(|sql| sql.contains("contentless_delete")) {
+            return Ok(());
+        }
+        conn.execute_batch("SAVEPOINT rebuild_nodes_fts")?;
+        let rebuilt = conn
+            .execute_batch(V46_NODES_FTS)
+            .and_then(|()| Self::populate_fts_in_tx(conn));
+        match rebuilt {
+            Ok(()) => conn.execute_batch("RELEASE rebuild_nodes_fts"),
+            Err(error) => {
+                conn.execute_batch("ROLLBACK TO rebuild_nodes_fts; RELEASE rebuild_nodes_fts")?;
+                match error.sqlite_error_code() {
+                    Some(rusqlite::ErrorCode::DatabaseCorrupt) => Ok(()),
+                    _ => Err(error),
+                }
+            }
+        }
     }
 
     /// Populate `ask_body_fts` for every stored payload, reading one file at a

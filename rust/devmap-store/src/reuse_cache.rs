@@ -672,7 +672,6 @@ pub struct EncodedStage1File {
     file_path: String,
     payload_bytes: Vec<u8>,
     resolve_bytes: Vec<u8>,
-    has_insertable_literals: bool,
 }
 
 /// Incremental builder for [`SpilledExtractionPayloads`] that spills Stage 1
@@ -689,7 +688,6 @@ pub struct SpilledExtractionPayloadsBuilder {
     resolve_cursor: u64,
     resolve_offsets: std::collections::HashMap<String, (u64, u32)>,
     resolve_by_index: Vec<(u64, u32)>,
-    has_insertable_literals: bool,
 }
 
 impl SpilledExtractionPayloadsBuilder {
@@ -718,7 +716,6 @@ impl SpilledExtractionPayloadsBuilder {
             resolve_cursor: 0,
             resolve_offsets: std::collections::HashMap::with_capacity(capacity),
             resolve_by_index: Vec::with_capacity(capacity),
-            has_insertable_literals: false,
         })
     }
 
@@ -730,10 +727,6 @@ impl SpilledExtractionPayloadsBuilder {
     fn encode_one_owned(mut ext: Extraction) -> Result<(Extraction, EncodedStage1File), String> {
         let docs = crate::db::serialize_payload(&ext)
             .map_err(|e| format!("serialize payload for {}: {e}", ext.file_path))?;
-        let has_lit = ext
-            .literals
-            .iter()
-            .any(|lit| !lit.value.is_empty() && !lit.value.as_bytes().contains(&0));
         let keep_go_source = ext.language == "go" && ext.go_package.is_none();
         let source_code_for_payload = if keep_go_source {
             ext.source_code.clone()
@@ -773,7 +766,6 @@ impl SpilledExtractionPayloadsBuilder {
                 file_path,
                 payload_bytes,
                 resolve_bytes,
-                has_insertable_literals: has_lit,
             },
         ))
     }
@@ -783,10 +775,6 @@ impl SpilledExtractionPayloadsBuilder {
     pub fn encode_one(ext: &Extraction) -> Result<EncodedStage1File, String> {
         let docs = crate::db::serialize_payload(ext)
             .map_err(|e| format!("serialize payload for {}: {e}", ext.file_path))?;
-        let has_lit = ext
-            .literals
-            .iter()
-            .any(|lit| !lit.value.is_empty() && !lit.value.as_bytes().contains(&0));
         let spilled = SpilledFilePayload {
             file_path: ext.file_path.clone(),
             parse_outcome: docs.parse_outcome,
@@ -815,7 +803,6 @@ impl SpilledExtractionPayloadsBuilder {
             file_path: ext.file_path.clone(),
             payload_bytes,
             resolve_bytes,
-            has_insertable_literals: has_lit,
         })
     }
 
@@ -828,7 +815,6 @@ impl SpilledExtractionPayloadsBuilder {
         encoded: EncodedStage1File,
     ) -> Result<(), String> {
         use std::io::Write;
-        self.has_insertable_literals |= encoded.has_insertable_literals;
         let len = u32::try_from(encoded.payload_bytes.len()).map_err(|_| {
             format!(
                 "spilled Stage 1 payload for {} exceeds u32 ({} bytes)",
@@ -950,7 +936,6 @@ impl SpilledExtractionPayloadsBuilder {
             resolve_path,
             resolve_offsets: std::mem::take(&mut self.resolve_offsets),
             resolve_by_index: std::mem::take(&mut self.resolve_by_index),
-            has_insertable_literals: self.has_insertable_literals,
         })
     }
 }
@@ -983,7 +968,6 @@ pub struct SpilledExtractionPayloads {
     resolve_path: PathBuf,
     resolve_offsets: std::collections::HashMap<String, (u64, u32)>,
     resolve_by_index: Vec<(u64, u32)>,
-    has_insertable_literals: bool,
 }
 
 impl SpilledExtractionPayloads {
@@ -1045,10 +1029,6 @@ impl SpilledExtractionPayloads {
 
     pub fn resolve_path(&self) -> &Path {
         &self.resolve_path
-    }
-
-    pub fn has_insertable_literals(&self) -> bool {
-        self.has_insertable_literals
     }
 
     pub fn contains_file(&self, file_path: &str) -> bool {
@@ -1716,7 +1696,7 @@ pub fn load_resolver_snapshot_from_store(
 }
 
 /// Load the lightweight [`ResolutionMetaSnapshot`] and invalidated file paths
-/// for `mutated_buckets` from SQLite `store` using `delta_bucket_deps`.
+/// for `mutated_buckets` from SQLite `store` using the dependencies in `delta_file_state`.
 pub fn load_resolution_meta_from_store(
     store: &Store,
     mutated_buckets: &BTreeSet<u64>,

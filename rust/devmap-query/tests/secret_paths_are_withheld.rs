@@ -270,9 +270,11 @@ fn a_store_written_before_the_rule_is_withheld_on_read_and_scrubbed_on_write() {
                 |row| row.get(0),
             )
             .unwrap();
+        conn.execute("INSERT INTO literal_values (text) VALUES ('hunter2')", [])
+            .unwrap();
         let changed = conn
             .execute(
-                "UPDATE payload_literals SET value = 'hunter2'
+                "UPDATE literal_rows SET value_id = last_insert_rowid()
                   WHERE payload_id IN (SELECT payload_id FROM file_payloads WHERE file_id = ?1)",
                 [file_id],
             )

@@ -33,17 +33,17 @@ impl Store {
         };
         let read = || -> Result<Vec<(String, String, String)>> {
             let mut stmt = snapshot.prepare(&format!(
-                "SELECT name, qualified_name, path
+                "SELECT n.name, n.qualified_name, p.path
                      FROM nodes_fts
-                     WHERE {FTS_PAYLOAD_SQL} IN (
-                               SELECT r.payload_id
-                                 FROM generations g
-                                 JOIN file_rows r
-                                   ON g.id >= r.valid_from
-                                  AND (r.valid_to IS NULL OR g.id < r.valid_to)
-                                WHERE g.id = ?1)
-                       AND nodes_fts MATCH ?2
-                     ORDER BY rowid
+                     CROSS JOIN payload_nodes n
+                       ON n.payload_id = {FTS_PAYLOAD_SQL} AND n.ord_in_file = {FTS_ORD_SQL}
+                     JOIN file_rows r ON r.payload_id = n.payload_id
+                     JOIN generations g
+                       ON g.id = ?1 AND g.id >= r.valid_from
+                      AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                     JOIN paths p ON p.id = r.file_id
+                     WHERE nodes_fts MATCH ?2
+                     ORDER BY nodes_fts.rowid
                      LIMIT ?3"
             ))?;
             let match_q = fts_match_query(query)?;
@@ -554,11 +554,14 @@ impl Store {
         let total =
             u32::try_from(count).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))?;
         let page_sql = format!(
-            "SELECT p.path, l.line, l.span_start, l.value, l.qualified_name, l.symbol_name
+            "SELECT p.path, l.line, l.span_start, x.text, q.text, n.text
              FROM {LITERAL_SITES}
              JOIN paths p ON p.id = r.file_id
+             LEFT JOIN literal_values x ON x.id = l.value_id
+             LEFT JOIN symbol_texts q   ON q.id = l.owner_id
+             LEFT JOIN symbol_texts n   ON n.id = l.name_id
              WHERE {predicate}
-             ORDER BY p.path, l.line, l.span_start
+             ORDER BY p.path, l.line, l.span_start, x.text, q.text
              LIMIT ?"
         );
         let limit = i64::try_from(page_cap.max(1)).unwrap_or(i64::MAX);
@@ -2536,7 +2539,8 @@ impl Store {
         };
         let paths = PathRanks::read(&snapshot)?;
         let edge_count: i64 = snapshot.query_row(
-            "SELECT COUNT(*) FROM generation_edges WHERE generation_id = ?1",
+            "SELECT COUNT(*) FROM edge_facts
+              WHERE valid_from <= ?1 AND (valid_to IS NULL OR valid_to > ?1)",
             params![gen],
             |row| row.get(0),
         )?;

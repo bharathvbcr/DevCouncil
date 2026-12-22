@@ -342,7 +342,7 @@ fn a_stored_resolution_kind_beats_the_reconstruction_a_row_would_support() {
         let conn = rusqlite::Connection::open(&db).unwrap();
         // `generation_edges` is a view over the validity ranges since v18
         // and is not updatable; the column lives on `edge_rows`.
-        conn.execute("UPDATE edge_rows SET resolution = NULL", [])
+        conn.execute("UPDATE edge_facts SET resolution = NULL", [])
             .unwrap();
     }
     let reread = Store::open(&db).unwrap();
@@ -438,7 +438,7 @@ fn a_stored_confidence_that_contradicts_its_stored_kind_is_counted_not_trusted()
         let conn = rusqlite::Connection::open(&db).unwrap();
         let changed = conn
             .execute(
-                "UPDATE edge_rows SET confidence = 0.2 WHERE resolution = 'ImportScoped'",
+                "UPDATE edge_facts SET confidence = 0.2 WHERE resolution = 'ImportScoped'",
                 [],
             )
             .unwrap();
@@ -477,7 +477,7 @@ fn a_stored_confidence_that_contradicts_its_stored_kind_is_counted_not_trusted()
         let conn = rusqlite::Connection::open(&db).unwrap();
         // `generation_edges` is a view over the validity ranges since v18
         // and is not updatable; the column lives on `edge_rows`.
-        conn.execute("UPDATE edge_rows SET resolution = NULL", [])
+        conn.execute("UPDATE edge_facts SET resolution = NULL", [])
             .unwrap();
     }
     let reread = Store::open(&db).unwrap();
@@ -560,7 +560,7 @@ fn an_unknown_resolution_label_counts_as_a_confidence_mismatch() {
         let conn = rusqlite::Connection::open(&db).unwrap();
         let changed = conn
             .execute(
-                "UPDATE edge_rows SET resolution = 'NotARealKind'
+                "UPDATE edge_facts SET resolution = 'NotARealKind'
                  WHERE valid_to IS NULL AND edge_kind = 'Calls'",
                 [],
             )

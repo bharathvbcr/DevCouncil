@@ -238,6 +238,10 @@ fn edge_only_paths_live_until_their_last_retained_edge_range_ends() {
         .unwrap();
     fixture
         .inspect
+        .execute_batch(v45_shape::PLANT_BY_V45_NAMES)
+        .unwrap();
+    fixture
+        .inspect
         .execute(
             "INSERT INTO edge_rows (source_file_id,target_file_id,source_symbol,target_symbol,
                                edge_kind,confidence,valid_from,valid_to)
@@ -458,8 +462,8 @@ fn issued_predicate(table: &str) -> String {
 /// The predicates before the rewrite: `NOT IN` over a `UNION` of the id columns.
 const UNION_PATHS: &str = "id NOT IN (
     SELECT file_id FROM file_payloads UNION SELECT file_id FROM file_rows
-    UNION SELECT file_id FROM digest_rows UNION SELECT source_file_id FROM edge_rows
-    UNION SELECT target_file_id FROM edge_rows UNION SELECT source_file_id FROM ledger_rows
+    UNION SELECT file_id FROM digest_rows UNION SELECT source_file_id FROM edge_facts
+    UNION SELECT target_file_id FROM edge_facts UNION SELECT source_file_id FROM ledger_rows
     UNION SELECT file_id FROM ledger_texts)";
 const UNION_TEXTS: &str = "id NOT IN (
     SELECT reason_id FROM ledger_rows UNION SELECT classification_id FROM ledger_rows)";

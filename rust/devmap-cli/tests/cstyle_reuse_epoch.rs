@@ -240,18 +240,25 @@ fn stage_store(label: &str, older_extractor: bool) -> ScratchDir {
     .unwrap();
 
     // The committed generation. `generation_edges` is a view over the
-    // time-versioned `edge_rows`; an open row is one with no `valid_to`. Raw
+    // time-versioned `edge_facts`; an open row is one with no `valid_to`. Raw
     // SQL is required because `Store` has no public API to inject a forged
     // pre-split cross-family edge directly into an existing generation.
     let conn = rusqlite::Connection::open(db_path(&root)).unwrap();
+    conn.execute(
+        "INSERT OR IGNORE INTO symbol_texts (text)
+         VALUES ('java/Cls.java::Cls.h'), ('c/lib.c::only_c')",
+        [],
+    )
+    .unwrap();
     let added = conn
         .execute(
-            "INSERT INTO edge_rows
-               (source_file_id, target_file_id, source_symbol, target_symbol,
+            "INSERT INTO edge_facts
+               (source_file_id, target_file_id, source_id, target_id,
                 edge_kind, confidence, resolution, candidate_total, valid_from, valid_to)
              SELECT (SELECT id FROM paths WHERE path = 'java/Cls.java'),
                     (SELECT id FROM paths WHERE path = 'c/lib.c'),
-                    'java/Cls.java::Cls.h', 'c/lib.c::only_c', 'Calls', 0.9,
+                    (SELECT id FROM symbol_texts WHERE text = 'java/Cls.java::Cls.h'),
+                    (SELECT id FROM symbol_texts WHERE text = 'c/lib.c::only_c'), 'Calls', 0.9,
                     'UniqueGlobal', NULL, max(id), NULL
              FROM generations",
             [],

@@ -254,7 +254,12 @@ fn a_head_move_with_a_changed_file_writes_only_that_file() {
     {
         let conn = rusqlite::Connection::open(&db_path).unwrap();
         conn.execute(
-            "UPDATE edge_rows SET target_symbol = 'planted-not-reread' WHERE edge_id = ?1",
+            "INSERT INTO symbol_texts (text) VALUES ('planted-not-reread')",
+            [],
+        )
+        .unwrap();
+        conn.execute(
+            "UPDATE edge_facts SET target_id = last_insert_rowid() WHERE edge_id = ?1",
             [planted_id],
         )
         .unwrap();

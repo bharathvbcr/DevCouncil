@@ -373,8 +373,8 @@ fn streaming_sidecars_and_early_shedding_match_in_memory_and_leave_no_orphans() 
         )
         .expect("save stream generation");
     assert!(
-        stream_store.delta_bucket_deps_count().expect("bucket rows") > 0,
-        "streamed delta state must populate the invalidation index"
+        stream_store.delta_dependency_count().expect("dependencies") > 0,
+        "streamed delta state must record what each file depends on"
     );
     drop(stream_store);
 

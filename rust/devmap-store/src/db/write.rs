@@ -1,6 +1,8 @@
 #[cfg(feature = "parse")]
 use super::interned::{
-    close_ledger_rows, intern_ledger_texts, LedgerInsert, LedgerRow, SymbolTexts,
+    close_edges, close_ledger_rows, insert_clone_block, insert_literals, intern_ledger_texts,
+    literal_values_of, retire_literal_values, CloneBlockRow, EdgeInsert, EdgeRow, LedgerInsert,
+    LedgerRow, LiteralRow, TextIds, LITERAL_VALUES, SYMBOL_TEXTS,
 };
 use super::Store;
 #[cfg(feature = "parse")]
@@ -85,11 +87,6 @@ const ASK_BODY_FTS_50_SQL: &str = concat!(
     "(?, ?), (?, ?), (?, ?), (?, ?), (?, ?), ",
     "(?, ?), (?, ?), (?, ?), (?, ?), (?, ?)"
 );
-
-#[cfg(feature = "parse")]
-const LITERAL_INSERT_SQL: &str = "INSERT OR IGNORE INTO payload_literals
-    (payload_id, line, span_start, value, qualified_name, symbol_name)
- VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
 
 /// How many extractions may be handed to the serializer threads, per thread,
 /// ahead of the one being inserted. The window of a write is this times the
@@ -626,18 +623,13 @@ impl Store {
         // Every payload of a secret file, retained or not yet pruned: a
         // payload is the only place a literal lives, so there is no per-
         // generation copy to reach separately.
-        let mut withhold = tx.prepare(
-            "INSERT OR IGNORE INTO payload_literals
-                (payload_id, line, span_start, value, qualified_name, symbol_name)
-             SELECT payload_id, line, span_start, ?2, qualified_name, symbol_name
-               FROM payload_literals
-              WHERE payload_id IN (SELECT payload_id FROM file_payloads WHERE file_id = ?1)
-                AND value <> ?2",
-        )?;
-        let mut drop_values = tx.prepare(
-            "DELETE FROM payload_literals
-              WHERE payload_id IN (SELECT payload_id FROM file_payloads WHERE file_id = ?1)
-                AND value <> ?2",
+        const SECRET_LITERALS: &str =
+            "payload_id IN (SELECT payload_id FROM file_payloads WHERE file_id = ?1)
+             AND value_id <> ?2";
+        let mut marker: Option<i64> = None;
+        let mut holds_values = tx.prepare(
+            "SELECT EXISTS(SELECT 1 FROM literal_rows l JOIN file_payloads f USING (payload_id)
+                            WHERE f.file_id = ?1)",
         )?;
         let mut payloads =
             tx.prepare("SELECT payload_id, extraction_json FROM file_payloads WHERE file_id = ?1")?;
@@ -652,8 +644,31 @@ impl Store {
             None
         };
         for (id, path) in secret_ids {
-            withhold.execute(params![id, WITHHELD_LITERAL_VALUE])?;
-            drop_values.execute(params![id, WITHHELD_LITERAL_VALUE])?;
+            if holds_values.query_row(params![id], |row| row.get(0))? {
+                let marker = match marker {
+                    Some(marker) => marker,
+                    None => {
+                        let mut values = TextIds::open(tx, LITERAL_VALUES)?;
+                        values.intern_all(tx, std::iter::once(WITHHELD_LITERAL_VALUE))?;
+                        *marker.insert(values.id(WITHHELD_LITERAL_VALUE)?)
+                    }
+                };
+                tx.execute(
+                    &format!(
+                        "INSERT OR IGNORE INTO literal_rows
+                             (payload_id, span_start, value_id, owner_id, name_id, line)
+                         SELECT payload_id, span_start, ?2, owner_id, name_id, line
+                           FROM literal_rows WHERE {SECRET_LITERALS}"
+                    ),
+                    params![id, marker],
+                )?;
+                let withheld = literal_values_of(tx, SECRET_LITERALS, &[&id, &marker])?;
+                tx.execute(
+                    &format!("DELETE FROM literal_rows WHERE {SECRET_LITERALS}"),
+                    params![id, marker],
+                )?;
+                retire_literal_values(tx, &withheld)?;
+            }
             let rows = payloads
                 .query_map(params![id], |row| {
                     let payload_id: i64 = row.get(0)?;
@@ -742,6 +757,8 @@ impl Store {
         extraction: &Extraction,
         route_sites: Option<&devmap_extract::route_sites::ScannedRouteSites>,
         spilled: Option<&crate::reuse_cache::SpilledFilePayload>,
+        symbols: &mut TextIds,
+        values: &mut TextIds,
         spent: &mut WriteBreakdown,
     ) -> Result<()> {
         let clone_blocks_slice: &[devmap_extract::model::ExtractedCloneBlock] = spilled
@@ -758,7 +775,7 @@ impl Store {
                 .prepare_cached("SELECT COUNT(*) FROM payload_routes WHERE payload_id = ?1")?
                 .query_row(params![payload_id], |row| row.get(0))?;
             let stored_blocks: i64 = tx
-                .prepare_cached("SELECT COUNT(*) FROM payload_clone_blocks WHERE payload_id = ?1")?
+                .prepare_cached("SELECT COUNT(*) FROM clone_block_rows WHERE payload_id = ?1")?
                 .query_row(params![payload_id], |row| row.get(0))?;
             if usize::try_from(stored_nodes).ok() == Some(extraction.symbols.len())
                 && usize::try_from(stored_routes).ok() == Some(extraction.routes.len())
@@ -790,7 +807,9 @@ impl Store {
                 }
                 return Ok(());
             }
-            Self::delete_payload_rows(tx, payload_id)?;
+            if Self::delete_payload_rows(tx, payload_id)?.literal_values > 0 {
+                values.forget();
+            }
             if let Some(scanned) = route_sites {
                 let expected_bytes = i64::try_from(scanned.source_bytes).unwrap_or(i64::MAX);
                 tx.prepare_cached(
@@ -951,46 +970,50 @@ impl Store {
         }
         if !clone_blocks_slice.is_empty() {
             let _charge = charge(&mut spent.nodes);
-            let mut block_stmt = tx.prepare_cached(
-                "INSERT INTO payload_clone_blocks
-                    (payload_id, ord_in_file, owner_name, owner_qualified_name, block_kind,
-                     span_start, span_end, body_exact, body_structural, body_nodes, body_sketch)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
-            )?;
             for (ord_in_file, block) in clone_blocks_slice.iter().enumerate() {
-                let sketch_blob = encode_sketch(block.sketch);
-                block_stmt.execute(params![
+                insert_clone_block(
+                    tx,
+                    symbols,
                     payload_id,
-                    ord_in_file as i64,
-                    block.owner_name,
-                    block.owner_qualified_name,
-                    block.block_kind,
-                    i64::try_from(block.span.start_byte).map_err(|error| {
-                        rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                    })?,
-                    i64::try_from(block.span.end_byte).map_err(|error| {
-                        rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                    })?,
-                    block.exact as i64,
-                    block.structural as i64,
-                    i64::from(block.nodes),
-                    sketch_blob,
-                ])?;
+                    &CloneBlockRow {
+                        ord_in_file: ord_in_file as i64,
+                        owner_name: &block.owner_name,
+                        owner_qualified_name: &block.owner_qualified_name,
+                        block_kind: &block.block_kind,
+                        span_start: i64::try_from(block.span.start_byte).map_err(|error| {
+                            rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                        })?,
+                        span_end: i64::try_from(block.span.end_byte).map_err(|error| {
+                            rusqlite::Error::ToSqlConversionFailure(Box::new(error))
+                        })?,
+                        body_exact: block.exact as i64,
+                        body_structural: block.structural as i64,
+                        body_nodes: i64::from(block.nodes),
+                        body_sketch: encode_sketch(block.sketch),
+                    },
+                )?;
             }
         }
-        let _charge = charge(&mut spent.literals);
-        for lit in literals_slice {
-            if lit.value.is_empty() || lit.value.as_bytes().contains(&0) {
-                continue;
-            }
-            tx.prepare_cached(LITERAL_INSERT_SQL)?.execute(params![
-                payload_id,
-                i64::from(lit.line),
-                i64::try_from(lit.start_byte).unwrap_or(i64::MAX),
-                lit.value,
-                lit.enclosing_qualified_name,
-                lit.enclosing_name,
-            ])?;
+        {
+            let _charge = charge(&mut spent.literals);
+            let rows: Vec<LiteralRow<'_>> = literals_slice
+                .iter()
+                .filter(|lit| !lit.value.is_empty() && !lit.value.as_bytes().contains(&0))
+                .map(|lit| LiteralRow {
+                    line: i64::from(lit.line),
+                    span_start: i64::try_from(lit.start_byte).unwrap_or(i64::MAX),
+                    // A cache row older than the withholding rule still carries
+                    // the value; it must not reach a page of the store.
+                    value: if is_secret_file {
+                        devmap_extract::secret::WITHHELD_LITERAL_VALUE
+                    } else {
+                        &lit.value
+                    },
+                    qualified_name: &lit.enclosing_qualified_name,
+                    symbol_name: &lit.enclosing_name,
+                })
+                .collect();
+            insert_literals(tx, symbols, values, payload_id, &rows)?;
         }
         for (ord_in_file, route) in extraction.routes.iter().enumerate() {
             let node_id = route.node_id(&extraction.file_path);
@@ -1536,7 +1559,7 @@ impl Store {
         // `ensure_path_id_cached`: the edge loop alone asks for two ids per
         // edge drawn from a file set two orders of magnitude smaller.
         let mut path_ids: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
-        let mut symbols = SymbolTexts::open(&tx, false)?;
+        let mut symbols = TextIds::open(&tx, SYMBOL_TEXTS)?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1775,33 +1798,9 @@ impl Store {
             })
             .collect();
 
+        let mut values = TextIds::open(&tx, LITERAL_VALUES)?;
+
         if let Some(ref spilled_sidecar) = sidecars.streamed_extraction_payloads {
-            let rebuild_literals_index = {
-                let _charge = charge(&mut spent.literals);
-                let inserting_literals = spilled_sidecar.has_insertable_literals()
-                    || fresh.iter().any(|extraction| {
-                        extraction
-                            .literals
-                            .iter()
-                            .any(|lit| !lit.value.is_empty() && !lit.value.as_bytes().contains(&0))
-                    });
-                if inserting_literals {
-                    let literals_table_empty: bool = tx.query_row(
-                        "SELECT NOT EXISTS(SELECT 1 FROM payload_literals)",
-                        [],
-                        |row| row.get(0),
-                    )?;
-                    if literals_table_empty {
-                        tx.prepare_cached(LITERAL_INSERT_SQL)?.discard();
-                        tx.execute_batch("DROP INDEX IF EXISTS idx_payload_literals_value")?;
-                        true
-                    } else {
-                        false
-                    }
-                } else {
-                    false
-                }
-            };
             let mut spilled_file = std::fs::File::open(spilled_sidecar.path()).map_err(|err| {
                 refusal(format!(
                     "open Stage 1 payload sidecar {}: {err}",
@@ -1887,6 +1886,8 @@ impl Store {
                         extraction,
                         route_sites.as_ref(),
                         spilled_ref.as_ref(),
+                        &mut symbols,
+                        &mut values,
                         spent,
                     )?;
                     drop(spilled_ref);
@@ -1914,18 +1915,6 @@ impl Store {
                 }
                 Ok(())
             });
-            if rebuild_literals_index {
-                let _charge = charge(&mut spent.literals);
-                let _ = tx
-                    .prepare_cached(LITERAL_INSERT_SQL)
-                    .map(|stmt| stmt.discard());
-                if loop_result.is_ok() {
-                    tx.execute_batch(
-                        "CREATE INDEX IF NOT EXISTS idx_payload_literals_value
-                            ON payload_literals (value)",
-                    )?;
-                }
-            }
             loop_result?;
             crate::db::release_freed_heap_pages();
         } else if let Some(stage) = staged {
@@ -1939,6 +1928,8 @@ impl Store {
                 &open_rows,
                 &mut path_ids,
                 &mut member_files,
+                &mut symbols,
+                &mut values,
                 spent,
             )?;
         } else {
@@ -1994,150 +1985,95 @@ impl Store {
                     })
                 };
                 let inserted = (|| -> Result<()> {
-                    // On a cold write into an empty `payload_literals` table, drop
-                    // `idx_payload_literals_value` before the bulk insert loop and
-                    // rebuild it once afterwards so SQLite sorts the index entries
-                    // in one pass instead of doing random B-tree inserts per row.
-                    //
-                    // Only when the table is empty and `fresh` actually has at
-                    // least one insertable literal: incremental writes must keep
-                    // the index live to avoid rebuilding retained rows, and
-                    // zero-literal writes leave the schema-created index untouched.
-                    // Discard any cached `LITERAL_INSERT_SQL` statement before the
-                    // drop and again before the rebuild so rusqlite never reuses a
-                    // statement planned against the wrong index state.
-                    let rebuild_literals_index = {
-                        let _charge = charge(&mut spent.literals);
-                        let inserting_literals = fresh.iter().any(|extraction| {
-                            extraction.literals.iter().any(|lit| {
-                                !lit.value.is_empty() && !lit.value.as_bytes().contains(&0)
-                            })
-                        });
-                        if inserting_literals {
-                            let literals_table_empty: bool = tx.query_row(
-                                "SELECT NOT EXISTS(SELECT 1 FROM payload_literals)",
-                                [],
-                                |row| row.get(0),
-                            )?;
-                            if literals_table_empty {
-                                tx.prepare_cached(LITERAL_INSERT_SQL)?.discard();
-                                tx.execute_batch(
-                                    "DROP INDEX IF EXISTS idx_payload_literals_value",
-                                )?;
-                                true
-                            } else {
-                                false
-                            }
-                        } else {
-                            false
-                        }
-                    };
-                    let loop_result = (|| -> Result<()> {
-                        for (index, extraction) in fresh.iter().copied().enumerate() {
-                            // The documents of the next extraction in order. See
-                            // `save_generation_tuned` for why the thread waiting here
-                            // runs nothing but its own inserts.
-                            let documents = {
-                                let _charge = charge(&mut spent.serialize);
-                                feed.take(index)?
-                            };
-                            // SQLite has no unsigned integer type. Preserve all 64 bits
-                            // using the same two's-complement representation as the
-                            // extraction cache.
-                            let content_hash = extraction.content_hash as i64;
-                            let PayloadJson {
-                                parse_outcome: parse_json,
-                                engine: engine_json,
-                                extraction: extraction_frame,
-                                extraction_json_bytes: _,
-                                entry_wiring,
-                                digest,
-                                route_sites,
-                            } = documents?;
-                            let route_sites_bytes = route_sites
-                                .as_ref()
-                                .map(|s| i64::try_from(s.source_bytes).unwrap_or(i64::MAX));
-                            let file_id = Self::ensure_path_id_cached(
+                    for (index, extraction) in fresh.iter().copied().enumerate() {
+                        // The documents of the next extraction in order. See
+                        // `save_generation_tuned` for why the thread waiting here
+                        // runs nothing but its own inserts.
+                        let documents = {
+                            let _charge = charge(&mut spent.serialize);
+                            feed.take(index)?
+                        };
+                        // SQLite has no unsigned integer type. Preserve all 64 bits
+                        // using the same two's-complement representation as the
+                        // extraction cache.
+                        let content_hash = extraction.content_hash as i64;
+                        let PayloadJson {
+                            parse_outcome: parse_json,
+                            engine: engine_json,
+                            extraction: extraction_frame,
+                            extraction_json_bytes: _,
+                            entry_wiring,
+                            digest,
+                            route_sites,
+                        } = documents?;
+                        let route_sites_bytes = route_sites
+                            .as_ref()
+                            .map(|s| i64::try_from(s.source_bytes).unwrap_or(i64::MAX));
+                        let file_id =
+                            Self::ensure_path_id_cached(&tx, &mut path_ids, &extraction.file_path)?;
+                        // The identity this payload was produced with, so a stored
+                        // row is usable as a cache fallback without discarding the
+                        // staleness guarantee the cache key exists to enforce (SC8).
+                        // Since v17 it is also the payload's own key.
+                        let identity = devmap_extract::cache::CacheKey::for_extraction(extraction);
+                        let (payload_id, payload_state) = {
+                            let _charge = charge(&mut spent.payloads);
+                            Self::ensure_payload_id(
                                 &tx,
-                                &mut path_ids,
-                                &extraction.file_path,
-                            )?;
-                            // The identity this payload was produced with, so a stored
-                            // row is usable as a cache fallback without discarding the
-                            // staleness guarantee the cache key exists to enforce (SC8).
-                            // Since v17 it is also the payload's own key.
-                            let identity =
-                                devmap_extract::cache::CacheKey::for_extraction(extraction);
-                            let (payload_id, payload_state) = {
-                                let _charge = charge(&mut spent.payloads);
-                                Self::ensure_payload_id(
-                                    &tx,
-                                    StoredPayload {
-                                        file_id,
-                                        content_hash,
-                                        language: &extraction.language,
-                                        grammar_version: &identity.grammar_version,
-                                        analyzer_version: &identity.analyzer_version,
-                                        parse_outcome_json: &parse_json,
-                                        engine_json: &engine_json,
-                                        extraction_frame: &extraction_frame,
-                                        entry_wiring_json: &entry_wiring,
-                                        payload_digest: &digest,
-                                        route_sites_bytes,
-                                    },
-                                )?
-                            };
-                            // The rows derived from the payload are the payload's, and
-                            // are written when it is.
-                            Self::write_payload_rows(
-                                &tx,
-                                payload_id,
-                                payload_state,
-                                extraction,
-                                route_sites.as_ref(),
-                                None,
-                                spent,
-                            )?;
-                            // This file's membership as a delta: nothing when its open
-                            // row already names this payload, otherwise that row is
-                            // closed at this generation and the new payload's opened.
-                            {
-                                let _charge = charge(&mut spent.file_rows);
-                                member_files.insert(file_id);
-                                match open_rows.get(&file_id) {
-                                    Some((_, open_payload)) if *open_payload == payload_id => {}
-                                    existing => {
-                                        if let Some((row_id, _)) = existing {
-                                            tx.prepare_cached(
-                                                "UPDATE file_rows SET valid_to = ?2
-                                                  WHERE row_id = ?1 AND valid_to IS NULL",
-                                            )?
-                                            .execute(params![row_id, gen_id])?;
-                                        }
+                                StoredPayload {
+                                    file_id,
+                                    content_hash,
+                                    language: &extraction.language,
+                                    grammar_version: &identity.grammar_version,
+                                    analyzer_version: &identity.analyzer_version,
+                                    parse_outcome_json: &parse_json,
+                                    engine_json: &engine_json,
+                                    extraction_frame: &extraction_frame,
+                                    entry_wiring_json: &entry_wiring,
+                                    payload_digest: &digest,
+                                    route_sites_bytes,
+                                },
+                            )?
+                        };
+                        // The rows derived from the payload are the payload's, and
+                        // are written when it is.
+                        Self::write_payload_rows(
+                            &tx,
+                            payload_id,
+                            payload_state,
+                            extraction,
+                            route_sites.as_ref(),
+                            None,
+                            &mut symbols,
+                            &mut values,
+                            spent,
+                        )?;
+                        // This file's membership as a delta: nothing when its open
+                        // row already names this payload, otherwise that row is
+                        // closed at this generation and the new payload's opened.
+                        {
+                            let _charge = charge(&mut spent.file_rows);
+                            member_files.insert(file_id);
+                            match open_rows.get(&file_id) {
+                                Some((_, open_payload)) if *open_payload == payload_id => {}
+                                existing => {
+                                    if let Some((row_id, _)) = existing {
                                         tx.prepare_cached(
-                                            "INSERT INTO file_rows (file_id, payload_id, valid_from)
-                                             VALUES (?1, ?2, ?3)",
+                                            "UPDATE file_rows SET valid_to = ?2
+                                                  WHERE row_id = ?1 AND valid_to IS NULL",
                                         )?
-                                        .execute(params![file_id, payload_id, gen_id])?;
+                                        .execute(params![row_id, gen_id])?;
                                     }
+                                    tx.prepare_cached(
+                                        "INSERT INTO file_rows (file_id, payload_id, valid_from)
+                                             VALUES (?1, ?2, ?3)",
+                                    )?
+                                    .execute(params![file_id, payload_id, gen_id])?;
                                 }
                             }
                         }
-                        Ok(())
-                    })();
-                    if rebuild_literals_index {
-                        let _charge = charge(&mut spent.literals);
-                        let _ = tx
-                            .prepare_cached(LITERAL_INSERT_SQL)
-                            .map(|stmt| stmt.discard());
-                        if loop_result.is_ok() {
-                            tx.execute_batch(
-                                "CREATE INDEX IF NOT EXISTS idx_payload_literals_value
-                                    ON payload_literals (value)",
-                            )?;
-                        }
                     }
-                    loop_result
+                    Ok(())
                 })();
                 // However the inserts ended: nothing more is handed out, the job
                 // channel is closed so the threads stop, and every one of them is
@@ -2165,6 +2101,11 @@ impl Store {
                 }
                 Ok(())
             })?;
+        }
+
+        {
+            let _charge = charge(&mut spent.literals);
+            values.finish(&tx)?;
         }
 
         // Retire the membership this generation does not keep: every row that
@@ -2391,9 +2332,9 @@ impl Store {
                 .map(|digest| digest.rows)
                 .fold(0u64, u64::saturating_add);
             let total_edges: i64 =
-                tx.query_row("SELECT COUNT(*) FROM edge_rows", [], |row| row.get(0))?;
+                tx.query_row("SELECT COUNT(*) FROM edge_facts", [], |row| row.get(0))?;
             let closed_edges: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM edge_rows WHERE valid_to IS NOT NULL",
+                "SELECT COUNT(*) FROM edge_facts WHERE valid_to IS NOT NULL",
                 [],
                 |row| row.get(0),
             )?;
@@ -2480,7 +2421,7 @@ impl Store {
                             .iter()
                             .map(|(_, src_f_id, _)| !changed_set.contains(src_f_id))
                             .collect();
-                        let mut close_edges: Vec<i64> = Vec::new();
+                        let mut closed_edges: Vec<i64> = Vec::new();
                         for chunk in changed_scoped_files.chunks(SCOPED_IN_CHUNK_SIZE) {
                             let sql = format!(
                                 "SELECT edge_id, source_file_id, target_file_id, source_symbol,
@@ -2513,49 +2454,25 @@ impl Store {
                                     scoped_identity,
                                 );
                                 if !still_valid {
-                                    close_edges.push(edge_id);
+                                    closed_edges.push(edge_id);
                                 }
                             }
                         }
-                        let mut close = tx.prepare_cached(
-                            "UPDATE edge_rows SET valid_to = ?2 WHERE edge_id = ?1 AND valid_to IS NULL",
-                        )?;
-                        for edge_id in &close_edges {
-                            close.execute(params![edge_id, gen_id])?;
-                        }
-                        let mut insert = tx.prepare_cached(
-                            "INSERT INTO edge_rows (source_file_id, target_file_id, source_symbol,
-                                                    target_symbol, edge_kind, confidence, resolution,
-                                                    candidate_total, valid_from, valid_to)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
-                        )?;
-                        let mut inserted_count = 0usize;
-                        for (slot, &(edge_idx, src_f_id, tgt_f_id)) in
-                            scoped_entries.iter().enumerate()
-                        {
-                            if scoped_matched[slot] {
-                                continue;
-                            }
-                            let tuple = edge_tuple_ref(
-                                resolution.edge_at(edge_idx),
-                                &kind_labels,
-                                src_f_id,
-                                tgt_f_id,
-                            );
-                            insert.execute(params![
-                                tuple.source_file_id,
-                                tuple.target_file_id,
-                                tuple.source_symbol.as_ref(),
-                                tuple.target_symbol.as_ref(),
-                                tuple.edge_kind.as_ref(),
-                                f64::from_bits(tuple.confidence),
-                                tuple.resolution.as_deref(),
-                                tuple.candidate_total,
-                                gen_id,
-                            ])?;
-                            inserted_count += 1;
-                        }
-                        edges_changed = !close_edges.is_empty() || inserted_count > 0;
+                        close_edges(&tx, &closed_edges, gen_id)?;
+                        let rows = scoped_entries
+                            .iter()
+                            .enumerate()
+                            .filter(|(slot, _)| !scoped_matched[*slot])
+                            .map(|(_, &(edge_idx, src_f_id, tgt_f_id))| {
+                                edge_tuple_ref(
+                                    resolution.edge_at(edge_idx),
+                                    &kind_labels,
+                                    src_f_id,
+                                    tgt_f_id,
+                                )
+                            });
+                        let inserted_count = insert_edges(&tx, &mut symbols, rows, gen_id)?;
+                        edges_changed = !closed_edges.is_empty() || inserted_count > 0;
                         if edges_changed {
                             for &fid in &changed_scoped_files {
                                 if let Some(path) = tx
@@ -2652,9 +2569,9 @@ impl Store {
                 // Compute live edge count via covering indexes (`idx_edge_rows_source`
                 // and `idx_edge_rows_closed`) to avoid a full table scan of `edge_rows`.
                 let total_edges: i64 =
-                    tx.query_row("SELECT COUNT(*) FROM edge_rows", [], |row| row.get(0))?;
+                    tx.query_row("SELECT COUNT(*) FROM edge_facts", [], |row| row.get(0))?;
                 let closed_edges: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM edge_rows WHERE valid_to IS NOT NULL",
+                    "SELECT COUNT(*) FROM edge_facts WHERE valid_to IS NOT NULL",
                     [],
                     |row| row.get(0),
                 )?;
@@ -2667,7 +2584,7 @@ impl Store {
                         .map(|file_id| (*file_id, 0))
                         .collect();
                     let mut stmt =
-                        tx.prepare("SELECT source_file_id FROM edge_rows WHERE valid_to IS NULL")?;
+                        tx.prepare("SELECT source_file_id FROM edge_facts WHERE valid_to IS NULL")?;
                     let mut rows = stmt.query([])?;
                     while let Some(row) = rows.next()? {
                         // A file this build resolved nothing for is not a candidate to
@@ -2744,7 +2661,7 @@ impl Store {
             // The rows already valid, streamed rather than materialised: the probe
             // key is built per row and dropped, so the peak is this map plus the
             // ids that need closing, not a second copy of the generation.
-            let mut close_edges: Vec<i64> = Vec::new();
+            let mut closed_edges: Vec<i64> = Vec::new();
             {
                 let mut process_edge_row = |row: &rusqlite::Row<'_>| -> Result<()> {
                     let source_file_id: u32 = row.get(1)?;
@@ -2778,7 +2695,7 @@ impl Store {
                         edge_identity,
                     );
                     if !still_valid {
-                        close_edges.push(edge_id);
+                        closed_edges.push(edge_id);
                     }
                     Ok(())
                 };
@@ -2829,51 +2746,28 @@ impl Store {
                 }
             }
             {
-                let mut close = tx.prepare_cached(
-                    "UPDATE edge_rows SET valid_to = ?2 WHERE edge_id = ?1 AND valid_to IS NULL",
-                )?;
-                for edge_id in &close_edges {
-                    close.execute(params![edge_id, gen_id])?;
-                }
-                // `prepare_cached` so this 10-parameter INSERT is compiled once per
-                // transaction rather than once per edge. It is the writer's
-                // highest-frequency statement on a cold build — one execution per
-                // resolved edge, 102,083 of them here — and on an incremental build
-                // it now runs for the delta alone.
-                let mut insert = tx.prepare_cached(
-                    "INSERT INTO edge_rows (source_file_id, target_file_id, source_symbol,
-                                        target_symbol, edge_kind, confidence, resolution,
-                                        candidate_total, valid_from, valid_to)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
-                )?;
+                close_edges(&tx, &closed_edges, gen_id)?;
                 // In emission order, and only the copies the live set did not
                 // already supply: a tuple wanted three times and valid twice is
                 // inserted once, at the position of its first occurrence.
-                let mut inserted_count = 0usize;
-                for (index, edge) in resolution.edges_iter().enumerate() {
-                    let Some((src_f_id, tgt_f_id)) = edge_ids[index] else {
-                        continue;
-                    };
-                    if edge_matched[index] {
-                        continue;
+                let fresh_edges = || {
+                    (0..resolution.edges_len()).filter_map(|index| {
+                        let ids = edge_ids[index]?;
+                        (!edge_matched[index]).then_some((index, ids))
+                    })
+                };
+                let rows = fresh_edges().map(|(index, (src_f_id, tgt_f_id))| {
+                    edge_tuple_ref(resolution.edge_at(index), &kind_labels, src_f_id, tgt_f_id)
+                });
+                let inserted_count = insert_edges(&tx, &mut symbols, rows, gen_id)?;
+                for (index, _) in fresh_edges() {
+                    let path = resolution.edge_at(index).source_file;
+                    if !changed_edge_source_paths.contains(path) {
+                        changed_edge_source_paths.insert(path.to_string());
                     }
-                    let tuple = edge_tuple_ref(edge, &kind_labels, src_f_id, tgt_f_id);
-                    insert.execute(params![
-                        tuple.source_file_id,
-                        tuple.target_file_id,
-                        tuple.source_symbol.as_ref(),
-                        tuple.target_symbol.as_ref(),
-                        tuple.edge_kind.as_ref(),
-                        f64::from_bits(tuple.confidence),
-                        tuple.resolution.as_deref(),
-                        tuple.candidate_total,
-                        gen_id,
-                    ])?;
-                    inserted_count += 1;
-                    changed_edge_source_paths.insert(edge.source_file.to_string());
                 }
-                edges_changed = !close_edges.is_empty() || inserted_count > 0;
-                if !close_edges.is_empty() {
+                edges_changed = !closed_edges.is_empty() || inserted_count > 0;
+                if !closed_edges.is_empty() {
                     for (&fid, digest) in &stored_edge_digests {
                         if digest.rows > 0 && !unchanged_edge_files.contains(&fid) {
                             if let Some(path) = tx
@@ -4308,6 +4202,14 @@ impl Store {
             } // end if !used_scoped_unresolved_digests
         }
 
+        // The ledger is the last writer of symbols.
+        {
+            let _charge = charge(&mut spent.unresolved);
+            if symbols.finish(&tx)? {
+                Self::record_symbol_sweep(&tx)?;
+            }
+        }
+
         {
             let _dead_charge = charge(&mut spent.dead);
             let mut carried_dead = false;
@@ -4518,7 +4420,8 @@ impl Store {
             i64::from(edge_ord)
         } else {
             tx.query_row(
-                "SELECT COUNT(*) FROM generation_edges WHERE generation_id = ?1",
+                "SELECT COUNT(*) FROM edge_facts
+                  WHERE valid_from <= ?1 AND (valid_to IS NULL OR valid_to > ?1)",
                 params![gen_id],
                 |row| row.get(0),
             )?
@@ -5761,6 +5664,8 @@ impl Store {
         open_rows: &std::collections::HashMap<u32, (i64, i64)>,
         path_ids: &mut std::collections::HashMap<String, u32>,
         member_files: &mut std::collections::HashSet<u32>,
+        symbols: &mut TextIds,
+        values: &mut TextIds,
         spent: &mut WriteBreakdown,
     ) -> Result<()> {
         struct StagedCursor<'s, T, F> {
@@ -5822,255 +5727,236 @@ impl Store {
             }
         }
 
-        let rebuild_literals_index = {
-            let _charge = charge(&mut spent.literals);
-            let mut skip_paths: std::collections::HashSet<String> = deleted.clone();
-            if !full_rewrite {
-                skip_paths.extend(carry.iter().cloned());
-            }
-            let inserting_literals = stage.has_insertable_literals_excluding(&skip_paths)?;
-            if inserting_literals {
-                let literals_table_empty: bool = tx.query_row(
-                    "SELECT NOT EXISTS(SELECT 1 FROM payload_literals)",
-                    [],
-                    |row| row.get(0),
-                )?;
-                if literals_table_empty {
-                    tx.prepare_cached(LITERAL_INSERT_SQL)?.discard();
-                    tx.execute_batch("DROP INDEX IF EXISTS idx_payload_literals_value")?;
-                    true
-                } else {
-                    false
-                }
-            } else {
-                false
-            }
-        };
-
-        let loop_result = (|| -> Result<()> {
-            let stage_conn = stage.connection();
-            let mut payloads_stmt = stage_conn.prepare(
-                "SELECT ord, file_path, content_hash, language, grammar_version, analyzer_version,
+        let stage_conn = stage.connection();
+        let mut payloads_stmt = stage_conn.prepare(
+            "SELECT ord, file_path, content_hash, language, grammar_version, analyzer_version,
                         parse_outcome_json, engine_json, extraction_frame, entry_wiring_json,
                         payload_digest, route_sites_bytes, symbol_count, route_count,
                         clone_block_count
                    FROM staged_payloads
                   ORDER BY ord",
-            )?;
-            let mut nodes_stmt = stage_conn.prepare(
-                "SELECT ord, ord_in_file, name, qualified_name, kind, span_start, span_end,
+        )?;
+        let mut nodes_stmt = stage_conn.prepare(
+            "SELECT ord, ord_in_file, name, qualified_name, kind, span_start, span_end,
                         is_exported, body_exact, body_structural, body_nodes, body_sketch,
                         ask_name, ask_qname, ask_doc, ask_body
                    FROM staged_nodes",
-            )?;
-            let mut blocks_stmt = stage_conn.prepare(
-                "SELECT ord, ord_in_file, owner_name, owner_qualified_name, block_kind,
+        )?;
+        let mut blocks_stmt = stage_conn.prepare(
+            "SELECT ord, ord_in_file, owner_name, owner_qualified_name, block_kind,
                         span_start, span_end, body_exact, body_structural, body_nodes, body_sketch
                    FROM staged_clone_blocks",
-            )?;
-            let mut literals_stmt = stage_conn.prepare(
-                "SELECT ord, line, span_start, value, qualified_name, symbol_name
+        )?;
+        let mut literals_stmt = stage_conn.prepare(
+            "SELECT ord, line, span_start, value, qualified_name, symbol_name
                    FROM staged_literals",
-            )?;
-            let mut routes_stmt = stage_conn.prepare(
-                "SELECT ord, ord_in_file, node_id, path_pattern, http_method, framework,
+        )?;
+        let mut routes_stmt = stage_conn.prepare(
+            "SELECT ord, ord_in_file, node_id, path_pattern, http_method, framework,
                         span_start, span_end, middleware_json
                    FROM staged_routes",
-            )?;
-            let mut sites_stmt = stage_conn.prepare(
-                "SELECT ord, ord_in_file, line, url, verb, response_var, keys_json,
+        )?;
+        let mut sites_stmt = stage_conn.prepare(
+            "SELECT ord, ord_in_file, line, url, verb, response_var, keys_json,
                         unreadable_count
                    FROM staged_route_sites",
-            )?;
+        )?;
 
-            let mut nodes_cursor = StagedCursor::new(nodes_stmt.query([])?, |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    (
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, i64>(6)?,
-                        row.get::<_, i32>(7)?,
-                        row.get::<_, Option<i64>>(8)?,
-                        row.get::<_, Option<i64>>(9)?,
-                        row.get::<_, Option<i64>>(10)?,
-                        row.get::<_, Option<Vec<u8>>>(11)?,
-                        row.get::<_, String>(12)?,
-                        row.get::<_, String>(13)?,
-                        row.get::<_, String>(14)?,
-                        row.get::<_, Option<String>>(15)?,
-                    ),
-                ))
-            })?;
-            let mut blocks_cursor = StagedCursor::new(blocks_stmt.query([])?, |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    (
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, i64>(6)?,
-                        row.get::<_, i64>(7)?,
-                        row.get::<_, i64>(8)?,
-                        row.get::<_, i64>(9)?,
-                        row.get::<_, Option<Vec<u8>>>(10)?,
-                    ),
-                ))
-            })?;
-            let mut literals_cursor = StagedCursor::new(literals_stmt.query([])?, |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    (
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                    ),
-                ))
-            })?;
-            let mut routes_cursor = StagedCursor::new(routes_stmt.query([])?, |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    (
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, String>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, i64>(6)?,
-                        row.get::<_, i64>(7)?,
-                        row.get::<_, Option<String>>(8)?,
-                    ),
-                ))
-            })?;
-            let mut sites_cursor = StagedCursor::new(sites_stmt.query([])?, |row| {
-                Ok((
-                    row.get::<_, i64>(0)?,
-                    (
-                        row.get::<_, i64>(1)?,
-                        row.get::<_, i64>(2)?,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, String>(4)?,
-                        row.get::<_, String>(5)?,
-                        row.get::<_, String>(6)?,
-                        row.get::<_, i64>(7)?,
-                    ),
-                ))
-            })?;
+        let mut nodes_cursor = StagedCursor::new(nodes_stmt.query([])?, |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                (
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i32>(7)?,
+                    row.get::<_, Option<i64>>(8)?,
+                    row.get::<_, Option<i64>>(9)?,
+                    row.get::<_, Option<i64>>(10)?,
+                    row.get::<_, Option<Vec<u8>>>(11)?,
+                    row.get::<_, String>(12)?,
+                    row.get::<_, String>(13)?,
+                    row.get::<_, String>(14)?,
+                    row.get::<_, Option<String>>(15)?,
+                ),
+            ))
+        })?;
+        let mut blocks_cursor = StagedCursor::new(blocks_stmt.query([])?, |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                (
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, i64>(8)?,
+                    row.get::<_, i64>(9)?,
+                    row.get::<_, Option<Vec<u8>>>(10)?,
+                ),
+            ))
+        })?;
+        let mut literals_cursor = StagedCursor::new(literals_stmt.query([])?, |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                (
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                ),
+            ))
+        })?;
+        let mut routes_cursor = StagedCursor::new(routes_stmt.query([])?, |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                (
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, i64>(7)?,
+                    row.get::<_, Option<String>>(8)?,
+                ),
+            ))
+        })?;
+        let mut sites_cursor = StagedCursor::new(sites_stmt.query([])?, |row| {
+            Ok((
+                row.get::<_, i64>(0)?,
+                (
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, String>(5)?,
+                    row.get::<_, String>(6)?,
+                    row.get::<_, i64>(7)?,
+                ),
+            ))
+        })?;
 
-            let mut fts_chunk: Vec<(i64, String, String)> = Vec::with_capacity(FTS_CHUNK_SIZE);
-            let mut ask_fts_chunk: Vec<(i64, String, String, String)> =
-                Vec::with_capacity(FTS_CHUNK_SIZE);
-            let mut ask_body_fts_chunk: Vec<(i64, String)> = Vec::with_capacity(FTS_CHUNK_SIZE);
+        let mut fts_chunk: Vec<(i64, String, String)> = Vec::with_capacity(FTS_CHUNK_SIZE);
+        let mut ask_fts_chunk: Vec<(i64, String, String, String)> =
+            Vec::with_capacity(FTS_CHUNK_SIZE);
+        let mut ask_body_fts_chunk: Vec<(i64, String)> = Vec::with_capacity(FTS_CHUNK_SIZE);
 
-            let mut payload_rows = payloads_stmt.query([])?;
-            while let Some(row) = payload_rows.next()? {
-                let ord: i64 = row.get(0)?;
-                let file_path: String = row.get(1)?;
-                if (!full_rewrite && carry.contains(&file_path)) || deleted.contains(&file_path) {
+        let mut payload_rows = payloads_stmt.query([])?;
+        while let Some(row) = payload_rows.next()? {
+            let ord: i64 = row.get(0)?;
+            let file_path: String = row.get(1)?;
+            if (!full_rewrite && carry.contains(&file_path)) || deleted.contains(&file_path) {
+                nodes_cursor.skip_ord(ord)?;
+                blocks_cursor.skip_ord(ord)?;
+                literals_cursor.skip_ord(ord)?;
+                routes_cursor.skip_ord(ord)?;
+                sites_cursor.skip_ord(ord)?;
+                continue;
+            }
+            let content_hash: i64 = row.get(2)?;
+            let language: String = row.get(3)?;
+            let grammar_version: String = row.get(4)?;
+            let analyzer_version: String = row.get(5)?;
+            let parse_outcome_json: String = row.get(6)?;
+            let engine_json: String = row.get(7)?;
+            let extraction_frame: Vec<u8> = row.get(8)?;
+            let entry_wiring_json: String = row.get(9)?;
+            let digest_vec: Vec<u8> = row.get(10)?;
+            let payload_digest: [u8; 16] = digest_vec
+                .try_into()
+                .map_err(|_| refusal("staged payload_digest length != 16"))?;
+            let route_sites_bytes: Option<i64> = row.get(11)?;
+            let symbol_count: i64 = row.get(12)?;
+            let route_count: i64 = row.get(13)?;
+            let clone_block_count: i64 = row.get(14)?;
+
+            let file_id = Self::ensure_path_id_cached(tx, path_ids, &file_path)?;
+            let (payload_id, payload_state) = {
+                let _charge = charge(&mut spent.payloads);
+                Self::ensure_payload_id(
+                    tx,
+                    StoredPayload {
+                        file_id,
+                        content_hash,
+                        language: &language,
+                        grammar_version: &grammar_version,
+                        analyzer_version: &analyzer_version,
+                        parse_outcome_json: &parse_outcome_json,
+                        engine_json: &engine_json,
+                        extraction_frame: &extraction_frame,
+                        entry_wiring_json: &entry_wiring_json,
+                        payload_digest: &payload_digest,
+                        route_sites_bytes,
+                    },
+                )?
+            };
+
+            let mut write_children = true;
+            if payload_state == PayloadState::Reused {
+                let stored_nodes: i64 = tx
+                    .prepare_cached("SELECT COUNT(*) FROM payload_nodes WHERE payload_id = ?1")?
+                    .query_row(params![payload_id], |r| r.get(0))?;
+                let stored_routes: i64 = tx
+                    .prepare_cached("SELECT COUNT(*) FROM payload_routes WHERE payload_id = ?1")?
+                    .query_row(params![payload_id], |r| r.get(0))?;
+                let stored_blocks: i64 = tx
+                    .prepare_cached("SELECT COUNT(*) FROM clone_block_rows WHERE payload_id = ?1")?
+                    .query_row(params![payload_id], |r| r.get(0))?;
+                if stored_nodes == symbol_count
+                    && stored_routes == route_count
+                    && stored_blocks == clone_block_count
+                {
                     nodes_cursor.skip_ord(ord)?;
                     blocks_cursor.skip_ord(ord)?;
                     literals_cursor.skip_ord(ord)?;
                     routes_cursor.skip_ord(ord)?;
-                    sites_cursor.skip_ord(ord)?;
-                    continue;
-                }
-                let content_hash: i64 = row.get(2)?;
-                let language: String = row.get(3)?;
-                let grammar_version: String = row.get(4)?;
-                let analyzer_version: String = row.get(5)?;
-                let parse_outcome_json: String = row.get(6)?;
-                let engine_json: String = row.get(7)?;
-                let extraction_frame: Vec<u8> = row.get(8)?;
-                let entry_wiring_json: String = row.get(9)?;
-                let digest_vec: Vec<u8> = row.get(10)?;
-                let payload_digest: [u8; 16] = digest_vec
-                    .try_into()
-                    .map_err(|_| refusal("staged payload_digest length != 16"))?;
-                let route_sites_bytes: Option<i64> = row.get(11)?;
-                let symbol_count: i64 = row.get(12)?;
-                let route_count: i64 = row.get(13)?;
-                let clone_block_count: i64 = row.get(14)?;
-
-                let file_id = Self::ensure_path_id_cached(tx, path_ids, &file_path)?;
-                let (payload_id, payload_state) = {
-                    let _charge = charge(&mut spent.payloads);
-                    Self::ensure_payload_id(
-                        tx,
-                        StoredPayload {
-                            file_id,
-                            content_hash,
-                            language: &language,
-                            grammar_version: &grammar_version,
-                            analyzer_version: &analyzer_version,
-                            parse_outcome_json: &parse_outcome_json,
-                            engine_json: &engine_json,
-                            extraction_frame: &extraction_frame,
-                            entry_wiring_json: &entry_wiring_json,
-                            payload_digest: &payload_digest,
-                            route_sites_bytes,
-                        },
-                    )?
-                };
-
-                let mut write_children = true;
-                if payload_state == PayloadState::Reused {
-                    let stored_nodes: i64 = tx
-                        .prepare_cached("SELECT COUNT(*) FROM payload_nodes WHERE payload_id = ?1")?
-                        .query_row(params![payload_id], |r| r.get(0))?;
-                    let stored_routes: i64 = tx
-                        .prepare_cached(
-                            "SELECT COUNT(*) FROM payload_routes WHERE payload_id = ?1",
-                        )?
-                        .query_row(params![payload_id], |r| r.get(0))?;
-                    let stored_blocks: i64 = tx
-                        .prepare_cached(
-                            "SELECT COUNT(*) FROM payload_clone_blocks WHERE payload_id = ?1",
-                        )?
-                        .query_row(params![payload_id], |r| r.get(0))?;
-                    if stored_nodes == symbol_count
-                        && stored_routes == route_count
-                        && stored_blocks == clone_block_count
-                    {
-                        nodes_cursor.skip_ord(ord)?;
-                        blocks_cursor.skip_ord(ord)?;
-                        literals_cursor.skip_ord(ord)?;
-                        routes_cursor.skip_ord(ord)?;
-                        if let Some(expected_bytes) = route_sites_bytes {
-                            let mut sites = Vec::new();
-                            while let Some(site) = sites_cursor.next_for_ord(ord)? {
-                                sites.push(site);
-                            }
-                            let stored_bytes: Option<i64> = tx
-                                .prepare_cached(
-                                    "SELECT route_sites_bytes FROM file_payloads WHERE payload_id = ?1",
-                                )?
-                                .query_row(params![payload_id], |r| r.get(0))?;
-                            let stored_sites: i64 = tx
-                                .prepare_cached(
-                                    "SELECT COUNT(*) FROM payload_route_sites WHERE payload_id = ?1",
-                                )?
-                                .query_row(params![payload_id], |r| r.get(0))?;
-                            if stored_bytes != Some(expected_bytes)
-                                || usize::try_from(stored_sites).ok() != Some(sites.len())
-                            {
-                                tx.prepare_cached(
-                                    "DELETE FROM payload_route_sites WHERE payload_id = ?1",
-                                )?
-                                .execute(params![payload_id])?;
-                                let mut ins_site = tx.prepare_cached(
-                                    "INSERT INTO payload_route_sites
+                    if let Some(expected_bytes) = route_sites_bytes {
+                        let mut sites = Vec::new();
+                        while let Some(site) = sites_cursor.next_for_ord(ord)? {
+                            sites.push(site);
+                        }
+                        let stored_bytes: Option<i64> = tx
+                            .prepare_cached(
+                                "SELECT route_sites_bytes FROM file_payloads WHERE payload_id = ?1",
+                            )?
+                            .query_row(params![payload_id], |r| r.get(0))?;
+                        let stored_sites: i64 = tx
+                            .prepare_cached(
+                                "SELECT COUNT(*) FROM payload_route_sites WHERE payload_id = ?1",
+                            )?
+                            .query_row(params![payload_id], |r| r.get(0))?;
+                        if stored_bytes != Some(expected_bytes)
+                            || usize::try_from(stored_sites).ok() != Some(sites.len())
+                        {
+                            tx.prepare_cached(
+                                "DELETE FROM payload_route_sites WHERE payload_id = ?1",
+                            )?
+                            .execute(params![payload_id])?;
+                            let mut ins_site = tx.prepare_cached(
+                                "INSERT INTO payload_route_sites
                                         (payload_id, ord_in_file, line, url, verb, response_var,
                                          keys_json, unreadable_count)
                                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                                )?;
-                                for (
+                            )?;
+                            for (
+                                ord_in_file,
+                                line,
+                                url,
+                                verb,
+                                response_var,
+                                keys_json,
+                                unreadable_count,
+                            ) in sites
+                            {
+                                ins_site.execute(params![
+                                    payload_id,
                                     ord_in_file,
                                     line,
                                     url,
@@ -6078,66 +5964,57 @@ impl Store {
                                     response_var,
                                     keys_json,
                                     unreadable_count,
-                                ) in sites
-                                {
-                                    ins_site.execute(params![
-                                        payload_id,
-                                        ord_in_file,
-                                        line,
-                                        url,
-                                        verb,
-                                        response_var,
-                                        keys_json,
-                                        unreadable_count,
-                                    ])?;
-                                }
-                                tx.prepare_cached(
+                                ])?;
+                            }
+                            tx.prepare_cached(
                                     "UPDATE file_payloads SET route_sites_bytes = ?2 WHERE payload_id = ?1",
                                 )?
                                 .execute(params![payload_id, expected_bytes])?;
-                            }
-                        } else {
-                            sites_cursor.skip_ord(ord)?;
                         }
-                        write_children = false;
                     } else {
-                        Self::delete_payload_rows(tx, payload_id)?;
-                        if let Some(expected_bytes) = route_sites_bytes {
-                            tx.prepare_cached(
-                                "UPDATE file_payloads SET route_sites_bytes = ?2 WHERE payload_id = ?1",
-                            )?
-                            .execute(params![payload_id, expected_bytes])?;
-                        }
+                        sites_cursor.skip_ord(ord)?;
+                    }
+                    write_children = false;
+                } else {
+                    if Self::delete_payload_rows(tx, payload_id)?.literal_values > 0 {
+                        values.forget();
+                    }
+                    if let Some(expected_bytes) = route_sites_bytes {
+                        tx.prepare_cached(
+                            "UPDATE file_payloads SET route_sites_bytes = ?2 WHERE payload_id = ?1",
+                        )?
+                        .execute(params![payload_id, expected_bytes])?;
                     }
                 }
+            }
 
-                if write_children {
-                    fts_chunk.clear();
-                    ask_fts_chunk.clear();
-                    ask_body_fts_chunk.clear();
-                    while let Some((
-                        ord_in_file,
-                        name,
-                        qualified_name,
-                        kind,
-                        span_start,
-                        span_end,
-                        is_exported,
-                        body_exact,
-                        body_structural,
-                        body_nodes,
-                        body_sketch,
-                        ask_name,
-                        ask_qname,
-                        ask_doc,
-                        ask_body,
-                    )) = nodes_cursor.next_for_ord(ord)?
+            if write_children {
+                fts_chunk.clear();
+                ask_fts_chunk.clear();
+                ask_body_fts_chunk.clear();
+                while let Some((
+                    ord_in_file,
+                    name,
+                    qualified_name,
+                    kind,
+                    span_start,
+                    span_end,
+                    is_exported,
+                    body_exact,
+                    body_structural,
+                    body_nodes,
+                    body_sketch,
+                    ask_name,
+                    ask_qname,
+                    ask_doc,
+                    ask_body,
+                )) = nodes_cursor.next_for_ord(ord)?
+                {
+                    let fts_rowid =
+                        Self::fts_rowid(payload_id, usize::try_from(ord_in_file).unwrap_or(0))?;
                     {
-                        let fts_rowid =
-                            Self::fts_rowid(payload_id, usize::try_from(ord_in_file).unwrap_or(0))?;
-                        {
-                            let _charge = charge(&mut spent.nodes);
-                            tx.prepare_cached(
+                        let _charge = charge(&mut spent.nodes);
+                        tx.prepare_cached(
                                 "INSERT INTO payload_nodes
                                     (payload_id, ord_in_file, name, qualified_name, kind, span_start,
                                      span_end, is_exported, body_exact, body_structural, body_nodes, body_sketch)
@@ -6157,140 +6034,154 @@ impl Store {
                                 body_nodes,
                                 body_sketch,
                             ])?;
-                        }
-                        fts_chunk.push((fts_rowid, name, qualified_name));
-                        ask_fts_chunk.push((fts_rowid, ask_name, ask_qname, ask_doc));
-                        if let Some(body) = ask_body {
-                            ask_body_fts_chunk.push((fts_rowid, body));
-                        }
-                        if fts_chunk.len() == FTS_CHUNK_SIZE {
-                            let _charge = charge(&mut spent.fts);
-                            let mut params_vec: Vec<&dyn ToSql> =
-                                Vec::with_capacity(FTS_CHUNK_SIZE * 4);
-                            for item in &fts_chunk {
-                                params_vec.push(&item.0);
-                                params_vec.push(&item.1);
-                                params_vec.push(&item.2);
-                                params_vec.push(&file_path);
-                            }
-                            tx.prepare_cached(FTS_50_SQL)?
-                                .execute(params_from_iter(params_vec.iter()))?;
-                            fts_chunk.clear();
-
-                            let mut ask_params: Vec<&dyn ToSql> =
-                                Vec::with_capacity(FTS_CHUNK_SIZE * 4);
-                            for item in &ask_fts_chunk {
-                                ask_params.push(&item.0);
-                                ask_params.push(&item.1);
-                                ask_params.push(&item.2);
-                                ask_params.push(&item.3);
-                            }
-                            tx.prepare_cached(ASK_FTS_50_SQL)?
-                                .execute(params_from_iter(ask_params.iter()))?;
-                            ask_fts_chunk.clear();
-
-                            if ask_body_fts_chunk.len() == FTS_CHUNK_SIZE {
-                                let mut ask_body_params: Vec<&dyn ToSql> =
-                                    Vec::with_capacity(FTS_CHUNK_SIZE * 2);
-                                for item in &ask_body_fts_chunk {
-                                    ask_body_params.push(&item.0);
-                                    ask_body_params.push(&item.1);
-                                }
-                                tx.prepare_cached(ASK_BODY_FTS_50_SQL)?
-                                    .execute(params_from_iter(ask_body_params.iter()))?;
-                                ask_body_fts_chunk.clear();
-                            }
-                        }
                     }
-                    if !fts_chunk.is_empty() {
+                    fts_chunk.push((fts_rowid, name, qualified_name));
+                    ask_fts_chunk.push((fts_rowid, ask_name, ask_qname, ask_doc));
+                    if let Some(body) = ask_body {
+                        ask_body_fts_chunk.push((fts_rowid, body));
+                    }
+                    if fts_chunk.len() == FTS_CHUNK_SIZE {
                         let _charge = charge(&mut spent.fts);
-                        let mut single_stmt = tx.prepare_cached(
-                            "INSERT INTO nodes_fts (rowid, name, qualified_name, path)
-                             VALUES (?1, ?2, ?3, ?4)",
-                        )?;
-                        for (rowid, name, qname) in fts_chunk.drain(..) {
-                            single_stmt.execute(params![rowid, name, qname, file_path])?;
+                        let mut params_vec: Vec<&dyn ToSql> =
+                            Vec::with_capacity(FTS_CHUNK_SIZE * 4);
+                        for item in &fts_chunk {
+                            params_vec.push(&item.0);
+                            params_vec.push(&item.1);
+                            params_vec.push(&item.2);
+                            params_vec.push(&file_path);
                         }
-                        let mut single_ask_stmt = tx.prepare_cached(
-                            "INSERT INTO ask_fts (rowid, name, qualified_name, docstring)
-                             VALUES (?1, ?2, ?3, ?4)",
-                        )?;
-                        for (rowid, name, qname, doc) in ask_fts_chunk.drain(..) {
-                            single_ask_stmt.execute(params![rowid, name, qname, doc])?;
+                        tx.prepare_cached(FTS_50_SQL)?
+                            .execute(params_from_iter(params_vec.iter()))?;
+                        fts_chunk.clear();
+
+                        let mut ask_params: Vec<&dyn ToSql> =
+                            Vec::with_capacity(FTS_CHUNK_SIZE * 4);
+                        for item in &ask_fts_chunk {
+                            ask_params.push(&item.0);
+                            ask_params.push(&item.1);
+                            ask_params.push(&item.2);
+                            ask_params.push(&item.3);
                         }
-                        if !ask_body_fts_chunk.is_empty() {
-                            let mut single_ask_body_stmt = tx.prepare_cached(
-                                "INSERT INTO ask_body_fts (rowid, body)
-                                 VALUES (?1, ?2)",
-                            )?;
-                            for (rowid, body) in ask_body_fts_chunk.drain(..) {
-                                single_ask_body_stmt.execute(params![rowid, body])?;
+                        tx.prepare_cached(ASK_FTS_50_SQL)?
+                            .execute(params_from_iter(ask_params.iter()))?;
+                        ask_fts_chunk.clear();
+
+                        if ask_body_fts_chunk.len() == FTS_CHUNK_SIZE {
+                            let mut ask_body_params: Vec<&dyn ToSql> =
+                                Vec::with_capacity(FTS_CHUNK_SIZE * 2);
+                            for item in &ask_body_fts_chunk {
+                                ask_body_params.push(&item.0);
+                                ask_body_params.push(&item.1);
                             }
+                            tx.prepare_cached(ASK_BODY_FTS_50_SQL)?
+                                .execute(params_from_iter(ask_body_params.iter()))?;
+                            ask_body_fts_chunk.clear();
                         }
                     }
-
-                    {
-                        let _charge = charge(&mut spent.nodes);
-                        let mut block_stmt = tx.prepare_cached(
-                            "INSERT INTO payload_clone_blocks
-                                (payload_id, ord_in_file, owner_name, owner_qualified_name, block_kind,
-                                 span_start, span_end, body_exact, body_structural, body_nodes, body_sketch)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                }
+                if !fts_chunk.is_empty() {
+                    let _charge = charge(&mut spent.fts);
+                    let mut single_stmt = tx.prepare_cached(
+                        "INSERT INTO nodes_fts (rowid, name, qualified_name, path)
+                             VALUES (?1, ?2, ?3, ?4)",
+                    )?;
+                    for (rowid, name, qname) in fts_chunk.drain(..) {
+                        single_stmt.execute(params![rowid, name, qname, file_path])?;
+                    }
+                    let mut single_ask_stmt = tx.prepare_cached(
+                        "INSERT INTO ask_fts (rowid, name, qualified_name, docstring)
+                             VALUES (?1, ?2, ?3, ?4)",
+                    )?;
+                    for (rowid, name, qname, doc) in ask_fts_chunk.drain(..) {
+                        single_ask_stmt.execute(params![rowid, name, qname, doc])?;
+                    }
+                    if !ask_body_fts_chunk.is_empty() {
+                        let mut single_ask_body_stmt = tx.prepare_cached(
+                            "INSERT INTO ask_body_fts (rowid, body)
+                                 VALUES (?1, ?2)",
                         )?;
-                        while let Some((
-                            ord_in_file,
-                            owner_name,
-                            owner_qualified_name,
-                            block_kind,
-                            span_start,
-                            span_end,
-                            body_exact,
-                            body_structural,
-                            body_nodes,
-                            body_sketch,
-                        )) = blocks_cursor.next_for_ord(ord)?
-                        {
-                            block_stmt.execute(params![
-                                payload_id,
+                        for (rowid, body) in ask_body_fts_chunk.drain(..) {
+                            single_ask_body_stmt.execute(params![rowid, body])?;
+                        }
+                    }
+                }
+
+                {
+                    let _charge = charge(&mut spent.nodes);
+                    while let Some((
+                        ord_in_file,
+                        owner_name,
+                        owner_qualified_name,
+                        block_kind,
+                        span_start,
+                        span_end,
+                        body_exact,
+                        body_structural,
+                        body_nodes,
+                        body_sketch,
+                    )) = blocks_cursor.next_for_ord(ord)?
+                    {
+                        insert_clone_block(
+                            tx,
+                            symbols,
+                            payload_id,
+                            &CloneBlockRow {
                                 ord_in_file,
-                                owner_name,
-                                owner_qualified_name,
-                                block_kind,
+                                owner_name: &owner_name,
+                                owner_qualified_name: &owner_qualified_name,
+                                block_kind: &block_kind,
                                 span_start,
                                 span_end,
                                 body_exact,
                                 body_structural,
                                 body_nodes,
                                 body_sketch,
-                            ])?;
-                        }
+                            },
+                        )?;
                     }
+                }
 
-                    {
-                        let _charge = charge(&mut spent.literals);
-                        let mut lit_stmt = tx.prepare_cached(LITERAL_INSERT_SQL)?;
-                        while let Some((line, span_start, value, qualified_name, symbol_name)) =
-                            literals_cursor.next_for_ord(ord)?
-                        {
-                            lit_stmt.execute(params![
-                                payload_id,
-                                line,
-                                span_start,
+                {
+                    let _charge = charge(&mut spent.literals);
+                    let mut staged = Vec::new();
+                    while let Some(row) = literals_cursor.next_for_ord(ord)? {
+                        staged.push(row);
+                    }
+                    let rows: Vec<LiteralRow<'_>> = staged
+                        .iter()
+                        .map(
+                            |(line, span_start, value, qualified_name, symbol_name)| LiteralRow {
+                                line: *line,
+                                span_start: *span_start,
                                 value,
                                 qualified_name,
                                 symbol_name,
-                            ])?;
-                        }
-                    }
+                            },
+                        )
+                        .collect();
+                    insert_literals(tx, symbols, values, payload_id, &rows)?;
+                }
 
-                    {
-                        let mut route_stmt = tx.prepare_cached(
-                            "INSERT INTO payload_routes
+                {
+                    let mut route_stmt = tx.prepare_cached(
+                        "INSERT INTO payload_routes
                                 (payload_id, ord_in_file, node_id, path_pattern, http_method,
                                  framework, span_start, span_end, middleware_json)
                              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
-                        )?;
-                        while let Some((
+                    )?;
+                    while let Some((
+                        ord_in_file,
+                        node_id,
+                        path_pattern,
+                        http_method,
+                        framework,
+                        span_start,
+                        span_end,
+                        middleware_json,
+                    )) = routes_cursor.next_for_ord(ord)?
+                    {
+                        route_stmt.execute(params![
+                            payload_id,
                             ord_in_file,
                             node_id,
                             path_pattern,
@@ -6299,30 +6190,29 @@ impl Store {
                             span_start,
                             span_end,
                             middleware_json,
-                        )) = routes_cursor.next_for_ord(ord)?
-                        {
-                            route_stmt.execute(params![
-                                payload_id,
-                                ord_in_file,
-                                node_id,
-                                path_pattern,
-                                http_method,
-                                framework,
-                                span_start,
-                                span_end,
-                                middleware_json,
-                            ])?;
-                        }
+                        ])?;
                     }
+                }
 
-                    {
-                        let mut site_stmt = tx.prepare_cached(
-                            "INSERT INTO payload_route_sites
+                {
+                    let mut site_stmt = tx.prepare_cached(
+                        "INSERT INTO payload_route_sites
                                 (payload_id, ord_in_file, line, url, verb, response_var,
                                  keys_json, unreadable_count)
                              VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                        )?;
-                        while let Some((
+                    )?;
+                    while let Some((
+                        ord_in_file,
+                        line,
+                        url,
+                        verb,
+                        response_var,
+                        keys_json,
+                        unreadable_count,
+                    )) = sites_cursor.next_for_ord(ord)?
+                    {
+                        site_stmt.execute(params![
+                            payload_id,
                             ord_in_file,
                             line,
                             url,
@@ -6330,60 +6220,34 @@ impl Store {
                             response_var,
                             keys_json,
                             unreadable_count,
-                        )) = sites_cursor.next_for_ord(ord)?
-                        {
-                            site_stmt.execute(params![
-                                payload_id,
-                                ord_in_file,
-                                line,
-                                url,
-                                verb,
-                                response_var,
-                                keys_json,
-                                unreadable_count,
-                            ])?;
-                        }
-                    }
-                }
-
-                {
-                    let _charge = charge(&mut spent.file_rows);
-                    member_files.insert(file_id);
-                    match open_rows.get(&file_id) {
-                        Some((_, open_payload)) if *open_payload == payload_id => {}
-                        existing => {
-                            if let Some((row_id, _)) = existing {
-                                tx.prepare_cached(
-                                    "UPDATE file_rows SET valid_to = ?2
-                                      WHERE row_id = ?1 AND valid_to IS NULL",
-                                )?
-                                .execute(params![row_id, gen_id])?;
-                            }
-                            tx.prepare_cached(
-                                "INSERT INTO file_rows (file_id, payload_id, valid_from)
-                                 VALUES (?1, ?2, ?3)",
-                            )?
-                            .execute(params![file_id, payload_id, gen_id])?;
-                        }
+                        ])?;
                     }
                 }
             }
-            Ok(())
-        })();
 
-        if rebuild_literals_index {
-            let _charge = charge(&mut spent.literals);
-            let _ = tx
-                .prepare_cached(LITERAL_INSERT_SQL)
-                .map(|stmt| stmt.discard());
-            if loop_result.is_ok() {
-                tx.execute_batch(
-                    "CREATE INDEX IF NOT EXISTS idx_payload_literals_value
-                        ON payload_literals (value)",
-                )?;
+            {
+                let _charge = charge(&mut spent.file_rows);
+                member_files.insert(file_id);
+                match open_rows.get(&file_id) {
+                    Some((_, open_payload)) if *open_payload == payload_id => {}
+                    existing => {
+                        if let Some((row_id, _)) = existing {
+                            tx.prepare_cached(
+                                "UPDATE file_rows SET valid_to = ?2
+                                      WHERE row_id = ?1 AND valid_to IS NULL",
+                            )?
+                            .execute(params![row_id, gen_id])?;
+                        }
+                        tx.prepare_cached(
+                            "INSERT INTO file_rows (file_id, payload_id, valid_from)
+                                 VALUES (?1, ?2, ?3)",
+                        )?
+                        .execute(params![file_id, payload_id, gen_id])?;
+                    }
+                }
             }
         }
-        loop_result
+        Ok(())
     }
 
     /// Load all live resolved edges from `edge_rows WHERE valid_to IS NULL`
@@ -7014,7 +6878,7 @@ fn dead_symbols_match_prev_for_files(
 #[cfg(feature = "parse")]
 fn intern_slot_texts(
     tx: &rusqlite::Transaction<'_>,
-    symbols: &mut SymbolTexts,
+    symbols: &mut TextIds,
     slot_text: &[std::rc::Rc<str>],
 ) -> Result<Vec<i64>> {
     let mut order: Vec<usize> = (0..slot_text.len()).collect();
@@ -7027,11 +6891,53 @@ fn intern_slot_texts(
     Ok(slot_ids)
 }
 
+/// Intern the edges' symbols, then insert the edges. Returns how many.
+#[cfg(feature = "parse")]
+fn insert_edges<'a>(
+    tx: &rusqlite::Transaction<'_>,
+    symbols: &mut TextIds,
+    edges: impl Iterator<Item = EdgeTuple<'a>> + Clone,
+    gen_id: u32,
+) -> Result<usize> {
+    // Both names of one file's edges at a time: a tuple owns its text only when
+    // it was read back, and these borrow from the resolution.
+    let borrowed = |text: std::borrow::Cow<'a, str>| match text {
+        std::borrow::Cow::Borrowed(text) => Ok(text),
+        std::borrow::Cow::Owned(_) => Err(refusal("a resolved edge must borrow its symbols")),
+    };
+    let mut names: Vec<&'a str> = Vec::new();
+    for edge in edges.clone() {
+        names.push(borrowed(edge.source_symbol)?);
+        names.push(borrowed(edge.target_symbol)?);
+    }
+    symbols.intern_all(tx, names.into_iter())?;
+    let insert = EdgeInsert::prepare(tx)?;
+    let mut inserted = 0;
+    for edge in edges {
+        insert.insert(
+            symbols,
+            &EdgeRow {
+                source_file_id: edge.source_file_id,
+                target_file_id: edge.target_file_id,
+                source_symbol: &edge.source_symbol,
+                target_symbol: &edge.target_symbol,
+                edge_kind: &edge.edge_kind,
+                confidence: f64::from_bits(edge.confidence),
+                resolution: edge.resolution.as_deref(),
+                candidate_total: edge.candidate_total,
+            },
+            gen_id,
+        )?;
+        inserted += 1;
+    }
+    Ok(inserted)
+}
+
 /// Intern the rows' symbols, then insert the rows. Returns how many.
 #[cfg(feature = "parse")]
 fn insert_ledger_rows<'a>(
     tx: &rusqlite::Transaction<'_>,
-    symbols: &mut SymbolTexts,
+    symbols: &mut TextIds,
     rows: impl Iterator<Item = LedgerRow<'a>> + Clone,
     gen_id: u32,
 ) -> Result<usize> {

@@ -31,6 +31,30 @@ BEGIN
             (SELECT id FROM symbol_texts WHERE text = NEW.receiver),
             NEW.valid_from, NEW.valid_to);
 END;
+CREATE TEMP TRIGGER plant_edge_rows INSTEAD OF INSERT ON main.edge_rows
+BEGIN
+    INSERT OR IGNORE INTO symbol_texts (text)
+        SELECT NEW.source_symbol UNION SELECT NEW.target_symbol;
+    INSERT INTO edge_facts
+        (edge_id, source_file_id, target_file_id, source_id, target_id, edge_kind, confidence,
+         resolution, candidate_total, valid_from, valid_to)
+    VALUES (NEW.edge_id, NEW.source_file_id, NEW.target_file_id,
+            (SELECT id FROM symbol_texts WHERE text = NEW.source_symbol),
+            (SELECT id FROM symbol_texts WHERE text = NEW.target_symbol),
+            NEW.edge_kind, NEW.confidence, NEW.resolution, NEW.candidate_total,
+            NEW.valid_from, NEW.valid_to);
+END;
+CREATE TEMP TRIGGER plant_payload_literals INSTEAD OF INSERT ON main.payload_literals
+BEGIN
+    INSERT OR IGNORE INTO literal_values (text) VALUES (NEW.value);
+    INSERT OR IGNORE INTO symbol_texts (text)
+        SELECT NEW.qualified_name UNION SELECT NEW.symbol_name;
+    INSERT INTO literal_rows (payload_id, span_start, value_id, owner_id, name_id, line)
+    VALUES (NEW.payload_id, NEW.span_start,
+            (SELECT id FROM literal_values WHERE text = NEW.value),
+            (SELECT id FROM symbol_texts WHERE text = NEW.qualified_name),
+            (SELECT id FROM symbol_texts WHERE text = NEW.symbol_name), NEW.line);
+END;
 ";
 
 /// Undo `Store::migrate_to_v46`: the v45 tables back under their own names,
@@ -55,7 +79,56 @@ CREATE TABLE unresolved_rows_v45 (
     CHECK (valid_to IS NULL OR valid_to > valid_from)
 );
 INSERT INTO unresolved_rows_v45 SELECT * FROM unresolved_rows ORDER BY unresolved_id;
+CREATE TABLE edge_rows_v45 (
+    edge_id         INTEGER PRIMARY KEY,
+    source_file_id  INTEGER NOT NULL REFERENCES paths(id),
+    target_file_id  INTEGER NOT NULL REFERENCES paths(id),
+    source_symbol   TEXT NOT NULL,
+    target_symbol   TEXT NOT NULL,
+    edge_kind       TEXT NOT NULL,
+    confidence      REAL NOT NULL,
+    resolution      TEXT,
+    candidate_total INTEGER,
+    valid_from      INTEGER NOT NULL,
+    valid_to        INTEGER,
+    CHECK (valid_to IS NULL OR valid_to > valid_from)
+);
+INSERT INTO edge_rows_v45 SELECT * FROM edge_rows ORDER BY edge_id;
+CREATE TABLE payload_literals_v45 (
+    payload_id     INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    line           INTEGER NOT NULL,
+    span_start     INTEGER NOT NULL,
+    value          TEXT NOT NULL,
+    qualified_name TEXT NOT NULL,
+    symbol_name    TEXT NOT NULL,
+    PRIMARY KEY (payload_id, span_start, value, qualified_name)
+) WITHOUT ROWID;
+INSERT INTO payload_literals_v45 SELECT * FROM payload_literals;
+CREATE TABLE payload_clone_blocks_v45 (
+    payload_id           INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    ord_in_file          INTEGER NOT NULL CHECK (ord_in_file >= 0),
+    owner_name           TEXT NOT NULL,
+    owner_qualified_name TEXT NOT NULL,
+    block_kind           TEXT NOT NULL,
+    span_start           INTEGER NOT NULL,
+    span_end             INTEGER NOT NULL,
+    body_exact           INTEGER NOT NULL,
+    body_structural      INTEGER NOT NULL,
+    body_nodes           INTEGER NOT NULL,
+    body_sketch          BLOB,
+    PRIMARY KEY (payload_id, ord_in_file)
+) WITHOUT ROWID;
+INSERT INTO payload_clone_blocks_v45 SELECT * FROM payload_clone_blocks;
 
+DROP VIEW generation_edges;
+DROP VIEW edge_rows;
+DROP TABLE edge_facts;
+DROP VIEW generation_literals;
+DROP VIEW payload_literals;
+DROP TABLE literal_rows;
+DROP TABLE literal_values;
+DROP VIEW payload_clone_blocks;
+DROP TABLE clone_block_rows;
 DROP VIEW generation_unresolved;
 DROP VIEW unresolved_rows;
 DROP VIEW unresolved_texts;
@@ -89,5 +162,74 @@ SELECT g.id             AS generation_id,
   JOIN paths p            ON p.id = u.source_file_id
   JOIN unresolved_texts r ON r.id = u.reason_id
   JOIN unresolved_texts c ON c.id = u.classification_id;
+ALTER TABLE edge_rows_v45 RENAME TO edge_rows;
+CREATE INDEX idx_edge_rows_source ON edge_rows(source_file_id);
+CREATE INDEX idx_edge_rows_target ON edge_rows(target_file_id);
+CREATE INDEX idx_edge_rows_closed ON edge_rows(valid_to) WHERE valid_to IS NOT NULL;
+CREATE INDEX idx_edge_rows_confidence_mismatch
+    ON edge_rows(valid_from)
+ WHERE valid_to IS NULL AND resolution IS NOT NULL
+   AND CAST(ROUND(confidence * 1000) AS INTEGER) != CASE resolution
+       WHEN 'SameFile' THEN 1000
+       WHEN 'SamePackage' THEN 1000
+       WHEN 'ImportScoped' THEN 1000
+       WHEN 'ReceiverType' THEN 1000
+       WHEN 'LanguageServer' THEN 900
+       WHEN 'UniqueGlobal' THEN 900
+       WHEN 'AmbiguousGlobal' THEN 200
+       WHEN 'LanguageServerDispatch' THEN 200
+       WHEN 'Dispatch' THEN 400
+       WHEN 'Unresolved' THEN 200
+       WHEN 'Structural' THEN 1000
+       ELSE -1 END;
+
+CREATE INDEX idx_edge_rows_missing_resolution
+    ON edge_rows(valid_from)
+ WHERE valid_to IS NULL AND resolution IS NULL;
+CREATE VIEW generation_edges AS
+SELECT g.id            AS generation_id,
+       e.edge_id       AS ordinal,
+       e.source_file_id  AS source_file_id,
+       e.target_file_id  AS target_file_id,
+       e.source_symbol   AS source_symbol,
+       e.target_symbol   AS target_symbol,
+       e.edge_kind       AS edge_kind,
+       e.confidence      AS confidence,
+       e.resolution      AS resolution,
+       e.candidate_total AS candidate_total
+  FROM edge_rows e
+  JOIN generations g
+    ON g.id >= e.valid_from
+   AND (e.valid_to IS NULL OR g.id < e.valid_to);
+ALTER TABLE payload_literals_v45 RENAME TO payload_literals;
+CREATE INDEX idx_payload_literals_value ON payload_literals (value);
+ALTER TABLE payload_clone_blocks_v45 RENAME TO payload_clone_blocks;
+CREATE VIEW generation_literals AS
+SELECT g.id          AS generation_id,
+       r.file_id     AS file_id,
+       l.line        AS line,
+       l.span_start  AS span_start,
+       l.value       AS value,
+       l.qualified_name AS qualified_name,
+       l.symbol_name AS symbol_name
+  FROM file_rows r
+  JOIN generations g
+    ON g.id >= r.valid_from
+   AND (r.valid_to IS NULL OR g.id < r.valid_to)
+  JOIN payload_literals l ON l.payload_id = r.payload_id;
+DROP TABLE nodes_fts;
+CREATE VIRTUAL TABLE nodes_fts USING fts5(
+    name, qualified_name, path, tokenize='unicode61'
+);
+INSERT INTO nodes_fts (rowid, name, qualified_name, path)
+    SELECT (n.payload_id << 24) | n.ord_in_file, n.name, n.qualified_name, p.path
+      FROM payload_nodes n
+      JOIN file_payloads f ON f.payload_id = n.payload_id
+      JOIN paths p ON p.id = f.file_id;
+CREATE TABLE delta_bucket_deps (
+    bucket_id INTEGER NOT NULL,
+    file_id INTEGER NOT NULL,
+    PRIMARY KEY (bucket_id, file_id)
+) WITHOUT ROWID;
 PRAGMA user_version = 45;
 ";

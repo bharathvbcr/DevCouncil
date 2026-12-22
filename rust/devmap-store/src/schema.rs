@@ -2246,20 +2246,24 @@ CREATE VIRTUAL TABLE IF NOT EXISTS ask_body_fts USING fts5(
 /// result: a symbol is left-joined by its integer key, so `callee_name = ?`
 /// still drives from an index and `COUNT(*)` still omits the join.
 ///
-/// The tables and the swap are separate batches because the rung copies rows
-/// between them (`Store::migrate_to_v46`).
-pub const V46_LEDGER_TABLES: &str = r#"
+/// The tables and the swap of each piece are separate batches because the rung
+/// copies rows between them (`Store::migrate_to_v46`).
+pub const V46_SYMBOL_TEXTS: &str = r#"
 CREATE TABLE IF NOT EXISTS symbol_texts (
     id   INTEGER PRIMARY KEY,
-    text TEXT NOT NULL UNIQUE
+    text TEXT NOT NULL
 );
+CREATE UNIQUE INDEX IF NOT EXISTS idx_symbol_texts_text ON symbol_texts(text);
 
 -- How large `symbol_texts` was when unnamed rows were last deleted from it.
 CREATE TABLE IF NOT EXISTS symbol_text_sweep (
     singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
     swept_at  INTEGER NOT NULL
 );
+"#;
 
+/// The unresolved-call ledger by id.
+pub const V46_LEDGER_TABLES: &str = r#"
 -- A ledger text is `head || symbol || mid || path || tail`. A text that quotes
 -- no symbol and path is a shape of its own: whole in `head`, with ids 0.
 CREATE TABLE IF NOT EXISTS ledger_text_shapes (
@@ -2350,11 +2354,243 @@ SELECT g.id             AS generation_id,
   JOIN unresolved_texts c ON c.id = u.classification_id;
 "#;
 
+/// String literals and clone blocks by id.
+///
+/// 371,346 literal sites on the same store held 136,977 distinct values, each
+/// stored twice (row and `idx_payload_literals_value`) beside the owner's name
+/// and qualified name: 106 MiB. The values get a dictionary of their own rather
+/// than sharing `symbol_texts`, so removing literals from a store
+/// (`strip_staged_literals`, `scrub_secret_values`) is emptying one dictionary
+/// that holds nothing else.
+pub const V46_PAYLOAD_TABLES: &str = r#"
+CREATE TABLE IF NOT EXISTS literal_values (
+    id   INTEGER PRIMARY KEY,
+    text TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS literal_rows (
+    payload_id INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    span_start INTEGER NOT NULL,
+    value_id   INTEGER NOT NULL,
+    owner_id   INTEGER NOT NULL,
+    name_id    INTEGER NOT NULL,
+    line       INTEGER NOT NULL,
+    PRIMARY KEY (payload_id, span_start, value_id, owner_id)
+) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS clone_block_rows (
+    payload_id      INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    ord_in_file     INTEGER NOT NULL CHECK (ord_in_file >= 0),
+    owner_id        INTEGER NOT NULL,
+    name_id         INTEGER NOT NULL,
+    block_kind      TEXT NOT NULL,
+    span_start      INTEGER NOT NULL,
+    span_end        INTEGER NOT NULL,
+    body_exact      INTEGER NOT NULL,
+    body_structural INTEGER NOT NULL,
+    body_nodes      INTEGER NOT NULL,
+    body_sketch     BLOB,
+    PRIMARY KEY (payload_id, ord_in_file)
+) WITHOUT ROWID;
+"#;
+
+/// Copy the v45 literals and clone blocks into [`V46_PAYLOAD_TABLES`].
+pub const V46_PAYLOAD_BACKFILL: &str = r#"
+INSERT INTO literal_values (text) SELECT DISTINCT value FROM payload_literals ORDER BY value;
+CREATE UNIQUE INDEX IF NOT EXISTS idx_literal_values_text ON literal_values(text);
+INSERT OR IGNORE INTO symbol_texts (text)
+SELECT qualified_name FROM payload_literals
+ UNION SELECT symbol_name FROM payload_literals
+ UNION SELECT owner_qualified_name FROM payload_clone_blocks
+ UNION SELECT owner_name FROM payload_clone_blocks
+ ORDER BY 1;
+INSERT INTO literal_rows (payload_id, span_start, value_id, owner_id, name_id, line)
+SELECT l.payload_id, l.span_start, v.id, q.id, n.id, l.line
+  FROM payload_literals l
+  JOIN literal_values v ON v.text = l.value
+  JOIN symbol_texts q   ON q.text = l.qualified_name
+  JOIN symbol_texts n   ON n.text = l.symbol_name;
+INSERT INTO clone_block_rows
+    (payload_id, ord_in_file, owner_id, name_id, block_kind, span_start, span_end,
+     body_exact, body_structural, body_nodes, body_sketch)
+SELECT b.payload_id, b.ord_in_file, q.id, n.id, b.block_kind, b.span_start, b.span_end,
+       b.body_exact, b.body_structural, b.body_nodes, b.body_sketch
+  FROM payload_clone_blocks b
+  JOIN symbol_texts q ON q.text = b.owner_qualified_name
+  JOIN symbol_texts n ON n.text = b.owner_name;
+"#;
+
+/// The literal indexes. A write into an empty table drops them and runs this
+/// after its inserts.
+pub const V46_LITERAL_INDEXES: &str = r#"
+CREATE UNIQUE INDEX IF NOT EXISTS idx_literal_values_text ON literal_values(text);
+CREATE INDEX IF NOT EXISTS idx_payload_literals_value ON literal_rows(value_id);
+"#;
+
+/// Replace the v28 literal table and the v37 clone-block table with views.
+pub const V46_PAYLOAD_SWAP: &str = r#"
+DROP VIEW IF EXISTS generation_literals;
+DROP TABLE payload_literals;
+DROP TABLE payload_clone_blocks;
+
+CREATE VIEW payload_literals AS
+SELECT l.payload_id AS payload_id,
+       l.line       AS line,
+       l.span_start AS span_start,
+       v.text       AS value,
+       q.text       AS qualified_name,
+       n.text       AS symbol_name
+  FROM literal_rows l
+  LEFT JOIN literal_values v ON v.id = l.value_id
+  LEFT JOIN symbol_texts q   ON q.id = l.owner_id
+  LEFT JOIN symbol_texts n   ON n.id = l.name_id;
+
+CREATE VIEW payload_clone_blocks AS
+SELECT b.payload_id      AS payload_id,
+       b.ord_in_file     AS ord_in_file,
+       n.text            AS owner_name,
+       q.text            AS owner_qualified_name,
+       b.block_kind      AS block_kind,
+       b.span_start      AS span_start,
+       b.span_end        AS span_end,
+       b.body_exact      AS body_exact,
+       b.body_structural AS body_structural,
+       b.body_nodes      AS body_nodes,
+       b.body_sketch     AS body_sketch
+  FROM clone_block_rows b
+  LEFT JOIN symbol_texts n ON n.id = b.name_id
+  LEFT JOIN symbol_texts q ON q.id = b.owner_id;
+
+CREATE VIEW generation_literals AS
+SELECT g.id          AS generation_id,
+       r.file_id     AS file_id,
+       l.line        AS line,
+       l.span_start  AS span_start,
+       l.value       AS value,
+       l.qualified_name AS qualified_name,
+       l.symbol_name AS symbol_name
+  FROM file_rows r
+  JOIN generations g
+    ON g.id >= r.valid_from
+   AND (r.valid_to IS NULL OR g.id < r.valid_to)
+  JOIN payload_literals l ON l.payload_id = r.payload_id;
+"#;
+
+/// Resolved edges by id. `confidence` and `resolution` stay plain columns: the
+/// two partial indexes that answer "is any live edge mislabelled" test them.
+pub const V46_EDGE_TABLES: &str = r#"
+CREATE TABLE IF NOT EXISTS edge_facts (
+    edge_id         INTEGER PRIMARY KEY,
+    source_file_id  INTEGER NOT NULL REFERENCES paths(id),
+    target_file_id  INTEGER NOT NULL REFERENCES paths(id),
+    source_id       INTEGER NOT NULL,
+    target_id       INTEGER NOT NULL,
+    edge_kind       TEXT NOT NULL,
+    confidence      REAL NOT NULL,
+    resolution      TEXT,
+    candidate_total INTEGER,
+    valid_from      INTEGER NOT NULL,
+    valid_to        INTEGER,
+    CHECK (valid_to IS NULL OR valid_to > valid_from)
+);
+"#;
+
+/// Copy the v45 edges into [`V46_EDGE_TABLES`], keeping their ids.
+pub const V46_EDGE_BACKFILL: &str = r#"
+INSERT OR IGNORE INTO symbol_texts (text)
+SELECT source_symbol FROM edge_rows UNION SELECT target_symbol FROM edge_rows ORDER BY 1;
+INSERT INTO edge_facts
+    (edge_id, source_file_id, target_file_id, source_id, target_id, edge_kind, confidence,
+     resolution, candidate_total, valid_from, valid_to)
+SELECT e.edge_id, e.source_file_id, e.target_file_id, s.id, t.id, e.edge_kind, e.confidence,
+       e.resolution, e.candidate_total, e.valid_from, e.valid_to
+  FROM edge_rows e
+  JOIN symbol_texts s ON s.text = e.source_symbol
+  JOIN symbol_texts t ON t.text = e.target_symbol
+ ORDER BY e.edge_id;
+"#;
+
+/// Replace the v18 edge table with a view, and index the table behind it.
+pub const V46_EDGE_SWAP: &str = r#"
+DROP VIEW IF EXISTS generation_edges;
+DROP TABLE edge_rows;
+
+CREATE VIEW edge_rows AS
+SELECT e.edge_id         AS edge_id,
+       e.source_file_id  AS source_file_id,
+       e.target_file_id  AS target_file_id,
+       s.text            AS source_symbol,
+       t.text            AS target_symbol,
+       e.edge_kind       AS edge_kind,
+       e.confidence      AS confidence,
+       e.resolution      AS resolution,
+       e.candidate_total AS candidate_total,
+       e.valid_from      AS valid_from,
+       e.valid_to        AS valid_to
+  FROM edge_facts e
+  LEFT JOIN symbol_texts s ON s.id = e.source_id
+  LEFT JOIN symbol_texts t ON t.id = e.target_id;
+
+CREATE VIEW generation_edges AS
+SELECT g.id            AS generation_id,
+       e.edge_id       AS ordinal,
+       e.source_file_id  AS source_file_id,
+       e.target_file_id  AS target_file_id,
+       e.source_symbol   AS source_symbol,
+       e.target_symbol   AS target_symbol,
+       e.edge_kind       AS edge_kind,
+       e.confidence      AS confidence,
+       e.resolution      AS resolution,
+       e.candidate_total AS candidate_total
+  FROM edge_rows e
+  JOIN generations g
+    ON g.id >= e.valid_from
+   AND (e.valid_to IS NULL OR g.id < e.valid_to);
+
+CREATE INDEX IF NOT EXISTS idx_edge_rows_source ON edge_facts(source_file_id);
+CREATE INDEX IF NOT EXISTS idx_edge_rows_target ON edge_facts(target_file_id);
+CREATE INDEX IF NOT EXISTS idx_edge_rows_closed
+    ON edge_facts(valid_to) WHERE valid_to IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_edge_rows_confidence_mismatch
+    ON edge_facts(valid_from)
+ WHERE valid_to IS NULL AND resolution IS NOT NULL
+   AND CAST(ROUND(confidence * 1000) AS INTEGER) != CASE resolution
+       WHEN 'SameFile' THEN 1000
+       WHEN 'SamePackage' THEN 1000
+       WHEN 'ImportScoped' THEN 1000
+       WHEN 'ReceiverType' THEN 1000
+       WHEN 'LanguageServer' THEN 900
+       WHEN 'UniqueGlobal' THEN 900
+       WHEN 'AmbiguousGlobal' THEN 200
+       WHEN 'LanguageServerDispatch' THEN 200
+       WHEN 'Dispatch' THEN 400
+       WHEN 'Unresolved' THEN 200
+       WHEN 'Structural' THEN 1000
+       ELSE -1 END;
+
+CREATE INDEX IF NOT EXISTS idx_edge_rows_missing_resolution
+    ON edge_facts(valid_from)
+ WHERE valid_to IS NULL AND resolution IS NULL;
+"#;
+
+/// `nodes_fts` without its copy of the text it indexes.
+///
+/// No reader asks it for a column, so `name`, `qualified_name` and `path` were
+/// stored a second time to be read by nothing. `contentless_delete` keeps
+/// `DELETE` by rowid, which is how a payload's rows leave. `ask_fts` and
+/// `ask_body_fts` are read by column and keep theirs.
+pub const V46_NODES_FTS: &str = r#"
+DROP TABLE IF EXISTS nodes_fts;
+CREATE VIRTUAL TABLE nodes_fts USING fts5(
+    name, qualified_name, path, content='', contentless_delete=1, tokenize='unicode61'
+);
+"#;
+
 /// Relations earlier batches create as tables and index, and that v46 turned
 /// into views. Their old `CREATE INDEX` text is still in those batches; it is
 /// neither demanded by the index gate nor replayed against the view. Each name
 /// is declared again on the table that replaced it.
-pub const RELATIONS_MOVED_BY_V46: &[&str] = &["unresolved_rows"];
+pub const RELATIONS_MOVED_BY_V46: &[&str] = &["unresolved_rows", "payload_literals", "edge_rows"];
 
 pub const CURRENT_SCHEMA_VERSION: i32 = 46;
 
@@ -2524,12 +2760,6 @@ CREATE TABLE IF NOT EXISTS delta_file_state (
     unresolved_blob BLOB NOT NULL
 );
 
-CREATE TABLE IF NOT EXISTS delta_bucket_deps (
-    bucket_id INTEGER NOT NULL,
-    file_id INTEGER NOT NULL,
-    PRIMARY KEY (bucket_id, file_id)
-) WITHOUT ROWID;
-
 CREATE TABLE IF NOT EXISTS delta_resolver_patches (
     patch_seq INTEGER PRIMARY KEY AUTOINCREMENT,
     generation_id INTEGER NOT NULL,
@@ -2638,9 +2868,16 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     // v45 adds `ask_body_fts` for bounded symbol body-token BM25 seeding.
     MIGRATION_V44_TO_V45,
     // v46 replaces the row tables' text with ids (see `Store::migrate_to_v46`).
+    V46_SYMBOL_TEXTS,
     V46_LEDGER_TABLES,
     V46_LEDGER_SWAP,
     V46_LEDGER_INDEXES,
+    V46_PAYLOAD_TABLES,
+    V46_PAYLOAD_SWAP,
+    V46_LITERAL_INDEXES,
+    V46_EDGE_TABLES,
+    V46_EDGE_SWAP,
+    V46_NODES_FTS,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
