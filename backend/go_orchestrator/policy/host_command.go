@@ -6,6 +6,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
 )
@@ -311,9 +312,10 @@ func matchHostCommand(argv []string) (shape string, paths []HostPath, ok bool) {
 	if len(argv) < 2 || argv[0] != "git" {
 		return "", nil, false
 	}
+	patterns := hostPatterns()
 	for i, candidate := range hostShapes {
 		var found []HostPath
-		if hostPatterns[i].match(argv[1:], nil, func(rest []string, named []HostPath) bool {
+		if patterns[i].match(argv[1:], nil, func(rest []string, named []HostPath) bool {
 			found = named
 			return len(rest) == 0
 		}) {
@@ -348,8 +350,8 @@ var hostSlots = map[string]hostSlot{
 	"branch-commits":     {valid: isBranchCommits},
 	"restore-rev":        {valid: isRestorePoint},
 	"restore-source":     {valid: func(s string) bool { return isObjectID(strings.TrimSuffix(s, "^")) }},
-	"stash-entry":        {valid: stashEntry.MatchString},
-	"event":              {valid: hookEvent.MatchString},
+	"stash-entry":        {valid: func(s string) bool { return stashEntry().MatchString(s) }},
+	"event":              {valid: func(s string) bool { return hookEvent().MatchString(s) }},
 	"text":               {valid: func(s string) bool { return !strings.ContainsRune(s, 0) }},
 	"person":             {valid: isPersonName},
 	"email":              {valid: isEmail},
@@ -361,12 +363,12 @@ var hostSlots = map[string]hostSlot{
 }
 
 var (
-	objectID   = regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`)
-	stashEntry = regexp.MustCompile(`^stash@\{[0-9]{1,9}\}$`)
-	hookEvent  = regexp.MustCompile(`^[a-z][a-z0-9-]*$`)
+	objectID   = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`^(?:[0-9a-f]{40}|[0-9a-f]{64})$`) })
+	stashEntry = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`^stash@\{[0-9]{1,9}\}$`) })
+	hookEvent  = sync.OnceValue(func() *regexp.Regexp { return regexp.MustCompile(`^[a-z][a-z0-9-]*$`) })
 )
 
-func isObjectID(s string) bool { return objectID.MatchString(s) }
+func isObjectID(s string) bool { return objectID().MatchString(s) }
 
 // isRefName holds a name to git's check-ref-format rules, and refuses the
 // characters that would make it a refspec, a revision expression or an option.
@@ -449,7 +451,7 @@ func hasControl(s string) bool {
 }
 
 // hostPatterns are hostShapes' patterns, parsed once.
-var hostPatterns = func() []hostSequence {
+var hostPatterns = sync.OnceValue(func() []hostSequence {
 	out := make([]hostSequence, len(hostShapes))
 	for i, shape := range hostShapes {
 		sequence, rest := parseHostSequence(strings.Fields(shape.pattern))
@@ -459,7 +461,7 @@ var hostPatterns = func() []hostSequence {
 		out[i] = sequence
 	}
 	return out
-}()
+})
 
 type hostSequence []hostTerm
 
