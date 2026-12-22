@@ -4224,7 +4224,6 @@ impl Extraction {
             .into_iter()
             .map(|mut sym| {
                 sym.docstring = None;
-                sym.body_signature = None;
                 sym.declaration_hash = None;
                 sym.return_type = None;
                 sym.php_namespace = None;
@@ -4325,9 +4324,10 @@ impl Extraction {
 
     /// Strip heavy payload fields not read by `Resolver::index_extractions`
     /// (`source_code`, `literals`, `diagnostics`, `routes`, `clone_blocks`,
-    /// seam-only fields, and symbol docstrings/body signatures/declaration
-    /// hashes) after the full `Extraction` has been staged to SQLite and
-    /// ingested into `SeamIndexState`.
+    /// seam-only fields, and symbol docstrings/declaration hashes) after the full `Extraction` has been staged to SQLite and
+    /// ingested into `SeamIndexState`. Body signatures stay: they are stored
+    /// inline, so clearing them frees nothing, and the store reads symbol sizes
+    /// from them.
     pub fn into_index_projection(mut self) -> Self {
         self.source_code = None;
         self.literals = Vec::new();
@@ -4340,7 +4340,6 @@ impl Extraction {
         self.http_client_calls = Vec::new();
         for sym in &mut self.symbols {
             sym.docstring = None;
-            sym.body_signature = None;
             sym.declaration_hash = None;
         }
         self
