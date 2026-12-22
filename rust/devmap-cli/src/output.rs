@@ -576,6 +576,19 @@ pub(crate) fn emit_text_footer(footer: &TextFooter<'_>, verbose: bool) -> anyhow
     Ok(())
 }
 
+/// Emit the unified query text footer (`source_freshness` and incomplete-store
+/// warning) for any report implementing [`devmap_query::CompletenessReport`].
+pub(crate) fn emit_completeness_footer(
+    report: &impl devmap_query::CompletenessReport,
+    store: Option<&ReadStore>,
+    verbose: bool,
+) -> anyhow::Result<()> {
+    emit_text_footer(
+        &TextFooter::freshness_and_lane(Some(&report.completeness().source_freshness), store),
+        verbose,
+    )
+}
+
 pub(crate) fn emit_search(
     resp: &devmap_query::Response<devmap_query::SymbolHit>,
     verbose: bool,
