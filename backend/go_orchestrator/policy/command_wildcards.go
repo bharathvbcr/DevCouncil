@@ -6,12 +6,14 @@ import (
 	"context"
 	"errors"
 	"io"
+	"math/bits"
 	"os"
 	"os/exec"
 	"path"
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/fnmatch"
@@ -33,7 +35,8 @@ import (
 // `git restore --staged`, `git add`): the file itself is not touched.
 
 const (
-	// wildcardTimeout bounds asking git what a broad pattern reaches.
+	// wildcardTimeout bounds asking git what broad patterns reach, for all the
+	// commands of one line together: a line can hold thousands.
 	wildcardTimeout = 3 * time.Second
 	// maxWildcardOutput bounds what is read of its answer: over 100,000 paths.
 	maxWildcardOutput = 32 << 20
@@ -60,9 +63,15 @@ func (g CommandGate) wildcardViolation(line string) (RuleID, string) {
 		if !isGitWord(words[peel.at].text) {
 			// The shell expands these before the command sees them, and only
 			// where they are not quoted.
-			written := commandWrites(words, peel.at, args, 0)
+			if !slices.ContainsFunc(args, func(word shellWord) bool { return word.expands }) {
+				continue
+			}
+			written := map[string]bool{}
+			for _, target := range commandWrites(words, peel.at, args, 0).targets {
+				written[target] = true
+			}
 			for _, word := range args {
-				if !word.expands || !slices.Contains(written.targets, word.text) || protectedSpelling(word.text) {
+				if !word.expands || !written[word.text] || protectedSpelling(word.text) {
 					continue
 				}
 				if rule, reason := aimedPattern(word.text); rule != "" {
@@ -71,19 +80,19 @@ func (g CommandGate) wildcardViolation(line string) (RuleID, string) {
 			}
 			continue
 		}
-		if rule, reason := gitPatternViolation(g.Root, args); rule != "" {
+		if rule, reason := g.gitPatternViolation(args); rule != "" {
 			return rule, reason
 		}
 	}
 	return "", ""
 }
 
-func gitPatternViolation(root string, args []shellWord) (RuleID, string) {
+func (g CommandGate) gitPatternViolation(args []shellWord) (RuleID, string) {
 	at := gitSubcommandAt(args)
 	if at < 0 {
 		return "", ""
 	}
-	ask := gitQuestion{dir: root, sub: args[at].text, args: args[at+1:]}
+	ask := gitQuestion{dir: g.Root, sub: args[at].text, args: args[at+1:], time: g.gitTime}
 	for i := 0; i < at; {
 		name, value, _, next := stepGitGlobalOption(args, i)
 		switch {
@@ -125,7 +134,7 @@ func gitPatternViolation(root string, args []shellWord) (RuleID, string) {
 		}
 		ask.operands = append(ask.operands, operand)
 	}
-	if info, err := os.Stat(ask.dir); len(ask.operands) == 0 || root == "" || err != nil || !info.IsDir() {
+	if info, err := os.Stat(ask.dir); len(ask.operands) == 0 || g.Root == "" || err != nil || !info.IsDir() {
 		return "", "" // nothing broad, or nowhere for the command to act
 	}
 	return ask.reached()
@@ -177,14 +186,7 @@ func hasWildcard(word string) bool { return strings.ContainsAny(word, `*?[\`) }
 // about it; what such a pattern reaches is asked of git instead.
 func aimedPattern(pattern string) (RuleID, string) {
 	for part := range strings.SplitSeq(pattern, "/") {
-		n, aimed := aimedComponent(part)
-		// Git's `*` crosses a slash, so `config*env` reaches `config/.env`.
-		for i := 1; !aimed && i < len(part); i++ {
-			if part[i] == '*' {
-				n, aimed = aimedComponent(part[i:])
-			}
-		}
-		if aimed {
+		if n := aimedComponent(part); n != nil {
 			return n.rule, "The pattern `" + pattern + "` can match `" + strings.TrimPrefix(n.name, anyStem) +
 				"`, which is protected." + nameTheFiles
 		}
@@ -192,63 +194,82 @@ func aimedPattern(pattern string) (RuleID, string) {
 	return "", ""
 }
 
-// aimedComponent finds the protected name a component spells: at least half of a
-// credential name, and more behind a wildcard, where the characters could be
-// the middle of any other name, or for the agent's own files.
-func aimedComponent(part string) (protectedName, bool) {
+// aimedComponent finds the protected name a component spells. Git's `*` crosses
+// a slash, so `config*env` reaches `config/.env`: the component is read from
+// each of its `*` as well as from its beginning, and the first that spells a
+// name answers.
+func aimedComponent(part string) *protectedName {
 	if !hasWildcard(part) {
-		return protectedName{}, false
+		return nil
 	}
-	folded, spelled := fnmatch.Fold(part), ordinaryCharacters(part)
-	open := strings.ContainsRune("*?[", rune(part[0]))
-	// A dot and nothing else asks for every dotfile.
-	dotfiles := part[0] == '.' && spelled == 1
-	for _, n := range protectedNames {
-		needed := (len(n.name) + 1) / 2
-		switch {
-		case open && n.rule != RuleSecretPath:
-			continue // `*claude*` is a source file as often as a protected one
-		case open:
-			needed = len(n.name)/2 + 1
-		case n.rule != RuleSecretPath && n.name[0] == '.':
-			needed = len(n.name)/2 + 1 // `.g*` is not `.git`
-		case n.rule != RuleSecretPath:
-			needed = (2*len(n.name) + 2) / 3 // `agent*` is not `AGENTS.md`
-		}
-		// `*.key` is a key; `*key*` is a keyboard.
-		if strings.HasPrefix(n.name, anyStem) && !strings.Contains(part, ".") {
-			continue
-		}
-		if (spelled >= needed || dotfiles) && globMatch(folded, n.name) {
-			return n, true
+	starts := patternStarts(part)
+	pattern := readPattern(fnmatch.Fold(part))
+	var found *protectedName
+	first := len(starts)
+	for i := range protectedNames {
+		if at := protectedNames[i].firstStart(pattern, starts[:first]); at < first {
+			found, first = &protectedNames[i], at
 		}
 	}
-	return protectedName{}, false
+	return found
 }
 
-// ordinaryCharacters counts the characters of a pattern that stand for
-// themselves.
-func ordinaryCharacters(pattern string) int {
-	count := 0
-	for pattern != "" {
-		switch pattern[0] {
-		case '*', '?':
-		case '[':
-			if _, rest, ok := cutSet(pattern); ok {
-				pattern = rest
-				continue
-			}
-		case '\\':
-			if len(pattern) > 1 {
-				pattern = pattern[1:]
-			}
-			count++
+// patternStart is a place a component is read from, with what is to the right
+// of it.
+type patternStart struct {
+	first   byte
+	spelled int  // characters that stand for themselves
+	dot     bool // there is a dot somewhere
+}
+
+// patternStarts are the beginning of part and each later `*` in it.
+func patternStarts(part string) []patternStart {
+	closes := setCloses(part)
+	spelled := make([]int32, len(part)+1)
+	var starts []patternStart
+	dot := false
+	for i := len(part) - 1; i >= 0; i-- {
+		dot = dot || part[i] == '.'
+		switch {
+		case part[i] == '*' || part[i] == '?' || part[i] == '[' && closes[i] == 0:
+			spelled[i] = spelled[i+1]
+		case part[i] == '[':
+			spelled[i] = spelled[closes[i]+1]
+		case part[i] == '\\' && i+1 < len(part):
+			spelled[i] = spelled[i+2] + 1
 		default:
-			count++
+			spelled[i] = spelled[i+1] + 1
 		}
-		pattern = pattern[1:]
+		if i == 0 || part[i] == '*' {
+			starts = append(starts, patternStart{part[i], int(spelled[i]), dot})
+		}
 	}
-	return count
+	slices.Reverse(starts)
+	return starts
+}
+
+// aimedFrom reports whether what is spelled from start is enough to mean n: at
+// least half of a credential name, and more behind a wildcard, where the
+// characters could be the middle of any other name, or for the agent's own
+// files.
+func (n *protectedName) aimedFrom(start patternStart) bool {
+	needed := (len(n.name) + 1) / 2
+	switch open := strings.IndexByte("*?[", start.first) >= 0; {
+	case open && n.rule != RuleSecretPath:
+		return false // `*claude*` is a source file as often as a protected one
+	case open:
+		needed = len(n.name)/2 + 1
+	case n.rule != RuleSecretPath && n.name[0] == '.':
+		needed = len(n.name)/2 + 1 // `.g*` is not `.git`
+	case n.rule != RuleSecretPath:
+		needed = (2*len(n.name) + 2) / 3 // `agent*` is not `AGENTS.md`
+	}
+	// `*.key` is a key; `*key*` is a keyboard.
+	if strings.HasPrefix(n.name, anyStem) && !start.dot {
+		return false
+	}
+	// A dot and nothing else asks for every dotfile.
+	return start.spelled >= needed || start.first == '.' && start.spelled == 1
 }
 
 // anyStem stands for the open part of `*.pem`. No pattern holds it, so only the
@@ -256,8 +277,10 @@ func ordinaryCharacters(pattern string) int {
 const anyStem = "\x00"
 
 type protectedName struct {
-	name string
+	name string // under 64 bytes: a set of its positions is one uint64
 	rule RuleID
+	// below[c] is the positions of name that hold a byte under c.
+	below [257]uint64
 }
 
 // protectedNames is the first component of each protected pattern, folded. The
@@ -270,9 +293,10 @@ var protectedNames = func() []protectedName {
 			if strings.HasPrefix(first, "*") {
 				first = anyStem + first[1:]
 			}
-			entry := protectedName{fnmatch.Fold(first), rule}
-			if !hasWildcard(first) && !slices.Contains(out, entry) {
-				out = append(out, entry)
+			name := fnmatch.Fold(first)
+			known := slices.ContainsFunc(out, func(n protectedName) bool { return n.name == name && n.rule == rule })
+			if !hasWildcard(first) && !known {
+				out = append(out, newProtectedName(name, rule))
 			}
 		}
 	}
@@ -282,84 +306,141 @@ var protectedNames = func() []protectedName {
 	return out
 }()
 
-// globMatch reports whether pattern can match all of name, as git reads a
-// pathspec: `*`, `?`, `[set]`, and a backslash that takes the next character as
-// itself. A set it cannot read matches, so a doubt is a refusal.
-func globMatch(pattern, name string) bool {
-	for pattern != "" {
-		switch pattern[0] {
-		case '*':
-			pattern = strings.TrimLeft(pattern, "*")
-			for i := range len(name) + 1 {
-				if globMatch(pattern, name[i:]) {
-					return true
-				}
+func newProtectedName(name string, rule RuleID) protectedName {
+	n := protectedName{name: name, rule: rule}
+	for c := range n.below {
+		for at := range len(name) {
+			if int(name[at]) < c {
+				n.below[c] |= 1 << at
 			}
-			return false
-		case '?':
-			if name == "" {
-				return false
-			}
-			pattern, name = pattern[1:], name[1:]
+		}
+	}
+	return n
+}
+
+// between is the positions of the name that hold low to high.
+func (n *protectedName) between(low, high byte) uint64 { return n.below[int(high)+1] &^ n.below[low] }
+
+// readablePattern is a pattern as git reads a pathspec: `*`, `?`, `[set]`, and a
+// backslash that takes the next character as itself.
+type readablePattern struct {
+	text   string
+	closes []int32 // from setCloses; nil when it holds no `[`
+	// Reused from name to name; see firstStart.
+	matched, held []uint64
+}
+
+func readPattern(text string) *readablePattern {
+	p := &readablePattern{text: text, matched: make([]uint64, len(text)+1)}
+	if strings.Contains(text, "[") {
+		p.closes, p.held = setCloses(text), make([]uint64, len(text)+1)
+	}
+	return p
+}
+
+// setCloses is where the `]` of the set that opens at each `[` is, and 0 for
+// a `[` that opens none git and this reading agree on: one with no end, or with
+// a class such as `[:punct:]`. A `]` that comes first belongs to the set.
+func setCloses(text string) []int32 {
+	closes := make([]int32, len(text))
+	// The next two `]` and the next `[:`, to the right of i.
+	next, second, class := 0, 0, len(text)
+	for i := len(text) - 1; i >= 0; i-- {
+		switch text[i] {
+		case ']':
+			next, second = i, next
 		case '[':
-			set, rest, ok := cutSet(pattern)
-			if !ok {
-				return true
+			begins := i + 1
+			if begins < len(text) && (text[begins] == '!' || text[begins] == '^') {
+				begins++
 			}
-			if name == "" || !setHolds(set, name[0]) {
-				return false
+			end := next
+			if next == begins {
+				end = second
 			}
-			pattern, name = rest, name[1:]
+			if class > end {
+				closes[i] = int32(end)
+			}
+			if i+1 < len(text) && text[i+1] == ':' {
+				class = i
+			}
+		}
+	}
+	return closes
+}
+
+// firstStart is the first of starts from which the pattern can match all of the
+// name and is aimed at it, or len(starts). starts may leave out the last ones.
+//
+// The pattern is read once, from right to left. What of it is to the right of i
+// can match the end of the name from some positions on, and that set follows
+// from the sets of the characters behind i: so one pass answers for every start
+// at once, and a long pattern costs no more than its length. Trying each way to
+// spend a `*` instead takes time that grows with its square and beyond.
+func (n *protectedName) firstStart(p *readablePattern, starts []patternStart) int {
+	const oneBefore = 1 // a character is spent: the match begins one earlier
+	text, matched, held := p.text, p.matched, p.held
+	all := uint64(1)<<len(n.name) - 1
+	found, start := len(starts), strings.Count(text, "*")
+	if !strings.HasPrefix(text, "*") {
+		start++
+	}
+	matched[len(text)] = 1 << len(n.name)
+	next := 0 // the `]` to the right of i
+	for i := len(text) - 1; i >= 0; i-- {
+		if held != nil {
+			held[i] = n.heldFrom(text, held, i, next)
+		}
+		rest := matched[min(i+1, len(text))]
+		switch c := text[i]; {
+		case c == '*':
+			matched[i] = 1<<bits.Len64(rest) - 1
+		case c == '?':
+			matched[i] = rest >> oneBefore
+		case c == '[' && p.closes[i] == 0:
+			matched[i] = all | 1<<len(n.name) // unreadable: a doubt is a refusal
+		case c == '[':
+			set := held[i+1]
+			if text[i+1] == '!' || text[i+1] == '^' {
+				set = all &^ held[i+2]
+			}
+			matched[i] = matched[p.closes[i]+1] >> oneBefore & set
+		case c == '\\' && i+1 < len(text):
+			matched[i] = matched[i+2] >> oneBefore & n.between(text[i+1], text[i+1])
 		default:
-			if pattern[0] == '\\' && len(pattern) > 1 {
-				pattern = pattern[1:]
+			matched[i] = rest >> oneBefore & n.between(c, c)
+		}
+		if text[i] == ']' {
+			next = i
+		}
+		if i == 0 || text[i] == '*' {
+			start--
+			if start < len(starts) && matched[i]&1 != 0 && n.aimedFrom(starts[start]) {
+				found = start
 			}
-			if name == "" || pattern[0] != name[0] {
-				return false
-			}
-			pattern, name = pattern[1:], name[1:]
 		}
 	}
-	return name == ""
+	return found
 }
 
-// cutSet splits `[set]rest`. A `]` that comes first belongs to the set.
-func cutSet(pattern string) (set, rest string, ok bool) {
-	start := 1
-	if start < len(pattern) && (pattern[start] == '!' || pattern[start] == '^') {
-		start++
+// heldFrom is the positions of the name that a set holds, for the part of the
+// set from i to its `]` at end; held has the answers to the right of i.
+func (n *protectedName) heldFrom(text string, held []uint64, i, end int) uint64 {
+	if end == 0 {
+		return 0
 	}
-	if start < len(pattern) && pattern[start] == ']' {
-		start++
+	if text[i] == '\\' && i+1 < end {
+		i++
 	}
-	if start > len(pattern) {
-		return "", "", false
+	low, high, after := text[i], text[i], i+1
+	if i+2 < end && text[i+1] == '-' {
+		high, after = text[i+2], i+3
 	}
-	end := strings.IndexByte(pattern[start:], ']')
-	if end < 0 || strings.Contains(pattern[1:start+end], "[:") {
-		return "", "", false
+	set := n.between(low, high)
+	if after < end {
+		set |= held[after]
 	}
-	return pattern[1 : start+end], pattern[start+end+1:], true
-}
-
-func setHolds(set string, c byte) bool {
-	negated := strings.HasPrefix(set, "!") || strings.HasPrefix(set, "^")
-	if negated {
-		set = set[1:]
-	}
-	held := false
-	for i := 0; i < len(set); i++ {
-		if set[i] == '\\' && i+1 < len(set) {
-			i++
-		}
-		low, high := set[i], set[i]
-		if i+2 < len(set) && set[i+1] == '-' {
-			high = set[i+2]
-			i += 2
-		}
-		held = held || low <= c && c <= high
-	}
-	return held != negated
+	return set
 }
 
 // gitQuestion is one broad git command, as it is put to `git ls-files`.
@@ -368,6 +449,7 @@ type gitQuestion struct {
 	sub      string      // the subcommand
 	args     []shellWord // what follows it
 	operands []string    // the paths and patterns nobody has judged yet
+	time     *time.Duration
 }
 
 // reached asks git which files the command would change and reports the first
@@ -437,8 +519,15 @@ func (q gitQuestion) list(extra ...string) (rule RuleID, reason string, answered
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), wildcardTimeout)
-	defer cancel()
+	unchecked := func(why string) (RuleID, string, bool) {
+		return RuleSecretPath, q.named() + " could not be checked for protected files (" + why + ")." + nameTheFiles, false
+	}
+	if *q.time <= 0 {
+		return unchecked("git took longer than " + wildcardTimeout.String())
+	}
+	began := time.Now()
+	ctx, cancel := context.WithTimeout(context.Background(), *q.time)
+	defer func() { cancel(); *q.time -= time.Since(began) }()
 	cmd := exec.CommandContext(ctx, "git", argv...)
 	cmd.WaitDelay = time.Second
 	cmd.Env = append(slices.DeleteFunc(os.Environ(), func(pair string) bool {
@@ -446,9 +535,6 @@ func (q gitQuestion) list(extra ...string) (rule RuleID, reason string, answered
 	}), "GIT_OPTIONAL_LOCKS=0", "GIT_TERMINAL_PROMPT=0", "LC_ALL=C")
 	var complaint bytes.Buffer
 	cmd.Stderr = &complaint
-	unchecked := func(why string) (RuleID, string, bool) {
-		return RuleSecretPath, q.named() + " could not be checked for protected files (" + why + ")." + nameTheFiles, false
-	}
 	out, err := cmd.StdoutPipe()
 	if err != nil {
 		return unchecked(err.Error())
@@ -458,13 +544,15 @@ func (q gitQuestion) list(extra ...string) (rule RuleID, reason string, answered
 	}
 	bounded := &io.LimitedReader{R: out, N: maxWildcardOutput}
 	paths := bufio.NewReader(bounded)
+	// Whether an operand names a folder of secrets is asked once, not per file.
+	namesSecretFolder := sync.OnceValue(q.namesSecretFolder)
 	for {
 		name, readErr := paths.ReadString(0)
 		if readErr != nil {
 			break
 		}
 		name = strings.TrimSuffix(name, "\x00")
-		if q.holdsCredentials(name) {
+		if holdsCredentials(name, namesSecretFolder) {
 			cancel()
 			_ = cmd.Wait() // stopped on purpose: the answer is already known
 			return RuleSecretPath, q.named() + " reaches `" + name + "`, which may hold credentials. " +
@@ -517,13 +605,17 @@ var credentialFiles = slices.DeleteFunc(slices.Clone(SecretPathPatterns), func(p
 // `secrets` is as often source code, so what is in one counts only when the
 // command names that folder, and the agent's own configuration and prompt files
 // only by name: `git checkout .` would be refused nearly everywhere otherwise.
-func (q gitQuestion) holdsCredentials(name string) bool {
+func holdsCredentials(name string, namesSecretFolder func() bool) bool {
 	mt := matcherOf(nil)
 	if slices.Contains(environmentTemplates, fnmatch.Fold(path.Base(name))) || !mt.anyFold(SecretPathPatterns, name) {
 		return false
 	}
-	return mt.anyFold(credentialFiles, name) || slices.ContainsFunc(q.operands, func(operand string) bool {
-		return mt.anyFold(SecretPathPatterns, path.Clean(normalizeSlashes(withoutMagic(operand)))+"/x")
+	return mt.anyFold(credentialFiles, name) || namesSecretFolder()
+}
+
+func (q gitQuestion) namesSecretFolder() bool {
+	return slices.ContainsFunc(q.operands, func(operand string) bool {
+		return matcherOf(nil).anyFold(SecretPathPatterns, path.Clean(normalizeSlashes(withoutMagic(operand)))+"/x")
 	})
 }
 

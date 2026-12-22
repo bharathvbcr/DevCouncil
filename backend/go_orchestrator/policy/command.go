@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -143,6 +144,9 @@ type CommandGate struct {
 	// RuleCommandEngineUnavailable: an allowlist that cannot be consulted
 	// allows nothing.
 	Matcher Matcher
+	// gitTime is what is left of the time one line may spend asking git which
+	// files its patterns reach. EvaluateCommand sets it for each line.
+	gitTime *time.Duration
 }
 
 // maxSubstitutionDepth bounds the recursion into command-substitution
@@ -175,6 +179,8 @@ func (g CommandGate) EvaluateCommand(command string, task *dc.Task) (d Decision)
 			d.Target = command
 		}
 	}()
+	gitTime := wildcardTimeout
+	g.gitTime = &gitTime
 	// Length is checked once, here, before any rung reads the line. Every rung
 	// below is a scan and several recurse, so an unbounded line is an unbounded
 	// amount of work handed to the gate by whoever composed the string — and
