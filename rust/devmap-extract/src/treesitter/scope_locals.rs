@@ -1513,7 +1513,7 @@ fn filter_kotlin_compound_initializers(
     }
 
     for assignments in initializers.values_mut() {
-        assignments.retain(|(start, _)| {
+        assignments.retain_mut(|(start, shape)| {
             let Some(mut cur) = root.descendant_for_byte_range(*start, *start) else {
                 return true;
             };
@@ -1548,8 +1548,63 @@ fn filter_kotlin_compound_initializers(
             let Some(rhs) = rhs else {
                 return true;
             };
-            kotlin_rhs_is_direct_initializer(rhs, source, &local_fns)
+            if kotlin_rhs_is_direct_initializer(rhs, source, &local_fns) {
+                return true;
+            }
+            if let Some(chain_shape) = kotlin_chained_call_shape(rhs, source) {
+                *shape = chain_shape;
+                return true;
+            }
+            false
         });
+    }
+}
+
+fn kotlin_chained_call_shape(node: Node, source: &str) -> Option<String> {
+    let node = kotlin_unwrap_parens(node);
+    if node.kind() != "call_expression" {
+        return None;
+    }
+    let mut cur = node.walk();
+    for child in node.named_children(&mut cur) {
+        if child.kind() == "call_suffix" {
+            let mut sc = child.walk();
+            for sub in child.named_children(&mut sc) {
+                if matches!(sub.kind(), "annotated_lambda" | "lambda_literal") {
+                    return None;
+                }
+            }
+        } else if matches!(child.kind(), "annotated_lambda" | "lambda_literal") {
+            return None;
+        }
+    }
+    let callee = node.named_child(0)?;
+    match callee.kind() {
+        "identifier" | "simple_identifier" => {
+            let name = get_node_text(callee, source);
+            (!name.is_empty()).then(|| format!("{name}()"))
+        }
+        "navigation_expression" => {
+            let recv = callee.named_child(0)?;
+            let suffix = callee.named_child(1)?;
+            let member = if suffix.kind() == "navigation_suffix" {
+                suffix
+                    .named_child(0)
+                    .filter(|n| matches!(n.kind(), "identifier" | "simple_identifier"))
+                    .map(|n| get_node_text(n, source))?
+            } else if matches!(suffix.kind(), "identifier" | "simple_identifier") {
+                get_node_text(suffix, source)
+            } else {
+                return None;
+            };
+            let prefix = match recv.kind() {
+                "identifier" | "simple_identifier" => get_node_text(recv, source),
+                "call_expression" => kotlin_chained_call_shape(recv, source)?,
+                _ => return None,
+            };
+            Some(format!("{prefix}.{member}()"))
+        }
+        _ => None,
     }
 }
 

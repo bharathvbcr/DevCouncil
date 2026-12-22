@@ -272,6 +272,7 @@ impl InternedResolvedEdge {
             evidence: self.evidence,
             details: interner.resolve_opt_str(self.details).map(str::to_string),
             access_mode: self.access_mode,
+            confidence_tier: None,
         }
     }
 }

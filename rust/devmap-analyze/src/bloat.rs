@@ -637,6 +637,7 @@ mod tests {
             details: None,
             evidence: None,
             access_mode: None,
+            confidence_tier: None,
         }
     }
 

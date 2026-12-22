@@ -464,7 +464,9 @@ pub fn update_resolution_rate_incremental<R: ResolutionView>(
         affected_files,
         deleted_files,
     )
-    .unwrap_or_else(|| crate::resolution_rate::resolution_rate_view(new_extractions, new_resolution))
+    .unwrap_or_else(|| {
+        crate::resolution_rate::resolution_rate_view(new_extractions, new_resolution)
+    })
 }
 
 fn update_clone_coverage_incremental(
@@ -1285,6 +1287,7 @@ pub fn analyze_incremental_view<R: ResolutionView>(
                 evidence: e.evidence,
                 details: e.details.map(str::to_string),
                 access_mode: e.access_mode,
+                confidence_tier: None,
             })
             .collect(),
         receiver_types: BTreeMap::new(),

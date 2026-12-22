@@ -2876,6 +2876,17 @@ fn charge(sink: &mut f64) -> Charge<'_> {
 /// Per name: its sites, and whether the per-name cap cut them.
 pub type UnresolvedSitesByName = BTreeMap<String, (Vec<UnresolvedSiteRow>, bool)>;
 
+/// Per-name unresolved sites deduplicated to one representative site per
+/// distinct `source_file`, along with exact truncation counts when the
+/// distinct-file cap was exceeded.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DeduplicatedUnresolvedSites {
+    pub sites: Vec<UnresolvedSiteRow>,
+    pub truncated: bool,
+    pub truncated_sites: usize,
+    pub truncated_files: usize,
+}
+
 /// One unresolved call site, as [`Store::unresolved_sites_naming`] returns it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnresolvedSiteRow {

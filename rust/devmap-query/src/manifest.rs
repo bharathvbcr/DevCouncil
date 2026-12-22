@@ -3193,6 +3193,7 @@ mod tests {
             details: None,
             evidence: None,
             access_mode: None,
+            confidence_tier: None,
         }
     }
 
@@ -3215,6 +3216,7 @@ mod tests {
             ResolvedEdge {
                 edge_kind: EdgeKind::Calls,
                 ..import_edge("c.py", "lib.py")
+                confidence_tier: None,
             },
         ];
 
@@ -3356,6 +3358,7 @@ mod tests {
             details: None,
             evidence: None,
             access_mode: None,
+            confidence_tier: None,
         };
         let edges = vec![
             // Mixed Go package where the test file appears before the production file.
@@ -3680,6 +3683,7 @@ mod tests {
             details: None,
             evidence: None,
             access_mode: None,
+            confidence_tier: None,
         }
     }
 

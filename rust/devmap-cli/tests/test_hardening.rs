@@ -964,6 +964,7 @@ fn test_liveness_is_scoped_to_the_target_file() {
             details: None,
             evidence: None,
             access_mode: None,
+            confidence_tier: None,
         }],
         receiver_types: std::collections::BTreeMap::new(),
         reexport_chains: std::collections::BTreeMap::new(),
@@ -1028,6 +1029,7 @@ fn test_community_reports_are_deterministic() {
                 details: None,
                 evidence: None,
                 access_mode: None,
+                confidence_tier: None,
             },
             devmap_resolve::model::ResolvedEdge {
                 source_file: "alpha.py".to_string(),
@@ -1040,6 +1042,7 @@ fn test_community_reports_are_deterministic() {
                 details: None,
                 evidence: None,
                 access_mode: None,
+                confidence_tier: None,
             },
         ],
         receiver_types: std::collections::BTreeMap::new(),

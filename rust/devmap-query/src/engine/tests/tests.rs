@@ -145,6 +145,7 @@ fn path_edge(source: &str, target: &str, confidence: f32) -> ResolvedEdge {
         details: None,
         evidence: None,
         access_mode: None,
+        confidence_tier: None,
     }
 }
 
@@ -637,6 +638,7 @@ fn access_modes_filter_accounts_unrecorded_separately_and_preserves_back_compat(
         details: None,
         evidence: None,
         access_mode: None,
+        confidence_tier: None,
     };
     let call_edge = |source: &str, target: &str| ResolvedEdge {
         source_file: format!("{source}.py"),
@@ -649,6 +651,7 @@ fn access_modes_filter_accounts_unrecorded_separately_and_preserves_back_compat(
         details: None,
         evidence: None,
         access_mode: None,
+        confidence_tier: None,
     };
 
     let resolution = ResolutionResult {
@@ -814,6 +817,7 @@ fn qualified_call_edge(source: &str, target: &str, confidence: f32) -> ResolvedE
         details: None,
         evidence: None,
         access_mode: None,
+        confidence_tier: None,
     }
 }
 

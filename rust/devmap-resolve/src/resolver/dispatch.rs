@@ -562,12 +562,18 @@ impl Resolver {
         }
         let (prefix, method) = Self::swift_call_chain_split(receiver)?;
         let root = Self::path_root(prefix);
-        let base = self.receiver_type_for(
-            file,
-            scope,
-            prefix,
-            binding.filter(|binding| binding.name == root),
-        )?;
+        let base = if Self::receiver_is_self(prefix) {
+            scope
+                .and_then(|s| self.declaring_type_of(file, s))
+                .map(|owner| owner.rsplit('.').next().unwrap_or(owner).to_string())?
+        } else {
+            self.receiver_type_for(
+                file,
+                scope,
+                prefix,
+                binding.filter(|binding| binding.name == root),
+            )?
+        };
         let key = (LangFamily::Swift, base.clone(), method.to_string());
         let (callee_file, callee) = match self.type_methods.get(&key) {
             Some(hits) => {
@@ -576,7 +582,7 @@ impl Resolver {
                     .filter(|hit| self.swift_member_hit_is_visible_from(file, hit, &base))
                     .collect();
                 match visible.as_slice() {
-                    [only] if hits.len() == 1 => (only.0.clone(), only.1.clone()),
+                    [only] => (only.0.clone(), only.1.clone()),
                     _ => return None,
                 }
             }

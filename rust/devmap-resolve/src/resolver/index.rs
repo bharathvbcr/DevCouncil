@@ -118,6 +118,7 @@ impl Resolver {
         self.svelte_store_types_by_name.clear();
         self.svelte_store_factories.clear();
         self.return_types.clear();
+        self.return_candidates.clear();
         self.module_value_factories.clear();
         self.declared_types.clear();
         self.external_imports.clear();
@@ -567,6 +568,7 @@ impl Resolver {
             }
         }
         self.rust_slice_impl_types.set(rust_slice_impl_types);
+        let _ = self.propagate_inferred_return_types();
         self.build_structural_types(extractions);
         self.refresh_bucket_fingerprints();
         Ok(())
@@ -1275,6 +1277,7 @@ impl Resolver {
         // handle-keyed map holds.
         let mut file_external_roots: BTreeSet<String> = BTreeSet::new();
         let mut file_local_roots: BTreeSet<String> = BTreeSet::new();
+        self.collect_return_candidates_for_file(ext);
         // Specifiers a governing tsconfig `paths` pattern maps into this
         // tree. Owned, so the closure below holds no borrow of `self`.
         let ts_mapped: BTreeSet<String> = ext

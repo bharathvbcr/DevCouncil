@@ -1021,6 +1021,7 @@ mod tests {
             access_mode: None,
             resolution: None,
             details: None,
+            confidence_tier: None,
         }
     }
 

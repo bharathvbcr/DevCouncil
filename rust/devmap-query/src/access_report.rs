@@ -838,6 +838,7 @@ mod tests {
             evidence: None,
             details: None,
             access_mode: None,
+            confidence_tier: None,
         }
     }
 
@@ -1100,6 +1101,7 @@ mod tests {
             evidence: None,
             details: None,
             access_mode,
+            confidence_tier: None,
         }
     }
 
@@ -1357,6 +1359,7 @@ mod tests {
             sites_omitted: 0,
             other_language_sites: 0,
             truncated: false,
+            ..Default::default()
         });
 
         let access_json = build_access_report_hydrated(&resp, None, "Counter", 50, no_extractions)

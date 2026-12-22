@@ -148,6 +148,7 @@ mod tests {
             evidence: None,
             details: None,
             access_mode,
+            confidence_tier: None,
         }
     }
 

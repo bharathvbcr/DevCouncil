@@ -828,6 +828,7 @@ mod tests {
             evidence: None,
             details: None,
             access_mode: None,
+            confidence_tier: None,
         }
     }
 

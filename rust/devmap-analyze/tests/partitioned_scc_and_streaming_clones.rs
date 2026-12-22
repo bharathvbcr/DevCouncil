@@ -86,6 +86,7 @@ fn make_call_edge(
         access_mode: None,
         details: None,
         evidence: None,
+        confidence_tier: None,
     }
 }
 
@@ -101,6 +102,7 @@ fn make_import_edge(source_file: &str, target_file: &str) -> ResolvedEdge {
         access_mode: None,
         details: None,
         evidence: None,
+        confidence_tier: None,
     }
 }
 

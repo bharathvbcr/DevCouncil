@@ -949,6 +949,7 @@ impl Resolver {
             t_shared_identities
                 .extend(remove_set_tuple2_by_file(&mut self.shared_identities, file));
             t_return_types.extend(remove_tuple2_by_file(&mut self.return_types, file));
+            self.return_candidates.retain(|(f, _), _| f != file);
             t_qualified_names.extend(remove_tuple2_by_file(&mut self.qualified_names, file));
             t_symbol_parents.extend(remove_tuple2_by_file(&mut self.symbol_parents, file));
             t_scope_children.extend(remove_tuple3_by_file(&mut self.scope_children, file));
@@ -1218,6 +1219,7 @@ impl Resolver {
 
         // Phase 4: Recompute fingerprints ONLY for touched buckets.
         let mut mutated = BucketSet::default();
+        t_return_types.extend(self.propagate_inferred_return_types());
         let fps = &mut self.bucket_fingerprints;
 
         refresh_map_keys(&self.symbol_index, &t_symbol_index, fps, &mut mutated);

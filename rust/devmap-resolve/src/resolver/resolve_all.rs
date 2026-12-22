@@ -2387,15 +2387,40 @@ impl Resolver {
                         chain,
                         site_binding,
                     )
+                    .or_else(|| {
+                        Self::is_chained_factory_receiver(ext, &call.span, recv)
+                            .then(|| {
+                                self.factory_return_type(
+                                    family,
+                                    &ext.file_path,
+                                    call.caller_symbol.as_deref(),
+                                    recv,
+                                )
+                            })
+                            .flatten()
+                    })
                 } else {
                     match call_result {
                         Some(result_type) => result_type,
-                        None => self.receiver_type_for(
-                            &ext.file_path,
-                            call.caller_symbol.as_deref(),
-                            recv,
-                            site_binding,
-                        ),
+                        None => self
+                            .receiver_type_for(
+                                &ext.file_path,
+                                call.caller_symbol.as_deref(),
+                                recv,
+                                site_binding,
+                            )
+                            .or_else(|| {
+                                Self::is_chained_factory_receiver(ext, &call.span, recv)
+                                    .then(|| {
+                                        self.factory_return_type(
+                                            family,
+                                            &ext.file_path,
+                                            call.caller_symbol.as_deref(),
+                                            recv,
+                                        )
+                                    })
+                                    .flatten()
+                            }),
                     }
                 }
                 .filter(|_| family.admits(family))
@@ -3243,16 +3268,51 @@ impl Resolver {
                                     &method,
                                 )
                             {
-                                // Stop here. The import is this file's
-                                // evidence about `recv`, so a later
-                                // rung matching a same-spelled type
-                                // elsewhere would be a coincidence
-                                // outranking it (R-2).
-                                resolution = Some(Arc::new(Resolution::Unresolved {
-                                    reason:
-                                        "the receiver is an imported value whose type is not known"
-                                            .to_string(),
-                                }));
+                                if Self::is_chained_factory_receiver(ext, &call.span, &recv) {
+                                    if let Some(ret_ty) = self.factory_return_type(
+                                        family,
+                                        &ext.file_path,
+                                        recv_scope.as_deref(),
+                                        &recv,
+                                    ) {
+                                        let key = (family, ret_ty.clone(), method.clone());
+                                        if let Some((target_f, target_symbol)) = self
+                                            .type_methods
+                                            .get(&key)
+                                            .and_then(|hits| {
+                                                self.type_method_target(
+                                                    &ext.file_path,
+                                                    &ret_ty,
+                                                    hits,
+                                                    Site::of(call.span.start_byte),
+                                                )
+                                            })
+                                            .map(|(f, s)| (f.to_string(), s.to_string()))
+                                            .or_else(|| {
+                                                self.inherited_method(family, &ret_ty, &method)
+                                                    .map(|(f, s, _)| (f, s))
+                                            })
+                                        {
+                                            resolution = Some(Arc::new(Resolution::ReceiverType {
+                                                target_symbol,
+                                                target_file: target_f,
+                                                receiver_type: ret_ty,
+                                            }));
+                                        }
+                                    }
+                                }
+                                if resolution.is_none() {
+                                    // Stop here. The import is this file's
+                                    // evidence about `recv`, so a later
+                                    // rung matching a same-spelled type
+                                    // elsewhere would be a coincidence
+                                    // outranking it (R-2).
+                                    resolution = Some(Arc::new(Resolution::Unresolved {
+                                        reason:
+                                            "the receiver is an imported value whose type is not known"
+                                                .to_string(),
+                                    }));
+                                }
                             }
                         }
                         if resolution.is_none() && family == LangFamily::JsTs && recv.contains('.')

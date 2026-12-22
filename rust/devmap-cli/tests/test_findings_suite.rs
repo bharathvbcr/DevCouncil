@@ -29,6 +29,7 @@ fn test_g8_parametric_depth_limits_traversal() {
                 details: None,
                 evidence: None,
                 access_mode: None,
+                confidence_tier: None,
             })
             .collect(),
         receiver_types: BTreeMap::new(),

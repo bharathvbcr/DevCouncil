@@ -2372,7 +2372,24 @@ fn element_source(lambda: Node, source: &str) -> Option<String> {
     match target.kind() {
         "simple_identifier" => {
             let name = get_node_text(target, source);
-            lookup_bound(lambda, source, &name, &current, false).and_then(|bound| bound.init)
+            lookup_bound(lambda, source, &name, &current, false)
+                .and_then(|bound| bound.init)
+                .or(Some(name))
+        }
+        "navigation_expression" => {
+            let text = get_node_text(target, source);
+            let trimmed = text.trim();
+            if !trimmed.is_empty()
+                && trimmed.len() <= 64
+                && !trimmed.contains(['(', ')', '{', '}', '[', ']', '\n', '\r', '?', '!'])
+                && trimmed.split('.').all(|seg| {
+                    !seg.is_empty() && seg.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+                })
+            {
+                Some(trimmed.to_string())
+            } else {
+                None
+            }
         }
         "call_expression" => initializer_shape(target, source, lambda, &current),
         _ => None,

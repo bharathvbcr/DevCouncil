@@ -159,6 +159,30 @@ pub(crate) fn extract_field_type(
             }
         }
     }
+    if lang == "swift" {
+        if let Some(annotation) = node
+            .named_children(&mut node.walk())
+            .find(|child| child.kind() == "type_annotation")
+        {
+            let raw_ty = get_node_text(annotation, source);
+            let raw_ty = raw_ty.trim().trim_start_matches(':').trim();
+            if let Some(elem) = swift_peel_collection_element(raw_ty) {
+                references.push(ExtractedReference {
+                    name: elem.to_string(),
+                    kind: ReferenceKind::Type,
+                    span: node_span(node),
+                    enclosing_symbol: Some(enclosing.clone()),
+                    assigned_to: Some(format!(
+                        "{}{}",
+                        field.name,
+                        crate::model::SWIFT_ELEMENT_SLOT
+                    )),
+                    receiver_expr: None,
+                    access_mode: None,
+                });
+            }
+        }
+    }
     // Both halves are gated on the type resolving, which is the original Go
     // arm's shape and not an accident of it: a package qualifier with no type
     // beside it says a field came from somewhere without saying what it is, and
@@ -371,6 +395,52 @@ pub fn extracts_field_types(lang: &str) -> bool {
 ///
 /// Hand-written only in the sense that the registry test wants a `&[&str]` to
 /// iterate; [`extracts_field_types`] is the derivation it is checked against.
+fn swift_peel_collection_element(written: &str) -> Option<&str> {
+    let mut s = written.trim();
+    while let Some(inner) = s
+        .strip_prefix("Optional<")
+        .and_then(|v| v.strip_suffix('>'))
+    {
+        s = inner.trim();
+    }
+    s = s.trim_end_matches(['?', '!']).trim();
+    let inner = if let Some(body) = s.strip_prefix('[').and_then(|v| v.strip_suffix(']')) {
+        if body.contains(':') {
+            return None;
+        }
+        body.trim()
+    } else {
+        let mut found = None;
+        for wrapper in [
+            "Array<",
+            "ArraySlice<",
+            "ContiguousArray<",
+            "Set<",
+            "Sequence<",
+            "Collection<",
+            "AnySequence<",
+            "AnyCollection<",
+        ] {
+            if let Some(body) = s.strip_prefix(wrapper).and_then(|v| v.strip_suffix('>')) {
+                found = Some(body.trim());
+                break;
+            }
+        }
+        found?
+    };
+    let inner = inner.trim_end_matches(['?', '!']).trim();
+    let bare = inner.rsplit('.').next().unwrap_or(inner).trim();
+    let head = bare.split('<').next().unwrap_or(bare).trim();
+    if !head.is_empty()
+        && head.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && head.starts_with(|c: char| c.is_ascii_uppercase())
+    {
+        Some(head)
+    } else {
+        None
+    }
+}
+
 pub const FIELD_TYPE_LANGUAGES: &[&str] = &[
     "c",
     "cpp",

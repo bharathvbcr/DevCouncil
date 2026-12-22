@@ -5341,6 +5341,7 @@ fn federate_dead_in_with_limits(
                     evidence: None,
                     details: Some("cross-repo re-export".to_string()),
                     access_mode: None,
+                    confidence_tier: None,
                 });
             }
         }
@@ -5395,6 +5396,7 @@ fn federate_dead_in_with_limits(
                                         evidence: None,
                                         details: Some(format!("cross-repo import `{specifier}`")),
                                         access_mode: None,
+                                        confidence_tier: None,
                                     });
                                 }
                             }
@@ -5470,6 +5472,7 @@ fn federate_dead_in_with_limits(
                                     evidence: None,
                                     details: Some(format!("cross-repo import `{specifier}`")),
                                     access_mode: None,
+                                    confidence_tier: None,
                                 });
                             }
                             if target_ns_file != barrel_ns_file
@@ -5488,6 +5491,7 @@ fn federate_dead_in_with_limits(
                                         "cross-repo transitive import `{specifier}`"
                                     )),
                                     access_mode: None,
+                                    confidence_tier: None,
                                 });
                             }
                             let matches_callee = |name: &str| {
@@ -5513,6 +5517,7 @@ fn federate_dead_in_with_limits(
                                         evidence: None,
                                         details: Some(format!("cross-repo call via `{specifier}`")),
                                         access_mode: None,
+                                        confidence_tier: None,
                                     });
                                 }
                             }
@@ -5535,6 +5540,7 @@ fn federate_dead_in_with_limits(
                                             "cross-repo reference via `{specifier}`"
                                         )),
                                         access_mode: None,
+                                        confidence_tier: None,
                                     });
                                 }
                             }

@@ -1,9 +1,10 @@
 use super::{
     checked_span, fts_damage_reason, fts_match_query, lock_conn, refusal, sqlite_limit,
     stored_symbol_from_row, validate_head_sha, BuildHistoryRow, CachedSourceFreshness,
-    CachedStoreHealth, ConnectionStamp, FileSymbolsPage, Keyed, LedgerKey, MultiFileSymbolsPage,
-    QuerySourceFreshness, SourceTreeDelta, Store, StoreHealthSummary, StoreStatus, StoredSymbol,
-    UnresolvedSiteRow, UnresolvedSitesByName, FTS_PAYLOAD_SQL, MAX_PENDING_ATTEMPTS,
+    CachedStoreHealth, ConnectionStamp, DeduplicatedUnresolvedSites, FileSymbolsPage, Keyed,
+    LedgerKey, MultiFileSymbolsPage, QuerySourceFreshness, SourceTreeDelta, Store,
+    StoreHealthSummary, StoreStatus, StoredSymbol, UnresolvedSiteRow, UnresolvedSitesByName,
+    FTS_PAYLOAD_SQL, MAX_PENDING_ATTEMPTS,
 };
 use crate::coverage::{CoverageGapRow, CoverageGapSample, CoverageGaps, DiscoveryRefusal};
 use crate::edge_index::ResolutionSource;
@@ -687,6 +688,161 @@ impl Store {
         limit_per_name: usize,
     ) -> Result<Option<UnresolvedSitesByName>> {
         self.unresolved_sites_keyed(generation, LedgerKey::Callee, names, true, limit_per_name)
+    }
+
+    /// Like [`Self::unattributed_sites_naming`], but deduplicates rows by
+    /// `source_file` (keeping one representative site per distinct file up to
+    /// `max_files_per_name`) and reports exact `truncated_files` and
+    /// `truncated_sites` counts for any files dropped beyond the cap.
+    pub fn unattributed_sites_naming_by_file(
+        &self,
+        generation: u32,
+        names: &[String],
+        max_files_per_name: usize,
+    ) -> Result<Option<BTreeMap<String, DeduplicatedUnresolvedSites>>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(None);
+        };
+        let mut found: BTreeMap<String, DeduplicatedUnresolvedSites> = names
+            .iter()
+            .map(|name| (name.clone(), DeduplicatedUnresolvedSites::default()))
+            .collect();
+        if names.is_empty() || max_files_per_name == 0 {
+            return Ok(Some(found));
+        }
+        let unique: Vec<&String> = {
+            let mut seen = std::collections::BTreeSet::new();
+            names.iter().filter(|name| seen.insert(*name)).collect()
+        };
+        let generation = i64::from(generation);
+        let latest_id: Option<i64> =
+            snapshot.query_row("SELECT MAX(id) FROM generations", [], |row| row.get(0))?;
+        let is_latest = latest_id == Some(generation);
+        let cap = sqlite_limit(max_files_per_name);
+
+        let unique_strs: Vec<&str> = unique.iter().map(|s| s.as_str()).collect();
+        let existing = Self::existing_node_names_at_generation(
+            &snapshot,
+            generation,
+            is_latest,
+            &unique_strs,
+        )?;
+        let mut with_namesake: Vec<&String> = Vec::new();
+        let mut without_namesake: Vec<&String> = Vec::new();
+        for name in &unique {
+            if existing.contains(name.as_str()) {
+                with_namesake.push(*name);
+            } else {
+                without_namesake.push(*name);
+            }
+        }
+
+        let run_dedup_chunks = |subset: &[&String],
+                                receiver_filter: LedgerReceiverFilter,
+                                found: &mut BTreeMap<String, DeduplicatedUnresolvedSites>|
+         -> Result<()> {
+            let validity_filter = if is_latest {
+                "AND u.valid_from <= ?\n                   AND u.valid_to IS NULL"
+            } else {
+                "AND u.valid_from <= ?\n                   AND (u.valid_to IS NULL OR u.valid_to > ?)"
+            };
+            let recv_clause = match receiver_filter {
+                LedgerReceiverFilter::Any => "",
+                LedgerReceiverFilter::ReceiverNullOnly => {
+                    "\n                   AND u.receiver IS NULL"
+                }
+            };
+            let label_placeholders =
+                vec!["?"; devmap_resolve::UNATTRIBUTED_LABELS.len()].join(", ");
+
+            for chunk in subset.chunks(Self::MAX_CALLER_BATCH) {
+                let placeholders = vec!["?"; chunk.len()].join(", ");
+                let sql = format!(
+                    "WITH matched AS (
+                         SELECT u.callee_name AS key, p.path AS path,
+                                u.source_symbol AS source_symbol, u.receiver AS receiver,
+                                c.text AS class, u.callee_name AS callee_name,
+                                ROW_NUMBER() OVER (
+                                    PARTITION BY u.callee_name, p.path
+                                    ORDER BY u.source_symbol, u.unresolved_id
+                                ) AS site_rn,
+                                COUNT(*) OVER (PARTITION BY u.callee_name, p.path) AS file_site_count
+                         FROM unresolved_rows u
+                         JOIN paths p            ON p.id = u.source_file_id
+                         JOIN unresolved_texts c ON c.id = u.classification_id
+                         WHERE u.callee_name IN ({placeholders})
+                           {validity_filter}
+                           AND u.classification_id IN (SELECT id FROM unresolved_texts WHERE text IN ({label_placeholders})){recv_clause}
+                     ),
+                     per_file AS (
+                         SELECT key, path, source_symbol, receiver, class, callee_name, file_site_count,
+                                ROW_NUMBER() OVER (PARTITION BY key ORDER BY path) AS file_rank
+                         FROM matched
+                         WHERE site_rn = 1
+                     ),
+                     with_trunc AS (
+                         SELECT key, path, source_symbol, receiver, class, callee_name, file_rank,
+                                SUM(CASE WHEN file_rank > ? THEN 1 ELSE 0 END) OVER (PARTITION BY key) AS trunc_files,
+                                SUM(CASE WHEN file_rank > ? THEN file_site_count ELSE 0 END) OVER (PARTITION BY key) AS trunc_sites
+                         FROM per_file
+                     )
+                     SELECT key, path, source_symbol, receiver, class, callee_name, trunc_files, trunc_sites
+                     FROM with_trunc
+                     WHERE file_rank <= ?
+                     ORDER BY key, file_rank"
+                );
+                let mut stmt = snapshot.prepare(&sql)?;
+                let mut values: Vec<rusqlite::types::Value> = chunk
+                    .iter()
+                    .map(|name| rusqlite::types::Value::Text((*name).clone()))
+                    .collect();
+                values.push(rusqlite::types::Value::Integer(generation));
+                if !is_latest {
+                    values.push(rusqlite::types::Value::Integer(generation));
+                }
+                values.extend(
+                    devmap_resolve::UNATTRIBUTED_LABELS
+                        .iter()
+                        .map(|label| rusqlite::types::Value::Text((*label).to_string())),
+                );
+                values.push(rusqlite::types::Value::Integer(cap));
+                values.push(rusqlite::types::Value::Integer(cap));
+                values.push(rusqlite::types::Value::Integer(cap));
+                let mut rows = stmt.query(rusqlite::params_from_iter(values.iter()))?;
+                while let Some(row) = rows.next()? {
+                    let name: String = row.get(0)?;
+                    let Some(entry) = found.get_mut(&name) else {
+                        continue;
+                    };
+                    let trunc_files: i64 = row.get(6)?;
+                    let trunc_sites: i64 = row.get(7)?;
+                    let tf = usize::try_from(trunc_files.max(0)).unwrap_or(0);
+                    let ts = usize::try_from(trunc_sites.max(0)).unwrap_or(0);
+                    if tf > 0 {
+                        entry.truncated = true;
+                        entry.truncated_files = tf;
+                        entry.truncated_sites = ts;
+                    }
+                    entry.sites.push(UnresolvedSiteRow {
+                        source_file: row.get(1)?,
+                        source_symbol: row.get(2)?,
+                        receiver: row.get(3)?,
+                        classification: row.get(4)?,
+                        callee_name: row.get(5)?,
+                    });
+                }
+            }
+            Ok(())
+        };
+
+        run_dedup_chunks(&with_namesake, LedgerReceiverFilter::Any, &mut found)?;
+        run_dedup_chunks(
+            &without_namesake,
+            LedgerReceiverFilter::ReceiverNullOnly,
+            &mut found,
+        )?;
+        Ok(Some(found))
     }
 
     /// The unattributed sites whose *caller* is one of `symbols`, keyed by that

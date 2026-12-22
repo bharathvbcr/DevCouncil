@@ -668,6 +668,34 @@ impl std::fmt::Display for AccessMode {
     }
 }
 
+/// Confidence tier for an inbound `impact` caller edge, distinguishing
+/// resolver-proven static edges from package/import-scoped `UninferredReceiver`
+/// namesake candidates merged during tiered impact resolution.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CallerConfidenceTier {
+    /// Bound by the resolver via static graph evidence.
+    Proven,
+    /// Package-scoped or import-scoped `UninferredReceiver` namesake site
+    /// merged into `impact` results as a candidate caller.
+    ScopedCandidate,
+}
+
+impl CallerConfidenceTier {
+    pub fn label(self) -> &'static str {
+        match self {
+            CallerConfidenceTier::Proven => "proven",
+            CallerConfidenceTier::ScopedCandidate => "scoped_candidate",
+        }
+    }
+}
+
+impl std::fmt::Display for CallerConfidenceTier {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.label())
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ResolvedEdge {
     pub source_file: String,
@@ -700,6 +728,10 @@ pub struct ResolvedEdge {
     /// existing consumers see byte-compatible responses.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub access_mode: Option<AccessMode>,
+    /// Optional caller confidence tier populated by `impact` queries
+    /// (`proven` vs `scoped_candidate`). Omitted when `None`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub confidence_tier: Option<CallerConfidenceTier>,
 }
 
 impl ResolvedEdge {
@@ -738,6 +770,7 @@ impl ResolvedEdge {
             resolution: Some(resolution),
             details,
             access_mode: None,
+            confidence_tier: None,
         }
     }
 }

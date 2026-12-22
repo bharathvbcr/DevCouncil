@@ -160,16 +160,23 @@ fn another_languages_namesake_is_counted_not_listed() {
 
 #[test]
 fn a_generic_name_is_capped_and_says_so() {
-    let many: String = (0..MAX_NAMESAKE_SITES_PER_NAME + 10)
-        .map(|index| format!("def caller_{index}(book):\n    return book.settle()\n\n\n"))
+    let total = MAX_NAMESAKE_SITES_PER_NAME + 10;
+    let names: Vec<String> = (0..total)
+        .map(|index| format!("many_{index:03}.py"))
         .collect();
-    let store = store_of(&[
+    let bodies: Vec<String> = (0..total)
+        .map(|index| format!("def caller_{index}(book):\n    return book.settle()\n"))
+        .collect();
+    let mut files = vec![
         ("ledger.py", LEDGER.to_string()),
         ("typed.py", TYPED.to_string()),
-        ("many.py", many),
-    ]);
+    ];
+    for (name, body) in names.iter().zip(bodies.into_iter()) {
+        files.push((name.as_str(), body));
+    }
+    let store = store_of(&files);
     let answer = StoreQueryEngine::new(&store)
-        .impact(req("Ledger.settle"))
+        .impact(req_at("Ledger.settle", 200_000))
         .unwrap();
     let namesakes = answer.unresolved_namesakes.unwrap();
     assert_eq!(namesakes.sites.len(), MAX_NAMESAKE_SITES_PER_NAME);
@@ -385,13 +392,20 @@ fn the_ledger_is_read_at_the_generation_asked_for() {
     );
 }
 
-/// `callers` untyped `book.settle()` call sites in one file, beside the
-/// `Ledger.settle` they name. Every one lands in the ledger, none is an edge.
+/// `callers` untyped `book.settle()` call sites across distinct files, beside
+/// the `Ledger.settle` they name. Every one lands in the ledger, none is an edge.
 fn many_untyped_callers(callers: usize) -> Store {
-    let many: String = (0..callers)
-        .map(|index| format!("def caller_{index}(book):\n    return book.settle()\n\n\n"))
+    let names: Vec<String> = (0..callers)
+        .map(|index| format!("many_{index:03}.py"))
         .collect();
-    store_of(&[("ledger.py", LEDGER.to_string()), ("many.py", many)])
+    let bodies: Vec<String> = (0..callers)
+        .map(|index| format!("def caller_{index}(book):\n    return book.settle()\n"))
+        .collect();
+    let mut files = vec![("ledger.py", LEDGER.to_string())];
+    for (name, body) in names.iter().zip(bodies.into_iter()) {
+        files.push((name.as_str(), body));
+    }
+    store_of(&files)
 }
 
 /// `sites_omitted` as the wire carries it: absent means none were trimmed.

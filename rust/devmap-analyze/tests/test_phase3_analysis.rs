@@ -20,6 +20,7 @@ fn test_traversal_kernel_enqueued_vs_visited_g21() {
             details: None,
             evidence: None,
             access_mode: None,
+            confidence_tier: None,
         })
         .collect();
     let result = traverse_graph(
@@ -48,6 +49,7 @@ fn test_impact_never_walks_up_defines_edges() {
         details: None,
         evidence: None,
         access_mode: None,
+        confidence_tier: None,
     };
     let result = traverse_graph(
         &["Container.child".to_string()],
@@ -345,6 +347,7 @@ fn edges(pairs: &[(&str, &str, usize)]) -> ResolutionResult {
                 details: None,
                 evidence: None,
                 access_mode: None,
+                confidence_tier: None,
             });
         }
     }

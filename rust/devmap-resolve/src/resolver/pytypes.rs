@@ -1660,6 +1660,11 @@ impl Resolver {
         match expr {
             PyReturnExpr::Opaque => None,
             PyReturnExpr::Local(var) => {
+                if Self::receiver_is_self(var) {
+                    if let Some(owner) = self.declaring_type_of(file, fn_qname) {
+                        return Some(Self::python_type_key(owner).to_string());
+                    }
+                }
                 if self.py_multi_bound_locals.contains(&(
                     file.to_string(),
                     fn_qname.to_string(),

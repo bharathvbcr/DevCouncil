@@ -202,6 +202,8 @@ mod subsystem_roles_and_file_kinds_are_computed;
 mod the_core_graph_is_the_artifacts_nodes_and_edges;
 mod the_freshness_inventory_counts_only_what_discovery_can_index;
 mod the_repository_inventory_bounds_are_honest;
+#[cfg(feature = "parse")]
+mod tiered_impact_and_dedup;
 mod tooltip_security;
 #[cfg(feature = "parse")]
 mod unwired_excludes_prose_on_its_own_grounds;

@@ -500,6 +500,16 @@ pub struct UnresolvedNamesakes {
     pub other_language_sites: usize,
     /// True when a per-name cap cut the ledger read, so `sites` is a prefix.
     pub truncated: bool,
+    /// Total unresolved sites dropped beyond the per-name distinct-file cap.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub truncated_sites: usize,
+    /// Distinct source files dropped beyond the per-name distinct-file cap.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub truncated_files: usize,
+    /// Same-language unresolved sites excluded because they lie outside the
+    /// target's narrow package/import scope.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub outside_scope_sites: usize,
 }
 
 /// One unresolved call site naming the target.
@@ -579,9 +589,10 @@ pub fn is_content_bearing_path(path: &str) -> bool {
 /// Matches `MAX_RADIUS_LEDGER_KEYS` so multi-seed commits are batched without
 /// truncating at 8 seeds.
 pub const MAX_NAMESAKE_NAMES: usize = 512;
-/// Ledger rows read per name. A generic name (`get`, `run`) matches thousands;
-/// the cap keeps the answer bounded and `truncated` says it bit.
-pub const MAX_NAMESAKE_SITES_PER_NAME: usize = 50;
+/// Distinct source files read per name after deduplicating by `source_file`.
+/// A generic name (`get`, `run`) matches thousands; the cap keeps the answer
+/// bounded and `truncated` / `truncated_files` / `truncated_sites` say it bit.
+pub const MAX_NAMESAKE_SITES_PER_NAME: usize = 200;
 
 fn is_zero(value: &usize) -> bool {
     *value == 0

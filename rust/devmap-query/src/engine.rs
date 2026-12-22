@@ -60,8 +60,7 @@ use self::traversal::{
     indexed_traversed_edges, node_id_of, reached_by, refuse_ambiguous_endpoint,
     sort_traversed_edges_by_hop_depth, stratify_edges_by_depth, symbol_not_indexed_reason,
     BlastBand, BlastWalk, NamesakeRead, AFFECTED_SYMBOL_SAMPLE, DEAD_SYMBOL_TOKENS,
-    EXPLORE_DEFINITION_OVERHEAD_TOKENS, MAX_NEAR_MATCH_CANDIDATES, NO_TARGET_MATCHED_REASON,
-    TRAVERSAL_MAX_NODES,
+    EXPLORE_DEFINITION_OVERHEAD_TOKENS, MAX_NEAR_MATCH_CANDIDATES, TRAVERSAL_MAX_NODES,
 };
 pub use self::traversal::{traversal_starts, traversed_resolution_edges, BLAST_LAYER_NODE_SAMPLE};
 
@@ -1250,14 +1249,26 @@ impl<'a> StoreQueryEngine<'a> {
                 Some(layer_budget),
                 cursor,
             )?;
-            let added = self.attach_unresolved_namesakes(
+            let starts =
+                indexed_traversal_starts(&index, &target, true, min_confidence, &self.cancel)
+                    .unwrap_or_default();
+            let mut added = self.attach_unresolved_namesakes_for_starts(
                 generation,
-                &index,
-                &target,
-                min_confidence,
+                std::slice::from_ref(&target),
+                &starts,
                 edge_budget,
                 &mut edges,
             )?;
+            let outside_note = self.merge_tiered_impact_candidates(
+                generation,
+                std::slice::from_ref(&target),
+                &starts,
+                min_confidence,
+                None,
+                None,
+                &mut edges,
+            )?;
+            added = devmap_analyze::combine_reasons(added, outside_note);
             // `Some` by construction: `band_budget` was `Some` on the call above,
             // and every return path of `traverse_walked` maps it.
             let mut blast_radius = bands.ok_or_else(|| {
@@ -1362,13 +1373,23 @@ impl<'a> StoreQueryEngine<'a> {
                 walk.into_radius_paginated(layer_budget, cursor, Some(generation));
             let mut edges = budget_take(Vec::<ResolvedEdge>::new(), edge_budget, |_| EDGE_TOKENS);
             edges.merge_honesty(blast_radius.layers.honesty.clone());
-            let added = self.attach_unresolved_namesakes_for_starts(
+            let mut added = self.attach_unresolved_namesakes_for_starts(
                 generation,
                 targets,
                 &seeds,
                 edge_budget,
                 &mut edges,
             )?;
+            let outside_note = self.merge_tiered_impact_candidates(
+                generation,
+                targets,
+                &seeds,
+                min_confidence,
+                None,
+                None,
+                &mut edges,
+            )?;
+            added = devmap_analyze::combine_reasons(added, outside_note);
             if let Some(note) = added {
                 let (category, count) = match edges.unresolved_namesakes.as_ref() {
                     Some(n) => (
@@ -2185,12 +2206,22 @@ path, or `file::symbol` for both `from` and `to`"
         let mut response =
             self.traverse_over(&index, &direction, normalized_req, min_rung, access_modes)?;
         attach_component_note(&mut response, component);
-        self.attach_unresolved_namesakes(
+        let starts = indexed_traversal_starts(&index, &target, true, min_confidence, &self.cancel)
+            .unwrap_or_default();
+        self.attach_unresolved_namesakes_for_starts(
             generation,
-            &index,
-            &target,
-            min_confidence,
+            std::slice::from_ref(&target),
+            &starts,
             token_budget,
+            &mut response,
+        )?;
+        self.merge_tiered_impact_candidates(
+            generation,
+            std::slice::from_ref(&target),
+            &starts,
+            min_confidence,
+            min_rung,
+            access_modes,
             &mut response,
         )?;
         if let (Some(accounting), Some(namesakes)) = (
@@ -2243,26 +2274,206 @@ path, or `file::symbol` for both `from` and `to`"
     ///
     /// Returns the qualification it added, so a caller holding a second half
     /// of the same answer (`impact_layered`'s bands) can carry it too.
-    fn attach_unresolved_namesakes<T>(
+    /// Confidence-tiered merging stage for `impact` answers:
+    /// 1. Labels every resolver-proven edge in `response.items` as `proven`.
+    /// 2. Merges strict package-scoped and import-scoped `UninferredReceiver`
+    ///    namesake sites as `scoped_candidate` edges when no narrower rung or
+    ///    access-mode filter excludes them.
+    /// 3. Emits an explicit diagnostic when a target has zero proven callers
+    ///    and zero scoped candidates despite matching indexed unresolved sites
+    ///    outside the narrow package/import scope.
+    #[allow(clippy::too_many_arguments)]
+    fn merge_tiered_impact_candidates(
         &self,
         generation: u32,
-        index: &GenerationEdges,
-        target: &str,
+        targets: &[String],
+        starts: &[(String, String)],
         min_confidence: f32,
-        token_budget: u32,
-        response: &mut Response<T>,
+        min_rung: Option<crate::rung::Rung>,
+        access_modes: Option<&[devmap_resolve::model::AccessMode]>,
+        response: &mut Response<ResolvedEdge>,
     ) -> anyhow::Result<Option<String>> {
-        // A refused start query (an ambiguous bare name) has already been
-        // reported by the walk; the names below then come from the query text.
-        let starts = indexed_traversal_starts(index, target, true, min_confidence, &self.cancel)
-            .unwrap_or_default();
-        self.attach_unresolved_namesakes_for_starts(
-            generation,
-            &[target.to_string()],
-            &starts,
-            token_budget,
-            response,
-        )
+        const SCOPED_CANDIDATE_CONFIDENCE: f32 = 0.35;
+
+        for edge in &mut response.items {
+            if edge.confidence_tier.is_none() {
+                edge.confidence_tier = Some(devmap_resolve::model::CallerConfidenceTier::Proven);
+            }
+        }
+        let proven_count = response
+            .items
+            .iter()
+            .filter(|e| {
+                e.confidence_tier == Some(devmap_resolve::model::CallerConfidenceTier::Proven)
+            })
+            .count();
+
+        let allow_scoped_merge = access_modes.is_none()
+            && matches!(min_rung, None | Some(crate::rung::Rung::Speculative))
+            && min_confidence <= SCOPED_CANDIDATE_CONFIDENCE;
+
+        let mut scoped_merged = 0usize;
+        if allow_scoped_merge {
+            if let Some(namesakes) = response.unresolved_namesakes.as_ref() {
+                if !namesakes.sites.is_empty() {
+                    let mut by_name: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+                    for (symbol, file) in starts {
+                        if !symbol.contains("::") {
+                            continue;
+                        }
+                        if let Some(name) = bare_callee_name(symbol) {
+                            by_name
+                                .entry(name.to_string())
+                                .or_default()
+                                .push((symbol.clone(), file.clone()));
+                        }
+                    }
+                    if by_name.is_empty() {
+                        for target in targets {
+                            if let crate::query_match::StartQuery::Qualified { file, symbol } =
+                                crate::query_match::classify(target.trim())
+                            {
+                                if crate::query_match::looks_like_path(file) {
+                                    if let Some(name) = bare_callee_name(symbol) {
+                                        by_name
+                                            .entry(name.to_string())
+                                            .or_default()
+                                            .push((target.trim().to_string(), file.to_string()));
+                                    }
+                                }
+                            }
+                        }
+                    }
+
+                    if !by_name.is_empty() {
+                        let mut sym_names = Vec::new();
+                        let mut target_files = Vec::new();
+                        for sym_files in by_name.values() {
+                            for (sym, file) in sym_files {
+                                sym_names.push(sym.clone());
+                                target_files.push(file.clone());
+                            }
+                        }
+                        let manifests = self.store.package_manifests_for_generation(generation)?;
+                        if let (Some(export_map), Some(importers)) = (
+                            self.store
+                                .symbol_export_status_at_generation(generation, &sym_names)?,
+                            self.store
+                                .importing_files_for_targets(generation, &target_files)?,
+                        ) {
+                            let mut strict_scopes_by_symbol: BTreeMap<
+                                (String, String),
+                                BTreeSet<(devmap_store::AttributionScopeKind, String)>,
+                            > = BTreeMap::new();
+                            for sym_files in by_name.values() {
+                                for (sym, file) in sym_files {
+                                    let is_exported =
+                                        export_map.get(sym.as_str()).copied().unwrap_or(true);
+                                    let strict: BTreeSet<_> = gaps::allowed_scopes_for_symbol(
+                                        file,
+                                        is_exported,
+                                        &manifests,
+                                        &importers,
+                                    )
+                                    .into_iter()
+                                    .filter(|(kind, _)| {
+                                        *kind != devmap_store::AttributionScopeKind::Lang
+                                    })
+                                    .collect();
+                                    strict_scopes_by_symbol
+                                        .insert((sym.clone(), file.clone()), strict);
+                                }
+                            }
+
+                            let mut existing_pairs: BTreeSet<(String, String)> = response
+                                .items
+                                .iter()
+                                .map(|e| (e.source_file.clone(), e.target_symbol.clone()))
+                                .collect();
+                            let uninferred_label =
+                                devmap_resolve::model::UnresolvedClass::UninferredReceiver.label();
+                            let mut to_push = Vec::new();
+
+                            for site in &namesakes.sites {
+                                if site.classification != uninferred_label {
+                                    continue;
+                                }
+                                let Some(candidates) = by_name.get(&site.callee_name) else {
+                                    continue;
+                                };
+                                for (target_symbol, target_file) in candidates {
+                                    let Some(strict_scopes) = strict_scopes_by_symbol
+                                        .get(&(target_symbol.clone(), target_file.clone()))
+                                    else {
+                                        continue;
+                                    };
+                                    if !gaps::site_in_allowed_scopes(
+                                        &site.source_file,
+                                        &manifests,
+                                        strict_scopes,
+                                    ) {
+                                        continue;
+                                    }
+                                    if !existing_pairs
+                                        .insert((site.source_file.clone(), target_symbol.clone()))
+                                    {
+                                        continue;
+                                    }
+                                    let source_symbol = if site.source_symbol.is_empty() {
+                                        site.source_file.clone()
+                                    } else {
+                                        site.source_symbol.clone()
+                                    };
+                                    to_push.push(ResolvedEdge {
+                                        source_file: site.source_file.clone(),
+                                        target_file: target_file.clone(),
+                                        source_symbol,
+                                        target_symbol: target_symbol.clone(),
+                                        edge_kind: EdgeKind::Calls,
+                                        confidence: Confidence(SCOPED_CANDIDATE_CONFIDENCE),
+                                        resolution: None,
+                                        evidence: None,
+                                        details: Some(format!(
+                                            "scoped_candidate: uninferred_receiver namesake for {}",
+                                            site.callee_name
+                                        )),
+                                        access_mode: None,
+                                        confidence_tier: Some(
+                                            devmap_resolve::model::CallerConfidenceTier::ScopedCandidate,
+                                        ),
+                                    });
+                                    scoped_merged += 1;
+                                }
+                            }
+                            response.items.extend(to_push);
+                        }
+                    }
+                }
+            }
+        }
+
+        if proven_count == 0 && scoped_merged == 0 {
+            if let Some(namesakes) = response.unresolved_namesakes.as_ref() {
+                if namesakes.outside_scope_sites > 0 {
+                    let outside = namesakes.outside_scope_sites;
+                    let note = format!(
+                        "0 proven callers and 0 scoped candidates found for {}, but {} matching \
+                         indexed unresolved site(s) exist outside the narrow package/import scope; \
+                         inspect cross-package or dynamic callers",
+                        namesakes.names.join(", "),
+                        outside,
+                    );
+                    response.add_honesty_caveat(crate::honesty::HonestyCaveat::coverage_gap(
+                        crate::honesty::HonestyCategory::UnresolvedAttribution,
+                        Some(outside),
+                        note.clone(),
+                    ));
+                    return Ok(Some(note));
+                }
+            }
+        }
+
+        Ok(None)
     }
 
     fn attach_unresolved_namesakes_for_starts<T>(
@@ -2391,27 +2602,23 @@ path, or `file::symbol` for both `from` and `to`"
         }
         if wanted.is_empty() {
             for target in targets {
-                let (name, families) = match crate::query_match::classify(target.trim()) {
-                    crate::query_match::StartQuery::Qualified { file, symbol } => (
-                        bare_callee_name(symbol),
-                        if crate::query_match::looks_like_path(file) {
-                            BTreeSet::from([family_of_path(file)])
-                        } else {
-                            BTreeSet::new()
-                        },
-                    ),
+                match crate::query_match::classify(target.trim()) {
+                    crate::query_match::StartQuery::Qualified { file, symbol } => {
+                        if let Some(name) = bare_callee_name(symbol) {
+                            let entry = wanted.entry(name.to_string()).or_default();
+                            if crate::query_match::looks_like_path(file) {
+                                entry.0.insert(family_of_path(file));
+                                entry.1.push((target.trim().to_string(), file.to_string()));
+                            }
+                        }
+                    }
                     crate::query_match::StartQuery::Symbol(name) => {
-                        (bare_callee_name(name), BTreeSet::new())
+                        if let Some(name) = bare_callee_name(name) {
+                            wanted.entry(name.to_string()).or_default();
+                        }
                     }
                     crate::query_match::StartQuery::Path(_)
-                    | crate::query_match::StartQuery::Nothing => (None, BTreeSet::new()),
-                };
-                if let Some(name) = name {
-                    wanted
-                        .entry(name.to_string())
-                        .or_default()
-                        .0
-                        .extend(families);
+                    | crate::query_match::StartQuery::Nothing => {}
                 }
             }
             if wanted.is_empty() {
@@ -2495,9 +2702,6 @@ path, or `file::symbol` for both `from` and `to`"
                         outer_keys.push(key);
                     }
                     for &family in LangFamily::ALL {
-                        if families.iter().any(|target| family.admits(*target)) {
-                            continue;
-                        }
                         let lang_id = family.scope_id();
                         if allowed.contains(&(
                             devmap_store::AttributionScopeKind::Lang,
@@ -2527,15 +2731,19 @@ path, or `file::symbol` for both `from` and `to`"
                 let mut overflow_names: Vec<String> = Vec::new();
                 let mut bucket_sites_by_name: BTreeMap<
                     String,
-                    Vec<devmap_store::ScopedAttributionSite>,
+                    (Vec<devmap_store::ScopedAttributionSite>, usize, usize),
                 > = BTreeMap::new();
 
                 for (name, _, _) in &wanted {
                     let Some(allowed) = scopes_by_name.get(name) else {
                         continue;
                     };
-                    let mut seen = BTreeSet::new();
-                    let mut sites = Vec::new();
+                    let mut seen_sites = BTreeSet::new();
+                    let mut per_file_counts: BTreeMap<String, usize> = BTreeMap::new();
+                    let mut representative_by_file: BTreeMap<
+                        String,
+                        devmap_store::ScopedAttributionSite,
+                    > = BTreeMap::new();
                     let mut has_overflow = false;
                     for (scope_kind, scope_id) in allowed {
                         let key = devmap_store::ScopedBucketKey::new(
@@ -2550,27 +2758,47 @@ path, or `file::symbol` for both `from` and `to`"
                             has_overflow = true;
                         }
                         for site in &bucket.sites {
-                            if seen.insert((
+                            if seen_sites.insert((
                                 site.source_file.clone(),
                                 site.source_symbol.clone(),
                                 site.receiver.clone(),
                                 site.classification.clone(),
                             )) {
-                                sites.push(site.clone());
+                                *per_file_counts.entry(site.source_file.clone()).or_insert(0) += 1;
+                                representative_by_file
+                                    .entry(site.source_file.clone())
+                                    .or_insert_with(|| site.clone());
                             }
                         }
                     }
                     if has_overflow {
                         overflow_names.push(name.clone());
                     } else {
-                        bucket_sites_by_name.insert(name.clone(), sites);
+                        let total_files = representative_by_file.len();
+                        let mut sites =
+                            Vec::with_capacity(total_files.min(MAX_NAMESAKE_SITES_PER_NAME));
+                        let mut truncated_files = 0usize;
+                        let mut truncated_sites = 0usize;
+                        for (idx, (file_path, site)) in
+                            representative_by_file.into_iter().enumerate()
+                        {
+                            if idx < MAX_NAMESAKE_SITES_PER_NAME {
+                                sites.push(site);
+                            } else {
+                                truncated_files += 1;
+                                truncated_sites +=
+                                    per_file_counts.get(&file_path).copied().unwrap_or(1);
+                            }
+                        }
+                        bucket_sites_by_name
+                            .insert(name.clone(), (sites, truncated_files, truncated_sites));
                     }
                 }
 
                 let mut overflow_found = if overflow_names.is_empty() {
                     BTreeMap::new()
                 } else {
-                    let Some(found) = self.store.unattributed_sites_naming(
+                    let Some(found) = self.store.unattributed_sites_naming_by_file(
                         generation,
                         &overflow_names,
                         MAX_NAMESAKE_SITES_PER_NAME,
@@ -2588,9 +2816,11 @@ path, or `file::symbol` for both `from` and `to`"
                 };
                 for (name, families, _) in wanted {
                     let allowed = scopes_by_name.get(&name);
-                    if let Some((rows, truncated)) = overflow_found.remove(&name) {
-                        namesakes.truncated |= truncated;
-                        for row in rows {
+                    if let Some(entry) = overflow_found.remove(&name) {
+                        namesakes.truncated |= entry.truncated;
+                        namesakes.truncated_files += entry.truncated_files;
+                        namesakes.truncated_sites += entry.truncated_sites;
+                        for row in entry.sites {
                             if let Some(stacked) = self.stacked {
                                 let src = Path::new(&row.source_file);
                                 if stacked.overlay().is_file_tombstoned(src)
@@ -2612,7 +2842,11 @@ path, or `file::symbol` for both `from` and `to`"
                                             .any(|target| site_family.admits(*target))
                                         {
                                             namesakes.other_language_sites += 1;
+                                        } else {
+                                            namesakes.outside_scope_sites += 1;
                                         }
+                                    } else {
+                                        namesakes.outside_scope_sites += 1;
                                     }
                                     continue;
                                 }
@@ -2632,7 +2866,14 @@ path, or `file::symbol` for both `from` and `to`"
                                 withheld,
                             });
                         }
-                    } else if let Some(sites) = bucket_sites_by_name.remove(&name) {
+                    } else if let Some((sites, trunc_files, trunc_sites)) =
+                        bucket_sites_by_name.remove(&name)
+                    {
+                        if trunc_files > 0 {
+                            namesakes.truncated = true;
+                            namesakes.truncated_files += trunc_files;
+                            namesakes.truncated_sites += trunc_sites;
+                        }
                         for site in sites {
                             if let Some(stacked) = self.stacked {
                                 let src = Path::new(&site.source_file);
@@ -2661,11 +2902,18 @@ path, or `file::symbol` for both `from` and `to`"
                         }
                         if !families.is_empty() {
                             if let Some(outer_keys) = outer_keys_by_name.get(&name) {
+                                let mut seen_outer_same_lang: BTreeSet<(
+                                    String,
+                                    String,
+                                    Option<String>,
+                                    String,
+                                )> = BTreeSet::new();
                                 for key in outer_keys {
                                     let Some(bucket) = buckets.get(key) else {
                                         continue;
                                     };
                                     let mut non_admitted = 0usize;
+                                    let mut same_lang_outside = 0usize;
                                     for site in &bucket.sites {
                                         if let Some(stacked) = self.stacked {
                                             let src = Path::new(&site.source_file);
@@ -2678,12 +2926,28 @@ path, or `file::symbol` for both `from` and `to`"
                                                 continue;
                                             }
                                         }
+                                        if let Some(allowed) = allowed {
+                                            if gaps::site_in_allowed_scopes(
+                                                &site.source_file,
+                                                &manifests,
+                                                allowed,
+                                            ) {
+                                                continue;
+                                            }
+                                        }
                                         let site_family = family_of_path(&site.source_file);
                                         if !families
                                             .iter()
                                             .any(|target| site_family.admits(*target))
                                         {
                                             non_admitted += 1;
+                                        } else if seen_outer_same_lang.insert((
+                                            site.source_file.clone(),
+                                            site.source_symbol.clone(),
+                                            site.receiver.clone(),
+                                            site.classification.clone(),
+                                        )) {
+                                            same_lang_outside += 1;
                                         }
                                     }
                                     if non_admitted > 0 {
@@ -2692,6 +2956,15 @@ path, or `file::symbol` for both `from` and `to`"
                                             == devmap_store::AttributionScopeKind::Lang
                                         {
                                             namesakes.other_language_sites +=
+                                                bucket.overflow_count as usize;
+                                        }
+                                    }
+                                    if same_lang_outside > 0 {
+                                        namesakes.outside_scope_sites += same_lang_outside;
+                                        if key.scope_kind
+                                            == devmap_store::AttributionScopeKind::Lang
+                                        {
+                                            namesakes.outside_scope_sites +=
                                                 bucket.overflow_count as usize;
                                         }
                                     }
@@ -2707,8 +2980,9 @@ path, or `file::symbol` for both `from` and `to`"
 
         // Deterministic fallback for pre-v43 generations, generations without
         // v43 bucket rows, or start-less queries: read only unattributed sites
-        // (never explained classes) with fail-closed LangFamily scoping.
-        let Some(mut found) = self.store.unattributed_sites_naming(
+        // (never explained classes) deduplicated by `source_file` with
+        // fail-closed LangFamily scoping.
+        let Some(mut found) = self.store.unattributed_sites_naming_by_file(
             generation,
             &names,
             MAX_NAMESAKE_SITES_PER_NAME,
@@ -2722,9 +2996,11 @@ path, or `file::symbol` for both `from` and `to`"
             ..UnresolvedNamesakes::default()
         };
         for (name, families, _) in wanted {
-            let (rows, truncated) = found.remove(&name).unwrap_or_default();
-            namesakes.truncated |= truncated;
-            for row in rows {
+            let entry = found.remove(&name).unwrap_or_default();
+            namesakes.truncated |= entry.truncated;
+            namesakes.truncated_files += entry.truncated_files;
+            namesakes.truncated_sites += entry.truncated_sites;
+            for row in entry.sites {
                 if let Some(stacked) = self.stacked {
                     let src = Path::new(&row.source_file);
                     if stacked.overlay().is_file_tombstoned(src)
@@ -8551,6 +8827,7 @@ fn stored_edge_to_resolved(edge: StoredEdge) -> anyhow::Result<ResolvedEdge> {
         evidence: Some(evidence),
         details: None,
         access_mode: None,
+        confidence_tier: None,
     })
 }
 

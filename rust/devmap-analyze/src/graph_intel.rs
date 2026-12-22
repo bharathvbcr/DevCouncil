@@ -798,6 +798,7 @@ mod tests {
             details: None,
             evidence: None,
             access_mode: None,
+            confidence_tier: None,
         }
     }
 
@@ -914,6 +915,7 @@ mod tests {
             details: None,
             evidence: None,
             access_mode: None,
+            confidence_tier: None,
         }
     }
 
@@ -929,6 +931,7 @@ mod tests {
             details: None,
             evidence: None,
             access_mode: None,
+            confidence_tier: None,
         }
     }
 
@@ -951,6 +954,7 @@ mod tests {
                 details: None,
                 evidence: None,
                 access_mode: None,
+                confidence_tier: None,
             },
             // Distinct second caller
             call_edge("app/b.py::other", "core/hub.py::hub", 0.8),

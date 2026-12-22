@@ -437,6 +437,7 @@ pub(crate) fn unresolved_namesakes_lines(
     if namesakes.sites.is_empty()
         && namesakes.sites_omitted == 0
         && namesakes.names_not_checked == 0
+        && namesakes.outside_scope_sites == 0
         && !namesakes.truncated
     {
         return Vec::new();
@@ -460,8 +461,21 @@ pub(crate) fn unresolved_namesakes_lines(
             namesakes.names_not_checked
         ));
     }
+    if namesakes.outside_scope_sites > 0 {
+        header.push_str(&format!(
+            ", {} outside-scope site(s)",
+            namesakes.outside_scope_sites
+        ));
+    }
     if namesakes.truncated {
-        header.push_str(", truncated");
+        if namesakes.truncated_files > 0 || namesakes.truncated_sites > 0 {
+            header.push_str(&format!(
+                ", truncated ({} file(s), {} site(s))",
+                namesakes.truncated_files, namesakes.truncated_sites
+            ));
+        } else {
+            header.push_str(", truncated");
+        }
     }
     header.push_str("):");
 
@@ -659,14 +673,25 @@ fn edge_tier_label(edge: &devmap_resolve::ResolvedEdge) -> &'static str {
 
 /// One edge as text mode prints it.
 fn edge_line(edge: &devmap_resolve::ResolvedEdge) -> String {
-    format!(
-        "{}  --{:?}-->  {}  [{:.2} {}]",
-        symbol_id(&edge.source_file, &edge.source_symbol),
-        edge.edge_kind,
-        symbol_id(&edge.target_file, &edge.target_symbol),
-        edge.confidence.0,
-        edge_tier_label(edge),
-    )
+    match edge.confidence_tier {
+        Some(tier) => format!(
+            "{}  --{:?}-->  {}  [{:.2} {}] [{}]",
+            symbol_id(&edge.source_file, &edge.source_symbol),
+            edge.edge_kind,
+            symbol_id(&edge.target_file, &edge.target_symbol),
+            edge.confidence.0,
+            edge_tier_label(edge),
+            tier.label(),
+        ),
+        None => format!(
+            "{}  --{:?}-->  {}  [{:.2} {}]",
+            symbol_id(&edge.source_file, &edge.source_symbol),
+            edge.edge_kind,
+            symbol_id(&edge.target_file, &edge.target_symbol),
+            edge.confidence.0,
+            edge_tier_label(edge),
+        ),
+    }
 }
 
 /// Summary line for the edge rung histogram.
@@ -971,6 +996,7 @@ mod tests {
             evidence: None,
             details: None,
             access_mode: None,
+            confidence_tier: None,
         }
     }
 
@@ -1115,6 +1141,7 @@ mod tests {
             sites_omitted: 4,
             other_language_sites: 0,
             truncated: true,
+            ..Default::default()
         };
         let lines = unresolved_namesakes_lines(&populated, false);
         assert_eq!(
@@ -1340,6 +1367,7 @@ mod tests {
             sites_omitted: 0,
             other_language_sites: 0,
             truncated: false,
+            ..Default::default()
         };
         assert!(unresolved_namesakes_lines(&empty, false).is_empty());
 
@@ -1370,6 +1398,7 @@ mod tests {
             sites_omitted: 3,
             other_language_sites: 0,
             truncated: true,
+            ..Default::default()
         };
 
         let compact = unresolved_namesakes_lines(&populated, false);

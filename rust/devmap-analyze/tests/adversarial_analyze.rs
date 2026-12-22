@@ -44,6 +44,7 @@ fn edge(source: &str, target: &str, kind: EdgeKind) -> ResolvedEdge {
         details: None,
         evidence: None,
         access_mode: None,
+        confidence_tier: None,
     }
 }
 

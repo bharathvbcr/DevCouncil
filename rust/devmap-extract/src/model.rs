@@ -1576,11 +1576,18 @@ pub const JS_LITERAL_SLOT: &str = ".<js_literal>";
 /// and indexed elements resolve to `T`.
 pub const JS_ELEMENT_SLOT: &str = ".<js_element>";
 
+/// The receiver-typing slot a Swift collection property annotation
+/// (`[T]`, `[T]?`, `Array<T>`, `Set<T>`, etc.) files its nominal element type
+/// `T` under: `items.<swift_element>`. Kept distinct from `@type` so member
+/// calls on the collection itself (`items.first()`) are not typed as `T`,
+/// while closure parameters (`$0` in `items.map { $0.m() }`) resolve to `T`.
+pub const SWIFT_ELEMENT_SLOT: &str = ".<swift_element>";
+
 /// Whether a reference is one of the receiver-typing slots filed for
 /// receiver typing (`RUST_HELD_BY`, `RUST_UPGRADE_SLOT`, `JS_BUILTIN_SLOT`,
-/// `JS_LITERAL_SLOT`, `JS_ELEMENT_SLOT`) rather than a use of a type. Such a
-/// reference is a fact the resolver indexes for typing receivers: a reader
-/// counting uses must skip the slot.
+/// `JS_LITERAL_SLOT`, `JS_ELEMENT_SLOT`, `SWIFT_ELEMENT_SLOT`) rather than a
+/// use of a type. Such a reference is a fact the resolver indexes for typing
+/// receivers: a reader counting uses must skip the slot.
 pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
     reference.kind == ReferenceKind::Type
         && reference.assigned_to.as_deref().is_some_and(|slot| {
@@ -1590,6 +1597,7 @@ pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
                 || slot.ends_with(JS_BUILTIN_SLOT)
                 || slot.ends_with(JS_LITERAL_SLOT)
                 || slot.ends_with(JS_ELEMENT_SLOT)
+                || slot.ends_with(SWIFT_ELEMENT_SLOT)
         })
 }
 

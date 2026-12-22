@@ -27,6 +27,7 @@ use gotypes::{GoCall, GoFileIndex, GoModel, DISPATCH_FANOUT_CAP};
 
 mod pytypes;
 use pytypes::PythonImportBind;
+use receiver_types::ReturnCandidate;
 
 /// The key a wildcard import (`from m import *`, `export * from 'm'`) takes in
 /// `external_imports` and `unindexed_local_imports` when its module is not
@@ -752,6 +753,10 @@ pub struct Resolver {
     /// writes, as the extractor recorded it. What types a factory-built value;
     /// read only through [`Self::factory_return_type`].
     return_types: TrackedMap<(String, String), String>,
+    /// `(file, qualified name)` → unannotated return-expression candidates
+    /// collected in Pass 2 for bounded fixed-point return-type propagation.
+    #[serde(default)]
+    return_candidates: BTreeMap<(String, String), Vec<ReturnCandidate>>,
     /// `(file, name)` → the initializer shape of a module-scope value built by
     /// a call that is not a class: `var r = NewRegistry()`, `export const s =
     /// createService()`. Resolved lazily, because the factory may be declared
@@ -1315,6 +1320,7 @@ impl Resolver {
             svelte_store_types_by_name: TrackedMap::new(TableId::SvelteStoreTypesByName),
             svelte_store_factories: TrackedMap::new(TableId::SvelteStoreFactories),
             return_types: TrackedMap::new(TableId::ReturnTypes),
+            return_candidates: BTreeMap::new(),
             module_value_factories: TrackedMap::new(TableId::ModuleValueFactories),
             declared_types: TrackedMap::new(TableId::DeclaredTypes),
             external_imports: TrackedMap::new(TableId::ExternalImports),
