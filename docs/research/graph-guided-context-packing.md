@@ -1,8 +1,8 @@
 # Graph-Guided Context Packing (`devmap_context_pack`) — Research & Benchmark Report
 
-**Status:** Experimental (`DEVMAP_EXP_CONTEXT_PACK=1`)
-**Date:** 2026-12-15
-**Recommendation:** **Keep behind `DEVMAP_EXP_CONTEXT_PACK=1` (iterate on latency, then promote)** — strong statistically significant recall/MRR lift over `devmap ask` (+0.097 MRR, +0.203 R@7) and competitive with/above `dcgrep` on natural-language retrieval, but cold file-body scan latency (~4.4 s in unoptimized debug builds over 3,052 files) should be indexed before promoting into `CORE_TOOL_NAMES` / `protocols/devmap/tools.v1.json`.
+**Status:** Experimental (`DEVMAP_EXP_CONTEXT_PACK=1`), ledger status `iterate`
+**Date:** 2026-12-15 (first trial, debug build); 2026-12-18 (Stage 1 release-build evaluation, section 5)
+**Recommendation:** **Drop, pending an owner decision.** The Stage 1 release-build evaluation failed both gates: p95 latency and the paired MRR interval (section 5). Nothing has been removed.
 
 ---
 
@@ -137,14 +137,111 @@ Live LLM agent runs were **not** executed in this sandbox (no `claude` binary or
    - Example `s05` (*"which changed lines are not covered by tests"*): ranked `verify/rigor.go` and `dc-verify/src/lib.rs` ahead of `dc-verify/src/rigor.rs` and `coverage.rs`.
 3. **Cold file-body scan latency:**
    - Reading and scanning all 3,052 indexed files on disk per query takes ~4.4 s in debug builds (and scales linearly with repo size). Because `devmap.sqlite` stores symbols/docstrings/signatures rather than full file bodies, body BM25 currently reads from the working tree.
+   - This describes the code measured in section 2. A lexical pre-filter has since limited BM25 to a small set of candidate files; section 5 says which path was measured.
 
 ---
 
-## 5. Ship / Drop Recommendation
+## 5. Stage 1 Release-Build Evaluation (2026-12-18)
 
-**Recommendation: Keep experimental behind `DEVMAP_EXP_CONTEXT_PACK=1` (do not drop; do not promote to `CORE_TOOL_NAMES` yet).**
+These figures are copied from the report in pull request #740, which was closed without merging. Its run files and logs were not committed, so the numbers have not been checked against raw output, and they have not been re-measured on current code.
 
-- **Why keep:** `devmap_context_pack` delivers a **statistically significant +0.097 MRR lift** (`95% CI [+0.010, +0.194]`) and **+138% relative R@7 gain** (`0.350` vs `0.147`) over `devmap ask` on `W-stranger-nodocs`, while also outperforming `dcgrep` on R@1 (`0.130` vs `0.080`), R@5 (`0.290` vs `0.270`), R@10 (`0.390` vs `0.380`), and MRR (`0.240` vs `0.201`), with 100% deterministic output, zero vector-DB dependencies, and zero default MCP prompt overhead.
-- **Conditions to promote to default MCP surface:**
-  1. Replace the per-query filesystem body scan with an indexed lexical posting source (e.g., reusing `dcgrep`'s already-built `code-v1` lexical index when present) to bring p95 latency under 250 ms on 3k+ file repos.
-  2. Run the paired live LLM studies in `agenttokens` (`G` vs `F` and `V`) and `manvibench` (`context_pack` vs `ask` and `grep`) to confirm net token savings and non-regressing task pass rates.
+**What was measured is not what the build does today.** The evaluation ran `devmap build` with `StoreQueryEngine::build_body_fts_index` wired in behind `DEVMAP_EXP_CONTEXT_PACK=1`, on that pull request's branch, so that `context-pack` could use the `<store>.body_fts.sqlite` pre-filter. On main, `devmap build` does not call that function (only tests do). Without the sidecar, a repository of more than 128 indexed files is pre-filtered from the symbol-search hits and file paths instead.
+
+Release binaries of `devmap` and `rank-eval` were built (`opt-level=3`, with LTO off and 16 codegen units for `devmap`, unlike the shipped release profile). The repositories were the five pinned in `benchmarks/retrieval-eval/repos.json`, plus DevCouncil at `358514d78` (3,295 files) for the latency gate. No paid API calls were made.
+
+**Gate results:**
+
+| Gate | Result |
+|---|---|
+| p95 latency under 250 ms at about 3,000 files | **FAIL**: 772.7 ms at 3,295 files |
+| Paired MRR 95% interval above zero on `W-stranger-nodocs` and `W-stranger-all` | **FAIL**: both include zero |
+
+### 5.1 Commands
+
+The second step creates the sidecar only with the build wiring described above, which is not on main.
+
+```bash
+# 1. Release binaries
+(cd rust && CARGO_PROFILE_RELEASE_LTO=off CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16 \
+  cargo build --release --locked -p devmap-cli --bin devmap)
+(cd rust/rank-eval && cargo build --release --locked)
+
+# 2. Index each pinned tree
+DEVMAP_EXP_CONTEXT_PACK=1 devmap --root <tree> --db <db>.sqlite --no-daemon --progress never build --json
+
+# 3. context-pack arm (devmap-ask arms as in section 2.1)
+rank-eval context-pack --bin devmap --db <db>.sqlite \
+  --budget 4000 --max-hops 2 --max-nodes 64 --focal-count 5 --min-confidence 1.0 \
+  --queries <queries>.jsonl --out <out>.jsonl
+
+# 4. Score (5,000 bootstrap resamples, seed 20261029)
+rank-eval score --queries <queries>.jsonl --corpus <corpus>.txt [--exclude-prefix docs/ --exclude-suffix .md] \
+  --label <label> --baseline <baseline> --arm ... --resamples 5000
+```
+
+### 5.2 Release-Build Latency & Sidecar Telemetry (Gate: p95 < 250 ms at ~3,000 files)
+
+| Repository (pin) | Indexed Files | Symbols | Edges | `body_fts.sqlite` | Query Set (n) | Mean (ms) | p50 (ms) | **p95 (ms)** | CSR Used | Gate (< 250 ms @ ~3k files) |
+|---|---:|---:|---:|---:|---|---:|---:|---:|---:|---|
+| **DevCouncil (`HEAD` `358514d78`)** | **3,295** | **63,212** | **258,315** | **39.80 MB** | `stranger-labeled` (50) | **557.8** | **549.9** | **772.7** | 50/50 | **FAIL (3.09x over)** |
+| DevCouncil (`dbd0193a`, cold) | 1,894 | 32,495 | 128,508 | 23.83 MB | `stranger-labeled` (50) | 337.5 | 336.4 | **456.6** | 50/50 | **FAIL (1.83x over)** |
+| DevCouncil (`dbd0193a`, warm det2) | 1,894 | 32,495 | 128,508 | 23.83 MB | `stranger-labeled` (50) | 324.7 | 329.5 | **421.4** | 50/50 | **FAIL (1.69x over)** |
+| DevCouncil (`dbd0193a`) | 1,894 | 32,495 | 128,508 | 23.83 MB | `commit-subjects` (337) | 372.6 | 366.5 | **491.5** | 337/337 | **FAIL (1.97x over)** |
+| `goreleaser` (`6c40150d`, Go) | 727 | 7,249 | 37,456 | 4.21 MB | `stranger` (15) / `commit` (148) | 130.8 / 123.3 | 131.6 / 122.5 | 147.8 / 152.7 | 100% | < 250 ms (small repo) |
+| `starship` (`ebcaaecd`, Rust) | 769 | 5,097 | 14,833 | 3.60 MB | `stranger` (15) / `commit` (41) | 109.7 / 106.8 | 110.4 / 106.1 | 125.0 / 123.4 | 100% | < 250 ms (small repo) |
+| `hono` (`f6e5ce14`, TS) | 508 | 5,407 | 12,396 | 2.69 MB | `stranger` (15) / `commit` (232) | 89.3 / 95.4 | 89.7 / 92.7 | 103.6 / 130.1 | 100% | < 250 ms (small repo) |
+| `pdm` (`944a6f8f`, Python) | 351 | 4,024 | 13,480 | 2.06 MB | `stranger` (15) / `commit` (203) | 104.2 / 103.9 | 99.4 / 102.3 | 121.7 / 124.9 | 100% | < 250 ms (small repo) |
+
+- **Determinism:** Byte-identical JSONL output verified across repeated release runs on DevCouncil (`diff -u` = 0 differences).
+- **Flag gating:** With the evaluation's build wiring, `body_fts.sqlite` was created only when `DEVMAP_EXP_CONTEXT_PACK=1`.
+- **Note on `devmap-ask` latency:** Release `devmap-ask` (plain) on DevCouncil `dbd0193a` measured mean 921.1 ms / p95 1,225.9 ms (`--evidence`: mean 1,147.1 ms / p95 1,217.9 ms), so `context-pack` with `body_fts.sqlite` is faster than `devmap-ask` per spawn but still misses the 250 ms p95 release gate by 3.09x at ~3,000 files.
+
+### 5.3 Five-Repo Retrieval Results (5,000 Bootstrap Resamples, Seed `20261029`)
+
+The `HEAD` rows index `358514d78` but are differenced against the `devmap-ask` run on `dbd0193a`, so they compare across two revisions. The five-repo table compares against the committed `ask` runs, not a fresh release build.
+
+#### DevCouncil (`dbd0193a` and `HEAD`, `stranger-labeled.jsonl`, n = 50, baseline = fresh release `devmap-ask`)
+
+| Slice | Arm | R@1 | R@5 | R@10 | MRR | MRR 95% CI | vs `devmap-ask` (W/L/T) | MRR diff [95% CI] | Gate |
+|---|---|---:|---:|---:|---:|---|---|---|:-:|
+| `W-stranger-nodocs` | `devmap-ask` (release, v45 `ask_body_fts`) | 0.080 | 0.210 | 0.297 | 0.174 | [0.089, 0.268] | — | — | baseline |
+| `W-stranger-nodocs` | `devmap-ask --evidence` (release) | 0.130 | 0.317 | 0.403 | **0.272** | [0.173, 0.384] | 30/1/19 | **+0.098 [+0.050, +0.157]** | — |
+| `W-stranger-nodocs` | `dcgrep` (`committed-A`) | 0.070 | 0.310 | 0.390 | 0.215 | [0.142, 0.296] | 29/10/11 | +0.041 [-0.057, +0.139] | — |
+| `W-stranger-nodocs` | `context-pack` (`dbd0193a`) | 0.130 | 0.250 | 0.320 | 0.227 | [0.130, 0.333] | 15/9/26 | +0.053 [-0.063, +0.169] | **FAIL** |
+| `W-stranger-nodocs` | `context-pack` (`HEAD`, 3,295 files) | 0.130 | 0.220 | 0.250 | 0.186 | [0.093, 0.285] | 12/11/27 | +0.012 [-0.124, +0.143] | **FAIL** |
+| `W-stranger-all` | `devmap-ask` (release, v45 `ask_body_fts`) | 0.080 | 0.210 | 0.297 | 0.174 | [0.089, 0.268] | — | — | baseline |
+| `W-stranger-all` | `devmap-ask --evidence` (release) | 0.130 | 0.297 | 0.393 | **0.271** | [0.172, 0.383] | 30/1/19 | **+0.097 [+0.049, +0.156]** | — |
+| `W-stranger-all` | `context-pack` (`dbd0193a`) | 0.110 | 0.240 | 0.310 | 0.205 | [0.114, 0.309] | 15/9/26 | +0.031 [-0.081, +0.139] | **FAIL** |
+| `W-stranger-all` | `context-pack` (`HEAD`, 3,295 files) | 0.090 | 0.200 | 0.250 | 0.158 | [0.077, 0.249] | 12/11/27 | -0.016 [-0.142, +0.105] | **FAIL** |
+
+#### Five-Repo Multi-Language Summary (vs committed `ask` baseline; `A` = committed `dcgrep rank`)
+
+| Repo (Lang) | Slice (n) | `ask` MRR | `A` (`dcgrep`) MRR | `context-pack` MRR | `cp - ask` [95% CI] | Gate |
+|---|---|---:|---:|---:|---|:-:|
+| `DevCouncil` (multi) | `commit` (337) | 0.450 | 0.393 | 0.467 | +0.017 [-0.034, +0.070] | **FAIL** |
+| `goreleaser` (Go) | `stranger-nodocs` (15) | 0.240 | **0.566** | 0.476 | +0.236 [-0.043, +0.501] | **FAIL** |
+| `goreleaser` (Go) | `stranger-all` (15) | 0.240 | 0.096 | 0.262 | +0.022 [-0.171, +0.191] | **FAIL** |
+| `goreleaser` (Go) | `commit` (148) | 0.328 | 0.356 | 0.385 | +0.057 [-0.010, +0.124] | **FAIL** |
+| `starship` (Rust) | `stranger-nodocs` (15) | 0.377 | **0.603** | 0.394 | +0.017 [-0.222, +0.256] | **FAIL** |
+| `starship` (Rust) | `stranger-all` (15) | 0.377 | **0.415** | 0.394 | +0.017 [-0.222, +0.256] | **FAIL** |
+| `starship` (Rust) | `commit` (41) | 0.420 | **0.747** | 0.721 | +0.301 [+0.157, +0.441] | PASS (trails `A`) |
+| `hono` (TS) | `stranger-nodocs` (15) | 0.294 | 0.377 | **0.442** | +0.148 [+0.001, +0.322] | PASS |
+| `hono` (TS) | `stranger-all` (15) | 0.294 | 0.371 | **0.439** | +0.145 [-0.003, +0.321] | **FAIL** |
+| `hono` (TS) | `commit` (232) | 0.432 | **0.691** | 0.544 | +0.113 [+0.060, +0.167] | PASS (trails `A`) |
+| `pdm` (Python) | `stranger-nodocs` (15) | **0.472** | 0.306 | 0.406 | -0.066 [-0.249, +0.137] | **FAIL (neg)** |
+| `pdm` (Python) | `stranger-all` (15) | **0.472** | 0.151 | 0.391 | -0.081 [-0.266, +0.126] | **FAIL (neg)** |
+| `pdm` (Python) | `commit` (203) | 0.444 | **0.498** | 0.405 | -0.039 [-0.097, +0.018] | **FAIL (neg)** |
+
+### 5.4 Reading of the Results
+
+1. **`devmap ask --evidence` already covers much of the body-lexical gain.** Schema v45 added `ask_body_fts` inside `devmap.sqlite`. On DevCouncil `dbd0193a`, release `devmap ask --evidence` reached MRR 0.272 on `W-stranger-nodocs` against 0.227 for `context-pack`, with no sidecar.
+2. **External repositories did not generalize.** `context-pack` cleared zero against `ask` on 3 of 12 slices (`starship` commit, `hono` stranger-nodocs, `hono` commit), was below `ask` on all 3 `pdm` slices, and trailed `dcgrep` (`A`) on 6 of 12.
+3. **Latency stayed over budget.** Even with the sidecar, p95 at 3,295 files was 772.7 ms, 3.09 times the gate.
+
+---
+
+## 6. Ship / Drop Recommendation
+
+**Recommendation: drop, pending an owner decision.** Both Stage 1 gates failed, which meets the refuting result stated in [context-pack.md](context-pack.md). Until the owner decides, the ledger stays at `iterate`, the code stays, and the tool stays off by default. The paid agent runs in section 3 were not run.
+
+This replaces the earlier recommendation to keep iterating, which rested on the debug-build trial in section 2: +0.097 MRR over `devmap ask` on `W-stranger-nodocs` (95% CI [+0.010, +0.194]). That lead did not hold against a `devmap ask` that includes `ask_body_fts`.
