@@ -54,6 +54,23 @@ struct Record {
     /// The field the cursor names this node by, or 0.
     field: u16,
     flags: u8,
+    children: u32,
+    named_children: u32,
+    /// The [`field_bit`]s of its children, and [`LENDER`] when one of them is
+    /// marked [`LENDS_FIELDS`]. A list can have a child for every line of the
+    /// file, and is asked for a field it does not have by each of them.
+    child_fields: u64,
+}
+
+/// See [`Record::child_fields`].
+const LENDER: u64 = 1 << 63;
+
+/// A field's bit. Two can share one, which costs a look at the children.
+const fn field_bit(field: u16) -> u64 {
+    match field {
+        0 => 0,
+        field => 1 << (field % 63),
+    }
 }
 
 /// Fast non-cryptographic hasher for [`Node::id`] and `(usize, usize)` spans.
@@ -528,6 +545,8 @@ fn grammar_of(language: &Language) -> &'static Grammar {
 thread_local! {
     /// Questions the flat form handed back to tree-sitter on this thread.
     pub(crate) static NATIVE_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+    /// Children stepped over on this thread.
+    static CHILD_READS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 /// A parsed file or fragment: tree-sitter's tree and its flat copy.
@@ -609,7 +628,11 @@ impl Tree {
                 return Some(at);
             }
         }
-        (from..self.records[from as usize].subtree_end)
+        let first = match start {
+            0 => from,
+            start => self.last_starting_by(from, start - 1),
+        };
+        (first..=self.last_starting_by(from, start))
             .find(|&at| same(at) && self.native_node(at).id() == wanted.id())
     }
 }
@@ -652,6 +675,13 @@ fn flatten(tree: &tree_sitter::Tree, grammar: &Grammar) -> Vec<Record> {
             }
         }
         let name = grammar.kind_slot(name);
+        let field = cursor.field_id().map_or(0, |id| id.get());
+        if let Some(&parent) = ancestors.last() {
+            let parent = &mut records[parent as usize];
+            parent.children += 1;
+            parent.named_children += u32::from(flags & NAMED != 0);
+            parent.child_fields |= field_bit(field);
+        }
         if grammar.callable[name as usize] {
             flags |= CALLABLE;
         }
@@ -663,13 +693,19 @@ fn flatten(tree: &tree_sitter::Tree, grammar: &Grammar) -> Vec<Record> {
             subtree_end: index + 1,
             kind,
             name,
-            field: cursor.field_id().map_or(0, |id| id.get()),
+            field,
             flags,
+            children: 0,
+            named_children: 0,
+            child_fields: 0,
         });
         if cursor.goto_first_child() {
             let aliases = &grammar.default_aliases;
             if node.grammar_id() != kind || aliases.get(kind as usize) == Some(&true) {
                 records[index as usize].flags |= LENDS_FIELDS;
+                if let Some(&parent) = ancestors.last() {
+                    records[parent as usize].child_fields |= LENDER;
+                }
             }
             ancestors.push(index);
             prev_sibling = NONE;
@@ -904,12 +940,12 @@ impl<'tree> Node<'tree> {
 
     #[inline]
     pub fn child_count(&self) -> usize {
-        self.every_child().count()
+        self.record().children as usize
     }
 
     #[inline]
     pub fn named_child_count(&self) -> usize {
-        self.every_child().filter(Node::is_named).count()
+        self.record().named_children as usize
     }
 
     #[inline]
@@ -965,11 +1001,19 @@ impl<'tree> Node<'tree> {
             return self.native_child_by_field_name(name);
         }
         let inner = &grammar.overlaps[field as usize];
-        let lent = if grammar.lent_fields[field as usize] {
-            LENDS_FIELDS
+        let (lent, lender) = if grammar.lent_fields[field as usize] {
+            (LENDS_FIELDS, LENDER)
         } else {
-            0
+            (0, 0)
         };
+        let answers = inner
+            .iter()
+            .fold(field_bit(field) | lender, |bits, &field| {
+                bits | field_bit(field)
+            });
+        if self.record().child_fields & answers == 0 {
+            return None;
+        }
         for child in self.every_child() {
             let record = child.record();
             if record.field == field {
@@ -1058,6 +1102,8 @@ impl<'tree> Iterator for Children<'tree> {
                 tree: self.tree,
                 index: self.next,
             };
+            #[cfg(test)]
+            CHILD_READS.with(|count| count.set(count.get() + 1));
             let record = node.record();
             self.next = record.subtree_end;
             if !self.named || record.flags & NAMED != 0 {

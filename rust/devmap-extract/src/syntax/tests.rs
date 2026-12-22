@@ -256,6 +256,32 @@ fn the_flat_tree_answers_as_tree_sitter_does_over_a_corpus() {
     assert!(!by_language.is_empty(), "nothing was compared");
 }
 
+/// tree-sitter knows a node's child counts, and that its rule has no such
+/// field, without looking at a child. Each statement of a file asks the root,
+/// so one look at every child made a long file quadratic.
+#[test]
+fn a_wide_node_is_asked_without_reading_its_children() {
+    let lines = 5_000;
+    let source = "v = 1\ndel v\n".repeat(lines);
+    let tree = parsed("python", &source);
+    let root = tree.root_node();
+    let names: Vec<&str> = root
+        .tree
+        .grammar
+        .fields
+        .iter()
+        .map(|(name, _)| *name)
+        .collect();
+    assert!(names.len() > 20, "{names:?}");
+    let before = (CHILD_READS.get(), NATIVE_READS.get());
+    assert_eq!(root.child_count(), 2 * lines);
+    assert_eq!(root.named_child_count(), 2 * lines);
+    for name in names {
+        assert!(root.child_by_field_name(name).is_none(), "{name}");
+    }
+    assert_eq!((CHILD_READS.get(), NATIVE_READS.get()), before);
+}
+
 #[test]
 fn ids_are_not_reused_after_a_tree_is_dropped() {
     let mut seen = BTreeSet::new();
