@@ -220,6 +220,30 @@ pub struct Workspaces {
 /// patterns select; the root itself is a member only when a pattern selects
 /// `.`. Two members claiming one name are both dropped and reported.
 pub fn link_workspaces(manifests: &[(String, PackageManifest)]) -> Workspaces {
+    link_workspaces_excluding(manifests, |_| false)
+}
+
+/// The directory a pattern is confined to: its leading segments up to the first
+/// wildcard, joined to the workspace root's own directory.
+fn literal_base(root_dir: &str, pattern: &str) -> String {
+    let literal = pattern
+        .split('/')
+        .take_while(|segment| !segment.contains(['*', '?']))
+        .filter(|segment| !segment.is_empty() && *segment != ".");
+    std::iter::once(root_dir)
+        .filter(|dir| !dir.is_empty())
+        .chain(literal)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+/// [`link_workspaces`] for a manifest set collected without the directories
+/// `excluded` names. A pattern confined to one of them selects nothing because
+/// nothing there was read, which is not a gap in the manifest.
+pub(crate) fn link_workspaces_excluding(
+    manifests: &[(String, PackageManifest)],
+    excluded: impl Fn(&str) -> bool,
+) -> Workspaces {
     let dir_of = |path: &str| -> String {
         path.rsplit_once('/')
             .map(|(dir, _)| dir.to_string())
@@ -277,7 +301,7 @@ pub fn link_workspaces(manifests: &[(String, PackageManifest)]) -> Workspaces {
                     }
                 }
             }
-            if !matched_any {
+            if !matched_any && !excluded(&literal_base(&root_dir, pattern)) {
                 gaps.push((
                     root_path.clone(),
                     format!("workspace pattern {pattern:?} names no directory with a package.json"),

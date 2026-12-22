@@ -160,9 +160,10 @@ pub use csproj::{
 };
 pub use gomod::{
     collect_go_modules, collect_project_manifests, collect_project_manifests_cancellable,
-    git_worktree_root, go_dirs_with_unindexed_files, is_resolution_input_name, owning_rust_crate,
-    parse_cargo_crate_names, parse_go_mod, AssetBundleMapping, GoModule, GradleSettings,
-    ProjectManifests, RustCrateManifest, RustDependency, RustDependencyPath, WorkspaceBinary,
+    collect_project_manifests_with_policy, git_worktree_root, go_dirs_with_unindexed_files,
+    is_resolution_input_name, owning_rust_crate, parse_cargo_crate_names, parse_go_mod,
+    AssetBundleMapping, GoModule, GradleSettings, ProjectManifests, RustCrateManifest,
+    RustDependency, RustDependencyPath, WorkspaceBinary,
 };
 pub use languages::{
     declared_language_ids, detect_language, is_default_index_excluded, is_ignored_path,
@@ -3062,40 +3063,16 @@ fn walk_candidates_and_manifests(
                     .map(|reason| (rel_key, reason))
             });
 
+        // A policy-excluded directory (VCS and DevMap state, `testdata/`,
+        // `vendor/grammars`, untracked build output, `DEVMAP_INDEX_EXCLUDES`)
+        // is pruned whole, for sources and manifests alike, as
+        // `walk_candidates` and `collect_project_manifests` prune it: a package
+        // whose sources are never indexed must not be reported as a project
+        // package. Not descending is what records it once, at the shallowest
+        // excluded ancestor.
         if let Some((rel_key, reason)) = policy_reason {
-            // VCS and DevMap state directories (.git, .jj, .devmap, etc.) hold
-            // neither source files nor project manifests, so prune immediately.
-            if matches!(reason, DiscoverySkipReason::NonSource) {
-                recover_lock(&pruned_writer).insert(rel_key, reason);
-                return false;
-            }
-            // Policy-excluded directories (e.g. testdata/, vendor/grammars) are
-            // recorded once at the shallowest excluded ancestor for the
-            // discovery report, while still descending for manifests unless
-            // tagged with CACHEDIR.TAG.
-            let parent_already_excluded = Path::new(&rel_key)
-                .parent()
-                .and_then(Path::to_str)
-                .filter(|parent| !parent.is_empty())
-                .is_some_and(|parent| policy_filter.evaluate_dir(parent).is_some());
-            if !parent_already_excluded {
-                recover_lock(&pruned_writer).insert(rel_key, reason);
-            }
-            return match is_cache_directory(entry.path()) {
-                Ok(tagged) => !tagged,
-                Err(error) => {
-                    if fs::read_dir(entry.path()).is_err() {
-                        return true;
-                    }
-                    if let Ok(relative) = entry.path().strip_prefix(&walk_root) {
-                        recover_lock(&marker_error_writer).insert(
-                            relative.to_string_lossy().replace('\\', "/"),
-                            format!("CACHEDIR.TAG could not be examined: {error}"),
-                        );
-                    }
-                    false
-                }
-            };
+            recover_lock(&pruned_writer).insert(rel_key, reason);
+            return false;
         }
 
         match is_cache_directory(entry.path()) {
@@ -3184,20 +3161,6 @@ fn walk_candidates_and_manifests(
             let Ok(rel) = p.strip_prefix(root) else {
                 return ignore::WalkState::Continue;
             };
-            // Entries inside a policy-excluded directory were already accounted
-            // for at the directory level in `pruned` (matching `walk_candidates`).
-            if let Some(parent_str) = rel
-                .parent()
-                .and_then(Path::to_str)
-                .filter(|parent| !parent.is_empty())
-            {
-                if let Ok(parent_key) = repo_relative_key(parent_str) {
-                    if policy.evaluate_dir(&parent_key).is_some() {
-                        return ignore::WalkState::Continue;
-                    }
-                }
-            }
-
             let candidate = match candidate_kind(root, p) {
                 CandidateKind::File { bytes } => Ok(bytes),
                 CandidateKind::Refused(reason) => Err(reason),
@@ -3313,7 +3276,7 @@ fn walk_candidates_and_manifests(
         .into_inner()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
     let marker_errors = std::mem::take(&mut *recover_lock(&marker_errors));
-    let manifests = crate::gomod::finalize_project_manifests(root, found, marker_errors)?;
+    let manifests = crate::gomod::finalize_project_manifests(root, &policy, found, marker_errors)?;
 
     let report = DiscoveryReport {
         yielded_paths: Vec::new(),
@@ -4704,12 +4667,18 @@ mod ignore_walk_stability_tests {
         std::fs::write(root.join("cached/ignored.py"), "x = 1\n").unwrap();
         std::fs::write(root.join("cached/go.mod"), "module should.not/be/read\n").unwrap();
 
-        // Policy-excluded directory (`testdata/`) holding a broken manifest:
-        // source files under `testdata/` are excluded at the dir level, while
-        // the manifest refusal is still captured just like `collect_project_manifests`.
+        // Policy-excluded directory (`testdata/`) holding a broken manifest and
+        // a valid one: the whole subtree is out of scope for sources and
+        // manifests alike, so neither file is examined by either pass.
         std::fs::create_dir_all(root.join("testdata/broken")).unwrap();
         std::fs::write(root.join("testdata/broken/sample.py"), "def f(): pass\n").unwrap();
         std::fs::write(root.join("testdata/broken/go.mod"), "// no module line\n").unwrap();
+        std::fs::create_dir_all(root.join("testdata/valid")).unwrap();
+        std::fs::write(
+            root.join("testdata/valid/go.mod"),
+            "module example.com/fixture\n",
+        )
+        .unwrap();
 
         let separate_hashes = super::scan_tree_hashes(&root).expect("scan_tree_hashes");
         let separate_manifests =
@@ -4729,14 +4698,41 @@ mod ignore_walk_stability_tests {
         assert_eq!(combined.manifests.go_modules, separate_manifests.go_modules);
         assert_eq!(combined.manifests.refusals, separate_manifests.refusals);
         assert_eq!(combined.manifests.examined, separate_manifests.examined);
-        assert!(
+        for manifests in [&combined.manifests, &separate_manifests] {
+            assert!(
+                !manifests
+                    .refusals
+                    .iter()
+                    .any(|(path, _)| path.starts_with("testdata/")),
+                "a manifest under testdata/ is not a coverage gap: {:?}",
+                manifests.refusals
+            );
+            assert!(
+                !manifests
+                    .examined
+                    .iter()
+                    .any(|path| path.starts_with("testdata/")),
+                "no manifest under testdata/ may be read: {:?}",
+                manifests.examined
+            );
+            assert_eq!(
+                manifests
+                    .go_modules
+                    .iter()
+                    .map(|module| module.prefix.as_str())
+                    .collect::<Vec<_>>(),
+                ["example.com/app"]
+            );
+        }
+        // The exclusion is disclosed once, at the shallowest excluded ancestor.
+        assert_eq!(
             combined
-                .manifests
-                .refusals
-                .iter()
-                .any(|(path, _)| path == "testdata/broken/go.mod"),
-            "broken manifest under testdata/ must be detected in refusals: {:?}",
-            combined.manifests.refusals
+                .hashes
+                .report
+                .excluded_by_policy()
+                .map(|(path, _)| path.as_str())
+                .collect::<Vec<_>>(),
+            ["testdata"]
         );
 
         let _ = std::fs::remove_dir_all(&root);
