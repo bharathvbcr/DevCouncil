@@ -188,7 +188,7 @@ func (w *Writer) append(line []byte) error {
 	return nil
 }
 
-// dirBytes sums the regular files directly in dir.
+// dirBytes sums the regular .jsonl files directly in dir.
 func dirBytes(dir string) (int64, error) {
 	entries, err := os.ReadDir(dir)
 	if err != nil {
@@ -196,7 +196,7 @@ func dirBytes(dir string) (int64, error) {
 	}
 	var total int64
 	for _, e := range entries {
-		if !e.Type().IsRegular() {
+		if !e.Type().IsRegular() || !strings.HasSuffix(e.Name(), ".jsonl") {
 			continue
 		}
 		info, err := e.Info()

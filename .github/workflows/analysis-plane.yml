@@ -27,6 +27,7 @@ on:
       # that fails when a contract changes without its manifest.
       - "backend/contracts/**"
       - "protocols/dcverify/**"
+      - "protocols/lappi/**"
       - "protocols/schema-versions/**"
       - "scripts/gen-dcverify-wire.mjs"
       - ".github/workflows/analysis-plane.yml"
@@ -41,6 +42,7 @@ on:
       # that fails when a contract changes without its manifest.
       - "backend/contracts/**"
       - "protocols/dcverify/**"
+      - "protocols/lappi/**"
       - "protocols/schema-versions/**"
       - "scripts/gen-dcverify-wire.mjs"
       - ".github/workflows/analysis-plane.yml"
@@ -93,7 +95,7 @@ jobs:
         run: cargo fmt --all -- --check
 
       - name: Clippy
-        run: cargo clippy --locked -p dc-glob -p dc-proc -p dc-redact -p dc-redact-cli -p dc-grep -p dc-store -p dc-parse-repair -p dc-verify -p dc-evidence -p dc-compat -p dc-parity --all-targets -- -D warnings
+        run: cargo clippy --locked -p dc-glob -p dc-proc -p dc-redact -p dc-redact-cli -p dc-grep -p dc-store -p dc-parse-repair -p dc-verify -p dc-evidence -p dc-compat -p dc-parity -p dc-lappi --all-targets -- -D warnings
 
       # dc-store compiles SQLite from source (rusqlite "bundled"), so a failure
       # here is a C toolchain or portability problem rather than a test problem.
@@ -108,7 +110,7 @@ jobs:
       # dc-verify's stub detection links the Rust, Go, Python and TypeScript
       # grammars unconditionally.
       - name: Build
-        run: cargo build --locked -p dc-glob -p dc-proc -p dc-redact -p dc-redact-cli -p dc-grep -p dc-store -p dc-parse-repair -p dc-verify -p dc-evidence -p dc-compat -p dc-parity --all-targets
+        run: cargo build --locked -p dc-glob -p dc-proc -p dc-redact -p dc-redact-cli -p dc-grep -p dc-store -p dc-parse-repair -p dc-verify -p dc-evidence -p dc-compat -p dc-parity -p dc-lappi --all-targets
 
       - name: Set up Node.js
         uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
@@ -142,7 +144,7 @@ jobs:
         run: go build -o bin/ ./cmd/devcouncil
 
       - name: Test
-        run: cargo test --locked -p dc-glob -p dc-proc -p dc-redact -p dc-redact-cli -p dc-grep -p dc-store -p dc-parse-repair -p dc-verify -p dc-evidence -p dc-compat -p dc-parity --no-fail-fast
+        run: cargo test --locked -p dc-glob -p dc-proc -p dc-redact -p dc-redact-cli -p dc-grep -p dc-store -p dc-parse-repair -p dc-verify -p dc-evidence -p dc-compat -p dc-parity -p dc-lappi --no-fail-fast
 
       - name: Schema parity (dc-parity)
         shell: bash

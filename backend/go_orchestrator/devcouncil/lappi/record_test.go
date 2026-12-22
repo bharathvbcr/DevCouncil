@@ -263,6 +263,32 @@ func TestRecordingStopsAtTheStoreCap(t *testing.T) {
 	}
 }
 
+func TestStoreCapAccountingCountsJsonlFilesOnly(t *testing.T) {
+	root := heldoutRoot(t)
+	w := newTestWriter(t, root)
+	storeDir := filepath.Join(root, App)
+	if err := os.MkdirAll(storeDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Plant large non-.jsonl sidecars (e.g. .json and .lock) that exceed MaxStoreBytes.
+	for _, name := range []string{"pr_triage_pending.json", "pr_triage_pending.lock"} {
+		sidecar := filepath.Join(storeDir, name)
+		f, err := os.OpenFile(sidecar, os.O_CREATE|os.O_WRONLY, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := f.Close(); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(sidecar, MaxStoreBytes); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := w.Append([]byte(`{"ok":true}`)); err != nil {
+		t.Fatalf("non-.jsonl sidecars must not count toward store cap: %v", err)
+	}
+}
+
 func TestAFailedWriteIsLoggedOnceAndCountedEveryTime(t *testing.T) {
 	var log bytes.Buffer
 	w, err := NewWriter(heldoutRoot(t), &log)

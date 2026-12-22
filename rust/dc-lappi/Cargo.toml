@@ -1,0 +1,18 @@
+[package]
+name = "dc-lappi"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Canonical Rust client for the Lappi Unix-socket decision protocol and held-out JSONL caller-record store"
+
+[dependencies]
+serde.workspace = true
+serde_json.workspace = true
+
+[lints]
+workspace = true
+
+[package.metadata.dist]
+dist = false

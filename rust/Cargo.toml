@@ -19,6 +19,7 @@ members = [
     "dc-parity",
     "dc-regress",
     "dc-regress-store",
+    "dc-lappi",
     "mcp-negotiation",
     "dc-breaking-check",
     "devmap-extract",

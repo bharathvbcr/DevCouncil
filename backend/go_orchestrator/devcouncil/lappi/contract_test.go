@@ -33,6 +33,7 @@ type lappiCallerRecordSchema struct {
 		Admission           string   `json:"admission"`
 		StoreRelativeToHome string   `json:"store_relative_to_home"`
 		HeldOutMarkers      []string `json:"held_out_markers"`
+		StoreFileExtension  string   `json:"store_file_extension"`
 		MaxRecordBytes      int      `json:"max_record_bytes"`
 		MaxDayFileBytes     int64    `json:"max_day_file_bytes"`
 		MaxStoreBytes       int64    `json:"max_store_bytes"`
@@ -75,6 +76,7 @@ type lappiGoldenBundle struct {
 		Admission           string   `json:"admission"`
 		StoreRelativeToHome string   `json:"store_relative_to_home"`
 		HeldOutMarkers      []string `json:"held_out_markers"`
+		StoreFileExtension  string   `json:"store_file_extension"`
 		MaxRecordBytes      int      `json:"max_record_bytes"`
 		MaxDayFileBytes     int64    `json:"max_day_file_bytes"`
 		MaxStoreBytes       int64    `json:"max_store_bytes"`
@@ -273,6 +275,9 @@ func TestCanonicalLappiContractConstantsAndSchemas(t *testing.T) {
 	if !reflect.DeepEqual(gotMarkers, rc.HeldOutMarkers) || !reflect.DeepEqual(gotMarkers, gc.HeldOutMarkers) {
 		t.Fatalf("held_out_markers drift: go=%v schema=%v golden=%v", gotMarkers, rc.HeldOutMarkers, gc.HeldOutMarkers)
 	}
+	if rc.StoreFileExtension != ".jsonl" || gc.StoreFileExtension != ".jsonl" {
+		t.Fatalf("store_file_extension drift: schema=%q golden=%q, want \".jsonl\"", rc.StoreFileExtension, gc.StoreFileExtension)
+	}
 	if rc.MaxRecordBytes != MaxRecordBytes || gc.MaxRecordBytes != MaxRecordBytes {
 		t.Fatalf("MaxRecordBytes drift: go=%d schema=%d golden=%d", MaxRecordBytes, rc.MaxRecordBytes, gc.MaxRecordBytes)
 	}
@@ -440,6 +445,15 @@ func TestCanonicalLappiTaskRegistryAndPRTriageVectors(t *testing.T) {
 		prTask.EscalateOption != PRTriageDecisionEscalate ||
 		!reflect.DeepEqual(prTask.Slots, PRTriageSlots()) {
 		t.Fatalf("pr.triage.v1 drift: schema=%+v go_slots=%+v", prTask, PRTriageSlots())
+	}
+
+	// Verify gitpulse.commit_type is registered in the unified task registry.
+	commitTask, ok := tasksSchema.Tasks.Tasks["gitpulse.commit_type"]
+	if !ok {
+		t.Fatalf("tasks.schema.json missing %q", "gitpulse.commit_type")
+	}
+	if commitTask.SchemaVersion != 1 || commitTask.Route != "generic" || len(commitTask.Slots) != 1 || commitTask.Slots[0].Name != "commit_type" {
+		t.Fatalf("gitpulse.commit_type drift: schema=%+v", commitTask)
 	}
 
 	// Validate pr.triage.v1 request vectors.

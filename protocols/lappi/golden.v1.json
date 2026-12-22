@@ -29,6 +29,7 @@
     "admission": "not_admitted",
     "store_relative_to_home": "Library/Application Support/Lappi/heldout/caller-records",
     "held_out_markers": ["heldout", "held_out", "held-out"],
+    "store_file_extension": ".jsonl",
     "max_record_bytes": 65536,
     "max_day_file_bytes": 33554432,
     "max_store_bytes": 268435456
@@ -257,6 +258,31 @@
         ],
         "pass_option": "pass",
         "escalate_option": "escalate"
+      },
+      "gitpulse.commit_type": {
+        "schema_version": 1,
+        "task": "gitpulse.commit_type",
+        "question": "Which conventional commit type describes this staged change?",
+        "route": "generic",
+        "slots": [
+          {
+            "name": "commit_type",
+            "type": "choice",
+            "options": [
+              "feat",
+              "fix",
+              "refactor",
+              "docs",
+              "test",
+              "chore",
+              "perf",
+              "build",
+              "ci",
+              "style",
+              "revert"
+            ]
+          }
+        ]
       }
     }
   },
