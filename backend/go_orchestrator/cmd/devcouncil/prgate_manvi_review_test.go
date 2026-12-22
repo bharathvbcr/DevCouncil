@@ -248,6 +248,14 @@ func TestRunPRGateActionManviReviewForkSafetyAndSameRepoPost(t *testing.T) {
 			t.Fatalf("write %s: %v", name, err)
 		}
 	}
+	dcrSrc := makeFakeDCRedactForPRGate(t)
+	dcrBytes, err := os.ReadFile(dcrSrc)
+	if err != nil {
+		t.Fatalf("read fake dcredact: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "dcredact"), dcrBytes, 0o755); err != nil {
+		t.Fatalf("write dcredact: %v", err)
+	}
 	fakeManvi := filepath.Join(binDir, "manvi")
 	secretToken := "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
 	manviScript := `#!/bin/sh
