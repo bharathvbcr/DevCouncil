@@ -88,7 +88,8 @@ pub(crate) fn user_home_dir() -> Option<PathBuf> {
     )
 }
 
-fn resolve_home_from_vars(
+/// [`user_home_dir`] over given values, so a test needs no environment change.
+pub(crate) fn resolve_home_from_vars(
     home: Option<&std::ffi::OsStr>,
     userprofile: Option<&std::ffi::OsStr>,
 ) -> Option<PathBuf> {
@@ -2933,6 +2934,10 @@ mod tests {
             Some(PathBuf::from("C:\\Users\\alice"))
         );
         assert_eq!(resolve_home_from_vars(None, None), None);
+        assert_eq!(
+            resolve_home_from_vars(Some(OsStr::new("")), Some(OsStr::new(""))),
+            None
+        );
     }
 
     #[test]

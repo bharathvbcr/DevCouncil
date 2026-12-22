@@ -1600,13 +1600,29 @@ pub(crate) fn judge_command_word(
 }
 
 /// Why the leading executable word of a hook command string is not acceptable,
-/// judged with `$HOME` from the environment and no repository. `None` when it is.
+/// judged with the home directory from the environment and no repository.
+/// `None` when it is.
 pub(crate) fn command_word_defect(command: &str) -> Option<String> {
+    command_word_defect_with_vars(
+        command,
+        std::env::var_os("HOME").as_deref(),
+        std::env::var_os("USERPROFILE").as_deref(),
+    )
+}
+
+fn command_word_defect_with_vars(
+    command: &str,
+    home: Option<&std::ffi::OsStr>,
+    userprofile: Option<&std::ffi::OsStr>,
+) -> Option<String> {
     let word = command_executable_word(command);
     if word.is_empty() {
         return None;
     }
-    let home = std::env::var_os("HOME").map(PathBuf::from);
+    // A shell expands an explicit `$HOME` from `HOME` alone, so `USERPROFILE`
+    // stands in only for `~`.
+    let userprofile = userprofile.filter(|_| !word.starts_with('$'));
+    let home = crate::installation::resolve_home_from_vars(home, userprofile);
     match judge_command_word(&word, home.as_deref(), None) {
         Ok(verdict) => verdict.defect().map(str::to_string),
         Err(error) => Some(format!("could not be judged: {error}")),
@@ -1614,11 +1630,11 @@ pub(crate) fn command_word_defect(command: &str) -> Option<String> {
 }
 
 /// The repository the working directory is in: its git worktree top, unless
-/// that is `$HOME` itself (a home directory is not the repository a hook
+/// that is the user's home itself (a home directory is not the repository a hook
 /// command could be planted in). `None` outside any repository.
 pub fn cwd_repository() -> anyhow::Result<Option<PathBuf>> {
     let cwd = std::env::current_dir()?.canonicalize()?;
-    let home = std::env::var_os("HOME").and_then(|home| PathBuf::from(home).canonicalize().ok());
+    let home = crate::installation::user_home_dir().and_then(|home| home.canonicalize().ok());
     Ok(devmap_extract::git_worktree_root(&cwd).filter(|top| Some(top) != home.as_ref()))
 }
 
@@ -4925,6 +4941,31 @@ mod tests {
             command_executable_word("'/opt/O'\\''Brien/devmap' hook session-start"),
             "/opt/O'Brien/devmap"
         );
+    }
+
+    #[test]
+    fn userprofile_expands_a_tilde_but_never_an_explicit_home_variable() {
+        use std::ffi::OsStr;
+
+        let home = Some(OsStr::new("/home/u"));
+        let empty = Some(OsStr::new(""));
+        let tilde = "~/.local/bin/devmap hook x";
+        for unusable in [None, empty] {
+            assert_eq!(command_word_defect_with_vars(tilde, unusable, home), None);
+            assert!(command_word_defect_with_vars(tilde, unusable, empty).is_some());
+        }
+        for explicit in [
+            "$HOME/.local/bin/devmap hook x",
+            "\"${HOME}/.local/bin/devmap\" hook x",
+        ] {
+            assert_eq!(command_word_defect_with_vars(explicit, home, None), None);
+            for unusable in [None, empty] {
+                assert!(
+                    command_word_defect_with_vars(explicit, unusable, home).is_some(),
+                    "{explicit}"
+                );
+            }
+        }
     }
 
     #[test]
