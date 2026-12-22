@@ -4324,10 +4324,10 @@ impl Extraction {
 
     /// Strip heavy payload fields not read by `Resolver::index_extractions`
     /// (`source_code`, `literals`, `diagnostics`, `routes`, `clone_blocks`,
-    /// seam-only fields, and symbol docstrings/declaration hashes) after the full `Extraction` has been staged to SQLite and
-    /// ingested into `SeamIndexState`. Body signatures stay: they are stored
-    /// inline, so clearing them frees nothing, and the store reads symbol sizes
-    /// from them.
+    /// seam-only fields, and symbol docstrings/declaration hashes) after the
+    /// full `Extraction` has been staged to SQLite and ingested into
+    /// `SeamIndexState`. Body signatures stay: they are stored inline, so
+    /// clearing them frees nothing, and the store reads symbol sizes from them.
     pub fn into_index_projection(mut self) -> Self {
         self.source_code = None;
         self.literals = Vec::new();
@@ -5080,7 +5080,8 @@ mod go_interface_exemption_tests {
         assert_eq!(projected.symbols.len(), 1);
         assert_eq!(projected.symbols[0].qualified_name, "main.go::alpha");
         assert!(projected.symbols[0].docstring.is_none());
-        assert!(projected.symbols[0].body_signature.is_none());
+        // The store reads symbol sizes from the projection.
+        assert!(projected.symbols[0].body_signature.is_some());
         assert!(projected.symbols[0].declaration_hash.is_none());
         assert!(projected.symbols[0].signature.is_some());
         assert_eq!(projected.references.len(), 1);

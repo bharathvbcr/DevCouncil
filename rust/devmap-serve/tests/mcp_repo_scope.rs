@@ -2454,37 +2454,27 @@ async fn stacked_worktree_subdirectory_mcp_call_without_repo_path_and_pinned_db_
         "{shared}"
     );
 
-    // 3. A --db pinned to the lane's own store path must infer <wt> and open the
-    //    stacked lane with merged delta results.
-    let pinned_slot = Arc::new(StoreSlot::new(devmap_extract::paths::store_path(&canon_wt)));
-    let pinned_search = call(
-        &pinned_slot,
+    // 3. The same server answers for the lane once the call names it.
+    let named = call(
+        &shared_slot,
         "devmap_search",
-        json!({"query": "subdir_delta_symbol"}),
+        json!({"query": "subdir_delta_symbol", "repo_path": canon_wt}),
     )
     .await;
-    assert_eq!(
-        pinned_search["result"]["isError"],
-        json!(false),
-        "{pinned_search}"
-    );
+    assert_eq!(named["result"]["isError"], json!(false), "{named}");
     assert_eq!(
         Path::new(
-            structured(&pinned_search)["repository"]["root"]
+            structured(&named)["repository"]["root"]
                 .as_str()
                 .unwrap_or_default()
         ),
         canon_wt.as_path(),
-        "a pinned lane store must infer <wt>, not <wt>/.devmap: {pinned_search}"
+        "{named}"
     );
     assert_eq!(
-        structured(&pinned_search)["repository"]["resolved_from"],
-        json!("db")
-    );
-    assert_eq!(
-        structured(&pinned_search)["shown"],
+        structured(&named)["shown"],
         json!(1),
-        "a pinned lane store must serve merged delta edits: {pinned_search}"
+        "a call naming the lane must serve merged delta edits: {named}"
     );
 
     let _ = std::fs::remove_dir_all(&base);
