@@ -522,7 +522,8 @@ impl Store {
     /// passive checkpoint when an active reader prevents truncation (S18).
     pub fn checkpoint_wal(&self) -> Result<WalCheckpointResult> {
         let conn = lock_conn(&self.conn)?;
-        let (busy, log_frames, checkpointed_frames) = Self::truncate_wal(&conn, Self::CHECKPOINT_BUSY_TIMEOUT)?;
+        let (busy, log_frames, checkpointed_frames) =
+            Self::truncate_wal(&conn, Self::CHECKPOINT_BUSY_TIMEOUT)?;
         if busy == 0 {
             return Ok(WalCheckpointResult {
                 mode: WalCheckpointMode::Truncate,

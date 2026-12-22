@@ -491,3 +491,21 @@ fn a_migrated_index_is_checked_and_then_stamped() {
         assert_eq!(meta == 0, !damaged, "a new stamp must not revive it");
     }
 }
+
+/// The first load sets the posting buffer once, in the index itself.
+#[test]
+fn a_first_load_leaves_each_index_its_posting_buffer() {
+    let dir = TestTempDir::new("fts_wm_buffer");
+    let (_repo, db_path, _) = build_sample_store(dir.path());
+    let raw = Connection::open(&db_path).expect("raw open");
+    for index in ["nodes_fts", "ask_fts", "ask_body_fts"] {
+        let bytes: i64 = raw
+            .query_row(
+                &format!("SELECT v FROM {index}_config WHERE k = 'hashsize'"),
+                [],
+                |row| row.get(0),
+            )
+            .expect("the setting is stored");
+        assert_eq!(bytes, 4 << 20, "{index}");
+    }
+}

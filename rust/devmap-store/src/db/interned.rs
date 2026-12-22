@@ -282,6 +282,39 @@ impl TextIds {
         Ok(())
     }
 
+    /// [`Self::intern_all`] for texts that outlive the rows about to name them.
+    ///
+    /// Remembers at most [`Self::MAX_ADDRESSES`] of them: a resolution that owns
+    /// a copy per row has an address per row, and the rest go by text.
+    #[cfg(feature = "parse")]
+    pub(super) fn intern_borrowed<'a>(
+        &mut self,
+        tx: &Connection,
+        texts: impl Iterator<Item = &'a str>,
+    ) -> Result<BorrowedIds<'_, 'a>> {
+        let mut by_address: HashMap<_, i64, std::hash::BuildHasherDefault<AddressHasher>> =
+            HashMap::default();
+        self.intern_all(
+            tx,
+            texts.filter(|text| {
+                if by_address.len() < Self::MAX_ADDRESSES {
+                    by_address.insert(address(text), 0).is_none()
+                } else {
+                    !by_address.contains_key(&address(text))
+                }
+            }),
+        )?;
+        Ok(BorrowedIds {
+            ids: self,
+            by_address,
+            texts: std::marker::PhantomData,
+        })
+    }
+
+    /// About 13 MiB of map.
+    #[cfg(feature = "parse")]
+    const MAX_ADDRESSES: usize = 448 * 1024;
+
     /// The id `intern_all` gave `text`.
     pub(super) fn id(&self, text: &str) -> Result<i64> {
         self.ids.get(text).copied().ok_or_else(|| {
@@ -290,6 +323,62 @@ impl TextIds {
                 self.dictionary.table
             ))
         })
+    }
+}
+
+/// Hashes an address and a length: two words that differ, not hostile text.
+#[cfg(feature = "parse")]
+#[derive(Default)]
+struct AddressHasher(u64);
+
+#[cfg(feature = "parse")]
+impl std::hash::Hasher for AddressHasher {
+    fn finish(&self) -> u64 {
+        self.0 ^ (self.0 >> 32)
+    }
+
+    fn write(&mut self, bytes: &[u8]) {
+        for byte in bytes {
+            self.write_usize(usize::from(*byte));
+        }
+    }
+
+    fn write_usize(&mut self, word: usize) {
+        self.0 = (self.0.rotate_left(5) ^ word as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    }
+}
+
+#[cfg(feature = "parse")]
+fn address(text: &str) -> (usize, usize) {
+    (text.as_ptr() as usize, text.len())
+}
+
+/// The ids of texts that stay borrowed for `'a`, by where each text is.
+///
+/// A resolution holds each distinct symbol once and names it from many rows, so
+/// this hashes two words where the dictionary would hash the whole text. While
+/// `'a` lasts no other text can be at a remembered address, so equal addresses
+/// and lengths are equal texts.
+#[cfg(feature = "parse")]
+pub(super) struct BorrowedIds<'ids, 'a> {
+    ids: &'ids TextIds,
+    /// 0 until the text is first asked for; a dictionary id starts at 1.
+    by_address: HashMap<(usize, usize), i64, std::hash::BuildHasherDefault<AddressHasher>>,
+    texts: std::marker::PhantomData<&'a str>,
+}
+
+#[cfg(feature = "parse")]
+impl BorrowedIds<'_, '_> {
+    /// The id of `text`, which must have been interned.
+    pub(super) fn id(&mut self, text: &str) -> Result<i64> {
+        match self.by_address.get_mut(&address(text)) {
+            Some(id) if *id != 0 => Ok(*id),
+            Some(id) => {
+                *id = self.ids.id(text)?;
+                Ok(*id)
+            }
+            None => self.ids.id(text),
+        }
     }
 }
 
@@ -538,7 +627,7 @@ impl LedgerInsert {
 
     pub(super) fn insert(
         &self,
-        symbols: &TextIds,
+        symbols: &mut BorrowedIds<'_, '_>,
         row: &LedgerRow<'_>,
         valid_from: u32,
     ) -> Result<()> {
@@ -709,7 +798,7 @@ impl EdgeInsert {
 
     pub(super) fn insert(
         &self,
-        symbols: &TextIds,
+        symbols: &mut BorrowedIds<'_, '_>,
         row: &EdgeRow<'_>,
         valid_from: u32,
     ) -> Result<()> {
@@ -962,5 +1051,50 @@ mod tests {
         ] {
             assert!(split_reason(text).is_none(), "{text}");
         }
+    }
+
+    /// Two copies of one text are at two addresses and are one id, and a text
+    /// the addresses do not cover is still found by its bytes.
+    #[cfg(feature = "parse")]
+    #[test]
+    fn an_id_found_by_address_is_the_id_of_the_text() {
+        let conn = rusqlite::Connection::open_in_memory().unwrap();
+        conn.execute_batch(crate::schema::V46_SYMBOL_TEXTS).unwrap();
+        let mut texts: Vec<String> = (0..500).map(|n| format!("pkg::name_{}", n % 200)).collect();
+        texts.push(String::new());
+        let joined = String::from("abab");
+        let mut names: Vec<&str> = texts.iter().map(String::as_str).collect();
+        // The same bytes at two places in one allocation, and a longer text at
+        // the first of them.
+        names.extend([&joined[0..2], &joined[2..4], &joined[..]]);
+
+        let mut symbols = super::TextIds::open(&conn, super::SYMBOL_TEXTS).unwrap();
+        {
+            let mut ids = symbols
+                .intern_borrowed(&conn, names.iter().copied())
+                .unwrap();
+            for _ in 0..2 {
+                for name in &names {
+                    let stored: String = conn
+                        .query_row(
+                            "SELECT text FROM symbol_texts WHERE id = ?1",
+                            [ids.id(name).unwrap()],
+                            |row| row.get(0),
+                        )
+                        .unwrap();
+                    assert_eq!(&stored, name);
+                }
+            }
+            assert_eq!(
+                ids.id(&String::from("pkg::name_7")).unwrap(),
+                ids.id(names[7]).unwrap()
+            );
+            assert!(ids.id("never interned").is_err());
+        }
+        assert!(symbols.finish(&conn).unwrap());
+        let rows: i64 = conn
+            .query_row("SELECT COUNT(*) FROM symbol_texts", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(rows, 203);
     }
 }

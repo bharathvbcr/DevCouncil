@@ -715,10 +715,11 @@ impl Store {
     #[cfg(feature = "parse")]
     fn widen_fts_buffers_of_an_empty_store(tx: &Connection) -> Result<()> {
         const POSTINGS_BYTES: i64 = 4 << 20;
-        let empty: bool =
-            tx.query_row("SELECT NOT EXISTS (SELECT 1 FROM file_payloads)", [], |row| {
-                row.get(0)
-            })?;
+        let empty: bool = tx.query_row(
+            "SELECT NOT EXISTS (SELECT 1 FROM file_payloads)",
+            [],
+            |row| row.get(0),
+        )?;
         if !empty {
             return Ok(());
         }
@@ -6950,12 +6951,12 @@ fn insert_edges<'a>(
         names.push(borrowed(edge.source_symbol)?);
         names.push(borrowed(edge.target_symbol)?);
     }
-    symbols.intern_all(tx, names.into_iter())?;
+    let mut symbols = symbols.intern_borrowed(tx, names.into_iter())?;
     let insert = EdgeInsert::prepare(tx)?;
     let mut inserted = 0;
     for edge in edges {
         insert.insert(
-            symbols,
+            &mut symbols,
             &EdgeRow {
                 source_file_id: edge.source_file_id,
                 target_file_id: edge.target_file_id,
@@ -6981,7 +6982,7 @@ fn insert_ledger_rows<'a>(
     rows: impl Iterator<Item = LedgerRow<'a>> + Clone,
     gen_id: u32,
 ) -> Result<usize> {
-    symbols.intern_all(
+    let mut symbols = symbols.intern_borrowed(
         tx,
         rows.clone()
             .map(|row| row.source_symbol)
@@ -6991,7 +6992,7 @@ fn insert_ledger_rows<'a>(
     let insert = LedgerInsert::prepare(tx)?;
     let mut inserted = 0;
     for row in rows {
-        insert.insert(symbols, &row, gen_id)?;
+        insert.insert(&mut symbols, &row, gen_id)?;
         inserted += 1;
     }
     Ok(inserted)
