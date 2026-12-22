@@ -2,7 +2,7 @@
 // full suite, and records what it selected and what each suite showed. It
 // orders and records; it does not measure the selection's recall.
 //
-//	dctestselect plan  [--repo DIR] [--devmap BIN] [--event E --ref-name R --before SHA --base-ref B | --base REV] --out plan.json
+//	dctestselect plan  [--repo DIR] [--devmap BIN] [--event E --ref-name R --before SHA --base-ref B | --base REV] [--blast-depth N] --out plan.json
 //	dctestselect run   --plan plan.json --phase selected|full [--log-dir DIR]
 //	dctestselect audit --plan plan.json [--log-dir DIR] --sha SHA --out selection-recall.json
 //	dctestselect scope --plan plan.json
@@ -33,6 +33,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/gitrev"
 )
 
@@ -101,8 +102,14 @@ func planCmd(ctx context.Context, args []string, stdout io.Writer) (int, error) 
 	fs.StringVar(&o.GoDir, "go-dir", defaultGoDir, "Go module, relative to the repository")
 	fs.Var(&excludes, "exclude", "cargo package the full suite leaves out (repeatable; default: rust.yml's list)")
 	fs.DurationVar(&o.Timeout, "timeout", 5*time.Minute, "bound for each question the plan asks, the devmap blast included")
+	fs.IntVar(&o.BlastDepth, "blast-depth", 0, fmt.Sprintf("how many hops the devmap blast walks, at most %d (0: devmap's default)", devmap.MaxBlastDepth))
 	if err := fs.Parse(args); err != nil {
 		return 2, nil
+	}
+	// Refused here, not left to the blast: a blast that fails widens the plan to
+	// everything, which would turn a mistyped flag into a silent full run.
+	if o.BlastDepth < 0 || o.BlastDepth > devmap.MaxBlastDepth {
+		return 2, fmt.Errorf("--blast-depth must be in 0..%d, got %d", devmap.MaxBlastDepth, o.BlastDepth)
 	}
 	root, err := filepath.Abs(*repo)
 	if err == nil {

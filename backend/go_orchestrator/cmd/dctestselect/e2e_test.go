@@ -631,3 +631,56 @@ func TestE2ETheDriverClosureFromRealCargoMetadata(t *testing.T) {
 		}
 	}
 }
+
+// The default walk stops short of a caller chain this long, and scope then runs
+// the full suite. A deeper walk finishes, reaches the other crate's test, and
+// the selection may stand alone.
+func TestE2EADeeperBlastFinishesTheWalkTheDefaultDepthCuts(t *testing.T) {
+	bin := devmapBin(t)
+	root := e2eRepo(t)
+	chain := "pub fn hop0(x: i32) -> i32 {\n    x + 1\n}\n"
+	for _, hop := range []string{"hop1(x: i32) -> i32 {\n    hop0(x)", "hop2(x: i32) -> i32 {\n    hop1(x)", "hop3(x: i32) -> i32 {\n    hop2(x)", "price(x: i32) -> i32 {\n    hop3(x)"} {
+		chain += "\npub fn " + hop + "\n}\n"
+	}
+	put(t, root, "rust/ca/src/lib.rs", chain)
+	commit(t, root, "a chain of callers")
+	put(t, root, "rust/ca/src/lib.rs", strings.Replace(chain, "x + 1", "x + 2", 1))
+	commit(t, root, "edit the end of the chain")
+	if _, err := devmap.New(bin, root).Build(context.Background(), 5*time.Minute); err != nil {
+		t.Fatalf("devmap build: %v", err)
+	}
+	ask := func(extra ...string) (p Plan, scopeCode int, scopeSays string) {
+		t.Helper()
+		path := filepath.Join(t.TempDir(), "plan.json")
+		var stdout, stderr bytes.Buffer
+		args := append([]string{"plan", "--repo", root, "--devmap", bin, "--base", "HEAD~1", "--out", path}, extra...)
+		if code := run(context.Background(), args, &stdout, &stderr); code != 0 {
+			t.Fatalf("plan %v exited %d: %s", extra, code, stderr.String())
+		}
+		p, _, err := loadPlan(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.Blast == nil {
+			t.Fatalf("plan %v has no blast: widened=%v", extra, p.Widened)
+		}
+		stdout.Reset()
+		scopeCode = run(context.Background(), []string{"scope", "--plan", path}, &stdout, &stderr)
+		return p, scopeCode, stdout.String()
+	}
+
+	capped, code, says := ask()
+	if capped.Blast.Complete || code != 1 || !strings.Contains(says, "impact_incomplete: ") || !strings.Contains(says, "depth 3") {
+		t.Errorf("default depth: complete=%t scope=%d says %q; want an incomplete blast, exit 1 and the producer's reason naming depth 3", capped.Blast.Complete, code, says)
+	}
+	if notices := strings.Join(capped.Notices, "\n"); !strings.Contains(notices, "reason: ") {
+		t.Errorf("default depth: notices %q carry no reason", notices)
+	}
+	deep, code, says := ask("--blast-depth", "8")
+	if !deep.Blast.Complete || code != 0 {
+		t.Errorf("--blast-depth 8: complete=%t scope=%d says %q unavailable=%s; want a complete blast and exit 0", deep.Blast.Complete, code, says, mustJSON(deep.Blast.Unavailable))
+	}
+	if !coversUnit(deep, "rust", "cb") {
+		t.Errorf("--blast-depth 8 did not select cb, whose test is five callers away: %v", deep.Selected)
+	}
+}

@@ -47,6 +47,11 @@ const (
 	MaxEvidenceBytes     = 256
 	MaxMarkdownRows      = 100
 
+	// MaxBlastDetailItems caps each blast detail list in the JSON report, and
+	// MaxBlastDetailRows caps each blast detail table in the PR comment.
+	MaxBlastDetailItems = 100
+	MaxBlastDetailRows  = 20
+
 	BlastCompletenessTierDefault = "tiered"
 	BlastCompletenessTierStrict  = "strict_unattributed"
 
@@ -120,6 +125,9 @@ type EvalInput struct {
 	// MergeQueueExternalScope documents the scope of external conflicts fed into
 	// MergeQueuePlan (e.g. "target_vs_siblings" for 1-by-N checks).
 	MergeQueueExternalScope string
+	// SARIFInputs holds the external SARIF 2.1.0 reports loaded for
+	// `--sarif-input`, including the error of each one that could not be used.
+	SARIFInputs []SARIFInputResult
 }
 
 // MergeTreeSiblingResult records the 3-way `git merge-tree` result against one sibling ref.
@@ -193,7 +201,39 @@ type StructuralSummary struct {
 	DegradedCodes    []string `json:"degraded_codes,omitempty"`
 }
 
+// BlastModuleItem is one impacted directory ("." for the repository root) and
+// whether the tests that reach it moved with the change. TestSignal is one of
+// the devmap.BlastTestSignal constants.
+type BlastModuleItem struct {
+	Path            string `json:"path"`
+	Files           int    `json:"files"`
+	Symbols         int    `json:"symbols"`
+	NearestDistance int    `json:"nearest_distance"`
+	Changed         bool   `json:"changed"`
+	TestSignal      string `json:"test_signal"`
+}
+
+// BlastFileItem is one impacted file.
+type BlastFileItem struct {
+	Path            string `json:"path"`
+	Symbols         int    `json:"symbols"`
+	NearestDistance int    `json:"nearest_distance"`
+	Changed         bool   `json:"changed"`
+}
+
+// BlastTestItem is one affected test file and its shortest hop distance from a
+// changed symbol.
+type BlastTestItem struct {
+	Path     string `json:"path"`
+	Distance int    `json:"distance"`
+}
+
 // BlastQualification is the qualified blast summary and its completeness signals.
+//
+// AffectedTestDetails, ImpactedModules and ImpactedFiles are nearest first and
+// capped at MaxBlastDetailItems. Their uncapped totals are len(AffectedTests),
+// ImpactedModulesCount and ImpactedFilesCount. ModuleTestSignals counts every
+// impacted module by TestSignal, also uncapped.
 type BlastQualification struct {
 	Available            bool                               `json:"available"`
 	Complete             bool                               `json:"complete"`
@@ -208,6 +248,12 @@ type BlastQualification struct {
 	SeedsCount           int                                `json:"seeds_count"`
 	ImpactedCount        int                                `json:"impacted_count"`
 	AffectedTests        []string                           `json:"affected_tests"`
+	AffectedTestDetails  []BlastTestItem                    `json:"affected_test_details,omitempty"`
+	ImpactedModules      []BlastModuleItem                  `json:"impacted_modules,omitempty"`
+	ImpactedModulesCount int                                `json:"impacted_modules_count,omitempty"`
+	ModuleTestSignals    map[string]int                     `json:"module_test_signals,omitempty"`
+	ImpactedFiles        []BlastFileItem                    `json:"impacted_files,omitempty"`
+	ImpactedFilesCount   int                                `json:"impacted_files_count,omitempty"`
 	AffectedSubsystems   []SubsystemBlast                   `json:"affected_subsystems,omitempty"`
 	AffectedLayers       []string                           `json:"affected_layers,omitempty"`
 	UnattributedCount    int                                `json:"unattributed_count"`
@@ -218,8 +264,12 @@ type BlastQualification struct {
 
 // FindingItem is one privacy-safe finding in the PR Gate report.
 type FindingItem struct {
-	ID               string `json:"id"`
-	GapType          string `json:"gap_type"`
+	ID      string `json:"id"`
+	GapType string `json:"gap_type"`
+	// Tool and RuleID name the external analyzer and its rule. They are set only
+	// on findings ingested from SARIF.
+	Tool             string `json:"tool,omitempty"`
+	RuleID           string `json:"rule_id,omitempty"`
 	Severity         string `json:"severity"`
 	Blocking         bool   `json:"blocking"`
 	HardSafety       bool   `json:"hard_safety"`
