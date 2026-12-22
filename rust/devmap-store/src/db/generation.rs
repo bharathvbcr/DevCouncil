@@ -459,11 +459,25 @@ impl Store {
     ) -> Result<bool> {
         let build_ms = i64::try_from(started.elapsed().as_millis()).unwrap_or(i64::MAX);
         let conn = lock_conn(&self.conn)?;
+        let watermark_was_valid =
+            Self::fts_watermark_matches(&conn, self.db_path.as_deref(), generation_id, false)
+                .unwrap_or(false);
+        let watermark_was_whole = watermark_was_valid
+            && Self::fts_watermark_matches(&conn, self.db_path.as_deref(), generation_id, true)
+                .unwrap_or(false);
         let changed = conn.execute(
             "UPDATE build_history SET build_ms = ?2
              WHERE generation_id = ?1 AND build_ms IS NOT NULL",
             params![generation_id, build_ms],
         )?;
+        if changed > 0 && watermark_was_valid {
+            let _ = Self::record_fts_watermark(
+                &conn,
+                self.db_path.as_deref(),
+                generation_id,
+                watermark_was_whole,
+            );
+        }
         Ok(changed > 0)
     }
 

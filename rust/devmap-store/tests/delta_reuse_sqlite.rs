@@ -10,9 +10,8 @@ use devmap_extract::extract_file;
 use devmap_resolve::resolver::SeamIndexState;
 use devmap_resolve::{ResolutionLimits, Resolver};
 use devmap_store::{
-    encode_resolver_snapshot_zst, encode_seam_state_zst, serialize_delta_limits_json,
-    serialize_delta_usage_json, DeltaGenerationPersist, DeltaResolverPatchPersist,
-    GenerationWriteOpts, Store, DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD,
+    serialize_delta_limits_json, serialize_delta_usage_json, DeltaGenerationPersist,
+    GenerationWriteOpts, Store,
 };
 use rusqlite::Connection;
 
@@ -80,11 +79,16 @@ fn pre_migration_store_heals_delta_tables_falls_back_cleanly_and_updates_only_af
         deps_all.insert(ext.file_path.clone(), vec![101, 202]);
     }
     let seam1 = SeamIndexState::from_extractions(&exts1);
-    let base_snapshot_blob = encode_resolver_snapshot_zst(&resolver1).unwrap();
+    let seam_entries1 = seam1
+        .to_file_entries()
+        .into_iter()
+        .map(|(p, e)| (p, Some(e)))
+        .collect();
     let delta_full = DeltaGenerationPersist {
-        resolver_snapshot_blob: Some(base_snapshot_blob.clone()),
-        resolver_patch: None,
-        seam_state_blob: encode_seam_state_zst(&seam1).unwrap(),
+        resolver_state_file: None,
+        resolver_exported_shards: Some(resolver1.export_indexed_shards().unwrap()),
+        resolver_delta_patch: None,
+        seam_file_entries: seam_entries1,
         limits_json: serialize_delta_limits_json(&limits).unwrap(),
         usage_json: serialize_delta_usage_json(Default::default()).unwrap(),
         affected_file_deps: deps_all,
@@ -112,26 +116,36 @@ fn pre_migration_store_heals_delta_tables_falls_back_cleanly_and_updates_only_af
 
     // Incremental build touching only `src/a.py` updates ONLY 1 row in
     // `delta_file_state`, updates `delta_bucket_deps` only for `src/a.py`,
-    // appends 1 patch row to `delta_resolver_patches`, and does NOT rewrite
-    // `delta_resolution_meta.resolver_snapshot_blob`.
+    // applies a bounded shard patch directly to `resolver-state.sqlite`, and
+    // keeps `delta_resolution_meta.resolver_snapshot_blob` empty.
     let ext_a2 = extract_file("src/a.py", "def fa():\n    return 42\n");
     let exts2 = vec![ext_a2.clone(), ext_b, ext_c];
-    let mut resolver2 = Resolver::new();
-    resolver2.index_extractions(&exts2);
-    let res2 = resolver2.resolve_all(&exts2).unwrap();
+    let mut lazy_resolver = store.load_delta_resolver(&manifests).unwrap();
+    let outcome = lazy_resolver.update_extractions_delta(
+        std::slice::from_ref(&ext_a2),
+        std::slice::from_ref(&ext_a),
+        &[],
+    );
+    let resolver_mutated = match outcome {
+        devmap_resolve::resolver::DeltaIndexOutcome::Applied { .. } => true,
+        other => panic!("expected Applied, got {other:?}"),
+    };
+    let shard_patch = lazy_resolver
+        .take_dirty_shard_patch(resolver_mutated)
+        .unwrap();
+    let res2 = lazy_resolver.resolve_all(&exts2).unwrap();
+    drop(lazy_resolver);
     let ana2 = analyze(&exts2, &res2);
     let mut deps_inc = BTreeMap::new();
     deps_inc.insert("src/a.py".to_string(), vec![303]);
-    let mut prior_hashes = BTreeMap::new();
-    prior_hashes.insert("src/a.py".to_string(), ext_a.content_hash);
     let seam2 = SeamIndexState::from_extractions(&exts2);
+    let mut seam_entries2 = BTreeMap::new();
+    seam_entries2.insert("src/a.py".to_string(), seam2.file_entry("src/a.py"));
     let delta_inc = DeltaGenerationPersist {
-        resolver_snapshot_blob: None,
-        resolver_patch: Some(DeltaResolverPatchPersist {
-            changed_paths: vec!["src/a.py".to_string()],
-            prior_hashes,
-        }),
-        seam_state_blob: encode_seam_state_zst(&seam2).unwrap(),
+        resolver_state_file: None,
+        resolver_exported_shards: None,
+        resolver_delta_patch: Some(shard_patch),
+        seam_file_entries: seam_entries2,
         limits_json: serialize_delta_limits_json(&limits).unwrap(),
         usage_json: serialize_delta_usage_json(Default::default()).unwrap(),
         affected_file_deps: deps_inc,
@@ -165,10 +179,11 @@ fn pre_migration_store_heals_delta_tables_falls_back_cleanly_and_updates_only_af
     );
     // `src/a.py` moved from [101, 202] -> [303] (1 row); b and c keep [101, 202] (4 rows).
     assert_eq!(store.delta_bucket_deps_count().unwrap(), 5);
-    assert_eq!(store.delta_resolver_patch_count().unwrap(), 1);
+    assert_eq!(store.delta_resolver_patch_count().unwrap(), 0);
     assert!(store.check_delta_state_eligible(&limits).is_ok());
 
-    // Confirm `delta_resolution_meta` was NOT rewritten by the narrow delta edit.
+    // Confirm `delta_resolution_meta` advanced to `gen3` with an empty
+    // `resolver_snapshot_blob` while `resolver-state.sqlite` holds the indexed state.
     {
         let conn = Connection::open(&db).unwrap();
         let (meta_gen, stored_blob): (i64, Vec<u8>) = conn
@@ -178,13 +193,12 @@ fn pre_migration_store_heals_delta_tables_falls_back_cleanly_and_updates_only_af
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
-        assert_eq!(meta_gen, i64::from(gen2));
+        assert_eq!(meta_gen, i64::from(gen3));
         assert!(
             stored_blob.is_empty(),
-            "resolver_snapshot_blob must stay empty: the snapshot lives in the sidecar"
+            "resolver_snapshot_blob must stay empty: indexed state lives in resolver-state.sqlite"
         );
-        let sidecar_bytes = std::fs::read(store.resolver_snapshot_sidecar_path().unwrap()).unwrap();
-        assert_eq!(sidecar_bytes, base_snapshot_blob);
+        assert!(store.resolver_state_sidecar_path().unwrap().is_file());
 
         // Confirm `EXPLAIN QUERY PLAN` for `delta_bucket_deps` uses PRIMARY KEY search.
         let mut stmt = conn
@@ -267,7 +281,6 @@ fn delta_resolver_patches_replay_across_generation_prunes_and_compact_at_thresho
     deps_all.insert("src/b.py".to_string(), vec![22]);
     deps_all.insert("src/c.py".to_string(), vec![33]);
     let seam_init = SeamIndexState::from_extractions(&exts_init);
-    let base_blob = encode_resolver_snapshot_zst(&resolver).unwrap();
     store
         .save_generation_with_opts(
             &exts_init,
@@ -275,9 +288,14 @@ fn delta_resolver_patches_replay_across_generation_prunes_and_compact_at_thresho
             &ana_init,
             GenerationWriteOpts {
                 delta_state: Some(DeltaGenerationPersist {
-                    resolver_snapshot_blob: Some(base_blob.clone()),
-                    resolver_patch: None,
-                    seam_state_blob: encode_seam_state_zst(&seam_init).unwrap(),
+                    resolver_state_file: None,
+                    resolver_exported_shards: Some(resolver.export_indexed_shards().unwrap()),
+                    resolver_delta_patch: None,
+                    seam_file_entries: seam_init
+                        .to_file_entries()
+                        .into_iter()
+                        .map(|(p, e)| (p, Some(e)))
+                        .collect(),
                     limits_json: serialize_delta_limits_json(&limits).unwrap(),
                     usage_json: serialize_delta_usage_json(Default::default()).unwrap(),
                     affected_file_deps: deps_all,
@@ -288,32 +306,29 @@ fn delta_resolver_patches_replay_across_generation_prunes_and_compact_at_thresho
         )
         .unwrap();
 
-    // Perform `DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD - 1` edits, pruning
-    // generations along the way so early `file_payloads` are evicted.
-    for step in 1..DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD {
-        let prev_hash = ext_a.content_hash;
+    // Perform 16 consecutive edits, pruning generations along the way so early
+    // `file_payloads` are evicted. Each step patches `resolver-state.sqlite`
+    // in place without accumulating `delta_resolver_patches` rows.
+    for step in 1..16usize {
+        let prev_ext = ext_a.clone();
         ext_a = extract_file("src/a.py", &format!("def fa():\n    return {step}\n"));
         let exts = vec![ext_a.clone(), ext_b.clone(), ext_c.clone()];
         let mut r = store.load_delta_resolver(&manifests).unwrap();
-        let prev_ext = extract_file("src/a.py", &format!("def fa():\n    return {}\n", step - 1));
         let outcome = r.update_extractions_delta(
             std::slice::from_ref(&ext_a),
             std::slice::from_ref(&prev_ext),
             &[],
         );
-        assert!(
-            matches!(
-                outcome,
-                devmap_resolve::resolver::DeltaIndexOutcome::Applied { .. }
-            ),
-            "step {step} delta update must apply cleanly"
-        );
+        let mutated = match outcome {
+            devmap_resolve::resolver::DeltaIndexOutcome::Applied { .. } => true,
+            other => panic!("step {step} delta update must apply cleanly: {other:?}"),
+        };
+        let patch = r.take_dirty_shard_patch(mutated).unwrap();
         let res = r.resolve_all(&exts).unwrap();
+        drop(r);
         let ana = analyze(&exts, &res);
         let mut deps = BTreeMap::new();
         deps.insert("src/a.py".to_string(), vec![11 + step as u64]);
-        let mut prior_hashes = BTreeMap::new();
-        prior_hashes.insert("src/a.py".to_string(), prev_hash);
         let seam = SeamIndexState::from_extractions(&exts);
         store
             .save_generation_with_opts(
@@ -326,12 +341,13 @@ fn delta_resolver_patches_replay_across_generation_prunes_and_compact_at_thresho
                         0, &exts, &res, &ana,
                     )),
                     delta_state: Some(DeltaGenerationPersist {
-                        resolver_snapshot_blob: None,
-                        resolver_patch: Some(DeltaResolverPatchPersist {
-                            changed_paths: vec!["src/a.py".to_string()],
-                            prior_hashes,
-                        }),
-                        seam_state_blob: encode_seam_state_zst(&seam).unwrap(),
+                        resolver_state_file: None,
+                        resolver_exported_shards: None,
+                        resolver_delta_patch: Some(patch),
+                        seam_file_entries: BTreeMap::from([(
+                            "src/a.py".to_string(),
+                            seam.file_entry("src/a.py"),
+                        )]),
                         limits_json: serialize_delta_limits_json(&limits).unwrap(),
                         usage_json: serialize_delta_usage_json(Default::default()).unwrap(),
                         affected_file_deps: deps,
@@ -344,12 +360,11 @@ fn delta_resolver_patches_replay_across_generation_prunes_and_compact_at_thresho
         if step % 3 == 0 {
             store.prune_generations_except_latest(2).unwrap();
         }
-        assert_eq!(store.delta_resolver_patch_count().unwrap(), step);
+        assert_eq!(store.delta_resolver_patch_count().unwrap(), 0);
         assert!(store.check_delta_state_eligible(&limits).is_ok());
     }
 
-    // Final edit at threshold compacts back into `delta_resolution_meta` and
-    // clears all patch rows.
+    // Final edit applies cleanly on top of all 15 in-place shard patches.
     let mut r = store.load_delta_resolver(&manifests).unwrap();
     let prev_ext = ext_a.clone();
     ext_a = extract_file("src/a.py", "def fa():\n    return 999\n");
@@ -359,11 +374,13 @@ fn delta_resolver_patches_replay_across_generation_prunes_and_compact_at_thresho
         std::slice::from_ref(&prev_ext),
         &[],
     );
-    assert!(matches!(
-        outcome,
-        devmap_resolve::resolver::DeltaIndexOutcome::Applied { .. }
-    ));
+    let mutated = match outcome {
+        devmap_resolve::resolver::DeltaIndexOutcome::Applied { .. } => true,
+        other => panic!("final delta update must apply cleanly: {other:?}"),
+    };
+    let final_patch = r.take_dirty_shard_patch(mutated).unwrap();
     let res_final = r.resolve_all(&exts_final).unwrap();
+    drop(r);
     let ana_final = analyze(&exts_final, &res_final);
     let mut deps_final = BTreeMap::new();
     deps_final.insert("src/a.py".to_string(), vec![999]);
@@ -382,9 +399,13 @@ fn delta_resolver_patches_replay_across_generation_prunes_and_compact_at_thresho
                     &ana_final,
                 )),
                 delta_state: Some(DeltaGenerationPersist {
-                    resolver_snapshot_blob: Some(encode_resolver_snapshot_zst(&r).unwrap()),
-                    resolver_patch: None,
-                    seam_state_blob: encode_seam_state_zst(&seam_final).unwrap(),
+                    resolver_state_file: None,
+                    resolver_exported_shards: None,
+                    resolver_delta_patch: Some(final_patch),
+                    seam_file_entries: BTreeMap::from([(
+                        "src/a.py".to_string(),
+                        seam_final.file_entry("src/a.py"),
+                    )]),
                     limits_json: serialize_delta_limits_json(&limits).unwrap(),
                     usage_json: serialize_delta_usage_json(Default::default()).unwrap(),
                     affected_file_deps: deps_final,
@@ -483,8 +504,8 @@ fn resolver_snapshot_sidecar_enforces_empty_sql_blob_retention_vacuum_and_fail_c
     let limits = ResolutionLimits::default();
     let manifests = devmap_extract::ProjectManifests::default();
     let sidecar_path = store
-        .resolver_snapshot_sidecar_path()
-        .expect("file-backed store must have resolver snapshot sidecar path");
+        .resolver_state_sidecar_path()
+        .expect("file-backed store must have resolver state sidecar path");
 
     let ext_a = extract_file("src/a.py", "def fa():\n    return 1\n");
     let ext_b = extract_file("src/b.py", "def fb():\n    return fa()\n");
@@ -509,10 +530,16 @@ fn resolver_snapshot_sidecar_enforces_empty_sql_blob_retention_vacuum_and_fail_c
                 }
             }
             let seam = SeamIndexState::from_extractions(exts);
+            let seam_file_entries = seam
+                .to_file_entries()
+                .into_iter()
+                .map(|(p, e)| (p, Some(e)))
+                .collect();
             let delta = DeltaGenerationPersist {
-                resolver_snapshot_blob: Some(encode_resolver_snapshot_zst(&resolver).unwrap()),
-                resolver_patch: None,
-                seam_state_blob: encode_seam_state_zst(&seam).unwrap(),
+                resolver_state_file: None,
+                resolver_exported_shards: Some(resolver.export_indexed_shards().unwrap()),
+                resolver_delta_patch: None,
+                seam_file_entries,
                 limits_json: serialize_delta_limits_json(&limits).unwrap(),
                 usage_json: serialize_delta_usage_json(Default::default()).unwrap(),
                 affected_file_deps: deps,
@@ -540,22 +567,11 @@ fn resolver_snapshot_sidecar_enforces_empty_sql_blob_retention_vacuum_and_fail_c
                 .unwrap()
         };
 
-    // Place a dead-PID orphaned temp file to verify it is swept on write.
-    let orphan_tmp = sidecar_path
-        .parent()
-        .unwrap()
-        .join("resolver-snapshot.bin.zst.tmp.99999999.0");
-    std::fs::write(&orphan_tmp, b"stale temp bytes").unwrap();
-
     // 1. Cold build (generation 1)
     run_build(&exts_cold, Vec::new(), true);
     assert!(
-        !orphan_tmp.exists(),
-        "dead-PID orphaned resolver snapshot temp file must be swept"
-    );
-    assert!(
         sidecar_path.is_file(),
-        "resolver snapshot sidecar must be created beside devmap.sqlite"
+        "resolver-state.sqlite sidecar must be created beside devmap.sqlite"
     );
     store.check_delta_state_eligible(&limits).unwrap();
     store.load_delta_resolver(&manifests).unwrap();
@@ -649,18 +665,24 @@ fn resolver_snapshot_sidecar_enforces_empty_sql_blob_retention_vacuum_and_fail_c
         "no temp files should remain after commit: {lingering_temps:?}"
     );
 
-    // Corrupt sidecar (append trailing garbage): both eligibility and load must fail closed.
+    // Corrupt sidecar (bad magic in resolver_meta): both eligibility and load must fail closed.
     let valid_bytes = std::fs::read(&sidecar_path).unwrap();
-    let mut trailing = valid_bytes.clone();
-    trailing.extend_from_slice(b"junk");
-    std::fs::write(&sidecar_path, &trailing).unwrap();
+    {
+        let sidecar_conn = Connection::open(&sidecar_path).unwrap();
+        sidecar_conn
+            .execute(
+                "UPDATE resolver_meta SET magic = x'0000000000000000' WHERE singleton = 1",
+                [],
+            )
+            .unwrap();
+    }
     assert!(
         store.check_delta_state_eligible(&limits).is_err(),
-        "corrupted sidecar must fail eligibility check"
+        "corrupted sidecar magic must fail eligibility check"
     );
     assert!(
         store.load_delta_resolver(&manifests).is_err(),
-        "corrupted sidecar must fail load_delta_resolver"
+        "corrupted sidecar magic must fail load_delta_resolver"
     );
 
     // Truncated sidecar must fail closed.
@@ -682,7 +704,6 @@ fn resolver_snapshot_sidecar_enforces_empty_sql_blob_retention_vacuum_and_fail_c
     let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
-
 #[test]
 fn scoped_delta_edge_loader_and_preserved_resolver_snapshot() {
     let db = scratch_db("scoped-loader-preserved-blob");
@@ -703,11 +724,15 @@ fn scoped_delta_edge_loader_and_preserved_resolver_snapshot() {
         deps_all.insert(ext.file_path.clone(), vec![11]);
     }
     let seam1 = SeamIndexState::from_extractions(&exts1);
-    let initial_blob = encode_resolver_snapshot_zst(&resolver1).unwrap();
     let delta_full = DeltaGenerationPersist {
-        resolver_snapshot_blob: Some(initial_blob.clone()),
-        resolver_patch: None,
-        seam_state_blob: encode_seam_state_zst(&seam1).unwrap(),
+        resolver_state_file: None,
+        resolver_exported_shards: Some(resolver1.export_indexed_shards().unwrap()),
+        resolver_delta_patch: None,
+        seam_file_entries: seam1
+            .to_file_entries()
+            .into_iter()
+            .map(|(p, e)| (p, Some(e)))
+            .collect(),
         limits_json: serialize_delta_limits_json(&limits).unwrap(),
         usage_json: serialize_delta_usage_json(Default::default()).unwrap(),
         affected_file_deps: deps_all,
@@ -738,14 +763,15 @@ fn scoped_delta_edge_loader_and_preserved_resolver_snapshot() {
         "scoped delta loader must decode only the requested file row"
     );
 
-    // Persisting with resolver_snapshot_blob: None must preserve the existing
-    // resolver_snapshot_blob bytes verbatim while advancing generation_id.
+    // Persisting with resolver_delta_patch: None (unmutated resolver) must
+    // advance generation_id and rotate token in place while keeping sidecar valid.
     let mut deps_inc = BTreeMap::new();
     deps_inc.insert("src/a.py".to_string(), vec![22]);
     let delta_preserve = DeltaGenerationPersist {
-        resolver_snapshot_blob: None,
-        resolver_patch: None,
-        seam_state_blob: encode_seam_state_zst(&seam1).unwrap(),
+        resolver_state_file: None,
+        resolver_exported_shards: None,
+        resolver_delta_patch: None,
+        seam_file_entries: BTreeMap::new(),
         limits_json: serialize_delta_limits_json(&limits).unwrap(),
         usage_json: serialize_delta_usage_json(Default::default()).unwrap(),
         affected_file_deps: deps_inc,
@@ -767,7 +793,7 @@ fn scoped_delta_edge_loader_and_preserved_resolver_snapshot() {
         )
         .unwrap();
     assert!(store.check_delta_state_eligible(&limits).is_ok());
-    let sidecar_path = store.resolver_snapshot_sidecar_path().unwrap();
+    let sidecar_path = store.resolver_state_sidecar_path().unwrap();
     drop(store);
 
     let conn = Connection::open(&db).unwrap();
@@ -781,41 +807,37 @@ fn scoped_delta_edge_loader_and_preserved_resolver_snapshot() {
     assert_eq!(saved_gen, i64::from(gen2));
     assert!(
         saved_blob.is_empty(),
-        "resolver_snapshot_blob must stay empty: the snapshot lives in the sidecar"
+        "resolver_snapshot_blob must stay empty: indexed state lives in resolver-state.sqlite"
     );
-    assert_eq!(
-        std::fs::read(&sidecar_path).unwrap(),
-        initial_blob,
-        "resolver_snapshot_blob: None must preserve existing sidecar bytes verbatim"
-    );
+    assert!(sidecar_path.is_file());
 
     let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
-/// A build whose edit leaves the resolver unchanged records neither a snapshot
-/// nor a patch. After an earlier patched build that advances `delta_patch_meta`
-/// past the newest patch row, and the stored state must still be reusable.
+/// A build whose edit leaves the resolver unchanged keeps `resolver-state.sqlite`
+/// valid and eligible after an earlier patched build.
 #[test]
 fn an_unmutated_build_after_a_patched_one_keeps_delta_state_eligible() {
     let db = scratch_db("unmutated-after-patched");
     let store = Store::open(&db).unwrap();
     let limits = ResolutionLimits::default();
+    let manifests = devmap_extract::ProjectManifests::default();
     let ext_a1 = extract_file("src/a.py", "def fa():\n    return 1\n");
     let ext_a2 = extract_file("src/a.py", "def fa():\n    return 2\n");
     let ext_b = extract_file("src/b.py", "def fb():\n    return 3\n");
 
-    let save = |a: &devmap_extract::Extraction,
-                full: bool,
-                patch: Option<DeltaResolverPatchPersist>| {
-        let exts = vec![a.clone(), ext_b.clone()];
+    // Cold build
+    {
+        let exts = vec![ext_a1.clone(), ext_b.clone()];
         let mut resolver = Resolver::new();
+        resolver.index_project_manifests(&manifests);
         resolver.index_extractions(&exts);
         let res = resolver.resolve_all(&exts).unwrap();
         let ana = analyze(&exts, &res);
-        let mut deps = BTreeMap::from([("src/a.py".to_string(), vec![11u64])]);
-        if full {
-            deps.insert("src/b.py".to_string(), vec![11]);
-        }
+        let deps = BTreeMap::from([
+            ("src/a.py".to_string(), vec![11u64]),
+            ("src/b.py".to_string(), vec![11u64]),
+        ]);
         let seam = SeamIndexState::from_extractions(&exts);
         store
             .save_generation_with_opts(
@@ -823,44 +845,107 @@ fn an_unmutated_build_after_a_patched_one_keeps_delta_state_eligible() {
                 &res,
                 &ana,
                 GenerationWriteOpts {
-                    affected_paths: if full {
-                        Vec::new()
-                    } else {
-                        vec!["src/a.py".to_string()]
-                    },
                     architecture: Some(devmap_store::derive_generation_architecture(
                         0, &exts, &res, &ana,
                     )),
                     delta_state: Some(DeltaGenerationPersist {
-                        resolver_snapshot_blob: full
-                            .then(|| encode_resolver_snapshot_zst(&resolver).unwrap()),
-                        resolver_patch: patch,
-                        seam_state_blob: encode_seam_state_zst(&seam).unwrap(),
+                        resolver_state_file: None,
+                        resolver_exported_shards: Some(resolver.export_indexed_shards().unwrap()),
+                        resolver_delta_patch: None,
+                        seam_file_entries: seam
+                            .to_file_entries()
+                            .into_iter()
+                            .map(|(p, e)| (p, Some(e)))
+                            .collect(),
                         limits_json: serialize_delta_limits_json(&limits).unwrap(),
                         usage_json: serialize_delta_usage_json(Default::default()).unwrap(),
                         affected_file_deps: deps,
-                        full_replace_file_state: full,
+                        full_replace_file_state: true,
                     }),
                     ..Default::default()
                 },
             )
-            .unwrap()
-    };
+            .unwrap();
+    }
 
-    save(&ext_a1, true, None);
-    save(
-        &ext_a2,
-        false,
-        Some(DeltaResolverPatchPersist {
-            changed_paths: vec!["src/a.py".to_string()],
-            prior_hashes: BTreeMap::from([("src/a.py".to_string(), ext_a1.content_hash)]),
-        }),
-    );
+    // Patched delta build
+    {
+        let exts = vec![ext_a2.clone(), ext_b.clone()];
+        let mut r = store.load_delta_resolver(&manifests).unwrap();
+        let outcome = r.update_extractions_delta(
+            std::slice::from_ref(&ext_a2),
+            std::slice::from_ref(&ext_a1),
+            &[],
+        );
+        let mutated = match outcome {
+            devmap_resolve::resolver::DeltaIndexOutcome::Applied { .. } => true,
+            other => panic!("expected Applied, got {other:?}"),
+        };
+        let patch = r.take_dirty_shard_patch(mutated).unwrap();
+        let res = r.resolve_all(&exts).unwrap();
+        drop(r);
+        let ana = analyze(&exts, &res);
+        store
+            .save_generation_with_opts(
+                &exts,
+                &res,
+                &ana,
+                GenerationWriteOpts {
+                    affected_paths: vec!["src/a.py".to_string()],
+                    architecture: Some(devmap_store::derive_generation_architecture(
+                        0, &exts, &res, &ana,
+                    )),
+                    delta_state: Some(DeltaGenerationPersist {
+                        resolver_state_file: None,
+                        resolver_exported_shards: None,
+                        resolver_delta_patch: Some(patch),
+                        seam_file_entries: BTreeMap::new(),
+                        limits_json: serialize_delta_limits_json(&limits).unwrap(),
+                        usage_json: serialize_delta_usage_json(Default::default()).unwrap(),
+                        affected_file_deps: BTreeMap::from([("src/a.py".to_string(), vec![11u64])]),
+                        full_replace_file_state: false,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
     store.check_delta_state_eligible(&limits).unwrap();
 
-    save(&ext_a2, false, None);
-    assert_eq!(store.delta_resolver_patch_count().unwrap(), 1);
-    assert!(store.resolver_snapshot_sidecar_path().unwrap().exists());
+    // Unmutated delta build (resolver_delta_patch: None)
+    {
+        let exts = vec![ext_a2.clone(), ext_b.clone()];
+        let r = store.load_delta_resolver(&manifests).unwrap();
+        let res = r.resolve_all(&exts).unwrap();
+        drop(r);
+        let ana = analyze(&exts, &res);
+        store
+            .save_generation_with_opts(
+                &exts,
+                &res,
+                &ana,
+                GenerationWriteOpts {
+                    affected_paths: vec!["src/a.py".to_string()],
+                    architecture: Some(devmap_store::derive_generation_architecture(
+                        0, &exts, &res, &ana,
+                    )),
+                    delta_state: Some(DeltaGenerationPersist {
+                        resolver_state_file: None,
+                        resolver_exported_shards: None,
+                        resolver_delta_patch: None,
+                        seam_file_entries: BTreeMap::new(),
+                        limits_json: serialize_delta_limits_json(&limits).unwrap(),
+                        usage_json: serialize_delta_usage_json(Default::default()).unwrap(),
+                        affected_file_deps: BTreeMap::from([("src/a.py".to_string(), vec![11u64])]),
+                        full_replace_file_state: false,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(store.delta_resolver_patch_count().unwrap(), 0);
+    assert!(store.resolver_state_sidecar_path().unwrap().exists());
     store.check_delta_state_eligible(&limits).unwrap();
 
     drop(store);

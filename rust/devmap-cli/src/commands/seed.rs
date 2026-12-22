@@ -678,6 +678,7 @@ fn place_staged(staged_db: &Path, final_db: &Path) -> anyhow::Result<()> {
     if let Some(resolver_sidecar) = devmap_store::resolver_snapshot_sidecar_path(final_db) {
         seed::remove_file_if_present(&resolver_sidecar)?;
     }
+    devmap_store::remove_resolver_state_sidecar_files(final_db);
     let mut placed: Vec<PathBuf> = Vec::new();
     for suffix in seed::STORE_SIDECARS {
         let staged_side = seed::sidecar(staged_db, suffix);

@@ -14,6 +14,10 @@ mod deps;
 use deps::{Fingerprint, TableId, TrackedMap, TrackedSet, TrackedValue, TrackedVec};
 mod gotypes;
 mod jsobjects;
+mod lazy_store;
+pub use lazy_store::{
+    ResolverDeltaPatch, ResolverExportedShards, ResolverShardStore, RESOLVER_INDEX_MAGIC,
+};
 mod snapshot;
 pub use snapshot::DeltaIndexOutcome;
 mod structural;
@@ -1154,6 +1158,12 @@ pub struct Resolver {
     manifests_fingerprint: u64,
     /// Lightweight per-file pre-flight validation digests for file-scoped delta updates.
     file_surface_digests: BTreeMap<String, snapshot::FileSurfaceDigest>,
+    /// Per-table `(len, acc)` summaries enabling O(1) whole-table fingerprint
+    /// updates and lazy `len()` / `is_empty()` without scanning unhydrated shards.
+    table_meta: BTreeMap<u16, deps::TableMeta>,
+    /// On-demand lazy shard backing (populated only by [`Self::open_lazy`]).
+    #[serde(skip)]
+    lazy_runtime: Option<lazy_store::LazyResolverRuntime>,
 }
 
 impl Default for Resolver {
@@ -1405,6 +1415,8 @@ impl Resolver {
             asset_bundles: Vec::new(),
             manifests_fingerprint: 0,
             file_surface_digests: BTreeMap::new(),
+            table_meta: BTreeMap::new(),
+            lazy_runtime: None,
         }
     }
 
@@ -1427,148 +1439,153 @@ impl Resolver {
     /// index table in this resolver.
     pub(super) fn refresh_bucket_fingerprints(&mut self) {
         let mut out = deps::BucketMap::default();
-        self.symbol_index.write_fingerprints(&mut out);
-        self.file_symbols.write_fingerprints(&mut out);
-        self.selector_symbols.write_fingerprints(&mut out);
-        self.entry_names.write_fingerprints(&mut out);
-        self.files_by_dir.write_fingerprints(&mut out);
-        self.py_files_by_name.write_fingerprints(&mut out);
-        self.path_module_bindings.write_fingerprints(&mut out);
-        self.py_search_dirs.write_fingerprints(&mut out);
-        self.rust_crate_roots.write_fingerprints(&mut out);
-        self.rust_crate_dep_roots.write_fingerprints(&mut out);
+        let mut tmeta: BTreeMap<u16, deps::TableMeta> = BTreeMap::new();
+        macro_rules! rec {
+            ($field:expr) => {{
+                let tid = $field.table_id() as u16;
+                let meta = $field.write_fingerprints(&mut out);
+                tmeta.insert(tid, meta);
+            }};
+        }
+        rec!(self.symbol_index);
+        rec!(self.file_symbols);
+        rec!(self.selector_symbols);
+        rec!(self.entry_names);
+        rec!(self.files_by_dir);
+        rec!(self.py_files_by_name);
+        rec!(self.path_module_bindings);
+        rec!(self.py_search_dirs);
+        rec!(self.rust_crate_roots);
+        rec!(self.rust_crate_dep_roots);
         self.rust_manifest_crates.write_debug_fingerprint(&mut out);
-        self.rust_declared_roots.write_fingerprints(&mut out);
-        self.rust_declared_libs.write_fingerprints(&mut out);
+        rec!(self.rust_declared_roots);
+        rec!(self.rust_declared_libs);
         self.python_manifest_roots.write_debug_fingerprint(&mut out);
-        self.py_package_parents.write_fingerprints(&mut out);
+        rec!(self.py_package_parents);
         self.swift_targets.write_debug_fingerprint(&mut out);
-        self.rust_signatures.write_fingerprints(&mut out);
-        self.unexported_symbols.write_fingerprints(&mut out);
-        self.reexport_chains.write_fingerprints(&mut out);
-        self.ts_export_graph.write_fingerprints(&mut out);
+        rec!(self.rust_signatures);
+        rec!(self.unexported_symbols);
+        rec!(self.reexport_chains);
+        rec!(self.ts_export_graph);
         self.reexport_glob_cutoff.write_debug_fingerprint(&mut out);
-        self.rust_restricted_reexports.write_fingerprints(&mut out);
-        self.rust_restricted_module_globs
-            .write_fingerprints(&mut out);
-        self.rust_glob_collisions.write_fingerprints(&mut out);
-        self.rust_restricted_claims.write_fingerprints(&mut out);
-        self.rust_demoted_chains.write_fingerprints(&mut out);
-        self.rust_module_globs.write_fingerprints(&mut out);
-        self.rust_opaque_publishers.write_fingerprints(&mut out);
-        self.rust_crate_macros.write_fingerprints(&mut out);
-        self.rust_crate_of_file.write_fingerprints(&mut out);
-        self.rust_glob_names.write_fingerprints(&mut out);
+        rec!(self.rust_restricted_reexports);
+        rec!(self.rust_restricted_module_globs);
+        rec!(self.rust_glob_collisions);
+        rec!(self.rust_restricted_claims);
+        rec!(self.rust_demoted_chains);
+        rec!(self.rust_module_globs);
+        rec!(self.rust_opaque_publishers);
+        rec!(self.rust_crate_macros);
+        rec!(self.rust_crate_of_file);
+        rec!(self.rust_glob_names);
         self.rust_module_graph.write_fingerprints(&mut out);
-        self.rust_scope_globs.write_fingerprints(&mut out);
-        self.rust_scope_named.write_fingerprints(&mut out);
-        self.default_exports.write_fingerprints(&mut out);
-        self.receiver_types.write_fingerprints(&mut out);
-        self.scoped_receiver_types.write_fingerprints(&mut out);
-        self.poisoned_receiver_keys.write_fingerprints(&mut out);
-        self.type_methods.write_fingerprints(&mut out);
-        self.type_fields.write_fingerprints(&mut out);
-        self.supertypes.write_fingerprints(&mut out);
-        self.python_bases.write_fingerprints(&mut out);
-        self.python_import_binds.write_fingerprints(&mut out);
-        self.python_decorated.write_fingerprints(&mut out);
-        self.python_class_enclosers.write_fingerprints(&mut out);
-        self.python_dynamic_all.write_fingerprints(&mut out);
-        self.python_scoped_import_bindings
-            .write_fingerprints(&mut out);
-        self.python_ambiguous_scoped_imports
-            .write_fingerprints(&mut out);
-        self.py_facts_extracted.write_fingerprints(&mut out);
-        self.py_local_rebindings.write_fingerprints(&mut out);
-        self.py_multi_bound_locals.write_fingerprints(&mut out);
-        self.py_callable_params.write_fingerprints(&mut out);
-        self.py_attr_assigns.write_fingerprints(&mut out);
-        self.py_tuple_unpacks.write_fingerprints(&mut out);
-        self.py_return_shapes.write_fingerprints(&mut out);
-        self.py_fixtures.write_fingerprints(&mut out);
-        self.py_fixture_functions.write_fingerprints(&mut out);
-        self.py_parametrized_params.write_fingerprints(&mut out);
-        self.subtypes.write_fingerprints(&mut out);
-        self.ruby_mixin_includers.write_fingerprints(&mut out);
-        self.import_bindings.write_fingerprints(&mut out);
-        self.cstyle_included_files.write_fingerprints(&mut out);
-        self.value_imports.write_fingerprints(&mut out);
-        self.module_value_types.write_fingerprints(&mut out);
-        self.inert_values.write_fingerprints(&mut out);
-        self.star_export_files.write_fingerprints(&mut out);
-        self.module_value_members.write_fingerprints(&mut out);
-        self.js_objects.write_fingerprints(&mut out);
-        self.svelte_store_bindings.write_fingerprints(&mut out);
-        self.svelte_store_types.write_fingerprints(&mut out);
-        self.svelte_store_types_by_name.write_fingerprints(&mut out);
-        self.svelte_store_factories.write_fingerprints(&mut out);
-        self.return_types.write_fingerprints(&mut out);
-        self.module_value_factories.write_fingerprints(&mut out);
-        self.declared_types.write_fingerprints(&mut out);
-        self.external_imports.write_fingerprints(&mut out);
-        self.unindexed_local_imports.write_fingerprints(&mut out);
-        self.external_module_roots.write_fingerprints(&mut out);
-        self.rust_cargo_external_roots.write_fingerprints(&mut out);
-        self.rust_declared_method_names.write_fingerprints(&mut out);
-        self.local_module_roots.write_fingerprints(&mut out);
-        self.qualified_names.write_fingerprints(&mut out);
-        self.shared_identities.write_fingerprints(&mut out);
-        self.symbol_parents.write_fingerprints(&mut out);
-        self.scope_children.write_fingerprints(&mut out);
+        rec!(self.rust_scope_globs);
+        rec!(self.rust_scope_named);
+        rec!(self.default_exports);
+        rec!(self.receiver_types);
+        rec!(self.scoped_receiver_types);
+        rec!(self.poisoned_receiver_keys);
+        rec!(self.type_methods);
+        rec!(self.type_fields);
+        rec!(self.supertypes);
+        rec!(self.python_bases);
+        rec!(self.python_import_binds);
+        rec!(self.python_decorated);
+        rec!(self.python_class_enclosers);
+        rec!(self.python_dynamic_all);
+        rec!(self.python_scoped_import_bindings);
+        rec!(self.python_ambiguous_scoped_imports);
+        rec!(self.py_facts_extracted);
+        rec!(self.py_local_rebindings);
+        rec!(self.py_multi_bound_locals);
+        rec!(self.py_callable_params);
+        rec!(self.py_attr_assigns);
+        rec!(self.py_tuple_unpacks);
+        rec!(self.py_return_shapes);
+        rec!(self.py_fixtures);
+        rec!(self.py_fixture_functions);
+        rec!(self.py_parametrized_params);
+        rec!(self.subtypes);
+        rec!(self.ruby_mixin_includers);
+        rec!(self.import_bindings);
+        rec!(self.cstyle_included_files);
+        rec!(self.value_imports);
+        rec!(self.module_value_types);
+        rec!(self.inert_values);
+        rec!(self.star_export_files);
+        rec!(self.module_value_members);
+        rec!(self.js_objects);
+        rec!(self.svelte_store_bindings);
+        rec!(self.svelte_store_types);
+        rec!(self.svelte_store_types_by_name);
+        rec!(self.svelte_store_factories);
+        rec!(self.return_types);
+        rec!(self.module_value_factories);
+        rec!(self.declared_types);
+        rec!(self.external_imports);
+        rec!(self.unindexed_local_imports);
+        rec!(self.external_module_roots);
+        rec!(self.rust_cargo_external_roots);
+        rec!(self.rust_declared_method_names);
+        rec!(self.local_module_roots);
+        rec!(self.qualified_names);
+        rec!(self.shared_identities);
+        rec!(self.symbol_parents);
+        rec!(self.scope_children);
         self.go_modules.write_debug_fingerprint(&mut out);
         self.ts_projects.write_debug_fingerprint(&mut out);
         self.ts_workspaces.write_debug_fingerprint(&mut out);
         self.csharp_projects.write_debug_fingerprint(&mut out);
-        self.go_package_by_file.write_fingerprints(&mut out);
-        self.go_package_symbols.write_fingerprints(&mut out);
-        self.go_package_methods.write_fingerprints(&mut out);
-        self.go_package_member_vetoes.write_fingerprints(&mut out);
-        self.go_package_dirs_unvouched.write_fingerprints(&mut out);
-        self.declaration_loss_scopes.write_fingerprints(&mut out);
-        self.go_constrained_files.write_fingerprints(&mut out);
+        rec!(self.go_package_by_file);
+        rec!(self.go_package_symbols);
+        rec!(self.go_package_methods);
+        rec!(self.go_package_member_vetoes);
+        rec!(self.go_package_dirs_unvouched);
+        rec!(self.declaration_loss_scopes);
+        rec!(self.go_constrained_files);
         self.go_model.write_fingerprints(&mut out);
-        self.swift_module_by_file.write_fingerprints(&mut out);
-        self.jvm_package_by_file.write_fingerprints(&mut out);
-        self.swift_type_aliases.write_fingerprints(&mut out);
-        self.kotlin_fn_facts.write_fingerprints(&mut out);
-        self.kotlin_binding_type_args.write_fingerprints(&mut out);
-        self.cpp_template_fn_facts.write_fingerprints(&mut out);
-        self.cpp_binding_type_args.write_fingerprints(&mut out);
-        self.swift_unassigned_type_mentions
-            .write_fingerprints(&mut out);
-        self.swift_type_header_mentions.write_fingerprints(&mut out);
-        self.jvm_package_symbols.write_fingerprints(&mut out);
-        self.jvm_unsure_packages.write_fingerprints(&mut out);
+        rec!(self.swift_module_by_file);
+        rec!(self.jvm_package_by_file);
+        rec!(self.swift_type_aliases);
+        rec!(self.kotlin_fn_facts);
+        rec!(self.kotlin_binding_type_args);
+        rec!(self.cpp_template_fn_facts);
+        rec!(self.cpp_binding_type_args);
+        rec!(self.swift_unassigned_type_mentions);
+        rec!(self.swift_type_header_mentions);
+        rec!(self.jvm_package_symbols);
+        rec!(self.jvm_unsure_packages);
         self.write_jvm_tables_fingerprint(&mut out);
-        self.field_initializers.write_fingerprints(&mut out);
+        rec!(self.field_initializers);
         self.gradle_module_dirs.write_debug_fingerprint(&mut out);
         self.composer_manifests.write_debug_fingerprint(&mut out);
         self.contracts.write_debug_fingerprint(&mut out);
-        self.swift_module_files.write_fingerprints(&mut out);
-        self.swift_module_symbols.write_fingerprints(&mut out);
-        self.scope_locals.write_fingerprints(&mut out);
-        self.rust_inline_modules.write_fingerprints(&mut out);
-        self.rust_site_scope.write_fingerprints(&mut out);
-        self.rust_import_targets.write_fingerprints(&mut out);
-        self.rust_cfg_bodies.write_fingerprints(&mut out);
-        self.rust_interim_files.write_fingerprints(&mut out);
-        self.rust_method_impls.write_fingerprints(&mut out);
-        self.rust_impl_row_files.write_fingerprints(&mut out);
-        self.rust_aliased_names.write_fingerprints(&mut out);
-        self.uppercase_local_names.write_fingerprints(&mut out);
-        self.rust_deref_targets.write_fingerprints(&mut out);
-        self.rust_blanket_methods.write_fingerprints(&mut out);
+        rec!(self.swift_module_files);
+        rec!(self.swift_module_symbols);
+        rec!(self.scope_locals);
+        rec!(self.rust_inline_modules);
+        rec!(self.rust_site_scope);
+        rec!(self.rust_import_targets);
+        rec!(self.rust_cfg_bodies);
+        rec!(self.rust_interim_files);
+        rec!(self.rust_method_impls);
+        rec!(self.rust_impl_row_files);
+        rec!(self.rust_aliased_names);
+        rec!(self.uppercase_local_names);
+        rec!(self.rust_deref_targets);
+        rec!(self.rust_blanket_methods);
         self.max_indexed_path_depth
             .write_debug_fingerprint(&mut out);
         self.rust_slice_impl_types.write_debug_fingerprint(&mut out);
-        self.rust_local_bindings.write_fingerprints(&mut out);
-        self.unique_basename.write_fingerprints(&mut out);
-        self.structural_types.write_fingerprints(&mut out);
-        self.structural_aliases_by_name.write_fingerprints(&mut out);
+        rec!(self.rust_local_bindings);
+        rec!(self.unique_basename);
+        rec!(self.structural_types);
+        rec!(self.structural_aliases_by_name);
         self.cpp_index.write_fingerprints(&mut out);
         self.csharp_index.write_fingerprints(&mut out);
         self.php_index.write_fingerprints(&mut out);
         self.bucket_fingerprints = out;
+        self.table_meta = tmeta;
         self.fingerprints_built = true;
     }
 
@@ -1751,7 +1768,7 @@ mod imports;
 mod references;
 
 mod seams;
-pub use seams::SeamIndexState;
+pub use seams::{FileSeamEntry, SeamIndexState};
 
 mod import_path;
 use import_path::{ImportMatchKind, ResolvedImportTarget};

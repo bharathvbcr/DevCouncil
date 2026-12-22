@@ -48,6 +48,28 @@ pub struct SeamIndexState {
     pub http_clients: BTreeMap<String, Vec<(String, String, String)>>,
 }
 
+/// Per-file seam projection stored as an additive record in SQLite
+/// (`delta_seam_file_state`) so incremental builds only rewrite seam rows for
+/// changed or deleted files instead of re-encoding the entire corpus seam blob.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileSeamEntry {
+    pub go_binary_hints: Option<(GoPkgKey, Vec<String>)>,
+    pub process_invocations: Option<FileProcessInvocations>,
+    pub embedded_assets: Vec<(String, String)>,
+    pub routes: Vec<(String, String, String)>,
+    pub http_clients: Vec<(String, String, String)>,
+}
+
+impl FileSeamEntry {
+    pub fn is_empty(&self) -> bool {
+        self.go_binary_hints.is_none()
+            && self.process_invocations.is_none()
+            && self.embedded_assets.is_empty()
+            && self.routes.is_empty()
+            && self.http_clients.is_empty()
+    }
+}
+
 impl SeamIndexState {
     /// Build a fresh seam index from a full extraction slice.
     pub fn from_extractions(extractions: &[Extraction]) -> Self {
@@ -56,6 +78,58 @@ impl SeamIndexState {
             state.insert_file(ext);
         }
         state
+    }
+
+    /// Extract the per-file seam record for `path`, or `None` if `path` has no
+    /// seam facts.
+    pub fn file_entry(&self, path: &str) -> Option<FileSeamEntry> {
+        let entry = FileSeamEntry {
+            go_binary_hints: self.go_binary_hints.get(path).cloned(),
+            process_invocations: self.process_invocations.get(path).cloned(),
+            embedded_assets: self.embedded_assets.get(path).cloned().unwrap_or_default(),
+            routes: self.routes.get(path).cloned().unwrap_or_default(),
+            http_clients: self.http_clients.get(path).cloned().unwrap_or_default(),
+        };
+        (!entry.is_empty()).then_some(entry)
+    }
+
+    /// Insert (or replace) a single file's seam record into this state.
+    pub fn insert_file_entry(&mut self, path: &str, entry: FileSeamEntry) {
+        self.remove_file(path);
+        if let Some(v) = entry.go_binary_hints {
+            self.go_binary_hints.insert(path.to_string(), v);
+        }
+        if let Some(v) = entry.process_invocations {
+            self.process_invocations.insert(path.to_string(), v);
+        }
+        if !entry.embedded_assets.is_empty() {
+            self.embedded_assets
+                .insert(path.to_string(), entry.embedded_assets);
+        }
+        if !entry.routes.is_empty() {
+            self.routes.insert(path.to_string(), entry.routes);
+        }
+        if !entry.http_clients.is_empty() {
+            self.http_clients
+                .insert(path.to_string(), entry.http_clients);
+        }
+    }
+
+    /// Collect all non-empty per-file seam records keyed by `file_path`.
+    pub fn to_file_entries(&self) -> BTreeMap<String, FileSeamEntry> {
+        let mut paths: BTreeSet<&str> = BTreeSet::new();
+        paths.extend(self.go_binary_hints.keys().map(String::as_str));
+        paths.extend(self.process_invocations.keys().map(String::as_str));
+        paths.extend(self.embedded_assets.keys().map(String::as_str));
+        paths.extend(self.routes.keys().map(String::as_str));
+        paths.extend(self.http_clients.keys().map(String::as_str));
+        let mut out = BTreeMap::new();
+        for path in paths {
+            if let Some(entry) = self.file_entry(path) {
+                out.insert(path.to_string(), entry);
+            }
+        }
+        out
     }
 
     /// Incrementally update seam facts for changed and deleted files.
@@ -75,6 +149,21 @@ impl SeamIndexState {
         self.embedded_assets.remove(path);
         self.routes.remove(path);
         self.http_clients.remove(path);
+    }
+
+    /// Return true if `ext` contains any cross-language seam facts that
+    /// [`Self::insert_file`] would record.
+    pub fn extraction_has_seams(ext: &Extraction) -> bool {
+        let is_test = devmap_extract::is_test_path(&ext.file_path);
+        let has_go_hints = ext.language == "go"
+            && !is_test
+            && !ext.go_binary_hints.is_empty()
+            && go_package_name_of(ext).is_some();
+        has_go_hints
+            || !ext.process_invocations.is_empty()
+            || !ext.embedded_assets.is_empty()
+            || !ext.routes.is_empty()
+            || !ext.http_client_calls.is_empty()
     }
 
     pub fn insert_file(&mut self, ext: &Extraction) {

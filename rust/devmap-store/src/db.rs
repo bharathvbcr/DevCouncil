@@ -14,19 +14,25 @@ use std::collections::{BTreeMap, BTreeSet};
 
 mod breaking_cache;
 mod delta_reuse;
+mod resolver_store;
 #[cfg(feature = "parse")]
-pub(crate) use delta_reuse::{
-    encode_raw_deps_blob, encode_zst_bincode, release_freed_heap_pages, unique_temp_path,
-};
+pub(crate) use delta_reuse::{encode_raw_deps_blob, encode_zst_bincode, unique_temp_path};
 #[cfg(feature = "parse")]
 pub use delta_reuse::{
-    encode_resolver_snapshot_zst, encode_resolver_snapshot_zst_to_temp_file, encode_seam_state_zst,
-    serialize_delta_limits_json, serialize_delta_usage_json,
+    release_freed_heap_pages, serialize_delta_limits_json, serialize_delta_usage_json,
 };
 pub use delta_reuse::{
-    resolver_snapshot_sidecar_path, DeltaGenerationPersist, DeltaResolverPatchPersist,
-    StreamedDeltaFileState, TempBlobFile, DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD,
+    resolver_snapshot_sidecar_path, DeltaGenerationPersist, StreamedDeltaFileState, TempBlobFile,
     RESOLVER_SNAPSHOT_SIDECAR_NAME,
+};
+pub use resolver_store::{
+    remove_resolver_state_sidecar_files, resolver_state_sidecar_path, TempResolverStateFile,
+    RESOLVER_STATE_SIDECAR_NAME,
+};
+#[cfg(feature = "parse")]
+pub use resolver_store::{
+    write_exported_shards_to_temp_file, write_indexed_resolver_state_to_temp_file,
+    SqliteResolverShardStore,
 };
 mod generation;
 pub use generation::{ResolverStamp, RESOLVER_NEWER_REASON};
@@ -2628,9 +2634,9 @@ pub struct GenerationWriteOpts {
 /// from disk without keeping full-corpus buffers in RAM.
 #[derive(Debug, Clone, Default)]
 pub struct GenerationSidecars {
-    /// Optional temporary file holding the pre-compressed `resolver_snapshot_blob`
-    /// so cold builds do not keep the ~58 MiB buffer in memory across Stage 3/4.
-    pub resolver_snapshot_file: Option<std::sync::Arc<TempBlobFile>>,
+    /// Optional temporary `resolver-state.sqlite` sidecar written right after
+    /// cold Stage 2 resolution so `Resolver` can be dropped before Stage 3/4.
+    pub resolver_state_file: Option<std::sync::Arc<TempResolverStateFile>>,
     /// Optional temporary Stage 2 sidecar holding pre-encoded `(file_path,
     /// deps_blob, unresolved_blob)` chunks for streaming `delta_file_state`
     /// inserts.
@@ -3499,6 +3505,7 @@ pub(crate) const OPTIONAL_RELATIONS: &[&str] = &[
     "delta_resolver_patches",
     "delta_patch_meta",
     "delta_patch_prior_payloads",
+    "delta_seam_file_state",
 ];
 
 /// Serialise `ExtractedRoute::middleware` into the JSON array shape that

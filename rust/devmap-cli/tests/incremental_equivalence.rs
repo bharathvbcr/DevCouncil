@@ -4480,10 +4480,12 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
     };
     assert_eq!(base_meta_gen, cold_gen);
 
-    // Edit 1..(threshold - 1): each 1-file edit appends a patch row and leaves
-    // `delta_resolution_meta` (and its `resolver_snapshot_blob`) untouched.
-    let threshold = devmap_store::DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD;
-    for step in 1..threshold {
+    // Edit 1..=16: each 1-file edit applies a bounded shard patch directly to
+    // `resolver-state.sqlite` (zero `delta_resolver_patches` rows, empty
+    // `delta_resolution_meta.resolver_snapshot_blob`, and advancing
+    // `delta_resolution_meta.generation_id`).
+    let steps = 16usize;
+    for step in 1..steps {
         let idx = 19 - (step % 5);
         std::fs::write(
             src.join(format!("mod_{idx}.py")),
@@ -4505,6 +4507,7 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
             "step {step} should only re-resolve the 1 edited file: {out}"
         );
 
+        let step_gen = out["generation_id"].as_u64().unwrap() as i64;
         let conn = rusqlite::Connection::open(&db).unwrap();
         let (meta_gen, blob): (i64, Vec<u8>) = conn
             .query_row(
@@ -4514,12 +4517,12 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
             )
             .unwrap();
         assert_eq!(
-            meta_gen, base_meta_gen,
-            "step {step} must not update delta_resolution_meta before compaction"
+            meta_gen, step_gen,
+            "step {step} must advance delta_resolution_meta.generation_id directly"
         );
         assert_eq!(
             blob, base_snapshot_blob,
-            "step {step} must not rewrite delta_resolution_meta.resolver_snapshot_blob"
+            "step {step} must keep delta_resolution_meta.resolver_snapshot_blob empty"
         );
         let patch_count: i64 = conn
             .query_row("SELECT COUNT(*) FROM delta_resolver_patches", [], |r| {
@@ -4527,12 +4530,12 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
             })
             .unwrap();
         assert_eq!(
-            patch_count as usize, step,
-            "step {step} must record exactly {step} pending resolver patch(es)"
+            patch_count, 0,
+            "step {step} must not accumulate delta_resolver_patches rows"
         );
         drop(conn);
 
-        if step <= 3 || step == threshold - 1 {
+        if step <= 3 || step == steps - 1 {
             assert_full_build_and_query_parity_with_cold(
                 &root,
                 &format!("indexed-delta-step-{step}"),
@@ -4612,7 +4615,7 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
     );
     assert_full_build_and_query_parity_with_cold(&root, "indexed-delta-empty-buckets-fallback");
 
-    // Corrupt a pending patch row's JSON and verify clean fallback.
+    // Corrupt the indexed resolver sidecar metadata and verify clean fallback.
     std::fs::write(
         src.join("mod_17.py"),
         "def leaf_17():\n    return 1717\n\n\ndef caller_17():\n    return leaf_17() + 1\n",
@@ -4621,9 +4624,10 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
     let patched = build_json(&root);
     assert_eq!(patched["delta_index_used"].as_bool(), Some(true));
     {
-        let conn = rusqlite::Connection::open(&db).unwrap();
+        let sidecar_path = devmap_store::resolver_state_sidecar_path(&db).unwrap();
+        let conn = rusqlite::Connection::open(&sidecar_path).unwrap();
         conn.execute(
-            "UPDATE delta_resolver_patches SET prior_hashes_json = '{not-json'",
+            "UPDATE resolver_meta SET token = 'corrupted-token' WHERE singleton = 1",
             [],
         )
         .unwrap();
@@ -4637,13 +4641,12 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
     assert_eq!(
         fallback_patch["delta_index_used"].as_bool(),
         Some(false),
-        "corrupt delta_resolver_patches row must fall back cleanly: {fallback_patch}"
+        "corrupt resolver-state.sqlite metadata must fall back cleanly: {fallback_patch}"
     );
     assert_full_build_and_query_parity_with_cold(&root, "indexed-delta-corrupt-patch-fallback");
 
     let _ = std::fs::remove_dir_all(&root);
 }
-
 
 /// A 1-file body-only delta build must keep Stage 2 and Stage 3 scoped to
 /// affected files: it decodes only the affected `delta_file_state` and
@@ -4691,8 +4694,19 @@ fn scoped_stage2_stage3_decodes_only_affected_rows_and_matches_cold() {
     assert_eq!(cold["delta_index_used"].as_bool(), Some(false));
     assert_eq!(cold["files_indexed"].as_u64(), Some(16));
 
-    // Snapshot the persisted resolver_snapshot_blob bytes after the cold build.
+    // Snapshot the persisted resolver-state.sqlite token after the cold build
+    // and confirm legacy resolver_snapshot_blob stays empty.
     let db_path = db_path(&root);
+    let sidecar_path = devmap_store::resolver_state_sidecar_path(&db_path).unwrap();
+    let read_resolver_token = |sidecar: &std::path::Path| -> String {
+        let conn = rusqlite::Connection::open(sidecar).unwrap();
+        conn.query_row(
+            "SELECT token FROM resolver_meta WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
     let read_resolver_blob = |db: &std::path::Path| -> Vec<u8> {
         let conn = rusqlite::Connection::open(db).unwrap();
         conn.query_row(
@@ -4702,8 +4716,9 @@ fn scoped_stage2_stage3_decodes_only_affected_rows_and_matches_cold() {
         )
         .unwrap()
     };
-    let blob_before = read_resolver_blob(&db_path);
-    assert!(!blob_before.is_empty());
+    assert!(read_resolver_blob(&db_path).is_empty());
+    let token_before = read_resolver_token(&sidecar_path);
+    assert!(!token_before.is_empty());
 
     // 1. Comment/non-structural edit to a single file (the steady-state `inc2`
     //    pattern): must stay strictly scoped in Stage 2, Stage 3, and Stage 4,
@@ -4755,10 +4770,10 @@ fn scoped_stage2_stage3_decodes_only_affected_rows_and_matches_cold() {
         Some(false),
         "edit with no resolver mutations must skip re-encoding resolver_snapshot_blob: {inc_body}"
     );
-    let blob_after_body = read_resolver_blob(&db_path);
+    let token_after_body = read_resolver_token(&sidecar_path);
     assert_eq!(
-        blob_after_body, blob_before,
-        "resolver_snapshot_blob bytes must be preserved untouched when resolver did not mutate"
+        token_after_body, token_before,
+        "resolver-state.sqlite token must be preserved untouched when resolver did not mutate"
     );
     assert_full_build_and_query_parity_with_cold(&root, "scoped-stage2-stage3-comment-edit");
 
@@ -4807,8 +4822,13 @@ fn scoped_stage2_stage3_decodes_only_affected_rows_and_matches_cold() {
     );
     assert_eq!(
         inc_surface["persist_fast_path"]["resolver_snapshot_rewritten"].as_bool(),
-        Some(true),
-        "surface-mutating edit must rewrite resolver_snapshot_blob: {inc_surface}"
+        Some(false),
+        "surface-mutating edit patches resolver-state.sqlite in place without rewriting a monolithic snapshot: {inc_surface}"
+    );
+    let token_after_surface = read_resolver_token(&sidecar_path);
+    assert_ne!(
+        token_after_surface, token_after_body,
+        "surface-mutating edit must rotate the resolver-state.sqlite token"
     );
     assert_full_build_and_query_parity_with_cold(&root, "scoped-stage2-stage3-surface-edit");
 

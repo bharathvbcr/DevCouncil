@@ -2427,6 +2427,11 @@ CREATE TABLE IF NOT EXISTS delta_patch_prior_payloads (
     extraction_blob BLOB NOT NULL,
     PRIMARY KEY (path, content_hash)
 ) WITHOUT ROWID;
+
+CREATE TABLE IF NOT EXISTS delta_seam_file_state (
+    file_id INTEGER PRIMARY KEY REFERENCES paths(id) ON DELETE CASCADE,
+    seam_blob BLOB NOT NULL
+);
 "#;
 
 /// The `user_version` the Python engine's `index.sqlite` carries — a database

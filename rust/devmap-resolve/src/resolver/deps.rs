@@ -560,12 +560,253 @@ impl<K: Fingerprint, V: Fingerprint> Fingerprint for BTreeMap<K, V> {
     }
 }
 
+/// Key metadata used by lazy sharded [`TrackedMap`] / [`TrackedSet`] lookups
+/// without allocating owned keys on borrowed queries (e.g. `K = String`, `Q = str`).
+pub(super) trait LazyKey: Ord + Hash {
+    /// Extract the owning `file_path` for direct file-keyed or `(file_path, ...)` tables.
+    fn file_path_key(&self) -> Option<&str> {
+        None
+    }
+
+    /// Extract the owning `file_path` from a `"{file_path}:..."` key.
+    fn colon_prefix_file(&self) -> Option<&str> {
+        None
+    }
+
+    /// Extract the owning `file_path` from a `"{file_path}::..."` key.
+    fn double_colon_prefix_file(&self) -> Option<&str> {
+        None
+    }
+
+    /// Shard index for `(LangFamily, type_name, member)` tables, hashing only
+    /// `(family, type_name)` so all members of one type land in the same shard.
+    fn type_group_shard(&self, _num_shards: u16) -> u16 {
+        0
+    }
+}
+
+impl LazyKey for str {
+    #[inline]
+    fn file_path_key(&self) -> Option<&str> {
+        Some(self)
+    }
+
+    #[inline]
+    fn colon_prefix_file(&self) -> Option<&str> {
+        self.split_once(':').map(|(f, _)| f)
+    }
+
+    #[inline]
+    fn double_colon_prefix_file(&self) -> Option<&str> {
+        self.split_once("::").map(|(f, _)| f)
+    }
+}
+
+impl LazyKey for String {
+    #[inline]
+    fn file_path_key(&self) -> Option<&str> {
+        Some(self.as_str())
+    }
+
+    #[inline]
+    fn colon_prefix_file(&self) -> Option<&str> {
+        self.split_once(':').map(|(f, _)| f)
+    }
+
+    #[inline]
+    fn double_colon_prefix_file(&self) -> Option<&str> {
+        self.split_once("::").map(|(f, _)| f)
+    }
+}
+
+impl<A: Ord + Hash> LazyKey for (String, A) {
+    #[inline]
+    fn file_path_key(&self) -> Option<&str> {
+        Some(self.0.as_str())
+    }
+}
+
+impl<A: Ord + Hash, B: Ord + Hash> LazyKey for (String, A, B) {
+    #[inline]
+    fn file_path_key(&self) -> Option<&str> {
+        Some(self.0.as_str())
+    }
+}
+
+impl LazyKey for (LangFamily, String) {}
+
+impl LazyKey for (LangFamily, String, String) {
+    #[inline]
+    fn type_group_shard(&self, num_shards: u16) -> u16 {
+        type_group_shard_id(self.0, &self.1, num_shards)
+    }
+}
+
+impl LazyKey for super::structural::StructuralKey {}
+impl LazyKey for (u32, Vec<String>) {}
+
+/// Deterministic shard ID for `(family, type_name)` in `type_methods` / `type_fields`.
+#[inline]
+pub(super) fn type_group_shard_id(family: LangFamily, type_name: &str, num_shards: u16) -> u16 {
+    let mut h = DetHasher::new();
+    0x03u8.hash(&mut h);
+    family.hash(&mut h);
+    type_name.hash(&mut h);
+    (h.finish() % u64::from(num_shards.max(1))) as u16
+}
+
+/// Incremental per-table summary enabling O(1) `len()`, `is_empty()`, and
+/// whole-table fingerprint updates without scanning unhydrated shards.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub(super) struct TableMeta {
+    pub(super) len: usize,
+    pub(super) acc: u64,
+}
+
+#[inline]
+pub(super) fn entry_key_hash<K: Hash + ?Sized>(table: TableId, key: &K) -> u64 {
+    let mut h = DetHasher::new();
+    0x02u8.hash(&mut h);
+    (table as u16).hash(&mut h);
+    key.hash(&mut h);
+    h.finish()
+}
+
+#[inline]
+pub(super) const fn entry_acc_term(key_hash: u64, value_fp: u64) -> u64 {
+    splitmix64(key_hash ^ splitmix64(value_fp))
+}
+
+#[inline]
+pub(super) const fn whole_fingerprint_from_meta(meta: TableMeta) -> u64 {
+    non_zero(splitmix64(meta.acc ^ splitmix64(meta.len as u64)))
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum FileKeyMode {
+    DirectOrTuple,
+    ColonPrefix,
+    DoubleColonPrefix,
+}
+
+impl FileKeyMode {
+    #[inline]
+    pub(super) fn extract_file<Q: LazyKey + ?Sized>(self, key: &Q) -> Option<&str> {
+        match self {
+            Self::DirectOrTuple => key.file_path_key(),
+            Self::ColonPrefix => key.colon_prefix_file(),
+            Self::DoubleColonPrefix => key.double_colon_prefix_file(),
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(super) enum SharedShardMode {
+    ByBucket(u16),
+    ByTypeGroup(u16),
+}
+
+impl SharedShardMode {
+    #[inline]
+    pub(super) fn shard_id<Q: LazyKey + ?Sized>(self, table: TableId, key: &Q) -> u16 {
+        match self {
+            Self::ByBucket(n) => (bucket_id(table, key) % u64::from(n.max(1))) as u16,
+            Self::ByTypeGroup(n) => key.type_group_shard(n),
+        }
+    }
+}
+
+pub(super) enum LazyMapBacking<K: Ord, V> {
+    File {
+        cache: Arc<super::lazy_store::FileShardCache>,
+        mode: FileKeyMode,
+        select: fn(&super::lazy_store::FileResolverShard) -> &BTreeMap<K, V>,
+        /// Fast path for `file_symbols.contains_key` using `known_files`.
+        known_files_membership: bool,
+    },
+    Shared {
+        cache: Arc<super::lazy_store::SharedShardCache<K, V>>,
+        mode: SharedShardMode,
+    },
+}
+
+impl<K: Ord, V> fmt::Debug for LazyMapBacking<K, V> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File { .. } => f.write_str("LazyMapBacking::File"),
+            Self::Shared { .. } => f.write_str("LazyMapBacking::Shared"),
+        }
+    }
+}
+
+impl<K: Ord, V> Clone for LazyMapBacking<K, V> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::File {
+                cache,
+                mode,
+                select,
+                known_files_membership,
+            } => Self::File {
+                cache: Arc::clone(cache),
+                mode: *mode,
+                select: *select,
+                known_files_membership: *known_files_membership,
+            },
+            Self::Shared { cache, mode } => Self::Shared {
+                cache: Arc::clone(cache),
+                mode: *mode,
+            },
+        }
+    }
+}
+
+pub(super) enum LazySetBacking<K: Ord> {
+    File {
+        cache: Arc<super::lazy_store::FileShardCache>,
+        mode: FileKeyMode,
+        select: fn(&super::lazy_store::FileResolverShard) -> &BTreeSet<K>,
+    },
+}
+
+impl<K: Ord> fmt::Debug for LazySetBacking<K> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::File { .. } => f.write_str("LazySetBacking::File"),
+        }
+    }
+}
+
+impl<K: Ord> Clone for LazySetBacking<K> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::File {
+                cache,
+                mode,
+                select,
+            } => Self::File {
+                cache: Arc::clone(cache),
+                mode: *mode,
+                select: *select,
+            },
+        }
+    }
+}
+
 /// A `BTreeMap` whose reads are recorded into the active thread-local
 /// [`DepRecordGuard`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(bound(
+    serialize = "K: Serialize, V: Serialize",
+    deserialize = "K: Ord + Deserialize<'de>, V: Deserialize<'de>"
+))]
 pub(super) struct TrackedMap<K: Ord, V> {
     table: TableId,
     inner: BTreeMap<K, V>,
+    #[serde(skip)]
+    lazy: Option<LazyMapBacking<K, V>>,
+    #[serde(skip)]
+    lazy_len: usize,
 }
 
 impl<K: Ord, V> TrackedMap<K, V> {
@@ -573,15 +814,34 @@ impl<K: Ord, V> TrackedMap<K, V> {
         Self {
             table,
             inner: BTreeMap::new(),
+            lazy: None,
+            lazy_len: 0,
         }
+    }
+
+    pub(super) fn table_id(&self) -> TableId {
+        self.table
+    }
+
+    pub(super) fn attach_lazy(&mut self, backing: LazyMapBacking<K, V>, total_len: usize) {
+        self.lazy = Some(backing);
+        self.lazy_len = total_len;
+    }
+
+    pub(super) fn set_lazy_len(&mut self, total_len: usize) {
+        self.lazy_len = total_len;
     }
 
     pub(super) fn clear(&mut self) {
         self.inner.clear();
+        self.lazy = None;
+        self.lazy_len = 0;
     }
 
     pub(super) fn replace(&mut self, map: BTreeMap<K, V>) {
         self.inner = map;
+        self.lazy = None;
+        self.lazy_len = 0;
     }
 
     pub(super) fn as_untracked(&self) -> &BTreeMap<K, V> {
@@ -594,7 +854,11 @@ impl<K: Ord, V> TrackedMap<K, V> {
 
     pub(super) fn len(&self) -> usize {
         record_bucket(whole_bucket_id(self.table));
-        self.inner.len()
+        if self.lazy.is_some() {
+            self.lazy_len
+        } else {
+            self.inner.len()
+        }
     }
 
     pub(super) fn values_mut(&mut self) -> std::collections::btree_map::ValuesMut<'_, K, V> {
@@ -613,7 +877,11 @@ impl<K: Ord, V> TrackedMap<K, V> {
 
     pub(super) fn is_empty(&self) -> bool {
         record_bucket(whole_bucket_id(self.table));
-        self.inner.is_empty()
+        if self.lazy.is_some() {
+            self.lazy_len == 0
+        } else {
+            self.inner.is_empty()
+        }
     }
 }
 
@@ -637,28 +905,110 @@ impl<K: Ord, V> TrackedMap<K, V> {
     pub(super) fn get<Q>(&self, key: &Q) -> Option<&V>
     where
         K: Borrow<Q>,
-        Q: Ord + Hash + ?Sized,
+        Q: LazyKey + ?Sized,
     {
         record_bucket(bucket_id(self.table, key));
-        self.inner.get(key)
+        let Some(backing) = self.lazy.as_ref() else {
+            return self.inner.get(key);
+        };
+        match backing {
+            LazyMapBacking::File {
+                cache,
+                mode,
+                select,
+                ..
+            } => {
+                let file = mode.extract_file(key)?;
+                if cache.is_hydrated(file) {
+                    return self.inner.get(key);
+                }
+                let shard = cache.get_or_load(file)?;
+                select(shard).get(key)
+            }
+            LazyMapBacking::Shared { cache, mode } => {
+                let shard_id = mode.shard_id(self.table, key);
+                if cache.is_hydrated(shard_id) {
+                    return self.inner.get(key);
+                }
+                let shard = cache.get_or_load(shard_id)?;
+                shard.get(key)
+            }
+        }
     }
 
     pub(super) fn get_key_value<Q>(&self, key: &Q) -> Option<(&K, &V)>
     where
         K: Borrow<Q>,
-        Q: Ord + Hash + ?Sized,
+        Q: LazyKey + ?Sized,
     {
         record_bucket(bucket_id(self.table, key));
-        self.inner.get_key_value(key)
+        let Some(backing) = self.lazy.as_ref() else {
+            return self.inner.get_key_value(key);
+        };
+        match backing {
+            LazyMapBacking::File {
+                cache,
+                mode,
+                select,
+                ..
+            } => {
+                let file = mode.extract_file(key)?;
+                if cache.is_hydrated(file) {
+                    return self.inner.get_key_value(key);
+                }
+                let shard = cache.get_or_load(file)?;
+                select(shard).get_key_value(key)
+            }
+            LazyMapBacking::Shared { cache, mode } => {
+                let shard_id = mode.shard_id(self.table, key);
+                if cache.is_hydrated(shard_id) {
+                    return self.inner.get_key_value(key);
+                }
+                let shard = cache.get_or_load(shard_id)?;
+                shard.get_key_value(key)
+            }
+        }
     }
 
     pub(super) fn contains_key<Q>(&self, key: &Q) -> bool
     where
         K: Borrow<Q>,
-        Q: Ord + Hash + ?Sized,
+        Q: LazyKey + ?Sized,
     {
         record_bucket(bucket_id(self.table, key));
-        self.inner.contains_key(key)
+        let Some(backing) = self.lazy.as_ref() else {
+            return self.inner.contains_key(key);
+        };
+        match backing {
+            LazyMapBacking::File {
+                cache,
+                mode,
+                select,
+                known_files_membership,
+            } => {
+                let Some(file) = mode.extract_file(key) else {
+                    return false;
+                };
+                if cache.is_hydrated(file) {
+                    return self.inner.contains_key(key);
+                }
+                if *known_files_membership {
+                    return cache.contains_known_file(file);
+                }
+                cache
+                    .get_or_load(file)
+                    .is_some_and(|shard| select(shard).contains_key(key))
+            }
+            LazyMapBacking::Shared { cache, mode } => {
+                let shard_id = mode.shard_id(self.table, key);
+                if cache.is_hydrated(shard_id) {
+                    return self.inner.contains_key(key);
+                }
+                cache
+                    .get_or_load(shard_id)
+                    .is_some_and(|shard| shard.contains_key(key))
+            }
+        }
     }
 
     pub(super) fn range<T, R>(&self, range: R) -> std::collections::btree_map::Range<'_, K, V>
@@ -670,27 +1020,93 @@ impl<K: Ord, V> TrackedMap<K, V> {
         record_bucket(whole_bucket_id(self.table));
         self.inner.range(range)
     }
+
+    /// Lazy-safe prefix predicate for `{file}:...`-keyed tables (e.g.
+    /// `declared_types`, `scoped_receiver_types`, `field_initializers`).
+    /// Records the exact same `whole_bucket_id` as `.range(prefix..)`.
+    pub(super) fn any_key_with_colon_prefix<F>(&self, file: &str, prefix: &str, pred: F) -> bool
+    where
+        K: Borrow<str>,
+        F: Fn(&str) -> bool,
+    {
+        record_bucket(whole_bucket_id(self.table));
+        if let Some(LazyMapBacking::File { cache, select, .. }) = self.lazy.as_ref() {
+            if !cache.is_hydrated(file) {
+                let Some(shard) = cache.get_or_load(file) else {
+                    return false;
+                };
+                return select(shard)
+                    .range::<str, _>((
+                        std::ops::Bound::Included(prefix),
+                        std::ops::Bound::Unbounded,
+                    ))
+                    .take_while(|(k, _)| <K as Borrow<str>>::borrow(k).starts_with(prefix))
+                    .any(|(k, _)| pred(<K as Borrow<str>>::borrow(k)));
+            }
+        }
+        self.inner
+            .range::<str, _>((
+                std::ops::Bound::Included(prefix),
+                std::ops::Bound::Unbounded,
+            ))
+            .take_while(|(k, _)| <K as Borrow<str>>::borrow(k).starts_with(prefix))
+            .any(|(k, _)| pred(<K as Borrow<str>>::borrow(k)))
+    }
+}
+
+impl<V> TrackedMap<(LangFamily, String, String), V> {
+    /// Lazy-safe check for whether any method exists for `(family, type_name)`.
+    /// Records the exact same `whole_bucket_id` as `.range(...)`, while touching
+    /// only the single shard holding `(family, type_name)`.
+    pub(super) fn any_in_type_group(&self, family: LangFamily, type_name: &str) -> bool {
+        record_bucket(whole_bucket_id(self.table));
+        let lower = (family, type_name.to_string(), String::new());
+        if let Some(LazyMapBacking::Shared { cache, mode }) = self.lazy.as_ref() {
+            let shard_id = mode.shard_id(self.table, &lower);
+            if !cache.is_hydrated(shard_id) {
+                let Some(shard) = cache.get_or_load(shard_id) else {
+                    return false;
+                };
+                return shard
+                    .range(lower..)
+                    .next()
+                    .is_some_and(|((f, t, _), _)| *f == family && t == type_name);
+            }
+        }
+        self.inner
+            .range(lower..)
+            .next()
+            .is_some_and(|((f, t, _), _)| *f == family && t == type_name)
+    }
 }
 
 impl<K: Ord + Hash, V: Fingerprint> TrackedMap<K, V> {
-    pub(super) fn write_fingerprints(&self, out: &mut BucketMap) {
-        let mut whole = DetHasher::new();
-        self.inner.len().hash(&mut whole);
+    pub(super) fn write_fingerprints(&self, out: &mut BucketMap) -> TableMeta {
+        let mut acc = 0u64;
         for (k, v) in &self.inner {
             let bid = bucket_id(self.table, k);
             let vfp = fingerprint_of(v);
             put_fingerprint(out, bid, vfp);
-            bid.hash(&mut whole);
-            vfp.hash(&mut whole);
+            acc = acc.wrapping_add(entry_acc_term(entry_key_hash(self.table, k), vfp));
         }
-        put_fingerprint(out, whole_bucket_id(self.table), whole.finish_non_zero());
+        let meta = TableMeta {
+            len: self.inner.len(),
+            acc,
+        };
+        put_fingerprint(
+            out,
+            whole_bucket_id(self.table),
+            whole_fingerprint_from_meta(meta),
+        );
+        meta
     }
 
-    /// Recompute the bucket fingerprint for a single key (or remove it if absent)
-    /// and record the mutated bucket ID if the fingerprint changed.
+    /// Recompute the bucket fingerprint for a single key (or remove it if absent),
+    /// update `meta` in O(1), and record the mutated bucket ID if the fingerprint changed.
     pub(super) fn refresh_key_fingerprint<Q>(
         &self,
         key: &Q,
+        meta: &mut TableMeta,
         fps: &mut BucketMap,
         mutated: &mut BucketSet,
     ) where
@@ -704,28 +1120,32 @@ impl<K: Ord + Hash, V: Fingerprint> TrackedMap<K, V> {
             None => ABSENT_FINGERPRINT,
         };
         if old != new {
+            let kh = entry_key_hash(self.table, key);
+            if old != ABSENT_FINGERPRINT {
+                meta.acc = meta.acc.wrapping_sub(entry_acc_term(kh, old));
+                meta.len = meta.len.saturating_sub(1);
+            }
             if new == ABSENT_FINGERPRINT {
                 fps.remove(&bid);
             } else {
+                meta.acc = meta.acc.wrapping_add(entry_acc_term(kh, new));
+                meta.len += 1;
                 fps.insert(bid, new);
             }
             mutated.insert(bid);
         }
     }
 
-    /// Recompute only the whole-table bucket fingerprint (called when any key
-    /// in this table changed during a delta update).
-    pub(super) fn refresh_whole_fingerprint(&self, fps: &mut BucketMap, mutated: &mut BucketSet) {
-        let mut whole = DetHasher::new();
-        self.inner.len().hash(&mut whole);
-        for (k, v) in &self.inner {
-            let bid = bucket_id(self.table, k);
-            let vfp = fps.get(&bid).copied().unwrap_or_else(|| fingerprint_of(v));
-            bid.hash(&mut whole);
-            vfp.hash(&mut whole);
-        }
+    /// Recompute only the whole-table bucket fingerprint in O(1) from
+    /// [`TableMeta`], without scanning unhydrated shards.
+    pub(super) fn refresh_whole_fingerprint_from_meta(
+        &self,
+        meta: TableMeta,
+        fps: &mut BucketMap,
+        mutated: &mut BucketSet,
+    ) {
         let whole_bid = whole_bucket_id(self.table);
-        let new = whole.finish_non_zero();
+        let new = whole_fingerprint_from_meta(meta);
         let old = fps.get(&whole_bid).copied().unwrap_or(ABSENT_FINGERPRINT);
         if old != new {
             fps.insert(whole_bid, new);
@@ -743,9 +1163,14 @@ impl<K: Ord, V> Extend<(K, V)> for TrackedMap<K, V> {
 /// A `BTreeSet` whose reads are recorded into the active thread-local
 /// [`DepRecordGuard`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(bound(serialize = "K: Serialize", deserialize = "K: Ord + Deserialize<'de>"))]
 pub(super) struct TrackedSet<K: Ord> {
     table: TableId,
     inner: BTreeSet<K>,
+    #[serde(skip)]
+    lazy: Option<LazySetBacking<K>>,
+    #[serde(skip)]
+    lazy_len: usize,
 }
 
 impl<K: Ord> TrackedSet<K> {
@@ -753,15 +1178,34 @@ impl<K: Ord> TrackedSet<K> {
         Self {
             table,
             inner: BTreeSet::new(),
+            lazy: None,
+            lazy_len: 0,
         }
+    }
+
+    pub(super) fn table_id(&self) -> TableId {
+        self.table
+    }
+
+    pub(super) fn attach_lazy(&mut self, backing: LazySetBacking<K>, total_len: usize) {
+        self.lazy = Some(backing);
+        self.lazy_len = total_len;
+    }
+
+    pub(super) fn set_lazy_len(&mut self, total_len: usize) {
+        self.lazy_len = total_len;
     }
 
     pub(super) fn clear(&mut self) {
         self.inner.clear();
+        self.lazy = None;
+        self.lazy_len = 0;
     }
 
     pub(super) fn replace(&mut self, set: BTreeSet<K>) {
         self.inner = set;
+        self.lazy = None;
+        self.lazy_len = 0;
     }
 
     pub(super) fn as_untracked(&self) -> &BTreeSet<K> {
@@ -778,7 +1222,11 @@ impl<K: Ord> TrackedSet<K> {
 
     pub(super) fn is_empty(&self) -> bool {
         record_bucket(whole_bucket_id(self.table));
-        self.inner.is_empty()
+        if self.lazy.is_some() {
+            self.lazy_len == 0
+        } else {
+            self.inner.is_empty()
+        }
     }
 }
 
@@ -790,10 +1238,29 @@ impl<K: Ord> TrackedSet<K> {
     pub(super) fn contains<Q>(&self, value: &Q) -> bool
     where
         K: Borrow<Q>,
-        Q: Ord + Hash + ?Sized,
+        Q: LazyKey + ?Sized,
     {
         record_bucket(bucket_id(self.table, value));
-        self.inner.contains(value)
+        let Some(backing) = self.lazy.as_ref() else {
+            return self.inner.contains(value);
+        };
+        match backing {
+            LazySetBacking::File {
+                cache,
+                mode,
+                select,
+            } => {
+                let Some(file) = mode.extract_file(value) else {
+                    return false;
+                };
+                if cache.is_hydrated(file) {
+                    return self.inner.contains(value);
+                }
+                cache
+                    .get_or_load(file)
+                    .is_some_and(|shard| select(shard).contains(value))
+            }
+        }
     }
 
     pub(super) fn range<T, R>(&self, range: R) -> std::collections::btree_set::Range<'_, K>
@@ -807,21 +1274,57 @@ impl<K: Ord> TrackedSet<K> {
     }
 }
 
+impl TrackedSet<(String, String, String)> {
+    /// Lazy-safe check for whether any entry exists in `(file, scope, _)`.
+    /// Records the exact same `whole_bucket_id` as `.range(...)`.
+    pub(super) fn any_in_file_scope(&self, file: &str, scope: &str) -> bool {
+        record_bucket(whole_bucket_id(self.table));
+        let lower = (file.to_string(), scope.to_string(), String::new());
+        if let Some(LazySetBacking::File { cache, select, .. }) = self.lazy.as_ref() {
+            if !cache.is_hydrated(file) {
+                let Some(shard) = cache.get_or_load(file) else {
+                    return false;
+                };
+                return select(shard)
+                    .range(lower..)
+                    .next()
+                    .is_some_and(|(p, s, _)| p == file && s == scope);
+            }
+        }
+        self.inner
+            .range(lower..)
+            .next()
+            .is_some_and(|(p, s, _)| p == file && s == scope)
+    }
+}
+
 impl<K: Ord + Hash> TrackedSet<K> {
-    pub(super) fn write_fingerprints(&self, out: &mut BucketMap) {
-        let mut whole = DetHasher::new();
-        self.inner.len().hash(&mut whole);
+    pub(super) fn write_fingerprints(&self, out: &mut BucketMap) -> TableMeta {
+        let mut acc = 0u64;
         for k in &self.inner {
             let bid = bucket_id(self.table, k);
             put_fingerprint(out, bid, PRESENT_FINGERPRINT);
-            bid.hash(&mut whole);
+            acc = acc.wrapping_add(entry_acc_term(
+                entry_key_hash(self.table, k),
+                PRESENT_FINGERPRINT,
+            ));
         }
-        put_fingerprint(out, whole_bucket_id(self.table), whole.finish_non_zero());
+        let meta = TableMeta {
+            len: self.inner.len(),
+            acc,
+        };
+        put_fingerprint(
+            out,
+            whole_bucket_id(self.table),
+            whole_fingerprint_from_meta(meta),
+        );
+        meta
     }
 
     pub(super) fn refresh_key_fingerprint<Q>(
         &self,
         key: &Q,
+        meta: &mut TableMeta,
         fps: &mut BucketMap,
         mutated: &mut BucketSet,
     ) where
@@ -836,24 +1339,30 @@ impl<K: Ord + Hash> TrackedSet<K> {
             ABSENT_FINGERPRINT
         };
         if old != new {
+            let kh = entry_key_hash(self.table, key);
+            if old != ABSENT_FINGERPRINT {
+                meta.acc = meta.acc.wrapping_sub(entry_acc_term(kh, old));
+                meta.len = meta.len.saturating_sub(1);
+            }
             if new == ABSENT_FINGERPRINT {
                 fps.remove(&bid);
             } else {
+                meta.acc = meta.acc.wrapping_add(entry_acc_term(kh, new));
+                meta.len += 1;
                 fps.insert(bid, new);
             }
             mutated.insert(bid);
         }
     }
 
-    pub(super) fn refresh_whole_fingerprint(&self, fps: &mut BucketMap, mutated: &mut BucketSet) {
-        let mut whole = DetHasher::new();
-        self.inner.len().hash(&mut whole);
-        for k in &self.inner {
-            let bid = bucket_id(self.table, k);
-            bid.hash(&mut whole);
-        }
+    pub(super) fn refresh_whole_fingerprint_from_meta(
+        &self,
+        meta: TableMeta,
+        fps: &mut BucketMap,
+        mutated: &mut BucketSet,
+    ) {
         let whole_bid = whole_bucket_id(self.table);
-        let new = whole.finish_non_zero();
+        let new = whole_fingerprint_from_meta(meta);
         let old = fps.get(&whole_bid).copied().unwrap_or(ABSENT_FINGERPRINT);
         if old != new {
             fps.insert(whole_bid, new);

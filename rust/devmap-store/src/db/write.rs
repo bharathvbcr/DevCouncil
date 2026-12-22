@@ -1420,6 +1420,13 @@ impl Store {
             )));
         }
         let mut conn = lock_conn(&self.conn)?;
+        let narrow_delta_cache = self
+            .scoped_resolution_slice
+            .load(std::sync::atomic::Ordering::Acquire);
+        if narrow_delta_cache {
+            let _ = conn.pragma_update(None, "cache_size", -16_384i32);
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
         let used_memory_journal = if self.db_path.is_some() {
             let _charge = charge(&mut spent.commit);
             Self::try_enter_cold_memory_journal(&conn)?
@@ -1441,6 +1448,10 @@ impl Store {
             staged,
             &mut spent,
         );
+        if narrow_delta_cache {
+            let _ = conn.pragma_update(None, "cache_size", Self::CACHE_SIZE_KIB);
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        }
         // Back to WAL whether or not the write worked, following the
         // restore-on-failure pattern in `Store::convert_page_size`.
         let restored = if used_memory_journal {
@@ -5331,6 +5342,10 @@ impl Store {
                 ],
             )?;
             drop(snapshot_blob);
+            #[cfg(feature = "parse")]
+            if scoped_resolution_slice {
+                super::release_freed_heap_pages();
+            }
             drop(edge_snapshot_charge);
 
             let _summary_charge = charge(&mut spent.history);
@@ -5712,8 +5727,9 @@ impl Store {
                             ])?;
                         }
                     }
-                    let unresolved_inputs: Vec<crate::summary_snapshot::SummaryUnresolvedInput<'_>> =
-                        if scoped_resolution_slice {
+                    let unresolved_inputs: Vec<
+                        crate::summary_snapshot::SummaryUnresolvedInput<'_>,
+                    > = if scoped_resolution_slice {
                         live_unresolved_for_scoped
                             .as_deref()
                             .unwrap_or(&[])
@@ -5738,16 +5754,17 @@ impl Store {
                             })
                             .collect()
                     };
-                let summary_snapshot = crate::summary_snapshot::GenerationSummarySnapshot::build(
-                    gen_id,
-                    &live_file_inputs,
-                    live_symbol_names,
-                    &unresolved_inputs,
-                )
-                .map_err(refusal)?;
-                let summary_blob = summary_snapshot.encode_snapshot().map_err(refusal)?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO generation_summary_snapshots
+                    let summary_snapshot =
+                        crate::summary_snapshot::GenerationSummarySnapshot::build(
+                            gen_id,
+                            &live_file_inputs,
+                            live_symbol_names,
+                            &unresolved_inputs,
+                        )
+                        .map_err(refusal)?;
+                    let summary_blob = summary_snapshot.encode_snapshot().map_err(refusal)?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO generation_summary_snapshots
                  (generation_id, format_version, snapshot_blob)
                  VALUES (?1, ?2, ?3)",
                         params![
@@ -6071,10 +6088,10 @@ impl Store {
             }
         }
 
-        let staged_resolver_sidecar = self
-            .stage_delta_resolver_sidecar(
+        let cold_resolver_state = self
+            .prepare_cold_resolver_state(
                 opts.delta_state.as_ref(),
-                sidecars.resolver_snapshot_file.as_deref(),
+                sidecars.resolver_state_file.as_ref(),
             )
             .map_err(refusal)?;
 
@@ -6084,8 +6101,8 @@ impl Store {
             &mut path_ids,
             resolution,
             opts.delta_state.as_ref(),
-            staged_resolver_sidecar.as_ref().map(|s| s.sha256_hex()),
-            sidecars.resolver_snapshot_file.as_deref(),
+            self.db_path.as_deref(),
+            cold_resolver_state.as_deref(),
             sidecars.streamed_delta_file_state.as_deref(),
             &opts.deleted_paths,
         )?;
@@ -6094,11 +6111,10 @@ impl Store {
             let _charge = charge(&mut spent.commit);
             tx.commit()?;
         }
-        if let Some(staged_sidecar) = staged_resolver_sidecar {
-            staged_sidecar.commit().map_err(refusal)?;
+        if let Some(temp_file) = cold_resolver_state {
+            self.commit_cold_resolver_state(&temp_file)
+                .map_err(refusal)?;
         } else if opts.delta_state.is_none() {
-            // `Some` with neither a snapshot nor a patch means the resolver did
-            // not change: the committed metadata still binds this sidecar's digest.
             self.remove_delta_resolver_sidecar_if_present();
         }
         if let Ok(mut guard) = self.last_persist_stats.lock() {
@@ -6747,7 +6763,6 @@ impl Store {
         }
         loop_result
     }
-
 
     /// Load all live resolved edges from `edge_rows WHERE valid_to IS NULL`
     /// inside an active commit transaction. Only called when

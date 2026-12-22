@@ -550,6 +550,12 @@ pub(super) struct RustFileScope {
     exports: BTreeSet<String>,
 }
 
+impl RustFileScope {
+    pub(super) fn glob_specifiers(&self) -> Vec<String> {
+        self.globs.iter().map(|g| g.specifier.clone()).collect()
+    }
+}
+
 fn leading_supers(raw_import: &str) -> usize {
     let text = raw_import.trim();
     let text = text
@@ -4519,21 +4525,32 @@ impl Resolver {
             return;
         };
         let own_globs: Vec<String> = scope.globs.iter().map(|g| g.specifier.clone()).collect();
-        let globs: BTreeMap<&str, Vec<&str>> = self
-            .rust_site_scope
-            .as_untracked()
-            .iter()
-            .map(|(file, fscope)| {
-                (
-                    file.as_str(),
-                    fscope.globs.iter().map(|g| g.specifier.as_str()).collect(),
-                )
-            })
-            .chain(std::iter::once((
-                ext.file_path.as_str(),
-                own_globs.iter().map(|s| s.as_str()).collect(),
-            )))
-            .collect();
+        let globs: BTreeMap<&str, Vec<&str>> = if let Some(rt) = self.lazy_runtime.as_ref() {
+            rt.rust_file_glob_specifiers
+                .iter()
+                .filter(|(file, _)| file.as_str() != ext.file_path.as_str())
+                .map(|(file, specs)| (file.as_str(), specs.iter().map(String::as_str).collect()))
+                .chain(std::iter::once((
+                    ext.file_path.as_str(),
+                    own_globs.iter().map(|s| s.as_str()).collect(),
+                )))
+                .collect()
+        } else {
+            self.rust_site_scope
+                .as_untracked()
+                .iter()
+                .map(|(file, fscope)| {
+                    (
+                        file.as_str(),
+                        fscope.globs.iter().map(|g| g.specifier.as_str()).collect(),
+                    )
+                })
+                .chain(std::iter::once((
+                    ext.file_path.as_str(),
+                    own_globs.iter().map(|s| s.as_str()).collect(),
+                )))
+                .collect()
+        };
         let pass = MacroPass {
             globs,
             memo: RefCell::new(BTreeMap::new()),

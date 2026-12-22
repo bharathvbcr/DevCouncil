@@ -2343,6 +2343,7 @@ fn verify_and_install_staged_store(
     if let Some(resolver_sidecar) = devmap_store::resolver_snapshot_sidecar_path(db_path) {
         let _ = std::fs::remove_file(&resolver_sidecar);
     }
+    devmap_store::remove_resolver_state_sidecar_files(db_path);
 
     // Place any legacy resolution-reuse-* cache files safely under state_dir(root).
     // Delta reuse state now lives inside `devmap.sqlite` (`delta_resolution_meta`

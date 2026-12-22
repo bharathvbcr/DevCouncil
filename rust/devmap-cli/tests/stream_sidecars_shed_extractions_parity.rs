@@ -26,8 +26,8 @@ use devmap_resolve::resolver::{SeamIndexState, DEFAULT_RESOLUTION_CHUNK_SIZE};
 use devmap_resolve::{ResolutionLimits, Resolver};
 use devmap_store::reuse_cache::{DiskResolutionChunkSink, SpilledExtractionPayloadsBuilder};
 use devmap_store::{
-    encode_resolver_snapshot_zst_to_temp_file, encode_seam_state_zst, serialize_delta_limits_json,
-    serialize_delta_usage_json, DeltaGenerationPersist, GenerationWriteOpts, Store,
+    serialize_delta_limits_json, serialize_delta_usage_json,
+    write_indexed_resolver_state_to_temp_file, DeltaGenerationPersist, GenerationWriteOpts, Store,
 };
 use rusqlite::Connection;
 
@@ -292,7 +292,8 @@ fn streaming_sidecars_and_early_shedding_match_in_memory_and_leave_no_orphans() 
         .expect("streaming resolve");
     let sidecars = sink.finish().expect("finish chunk sink");
     let snap_file = Arc::new(
-        encode_resolver_snapshot_zst_to_temp_file(&stream_resolver).expect("spill snapshot"),
+        write_indexed_resolver_state_to_temp_file(&stream_resolver, None)
+            .expect("spill resolver state"),
     );
     let snap_path = snap_file.path().to_path_buf();
     assert!(snap_path.exists());
@@ -300,10 +301,16 @@ fn streaming_sidecars_and_early_shedding_match_in_memory_and_leave_no_orphans() 
     drop(stream_resolver);
 
     let seam_state = SeamIndexState::from_extractions(&slim_extractions);
+    let seam_file_entries = seam_state
+        .to_file_entries()
+        .into_iter()
+        .map(|(path, entry)| (path, Some(entry)))
+        .collect();
     let delta_persist = DeltaGenerationPersist {
-        resolver_snapshot_blob: None,
-        resolver_patch: None,
-        seam_state_blob: encode_seam_state_zst(&seam_state).expect("encode seam"),
+        resolver_state_file: None,
+        resolver_exported_shards: None,
+        resolver_delta_patch: None,
+        seam_file_entries,
         limits_json: serialize_delta_limits_json(&limits).expect("limits json"),
         usage_json: serialize_delta_usage_json(summary.budget).expect("usage json"),
         affected_file_deps: BTreeMap::new(),
@@ -362,7 +369,7 @@ fn streaming_sidecars_and_early_shedding_match_in_memory_and_leave_no_orphans() 
                 ..Default::default()
             },
             devmap_store::GenerationSidecars {
-                resolver_snapshot_file: Some(snap_file),
+                resolver_state_file: Some(snap_file),
                 streamed_delta_file_state: Some(delta_file_state),
                 streamed_extraction_payloads: Some(spilled),
                 streamed_unresolved: Some(unresolved_sidecar),

@@ -19,14 +19,21 @@
 //! 4. Recomputes fingerprints ONLY for touched buckets (and whole-table buckets
 //!    only for tables where at least one key fingerprint actually changed).
 
-use std::collections::{BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::hash::Hash;
 
 use devmap_extract::model::{
     rust_mod_declaration_name, Extraction, ParseOutcome, ReferenceKind, SymbolKind,
 };
 
-use super::deps::{self, BucketSet, DetHasher, Fingerprint, TrackedMap, TrackedSet};
+use super::deps::{
+    self, bucket_id, whole_bucket_id, BucketSet, DetHasher, Fingerprint, SharedShardMode, TableId,
+    TableMeta, TrackedMap, TrackedSet,
+};
+use super::lazy_store::{
+    GO_PACKAGE_METHODS_SHARDS, GO_PACKAGE_SYMBOLS_SHARDS, SELECTOR_SYMBOLS_SHARDS,
+    SYMBOL_INDEX_SHARDS, TYPE_FIELDS_SHARDS, TYPE_METHODS_SHARDS,
+};
 use super::snapshot::{DeltaIndexOutcome, FileSurfaceDigest};
 use super::{LangFamily, Resolver};
 
@@ -458,43 +465,83 @@ fn collect_set_prefix(set: &TrackedSet<String>, prefix: &str, out: &mut BTreeSet
     }
 }
 
-/// Refresh a set of keys in a `TrackedMap` and, if any key fingerprint changed,
-/// also refresh the table's whole-table bucket fingerprint.
+/// Hydrate the `bucket_fingerprints` shard owning `bid` if a lazy runtime is active.
+fn hydrate_bucket_shard(
+    rt: &mut Option<super::lazy_store::LazyResolverRuntime>,
+    fps: &mut deps::BucketMap,
+    bid: u64,
+) -> Result<(), String> {
+    let Some(rt) = rt.as_mut() else {
+        return Ok(());
+    };
+    let sid = super::lazy_store::shard_bucket_id(bid);
+    rt.dirty_bucket_shards.insert(sid);
+    if !rt.hydrated_bucket_shards.insert(sid) {
+        return Ok(());
+    }
+    if let Some(bytes) = rt.store.load_bucket_shard(sid)? {
+        let entries = super::lazy_store::decode_bucket_shard(sid, &bytes)
+            .map_err(|e| format!("decode bucket fingerprint shard {sid}: {e}"))?;
+        for (k, v) in entries {
+            fps.insert(k, v);
+        }
+    }
+    Ok(())
+}
+
+/// Refresh a set of keys in a `TrackedMap`, updating `table_meta` in O(1) and,
+/// if any key fingerprint changed, refreshing the whole-table bucket fingerprint.
 fn refresh_map_keys<K: Ord + Hash, V: Fingerprint>(
-    map: &TrackedMap<K, V>,
+    map: &mut TrackedMap<K, V>,
     keys: &BTreeSet<K>,
+    table_meta: &mut BTreeMap<u16, TableMeta>,
+    lazy_runtime: &mut Option<super::lazy_store::LazyResolverRuntime>,
     fps: &mut deps::BucketMap,
     mutated: &mut BucketSet,
 ) {
     if keys.is_empty() {
         return;
     }
+    let table = map.table_id();
+    let meta = table_meta.entry(table as u16).or_default();
     let before = mutated.len();
     for k in keys {
-        map.refresh_key_fingerprint(k, fps, mutated);
+        let _ = hydrate_bucket_shard(lazy_runtime, fps, bucket_id(table, k));
+        map.refresh_key_fingerprint(k, meta, fps, mutated);
     }
     if mutated.len() != before {
-        map.refresh_whole_fingerprint(fps, mutated);
+        let new_meta = *meta;
+        map.set_lazy_len(new_meta.len);
+        let _ = hydrate_bucket_shard(lazy_runtime, fps, whole_bucket_id(table));
+        map.refresh_whole_fingerprint_from_meta(new_meta, fps, mutated);
     }
 }
 
-/// Refresh a set of keys in a `TrackedSet` and, if any key fingerprint changed,
-/// also refresh the table's whole-table bucket fingerprint.
+/// Refresh a set of keys in a `TrackedSet`, updating `table_meta` in O(1) and,
+/// if any key fingerprint changed, refreshing the whole-table bucket fingerprint.
 fn refresh_set_keys<K: Ord + Hash>(
-    set: &TrackedSet<K>,
+    set: &mut TrackedSet<K>,
     keys: &BTreeSet<K>,
+    table_meta: &mut BTreeMap<u16, TableMeta>,
+    lazy_runtime: &mut Option<super::lazy_store::LazyResolverRuntime>,
     fps: &mut deps::BucketMap,
     mutated: &mut BucketSet,
 ) -> bool {
     if keys.is_empty() {
         return false;
     }
+    let table = set.table_id();
+    let meta = table_meta.entry(table as u16).or_default();
     let before = mutated.len();
     for k in keys {
-        set.refresh_key_fingerprint(k, fps, mutated);
+        let _ = hydrate_bucket_shard(lazy_runtime, fps, bucket_id(table, k));
+        set.refresh_key_fingerprint(k, meta, fps, mutated);
     }
     if mutated.len() != before {
-        set.refresh_whole_fingerprint(fps, mutated);
+        let new_meta = *meta;
+        set.set_lazy_len(new_meta.len);
+        let _ = hydrate_bucket_shard(lazy_runtime, fps, whole_bucket_id(table));
+        set.refresh_whole_fingerprint_from_meta(new_meta, fps, mutated);
         true
     } else {
         false
@@ -710,11 +757,20 @@ impl Resolver {
         let mut prior_exts: Vec<&Extraction> = Vec::with_capacity(changed.len());
         let mut surface_digests_changed = false;
         for ext in changed {
-            let Some(old_digest) = self.file_surface_digests.get(&ext.file_path) else {
-                return DeltaIndexOutcome::FallbackRequired(format!(
-                    "new file added: {}",
-                    ext.file_path
-                ));
+            let old_digest = match self.get_file_surface_digest(&ext.file_path) {
+                Ok(Some(d)) => d,
+                Ok(None) => {
+                    return DeltaIndexOutcome::FallbackRequired(format!(
+                        "new file added: {}",
+                        ext.file_path
+                    ));
+                }
+                Err(e) => {
+                    return DeltaIndexOutcome::FallbackRequired(format!(
+                        "failed to load surface digest for {}: {e}",
+                        ext.file_path
+                    ));
+                }
             };
             let Some(&prior_ext) = prior_by_path.get(ext.file_path.as_str()) else {
                 return DeltaIndexOutcome::FallbackRequired(format!(
@@ -770,6 +826,19 @@ impl Resolver {
             prior_exts.push(prior_ext);
         }
 
+        // Hydrate changed files BEFORE computing prior_keys so per-file tables
+        // (including `inert_values`) are present in-memory for removal.
+        if self.is_lazy() {
+            for ext in changed {
+                if let Err(e) = self.hydrate_file_for_delta(&ext.file_path) {
+                    return DeltaIndexOutcome::FallbackRequired(format!(
+                        "failed to hydrate file shard {}: {e}",
+                        ext.file_path
+                    ));
+                }
+            }
+        }
+
         // Compute prior shared-table keys on demand BEFORE mutating any table
         // (including `entry_names` and `inert_values`).
         let prior_keys: Vec<SharedTableKeys> = prior_exts
@@ -777,10 +846,69 @@ impl Resolver {
             .map(|ext| self.compute_shared_table_keys(ext))
             .collect();
 
-        // Build Pass2Universe once before mutating per-file entries (file path
-        // set is unchanged so `file_symbols.keys()` and `rust_crate_roots` are
-        // invariant).
-        let universe = self.build_pass2_universe();
+        // Hydrate all shared-table shards touched by either prior or incoming
+        // extractions BEFORE Phase 1 removal and Phase 2 re-insertion.
+        if self.is_lazy() {
+            let incoming_keys: Vec<SharedTableKeys> = changed
+                .iter()
+                .map(|ext| self.compute_shared_table_keys(ext))
+                .collect();
+            for keys in prior_keys.iter().chain(incoming_keys.iter()) {
+                for k in &keys.symbol_index_keys {
+                    let sid = SharedShardMode::ByBucket(SYMBOL_INDEX_SHARDS)
+                        .shard_id(TableId::SymbolIndex, k);
+                    if let Err(e) = self.hydrate_shared_shard_for_delta(TableId::SymbolIndex, sid) {
+                        return DeltaIndexOutcome::FallbackRequired(e);
+                    }
+                }
+                for k in &keys.selector_keys {
+                    let sid = SharedShardMode::ByBucket(SELECTOR_SYMBOLS_SHARDS)
+                        .shard_id(TableId::SelectorSymbols, k);
+                    if let Err(e) =
+                        self.hydrate_shared_shard_for_delta(TableId::SelectorSymbols, sid)
+                    {
+                        return DeltaIndexOutcome::FallbackRequired(e);
+                    }
+                }
+                for k in &keys.type_method_keys {
+                    let sid = SharedShardMode::ByTypeGroup(TYPE_METHODS_SHARDS)
+                        .shard_id(TableId::TypeMethods, k);
+                    if let Err(e) = self.hydrate_shared_shard_for_delta(TableId::TypeMethods, sid) {
+                        return DeltaIndexOutcome::FallbackRequired(e);
+                    }
+                }
+                for k in &keys.type_field_keys {
+                    let sid = SharedShardMode::ByTypeGroup(TYPE_FIELDS_SHARDS)
+                        .shard_id(TableId::TypeFields, k);
+                    if let Err(e) = self.hydrate_shared_shard_for_delta(TableId::TypeFields, sid) {
+                        return DeltaIndexOutcome::FallbackRequired(e);
+                    }
+                }
+                for k in &keys.go_package_symbol_keys {
+                    let sid = SharedShardMode::ByBucket(GO_PACKAGE_SYMBOLS_SHARDS)
+                        .shard_id(TableId::GoPackageSymbols, k);
+                    if let Err(e) =
+                        self.hydrate_shared_shard_for_delta(TableId::GoPackageSymbols, sid)
+                    {
+                        return DeltaIndexOutcome::FallbackRequired(e);
+                    }
+                }
+                for k in &keys.go_package_method_keys {
+                    let sid = SharedShardMode::ByBucket(GO_PACKAGE_METHODS_SHARDS)
+                        .shard_id(TableId::GoPackageMethods, k);
+                    if let Err(e) =
+                        self.hydrate_shared_shard_for_delta(TableId::GoPackageMethods, sid)
+                    {
+                        return DeltaIndexOutcome::FallbackRequired(e);
+                    }
+                }
+            }
+        }
+
+        // Build (or reuse cached) Pass2Universe once before mutating per-file
+        // entries (file path set is unchanged so `file_symbols.keys()` and
+        // `rust_crate_roots` are invariant).
+        let universe = self.get_or_build_pass2_universe();
 
         // Track every key touched across removal and re-insertion so we only
         // refresh mutated bucket fingerprints.
@@ -1219,236 +1347,492 @@ impl Resolver {
         // Phase 4: Recompute fingerprints ONLY for touched buckets.
         let mut mutated = BucketSet::default();
         let fps = &mut self.bucket_fingerprints;
+        let tm = &mut self.table_meta;
+        let rt = &mut self.lazy_runtime;
 
-        refresh_map_keys(&self.symbol_index, &t_symbol_index, fps, &mut mutated);
-        refresh_map_keys(&self.file_symbols, &t_file_symbols, fps, &mut mutated);
         refresh_map_keys(
-            &self.selector_symbols,
+            &mut self.symbol_index,
+            &t_symbol_index,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &mut self.file_symbols,
+            &t_file_symbols,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &mut self.selector_symbols,
             &t_selector_symbols,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(&self.entry_names, &t_entry_names, fps, &mut mutated);
-        refresh_map_keys(&self.type_methods, &t_type_methods, fps, &mut mutated);
-        refresh_map_keys(&self.type_fields, &t_type_fields, fps, &mut mutated);
-        refresh_map_keys(&self.go_package_symbols, &t_go_pkg_syms, fps, &mut mutated);
         refresh_map_keys(
-            &self.go_package_methods,
-            &t_go_pkg_methods,
+            &mut self.entry_names,
+            &t_entry_names,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
-        let inert_values_changed =
-            refresh_set_keys(&self.inert_values, &t_inert_values, fps, &mut mutated);
+        refresh_map_keys(
+            &mut self.type_methods,
+            &t_type_methods,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &mut self.type_fields,
+            &t_type_fields,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &mut self.go_package_symbols,
+            &t_go_pkg_syms,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &mut self.go_package_methods,
+            &t_go_pkg_methods,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
+        let inert_values_changed = refresh_set_keys(
+            &mut self.inert_values,
+            &t_inert_values,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
 
         // File-keyed tables.
         refresh_map_keys(
-            &self.path_module_bindings,
+            &mut self.path_module_bindings,
             &t_file_symbols,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(&self.py_search_dirs, &t_file_symbols, fps, &mut mutated);
-        refresh_map_keys(&self.rust_site_scope, &t_file_symbols, fps, &mut mutated);
+        refresh_map_keys(
+            &mut self.py_search_dirs,
+            &t_file_symbols,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &mut self.rust_site_scope,
+            &t_file_symbols,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
         refresh_set_keys(
-            &self.rust_impl_row_files,
+            &mut self.rust_impl_row_files,
             &t_file_symbols,
-            fps,
-            &mut mutated,
-        );
-        refresh_map_keys(&self.import_bindings, &t_file_symbols, fps, &mut mutated);
-        refresh_map_keys(&self.external_imports, &t_file_symbols, fps, &mut mutated);
-        refresh_map_keys(
-            &self.unindexed_local_imports,
-            &t_file_symbols,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
         refresh_map_keys(
-            &self.external_module_roots,
+            &mut self.import_bindings,
             &t_file_symbols,
-            fps,
-            &mut mutated,
-        );
-        refresh_map_keys(&self.local_module_roots, &t_file_symbols, fps, &mut mutated);
-        refresh_map_keys(
-            &self.rust_cargo_external_roots,
-            &t_file_symbols,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
         refresh_map_keys(
-            &self.python_import_binds,
+            &mut self.external_imports,
             &t_file_symbols,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
-        refresh_set_keys(&self.py_facts_extracted, &t_file_symbols, fps, &mut mutated);
-        refresh_map_keys(&self.js_objects, &t_file_symbols, fps, &mut mutated);
+        refresh_map_keys(
+            &mut self.unindexed_local_imports,
+            &t_file_symbols,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &mut self.external_module_roots,
+            &t_file_symbols,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &mut self.local_module_roots,
+            &t_file_symbols,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &mut self.rust_cargo_external_roots,
+            &t_file_symbols,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &mut self.python_import_binds,
+            &t_file_symbols,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
+        refresh_set_keys(
+            &mut self.py_facts_extracted,
+            &t_file_symbols,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &mut self.js_objects,
+            &t_file_symbols,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
 
         // Prefix-keyed tables.
-        refresh_map_keys(&self.receiver_types, &t_receiver_types, fps, &mut mutated);
         refresh_map_keys(
-            &self.scoped_receiver_types,
+            &mut self.receiver_types,
+            &t_receiver_types,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &mut self.scoped_receiver_types,
             &t_scoped_receiver_types,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
         refresh_set_keys(
-            &self.poisoned_receiver_keys,
+            &mut self.poisoned_receiver_keys,
             &t_poisoned_receiver_keys,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(&self.declared_types, &t_declared_types, fps, &mut mutated);
         refresh_map_keys(
-            &self.field_initializers,
+            &mut self.declared_types,
+            &t_declared_types,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &mut self.field_initializers,
             &t_field_initializers,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
 
         // Composite `(file, ...)`-keyed tables.
-        refresh_map_keys(&self.rust_signatures, &t_rust_signatures, fps, &mut mutated);
+        refresh_map_keys(
+            &mut self.rust_signatures,
+            &t_rust_signatures,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
         refresh_set_keys(
-            &self.unexported_symbols,
+            &mut self.unexported_symbols,
             &t_unexported_symbols,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
         refresh_set_keys(
-            &self.shared_identities,
+            &mut self.shared_identities,
             &t_shared_identities,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(&self.return_types, &t_return_types, fps, &mut mutated);
-        refresh_map_keys(&self.qualified_names, &t_qualified_names, fps, &mut mutated);
-        refresh_map_keys(&self.symbol_parents, &t_symbol_parents, fps, &mut mutated);
-        refresh_map_keys(&self.scope_children, &t_scope_children, fps, &mut mutated);
-        refresh_set_keys(&self.scope_locals, &t_scope_locals, fps, &mut mutated);
+        refresh_map_keys(
+            &mut self.return_types,
+            &t_return_types,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &mut self.qualified_names,
+            &t_qualified_names,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &mut self.symbol_parents,
+            &t_symbol_parents,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &mut self.scope_children,
+            &t_scope_children,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
         refresh_set_keys(
-            &self.uppercase_local_names,
+            &mut self.scope_locals,
+            &t_scope_locals,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
+        refresh_set_keys(
+            &mut self.uppercase_local_names,
             &t_uppercase_local_names,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(&self.value_imports, &t_value_imports, fps, &mut mutated);
         refresh_map_keys(
-            &self.module_value_types,
+            &mut self.value_imports,
+            &t_value_imports,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &mut self.module_value_types,
             &t_module_value_types,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
         refresh_map_keys(
-            &self.module_value_members,
+            &mut self.module_value_members,
             &t_module_value_members,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
         refresh_map_keys(
-            &self.module_value_factories,
+            &mut self.module_value_factories,
             &t_module_value_factories,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
         refresh_map_keys(
-            &self.rust_import_targets,
+            &mut self.rust_import_targets,
             &t_rust_import_targets,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
-        refresh_set_keys(&self.rust_cfg_bodies, &t_rust_cfg_bodies, fps, &mut mutated);
+        refresh_set_keys(
+            &mut self.rust_cfg_bodies,
+            &t_rust_cfg_bodies,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
         refresh_map_keys(
-            &self.rust_method_impls,
+            &mut self.rust_method_impls,
             &t_rust_method_impls,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
         refresh_map_keys(
-            &self.rust_local_bindings,
+            &mut self.rust_local_bindings,
             &t_rust_local_bindings,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
         refresh_map_keys(
-            &self.svelte_store_bindings,
+            &mut self.svelte_store_bindings,
             &t_svelte_store_bindings,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
         refresh_map_keys(
-            &self.svelte_store_factories,
+            &mut self.svelte_store_factories,
             &t_svelte_store_factories,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(&self.python_bases, &t_python_bases, fps, &mut mutated);
+        refresh_map_keys(
+            &mut self.python_bases,
+            &t_python_bases,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
         refresh_set_keys(
-            &self.python_decorated,
+            &mut self.python_decorated,
             &t_python_decorated,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
         refresh_map_keys(
-            &self.python_class_enclosers,
+            &mut self.python_class_enclosers,
             &t_python_class_enclosers,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
         refresh_map_keys(
-            &self.python_scoped_import_bindings,
+            &mut self.python_scoped_import_bindings,
             &t_python_scoped_imports,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
         refresh_set_keys(
-            &self.python_ambiguous_scoped_imports,
+            &mut self.python_ambiguous_scoped_imports,
             &t_python_ambiguous_scoped,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
         refresh_set_keys(
-            &self.py_local_rebindings,
+            &mut self.py_local_rebindings,
             &t_py_local_rebindings,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
         refresh_set_keys(
-            &self.py_multi_bound_locals,
+            &mut self.py_multi_bound_locals,
             &t_py_multi_bound_locals,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
         refresh_set_keys(
-            &self.py_callable_params,
+            &mut self.py_callable_params,
             &t_py_callable_params,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
-        refresh_map_keys(&self.py_attr_assigns, &t_py_attr_assigns, fps, &mut mutated);
         refresh_map_keys(
-            &self.py_tuple_unpacks,
+            &mut self.py_attr_assigns,
+            &t_py_attr_assigns,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &mut self.py_tuple_unpacks,
             &t_py_tuple_unpacks,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
         refresh_map_keys(
-            &self.py_return_shapes,
+            &mut self.py_return_shapes,
             &t_py_return_shapes,
-            fps,
-            &mut mutated,
-        );
-        refresh_map_keys(&self.py_fixtures, &t_py_fixtures, fps, &mut mutated);
-        refresh_set_keys(
-            &self.py_fixture_functions,
-            &t_py_fixture_functions,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
         refresh_map_keys(
-            &self.py_parametrized_params,
+            &mut self.py_fixtures,
+            &t_py_fixtures,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
+        refresh_set_keys(
+            &mut self.py_fixture_functions,
+            &t_py_fixture_functions,
+            tm,
+            rt,
+            fps,
+            &mut mutated,
+        );
+        refresh_map_keys(
+            &mut self.py_parametrized_params,
             &t_py_parametrized_params,
+            tm,
+            rt,
             fps,
             &mut mutated,
         );
