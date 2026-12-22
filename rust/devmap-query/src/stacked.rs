@@ -4239,6 +4239,7 @@ impl StackedStore {
             return Ok(None);
         };
         let built = Arc::new(merge_generation_edges(
+            &self.worktree_root,
             &base_index,
             &self.overlay,
             &self.base,
@@ -4863,7 +4864,8 @@ impl StackedStore {
         extractions.sort_by(|a, b| a.file_path.cmp(&b.file_path));
         cancel.check()?;
 
-        let mut resolver = devmap_resolve::Resolver::new();
+        let mut resolver = resolver_with_manifests(&self.worktree_root)?;
+        cancel.check()?;
         resolver.index_extractions(&extractions);
         cancel.check()?;
         let resolution = resolver.resolve_all(&extractions)?;
@@ -7414,10 +7416,20 @@ fn resolve_delta_stored_edges_with_affected(
     Ok(out)
 }
 
+/// A resolver that knows the worktree's manifests, as a build's does. Without
+/// them a call by package name (a Rust integration test's `my_crate::api::f()`),
+/// a tsconfig path or a Go module path binds to nothing.
+fn resolver_with_manifests(root: &Path) -> Result<devmap_resolve::Resolver> {
+    let mut resolver = devmap_resolve::Resolver::new();
+    resolver.index_project_manifests(&devmap_extract::collect_project_manifests(root)?);
+    Ok(resolver)
+}
+
 /// Full merged resolution fallback via `devmap_resolve::Resolver`, used when the
 /// affected file set reaches half of the corpus (matching `affected_closure` in
 /// `devmap-cli`).
 fn resolve_full_merged_edges(
+    root: &Path,
     base_index: &GenerationEdges,
     overlay: &WorktreeOverlay,
     base: &Store,
@@ -7455,7 +7467,8 @@ fn resolve_full_merged_edges(
     extractions.sort_by(|a, b| a.file_path.cmp(&b.file_path));
 
     cancel.check()?;
-    let mut resolver = devmap_resolve::Resolver::new();
+    let mut resolver = resolver_with_manifests(root)?;
+    cancel.check()?;
     resolver.index_extractions(&extractions);
     cancel.check()?;
     let res = resolver.resolve_all(&extractions)?;
@@ -7507,6 +7520,7 @@ fn resolve_full_merged_edges(
 /// This walks every base edge and materialises the survivors, so its cost grows
 /// with the base. `StackedStore::generation_edges_with_id` caches the result.
 fn merge_generation_edges(
+    root: &Path,
     base_index: &GenerationEdges,
     overlay: &WorktreeOverlay,
     base: &Store,
@@ -7659,7 +7673,7 @@ fn merge_generation_edges(
     // Requirement 6: fall back to full merged resolution when the affected set
     // reaches half of the corpus (or when an unresolved ledger query was capped).
     if (force_full_fallback && can_full_fallback) || exceeds_threshold(affected_base_files.len()) {
-        return resolve_full_merged_edges(base_index, overlay, base, generation, cancel);
+        return resolve_full_merged_edges(root, base_index, overlay, base, generation, cancel);
     }
 
     // Requirement 1 (transitive re-export chains) + Requirement 4: decode stored
@@ -7668,7 +7682,7 @@ fn merge_generation_edges(
     let mut affected_extractions: BTreeMap<String, Extraction> = BTreeMap::new();
     while !pending_decode.is_empty() {
         if exceeds_threshold(affected_base_files.len()) {
-            return resolve_full_merged_edges(base_index, overlay, base, generation, cancel);
+            return resolve_full_merged_edges(root, base_index, overlay, base, generation, cancel);
         }
         let wave = std::mem::take(&mut pending_decode);
         for path in wave {
@@ -13338,6 +13352,10 @@ mod tests {
             "full-engine-surfaces",
             &[
                 (
+                    "Cargo.toml",
+                    "[package]\nname = \"surfaces\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+                ),
+                (
                     "src/db.rs",
                     "pub fn run_query() -> i32 { 42 }\npub fn legacy_literal_holder() -> &'static str { \"OLD_SECRET_TAG\" }\n",
                 ),
@@ -13372,7 +13390,7 @@ mod tests {
         .unwrap();
         fs::write(
             lane.join("tests/smoke.rs"),
-            "#[test]\nfn test_handle_req() {\n    let _ = handle_req();\n}\n\n#[test]\nfn test_stream_pipeline() {\n    use crate::api::serve_stream;\n    let _ = serve_stream();\n}\n",
+            "#[test]\nfn test_handle_req() {\n    let _ = handle_req();\n}\n\n#[test]\nfn test_stream_pipeline() {\n    let _ = surfaces::api::serve_stream();\n}\n",
         )
         .unwrap();
         fs::remove_file(lane.join("src/obsolete.rs")).unwrap();
@@ -14263,6 +14281,7 @@ mod tests {
         for _ in 0..RUNS {
             let started = std::time::Instant::now();
             let merged = merge_generation_edges(
+                Path::new(env!("CARGO_MANIFEST_DIR")),
                 &base_index,
                 &overlay,
                 &base,
