@@ -682,6 +682,90 @@ impl PayloadStagingDb {
             .collect()
     }
 
+    /// Batch-resolve minimum call/reference `span.start_byte` offsets for
+    /// `(file_path, caller_symbol, callee_name)` tuples from staged extraction
+    /// frames so Stage 3 liveness can attach exact call-site byte offsets even
+    /// after [`Extraction::into_liveness_projection`] clears `calls`.
+    pub fn lookup_call_site_bytes_batch(&self, queries: &[(&str, &str, &str)]) -> Vec<Option<u32>> {
+        if queries.is_empty() {
+            return Vec::new();
+        }
+        let mut by_file: std::collections::HashMap<&str, Vec<(usize, &str, &str)>> =
+            std::collections::HashMap::new();
+        for (idx, &(file_path, caller_symbol, callee_name)) in queries.iter().enumerate() {
+            by_file
+                .entry(file_path)
+                .or_default()
+                .push((idx, caller_symbol, callee_name));
+        }
+
+        let conn = self.connection();
+        let mut stmt = match conn.prepare_cached(
+            "SELECT extraction_frame FROM staged_payloads WHERE file_path = ?1 LIMIT 1",
+        ) {
+            Ok(stmt) => stmt,
+            Err(_) => return vec![None; queries.len()],
+        };
+        let mut raw_tasks: Vec<(&str, Vec<u8>, Vec<(usize, &str, &str)>)> =
+            Vec::with_capacity(by_file.len());
+        for (file_path, file_queries) in by_file {
+            let frame_opt: Option<Vec<u8>> = stmt
+                .query_row(params![file_path], |row| row.get::<_, Vec<u8>>(0))
+                .ok();
+            if let Some(frame) = frame_opt {
+                raw_tasks.push((file_path, frame, file_queries));
+            }
+        }
+        drop(stmt);
+
+        let per_file: Vec<Vec<(usize, Option<u32>)>> = raw_tasks
+            .into_par_iter()
+            .map(|(file_path, frame, file_queries)| {
+                let Ok(json) = inflate_json_frame(&frame, file_path) else {
+                    return Vec::new();
+                };
+                let Ok(ext) = serde_json::from_str::<Extraction>(&json) else {
+                    return Vec::new();
+                };
+                file_queries
+                    .into_iter()
+                    .map(|(idx, caller_symbol, callee_name)| {
+                        let call_byte = ext
+                            .calls
+                            .iter()
+                            .filter(|c| {
+                                c.callee_name == callee_name
+                                    && c.caller_symbol.as_deref() == Some(caller_symbol)
+                            })
+                            .map(|c| c.span.start_byte)
+                            .min()
+                            .and_then(|b| u32::try_from(b).ok());
+                        let byte = call_byte.or_else(|| {
+                            ext.references
+                                .iter()
+                                .filter(|r| {
+                                    r.name == callee_name
+                                        && r.enclosing_symbol.as_deref() == Some(caller_symbol)
+                                })
+                                .map(|r| r.span.start_byte)
+                                .min()
+                                .and_then(|b| u32::try_from(b).ok())
+                        });
+                        (idx, byte)
+                    })
+                    .collect()
+            })
+            .collect();
+
+        let mut results = vec![None; queries.len()];
+        for entries in per_file {
+            for (idx, byte) in entries {
+                results[idx] = byte;
+            }
+        }
+        results
+    }
+
     /// Returns whether any staged file matching `!skip_paths.contains(path)`
     /// has insertable literals.
     pub(crate) fn has_insertable_literals_excluding(

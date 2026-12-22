@@ -17,24 +17,6 @@ impl Resolver {
         );
     }
 
-    /// Stream-index a corpus whose heavy per-file arrays (`calls`, `references`,
-    /// `local_bindings`, `literals`, etc.) have been spilled to a Stage 1
-    /// sidecar. `slim_extractions` holds the corpus-level metadata (`symbols`,
-    /// `imports`, `exports`, `rust_scope_facts`, etc.) while `load_chunk`
-    /// materializes bounded windows of full [`Extraction`]s for Pass 1,
-    /// Pass 2, Rust local bindings, and surface digests.
-    pub fn index_extractions_streaming<E, F>(
-        &mut self,
-        slim_extractions: &[Extraction],
-        chunk_size: usize,
-        load_chunk: F,
-    ) -> Result<(), E>
-    where
-        F: FnMut(std::ops::Range<usize>) -> Result<Vec<Extraction>, E>,
-    {
-        self.index_extractions_inner(slim_extractions, chunk_size.max(1), Some(load_chunk))
-    }
-
     fn index_extractions_inner<E, F>(
         &mut self,
         extractions: &[Extraction],

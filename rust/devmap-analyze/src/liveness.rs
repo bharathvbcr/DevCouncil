@@ -3786,10 +3786,8 @@ fn called_and_ambiguous_symbols_with_summary<R: ResolutionView>(
                                 u.source_file.to_string(),
                                 format!("{type_name}.{}", u.callee_name),
                             ));
-                            called_symbols.insert((
-                                u.source_file.to_string(),
-                                u.callee_name.to_string(),
-                            ));
+                            called_symbols
+                                .insert((u.source_file.to_string(), u.callee_name.to_string()));
                         }
                     }
                 }
@@ -4610,22 +4608,6 @@ pub fn analyze_liveness_with_coverage_view<R: ResolutionView>(
     discovery: DiscoveryCoverage,
 ) -> LivenessOutcome {
     analyze_liveness_inner(extractions, resolution, None, None, discovery)
-}
-
-pub fn analyze_liveness_with_coverage_streaming(
-    extractions: &[Extraction],
-    resolution: &ResolutionResult,
-    unresolved_summary: &UnresolvedAnalysisSummary,
-    site_byte_lookup: Option<SiteByteLookup<'_>>,
-    discovery: DiscoveryCoverage,
-) -> LivenessOutcome {
-    analyze_liveness_with_coverage_streaming_view(
-        extractions,
-        resolution,
-        unresolved_summary,
-        site_byte_lookup,
-        discovery,
-    )
 }
 
 pub fn analyze_liveness_with_coverage_streaming_view<R: ResolutionView>(
