@@ -99,6 +99,7 @@ type Result struct {
 	RangeGitErr  error
 	Report       prgate.Report
 	Blast        *devmap.Blast
+	BuildReport  *devmap.BuildReport
 }
 
 // Run executes the full PR gate verification and DevMap blast pipeline once
@@ -259,6 +260,7 @@ func Run(ctx context.Context, opts Options) Result {
 	var (
 		blast         *devmap.Blast
 		blastErr      error
+		buildReport   *devmap.BuildReport
 		diffCheck     *devmap.DiffCheck
 		diffCheckErr  error
 		previews      []prgate.PreviewCheckResult
@@ -295,7 +297,9 @@ func Run(ctx context.Context, opts Options) Result {
 			defer dm.Close()
 
 			if opts.BuildIndex {
-				if _, buildErr := dm.Build(runCtx, timeout); buildErr != nil {
+				var buildErr error
+				buildReport, buildErr = dm.Build(runCtx, timeout)
+				if buildErr != nil {
 					blastErr = fmt.Errorf("devmap build: %w", buildErr)
 					diffCheckErr = blastErr
 					diagErr = blastErr
@@ -436,6 +440,7 @@ func Run(ctx context.Context, opts Options) Result {
 		RangeGitErr:  rangeGitErr,
 		Report:       rep,
 		Blast:        blast,
+		BuildReport:  buildReport,
 	}
 }
 

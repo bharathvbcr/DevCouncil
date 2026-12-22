@@ -87,6 +87,7 @@ pub use scoped_attribution::{
     build_scoped_attribution_buckets, build_scoped_attribution_buckets_view, AttributionScopeKind,
     ScopedAttributionBucket, ScopedAttributionIndex, ScopedAttributionSite, ScopedAttributionStreamBuilder, ScopedBucketKey,
 };
+pub use seed::{snapshot_files, STORE_FILE_NAME};
 pub use summary_snapshot::{
     GenerationSummarySnapshot, GenerationSummarySnapshotBuilder, SummaryFileInput, SummaryFileMeta,
     SummaryUnattributedSite, SummaryUnresolvedInput, SUMMARY_SNAPSHOT_FORMAT_VERSION,
