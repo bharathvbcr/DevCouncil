@@ -14,10 +14,11 @@ package verify
 // unsupported_verification_method gap. There is no third outcome where a
 // criterion is simply not looked at.
 //
-// A caller may opt a run into an evidence bundle (Input.Evidence). Then the
-// criteria the verification commands would discharge are judged on their own
-// verdicts in the checked bundle instead, and passing commands do not stand in
-// for one the bundle does not prove.
+// A caller may opt a run into an evidence bundle (Input.Evidence). Then a
+// criterion the verification commands would discharge must also pass on its
+// own verdict in the checked bundle. The bundle is a further requirement and
+// never a substitute: passing commands do not stand in for a criterion it does
+// not prove, and it does not stand in for commands that discharge nothing.
 
 import (
 	"context"
@@ -519,10 +520,13 @@ func judgeEvidence(acID string, report *dcverify.EvidenceCheckResponse, checkErr
 // could read is not one with nothing to prove.
 //
 // evidence and evidenceErr are the checked bundle, both nil when the caller
-// supplied none. With either set the commands discharge no criterion.
-func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequirements, readErr error, commands []string, commandsPassed bool, reviews ReviewEvidence, evidence *dcverify.EvidenceCheckResponse, evidenceErr error) ([]Gap, string) {
+// supplied none. With either set, an automated criterion needs both: what the
+// commands would discharge without a bundle, and its own passing verdict in
+// this one. bundleJudged counts the criteria the bundle was asked about; zero
+// means it proved nothing for this task.
+func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequirements, readErr error, commands []string, commandsPassed bool, reviews ReviewEvidence, evidence *dcverify.EvidenceCheckResponse, evidenceErr error) (gaps []Gap, mode string, bundleJudged int) {
 	if len(claimed) == 0 {
-		return nil, verificationModeCoarse
+		return nil, verificationModeCoarse, 0
 	}
 	haveEvidence := evidence != nil || evidenceErr != nil
 	type located struct {
@@ -552,7 +556,6 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 		}
 	}
 
-	var gaps []Gap
 	var discharged []string
 	// provedByBundle and unproved count the criteria that are, or for one that
 	// could not be read may be, automated.
@@ -628,7 +631,34 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 			} else if g := reviewFindingsGap(taskID, acID, &reqID, record); g != nil {
 				gaps = append(gaps, *g)
 			}
-		case haveEvidence:
+		default:
+			// What the commands alone establish, exactly as without a bundle.
+			commandsWhy := ""
+			switch {
+			case len(commands) == 0:
+				commandsWhy = "the task has no expected_tests or allowed_commands to run"
+			case !commandsPassed:
+				commandsWhy = "a verification command failed or could not run"
+			case executor == executorTestCommands && !hasAttestedTestRunner(commands):
+				commandsWhy = "no attested test-runner command ran (commands such as 'true' cannot discharge " + method + " criteria)"
+			}
+			if commandsWhy != "" {
+				// A bundle is a further requirement, never a substitute: what
+				// the commands do not establish it cannot supply.
+				if haveEvidence {
+					bundleJudged++
+					unproved++
+				}
+				gaps = append(gaps, unprovenCriterion(taskID, acID, &reqID, &method, found.criterion.Required,
+					"Acceptance criterion "+acID+" ("+method+") has no passing evidence: "+commandsWhy+".",
+					[]string{commandsWhy}))
+				continue
+			}
+			if !haveEvidence {
+				discharged = append(discharged, acID)
+				continue
+			}
+			bundleJudged++
 			why, reasons := judgeEvidence(acID, evidence, evidenceErr)
 			if why == "" {
 				provedByBundle++
@@ -640,20 +670,6 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 				reasons)
 			gap.RecommendedFix = "Supply an evidence bundle that dcverify evidence-check passes and that proves " + acID + "."
 			gaps = append(gaps, gap)
-		case executor == executorTestCommands && commandsPassed && hasAttestedTestRunner(commands):
-			discharged = append(discharged, acID)
-		case executor == executorCommands && commandsPassed:
-			discharged = append(discharged, acID)
-		default:
-			why := "a verification command failed or could not run"
-			if len(commands) == 0 {
-				why = "the task has no expected_tests or allowed_commands to run"
-			} else if executor == executorTestCommands && commandsPassed {
-				why = "no attested test-runner command ran (commands such as 'true' cannot discharge " + method + " criteria)"
-			}
-			gaps = append(gaps, unprovenCriterion(taskID, acID, &reqID, &method, found.criterion.Required,
-				"Acceptance criterion "+acID+" ("+method+") has no passing evidence: "+why+".",
-				[]string{why}))
 		}
 	}
 	if len(discharged) > 0 {
@@ -669,10 +685,11 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 			Blocking:       false,
 		})
 	}
+	mode = verificationModeCoarse
 	if provedByBundle > 0 && unproved == 0 {
-		return gaps, verificationModeEvidence
+		mode = verificationModeEvidence
 	}
-	return gaps, verificationModeCoarse
+	return gaps, mode, bundleJudged
 }
 
 func hasAttestedTestRunner(commands []string) bool {

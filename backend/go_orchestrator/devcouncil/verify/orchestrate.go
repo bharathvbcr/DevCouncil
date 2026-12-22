@@ -355,9 +355,19 @@ func Run(ctx context.Context, in Input) (gaps []Gap, meta runMeta) {
 	}
 	commandsPassed := len(commands) > 0 && len(commandGaps) == 0
 	evidenceReport, evidenceErr := checkEvidence(ctx, in)
-	criteriaGaps, verificationMode := dispatchCriteria(taskID, claimed, in.Requirements, in.RequirementsErr,
+	criteriaGaps, verificationMode, bundleJudged := dispatchCriteria(taskID, claimed, in.Requirements, in.RequirementsErr,
 		commands, commandsPassed, in.Reviews, evidenceReport, evidenceErr)
 	gaps = append(gaps, criteriaGaps...)
+	if (evidenceReport != nil || evidenceErr != nil) && bundleJudged == 0 {
+		// The operator asked for this proof and nothing consumed it. Saying
+		// nothing would let the run read as one the bundle backed.
+		reason := "an evidence bundle was supplied but the task claims no unit_test, integration_test or " +
+			"static_check criterion it could prove"
+		if evidenceErr != nil {
+			reason += "; it could not be checked either: " + evidenceErr.Error()
+		}
+		meta.DegradedReasons = append(meta.DegradedReasons, reason)
+	}
 	if in.VerificationConfig.Rigor.IsEnabled() &&
 		in.VerificationConfig.Rigor.ReviewerRequiredOnHard &&
 		strings.EqualFold(strings.TrimSpace(meta.Difficulty), "hard") {

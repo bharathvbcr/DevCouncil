@@ -283,6 +283,82 @@ func TestPassingCommandsDoNotStandInForABundleThatDoesNotProve(t *testing.T) {
 	}
 }
 
+// The bundle, its contract and every expected value come from whoever runs
+// verify. A passing one must not discharge what the commands alone would not:
+// without it both of these runs block, and with it they still do.
+func TestAPassingBundleDoesNotStandInForTheCommands(t *testing.T) {
+	passing := func() *dcverify.EvidenceCheckResponse {
+		return evidenceReport(dcverify.EvidenceVerdictPassed,
+			evidenceCriterion("AC-1", dcverify.EvidenceVerdictPassed, "matched"))
+	}
+	for name, tc := range map[string]struct {
+		method   dc.VerificationMethod
+		commands []string
+		want     string
+	}{
+		"unit_test, only true":        {dc.VerifyUnitTest, []string{"true"}, "no attested test-runner command ran"},
+		"integration_test, only true": {dc.VerifyIntegrationTest, []string{"true"}, "no attested test-runner command ran"},
+		"unit_test, no commands":      {dc.VerifyUnitTest, nil, "no expected_tests or allowed_commands"},
+		"static_check, no commands":   {dc.VerifyStaticCheck, nil, "no expected_tests or allowed_commands"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			without := criterionInput(tc.method, true, 0, tc.commands...)
+			baseline, _ := verify.Run(context.Background(), without)
+			if status, _ := verify.StatusFromGaps(baseline, "enforce"); status != "blocked" {
+				t.Fatalf("without a bundle status=%s, want blocked: %+v", status, baseline)
+			}
+
+			in := criterionInput(tc.method, true, 0, tc.commands...)
+			in.EvidenceReport = passing()
+			gaps, meta := verify.Run(context.Background(), in)
+			if status, passed := verify.StatusFromGaps(gaps, meta.GateMode); status != "blocked" || passed {
+				t.Fatalf("a passing bundle gave status=%s passed=%v: %+v", status, passed, gaps)
+			}
+			unproven := gapsOfType(gaps, "acceptance_criteria_unproven")
+			if len(unproven) != 1 || !unproven[0].Blocking {
+				t.Fatalf("want one blocking acceptance_criteria_unproven, got %+v", gaps)
+			}
+			if got := strings.Join(unproven[0].Evidence, "\n"); !strings.Contains(got, tc.want) {
+				t.Errorf("evidence %q does not say %q", got, tc.want)
+			}
+			if meta.VerificationMode != "coarse" {
+				t.Errorf("verification_mode = %q for an unproven criterion", meta.VerificationMode)
+			}
+		})
+	}
+}
+
+// A bundle the task has no criterion for proves nothing. The run says so
+// rather than reading as one the bundle backed.
+func TestABundleNothingConsumesDegradesTheRun(t *testing.T) {
+	for name, claimed := range map[string][]string{"no criteria": nil, "only manual": {"AC-1"}} {
+		t.Run(name, func(t *testing.T) {
+			in := criterionInput(dc.VerifyManual, false, 0, "go test ./...")
+			in.Task.AcceptanceCriterionIDs = claimed
+			in.EvidenceErr = errors.New("dcverify exited 2")
+			_, meta := verify.Run(context.Background(), in)
+			found := false
+			for _, r := range meta.DegradedReasons {
+				if strings.Contains(r, "an evidence bundle was supplied") && strings.Contains(r, "dcverify exited 2") {
+					found = true
+				}
+			}
+			if !found {
+				t.Errorf("degraded reasons do not name the unused bundle: %q", meta.DegradedReasons)
+			}
+
+			in = criterionInput(dc.VerifyManual, false, 0, "go test ./...")
+			in.Task.AcceptanceCriterionIDs = claimed
+			_, meta = verify.Run(context.Background(), in)
+			for _, r := range meta.DegradedReasons {
+				if strings.Contains(r, "evidence bundle") {
+					t.Errorf("a run without a bundle names one: %q", r)
+				}
+			}
+		})
+	}
+}
+
 func TestABundleDoesNotHideAFailingCommand(t *testing.T) {
 	in := criterionInput(dc.VerifyUnitTest, true, 1, "go test ./...")
 	in.EvidenceReport = evidenceReport(dcverify.EvidenceVerdictPassed,

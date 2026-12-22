@@ -179,8 +179,8 @@ Usage:
                     [--evidence-contract PATH --evidence-bundle PATH --evidence-artifacts-root DIR
                      --expected-contract-sha256 HEX --expected-capability-sha256 HEX
                      --expected-run-id ID --expected-session-id ID --expected-epoch N]
-                                   The evidence flags go together: the bundle, not the commands passing,
-                                   then proves each automated acceptance criterion
+                                   The evidence flags go together: each automated acceptance criterion
+                                   must then be proved by the bundle as well as by the commands passing
   devcouncil pr-gate --base SHA [--head SHA] [--repo DIR] [--mode enforce|advisory|off]
                                    Deterministic static PR verification gate (JSON, Markdown, SARIF, annotations)
   devcouncil grep PATTERN [--json] [--path DIR] [--max N] [--ignore-case]
@@ -1135,7 +1135,9 @@ func runVerify(args []string) int {
 	var evidence verifyEvidenceFlags
 	for i := 0; i < len(args); i++ {
 		if evidence.known(args[i]) {
-			if i+1 >= len(args) {
+			// A value that looks like a flag is the next flag: taking it would
+			// swallow it and hand dcverify an option where it expects a value.
+			if i+1 >= len(args) || strings.HasPrefix(args[i+1], "-") {
 				console.Errorf("%s needs a value\n", args[i])
 				return 2
 			}

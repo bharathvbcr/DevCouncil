@@ -129,6 +129,8 @@ func TestVerifyRefusesAnIncompleteEvidenceBundle(t *testing.T) {
 		without := append(append([]string{}, complete[:i]...), complete[i+2:]...)
 		refused["without "+name] = append(without, "|"+name)
 		refused["valueless "+name] = []string{name, "|" + name}
+		// The next flag is not this one's value.
+		refused["flag for a value "+name] = []string{name, "--json", "|" + name}
 	}
 	for _, epoch := range []string{"0", "-1", "x"} {
 		args := completeEvidenceFlags()

@@ -268,8 +268,9 @@ type EvidenceBundle struct {
 // VerifyOptions carries the opt-in parts of a verify. The zero value is the
 // default run, the one VerifyTask and RunCLI make.
 type VerifyOptions struct {
-	// Evidence, when set, is the only thing that discharges the task's
-	// unit_test, integration_test and static_check criteria.
+	// Evidence, when set, must prove each of the task's unit_test,
+	// integration_test and static_check criteria in addition to the
+	// verification commands discharging it. It never replaces the commands.
 	Evidence *EvidenceBundle
 }
 
@@ -333,8 +334,8 @@ type Input struct {
 
 	// Evidence opts the run into per-criterion proof: Run has Rigor check the
 	// bundle, and each unit_test, integration_test and static_check criterion
-	// is judged on its own verdict in it. Nil, the default, leaves them to the
-	// verification commands.
+	// must pass on its own verdict in it as well as being discharged by the
+	// verification commands. Nil, the default, leaves them to the commands.
 	Evidence *EvidenceBundle
 	// EvidenceReport and EvidenceErr are that check already made. When either
 	// is set, Run uses it and does not call Rigor for one.
