@@ -4,7 +4,7 @@
 mod v45_shape;
 
 use devmap_analyze::analyze;
-use devmap_extract::{extract_file, Extraction};
+use devmap_extract::{extract_file, Extraction, SymbolKind};
 use devmap_resolve::Resolver;
 use devmap_store::payload_stage::PayloadStagingDb;
 use devmap_store::reuse_cache::SpilledExtractionPayloads;
@@ -153,8 +153,7 @@ fn index_keeps_its_own_text(conn: &Connection) -> bool {
 }
 
 /// The symbol index is rebuilt without the text it copied, and one too damaged
-/// to rebuild is left for `repair_fts`: the rest of the store still migrates
-/// for the open that repair makes.
+/// to rebuild is left for `repair_fts` rather than refusing the whole store.
 #[test]
 fn the_symbol_index_loses_its_text_and_a_damaged_one_waits_for_repair() {
     let dir = scratch("fts");
@@ -187,15 +186,7 @@ fn the_symbol_index_loses_its_text_and_a_damaged_one_waits_for_repair() {
                     .unwrap();
             }
         }
-        let store = if damaged {
-            assert!(
-                Store::open(&db).is_err(),
-                "a strict open refuses a damaged index, as at every schema"
-            );
-            Store::open_tolerating_full_text_damage(&db).unwrap()
-        } else {
-            Store::open(&db).unwrap()
-        };
+        let store = Store::open(&db).unwrap();
         assert!(!moved_rows(&db)[0].is_empty(), "the edges read either way");
         if damaged {
             assert!(index_keeps_its_own_text(&Connection::open(&db).unwrap()));
@@ -458,4 +449,66 @@ fn stripping_refuses_a_literal_relation_it_did_not_empty() {
     let error = devmap_store::seed::strip_staged_literals(&db).unwrap_err();
     assert!(error.to_string().contains("payload_literals"), "{error:#}");
     let _ = fs::remove_dir_all(&dir);
+}
+
+/// Both lookups are keyed by the symbol's file, so what another file holds
+/// under the same reach must not leak in, nor a missing file read as clean.
+#[test]
+fn a_symbol_is_looked_up_in_the_file_it_is_named_with() {
+    let store = Store::open_in_memory().unwrap();
+    let files = vec![
+        extract_file(
+            "kernel.rs",
+            "pub fn run() -> &'static str {\n    \"blur_pass\"\n}\n",
+        ),
+        extract_file(
+            "prose.rs",
+            "fn note() -> &'static str {\n    \"not an identifier\"\n}\n",
+        ),
+    ];
+    let function = |at: usize| {
+        files[at]
+            .symbols
+            .iter()
+            .find(|symbol| symbol.kind == SymbolKind::Function)
+            .unwrap()
+    };
+    let name_in = |at: usize| function(at).qualified_name.clone();
+    let (run, note) = (name_in(0), name_in(1));
+    commit(&store, &files);
+    let generation = store.latest_generation_id().unwrap().unwrap();
+    let writes = |symbols: &[(&str, &str)]| {
+        store
+            .writes_identifier_literal_in(generation, symbols)
+            .unwrap()
+    };
+    assert_eq!(writes(&[(&run, "kernel.rs")]), Some(true));
+    assert_eq!(writes(&[(&note, "prose.rs")]), Some(false));
+    assert_eq!(writes(&[(&run, "prose.rs")]), Some(false));
+    assert_eq!(
+        writes(&[(&note, "prose.rs"), (&run, "kernel.rs")]),
+        Some(true)
+    );
+    assert_eq!(
+        writes(&[(&note, "gone.rs")]),
+        Some(true),
+        "a file that cannot be read is not a file without one"
+    );
+    let pruned = store
+        .writes_identifier_literal_in(generation + 1, &[(&run, "kernel.rs")])
+        .unwrap();
+    assert_eq!(pruned, None);
+
+    let exported = |file: usize, path: &str| {
+        store
+            .symbol_export_status_at_generation(generation, &[(name_in(file), path.to_string())])
+            .unwrap()
+            .unwrap()
+            .get(&name_in(file))
+            .copied()
+    };
+    assert_eq!(exported(0, "kernel.rs"), Some(function(0).is_exported));
+    assert_eq!(exported(1, "prose.rs"), Some(function(1).is_exported));
+    assert_ne!(exported(0, "kernel.rs"), exported(1, "prose.rs"));
+    assert_eq!(exported(0, "prose.rs"), None);
 }

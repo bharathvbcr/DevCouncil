@@ -21,7 +21,8 @@ use crate::schema::{
     MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE,
     SEED_REBIND_TABLE, V46_EDGE_BACKFILL, V46_EDGE_SWAP, V46_EDGE_TABLES, V46_LEDGER_INDEXES,
     V46_LEDGER_SWAP, V46_LEDGER_TABLES, V46_LITERAL_INDEXES, V46_NODES_FTS, V46_PAYLOAD_BACKFILL,
-    V46_PAYLOAD_SWAP, V46_PAYLOAD_TABLES, V46_SYMBOL_TEXTS, VALIDITY_RANGE_TABLES,
+    V46_PAYLOAD_SWAP, V46_PAYLOAD_TABLES, V46_PAYLOAD_VERSION_INDEX, V46_SYMBOL_TEXTS,
+    VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -645,6 +646,7 @@ impl Store {
         }
         // Every pair it held is in `delta_file_state.deps_blob` too.
         conn.execute_batch("DROP TABLE IF EXISTS delta_bucket_deps;")?;
+        conn.execute_batch(V46_PAYLOAD_VERSION_INDEX)?;
         Self::drop_fts_content(conn)?;
         Self::release_free_pages(conn)
     }
@@ -653,7 +655,9 @@ impl Store {
     ///
     /// A damaged index cannot be dropped. It is left as it is, in the layout
     /// every reader still accepts, for `repair_fts` to replace: the damage must
-    /// not cost the reads that never touch it.
+    /// not cost the reads that never touch it. It is looked for in the shadow
+    /// tables, without FTS5: once the module has opened a damaged index in this
+    /// transaction the `COMMIT` fails, rolled-back savepoint or not.
     fn drop_fts_content(conn: &Connection) -> Result<()> {
         let stored: Option<String> = conn
             .query_row(
@@ -665,20 +669,11 @@ impl Store {
         if stored.is_some_and(|sql| sql.contains("contentless_delete")) {
             return Ok(());
         }
-        conn.execute_batch("SAVEPOINT rebuild_nodes_fts")?;
-        let rebuilt = conn
-            .execute_batch(V46_NODES_FTS)
-            .and_then(|()| Self::populate_fts_in_tx(conn));
-        match rebuilt {
-            Ok(()) => conn.execute_batch("RELEASE rebuild_nodes_fts"),
-            Err(error) => {
-                conn.execute_batch("ROLLBACK TO rebuild_nodes_fts; RELEASE rebuild_nodes_fts")?;
-                match error.sqlite_error_code() {
-                    Some(rusqlite::ErrorCode::DatabaseCorrupt) => Ok(()),
-                    _ => Err(error),
-                }
-            }
+        if !Self::nodes_fts_tables_are_sound(conn)? {
+            return Ok(());
         }
+        conn.execute_batch(V46_NODES_FTS)?;
+        Self::populate_fts_in_tx(conn)
     }
 
     /// Populate `ask_body_fts` for every stored payload, reading one file at a

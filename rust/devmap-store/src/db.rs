@@ -1106,6 +1106,8 @@ pub struct Store {
     /// Number of deep [`Store::check_full_text_index_integrity`] scans run on
     /// this handle (incremented only when the FTS5 watermark is absent or stale).
     fts_deep_check_calls: std::sync::atomic::AtomicU64,
+    /// Whether this handle knows the full-text index to be whole.
+    fts_vouch: Mutex<integrity::FtsVouch>,
     /// Number of uncached [`Store::store_health`] probes performed on this
     /// handle (cache misses that inspected SQLite tables).
     store_health_probe_calls: std::sync::atomic::AtomicU64,
@@ -3130,9 +3132,6 @@ fn append_kinds(sql: &mut String, params: &mut Vec<Box<dyn ToSql>>, kinds: &[Str
     sql.push(')');
 }
 
-/// The payload a `nodes_fts` rowid names, as SQL. Decodes
-/// [`Store::fts_rowid`]; the test beside it holds the literal to
-/// [`crate::schema::NODE_ORD_BITS`].
 /// The literal sites of one generation, as `l`, under the file row `r` that
 /// brings each payload into it. Binds the generation with the first `?`; a
 /// caller adds `JOIN paths p ON p.id = r.file_id` for the path.
@@ -3141,6 +3140,15 @@ pub(crate) const LITERAL_SITES: &str = "literal_rows l
      JOIN generations g
        ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)";
 
+/// The payload of the file at path `?2` in generation `?1`.
+pub(crate) const FILE_PAYLOAD_IN: &str = "SELECT r.payload_id FROM paths p
+       JOIN file_rows r ON r.file_id = p.id
+        AND ?1 >= r.valid_from AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+      WHERE p.path = ?2";
+
+/// The payload a `nodes_fts` rowid names, as SQL. Decodes
+/// [`Store::fts_rowid`]; the test beside it holds the literal to
+/// [`crate::schema::NODE_ORD_BITS`].
 pub(crate) const FTS_PAYLOAD_SQL: &str = "(nodes_fts.rowid >> 24)";
 
 /// The symbol's place in its payload, as SQL: the other half of

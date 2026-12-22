@@ -8,7 +8,9 @@
 //! damaged file aside and building again was tried and parked: see
 //! `docs/devmap/design/auto-quarantine-parked.md`.
 
+use super::generation::FtsProbeTier;
 use super::{FtsDamage, Store};
+use rusqlite::Result;
 use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -202,7 +204,111 @@ struct StoredWatermarkRow {
     watermark_token: i64,
 }
 
+/// What a writing handle knows about the full-text index.
+///
+/// A write appends to the index without reading what it already holds, so it
+/// may stamp the result verified only if the index was verified before it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FtsVouch {
+    /// Not looked at yet: the first write checks it.
+    Unasked,
+    /// Whole at `generation`, as long as `PRAGMA data_version` still reads
+    /// `data_version`: a change there is another connection's commit.
+    Whole { generation: u32, data_version: i64 },
+    /// Not known to be whole. A reader's own deep check decides.
+    Unknown,
+}
+
 impl Store {
+    fn set_fts_vouch(&self, vouch: FtsVouch) {
+        *self.fts_vouch.lock().unwrap_or_else(|e| e.into_inner()) = vouch;
+    }
+
+    fn fts_vouch(&self) -> FtsVouch {
+        *self.fts_vouch.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn holds_fts_vouch(&self, conn: &rusqlite::Connection, generation: u32) -> Result<bool> {
+        let data_version: i64 = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        Ok(self.fts_vouch()
+            == FtsVouch::Whole {
+                generation,
+                data_version,
+            })
+    }
+
+    /// Whether the index a write is about to add to is known to be whole.
+    ///
+    /// The handle's own knowledge, else the stamp on disk, else, once per
+    /// handle, the deep check itself. After that a commit by another
+    /// connection leaves it unknown rather than paying for the check on every
+    /// drain of a long-lived writer.
+    pub(super) fn fts_whole_before_write(&self, conn: &rusqlite::Connection) -> Result<bool> {
+        if self.db_path.is_none() {
+            return Ok(false);
+        }
+        let Some(generation) = Self::latest_generation_id_locked(conn)? else {
+            let empty: bool = conn.query_row(
+                "SELECT NOT EXISTS (SELECT 1 FROM file_payloads)",
+                [],
+                |row| row.get(0),
+            )?;
+            return Ok(empty);
+        };
+        if self.holds_fts_vouch(conn, generation)?
+            || Self::fts_watermark_matches(conn, self.db_path.as_deref(), generation, true)?
+        {
+            return Ok(true);
+        }
+        if self.fts_vouch() != FtsVouch::Unasked {
+            return Ok(false);
+        }
+        let snapshot = conn.unchecked_transaction()?;
+        let symbols = self.generation_counts_locked(&snapshot, generation)?.0;
+        let (damage, whole) = self.fts_health_locked(
+            &snapshot,
+            generation,
+            symbols,
+            FtsProbeTier::Deep {
+                whole: true,
+                bypass_watermark: false,
+            },
+        )?;
+        Ok(damage.is_none() && whole)
+    }
+
+    /// Stamp the index verified at `generation`, and remember that it is.
+    pub(super) fn vouch_for_fts(&self, conn: &rusqlite::Connection, generation: u32) -> Result<()> {
+        Self::record_fts_watermark(conn, self.db_path.as_deref(), generation, true)?;
+        let data_version = conn.query_row("PRAGMA data_version", [], |row| row.get(0))?;
+        self.set_fts_vouch(FtsVouch::Whole {
+            generation,
+            data_version,
+        });
+        Ok(())
+    }
+
+    /// Record that a write went into an index nothing vouches for.
+    pub(super) fn withhold_fts_vouch(&self) {
+        self.set_fts_vouch(FtsVouch::Unknown);
+    }
+
+    /// Stamp again after the writes that follow a save. The stamp names the
+    /// file's size and time, so any later write of the same build voids it and
+    /// every reader would repeat the deep check.
+    pub(super) fn restamp_fts_watermark(
+        &self,
+        conn: &rusqlite::Connection,
+        generation: u32,
+    ) -> Result<()> {
+        if Self::latest_generation_id_locked(conn)? == Some(generation)
+            && self.holds_fts_vouch(conn, generation)?
+        {
+            self.vouch_for_fts(conn, generation)?;
+        }
+        Ok(())
+    }
+
     /// Number of deep [`Self::check_full_text_index_integrity`] scans executed
     /// on this handle (incremented whenever the FTS5 watermark is absent or
     /// invalidated).
@@ -486,6 +592,48 @@ impl Store {
         }
         Ok(())
     }
+    /// SQLite's targeted check of one table: its b-tree, cells and overflow.
+    fn table_damage(conn: &rusqlite::Connection, table: &str) -> rusqlite::Result<Option<String>> {
+        let mut stmt = conn.prepare(&format!("PRAGMA integrity_check(\"{table}\")"))?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let message: String = row.get(0)?;
+            if !message.eq_ignore_ascii_case("ok") {
+                return Ok(Some(format!("`{table}` failed integrity check: {message}")));
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether the tables behind `nodes_fts` can be read, asked without opening
+    /// the index itself.
+    pub(super) fn nodes_fts_tables_are_sound(
+        conn: &rusqlite::Connection,
+    ) -> rusqlite::Result<bool> {
+        let read = || -> rusqlite::Result<bool> {
+            for table in Self::FTS_SHADOW_TABLES {
+                if Self::relation_is_table(conn, table)?
+                    && Self::table_damage(conn, table)?.is_some()
+                {
+                    return Ok(false);
+                }
+            }
+            conn.query_row(
+                "SELECT EXISTS (SELECT 1 FROM nodes_fts_config WHERE k = 'version')",
+                [],
+                |row| row.get(0),
+            )
+        };
+        match read() {
+            Err(error)
+                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt) =>
+            {
+                Ok(false)
+            }
+            answer => answer,
+        }
+    }
+
     /// Whether `error`, or anything it wraps, is SQLite's `SQLITE_CORRUPT`.
     ///
     /// By error *code*, never by message: `fts_failure` and `refusal` re-wrap
@@ -656,18 +804,7 @@ impl Store {
             if present.is_none() {
                 continue;
             }
-            let check = (|| -> rusqlite::Result<Option<String>> {
-                let mut stmt = conn.prepare(&format!("PRAGMA integrity_check(\"{table}\")"))?;
-                let mut rows = stmt.query([])?;
-                while let Some(row) = rows.next()? {
-                    let message: String = row.get(0)?;
-                    if !message.eq_ignore_ascii_case("ok") {
-                        return Ok(Some(format!("`{table}` failed integrity check: {message}")));
-                    }
-                }
-                Ok(None)
-            })();
-            match check {
+            match Self::table_damage(conn, table) {
                 Ok(Some(detail)) => return Ok(Some(detail)),
                 Ok(None) => {}
                 Err(error) if is_corrupt(&error) => {

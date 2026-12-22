@@ -3,7 +3,8 @@ use super::{
     stored_symbol_from_row, validate_head_sha, BuildHistoryRow, CachedSourceFreshness,
     CachedStoreHealth, ConnectionStamp, FileSymbolsPage, Keyed, LedgerKey, MultiFileSymbolsPage,
     QuerySourceFreshness, SourceTreeDelta, Store, StoreHealthSummary, StoreStatus, StoredSymbol,
-    UnresolvedSiteRow, UnresolvedSitesByName, FTS_PAYLOAD_SQL, MAX_PENDING_ATTEMPTS,
+    UnresolvedSiteRow, UnresolvedSitesByName, FILE_PAYLOAD_IN, FTS_PAYLOAD_SQL,
+    MAX_PENDING_ATTEMPTS,
 };
 use crate::coverage::{CoverageGapRow, CoverageGapSample, CoverageGaps, DiscoveryRefusal};
 use crate::edge_index::ResolutionSource;
@@ -24,7 +25,7 @@ pub type CoverageGapRows = (Vec<(String, String, String)>, usize);
 /// Explicit FTS5 health probe tier separating hot-path readiness checks from
 /// deep shadow-table and `fts5vocab` integrity verification.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FtsProbeTier {
+pub(super) enum FtsProbeTier {
     /// Hot-path O(1) readiness probe (`nodes_fts_config` readability +
     /// single-symbol `nodes_fts MATCH`). Used by incremental `devmap build`
     /// and hot-path `store_health`.
@@ -470,6 +471,8 @@ impl Store {
              WHERE generation_id = ?1 AND build_ms IS NOT NULL",
             params![generation_id, build_ms],
         )?;
+        // The last write of every build, so the stamp made here survives it.
+        self.restamp_fts_watermark(&conn, generation_id)?;
         Ok(changed > 0)
     }
 
@@ -1331,9 +1334,14 @@ impl Store {
 
     fn extraction_is_current_on(conn: &rusqlite::Connection) -> Result<bool> {
         let mut stmt = conn.prepare(
-            "SELECT DISTINCT language, grammar_version, analyzer_version
-             FROM generation_files
-             WHERE generation_id = (SELECT max(id) FROM generations)",
+            // Three short columns of a row that also holds the file's document:
+            // the index answers without reading one page per file.
+            "SELECT DISTINCT f.language, f.grammar_version, f.analyzer_version
+               FROM (SELECT max(id) AS id FROM generations) g
+              CROSS JOIN file_rows r
+                 ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+              CROSS JOIN file_payloads f INDEXED BY idx_file_payloads_version
+                 ON f.payload_id = r.payload_id",
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((
@@ -1721,7 +1729,7 @@ impl Store {
     /// sufficient key. Takes the caller's snapshot rather than the raw
     /// connection so the first (uncached) count is still read inside the
     /// transaction that resolved the generation id.
-    fn generation_counts_locked(
+    pub(super) fn generation_counts_locked(
         &self,
         snapshot: &rusqlite::Transaction<'_>,
         generation: u32,
@@ -1790,7 +1798,7 @@ impl Store {
     /// reported too: the rows survived and the postings that find them did not.
     /// Explicit FTS5 health probe tier separating hot-path readiness checks
     /// from deep shadow-table and `fts5vocab` integrity scans.
-    fn fts_health_locked(
+    pub(super) fn fts_health_locked(
         &self,
         snapshot: &rusqlite::Transaction<'_>,
         generation: u32,
@@ -2219,7 +2227,12 @@ impl Store {
                     params![generation],
                 );
             }
-            let _ = Self::record_fts_watermark(&conn, self.db_path.as_deref(), generation, whole);
+            if whole {
+                let _ = self.vouch_for_fts(&conn, generation);
+            } else {
+                let _ =
+                    Self::record_fts_watermark(&conn, self.db_path.as_deref(), generation, false);
+            }
         }
         Ok(result)
     }
@@ -4280,25 +4293,53 @@ generation {latest}; run `devmap status` to re-verify",
     /// `.metal` file's unread region can only be missing from such a walk if a
     /// reached symbol names one. `None` when the store no longer holds
     /// `generation`, which the caller must treat as "could not check".
+    ///
+    /// Each symbol comes with its file, so the read is that file's literals and
+    /// not the corpus's. A file the generation does not hold cannot be checked,
+    /// which counts as writing one.
     pub fn writes_identifier_literal_in(
         &self,
         generation: u32,
-        qualified_names: &[&str],
+        symbols: &[(&str, &str)],
     ) -> Result<Option<bool>> {
         let conn = lock_conn(&self.conn)?;
         let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
             return Ok(None);
         };
-        let mut stmt = snapshot.prepare(&format!(
-            "SELECT v.text FROM {}
+        let mut id_of = snapshot.prepare("SELECT id FROM symbol_texts WHERE text = ?1")?;
+        let mut owners: BTreeMap<&str, BTreeSet<i64>> = BTreeMap::new();
+        for (name, file) in symbols {
+            let owned = owners.entry(file).or_default();
+            owned.extend(
+                id_of
+                    .query_row(params![name], |row| row.get::<_, i64>(0))
+                    .optional()?,
+            );
+        }
+        let mut payload_of = snapshot.prepare(FILE_PAYLOAD_IN)?;
+        let mut stmt = snapshot.prepare(
+            "SELECT l.owner_id, v.text FROM literal_rows l
                LEFT JOIN literal_values v ON v.id = l.value_id
-              WHERE l.owner_id = (SELECT id FROM symbol_texts WHERE text = ?2)",
-            crate::db::LITERAL_SITES
-        ))?;
-        for name in qualified_names {
-            let mut rows = stmt.query(params![i64::from(generation), name])?;
+              WHERE l.payload_id = ?1",
+        )?;
+        for (file, owned) in owners {
+            let Some(payload) = payload_of
+                .query_row(params![i64::from(generation), file], |row| {
+                    row.get::<_, i64>(0)
+                })
+                .optional()?
+            else {
+                return Ok(Some(true));
+            };
+            if owned.is_empty() {
+                continue;
+            }
+            let mut rows = stmt.query(params![payload])?;
             while let Some(row) = rows.next()? {
-                let value: String = row.get(0)?;
+                if !owned.contains(&row.get(0)?) {
+                    continue;
+                }
+                let value: String = row.get(1)?;
                 let mut chars = value.chars();
                 let identifier = chars
                     .next()
@@ -5545,6 +5586,14 @@ mod generation_checks_memo {
             .expect("drop view");
     }
 
+    /// What the payload version check reads; it names the index, so without it
+    /// the question cannot be answered.
+    fn drop_version_index(store: &Store) {
+        let conn = lock_conn(&store.conn).expect("connection");
+        conn.execute("DROP INDEX idx_file_payloads_version", [])
+            .expect("drop index");
+    }
+
     /// Within the age bound a warm repeat runs no SQL on the table (it is
     /// dropped, so any would fail); past the bound it is read again and the
     /// failure that a held pass would have hidden is reported.
@@ -5571,11 +5620,11 @@ mod generation_checks_memo {
         let store = seeded();
         let first = store.latest_generation_payload_is_current().expect("first");
         assert!(first, "a generation with no files has no stale payload");
-        drop_view(&store, "generation_files");
+        drop_version_index(&store);
         advance_to_just_inside_the_bound();
         let second = store
             .latest_generation_payload_is_current()
-            .expect("within the bound a repeat must not touch generation_files");
+            .expect("within the bound a repeat must not read the payload versions");
         assert_eq!(second, first);
         advance_past_the_bound();
         assert!(
@@ -5695,6 +5744,9 @@ mod generation_checks_memo {
         foreign
             .execute("DROP VIEW generation_files", [])
             .expect("drop");
+        foreign
+            .execute("DROP INDEX idx_file_payloads_version", [])
+            .expect("drop");
         let edges = store.edge_confidence_mismatches();
         let payload = store.latest_generation_payload_is_current();
         let hashes = store.latest_file_hashes_shared();
@@ -5725,6 +5777,7 @@ mod generation_checks_memo {
         }
         drop_view(&store, "generation_edges");
         drop_view(&store, "generation_files");
+        drop_version_index(&store);
         assert!(
             store.edge_confidence_mismatches().is_err(),
             "generation 8 is not the memoised generation 7, so it must be read"

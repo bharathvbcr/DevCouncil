@@ -2586,6 +2586,14 @@ CREATE VIRTUAL TABLE nodes_fts USING fts5(
 );
 "#;
 
+/// The version check behind every query's freshness note reads three short
+/// columns per file. In the table each sits on a page with that file's
+/// document; here they are together.
+pub const V46_PAYLOAD_VERSION_INDEX: &str = r#"
+CREATE INDEX IF NOT EXISTS idx_file_payloads_version
+    ON file_payloads(payload_id, language, grammar_version, analyzer_version);
+"#;
+
 /// Relations earlier batches create as tables and index, and that v46 turned
 /// into views. Their old `CREATE INDEX` text is still in those batches; it is
 /// neither demanded by the index gate nor replayed against the view. Each name
@@ -2878,6 +2886,7 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     V46_EDGE_TABLES,
     V46_EDGE_SWAP,
     V46_NODES_FTS,
+    V46_PAYLOAD_VERSION_INDEX,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

@@ -1,6 +1,6 @@
 use super::{
-    refusal, sidecar_links, GenerationChecks, LazyWalk, ReaderMemory, SidecarLinks, Store,
-    WriterLock, WriterLockWait,
+    integrity::FtsVouch, refusal, sidecar_links, GenerationChecks, LazyWalk, ReaderMemory,
+    SidecarLinks, Store, WriterLock, WriterLockWait,
 };
 use crate::schema::CURRENT_SCHEMA_VERSION;
 use rusqlite::{Connection, Result, TransactionBehavior};
@@ -389,6 +389,7 @@ impl Store {
             repo_root_override: None,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
             fts_deep_check_calls: std::sync::atomic::AtomicU64::new(0),
+            fts_vouch: Mutex::new(FtsVouch::Unasked),
             store_health_probe_calls: std::sync::atomic::AtomicU64::new(0),
             last_persist_stats: Mutex::new(None),
             trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
@@ -658,6 +659,7 @@ impl Store {
             repo_root_override: None,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
             fts_deep_check_calls: std::sync::atomic::AtomicU64::new(0),
+            fts_vouch: Mutex::new(FtsVouch::Unasked),
             store_health_probe_calls: std::sync::atomic::AtomicU64::new(0),
             last_persist_stats: Mutex::new(None),
             trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
@@ -1577,6 +1579,7 @@ impl Store {
             repo_root_override,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
             fts_deep_check_calls: std::sync::atomic::AtomicU64::new(0),
+            fts_vouch: Mutex::new(FtsVouch::Unasked),
             store_health_probe_calls: std::sync::atomic::AtomicU64::new(0),
             last_persist_stats: Mutex::new(None),
             trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
@@ -1614,6 +1617,7 @@ impl Store {
             repo_root_override: None,
             latest_extraction_for_path_calls: std::sync::atomic::AtomicU64::new(0),
             fts_deep_check_calls: std::sync::atomic::AtomicU64::new(0),
+            fts_vouch: Mutex::new(FtsVouch::Unasked),
             store_health_probe_calls: std::sync::atomic::AtomicU64::new(0),
             last_persist_stats: Mutex::new(None),
             trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),

@@ -1447,6 +1447,7 @@ impl Store {
             )));
         }
         let mut conn = lock_conn(&self.conn)?;
+        let index_was_whole = self.fts_whole_before_write(&conn)?;
         let used_memory_journal = if self.db_path.is_some() {
             let _charge = charge(&mut spent.commit);
             Self::try_enter_cold_memory_journal(&conn)?
@@ -1486,7 +1487,11 @@ impl Store {
         };
         let gen_id = tx_result?;
         restored?;
-        Self::record_fts_watermark(&conn, self.db_path.as_deref(), gen_id, true)?;
+        if index_was_whole {
+            self.vouch_for_fts(&conn, gen_id)?;
+        } else {
+            self.withhold_fts_vouch();
+        }
         if let Ok(mut cache) = self.docstrings_cache.lock() {
             *cache = None;
         }

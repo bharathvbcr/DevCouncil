@@ -769,7 +769,7 @@ impl Store {
             *cache = None;
         }
         if let Some(generation) = Self::latest_generation_id_locked(&conn)? {
-            Self::record_fts_watermark(&conn, self.db_path.as_deref(), generation, true)?;
+            self.vouch_for_fts(&conn, generation)?;
         }
         Ok(())
     }
