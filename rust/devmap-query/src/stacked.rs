@@ -4268,18 +4268,24 @@ impl StackedStore {
         let Some((generation, index)) = self.generation_edges_with_id(cancel)? else {
             return Ok(None);
         };
-        let mut edges = Vec::new();
-        let mut inbound_edges = 0usize;
-        for id in 0..index.len() as u32 {
-            if !index.admits(id, min_confidence) {
-                continue;
-            }
-            if index.source_file(id) == file.path {
-                edges.push(index.stored_edge(id));
-            } else if index.target_file(id) == file.path {
-                inbound_edges += 1;
-            }
-        }
+        // The per-file runs hold exactly this file's edge ids, ascending, so a
+        // dirty lane answers without visiting every edge in the generation.
+        let run = |reverse: bool| -> &[u32] {
+            index
+                .files(reverse)
+                .find(|(candidate, _)| *candidate == file.path)
+                .map_or(&[], |(_, ids)| ids)
+        };
+        let mut edges: Vec<_> = run(false)
+            .iter()
+            .filter(|&&id| index.admits(id, min_confidence))
+            .map(|&id| index.stored_edge(id))
+            .collect();
+        // An intra-file edge sits in both runs; it is already in `edges`.
+        let inbound_edges = run(true)
+            .iter()
+            .filter(|&&id| index.admits(id, min_confidence) && index.source_file(id) != file.path)
+            .count();
         edges.sort_by(|a, b| {
             b.confidence
                 .total_cmp(&a.confidence)
@@ -15251,6 +15257,90 @@ mod tests {
                 .any(|e| e.edge_kind == "Calls" && e.target_symbol.ends_with("len")),
             "Builtin len() leaked into Step 2: {go_edges:#?}"
         );
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    #[cfg(feature = "parse")]
+    #[test]
+    fn file_edges_uses_adjacency_runs_without_counting_self_edges_as_inbound() {
+        let root = temp_repo_dir("file-edges-adjacency");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        fs::write(
+            anchor.join("src/callee.rs"),
+            "pub fn target_helper() -> i32 { 7 }\n",
+        )
+        .unwrap();
+        fs::write(
+            anchor.join("src/caller.rs"),
+            "use crate::callee::target_helper;\npub fn entry() -> i32 { target_helper() }\n",
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        index_tree(&anchor, &["src/callee.rs", "src/caller.rs"]);
+
+        let lane = add_lane(&anchor, &root, "lane");
+        provision_stacked_worktree(&anchor, &lane).unwrap();
+        fs::write(
+            lane.join("src/caller.rs"),
+            concat!(
+                "use crate::callee::target_helper;\n",
+                "fn local_step() -> i32 { 1 }\n",
+                "pub fn entry() -> i32 { local_step() + target_helper() }\n",
+            ),
+        )
+        .unwrap();
+        let mut stacked = StackedStore::open(&lane).unwrap();
+        stacked.sync_worktree().unwrap();
+        assert!(stacked.has_delta_changes());
+        let cancel = crate::cancel::Cancel::new();
+
+        let caller = stacked
+            .file_edges("src/caller.rs", 0.0, &cancel)
+            .unwrap()
+            .expect("caller file edges");
+        assert!(
+            caller
+                .edges
+                .iter()
+                .any(|e| e.target_file == "src/caller.rs" && e.edge_kind == "Calls"),
+            "the fixture must hold an intra-file edge, reported outbound: {:#?}",
+            caller.edges
+        );
+        assert_eq!(
+            caller.inbound_edges, 0,
+            "intra-file edges must not be counted as inbound"
+        );
+        let callee = stacked
+            .file_edges("src/callee.rs", 0.0, &cancel)
+            .unwrap()
+            .expect("callee file edges");
+        assert!(
+            callee.inbound_edges >= 1,
+            "callee.rs must count the call from caller.rs"
+        );
+
+        // The runs must select exactly what a scan of every edge selects.
+        let (_, index) = stacked.generation_edges_with_id(&cancel).unwrap().unwrap();
+        for path in ["src/caller.rs", "src/callee.rs"] {
+            for min_confidence in [0.0, 0.9, 1.0] {
+                let answer = stacked
+                    .file_edges(path, min_confidence, &cancel)
+                    .unwrap()
+                    .unwrap();
+                let admitted =
+                    || (0..index.len() as u32).filter(|&id| index.admits(id, min_confidence));
+                let outbound = admitted().filter(|&id| index.source_file(id) == path);
+                let inbound = admitted()
+                    .filter(|&id| index.source_file(id) != path && index.target_file(id) == path);
+                assert_eq!(answer.edges.len(), outbound.count(), "{path}");
+                assert!(answer.edges.iter().all(|e| e.source_file == path));
+                assert_eq!(answer.inbound_edges, inbound.count(), "{path}");
+            }
+        }
 
         let _ = remove_readonly_tree(&root);
     }
