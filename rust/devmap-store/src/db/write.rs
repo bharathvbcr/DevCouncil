@@ -5712,8 +5712,9 @@ impl Store {
                             ])?;
                         }
                     }
-                    let unresolved_inputs: Vec<crate::summary_snapshot::SummaryUnresolvedInput<'_>> =
-                        if scoped_resolution_slice {
+                    let unresolved_inputs: Vec<
+                        crate::summary_snapshot::SummaryUnresolvedInput<'_>,
+                    > = if scoped_resolution_slice {
                         live_unresolved_for_scoped
                             .as_deref()
                             .unwrap_or(&[])
@@ -5738,16 +5739,17 @@ impl Store {
                             })
                             .collect()
                     };
-                let summary_snapshot = crate::summary_snapshot::GenerationSummarySnapshot::build(
-                    gen_id,
-                    &live_file_inputs,
-                    live_symbol_names,
-                    &unresolved_inputs,
-                )
-                .map_err(refusal)?;
-                let summary_blob = summary_snapshot.encode_snapshot().map_err(refusal)?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO generation_summary_snapshots
+                    let summary_snapshot =
+                        crate::summary_snapshot::GenerationSummarySnapshot::build(
+                            gen_id,
+                            &live_file_inputs,
+                            live_symbol_names,
+                            &unresolved_inputs,
+                        )
+                        .map_err(refusal)?;
+                    let summary_blob = summary_snapshot.encode_snapshot().map_err(refusal)?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO generation_summary_snapshots
                  (generation_id, format_version, snapshot_blob)
                  VALUES (?1, ?2, ?3)",
                         params![
@@ -6747,7 +6749,6 @@ impl Store {
         }
         loop_result
     }
-
 
     /// Load all live resolved edges from `edge_rows WHERE valid_to IS NULL`
     /// inside an active commit transaction. Only called when
