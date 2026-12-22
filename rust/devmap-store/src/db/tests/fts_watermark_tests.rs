@@ -509,3 +509,75 @@ fn a_first_load_leaves_each_index_its_posting_buffer() {
         assert_eq!(bytes, 4 << 20, "{index}");
     }
 }
+
+/// The watermark takes the last commit from the `-wal` file, because `-shm`, where
+/// SQLite publishes it, must not be opened. `wal_checkpoint(NOOP)` reports
+/// SQLite's own number and is the oracle.
+#[test]
+fn the_last_commit_read_from_the_wal_is_the_one_sqlite_reports() {
+    for page_size in [512, 4096, 16_384, 65_536] {
+        let dir = TestTempDir::new("wal_last_commit");
+        let db = dir.path().join("t.sqlite");
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(&format!(
+            "PRAGMA page_size = {page_size}; PRAGMA journal_mode = WAL;
+             PRAGMA wal_autocheckpoint = 0; CREATE TABLE t(x);"
+        ))
+        .unwrap();
+        // A handle of its own: the last close of a WAL database deletes the WAL.
+        let look = Connection::open(&db).unwrap();
+        look.busy_timeout(std::time::Duration::ZERO).unwrap();
+        let mut seen = Vec::new();
+        let mut agree = |step: &str| {
+            let sqlite: i64 = look
+                .query_row("PRAGMA wal_checkpoint(NOOP)", [], |row| row.get(1))
+                .unwrap();
+            let read = |known| {
+                super::integrity::StoreFileWalSnapshot::read(&look, &db, Some(known))
+                    .unwrap()
+                    .wal_mx_frame
+            };
+            let ours = read(0);
+            assert_eq!(i64::from(ours), sqlite, "{step}, {page_size}-byte pages");
+            assert_eq!(read(ours), ours, "{step}: from a position that is current");
+            if let Some(&earlier) = seen.last() {
+                if earlier != 0 && earlier < ours {
+                    assert_eq!(read(earlier), ours, "{step}: from an earlier commit");
+                }
+            }
+            assert_eq!(
+                read(ours + 1),
+                0,
+                "{step}: a position past the end is not one"
+            );
+            seen.push(ours);
+            ours
+        };
+        let fill = "INSERT INTO t SELECT randomblob(900) FROM
+                    (WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<400)
+                     SELECT i FROM n)";
+
+        conn.execute_batch("INSERT INTO t VALUES (1)").unwrap();
+        let first = agree("one small commit");
+        conn.execute_batch(fill).unwrap();
+        let committed = agree("a commit of many frames");
+        assert!(committed > first);
+
+        // A cache this small spills an open transaction's pages into the WAL.
+        conn.execute_batch("PRAGMA cache_size = 5; BEGIN").unwrap();
+        conn.execute_batch(fill).unwrap();
+        assert_eq!(agree("an open transaction that spilled"), committed);
+        conn.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(agree("after its rollback"), committed);
+        conn.execute_batch("INSERT INTO t VALUES (2)").unwrap();
+        assert!(agree("a commit over the rolled-back frames") > committed);
+
+        // Fully checkpointed, the next write restarts the log at frame 1 with
+        // new salts and leaves the old frames behind it in the file.
+        let _: i64 = conn
+            .query_row("PRAGMA wal_checkpoint(FULL)", [], |row| row.get(0))
+            .unwrap();
+        conn.execute_batch("INSERT INTO t VALUES (3)").unwrap();
+        assert!(agree("a restarted log with old frames behind it") < committed);
+    }
+}
