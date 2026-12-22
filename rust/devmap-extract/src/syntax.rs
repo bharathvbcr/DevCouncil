@@ -29,6 +29,9 @@ const HAS_ERROR: u8 = 1 << 4;
 /// A visible alias of a hidden rule, whose fields its parent also answers for.
 /// See [`DEFAULT_ALIASES`].
 const LENDS_FIELDS: u8 = 1 << 5;
+/// See [`crate::treesitter::is_callable_kind`], asked of every ancestor of every
+/// use, so answered once per kind.
+const CALLABLE: u8 = 1 << 6;
 
 /// "No previous sibling" and "no parent". Index 0 is the root, which is
 /// neither, so zero is free to mean absent.
@@ -111,6 +114,8 @@ struct Grammar {
     misnamed: Vec<(u16, u16)>,
     /// By kind id. See [`DEFAULT_ALIASES`].
     default_aliases: Vec<bool>,
+    /// By index into `kinds`.
+    callable: Vec<bool>,
 }
 
 /// Fields a grammar can put on a child that already carries another field.
@@ -406,6 +411,10 @@ impl Grammar {
                     && kinds.get(reported as usize) != Some(&kinds[own as usize])
             })
             .collect();
+        let callable = kinds
+            .iter()
+            .map(|kind| crate::treesitter::is_callable_kind(kind))
+            .collect();
         let mut grammar = Grammar {
             language: language.clone(),
             kinds,
@@ -416,6 +425,7 @@ impl Grammar {
             supertype_fields: Vec::new(),
             lent_fields: Vec::new(),
             default_aliases: Vec::new(),
+            callable,
         };
         let is_linked = |key: &str| {
             let linked = crate::treesitter::grammar_for(key);
@@ -641,6 +651,10 @@ fn flatten(tree: &tree_sitter::Tree, grammar: &Grammar) -> Vec<Record> {
                 flags |= if set { flag } else { 0 };
             }
         }
+        let name = grammar.kind_slot(name);
+        if grammar.callable[name as usize] {
+            flags |= CALLABLE;
+        }
         records.push(Record {
             start: node.start_byte() as u32,
             end: node.end_byte() as u32,
@@ -648,7 +662,7 @@ fn flatten(tree: &tree_sitter::Tree, grammar: &Grammar) -> Vec<Record> {
             prev_sibling,
             subtree_end: index + 1,
             kind,
-            name: grammar.kind_slot(name),
+            name,
             field: cursor.field_id().map_or(0, |id| id.get()),
             flags,
         });
@@ -725,6 +739,12 @@ impl<'tree> Node<'tree> {
     #[inline]
     pub fn id(&self) -> u64 {
         self.tree.serial | u64::from(self.index)
+    }
+
+    /// Whether this node's kind is a callable's, in any grammar.
+    #[inline]
+    pub(crate) fn is_callable(&self) -> bool {
+        self.flag(CALLABLE)
     }
 
     /// Unique to this node's tree in this process, and never zero.

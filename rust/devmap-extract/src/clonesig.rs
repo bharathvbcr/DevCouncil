@@ -809,15 +809,11 @@ mod parse_impl {
             let mut emitted_for_symbol = 0usize;
 
             let mut cursor = body.walk();
-            let mut since_check = 0u32;
             let mut inside = cursor.goto_first_child();
             while inside {
                 let current = cursor.node();
                 let kind = &kinds[current.kind_slot()];
-                since_check += 1;
-                if (kind.compound_block || since_check % DEADLINE_CHECK_STRIDE == 0)
-                    && crate::treesitter::walk_deadline_passed()
-                {
+                if current.is_named() && crate::treesitter::walk_deadline_passed() {
                     break;
                 }
                 let skipped = !current.is_named() || kind.comment || kind.nested_declaration;
