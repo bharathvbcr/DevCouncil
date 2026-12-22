@@ -172,12 +172,14 @@ fn canonical_or_self(path: &Path) -> PathBuf {
 }
 
 fn is_unsafe_index_root(root: &Path) -> bool {
+    is_unsafe_index_root_with_home(root, installation::user_home_dir().as_deref())
+}
+
+fn is_unsafe_index_root_with_home(root: &Path, home: Option<&Path>) -> bool {
     let root = canonical_or_self(root);
     let mut banned = vec![PathBuf::from("/"), std::env::temp_dir()];
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            banned.push(PathBuf::from(home));
-        }
+    if let Some(home) = home {
+        banned.push(home.to_path_buf());
     }
     for extra in ["/tmp", "/private/tmp", "/var/tmp"] {
         banned.push(PathBuf::from(extra));
@@ -603,5 +605,19 @@ mod tests {
             &cmd,
             &vec_args(&["--db=--json", "search"])
         ));
+    }
+
+    #[test]
+    fn the_resolved_home_is_an_unsafe_index_root() {
+        let home =
+            std::env::temp_dir().join(format!("devmap-main-home-guard-{}", std::process::id()));
+        std::fs::create_dir_all(home.join("repo")).unwrap();
+        assert!(is_unsafe_index_root_with_home(&home, Some(&home)));
+        assert!(!is_unsafe_index_root_with_home(
+            &home.join("repo"),
+            Some(&home)
+        ));
+        assert!(!is_unsafe_index_root_with_home(&home, None));
+        std::fs::remove_dir_all(&home).ok();
     }
 }

@@ -1036,12 +1036,14 @@ thread_local! {
 }
 
 fn is_unsafe_root(root: &Path) -> bool {
+    is_unsafe_root_with_home(root, crate::installation::user_home_dir().as_deref())
+}
+
+fn is_unsafe_root_with_home(root: &Path, home: Option<&Path>) -> bool {
     let root = root.canonicalize().unwrap_or_else(|_| root.to_path_buf());
     let mut banned = vec![PathBuf::from("/"), std::env::temp_dir()];
-    if let Ok(home) = std::env::var("HOME") {
-        if !home.is_empty() {
-            banned.push(PathBuf::from(home));
-        }
+    if let Some(home) = home {
+        banned.push(home.to_path_buf());
     }
     #[cfg(test)]
     TEST_EXTRA_UNSAFE_ROOT.with(|cell| {
@@ -4159,6 +4161,20 @@ fn collect_containment_boundaries(
     seed_from: Option<&Path>,
     action: &str,
 ) -> anyhow::Result<Vec<ForbiddenBoundary>> {
+    collect_containment_boundaries_with_home(
+        root,
+        seed_from,
+        action,
+        crate::installation::user_home_dir().as_deref(),
+    )
+}
+
+fn collect_containment_boundaries_with_home(
+    root: &Path,
+    seed_from: Option<&Path>,
+    action: &str,
+    home: Option<&Path>,
+) -> anyhow::Result<Vec<ForbiddenBoundary>> {
     let canonical_root = canonicalize_existing(root).with_context(|| {
         format!(
             "refusing to {action}: could not canonicalize repository {}",
@@ -4198,10 +4214,10 @@ fn collect_containment_boundaries(
     }
 
     // 2. Enclosing parent repository check (nested worktree check / C2f one level up - AC 2).
-    // Walk ancestors above canonical_root, stopping before HOME, `/`, or temp dir.
-    let home = std::env::var_os("HOME").and_then(|h| canonicalize_existing(Path::new(&h)).ok());
+    // Walk ancestors above canonical_root, stopping before the user home, `/`, or temp dir.
+    let canonical_home = home.and_then(|home| canonicalize_existing(home).ok());
     for ancestor in canonical_root.ancestors().skip(1) {
-        if Some(ancestor) == home.as_deref() || is_unsafe_root(ancestor) {
+        if Some(ancestor) == canonical_home.as_deref() || is_unsafe_root_with_home(ancestor, home) {
             break;
         }
         if ancestor.join(".git").exists() || ancestor.join(".devcouncil").exists() {
@@ -12058,6 +12074,32 @@ mod tests {
         let payload = json!({"cwd": home});
         let roots = select_roots(&payload, None).unwrap().roots;
         assert!(roots.is_empty(), "{roots:?}");
+    }
+
+    #[test]
+    fn the_resolved_home_is_unsafe_and_stops_the_ancestor_walk() {
+        let base =
+            std::env::temp_dir().join(format!("devmap-hook-home-guard-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let home = base.join("home");
+        let child = home.join("work").join("child");
+        std::fs::create_dir_all(home.join(".devcouncil")).unwrap();
+        std::fs::create_dir_all(child.join(".git")).unwrap();
+        let canonical_home = canonicalize_existing(&home).unwrap();
+
+        let names_home = |home: Option<&Path>| {
+            collect_containment_boundaries_with_home(&child, None, "test", home)
+                .unwrap()
+                .iter()
+                .any(|boundary| boundary.root == canonical_home)
+        };
+        assert!(is_unsafe_root_with_home(&home, Some(&home)));
+        assert!(!names_home(Some(&home)), "the walk must stop at the home");
+        // With no home known the same directory is an ordinary enclosing repository.
+        assert!(!is_unsafe_root_with_home(&home, None));
+        assert!(names_home(None));
+
+        std::fs::remove_dir_all(&base).ok();
     }
 }
 
