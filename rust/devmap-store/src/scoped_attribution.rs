@@ -72,14 +72,31 @@ impl ScopedBucketKey {
 }
 
 /// One bounded sample site persisted inside `sites_json`.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+///
+/// Written as an array of its fields in declaration order: the field names
+/// were a third of the column. serde reads a struct from either form, so a
+/// store written before this, and a reader built before it, both still work.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Deserialize)]
 pub struct ScopedAttributionSite {
     pub source_file: String,
     pub source_symbol: String,
     pub callee_name: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[serde(default)]
     pub receiver: Option<String>,
     pub classification: String,
+}
+
+impl Serialize for ScopedAttributionSite {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        (
+            &self.source_file,
+            &self.source_symbol,
+            &self.callee_name,
+            &self.receiver,
+            &self.classification,
+        )
+            .serialize(serializer)
+    }
 }
 
 /// One precomputed attribution bucket: bounded sample sites plus exact overflow.
@@ -582,5 +599,48 @@ impl<'a> ScopedAttributionStreamBuilder<'a> {
             .into_iter()
             .map(|(k, b)| (k, b.finish()))
             .collect()
+    }
+}
+
+#[cfg(test)]
+mod site_format_tests {
+    use super::*;
+
+    /// The declaration every reader up to schema 45 was built with.
+    #[derive(Debug, PartialEq, Deserialize)]
+    struct V45Site {
+        source_file: String,
+        source_symbol: String,
+        callee_name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        receiver: Option<String>,
+        classification: String,
+    }
+
+    #[test]
+    fn a_site_is_written_without_field_names_and_read_in_either_form() {
+        for receiver in [None, Some("self".to_string())] {
+            let site = ScopedAttributionSite {
+                source_file: "a.py".into(),
+                source_symbol: "a.py::f".into(),
+                callee_name: "go".into(),
+                receiver: receiver.clone(),
+                classification: "unresolved".into(),
+            };
+            let written = serde_json::to_string(&site).unwrap();
+            assert!(!written.contains("source_file"), "{written}");
+            assert_eq!(
+                serde_json::from_str::<ScopedAttributionSite>(&written).unwrap(),
+                site
+            );
+            let old_reader: V45Site = serde_json::from_str(&written).unwrap();
+            assert_eq!(
+                (old_reader.receiver, old_reader.classification.as_str()),
+                (receiver, "unresolved")
+            );
+        }
+        let old_row = r#"{"source_file":"a.py","source_symbol":"a.py::f","callee_name":"go","classification":"unresolved"}"#;
+        let read: ScopedAttributionSite = serde_json::from_str(old_row).unwrap();
+        assert_eq!((read.receiver, read.callee_name.as_str()), (None, "go"));
     }
 }
