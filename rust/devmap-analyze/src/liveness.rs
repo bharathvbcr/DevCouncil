@@ -2300,7 +2300,7 @@ pub(crate) fn unresolved_namesake_names<R: ResolutionView>(resolution: &R) -> Ha
 /// The one predicate for "this ledger row may be a call to a symbol of its
 /// name", shared by the veto and by the site evidence an unconfirmed row
 /// carries — so the count a reader sees is the count that demoted the row.
-fn is_namesake_veto_row(row: &UnresolvedRef<'_>) -> bool {
+pub(crate) fn is_namesake_veto_row(row: &UnresolvedRef<'_>) -> bool {
     matches!(
         row.kind,
         UnresolvedKind::Call | UnresolvedKind::Reference | UnresolvedKind::Route

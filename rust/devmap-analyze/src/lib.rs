@@ -4,6 +4,7 @@ pub mod clones;
 pub mod clustering;
 pub mod dead_clusters;
 pub mod dead_tier;
+mod edit_shape;
 pub mod graph_intel;
 pub mod incremental;
 pub mod liveness;
