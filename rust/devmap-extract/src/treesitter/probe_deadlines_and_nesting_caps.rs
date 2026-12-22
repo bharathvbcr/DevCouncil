@@ -39,7 +39,7 @@ fn a_c_probe_stops_at_the_file_deadline_and_refuses_the_file() {
     assert!(
         !tree.root_node().has_error(),
         "{}",
-        tree.root_node().to_sexp()
+        tree.native().root_node().to_sexp()
     );
     assert_eq!(tree.root_node().end_byte(), text.len());
 }
@@ -62,7 +62,7 @@ fn a_cancelled_parse_leaves_its_parser_ready_for_new_text() {
     assert!(
         !tree.root_node().has_error(),
         "{}",
-        tree.root_node().to_sexp()
+        tree.native().root_node().to_sexp()
     );
     assert_eq!(tree.root_node().end_byte(), text.len());
 }
@@ -258,7 +258,7 @@ fn post_walk_passes_honor_expired_deadline() {
     let mut parser = Parser::new();
     parser.set_language(&rust_lang).expect("loads");
     let text = "pub(crate) fn f() -> u8 { 1 }";
-    let tree = parser.parse(text, None).unwrap();
+    let tree = crate::syntax::Tree::new(parser.parse(text, None).unwrap());
     let root = tree.root_node();
     let symbols = vec![ExtractedSymbol {
         name: "f".to_string(),
@@ -295,9 +295,11 @@ fn post_walk_passes_honor_expired_deadline() {
         let (_, ts_lang) = grammar_for("typescript").expect("the TS grammar is linked");
         let mut ts_parser = Parser::new();
         ts_parser.set_language(&ts_lang).expect("loads");
-        let ts_tree = ts_parser
-            .parse("declare module 'foo' { export interface Bar {} }", None)
-            .unwrap();
+        let ts_tree = crate::syntax::Tree::new(
+            ts_parser
+                .parse("declare module 'foo' { export interface Bar {} }", None)
+                .unwrap(),
+        );
         let _armed = BudgetGuard::arm(Instant::now());
         let mut wiring = Vec::new();
         ts_ambient_exemptions("foo.ts", ts_tree.root_node(), &symbols, &mut wiring);

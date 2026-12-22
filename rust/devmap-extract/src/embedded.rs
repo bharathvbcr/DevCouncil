@@ -71,7 +71,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::time::Instant;
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use crate::languages::{is_svelte_rune, LANGUAGE_SPECS};
 use crate::model::{
@@ -774,7 +774,7 @@ struct TemplateWalk<'a> {
     cap_noted: bool,
     scopes: Scopes,
     /// The snippet statements already declared when their block was entered.
-    declared: HashSet<usize>,
+    declared: HashSet<u64>,
 }
 
 impl TemplateWalk<'_> {
@@ -1816,7 +1816,7 @@ fn binds_the_name(node: Node) -> bool {
 }
 
 /// `program` parsed as TypeScript, or `None` when the deadline passed first.
-fn parse_typescript(program: &str, deadline: Instant) -> Option<tree_sitter::Tree> {
+fn parse_typescript(program: &str, deadline: Instant) -> Option<crate::syntax::Tree> {
     let mut parser = tree_sitter::Parser::new();
     parser
         .set_language(&tree_sitter_typescript::LANGUAGE_TYPESCRIPT.into())
@@ -3496,7 +3496,8 @@ mod tests {
         parser
             .set_language(&tree_sitter_svelte_ng::LANGUAGE.into())
             .expect("the svelte grammar loads");
-        let tree = parser.parse(source, None).expect("the template parses");
+        let tree =
+            crate::syntax::Tree::new(parser.parse(source, None).expect("the template parses"));
         let deadline = Instant::now()
             .checked_sub(Duration::from_millis(1))
             .expect("a deadline already in the past");
@@ -3560,7 +3561,8 @@ mod tests {
         parser
             .set_language(&tree_sitter_svelte_ng::LANGUAGE.into())
             .expect("the svelte grammar loads");
-        let tree = parser.parse(&source, None).expect("the template parses");
+        let tree =
+            crate::syntax::Tree::new(parser.parse(&source, None).expect("the template parses"));
         let deadline = Instant::now() + Duration::from_secs(180);
         absorb_template_expressions(
             &mut extraction,
@@ -3621,7 +3623,8 @@ mod tests {
         parser
             .set_language(&tree_sitter_svelte_ng::LANGUAGE.into())
             .expect("the svelte grammar loads");
-        let tree = parser.parse(&source, None).expect("the template parses");
+        let tree =
+            crate::syntax::Tree::new(parser.parse(&source, None).expect("the template parses"));
         absorb_template_expressions(
             &mut extraction,
             tree.root_node(),

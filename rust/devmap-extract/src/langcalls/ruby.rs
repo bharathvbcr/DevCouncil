@@ -37,7 +37,7 @@
 
 use std::collections::HashSet;
 
-use tree_sitter::Node;
+use crate::syntax::Node;
 
 use super::scope::{
     clamp_receiver, enclosing_emitted_symbol, finish_value_chain, MAX_CHAIN_SEGMENTS,

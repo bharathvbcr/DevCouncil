@@ -815,7 +815,7 @@ pub(super) fn collect_site_bindings<'tree>(
     calls: &[ExtractedCall],
     references: &[ExtractedReference],
     imports: &[ExtractedImport],
-    site_nodes: &HashMap<(usize, usize), Node<'tree>, crate::parent_index::NodeIdBuildHasher>,
+    site_nodes: &HashMap<(usize, usize), Node<'tree>, crate::syntax::NodeIdBuildHasher>,
 ) -> Vec<LocalBinding> {
     let fixtures = python_fixture_names(root, source, imports);
     let mut declared_types = binding_declared_types(references);
@@ -828,7 +828,7 @@ pub(super) fn collect_site_bindings<'tree>(
         filter_kotlin_compound_initializers(root, source, &mut initializers);
     }
     let mut sites = BTreeSet::new();
-    let mut parameters: HashMap<usize, BTreeSet<String>> = HashMap::new();
+    let mut parameters: HashMap<u64, BTreeSet<String>> = HashMap::new();
     // Rust only; built lazily per block, so it costs nothing elsewhere.
     let mut binders = crate::rustlocal::Binders::new(source);
     // JS/TS/TSX only; built lazily per block to avoid O(N^2) scans on large blocks.
@@ -4150,7 +4150,7 @@ fn js_pattern_binds_name(pattern: Node, source: &str, name: &str) -> bool {
 /// in source order so repeated lookups across thousands of sites stay linear.
 #[derive(Default)]
 struct JsBlockIndex<'tree> {
-    blocks: HashMap<usize, HashMap<String, Vec<(usize, Node<'tree>)>>>,
+    blocks: HashMap<u64, HashMap<String, Vec<(usize, Node<'tree>)>>>,
 }
 
 impl<'tree> JsBlockIndex<'tree> {
@@ -5034,7 +5034,7 @@ pub(super) fn stamp_js_dom_receiver_types<'tree>(
     root: Node<'tree>,
     source: &str,
     imports: &[ExtractedImport],
-    site_nodes: &HashMap<(usize, usize), Node<'tree>, crate::parent_index::NodeIdBuildHasher>,
+    site_nodes: &HashMap<(usize, usize), Node<'tree>, crate::syntax::NodeIdBuildHasher>,
     calls: &mut [ExtractedCall],
 ) {
     if !js_source_may_have_dom_roots(source) {

@@ -8,12 +8,14 @@
 //! ```sh
 //! cargo run --release -p devmap-extract --example extract_bench -- <root> \
 //!     [--rayon] [--rounds N] [--lang L] [--by-language] [--dump hashes.txt]
+//! cargo run --release -p devmap-extract --example extract_bench -- <root> --show <path>
 //! ```
 //!
 //! The hash reads the `Debug` form as well as the JSON, because some fields are
 //! not serialized. The budget is far above any real file, so host load cannot
 //! refuse one: a hash that moved is a changed answer. `--dump` writes one
-//! `hash path` line per file, which is what to diff to find the file.
+//! `hash path` line per file, which is what to diff to find the file; `--show`
+//! prints that file's extraction, which is what to diff next.
 //!
 //! Judge by instructions, not wall time. Reading files and hashing are outside
 //! the counted region.
@@ -95,6 +97,7 @@ struct Args {
     rounds: usize,
     language: Option<String>,
     dump: Option<PathBuf>,
+    show: Option<String>,
 }
 
 fn args() -> Args {
@@ -105,15 +108,21 @@ fn args() -> Args {
         rounds: 1,
         language: None,
         dump: None,
+        show: None,
     };
     let mut given = std::env::args().skip(1);
     while let Some(arg) = given.next() {
-        let mut value = || given.next().unwrap_or_else(|| panic!("{arg} needs a value"));
+        let mut value = || {
+            given
+                .next()
+                .unwrap_or_else(|| panic!("{arg} needs a value"))
+        };
         match arg.as_str() {
             "--rayon" => parsed.rayon = true,
             "--by-language" => parsed.by_language = true,
             "--rounds" => parsed.rounds = value().parse().expect("--rounds takes a number"),
             "--lang" => parsed.language = Some(value()),
+            "--show" => parsed.show = Some(value()),
             "--dump" => parsed.dump = Some(value().into()),
             flag if flag.starts_with("--") => panic!("unknown option {flag}"),
             root => parsed.root = root.into(),
@@ -131,8 +140,14 @@ fn main() {
     let (mut sources, report) =
         devmap_extract::collect_sources_with_report(&args.root).expect("the root can be walked");
     if let Some(language) = &args.language {
-        sources
-            .retain(|(path, _)| devmap_extract::detect_language(Path::new(path)) == language);
+        sources.retain(|(path, _)| devmap_extract::detect_language(Path::new(path)) == language);
+    }
+    if let Some(wanted) = &args.show {
+        let shown = sources.iter().find(|(path, _)| path == wanted);
+        let (path, source) = shown.expect("--show names a file discovery admits");
+        let extraction = devmap_extract::extract_file_with_budget(path, source, BUDGET);
+        println!("{extraction:#?}");
+        return;
     }
     let bytes: usize = sources.iter().map(|(_, source)| source.len()).sum();
     println!(

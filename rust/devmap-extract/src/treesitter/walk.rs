@@ -411,7 +411,7 @@ pub(super) fn walk_tree<'tree>(
     references: &mut Vec<ExtractedReference>,
     wiring: &mut Vec<WiringAnnotation>,
     mut site_nodes: Option<
-        &mut HashMap<(usize, usize), Node<'tree>, crate::parent_index::NodeIdBuildHasher>,
+        &mut HashMap<(usize, usize), Node<'tree>, crate::syntax::NodeIdBuildHasher>,
     >,
     deadline: std::time::Instant,
 ) -> bool {
@@ -537,7 +537,7 @@ pub(super) fn walk_tree<'tree>(
 
 #[inline]
 fn record_site_node<'tree>(
-    cache: &mut HashMap<(usize, usize), Node<'tree>, crate::parent_index::NodeIdBuildHasher>,
+    cache: &mut HashMap<(usize, usize), Node<'tree>, crate::syntax::NodeIdBuildHasher>,
     node: Node<'tree>,
     node_start: usize,
     node_end: usize,

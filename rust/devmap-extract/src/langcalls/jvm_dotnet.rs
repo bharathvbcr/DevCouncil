@@ -30,8 +30,8 @@
 
 use super::scope::{enclosing_emitted_symbol, receiver_from};
 use crate::model::{ExtractedCall, ExtractedReference, ReceiverChain, ReferenceKind};
+use crate::syntax::Node;
 use crate::treesitter::{get_node_text, node_span, split_call_target};
-use tree_sitter::Node;
 
 /// The single local name this expression's value is bound to, when the grammar
 /// proves an assignment.

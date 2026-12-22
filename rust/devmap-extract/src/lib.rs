@@ -30,11 +30,11 @@ pub mod langcalls;
 pub(crate) mod langdecl;
 pub mod rustsig;
 pub mod swifttargets;
-// Takes a `tree_sitter::Node` for the same reason `langimports` does, and is
+// Takes a `crate::syntax::Node` for the same reason `langimports` does, and is
 // called from the same seam.
 #[cfg(feature = "parse")]
 pub mod langfields;
-// Every extractor here takes a `tree_sitter::Node`, and the only caller is
+// Every extractor here takes a `crate::syntax::Node`, and the only caller is
 // `treesitter::extract_treesitter`, which is itself behind the gate.
 #[cfg(feature = "parse")]
 pub mod langimports;
@@ -77,7 +77,7 @@ pub use git_metadata::{git_metadata, GitMetadata};
 #[cfg(feature = "parse")]
 pub mod notebook;
 #[cfg(feature = "parse")]
-mod parent_index;
+pub mod syntax;
 // Python modules loaded by file path. Walks a parse tree, and its one caller is
 // `treesitter::extract_treesitter`.
 #[cfg(feature = "parse")]
@@ -1714,7 +1714,7 @@ pub fn file_exact_hash(path: &str, source: &str) -> Option<u64> {
     let (_, ts_lang) = treesitter::grammar_for(lang)?;
     let mut parser = tree_sitter::Parser::new();
     parser.set_language(&ts_lang).ok()?;
-    let tree = parser.parse(source, None)?;
+    let tree = syntax::Tree::new(parser.parse(source, None)?);
     let root = tree.root_node();
     if root.has_error() {
         return None;

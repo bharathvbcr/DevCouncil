@@ -171,7 +171,7 @@ fn is_comment_kind(kind: &str) -> bool {
 mod parse_impl {
     use super::*;
     use crate::model::{ExtractedSymbol, Span, SymbolKind};
-    use tree_sitter::Node;
+    use crate::syntax::Node;
 
     enum WalkEvent<'a> {
         Enter(Node<'a>),

@@ -2192,7 +2192,7 @@ pub(crate) const C_MACRO_BODY_MAX_BYTES: usize = 64 * 1024;
 /// Parse a C-family fragment that exists only in memory — a macro body, or a
 /// macro invocation's expansion — with `lang`'s grammar, on this thread's
 /// reused probe parser, against the file's deadline ([`parse_probe`]).
-pub(crate) fn parse_c_probe(lang: &str, text: &str) -> Option<tree_sitter::Tree> {
+pub(crate) fn parse_c_probe(lang: &str, text: &str) -> Option<crate::syntax::Tree> {
     let (grammar, language) = grammar_for(lang)?;
     C_MACRO_PROBE_PARSER.with(|cell| {
         let mut slot = cell.borrow_mut();
@@ -2566,7 +2566,7 @@ pub(super) fn recover_objcpp_cpp_fragments(
         let mut sub_statics = Vec::new();
         let mut sub_cpp_facts = CppUsingExtraction::default();
 
-        let ok = crate::parent_index::with_index(&cpp_tree, deadline, || {
+        let ok = {
             let completed = walk_tree(
                 cpp_tree.root_node(),
                 slice,
@@ -2591,7 +2591,7 @@ pub(super) fn recover_objcpp_cpp_fragments(
                 sub_cpp_facts = collect_cpp_usings_and_namespaces(cpp_tree.root_node(), slice);
             }
             completed
-        });
+        };
         SCOPE_LOCALS.with(|cache| cache.borrow_mut().clear());
         if !ok {
             continue;

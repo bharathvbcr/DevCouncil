@@ -2154,9 +2154,11 @@ fn parse_python_all_exports(source: &str) -> std::collections::BTreeSet<String> 
     parser
         .set_language(&language)
         .expect("python grammar must load");
-    let tree = parser
-        .parse(source, None)
-        .expect("python source must parse");
+    let tree = crate::syntax::Tree::new(
+        parser
+            .parse(source, None)
+            .expect("python source must parse"),
+    );
     python_all_exports(tree.root_node(), source)
 }
 
@@ -4354,7 +4356,7 @@ fn kotlin_root_outcome(lost: &crate::kotlinloss::LostScan) -> (usize, ParseOutco
     let (_, language) = grammar_for("kotlin").expect("kotlin grammar");
     let mut parser = Parser::new();
     parser.set_language(&language).expect("load grammar");
-    let tree = parser.parse(source, None).expect("tree");
+    let tree = crate::syntax::Tree::new(parser.parse(source, None).expect("tree"));
     (
         source.len(),
         parse_outcome_of(tree.root_node(), source, false, false, true, lost),
