@@ -188,6 +188,73 @@ type ephemeralCheckout struct {
 	mirrorDir string
 }
 
+func (c *ephemeralCheckout) prepareDetachedBaseRepo(ctx context.Context, targetDir, baseSHA string) error {
+	if c == nil || strings.TrimSpace(targetDir) == "" || !gitrev.IsSHA40(baseSHA) {
+		return errors.New("invalid standalone base checkout parameters")
+	}
+
+	var sourceObjectsDir, sourceShallowFile string
+	if c.mirrorDir != "" {
+		sourceObjectsDir = filepath.Join(c.mirrorDir, "objects")
+		sourceShallowFile = filepath.Join(c.mirrorDir, "shallow")
+	} else {
+		if strings.TrimSpace(c.repoDir) == "" {
+			return errors.New("checkout repo directory is empty")
+		}
+		sourceObjectsDir = filepath.Join(c.repoDir, ".git", "objects")
+		sourceShallowFile = filepath.Join(c.repoDir, ".git", "shallow")
+	}
+
+	absObjectsDir, err := filepath.Abs(sourceObjectsDir)
+	if err != nil {
+		return fmt.Errorf("resolve alternates objects dir: %w", err)
+	}
+	if st, statErr := os.Stat(absObjectsDir); statErr != nil || !st.IsDir() {
+		return fmt.Errorf("alternates objects dir unavailable: %s", absObjectsDir)
+	}
+
+	_ = forceRemoveAll(targetDir)
+	if err := os.MkdirAll(targetDir, 0o700); err != nil {
+		return fmt.Errorf("create standalone base checkout dir: %w", err)
+	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = forceRemoveAll(targetDir)
+		}
+	}()
+
+	if _, err := runHardenedGit(ctx, targetDir, c.noAuthGitEnv, "init", "--quiet"); err != nil {
+		return err
+	}
+
+	infoDir := filepath.Join(targetDir, ".git", "objects", "info")
+	if err := os.MkdirAll(infoDir, 0o700); err != nil {
+		return fmt.Errorf("create alternates info dir: %w", err)
+	}
+	alternatesPath := filepath.Join(infoDir, "alternates")
+	if err := os.WriteFile(alternatesPath, []byte(filepath.Clean(absObjectsDir)+"\n"), 0o600); err != nil {
+		return fmt.Errorf("write alternates file: %w", err)
+	}
+
+	if rawShallow, err := os.ReadFile(sourceShallowFile); err == nil {
+		if len(rawShallow) > 0 {
+			if err := os.WriteFile(filepath.Join(targetDir, ".git", "shallow"), rawShallow, 0o600); err != nil {
+				return fmt.Errorf("copy shallow boundary: %w", err)
+			}
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return fmt.Errorf("read shallow boundary: %w", err)
+	}
+
+	if _, err := runHardenedGit(ctx, targetDir, c.noAuthGitEnv, "checkout", "--detach", "--force", "--quiet", baseSHA); err != nil {
+		return err
+	}
+
+	ok = true
+	return nil
+}
+
 func (c *ephemeralCheckout) cleanup() {
 	if c == nil {
 		return
@@ -196,17 +263,24 @@ func (c *ephemeralCheckout) cleanup() {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 		c.lease.Lock()
 		_, _ = runHardenedGit(ctx, c.mirrorDir, c.noAuthGitEnv, "worktree", "remove", "--force", c.repoDir)
+		c.lease.Unlock()
+		if c.workDir != "" {
+			_ = forceRemoveAll(c.workDir)
+		}
+		c.lease.Lock()
 		_, _ = runHardenedGit(ctx, c.mirrorDir, c.noAuthGitEnv, "worktree", "prune")
 		c.lease.Unlock()
 		cancel()
 		c.lease.Release()
 		c.lease = nil
-	} else if c.lease != nil {
-		c.lease.Release()
-		c.lease = nil
+		return
 	}
 	if c.workDir != "" {
-		_ = os.RemoveAll(c.workDir)
+		_ = forceRemoveAll(c.workDir)
+	}
+	if c.lease != nil {
+		c.lease.Release()
+		c.lease = nil
 	}
 }
 
@@ -270,18 +344,23 @@ func (r *CLIRunner) prepareCheckout(runCtx context.Context, req RunRequest) (*ep
 
 	defer func() {
 		if cleanupOnErr {
+			if lease != nil && mirrorDir != "" {
+				cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				lease.Lock()
+				_, _ = runHardenedGit(cleanCtx, mirrorDir, noAuthGitEnv, "worktree", "remove", "--force", repoDir)
+				lease.Unlock()
+				_ = forceRemoveAll(workDir)
+				lease.Lock()
+				_, _ = runHardenedGit(cleanCtx, mirrorDir, noAuthGitEnv, "worktree", "prune")
+				lease.Unlock()
+				cleanCancel()
+				lease.Release()
+				return
+			}
+			_ = forceRemoveAll(workDir)
 			if lease != nil {
-				if mirrorDir != "" {
-					cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
-					lease.Lock()
-					_, _ = runHardenedGit(cleanCtx, mirrorDir, noAuthGitEnv, "worktree", "remove", "--force", repoDir)
-					_, _ = runHardenedGit(cleanCtx, mirrorDir, noAuthGitEnv, "worktree", "prune")
-					lease.Unlock()
-					cleanCancel()
-				}
 				lease.Release()
 			}
-			_ = os.RemoveAll(workDir)
 		}
 	}()
 
@@ -950,11 +1029,12 @@ func (r *CLIRunner) runMergeQueuePlanStage(
 		}, labels
 	}
 
-	// Create an isolated detached worktree at `req.BaseSHA` inside
-	// `checkout.workDir` (deleted automatically by `checkout.cleanup()`),
-	// restoring its BaseSHA DevMap store from SnapshotCache when available.
+	// Materialize an isolated alternates-backed standalone repo at `req.BaseSHA`
+	// inside `checkout.workDir` (deleted automatically by `checkout.cleanup()`),
+	// avoiding mutations to `mirror.git/worktrees/`, and restore its BaseSHA
+	// DevMap store from SnapshotCache when available.
 	baseWorktreeDir := filepath.Join(checkout.workDir, "base-worktree")
-	if _, err := runHardenedGit(ctx, checkout.repoDir, checkout.noAuthGitEnv, "worktree", "add", "--detach", "--force", baseWorktreeDir, req.BaseSHA); err != nil {
+	if err := checkout.prepareDetachedBaseRepo(ctx, baseWorktreeDir, req.BaseSHA); err != nil {
 		return &devmap.MergeQueuePlanReport{
 			Status:           "degraded",
 			Verified:         false,
@@ -1379,11 +1459,10 @@ func (r *CLIRunner) verifyBaseDriftDisjointWithDevMap(
 	}
 
 	baseWorktreeDir := filepath.Join(checkout.workDir, "reuse-base-worktree")
-	if _, err := runHardenedGit(checkCtx, checkout.repoDir, checkout.noAuthGitEnv, "worktree", "add", "--detach", "--force", baseWorktreeDir, req.BaseSHA); err != nil {
+	if err := checkout.prepareDetachedBaseRepo(checkCtx, baseWorktreeDir, req.BaseSHA); err != nil {
 		return false
 	}
 	defer func() {
-		_, _ = runHardenedGit(context.Background(), checkout.repoDir, checkout.noAuthGitEnv, "worktree", "remove", "--force", baseWorktreeDir)
 		_ = forceRemoveAll(baseWorktreeDir)
 	}()
 

@@ -76,6 +76,9 @@ type mirrorEntry struct {
 	repoDir   string
 	mirrorDir string
 	mu        sync.Mutex // serializes mutating git ops on mirror.git
+	// pins > 0 protects mirror.git against eviction and object pruning;
+	// any future git gc / git repack must respect pinned leases so
+	// alternates-backed auxiliary repositories never lose object visibility.
 	pins      int
 	lastUsed  time.Time
 	sizeBytes int64
