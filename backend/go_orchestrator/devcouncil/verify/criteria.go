@@ -13,6 +13,11 @@ package verify
 // it does not and the criterion becomes a blocking
 // unsupported_verification_method gap. There is no third outcome where a
 // criterion is simply not looked at.
+//
+// A caller may opt a run into an evidence bundle (Input.Evidence). Then the
+// criteria the verification commands would discharge are judged on their own
+// verdicts in the checked bundle instead, and passing commands do not stand in
+// for one the bundle does not prove.
 
 import (
 	"context"
@@ -26,6 +31,7 @@ import (
 	"strings"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/dcverify"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/store"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/safefile"
 )
@@ -454,16 +460,71 @@ func CriterionExecutor(method dc.VerificationMethod) (string, bool) {
 	return string(exec), ok
 }
 
-// dispatchCriteria turns the criteria a task claims into gaps.
+// The values of verification_mode: how the task's automated criteria were
+// proved. Evidence is claimed only when a bundle proved every one of them.
+const (
+	verificationModeCoarse   = "coarse"
+	verificationModeEvidence = "evidence"
+)
+
+// judgeEvidence says why the checked bundle does not prove acID, or returns
+// nothing when it does. The criterion's own verdict and the bundle's must both
+// be passed: a bundle whose journal is incomplete, or that answers to another
+// contract or run, proves none of its criteria.
+func judgeEvidence(acID string, report *dcverify.EvidenceCheckResponse, checkErr error) (why string, evidence []string) {
+	if checkErr != nil {
+		return "the evidence bundle could not be checked",
+			[]string{"dcverify evidence-check: " + checkErr.Error()}
+	}
+	found := false
+	for _, c := range report.Criteria {
+		if c.ID != acID {
+			continue
+		}
+		found = true
+		if c.Verdict != dcverify.EvidenceVerdictPassed {
+			evidence = append(evidence, "criterion verdict: "+c.Verdict)
+			if c.Reason != "" {
+				evidence = append(evidence, "reason: "+c.Reason)
+			}
+			why = "the evidence bundle's verdict on it is " + c.Verdict
+		}
+	}
+	if !found {
+		// A bundle refused as a whole lists no criteria; that is the reason
+		// then, not what its contract defines.
+		if report.Verdict == dcverify.EvidenceVerdictPassed || len(report.Criteria) > 0 {
+			why = "the evidence contract does not define it"
+		}
+		evidence = append(evidence, "no criterion "+acID+" in the evidence-check report")
+	}
+	if report.Verdict != dcverify.EvidenceVerdictPassed {
+		if why == "" {
+			why = "the evidence bundle as a whole is " + report.Verdict
+		}
+		evidence = append(evidence, "bundle verdict: "+report.Verdict)
+		for _, issue := range report.Issues {
+			evidence = append(evidence, "issue: "+issue.Code+" ("+issue.Verdict+")")
+		}
+	}
+	return why, evidence
+}
+
+// dispatchCriteria turns the criteria a task claims into gaps, and reports the
+// run's verification_mode.
 //
 // commandsPassed is true only when at least one verification command ran and
 // every one of them passed. readErr is set when the task's requirements could
 // not be read; then every claimed criterion blocks, because a criterion nobody
 // could read is not one with nothing to prove.
-func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequirements, readErr error, commands []string, commandsPassed bool, reviews ReviewEvidence) []Gap {
+//
+// evidence and evidenceErr are the checked bundle, both nil when the caller
+// supplied none. With either set the commands discharge no criterion.
+func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequirements, readErr error, commands []string, commandsPassed bool, reviews ReviewEvidence, evidence *dcverify.EvidenceCheckResponse, evidenceErr error) ([]Gap, string) {
 	if len(claimed) == 0 {
-		return nil
+		return nil, verificationModeCoarse
 	}
+	haveEvidence := evidence != nil || evidenceErr != nil
 	type located struct {
 		requirementID string
 		criterion     dc.AcceptanceCriterion
@@ -493,9 +554,13 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 
 	var gaps []Gap
 	var discharged []string
+	// provedByBundle and unproved count the criteria that are, or for one that
+	// could not be read may be, automated.
+	provedByBundle, unproved := 0, 0
 	for _, id := range claimed {
 		acID := id
 		if readErr != nil {
+			unproved++
 			gaps = append(gaps, unprovenCriterion(taskID, acID, nil, nil, true,
 				"The task's requirements could not be read, so acceptance criterion "+acID+
 					" cannot be dispatched on its verification method.",
@@ -503,6 +568,7 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 			continue
 		}
 		if defs := conflicting[acID]; len(defs) > 0 {
+			unproved++
 			gaps = append(gaps, unprovenCriterion(taskID, acID, nil, nil, true,
 				"Acceptance criterion "+acID+" is defined differently by more than one linked requirement, "+
 					"so which of them the task must prove is ambiguous.",
@@ -511,13 +577,14 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 		}
 		found, ok := byID[acID]
 		if !ok {
-			evidence := []string{"no requirement linked to this task defines " + acID}
+			unproved++
+			why := []string{"no requirement linked to this task defines " + acID}
 			if len(linked.Missing) > 0 {
-				evidence = append(evidence, "linked requirements with no row: "+strings.Join(linked.Missing, ", "))
+				why = append(why, "linked requirements with no row: "+strings.Join(linked.Missing, ", "))
 			}
 			gaps = append(gaps, unprovenCriterion(taskID, acID, nil, nil, true,
 				"Acceptance criterion "+acID+" is claimed by this task but defined by no requirement it links to.",
-				evidence))
+				why))
 			continue
 		}
 		reqID := found.requirementID
@@ -561,6 +628,18 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 			} else if g := reviewFindingsGap(taskID, acID, &reqID, record); g != nil {
 				gaps = append(gaps, *g)
 			}
+		case haveEvidence:
+			why, reasons := judgeEvidence(acID, evidence, evidenceErr)
+			if why == "" {
+				provedByBundle++
+				continue
+			}
+			unproved++
+			gap := unprovenCriterion(taskID, acID, &reqID, &method, found.criterion.Required,
+				"Acceptance criterion "+acID+" ("+method+") has no passing evidence: "+why+".",
+				reasons)
+			gap.RecommendedFix = "Supply an evidence bundle that dcverify evidence-check passes and that proves " + acID + "."
+			gaps = append(gaps, gap)
 		case executor == executorTestCommands && commandsPassed && hasAttestedTestRunner(commands):
 			discharged = append(discharged, acID)
 		case executor == executorCommands && commandsPassed:
@@ -590,7 +669,10 @@ func dispatchCriteria(taskID string, claimed []string, linked store.LinkedRequir
 			Blocking:       false,
 		})
 	}
-	return gaps
+	if provedByBundle > 0 && unproved == 0 {
+		return gaps, verificationModeEvidence
+	}
+	return gaps, verificationModeCoarse
 }
 
 func hasAttestedTestRunner(commands []string) bool {
