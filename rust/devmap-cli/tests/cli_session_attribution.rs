@@ -48,6 +48,7 @@ fn devmap_cmd(repo: &Path, home: &Path, session_id: Option<&str>) -> Command {
     cmd.current_dir(repo)
         .env("PATH", path_without_installed_devmap())
         .env("HOME", home)
+        .env_remove("CLAUDE_CONFIG_DIR")
         .env("XDG_STATE_HOME", home.join("state"))
         .env("DEVMAP_LOG_DIR", home.join("logs"))
         .env_remove(HOST_SESSION_ENV);
