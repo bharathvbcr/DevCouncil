@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"time"
 	"unicode"
 	"unicode/utf8"
 
@@ -143,6 +144,9 @@ type CommandGate struct {
 	// RuleCommandEngineUnavailable: an allowlist that cannot be consulted
 	// allows nothing.
 	Matcher Matcher
+	// gitTime is what is left of the time one line may spend asking git which
+	// files its patterns reach. EvaluateCommand sets it for each line.
+	gitTime *time.Duration
 }
 
 // maxSubstitutionDepth bounds the recursion into command-substitution
@@ -175,6 +179,8 @@ func (g CommandGate) EvaluateCommand(command string, task *dc.Task) (d Decision)
 			d.Target = command
 		}
 	}()
+	gitTime := wildcardTimeout
+	g.gitTime = &gitTime
 	// Length is checked once, here, before any rung reads the line. Every rung
 	// below is a scan and several recurse, so an unbounded line is an unbounded
 	// amount of work handed to the gate by whoever composed the string — and
@@ -364,6 +370,14 @@ func (g CommandGate) evaluateSingleCommand(command string, task *dc.Task, depth 
 		return g.judgeCmdString(&f, cs, normalized, task, taskID, depth)
 	}
 	g.noteUnverifiableOperands(&f, command, normalized, taskID)
+	// A pattern or a whole directory that reaches a protected path. Ahead of
+	// what could not be read, because a host may soften that and may not soften
+	// this. See command_wildcards.go.
+	if g.HardRules {
+		if rule, reason := g.wildcardViolation(command); rule != "" {
+			return g.noteHardRules(deny(rule, reason, normalized, taskID))
+		}
+	}
 	// What the gate could not read outranks the held soft git-safety refusal;
 	// that refusal outranks what was noted from inside a substitution. A
 	// warning from a span reported first would let this clause's own push run
