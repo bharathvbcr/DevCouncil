@@ -387,8 +387,7 @@ fn truncate(
         // The overshoot is in `measure`'s bytes, which count the payload twice
         // and escaped; `cut_list` counts plain ones. Compared as they are, one
         // long list falls short and the short lists beside it are cut to nothing.
-        let mut need =
-            ((size - limit) * compact_len(&payload)).div_ceil(size) + MARKER_SLACK_BYTES;
+        let mut need = ((size - limit) * compact_len(&payload)).div_ceil(size) + MARKER_SLACK_BYTES;
         for (floor, min_len) in [(1, 2), (0, 1)] {
             let (lists, left_alone) = cuttable_lists(&payload, min_len, floor);
             paged_left_alone |= left_alone;
