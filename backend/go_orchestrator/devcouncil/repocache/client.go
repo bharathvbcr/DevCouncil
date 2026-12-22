@@ -8,12 +8,70 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strconv"
 	"strings"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate"
 )
+
+// HTTPStatusError is returned when the repo-cache service rejects a request
+// with a non-200 HTTP status code.
+type HTTPStatusError struct {
+	Operation  string
+	StatusCode int
+	ErrorCode  string
+}
+
+func (e *HTTPStatusError) Error() string {
+	if e == nil {
+		return ""
+	}
+	if e.ErrorCode != "" {
+		return fmt.Sprintf("repo-cache %s failed (HTTP %d: %s)", e.Operation, e.StatusCode, e.ErrorCode)
+	}
+	return fmt.Sprintf("repo-cache %s failed (HTTP %d)", e.Operation, e.StatusCode)
+}
+
+func validateRepoCacheBaseURL(raw string) (string, error) {
+	base := strings.TrimRight(strings.TrimSpace(raw), "/")
+	if base == "" {
+		return "", errors.New("repo-cache URL is not configured")
+	}
+	u, err := url.Parse(base)
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return "", fmt.Errorf("invalid repo-cache URL %q", base)
+	}
+	if u.User != nil {
+		return "", errors.New("repo-cache URL must not contain embedded credentials")
+	}
+	if u.Scheme != "https" && !prgate.IsLoopbackHTTPURL(base) {
+		return "", errors.New("repo-cache URL must use https://")
+	}
+	return base, nil
+}
+
+func normalizeEndpointPath(raw, fallback string) string {
+	p := strings.TrimSpace(raw)
+	if p == "" {
+		p = fallback
+	}
+	if !strings.HasPrefix(p, "/") {
+		p = "/" + p
+	}
+	return p
+}
+
+func parseErrorCode(body []byte) string {
+	var payload struct {
+		Error string `json:"error"`
+	}
+	if err := json.Unmarshal(body, &payload); err == nil {
+		return strings.TrimSpace(payload.Error)
+	}
+	return ""
+}
 
 // HTTPClient is the HMAC-authenticated ingress client used by `devcouncil-app`
 // to refresh warm bare mirrors in the sandboxed repo-cache service and obtain
@@ -27,23 +85,14 @@ type HTTPClient struct {
 }
 
 func (c *HTTPClient) resolveSyncEndpoint() (string, string, error) {
-	base := strings.TrimRight(strings.TrimSpace(c.BaseURL), "/")
-	if base == "" {
-		return "", "", errors.New("repo-cache URL is not configured")
-	}
-	if !strings.HasPrefix(base, "https://") && !prgate.IsLoopbackHTTPURL(base) {
-		return "", "", errors.New("repo-cache URL must use https://")
+	base, err := validateRepoCacheBaseURL(c.BaseURL)
+	if err != nil {
+		return "", "", err
 	}
 	if strings.TrimSpace(c.IngressSecret) == "" {
 		return "", "", errors.New("repo-cache ingress HMAC secret is not configured")
 	}
-	p := strings.TrimSpace(c.SyncAndLeasePath)
-	if p == "" {
-		p = DefaultSyncAndLeasePath
-	}
-	if !strings.HasPrefix(p, "/") {
-		p = "/" + p
-	}
+	p := normalizeEndpointPath(c.SyncAndLeasePath, DefaultSyncAndLeasePath)
 	return base + p, p, nil
 }
 
@@ -99,4 +148,94 @@ func (c *HTTPClient) SyncAndLease(ctx context.Context, req SyncAndLeaseRequest) 
 		return SyncAndLeaseResponse{}, errors.New("repo-cache sync-and-lease returned empty lease_token")
 	}
 	return out, nil
+}
+
+// WorkerClient is the HMAC-authenticated worker client used by
+// `manvi-review-worker` to redeem checkout lease tokens from
+// `devcouncil-repocache` for read-only checkout archives.
+type WorkerClient struct {
+	BaseURL       string
+	RedeemPath    string
+	WorkerSecret  string
+	HTTPClient    *http.Client
+	Now           func() time.Time
+	ExtractLimits ExtractLimits
+}
+
+func (c *WorkerClient) resolveRedeemEndpoint() (string, string, error) {
+	base, err := validateRepoCacheBaseURL(c.BaseURL)
+	if err != nil {
+		return "", "", err
+	}
+	if strings.TrimSpace(c.WorkerSecret) == "" {
+		return "", "", errors.New("repo-cache worker HMAC secret is not configured")
+	}
+	p := normalizeEndpointPath(c.RedeemPath, DefaultRedeemPath)
+	return base + p, p, nil
+}
+
+// RedeemCheckout posts req to the repo-cache redeem endpoint with WorkerSecret
+// HMAC headers and extracts the returned gzip-compressed tar archive into the
+// empty directory destDir using ExtractCheckoutArchive.
+func (c *WorkerClient) RedeemCheckout(ctx context.Context, req RedeemCheckoutRequest, destDir string) (ExtractResult, error) {
+	if c == nil {
+		return ExtractResult{}, errors.New("repo-cache worker client is nil")
+	}
+	endpoint, path, err := c.resolveRedeemEndpoint()
+	if err != nil {
+		return ExtractResult{}, err
+	}
+	if strings.TrimSpace(req.LeaseToken) == "" {
+		return ExtractResult{}, errors.New("checkout lease token is required")
+	}
+	payload, err := json.Marshal(req)
+	if err != nil {
+		return ExtractResult{}, fmt.Errorf("marshal redeem request: %w", err)
+	}
+	httpReq, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
+	if err != nil {
+		return ExtractResult{}, err
+	}
+	nowFn := c.Now
+	if nowFn == nil {
+		nowFn = time.Now
+	}
+	ts := strconv.FormatInt(nowFn().Unix(), 10)
+	sig := ComputeHMACSignature(strings.TrimSpace(c.WorkerSecret), http.MethodPost, path, ts, payload)
+	httpReq.Header.Set("Content-Type", "application/json")
+	httpReq.Header.Set("Accept", "application/gzip")
+	httpReq.Header.Set("User-Agent", "manvi-review-worker")
+	httpReq.Header.Set(HeaderTimestamp, ts)
+	httpReq.Header.Set(HeaderSignature, sig)
+
+	client := c.HTTPClient
+	if client == nil {
+		client = &http.Client{
+			Timeout: 2 * time.Minute,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		}
+	}
+	resp, err := client.Do(httpReq)
+	if err != nil {
+		return ExtractResult{}, fmt.Errorf("repo-cache redeem request: %w", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+
+	if resp.StatusCode != http.StatusOK {
+		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 16*1024))
+		return ExtractResult{}, &HTTPStatusError{
+			Operation:  "redeem",
+			StatusCode: resp.StatusCode,
+			ErrorCode:  parseErrorCode(errBody),
+		}
+	}
+
+	res, err := ExtractCheckoutArchive(resp.Body, destDir, c.ExtractLimits)
+	if err != nil {
+		return ExtractResult{}, fmt.Errorf("extract redeemed checkout archive: %w", err)
+	}
+	res.LeaseID = strings.TrimSpace(resp.Header.Get("X-DevCouncil-Lease-ID"))
+	return res, nil
 }
