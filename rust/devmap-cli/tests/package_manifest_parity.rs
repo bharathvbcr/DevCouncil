@@ -400,3 +400,82 @@ fn warm_build_and_daemon_clean_contaminated_testdata_packages_via_fingerprint() 
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+fn git(repo: &Path, args: &[&str]) {
+    let out = Command::new("git")
+        .arg("-C")
+        .arg(repo)
+        .args([
+            "-c",
+            "user.name=devmap",
+            "-c",
+            "user.email=devmap@example.invalid",
+        ])
+        .args(args)
+        .output()
+        .expect("invoke git");
+    assert!(
+        out.status.success(),
+        "git {args:?} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+}
+
+/// The drain drops a stored refusal only when an excluded directory holds it.
+/// A refusal whose own name merely looks like one — a tracked symlink called
+/// `build` that leaves the repository — is a gap a full walk reports, so the
+/// drain has to keep reporting it.
+#[cfg(unix)]
+#[test]
+fn daemon_drain_keeps_the_refusal_of_a_tracked_symlink_named_like_an_excluded_dir() {
+    let root = scratch_dir("symlink-named-build");
+    let repo = root.join("repo");
+    std::fs::create_dir_all(&repo).unwrap();
+    std::fs::create_dir_all(root.join("outside")).unwrap();
+    write(&root, "outside/escaped.py", "def escaped():\n    pass\n");
+    write(&repo, "app/main.py", "def main():\n    pass\n");
+    std::os::unix::fs::symlink("../outside", repo.join("build")).unwrap();
+    git(&repo, &["init", "-q"]);
+    git(&repo, &["add", "-A"]);
+    git(&repo, &["commit", "-q", "-m", "init"]);
+
+    let db = root.join("devmap.db");
+    run_build(&repo, &db);
+    let store = Store::open(&db).unwrap();
+    let refused = |store: &Store| -> Vec<String> {
+        store
+            .latest_discovery_refusals()
+            .unwrap()
+            .into_iter()
+            .map(|refusal| refusal.path)
+            .collect()
+    };
+    assert_eq!(
+        refused(&store),
+        vec!["build".to_string()],
+        "precondition: the full walk refuses the escaping symlink"
+    );
+
+    write(&repo, "app/main.py", "def main():\n    return 1\n");
+    let generation_before = store.latest_generation_id().unwrap().unwrap();
+    let daemon = Daemon::new(Store::open(&db).unwrap(), repo.clone());
+    store
+        .enqueue_pending_paths(&["app/main.py".to_string()])
+        .unwrap();
+    daemon.drain_pending_batch().unwrap();
+    assert!(
+        store.latest_generation_id().unwrap().unwrap() > generation_before,
+        "the drain must commit the edit"
+    );
+    assert_eq!(
+        refused(&store),
+        vec!["build".to_string()],
+        "the drain must carry the symlink's refusal forward"
+    );
+    assert!(
+        store.latest_generation_matches_working_tree().unwrap(),
+        "the drained inventory must agree with a full walk"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
