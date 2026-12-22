@@ -9,7 +9,6 @@
 //! `docs/devmap/design/auto-quarantine-parked.md`.
 
 use super::{FtsDamage, Store};
-use std::io::Read;
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -38,88 +37,150 @@ pub(super) struct StoreFileWalSnapshot {
 }
 
 impl StoreFileWalSnapshot {
-    pub(super) fn read(db_path: &Path) -> Option<Self> {
-        let mut main_file = std::fs::File::open(db_path).ok()?;
-        let main_meta = main_file.metadata().ok()?;
+    /// The state of `db_path`, as seen beside `conn`, a connection to it.
+    ///
+    /// Never opens the database or `-shm`: other connections of this process are
+    /// usually at work here, and closing any descriptor of either file drops
+    /// every SQLite lock the process holds on it. The header comes through
+    /// `conn`'s own handle and size and time from `stat`. `-wal` carries no
+    /// SQLite locks, so it is opened and read directly.
+    ///
+    /// `from_frame` is the WAL position to look for the last commit from, 0 for
+    /// the start. That reads one frame header per frame, so a caller that does
+    /// not need [`Self::wal_mx_frame`] passes `None` and gets 0 there.
+    pub(super) fn read(
+        conn: &rusqlite::Connection,
+        db_path: &Path,
+        from_frame: Option<u32>,
+    ) -> Option<Self> {
+        let main_meta = std::fs::metadata(db_path).ok()?;
         let main_len = main_meta.len();
         let mut header = [0u8; 100];
-        main_file.read_exact(&mut header).ok()?;
+        if !Store::read_database_start(conn, &mut header).ok()? {
+            return None;
+        }
         let file_change_counter =
             u32::from_be_bytes([header[24], header[25], header[26], header[27]]);
         let db_page_count = u32::from_be_bytes([header[28], header[29], header[30], header[31]]);
         let is_wal_format = header[18] == 2 && header[19] == 2;
         let (main_mtime_sec, main_mtime_nsec) = system_time_parts(main_meta.modified().ok()?);
 
-        let wal_path = crate::seed::sidecar(db_path, "-wal");
-        let (wal_checkpoint_seq, wal_salt1, wal_salt2, wal_len) =
-            match std::fs::File::open(&wal_path) {
-                Ok(mut wal_file) => {
-                    let len = wal_file.metadata().ok().map_or(0, |m| m.len());
-                    if len >= 32 {
-                        let mut wal_hdr = [0u8; 32];
-                        if wal_file.read_exact(&mut wal_hdr).is_ok() {
-                            (
-                                u32::from_be_bytes([
-                                    wal_hdr[12],
-                                    wal_hdr[13],
-                                    wal_hdr[14],
-                                    wal_hdr[15],
-                                ]),
-                                u32::from_be_bytes([
-                                    wal_hdr[16],
-                                    wal_hdr[17],
-                                    wal_hdr[18],
-                                    wal_hdr[19],
-                                ]),
-                                u32::from_be_bytes([
-                                    wal_hdr[20],
-                                    wal_hdr[21],
-                                    wal_hdr[22],
-                                    wal_hdr[23],
-                                ]),
-                                len,
-                            )
-                        } else {
-                            (0, 0, 0, len)
-                        }
-                    } else {
-                        (0, 0, 0, len)
-                    }
-                }
-                Err(_) => (0, 0, 0, 0),
-            };
-
-        let wal_mx_frame = if wal_len >= 32 {
-            let shm_path = crate::seed::sidecar(db_path, "-shm");
-            match std::fs::File::open(&shm_path) {
-                Ok(mut shm_file) => {
-                    let mut shm_hdr = [0u8; 48];
-                    if shm_file.read_exact(&mut shm_hdr).is_ok() {
-                        u32::from_le_bytes([shm_hdr[16], shm_hdr[17], shm_hdr[18], shm_hdr[19]])
-                    } else {
-                        0
-                    }
-                }
-                Err(_) => 0,
-            }
-        } else {
-            0
-        };
+        let wal = WalFile::read(&crate::seed::sidecar(db_path, "-wal"), from_frame);
 
         Some(Self {
             file_change_counter,
             db_page_count,
             is_wal_format,
-            wal_checkpoint_seq,
-            wal_salt1,
-            wal_salt2,
-            wal_mx_frame,
-            wal_len,
+            wal_checkpoint_seq: wal.checkpoint_seq,
+            wal_salt1: wal.salt1,
+            wal_salt2: wal.salt2,
+            wal_mx_frame: wal.last_commit,
+            wal_len: wal.len,
             main_len,
             main_mtime_sec,
             main_mtime_nsec,
         })
     }
+}
+
+/// What the `-wal` file says about itself; all zero when it is absent or has no
+/// whole header.
+#[derive(Default)]
+struct WalFile {
+    checkpoint_seq: u32,
+    salt1: u32,
+    salt2: u32,
+    len: u64,
+    /// The last commit frame. SQLite publishes the same number in `-shm`, which
+    /// must not be opened here; see [`StoreFileWalSnapshot::read`].
+    last_commit: u32,
+}
+
+impl WalFile {
+    const HEADER: u64 = 32;
+    const FRAME_HEADER: u64 = 24;
+
+    fn read(path: &Path, from_frame: Option<u32>) -> Self {
+        let Ok(file) = std::fs::File::open(path) else {
+            return Self::default();
+        };
+        let len = file.metadata().map_or(0, |meta| meta.len());
+        let mut header = [0u8; Self::HEADER as usize];
+        if !read_exactly_at(&file, &mut header, 0) {
+            return Self {
+                len,
+                ..Self::default()
+            };
+        }
+        let word = |at: usize| {
+            u32::from_be_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
+        };
+        let (page_size, salt1, salt2) = (word(8), word(16), word(20));
+        Self {
+            checkpoint_seq: word(12),
+            salt1,
+            salt2,
+            len,
+            last_commit: from_frame.map_or(0, |from| {
+                Self::last_commit(&file, page_size, (salt1, salt2), from)
+            }),
+        }
+    }
+
+    /// The last commit at or after `known_frame`, or 0 when that frame is not a
+    /// commit of this log (`known_frame` 0 starts at the beginning).
+    ///
+    /// A log restarts with new salts, so frames left from before carry others
+    /// and end the walk. Frames of an open or rolled-back transaction have this
+    /// log's salts but no commit mark, and are passed over: SQLite does not
+    /// count them either.
+    fn last_commit(
+        file: &std::fs::File,
+        page_size: u32,
+        salts: (u32, u32),
+        known_frame: u32,
+    ) -> u32 {
+        if !(512..=65_536).contains(&page_size) || !page_size.is_power_of_two() {
+            return 0;
+        }
+        // `Some(is_commit)` for a frame of this log, `None` for anything else.
+        let commit_mark = |frame: u32| -> Option<bool> {
+            let offset =
+                Self::HEADER + u64::from(frame - 1) * (Self::FRAME_HEADER + u64::from(page_size));
+            let mut header = [0u8; Self::FRAME_HEADER as usize];
+            if !read_exactly_at(file, &mut header, offset) {
+                return None;
+            }
+            let word = |at: usize| {
+                u32::from_be_bytes([header[at], header[at + 1], header[at + 2], header[at + 3]])
+            };
+            ((word(8), word(12)) == salts).then(|| word(4) != 0)
+        };
+        if known_frame != 0 && commit_mark(known_frame) != Some(true) {
+            return 0;
+        }
+        let (mut last, mut frame) = (known_frame, known_frame);
+        while let Some(is_commit) = frame.checked_add(1).and_then(commit_mark) {
+            frame += 1;
+            if is_commit {
+                last = frame;
+            }
+        }
+        last
+    }
+}
+
+fn read_exactly_at(file: &std::fs::File, buf: &mut [u8], offset: u64) -> bool {
+    let mut filled = 0;
+    while filled < buf.len() {
+        match crate::seed::read_file_at(file, &mut buf[filled..], offset + filled as u64) {
+            Ok(0) => return false,
+            Ok(n) => filled += n,
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+            Err(_) => return false,
+        }
+    }
+    true
 }
 
 fn system_time_parts(time: SystemTime) -> (i64, u32) {
@@ -273,7 +334,10 @@ impl Store {
         if require_whole && stored_whole == 0 {
             return Ok(false);
         }
-        let Some(snap) = StoreFileWalSnapshot::read(db_path) else {
+        // A record made over an empty WAL (position 0) is refused by the length
+        // below when there is one now, without looking through it.
+        let from_frame = u32::try_from(stored_mx_frame).ok().filter(|at| *at != 0);
+        let Some(snap) = StoreFileWalSnapshot::read(conn, db_path, from_frame) else {
             return Ok(false);
         };
         let header_and_wal_match = stored_cc == i64::from(snap.file_change_counter)
@@ -384,7 +448,7 @@ impl Store {
         if journal_mode.eq_ignore_ascii_case("wal") {
             let mut checkpoint_busy = false;
             for _attempt in 0..2 {
-                let Some(before) = StoreFileWalSnapshot::read(db_path) else {
+                let Some(before) = StoreFileWalSnapshot::read(conn, db_path, None) else {
                     return Ok(());
                 };
                 upsert(
@@ -402,7 +466,7 @@ impl Store {
                     checkpoint_busy = true;
                     break;
                 }
-                let Some(after) = StoreFileWalSnapshot::read(db_path) else {
+                let Some(after) = StoreFileWalSnapshot::read(conn, db_path, None) else {
                     return Ok(());
                 };
                 if after.wal_len == 0
@@ -436,7 +500,7 @@ impl Store {
                 }
                 let _guard = AutoCkptGuard(conn, prev_autockpt);
                 for _attempt in 0..2 {
-                    let Some(before) = StoreFileWalSnapshot::read(db_path) else {
+                    let Some(before) = StoreFileWalSnapshot::read(conn, db_path, Some(0)) else {
                         break;
                     };
                     let pred_mx = before.wal_mx_frame.saturating_add(1);
@@ -452,7 +516,8 @@ impl Store {
                         pred_mx,
                         pred_len,
                     )?;
-                    let Some(after) = StoreFileWalSnapshot::read(db_path) else {
+                    let Some(after) = StoreFileWalSnapshot::read(conn, db_path, Some(pred_mx))
+                    else {
                         break;
                     };
                     if after.file_change_counter == before.file_change_counter
@@ -472,12 +537,12 @@ impl Store {
 
         // Rollback journal mode: each commit increments `file_change_counter` by 1.
         for _attempt in 0..2 {
-            let Some(before) = StoreFileWalSnapshot::read(db_path) else {
+            let Some(before) = StoreFileWalSnapshot::read(conn, db_path, None) else {
                 return Ok(());
             };
             let pred_cc = before.file_change_counter.wrapping_add(1);
             upsert(pred_cc, before.db_page_count, 0, 0, 0, 0, 0)?;
-            let Some(after) = StoreFileWalSnapshot::read(db_path) else {
+            let Some(after) = StoreFileWalSnapshot::read(conn, db_path, None) else {
                 return Ok(());
             };
             if after.file_change_counter == pred_cc && after.db_page_count == before.db_page_count {
