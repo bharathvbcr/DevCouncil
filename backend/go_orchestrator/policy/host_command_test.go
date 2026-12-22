@@ -1,0 +1,709 @@
+package policy
+
+import (
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"slices"
+	"strings"
+	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
+)
+
+const (
+	hostOID  = "0123456789abcdef0123456789abcdef01234567"
+	hostOID2 = "89abcdef0123456789abcdef0123456789abcdef"
+)
+
+// shellLine renders argv as a host does: a word that needs it goes in single
+// quotes, an embedded quote as '\”.
+func shellLine(argv []string) string {
+	words := make([]string, len(argv))
+	for i, word := range argv {
+		plain := word != "" && !strings.ContainsFunc(word, func(r rune) bool {
+			return !strings.ContainsRune("ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-./=:@%+,", r)
+		})
+		if plain {
+			words[i] = word
+			continue
+		}
+		words[i] = "'" + strings.ReplaceAll(word, "'", `'\''`) + "'"
+	}
+	return strings.Join(words, " ")
+}
+
+func hostRepo(t *testing.T) string {
+	t.Helper()
+	root := filepath.Join(t.TempDir(), "repo")
+	if err := os.MkdirAll(root, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	return root
+}
+
+func hostTask() *dc.Task { return &dc.Task{ID: "host-scope"} }
+
+// judgeHost asks as a host plane does: the ordinary ladder first, the table
+// only for a refusal it may stand in for.
+func judgeHost(root string, argv []string, task *dc.Task) (Decision, bool) {
+	files := FileGate{Root: root, HardRules: true}
+	d, shape := CommandGate{HardRules: true, Root: root}.EvaluateHostCommand(
+		shellLine(argv), argv, task, func(path HostPath) Decision {
+			if path.Role != HostPathWrite {
+				return files.EvaluateHostPath(path, task)
+			}
+			d := files.EvaluateHostPath(path, task)
+			if d.Blocked() && d.Severity != Hard && len(task.ForbiddenChanges) == 0 {
+				return allow("no scope declared", path.Path, task.ID)
+			}
+			return d
+		})
+	return d, shape != ""
+}
+
+// reachesAllowlist is the one answer a matched host command gets when nothing
+// it touches is refused: the soft allowlist refusal every unlisted command
+// gets, which is the host's posture to settle.
+func reachesAllowlist(d Decision) bool {
+	return d.Rule == RuleCommandNotAllowed && d.Severity == Soft && strings.HasPrefix(d.Reason, "Host command (")
+}
+
+func TestHostShapes(t *testing.T) {
+	root := hostRepo(t)
+	parent := filepath.Dir(root)
+	lane := filepath.Join(root, ".gitpulse", "worktrees", "feat-x")
+	sibling := filepath.Join(parent, "repo.worktrees", "feat-x")
+	scratch := filepath.Join(t.TempDir(), "gitpulse-candidate-1-1")
+
+	tests := []struct {
+		shape string
+		argv  []string
+	}{
+		{"worktree add", []string{"worktree", "add", "--relative-paths", "-b", "feat/x", lane, "main"}},
+		{"worktree add", []string{"worktree", "add", "-b", "feat/x", sibling}},
+		{"worktree add", []string{"worktree", "add", sibling, "feature"}},
+		{"worktree add", []string{"worktree", "add", "--detach", scratch, hostOID}},
+		{"worktree add", []string{"worktree", "add", "--relative-paths", "--no-checkout", "--detach", sibling, hostOID}},
+		{"worktree remove", []string{"worktree", "remove", sibling}},
+		{"worktree remove", []string{"worktree", "remove", "--", sibling}},
+		{"worktree remove", []string{"worktree", "remove", "--", lane}},
+		{"worktree remove", []string{"worktree", "remove", "--force", lane}},
+		{"worktree remove", []string{"worktree", "remove", "--force", filepath.Join(root, ".claude", "worktrees", "bold-oak")}},
+		{"worktree lock", []string{"worktree", "lock", "--reason", "--hold it", sibling}},
+		{"worktree lock", []string{"worktree", "lock", sibling}},
+		{"worktree unlock", []string{"worktree", "unlock", sibling}},
+		{"worktree prune", []string{"worktree", "prune", "--expire", "now"}},
+		{"sparse checkout", []string{"sparse-checkout", "init", "--cone"}},
+		{"sparse checkout", []string{"sparse-checkout", "set", "--cone", "--", "src", "docs/a b"}},
+		{"merge preview", []string{"merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", hostOID, hostOID2}},
+		{"merge commit", []string{"commit-tree", hostOID, "-p", hostOID, "-m", "Squash"}},
+		{"merge commit", []string{"commit-tree", hostOID, "-p", hostOID, "-p", hostOID2, "-m", "Merge 'x'\n\ncosts $5 `x`; rm -rf /"}},
+		{"hook list", []string{"hook", "list", "pre-merge-commit"}},
+		{"index refresh", []string{"update-index", "-q", "--refresh"}},
+		{"checkout advance", []string{"read-tree", "-m", "-u", hostOID, hostOID2}},
+		{"ref update", []string{"update-ref", "refs/heads/main", hostOID, hostOID2}},
+		{"ref update", []string{"update-ref", "refs/heads/main"}},
+		{"ref update", []string{"update-ref", "refs/gitpulse/handoff/h1", hostOID}},
+		{"ref update", []string{"update-ref", "--no-deref", "HEAD", hostOID}},
+		{"ref update", []string{"update-ref", "refs/heads/pr/7", hostOID, strings.Repeat("0", 40)}},
+		{"ref delete", []string{"update-ref", "-d", "refs/gitpulse/pr-open/1"}},
+		{"ref delete", []string{"update-ref", "-d", "refs/gitpulse/pr-heads/7-4242-0"}},
+		{"ref transaction", []string{"update-ref", "--stdin"}},
+		{"tree restore", []string{"read-tree", "--reset", "-u", hostOID}},
+		{"tree restore", []string{"read-tree", "--reset", "-u", "refs/gitpulse/turns/k/1"}},
+		{"stash", []string{"stash", "create"}},
+		{"stash", []string{"stash", "push"}},
+		{"stash", []string{"stash", "push", "-u", "--keep-index", "-m", "--wip: $(x)", "--", ":(literal)a.txt", ":(literal)src/b c.rs"}},
+		{"stash", []string{"stash", "apply", hostOID}},
+		{"stash", []string{"stash", "apply", "--index", hostOID}},
+		{"stash", []string{"stash", "pop", "stash@{0}"}},
+		{"stash", []string{"stash", "drop", "stash@{12}"}},
+		{"bisect reset", []string{"bisect", "reset"}},
+		{"conflict save", []string{"hash-object", "-w", "--path=src/a b.rs", "--stdin"}},
+		{"conflict save", []string{"hash-object", "-w", "--no-filters", "--stdin"}},
+		{"conflict save", []string{"update-index", "-z", "--index-info"}},
+		{"merge tool", []string{"mergetool", "--no-prompt", "--", "a.txt"}},
+		{"file restore", []string{"restore", "--source", hostOID + "^", "--", ":(literal)a.txt"}},
+		{"file restore", []string{"restore", "--", ":(literal)docs/*.md"}},
+		{"file removal", []string{"rm", "-r", "-q", "--", ":(literal)src/a"}},
+		{"file removal", []string{"rm", "-f", "--", ":(literal)src/a", ":(literal)-f *.rs"}},
+		{"file removal", []string{"clean", "-f", "-d", "-q", "--", ":(literal)src/a"}},
+		{"force push", []string{"push", "--force-with-lease", "--force-if-includes", "-u", "origin", "feature"}},
+		{"force push", []string{"push", "--force-with-lease", "--force-if-includes", "origin", "fix/main"}},
+		{"conflict side", []string{"checkout", "--ours", "--", ":(literal)a*.rs", ":(literal)b c"}},
+		{"remote branch delete", []string{"push", "origin", "--delete", "feature"}},
+		{"setting", []string{"config", "--local", "pull.rebase", "interactive"}},
+		{"setting", []string{"config", "--local", "--unset-all", "user.name"}},
+		{"identity", []string{"config", "--local", "user.name", "Ann O'Neil"}},
+		{"identity", []string{"config", "--global", "user.email", "ann@example.com"}},
+		{"push address", []string{"config", "--unset-all", "remote.origin.pushurl"}},
+		{"repository tuning", []string{"config", "--local", "core.fsmonitor", "true"}},
+		{"repository tuning", []string{"maintenance", "start"}},
+		{"repository tuning", []string{"commit-graph", "write", "--reachable", "--changed-paths"}},
+		{"submodule", []string{"submodule", "update", "--init"}},
+		{"submodule", []string{"submodule", "update", "--init", "--recursive", "--", "sub"}},
+		{"submodule", []string{"submodule", "sync", "--", "sub"}},
+		{"submodule", []string{"submodule", "deinit", "--force", "--", "sub"}},
+		{"lfs pull", []string{"lfs", "pull"}},
+	}
+	seen := map[string]bool{}
+	for _, tt := range tests {
+		argv := append([]string{"git"}, tt.argv...)
+		t.Run(strings.Join(tt.argv, " "), func(t *testing.T) {
+			shape, _, ok := matchHostCommand(argv)
+			if !ok || shape != tt.shape {
+				t.Fatalf("matched %q (%v), want %q", shape, ok, tt.shape)
+			}
+			if d, matched := judgeHost(root, argv, hostTask()); !matched || !reachesAllowlist(d) {
+				t.Errorf("matched=%v, decision %+v", matched, d)
+			}
+			// The table is not reachable without being asked for: the ordinary
+			// ladder refuses the same line, or judged it before there was one.
+			ordinary := CommandGate{HardRules: true, Root: root}.EvaluateCommand(shellLine(argv), hostTask())
+			if !ordinary.Blocked() {
+				t.Errorf("the ordinary ladder allows this line: %+v", ordinary)
+			}
+			if strings.Contains(ordinary.Reason, "Host command") {
+				t.Errorf("the ordinary ladder read the host table: %+v", ordinary)
+			}
+			// One word more is another command.
+			if shape, _, ok := matchHostCommand(append(slices.Clone(argv), "--extra")); ok {
+				t.Errorf("a trailing --extra still matched %q", shape)
+			}
+			for i, word := range argv {
+				if strings.HasPrefix(word, "-") && word != "--" {
+					doubled := slices.Insert(slices.Clone(argv), i, word)
+					if shape, _, ok := matchHostCommand(doubled); ok && word != "-p" && shape != "worktree lock" {
+						t.Errorf("a doubled %s still matched %q", word, shape)
+					}
+				}
+			}
+		})
+		seen[tt.shape] = true
+	}
+	for _, shape := range hostShapes {
+		if !seen[shape.name] {
+			t.Errorf("shape %q has no case here", shape.name)
+		}
+	}
+}
+
+// manyFiles is n literal paths, some holding the characters a pathspec would
+// read as a pattern.
+func manyFiles(n int) []string {
+	out := make([]string, n)
+	for i := range out {
+		out[i] = fmt.Sprintf(":(literal)src/%d *.rs é 名", i)
+	}
+	return out
+}
+
+// The nearest commands to a shape that must not fit it.
+func TestHostShapesRefuseTheirNeighbours(t *testing.T) {
+	root := hostRepo(t)
+	outside := filepath.Join(filepath.Dir(root), "wt")
+	tests := [][]string{
+		{"worktree", "add", "--force", outside, "main"},
+		{"worktree", "add", "-B", "feat/x", outside},
+		{"worktree", "add", "relative/path"},
+		{"worktree", "add", "-b", "--force", outside},
+		{"worktree", "add", outside, "--upload-pack=sh"},
+		{"worktree", "remove", "--force", "--force", outside},
+		{"worktree", "remove", "--force", "--", outside},
+		{"worktree", "remove", "--", "--force"},
+		{"worktree", "remove", "--", outside, outside},
+		{"worktree", "remove", "-f", outside},
+		{"worktree", "move", outside, outside + "2"},
+		{"worktree", "repair"},
+		{"worktree", "prune"},
+		{"stash", "clear"},
+		{"stash", "branch", "x"},
+		{"stash", "push", "a.txt"},
+		{"stash", "push", "--", "a.txt"},
+		{"stash", "push", "--pathspec-from-file=x"},
+		{"stash", "pop"},
+		{"stash", "pop", "--index", "stash@{0}"},
+		{"stash", "drop", "stash@{1 hour ago}"},
+		{"update-ref", "HEAD", hostOID},
+		{"update-ref", "refs/tags/v1", hostOID},
+		{"update-ref", "refs/remotes/origin/main", hostOID},
+		{"update-ref", "refs/stash", hostOID},
+		{"update-ref", "main", hostOID},
+		{"update-ref", "-d", "refs/heads/main"},
+		{"update-ref", "-d", "refs/heads/feature"},
+		{"update-ref", "--stdin", "-z"},
+		{"update-ref", "--create-reflog", "refs/heads/x", hostOID},
+		{"update-ref", "refs/heads/x", "HEAD~1"},
+		{"symbolic-ref", "HEAD", "refs/heads/x"},
+		{"read-tree", "--reset", "-u", "main"},
+		{"read-tree", "--reset", "-u", "refs/heads/main"},
+		{"read-tree", "--reset", "-u", "HEAD"},
+		{"read-tree", "--reset", "-u", "refs/gitpulse/ops/1"},
+		{"read-tree", "--reset", "-u", "refs/waylode/handoffs/1"},
+		{"read-tree", "--reset", "-u", "refs/gitpulse/turns/"},
+		{"read-tree", "--reset", "-u", "refs/gitpulse/turns/../heads/main"},
+		{"read-tree", "--index-output=x", hostOID},
+		{"read-tree", "HEAD"},
+		{"commit-tree", hostOID, "-F", "msg"},
+		{"commit-tree", hostOID, "-m", "root commit"},
+		{"commit-tree", "HEAD^{tree}", "-p", hostOID, "-m", "x"},
+		{"hash-object", "-w", "--stdin"},
+		{"hash-object", "-w", "a.txt"},
+		{"hash-object", "-w", "--path=", "--stdin"},
+		{"update-index", "--assume-unchanged", "a.txt"},
+		{"update-index", "--cacheinfo", "100644," + hostOID + ",a.txt"},
+		{"update-index", "--no-untracked-cache"},
+		{"push", "--force", "origin", "feature"},
+		{"push", "-f", "origin", "feature"},
+		{"push", "--force-with-lease", "origin", "feature"},
+		{"push", "--force-with-lease", "--force-if-includes"},
+		{"push", "--force-with-lease", "--force-if-includes", "origin"},
+		{"push", "--force-with-lease", "--force-if-includes", "origin", "main"},
+		{"push", "--force-with-lease", "--force-if-includes", "origin", "Master"},
+		{"push", "--force-with-lease", "--force-if-includes", "origin", "refs/heads/main"},
+		{"push", "--force-with-lease", "--force-if-includes", "origin", "refs/heads/feature"},
+		{"push", "--force-with-lease", "--force-if-includes", "origin", "HEAD"},
+		{"push", "--force-with-lease", "--force-if-includes", "origin", "heads/main"},
+		{"push", "--force-with-lease", "--force-if-includes", "origin", "Heads/main"},
+		{"push", "--force-with-lease", "--force-if-includes", "origin", "tags/v1"},
+		{"push", "--force-with-lease", "--force-if-includes", "origin", "head"},
+		{"push", "--force-with-lease", "--force-if-includes", "origin", "@"},
+		{"push", "--force-with-lease", "--force-if-includes", "origin", "x:refs/heads/main"},
+		{"push", "origin", "--delete", "HEAD"},
+		{"push", "origin", "--delete", "@"},
+		{"push", "origin", "--delete", "refs/heads/main"},
+		{"push", "origin", "--delete", "heads/main"},
+		{"push", "--force-with-lease", "--force-if-includes", "origin", "x:main"},
+		{"push", "--force-with-lease", "--force-if-includes", "origin", "+x"},
+		{"push", "--force-with-lease", "--force-if-includes", "ext::sh -c id", "x"},
+		{"push", "--force-with-lease", "--force-if-includes", "origin", "a", "b"},
+		{"push", "origin", "--delete", "main"},
+		{"push", "origin", "--delete", "a", "b"},
+		{"push", "origin", ":feature"},
+		{"push", "--mirror", "origin"},
+		{"push", "--no-verify", "origin", "feature"},
+		{"config", "core.hooksPath", "/dev/null"},
+		{"config", "--local", "core.hooksPath", "x"},
+		{"config", "--local", "core.fsmonitor", "/tmp/evil"},
+		{"config", "--local", "core.fsmonitor", "false"},
+		{"config", "--global", "pull.rebase", "true"},
+		{"config", "--local", "pull.rebase", "maybe"},
+		{"config", "--local", "alias.x", "!sh"},
+		{"config", "--local", "user.name", "--edit"},
+		{"config", "--local", "user.name", "a\nb"},
+		{"config", "--local", "user.email", "nobody"},
+		{"config", "--local", "--unset-all", "core.hooksPath"},
+		{"config", "--unset-all", "remote.origin.url"},
+		{"config", "--system", "user.name", "x"},
+		{"maintenance", "run"},
+		{"maintenance", "register"},
+		{"commit-graph", "write"},
+		{"submodule", "foreach", "rm -rf ."},
+		{"submodule", "update", "--remote"},
+		{"submodule", "deinit", "--all"},
+		{"submodule", "update", "--init", "--", "--all"},
+		{"lfs", "pull", "--include=*"},
+		{"lfs", "prune"},
+		{"bisect", "start"},
+		{"bisect", "run", "sh"},
+		{"mergetool"},
+		{"mergetool", "--tool=vimdiff", "--", "a.txt"},
+		{"mergetool", "--no-prompt", "--", ":(top)a"},
+		{"restore", "--source", "HEAD", "--", ":(literal)a.txt"},
+		{"restore", "--", "a.txt"},
+		{"restore", "--", ":(literal)a.txt", ":(literal)b.txt"},
+		{"restore", "--", "."},
+		{"restore", "--", ":/"},
+		{"restore", "--staged", "--", ":(literal)a.txt"},
+		{"restore", "--worktree", "--", ":(literal)a.txt"},
+		{"restore", "--source", hostOID, "--", ":(glob)**"},
+		{"restore", "--source", hostOID, "--staged", "--", ":(literal)a.txt"},
+		{"rm", "-r", "-f", "--", ":(literal)src"},
+		{"rm", "-f", "--", ":(top)src"},
+		{"rm", "-f", "--", ":(glob)src/**"},
+		{"rm", "-f", "--", ":(literal,icase)src"},
+		{"rm", "-f", "--", ":(icase,literal)src"},
+		{"rm", "-f", "--", ":(LITERAL)src"},
+		{"rm", "-f", "--", ":/src"},
+		{"rm", "-f", "--", ":!src"},
+		{"rm", "-f", "--", ":^src"},
+		{"rm", "-f", "--", ":(literal)a", ":(top)b", ":(literal)c"},
+		{"rm", "-f", "--", ":(literal)a", "b"},
+		{"rm", "-f", "--", ":(literal)"},
+		{"rm", "-f", "--"},
+		{"clean", "-f", "-d", "-q", "--", ":(glob)src/**"},
+		{"clean", "-f", "-d", "-q", "--", ":/"},
+		{"clean", "-f", "-d", "-q", "--", ":(literal,icase)src"},
+		{"restore", "--source", hostOID, "--", ":/"},
+		{"restore", "--source", hostOID, "--", ":!a"},
+		{"restore", "--source", hostOID, "--", ":(literal,icase)a"},
+		{"clean", "-f", "-d", "-x", "-q", "--", ":(literal)src"},
+		{"sparse-checkout", "disable"},
+		{"sparse-checkout", "set", "--no-cone", "--", "src"},
+		{"hook", "run", "pre-commit"},
+		{"filter-branch"},
+		{"reflog", "expire", "--expire=now", "--all"},
+		{"gc", "--prune=now"},
+		{"-c", "core.hooksPath=/dev/null", "stash", "create"},
+		{"-C", outside, "stash", "create"},
+		{"--git-dir=x", "stash", "create"},
+		{"--no-pager", "stash", "create"},
+	}
+	for _, args := range tests {
+		argv := append([]string{"git"}, args...)
+		if shape, _, ok := matchHostCommand(argv); ok {
+			t.Errorf("%q matched %q", argv, shape)
+		}
+		if d, matched := judgeHost(root, argv, hostTask()); matched {
+			t.Errorf("%q was judged as a host command: %+v", argv, d)
+		}
+	}
+	for _, argv := range [][]string{nil, {}, {"git"}, {"sh", "-c", "git stash create"}, {"/usr/bin/git", "stash", "create"},
+		{"env", "git", "stash", "create"}, {"GIT_DIR=x", "git", "stash", "create"}, {"Git", "stash", "create"}} {
+		if shape, _, ok := matchHostCommand(argv); ok {
+			t.Errorf("%q matched %q", argv, shape)
+		}
+	}
+}
+
+// The argv is believed only where it is exactly what the line says.
+func TestAHostArgvThatIsNotTheLineIsUnmatched(t *testing.T) {
+	argv := []string{"git", "stash", "create"}
+	gate := CommandGate{HardRules: true, Root: hostRepo(t)}
+	for _, line := range []string{
+		"git stash clear",
+		"git stash create; rm -rf x",
+		"git stash create && git stash clear",
+		"git stash create\nrm x",
+		"git stash create > .env",
+		"GIT_DIR=x git stash create",
+		"git stash $create",
+		"git stash $(echo create)",
+		"(git stash create)",
+		"git stash",
+		"",
+	} {
+		if d, matched := gate.EvaluateHostCommand(line, argv, hostTask(), nil); matched != "" {
+			t.Errorf("%q was judged as %q: %+v", line, argv, d)
+		}
+	}
+	expands := []string{"git", "stash", "push", "-m", "$HOME"}
+	if _, matched := gate.EvaluateHostCommand("git stash push -m $HOME", expands, hostTask(), nil); matched != "" {
+		t.Error("a word the shell would expand was read as itself")
+	}
+}
+
+func TestHostCommandPathsKeepTheirRules(t *testing.T) {
+	root := hostRepo(t)
+	parent := filepath.Dir(root)
+	if err := os.MkdirAll(filepath.Join(root, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, ".git"), filepath.Join(root, "link")); err != nil {
+		t.Fatal(err)
+	}
+	lanes, other := filepath.Join(root, ".claude", "worktrees"), filepath.Join(parent, "other")
+	for _, dir := range []string{lanes, other} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for link, target := range map[string]string{"to-repo": root, "to-other": other} {
+		if err := os.Symlink(target, filepath.Join(lanes, link)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	forbidding := &dc.Task{ID: "ft-1", ForbiddenChanges: []string{"locked/**"}}
+	planned := &dc.Task{ID: "ft-2", ForbiddenChanges: []string{"locked/**"},
+		PlannedFiles: []dc.PlannedFile{{Path: "src/**", AllowedChange: "delete"}}}
+	tests := []struct {
+		name string
+		argv []string
+		task *dc.Task
+		rule RuleID
+	}{
+		{"stash a credential", []string{"stash", "push", "--", ":(literal).env"}, nil, RuleSecretPath},
+		{"second path is a credential", []string{"stash", "push", "--", ":(literal)a", ":(literal)certs/x.pem"}, nil, RuleSecretPath},
+		{"discard a credential", []string{"restore", "--", ":(literal).env"}, nil, RuleSecretPath},
+		{"restore a credential", []string{"restore", "--source", hostOID, "--", ":(literal).env"}, nil, RuleSecretPath},
+		{"remove a credential", []string{"rm", "-f", "--", ":(literal).npmrc"}, nil, RuleSecretPath},
+		{"clean the git directory", []string{"clean", "-f", "-d", "-q", "--", ":(literal).git"}, nil, RuleRestrictedPath},
+		{"clean outside", []string{"clean", "-f", "-d", "-q", "--", ":(literal)../x"}, nil, RuleOutsideRoot},
+		{"save a credential", []string{"hash-object", "-w", "--path=.env", "--stdin"}, nil, RuleSecretPath},
+		{"merge tool on agent settings", []string{"mergetool", "--no-prompt", "--", ".claude/settings.json"}, nil, RuleRestrictedPath},
+		{"remove a forbidden file", []string{"rm", "-f", "--", ":(literal)locked/a"}, forbidding, RuleForbiddenChange},
+		{"worktree in the git directory", []string{"worktree", "add", filepath.Join(root, ".git", "x")}, nil, RuleRestrictedPath},
+		{"worktree through a link", []string{"worktree", "add", filepath.Join(root, "link", "x")}, nil, RuleRestrictedPath},
+		{"worktree in agent settings", []string{"worktree", "add", filepath.Join(root, ".claude", "x")}, nil, RuleRestrictedPath},
+		{"worktree in a credential folder", []string{"worktree", "add", filepath.Join(parent, "secrets", "x")}, nil, RuleSecretPath},
+		{"worktree in a forbidden folder", []string{"worktree", "add", filepath.Join(root, "locked", "x")}, forbidding, RuleForbiddenChange},
+		{"remove the repository", []string{"worktree", "remove", "--force", root}, nil, RuleRestrictedPath},
+		{"remove what holds it", []string{"worktree", "remove", "--force", parent}, nil, RuleRestrictedPath},
+		{"remove agent settings", []string{"worktree", "remove", "--force", filepath.Join(root, ".claude")}, nil, RuleRestrictedPath},
+		{"remove past a lane", []string{"worktree", "remove", "--force", root + "/.claude/worktrees/../settings"}, nil, RuleRestrictedPath},
+		{"remove a lane's parent", []string{"worktree", "remove", "--force", root + "/.claude/worktrees/a/.."}, nil, RuleRestrictedPath},
+		{"remove by way of a lane", []string{"worktree", "remove", "--force", root + "/.claude/worktrees/a/../../../.git"}, nil, RuleRestrictedPath},
+		{"remove the lanes' folder", []string{"worktree", "remove", "--force", filepath.Join(root, ".claude", "worktrees")}, nil, RuleRestrictedPath},
+		{"remove a lane that links to the repository", []string{"worktree", "remove", "--force", filepath.Join(root, ".claude", "worktrees", "to-repo")}, nil, RuleOutsideRoot},
+		{"remove a lane that links elsewhere", []string{"worktree", "remove", "--force", filepath.Join(root, ".claude", "worktrees", "to-other")}, nil, RuleOutsideRoot},
+		{"lock a lane that links elsewhere", []string{"worktree", "lock", filepath.Join(root, ".claude", "worktrees", "to-other")}, nil, RuleOutsideRoot},
+		{"remove a private key", []string{"rm", "-f", "--", ":(literal)keys/id_rsa"}, nil, RuleSecretPath},
+		{"clean a private key", []string{"clean", "-f", "-d", "-q", "--", ":(literal)keys/id_rsa"}, nil, RuleSecretPath},
+		{"restore a private key", []string{"restore", "--source", hostOID, "--", ":(literal)keys/id_rsa"}, nil, RuleSecretPath},
+		{"one bad path among many", append(append([]string{"rm", "-f", "--"}, manyFiles(200)...), ":(literal).env", ":(literal)z"), nil, RuleSecretPath},
+		{"one forbidden path among many", append(append([]string{"rm", "-f", "--"}, manyFiles(200)...), ":(literal)locked/a"), planned, RuleForbiddenChange},
+		{"a credential after an unplanned path", []string{"rm", "-f", "--", ":(literal)elsewhere", ":(literal).env"}, planned, RuleSecretPath},
+		{"an unplanned path", []string{"rm", "-f", "--", ":(literal)src/a", ":(literal)elsewhere"}, planned, RuleUnplannedScope},
+		{"remove below a lane", []string{"worktree", "remove", "--force", filepath.Join(root, ".claude", "worktrees", "a", "b")}, nil, RuleRestrictedPath},
+		{"remove the store", []string{"worktree", "remove", "--force", filepath.Join(root, ".devcouncil")}, nil, RuleRestrictedPath},
+		{"keep a credential folder", []string{"sparse-checkout", "set", "--cone", "--", "src", "secrets/prod"}, nil, RuleSecretPath},
+		{"deinit the git directory", []string{"submodule", "deinit", "--force", "--", ".git/modules"}, nil, RuleRestrictedPath},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			task := tt.task
+			if task == nil {
+				task = hostTask()
+			}
+			d, matched := judgeHost(root, append([]string{"git"}, tt.argv...), task)
+			if !matched {
+				t.Fatal("not a host shape, so the rule under test never ran")
+			}
+			if !d.Blocked() || d.Rule != tt.rule {
+				t.Errorf("got %+v, want a refusal by %s", d, tt.rule)
+			}
+		})
+	}
+	gate := CommandGate{HardRules: true, Root: root}
+	argv := []string{"git", "rm", "-f", "--", ":(literal)a"}
+	if d, matched := gate.EvaluateHostCommand(shellLine(argv), argv, hostTask(), nil); matched == "" || d.Severity != Hard {
+		t.Errorf("a path with nobody to judge it: matched=%q %+v", matched, d)
+	}
+}
+
+// The enterprise list applies to a host command's paths as it does to a write.
+func TestHostCommandPathsKeepTheEnterpriseList(t *testing.T) {
+	root := hostRepo(t)
+	files := FileGate{Root: root, HardRules: true, OrgForbiddenChanges: []string{"infra/**"}}
+	for _, path := range []HostPath{
+		{Path: "infra/main.tf", Op: dc.OpWrite, Role: HostPathWrite},
+		{Path: "infra/main.tf", Op: dc.OpDelete, Role: HostPathWrite},
+		{Path: filepath.Join(root, "infra", "wt"), Op: dc.OpWrite, Role: HostPathNewWorktree},
+		{Path: filepath.Join(root, "infra", "wt"), Op: dc.OpDelete, Role: HostPathWorktree},
+		{Path: "infra/live", Op: dc.OpWrite, Role: HostPathDirectory},
+	} {
+		if d := files.EvaluateHostPath(path, nil); d.Rule != RuleOrgForbiddenChange {
+			t.Errorf("%+v with no task: got %+v", path, d)
+		}
+		if d := files.EvaluateHostPath(path, hostTask()); d.Rule != RuleOrgForbiddenChange || d.Severity != Hard {
+			t.Errorf("%+v: got %+v", path, d)
+		}
+	}
+}
+
+// Lines the host runs that the ordinary rules already leave to the allowlist.
+// They need no shape, and this keeps it that way.
+func TestTheHostsPlainStagingAndFetchLinesNeedNoShape(t *testing.T) {
+	root := hostRepo(t)
+	names := []string{"src/a b.rs", "docs/*.md", "nöté/名前.txt", "-dash", "it's"}
+	literal := make([]string, len(names))
+	for i, name := range names {
+		literal[i] = ":(literal)" + name
+	}
+	many := make([]string, 128)
+	for i := range many {
+		many[i] = fmt.Sprintf("src/file %d.rs", i)
+	}
+	for _, argv := range [][]string{
+		append([]string{"git", "add", "--"}, literal...),
+		append([]string{"git", "add", "--"}, names...),
+		append([]string{"git", "rm", "-f", "--"}, names...),
+		append([]string{"git", "add", "--"}, many...),
+		append([]string{"git", "rm", "-f", "--"}, many[:maxRedirectTargets]...),
+		{"git", "fetch", "origin", "refs/heads/main:refs/heads/main"},
+		{"git", "fetch", "origin", "refs/heads/feat/x:refs/heads/feat/local"},
+	} {
+		line := shellLine(argv)
+		d := CommandGate{HardRules: true, Root: root}.EvaluateCommand(line, hostTask())
+		if d.Rule != RuleCommandNotAllowed || d.Severity != Soft {
+			t.Errorf("%.120s: %+v", line, d)
+		}
+		if shape, _, ok := matchHostCommand(argv); ok {
+			t.Errorf("%.120s: matched %q", line, shape)
+		}
+	}
+}
+
+// A shape's paths are the files somebody judged, so none may be a pattern. Git
+// takes a worktree path, and `hash-object --path=`, as it is spelled.
+func TestAMarkedPathIsNeverAPattern(t *testing.T) {
+	root := hostRepo(t)
+	for _, pattern := range []string{".e*", "*", "[.]env", ".en?", `\.env`, "src/*.rs", "sub[1]"} {
+		for _, argv := range [][]string{
+			{"git", "mergetool", "--no-prompt", "--", pattern},
+			{"git", "submodule", "update", "--init", "--", pattern},
+			{"git", "submodule", "deinit", "--force", "--", pattern},
+			{"git", "sparse-checkout", "set", "--cone", "--", pattern},
+			{"git", "rm", "-f", "--", pattern},
+			{"git", "checkout", "--ours", "--", pattern},
+			{"git", "stash", "push", "--", pattern},
+			{"git", "restore", "--source", hostOID, "--", pattern},
+			{"git", "clean", "-f", "-d", "-q", "--", pattern},
+			{"git", "checkout", "--theirs", "--", ":(literal)a.rs", pattern},
+		} {
+			if shape, _, ok := matchHostCommand(argv); ok {
+				t.Errorf("%q fits %q", argv, shape)
+			}
+		}
+	}
+
+	folder := filepath.Join(filepath.Dir(root), "work [2026]", "a*b")
+	if runtime.GOOS == "windows" {
+		folder = `C:\Users\Ann\work [2026]\wt`
+	} else {
+		folder += `\c`
+	}
+	for _, argv := range [][]string{
+		{"git", "checkout", "--ours", "--", ":(literal)a*.rs", ":(literal)b[1].rs", ":(literal)c?.rs"},
+		{"git", "checkout", "--theirs", "--", ":(literal)a*.rs"},
+		{"git", "rm", "-f", "--", ":(literal)a*.rs", ":(literal)b"},
+		{"git", "stash", "push", "-m", "m", "--", ":(literal)a*.rs", ":(literal)b"},
+		{"git", "hash-object", "-w", "--path=src/a[1]*.rs", "--stdin"},
+		{"git", "worktree", "add", "--detach", folder},
+		{"git", "worktree", "remove", folder},
+	} {
+		if d, matched := judgeHost(root, argv, hostTask()); !matched || !reachesAllowlist(d) {
+			t.Errorf("%q: matched=%v, %+v", argv, matched, d)
+		}
+	}
+	for _, argv := range [][]string{
+		{"git", "checkout", "--ours", "--", ":(literal)a.rs", ":(literal).env"},
+		{"git", "stash", "push", "--", ":(literal)a.rs", ":(literal).env"},
+	} {
+		if d, _ := judgeHost(root, argv, hostTask()); d.Rule != RuleSecretPath {
+			t.Errorf("%q: %+v", argv, d)
+		}
+	}
+}
+
+// A checkout is not a file the plan lists, so having no task refuses nothing.
+func TestAWorktreePathNeedsNoTask(t *testing.T) {
+	root := hostRepo(t)
+	files := FileGate{Root: root, HardRules: true}
+	for _, role := range []HostPathRole{HostPathNewWorktree, HostPathWorktree, HostPathDirectory} {
+		path := HostPath{Path: filepath.Join(filepath.Dir(root), "wt"), Op: dc.OpWrite, Role: role}
+		if d := files.EvaluateHostPath(path, nil); d.Blocked() {
+			t.Errorf("role %d: %+v", role, d)
+		}
+	}
+}
+
+// A shape is not an allowlist entry: with nothing listing it, a caller that
+// enforces the allowlist still refuses, and one that lists it allows.
+func TestAHostCommandStillMeetsTheAllowlist(t *testing.T) {
+	argv := []string{"git", "stash", "create"}
+	gate := CommandGate{HardRules: true, Root: hostRepo(t)}
+	if d, _ := gate.EvaluateHostCommand(shellLine(argv), argv, nil, nil); d.Rule != RuleCommandNoLease {
+		t.Errorf("no task: %+v", d)
+	}
+	if d, _ := gate.EvaluateHostCommand(shellLine(argv), argv, hostTask(), nil); !reachesAllowlist(d) {
+		t.Errorf("unlisted: %+v", d)
+	}
+	listed := &dc.Task{ID: "t", AllowedCommands: []string{"git stash create"}}
+	if d, _ := gate.EvaluateHostCommand(shellLine(argv), argv, listed, nil); d.Action != Allow {
+		t.Errorf("listed: %+v", d)
+	}
+}
+
+func TestHostCommandWaivesOnlyFormRules(t *testing.T) {
+	for _, rule := range []RuleID{RuleSecretPath, RuleRestrictedPath, RuleOutsideRoot, RuleForbiddenChange,
+		RuleOrgForbiddenChange, RuleCommandSubstitution, RuleCommandHeredoc, RuleCommandReparse, RuleCommandSecretRead,
+		RuleCommandHarnessOnly, RuleCommandRemotePrMutation, RuleCommandDirectoryChange, RuleCommandOperandUnverifiable,
+		RuleCommandProtectedReset, RuleCommandProtectedPush, RuleCommandTooLong, RuleCommandEngineUnavailable,
+		RuleCommandNotAllowed, RuleCommandNoLease, RuleNone} {
+		if HostCommandMayWaive(rule) {
+			t.Errorf("%s may be waived", rule)
+		}
+	}
+}
+
+// No value may be an option, whichever slot it stands in.
+func TestNoHostValueMayBeAnOption(t *testing.T) {
+	for kind, slot := range hostSlots {
+		if kind == "text" || kind == "file" { // see the pattern check below
+			continue
+		}
+		for _, value := range []string{"-", "-f", "--force", "--upload-pack=sh", "", "a\x00b", "a\nb"} {
+			if slot.valid(value) {
+				t.Errorf("<%s> accepts %q", kind, value)
+			}
+		}
+	}
+	for _, shape := range hostShapes {
+		words := strings.Fields(shape.pattern)
+		for i, word := range words {
+			if strings.Contains(word, "<text>") && (i == 0 || (words[i-1] != "-m" && words[i-1] != "--reason")) {
+				t.Errorf("%q: <text> does not follow the option it is the value of", shape.pattern)
+			}
+			if strings.HasPrefix(word, "<file>") {
+				t.Errorf("%q: <file> stands alone, where git could read an option", shape.pattern)
+			}
+		}
+	}
+}
+
+func FuzzHostCommandNeverMatchesAnUnlistedVerb(f *testing.F) {
+	f.Add("git\x1fstash\x1fpush\x1f-m\x1fx")
+	f.Add("git\x1fpush\x1forigin\x1f--delete\x1fmain")
+	f.Add("git\x1fworktree\x1fremove\x1f--force\x1f/")
+	f.Fuzz(func(t *testing.T, joined string) {
+		argv := strings.Split(joined, "\x1f")
+		_, paths, ok := matchHostCommand(argv)
+		if !ok {
+			return
+		}
+		if argv[0] != "git" || strings.HasPrefix(argv[1], "-") {
+			t.Fatalf("matched %q", argv)
+		}
+		if argv[1] == "push" && isProtectedBranchRef(argv[len(argv)-1]) {
+			t.Fatalf("a push to a protected branch matched: %q", argv)
+		}
+		for _, path := range paths {
+			if path.Path == "" || strings.HasPrefix(path.Path, "-") {
+				t.Fatalf("path %q in %q", path.Path, argv)
+			}
+		}
+	})
+}
+
+// Waylode sends the line it shows beside the words it runs. These are the lines
+// its render_command writes, pinned on that side by
+// an_awkward_word_is_rendered_as_manvi_reads_it_back: change both together.
+func TestWaylodesRenderingOfAwkwardWordsReadsBackAsTheSameWords(t *testing.T) {
+	tests := []struct{ name, word, rendered string }{
+		{"single quote", "it's", `'it'\''s'`},
+		{"double quotes", `say "hi"`, `'say "hi"'`},
+		{"substitution", "$(id) `id` $HOME", "'$(id) `id` $HOME'"},
+		{"newline", "two\nlines", "'two\nlines'"},
+		{"backslash", `a\b`, `'a\b'`},
+		{"tilde", "~/x", "~/x"},
+		{"comment and separator", "#1; rm -rf /", "'#1; rm -rf /'"},
+		{"braces", "{a,b}", "'{a,b}'"},
+		{"accent", "caf\u00e9", "'caf\u00e9'"},
+		{"empty", "", "''"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			line := "git stash push -m " + tt.rendered
+			argv := []string{"git", "stash", "push", "-m", tt.word}
+			if !sameWords(line, argv) {
+				t.Errorf("%q did not read back as %q", line, argv)
+			}
+			if sameWords(line, append(argv, "x")) {
+				t.Errorf("%q matched words it does not hold", line)
+			}
+		})
+	}
+}

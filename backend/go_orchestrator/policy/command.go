@@ -364,6 +364,14 @@ func (g CommandGate) evaluateSingleCommand(command string, task *dc.Task, depth 
 		return g.judgeCmdString(&f, cs, normalized, task, taskID, depth)
 	}
 	g.noteUnverifiableOperands(&f, command, normalized, taskID)
+	// A pattern or a whole directory that reaches a protected path. Ahead of
+	// what could not be read, because a host may soften that and may not soften
+	// this. See command_wildcards.go.
+	if g.HardRules {
+		if rule, reason := g.wildcardViolation(command); rule != "" {
+			return g.noteHardRules(deny(rule, reason, normalized, taskID))
+		}
+	}
 	// What the gate could not read outranks the held soft git-safety refusal;
 	// that refusal outranks what was noted from inside a substitution. A
 	// warning from a span reported first would let this clause's own push run
