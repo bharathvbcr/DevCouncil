@@ -51,6 +51,10 @@ var hostShapes = []hostShape{
 	{"hook list", "hook list <event>", dc.OpWrite},
 	{"index refresh", "update-index -q --refresh", dc.OpWrite},
 	{"checkout advance", "read-tree -m -u <oid> <oid>", dc.OpWrite},
+	// Without --ref-action=print, replay moves the branch itself. With it, it
+	// writes objects and prints the update; a merge driver is the one program it
+	// can start, as merge-tree can.
+	{"rebase preview", "replay --ref-action=print --onto <oid> <branch-commits>", dc.OpWrite},
 
 	// Refs. An update names its ref in full, or HEAD without following it.
 	{"ref update", "update-ref <full-ref> [ <oid> [ <oid> ] ]", dc.OpWrite},
@@ -65,6 +69,7 @@ var hostShapes = []hostShape{
 	{"stash", "stash apply [ --index ] <oid>", dc.OpWrite},
 	{"stash", "stash { pop | drop } <stash-entry>", dc.OpWrite},
 	{"bisect reset", "bisect reset", dc.OpWrite},
+	{"mailbox action", "am { --abort | --continue | --skip }", dc.OpWrite},
 
 	// Saving a resolved conflict, and paths spelled so no character in them is
 	// a pattern.
@@ -340,6 +345,7 @@ var hostSlots = map[string]hostSlot{
 	"remote":             {valid: isRefName},
 	"full-ref":           {valid: isFullRef},
 	"host-ref":           {valid: isHostRef},
+	"branch-commits":     {valid: isBranchCommits},
 	"restore-rev":        {valid: isRestorePoint},
 	"restore-source":     {valid: func(s string) bool { return isObjectID(strings.TrimSuffix(s, "^")) }},
 	"stash-entry":        {valid: stashEntry.MatchString},
@@ -396,6 +402,13 @@ func isRestorePoint(s string) bool {
 
 func isFullRef(s string) bool {
 	return isHostRef(s) || isRefName(s) && strings.HasPrefix(s, "refs/heads/")
+}
+
+// isBranchCommits is the commits a branch has on top of one commit:
+// `<oid>..refs/heads/<branch>`, both ends in full.
+func isBranchCommits(s string) bool {
+	base, branch, found := strings.Cut(s, "..")
+	return found && isObjectID(base) && isRefName(branch) && strings.HasPrefix(branch, "refs/heads/")
 }
 
 // isUnprotectedBranch is a branch a push may rewrite or delete. It is a branch
