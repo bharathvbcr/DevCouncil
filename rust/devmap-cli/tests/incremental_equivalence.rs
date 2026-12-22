@@ -1105,13 +1105,18 @@ fn the_reuse_cache_is_written_as_checksummed_frames_and_the_plain_json_one_is_re
             "{name}: every blob is a zstd frame"
         );
         let frame = std::fs::read(&path).unwrap();
+        let zstd_start = if frame.starts_with(b"DMD1") { 4 } else { 0 };
         assert_eq!(
-            &frame[..4],
+            &frame[zstd_start..zstd_start + 4],
             &[0x28, 0xB5, 0x2F, 0xFD],
             "{name} starts with the zstd magic number"
         );
         // Frame header descriptor bit 2: the content checksum is present.
-        assert_ne!(frame[4] & 0b100, 0, "{name} carries a content checksum");
+        assert_ne!(
+            frame[zstd_start + 4] & 0b100,
+            0,
+            "{name} carries a content checksum"
+        );
         let value = read_blob(&path);
         assert!(
             value["content_hash"].is_u64(),

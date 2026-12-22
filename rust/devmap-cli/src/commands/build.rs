@@ -2362,7 +2362,6 @@ fn run_build(
     // so nothing out here can separate them.
     store.set_trust_affected_resolution_scope(trust_affected_resolution_scope);
     store.set_scoped_resolution_slice(scoped_resolution_slice);
-    store.set_compact_explained_unresolved(true);
     let gen_id = progress.timed_split("persist:write", || {
         let write_res = if let Some(staged) = staging_db.as_ref() {
             store.save_generation_staged_with_policy(
