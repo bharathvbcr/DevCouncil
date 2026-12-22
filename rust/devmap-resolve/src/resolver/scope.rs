@@ -810,6 +810,13 @@ impl Resolver {
     /// - Python has no implicit cross-file globals: an unimported bare name
     ///   never reaches a declaration in another file, so `UniqueGlobal` must
     ///   abstain whenever `target_file != ext.file_path`.
+    /// - Go has no implicit cross-package bare globals: an unimported bare name
+    ///   cannot cross a package directory boundary unless the caller has a
+    ///   dot-import (`import . "..."`).
+    /// - JS/TS ES modules (`.ts`, `.tsx`, `.mts`, `.cts`, `.mjs`, `.cjs`,
+    ///   `.svelte`, `.vue`, `.astro`, or files with explicit imports) do not
+    ///   expose bare cross-file globals to other modules unless the target is
+    ///   an ambient `.d.ts` declaration or HTML `<script>`.
     /// - Swift declarations in another module are unreachable without sharing
     ///   or importing that module (`swift_module_is_out_of_scope`). For bare
     ///   Swift sites (`check_swift_bare_scope`), nested types and methods are
@@ -826,6 +833,39 @@ impl Resolver {
     ) -> bool {
         if family == LangFamily::Python && target_file != ext.file_path {
             return true;
+        }
+        if check_swift_bare_scope && family == LangFamily::Go && target_file != ext.file_path {
+            let same_package = Self::parent_dir(&ext.file_path) == Self::parent_dir(target_file);
+            let has_dot_import = ext
+                .imports
+                .iter()
+                .any(|imp| imp.alias.as_deref() == Some("."));
+            if !same_package && !has_dot_import {
+                return true;
+            }
+        }
+        if check_swift_bare_scope && family == LangFamily::JsTs && target_file != ext.file_path {
+            let is_ambient_or_html = target_file.ends_with(".d.ts")
+                || target_file.ends_with(".d.mts")
+                || target_file.ends_with(".d.cts")
+                || ext.language == "html"
+                || target_file.ends_with(".html");
+            if !is_ambient_or_html && !ext.imports.is_empty() {
+                let is_module_path = |p: &str| {
+                    p.ends_with(".ts")
+                        || p.ends_with(".tsx")
+                        || p.ends_with(".mts")
+                        || p.ends_with(".cts")
+                        || p.ends_with(".mjs")
+                        || p.ends_with(".cjs")
+                        || p.ends_with(".svelte")
+                        || p.ends_with(".vue")
+                        || p.ends_with(".astro")
+                };
+                if is_module_path(target_file) {
+                    return true;
+                }
+            }
         }
         if family == LangFamily::Swift {
             if self.swift_module_is_out_of_scope(ext, target_file) {

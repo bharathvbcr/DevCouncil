@@ -1113,26 +1113,26 @@ fn run_build(
                                                     let delta_persist = if delta_resolver
                                                         .can_snapshot()
                                                     {
-                                                        let snapshot_or_patch =
-                                                            if !resolver_mutated {
-                                                                Ok((None, None))
-                                                            } else if should_compact_resolver {
-                                                                encode_resolver_snapshot_zst(
-                                                                    &delta_resolver,
-                                                                )
-                                                                .map(|blob| (Some(blob), None))
-                                                            } else {
-                                                                Ok((
-                                                                    None,
-                                                                    Some(DeltaResolverPatchPersist {
-                                                                        changed_paths: changed_paths
+                                                        let snapshot_or_patch = if !resolver_mutated
+                                                        {
+                                                            Ok((None, None))
+                                                        } else if should_compact_resolver {
+                                                            encode_resolver_snapshot_zst(
+                                                                &delta_resolver,
+                                                            )
+                                                            .map(|blob| (Some(blob), None))
+                                                        } else {
+                                                            Ok((
+                                                                None,
+                                                                Some(DeltaResolverPatchPersist {
+                                                                    changed_paths: changed_paths
+                                                                        .clone(),
+                                                                    prior_hashes:
+                                                                        previous_changed_hashes
                                                                             .clone(),
-                                                                        prior_hashes:
-                                                                            previous_changed_hashes
-                                                                                .clone(),
-                                                                    }),
-                                                                ))
-                                                            };
+                                                                }),
+                                                            ))
+                                                        };
                                                         match (
                                                             snapshot_or_patch,
                                                             encode_seam_state_zst(
@@ -2362,6 +2362,7 @@ fn run_build(
     // so nothing out here can separate them.
     store.set_trust_affected_resolution_scope(trust_affected_resolution_scope);
     store.set_scoped_resolution_slice(scoped_resolution_slice);
+    store.set_compact_explained_unresolved(true);
     let gen_id = progress.timed_split("persist:write", || {
         let write_res = if let Some(staged) = staging_db.as_ref() {
             store.save_generation_staged_with_policy(
@@ -2397,6 +2398,9 @@ fn run_build(
     // Remove temporary SQLite staging file immediately after the generation
     // commits (and before `std::mem::forget` at exit).
     drop(staging_db);
+    if gen_id == 1 {
+        let _ = store.compact_cold_build();
+    }
     // Standard builds persist SQLite delta metadata (`delta_resolution_meta` +
     // `delta_file_state`) inside the transaction above and atomically write the
     // digest-bound `resolver-snapshot.bin.zst` sidecar beside `devmap.sqlite`.

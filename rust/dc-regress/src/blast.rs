@@ -1417,16 +1417,25 @@ fn is_side_effect_import_entry(trimmed: &str, language: &str) -> bool {
 }
 
 fn is_import_start(trimmed: &str, language: &str) -> bool {
-    // Exclude re-exports (`pub use`, `export ...`) and side-effect imports
-    // (`import _ "..."` in Go, bare `import "..."` in JS/TS) so public API and
-    // module-init edits remain unattributed when outside symbol spans.
+    // Exclude re-exports (`pub use`, `export ...`, `@_exported import`) and
+    // side-effect imports (`import _ "..."` in Go, bare `import "..."` in
+    // JS/TS) so public API and module-init edits remain unattributed when
+    // outside symbol spans.
     match language {
-        "rust" => trimmed.starts_with("use ") || trimmed.starts_with("extern crate "),
+        "rust" => {
+            trimmed.starts_with("use ")
+                || trimmed.starts_with("pub(crate) use ")
+                || trimmed.starts_with("pub(super) use ")
+                || trimmed.starts_with("pub(in ")
+                || trimmed.starts_with("extern crate ")
+        }
         "go" => {
             if trimmed.starts_with("import _ ") || trimmed.starts_with("import _\"") {
                 return false;
             }
-            trimmed.starts_with("import ") || trimmed.starts_with("import(")
+            trimmed.starts_with("import ")
+                || trimmed.starts_with("import(")
+                || trimmed.starts_with("package ")
         }
         "javascript" | "typescript" | "tsx" => {
             if trimmed.starts_with("import \"") || trimmed.starts_with("import '") {
@@ -1438,10 +1447,29 @@ fn is_import_start(trimmed: &str, language: &str) -> bool {
             trimmed.starts_with("import ")
                 || (trimmed.starts_with("from ") && trimmed.contains(" import "))
         }
-        "java" | "kotlin" | "scala" | "dart" | "swift" => trimmed.starts_with("import "),
-        "csharp" => trimmed.starts_with("using "),
-        "c" | "cpp" | "objc" | "cuda" => {
+        "java" | "kotlin" | "scala" => {
+            trimmed.starts_with("import ") || trimmed.starts_with("package ")
+        }
+        "dart" => trimmed.starts_with("import ") || trimmed.starts_with("part of "),
+        "swift" => {
+            trimmed.starts_with("import ")
+                || trimmed.starts_with("@testable import ")
+                || trimmed.starts_with("internal import ")
+                || trimmed.starts_with("private import ")
+                || trimmed.starts_with("fileprivate import ")
+        }
+        "csharp" => {
+            (trimmed.starts_with("using ") && !trimmed.starts_with("using ("))
+                || trimmed.starts_with("global using ")
+        }
+        "c" | "cpp" | "cuda" => {
             trimmed.starts_with("#include ") || trimmed.starts_with("#include<")
+        }
+        "objc" => {
+            trimmed.starts_with("#include ")
+                || trimmed.starts_with("#include<")
+                || trimmed.starts_with("#import ")
+                || trimmed.starts_with("#import<")
         }
         "php" => trimmed.starts_with("use "),
         _ => false,

@@ -233,7 +233,12 @@ use super::*;
 /// `rust_call_unique_rung_declines` decline `RustOrigin::Glob` when no in-repo
 /// glob import in scope resolves to `target_file`. Stored Rust edges and
 /// unresolved rows are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "40";
+/// 41: Enforces Go package boundaries (requiring same-package or dot-import)
+/// and JS/TS ES-module boundaries (declining cross-module bare UniqueGlobal
+/// leaks unless target is an ambient `.d.ts` or HTML script) in
+/// `unique_global_is_out_of_scope`. Stored Go and JS/TS edges and unresolved
+/// rows are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "41";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
