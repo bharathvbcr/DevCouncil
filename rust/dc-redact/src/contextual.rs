@@ -750,6 +750,193 @@ fn redact_cookie_headers(value: Cow<'_, str>) -> Cow<'_, str> {
     }
 }
 
+fn is_header_word_boundary(bytes: &[u8], pos: usize) -> bool {
+    pos == 0 || !(bytes[pos - 1].is_ascii_alphanumeric() || bytes[pos - 1] == b'_')
+}
+
+/// Whether a strict-egress header scanner should withhold `value`: it is not
+/// empty and not already one of this crate's redaction markers.
+fn strict_withholds(value: &str) -> bool {
+    !value.trim().is_empty() && !already_redacted_value(value) && !crate::is_redaction_marker(value)
+}
+
+/// [`strict_withholds`] for a cookie header, whose value is `name=value` pairs.
+fn strict_withholds_cookie(value: &str) -> bool {
+    value.contains('=') && strict_withholds(value)
+}
+
+/// Whether the separator that ends the header prefix before `val_start` is
+/// `=` rather than `:`.
+fn header_separator_is_equals(line: &str, val_start: usize) -> bool {
+    line[..val_start].trim_end().ends_with('=')
+}
+
+/// Strict-egress span scanner for `Authorization` headers: the whole value,
+/// whatever its scheme or shape. Covers a closed quoted value, an unclosed
+/// quote through the end of the line, a value closed by an enclosing quote,
+/// and a bare value to the end of the line.
+///
+/// `authorization = …` with no known scheme is an assignment in code more
+/// often than a header, so the `=` form is read only when a scheme follows.
+pub(crate) fn strict_authorization_header_spans(line: &str) -> Vec<std::ops::Range<usize>> {
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(found) = find_ignore_ascii_case(line, cursor, "authorization") {
+        let name_end = found + "authorization".len();
+        if !is_header_word_boundary(bytes, found) {
+            cursor = name_end;
+            continue;
+        }
+        let start = if found > 0 && matches!(bytes[found - 1], b'"' | b'\'') {
+            found - 1
+        } else {
+            found
+        };
+        let Some((val_start, name_quoted)) = parse_header_prefix(line, start, "authorization")
+        else {
+            cursor = name_end;
+            continue;
+        };
+        let quoted_value = matches!(bytes.get(val_start), Some(b'"' | b'\''));
+        let scheme_at = if quoted_value {
+            val_start + 1
+        } else {
+            val_start
+        };
+        // `**Authorization:** required` is Markdown emphasis closing around
+        // the name, not a value; no credential opens with `*`.
+        if bytes.get(val_start) == Some(&b'*')
+            || (header_separator_is_equals(line, val_start)
+                && match_auth_scheme(line, scheme_at).is_none())
+        {
+            cursor = name_end;
+            continue;
+        }
+
+        // Form 1: quoted value `"..."` or `'...'`, or an unclosed quote to EOL.
+        if quoted_value {
+            let inner_end = quoted_same_line_end(line, val_start).map_or(line.len(), |end| end - 1);
+            if strict_withholds(&line[val_start + 1..inner_end]) {
+                spans.push(val_start + 1..inner_end);
+            }
+            cursor = inner_end.max(name_end);
+            continue;
+        }
+
+        // Optional scheme (Bearer / Basic / Digest / Token / Negotiate / AWS4-HMAC-SHA256).
+        let raw_start = match_auth_scheme(line, val_start).map_or(val_start, |(_, after)| after);
+
+        // Forms 2 and 3: the value ends at a quote that encloses the header.
+        if !name_quoted {
+            let embedded_end = header_embedded_double_quote_end(line, raw_start)
+                .map(|quote| (quote, quote + 1))
+                .or_else(|| header_embedded_quote_end(line, raw_start));
+            if let Some((raw_end, next)) = embedded_end {
+                if strict_withholds(&line[raw_start..raw_end]) {
+                    spans.push(raw_start..raw_end);
+                }
+                cursor = next.max(name_end);
+                continue;
+            }
+        }
+
+        // Form 4: bare to EOL; an unbalanced quote inside it does not end it.
+        let line_end = line.len();
+        let raw_end = match header_bare_body_end(line, raw_start, line_end) {
+            Some(body_end) => match find_trailing_url(&line[raw_start..body_end]) {
+                Some(url_at) => raw_start + url_at,
+                None => body_end,
+            },
+            None => line_end,
+        };
+        if strict_withholds(&line[raw_start..raw_end]) {
+            spans.push(raw_start..raw_end);
+        }
+        cursor = line_end;
+    }
+
+    spans
+}
+
+/// Strict-egress span scanner for `Cookie` and `Set-Cookie` headers: the whole
+/// value, in the same four forms as [`strict_authorization_header_spans`].
+///
+/// Only the `:` form is a header: `cookie = …` is an assignment in code. And
+/// a cookie is a `name=value` pair, so a value with no `=` in it (the type in
+/// `cookie: Cookie,`) is not one.
+pub(crate) fn strict_cookie_header_spans(line: &str) -> Vec<std::ops::Range<usize>> {
+    let bytes = line.as_bytes();
+    let mut spans = Vec::new();
+    let mut cursor = 0usize;
+
+    while let Some(found) = find_ignore_ascii_case(line, cursor, "cookie") {
+        let name_end = found + "cookie".len();
+        let name_start = if found >= 4 && starts_with_ignore_ascii_case(line, found - 4, "set-") {
+            found - 4
+        } else {
+            found
+        };
+        if !is_header_word_boundary(bytes, name_start) {
+            cursor = name_end;
+            continue;
+        }
+        let name = if name_start < found {
+            "set-cookie"
+        } else {
+            "cookie"
+        };
+        let start = if name_start > 0 && matches!(bytes[name_start - 1], b'"' | b'\'') {
+            name_start - 1
+        } else {
+            name_start
+        };
+        let Some((val_start, name_quoted)) = parse_header_prefix(line, start, name) else {
+            cursor = name_end;
+            continue;
+        };
+        if header_separator_is_equals(line, val_start) {
+            cursor = name_end;
+            continue;
+        }
+
+        // Form 1: quoted value `"..."` or `'...'`, or an unclosed quote to EOL.
+        if matches!(bytes.get(val_start), Some(b'"' | b'\'')) {
+            let inner_end = quoted_same_line_end(line, val_start).map_or(line.len(), |end| end - 1);
+            if strict_withholds_cookie(&line[val_start + 1..inner_end]) {
+                spans.push(val_start + 1..inner_end);
+            }
+            cursor = inner_end.max(name_end);
+            continue;
+        }
+
+        // Forms 2 and 3: the value ends at a quote that encloses the header.
+        if !name_quoted {
+            let embedded_end = header_embedded_double_quote_end(line, val_start)
+                .map(|quote| (quote, quote + 1))
+                .or_else(|| header_embedded_quote_end(line, val_start));
+            if let Some((raw_end, next)) = embedded_end {
+                if strict_withholds_cookie(&line[val_start..raw_end]) {
+                    spans.push(val_start..raw_end);
+                }
+                cursor = next.max(name_end);
+                continue;
+            }
+        }
+
+        // Form 4: bare to EOL; an unbalanced quote inside it does not end it.
+        let line_end = line.len();
+        let raw_end = header_bare_body_end(line, val_start, line_end).unwrap_or(line_end);
+        if strict_withholds_cookie(&line[val_start..raw_end]) {
+            spans.push(val_start..raw_end);
+        }
+        cursor = line_end;
+    }
+
+    spans
+}
+
 /// Redacts URL passwords: `scheme://user:password@` -> `scheme://user:<redacted>@`,
 /// skipping `host:8443/@scope/pkg` (port + path) and already-redacted `<redacted>`.
 fn redact_url_passwords(value: Cow<'_, str>) -> Cow<'_, str> {

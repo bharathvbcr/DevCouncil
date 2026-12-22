@@ -1408,11 +1408,51 @@ const CONTEXT_PATTERNS: &[ContextPattern] = &[
         spans: cli_password_spans,
     },
     ContextPattern {
+        name: "http authorization header",
+        keep: 0,
+        spans: strict_authorization_header_spans,
+    },
+    ContextPattern {
+        name: "http cookie header",
+        keep: 0,
+        spans: strict_cookie_header_spans,
+    },
+    ContextPattern {
         name: "credential assigned to a named key",
         keep: 0,
         spans: assignment_spans,
     },
 ];
+
+/// The whole value of an `Authorization` header, under
+/// [`RedactionMode::StrictEgress`] only. [`auth_scheme_spans`] wants a known
+/// scheme and a token-shaped value; this takes an opaque or custom-scheme one.
+fn strict_authorization_header_spans(
+    line: &str,
+    _boundary: &dyn Fn(usize) -> bool,
+    options: ScanOptions,
+) -> Vec<std::ops::Range<usize>> {
+    if options.is_strict() {
+        contextual::strict_authorization_header_spans(line)
+    } else {
+        Vec::new()
+    }
+}
+
+/// The whole value of a `Cookie` or `Set-Cookie` header, under
+/// [`RedactionMode::StrictEgress`] only. [`cookie_header_spans`] wants a
+/// token-shaped pair; this takes a short or unusual one.
+fn strict_cookie_header_spans(
+    line: &str,
+    _boundary: &dyn Fn(usize) -> bool,
+    options: ScanOptions,
+) -> Vec<std::ops::Range<usize>> {
+    if options.is_strict() {
+        contextual::strict_cookie_header_spans(line)
+    } else {
+        Vec::new()
+    }
+}
 
 /// Shortest literal password or secret the context detectors report. Below it
 /// sit fixtures (`"test"`), flags and enum values.
@@ -3126,7 +3166,7 @@ fn auth_scheme_spans(
 fn cookie_header_spans(
     line: &str,
     _boundary: &dyn Fn(usize) -> bool,
-    _options: ScanOptions,
+    options: ScanOptions,
 ) -> Vec<std::ops::Range<usize>> {
     let lowered = line.to_ascii_lowercase();
     let bytes = line.as_bytes();
@@ -3172,7 +3212,7 @@ fn cookie_header_spans(
                 .map_or(line.len(), |n| val_start + n),
         };
         let raw_val = line[val_start..val_end].trim_end();
-        if raw_val.is_empty() || raw_val == "<redacted>" || is_placeholder(raw_val) {
+        if raw_val.is_empty() || raw_val == "<redacted>" || options.excuses_placeholder(raw_val) {
             cursor = val_end;
             continue;
         }
@@ -3198,10 +3238,9 @@ fn cookie_header_spans(
                 };
                 if !is_attr
                     && v.len() >= MIN_LITERAL_LEN
-                    && !is_placeholder(v)
+                    && !options.excuses_placeholder(v)
                     && v != "<redacted>"
-                    && !v.contains("${")
-                    && !v.contains("{{")
+                    && (options.is_strict() || (!v.contains("${") && !v.contains("{{")))
                     && v.bytes().any(|b| b.is_ascii_digit())
                     && v.bytes().any(|b| b.is_ascii_alphabetic())
                     && v.bytes()
@@ -3232,7 +3271,7 @@ fn cookie_header_spans(
 fn auth_header_spans(
     line: &str,
     _boundary: &dyn Fn(usize) -> bool,
-    _options: ScanOptions,
+    options: ScanOptions,
 ) -> Vec<std::ops::Range<usize>> {
     const HEADERS: &[&str] = &[
         "private-token",
@@ -3289,7 +3328,10 @@ fn auth_header_spans(
             };
             scanned_until = start + len;
             let value = &line[start..start + len];
-            if value.len() >= 4 && !is_placeholder(value) {
+            if value.len() >= 4
+                && !options.excuses_placeholder(value)
+                && !(options.is_strict() && is_redaction_marker_at(line, &(start..start + len)))
+            {
                 spans.push(start..start + len);
             }
         }
@@ -3366,7 +3408,7 @@ fn decode_base64url(text: &str) -> Option<Vec<u8>> {
 fn url_password_spans(
     line: &str,
     _boundary: &dyn Fn(usize) -> bool,
-    _options: ScanOptions,
+    options: ScanOptions,
 ) -> Vec<std::ops::Range<usize>> {
     const GENERIC: &[&str] = &["pass", "password", "passwd", "pwd", "secret", "test"];
     line.match_indices("://")
@@ -3385,8 +3427,11 @@ fn url_password_spans(
                 // is excused is a generic word and a password that repeats the
                 // user name — a documented default like RabbitMQ's `guest:guest`.
                 let generic = GENERIC.contains(&password.to_ascii_lowercase().as_str());
-                (!password.is_empty() && !generic && password != user && !is_placeholder(password))
-                    .then(|| start..start + password.len())
+                (!password.is_empty()
+                    && !generic
+                    && password != user
+                    && !options.excuses_placeholder(password))
+                .then(|| start..start + password.len())
             } else {
                 // Single-token URL userinfo (`https://<token>@host/repo.git`):
                 // require token-like shape (length + mixed letter/digit) so plain
@@ -3396,7 +3441,7 @@ fn url_password_spans(
                 let token_shaped = userinfo.len() >= 12
                     && userinfo.bytes().any(|b| b.is_ascii_digit())
                     && userinfo.bytes().any(|b| b.is_ascii_alphabetic());
-                (token_shaped && !generic && !is_placeholder(userinfo))
+                (token_shaped && !generic && !options.excuses_placeholder(userinfo))
                     .then(|| authority_start..authority_start + userinfo.len())
             }
         })
@@ -3416,7 +3461,7 @@ fn url_password_spans(
 fn gitlab_incoming_email_spans(
     line: &str,
     _boundary: &dyn Fn(usize) -> bool,
-    _options: ScanOptions,
+    options: ScanOptions,
 ) -> Vec<std::ops::Range<usize>> {
     /// Longest local part read. RFC 5321 allows 64 octets; a long project
     /// path can pass that, and the bound keeps a line of `incoming+` from
@@ -3469,7 +3514,7 @@ fn gitlab_incoming_email_spans(
         let token_ok = token
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'));
-        if token_ok && token.len() >= MIN_LITERAL_LEN && !is_placeholder(token) {
+        if token_ok && token.len() >= MIN_LITERAL_LEN && !options.excuses_placeholder(token) {
             let start = from + dash + 1;
             spans.push(start..start + token.len());
         }
@@ -3709,7 +3754,7 @@ fn assignment_spans(
         if b == b':' && value_from == i + 1 && annotates_a_type(line, i) {
             continue;
         }
-        if let Some(span) = literal_after(line, value_from, &mut ends) {
+        if let Some(span) = literal_after(line, value_from, &mut ends, options) {
             spans.push(span);
         }
     }
@@ -3976,7 +4021,12 @@ impl ValueEnds {
 /// to whitespace, a closing bracket or a `, ` — a comma inside it is part of
 /// it (`api_key: Ab12…Xy,zzzz` is one YAML value), and stopping at that comma
 /// left the rest of the secret on display.
-fn literal_after(line: &str, from: usize, ends: &mut ValueEnds) -> Option<std::ops::Range<usize>> {
+fn literal_after(
+    line: &str,
+    from: usize,
+    ends: &mut ValueEnds,
+    options: ScanOptions,
+) -> Option<std::ops::Range<usize>> {
     let rest = &line[from..];
     let start = from + (rest.len() - rest.trim_start().len());
     let rest = &line[start..];
@@ -3984,12 +4034,25 @@ fn literal_after(line: &str, from: usize, ends: &mut ValueEnds) -> Option<std::o
     if let Some(q) = ['"', '\'', '`'].iter().position(|c| *c == first) {
         let close = ends.quotes[q].closing_quote(line, start, first as u8);
         let span = start + 1..close;
-        return is_literal_secret(&line[span.clone()], true).then_some(span);
+        if options.is_strict() {
+            if is_redaction_marker_at(line, &span) {
+                return None;
+            }
+            // A quote that never closes has no end to judge the value by:
+            // whatever follows it on the line is withheld, short or spaced.
+            if close == line.len() && !line[span.clone()].trim_start().is_empty() {
+                return Some(span);
+            }
+        }
+        return is_literal_secret(&line[span.clone()], true, options).then_some(span);
     }
     let end = ends.unquoted.at_or_after(line, start, |c| {
         c.is_whitespace() || ",;)}]\"'`".contains(c)
     });
-    if !is_literal_secret(&line[start..end], false) {
+    if options.is_strict() && is_redaction_marker_at(line, &(start..end)) {
+        return None;
+    }
+    if !is_literal_secret(&line[start..end], false, options) {
         return None;
     }
     Some(start..ends.reach_past_commas(line, end))
@@ -3998,7 +4061,7 @@ fn literal_after(line: &str, from: usize, ends: &mut ValueEnds) -> Option<std::o
 /// Whether `value` reads as a literal password or secret rather than a
 /// reference to one. `quoted` relaxes the expression test: inside quotes a
 /// `.` or `(` is a character, not member access or a call.
-fn is_literal_secret(value: &str, quoted: bool) -> bool {
+fn is_literal_secret(value: &str, quoted: bool, options: ScanOptions) -> bool {
     // Judged on its first `MAX_JUDGED_VALUE` bytes. The detectors ask this at
     // every separator, and the value after a separator can run to the end of
     // the line: `password=` repeated made each ask read the whole rest, so a
@@ -4022,7 +4085,12 @@ fn is_literal_secret(value: &str, quoted: bool) -> bool {
     let stem = value
         .trim_end_matches(|c: char| c.is_ascii_digit())
         .trim_end_matches(['_', '-']);
-    let numbered_name = (!quoted || stem.contains(['_', '-']))
+    //
+    // Strict egress does not make this excuse for a quoted value: inside
+    // quotes it is a literal, not a reference, and `"fake-password-123"` is
+    // as likely a password as a name.
+    let numbered_name = !(quoted && options.is_strict())
+        && (!quoted || stem.contains(['_', '-']))
         && stem.len() < value.len()
         && !stem.bytes().any(|b| b.is_ascii_digit())
         && reads_as_words(stem, 2);
@@ -4055,9 +4123,12 @@ fn is_literal_secret(value: &str, quoted: bool) -> bool {
     // or path (`Duration::ZERO`), a block or object literal or format slot
     // (`{scrubbed}`, which the unquoted value's end at `}` cuts to
     // `{scrubbed`), an operator applied.
+    // Strict egress reads an unquoted `{{…` as a value: a secret wrapped in
+    // template braces is still shown to whoever reads the output.
+    let brace_expr = value.starts_with('{') && !(options.is_strict() && value.starts_with("{{"));
     let expression = !quoted
         && (value.contains(['(', '['])
-            || value.starts_with('{')
+            || brace_expr
             || value.contains("::")
             || value.contains('.') && !has_digit
             || qualified_name
@@ -4071,7 +4142,7 @@ fn is_literal_secret(value: &str, quoted: bool) -> bool {
         && !numbered_name
         && !expression
         && !plain_word
-        && !is_placeholder(value)
+        && !options.excuses_placeholder(value)
 }
 
 /// Most bytes of a value [`is_literal_secret`] reads. A real password, key or
@@ -4122,7 +4193,7 @@ fn reads_as_words(text: &str, min: usize) -> bool {
 fn cli_password_spans(
     line: &str,
     _boundary: &dyn Fn(usize) -> bool,
-    _options: ScanOptions,
+    options: ScanOptions,
 ) -> Vec<std::ops::Range<usize>> {
     const ATTACHED: &[&str] = &[
         "mysql",
@@ -4235,7 +4306,9 @@ fn cli_password_spans(
         } else {
             value.as_str()
         };
-        if is_literal_secret(judged, quoted) {
+        if is_literal_secret(judged, quoted, options)
+            && !(options.is_strict() && is_redaction_marker_at(line, &(start..end)))
+        {
             spans.push(start..end);
         }
     }
@@ -4256,6 +4329,60 @@ fn shell_word_end(line: &str, start: usize) -> usize {
         }
     }
     line.len()
+}
+
+/// Whether `value` is one of this crate's own redaction markers: `<redacted>`,
+/// `<private key redacted>`, or text ending in the `… (N chars)` every
+/// replacement is rendered as.
+///
+/// [`RedactionMode::StrictEgress`] excuses these and nothing else that
+/// [`is_placeholder`] does. Without the excuse its output would be redacted
+/// again on every pass and never settle; with only this excuse a value that
+/// merely looks like a placeholder is still withheld.
+pub(crate) fn is_redaction_marker(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed == "<redacted>" || trimmed == "<private key redacted>" {
+        return true;
+    }
+    // The count closes the value, so only its tail is read: a detector asks
+    // this at every separator of a line, of a value that can run to its end.
+    let mut tail_from = trimmed.len().saturating_sub(MAX_MARKER_COUNT);
+    while !trimmed.is_char_boundary(tail_from) {
+        tail_from += 1;
+    }
+    let tail = &trimmed[tail_from..];
+    tail.rfind("… (")
+        .is_some_and(|pos| is_marker_count(&tail[pos + '…'.len_utf8()..]))
+}
+
+/// Most bytes of a marker's `… (N chars)` tail: the ellipsis, the wrapping
+/// text and a count as long as a `usize` prints.
+const MAX_MARKER_COUNT: usize = 40;
+
+/// Whether `tail` is exactly the ` (N chars)` that closes a redaction marker.
+fn is_marker_count(tail: &str) -> bool {
+    let Some(rest) = tail.strip_prefix(" (") else {
+        return false;
+    };
+    let digits = rest.bytes().take_while(|b| b.is_ascii_digit()).count();
+    digits > 0 && &rest[digits..] == " chars)"
+}
+
+/// [`is_redaction_marker`] for the value at `span` of `line`, which also
+/// accepts a value cut at the marker's own space: an unquoted value ends at
+/// whitespace, so of `ghp_… (40 chars)` a detector is handed `ghp_…` and the
+/// count is the text after it.
+fn is_redaction_marker_at(line: &str, span: &std::ops::Range<usize>) -> bool {
+    let value = &line[span.clone()];
+    if is_redaction_marker(value) {
+        return true;
+    }
+    value.ends_with('…') && {
+        let tail = &line.as_bytes()[span.end..];
+        let tail = &tail[..tail.len().min(MAX_MARKER_COUNT)];
+        let count_end = tail.iter().position(|b| *b == b')').map_or(0, |at| at + 1);
+        std::str::from_utf8(&tail[..count_end]).is_ok_and(is_marker_count)
+    }
 }
 
 /// A value standing in for a credential rather than being one: a template, a
@@ -4458,6 +4585,12 @@ pub enum TemplatePolicy {
 pub struct ScanOptions {
     /// Whether closed `{{...}}` blocks suppress interior `=` and `:` separators.
     pub templates: TemplatePolicy,
+    /// How much the detectors excuse. Only [`RedactionMode::StrictEgress`]
+    /// changes what the `*_with_options` functions do: it turns off the
+    /// placeholder excuses. [`RedactionMode::Full`] is a separate pipeline,
+    /// reached through the `*_with_mode` functions, and reads here as the
+    /// default.
+    pub mode: RedactionMode,
 }
 
 impl ScanOptions {
@@ -4465,6 +4598,7 @@ impl ScanOptions {
     pub const fn new() -> Self {
         Self {
             templates: TemplatePolicy::DollarBraceOnly,
+            mode: RedactionMode::HighConfidence,
         }
     }
 
@@ -4472,6 +4606,28 @@ impl ScanOptions {
     pub const fn with_templates(mut self, templates: TemplatePolicy) -> Self {
         self.templates = templates;
         self
+    }
+
+    /// Returns a copy of these options with the given [`RedactionMode`].
+    pub const fn with_mode(mut self, mode: RedactionMode) -> Self {
+        self.mode = mode;
+        self
+    }
+
+    /// Whether these options ask for [`RedactionMode::StrictEgress`].
+    const fn is_strict(self) -> bool {
+        matches!(self.mode, RedactionMode::StrictEgress)
+    }
+
+    /// Whether `value` is left alone as a stand-in for a credential. Outside
+    /// strict egress that is anything [`is_placeholder`] accepts; under it,
+    /// only one of this crate's own redaction markers.
+    fn excuses_placeholder(self, value: &str) -> bool {
+        if self.is_strict() {
+            is_redaction_marker(value)
+        } else {
+            is_placeholder(value)
+        }
     }
 }
 
@@ -4489,6 +4645,20 @@ pub enum RedactionMode {
     /// credential assignments, and shell secret flags in addition to vendor
     /// tokens.
     Full,
+    /// Fail-closed profile for text that is about to leave the machine
+    /// (`dcredact`, the evidence `dc-verify` quotes in a report). It runs the
+    /// [`RedactionMode::HighConfidence`] detectors with their placeholder
+    /// excuses turned off: a value assigned to a credential name, a URL
+    /// password, a cookie or an auth header is withheld even when it looks
+    /// like a template, a shell expansion or a documented fake
+    /// (`"<prod-token-9f8e>"`, `"{{live_key_9f8e}}"`, `"fake-password-123"`).
+    /// It also withholds the whole value of an `Authorization`, `Cookie` or
+    /// `Set-Cookie` header whatever its scheme or shape, and the rest of the
+    /// line after a quote that opens a credential's value and never closes.
+    /// Only this crate's own redaction markers are excused, so the output is
+    /// stable when redacted again. Unlike [`RedactionMode::Full`] it leaves a
+    /// reference alone: `password = get_password()` is not a literal.
+    StrictEgress,
 }
 
 /// Redacts credentials in `text` according to `mode`.
@@ -4496,6 +4666,42 @@ pub fn redact_secrets_with_mode(text: &str, mode: RedactionMode) -> String {
     match mode {
         RedactionMode::HighConfidence => redact_secrets(text),
         RedactionMode::Full => redact_contextual(text),
+        RedactionMode::StrictEgress => {
+            redact_secrets_with_options(text, ScanOptions::new().with_mode(mode))
+        }
+    }
+}
+
+/// [`redact_secrets_report`] according to `mode`.
+///
+/// [`RedactionMode::Full`] has no per-span account to give: its `spans` is 1
+/// when anything was replaced and 0 otherwise, and its `kinds` names the first
+/// shape found on each line.
+pub fn redact_secrets_report_with_mode(text: &str, mode: RedactionMode) -> RedactionReport {
+    match mode {
+        RedactionMode::HighConfidence => redact_secrets_report(text),
+        RedactionMode::Full => {
+            let redacted = redact_contextual(text);
+            let spans = usize::from(redacted != text);
+            let kinds = if spans > 0 {
+                text.lines()
+                    .filter_map(|line| find_secret_with_mode(line, RedactionMode::Full))
+                    .map(|found| found.name)
+                    .collect::<std::collections::BTreeSet<_>>()
+                    .into_iter()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            RedactionReport {
+                text: redacted,
+                spans,
+                kinds,
+            }
+        }
+        RedactionMode::StrictEgress => {
+            redact_secrets_report_with_options(text, ScanOptions::new().with_mode(mode))
+        }
     }
 }
 
@@ -4505,6 +4711,25 @@ pub fn find_secret_with_mode(line: &str, mode: RedactionMode) -> Option<SecretMa
         RedactionMode::HighConfidence => find_secret(line),
         RedactionMode::Full => {
             find_secret(line).or_else(|| contextual::find_contextual_secret(line))
+        }
+        RedactionMode::StrictEgress => {
+            find_secret_with_options(line, ScanOptions::new().with_mode(mode))
+        }
+    }
+}
+
+/// Reports whether `text` carries any credential under `mode`.
+pub fn contains_secret_with_mode(text: &str, mode: RedactionMode) -> bool {
+    match mode {
+        RedactionMode::HighConfidence => contains_secret(text),
+        RedactionMode::Full => {
+            contains_secret(text)
+                || text
+                    .lines()
+                    .any(|line| contextual::find_contextual_secret(line).is_some())
+        }
+        RedactionMode::StrictEgress => {
+            contains_secret_with_options(text, ScanOptions::new().with_mode(mode))
         }
     }
 }
@@ -7601,6 +7826,321 @@ mod redaction_tests {
             r#"token = "fake-token-for-tests""#,
         ] {
             assert!(!contains_secret(clean), "false positive on {clean:?}");
+        }
+    }
+
+    const STRICT: RedactionMode = RedactionMode::StrictEgress;
+
+    /// Strict redaction hides `needle`, every strict entry point agrees the
+    /// input carried a secret, and the output is stable when redacted again.
+    fn assert_strict_withholds(label: &str, input: &str, needle: &str) -> String {
+        let out = redact_secrets_with_mode(input, STRICT);
+        assert!(!out.contains(needle), "{label}: leaked in {out:?}");
+        assert!(
+            contains_secret_with_mode(input, STRICT),
+            "{label}: contains_secret_with_mode missed"
+        );
+        assert!(
+            input
+                .lines()
+                .any(|line| find_secret_with_mode(line, STRICT).is_some()),
+            "{label}: find_secret_with_mode missed"
+        );
+        assert_eq!(
+            redact_secrets_with_mode(&out, STRICT),
+            out,
+            "{label}: not idempotent"
+        );
+        assert!(
+            !contains_secret_with_mode(&out, STRICT),
+            "{label}: output still reads as a secret: {out:?}"
+        );
+        let report = redact_secrets_report_with_mode(input, STRICT);
+        assert_eq!(report.text, out, "{label}: report text differs");
+        assert!(report.spans > 0, "{label}: report counted no span");
+        out
+    }
+
+    #[test]
+    fn strict_egress_redacts_placeholder_shaped_secrets() {
+        let cases = [
+            (
+                "fake substring",
+                fixture("pass¦word=\"fake-password-123\""),
+                "fake-password-123",
+            ),
+            (
+                "double-brace value",
+                fixture("api_¦key=\"{{live_key_9f8e}}\""),
+                "live_key_9f8e",
+            ),
+            (
+                "unquoted double-brace value",
+                fixture("api_¦key={{live_key_9f8e}}"),
+                "live_key_9f8e",
+            ),
+            (
+                "angle-bracket value",
+                fixture("api_¦key=\"<prod-token-9f8e>\""),
+                "prod-token-9f8e",
+            ),
+            (
+                "dollar-led value",
+                fixture("pass¦word=\"$ecretValue99\""),
+                "ecretValue99",
+            ),
+            (
+                "templated url password",
+                fixture("post¦gres://app:{{db_pass_9f8e}}@db.internal/prod"),
+                "db_pass_9f8e",
+            ),
+            (
+                "dollar-led url password",
+                fixture("post¦gres://app:$ecretValue99@db.internal/prod"),
+                "ecretValue99",
+            ),
+            (
+                "placeholder-shaped auth header",
+                fixture("X-API-¦Key: <prod-token-9f8e>"),
+                "prod-token-9f8e",
+            ),
+        ];
+        for (label, input, needle) in cases {
+            assert_strict_withholds(label, input, needle);
+            // The default profile still reads each as a stand-in.
+            assert_eq!(redact_secrets(input), input, "{label}: default changed");
+        }
+    }
+
+    #[test]
+    fn strict_egress_redacts_opaque_authorization_and_cookie_headers() {
+        let cases = [
+            (
+                "opaque scheme",
+                fixture("Authori¦zation: Opaque abcdef123456"),
+                "abcdef123456",
+            ),
+            (
+                "no scheme",
+                fixture("Authori¦zation: abcdef123456"),
+                "abcdef123456",
+            ),
+            (
+                "templated bearer",
+                fixture("Authori¦zation: Bea¦rer {{live_key_9f8e}}"),
+                "live_key_9f8e",
+            ),
+            (
+                "json header",
+                fixture("{\"Authori¦zation\":\"Custom abc123\",\"next\":\"kept\"}"),
+                "abc123",
+            ),
+            (
+                "curl header",
+                fixture("curl -H \"Authori¦zation: Custom abc123\" https://example.test/x"),
+                "abc123",
+            ),
+            (
+                "assigned with a scheme",
+                fixture("AUTHORI¦ZATION=Bea¦rer abc123"),
+                "abc123",
+            ),
+            ("short cookie", fixture("Coo¦kie: session=abc123"), "abc123"),
+            (
+                "set-cookie with attributes",
+                fixture("Set-Coo¦kie: sid=abc; Path=/; HttpOnly"),
+                "sid=abc",
+            ),
+            (
+                "json cookie",
+                fixture("{\"Coo¦kie\":\"sid=abc1\",\"next\":\"kept\"}"),
+                "abc1",
+            ),
+        ];
+        for (label, input, needle) in cases {
+            let out = assert_strict_withholds(label, input, needle);
+            for kept in ["\"next\":\"kept\"", "https://example.test/x"] {
+                if input.contains(kept) {
+                    assert!(out.contains(kept), "{label}: redacted too far: {out:?}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn strict_egress_redacts_unclosed_quoted_values_to_end_of_line() {
+        let cases = [
+            (
+                "short unclosed password",
+                fixture("pass¦word=\"abc\nkeep this"),
+                "abc",
+            ),
+            (
+                "unclosed password with a space",
+                fixture("pass¦word='Secret Value456\nkeep this"),
+                "Secret Value456",
+            ),
+            (
+                "unclosed quoted Authorization header",
+                fixture("Authori¦zation: \"Bea¦rer UnclosedAuthTok999\nkeep this"),
+                "UnclosedAuthTok999",
+            ),
+            (
+                "unclosed single-quoted Authorization header",
+                fixture("Authori¦zation: 'Ba¦sic dXNlcjpwYXNz\nkeep this"),
+                "dXNlcjpwYXNz",
+            ),
+            (
+                "unclosed quoted Cookie header",
+                fixture("Coo¦kie: \"session=UnclosedCookie999\nkeep this"),
+                "UnclosedCookie999",
+            ),
+            (
+                "unclosed quoted Set-Cookie header",
+                fixture("Set-Coo¦kie: \"sid=UnclosedSetCookie888; HttpOnly\nkeep this"),
+                "UnclosedSetCookie888",
+            ),
+        ];
+        for (label, input, needle) in cases {
+            let out = assert_strict_withholds(label, input, needle);
+            assert!(
+                out.ends_with("\nkeep this"),
+                "{label}: redacted past the end of the line: {out:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn strict_egress_keeps_what_the_default_profile_already_redacts() {
+        // Shapes main's detectors cover in every profile; strict must not lose
+        // one by routing through its own options.
+        let ws_hdr = "IHsiYWxnIjoiSFMyNTYiLCJ0eXAiOiJKV1QifQ";
+        let ws_payload = "IHsic3ViIjoiMTIzNDU2Nzg5MCJ9";
+        let sig = "SflKxwRJSMeKKF2QT4fwpMeJf36POk6yJV_adQssw5c";
+        let alg_none_hdr = concat!("ey", "JhbGciOiJub25lIiwidHlwIjoiSldUIn0");
+        let std_payload = concat!("ey", "JzdWIiOiIxMjM0NTY3ODkwIn0");
+        let lower_head = concat!("-----begin private", " key-----");
+        let lower_foot = concat!("-----end private", " key-----");
+        let pem_body = "MIIEvQIBADANBgkqhkiG9w0BAQEFAASCBKcwggSjAgEAAoIBAQC";
+        let cases = [
+            (
+                "whitespace-led JWT",
+                format!("seen {ws_hdr}.{ws_payload}.{sig}"),
+                ws_payload,
+            ),
+            (
+                "alg:none JWT",
+                format!("seen {alg_none_hdr}.{std_payload}."),
+                std_payload,
+            ),
+            (
+                "lowercase PEM block",
+                format!("{lower_head}\n{pem_body}\n{lower_foot}\nafter\n"),
+                pem_body,
+            ),
+            (
+                "unclosed quoted password",
+                fixture("pass¦word=\"SecretValue123").to_string(),
+                "SecretValue123",
+            ),
+            (
+                "secret with a placeholder word in it",
+                fixture("pass¦word=\"sample_prod_9f8e7d6c\"").to_string(),
+                "sample_prod_9f8e7d6c",
+            ),
+        ];
+        for (label, input, needle) in cases {
+            assert!(
+                !redact_secrets(&input).contains(needle),
+                "{label}: the default profile no longer covers this"
+            );
+            assert_strict_withholds(label, &input, needle);
+        }
+    }
+
+    #[test]
+    fn strict_egress_leaves_references_and_its_own_markers_alone() {
+        for line in [
+            fixture("pass¦word = get_password()"),
+            fixture("pass¦word = user_password"),
+            fixture("pass¦word=$DB_PASSWORD"),
+            fixture("PGPASS¦WORD=\"$DB_PASSWORD\" psql"),
+            fixture("to¦ken: ${{ secrets.GH }}"),
+            fixture("pass¦word: {{ .Values.password }}"),
+            fixture("api_¦key=\"<your-api-key>\""),
+            fixture("pass¦word=<redacted>"),
+            fixture("Authori¦zation: Bea¦rer <redacted>"),
+            fixture("Coo¦kie: <redacted>"),
+            "let authorization = request.header();",
+            "authorization = policy.check(user)",
+            "- **Authorization:** required on every route",
+            "cookie = jar.get(name)",
+            "cookie: Cookie,",
+            "see https://example.test/docs for the cookie policy",
+        ] {
+            assert_eq!(
+                redact_secrets_with_mode(line, STRICT),
+                line,
+                "strict changed {line:?}"
+            );
+            assert!(
+                !contains_secret_with_mode(line, STRICT),
+                "strict flagged {line:?}"
+            );
+        }
+        // A marker the default profile wrote is not redacted a second time,
+        // including one that keeps a vendor prefix before the ellipsis.
+        let token = fixture("gh¦p_A1b2C3d4A1b2C3d4A1b2C3d4A1b2C3d4abcd");
+        for input in [
+            format!("X-API-Key: {token}"),
+            format!("Authorization: Bearer {token}"),
+            format!("api_key={token}"),
+            format!("api_key=\"{token}\""),
+            format!("Cookie: session={token}"),
+        ] {
+            let once = redact_secrets(&input);
+            assert!(!once.contains(token), "default missed {input:?}");
+            let strict = redact_secrets_with_mode(&input, STRICT);
+            assert!(!strict.contains(token), "strict missed {input:?}");
+            assert_eq!(
+                redact_secrets_with_mode(&once, STRICT),
+                once,
+                "strict rewrote a default marker for {input:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scan_options_carry_the_strict_mode_and_default_to_high_confidence() {
+        assert_eq!(ScanOptions::new().mode, RedactionMode::HighConfidence);
+        assert_eq!(ScanOptions::default(), ScanOptions::new());
+        let strict = ScanOptions::new().with_mode(STRICT);
+        let line = fixture("pass¦word=\"fake-password-123\"");
+        assert!(!contains_secret(line));
+        assert!(contains_secret_with_options(line, strict));
+        assert_eq!(
+            redact_secrets_with_options(line, strict),
+            redact_secrets_with_mode(line, STRICT)
+        );
+        // The other modes answer exactly as their own entry points do.
+        for text in [line, fixture("Authori¦zation: Opaque abcdef123456")] {
+            assert_eq!(
+                contains_secret_with_mode(text, RedactionMode::HighConfidence),
+                contains_secret(text)
+            );
+            assert_eq!(
+                redact_secrets_report_with_mode(text, RedactionMode::HighConfidence),
+                redact_secrets_report(text)
+            );
+            let full = redact_secrets_report_with_mode(text, RedactionMode::Full);
+            assert_eq!(
+                full.text,
+                redact_secrets_with_mode(text, RedactionMode::Full)
+            );
+            assert_eq!(
+                contains_secret_with_mode(text, RedactionMode::Full),
+                full.spans > 0
+            );
         }
     }
 }

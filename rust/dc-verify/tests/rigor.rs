@@ -888,3 +888,58 @@ fn secret_scan_gates_double_brace_templates_by_file_extension() {
         );
     }
 }
+
+#[test]
+fn stub_evidence_withholds_what_only_the_strict_egress_profile_reads_as_a_secret() {
+    let cases = [
+        (
+            "fake-worded password",
+            format!("// TODO {}=\"fake-password-123\"", "password"),
+            "fake-password-123",
+        ),
+        (
+            "angle-bracket value",
+            format!("// TODO {}=\"<prod-token-9f8e>\"", "api_key"),
+            "prod-token-9f8e",
+        ),
+        (
+            "short unclosed quoted password",
+            format!("// TODO {}=\"abc", "password"),
+            "\"abc",
+        ),
+        (
+            "opaque Authorization value",
+            format!("// TODO send {}: Opaque abcdef123456", "Authorization"),
+            "abcdef123456",
+        ),
+        (
+            "short cookie",
+            format!("// TODO send {}: session=abc123", "Cookie"),
+            "abc123",
+        ),
+    ];
+    for (label, line, needle) in cases {
+        assert!(
+            dc_redact::find_secret(&line).is_none(),
+            "{label}: the default profile already withholds this; the case proves nothing"
+        );
+        let findings = detect_stubs(&[diff_of("src/example.rs", &[(1, &line)])]);
+        assert_eq!(findings.len(), 1, "{label}: expected one stub finding");
+        assert!(
+            findings[0].evidence.contains("withheld"),
+            "{label}: evidence was not withheld: {:?}",
+            findings[0].evidence
+        );
+        assert!(
+            !findings[0].evidence.contains(needle),
+            "{label}: leaked in evidence: {:?}",
+            findings[0].evidence
+        );
+    }
+
+    // An ordinary stub line is still quoted.
+    let plain = "// TODO wire the retry budget";
+    let findings = detect_stubs(&[diff_of("src/example.rs", &[(1, plain)])]);
+    assert_eq!(findings.len(), 1);
+    assert!(findings[0].evidence.contains("retry budget"));
+}
