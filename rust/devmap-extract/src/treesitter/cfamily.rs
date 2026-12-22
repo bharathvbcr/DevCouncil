@@ -1789,7 +1789,7 @@ pub(super) fn extract_c_family_call(
     if is_inside_c_attribute(node) {
         return;
     }
-    if node.kind() == "preproc_function_def" {
+    if matches!(node.kind(), "preproc_function_def" | "preproc_def") {
         extract_c_macro_body_calls(lang, node, source, file_symbol_name, calls, references);
         return;
     }
@@ -1809,6 +1809,29 @@ pub(super) fn extract_c_family_call(
             let Some((callee, receiver)) = split_call_target(function, source) else {
                 return;
             };
+            // Bare identifier arguments of a C/C++ call expression (e.g. function
+            // pointers or X-macro generator callbacks like `LIST(GENERATE_STRING)`)
+            // reference those symbols directly.
+            if let Some(args) = node.child_by_field_name("arguments") {
+                let caller = enclosing_callable_qualified(node, source, file_symbol_name);
+                let mut arg_cursor = args.walk();
+                for arg in args.named_children(&mut arg_cursor) {
+                    if arg.kind() == "identifier" {
+                        let arg_name = get_node_text(arg, source);
+                        if is_user_ident(&arg_name) {
+                            references.push(ExtractedReference {
+                                name: arg_name,
+                                kind: ReferenceKind::Name,
+                                span: node_span(arg),
+                                enclosing_symbol: caller.clone(),
+                                assigned_to: None,
+                                receiver_expr: None,
+                                access_mode: None,
+                            });
+                        }
+                    }
+                }
+            }
             (callee, receiver, function, ReferenceKind::Call)
         }
         // `new S(…)` constructs `S`. Fail closed on `new int[10]`: a predeclared
@@ -2272,13 +2295,18 @@ pub(super) fn extract_c_macro_body_calls(
     for probe in [
         body.clone(),
         format!("void {C_MACRO_PROBE}() {{\n{body}\n}}\n"),
+        format!("void {C_MACRO_PROBE}() {{\n{body};\n}}\n"),
     ] {
         let Some(tree) = parse_c_probe(lang, &probe) else {
             continue;
         };
         collect_c_probe_calls(tree.root_node(), &probe, &parameters, &mut found);
     }
-    let caller = format!("{file_symbol_name}::{name}");
+    let caller = if node.kind() == "preproc_def" {
+        file_symbol_name.to_string()
+    } else {
+        format!("{file_symbol_name}::{name}")
+    };
     let span = node_span(value);
     for (callee, receiver) in found {
         references.push(ExtractedReference {

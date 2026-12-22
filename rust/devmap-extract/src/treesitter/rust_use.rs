@@ -811,7 +811,7 @@ fn cfg_predicate_requires_test_inner(expr: &str, depth: usize) -> bool {
 ///
 /// `#[cfg_attr(test, ...)]` does not gate the item's compilation and returns
 /// `false`.
-fn rust_attribute_is_cfg_test(attr_text: &str) -> bool {
+pub(crate) fn rust_attribute_is_cfg_test(attr_text: &str) -> bool {
     let body = rust_attribute_body(attr_text);
     let name_end = body
         .find(|ch: char| !(ch.is_alphanumeric() || ch == '_'))
@@ -835,7 +835,9 @@ fn rust_item_has_cfg_test_attr(node: Node, source: &str) -> bool {
         match sibling.kind() {
             "attribute_item" => {
                 let text = get_node_text(sibling, source);
-                if rust_attribute_is_cfg_test(&text) {
+                if rust_attribute_is_cfg_test(&text)
+                    || rust_attribute_is_cfg_not_test_dead_code(&text)
+                {
                     return true;
                 }
             }
@@ -845,6 +847,20 @@ fn rust_item_has_cfg_test_attr(node: Node, source: &str) -> bool {
         previous = crate::parent_index::prev_sibling_of(sibling);
     }
     false
+}
+
+/// Whether `text` is `#[cfg_attr(not(test), allow(dead_code))]` (or `expect(dead_code)`):
+/// Rust's standard idiom for a test helper defined outside a `#[cfg(test)]` block.
+fn rust_attribute_is_cfg_not_test_dead_code(text: &str) -> bool {
+    let compact: String = text.chars().filter(|c| !c.is_whitespace()).collect();
+    let Some(inner) = compact
+        .strip_prefix("#[cfg_attr(")
+        .and_then(|s| s.strip_suffix(")]"))
+    else {
+        return false;
+    };
+    inner.starts_with("not(test),")
+        && (inner.contains("allow(dead_code)") || inner.contains("expect(dead_code)"))
 }
 
 /// Collect byte spans of every Rust item/module gated by `#[cfg(test)]` (or
