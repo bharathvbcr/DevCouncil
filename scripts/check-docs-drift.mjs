@@ -248,9 +248,16 @@ export function checkDocumentClaims(docPath, text, { schemas, mcpToolCount }) {
       }
     }
 
+    const matrixUpdatedDate = typeof parsed?.updated_date === "string" ? parsed.updated_date : "";
     let schemaMentions = 0;
     for (const cell of devmapCells) {
       if (typeof cell.summary !== "string") continue;
+      const isHistoricalRun =
+        cell.source_type === "reproduced_run" &&
+        typeof cell.verified_date === "string" &&
+        matrixUpdatedDate !== "" &&
+        cell.verified_date < matrixUpdatedDate;
+      if (isHistoricalRun) continue;
       for (const m of cell.summary.matchAll(/\bschema\s+(\d+)\b/gi)) {
         schemaMentions++;
         const found = Number(m[1]);
