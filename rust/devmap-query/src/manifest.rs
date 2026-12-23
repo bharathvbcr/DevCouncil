@@ -3216,7 +3216,6 @@ mod tests {
             ResolvedEdge {
                 edge_kind: EdgeKind::Calls,
                 ..import_edge("c.py", "lib.py")
-                confidence_tier: None,
             },
         ];
 

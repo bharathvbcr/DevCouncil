@@ -171,7 +171,7 @@ fn a_generic_name_is_capped_and_says_so() {
         ("ledger.py", LEDGER.to_string()),
         ("typed.py", TYPED.to_string()),
     ];
-    for (name, body) in names.iter().zip(bodies.into_iter()) {
+    for (name, body) in names.iter().zip(bodies) {
         files.push((name.as_str(), body));
     }
     let store = store_of(&files);
@@ -402,7 +402,7 @@ fn many_untyped_callers(callers: usize) -> Store {
         .map(|index| format!("def caller_{index}(book):\n    return book.settle()\n"))
         .collect();
     let mut files = vec![("ledger.py", LEDGER.to_string())];
-    for (name, body) in names.iter().zip(bodies.into_iter()) {
+    for (name, body) in names.iter().zip(bodies) {
         files.push((name.as_str(), body));
     }
     store_of(&files)

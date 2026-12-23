@@ -2476,6 +2476,30 @@ path, or `file::symbol` for both `from` and `to`"
         Ok(None)
     }
 
+    /// Only the `parse`-gated `pruned_generation_namesake` tests call it.
+    #[cfg(all(test, feature = "parse"))]
+    fn attach_unresolved_namesakes<T>(
+        &self,
+        generation: u32,
+        index: &GenerationEdges,
+        target: &str,
+        min_confidence: f32,
+        token_budget: u32,
+        response: &mut Response<T>,
+    ) -> anyhow::Result<Option<String>> {
+        // A refused start query (an ambiguous bare name) has already been
+        // reported by the walk; the names below then come from the query text.
+        let starts = indexed_traversal_starts(index, target, true, min_confidence, &self.cancel)
+            .unwrap_or_default();
+        self.attach_unresolved_namesakes_for_starts(
+            generation,
+            &[target.to_string()],
+            &starts,
+            token_budget,
+            response,
+        )
+    }
+
     fn attach_unresolved_namesakes_for_starts<T>(
         &self,
         generation: u32,
@@ -2635,7 +2659,13 @@ path, or `file::symbol` for both `from` and `to`"
         self.cancel.check()?;
 
         let has_concrete_starts = wanted.iter().any(|(_, _, sf)| !sf.is_empty());
-        if has_concrete_starts {
+        let manifests = if has_concrete_starts {
+            Some(self.store.package_manifests_for_generation(generation)?)
+        } else {
+            None
+        };
+        if let Some(manifests) = manifests.filter(|m| !starts.is_empty() || !m.packages.is_empty())
+        {
             let mut sym_names = Vec::new();
             let mut target_files = Vec::new();
             for (_, _, sym_files) in &wanted {
@@ -2644,7 +2674,6 @@ path, or `file::symbol` for both `from` and `to`"
                     target_files.push(file.clone());
                 }
             }
-            let manifests = self.store.package_manifests_for_generation(generation)?;
             let Some(export_map) = self
                 .store
                 .symbol_export_status_at_generation(generation, &sym_names)?

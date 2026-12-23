@@ -102,7 +102,7 @@ fn unresolved_namesakes_deduplicates_by_file_and_tracks_truncation_counts() {
         };
         owned_bodies.push(body);
     }
-    for (name, body) in owned_names.iter().zip(owned_bodies.into_iter()) {
+    for (name, body) in owned_names.iter().zip(owned_bodies) {
         files.push((name.as_str(), body));
     }
 
