@@ -246,6 +246,23 @@ cannot slip a literal credential file through. In `devmap cache push|pull`,
 `GITPULSE_RELAY_TOKEN` is read exclusively from the environment (never argv)
 and passed to `curl` via a mode-0600 temporary `--config` file deleted on drop.
 
+### Hosted PR Gate relay egress (`devcouncil-app`)
+
+With `--relay-url` (`DEVCOUNCIL_RELAY_URL`) and a relay secret
+(`GITPULSE_PR_GATE_APP_SECRET`, or `DEVCOUNCIL_RELAY_TOKEN` when that is unset)
+both configured, every `pull_request` gate that concludes `failure` POSTs an
+HMAC-signed auto-fix intent to the relay's `/v1/pr-gate/autofix-intent`. There is
+no separate opt-in: a deployment that configured the relay for entitlements sends
+it too. Merge-group runs and runs short-circuited by deduplication send nothing,
+and neither does an app missing the URL or the secret. The body holds the owner,
+repository, PR number, head ref, base and head SHAs, conclusion, and up to 20
+blocking or hard-safety findings (path, line, gap type, severity, message). It is
+scrubbed fail-closed before it is signed; an intent that cannot be scrubbed is
+not sent. The POST starts after the gate's Check Runs are published, is bounded
+at 10 seconds inside the job's own `--timeout` deadline, and its errors are
+dropped, so the relay cannot change a verdict. It does run before the optional
+Manvi review dispatch, which an unresponsive relay can delay by that bound.
+
 ### Remote DevMap Cache Encryption (`DMC1`)
 
 Remote cache artifacts (`devmap cache pack|unpack|push|pull` in `rust/devmap-cli/src/cache_archive.rs` and `commands/cache.rs`) encrypt `.tar.gz` bundles in authenticated `DMC1` containers:

@@ -4,9 +4,19 @@
 // Secrets are read strictly from environment variables or mode-restricted key
 // files (never from CLI argv):
 //   - DEVCOUNCIL_WEBHOOK_SECRET:        GitHub App webhook HMAC-SHA256 secret
-//   - GITPULSE_PR_GATE_APP_SECRET:      shared HMAC secret for gitpulse-relay /v1/pr-gate/app-authorize and review dispatch
+//   - GITPULSE_PR_GATE_APP_SECRET:      shared HMAC secret for gitpulse-relay /v1/pr-gate/app-authorize, /v1/pr-gate/autofix-intent, and review dispatch
+//     (DEVCOUNCIL_RELAY_TOKEN is read when it is unset)
 //   - DEVCOUNCIL_REVIEW_CALLBACK_SECRET: HMAC-SHA256 secret for verifying /callbacks/manvi-review completions
 //   - DEVCOUNCIL_APP_PRIVATE_KEY_FILE:  path to PEM RSA private key (or --private-key-file)
+//
+// Relay egress: with both --relay-url (DEVCOUNCIL_RELAY_URL) and a relay secret
+// configured, every failing pull_request gate also POSTs an HMAC-signed
+// auto-fix intent (repository, PR number, head ref and SHAs, and up to 20
+// blocking or hard-safety findings) to the relay's /v1/pr-gate/autofix-intent.
+// The intent is scrubbed fail-closed first: if scrubbing fails nothing is sent.
+// Delivery is best-effort. It starts after the Check Runs are published, is
+// bounded at 10 seconds inside the --timeout job deadline, and its failure
+// changes no Check Run. Without a relay URL or a relay secret nothing is sent.
 //
 // Credential isolation: devcouncil-app holds GitHub App signing keys and holds
 // zero LLM provider credentials.
@@ -98,6 +108,10 @@ func buildServerAndCacheFromEnv(cfg appConfig) (*prgateapp.Server, *prgateapp.Re
 	var (
 		entChecker  prgateapp.EntitlementChecker
 		relaySecret string
+		// notifier stays a nil interface unless it is fully configured:
+		// NewServer wraps, and the job then calls, any non-nil value.
+		// NewServer also puts cfg.Scrubber in front of it.
+		notifier prgateapp.RelayNotifier
 	)
 	if strings.TrimSpace(cfg.relayURL) != "" {
 		relaySecret = strings.TrimSpace(os.Getenv("GITPULSE_PR_GATE_APP_SECRET"))
@@ -107,6 +121,12 @@ func buildServerAndCacheFromEnv(cfg appConfig) (*prgateapp.Server, *prgateapp.Re
 		entChecker = &prgateapp.RelayEntitlementClient{
 			BaseURL:      strings.TrimSpace(cfg.relayURL),
 			ServiceToken: relaySecret,
+		}
+		if relaySecret != "" {
+			notifier = &prgateapp.HTTPRelayNotifier{
+				BaseURL:      strings.TrimSpace(cfg.relayURL),
+				ServiceToken: relaySecret,
+			}
 		}
 	}
 
@@ -219,6 +239,7 @@ func buildServerAndCacheFromEnv(cfg appConfig) (*prgateapp.Server, *prgateapp.Re
 		GitHub:                     ghClient,
 		Entitlements:               entChecker,
 		Runner:                     runner,
+		Notifier:                   notifier,
 		ReviewDispatcher:           reviewDispatcher,
 		RepoCache:                  repoCacheClient,
 		ReviewCallbackSecret:       reviewCallbackSecret,
@@ -242,7 +263,7 @@ func run(args []string) int {
 	fs.StringVar(&cfg.appID, "app-id", os.Getenv("DEVCOUNCIL_APP_ID"), "GitHub App ID")
 	fs.StringVar(&cfg.privateKeyFile, "private-key-file", os.Getenv("DEVCOUNCIL_APP_PRIVATE_KEY_FILE"), "Path to GitHub App RSA private key PEM file")
 	fs.StringVar(&cfg.githubAPIBase, "github-api-base", envOr("DEVCOUNCIL_GITHUB_API_BASE", prgateapp.DefaultGitHubAPIBase), "GitHub REST API base URL")
-	fs.StringVar(&cfg.relayURL, "relay-url", os.Getenv("DEVCOUNCIL_RELAY_URL"), "GitPulse Relay base URL for private-repo entitlement enforcement")
+	fs.StringVar(&cfg.relayURL, "relay-url", os.Getenv("DEVCOUNCIL_RELAY_URL"), "GitPulse Relay base URL for private-repo entitlement enforcement; with a relay secret set, failing pull_request gates also POST a scrubbed auto-fix intent to it")
 	fs.StringVar(&cfg.repoCacheURL, "repo-cache-url", os.Getenv("DEVCOUNCIL_REPOCACHE_URL"), "Optional sandboxed repo-cache service base URL for minting worker checkout leases")
 	fs.BoolVar(&cfg.enableManviReview, "enable-manvi-review", envBoolOr("DEVCOUNCIL_ENABLE_MANVI_REVIEW", false), "Enable metered Manvi work.review.pr dispatch via gitpulse-relay")
 	fs.StringVar(&cfg.relayReviewPath, "relay-review-path", envOr("DEVCOUNCIL_RELAY_REVIEW_PATH", prgateapp.DefaultReviewDispatchPath), "GitPulse Relay endpoint path for metered Manvi PR review dispatch")

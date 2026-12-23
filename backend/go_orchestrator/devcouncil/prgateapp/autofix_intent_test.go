@@ -487,3 +487,68 @@ func TestDeletedHeadRepositoryWebhookEmitsCrossRepositoryIntent(t *testing.T) {
 		t.Fatal("a PR whose head repository is null must be marked cross-repository")
 	}
 }
+
+// A relay that hangs or errors must cost the job nothing but the notification:
+// every Check Run is already published when the relay is first contacted, their
+// conclusions are what the gate decided, and a hung relay is cut off by the job
+// deadline.
+func TestUnhealthyRelayCannotFailOrOutliveTheJob(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		hang       bool
+		jobTimeout time.Duration
+	}{
+		{name: "hangs", hang: true, jobTimeout: 2 * time.Second},
+		{name: "errors", jobTimeout: time.Minute},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			rep := passingReport()
+			rep.Outcome = prgate.OutcomeFailure
+			rep.Summary.BlockingFindings = 1
+			gh := &fakeGitHub{}
+			release := make(chan struct{})
+			publishedFirst := make(chan int, 1)
+			relaySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				publishedFirst <- len(gh.allCompletedCheckRuns())
+				if tc.hang {
+					<-release
+				}
+				w.WriteHeader(http.StatusInternalServerError)
+			}))
+			defer relaySrv.Close()
+			defer close(release)
+
+			srv := NewServer(ServerConfig{
+				WebhookSecret: testSecret,
+				GitHub:        gh,
+				Runner:        &fakeRunner{report: rep},
+				JobTimeout:    tc.jobTimeout,
+				Notifier:      &HTTPRelayNotifier{BaseURL: relaySrv.URL, ServiceToken: testAppSecret},
+			})
+			defer srv.Shutdown(context.Background())
+
+			body := makePRPayload(t, false, "public")
+			rec := postWebhook(srv.Handler(), body, ComputeWebhookSignature(testSecret, body), "delivery-relay-"+tc.name, "pull_request")
+			if rec.Code != http.StatusAccepted {
+				t.Fatalf("webhook status = %d, want 202", rec.Code)
+			}
+			waitCtx, cancel := context.WithTimeout(context.Background(), 9*time.Second)
+			defer cancel()
+			if err := srv.WaitIdle(waitCtx); err != nil {
+				t.Fatalf("job outlived its %s deadline waiting on the relay: %v", tc.jobTimeout, err)
+			}
+			select {
+			case n := <-publishedFirst:
+				if n != 3 {
+					t.Fatalf("the relay was contacted with %d of 3 Check Runs published", n)
+				}
+			default:
+				t.Fatal("the relay was never contacted, so this proves nothing")
+			}
+			finals := gh.finalCheckRuns()
+			if len(finals) == 0 || finals[0].Conclusion != "failure" {
+				t.Fatalf("final check runs = %+v, want the gate's own failure", finals)
+			}
+		})
+	}
+}
