@@ -1,4 +1,5 @@
 use super::gotypes::GoMemberRef;
+use super::ts_chain_types::TsChainMember;
 use super::*;
 
 impl Resolver {
@@ -202,6 +203,36 @@ impl Resolver {
                 }
             }
             return None;
+        }
+        if family == LangFamily::JsTs {
+            match self.ts_chain_member(
+                &ext.file_path,
+                reference.enclosing_symbol.as_deref(),
+                receiver,
+                binding,
+                name,
+                true,
+            ) {
+                TsChainMember::Found { file, symbol } => {
+                    let receiver_type = self
+                        .declaring_type_of(&file, &symbol)
+                        .unwrap_or(receiver)
+                        .to_string();
+                    return self.reference_edge(
+                        ext,
+                        &file,
+                        &symbol,
+                        reference,
+                        Resolution::ReceiverType {
+                            target_symbol: self.qualified_for(&file, &symbol),
+                            target_file: file.clone(),
+                            receiver_type,
+                        },
+                    );
+                }
+                TsChainMember::OnlyOnNamesake => return None,
+                TsChainMember::NotDecided => {}
+            }
         }
         // Rust struct/enum-variant destructuring patterns (`let S { a, .. } = s`,
         // `match e { E::V { a, .. } => .. }`): `receiver` is the written type or

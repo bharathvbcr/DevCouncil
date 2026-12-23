@@ -1265,14 +1265,23 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// host-global property paths from call results, classify regex/array literals,
 /// and resolve DOM-typed local bindings and property chains without matching by
 /// `callee_name` alone. A v146 payload omits those optional fields.
-/// v148 extracts Rust macro field reads, `struct_pattern` field references,
+///
+/// 148: a Swift type written inside `[..]`, a tuple or a function type no longer
+/// types its parameter (`cs: [Command.Type]` was a `Command`, `m: [String: T]` a
+/// `String`), an array of an unnamed element is recorded as `[_]`, and a Python
+/// `self.field: T` files the field's written type as a receiver slot. Expo Router,
+/// Next.js, SvelteKit and Nuxt manifests and configs also emit their route roots
+/// (`ConfigEntryPoint` with a `framework-route-root:` target) and local config
+/// plugins (`DynamicImport`); a v147 payload has neither, so route files stay
+/// listed as unwired.
+/// v149 extracts Rust macro field reads, `struct_pattern` field references,
 /// implicit format-string identifier captures, `#[repr(C)]`/`#[serde(...)]`
 /// field markers (`RUST_REPR_C_FIELD`, `RUST_SERDE_FIELD`), `#[cfg(test)] mod`
 /// raw-import annotations, `#[cfg_attr(not(test), allow/expect(dead_code))]`
 /// test-scope tagging, `let Some/Ok(x) = ... else` local bindings, and C
-/// `preproc_def` macro-body calls / bare identifier call arguments. A v147
+/// `preproc_def` macro-body calls / bare identifier call arguments. A v148
 /// payload omits those references, markers, and bindings.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "148";
+pub const EXTRACTION_SCHEMA_VERSION: &str = "149";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

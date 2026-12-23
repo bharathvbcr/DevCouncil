@@ -1200,7 +1200,7 @@ fn the_cache_identity_covers_the_embedded_grammars() {
         // v145 classifies JS/TS $constructor(...) / *.$constructor(...) factory bindings as callable Function declarations.
         // v146 extracts Rust tuple-struct positional fields ("0", "1", ...) from ordered_field_declaration_list on struct_item nodes (skipping enum_variant tuple fields).
         EXTRACTION_SCHEMA_VERSION,
-        "148",
+        "149",
         "reading <script> blocks changes what a cached payload means, and so does \
          every later addition to it"
     );

@@ -1580,9 +1580,14 @@ pub const JS_LITERAL_SLOT: &str = ".<js_literal>";
 /// and indexed elements resolve to `T`.
 pub const JS_ELEMENT_SLOT: &str = ".<js_element>";
 
+/// The receiver-typing slot a Python `self.<field>: T` files its written type
+/// under: `self.<field>.<py_field_type>`. The names inside `T` have references
+/// of their own.
+pub const PYTHON_FIELD_TYPE_SLOT: &str = ".<py_field_type>";
+
 /// Whether a reference is one of the receiver-typing slots filed for
 /// receiver typing (`RUST_HELD_BY`, `RUST_UPGRADE_SLOT`, `JS_BUILTIN_SLOT`,
-/// `JS_LITERAL_SLOT`, `JS_ELEMENT_SLOT`) rather than a use of a type. Such a
+/// `JS_LITERAL_SLOT`, `JS_ELEMENT_SLOT`, `PYTHON_FIELD_TYPE_SLOT`) rather than a use of a type. Such a
 /// reference is a fact the resolver indexes for typing receivers: a reader
 /// counting uses must skip the slot.
 pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
@@ -1594,6 +1599,7 @@ pub fn is_receiver_slot(reference: &ExtractedReference) -> bool {
                 || slot.ends_with(JS_BUILTIN_SLOT)
                 || slot.ends_with(JS_LITERAL_SLOT)
                 || slot.ends_with(JS_ELEMENT_SLOT)
+                || slot.ends_with(PYTHON_FIELD_TYPE_SLOT)
         })
 }
 
