@@ -283,6 +283,7 @@ fn mutate_sealed_base(base_sqlite: &Path, mutate: impl FnOnce(&Path)) {
     #[cfg(not(unix))]
     {
         let mut perms = original_perms.clone();
+        #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
         std::fs::set_permissions(base_sqlite, perms).unwrap();
     }

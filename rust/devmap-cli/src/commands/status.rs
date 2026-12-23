@@ -840,6 +840,10 @@ fn host_contract_fields(
             "path_keys".into(),
             serde_json::json!(devmap_query::PATH_KEYS),
         ),
+        (
+            "snapshot_files".into(),
+            serde_json::json!(devmap_store::snapshot_files()),
+        ),
     ])
 }
 
@@ -1255,6 +1259,42 @@ mod tests {
                     "path_keys missing {expected:?}: {path_keys:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn host_contract_publishes_snapshot_files() {
+        let expected = devmap_store::snapshot_files();
+        assert!(
+            expected
+                .iter()
+                .any(|name| name == devmap_store::STORE_FILE_NAME),
+            "snapshot_files missing {}: {expected:?}",
+            devmap_store::STORE_FILE_NAME
+        );
+        assert!(
+            expected
+                .iter()
+                .any(|name| name == devmap_store::RESOLVER_SNAPSHOT_SIDECAR_NAME),
+            "snapshot_files missing {}: {expected:?}",
+            devmap_store::RESOLVER_SNAPSHOT_SIDECAR_NAME
+        );
+        for fields in [
+            host_contract_fields(None, None, false, false),
+            host_contract_fields(
+                Some(devmap_store::CURRENT_SCHEMA_VERSION),
+                Some(1),
+                false,
+                false,
+            ),
+        ] {
+            let published: Vec<&str> = fields["snapshot_files"]
+                .as_array()
+                .expect("snapshot_files array")
+                .iter()
+                .map(|v| v.as_str().expect("string snapshot_files entry"))
+                .collect();
+            assert_eq!(published, expected);
         }
     }
 }
