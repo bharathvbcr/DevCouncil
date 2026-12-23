@@ -3,6 +3,7 @@ package policy
 import (
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -126,6 +127,9 @@ func TestHostShapes(t *testing.T) {
 		{"stash", []string{"stash", "pop", "stash@{0}"}},
 		{"stash", []string{"stash", "drop", "stash@{12}"}},
 		{"stash clear", []string{"stash", "clear"}},
+		{"stash store", []string{"stash", "store", "-m", "On main: it's $(half) done", hostOID}},
+		{"stash store", []string{"stash", "store", "-m", "--quiet", hostOID}},
+		{"stash store", []string{"stash", "store", "-m", "", strings.Repeat("a", 64)}},
 		{"bisect reset", []string{"bisect", "reset"}},
 		{"mailbox action", []string{"am", "--abort"}},
 		{"mailbox action", []string{"am", "--continue"}},
@@ -267,6 +271,38 @@ func TestHostShapesRefuseTheirNeighbours(t *testing.T) {
 		{"stash", "cle"},
 		{"stash", "Clear"},
 		{"stash", "clear "},
+		{"stash", "store"},
+		{"stash", "store", hostOID},
+		{"stash", "store", "-m", "x"},
+		{"stash", "store", "-m", hostOID},
+		{"stash", "store", hostOID, "-m", "x"},
+		{"stash", "store", "-m", "x", hostOID, hostOID},
+		{"stash", "store", "-m", "x", "-m", "y", hostOID},
+		{"stash", "store", "-m", "x", "--", hostOID},
+		{"stash", "store", "-m", "x\x00y", hostOID},
+		{"stash", "store", "-mx", hostOID},
+		{"stash", "store", "--message", "x", hostOID},
+		{"stash", "store", "--message=x", hostOID},
+		{"stash", "store", "-q", "-m", "x", hostOID},
+		{"stash", "store", "-m", "x", "-q", hostOID},
+		{"stash", "store", "-m", "x", hostOID, "-q"},
+		{"stash", "store", "--quiet", "-m", "x", hostOID},
+		{"stash", "-q", "store", "-m", "x", hostOID},
+		{"stash", "store", "-m", "x", hostOID[:12]},
+		{"stash", "store", "-m", "x", hostOID[:39]},
+		{"stash", "store", "-m", "x", hostOID + "0"},
+		{"stash", "store", "-m", "x", strings.Repeat("A", 40)},
+		{"stash", "store", "-m", "x", hostOID + "^1"},
+		{"stash", "store", "-m", "x", hostOID + "^{commit}"},
+		{"stash", "store", "-m", "x", " " + hostOID},
+		{"stash", "store", "-m", "x", "HEAD"},
+		{"stash", "store", "-m", "x", "main"},
+		{"stash", "store", "-m", "x", "refs/heads/main"},
+		{"stash", "store", "-m", "x", "refs/gitpulse/stashes/1"},
+		{"stash", "store", "-m", "x", "stash@{0}"},
+		{"stash", "store", "-m", "x", ""},
+		{"stash", "stor", "-m", "x", hostOID},
+		{"stash", "Store", "-m", "x", hostOID},
 		{"stash", "branch", "x"},
 		{"stash", "push", "a.txt"},
 		{"stash", "push", "--", "a.txt"},
@@ -461,6 +497,11 @@ func TestHostShapesRefuseTheirNeighbours(t *testing.T) {
 		{"--git-dir", outside, "worktree", "repair"},
 		{"--work-tree=x", "worktree", "move", outside, outside + "2"},
 		{"--no-pager", "stash", "clear"},
+		{"-c", "core.hooksPath=/dev/null", "stash", "store", "-m", "x", hostOID},
+		{"-C", outside, "stash", "store", "-m", "x", hostOID},
+		{"--git-dir=x", "stash", "store", "-m", "x", hostOID},
+		{"--no-pager", "stash", "store", "-m", "x", hostOID},
+		{"-c", "alias.x=stash store", "x", "-m", "x", hostOID},
 		{"clear"},
 		{"stash-clear"},
 	}
@@ -476,7 +517,9 @@ func TestHostShapesRefuseTheirNeighbours(t *testing.T) {
 	for _, argv := range [][]string{nil, {}, {"git"}, {"sh", "-c", "git stash create"}, {"/usr/bin/git", "stash", "create"},
 		{"env", "git", "stash", "create"}, {"GIT_DIR=x", "git", "stash", "create"}, {"Git", "stash", "create"},
 		{"GIT_DIR=x", "git", "stash", "clear"}, {"GIT_COMMON_DIR=x", "git", "worktree", "repair"}, {"env", "GIT_DIR=x", "git", "stash", "clear"},
-		{"/usr/bin/git", "stash", "clear"}, {"git.exe", "stash", "clear"}, {"sh", "-c", "git stash clear"}} {
+		{"/usr/bin/git", "stash", "clear"}, {"git.exe", "stash", "clear"}, {"sh", "-c", "git stash clear"},
+		{"GIT_DIR=x", "git", "stash", "store", "-m", "x", hostOID}, {"env", "git", "stash", "store", "-m", "x", hostOID},
+		{"/usr/bin/git", "stash", "store", "-m", "x", hostOID}, {"git.exe", "stash", "store", "-m", "x", hostOID}} {
 		if shape, _, ok := matchHostCommand(argv); ok {
 			t.Errorf("%q matched %q", argv, shape)
 		}
@@ -823,12 +866,13 @@ func TestWaylodesRenderingOfAwkwardWordsReadsBackAsTheSameWords(t *testing.T) {
 	}
 }
 
-// Each of the three is believed only as the line it is, on its own.
+// Each of these is believed only as the line it is, on its own.
 func TestALineAroundAMarkedCommandIsNotThatCommand(t *testing.T) {
 	r := newVerifyRepo(t)
 	gate := CommandGate{HardRules: true, Root: r.main}
 	for _, argv := range [][]string{
 		{"git", "stash", "clear"},
+		{"git", "stash", "store", "-m", "x", hostOID},
 		{"git", "worktree", "repair"},
 		{"git", "worktree", "move", r.linked, r.linked + "2"},
 	} {
@@ -864,5 +908,58 @@ func TestALineAroundAMarkedCommandIsNotThatCommand(t *testing.T) {
 		if d.Severity != Hard || !HostCommandMayWaive(d.Rule) {
 			t.Errorf("%q with no mark: %+v, want a hard refusal a shape may stand in for", line, d)
 		}
+	}
+}
+
+// The table lets a host store an entry because git then only adds one: the
+// entries already there keep their commits, messages and order, and neither the
+// checkout nor HEAD changes.
+func TestStoringAStashEntryOnlyAddsOne(t *testing.T) {
+	r := newVerifyRepo(t)
+	out := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir = r.main
+		cmd.Env = append(os.Environ(), "GIT_CONFIG_NOSYSTEM=1", "GIT_CONFIG_GLOBAL="+os.DevNull,
+			"GIT_AUTHOR_NAME=t", "GIT_AUTHOR_EMAIL=t@example.invalid", "GIT_COMMITTER_NAME=t", "GIT_COMMITTER_EMAIL=t@example.invalid")
+		text, err := cmd.Output()
+		if err != nil {
+			t.Fatalf("git %q: %v", args, err)
+		}
+		return strings.TrimSpace(string(text))
+	}
+	file := filepath.Join(r.main, "a")
+	write := func(text string) {
+		t.Helper()
+		if err := os.WriteFile(file, []byte(text), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("one")
+	out("add", "a")
+	out("commit", "-q", "-m", "two")
+	head := out("rev-parse", "HEAD")
+	gate := CommandGate{HardRules: true, Root: r.main}
+	before := ""
+	for _, text := range []string{"first", "second", "third"} {
+		write(text)
+		entry := out("stash", "create", text)
+		write("one")
+		argv := []string{"git", "stash", "store", "-m", "On main: it's " + text, entry}
+		if d, shape := gate.EvaluateHostCommand(shellLine(argv), argv, hostTask(), nil); shape != "stash store" || d.Severity == Hard {
+			t.Fatalf("%q was judged as %q: %+v", argv, shape, d)
+		}
+		out(argv[1:]...)
+		want := entry + " On main: it's " + text
+		if before != "" {
+			want += "\n" + before
+		}
+		if got := out("stash", "list", "--format=%H %gs"); got != want {
+			t.Fatalf("the list is\n%s\nwant\n%s", got, want)
+		}
+		before = want
+	}
+	if out("rev-parse", "HEAD") != head || out("status", "--porcelain", "--untracked-files=no") != "" {
+		t.Error("storing an entry changed the checkout")
 	}
 }
