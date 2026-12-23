@@ -3548,7 +3548,7 @@ fn default_daemon_rejects_ipc_build_and_cli_falls_back_locally() {
     use std::os::unix::net::UnixStream;
     use std::time::{Duration, Instant};
 
-    let base = scratch("default-daemon-ipc-build-disabled");
+    let base = scratch("no-ipc-build");
     let root = base.join("repo");
     let src = root.join("src");
     std::fs::create_dir_all(&src).unwrap();
@@ -4438,11 +4438,10 @@ fn non_lsp_builds_do_not_emit_legacy_json_zst_reuse_blobs() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
-/// A 1-file delta edit must NOT rewrite `delta_resolution_meta.resolver_snapshot_blob`,
-/// must populate `delta_bucket_deps` and `delta_resolver_patches`, must replay
-/// patches accurately across consecutive edits, must compact cleanly back to
-/// zero patch rows at `DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD`, and must match
-/// a cold `--full` build on every query.
+/// A 1-file delta edit must NOT rewrite a monolithic resolver snapshot,
+/// must populate `delta_bucket_deps`, must patch `resolver-state.sqlite` in
+/// place with zero `delta_resolver_patches` rows across consecutive edits, and
+/// must match a cold `--full` build on every query.
 #[test]
 fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_cold() {
     let root = scratch("indexed-delta-patches-compact");
@@ -4463,6 +4462,16 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .unwrap();
+        assert!(
+            blob.is_empty(),
+            "indexed resolver-state.sqlite keeps legacy resolver_snapshot_blob empty"
+        );
+        assert!(
+            devmap_store::resolver_state_sidecar_path(&db)
+                .unwrap()
+                .is_file(),
+            "cold build must write resolver-state.sqlite sidecar"
+        );
         let patches: i64 = conn
             .query_row("SELECT COUNT(*) FROM delta_resolver_patches", [], |r| {
                 r.get(0)
@@ -4490,7 +4499,7 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
         std::fs::write(
             src.join(format!("mod_{idx}.py")),
             format!(
-                "def leaf_{idx}():\n    return {val}\n\n\ndef caller_{idx}():\n    return leaf_{idx}() + {step}\n",
+                "def leaf_{idx}():\n    return {val}\n\n\ndef caller_{idx}():\n    return leaf_{idx}() + {step}\n\n\ndef added_at_{step}():\n    return {step}\n",
                 val = idx + step * 100
             ),
         )
@@ -4547,7 +4556,7 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
     // new generation and clear `delta_resolver_patches` back to 0 rows.
     std::fs::write(
         src.join("mod_19.py"),
-        "def leaf_19():\n    return 99999\n\n\ndef caller_19():\n    return leaf_19() + 16\n",
+        "def leaf_19():\n    return 99999\n\n\ndef caller_19():\n    return leaf_19() + 16\n\n\ndef added_last():\n    return 16\n",
     )
     .unwrap();
     let compacted = build_json(&root);
@@ -4802,8 +4811,8 @@ fn scoped_stage2_stage3_decodes_only_affected_rows_and_matches_cold() {
     assert_full_build_and_query_parity_with_cold(&root, "scoped-stage2-stage3-body-span-edit");
 
     // 3. Delta-index-mutating edit (adds a private helper and calls it):
-    //    stays on the delta resolver index, rewrites resolver_snapshot_blob,
-    //    falls back lazily in Stage 3, and matches a cold build on every query.
+    //    stays on the delta resolver index, records a resolver patch beside the
+    //    snapshot, falls back lazily in Stage 3, and matches a cold build on every query.
     std::fs::write(
         src.join("mod_07.ts"),
         "import { computeBase } from './base';\n\

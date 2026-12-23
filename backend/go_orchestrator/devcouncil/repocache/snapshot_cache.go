@@ -26,6 +26,17 @@ const (
 	SnapshotStoreFileName    = "devmap.sqlite"
 	SnapshotArchiveFileName  = "snapshot.tar.gz"
 	SnapshotManifestFileName = "manifest.json"
+
+	// SnapshotResolverSidecarFileName is the legacy monolithic resolver state
+	// sidecar. Kept alongside SnapshotResolverStateFileName for backward
+	// compatibility with older stores.
+	SnapshotResolverSidecarFileName = "resolver-snapshot.bin.zst"
+
+	// SnapshotResolverStateFileName is the indexed SQLite resolver state an
+	// incremental build starts from. devmap.sqlite names it by token and
+	// generation, so without it the first build over a restored snapshot
+	// resolves every file.
+	SnapshotResolverStateFileName = "resolver-state.sqlite"
 )
 
 var (
@@ -292,12 +303,12 @@ func (c *SnapshotCache) Put(key SnapshotKey, srcStoreDir string) error {
 		}
 	}()
 
-	candidateNames := make([]string, 0, 2+len(snapshotSidecarSuffixes))
+	candidateNames := make([]string, 0, 4+len(snapshotSidecarSuffixes))
 	candidateNames = append(candidateNames, SnapshotStoreFileName)
 	for _, suffix := range snapshotSidecarSuffixes {
 		candidateNames = append(candidateNames, SnapshotStoreFileName+suffix)
 	}
-	candidateNames = append(candidateNames, SnapshotArchiveFileName)
+	candidateNames = append(candidateNames, SnapshotResolverStateFileName, SnapshotResolverSidecarFileName, SnapshotArchiveFileName)
 
 	var (
 		filesMeta  []snapshotFileMeta

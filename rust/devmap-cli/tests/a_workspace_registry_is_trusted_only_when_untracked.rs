@@ -348,13 +348,19 @@ fn cli_workspace_list_and_federate_default_to_generation_only_and_honor_check_fr
         false,
         "{status_walk:#}"
     );
-    assert_eq!(status_walk["walk_incomplete"], true, "{status_walk:#}");
+    assert!(
+        status_walk["walk_incomplete"].is_string(),
+        "{status_walk:#}"
+    );
 
     let impact_walk = devmap(
         &host,
         &["federate", "impact", "RunLib", "--check-freshness"],
     );
-    assert_eq!(impact_walk["walk_incomplete"], true, "{impact_walk:#}");
+    assert!(
+        impact_walk["walk_incomplete"].is_string(),
+        "{impact_walk:#}"
+    );
     assert!(
         !impact_walk["repos_degraded"].as_array().unwrap().is_empty(),
         "WalkTree federate impact must surface stale working tree: {impact_walk:#}"

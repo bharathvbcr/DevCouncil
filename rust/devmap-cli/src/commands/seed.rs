@@ -253,6 +253,7 @@ pub(crate) fn run(cli: &Cli, args: &Args) -> anyhow::Result<()> {
         })?;
         let m = seed::stage_seed_healing_wal(&source_store, &staged)
             .with_context(|| format!("cannot seed from {}", source_store.display()))?;
+        seed_resolver_snapshot(&source_store, &staged);
         seed::rebind_staged(&staged, &root)?;
         let staged_store = Store::open(&staged)
             .with_context(|| "the seeded store cannot be opened by this devmap".to_string())?;
@@ -608,6 +609,7 @@ impl Plan {
     fn stage_into(&self, staged: &Path) -> anyhow::Result<SeedMethod> {
         let method = seed::stage_seed(&self.source_store, staged)
             .with_context(|| format!("cannot copy {}", self.source_store.display()))?;
+        seed_resolver_snapshot(&self.source_store, staged);
         seed::rebind_staged(staged, &self.root)?;
         Store::open(staged)
             .with_context(|| "the seed store cannot be opened by this devmap".to_string())?;
@@ -634,6 +636,23 @@ fn seed_resolution_reuse_dirs(source_root: &Path, target_root: &Path) {
                 }
             }
         }
+    }
+}
+
+/// Clone the donor's indexed resolver state beside the staged store, so the
+/// first edit after a seed resolves only what it affects. Best-effort: the
+/// store names the sidecar by token and generation, so one the donor replaced
+/// during the copy is ignored, and that build resolves every file.
+fn seed_resolver_snapshot(source_store: &Path, staged_db: &Path) {
+    let (Some(source), Some(target)) = (
+        devmap_store::resolver_state_sidecar_path(source_store),
+        devmap_store::resolver_state_sidecar_path(staged_db),
+    ) else {
+        return;
+    };
+    devmap_store::remove_resolver_state_sidecar_files(staged_db);
+    if source.is_file() {
+        let _ = seed::clone_or_copy(&source, &target);
     }
 }
 
@@ -672,13 +691,16 @@ fn place_staged(staged_db: &Path, final_db: &Path) -> anyhow::Result<()> {
     for suffix in seed::SQLITE_SIDECARS {
         seed::remove_file_if_present(&seed::sidecar(final_db, suffix))?;
     }
-    // Never carry the local resolver snapshot sidecar across worktree seeds;
-    // sweep any stale file beside `final_db` so the first local build populates
-    // its own sidecar cleanly.
+    // Sweep any legacy monolithic resolver snapshot sidecar beside `final_db`.
     if let Some(resolver_sidecar) = devmap_store::resolver_snapshot_sidecar_path(final_db) {
         seed::remove_file_if_present(&resolver_sidecar)?;
     }
-    devmap_store::remove_resolver_state_sidecar_files(final_db);
+    // The staged store shares its directory, so its indexed resolver state is
+    // already at the final path. One the store does not name by token and
+    // generation was left by another store.
+    if !devmap_store::store_names_its_resolver_snapshot(staged_db) {
+        devmap_store::remove_resolver_state_sidecar_files(final_db);
+    }
     let mut placed: Vec<PathBuf> = Vec::new();
     for suffix in seed::STORE_SIDECARS {
         let staged_side = seed::sidecar(staged_db, suffix);

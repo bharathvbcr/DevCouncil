@@ -210,19 +210,6 @@ impl ResolutionView for BuildResolution {
     }
 }
 
-fn count_clone_symbols(ext: &devmap_extract::Extraction) -> (usize, usize) {
-    let mut signed = 0usize;
-    let mut unsigned = 0usize;
-    for sym in &ext.symbols {
-        if sym.body_signature.is_some() {
-            signed += 1;
-        } else {
-            unsigned += 1;
-        }
-    }
-    (signed, unsigned)
-}
-
 const STAGE_EXTRACT_BATCH_FILES: usize = 256;
 
 /// What `build` says about a damaged store: where it is, what was found, that
@@ -501,7 +488,10 @@ fn run_build(
         if *full {
             store.search_index_damage_deep()
         } else {
-            store.search_index_fast_probe()
+            // Not the fast probe, which reads one index page and one symbol:
+            // the watermark already spares an index nothing has touched since
+            // it was last checked.
+            store.search_index_damage()
         }
     })? {
         return Err(damaged_store_refusal(&active_db, damage));
@@ -2531,6 +2521,12 @@ fn run_build(
             "build_history: could not extend build_ms over the prunes and vacuum: {error:#}"
         ));
     }
+    // The last write of the build. A failure costs the next one a full check.
+    if let Err(error) = store.renew_fts_watermark() {
+        progress.display.diagnostic(format_args!(
+            "search index: could not renew the integrity watermark: {error}"
+        ));
+    }
     // Report what the reclaim decided, not just how long it took. A
     // decline and a reclaim-that-reclaimed-nothing both take ~0 ms and
     // leave the same file behind, so the duration alone cannot tell a
@@ -2744,7 +2740,9 @@ fn run_build(
             ),
             format!(
                 "  Resolved {files_resolved} of {}",
-                progress::count(extractions.len(), "file")
+                // Not `extractions`, which a narrowed build fills with only the
+                // files it read.
+                progress::count(analysis.total_files, "file")
             ),
         ];
         if extraction_snapshot.failed > 0 {

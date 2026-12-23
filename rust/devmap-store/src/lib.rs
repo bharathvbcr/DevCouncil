@@ -68,8 +68,8 @@ pub use db::{count_query_reads, QueryReadCounts};
 #[cfg(feature = "parse")]
 pub use db::{
     release_freed_heap_pages, serialize_delta_limits_json, serialize_delta_usage_json,
-    write_exported_shards_to_temp_file, write_indexed_resolver_state_to_temp_file,
-    SqliteResolverShardStore,
+    store_names_its_resolver_snapshot, write_exported_shards_to_temp_file,
+    write_indexed_resolver_state_to_temp_file, SqliteResolverShardStore,
 };
 pub use devmap_analyze::ResolutionRate;
 pub use edge_index::{

@@ -88,6 +88,39 @@ pub fn resolver_snapshot_sidecar_path(db_path: &Path) -> Option<PathBuf> {
     Some(parent.join(RESOLVER_SNAPSHOT_SIDECAR_NAME))
 }
 
+/// Whether the indexed resolver state beside the store file at `db_path` is the
+/// one that store names by token and generation. For a store no other process
+/// has open, such as one staged for a seed; a store that cannot be read names
+/// none.
+#[cfg(feature = "parse")]
+pub fn store_names_its_resolver_snapshot(db_path: &Path) -> bool {
+    let Some(sidecar) = super::resolver_store::resolver_state_sidecar_path(db_path) else {
+        return false;
+    };
+    let recorded = rusqlite::Connection::open_with_flags(
+        db_path,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )
+    .and_then(|conn| {
+        conn.query_row(
+            "SELECT generation_id, limits_json FROM delta_resolution_meta WHERE singleton = 1",
+            [],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )
+    })
+    .ok()
+    .and_then(|(gen_id, limits)| {
+        let gen_id = u32::try_from(gen_id).ok()?;
+        let token = parse_delta_limits_record(&limits)
+            .ok()?
+            .resolver_state_token?;
+        Some((gen_id, token))
+    });
+    recorded.is_some_and(|(gen_id, token)| {
+        super::resolver_store::verify_indexed_resolver_sidecar(&sidecar, &token, gen_id).is_ok()
+    })
+}
+
 impl Store {
     /// Path to the legacy resolver snapshot sidecar beside this store's SQLite
     /// file, or `None` for in-memory stores.
