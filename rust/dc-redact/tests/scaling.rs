@@ -216,7 +216,7 @@ fn scan_strict(line: &str) {
 /// never closes, and the whole-value header scanners.
 #[test]
 fn strict_egress_shapes_scale_linearly() {
-    let shapes: [(&str, &str); 8] = [
+    let shapes: [(&str, &str); 10] = [
         ("password= bare", "password="),
         ("password= unquoted run", "password=Ab12345678Ab12345678,"),
         ("quoted", "password=\"Ab12345678\" "),
@@ -225,6 +225,8 @@ fn strict_egress_shapes_scale_linearly() {
         ("authorization", "Authorization: Opaque Ab12345678 "),
         ("authorization quoted", "Authorization: \"Ab12345678\" "),
         ("cookie", "Cookie: a=b; "),
+        ("typed fields", "authorization:String,"),
+        ("escaped cookie", "\\nCookie: a=b\\"),
     ];
     for (name, unit) in shapes {
         let (reps, cost) = calibrate(unit, &scan_strict);
