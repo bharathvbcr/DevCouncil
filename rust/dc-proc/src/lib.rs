@@ -302,12 +302,40 @@ const QUARANTINE_NAME_ATTEMPTS: usize = 8;
 /// Monotonic sequence counter for unique quarantine directory names.
 static QUARANTINE_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Longest path Windows opens without the `\\?\` prefix.
+/// Windows opens an ordinary path only below this length (`MAX_PATH` counts
+/// the closing NUL).
 const WINDOWS_LEGACY_PATH_LIMIT: usize = 260;
+
+/// Whether Windows would read `component` as something else without the
+/// `\\?\` prefix: it drops a closing dot or space, and takes a device name,
+/// with or without an extension, for the device.
+fn needs_long_form(component: &str) -> bool {
+    if component.ends_with(['.', ' ']) {
+        return true;
+    }
+    let stem = component.split('.').next().unwrap_or(component);
+    let stem = stem.trim_end_matches(' ').to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return true;
+    }
+    stem.strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .is_some_and(|number| {
+            let mut digits = number.chars();
+            matches!(
+                (digits.next(), digits.next()),
+                (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+            )
+        })
+}
 
 /// A `\\?\` Windows path rewritten in ordinary spelling, or `None` when the
 /// prefix has to stay: a path with no prefix, a device path such as
-/// `\\?\Volume{...}`, and a path that only opens in the long form.
+/// `\\?\Volume{...}`, a path too long for the ordinary form, and one with a
+/// component Windows would read differently there.
 /// `\\?\UNC\server\share` becomes `\\server\share`.
 pub fn simplified_windows_path(path: &str) -> Option<String> {
     let rest = path.strip_prefix(r"\\?\")?;
@@ -323,7 +351,8 @@ pub fn simplified_windows_path(path: &str) -> Option<String> {
         }
         rest.to_string()
     };
-    (simplified.len() <= WINDOWS_LEGACY_PATH_LIMIT).then_some(simplified)
+    (simplified.len() < WINDOWS_LEGACY_PATH_LIMIT && !simplified.split('\\').any(needs_long_form))
+        .then_some(simplified)
 }
 
 /// `path` in the spelling Git takes. On Windows `std::fs::canonicalize`
@@ -3791,8 +3820,31 @@ mod tests {
         ] {
             assert_eq!(simplified_windows_path(given).as_deref(), plain, "{given}");
         }
-        let long = format!(r"\\?\C:\{}", "a".repeat(WINDOWS_LEGACY_PATH_LIMIT));
-        assert_eq!(simplified_windows_path(&long), None);
+        // `C:\` is three of the characters.
+        let longest = "a".repeat(259 - 3);
+        assert_eq!(
+            simplified_windows_path(&format!(r"\\?\C:\{longest}")),
+            Some(format!(r"C:\{longest}"))
+        );
+        assert_eq!(
+            simplified_windows_path(&format!(r"\\?\C:\{longest}a")),
+            None
+        );
+    }
+
+    #[test]
+    fn a_path_windows_would_read_differently_keeps_the_long_form() {
+        for kept in [
+            "dot.", "space ", "..", "aux", "CON", "Nul.txt", "com1", "LPT9.log", "conout$",
+            "aux .txt",
+        ] {
+            let path = format!(r"\\?\C:\repo\{kept}\objects");
+            assert_eq!(simplified_windows_path(&path), None, "{path}");
+        }
+        for plain in ["auxiliary", "com", "com10", "a.aux", ".git", "nul_"] {
+            let path = format!(r"\\?\C:\repo\{plain}\objects");
+            assert!(simplified_windows_path(&path).is_some(), "{path}");
+        }
     }
 
     // Fails on Windows only without the plain spelling: `canonicalize` answers
