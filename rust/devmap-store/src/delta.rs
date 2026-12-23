@@ -570,6 +570,12 @@ impl DeltaStore {
         self.load_snapshot_count.load(Ordering::Relaxed)
     }
 
+    /// Whether a thread panicked while holding this handle's connection, so
+    /// every later call on it fails closed. A cache must not hand it out again.
+    pub fn is_poisoned(&self) -> bool {
+        self.conn.is_poisoned()
+    }
+
     /// SQLite's `PRAGMA data_version` for this connection.
     ///
     /// Changes whenever another connection commits a write to `delta.sqlite`,

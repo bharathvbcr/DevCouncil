@@ -3339,6 +3339,32 @@ impl StackedStore {
             .transpose()
     }
 
+    /// Whether a panic unwound through one of this lane's mutexes: the base or
+    /// delta connection, or either derived cache (`merged_edges` is held across
+    /// the whole edge merge, `merged_dead_analysis` across a whole-corpus
+    /// resolve). A poisoned lane fails every later call that needs that lock,
+    /// so a cache holding one must drop it and reopen.
+    pub fn is_poisoned(&self) -> bool {
+        self.base.is_poisoned()
+            || self.delta.as_ref().is_some_and(DeltaStore::is_poisoned)
+            || self.merged_edges.is_poisoned()
+            || self.merged_dead_analysis.is_poisoned()
+    }
+
+    /// Poison the merged-edge cache as a panic during an edge merge would.
+    /// A seam for cache-recovery tests in dependent crates; nothing else calls it.
+    #[doc(hidden)]
+    pub fn poison_merged_edges_for_test(&self) {
+        let _ = std::thread::scope(|scope| {
+            scope
+                .spawn(|| {
+                    let _guard = self.merged_edges.lock();
+                    std::panic::resume_unwind(Box::new("poison_merged_edges_for_test"));
+                })
+                .join()
+        });
+    }
+
     /// The writable delta, created on first use. Only write paths call this.
     fn writable_delta(&mut self) -> Result<&DeltaStore> {
         if !self.delta_writable || self.delta.is_none() {

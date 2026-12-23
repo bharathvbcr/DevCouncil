@@ -61,10 +61,11 @@ use crate::protocol::{
 };
 use crate::repo_scope::{
     canonicalize_path, corrupt_store_message, infer_root_from_store, is_lane_evictable_error,
-    open_mcp_store_classified_with, store_for_repo_path, target_for_repo_path, CacheLookup,
-    CorruptContext, DamageKind, DamageMemory, DamageStamp, IdleSweeper, LaneCache, OpenFailure,
-    OpenReservation, PoolCheckout, RepositoryRef, StoreFileIdentity, StoreLease, StoreLru,
-    StoreOrigin, DAMAGE_MEMORY_TTL, POOLED_READER_MEMORY, STORE_IDLE_SWEEP,
+    is_lane_mutex_poisoned, open_mcp_store_classified_with, store_for_repo_path,
+    target_for_repo_path, CacheLookup, CorruptContext, DamageKind, DamageMemory, DamageStamp,
+    IdleSweeper, LaneCache, OpenFailure, OpenReservation, PoolCheckout, RepositoryRef,
+    StoreFileIdentity, StoreLease, StoreLru, StoreOrigin, DAMAGE_MEMORY_TTL, POOLED_READER_MEMORY,
+    STORE_IDLE_SWEEP,
 };
 use crate::root_resolve::{file_uri_to_path, RootResolveInput, TargetKind, MAX_ROOTS};
 
@@ -5917,6 +5918,7 @@ async fn call_tool(
     // Dropping a blocking task's handle only detaches it; the flag is the only
     // thing that actually stops the traversal.
     let attr_root = attribution.root.clone();
+    let lane_root = attr_root.clone();
     let mut outcome = run_dispatch(
         target,
         store.lanes.clone(),
@@ -5953,6 +5955,22 @@ async fn call_tool(
         Ok(Ok(Err(first))) if is_store_mutex_poisoned(&first) => {
             if let Some(db_path) = &db_path {
                 recover_from_poison(
+                    store,
+                    first,
+                    db_path,
+                    attr_root,
+                    (&name, params.get("arguments")),
+                    &cancel,
+                    started,
+                )
+                .await
+            } else {
+                Ok(Ok(Err(first)))
+            }
+        }
+        Ok(Ok(Err(first))) if is_lane_mutex_poisoned(&first) => {
+            if let Some(db_path) = &db_path {
+                recover_from_lane_poison(
                     store,
                     first,
                     db_path,
@@ -6019,6 +6037,10 @@ async fn call_tool(
                 if let Some(db_path) = &db_path {
                     store.evict_cached(db_path);
                 }
+                // The lane was cached before the task ran, and the panic may
+                // have unwound through one of its locks. Drop it with the
+                // store, so the next call opens a lane no panic has touched.
+                store.lanes.evict(&lane_root);
             }
             Err(RpcError::new(
                 codes::INTERNAL_ERROR,
@@ -6223,6 +6245,64 @@ async fn recover_from_damage(
         }
         other => other,
     }
+}
+
+/// A query met a stacked lane whose derived-cache mutex an earlier panic
+/// poisoned (another call unwound mid-merge while this one was in flight; a
+/// lane already poisoned when the call starts is evicted at lookup instead).
+///
+/// The poison belongs to that one in-memory `StackedStore`. The base store's
+/// cached connection is healthy and stays cached; only the lane is dropped, a
+/// fresh one is opened by the retry, and the query runs once more. Whatever
+/// that second attempt returns is the answer: a panic that is deterministic
+/// for this input panics again, and that failure is reported, not retried.
+async fn recover_from_lane_poison(
+    slot: &StoreSlot,
+    first: anyhow::Error,
+    db_path: &Path,
+    attr_root: PathBuf,
+    (tool, arguments): (&str, Option<&Value>),
+    cancel: &devmap_query::Cancel,
+    started: Instant,
+) -> DispatchOutcome {
+    slot.lanes.evict(&attr_root);
+    let engine = match slot
+        .cache_checkout(
+            db_path,
+            CALL_TIMEOUT.saturating_sub(started.elapsed()),
+            cancel,
+        )
+        .await
+    {
+        Ok(engine) => engine,
+        Err(reason) => {
+            return Ok(Ok(Err(anyhow::anyhow!(
+                "{reason} (the first failure on this call was: {first:#})"
+            ))));
+        }
+    };
+    let command = match to_ipc_command(tool, arguments) {
+        Ok(command) => command,
+        Err(err) => return Ok(Ok(Err(anyhow::anyhow!(err.message().to_string())))),
+    };
+    run_dispatch(
+        CheckedOutTarget::Store(
+            engine,
+            RepositoryRef {
+                root: attr_root,
+                store: Some(db_path.to_path_buf()),
+                resolved_from: "recovery",
+            },
+        ),
+        slot.lanes.clone(),
+        IpcRequest {
+            version: PROTOCOL_VERSION,
+            command,
+        },
+        cancel,
+        CALL_TIMEOUT.saturating_sub(started.elapsed()),
+    )
+    .await
 }
 
 fn is_store_mutex_poisoned(error: &anyhow::Error) -> bool {
@@ -8935,6 +9015,95 @@ mod cache_open_stat_and_poison_tests {
         let after_mid = slot.get().expect("fresh store after recover_from_poison");
         assert!(!Arc::ptr_eq(&before_mid, &after_mid));
         assert!(!after_mid.is_poisoned());
+    }
+
+    /// A cached lane whose merged-edge mutex a panic poisoned must not strand
+    /// the worktree: the next call retires it at lookup and answers from a
+    /// fresh lane, and the mid-call seam retries once on a fresh lane too.
+    #[tokio::test]
+    async fn poisoned_cached_lane_is_evicted_and_next_query_recovers() {
+        let (root, lane) = crate::repo_scope::tests::setup_stacked_lane_fixture("mcp-poison");
+        std::fs::write(
+            lane.join("src/app.rs"),
+            "pub fn alpha() -> usize { 2 }\npub fn gamma() -> usize { alpha() }\n",
+        )
+        .unwrap();
+        {
+            let mut writer = devmap_query::stacked::StackedStore::open(&lane).unwrap();
+            writer.sync_worktree().unwrap();
+        }
+        let lane = lane.canonicalize().unwrap();
+        let slot = Arc::new(
+            StoreSlot::resolving(None, lane.clone(), None).with_tool_set(super::ToolSet::All),
+        );
+        let call_deps = |slot: Arc<StoreSlot>| async move {
+            let frame = json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {"name": "devmap_dependencies", "arguments": {"target": "src/app.rs::gamma"}}
+            })
+            .to_string();
+            handle_line(&slot, &frame).await.expect("reply")
+        };
+
+        // 1. A dirty lane answers an edge query and stays cached.
+        let ok_reply = call_deps(Arc::clone(&slot)).await;
+        assert_eq!(ok_reply["result"]["isError"], json!(false), "{ok_reply}");
+        let before = slot
+            .lanes
+            .open_for_call(&lane)
+            .unwrap()
+            .expect("the lane is leased");
+        assert_eq!(slot.lanes.len(), 1);
+        assert!(before.has_delta_changes(), "premise: the merge path runs");
+
+        // 2. Poison the cached lane as a panic during an edge merge would.
+        before.poison_merged_edges_for_test();
+        assert!(before.is_poisoned());
+
+        // 3. The next call must not be answered from the poisoned lane.
+        let recovered = call_deps(Arc::clone(&slot)).await;
+        assert_eq!(
+            recovered["result"]["isError"],
+            json!(false),
+            "next query after lane poison must succeed: {recovered}"
+        );
+        let after = slot.lanes.open_for_call(&lane).unwrap().expect("leased");
+        assert!(!Arc::ptr_eq(&before, &after), "poisoned lane was evicted");
+        assert!(!after.is_poisoned());
+
+        // 4. The mid-call seam: poison met after the lane was looked up. The
+        //    lane is dropped, the base store keeps its cached connection, and
+        //    the call is retried once.
+        let attribution = slot.repository().expect("resolves the lane");
+        let db = attribution.store.clone().expect("store path");
+        let base_before = slot.get().expect("cached base store");
+        let arguments = json!({"target": "src/app.rs::gamma"});
+        let outcome = super::recover_from_lane_poison(
+            &slot,
+            anyhow::anyhow!("StackedStore merged_edges mutex poisoned"),
+            &db,
+            attribution.root.clone(),
+            ("devmap_dependencies", Some(&arguments)),
+            &devmap_query::Cancel::new(),
+            std::time::Instant::now(),
+        )
+        .await;
+        assert!(matches!(outcome, Ok(Ok(Ok(_)))), "{outcome:?}");
+        let after_mid = slot.lanes.open_for_call(&lane).unwrap().expect("leased");
+        assert!(
+            !Arc::ptr_eq(&after, &after_mid),
+            "the retry opened a new lane"
+        );
+        let base_after = slot.get().expect("cached base store");
+        assert!(
+            Arc::ptr_eq(&base_before, &base_after),
+            "a lane-only poison must not evict the healthy base store"
+        );
+
+        drop((before, after, after_mid, base_before, base_after, slot));
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
