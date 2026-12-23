@@ -68,7 +68,7 @@ pub use db::{count_query_reads, QueryReadCounts};
 #[cfg(feature = "parse")]
 pub use db::{
     encode_resolver_snapshot_zst, encode_resolver_snapshot_zst_to_temp_file, encode_seam_state_zst,
-    serialize_delta_limits_json, serialize_delta_usage_json,
+    serialize_delta_limits_json, serialize_delta_usage_json, store_names_its_resolver_snapshot,
 };
 pub use devmap_analyze::ResolutionRate;
 pub use edge_index::{

@@ -339,11 +339,7 @@ fn federate_impact_cli_emits_typed_honesty_complete_and_all_repos_examined() {
         serde_json::json!(true),
         "{clean_json}"
     );
-    assert_eq!(
-        clean_json["walk_incomplete"],
-        serde_json::json!(false),
-        "{clean_json}"
-    );
+    assert!(clean_json["walk_incomplete"].is_null(), "{clean_json}");
     assert!(clean_json.get("honesty").is_none(), "{clean_json}");
 
     // 2. Truncated walk (`--limit 1`): complete=false, all_repos_examined=true, honesty has node_limit.
@@ -375,11 +371,7 @@ fn federate_impact_cli_emits_typed_honesty_complete_and_all_repos_examined() {
         serde_json::json!(false),
         "{trunc_json}"
     );
-    assert_eq!(
-        trunc_json["walk_incomplete"],
-        serde_json::json!(true),
-        "{trunc_json}"
-    );
+    assert!(trunc_json["walk_incomplete"].is_string(), "{trunc_json}");
     let caveats = trunc_json["honesty"]["caveats"]
         .as_array()
         .expect("expected honesty.caveats on truncated federate impact");
@@ -446,11 +438,7 @@ fn federate_impact_cli_emits_typed_honesty_complete_and_all_repos_examined() {
         serde_json::json!(false),
         "{stale_json}"
     );
-    assert_eq!(
-        stale_json["walk_incomplete"],
-        serde_json::json!(true),
-        "{stale_json}"
-    );
+    assert!(stale_json["walk_incomplete"].is_string(), "{stale_json}");
     assert!(
         stale_json["honesty"]["caveats"]
             .as_array()

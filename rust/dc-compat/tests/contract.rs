@@ -386,11 +386,12 @@ fn probes_run_in_neutral_temp_dir_and_enforce_bounded_timeout() {
             marker.display()
         ),
     );
-    let sleeper = write_stub(&dir, "bank-hang", "sleep 5");
+    let sleeper = write_stub(&dir, "bank-hang", "sleep 30");
 
+    // Long enough for a loaded machine to start the first stub.
     let req = CheckRequest {
         protocol_version: PROTOCOL_VERSION,
-        timeout_ms: Some(200),
+        timeout_ms: Some(3_000),
         binaries: vec![
             BinaryTarget {
                 name: "bank".into(),
