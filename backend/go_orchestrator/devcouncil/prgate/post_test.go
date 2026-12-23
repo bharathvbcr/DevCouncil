@@ -663,3 +663,74 @@ func TestValidateAndPostArtifactsManviReviewFailClosedCases(t *testing.T) {
 		})
 	}
 }
+
+func TestValidateAndPostArtifacts_ManviReviewFailurePostsInlineReviewAndFailureStatus(t *testing.T) {
+	dir := t.TempDir()
+	headSHA := strings.Repeat("a", 40)
+	baseSHA := strings.Repeat("b", 40)
+	writeValidArtifacts(t, dir, headSHA, baseSHA, 99, 500, 100)
+
+	statusBytes, err := MarshalReviewStatus(PRReviewStatus{
+		Schema:            ReviewStatusSchemaVersion,
+		HeadSHA:           headSHA,
+		Outcome:           OutcomeFailure,
+		StatusState:       "failure",
+		StatusDescription: "devcouncil manvi-review: manvi review requires changes",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pr-review-status.json"), statusBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+	revBytes, err := json.Marshal(map[string]any{
+		"reviewed_head_sha": headSHA,
+		"summary":           "Blocking finding in enforce mode",
+		"comments": []map[string]any{
+			{"path": "pkg/app.go", "line": 4, "body": "Fix nil check", "severity": "error"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pr-review.json"), revBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &fakePostClient{
+		livePR: &PullRequestInfo{
+			Number:     99,
+			State:      "open",
+			HeadSHA:    headSHA,
+			BaseSHA:    baseSHA,
+			HeadRepoID: 500,
+			BaseRepoID: 100,
+		},
+	}
+	cfg := PostConfig{
+		ArtifactsDir:          dir,
+		Owner:                 "octo",
+		Repo:                  "repo",
+		BaseRepoID:            100,
+		WorkflowRunHeadSHA:    headSHA,
+		WorkflowRunHeadRepoID: 500,
+		AnalysisResult:        "failure",
+		ManviReviewEnabled:    true,
+	}
+
+	if err := ValidateAndPostArtifacts(context.Background(), client, cfg); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if len(client.reviewCalls) != 1 {
+		t.Fatalf("reviewCalls = %d, want 1", len(client.reviewCalls))
+	}
+	if len(client.statusCalls) != 2 {
+		t.Fatalf("statusCalls = %+v, want 2", client.statusCalls)
+	}
+	if client.statusCalls[0].context != StatusContext || client.statusCalls[0].state != "success" {
+		t.Fatalf("first status = %+v, want %s success", client.statusCalls[0], StatusContext)
+	}
+	if client.statusCalls[1].context != ManviReviewStatusContext || client.statusCalls[1].state != "failure" {
+		t.Fatalf("second status = %+v, want %s failure", client.statusCalls[1], ManviReviewStatusContext)
+	}
+}

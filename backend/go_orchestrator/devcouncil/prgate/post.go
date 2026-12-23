@@ -375,7 +375,7 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 			hasValidReviewStatus = true
 		}
 
-		if reviewValidationErr == "" && reviewStatus.StatusState == "success" {
+		if reviewValidationErr == "" && (reviewStatus.StatusState == "success" || reviewStatus.StatusState == "failure") {
 			switch {
 			case reviewInspectErr:
 				reviewValidationErr = "devcouncil manvi-review: unable to inspect review artifact"
@@ -457,7 +457,7 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 		if reviewValidationErr != "" {
 			return failClosedReview(reviewValidationErr)
 		}
-		if reviewStatus.StatusState == "success" && scrubbedReviewReq != nil && (len(scrubbedReviewReq.Comments) > 0 || scrubbedReviewReq.Body != "") {
+		if (reviewStatus.StatusState == "success" || reviewStatus.StatusState == "failure") && scrubbedReviewReq != nil && (len(scrubbedReviewReq.Comments) > 0 || scrubbedReviewReq.Body != "") {
 			if _, err := client.CreatePullRequestReview(ctx, cfg.Owner, cfg.Repo, meta.PRNumber, *scrubbedReviewReq); err != nil {
 				return failClosedReview("devcouncil manvi-review: failed to post pull request review")
 			}
