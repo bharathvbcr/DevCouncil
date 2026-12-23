@@ -11,7 +11,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use devmap_serve::mcp::{handle_line, StoreSlot};
+use devmap_serve::mcp::{handle_line, StoreSlot, ToolSet};
 use devmap_store::{GenerationWriteOpts, Store};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
@@ -138,7 +138,8 @@ async fn mcp(slot: &Arc<StoreSlot>, tool: &str, arguments: Value) -> Value {
 #[tokio::test]
 async fn every_part_of_every_daemon_and_mcp_answer_carries_the_stale_verdict() {
     let (_root, store) = stale_store();
-    let slot = Arc::new(StoreSlot::ready("in-memory", Arc::clone(&store)));
+    let slot =
+        Arc::new(StoreSlot::ready("in-memory", Arc::clone(&store)).with_tool_set(ToolSet::All));
     // (mcp tool, mcp args, ipc command)
     let cases: Vec<(&str, Value, Value)> = vec![
         (
