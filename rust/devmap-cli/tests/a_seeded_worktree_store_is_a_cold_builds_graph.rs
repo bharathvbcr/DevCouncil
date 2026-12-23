@@ -261,6 +261,121 @@ fn a_seeded_store_is_the_graph_of_a_cold_build_owned_by_its_worktree() {
     assert!(again.status.success(), "{}", stderr(&again));
 }
 
+/// A body-only edit of `src/a.py`, the same in every worktree it is applied to.
+fn edit_body(root: &Path, value: u32) {
+    fs::write(
+        root.join("src/a.py"),
+        format!("def alpha():\n    return beta()\n\n\ndef beta():\n    return {value}\n"),
+    )
+    .unwrap();
+}
+
+fn build_json(fx: &Fixture, root: &Path, args: &[&str]) -> Value {
+    let mut all = vec!["--json"];
+    all.extend(args);
+    let out = fx.devmap(root, &all);
+    assert!(out.status.success(), "{}", stderr(&out));
+    serde_json::from_slice(&out.stdout).expect("build --json emitted valid JSON")
+}
+
+/// The seed carries the donor's `resolver-state.sqlite`, and the seeded store
+/// names it by token and generation, so the lane's first edit resolves only
+/// what it affects instead of every file. So does the edit after it.
+#[test]
+fn a_seeded_store_builds_its_first_edit_from_the_donors_resolver_state() {
+    let fx = Fixture::new();
+    fx.build_main();
+    let (main, lane, cold) = (fx.at("main"), fx.at("lane"), fx.at("cold"));
+    let state = |root: &Path| root.join(".devmap/codeintel/resolver-state.sqlite");
+    assert!(state(&main).is_file(), "the donor build wrote no resolver state");
+    let token = |root: &Path| -> (String, i64) {
+        Connection::open(state(root))
+            .unwrap()
+            .query_row(
+                "SELECT token, generation_id FROM resolver_meta WHERE singleton = 1",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap()
+    };
+    let donor_token = token(&main);
+
+    edit_body(&lane, 2);
+    edit_body(&cold, 2);
+    let seeded = build_json(
+        &fx,
+        &lane,
+        &["build", "--manifest", "--seed-from", main.to_str().unwrap()],
+    );
+    assert_eq!(
+        seeded["delta_index_used"].as_bool(),
+        Some(true),
+        "the first build over a seed must start from the donor's resolver state: {seeded}"
+    );
+    assert_eq!(seeded["files_resolved"].as_u64(), Some(1), "{seeded}");
+    let cold_out = fx.devmap(&cold, &["build", "--manifest"]);
+    assert!(cold_out.status.success(), "{}", stderr(&cold_out));
+    assert_eq!(
+        graph(&lane),
+        graph(&cold),
+        "the seeded graph differs from a cold build's"
+    );
+
+    // The lane's state is its own file: the donor's is as it was.
+    assert_eq!(token(&main), donor_token, "seeding wrote the donor's state");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        assert_ne!(
+            fs::metadata(state(&lane)).unwrap().ino(),
+            fs::metadata(state(&main)).unwrap().ino(),
+            "the lane patches the donor's resolver state in place"
+        );
+    }
+
+    edit_body(&lane, 3);
+    edit_body(&cold, 3);
+    let second = build_json(&fx, &lane, &["build", "--manifest"]);
+    assert_eq!(second["delta_index_used"].as_bool(), Some(true), "{second}");
+    let cold_out = fx.devmap(&cold, &["build", "--manifest"]);
+    assert!(cold_out.status.success(), "{}", stderr(&cold_out));
+    assert_eq!(graph(&lane), graph(&cold));
+}
+
+/// A resolver state that is not the one the seeded store names is dropped at
+/// placement, never read: the first build resolves every file and is correct.
+#[test]
+fn a_seed_beside_a_resolver_state_of_another_generation_drops_it() {
+    let fx = Fixture::new();
+    fx.build_main();
+    let (main, lane, cold) = (fx.at("main"), fx.at("lane"), fx.at("cold"));
+    // The donor's state is moved on a generation behind the store's back.
+    let donor_state = main.join(".devmap/codeintel/resolver-state.sqlite");
+    Connection::open(&donor_state)
+        .unwrap()
+        .execute(
+            "UPDATE resolver_meta SET generation_id = generation_id + 1",
+            [],
+        )
+        .unwrap();
+
+    edit_body(&lane, 2);
+    edit_body(&cold, 2);
+    let seeded = build_json(
+        &fx,
+        &lane,
+        &["build", "--manifest", "--seed-from", main.to_str().unwrap()],
+    );
+    assert_eq!(
+        seeded["delta_index_used"].as_bool(),
+        Some(false),
+        "a resolver state the store does not name must not be built from: {seeded}"
+    );
+    let cold_out = fx.devmap(&cold, &["build", "--manifest"]);
+    assert!(cold_out.status.success(), "{}", stderr(&cold_out));
+    assert_eq!(graph(&lane), graph(&cold));
+}
+
 #[test]
 fn only_the_registered_main_checkout_may_seed_a_worktree() {
     let fx = Fixture::new();

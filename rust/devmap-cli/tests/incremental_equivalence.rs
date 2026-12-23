@@ -5009,3 +5009,486 @@ fn patched_wired_to_edges_three_generation_parity_with_cold() {
     // Case B: 1 -> 0 -> 1 WiredTo edges
     run_case("wired-to-3gen-case-b-1-0-1", true);
 }
+
+// ---------------------------------------------------------------------------
+// A resolver opened lazily from `resolver-state.sqlite` holds only the shards
+// a delta read. Each test below builds a tree whose answer depends on a table
+// entry the delta did not hydrate, or on a sidecar that cannot be trusted,
+// and holds the incremental store to a cold build's.
+// ---------------------------------------------------------------------------
+
+/// Nodes, edges, unresolved rows, analysis and dead symbols of `inc_root`
+/// against a cold build of the same sources.
+fn assert_store_parity_with_cold(inc_root: &std::path::Path, label: &str) {
+    assert_store_parity_with_cold_where(inc_root, label, analysis);
+}
+
+/// The analysis JSON with every dead symbol's `evidence.first_byte` blanked.
+///
+/// For one case only. A cold build sheds each extraction's calls before the
+/// liveness pass, so the byte it records for a vetoing site is the enclosing
+/// symbol's start; an incremental build that computes the same evidence afresh
+/// still holds the changed file's calls and records the call's own byte. The
+/// site, its file and the site count agree, and so does every graph row. The
+/// two bytes differ on branch `integ` as well: it is the liveness pass's, and
+/// no resolver state is involved.
+fn analysis_without_evidence_bytes(root: &std::path::Path) -> String {
+    let mut value: serde_json::Value = serde_json::from_str(&analysis(root)).unwrap();
+    for symbol in value["dead_symbols"].as_array_mut().unwrap() {
+        if let Some(evidence) = symbol.get_mut("evidence").and_then(|e| e.as_object_mut()) {
+            evidence.remove("first_byte");
+        }
+    }
+    serde_json::to_string_pretty(&value).unwrap()
+}
+
+fn assert_store_parity_with_cold_where(
+    inc_root: &std::path::Path,
+    label: &str,
+    analysis: fn(&std::path::Path) -> String,
+) {
+    let cold_root = scratch(&format!("{label}-cold"));
+    copy_tree(inc_root, &cold_root);
+    let cold_out = build_json(&cold_root);
+    assert_eq!(
+        cold_out["delta_index_used"].as_bool(),
+        Some(false),
+        "{label}: the comparison build must be cold"
+    );
+    assert_eq!(
+        node_rows(inc_root),
+        node_rows(&cold_root),
+        "{label}: nodes differ from a cold build"
+    );
+    assert_eq!(
+        graph(inc_root),
+        graph(&cold_root),
+        "{label}: resolved edges differ from a cold build"
+    );
+    assert_eq!(
+        unresolved_rows(inc_root),
+        unresolved_rows(&cold_root),
+        "{label}: unresolved references differ from a cold build"
+    );
+    assert_eq!(
+        analysis(inc_root),
+        analysis(&cold_root),
+        "{label}: analysis differs from a cold build"
+    );
+    assert_eq!(
+        dead(inc_root),
+        dead(&cold_root),
+        "{label}: dead symbols differ from a cold build"
+    );
+    let _ = std::fs::remove_dir_all(&cold_root);
+}
+
+/// One build that must take the delta index, then parity with cold.
+fn assert_delta_build_matches_cold(root: &std::path::Path, label: &str) {
+    let out = build_json(root);
+    assert_eq!(
+        out["delta_index_used"].as_bool(),
+        Some(true),
+        "{label}: the edit must be built from the delta index: {out}"
+    );
+    assert_store_parity_with_cold(root, label);
+}
+
+fn resolver_state_path(root: &std::path::Path) -> std::path::PathBuf {
+    devmap_store::resolver_state_sidecar_path(&db_path(root)).unwrap()
+}
+
+fn has_edge(root: &std::path::Path, from: &str, to: &str) -> bool {
+    // A row is `{file}::{source}>{file}::{target}:{kind}:{confidence}`.
+    graph(root).iter().any(|row| {
+        row.split_once('>').is_some_and(|(source, rest)| {
+            source.ends_with(&format!("::{from}")) && rest.contains(&format!("::{to}:"))
+        })
+    })
+}
+
+/// A field assigned two different constructors, and a field assigned outside
+/// any class, are poisoned: a full build gives neither a type. The poison is
+/// kept in `poisoned_receiver_keys`, which a lazy resolver reads through the
+/// file a key starts with.
+#[test]
+fn lazy_delta_keeps_python_field_initializer_poison_like_cold() {
+    let root = scratch("lazy-py-field-poison");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let models = |second: &str, run_body: &str| {
+        format!(
+            "class Alpha:\n    def go(self):\n        return 1\n\n\n\
+             class Beta:\n    def go(self):\n        return 2\n\n\n\
+             def setup(self):\n    self.loose = Alpha()\n\n\n\
+             class Holder:\n    def __init__(self):\n        self.item = Alpha()\n        self.loose = Alpha()\n\n\
+             \x20   def reset(self):\n        self.item = {second}()\n\n\
+             \x20   def run(self):\n        return self.item.go() + {run_body}\n\n\
+             \x20   def run_loose(self):\n        return self.loose.go()\n"
+        )
+    };
+    std::fs::write(src.join("models.py"), models("Beta", "1")).unwrap();
+    let user = |n: u32| {
+        format!(
+            "from models import Holder\n\n\n\
+             def drive():\n    holder = Holder()\n    return holder.item.go() + holder.loose.go() + {n}\n"
+        )
+    };
+    std::fs::write(src.join("user.py"), user(1)).unwrap();
+    build(&root);
+
+    // Another file reads the poisoned fields: `models.py` is not hydrated.
+    std::fs::write(src.join("user.py"), user(2)).unwrap();
+    assert_delta_build_matches_cold(&root, "lazy-py-field-poison-reader-edit");
+
+    // The poisoned file itself is edited, in a body.
+    std::fs::write(src.join("models.py"), models("Beta", "2")).unwrap();
+    assert_delta_build_matches_cold(&root, "lazy-py-field-poison-owner-edit");
+
+    // The conflict goes away: the poison must go with it.
+    std::fs::write(src.join("models.py"), models("Alpha", "2")).unwrap();
+    assert_delta_build_matches_cold(&root, "lazy-py-field-poison-cleared");
+    assert!(
+        has_edge(&root, "Holder.run", "Alpha.go"),
+        "a field with one initializer is typed by it: {:?}",
+        graph(&root)
+    );
+
+    // And comes back.
+    std::fs::write(src.join("models.py"), models("Beta", "2")).unwrap();
+    let out = build_json(&root);
+    assert_eq!(out["delta_index_used"].as_bool(), Some(true), "{out}");
+    // The veto evidence for `Alpha.go` and `Beta.go` is new in this build:
+    // see `analysis_without_evidence_bytes`.
+    assert_store_parity_with_cold_where(
+        &root,
+        "lazy-py-field-poison-restored",
+        analysis_without_evidence_bytes,
+    );
+    assert!(
+        !has_edge(&root, "Holder.run", "Alpha.go"),
+        "a field with conflicting initializers has no type: {:?}",
+        graph(&root)
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// The JS/TS spelling of the same rule.
+#[test]
+fn lazy_delta_keeps_typescript_field_initializer_poison_like_cold() {
+    let root = scratch("lazy-ts-field-poison");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    let models = |second: &str, n: u32| {
+        format!(
+            "export class Alpha {{\n  go() {{\n    return 1;\n  }}\n}}\n\n\
+             export class Beta {{\n  go() {{\n    return 2;\n  }}\n}}\n\n\
+             export function setup(target) {{\n  this.loose = new Alpha();\n  return target;\n}}\n\n\
+             export class Holder {{\n  constructor() {{\n    this.item = new Alpha();\n    this.loose = new Alpha();\n  }}\n\n\
+             \x20 reset() {{\n    this.item = new {second}();\n  }}\n\n\
+             \x20 run() {{\n    return this.item.go() + {n};\n  }}\n\n\
+             \x20 runLoose() {{\n    return this.loose.go();\n  }}\n}}\n"
+        )
+    };
+    std::fs::write(src.join("models.ts"), models("Beta", 1)).unwrap();
+    let user = |n: u32| {
+        format!(
+            "import {{ Holder }} from './models';\n\n\
+             export function drive() {{\n  const holder = new Holder();\n  return holder.item.go() + holder.loose.go() + {n};\n}}\n"
+        )
+    };
+    std::fs::write(src.join("user.ts"), user(1)).unwrap();
+    build(&root);
+
+    std::fs::write(src.join("user.ts"), user(2)).unwrap();
+    assert_delta_build_matches_cold(&root, "lazy-ts-field-poison-reader-edit");
+
+    std::fs::write(src.join("models.ts"), models("Beta", 2)).unwrap();
+    assert_delta_build_matches_cold(&root, "lazy-ts-field-poison-owner-edit");
+
+    std::fs::write(src.join("models.ts"), models("Alpha", 2)).unwrap();
+    assert_delta_build_matches_cold(&root, "lazy-ts-field-poison-cleared");
+
+    std::fs::write(src.join("models.ts"), models("Beta", 2)).unwrap();
+    assert_delta_build_matches_cold(&root, "lazy-ts-field-poison-restored");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// `import pkg.mod.leaf` names one module only when one file has that dotted
+/// path. With the same path under two source roots a full build abstains; the
+/// count of such files must not come from the files a delta happened to read.
+#[test]
+fn lazy_delta_counts_python_module_namesakes_like_cold() {
+    let root = scratch("lazy-py-namesakes");
+    for top in ["src", "lib"] {
+        let dir = root.join(top).join("pkg").join("mod");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(root.join(top).join("pkg").join("__init__.py"), "").unwrap();
+        std::fs::write(dir.join("__init__.py"), "").unwrap();
+        std::fs::write(
+            dir.join("leaf.py"),
+            format!("def target():\n    return '{top}'\n"),
+        )
+        .unwrap();
+    }
+    let user = |n: u32| {
+        format!(
+            "import pkg.mod.leaf\n\n\n\
+             def drive():\n    return pkg.mod.leaf.target() + str({n})\n"
+        )
+    };
+    std::fs::write(root.join("src").join("user.py"), user(1)).unwrap();
+    build(&root);
+
+    std::fs::write(root.join("src").join("user.py"), user(2)).unwrap();
+    assert_delta_build_matches_cold(&root, "lazy-py-namesakes");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A crate's `type Result<T>` alias leaves `Result` a prelude type unless the
+/// corpus declares methods on `Result`. Whether it does is a question about
+/// the whole of `type_methods`, not about the shards a delta hydrated.
+#[test]
+fn lazy_delta_reads_rust_result_alias_shadowing_like_cold() {
+    let root = scratch("lazy-rust-result-alias");
+    let src = root.join("src");
+    std::fs::create_dir_all(&src).unwrap();
+    std::fs::write(
+        root.join("Cargo.toml"),
+        "[package]\nname = \"aliased\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("lib.rs"),
+        "pub mod error;\npub mod ext;\npub mod user;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("error.rs"),
+        "pub struct Error;\npub type Result<T> = std::result::Result<T, Error>;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        src.join("ext.rs"),
+        "use crate::error::Result;\n\n\
+         pub trait Describe {\n    fn describe(&self) -> u32;\n}\n\n\
+         impl Describe for Result<u32> {\n    fn describe(&self) -> u32 {\n        7\n    }\n}\n",
+    )
+    .unwrap();
+    let user = |n: u32| {
+        format!(
+            "use crate::error::Result;\nuse crate::ext::Describe;\n\n\
+             pub fn make() -> Result<u32> {{\n    Result::Ok({n})\n}}\n\n\
+             pub fn read() -> u32 {{\n    let made: Result<u32> = make();\n    made.describe() + Result::Ok({n}).unwrap_or(0)\n}}\n"
+        )
+    };
+    std::fs::write(src.join("user.rs"), user(1)).unwrap();
+    build(&root);
+
+    std::fs::write(src.join("user.rs"), user(2)).unwrap();
+    assert_delta_build_matches_cold(&root, "lazy-rust-result-alias");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A shard that cannot be read is not "no such symbol". Damage or delete rows
+/// of `resolver-state.sqlite` and the build must fall back to a full build,
+/// match a cold one, and leave a sidecar the next edit can use.
+#[test]
+fn a_damaged_or_missing_resolver_shard_falls_back_and_matches_cold() {
+    let root = scratch("lazy-damaged-shard");
+    write_independent_tree(&root);
+    let src = root.join("src");
+    let edit = |step: u32| {
+        std::fs::write(
+            src.join("mod_19.py"),
+            format!(
+                "def leaf_19():\n    return {step}\n\n\ndef caller_19():\n    return leaf_19() + {step}\n"
+            ),
+        )
+        .unwrap();
+    };
+    build(&root);
+    let sidecar = resolver_state_path(&root);
+    let damage = |sql: &str| {
+        let conn = rusqlite::Connection::open(&sidecar).unwrap();
+        let changed = conn.execute(sql, []).unwrap();
+        assert!(changed > 0, "`{sql}` changed nothing");
+    };
+
+    // A sound sidecar: the edit is a delta build.
+    edit(1);
+    assert_delta_build_matches_cold(&root, "lazy-damaged-shard-sound");
+
+    // The edited file's shard is not a zstd frame.
+    damage("UPDATE resolver_file_shards SET shard_blob = x'00010203' WHERE file_path = 'src/mod_19.py'");
+    edit(2);
+    let out = build_json(&root);
+    assert_eq!(
+        out["delta_index_used"].as_bool(),
+        Some(false),
+        "a shard that cannot be decoded must not be built from: {out}"
+    );
+    assert_store_parity_with_cold(&root, "lazy-damaged-shard-undecodable");
+
+    // The full build wrote a fresh sidecar.
+    edit(3);
+    assert_delta_build_matches_cold(&root, "lazy-damaged-shard-rewritten");
+
+    // The edited file's shard row is gone.
+    damage("DELETE FROM resolver_file_shards WHERE file_path = 'src/mod_19.py'");
+    edit(4);
+    let out = build_json(&root);
+    assert_eq!(
+        out["delta_index_used"].as_bool(),
+        Some(false),
+        "a missing shard of an indexed file must not be built from: {out}"
+    );
+    assert_store_parity_with_cold(&root, "lazy-damaged-shard-missing");
+
+    // The edited file's surface digest is damaged.
+    edit(5);
+    assert_delta_build_matches_cold(&root, "lazy-damaged-shard-rewritten-again");
+    damage("UPDATE resolver_file_shards SET digest_blob = x'ff' WHERE file_path = 'src/mod_19.py'");
+    edit(6);
+    let out = build_json(&root);
+    assert_eq!(
+        out["delta_index_used"].as_bool(),
+        Some(false),
+        "a damaged surface digest must not be built from: {out}"
+    );
+    assert_store_parity_with_cold(&root, "lazy-damaged-shard-digest");
+
+    // Every other file's shard, every shared shard and every fingerprint
+    // shard is damaged; the edited file's is sound. Whatever the delta reads
+    // of them must be refused, and what it does not read cannot matter.
+    edit(7);
+    assert_delta_build_matches_cold(&root, "lazy-damaged-shard-rewritten-third");
+    damage("UPDATE resolver_file_shards SET shard_blob = x'00' WHERE file_path <> 'src/mod_19.py'");
+    damage("UPDATE resolver_shared_shards SET shard_blob = x'00'");
+    damage("UPDATE resolver_bucket_shards SET shard_blob = x'00'");
+    std::fs::write(
+        src.join("mod_19.py"),
+        "def leaf_19():\n    return 8\n\n\ndef caller_19():\n    return leaf_19() + caller_0()\n",
+    )
+    .unwrap();
+    let out = build_json(&root);
+    assert_eq!(
+        out["delta_index_used"].as_bool(),
+        Some(false),
+        "damaged shared shards must not be built from: {out}"
+    );
+    assert_store_parity_with_cold(&root, "lazy-damaged-shard-others");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A delta build patches `resolver-state.sqlite` before `devmap.sqlite`
+/// commits. A build killed between the two leaves the sidecar a generation
+/// ahead of the store: it must be refused, not read.
+#[test]
+fn a_resolver_state_ahead_of_its_store_is_refused_and_the_build_matches_cold() {
+    let root = scratch("lazy-sidecar-ahead");
+    write_independent_tree(&root);
+    let src = root.join("src");
+    let edit = |step: u32| {
+        std::fs::write(
+            src.join("mod_19.py"),
+            format!(
+                "def leaf_19():\n    return {step}\n\n\ndef caller_19():\n    return leaf_19() + {step}\n\n\ndef added_{step}():\n    return {step}\n"
+            ),
+        )
+        .unwrap();
+    };
+    build(&root);
+    edit(1);
+    assert_delta_build_matches_cold(&root, "lazy-sidecar-ahead-base");
+
+    // Keep the store as it is now, sidecar aside.
+    let state_dir = db_path(&root).parent().unwrap().to_path_buf();
+    let sidecar = resolver_state_path(&root);
+    let kept = scratch("lazy-sidecar-ahead-kept");
+    std::fs::create_dir_all(&kept).unwrap();
+    let store_files = |dir: &std::path::Path| -> Vec<std::path::PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| {
+                path.is_file()
+                    && !path
+                        .file_name()
+                        .unwrap()
+                        .to_string_lossy()
+                        .starts_with(devmap_store::RESOLVER_STATE_SIDECAR_NAME)
+            })
+            .collect()
+    };
+    for file in store_files(&state_dir) {
+        std::fs::copy(&file, kept.join(file.file_name().unwrap())).unwrap();
+    }
+
+    // The next build moves both; then the store alone is put back, which is
+    // what a kill after the sidecar's commit and before the store's leaves.
+    edit(2);
+    let out = build_json(&root);
+    assert_eq!(out["delta_index_used"].as_bool(), Some(true), "{out}");
+    for file in store_files(&state_dir) {
+        std::fs::remove_file(file).unwrap();
+    }
+    for file in store_files(&kept) {
+        std::fs::copy(&file, state_dir.join(file.file_name().unwrap())).unwrap();
+    }
+    assert!(sidecar.is_file());
+
+    edit(3);
+    let out = build_json(&root);
+    assert_eq!(
+        out["delta_index_used"].as_bool(),
+        Some(false),
+        "a sidecar of another generation must not be built from: {out}"
+    );
+    assert_store_parity_with_cold(&root, "lazy-sidecar-ahead-refused");
+
+    // And the pair is whole again.
+    edit(4);
+    assert_delta_build_matches_cold(&root, "lazy-sidecar-ahead-recovered");
+
+    let _ = std::fs::remove_dir_all(&kept);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// A `{file}:...` key is found again by the text before its first `:`, so a
+/// tree with a `:` in a path gets no indexed resolver state: every build is a
+/// full one, and correct.
+#[cfg(unix)]
+#[test]
+fn a_path_with_a_colon_gets_no_lazy_resolver_state_and_matches_cold() {
+    let root = scratch("lazy-colon-path");
+    write_independent_tree(&root);
+    let src = root.join("src");
+    std::fs::write(
+        src.join("odd:name.py"),
+        "class Odd:\n    def __init__(self):\n        self.item = make()\n\n\ndef make():\n    return 1\n",
+    )
+    .unwrap();
+    let cold = build_json(&root);
+    assert_eq!(cold["delta_index_used"].as_bool(), Some(false), "{cold}");
+    assert!(
+        !resolver_state_path(&root).exists(),
+        "a tree the indexed state cannot key must not get one"
+    );
+
+    edit_last_module(&root);
+    let out = build_json(&root);
+    assert_eq!(
+        out["delta_index_used"].as_bool(),
+        Some(false),
+        "there is no resolver state to build a delta from: {out}"
+    );
+    assert_store_parity_with_cold(&root, "lazy-colon-path");
+
+    let _ = std::fs::remove_dir_all(&root);
+}
