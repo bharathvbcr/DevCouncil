@@ -85,6 +85,7 @@ impl BoundStmt {
         Ok(())
     }
 
+    #[cfg(feature = "parse")]
     pub(super) fn bind_null(&self, index: i32) -> Result<()> {
         let rc = unsafe { rusqlite::ffi::sqlite3_bind_null(self.stmt, index) };
         if rc != rusqlite::ffi::SQLITE_OK {
@@ -138,13 +139,17 @@ impl BoundStmt {
 /// A text dictionary and the indexes a bulk load builds after its rows.
 pub(super) struct Dictionary {
     table: &'static str,
+    #[cfg(feature = "parse")]
     drop_indexes: &'static str,
+    #[cfg(feature = "parse")]
     create_indexes: &'static str,
 }
 
 pub(super) const SYMBOL_TEXTS: Dictionary = Dictionary {
     table: "symbol_texts",
+    #[cfg(feature = "parse")]
     drop_indexes: "DROP INDEX IF EXISTS idx_symbol_texts_text;",
+    #[cfg(feature = "parse")]
     create_indexes: crate::schema::V47_SYMBOL_TEXTS,
 };
 
@@ -165,15 +170,18 @@ pub(super) struct TextIds {
     ids: HashMap<Box<str>, i64>,
     /// `ids` holds the whole dictionary, so a miss is a new text.
     complete: bool,
-    /// The dictionary was empty when opened and nothing has been added yet.
-    empty: bool,
+    /// Opened by [`Self::open_bulk`] on an empty dictionary that nothing has
+    /// been added to yet.
+    #[cfg(feature = "parse")]
+    may_drop_indexes: bool,
     /// The indexes are dropped until [`Self::finish`].
+    #[cfg(feature = "parse")]
     bulk: bool,
 }
 
 impl TextIds {
     /// An empty dictionary is known whole; otherwise a miss is a point lookup
-    /// until [`Self::load`] reads the rest.
+    /// until [`Self::load`] reads the rest. The indexes stay in place.
     pub(super) fn open(tx: &Connection, dictionary: Dictionary) -> Result<Self> {
         let empty: bool = tx.query_row(
             &format!("SELECT NOT EXISTS(SELECT 1 FROM {})", dictionary.table),
@@ -184,15 +192,28 @@ impl TextIds {
             dictionary,
             ids: HashMap::new(),
             complete: empty,
-            empty,
+            #[cfg(feature = "parse")]
+            may_drop_indexes: false,
+            #[cfg(feature = "parse")]
             bulk: false,
         })
+    }
+
+    /// [`Self::open`] for a write that loads the dictionary: the first texts of
+    /// an empty one go in without its indexes. The caller must call
+    /// [`Self::finish`], which is what builds them again.
+    #[cfg(feature = "parse")]
+    pub(super) fn open_bulk(tx: &Connection, dictionary: Dictionary) -> Result<Self> {
+        let mut ids = Self::open(tx, dictionary)?;
+        ids.may_drop_indexes = ids.complete;
+        Ok(ids)
     }
 
     /// Build the indexes a first load dropped. Returns whether it had.
     ///
     /// One sort of the finished rows replaces a random b-tree insert for each.
     /// A write that fails before this rolls the drop back with everything else.
+    #[cfg(feature = "parse")]
     pub(super) fn finish(self, tx: &Connection) -> Result<bool> {
         if self.bulk {
             tx.execute_batch(self.dictionary.create_indexes)?;
@@ -263,9 +284,10 @@ impl TextIds {
         if fresh.is_empty() {
             return Ok(());
         }
-        if self.empty {
+        #[cfg(feature = "parse")]
+        if self.may_drop_indexes {
             tx.execute_batch(self.dictionary.drop_indexes)?;
-            self.empty = false;
+            self.may_drop_indexes = false;
             self.bulk = true;
         }
         let mut fresh: Vec<&str> = fresh.into_iter().collect();
@@ -1068,7 +1090,7 @@ mod tests {
         // the first of them.
         names.extend([&joined[0..2], &joined[2..4], &joined[..]]);
 
-        let mut symbols = super::TextIds::open(&conn, super::SYMBOL_TEXTS).unwrap();
+        let mut symbols = super::TextIds::open_bulk(&conn, super::SYMBOL_TEXTS).unwrap();
         {
             let mut ids = symbols
                 .intern_borrowed(&conn, names.iter().copied())

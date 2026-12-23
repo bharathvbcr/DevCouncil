@@ -137,6 +137,7 @@ pub(super) struct DeletedPayloadRows {
     /// them must forget.
     ///
     /// [`TextIds`]: super::interned::TextIds
+    #[cfg(feature = "parse")]
     pub(super) literal_values: usize,
 }
 
@@ -1041,14 +1042,15 @@ impl Store {
         let values = literal_values_of(tx, "payload_id = ?1", &[&payload_id])?;
         tx.prepare_cached("DELETE FROM literal_rows WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
-        let literal_values = retire_literal_values(tx, &values)?;
+        let _literal_values = retire_literal_values(tx, &values)?;
         tx.prepare_cached("DELETE FROM payload_routes WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM payload_route_sites WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
         Ok(DeletedPayloadRows {
             fts,
-            literal_values,
+            #[cfg(feature = "parse")]
+            literal_values: _literal_values,
         })
     }
 

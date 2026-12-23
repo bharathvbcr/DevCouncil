@@ -143,6 +143,48 @@ fn a_v45_store_migrates_in_place_and_answers_as_it_did() {
     let _ = fs::remove_dir_all(&dir);
 }
 
+/// Reasons outlive the rows that named them until a prune. With no row left to
+/// fill the symbol dictionary first, the reasons are what it starts with.
+#[test]
+fn a_v45_store_with_reasons_and_no_rows_migrates_with_its_symbol_index() {
+    let dir = scratch("reasons-only");
+    let db = dir.join("store.sqlite");
+    drop(Store::open(&db).unwrap());
+    let reasons = [
+        "NameNotFound(\"\\\"missing\\\" in app.py family python\")",
+        "NameNotFound(\"\\\"other\\\" in app.py family python\")",
+    ];
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
+        conn.execute("INSERT INTO paths (path) VALUES ('app.py')", [])
+            .unwrap();
+        for reason in reasons {
+            conn.execute("INSERT INTO unresolved_texts (text) VALUES (?1)", [reason])
+                .unwrap();
+        }
+    }
+
+    let _store = Store::open(&db).expect("the store migrates");
+    let conn = Connection::open(&db).unwrap();
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+    assert_eq!(count("SELECT COUNT(*) FROM symbol_texts"), 2);
+    let kept: Vec<String> = conn
+        .prepare("SELECT text FROM unresolved_texts ORDER BY id")
+        .unwrap()
+        .query_map([], |row| row.get(0))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert_eq!(kept, reasons);
+    assert_eq!(
+        count("SELECT COUNT(*) FROM sqlite_master WHERE name = 'idx_symbol_texts_text'"),
+        1,
+        "the migration kept the index that makes a symbol one row"
+    );
+    let _ = fs::remove_dir_all(&dir);
+}
+
 fn index_keeps_its_own_text(conn: &Connection) -> bool {
     conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'nodes_fts_content')",

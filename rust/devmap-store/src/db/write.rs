@@ -1611,7 +1611,7 @@ impl Store {
         // `ensure_path_id_cached`: the edge loop alone asks for two ids per
         // edge drawn from a file set two orders of magnitude smaller.
         let mut path_ids: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
-        let mut symbols = TextIds::open(&tx, SYMBOL_TEXTS)?;
+        let mut symbols = TextIds::open_bulk(&tx, SYMBOL_TEXTS)?;
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .unwrap_or_default()
@@ -1850,7 +1850,7 @@ impl Store {
             })
             .collect();
 
-        let mut values = TextIds::open(&tx, LITERAL_VALUES)?;
+        let mut values = TextIds::open_bulk(&tx, LITERAL_VALUES)?;
         {
             let _charge = charge(&mut spent.fts);
             Self::widen_fts_buffers_of_an_empty_store(&tx)?;
