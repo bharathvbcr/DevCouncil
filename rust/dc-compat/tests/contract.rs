@@ -253,7 +253,7 @@ fn rejects_stale_and_mixed_schema_binaries_across_all_seven_companions() {
     std::fs::create_dir_all(&dir).expect("mkdir");
     let m = ManifestSchemas::embedded().unwrap();
 
-    // Mixed-schema devmap: store matches (45), but csr_graph_version is stale (1) and resolution_reuse_epoch is missing.
+    // Mixed-schema devmap: store matches, but csr_graph_version is stale (1) and resolution_reuse_epoch is missing.
     let devmap = write_stub(
         &dir,
         "devmap",

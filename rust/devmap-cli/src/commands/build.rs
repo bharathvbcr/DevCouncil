@@ -601,8 +601,29 @@ fn run_build(
     progress
         .display
         .files("reading", std::sync::Arc::clone(&scan_progress));
+    // A file whose size, times and inode are what they were when an earlier
+    // build hashed it is not read again. `--full` reads everything.
+    let scan_stats_path =
+        devmap_store::seed::sidecar(&active_db, devmap_store::seed::SCAN_STATS_SUFFIX);
     let scanned_combined = progress.timed("scan:read", || {
-        devmap_extract::scan_tree_hashes_and_manifests_with_progress(path, Some(&scan_progress))
+        use devmap_extract::scan_stat::ScanStatCache;
+        let mut stats = if *full {
+            ScanStatCache::empty(&scan_stats_path, path)
+        } else {
+            ScanStatCache::load(&scan_stats_path, path)
+        };
+        let scanned = devmap_extract::scan_tree_hashes_and_manifests_with_stat_cache(
+            path,
+            Some(&scan_progress),
+            &mut stats,
+        )?;
+        // Only the next build's speed depends on it.
+        if let Err(error) = stats.save() {
+            progress.note(format_args!(
+                "scan: could not record file metadata for the next build: {error}"
+            ));
+        }
+        Ok::<_, anyhow::Error>(scanned)
     })?;
     let devmap_extract::ScannedTreeHashesAndManifests {
         hashes: scanned_hashes,

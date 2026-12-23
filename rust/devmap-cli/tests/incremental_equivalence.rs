@@ -5714,3 +5714,51 @@ fn an_incremental_build_keeps_every_contract_node() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The stat cache beside the store saves reading a file whose metadata did not
+/// move, and never hides an edit: not one that keeps the size, not one that
+/// also puts the modification time back, and not when the cache is damaged.
+#[cfg(unix)]
+#[test]
+fn the_scan_stat_cache_never_hides_an_edit() {
+    let root = scratch("scan-stat-cache");
+    let src = root.join("src");
+    write_fixture(&src, 4);
+    let edited = src.join("mod_1.py");
+    // Old enough that the timestamps are outside the ambiguous window, so the
+    // edits below are told apart by metadata and not by being re-read anyway.
+    let old = std::time::SystemTime::now() - std::time::Duration::from_secs(3600);
+    for entry in std::fs::read_dir(&src).unwrap() {
+        let file = std::fs::File::options()
+            .write(true)
+            .open(entry.unwrap().path())
+            .unwrap();
+        file.set_modified(old).unwrap();
+    }
+    let before = std::fs::read_to_string(&edited).unwrap();
+    build_json(&root);
+    let mut stats = db_path(&root).into_os_string();
+    stats.push(devmap_store::seed::SCAN_STATS_SUFFIX);
+    let stats = std::path::PathBuf::from(stats);
+    assert!(stats.is_file(), "the build writes its stat cache");
+
+    let same_size = before.replace("return 1", "return 7");
+    assert_ne!(before, same_size, "fixture precondition");
+    std::fs::write(&edited, &same_size).unwrap();
+    std::fs::File::options()
+        .write(true)
+        .open(&edited)
+        .unwrap()
+        .set_modified(old)
+        .unwrap();
+    let out = build_json(&root);
+    assert_eq!(out["files_resolved"].as_u64(), Some(1), "{out}");
+    assert_matches_cold(&root);
+
+    std::fs::write(&stats, b"not a stat cache").unwrap();
+    std::fs::write(&edited, &before).unwrap();
+    let out = build_json(&root);
+    assert_eq!(out["files_resolved"].as_u64(), Some(1), "{out}");
+    assert_matches_cold(&root);
+    let _ = std::fs::remove_dir_all(&root);
+}
