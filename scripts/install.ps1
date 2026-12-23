@@ -11,7 +11,8 @@
 #   .\scripts\install.ps1 -Uninstall -Components dcgrep -Yes
 #
 # Without Go, devmap alone installs with (pinned to a release tag; the
-# default branch is whatever was merged last)
+# default branch is whatever was merged last). Run without Go, this script
+# prints the command for this checkout: its tag, or its commit if untagged.
 #   cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag vX.Y.Z --locked devmap-cli
 param(
     [string]$Prefix = "",
@@ -30,15 +31,42 @@ $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $PSScriptRoot
 
 if (-not (Get-Command go -ErrorAction SilentlyContinue)) {
+    # What git resolves a ref of this checkout to, or "". Only asked when the
+    # checkout has a .git of its own, so an enclosing repository never answers.
+    # Windows PowerShell 5.1 turns git's redirected stderr into an error
+    # record, which "Stop" would make fatal before anything is printed.
+    function Resolve-CheckoutRef([string]$Ref) {
+        $ErrorActionPreference = "SilentlyContinue"
+        if (-not (Test-Path -LiteralPath (Join-Path $RepoRoot ".git"))) { return "" }
+        if (-not (Get-Command git -ErrorAction SilentlyContinue)) { return "" }
+        $Sha = [string](git -C $RepoRoot rev-parse --verify --quiet $Ref 2>$null | Select-Object -First 1)
+        if ($Sha -cmatch '^[0-9a-f]{40}$') { return $Sha }
+        return ""
+    }
+
     # The tag is this checkout's release: the constant the release gate holds
-    # package.json, Cargo.toml and the vX.Y.Z tag to.
-    $Tag = "vX.Y.Z"
+    # package.json, Cargo.toml and the vX.Y.Z tag to. That constant is raised
+    # before the tag is pushed, so the tag is named only if this clone has it.
+    $Tag = ""
+    $Commit = ""
     $VersionFile = Join-Path $RepoRoot "backend\go_orchestrator\devcouncil\version\version.go"
     $Match = Select-String -LiteralPath $VersionFile -Pattern '^const Version = "([^"]+)"$' -ErrorAction SilentlyContinue | Select-Object -First 1
     if ($Match) { $Tag = "v" + $Match.Matches[0].Groups[1].Value }
+    if ($Tag -and -not (Resolve-CheckoutRef "refs/tags/$Tag")) { $Tag = "" }
+    if (-not $Tag) { $Commit = Resolve-CheckoutRef "HEAD" }
+
+    $RepoUrl = "https://github.com/bharathvbcr/DevCouncil"
     [Console]::Error.WriteLine("go is required: this script builds the DevCouncil host, and the host is the installer.")
-    [Console]::Error.WriteLine('Without Go, install prebuilt devmap (no toolchain): powershell -ExecutionPolicy Bypass -c "irm https://github.com/bharathvbcr/DevCouncil/releases/latest/download/devmap-cli-installer.ps1 | iex"')
-    [Console]::Error.WriteLine("Or build devmap alone with Cargo: cargo install --git https://github.com/bharathvbcr/DevCouncil.git --tag $Tag --locked devmap-cli")
+    if ($Tag) {
+        [Console]::Error.WriteLine("Without Go, install prebuilt devmap (no toolchain): powershell -ExecutionPolicy Bypass -c `"irm $RepoUrl/releases/download/$Tag/devmap-cli-installer.ps1 | iex`"")
+        [Console]::Error.WriteLine("Or build devmap alone with Cargo: cargo install --git $RepoUrl.git --tag $Tag --locked devmap-cli")
+    } elseif ($Commit) {
+        [Console]::Error.WriteLine("This clone has no tag for its version, so there may be no release of it to download.")
+        [Console]::Error.WriteLine("Without Go, build devmap alone from this commit with Cargo (the commit must be on GitHub): cargo install --git $RepoUrl.git --rev $Commit --locked devmap-cli")
+    } else {
+        [Console]::Error.WriteLine("This copy names no release tag or commit to pin to. Pick a tag from $RepoUrl/tags.")
+        [Console]::Error.WriteLine("Without Go, build devmap alone with Cargo: cargo install --git $RepoUrl.git --tag vX.Y.Z --locked devmap-cli")
+    }
     exit 1
 }
 
