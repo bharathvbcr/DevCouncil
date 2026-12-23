@@ -103,10 +103,7 @@ fn snapshot_and_summary_rows_are_persisted_and_match_fallback_exactly() {
             |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
         )
         .expect("snapshot row must exist");
-    assert_eq!(
-        fmt_ver,
-        i64::from(devmap_store::edge_index::EDGE_SNAPSHOT_FORMAT_VERSION)
-    );
+    assert_eq!(fmt_ver, 1);
     assert!(snap_edges > 0);
     assert!(blob_len > 0);
 
@@ -311,14 +308,14 @@ fn retention_pruning_removes_superseded_snapshots_and_summaries() {
 
 #[test]
 fn v32_store_migrates_cleanly_to_v33_and_preserves_v30_reader_floor() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 46);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 46);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 45);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
     assert!(Store::schema_is_migratable(30));
     assert!(Store::schema_is_migratable(32));
 
     let (dir, _repo, db) = build_fixture("v32-compat");
-    // A fresh v46 store stamps min_reader_schema = 46 so older readers
-    // refuse cleanly with a version-mismatch diagnostic.
+    // A fresh v33 store stamps min_reader_schema = 30 so v30 read-only readers
+    // (such as embedding readers) can still open it without re-vendoring.
     {
         let conn = Connection::open(&db).unwrap();
         let floor: i32 = conn
@@ -326,13 +323,10 @@ fn v32_store_migrates_cleanly_to_v33_and_preserves_v30_reader_floor() {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(floor, 46);
+        assert_eq!(floor, 30);
 
         conn.execute_batch(
-            "DROP TABLE IF EXISTS payload_clone_blobs;
-             DROP TABLE IF EXISTS generation_unresolved_blobs;
-             DROP TABLE IF EXISTS ask_body_fts;
-             DROP TABLE generation_scoped_attribution_buckets;
+            "DROP TABLE generation_scoped_attribution_buckets;
              DROP TABLE generation_summary_snapshots;",
         )
         .unwrap();

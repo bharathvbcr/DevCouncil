@@ -109,7 +109,7 @@ impl Store {
 }
 
 #[cfg(feature = "parse")]
-const DELTA_ZSTD_LEVEL: i32 = 6;
+const DELTA_ZSTD_LEVEL: i32 = 1;
 
 #[cfg(feature = "parse")]
 const BUCKET_QUERY_CHUNK_SIZE: usize = 500;
@@ -243,6 +243,7 @@ const RESOLVER_SIDECAR_TEMP_PREFIX: &str = "resolver-snapshot.bin.zst.tmp.";
 
 #[cfg(feature = "parse")]
 static RESOLVER_SIDECAR_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
 
 #[cfg(feature = "parse")]
 static DELTA_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1450,8 +1451,9 @@ impl Store {
         drop(wired_to_edges);
 
         if has_resolver_snapshot {
-            let snapshot_sha256 = resolver_snapshot_sha256
-                .ok_or_else(|| refusal("missing resolver_snapshot_sha256 for staged sidecar"))?;
+            let snapshot_sha256 = resolver_snapshot_sha256.ok_or_else(|| {
+                refusal("missing resolver_snapshot_sha256 for staged sidecar")
+            })?;
             let limits_json_with_digest =
                 attach_resolver_snapshot_sha256(&delta.limits_json, snapshot_sha256)
                     .map_err(refusal)?;
@@ -1543,10 +1545,11 @@ impl Store {
             // `resolver_snapshot_blob`, and `limits_json` (which carries the
             // sidecar digest), updating only the generation metadata, seam
             // state, and wired_to edges.
-            let patch_count: i64 =
-                tx.query_row("SELECT COUNT(*) FROM delta_resolver_patches", [], |row| {
-                    row.get(0)
-                })?;
+            let patch_count: i64 = tx.query_row(
+                "SELECT COUNT(*) FROM delta_resolver_patches",
+                [],
+                |row| row.get(0),
+            )?;
             if patch_count > 0 {
                 tx.execute(
                     "INSERT INTO delta_patch_meta
@@ -1625,10 +1628,8 @@ impl Store {
         }
 
         if let Some(streamed) = streamed_file_state {
-            let mut edges_by_file: std::collections::HashMap<
-                &str,
-                Vec<devmap_resolve::EdgeRef<'_>>,
-            > = std::collections::HashMap::new();
+            let mut edges_by_file: std::collections::HashMap<&str, Vec<devmap_resolve::EdgeRef<'_>>> =
+                std::collections::HashMap::new();
             for edge in resolution.edges_iter() {
                 if edge.edge_kind == EdgeKind::WiredTo {
                     continue;
@@ -1784,9 +1785,7 @@ impl Store {
                             unresolved_by_file.get(path).map_or(&[][..], Vec::as_slice);
                         let file_unresolved: Vec<WireUnresolvedReference<'_>> = unres_indices
                             .iter()
-                            .map(|&idx| {
-                                WireUnresolvedReference::from(resolution.unresolved_at(idx))
-                            })
+                            .map(|&idx| WireUnresolvedReference::from(resolution.unresolved_at(idx)))
                             .collect();
                         let edges_blob = encode_zst_bincode(&file_edges)?;
                         let unresolved_blob = encode_zst_bincode(&file_unresolved)?;
@@ -1840,9 +1839,7 @@ impl Store {
                             unresolved_by_file.get(path).map_or(&[][..], Vec::as_slice);
                         let file_unresolved: Vec<WireUnresolvedReference<'_>> = unres_indices
                             .iter()
-                            .map(|&idx| {
-                                WireUnresolvedReference::from(resolution.unresolved_at(idx))
-                            })
+                            .map(|&idx| WireUnresolvedReference::from(resolution.unresolved_at(idx)))
                             .collect();
                         let edges_blob = encode_zst_bincode(&file_edges)?;
                         let unresolved_blob = encode_zst_bincode(&file_unresolved)?;
@@ -1956,15 +1953,14 @@ impl Store {
 
             // Reconcile base snapshot generation against any pending
             // `delta_resolver_patches` + `delta_patch_meta`.
-            let (patch_count, min_patch_gen, max_patch_gen): (i64, Option<i64>, Option<i64>) =
-                snapshot
-                    .query_row(
-                        "SELECT COUNT(*), MIN(generation_id), MAX(generation_id)
+            let (patch_count, min_patch_gen, max_patch_gen): (i64, Option<i64>, Option<i64>) = snapshot
+                .query_row(
+                    "SELECT COUNT(*), MIN(generation_id), MAX(generation_id)
                        FROM delta_resolver_patches",
-                        [],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                    )
-                    .map_err(|e| e.to_string())?;
+                    [],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .map_err(|e| e.to_string())?;
             let patch_meta_gen: Option<i64> = snapshot
                 .query_row(
                     "SELECT generation_id FROM delta_patch_meta WHERE singleton = 1",
@@ -1996,7 +1992,7 @@ impl Store {
             } else {
                 if patch_meta_gen.is_some() {
                     return Err(
-                        "delta_patch_meta present with zero delta_resolver_patches".to_string()
+                        "delta_patch_meta present with zero delta_resolver_patches".to_string(),
                     );
                 }
                 base_gen_id
@@ -2672,6 +2668,7 @@ impl Store {
         };
         Ok((result, wired_to))
     }
+
 
     /// Load [`ResolutionEdgesSnapshot`] ONLY for `paths` (in deterministic
     /// `source_file` order) plus the previous generation's `WiredTo` edges

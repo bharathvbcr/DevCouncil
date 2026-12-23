@@ -1105,18 +1105,13 @@ fn the_reuse_cache_is_written_as_checksummed_frames_and_the_plain_json_one_is_re
             "{name}: every blob is a zstd frame"
         );
         let frame = std::fs::read(&path).unwrap();
-        let zstd_start = if frame.starts_with(b"DMD1") { 4 } else { 0 };
         assert_eq!(
-            &frame[zstd_start..zstd_start + 4],
+            &frame[..4],
             &[0x28, 0xB5, 0x2F, 0xFD],
             "{name} starts with the zstd magic number"
         );
         // Frame header descriptor bit 2: the content checksum is present.
-        assert_ne!(
-            frame[zstd_start + 4] & 0b100,
-            0,
-            "{name} carries a content checksum"
-        );
+        assert_ne!(frame[4] & 0b100, 0, "{name} carries a content checksum");
         let value = read_blob(&path);
         assert!(
             value["content_hash"].is_u64(),
@@ -4648,6 +4643,7 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
 
 /// A 1-file body-only delta build must keep Stage 2 and Stage 3 scoped to
 /// affected files: it decodes only the affected `delta_file_state` and

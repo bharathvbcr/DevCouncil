@@ -16,9 +16,9 @@ use crate::schema::{
     MIGRATION_V36_TO_V37_TABLE, MIGRATION_V37_TO_V38, MIGRATION_V38_TO_V39, MIGRATION_V39_TO_V40,
     MIGRATION_V39_TO_V40_BYTES_COLUMN, MIGRATION_V3_TO_V4, MIGRATION_V40_TO_V41,
     MIGRATION_V41_TO_V42, MIGRATION_V42_TO_V43, MIGRATION_V43_TO_V44, MIGRATION_V44_TO_V45,
-    MIGRATION_V45_TO_V46, MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6,
-    MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10,
-    MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
+    MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7,
+    MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION,
+    READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -572,92 +572,6 @@ impl Store {
         conn.execute_batch(MIGRATION_V44_TO_V45)?;
         Self::backfill_ask_fts(conn)?;
         Self::backfill_ask_body_fts(conn)?;
-        Ok(())
-    }
-
-    /// The v46 rung: create compact `payload_clone_blobs` and
-    /// `generation_unresolved_blobs` tables ([`MIGRATION_V45_TO_V46`]), pack any
-    /// existing `payload_clone_blocks` rows into `payload_clone_blobs`, and
-    /// recompress legacy plain zstd `file_payloads.extraction_json` blobs with
-    /// the v46 static extraction dictionary (`DMD1`).
-    fn migrate_to_v46(conn: &Connection) -> Result<()> {
-        conn.execute_batch(MIGRATION_V45_TO_V46)?;
-
-        // Pack any existing row-per-block `payload_clone_blocks` into compact
-        // per-payload blobs.
-        let payload_ids: Vec<i64> = {
-            let mut stmt = conn.prepare(
-                "SELECT DISTINCT payload_id FROM payload_clone_blocks ORDER BY payload_id",
-            )?;
-            let mapped = stmt.query_map([], |row| row.get::<_, i64>(0))?;
-            mapped.collect::<Result<Vec<_>>>()?
-        };
-        if !payload_ids.is_empty() {
-            let mut fetch_stmt = conn.prepare(
-                "SELECT owner_name, owner_qualified_name, block_kind,
-                        span_start, span_end, body_exact, body_structural,
-                        body_nodes, body_sketch
-                   FROM payload_clone_blocks
-                  WHERE payload_id = ?1
-                  ORDER BY ord_in_file",
-            )?;
-            let mut insert_stmt = conn.prepare(
-                "INSERT OR REPLACE INTO payload_clone_blobs
-                    (payload_id, block_count, blocks_blob)
-                 VALUES (?1, ?2, ?3)",
-            )?;
-            for payload_id in payload_ids {
-                let rows = fetch_stmt
-                    .query_map(params![payload_id], |row| {
-                        Ok(crate::payload_codec::StoredCloneBlockRow {
-                            owner_name: row.get(0)?,
-                            owner_qualified_name: row.get(1)?,
-                            block_kind: row.get(2)?,
-                            span_start: row.get(3)?,
-                            span_end: row.get(4)?,
-                            body_exact: row.get(5)?,
-                            body_structural: row.get(6)?,
-                            body_nodes: row.get(7)?,
-                            body_sketch: row.get(8)?,
-                        })
-                    })?
-                    .collect::<Result<Vec<_>>>()?;
-                if !rows.is_empty() {
-                    let blob = crate::payload_codec::encode_clone_blocks_blob(&rows)?;
-                    let block_count = i64::try_from(rows.len())
-                        .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
-                    insert_stmt.execute(params![payload_id, block_count, blob])?;
-                }
-            }
-            conn.execute("DELETE FROM payload_clone_blocks", [])?;
-        }
-
-        // Recompress legacy plain zstd `file_payloads.extraction_json` blobs into
-        // dictionary-compressed `DMD1` frames.
-        let legacy_payloads: Vec<(i64, Vec<u8>)> = {
-            let mut stmt = conn.prepare(
-                "SELECT payload_id, extraction_json
-                   FROM file_payloads
-                  WHERE typeof(extraction_json) = 'blob'
-                    AND substr(extraction_json, 1, 4) != X'444D4431'",
-            )?;
-            let mapped = stmt.query_map([], |row| {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })?;
-            mapped.collect::<Result<Vec<_>>>()?
-        };
-        if !legacy_payloads.is_empty() {
-            let mut update_stmt = conn
-                .prepare("UPDATE file_payloads SET extraction_json = ?2 WHERE payload_id = ?1")?;
-            for (payload_id, frame) in legacy_payloads {
-                let what = format!("payload {payload_id}");
-                if let Ok(json) = crate::payload_codec::inflate_document(&frame, &what) {
-                    let recompressed = crate::payload_codec::compress_document(&json)?;
-                    update_stmt.execute(params![payload_id, recompressed])?;
-                }
-            }
-        }
-
         Ok(())
     }
 
@@ -1386,7 +1300,6 @@ impl Store {
             Self::migrate_to_v43(tx)?;
             Self::migrate_to_v44(tx)?;
             Self::migrate_to_v45(tx)?;
-            Self::migrate_to_v46(tx)?;
             // That rung drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1890,11 +1803,6 @@ impl Store {
             Self::migrate_to_v45(conn)?;
             conn.execute("PRAGMA user_version = 45", [])?;
             version = 45;
-        }
-        if version == 45 {
-            Self::migrate_to_v46(conn)?;
-            conn.execute("PRAGMA user_version = 46", [])?;
-            version = 46;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

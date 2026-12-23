@@ -202,7 +202,7 @@ fn reduce_to_v28(db: &Path) {
         .collect::<Result<_, _>>()
         .unwrap();
     for (id, frame) in rows {
-        let text = devmap_store::inflate_json_frame(&frame, "reduce_to_v28").unwrap();
+        let text = String::from_utf8(zstd::bulk::decompress(&frame, 64 << 20).unwrap()).unwrap();
         conn.execute(
             "UPDATE file_payloads SET extraction_json = ?2 WHERE payload_id = ?1",
             params![id, text],
@@ -210,9 +210,7 @@ fn reduce_to_v28(db: &Path) {
         .unwrap();
     }
     conn.execute_batch(
-        "DROP TABLE IF EXISTS payload_clone_blobs;
-         DROP TABLE IF EXISTS generation_unresolved_blobs;
-         DROP TABLE IF EXISTS generation_package_deps;
+        "DROP TABLE IF EXISTS generation_package_deps;
          DROP TABLE IF EXISTS generation_package_members;
          DROP TABLE IF EXISTS generation_packages;
          DROP INDEX IF EXISTS idx_file_payloads_unconverted;
@@ -233,8 +231,8 @@ fn reduce_to_v28(db: &Path) {
 #[test]
 fn a_new_store_holds_every_extraction_as_a_frame_with_its_entry_wiring() {
     let (dir, db) = written_store("frames");
-    assert_eq!(CURRENT_SCHEMA_VERSION, 46);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 46);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 45);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
     assert_eq!(
         one::<i64>(&db, "PRAGMA user_version"),
         i64::from(CURRENT_SCHEMA_VERSION)
@@ -258,12 +256,10 @@ fn a_new_store_holds_every_extraction_as_a_frame_with_its_entry_wiring() {
         one::<i64>(
             &db,
             "SELECT COUNT(*) FROM file_payloads
-              WHERE substr(extraction_json, 1, 4) = x'28b52ffd'
-                 OR (substr(extraction_json, 1, 4) = x'444d4431'
-                     AND substr(extraction_json, 5, 4) = x'28b52ffd')"
+              WHERE substr(extraction_json, 1, 4) = x'28b52ffd'"
         ),
         payloads,
-        "and a zstd frame (plain 28 b5 2f fd or v46 DMD1 dictionary frame)"
+        "and a zstd frame (magic 28 b5 2f fd)"
     );
     assert_eq!(
         one::<i64>(
@@ -413,7 +409,8 @@ fn a_store_left_half_converted_converges_on_open_and_the_next_build_reuses_every
                     .collect::<Result<_, _>>()
                     .unwrap();
                 for (id, frame) in rows.into_iter().take(sources().len() / 2) {
-                    let text = devmap_store::inflate_json_frame(&frame, "half_converted").unwrap();
+                    let text = String::from_utf8(zstd::bulk::decompress(&frame, 64 << 20).unwrap())
+                        .unwrap();
                     conn.execute(
                         "UPDATE file_payloads SET extraction_json = ?2 WHERE payload_id = ?1",
                         params![id, text],
@@ -516,7 +513,7 @@ fn assert_refused(db: &Path, what: &str, expect: &str) {
 fn a_truncated_or_corrupt_frame_is_refused_naming_the_path() {
     let (dir, db) = written_store("corrupt");
     let frame = frame_of(&db, "checks.py");
-    assert!(frame.starts_with(b"DMD1") || frame.starts_with(&ZSTD_MAGIC));
+    assert!(frame.starts_with(&ZSTD_MAGIC));
 
     replace_frame(&db, "checks.py", &frame[..frame.len() / 2]);
     assert_refused(&db, "truncated", "did not decompress");

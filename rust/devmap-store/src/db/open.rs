@@ -393,7 +393,6 @@ impl Store {
             last_persist_stats: Mutex::new(None),
             trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
             scoped_resolution_slice: std::sync::atomic::AtomicBool::new(false),
-            compact_explained_unresolved: std::sync::atomic::AtomicBool::new(false),
             delta_file_state_rows_decoded: std::sync::atomic::AtomicU64::new(0),
             latest_extractions_rows_decoded: std::sync::atomic::AtomicU64::new(0),
         })
@@ -422,15 +421,6 @@ impl Store {
     pub fn set_scoped_resolution_slice(&self, scoped: bool) {
         self.scoped_resolution_slice
             .store(scoped, std::sync::atomic::Ordering::Release);
-    }
-
-    /// Hint to the next `save_generation_*` call to store explained unresolved
-    /// classifications (`builtin`, `host_global`, `external`, `no_namesake`,
-    /// `module_path`) in `generation_unresolved_blobs` rather than expanding
-    /// them into per-call `unresolved_rows`. Consumed and reset automatically.
-    pub fn set_compact_explained_unresolved(&self, compact: bool) {
-        self.compact_explained_unresolved
-            .store(compact, std::sync::atomic::Ordering::Release);
     }
 
     /// Number of `delta_file_state` rows decoded on this handle.
@@ -672,7 +662,6 @@ impl Store {
             last_persist_stats: Mutex::new(None),
             trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
             scoped_resolution_slice: std::sync::atomic::AtomicBool::new(false),
-            compact_explained_unresolved: std::sync::atomic::AtomicBool::new(false),
             delta_file_state_rows_decoded: std::sync::atomic::AtomicU64::new(0),
             latest_extractions_rows_decoded: std::sync::atomic::AtomicU64::new(0),
         })
@@ -1592,7 +1581,6 @@ impl Store {
             last_persist_stats: Mutex::new(None),
             trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
             scoped_resolution_slice: std::sync::atomic::AtomicBool::new(false),
-            compact_explained_unresolved: std::sync::atomic::AtomicBool::new(false),
             delta_file_state_rows_decoded: std::sync::atomic::AtomicU64::new(0),
             latest_extractions_rows_decoded: std::sync::atomic::AtomicU64::new(0),
         })
@@ -1630,7 +1618,6 @@ impl Store {
             last_persist_stats: Mutex::new(None),
             trust_affected_resolution_scope: std::sync::atomic::AtomicBool::new(false),
             scoped_resolution_slice: std::sync::atomic::AtomicBool::new(false),
-            compact_explained_unresolved: std::sync::atomic::AtomicBool::new(false),
             delta_file_state_rows_decoded: std::sync::atomic::AtomicU64::new(0),
             latest_extractions_rows_decoded: std::sync::atomic::AtomicU64::new(0),
         })

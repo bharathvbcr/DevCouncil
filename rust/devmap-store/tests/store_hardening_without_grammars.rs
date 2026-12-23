@@ -283,8 +283,8 @@ fn vacuum_policy_triggers_only_above_the_freelist_ratio() {
 fn vacuum_byte_floor_triggers_at_16_mib_even_below_ratio_threshold() {
     let page_size = 16 * 1024; // 16 KiB pages
     let floor_pages = Store::VACUUM_FREELIST_MIN_BYTES / page_size; // 1024 pages = 16 MiB
-                                                                    // Large store (~1.4 GiB = 90,000 pages): 1024 free pages is 1.14% (< 5% ratio),
-                                                                    // but hits the 16 MiB absolute byte floor.
+                                                                       // Large store (~1.4 GiB = 90,000 pages): 1024 free pages is 1.14% (< 5% ratio),
+                                                                       // but hits the 16 MiB absolute byte floor.
     assert!(
         !Store::should_vacuum(floor_pages, 90_000),
         "1.14% must be below the 5% ratio check"
@@ -299,11 +299,7 @@ fn vacuum_byte_floor_triggers_at_16_mib_even_below_ratio_threshold() {
     );
     // Zero/negative guards.
     assert!(!Store::should_vacuum_with_page_size(0, 90_000, page_size));
-    assert!(!Store::should_vacuum_with_page_size(
-        floor_pages,
-        0,
-        page_size
-    ));
+    assert!(!Store::should_vacuum_with_page_size(floor_pages, 0, page_size));
     assert!(!Store::should_vacuum_with_page_size(floor_pages, 90_000, 0));
 }
 

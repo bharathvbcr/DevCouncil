@@ -186,14 +186,11 @@ export function checkDevCouncilParity({
   if (goMods.length === 0) {
     errors.push("no go.mod files found");
   }
-  const expectedGoFloor = expectedGo.replace(/\.\d+$/, ".0");
   const needsExplicitToolchain = expectedToolchain !== `go${expectedGo}`;
   for (const rel of goMods) {
     const text = readFileSync(path.join(root, rel), "utf8");
     const { goVersion, toolchain } = parseGoModDirectives(text);
-    const usesMinorFloorWithToolchain =
-      goVersion === expectedGoFloor && toolchain === expectedToolchain;
-    if (goVersion !== expectedGo && !usesMinorFloorWithToolchain) {
+    if (goVersion !== expectedGo) {
       errors.push(`${rel}: declares go ${goVersion ?? "(missing)"}, expected go ${expectedGo}`);
     }
     if (needsExplicitToolchain) {

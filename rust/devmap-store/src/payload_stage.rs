@@ -148,15 +148,6 @@ fn prepare_staged_file(ord: usize, extraction: &Extraction) -> Result<PreparedSt
     })?;
     let mut durable_extraction = extraction.for_durable_store();
     durable_extraction.source_code = None;
-    durable_extraction.clone_blocks.clear();
-    if durable_extraction.language != "python" {
-        durable_extraction.literals.clear();
-    }
-    for sym in &mut durable_extraction.symbols {
-        if let Some(sig) = sym.body_signature.as_mut() {
-            sig.sketch = None;
-        }
-    }
     let extraction_json = serde_json::to_string(&durable_extraction).map_err(|error| {
         refusal(format!(
             "extraction serialization failed for {}: {error}",
@@ -259,10 +250,7 @@ fn prepare_staged_file(ord: usize, extraction: &Extraction) -> Result<PreparedSt
 
     let mut literals = Vec::new();
     for lit in &extraction.literals {
-        if lit.value.is_empty()
-            || lit.value.as_bytes().contains(&0)
-            || (lit.value.len() == 1 && !lit.value.as_bytes()[0].is_ascii_alphanumeric())
-        {
+        if lit.value.is_empty() || lit.value.as_bytes().contains(&0) {
             continue;
         }
         literals.push(PreparedLiteral {

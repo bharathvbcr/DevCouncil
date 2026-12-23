@@ -58,7 +58,7 @@ fn build_sample_store(dir: &Path) -> (PathBuf, PathBuf, u32) {
 
 #[test]
 fn min_reader_schema_version_stays_at_30() {
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 46);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
 }
 
 #[test]

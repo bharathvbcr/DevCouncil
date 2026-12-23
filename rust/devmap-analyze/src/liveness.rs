@@ -3786,8 +3786,10 @@ fn called_and_ambiguous_symbols_with_summary<R: ResolutionView>(
                                 u.source_file.to_string(),
                                 format!("{type_name}.{}", u.callee_name),
                             ));
-                            called_symbols
-                                .insert((u.source_file.to_string(), u.callee_name.to_string()));
+                            called_symbols.insert((
+                                u.source_file.to_string(),
+                                u.callee_name.to_string(),
+                            ));
                         }
                     }
                 }

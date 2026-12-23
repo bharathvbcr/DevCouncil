@@ -1022,13 +1022,6 @@ impl Store {
     /// replacement of a budget refusal, by the reconciliation of a reused
     /// payload whose symbols no longer match the extraction in hand, and --
     /// through [`Store::delete_unreferenced_payloads`] -- by retention.
-    /// Pack B-tree pages and truncate the WAL after a cold (generation #1) build.
-    pub fn compact_cold_build(&self) -> Result<()> {
-        let conn = lock_conn(&self.conn)?;
-        conn.execute_batch("VACUUM; PRAGMA wal_checkpoint(TRUNCATE);")?;
-        Ok(())
-    }
-
     pub(super) fn delete_payload_rows(tx: &Connection, payload_id: i64) -> Result<usize> {
         let low = payload_id << crate::schema::NODE_ORD_BITS;
         let high = low + i64::from(crate::schema::MAX_NODES_PER_PAYLOAD);
@@ -1043,10 +1036,6 @@ impl Store {
             .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM payload_clone_blocks WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
-        if Self::relation_is_table(tx, "payload_clone_blobs")? {
-            tx.prepare_cached("DELETE FROM payload_clone_blobs WHERE payload_id = ?1")?
-                .execute(params![payload_id])?;
-        }
         tx.prepare_cached("DELETE FROM payload_literals WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM payload_routes WHERE payload_id = ?1")?
@@ -1265,10 +1254,6 @@ impl Store {
             )?;
             tx.execute(
                 "DELETE FROM generation_edge_snapshots WHERE generation_id = ?1",
-                params![old_gen],
-            )?;
-            tx.execute(
-                "DELETE FROM generation_unresolved_blobs WHERE generation_id = ?1",
                 params![old_gen],
             )?;
             tx.execute(

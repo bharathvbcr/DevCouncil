@@ -3577,48 +3577,7 @@ impl Store {
     }
 
     fn clone_block_candidates_in(snapshot: &Connection, gen: u32) -> Result<Vec<CloneCandidate>> {
-        let mut candidates = Vec::new();
-        let has_blobs = Self::relation_is_table(snapshot, "payload_clone_blobs")?;
-        if has_blobs {
-            let mut blob_stmt = snapshot.prepare(
-                "SELECT p.path, cb.blocks_blob
-                 FROM generations g
-                 JOIN file_rows r
-                   ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
-                 JOIN payload_clone_blobs cb ON cb.payload_id = r.payload_id
-                 JOIN paths p ON p.id = r.file_id
-                 WHERE g.id = ?1
-                 ORDER BY r.row_id",
-            )?;
-            let blob_rows = blob_stmt.query_map(params![gen], |row| {
-                Ok((row.get::<_, String>(0)?, row.get::<_, Vec<u8>>(1)?))
-            })?;
-            for row in blob_rows {
-                let (path, blob) = row?;
-                let decoded = crate::payload_codec::decode_clone_blocks_blob(&blob, &path)?;
-                for block in decoded {
-                    let (span_start, span_end) =
-                        checked_span(&path, &block.owner_name, block.span_start, block.span_end)?;
-                    candidates.push(CloneCandidate {
-                        repo: None,
-                        file_path: path.clone(),
-                        symbol_name: block.owner_name,
-                        qualified_name: block.owner_qualified_name,
-                        span_start,
-                        span_end,
-                        kind: SymbolKind::Function,
-                        exact: block.body_exact as u64,
-                        structural: block.body_structural as u64,
-                        nodes: block.body_nodes.clamp(0, i64::from(u32::MAX)) as u32,
-                        sketch: decode_sketch(block.body_sketch),
-                        is_block: true,
-                        block_kind: Some(block.block_kind),
-                    });
-                }
-            }
-        }
-
-        let legacy_sql = if has_blobs {
+        let mut stmt = snapshot.prepare(
             "SELECT p.path, b.owner_name, b.owner_qualified_name, b.block_kind,
                     b.span_start, b.span_end, b.body_exact, b.body_structural,
                     b.body_nodes, b.body_sketch
@@ -3628,21 +3587,8 @@ impl Store {
              JOIN payload_clone_blocks b ON b.payload_id = r.payload_id
              JOIN paths p ON p.id = r.file_id
              WHERE g.id = ?1
-               AND NOT EXISTS (SELECT 1 FROM payload_clone_blobs cb WHERE cb.payload_id = r.payload_id)
-             ORDER BY r.row_id, b.ord_in_file"
-        } else {
-            "SELECT p.path, b.owner_name, b.owner_qualified_name, b.block_kind,
-                    b.span_start, b.span_end, b.body_exact, b.body_structural,
-                    b.body_nodes, b.body_sketch
-             FROM generations g
-             JOIN file_rows r
-               ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
-             JOIN payload_clone_blocks b ON b.payload_id = r.payload_id
-             JOIN paths p ON p.id = r.file_id
-             WHERE g.id = ?1
-             ORDER BY r.row_id, b.ord_in_file"
-        };
-        let mut stmt = snapshot.prepare(legacy_sql)?;
+             ORDER BY r.row_id, b.ord_in_file",
+        )?;
         let rows = stmt.query_map(params![gen], |row| {
             Ok((
                 row.get::<_, String>(0)?,
@@ -3658,6 +3604,7 @@ impl Store {
             ))
         })?;
 
+        let mut candidates = Vec::new();
         for row in rows {
             let (
                 path,

@@ -14,7 +14,7 @@ pub const MAX_ASK_FTS_DOCSTRING_TOKENS: usize = 256;
 /// Maximum number of pre-tokenized body terms stored per symbol in
 /// `ask_body_fts`. Bounds on-disk SQLite database growth and incremental write
 /// latency while capturing string literals, error messages, and config keys.
-pub const MAX_ASK_FTS_BODY_TOKENS: usize = 256;
+pub const MAX_ASK_FTS_BODY_TOKENS: usize = 512;
 
 /// Longest single token kept, in bytes, matching `dc-grep`'s lexical tokenizer.
 /// Drops minified lines, base64 blobs, and pathological generated identifiers.
@@ -136,94 +136,7 @@ pub fn extract_symbol_body_tokens(source: &str, span_start: usize, span_end: usi
     if start >= end {
         return String::new();
     }
-    let mut seen = std::collections::HashSet::new();
-    let mut unique_terms = Vec::new();
-    for term in tokenize(&source[start..end]) {
-        if is_body_stopword(&term) {
-            continue;
-        }
-        if seen.insert(term.clone()) {
-            unique_terms.push(term);
-            if unique_terms.len() >= MAX_ASK_FTS_BODY_TOKENS {
-                break;
-            }
-        }
-    }
-    unique_terms.join(" ")
-}
-
-fn is_body_stopword(term: &str) -> bool {
-    matches!(
-        term,
-        "and"
-            | "as"
-            | "async"
-            | "await"
-            | "bool"
-            | "break"
-            | "case"
-            | "catch"
-            | "class"
-            | "const"
-            | "continue"
-            | "def"
-            | "default"
-            | "do"
-            | "elif"
-            | "else"
-            | "enum"
-            | "export"
-            | "false"
-            | "finally"
-            | "fn"
-            | "for"
-            | "from"
-            | "func"
-            | "function"
-            | "if"
-            | "impl"
-            | "import"
-            | "in"
-            | "instanceof"
-            | "int"
-            | "is"
-            | "let"
-            | "match"
-            | "mut"
-            | "new"
-            | "nil"
-            | "none"
-            | "not"
-            | "null"
-            | "of"
-            | "or"
-            | "pass"
-            | "pub"
-            | "raise"
-            | "ref"
-            | "return"
-            | "self"
-            | "str"
-            | "string"
-            | "struct"
-            | "super"
-            | "switch"
-            | "this"
-            | "throw"
-            | "trait"
-            | "true"
-            | "try"
-            | "type"
-            | "typeof"
-            | "undefined"
-            | "use"
-            | "var"
-            | "void"
-            | "where"
-            | "while"
-            | "with"
-            | "yield"
-    )
+    tokenize_for_fts(&source[start..end], Some(MAX_ASK_FTS_BODY_TOKENS))
 }
 
 /// Build an FTS5 `MATCH` expression that matches any of `terms` (OR-ed quoted

@@ -1231,11 +1231,7 @@ impl GraphIndex for DirectedEdges<'_> {
 }
 
 /// Binary format version for `generation_edge_snapshots.snapshot_blob`.
-///
-/// - Version 1: flat little-endian string tables and `u32` columns/CSR arrays.
-/// - Version 2 (schema 46): front-coded sorted string tables, LEB128 varint
-///   edge columns, and varint-delta CSR adjacency offsets.
-pub const EDGE_SNAPSHOT_FORMAT_VERSION: u32 = 2;
+pub const EDGE_SNAPSHOT_FORMAT_VERSION: u32 = 1;
 
 const EDGE_SNAPSHOT_MAGIC: [u8; 4] = *b"DMES";
 
@@ -1278,28 +1274,25 @@ impl GenerationEdges {
         raw.extend_from_slice(&edge_count.to_le_bytes());
         raw.extend_from_slice(&confidence_mismatches.to_le_bytes());
 
-        write_string_table_v2(&mut raw, &self.text.symbols)?;
-        write_string_table_v2(&mut raw, &self.text.files)?;
-        write_string_table_v2(&mut raw, &self.text.kind_labels)?;
-        write_string_table_v2(&mut raw, &self.text.resolution_labels)?;
+        write_string_table(&mut raw, &self.text.symbols)?;
+        write_string_table(&mut raw, &self.text.files)?;
+        write_string_table(&mut raw, &self.text.kind_labels)?;
+        write_string_table(&mut raw, &self.text.resolution_labels)?;
 
-        write_varint_u32_slice(&mut raw, &self.source_symbol);
-        write_varint_u32_slice(&mut raw, &self.target_symbol);
-        write_varint_u32_slice(&mut raw, &self.source_file);
-        write_varint_u32_slice(&mut raw, &self.target_file);
-        write_varint_u32_slice(&mut raw, &self.kind);
-        for &res in &self.resolution {
-            let encoded = if res == NO_RESOLUTION { 0 } else { res + 1 };
-            write_varint_u32(&mut raw, encoded);
-        }
+        write_u32_slice(&mut raw, &self.source_symbol);
+        write_u32_slice(&mut raw, &self.target_symbol);
+        write_u32_slice(&mut raw, &self.source_file);
+        write_u32_slice(&mut raw, &self.target_file);
+        write_u32_slice(&mut raw, &self.kind);
+        write_u32_slice(&mut raw, &self.resolution);
         for &val in &self.confidence {
             raw.extend_from_slice(&val.to_le_bytes());
         }
 
-        write_adjacency_v2(&mut raw, &self.by_source_symbol);
-        write_adjacency_v2(&mut raw, &self.by_target_symbol);
-        write_adjacency_v2(&mut raw, &self.by_source_file);
-        write_adjacency_v2(&mut raw, &self.by_target_file);
+        write_adjacency(&mut raw, &self.by_source_symbol);
+        write_adjacency(&mut raw, &self.by_target_symbol);
+        write_adjacency(&mut raw, &self.by_source_file);
+        write_adjacency(&mut raw, &self.by_target_file);
 
         if raw.len() > MAX_EDGE_SNAPSHOT_BYTES {
             return Err(format!(
@@ -1357,7 +1350,7 @@ impl GenerationEdges {
             return Err("invalid edge snapshot magic".to_string());
         }
         let format_version = cur.read_u32()?;
-        if format_version != 1 && format_version != EDGE_SNAPSHOT_FORMAT_VERSION {
+        if format_version != EDGE_SNAPSHOT_FORMAT_VERSION {
             return Err(format!(
                 "unsupported edge snapshot format version {format_version}"
             ));
@@ -1371,21 +1364,10 @@ impl GenerationEdges {
         let edge_count = cur.read_u32()? as usize;
         let stored_mismatches = cur.read_u32()? as usize;
 
-        let (symbols, files, kind_labels, resolution_labels) = if format_version == 1 {
-            (
-                read_string_table(&mut cur)?,
-                read_string_table(&mut cur)?,
-                read_string_table(&mut cur)?,
-                read_string_table(&mut cur)?,
-            )
-        } else {
-            (
-                read_string_table_v2(&mut cur)?,
-                read_string_table_v2(&mut cur)?,
-                read_string_table_v2(&mut cur)?,
-                read_string_table_v2(&mut cur)?,
-            )
-        };
+        let symbols = read_string_table(&mut cur)?;
+        let files = read_string_table(&mut cur)?;
+        let kind_labels = read_string_table(&mut cur)?;
+        let resolution_labels = read_string_table(&mut cur)?;
 
         let mut kind_values = Vec::with_capacity(kind_labels.len());
         for label in &kind_labels {
@@ -1402,35 +1384,13 @@ impl GenerationEdges {
             );
         }
 
-        let (source_symbol, target_symbol, source_file, target_file, kind, resolution, confidence) =
-            if format_version == 1 {
-                (
-                    cur.read_u32_vec(edge_count)?,
-                    cur.read_u32_vec(edge_count)?,
-                    cur.read_u32_vec(edge_count)?,
-                    cur.read_u32_vec(edge_count)?,
-                    cur.read_u32_vec(edge_count)?,
-                    cur.read_u32_vec(edge_count)?,
-                    cur.read_f32_vec(edge_count)?,
-                )
-            } else {
-                let ss = cur.read_varint_u32_vec(edge_count)?;
-                let ts = cur.read_varint_u32_vec(edge_count)?;
-                let sf = cur.read_varint_u32_vec(edge_count)?;
-                let tf = cur.read_varint_u32_vec(edge_count)?;
-                let kd = cur.read_varint_u32_vec(edge_count)?;
-                let mut res = Vec::with_capacity(edge_count);
-                for _ in 0..edge_count {
-                    let encoded = cur.read_varint_u32()?;
-                    res.push(if encoded == 0 {
-                        NO_RESOLUTION
-                    } else {
-                        encoded - 1
-                    });
-                }
-                let conf = cur.read_f32_vec(edge_count)?;
-                (ss, ts, sf, tf, kd, res, conf)
-            };
+        let source_symbol = cur.read_u32_vec(edge_count)?;
+        let target_symbol = cur.read_u32_vec(edge_count)?;
+        let source_file = cur.read_u32_vec(edge_count)?;
+        let target_file = cur.read_u32_vec(edge_count)?;
+        let kind = cur.read_u32_vec(edge_count)?;
+        let resolution = cur.read_u32_vec(edge_count)?;
+        let confidence = cur.read_f32_vec(edge_count)?;
 
         let sym_len = symbols.len() as u32;
         let file_len = files.len() as u32;
@@ -1455,22 +1415,10 @@ impl GenerationEdges {
             }
         }
 
-        let (by_source_symbol, by_target_symbol, by_source_file, by_target_file) =
-            if format_version == 1 {
-                (
-                    read_adjacency(&mut cur, symbols.len(), edge_count)?,
-                    read_adjacency(&mut cur, symbols.len(), edge_count)?,
-                    read_adjacency(&mut cur, files.len(), edge_count)?,
-                    read_adjacency(&mut cur, files.len(), edge_count)?,
-                )
-            } else {
-                (
-                    read_adjacency_v2(&mut cur, symbols.len(), edge_count)?,
-                    read_adjacency_v2(&mut cur, symbols.len(), edge_count)?,
-                    read_adjacency_v2(&mut cur, files.len(), edge_count)?,
-                    read_adjacency_v2(&mut cur, files.len(), edge_count)?,
-                )
-            };
+        let by_source_symbol = read_adjacency(&mut cur, symbols.len(), edge_count)?;
+        let by_target_symbol = read_adjacency(&mut cur, symbols.len(), edge_count)?;
+        let by_source_file = read_adjacency(&mut cur, files.len(), edge_count)?;
+        let by_target_file = read_adjacency(&mut cur, files.len(), edge_count)?;
 
         if cur.remaining() != 0 {
             return Err(format!(
@@ -1578,7 +1526,7 @@ impl GenerationEdges {
             return Err("invalid edge snapshot magic".to_string());
         }
         let format_version = u32::from_le_bytes(raw[4..8].try_into().unwrap());
-        if format_version != 1 && format_version != EDGE_SNAPSHOT_FORMAT_VERSION {
+        if format_version != EDGE_SNAPSHOT_FORMAT_VERSION {
             return Err(format!(
                 "unsupported edge snapshot format version {format_version}"
             ));
@@ -1940,57 +1888,6 @@ fn merge_sorted_string_table(
     (merged, remap)
 }
 
-fn write_varint_u32(out: &mut Vec<u8>, mut val: u32) {
-    while val >= 0x80 {
-        out.push(((val as u8) & 0x7F) | 0x80);
-        val >>= 7;
-    }
-    out.push(val as u8);
-}
-
-fn write_varint_u32_slice(out: &mut Vec<u8>, slice: &[u32]) {
-    for &v in slice {
-        write_varint_u32(out, v);
-    }
-}
-
-fn write_string_table_v2(out: &mut Vec<u8>, strings: &[Arc<str>]) -> Result<(), String> {
-    let count = u32::try_from(strings.len())
-        .map_err(|_| "string table length exceeds u32::MAX".to_string())?;
-    write_varint_u32(out, count);
-    let mut prev: &[u8] = &[];
-    for s in strings {
-        let cur = s.as_bytes();
-        let common = prev
-            .iter()
-            .zip(cur.iter())
-            .take_while(|(a, b)| a == b)
-            .count();
-        let suffix = &cur[common..];
-        let common_u32 = u32::try_from(common)
-            .map_err(|_| "string prefix length exceeds u32::MAX".to_string())?;
-        let suffix_u32 = u32::try_from(suffix.len())
-            .map_err(|_| "string suffix length exceeds u32::MAX".to_string())?;
-        write_varint_u32(out, common_u32);
-        write_varint_u32(out, suffix_u32);
-        out.extend_from_slice(suffix);
-        prev = cur;
-    }
-    Ok(())
-}
-
-fn write_adjacency_v2(out: &mut Vec<u8>, adj: &Adjacency) {
-    // `offsets` has length `node_count + 1` and starts at 0; encode non-decreasing
-    // deltas (vertex degrees) as varints.
-    let mut prev = 0u32;
-    for &off in adj.offsets.iter().skip(1) {
-        write_varint_u32(out, off.saturating_sub(prev));
-        prev = off;
-    }
-    write_varint_u32_slice(out, &adj.ids);
-}
-
-#[allow(dead_code)]
 fn write_string_table(out: &mut Vec<u8>, strings: &[Arc<str>]) -> Result<(), String> {
     let count = u32::try_from(strings.len())
         .map_err(|_| "string table length exceeds u32::MAX".to_string())?;
@@ -2010,14 +1907,12 @@ fn write_string_table(out: &mut Vec<u8>, strings: &[Arc<str>]) -> Result<(), Str
     Ok(())
 }
 
-#[allow(dead_code)]
 fn write_u32_slice(out: &mut Vec<u8>, slice: &[u32]) {
     for &v in slice {
         out.extend_from_slice(&v.to_le_bytes());
     }
 }
 
-#[allow(dead_code)]
 fn write_adjacency(out: &mut Vec<u8>, adj: &Adjacency) {
     write_u32_slice(out, &adj.offsets);
     write_u32_slice(out, &adj.ids);
@@ -2067,32 +1962,6 @@ impl<'a> SnapshotCursor<'a> {
         Ok(out)
     }
 
-    fn read_varint_u32(&mut self) -> Result<u32, String> {
-        let mut result: u32 = 0;
-        let mut shift: u32 = 0;
-        for _ in 0..5 {
-            let byte = self.read_bytes(1)?[0];
-            let chunk = u32::from(byte & 0x7F);
-            if shift == 28 && chunk > 0x0F {
-                return Err("varint u32 overflow in edge snapshot".to_string());
-            }
-            result |= chunk << shift;
-            if (byte & 0x80) == 0 {
-                return Ok(result);
-            }
-            shift += 7;
-        }
-        Err("unterminated varint u32 in edge snapshot".to_string())
-    }
-
-    fn read_varint_u32_vec(&mut self, count: usize) -> Result<Vec<u32>, String> {
-        let mut out = Vec::with_capacity(count.min(1 << 20));
-        for _ in 0..count {
-            out.push(self.read_varint_u32()?);
-        }
-        Ok(out)
-    }
-
     fn read_f32_vec(&mut self, count: usize) -> Result<Vec<f32>, String> {
         let byte_len = count
             .checked_mul(4)
@@ -2104,67 +1973,6 @@ impl<'a> SnapshotCursor<'a> {
         }
         Ok(out)
     }
-}
-
-fn read_string_table_v2(cur: &mut SnapshotCursor<'_>) -> Result<Vec<Arc<str>>, String> {
-    let count = cur.read_varint_u32()? as usize;
-    let mut out: Vec<Arc<str>> = Vec::with_capacity(count.min(1 << 20));
-    let mut prev: Vec<u8> = Vec::new();
-    for idx in 0..count {
-        let common = cur.read_varint_u32()? as usize;
-        let suffix_len = cur.read_varint_u32()? as usize;
-        if common > prev.len() {
-            return Err(format!(
-                "string {idx} front-coded prefix {common} exceeds previous length {}",
-                prev.len()
-            ));
-        }
-        let suffix = cur.read_bytes(suffix_len)?;
-        prev.truncate(common);
-        prev.extend_from_slice(suffix);
-        let s = std::str::from_utf8(&prev)
-            .map_err(|_| format!("string {idx} in edge snapshot is not valid UTF-8"))?;
-        if let Some(last) = out.last() {
-            if last.as_ref() >= s {
-                return Err(format!(
-                    "string table in edge snapshot is not strictly sorted at index {idx}"
-                ));
-            }
-        }
-        out.push(Arc::from(s));
-    }
-    Ok(out)
-}
-
-fn read_adjacency_v2(
-    cur: &mut SnapshotCursor<'_>,
-    node_count: usize,
-    edge_count: usize,
-) -> Result<Adjacency, String> {
-    let mut offsets = Vec::with_capacity(node_count.saturating_add(1).min(1 << 20));
-    offsets.push(0u32);
-    let mut acc = 0u32;
-    for _ in 0..node_count {
-        let delta = cur.read_varint_u32()?;
-        acc = acc
-            .checked_add(delta)
-            .ok_or_else(|| "CSR adjacency offset overflow in edge snapshot".to_string())?;
-        offsets.push(acc);
-    }
-    if acc as usize != edge_count {
-        return Err(format!(
-            "CSR adjacency final offset {acc} does not match edge_count {edge_count}"
-        ));
-    }
-    let ids = cur.read_varint_u32_vec(edge_count)?;
-    for &id in &ids {
-        if id as usize >= edge_count {
-            return Err(format!(
-                "CSR adjacency edge id {id} out of bounds for edge_count {edge_count}"
-            ));
-        }
-    }
-    Ok(Adjacency { offsets, ids })
 }
 
 fn read_string_table(cur: &mut SnapshotCursor<'_>) -> Result<Vec<Arc<str>>, String> {

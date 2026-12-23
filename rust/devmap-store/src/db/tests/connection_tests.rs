@@ -1119,8 +1119,8 @@ fn incremental_generation_commit_keeps_wal_unchanged() {
 fn v42_generation_dead_symbols_persists_test_reachability_with_min_reader_unchanged() {
     use devmap_analyze::{AnalysisSummary, DeadSymbolReport, TestReachability};
 
-    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 46);
-    assert_eq!(crate::schema::MIN_READER_SCHEMA_VERSION, 46);
+    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 45);
+    assert_eq!(crate::schema::MIN_READER_SCHEMA_VERSION, 30);
 
     let store = Store::open_in_memory().expect("store");
     let analysis = AnalysisSummary {
@@ -1199,8 +1199,8 @@ fn v42_generation_dead_symbols_persists_test_reachability_with_min_reader_unchan
 #[cfg(feature = "parse")]
 #[test]
 fn v44_migrates_to_v45_backfills_ask_body_fts_and_preserves_min_reader_30() {
-    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 46);
-    assert_eq!(crate::schema::MIN_READER_SCHEMA_VERSION, 46);
+    assert_eq!(crate::schema::CURRENT_SCHEMA_VERSION, 45);
+    assert_eq!(crate::schema::MIN_READER_SCHEMA_VERSION, 30);
 
     let dir = std::env::temp_dir().join(format!(
         "devmap-v44-to-v45-{}-{}",
@@ -1242,23 +1242,18 @@ fn v44_migrates_to_v45_backfills_ask_body_fts_and_preserves_min_reader_30() {
     // Simulate a schema v44 store by dropping `ask_body_fts` and downgrading `user_version`.
     {
         let raw = rusqlite::Connection::open(&db_path).expect("raw conn");
-        raw.execute_batch(
-            "DROP TABLE ask_body_fts;
-             DROP TABLE IF EXISTS payload_clone_blobs;
-             DROP TABLE IF EXISTS generation_unresolved_blobs;
-             PRAGMA user_version = 44;",
-        )
-        .expect("downgrade to v44");
+        raw.execute_batch("DROP TABLE ask_body_fts; PRAGMA user_version = 44;")
+            .expect("downgrade to v44");
     }
 
-    // Reopening migrates v44 -> v45 -> v46 and backfills `ask_body_fts` from disk.
-    let migrated = Store::open(&db_path).expect("migrate v44 -> v46");
+    // Reopening migrates v44 -> v45 and backfills `ask_body_fts` from disk.
+    let migrated = Store::open(&db_path).expect("migrate v44 -> v45");
     {
         let conn = lock_conn(&migrated.conn).expect("conn");
         let uv: i32 = conn
             .query_row("PRAGMA user_version", [], |row| row.get(0))
             .expect("user_version");
-        assert_eq!(uv, 46);
+        assert_eq!(uv, 45);
         let floor: i32 = conn
             .query_row(
                 "SELECT min_reader_schema FROM reader_compat WHERE singleton = 1",
@@ -1266,7 +1261,7 @@ fn v44_migrates_to_v45_backfills_ask_body_fts_and_preserves_min_reader_30() {
                 |row| row.get(0),
             )
             .expect("reader_compat");
-        assert_eq!(floor, 46);
+        assert_eq!(floor, 30);
         let integrity = Store::check_full_text_index_integrity(&conn).expect("integrity");
         assert!(integrity.is_none(), "integrity detail: {integrity:?}");
     }

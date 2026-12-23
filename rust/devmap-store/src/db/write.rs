@@ -282,15 +282,6 @@ pub(crate) fn serialize_payload(extraction: &Extraction) -> Result<PayloadJson> 
     })?;
     let mut durable_extraction = extraction.for_durable_store();
     durable_extraction.source_code = None;
-    durable_extraction.clone_blocks.clear();
-    if durable_extraction.language != "python" {
-        durable_extraction.literals.clear();
-    }
-    for sym in &mut durable_extraction.symbols {
-        if let Some(sig) = sym.body_signature.as_mut() {
-            sig.sketch = None;
-        }
-    }
     let extraction_json = serde_json::to_string(&durable_extraction).map_err(|error| {
         refusal(format!(
             "extraction serialization failed for {}: {error}",
@@ -763,12 +754,7 @@ impl Store {
                 .prepare_cached("SELECT COUNT(*) FROM payload_routes WHERE payload_id = ?1")?
                 .query_row(params![payload_id], |row| row.get(0))?;
             let stored_blocks: i64 = tx
-                .prepare_cached(
-                    "SELECT COALESCE(
-                        (SELECT block_count FROM payload_clone_blobs WHERE payload_id = ?1),
-                        (SELECT COUNT(*) FROM payload_clone_blocks WHERE payload_id = ?1)
-                     )",
-                )?
+                .prepare_cached("SELECT COUNT(*) FROM payload_clone_blocks WHERE payload_id = ?1")?
                 .query_row(params![payload_id], |row| row.get(0))?;
             if usize::try_from(stored_nodes).ok() == Some(extraction.symbols.len())
                 && usize::try_from(stored_routes).ok() == Some(extraction.routes.len())
@@ -864,40 +850,37 @@ impl Store {
                     sketch_blob,
                 ])?;
             }
-            {
-                let _charge = charge(&mut spent.fts);
-                fts_chunk.push((fts_rowid, sym.name.as_str(), sym.qualified_name.as_str()));
-                let ask_name = crate::ask_fts::tokenize_for_fts(&sym.name, None);
-                let ask_qname = crate::ask_fts::tokenize_for_fts(&sym.qualified_name, None);
-                let ask_doc = sym
-                    .docstring
-                    .as_deref()
-                    .map(|doc| {
-                        crate::ask_fts::tokenize_for_fts(
-                            doc,
-                            Some(crate::ask_fts::MAX_ASK_FTS_DOCSTRING_TOKENS),
-                        )
-                    })
-                    .unwrap_or_default();
-                ask_fts_chunk.push((fts_rowid, ask_name, ask_qname, ask_doc));
-                if !is_secret_file {
-                    let ask_body = if sym.kind == devmap_extract::model::SymbolKind::File
-                        && has_non_file_symbols
-                    {
-                        String::new()
-                    } else {
-                        source_code
-                            .map(|src| {
-                                crate::ask_fts::extract_symbol_body_tokens(
-                                    src,
-                                    sym.span.start_byte,
-                                    sym.span.end_byte,
-                                )
-                            })
-                            .unwrap_or_default()
-                    };
-                    ask_body_fts_chunk.push((fts_rowid, ask_body));
-                }
+            fts_chunk.push((fts_rowid, sym.name.as_str(), sym.qualified_name.as_str()));
+            let ask_name = crate::ask_fts::tokenize_for_fts(&sym.name, None);
+            let ask_qname = crate::ask_fts::tokenize_for_fts(&sym.qualified_name, None);
+            let ask_doc = sym
+                .docstring
+                .as_deref()
+                .map(|doc| {
+                    crate::ask_fts::tokenize_for_fts(
+                        doc,
+                        Some(crate::ask_fts::MAX_ASK_FTS_DOCSTRING_TOKENS),
+                    )
+                })
+                .unwrap_or_default();
+            ask_fts_chunk.push((fts_rowid, ask_name, ask_qname, ask_doc));
+            if !is_secret_file {
+                let ask_body = if sym.kind == devmap_extract::model::SymbolKind::File
+                    && has_non_file_symbols
+                {
+                    String::new()
+                } else {
+                    source_code
+                        .map(|src| {
+                            crate::ask_fts::extract_symbol_body_tokens(
+                                src,
+                                sym.span.start_byte,
+                                sym.span.end_byte,
+                            )
+                        })
+                        .unwrap_or_default()
+                };
+                ask_body_fts_chunk.push((fts_rowid, ask_body));
             }
             if fts_chunk.len() == FTS_CHUNK_SIZE {
                 let _charge = charge(&mut spent.fts);
@@ -964,40 +947,36 @@ impl Store {
         }
         if !clone_blocks_slice.is_empty() {
             let _charge = charge(&mut spent.nodes);
-            let mut rows = Vec::with_capacity(clone_blocks_slice.len());
-            for block in clone_blocks_slice {
-                rows.push(crate::payload_codec::StoredCloneBlockRow {
-                    owner_name: block.owner_name.clone(),
-                    owner_qualified_name: block.owner_qualified_name.clone(),
-                    block_kind: block.block_kind.clone(),
-                    span_start: i64::try_from(block.span.start_byte).map_err(|error| {
+            let mut block_stmt = tx.prepare_cached(
+                "INSERT INTO payload_clone_blocks
+                    (payload_id, ord_in_file, owner_name, owner_qualified_name, block_kind,
+                     span_start, span_end, body_exact, body_structural, body_nodes, body_sketch)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+            )?;
+            for (ord_in_file, block) in clone_blocks_slice.iter().enumerate() {
+                let sketch_blob = encode_sketch(block.sketch);
+                block_stmt.execute(params![
+                    payload_id,
+                    ord_in_file as i64,
+                    block.owner_name,
+                    block.owner_qualified_name,
+                    block.block_kind,
+                    i64::try_from(block.span.start_byte).map_err(|error| {
                         rusqlite::Error::ToSqlConversionFailure(Box::new(error))
                     })?,
-                    span_end: i64::try_from(block.span.end_byte).map_err(|error| {
+                    i64::try_from(block.span.end_byte).map_err(|error| {
                         rusqlite::Error::ToSqlConversionFailure(Box::new(error))
                     })?,
-                    body_exact: block.exact as i64,
-                    body_structural: block.structural as i64,
-                    body_nodes: i64::from(block.nodes),
-                    body_sketch: encode_sketch(block.sketch),
-                });
+                    block.exact as i64,
+                    block.structural as i64,
+                    i64::from(block.nodes),
+                    sketch_blob,
+                ])?;
             }
-            let blob = crate::payload_codec::encode_clone_blocks_blob(&rows)?;
-            let block_count = i64::try_from(rows.len())
-                .map_err(|error| rusqlite::Error::ToSqlConversionFailure(Box::new(error)))?;
-            tx.prepare_cached(
-                "INSERT OR REPLACE INTO payload_clone_blobs
-                    (payload_id, block_count, blocks_blob)
-                 VALUES (?1, ?2, ?3)",
-            )?
-            .execute(params![payload_id, block_count, blob])?;
         }
         let _charge = charge(&mut spent.literals);
         for lit in literals_slice {
-            if lit.value.is_empty()
-                || lit.value.as_bytes().contains(&0)
-                || (lit.value.len() == 1 && !lit.value.as_bytes()[0].is_ascii_alphanumeric())
-            {
+            if lit.value.is_empty() || lit.value.as_bytes().contains(&0) {
                 continue;
             }
             tx.prepare_cached(LITERAL_INSERT_SQL)?.execute(params![
@@ -1199,44 +1178,23 @@ impl Store {
         excluded_by_policy: Option<&[crate::DiscoveryRefusal]>,
         policy_rule_set: Option<&str>,
     ) -> Result<(u32, WriteBreakdown)> {
-        let compact = self
-            .compact_explained_unresolved
-            .swap(false, std::sync::atomic::Ordering::AcqRel);
-        if compact {
-            let compact_view = CompactUnresolvedView::new(resolution);
-            let (gen_id, spent) = self.save_generation_tuned_with_policy_view(
-                extractions,
-                &compact_view,
-                analysis,
-                opts,
-                GenerationSidecars::default(),
-                head_sha,
-                &PayloadTuning::default(),
-                excluded_by_policy,
-                policy_rule_set,
-                None,
-            )?;
-            self.record_explained_unresolved_blob(gen_id, analysis, &compact_view)?;
-            Ok((gen_id, spent))
-        } else {
-            self.save_generation_tuned_with_policy_view(
-                extractions,
-                resolution,
-                analysis,
-                opts,
-                GenerationSidecars::default(),
-                head_sha,
-                &PayloadTuning::default(),
-                excluded_by_policy,
-                policy_rule_set,
-                None,
-            )
-        }
+        self.save_generation_tuned_with_policy_view(
+            extractions,
+            resolution,
+            analysis,
+            opts,
+            GenerationSidecars::default(),
+            head_sha,
+            &PayloadTuning::default(),
+            excluded_by_policy,
+            policy_rule_set,
+            None,
+        )
     }
 
     /// Staged variant of [`Self::save_generation_view_with_policy`] that
     /// streams `file_payloads`, `payload_nodes`, `nodes_fts`, `ask_fts`,
-    /// `ask_body_fts`, `payload_clone_blobs`, `payload_literals`,
+    /// `ask_body_fts`, `payload_clone_blocks`, `payload_literals`,
     /// `payload_routes`, and `payload_route_sites` sequentially out of a
     /// [`crate::payload_stage::PayloadStagingDb`] while `extractions` holds
     /// only lightweight liveness projections.
@@ -1253,64 +1211,18 @@ impl Store {
         policy_rule_set: Option<&str>,
         staged: &crate::payload_stage::PayloadStagingDb,
     ) -> Result<(u32, WriteBreakdown)> {
-        let compact = self
-            .compact_explained_unresolved
-            .swap(false, std::sync::atomic::Ordering::AcqRel);
-        if compact {
-            let compact_view = CompactUnresolvedView::new(resolution);
-            let (gen_id, spent) = self.save_generation_tuned_with_policy_view(
-                extractions,
-                &compact_view,
-                analysis,
-                opts,
-                GenerationSidecars::default(),
-                head_sha,
-                &PayloadTuning::default(),
-                excluded_by_policy,
-                policy_rule_set,
-                Some(staged),
-            )?;
-            self.record_explained_unresolved_blob(gen_id, analysis, &compact_view)?;
-            Ok((gen_id, spent))
-        } else {
-            self.save_generation_tuned_with_policy_view(
-                extractions,
-                resolution,
-                analysis,
-                opts,
-                GenerationSidecars::default(),
-                head_sha,
-                &PayloadTuning::default(),
-                excluded_by_policy,
-                policy_rule_set,
-                Some(staged),
-            )
-        }
-    }
-
-    #[cfg(feature = "parse")]
-    fn record_explained_unresolved_blob<R: ResolutionView>(
-        &self,
-        gen_id: u32,
-        _analysis: &AnalysisSummary,
-        view: &CompactUnresolvedView<'_, R>,
-    ) -> Result<()> {
-        let counts = &view.explained_counts;
-        let total_count: usize = counts.values().sum();
-        let counts_json = serde_json::to_string(counts)
-            .map_err(|e| refusal(format!("explained unresolved counts JSON failed: {e}")))?;
-        let conn = lock_conn(&self.conn)?;
-        conn.execute(
-            "INSERT OR REPLACE INTO generation_unresolved_blobs
-                (generation_id, format_version, total_count, counts_json, rows_blob)
-             VALUES (?1, 1, ?2, ?3, X'')",
-            params![
-                gen_id,
-                i64::try_from(total_count).unwrap_or(i64::MAX),
-                counts_json
-            ],
-        )?;
-        Ok(())
+        self.save_generation_tuned_with_policy_view(
+            extractions,
+            resolution,
+            analysis,
+            opts,
+            GenerationSidecars::default(),
+            head_sha,
+            &PayloadTuning::default(),
+            excluded_by_policy,
+            policy_rule_set,
+            Some(staged),
+        )
     }
 
     /// [`save_generation_timed`](Self::save_generation_timed) with the payload
@@ -1737,7 +1649,6 @@ impl Store {
         let mut stale_identity: Vec<String> = Vec::new();
         if let Some(prev) = prev_gen {
             if !full_rewrite {
-                let _charge = charge(&mut spent.file_rows);
                 let mut stmt = tx.prepare(
                     "SELECT p.path, f.language, f.content_hash, f.grammar_version, f.analyzer_version,
                             f.file_id
@@ -2141,20 +2052,20 @@ impl Store {
                             let route_sites_bytes = route_sites
                                 .as_ref()
                                 .map(|s| i64::try_from(s.source_bytes).unwrap_or(i64::MAX));
-                            let (file_id, payload_id, payload_state) = {
+                            let file_id = Self::ensure_path_id_cached(
+                                &tx,
+                                &mut path_ids,
+                                &extraction.file_path,
+                            )?;
+                            // The identity this payload was produced with, so a stored
+                            // row is usable as a cache fallback without discarding the
+                            // staleness guarantee the cache key exists to enforce (SC8).
+                            // Since v17 it is also the payload's own key.
+                            let identity =
+                                devmap_extract::cache::CacheKey::for_extraction(extraction);
+                            let (payload_id, payload_state) = {
                                 let _charge = charge(&mut spent.payloads);
-                                let file_id = Self::ensure_path_id_cached(
-                                    &tx,
-                                    &mut path_ids,
-                                    &extraction.file_path,
-                                )?;
-                                // The identity this payload was produced with, so a stored
-                                // row is usable as a cache fallback without discarding the
-                                // staleness guarantee the cache key exists to enforce (SC8).
-                                // Since v17 it is also the payload's own key.
-                                let identity =
-                                    devmap_extract::cache::CacheKey::for_extraction(extraction);
-                                let (payload_id, payload_state) = Self::ensure_payload_id(
+                                Self::ensure_payload_id(
                                     &tx,
                                     StoredPayload {
                                         file_id,
@@ -2169,8 +2080,7 @@ impl Store {
                                         payload_digest: &digest,
                                         route_sites_bytes,
                                     },
-                                )?;
-                                (file_id, payload_id, payload_state)
+                                )?
                             };
                             // The rows derived from the payload are the payload's, and
                             // are written when it is.
@@ -3841,6 +3751,12 @@ impl Store {
                     fresh_unresolved_digests = fold_unresolved_digests(&source_ids, resolution);
                 }
 
+                // Global live-row count check via covering indexes (`idx_unresolved_rows_callee`
+                // via SQLite's fast `Count` opcode minus `idx_unresolved_rows_closed`),
+                // falling back to a per-file live-row count scan only on mismatch.
+                let mut unresolved_global_count_matches = false;
+                let mut live_unresolved_rows: std::collections::HashMap<u32, u64> =
+                    std::collections::HashMap::new();
                 if let Some(ref streamed_unresolved) = sidecars.streamed_unresolved {
                     let ledger_table_empty: bool = tx.query_row(
                         "SELECT NOT EXISTS(SELECT 1 FROM unresolved_rows)",
@@ -5796,9 +5712,8 @@ impl Store {
                             ])?;
                         }
                     }
-                    let unresolved_inputs: Vec<
-                        crate::summary_snapshot::SummaryUnresolvedInput<'_>,
-                    > = if scoped_resolution_slice {
+                    let unresolved_inputs: Vec<crate::summary_snapshot::SummaryUnresolvedInput<'_>> =
+                        if scoped_resolution_slice {
                         live_unresolved_for_scoped
                             .as_deref()
                             .unwrap_or(&[])
@@ -5823,17 +5738,16 @@ impl Store {
                             })
                             .collect()
                     };
-                    let summary_snapshot =
-                        crate::summary_snapshot::GenerationSummarySnapshot::build(
-                            gen_id,
-                            &live_file_inputs,
-                            live_symbol_names,
-                            &unresolved_inputs,
-                        )
-                        .map_err(refusal)?;
-                    let summary_blob = summary_snapshot.encode_snapshot().map_err(refusal)?;
-                    tx.execute(
-                        "INSERT OR REPLACE INTO generation_summary_snapshots
+                let summary_snapshot = crate::summary_snapshot::GenerationSummarySnapshot::build(
+                    gen_id,
+                    &live_file_inputs,
+                    live_symbol_names,
+                    &unresolved_inputs,
+                )
+                .map_err(refusal)?;
+                let summary_blob = summary_snapshot.encode_snapshot().map_err(refusal)?;
+                tx.execute(
+                    "INSERT OR REPLACE INTO generation_summary_snapshots
                  (generation_id, format_version, snapshot_blob)
                  VALUES (?1, ?2, ?3)",
                         params![
@@ -6479,10 +6393,7 @@ impl Store {
                         .query_row(params![payload_id], |r| r.get(0))?;
                     let stored_blocks: i64 = tx
                         .prepare_cached(
-                            "SELECT COALESCE(
-                                (SELECT block_count FROM payload_clone_blobs WHERE payload_id = ?1),
-                                (SELECT COUNT(*) FROM payload_clone_blocks WHERE payload_id = ?1)
-                             )",
+                            "SELECT COUNT(*) FROM payload_clone_blocks WHERE payload_id = ?1",
                         )?
                         .query_row(params![payload_id], |r| r.get(0))?;
                     if stored_nodes == symbol_count
@@ -6682,9 +6593,14 @@ impl Store {
 
                     {
                         let _charge = charge(&mut spent.nodes);
-                        let mut rows = Vec::new();
+                        let mut block_stmt = tx.prepare_cached(
+                            "INSERT INTO payload_clone_blocks
+                                (payload_id, ord_in_file, owner_name, owner_qualified_name, block_kind,
+                                 span_start, span_end, body_exact, body_structural, body_nodes, body_sketch)
+                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+                        )?;
                         while let Some((
-                            _ord_in_file,
+                            ord_in_file,
                             owner_name,
                             owner_qualified_name,
                             block_kind,
@@ -6696,7 +6612,9 @@ impl Store {
                             body_sketch,
                         )) = blocks_cursor.next_for_ord(ord)?
                         {
-                            rows.push(crate::payload_codec::StoredCloneBlockRow {
+                            block_stmt.execute(params![
+                                payload_id,
+                                ord_in_file,
                                 owner_name,
                                 owner_qualified_name,
                                 block_kind,
@@ -6706,22 +6624,6 @@ impl Store {
                                 body_structural,
                                 body_nodes,
                                 body_sketch,
-                            });
-                        }
-                        if !rows.is_empty() {
-                            let blob = crate::payload_codec::encode_clone_blocks_blob(&rows)?;
-                            let block_count = i64::try_from(rows.len()).map_err(|error| {
-                                rusqlite::Error::ToSqlConversionFailure(Box::new(error))
-                            })?;
-                            tx.prepare_cached(
-                                "INSERT OR REPLACE INTO payload_clone_blobs
-                                    (payload_id, block_count, blocks_blob)
-                                 VALUES (?1, ?2, ?3)",
-                            )?
-                            .execute(params![
-                                payload_id,
-                                block_count,
-                                blob
                             ])?;
                         }
                     }
@@ -6845,6 +6747,7 @@ impl Store {
         }
         loop_result
     }
+
 
     /// Load all live resolved edges from `edge_rows WHERE valid_to IS NULL`
     /// inside an active commit transaction. Only called when
@@ -6976,86 +6879,7 @@ impl Store {
             let count: i64 = row.get(1)?;
             out.insert(label, usize::try_from(count).unwrap_or(0));
         }
-        if Self::relation_is_table(&conn, "generation_unresolved_blobs")? {
-            if let Some(counts_json) = conn
-                .query_row(
-                    "SELECT counts_json
-                       FROM generation_unresolved_blobs
-                      WHERE generation_id = (SELECT MAX(id) FROM generations)",
-                    [],
-                    |row| row.get::<_, String>(0),
-                )
-                .optional()?
-            {
-                if let Ok(explained) =
-                    serde_json::from_str::<std::collections::BTreeMap<String, usize>>(&counts_json)
-                {
-                    for (label, count) in explained {
-                        *out.entry(label).or_insert(0) += count;
-                    }
-                }
-            }
-        }
         Ok(out)
-    }
-}
-
-/// Zero-copy [`ResolutionView`] wrapper that filters explained unresolved
-/// classifications (`builtin`, `host_global`, `external`, `no_namesake`,
-/// `module_path`) out of `unresolved_rows` while preserving all unattributed
-/// sites (`UNATTRIBUTED_LABELS`) and recording explained counts for
-/// `generation_unresolved_blobs`.
-#[cfg(feature = "parse")]
-struct CompactUnresolvedView<'a, R: ResolutionView> {
-    inner: &'a R,
-    unattributed_indices: Vec<usize>,
-    explained_counts: std::collections::BTreeMap<String, usize>,
-}
-
-#[cfg(feature = "parse")]
-impl<'a, R: ResolutionView> CompactUnresolvedView<'a, R> {
-    fn new(inner: &'a R) -> Self {
-        let total = inner.unresolved_count();
-        let mut unattributed_indices = Vec::new();
-        let mut explained_counts = std::collections::BTreeMap::new();
-        for idx in 0..total {
-            let item = inner.unresolved_at(idx);
-            if item.class.is_explained() {
-                *explained_counts
-                    .entry(item.class.label().to_string())
-                    .or_insert(0) += 1;
-            } else {
-                unattributed_indices.push(idx);
-            }
-        }
-        Self {
-            inner,
-            unattributed_indices,
-            explained_counts,
-        }
-    }
-}
-
-#[cfg(feature = "parse")]
-impl<R: ResolutionView> ResolutionView for CompactUnresolvedView<'_, R> {
-    fn edge_count(&self) -> usize {
-        self.inner.edge_count()
-    }
-
-    fn unresolved_count(&self) -> usize {
-        self.unattributed_indices.len()
-    }
-
-    fn edge_at(&self, index: usize) -> devmap_resolve::interned::EdgeRef<'_> {
-        self.inner.edge_at(index)
-    }
-
-    fn unresolved_at(&self, index: usize) -> devmap_resolve::interned::UnresolvedRef<'_> {
-        self.inner.unresolved_at(self.unattributed_indices[index])
-    }
-
-    fn budget_gaps_view(&self) -> Vec<devmap_resolve::ResolutionBudgetGap> {
-        self.inner.budget_gaps_view()
     }
 }
 

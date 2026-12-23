@@ -2233,31 +2233,7 @@ CREATE VIRTUAL TABLE IF NOT EXISTS ask_body_fts USING fts5(
 );
 "#;
 
-/// v46: compact dictionary-compressed extraction payloads (`DMD1`), compact
-/// per-payload clone-block blobs (`payload_clone_blobs`), compact CSR edge
-/// snapshot v2, and compact per-generation unresolved summary blobs
-/// (`generation_unresolved_blobs`).
-///
-/// Raises `MIN_READER_SCHEMA_VERSION` to 46 because v30..v45 readers cannot
-/// decode `DMD1` dictionary-compressed extraction frames or v2 CSR edge
-/// snapshots; older readers receive a clear version-mismatch diagnostic.
-pub const MIGRATION_V45_TO_V46: &str = r#"
-CREATE TABLE IF NOT EXISTS payload_clone_blobs (
-    payload_id  INTEGER PRIMARY KEY REFERENCES file_payloads(payload_id),
-    block_count INTEGER NOT NULL,
-    blocks_blob BLOB NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS generation_unresolved_blobs (
-    generation_id  INTEGER PRIMARY KEY,
-    format_version INTEGER NOT NULL,
-    total_count    INTEGER NOT NULL,
-    counts_json    TEXT NOT NULL,
-    rows_blob      BLOB NOT NULL
-) WITHOUT ROWID;
-"#;
-
-pub const CURRENT_SCHEMA_VERSION: i32 = 46;
+pub const CURRENT_SCHEMA_VERSION: i32 = 45;
 
 /// The oldest reader schema that can read a store this binary writes.
 ///
@@ -2289,7 +2265,7 @@ pub const CURRENT_SCHEMA_VERSION: i32 = 46;
 ///
 /// Writers stay exact-match: a binary never migrates or writes a store newer
 /// than itself, whatever this floor says.
-pub const MIN_READER_SCHEMA_VERSION: i32 = 46;
+pub const MIN_READER_SCHEMA_VERSION: i32 = 30;
 
 /// `(schema, floor)` for every schema since the floor was introduced, oldest
 /// first. The last row must be `(CURRENT_SCHEMA_VERSION,
@@ -2316,7 +2292,6 @@ pub const SCHEMA_READER_FLOORS: &[(i32, i32)] = &[
     (43, 30),
     (44, 30),
     (45, 30),
-    (46, 46),
 ];
 
 /// Where a writer records [`MIN_READER_SCHEMA_VERSION`].
@@ -2538,8 +2513,6 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     MIGRATION_V43_TO_V44,
     // v45 adds `ask_body_fts` for bounded symbol body-token BM25 seeding.
     MIGRATION_V44_TO_V45,
-    // v46 adds compact per-payload clone blobs and per-generation unresolved summary blobs.
-    MIGRATION_V45_TO_V46,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,

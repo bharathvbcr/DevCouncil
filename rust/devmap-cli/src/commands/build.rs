@@ -1113,26 +1113,26 @@ fn run_build(
                                                     let delta_persist = if delta_resolver
                                                         .can_snapshot()
                                                     {
-                                                        let snapshot_or_patch = if !resolver_mutated
-                                                        {
-                                                            Ok((None, None))
-                                                        } else if should_compact_resolver {
-                                                            encode_resolver_snapshot_zst(
-                                                                &delta_resolver,
-                                                            )
-                                                            .map(|blob| (Some(blob), None))
-                                                        } else {
-                                                            Ok((
-                                                                None,
-                                                                Some(DeltaResolverPatchPersist {
-                                                                    changed_paths: changed_paths
-                                                                        .clone(),
-                                                                    prior_hashes:
-                                                                        previous_changed_hashes
+                                                        let snapshot_or_patch =
+                                                            if !resolver_mutated {
+                                                                Ok((None, None))
+                                                            } else if should_compact_resolver {
+                                                                encode_resolver_snapshot_zst(
+                                                                    &delta_resolver,
+                                                                )
+                                                                .map(|blob| (Some(blob), None))
+                                                            } else {
+                                                                Ok((
+                                                                    None,
+                                                                    Some(DeltaResolverPatchPersist {
+                                                                        changed_paths: changed_paths
                                                                             .clone(),
-                                                                }),
-                                                            ))
-                                                        };
+                                                                        prior_hashes:
+                                                                            previous_changed_hashes
+                                                                                .clone(),
+                                                                    }),
+                                                                ))
+                                                            };
                                                         match (
                                                             snapshot_or_patch,
                                                             encode_seam_state_zst(
@@ -2397,9 +2397,6 @@ fn run_build(
     // Remove temporary SQLite staging file immediately after the generation
     // commits (and before `std::mem::forget` at exit).
     drop(staging_db);
-    if gen_id == 1 {
-        let _ = store.compact_cold_build();
-    }
     // Standard builds persist SQLite delta metadata (`delta_resolution_meta` +
     // `delta_file_state`) inside the transaction above and atomically write the
     // digest-bound `resolver-snapshot.bin.zst` sidecar beside `devmap.sqlite`.

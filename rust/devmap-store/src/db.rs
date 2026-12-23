@@ -1121,12 +1121,6 @@ pub struct Store {
     /// `WiredTo` edges) rather than the full corpus. Consumed and reset by
     /// the next `save_generation_*` call.
     scoped_resolution_slice: std::sync::atomic::AtomicBool,
-    /// One-shot hint set by CLI/daemon builders to persist explained unresolved
-    /// sites (`builtin`, `host_global`, `external`, `no_namesake`, `module_path`)
-    /// as a compact `generation_unresolved_blobs` summary instead of expanding
-    /// them into `unresolved_rows` + `unresolved_texts`. Consumed and reset by
-    /// the next `save_generation_*` call.
-    compact_explained_unresolved: std::sync::atomic::AtomicBool,
     /// Number of `delta_file_state` rows decoded by
     /// `load_delta_resolution_edges*` on this handle.
     delta_file_state_rows_decoded: std::sync::atomic::AtomicU64,
@@ -3954,20 +3948,6 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "body_structural",
             "body_nodes",
             "body_sketch",
-        ],
-    ),
-    (
-        "payload_clone_blobs",
-        &["payload_id", "block_count", "blocks_blob"],
-    ),
-    (
-        "generation_unresolved_blobs",
-        &[
-            "generation_id",
-            "format_version",
-            "total_count",
-            "counts_json",
-            "rows_blob",
         ],
     ),
     (

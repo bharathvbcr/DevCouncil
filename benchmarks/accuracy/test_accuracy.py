@@ -1432,7 +1432,6 @@ class AccuracyMetricsTest(unittest.TestCase):
 
         def _write_fixture(root: Path, *, run_date: str = "2026-12-21", repeats: int = 3, repos: list[str] | None = None, null_spread: bool = False) -> tuple[Path, Path]:
             repos = repos if repos is not None else ["lz4", "gson"]
-            root.mkdir(parents=True, exist_ok=True)
             corpus_path = root / "corpus.json"
             corpus_path.write_text(json.dumps({"repositories": [{"name": "lz4"}, {"name": "gson"}]}))
             results_dir = root / "results"
