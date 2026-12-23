@@ -326,3 +326,37 @@ pub fn caller_entry(items: &[i64]) -> i64 {
 		t.Fatalf("expected BlastASTSubject with nil client to fail closed")
 	}
 }
+
+// A subject hashed over a cut blast would not move when a symbol that was cut
+// does, so a cut answer must refuse, and callers fall back to the tree subject.
+func TestBlastASTSubjectRefusesACutBlast(t *testing.T) {
+	root := t.TempDir()
+	t.Setenv(devmap.DevmapHomeEnv, "")
+	dbPath := filepath.Join(root, ".devmap", "codeintel", "devmap.sqlite")
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(dbPath, []byte("sqlite"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	gitExec(t, root, "init", "-b", "main")
+	bin := writeFakeDevMap(t, `
+for arg in "$@"; do
+  case "$arg" in
+    status)
+      echo '{"db_path":"/tmp/devmap.sqlite","generation_id":4,"node_count":42,"edge_count":15,"pending_count":0,"quarantined_count":0,"is_fresh":true,"schema_version":31,"expected_schema_version":31,"host_contract_version":2,"reader_ready":true,"query_ready":true,"capabilities":{"blast":true}}'
+      exit 0
+      ;;
+    blast)
+      echo '{"change":"a..b","complete":true,"changed_files":[],"seeds":[],"impacted":[],"tests":[],"unavailable":[],"unattributed":[],"truncated":true,"result_truncation":{"arrays":[{"pointer":"/impacted","kept":0,"total":9}],"arrays_total":1,"budget_bytes":10,"original_bytes":20}}'
+      exit 0
+      ;;
+  esac
+done
+echo '{}'
+`)
+	subject, err := BlastASTSubject(context.Background(), root, "HEAD~1", devmap.New(bin, root))
+	if err == nil || !strings.Contains(err.Error(), "result_truncation") {
+		t.Fatalf("subject=%q err=%v, want a refusal naming the cut", subject, err)
+	}
+}

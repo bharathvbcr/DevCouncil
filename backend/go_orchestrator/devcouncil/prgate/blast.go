@@ -35,6 +35,10 @@ const (
 	BlastDegNoPostImageLines      = "blast_no_post_image_lines"
 	BlastDegOutsideEverySymbol    = "blast_outside_every_symbol"
 	BlastDegIncompleteUnexplained = "blast_incomplete_unexplained"
+	// BlastDegResultTruncated: devmap cut lists out of its answer to fit a JSON
+	// byte budget. Full-suite fallback proof does not resolve it: that covers a
+	// walk that stopped early, not an answer the gate did not receive.
+	BlastDegResultTruncated = "blast_result_truncated"
 
 	BlastNoticeImpactIncomplete   = "blast_impact_incomplete"
 	BlastNoticeTestsIncomplete    = "blast_affected_tests_incomplete"
@@ -98,8 +102,8 @@ func QualifyBlastWithPolicy(blast *devmap.Blast, blastErr error, headSHA string,
 //   - owners_unavailable -> advisory Notice.
 //   - file_not_indexed, file_renamed, deleted no_post_image_lines,
 //     basis_mismatch, content_unavailable, beyond_end_of_file, unexplained
-//     blast.Complete==false, or any unknown unavailable/unattributed kind ->
-//     non-waivable Degraded.
+//     blast.Complete==false, an answer cut to fit a byte budget, or any unknown
+//     unavailable/unattributed kind -> non-waivable Degraded.
 func QualifyBlastWithPolicyAndMap(blast *devmap.Blast, blastErr error, headSHA string, policy BlastPolicy, m *repomap.Map) BlastQualification {
 	fullSuiteValid := policy.FullSuiteVerifiedSHA != "" &&
 		gitrev.IsSHA40(policy.FullSuiteVerifiedSHA) &&
@@ -191,7 +195,7 @@ func QualifyBlastWithPolicyAndMap(blast *devmap.Blast, blastErr error, headSHA s
 	}
 
 	q.Available = true
-	q.Complete = blast.Complete
+	q.Complete = blast.Complete && blast.Truncation == nil
 	q.ChangedFilesCount = len(blast.ChangedFiles)
 	q.SeedsCount = len(blast.Seeds)
 	q.ImpactedCount = len(blast.Impacted)
@@ -323,6 +327,11 @@ func QualifyBlastWithPolicyAndMap(blast *devmap.Blast, blastErr error, headSHA s
 				Path:    sig.Path,
 				Message: "Changed range falls beyond indexed file length.",
 			})
+		case devmap.BlastSignalKindResultTruncated:
+			q.Degraded = append(q.Degraded, DegradedItem{
+				Code:    BlastDegResultTruncated,
+				Message: blastTruncationMessage(blast.Truncation),
+			})
 		case devmap.BlastSignalKindIncompleteUnexplained:
 			q.Degraded = append(q.Degraded, DegradedItem{
 				Code:    BlastDegIncompleteUnexplained,
@@ -421,6 +430,37 @@ func redactSecretDir(dir string) string {
 		return policy.WithheldSecretPath
 	}
 	return dir
+}
+
+// blastTruncationLists are the lists a truncation message names by name. The
+// pointer comes from the producer; only these fixed words reach the report.
+var blastTruncationLists = []string{"changed_files", "seeds", "impacted", "tests", "files", "modules", "unattributed", "unavailable", "owners"}
+
+// blastTruncationMessage describes a byte-budget cut in fixed vocabulary and
+// numbers only.
+func blastTruncationMessage(tr *devmap.BlastTruncation) string {
+	var cut []string
+	named := 0
+	for _, list := range blastTruncationLists {
+		for _, a := range tr.Arrays {
+			if a.Pointer == "/"+list {
+				named++
+				cut = append(cut, fmt.Sprintf("%s kept %d of %d", list, a.Kept, a.Total))
+				break
+			}
+		}
+	}
+	if len(tr.Arrays) == 0 {
+		cut = append(cut, "the lists cut were not named")
+	} else if other := max(tr.ArraysTotal, len(tr.Arrays)) - named; other > 0 {
+		cut = append(cut, fmt.Sprintf("%d other list(s) cut", other))
+	}
+	budget := "a byte budget"
+	if tr.BudgetBytes > 0 {
+		budget = fmt.Sprintf("a %d-byte budget (%d bytes uncut)", tr.BudgetBytes, tr.OriginalBytes)
+	}
+	return fmt.Sprintf("DevMap cut its blast answer to fit %s: %s; changed files, impact and affected tests are a lower bound.",
+		budget, strings.Join(cut, ", "))
 }
 
 func summarizeBlastSubsystems(blast *devmap.Blast, m *repomap.Map) ([]SubsystemBlast, []string) {

@@ -297,6 +297,11 @@ func TestCollectDevMapConeClassifiesBlastCompletenessFailClosed(t *testing.T) {
 			wantIncomplete: true,
 		},
 		{
+			name:           "result_truncated",
+			blastJSON:      `{"change":"` + change + `","complete":true,"changed_files":[],"seeds":[],"impacted":[],"tests":[],"unavailable":[],"unattributed":[],"truncated":true,"result_truncation":{"arrays":[{"pointer":"/seeds","kept":0,"total":9}],"arrays_total":1,"budget_bytes":10,"original_bytes":20}}`,
+			wantIncomplete: true,
+		},
+		{
 			name:           "file_renamed",
 			blastJSON:      `{"change":"` + change + `","complete":false,"changed_files":[],"seeds":[],"impacted":[],"tests":[],"unavailable":[{"kind":"change_unattributed"}],"unattributed":[{"path":"pkg/old.go","reason":{"kind":"file_renamed"}}]}`,
 			wantIncomplete: true,

@@ -990,6 +990,12 @@ func (c *Client) mapWarmToolArgs(ctx context.Context, stdin []byte, args []strin
 		// Expected CLI shapes:
 		//   ["blast", ("--since"|"--at", "<val>"), ("--depth", "<D>")?]
 		//   ["blast", ("--since=<val>"|"--at=<val>"), ("--depth", "<D>")?]
+		// each with an optional trailing "--max-json-bytes=<N>". The tool has no
+		// such argument: it caps the result itself and marks what it cut, and
+		// BlastWithDepth re-asks the CLI when it did.
+		if last := len(args) - 1; strings.HasPrefix(args[last], maxJSONBytesFlag) {
+			args = args[:last]
+		}
 		toolArgs := map[string]any{"repo_path": c.Root}
 		idx := 1
 		if idx >= len(args) {

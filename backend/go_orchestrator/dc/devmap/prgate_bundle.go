@@ -131,6 +131,8 @@ func DecodePRGateBundle(raw []byte) (*PRGateBundle, error) {
 		ShapeCheckError       *string         `json:"shape_check_error"`
 		AccessProvenance      json.RawMessage `json:"access_provenance"`
 		AccessProvenanceError *string         `json:"access_provenance_error"`
+		Truncated             json.RawMessage `json:"truncated"`
+		ResultTruncation      json.RawMessage `json:"result_truncation"`
 	}
 	if err := json.Unmarshal(trimmed, &w); err != nil {
 		return nil, fmt.Errorf("decode devmap prgate-bundle: %w", err)
@@ -141,6 +143,15 @@ func DecodePRGateBundle(raw []byte) (*PRGateBundle, error) {
 			got = *w.Schema
 		}
 		return nil, fmt.Errorf("unexpected prgate-bundle schema %q (want %q)", got, PRGateBundleSchemaVersion)
+	}
+
+	// The cut is made on the whole document, so it can fall in any stage's list
+	// of findings, and the stage reads as clean without them. No stage of a cut
+	// bundle is trusted.
+	if tr, err := decodeBlastTruncation(w.Truncated, w.ResultTruncation); err != nil {
+		return nil, fmt.Errorf("prgate-bundle: %w", err)
+	} else if tr != nil {
+		return nil, fmt.Errorf("devmap cut the prgate-bundle answer from %d bytes to fit a %d-byte budget; its stages cannot be read as complete", tr.OriginalBytes, tr.BudgetBytes)
 	}
 
 	bundle := &PRGateBundle{

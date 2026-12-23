@@ -538,6 +538,14 @@ func TestIsBaseBlastDisjointFromPRFailClosedCases(t *testing.T) {
 		t.Fatalf("expected Complete=false to fail closed")
 	}
 
+	// A cut answer must fail closed though Complete is true and what survived is
+	// disjoint: the elements that were cut are the ones that could intersect.
+	cut := cleanBlast()
+	cut.Truncation = &devmap.BlastTruncation{ArraysTotal: 1, Arrays: []devmap.BlastTruncatedArray{{Pointer: "/impacted", Kept: 1, Total: 9}}}
+	if isBaseBlastDisjointFromPR(cut, headSHA, baseDiff, prFiles, prSymbols) {
+		t.Fatalf("expected a truncated blast to fail closed")
+	}
+
 	// Non-empty Unavailable must fail closed even if Complete is erroneously true.
 	withUnavailable := cleanBlast()
 	withUnavailable.Unavailable = []devmap.BlastUnavailable{{Kind: "impact_incomplete"}}

@@ -332,6 +332,11 @@ func CheckRemoteClaimCollisions(ctx context.Context, git *proc.GitSession, blast
 		if matches != nil {
 			res.Collisions = matches
 		}
+		if len(peerClaims) > 0 && blast.Truncation.Cut("/seeds") {
+			// What matched is real; the seeds that were cut were not compared.
+			res.Incomplete = true
+			res.IncompleteReason = "blast_seeds_truncated"
+		}
 	}
 	return res
 }

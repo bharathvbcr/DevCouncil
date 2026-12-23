@@ -265,4 +265,12 @@ func TestCheckRemoteClaimCollisionsRealGitRepo(t *testing.T) {
 	if len(res.Collisions) != 1 || res.Collisions[0].Path != "a.go" || res.Collisions[0].PeerHeadSHA != peerSHA {
 		t.Fatalf("unexpected collisions: %+v", res.Collisions)
 	}
+
+	// Seeds devmap cut to fit a byte budget were never compared: the match that
+	// survived stands, and the check says it is incomplete.
+	blast.Truncation = &devmap.BlastTruncation{ArraysTotal: 1, Arrays: []devmap.BlastTruncatedArray{{Pointer: "/seeds", Kept: 1, Total: 9}}}
+	res = CheckRemoteClaimCollisions(context.Background(), gitSess, blast, headSHA, baseSHA)
+	if len(res.Collisions) != 1 || !res.Incomplete || res.IncompleteReason != "blast_seeds_truncated" {
+		t.Fatalf("cut seeds: %+v", res)
+	}
 }

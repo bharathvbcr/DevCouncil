@@ -866,7 +866,7 @@ func (r *CLIRunner) RunSuite(ctx context.Context, req RunRequest) (SuiteResult, 
 	result.Verify = deriveVerifyReportFromRange(req.BaseSHA, req.HeadSHA, pipeRes.Range, pipeRes.RangeGitErr)
 	result.ExactDiffDigest = diffDigest
 	if pipeRes.Report.Blast.Complete && !pipeRes.Report.Blast.Error && len(pipeRes.Report.Blast.Degraded) == 0 &&
-		pipeRes.Blast != nil && pipeRes.Blast.Complete && len(pipeRes.Blast.Unavailable) == 0 && len(pipeRes.Blast.Unattributed) == 0 {
+		pipeRes.Blast != nil && pipeRes.Blast.Complete && pipeRes.Blast.Truncation == nil && len(pipeRes.Blast.Unavailable) == 0 && len(pipeRes.Blast.Unattributed) == 0 {
 		result.BlastComplete = true
 		result.ImpactedFiles = extractBlastImpactedFiles(pipeRes.Blast, pipeRes.Report.Blast.AffectedTests)
 		result.TouchedSymbols = extractBlastTouchedSymbols(pipeRes.Blast)
@@ -1530,7 +1530,7 @@ func (r *CLIRunner) verifyBaseDriftDisjointWithDevMap(
 
 // isBaseBlastDisjointFromPR validates a `devmap blast --since <driftFromSHA>`
 // result for rebase verdict reuse, failing closed whenever the blast is
-// incomplete, has any Unavailable or Unattributed entries, misses any
+// incomplete or cut, has any Unavailable or Unattributed entries, misses any
 // base-diff file, or intersects the cached PR file/symbol footprint.
 func isBaseBlastDisjointFromPR(
 	baseBlast *devmap.Blast,
@@ -1542,7 +1542,7 @@ func isBaseBlastDisjointFromPR(
 	if baseBlast == nil || !strings.EqualFold(baseBlast.Head(), expectedHeadSHA) {
 		return false
 	}
-	if !baseBlast.Complete || len(baseBlast.Unavailable) > 0 || len(baseBlast.Unattributed) > 0 {
+	if !baseBlast.Complete || baseBlast.Truncation != nil || len(baseBlast.Unavailable) > 0 || len(baseBlast.Unattributed) > 0 {
 		return false
 	}
 	blastChanged := make(map[string]struct{}, len(baseBlast.ChangedFiles))

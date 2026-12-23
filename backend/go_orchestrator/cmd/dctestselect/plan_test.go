@@ -441,6 +441,16 @@ func TestPartialCoverageAndUnexplainedIncompleteBlastRunEverything(t *testing.T)
 		wantEverything(t, BuildPlan(in), "partial_coverage")
 	})
 
+	t.Run("result_truncated", func(t *testing.T) {
+		in := inputs(withChanged("rust/ca/src/engine.rs"), withTests("rust/ca/src/engine.rs"))
+		in.Blast.Truncation = &devmap.BlastTruncation{ArraysTotal: 1, Arrays: []devmap.BlastTruncatedArray{{Pointer: "/tests", Kept: 1, Total: 9}}}
+		p := BuildPlan(in)
+		wantEverything(t, p, "result_truncated")
+		if p.Blast == nil || p.Blast.Complete {
+			t.Errorf("the plan recorded a cut blast as complete: %+v", p.Blast)
+		}
+	})
+
 	t.Run("unexplained_incomplete", func(t *testing.T) {
 		in := inputs(withChanged("rust/ca/src/engine.rs"), withTests("rust/ca/src/engine.rs"))
 		in.Blast.Complete = false

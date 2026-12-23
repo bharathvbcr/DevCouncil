@@ -18,6 +18,16 @@ import (
 // for callers that hand DecodeBlast bytes they read themselves.
 const maxBlastBytes = defaultMaxOutput
 
+// blastJSONBudget is the `--max-json-bytes` BlastWithDepth asks devmap for: the
+// most this reader will take, less the newline devmap writes after the
+// document. Without it devmap applies its CLI default of 256 KiB and cuts a
+// real answer to fit (one 526-file change came to 443,705 bytes and kept 1 of
+// its changed files). An answer that still does not fit arrives marked with
+// `result_truncation`, which DecodeBlast records.
+const blastJSONBudget = maxBlastBytes - 1
+
+const maxJSONBytesFlag = "--max-json-bytes="
+
 // MaxBlastDepth is the deepest walk devmap accepts (MAX_TRAVERSAL_DEPTH in
 // rust/devmap-query). The producer refuses a larger --depth rather than
 // clamping it, and so does BlastWithDepth.
@@ -34,7 +44,9 @@ const maxBlastReasonRunes = 200
 // The producer's own words for incompleteness are `complete` and the
 // `unavailable` list, not `walk_incomplete`, `truncated` or `degraded` (those
 // belong to `affected`), so a reader written against the other shape would see
-// no signal at all and read every partial answer as complete.
+// no signal at all and read every partial answer as complete. The one exception
+// is a byte-budget cut, made by devmap's CLI or MCP output layer after the
+// analysis and recorded in Truncation.
 type Blast struct {
 	// Change is the producer's description of the diff, `<since>..<head sha>`
 	// for a revision range.
@@ -66,6 +78,48 @@ type Blast struct {
 	// indexed seeds with no inbound edges or unresolved-namesake candidates)
 	// that do not make the report incomplete.
 	WalkCaveats []BlastWalkCaveat
+	// Truncation is set when devmap cut lists out of this answer to fit a JSON
+	// byte budget (`result_truncation`, or a bare top-level `truncated`). A cut
+	// touches neither Complete nor Unavailable, so a reader that looks only at
+	// those would take a list holding 1 of 526 changed files for the whole
+	// list. ClassifyCompleteness reports it as a hard failure.
+	Truncation *BlastTruncation
+}
+
+// BlastTruncation is devmap's `result_truncation` marker: the budget the
+// answer was cut to, its size before the cut, and the lists that lost
+// elements, each keeping a prefix of `Total`.
+type BlastTruncation struct {
+	BudgetBytes   int64
+	OriginalBytes int64
+	// Arrays names cut lists one by one, at most 64 of them; ArraysTotal
+	// counts all of them.
+	Arrays      []BlastTruncatedArray
+	ArraysTotal int
+}
+
+// BlastTruncatedArray is one cut list, named by its JSON pointer
+// (`/changed_files`, `/seeds`, ...).
+type BlastTruncatedArray struct {
+	Pointer string
+	Kept    int
+	Total   int
+}
+
+// Cut reports whether the list at pointer may have lost elements. A list the
+// marker names is cut when it kept fewer than it had; a list it does not name
+// is whole only when the marker names every cut list. A marker that names
+// none, or fewer than it counts, leaves every list suspect.
+func (t *BlastTruncation) Cut(pointer string) bool {
+	if t == nil {
+		return false
+	}
+	for _, a := range t.Arrays {
+		if a.Pointer == pointer {
+			return a.Kept < a.Total
+		}
+	}
+	return len(t.Arrays) == 0 || t.ArraysTotal > len(t.Arrays)
 }
 
 // BlastWalkCaveat is a structured non-fatal diagnostic recorded during a
@@ -280,6 +334,10 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 		} `json:"unattributed"`
 		Unavailable *[]json.RawMessage `json:"unavailable"`
 		WalkCaveats []BlastWalkCaveat  `json:"walk_caveats"`
+		// Read raw so that a marker of the wrong shape is refused rather
+		// than decoded as absent.
+		Truncated        json.RawMessage `json:"truncated"`
+		ResultTruncation json.RawMessage `json:"result_truncation"`
 	}
 	if err := json.Unmarshal(trimmed, &w); err != nil {
 		return nil, fmt.Errorf("devmap blast returned unparseable output: %w", err)
@@ -416,7 +474,62 @@ func DecodeBlast(raw []byte) (*Blast, error) {
 			Found: found, Reason: reason, Raw: entry,
 		})
 	}
+	tr, err := decodeBlastTruncation(w.Truncated, w.ResultTruncation)
+	if err != nil {
+		return nil, err
+	}
+	b.Truncation = tr
 	return b, nil
+}
+
+// decodeBlastTruncation reads devmap's byte-budget cut marker. Absent, the
+// answer was not cut. Present, it must be readable: a marker this reader
+// ignored is an answer cut to fit read as a whole one.
+func decodeBlastTruncation(truncated, marker json.RawMessage) (*BlastTruncation, error) {
+	cut := false
+	if len(truncated) > 0 {
+		if err := json.Unmarshal(truncated, &cut); err != nil || bytes.Equal(bytes.TrimSpace(truncated), []byte("null")) {
+			return nil, fmt.Errorf("devmap truncated is not a boolean: %s", truncated)
+		}
+	}
+	if len(marker) == 0 {
+		if cut {
+			// Cut, with no account of what: every list is suspect.
+			return &BlastTruncation{}, nil
+		}
+		return nil, nil
+	}
+	var m struct {
+		Arrays *[]struct {
+			Pointer string `json:"pointer"`
+			Kept    *int   `json:"kept"`
+			Total   *int   `json:"total"`
+		} `json:"arrays"`
+		ArraysTotal   *int   `json:"arrays_total"`
+		BudgetBytes   *int64 `json:"budget_bytes"`
+		OriginalBytes *int64 `json:"original_bytes"`
+	}
+	trimmed := bytes.TrimSpace(marker)
+	if len(trimmed) == 0 || trimmed[0] != '{' {
+		return nil, fmt.Errorf("devmap result_truncation is not an object: %s", marker)
+	}
+	if err := json.Unmarshal(trimmed, &m); err != nil {
+		return nil, fmt.Errorf("devmap result_truncation is unreadable: %w", err)
+	}
+	if m.Arrays == nil || m.ArraysTotal == nil || m.BudgetBytes == nil || m.OriginalBytes == nil {
+		return nil, errors.New("devmap result_truncation lacks arrays, arrays_total, budget_bytes or original_bytes; what was cut cannot be qualified")
+	}
+	if *m.ArraysTotal < len(*m.Arrays) {
+		return nil, fmt.Errorf("devmap result_truncation counts %d cut lists and names %d", *m.ArraysTotal, len(*m.Arrays))
+	}
+	t := &BlastTruncation{BudgetBytes: *m.BudgetBytes, OriginalBytes: *m.OriginalBytes, ArraysTotal: *m.ArraysTotal}
+	for i, a := range *m.Arrays {
+		if a.Pointer == "" || a.Kept == nil || a.Total == nil || *a.Kept < 0 || *a.Kept > *a.Total {
+			return nil, fmt.Errorf("devmap result_truncation.arrays[%d] is not a cut list", i)
+		}
+		t.Arrays = append(t.Arrays, BlastTruncatedArray{Pointer: a.Pointer, Kept: *a.Kept, Total: *a.Total})
+	}
+	return t, nil
 }
 
 // checkRepoPath accepts a slash-separated path inside the repository. A path
@@ -483,6 +596,11 @@ func (c *Client) Blast(ctx context.Context, since string) (*Blast, error) {
 // The revision is attached with `=` and refused when it could be read as a
 // flag, because it arrives from CI context and a value of `-x` would otherwise
 // be parsed by clap as an option and answer for a different question.
+//
+// `--max-json-bytes` raises devmap's 256 KiB default to what this reader can
+// hold. A devmap that predates the flag refuses it, and the call fails naming
+// why. The warm MCP server takes no such flag and caps a result at 64 KiB, so a
+// warm answer that came back cut is asked for once more from the CLI.
 func (c *Client) BlastWithDepth(ctx context.Context, since string, depth int) (*Blast, error) {
 	if since == "" || strings.HasPrefix(since, "-") || strings.ContainsAny(since, "\x00\r\n") {
 		return nil, fmt.Errorf("blast --since needs a revision, got %q", since)
@@ -494,9 +612,35 @@ func (c *Client) BlastWithDepth(ctx context.Context, since string, depth int) (*
 	if depth > 0 {
 		args = append(args, "--depth", strconv.Itoa(depth))
 	}
+	budget := blastJSONBudget
+	if c.maxOutput > 1 && c.maxOutput-1 < budget {
+		budget = c.maxOutput - 1
+	}
+	args = append(args, maxJSONBytesFlag+strconv.Itoa(budget))
+
 	var raw json.RawMessage
-	if _, err := c.decode(ctx, &raw, c.Timeout, args...); err != nil {
+	_, warm, err := c.decodeWithSource(ctx, &raw, c.Timeout, nil, args...)
+	if err != nil {
+		return nil, blastFlagError(err)
+	}
+	b, err := DecodeBlast(raw)
+	if err != nil || !warm || b.Truncation == nil {
+		return b, err
+	}
+	out, err := c.invoke(ctx, c.Timeout, nil, args...)
+	if err != nil {
 		return nil, err
 	}
-	return DecodeBlast(raw)
+	if out.runErr != nil {
+		return nil, blastFlagError(out.failure(args[0]))
+	}
+	return DecodeBlast(out.stdout)
+}
+
+// blastFlagError names the cause when devmap refused --max-json-bytes itself.
+func blastFlagError(err error) error {
+	if strings.Contains(err.Error(), "unexpected argument '--max-json-bytes") {
+		return fmt.Errorf("%w; this devmap predates --max-json-bytes: install the devmap built from this release", err)
+	}
+	return err
 }
