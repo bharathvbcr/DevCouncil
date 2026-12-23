@@ -1,5 +1,6 @@
 //! PowerShell declarations: `function`, `filter`, `workflow`, `class`, methods, and `enum`.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use crate::model::SymbolKind;

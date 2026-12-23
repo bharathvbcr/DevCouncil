@@ -37,6 +37,7 @@
 
 use std::collections::HashSet;
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use super::scope::{

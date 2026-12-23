@@ -28,6 +28,7 @@
 //! shape that keeps edges resolving, and it over-approximates in the direction
 //! that cannot propose deleting live code.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use crate::model::SymbolKind;
@@ -73,7 +74,7 @@ fn clause_name(node: Node, source: &str) -> Option<String> {
 /// call site spells it with the quotes, and nothing downstream strips them.
 /// Refusing it drops a symbol rather than emitting one whose name no edge can
 /// match.
-fn named_atom(node: Node, field: &str, source: &str) -> Option<String> {
+fn named_atom(node: Node, field: &'static str, source: &str) -> Option<String> {
     let name = get_child_text(node, field, source)?;
     is_callee_identity(&name).then_some(name)
 }

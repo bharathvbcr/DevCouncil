@@ -6,6 +6,7 @@
 //! and is refused: emitting the expansion's text would invent a specifier the
 //! author never wrote.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use super::file_import;

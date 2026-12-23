@@ -302,7 +302,7 @@ pub(super) fn js_receiver_kind(function_node: Node) -> Option<ReceiverKind> {
 /// The receiver named by `field` on `node`, as an identity.
 pub(super) fn receiver_from_field(
     node: Node,
-    field: &str,
+    field: &'static str,
     source: &str,
     depth: usize,
 ) -> Option<String> {

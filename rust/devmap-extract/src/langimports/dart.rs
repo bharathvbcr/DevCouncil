@@ -6,6 +6,7 @@
 //! applies; extraction keeps the URI whole so that mapping has something to
 //! work from.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use super::{file_import, first_string_literal};

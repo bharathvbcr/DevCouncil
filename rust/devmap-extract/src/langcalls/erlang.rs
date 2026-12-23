@@ -38,6 +38,7 @@
 //! direction that cannot. Their callee is the bare atom the reference names, so
 //! the edge joins to exactly the symbol `langdecl::erlang` emitted.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};

@@ -29,6 +29,7 @@
 //! confidence — a self-loop that is not merely unresolved but wrong, and the
 //! same refusal Java's `super.` and C#'s `base.` already make.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};

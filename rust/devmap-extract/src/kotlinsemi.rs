@@ -63,6 +63,7 @@
 
 use std::time::Instant;
 
+use crate::node_fast::NodeExt;
 use tree_sitter::{Node, Parser, Tree};
 
 use crate::model::TextRange;

@@ -30,6 +30,7 @@
 //! declaration arm. The shared helper mirrors that arm's own tables; the
 //! per-language disagreements it exists to avoid are listed there.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use super::scope::{

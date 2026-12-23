@@ -21,6 +21,7 @@
 //! skipped, so a reader cannot take its absence for "nothing else was written".
 
 use crate::model::{JsObjectFact, JsObjectPart};
+use crate::node_fast::NodeExt;
 use crate::treesitter::{is_module_level, push_named_children, walk_deadline_passed};
 use std::collections::HashSet;
 use tree_sitter::Node;
@@ -236,7 +237,7 @@ fn occurrence_fact(ident: Node, source: &str) -> Option<JsObjectFact> {
             parts,
         })
     };
-    let is_child = |field: &str, of: Node| {
+    let is_child = |field: &'static str, of: Node| {
         of.child_by_field_name(field)
             .is_some_and(|child| child.id() == node.id())
     };

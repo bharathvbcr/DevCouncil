@@ -75,6 +75,8 @@ pub use git_metadata::{git_metadata, GitMetadata};
 // Needs the grammars: a notebook's cells are reconstructed and then handed to
 // the real extractor, so this module is only meaningful with `parse` on.
 #[cfg(feature = "parse")]
+mod node_fast;
+#[cfg(feature = "parse")]
 pub mod notebook;
 #[cfg(feature = "parse")]
 mod parent_index;

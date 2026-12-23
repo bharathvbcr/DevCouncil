@@ -11,6 +11,7 @@
 //!   `interface` declarations receive identical symbol keys from both symbol
 //!   emission and `enclosing_emitted_symbol`.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use crate::model::SymbolKind;

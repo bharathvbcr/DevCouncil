@@ -23,6 +23,7 @@
 //! baseline does not record them either — its regex requires a `(` — so this
 //! costs no measured parity.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};

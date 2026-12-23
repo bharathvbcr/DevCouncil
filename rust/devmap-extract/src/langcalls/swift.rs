@@ -32,6 +32,7 @@
 //! one per-file diagnostic, because the file stays `Clean` and would otherwise
 //! carry no trace of it.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};

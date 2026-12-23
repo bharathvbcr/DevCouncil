@@ -33,6 +33,7 @@
 //! shared surface.
 
 use crate::model::ExtractedImport;
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 pub(crate) mod cfamily;

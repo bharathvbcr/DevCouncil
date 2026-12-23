@@ -25,6 +25,7 @@
 //! of its own. It is also what the declaration *means*: `mod foo;` inside a
 //! module declares `self::foo`.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use super::{file_import, unquote};

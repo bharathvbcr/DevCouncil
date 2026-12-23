@@ -71,6 +71,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::time::Instant;
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use crate::languages::{is_svelte_rune, LANGUAGE_SPECS};

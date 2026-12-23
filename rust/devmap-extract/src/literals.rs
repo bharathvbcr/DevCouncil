@@ -14,6 +14,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::OnceLock;
 use std::time::Instant;
 
+use crate::node_fast::NodeExt;
 use tree_sitter::{Language, Node, TreeCursor};
 
 use crate::model::{ExtractedLiteral, ExtractedSymbol, SymbolKind};

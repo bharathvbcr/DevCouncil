@@ -3,6 +3,7 @@
 //! Dynamic paths containing variables (`$PSScriptRoot`, `$path`) or
 //! sub-expressions are skipped so no synthetic import edges are emitted.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use super::{file_import, unquote};

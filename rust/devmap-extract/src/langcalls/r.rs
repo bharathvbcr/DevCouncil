@@ -48,6 +48,7 @@
 //!   code that cannot run.
 
 use crate::model::{ExtractedCall, ExtractedReference, ReferenceKind};
+use crate::node_fast::NodeExt;
 use crate::treesitter::{get_child_text, get_node_text, node_span, split_call_target};
 use tree_sitter::Node;
 

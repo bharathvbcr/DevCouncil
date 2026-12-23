@@ -9,6 +9,7 @@
 //! and not a generic, a tuple, a union or an optional — is the resolver's
 //! decision (`Resolver::admissible_nominal_type`), so the rule has one home.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use crate::model::{ExtractedSymbol, SymbolKind};

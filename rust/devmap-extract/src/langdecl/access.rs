@@ -15,6 +15,7 @@
 //!
 //! The rule here reads the declaration's own modifier list, never its body.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use crate::langdecl::Declaration;

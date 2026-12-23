@@ -37,6 +37,7 @@
 //! is not one of these shapes — answers `None`, which leaves the existing facts
 //! to answer exactly as before.
 
+use crate::node_fast::NodeExt;
 use crate::treesitter::{bounded_parent, get_node_text, rust_type_name};
 use std::collections::HashMap;
 use tree_sitter::Node;

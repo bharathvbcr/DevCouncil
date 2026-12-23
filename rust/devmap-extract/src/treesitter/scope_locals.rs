@@ -61,7 +61,7 @@ pub(super) fn enclosing_scope_node(node: Node) -> Node {
 /// value or a computed key is a use. Every comparison is a direct child
 /// identity, so the check is linear in the pattern's depth.
 pub(super) fn module_binding_is_symbol(node: Node, _source: &str) -> bool {
-    let is_field_child = |parent: Node, field: &str, child: Node| {
+    let is_field_child = |parent: Node, field: &'static str, child: Node| {
         parent
             .child_by_field_name(field)
             .is_some_and(|bound| bound.id() == child.id())
@@ -4713,7 +4713,7 @@ pub(super) fn rust_pattern_binds(pattern: Node, source: &str, name: &str) -> boo
     false
 }
 
-pub(crate) fn get_child_text(node: Node, field: &str, source: &str) -> Option<String> {
+pub(crate) fn get_child_text(node: Node, field: &'static str, source: &str) -> Option<String> {
     node.child_by_field_name(field)
         .map(|n| get_node_text(n, source))
 }

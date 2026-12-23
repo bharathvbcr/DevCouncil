@@ -398,7 +398,7 @@ fn loop_header_declares(header: Node) -> bool {
 /// kinds, so a `true` here says only that the climb may go on; the assignment
 /// above decides.
 fn is_destructured_part(parent: Node, child: Node) -> bool {
-    let is_field = |field: &str| {
+    let is_field = |field: &'static str| {
         parent
             .child_by_field_name(field)
             .is_some_and(|part| part.id() == child.id())
@@ -774,7 +774,7 @@ pub(crate) fn is_js_property_ident(name: &str) -> bool {
 /// suppressed 796 real type references across 342 `.swift` files, because every
 /// parameter type stopped counting as a use. The grammars that genuinely need
 /// the wider rule get a named clause in `is_defining_name` instead.
-pub(super) fn field_contains(parent: Node, field: &str, needle: Node) -> bool {
+pub(super) fn field_contains(parent: Node, field: &'static str, needle: Node) -> bool {
     parent
         .child_by_field_name(field)
         .is_some_and(|haystack| node_contains(haystack, needle))

@@ -10,6 +10,7 @@
 //! invisible, and `langcalls::dart` attributed every Dart call to its file
 //! because there was no callable symbol to attribute it to.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use crate::model::{SymbolKind, WiringKind};

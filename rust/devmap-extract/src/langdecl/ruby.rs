@@ -7,6 +7,7 @@
 //! header, saw none of these, and called every method public — so a private
 //! method nothing calls was exempt and never reported (measured 2026-10-09).
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use crate::model::{ExtractedSymbol, SymbolKind};

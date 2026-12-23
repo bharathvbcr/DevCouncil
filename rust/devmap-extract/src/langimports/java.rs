@@ -5,6 +5,7 @@
 //! a directory path matching its package — which is what puts Java inside this
 //! module's rule and C# outside it.
 
+use crate::node_fast::NodeExt;
 use tree_sitter::Node;
 
 use super::{jvm_dotted_specifier, named_import};
