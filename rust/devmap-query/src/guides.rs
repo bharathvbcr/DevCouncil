@@ -789,8 +789,10 @@ Check `unwired_candidates` before creating a new module — wire what you create
 Read `dead_clusters_incomplete` and `unwired_incomplete` before treating an absent list as empty. \
 Neither list can ever name prose, data, a lockfile, an environment file, a Terraform file, a \
 package marker, a fixture tree, a shebang script or a tool config; how many were left out, and \
-why, is in `unwired_excluded`, so an empty list means nothing is unwired rather than that the \
-filter swallowed the repository."
+why, is in `unwired_excluded`. That count also holds code files the scan never examined \
+(`excluded_coverage_loss` for files whose imports were not extracted, `excluded_import_blind` \
+for languages with no import extractor), so an empty list means no candidate among the files \
+examined; read those two counts before taking it as nothing unwired."
             .to_string(),
         format!(
             "8. Prefer DevMap MCP tools ({recommended_mcp}) \
@@ -1587,6 +1589,29 @@ mod tests {
             ],
             "important_files": ["src/main.rs"]
         })
+    }
+
+    /// `unwired_excluded` also counts code files the scan never examined
+    /// (lost import coverage, a language with no import extractor), so the
+    /// guide may not read an empty `unwired_candidates` as "nothing is
+    /// unwired" without pointing at them.
+    #[test]
+    fn the_unwired_step_limits_an_empty_list_to_the_files_examined() {
+        let text = agent_reference_text(&computed_map(), "m.json", "g.json", "s.sqlite");
+        let step = text
+            .lines()
+            .find(|line| line.starts_with("7. For dead code"))
+            .expect("step 7 in the reference");
+        assert!(
+            !step.contains("an empty list means nothing is unwired"),
+            "{step}"
+        );
+        for field in ["excluded_coverage_loss", "excluded_import_blind"] {
+            assert!(
+                step.contains(field),
+                "step 7 does not name `{field}`: {step}"
+            );
+        }
     }
 
     /// A subsystem named by a hostile directory: newlines, a heading, a fence,
