@@ -162,6 +162,17 @@ fn admitting_a_newer_store_never_writes_to_it() {
 fn a_writer_still_refuses_a_newer_store_whatever_its_floor_says() {
     let newer = CURRENT_SCHEMA_VERSION + 1;
     let temp = store_stamped(newer, Some(i64::from(MIN_READER_SCHEMA_VERSION)));
+    let files = || {
+        let mut files: Vec<(PathBuf, Vec<u8>)> = fs::read_dir(&temp.0)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.is_file())
+            .map(|path| (path.clone(), fs::read(path).unwrap()))
+            .collect();
+        files.sort();
+        files
+    };
+    let before = files();
     let err = match Store::open(temp.db()) {
         Ok(_) => panic!("a writer must never open a store newer than itself"),
         Err(err) => err,
@@ -170,11 +181,17 @@ fn a_writer_still_refuses_a_newer_store_whatever_its_floor_says() {
         Store::unsupported_schema_versions(&err),
         Some((newer, CURRENT_SCHEMA_VERSION))
     );
+    let after = files();
+    let names = |files: &[(PathBuf, Vec<u8>)]| -> Vec<PathBuf> {
+        files.iter().map(|(path, _)| path.clone()).collect()
+    };
     assert_eq!(
-        user_version(&temp.db()),
-        newer,
-        "the refusal must not write"
+        names(&after),
+        names(&before),
+        "the refusal must leave no file"
     );
+    assert!(after == before, "the refusal must not change a byte");
+    assert_eq!(user_version(&temp.db()), newer);
 }
 
 #[test]
