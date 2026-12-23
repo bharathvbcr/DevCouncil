@@ -1426,19 +1426,19 @@ pub fn classify_confident_scope(language: &str, kind: SymbolKind) -> ConfidentSc
 /// candidates in that scope while keeping other scopes capped at `0.40` with a
 /// scope-specific [`CONFIDENT_TIER_UNPROVEN`] reason.
 ///
-/// Restored to the list: **Rust** (`AllUnexported`) after resolving field reads
-/// (direct, macro, and struct/enum-variant destructuring), implicit format-string
-/// captures, `&T` / `let ... else` method calls on crate-private structs, and
-/// exempting `#[repr(C)]` fields, `serde` fields, `pub use` re-exports, and
-/// `#[cfg(test)]` / external test module helpers (re-measured on GitPulse at
-/// `f1854185` with 0 false positives in the 0.9 tier).
+/// Off the list: **Rust**, delisted when its first labelled private corpus
+/// (GitPulse at `f1854185`, measured 2026-12-19) put 37 of its 38 0.9-tier
+/// rows false. The causes are resolver gaps listed in
+/// `testdata/accuracy/README.md` under "Known Rust dead-row gaps": field
+/// reads through `x.field` or a destructuring pattern, constants read only as
+/// inline format arguments, `#[cfg(test)]` helpers, and one missed method
+/// call. Rust confident-branch rows publish at 0.4 with
+/// `confident_tier_unproven` until the record says otherwise.
 pub const CONFIDENT_TIER_ELIGIBLE: &[(&str, &[ConfidentScope])] = &[
-    ("c", &[ConfidentScope::AllUnexported]),
     ("go", &[ConfidentScope::AllUnexported]),
     ("java", &[ConfidentScope::FilePrivateFunction]),
     ("javascript", &[ConfidentScope::FilePrivateFunction]),
     ("python", &[ConfidentScope::FilePrivateFunction]),
-    ("rust", &[ConfidentScope::AllUnexported]),
     ("swift", &[ConfidentScope::FilePrivateFunction]),
     ("tsx", &[ConfidentScope::AllUnexported]),
     ("typescript", &[ConfidentScope::AllUnexported]),

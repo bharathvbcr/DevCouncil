@@ -1265,7 +1265,14 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// host-global property paths from call results, classify regex/array literals,
 /// and resolve DOM-typed local bindings and property chains without matching by
 /// `callee_name` alone. A v146 payload omits those optional fields.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "147";
+/// v148 extracts Rust macro field reads, `struct_pattern` field references,
+/// implicit format-string identifier captures, `#[repr(C)]`/`#[serde(...)]`
+/// field markers (`RUST_REPR_C_FIELD`, `RUST_SERDE_FIELD`), `#[cfg(test)] mod`
+/// raw-import annotations, `#[cfg_attr(not(test), allow/expect(dead_code))]`
+/// test-scope tagging, `let Some/Ok(x) = ... else` local bindings, and C
+/// `preproc_def` macro-body calls / bare identifier call arguments. A v147
+/// payload omits those references, markers, and bindings.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "148";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

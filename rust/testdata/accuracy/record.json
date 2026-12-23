@@ -2184,24 +2184,16 @@
       "languages": {
         "rust": {
           "confident_edge_precision": {
-            "correct": 124,
-            "rate": 1.0,
-            "total": 124
+            "correct": 6180,
+            "rate": 0.9413556740289414,
+            "total": 6565
           },
-          "date": "2026-12-22",
-          "dead_empty_tier": {
-            "below_by_reason": {
-              "an unresolved call site names this symbol — the resolver could not bind that site to anything, so \"nothing calls this\" is a statement about the resolver, not the code (matched by name across the whole corpus; the ledger records no target file)": 165,
-              "exported_unreferenced: exported, but its restricted `pub(…)` visibility confines it to its own crate, so nothing outside the corpus can call it, and nothing in the corpus reaches it — unconfirmed until this language's entry-point model is proven": 93,
-              "only_ambiguous_callers": 1,
-              "only_dead_callers": 26
-            },
-            "why": "no rust dead row reached the 0.9 tier: 285 row(s) sit below it, by the reason that capped them"
-          },
+          "date": "2026-12-19",
+          "dead_empty_tier": null,
           "dead_fp_by_tier": {
             "0.9": {
-              "false_positive": 0,
-              "rows": 0
+              "false_positive": 37,
+              "rows": 38
             }
           },
           "dead_unmeasured": {
@@ -2211,20 +2203,249 @@
             "unlabelled": 0,
             "unlabelled_sample": []
           },
-          "devmap_commit": "64a29ad43cb021081d7049d130e654d43b508011",
+          "devmap_commit": "1aa0df95fc3ff2c999c6556000af2390cf554790",
           "honest_miss": {
-            "absent": 1,
-            "rate": 1.0,
-            "recorded": 1,
-            "silent": 0,
-            "wrongly_bound": 0
+            "absent": 4743,
+            "rate": 0.8926406926406927,
+            "recorded": 4124,
+            "silent": 496,
+            "wrongly_bound": 123
           },
-          "labelled_rows": [],
+          "labelled_rows": [
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:fcdc721f46ab",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:e85e3f08d0e4",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:0b3b9ce90b9e",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:6e78014805f3",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:e852b55fd8c7",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:8ad0892a6b13",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:13b9757bd065",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:569f24f78974",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:d191acf75c47",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:95716f469d98",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:a54857004ab5",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:8d4db98c9bab",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:64a63e8b5c23",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:f2eaac213ea7",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:72ea8bb59da2",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:484bd1065c1b",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:7e9b53e6c16a",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:c27dceaabb06",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:eb1f0628c34b",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:200ee8f50cec",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:afcfa4180baa",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:16ad29332d47",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:6575acaa1898",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:c7653a15cbd6",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:985e594a4a31",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:75b38b1308d8",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:9c326d0b2b3d",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:ec8d3dcac22e",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:f5a1c2a2752e",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:fea77a46e7ef",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:d36b9679defb",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:cd6cc777ecde",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:5a1f7c1c9626",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:50a509405c8a",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "rg_declaration_only",
+              "published": "0.9",
+              "symbol": "h:c6f5eb8bac75",
+              "verdict": "dead_true"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:0596a58ccccf",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:acbb1160c5a4",
+              "verdict": "dead_false"
+            },
+            {
+              "evidence": "direct_reference",
+              "published": "0.9",
+              "symbol": "h:c19581090c81",
+              "verdict": "dead_false"
+            }
+          ],
           "oracle_judged": {
             "calls": {
-              "correct": 0,
-              "rate": null,
-              "total": 0
+              "correct": 6199,
+              "rate": 0.9373960381067594,
+              "total": 6613
             },
             "heritage": {
               "correct": 0,
@@ -2240,206 +2461,30 @@
           "recall": {
             "by_construct": {
               "free_self": {
-                "correct": 85,
-                "rate": 1.0,
-                "total": 85
+                "correct": 17630,
+                "rate": 0.9207227908919992,
+                "total": 19148
               },
               "non_self": {
-                "correct": 39,
-                "rate": 0.975,
-                "total": 40
+                "correct": 6907,
+                "rate": 0.6817015396762732,
+                "total": 10132
               }
             },
-            "present": 124,
-            "rate": 0.992,
-            "total": 125
+            "present": 24537,
+            "rate": 0.8380122950819672,
+            "total": 29280
           },
           "site_recall": null,
           "unique_global_precision": {
-            "correct": 5,
-            "rate": 1.0,
-            "total": 5
+            "correct": 16,
+            "rate": 0.24615384615384617,
+            "total": 65
           },
           "unsure": 0
         }
       },
       "name": "GitPulse"
-    },
-    {
-      "corpus_commit": "dbf3c319f9f8afafc1ce69c56ba5f5040aef04d4",
-      "languages": {
-        "c": {
-          "confident_edge_precision": {
-            "correct": 120,
-            "rate": 1.0,
-            "total": 120
-          },
-          "date": "2026-12-22",
-          "dead_empty_tier": null,
-          "dead_fp_by_tier": {
-            "0.9": {
-              "false_positive": 0,
-              "rows": 4
-            }
-          },
-          "dead_unmeasured": {
-            "malformed": 0,
-            "malformed_sample": [],
-            "sample_cap": 5,
-            "unlabelled": 0,
-            "unlabelled_sample": []
-          },
-          "devmap_commit": "64a29ad43cb021081d7049d130e654d43b508011",
-          "honest_miss": {
-            "absent": 1,
-            "rate": 1.0,
-            "recorded": 1,
-            "silent": 0,
-            "wrongly_bound": 0
-          },
-          "labelled_rows": [
-            {
-              "evidence": "rg_declaration_only",
-              "published": "0.9",
-              "symbol": "h:36a530755fb8",
-              "verdict": "dead_true"
-            },
-            {
-              "evidence": "rg_declaration_only",
-              "published": "0.9",
-              "symbol": "h:f4e61e26184f",
-              "verdict": "dead_true"
-            },
-            {
-              "evidence": "rg_declaration_only",
-              "published": "0.9",
-              "symbol": "h:091d6152e88c",
-              "verdict": "dead_true"
-            },
-            {
-              "evidence": "rg_declaration_only",
-              "published": "0.9",
-              "symbol": "h:bacf90b11cc2",
-              "verdict": "dead_true"
-            }
-          ],
-          "oracle_judged": {
-            "calls": {
-              "correct": 0,
-              "rate": null,
-              "total": 0
-            },
-            "heritage": {
-              "correct": 0,
-              "rate": null,
-              "total": 0
-            },
-            "routes": {
-              "correct": 0,
-              "rate": null,
-              "total": 0
-            }
-          },
-          "recall": {
-            "by_construct": {
-              "c_call": {
-                "correct": 58,
-                "rate": 0.9830508474576272,
-                "total": 59
-              }
-            },
-            "present": 58,
-            "rate": 0.9830508474576272,
-            "total": 59
-          },
-          "site_recall": null,
-          "unique_global_precision": {
-            "correct": 60,
-            "rate": 1.0,
-            "total": 60
-          },
-          "unsure": 0
-        }
-      },
-      "name": "lz4"
-    },
-    {
-      "corpus_commit": "e44a74aa314719656369f5f6773fe0d358f8a8cd",
-      "languages": {
-        "java": {
-          "confident_edge_precision": {
-            "correct": 86,
-            "rate": 1.0,
-            "total": 86
-          },
-          "date": "2026-12-22",
-          "dead_empty_tier": {
-            "below_by_reason": {
-              "an unresolved call site names this symbol — the resolver could not bind that site to anything, so \"nothing calls this\" is a statement about the resolver, not the code (matched by name across the whole corpus; the ledger records no target file)": 1
-            },
-            "why": "no java dead row reached the 0.9 tier: 1 row(s) sit below it, by the reason that capped them"
-          },
-          "dead_fp_by_tier": {
-            "0.9": {
-              "false_positive": 0,
-              "rows": 0
-            }
-          },
-          "dead_unmeasured": {
-            "malformed": 0,
-            "malformed_sample": [],
-            "sample_cap": 5,
-            "unlabelled": 0,
-            "unlabelled_sample": []
-          },
-          "devmap_commit": "64a29ad43cb021081d7049d130e654d43b508011",
-          "honest_miss": {
-            "absent": 1,
-            "rate": 1.0,
-            "recorded": 1,
-            "silent": 0,
-            "wrongly_bound": 0
-          },
-          "labelled_rows": [],
-          "oracle_judged": {
-            "calls": {
-              "correct": 0,
-              "rate": null,
-              "total": 0
-            },
-            "heritage": {
-              "correct": 0,
-              "rate": null,
-              "total": 0
-            },
-            "routes": {
-              "correct": 0,
-              "rate": null,
-              "total": 0
-            }
-          },
-          "recall": {
-            "by_construct": {
-              "java_call": {
-                "correct": 58,
-                "rate": 0.9830508474576272,
-                "total": 59
-              }
-            },
-            "present": 58,
-            "rate": 0.9830508474576272,
-            "total": 59
-          },
-          "site_recall": null,
-          "unique_global_precision": {
-            "correct": 0,
-            "rate": null,
-            "total": 0
-          },
-          "unsure": 0
-        }
-      },
-      "name": "gson"
     }
   ],
   "fixtures": {
@@ -2977,10 +3022,10 @@
     {
       "analysis_status": "Ok",
       "corpus_commit": "f185418549016d613eb0a681389acf5e52263a92",
-      "date": "2026-12-22",
-      "dead_rows_exempt": 21885,
-      "dead_rows_total": 22708,
-      "devmap_commit": "64a29ad43cb021081d7049d130e654d43b508011",
+      "date": "2026-12-19",
+      "dead_rows_exempt": 22289,
+      "dead_rows_total": 23179,
+      "devmap_commit": "1aa0df95fc3ff2c999c6556000af2390cf554790",
       "includes_commits": [
         "d0552ae16cc969a98d2055bd90efba473306c278",
         "12dbea1b41fa77041e60015241593e0af85a86ce",
@@ -2995,29 +3040,30 @@
         "rust": {
           "ambiguous_global_edges": 0,
           "dead_rows_by_tier": {
-            "0.4": 285
+            "0.4": 332,
+            "0.9": 38
           },
-          "high_confidence_edges": 72154,
-          "net_resolution_permille": 468,
-          "unattributed_rows": 78842,
+          "high_confidence_edges": 68818,
+          "net_resolution_permille": 456,
+          "unattributed_rows": 77327,
           "unresolved_rows_by_class": {
-            "builtin": 79131,
-            "external": 47591,
+            "builtin": 73147,
+            "external": 47412,
             "local_binding": 2178,
-            "module_path": 602,
-            "no_namesake": 39600,
-            "uninferred_receiver": 71398,
-            "unresolved": 4117,
-            "unresolved_member": 1149
+            "module_path": 598,
+            "no_namesake": 41450,
+            "uninferred_receiver": 70204,
+            "unresolved": 3918,
+            "unresolved_member": 1027
           },
-          "use_edges": 72311,
+          "use_edges": 68975,
           "use_edges_by_resolution": {
             "Dispatch": 157,
-            "ImportScoped": 17531,
-            "ReceiverType": 22476,
-            "SameFile": 32116,
+            "ImportScoped": 17507,
+            "ReceiverType": 19070,
+            "SameFile": 31979,
             "Structural": 2,
-            "UniqueGlobal": 29
+            "UniqueGlobal": 260
           }
         }
       },
@@ -3027,10 +3073,10 @@
     {
       "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 23 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound; findings are capped below the confident tier only for c, cpp, cuda, html, makefile, metal, objc, yaml; python remain eligible for it; 17 of the 32 file(s) listed under `partial_parse` parsed with ERROR/MISSING regions that can hide a declaration or call, so those inside the charged regions are absent (the other 15 hold only regions the extraction accounts for)\" }",
       "corpus_commit": "dbf3c319f9f8afafc1ce69c56ba5f5040aef04d4",
-      "date": "2026-12-22",
-      "dead_rows_exempt": 780,
-      "dead_rows_total": 785,
-      "devmap_commit": "64a29ad43cb021081d7049d130e654d43b508011",
+      "date": "2026-12-21",
+      "dead_rows_exempt": 785,
+      "dead_rows_total": 792,
+      "devmap_commit": "9124980221b4e123a26fc268066bf34e4835de88",
       "includes_commits": [
         "d0552ae16cc969a98d2055bd90efba473306c278",
         "12dbea1b41fa77041e60015241593e0af85a86ce",
@@ -3045,21 +3091,21 @@
         "c": {
           "ambiguous_global_edges": 0,
           "dead_rows_by_tier": {
-            "0.9": 4
+            "0.9": 6
           },
-          "high_confidence_edges": 5099,
-          "net_resolution_permille": 513,
-          "unattributed_rows": 5083,
+          "high_confidence_edges": 5077,
+          "net_resolution_permille": 514,
+          "unattributed_rows": 5054,
           "unresolved_rows_by_class": {
             "local_binding": 259,
-            "no_namesake": 6012,
-            "unresolved": 4815,
+            "no_namesake": 6010,
+            "unresolved": 4786,
             "unresolved_member": 9
           },
-          "use_edges": 5099,
+          "use_edges": 5077,
           "use_edges_by_resolution": {
-            "SameFile": 2816,
-            "UniqueGlobal": 2283
+            "SameFile": 2799,
+            "UniqueGlobal": 2278
           }
         }
       },
@@ -3069,10 +3115,10 @@
     {
       "analysis_status": "Ok",
       "corpus_commit": "e44a74aa314719656369f5f6773fe0d358f8a8cd",
-      "date": "2026-12-22",
-      "dead_rows_exempt": 3488,
+      "date": "2026-12-21",
+      "dead_rows_exempt": 3474,
       "dead_rows_total": 3489,
-      "devmap_commit": "64a29ad43cb021081d7049d130e654d43b508011",
+      "devmap_commit": "9124980221b4e123a26fc268066bf34e4835de88",
       "includes_commits": [
         "d0552ae16cc969a98d2055bd90efba473306c278",
         "12dbea1b41fa77041e60015241593e0af85a86ce",
@@ -3087,7 +3133,8 @@
         "java": {
           "ambiguous_global_edges": 0,
           "dead_rows_by_tier": {
-            "0.4": 1
+            "0.4": 4,
+            "0.9": 11
           },
           "high_confidence_edges": 14283,
           "net_resolution_permille": 775,
@@ -3120,8 +3167,25 @@
     "ChronosFlow: swift: recall 0.892 is below the card target 0.900",
     "DevType: swift: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
     "DevType: swift: UniqueGlobal precision 0.914 is below 0.950",
+    "GitPulse: rust: 0.9-tier dead false-positive rate 0.974 does not meet the absolute floor 0.050",
+    "GitPulse: rust: UniqueGlobal precision 0.246 is below 0.950",
+    "GitPulse: rust: confident edge precision 0.941 does not meet the absolute floor 0.950",
+    "GitPulse: rust: honest-miss rate 0.893 does not meet the absolute floor 0.980",
+    "GitPulse: rust: recall[free_self] 0.921 is below the card target 0.950",
+    "GitPulse: rust: recall[non_self] 0.682 is below the card target 0.750",
     "Lappi-decision: python: UniqueGlobal precision 0.042 is below 0.950",
-    "Lappi-decision: python: confident edge precision 0.858 does not meet the absolute floor 0.950"
+    "Lappi-decision: python: confident edge precision 0.858 does not meet the absolute floor 0.950",
+    "gson: java: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
+    "gson: java: confident edge precision is unmeasured (no labels), so it cannot pass",
+    "gson: java: honest-miss rate is unmeasured (no labels), so it cannot pass",
+    "gson: java: recall card target 0.850 is unmeasured (no labels), so it cannot pass",
+    "gson: java: recall is unmeasured (no labels), so it cannot pass",
+    "lz4: c: 0.9-tier dead false-positive rate is unmeasured (no labels), so it cannot pass",
+    "lz4: c: UniqueGlobal precision is unmeasured (no labelled UniqueGlobal edge), so it cannot pass",
+    "lz4: c: confident edge precision is unmeasured (no labels), so it cannot pass",
+    "lz4: c: honest-miss rate is unmeasured (no labels), so it cannot pass",
+    "lz4: c: recall card target 0.850 is unmeasured (no labels), so it cannot pass",
+    "lz4: c: recall is unmeasured (no labels), so it cannot pass"
   ],
   "schema": 1,
   "superseded": [
@@ -6300,470 +6364,6 @@
       },
       "list": "measurements",
       "superseded_on": "2026-12-21"
-    },
-    {
-      "entry": {
-        "analysis_status": "Ok",
-        "corpus_commit": "f185418549016d613eb0a681389acf5e52263a92",
-        "date": "2026-12-19",
-        "dead_rows_exempt": 22289,
-        "dead_rows_total": 23179,
-        "devmap_commit": "1aa0df95fc3ff2c999c6556000af2390cf554790",
-        "includes_commits": [
-          "d0552ae16cc969a98d2055bd90efba473306c278",
-          "12dbea1b41fa77041e60015241593e0af85a86ce",
-          "c741fb54d97577a1e035daf70d82138cbbd24897",
-          "f302675b4aec6cc0ffa870a0126c15585681835a",
-          "c06a3ca813aa7e6c81fdc084c4947df418192312",
-          "b738ea6fb4039c3ebe003316d62b16860159c2d1",
-          "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
-          "5a990463dd61464d9721dffc973acaae9f95c8e4"
-        ],
-        "languages": {
-          "rust": {
-            "ambiguous_global_edges": 0,
-            "dead_rows_by_tier": {
-              "0.4": 332,
-              "0.9": 38
-            },
-            "high_confidence_edges": 68818,
-            "net_resolution_permille": 456,
-            "unattributed_rows": 77327,
-            "unresolved_rows_by_class": {
-              "builtin": 73147,
-              "external": 47412,
-              "local_binding": 2178,
-              "module_path": 598,
-              "no_namesake": 41450,
-              "uninferred_receiver": 70204,
-              "unresolved": 3918,
-              "unresolved_member": 1027
-            },
-            "use_edges": 68975,
-            "use_edges_by_resolution": {
-              "Dispatch": 157,
-              "ImportScoped": 17507,
-              "ReceiverType": 19070,
-              "SameFile": 31979,
-              "Structural": 2,
-              "UniqueGlobal": 260
-            }
-          }
-        },
-        "name": "GitPulse",
-        "parse_failed_files": 0
-      },
-      "list": "measurements",
-      "superseded_on": "2026-12-22"
-    },
-    {
-      "entry": {
-        "corpus_commit": "f185418549016d613eb0a681389acf5e52263a92",
-        "languages": {
-          "rust": {
-            "confident_edge_precision": {
-              "correct": 6180,
-              "rate": 0.9413556740289414,
-              "total": 6565
-            },
-            "date": "2026-12-19",
-            "dead_empty_tier": null,
-            "dead_fp_by_tier": {
-              "0.9": {
-                "false_positive": 37,
-                "rows": 38
-              }
-            },
-            "dead_unmeasured": {
-              "malformed": 0,
-              "malformed_sample": [],
-              "sample_cap": 5,
-              "unlabelled": 0,
-              "unlabelled_sample": []
-            },
-            "devmap_commit": "1aa0df95fc3ff2c999c6556000af2390cf554790",
-            "honest_miss": {
-              "absent": 4743,
-              "rate": 0.8926406926406927,
-              "recorded": 4124,
-              "silent": 496,
-              "wrongly_bound": 123
-            },
-            "labelled_rows": [
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:fcdc721f46ab",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:e85e3f08d0e4",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:0b3b9ce90b9e",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:6e78014805f3",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:e852b55fd8c7",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:8ad0892a6b13",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:13b9757bd065",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:569f24f78974",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:d191acf75c47",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:95716f469d98",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:a54857004ab5",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:8d4db98c9bab",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:64a63e8b5c23",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:f2eaac213ea7",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:72ea8bb59da2",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:484bd1065c1b",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:7e9b53e6c16a",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:c27dceaabb06",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:eb1f0628c34b",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:200ee8f50cec",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:afcfa4180baa",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:16ad29332d47",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:6575acaa1898",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:c7653a15cbd6",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:985e594a4a31",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:75b38b1308d8",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:9c326d0b2b3d",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:ec8d3dcac22e",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:f5a1c2a2752e",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:fea77a46e7ef",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:d36b9679defb",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:cd6cc777ecde",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:5a1f7c1c9626",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:50a509405c8a",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "rg_declaration_only",
-                "published": "0.9",
-                "symbol": "h:c6f5eb8bac75",
-                "verdict": "dead_true"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:0596a58ccccf",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:acbb1160c5a4",
-                "verdict": "dead_false"
-              },
-              {
-                "evidence": "direct_reference",
-                "published": "0.9",
-                "symbol": "h:c19581090c81",
-                "verdict": "dead_false"
-              }
-            ],
-            "oracle_judged": {
-              "calls": {
-                "correct": 6199,
-                "rate": 0.9373960381067594,
-                "total": 6613
-              },
-              "heritage": {
-                "correct": 0,
-                "rate": null,
-                "total": 0
-              },
-              "routes": {
-                "correct": 0,
-                "rate": null,
-                "total": 0
-              }
-            },
-            "recall": {
-              "by_construct": {
-                "free_self": {
-                  "correct": 17630,
-                  "rate": 0.9207227908919992,
-                  "total": 19148
-                },
-                "non_self": {
-                  "correct": 6907,
-                  "rate": 0.6817015396762732,
-                  "total": 10132
-                }
-              },
-              "present": 24537,
-              "rate": 0.8380122950819672,
-              "total": 29280
-            },
-            "site_recall": null,
-            "unique_global_precision": {
-              "correct": 16,
-              "rate": 0.24615384615384617,
-              "total": 65
-            },
-            "unsure": 0
-          }
-        },
-        "name": "GitPulse"
-      },
-      "list": "corpora",
-      "superseded_on": "2026-12-22"
-    },
-    {
-      "entry": {
-        "analysis_status": "Partial { reason: \"call extraction did not cover the whole corpus: 0 file(s) failed to parse, 23 recovered by pattern (no calls extracted), 0 refused by discovery and never read at all — dead-code and unwired findings are a lower bound; findings are capped below the confident tier only for c, cpp, cuda, html, makefile, metal, objc, yaml; python remain eligible for it; 17 of the 32 file(s) listed under `partial_parse` parsed with ERROR/MISSING regions that can hide a declaration or call, so those inside the charged regions are absent (the other 15 hold only regions the extraction accounts for)\" }",
-        "corpus_commit": "dbf3c319f9f8afafc1ce69c56ba5f5040aef04d4",
-        "date": "2026-12-21",
-        "dead_rows_exempt": 785,
-        "dead_rows_total": 792,
-        "devmap_commit": "9124980221b4e123a26fc268066bf34e4835de88",
-        "includes_commits": [
-          "d0552ae16cc969a98d2055bd90efba473306c278",
-          "12dbea1b41fa77041e60015241593e0af85a86ce",
-          "c741fb54d97577a1e035daf70d82138cbbd24897",
-          "f302675b4aec6cc0ffa870a0126c15585681835a",
-          "c06a3ca813aa7e6c81fdc084c4947df418192312",
-          "b738ea6fb4039c3ebe003316d62b16860159c2d1",
-          "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
-          "5a990463dd61464d9721dffc973acaae9f95c8e4"
-        ],
-        "languages": {
-          "c": {
-            "ambiguous_global_edges": 0,
-            "dead_rows_by_tier": {
-              "0.9": 6
-            },
-            "high_confidence_edges": 5077,
-            "net_resolution_permille": 514,
-            "unattributed_rows": 5054,
-            "unresolved_rows_by_class": {
-              "local_binding": 259,
-              "no_namesake": 6010,
-              "unresolved": 4786,
-              "unresolved_member": 9
-            },
-            "use_edges": 5077,
-            "use_edges_by_resolution": {
-              "SameFile": 2799,
-              "UniqueGlobal": 2278
-            }
-          }
-        },
-        "name": "lz4",
-        "parse_failed_files": 0
-      },
-      "list": "measurements",
-      "superseded_on": "2026-12-22"
-    },
-    {
-      "entry": {
-        "analysis_status": "Ok",
-        "corpus_commit": "e44a74aa314719656369f5f6773fe0d358f8a8cd",
-        "date": "2026-12-21",
-        "dead_rows_exempt": 3474,
-        "dead_rows_total": 3489,
-        "devmap_commit": "9124980221b4e123a26fc268066bf34e4835de88",
-        "includes_commits": [
-          "d0552ae16cc969a98d2055bd90efba473306c278",
-          "12dbea1b41fa77041e60015241593e0af85a86ce",
-          "c741fb54d97577a1e035daf70d82138cbbd24897",
-          "f302675b4aec6cc0ffa870a0126c15585681835a",
-          "c06a3ca813aa7e6c81fdc084c4947df418192312",
-          "b738ea6fb4039c3ebe003316d62b16860159c2d1",
-          "3e29ccba2b3f7cfe4d56f1808d8f6d445efaeca9",
-          "5a990463dd61464d9721dffc973acaae9f95c8e4"
-        ],
-        "languages": {
-          "java": {
-            "ambiguous_global_edges": 0,
-            "dead_rows_by_tier": {
-              "0.4": 4,
-              "0.9": 11
-            },
-            "high_confidence_edges": 14283,
-            "net_resolution_permille": 775,
-            "unattributed_rows": 4478,
-            "unresolved_rows_by_class": {
-              "external": 16239,
-              "local_binding": 1138,
-              "no_namesake": 6400,
-              "uninferred_receiver": 2800,
-              "unresolved": 268,
-              "unresolved_member": 272
-            },
-            "use_edges": 14361,
-            "use_edges_by_resolution": {
-              "Dispatch": 78,
-              "ImportScoped": 4595,
-              "ReceiverType": 4633,
-              "SameFile": 3127,
-              "SamePackage": 1928
-            }
-          }
-        },
-        "name": "gson",
-        "parse_failed_files": 0
-      },
-      "list": "measurements",
-      "superseded_on": "2026-12-22"
     }
   ]
 }

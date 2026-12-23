@@ -235,7 +235,10 @@ use super::*;
 /// unresolved rows are stale.
 /// 41: a Swift name is vetoed as an SDK or prelude name only by a declaration
 /// its file can name, so stored Swift unresolved classes are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "41";
+/// 42: Rust `resolve_member_reference` resolves `struct_pattern` and
+/// `Enum::Variant` type-path field references against `type_fields` (against
+/// extraction v148), so stored Rust edges and unresolved rows are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "42";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

@@ -24,12 +24,12 @@
 # 2026-12-19: rust rose from 5 rows (0 false positives) to 7 (0) when rust left
 # CONFIDENT_TIER_ELIGIBLE (GitPulse corpus: 37 of 38 0.9-tier rows false); the
 # fixture's two confident rust rows now land in the 0.4 tier with confident_tier_unproven.
-# 2026-12-22: rust returned from 7 rows (0 false positives) to 5 (0) after fixing
-# Rust 0.9-tier false positives and restoring ("rust", &[AllUnexported]) in
-# CONFIDENT_TIER_ELIGIBLE; the fixture's three confident rust rows graduate to 0.90.
-# c fell from 3 rows (0 false positives) to 0 (0) after lz4 earned ("c", &[AllUnexported])
-# in CONFIDENT_TIER_ELIGIBLE; its three confident rows graduate to 0.90.
+# 2026-12-23: rust rose from 7 rows (0 false positives) to 8 (0) when the rust
+# fixture added dead_tier_probes.rs::ProbeRecord.unused_field (negative-control
+# unread private field, landing at 0.4 with confident_tier_unproven while rust
+# remains off CONFIDENT_TIER_ELIGIBLE).
 # language	rows	false_positive
+c	3	0
 cpp	2	0
 csharp	2	0
 go	2	0
@@ -39,7 +39,7 @@ kotlin	19	0
 php	2	0
 python	66	1
 ruby	2	0
-rust	5	0
+rust	8	0
 swift	9	0
 tsx	15	0
 typescript	86	3
