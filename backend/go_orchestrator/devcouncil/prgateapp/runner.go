@@ -3,6 +3,8 @@ package prgateapp
 import (
 	"bytes"
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -11,6 +13,7 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
@@ -192,27 +195,127 @@ type ephemeralCheckout struct {
 	// Warm mirror state (nil/empty in legacy ephemeral mode).
 	lease     *repoLease
 	mirrorDir string
+
+	// Attached auxiliary worktrees created via addAuxiliaryWorktree, tracked
+	// so cleanup removes every worktree explicitly before deleting workDir and
+	// pruning the bare mirror.
+	worktreeMu   sync.Mutex
+	auxWorktrees []string
+}
+
+var auxWorktreeSeq atomic.Uint64
+
+func uniqueAuxiliaryWorktreeName(prefix string) string {
+	seq := auxWorktreeSeq.Add(1)
+	var rnd [4]byte
+	if _, err := rand.Read(rnd[:]); err == nil {
+		return fmt.Sprintf("%s-%d-%s", prefix, seq, hex.EncodeToString(rnd[:]))
+	}
+	return fmt.Sprintf("%s-%d", prefix, seq)
+}
+
+func (c *ephemeralCheckout) addAuxiliaryWorktree(ctx context.Context, prefix, commitSHA string) (string, error) {
+	if c == nil || strings.TrimSpace(c.workDir) == "" {
+		return "", errors.New("ephemeral checkout workdir is unavailable")
+	}
+	if !gitrev.IsSHA40(commitSHA) {
+		return "", fmt.Errorf("invalid commit SHA %q for auxiliary worktree", commitSHA)
+	}
+	prefix = strings.TrimSpace(prefix)
+	if prefix == "" {
+		prefix = "aux-worktree"
+	}
+	worktreeDir := filepath.Join(c.workDir, uniqueAuxiliaryWorktreeName(prefix))
+
+	var err error
+	if c.lease != nil && c.mirrorDir != "" {
+		err = c.lease.AddDetachedWorktree(ctx, c.noAuthGitEnv, worktreeDir, commitSHA)
+	} else {
+		if strings.TrimSpace(c.repoDir) == "" {
+			return "", errors.New("ephemeral checkout repoDir is unavailable")
+		}
+		_, err = runHardenedGit(ctx, c.repoDir, c.noAuthGitEnv, "worktree", "add", "--detach", "--force", worktreeDir, commitSHA)
+	}
+	if err != nil {
+		_ = forceRemoveAll(worktreeDir)
+		return "", err
+	}
+
+	c.worktreeMu.Lock()
+	c.auxWorktrees = append(c.auxWorktrees, worktreeDir)
+	c.worktreeMu.Unlock()
+	return worktreeDir, nil
+}
+
+func (c *ephemeralCheckout) removeAuxiliaryWorktree(ctx context.Context, worktreeDir string) {
+	if c == nil || strings.TrimSpace(worktreeDir) == "" {
+		return
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	cleanCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	defer cancel()
+
+	var removeErr error
+	if c.lease != nil && c.mirrorDir != "" {
+		removeErr = c.lease.RemoveWorktree(cleanCtx, c.noAuthGitEnv, worktreeDir)
+	} else if c.repoDir != "" {
+		_, removeErr = runHardenedGit(cleanCtx, c.repoDir, c.noAuthGitEnv, "worktree", "remove", "--force", worktreeDir)
+	}
+	_ = forceRemoveAll(worktreeDir)
+	if removeErr != nil && c.lease != nil && c.mirrorDir != "" {
+		_ = c.lease.PruneWorktrees(cleanCtx, c.noAuthGitEnv)
+	}
+
+	c.worktreeMu.Lock()
+	for i, existing := range c.auxWorktrees {
+		if existing == worktreeDir {
+			c.auxWorktrees = append(c.auxWorktrees[:i], c.auxWorktrees[i+1:]...)
+			break
+		}
+	}
+	c.worktreeMu.Unlock()
 }
 
 func (c *ephemeralCheckout) cleanup() {
 	if c == nil {
 		return
 	}
-	if c.lease != nil && c.mirrorDir != "" && c.repoDir != "" {
+	c.worktreeMu.Lock()
+	auxWorktrees := append([]string(nil), c.auxWorktrees...)
+	c.auxWorktrees = nil
+	c.worktreeMu.Unlock()
+
+	if c.lease != nil && c.mirrorDir != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		c.lease.Lock()
-		_, _ = runHardenedGit(ctx, c.mirrorDir, c.noAuthGitEnv, "worktree", "remove", "--force", c.repoDir)
-		_, _ = runHardenedGit(ctx, c.mirrorDir, c.noAuthGitEnv, "worktree", "prune")
-		c.lease.Unlock()
+		for i := len(auxWorktrees) - 1; i >= 0; i-- {
+			_ = c.lease.RemoveWorktree(ctx, c.noAuthGitEnv, auxWorktrees[i])
+		}
+		if c.repoDir != "" {
+			_ = c.lease.RemoveWorktree(ctx, c.noAuthGitEnv, c.repoDir)
+		}
 		cancel()
-		c.lease.Release()
-		c.lease = nil
-	} else if c.lease != nil {
-		c.lease.Release()
-		c.lease = nil
+	} else if c.repoDir != "" && len(auxWorktrees) > 0 {
+		ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		for i := len(auxWorktrees) - 1; i >= 0; i-- {
+			_, _ = runHardenedGit(ctx, c.repoDir, c.noAuthGitEnv, "worktree", "remove", "--force", auxWorktrees[i])
+		}
+		cancel()
 	}
+
 	if c.workDir != "" {
-		_ = os.RemoveAll(c.workDir)
+		_ = forceRemoveAll(c.workDir)
+	}
+
+	if c.lease != nil {
+		if c.mirrorDir != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+			_ = c.lease.PruneWorktrees(ctx, c.noAuthGitEnv)
+			cancel()
+		}
+		c.lease.Release()
+		c.lease = nil
 	}
 }
 
@@ -276,18 +379,20 @@ func (r *CLIRunner) prepareCheckout(runCtx context.Context, req RunRequest) (*ep
 
 	defer func() {
 		if cleanupOnErr {
+			if lease != nil && mirrorDir != "" {
+				cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
+				_ = lease.RemoveWorktree(cleanCtx, noAuthGitEnv, repoDir)
+				cleanCancel()
+			}
+			_ = forceRemoveAll(workDir)
 			if lease != nil {
 				if mirrorDir != "" {
 					cleanCtx, cleanCancel := context.WithTimeout(context.Background(), 10*time.Second)
-					lease.Lock()
-					_, _ = runHardenedGit(cleanCtx, mirrorDir, noAuthGitEnv, "worktree", "remove", "--force", repoDir)
-					_, _ = runHardenedGit(cleanCtx, mirrorDir, noAuthGitEnv, "worktree", "prune")
-					lease.Unlock()
+					_ = lease.PruneWorktrees(cleanCtx, noAuthGitEnv)
 					cleanCancel()
 				}
 				lease.Release()
 			}
-			_ = os.RemoveAll(workDir)
 		}
 	}()
 
@@ -415,7 +520,12 @@ func (r *CLIRunner) prepareWarmMirrorWorktree(
 	maxDeepenAttempts int,
 ) ([]SiblingPR, []string, error) {
 	lease.Lock()
-	defer lease.Unlock()
+	locked := true
+	defer func() {
+		if locked {
+			lease.Unlock()
+		}
+	}()
 
 	mirrorGit := func(env []string, args ...string) (string, error) {
 		return runHardenedGit(runCtx, mirrorDir, env, args...)
@@ -508,8 +618,10 @@ func (r *CLIRunner) prepareWarmMirrorWorktree(
 	// askpass helper IMMEDIATELY after `git fetch` — before attaching any
 	// worktree or checking out untrusted tree data.
 	purgeAuthFiles()
+	lease.Unlock()
+	locked = false
 
-	if _, err := mirrorGit(noAuthGitEnv, "worktree", "add", "--detach", "--force", repoDir, req.HeadSHA); err != nil {
+	if err := lease.AddDetachedWorktree(runCtx, noAuthGitEnv, repoDir, req.HeadSHA); err != nil {
 		return nil, nil, err
 	}
 	return fetchedSiblings, dedupDegraded, nil
@@ -961,10 +1073,10 @@ func (r *CLIRunner) runMergeQueuePlanStage(
 	}
 
 	// Create an isolated detached worktree at `req.BaseSHA` inside
-	// `checkout.workDir` (deleted automatically by `checkout.cleanup()`),
+	// `checkout.workDir` (tracked and removed automatically by `checkout.cleanup()`),
 	// restoring its BaseSHA DevMap store from SnapshotCache when available.
-	baseWorktreeDir := filepath.Join(checkout.workDir, "base-worktree")
-	if _, err := runHardenedGit(ctx, checkout.repoDir, checkout.noAuthGitEnv, "worktree", "add", "--detach", "--force", baseWorktreeDir, req.BaseSHA); err != nil {
+	baseWorktreeDir, err := checkout.addAuxiliaryWorktree(ctx, "base-worktree", req.BaseSHA)
+	if err != nil {
 		return &devmap.MergeQueuePlanReport{
 			Status:           "degraded",
 			Verified:         false,
@@ -1439,14 +1551,11 @@ func (r *CLIRunner) verifyBaseDriftDisjointWithDevMap(
 		return false
 	}
 
-	baseWorktreeDir := filepath.Join(checkout.workDir, "reuse-base-worktree")
-	if _, err := runHardenedGit(checkCtx, checkout.repoDir, checkout.noAuthGitEnv, "worktree", "add", "--detach", "--force", baseWorktreeDir, req.BaseSHA); err != nil {
+	baseWorktreeDir, err := checkout.addAuxiliaryWorktree(checkCtx, "reuse-base-worktree", req.BaseSHA)
+	if err != nil {
 		return false
 	}
-	defer func() {
-		_, _ = runHardenedGit(context.Background(), checkout.repoDir, checkout.noAuthGitEnv, "worktree", "remove", "--force", baseWorktreeDir)
-		_ = forceRemoveAll(baseWorktreeDir)
-	}()
+	defer checkout.removeAuxiliaryWorktree(context.Background(), baseWorktreeDir)
 
 	actualBase, err := runHardenedGit(checkCtx, baseWorktreeDir, checkout.noAuthGitEnv, "rev-parse", "HEAD")
 	if err != nil || !strings.EqualFold(actualBase, req.BaseSHA) {
