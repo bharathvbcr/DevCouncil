@@ -307,15 +307,15 @@ fn retention_pruning_removes_superseded_snapshots_and_summaries() {
 }
 
 #[test]
-fn v32_store_migrates_cleanly_to_v33_and_preserves_v30_reader_floor() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 46);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
+fn v32_store_migrates_cleanly_to_v33_and_records_the_current_reader_floor() {
+    assert_eq!(CURRENT_SCHEMA_VERSION, 47);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 47);
     assert!(Store::schema_is_migratable(30));
     assert!(Store::schema_is_migratable(32));
 
     let (dir, _repo, db) = build_fixture("v32-compat");
-    // A fresh v33 store stamps min_reader_schema = 30 so v30 read-only readers
-    // (such as embedding readers) can still open it without re-vendoring.
+    // A fresh store stamps the floor of the schema that wrote it. v33 itself
+    // kept 30; v47 raised it, because its full-text indexes hold no text.
     {
         let conn = Connection::open(&db).unwrap();
         let floor: i32 = conn
@@ -323,12 +323,10 @@ fn v32_store_migrates_cleanly_to_v33_and_preserves_v30_reader_floor() {
                 r.get(0)
             })
             .unwrap();
-        assert_eq!(floor, 30);
+        assert_eq!(floor, 47);
 
         conn.execute_batch(
-            "DROP VIEW generation_scoped_attribution_buckets;
-             DROP TABLE generation_attribution_sets;
-             DROP TABLE attribution_bucket_rows;
+            "DROP TABLE generation_scoped_attribution_buckets;
              DROP TABLE generation_summary_snapshots;",
         )
         .unwrap();
@@ -396,7 +394,7 @@ fn partial_indexes_are_used_by_query_planner_and_match_resolution_kinds() {
     let plan_missing_res: Vec<String> = conn
         .prepare(
             "EXPLAIN QUERY PLAN SELECT EXISTS(
-                SELECT 1 FROM edge_rows WHERE valid_to IS NULL AND resolution IS NULL
+                SELECT 1 FROM edge_ranges WHERE valid_to IS NULL AND resolution_id IS NULL
             )",
         )
         .unwrap()
@@ -412,21 +410,26 @@ fn partial_indexes_are_used_by_query_planner_and_match_resolution_kinds() {
     );
 
     // 3. Confidence mismatch partial index matches every ResolutionKind::ALL entry
+    // v47 stores the kind as its pinned `edge_terms` id, so the ladder is over
+    // ids: each kind's id is read from the pool by its label.
     let ladder: String = ResolutionKind::ALL
         .iter()
         .map(|kind| {
-            format!(
-                " WHEN '{}' THEN {}",
-                kind.label(),
-                kind.confidence().to_millis()
-            )
+            let id: i64 = conn
+                .query_row(
+                    "SELECT id FROM edge_terms WHERE text = ?1",
+                    [kind.label()],
+                    |row| row.get(0),
+                )
+                .unwrap_or_else(|error| panic!("{} is not pinned: {error}", kind.label()));
+            format!(" WHEN {id} THEN {}", kind.confidence().to_millis())
         })
         .collect();
     let mismatch_sql = format!(
         "EXPLAIN QUERY PLAN SELECT EXISTS(
-            SELECT 1 FROM edge_rows
-             WHERE valid_to IS NULL AND resolution IS NOT NULL
-               AND CAST(ROUND(confidence * 1000) AS INTEGER) != CASE resolution{ladder} ELSE -1 END
+            SELECT 1 FROM edge_ranges
+             WHERE valid_to IS NULL AND resolution_id IS NOT NULL
+               AND CAST(ROUND(confidence * 1000) AS INTEGER) != CASE resolution_id{ladder} ELSE -1 END
         )"
     );
     let plan_mismatch: Vec<String> = conn

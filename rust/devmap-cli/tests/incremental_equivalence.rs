@@ -309,7 +309,8 @@ fn age_payloads(conn: &rusqlite::Connection, analyzer: Option<&str>) -> usize {
         )
         .unwrap();
     }
-    for table in ["payload_nodes", "payload_literals", "file_payloads"] {
+    // `literal_sites` is the table behind the `payload_literals` view (v47).
+    for table in ["payload_nodes", "literal_sites", "file_payloads"] {
         conn.execute(&format!("DELETE FROM {table} WHERE {ORPHAN}"), [])
             .unwrap();
     }
@@ -370,7 +371,7 @@ fn drop_stored_edges(root: &std::path::Path, keep_source: &str, drop_count: usiz
             // `edge_id`. Only currently-valid rows are removed — a closed row
             // is already invisible to the latest generation, so deleting one
             // would not reproduce anything.
-            "DELETE FROM edge_rows
+            "DELETE FROM edge_ranges
              WHERE valid_to IS NULL
                AND edge_id IN (
                  SELECT e.edge_id FROM edge_rows e
@@ -630,7 +631,7 @@ fn an_incremental_build_equals_a_cold_build_under_random_churn() {
                 let index = live[rng.pick(live.len())];
                 let conn = rusqlite::Connection::open(db_path(&root)).unwrap();
                 conn.execute(
-                    "DELETE FROM edge_rows
+                    "DELETE FROM edge_ranges
                       WHERE valid_to IS NULL
                         AND edge_id IN (
                           SELECT edge_id FROM edge_rows WHERE valid_to IS NULL LIMIT 2
@@ -842,7 +843,7 @@ fn assert_unchanged_attribution_upgrade(
         .unwrap();
         let changed = conn
             .execute(
-                "UPDATE unresolved_rows \
+                "UPDATE unresolved_ledger \
              SET classification_id = (SELECT id FROM unresolved_texts WHERE text = ?1) \
              WHERE callee_name = ?2 \
                AND source_file_id = (SELECT id FROM paths WHERE path = ?3) \

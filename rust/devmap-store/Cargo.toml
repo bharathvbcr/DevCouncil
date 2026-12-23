@@ -255,6 +255,26 @@ required-features = ["parse"]
 name = "v43_scoped_attribution_buckets"
 required-features = ["parse"]
 
+# v47: the symbol dictionary and the templated unresolved ledger.
+[[test]]
+name = "v47_symbols_and_ledger_templates"
+required-features = ["parse"]
+
+# v47: edges and literal sites on the symbol dictionary.
+[[test]]
+name = "v47_edges_and_literals"
+required-features = ["parse"]
+
+# v47: dead lists, clone blocks and attribution runs stored once.
+[[test]]
+name = "v47_generation_copies"
+required-features = ["parse"]
+
+# v47: the full-text indexes without a copy of the text.
+[[test]]
+name = "v47_full_text"
+required-features = ["parse"]
+
 [[test]]
 name = "streaming_sidecar_parity"
 required-features = ["parse"]

@@ -92,6 +92,73 @@ impl Drop for ForeignKeysOff<'_> {
     }
 }
 
+/// Every column that stores a `symbols.id`, as a statement that reads it. All
+/// of them are `NOT NULL`.
+const SYMBOL_REFERENCES: &[&str] = &[
+    "SELECT source_symbol_id FROM edge_ranges",
+    "SELECT target_symbol_id FROM edge_ranges",
+    "SELECT source_symbol_id FROM unresolved_ledger",
+    "SELECT owner_symbol_id FROM literal_sites",
+    "SELECT owner_symbol_id FROM clone_block_sites",
+];
+
+/// The most `symbols.id`s the sweep marks in memory: one bit each, 32 MiB.
+/// Ids are never reused, so a store can pass this only after that many names
+/// have come and gone; past it the sweep is the anti-join it replaced.
+const SYMBOL_SWEEP_MARK_LIMIT: i64 = 1 << 28;
+
+/// Delete every `symbols` row no stored row names, and say how many went.
+///
+/// One pass over each referencing column marks the ids in use; the dictionary
+/// is then read once and what is unmarked is deleted by key. An id a row names
+/// that the dictionary could not hold is not this function's to judge: it is
+/// left unmarked, deletes nothing, and `refuse_dangling_references` and the
+/// open-time checks are what report it.
+fn retire_unreferenced_symbols(tx: &Connection) -> Result<usize> {
+    let highest: Option<i64> = tx.query_row("SELECT MAX(id) FROM symbols", [], |row| row.get(0))?;
+    let Some(highest) = highest else {
+        return Ok(0);
+    };
+    if !(0..SYMBOL_SWEEP_MARK_LIMIT).contains(&highest) {
+        let unreferenced = SYMBOL_REFERENCES
+            .iter()
+            .map(|select| format!("id NOT IN ({select})"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        return tx.execute(&format!("DELETE FROM symbols WHERE {unreferenced}"), []);
+    }
+    let mut named = vec![0u64; highest as usize / 64 + 1];
+    for select in SYMBOL_REFERENCES {
+        let mut stmt = tx.prepare(select)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            if (0..=highest).contains(&id) {
+                named[id as usize / 64] |= 1 << (id as usize % 64);
+            }
+        }
+    }
+    let unnamed: Vec<i64> = {
+        let mut stmt = tx.prepare("SELECT id FROM symbols")?;
+        let mut rows = stmt.query([])?;
+        let mut unnamed = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let marked = (0..=highest).contains(&id)
+                && named[id as usize / 64] & (1 << (id as usize % 64)) != 0;
+            if !marked {
+                unnamed.push(id);
+            }
+        }
+        unnamed
+    };
+    let mut delete = tx.prepare("DELETE FROM symbols WHERE id = ?1")?;
+    for id in &unnamed {
+        delete.execute([id])?;
+    }
+    Ok(unnamed.len())
+}
+
 /// Refuse, by naming the first offender, when any table's foreign key to
 /// `parent` has a row whose parent no longer exists.
 ///
@@ -637,19 +704,19 @@ impl Store {
         };
 
         let mut conn = lock_conn(&self.conn)?;
-        let definition: String = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'nodes_fts'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?
-            .ok_or_else(|| {
-                refusal(
-                    "this store has no `nodes_fts` table to repair; it is not a current \
+        // Whether the store has an index is read from the store; what the index
+        // looks like is the current schema's to say, settings included.
+        let definition_of = |conn: &Connection, index: &str| -> Result<Option<&'static str>> {
+            Ok(Self::relation_is_table(conn, index)?
+                .then(|| crate::schema::full_text_index_sql(index))
+                .flatten())
+        };
+        let definition: &'static str = definition_of(&conn, "nodes_fts")?.ok_or_else(|| {
+            refusal(
+                "this store has no `nodes_fts` table to repair; it is not a current \
                      DevMap store — run `devmap build`",
-                )
-            })?;
+            )
+        })?;
 
         let is_corrupt = |error: &rusqlite::Error| {
             error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt)
@@ -666,20 +733,8 @@ impl Store {
         // `ask_fts` (schema v32) and `ask_body_fts` (schema v45) are rebuilt
         // alongside `nodes_fts` when the schema has them, in place and in the
         // clean clone alike.
-        let ask_definition: Option<String> = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ask_fts'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
-        let ask_body_definition: Option<String> = conn
-            .query_row(
-                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'ask_body_fts'",
-                [],
-                |row| row.get(0),
-            )
-            .optional()?;
+        let ask_definition = definition_of(&conn, "ask_fts")?;
+        let ask_body_definition = definition_of(&conn, "ask_body_fts")?;
 
         let in_place = (|| -> Result<InPlaceOutcome> {
             let tx = conn.transaction()?;
@@ -690,7 +745,7 @@ impl Store {
                     Err(error)
                 };
             }
-            if let Err(error) = tx.execute_batch(&definition) {
+            if let Err(error) = tx.execute_batch(definition) {
                 return if is_corrupt(&error) {
                     Ok(InPlaceOutcome::NeedsCleanClone(error))
                 } else {
@@ -707,7 +762,7 @@ impl Store {
                     Err(error)
                 };
             }
-            if let Some(ask_def) = ask_definition.as_deref() {
+            if let Some(ask_def) = ask_definition {
                 let rebuilt = tx
                     .execute_batch("DROP TABLE ask_fts")
                     .and_then(|()| tx.execute_batch(ask_def))
@@ -720,7 +775,7 @@ impl Store {
                     };
                 }
             }
-            if let Some(ask_body_def) = ask_body_definition.as_deref() {
+            if let Some(ask_body_def) = ask_body_definition {
                 let rebuilt = tx
                     .execute_batch("DROP TABLE ask_body_fts")
                     .and_then(|()| tx.execute_batch(ask_body_def))
@@ -755,9 +810,9 @@ impl Store {
             self.repair_fts_by_clean_clone(
                 &mut conn,
                 db_path,
-                &definition,
-                ask_definition.as_deref(),
-                ask_body_definition.as_deref(),
+                definition,
+                ask_definition,
+                ask_body_definition,
             )?;
         }
 
@@ -1037,9 +1092,9 @@ impl Store {
             .execute(params![low, high])?;
         tx.prepare_cached("DELETE FROM payload_nodes WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
-        tx.prepare_cached("DELETE FROM payload_clone_blocks WHERE payload_id = ?1")?
+        tx.prepare_cached("DELETE FROM clone_block_sites WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
-        tx.prepare_cached("DELETE FROM payload_literals WHERE payload_id = ?1")?
+        tx.prepare_cached("DELETE FROM literal_sites WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM payload_routes WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
@@ -1245,23 +1300,14 @@ impl Store {
         }
 
         let mut pruned_count = 0;
-        let mut attribution_sets = std::collections::BTreeSet::new();
 
         for &old_gen in &to_prune {
-            attribution_sets.extend(
-                tx.query_row(
-                    "SELECT set_id FROM generation_attribution_sets WHERE generation_id = ?1",
-                    params![old_gen],
-                    |row| row.get::<_, i64>(0),
-                )
-                .optional()?,
-            );
             tx.execute(
                 "DELETE FROM generation_coverage_gaps WHERE generation_id = ?1",
                 params![old_gen],
             )?;
             tx.execute(
-                "DELETE FROM generation_dead_symbols WHERE generation_id = ?1",
+                "DELETE FROM dead_lists WHERE generation_id = ?1",
                 params![old_gen],
             )?;
             tx.execute(
@@ -1273,7 +1319,7 @@ impl Store {
                 params![old_gen],
             )?;
             tx.execute(
-                "DELETE FROM generation_attribution_sets WHERE generation_id = ?1",
+                "DELETE FROM generation_scoped_attribution_buckets WHERE generation_id = ?1",
                 params![old_gen],
             )?;
             tx.execute(
@@ -1332,20 +1378,6 @@ impl Store {
             pruned_count += 1;
         }
 
-        // Since v46 a set of scoped attribution buckets is shared by every
-        // generation that carried it forward, so it goes when the last of them
-        // does. Only a set a pruned generation named can have become
-        // unreferenced here.
-        for set_id in attribution_sets {
-            tx.execute(
-                "DELETE FROM attribution_bucket_rows
-                  WHERE set_id = ?1
-                    AND NOT EXISTS (SELECT 1 FROM generation_attribution_sets
-                                     WHERE set_id = ?1)",
-                params![set_id],
-            )?;
-        }
-
         // Since v28 a file's membership and its digests are ranges, like the
         // edges below, and the symbols, literals and full-text rows belong to
         // payloads. Nothing of them is keyed by the generation just deleted:
@@ -1367,16 +1399,16 @@ impl Store {
         // made SQLite plan every *read* as a MULTI-INDEX OR over 102,083 rowid
         // lookups and cost a cold `impact` 40 ms — see `VALIDITY_RANGE_TABLES`.
         let cutoff = *retained.iter().min().expect("retained is non-empty");
-        tx.execute(
-            "DELETE FROM edge_rows WHERE valid_to IS NOT NULL AND valid_to <= ?1",
+        let edge_rows_deleted = tx.execute(
+            "DELETE FROM edge_ranges WHERE valid_to IS NOT NULL AND valid_to <= ?1",
             params![cutoff],
         )?;
         let ledger_rows_deleted = tx.execute(
-            "DELETE FROM unresolved_rows WHERE valid_to IS NOT NULL AND valid_to <= ?1",
+            "DELETE FROM unresolved_ledger WHERE valid_to IS NOT NULL AND valid_to <= ?1",
             params![cutoff],
         )?;
 
-        tx.execute(
+        let file_rows_deleted = tx.execute(
             "DELETE FROM file_rows WHERE valid_to IS NOT NULL AND valid_to <= ?1",
             params![cutoff],
         )?;
@@ -1384,6 +1416,29 @@ impl Store {
             "DELETE FROM digest_rows WHERE valid_to IS NOT NULL AND valid_to <= ?1",
             params![cutoff],
         )?;
+        tx.execute(
+            "DELETE FROM attribution_chunks WHERE valid_to IS NOT NULL AND valid_to <= ?1",
+            params![cutoff],
+        )?;
+        // A dead list outlives the generation that wrote it for as long as a
+        // retained one still points at it, and its labels for as long as a list
+        // does.
+        let dead_rows_deleted = tx.execute(
+            "DELETE FROM dead_reports WHERE list_id NOT IN (SELECT list_id FROM dead_lists)",
+            [],
+        )?;
+        if dead_rows_deleted > 0 {
+            tx.execute(
+                "DELETE FROM dead_labels WHERE id NOT IN (
+                     SELECT exemption_reason_id FROM dead_reports
+                      WHERE exemption_reason_id IS NOT NULL
+                      UNION SELECT evidence_path_id FROM dead_reports
+                      WHERE evidence_path_id IS NOT NULL
+                      UNION SELECT test_reachability_id FROM dead_reports
+                      WHERE test_reachability_id IS NOT NULL)",
+                [],
+            )?;
+        }
 
         // A payload outlives its generations only for as long as some range
         // still names it. Closing and deleting the ranges above frees nothing on
@@ -1424,9 +1479,10 @@ impl Store {
             "DELETE FROM paths WHERE id NOT IN (SELECT file_id FROM file_payloads)
                 AND id NOT IN (SELECT file_id FROM file_rows)
                 AND id NOT IN (SELECT file_id FROM digest_rows)
-                AND id NOT IN (SELECT source_file_id FROM edge_rows)
-                AND id NOT IN (SELECT target_file_id FROM edge_rows)
-                AND id NOT IN (SELECT source_file_id FROM unresolved_rows)",
+                AND id NOT IN (SELECT source_file_id FROM edge_ranges)
+                AND id NOT IN (SELECT target_file_id FROM edge_ranges)
+                AND id NOT IN (SELECT source_file_id FROM unresolved_ledger)
+                AND id NOT IN (SELECT file_id FROM dead_reports)",
             [],
         )?;
 
@@ -1458,13 +1514,34 @@ impl Store {
         // contract.
         let texts_retired = if ledger_rows_deleted > 0 {
             tx.execute(
-                "DELETE FROM unresolved_texts WHERE id NOT IN (SELECT reason_id FROM unresolved_rows)
-                    AND id NOT IN (SELECT classification_id FROM unresolved_rows)",
+                "DELETE FROM unresolved_texts WHERE id NOT IN (SELECT reason_id FROM unresolved_ledger)
+                    AND id NOT IN (SELECT classification_id FROM unresolved_ledger)",
                 [],
             )?
         } else {
             0
         };
+
+        // The symbol dictionary, retired the same way and under the same
+        // condition as the text pool: a name becomes unreferenced only when a
+        // row naming it goes, and every id column below is written once, at
+        // insert. Four relations name a symbol — the ledger's source, an
+        // edge's two ends, a literal site's owner and a clone block's — and the
+        // last two go only with their payload, which goes only when a file row
+        // did. Every column is `NOT NULL`, so `NOT IN` has no NULL trap.
+        //
+        // Marked and swept here rather than asked of SQLite as one `NOT IN` per
+        // column: that builds four transient indexes, one over every edge
+        // twice, on every prune that deleted a row. Every relation that comes
+        // to store a `symbols.id` joins `SYMBOL_REFERENCES`;
+        // `refuse_dangling_references` below is what fails the prune if one is
+        // forgotten.
+        let symbols_retired =
+            if ledger_rows_deleted > 0 || edge_rows_deleted > 0 || file_rows_deleted > 0 {
+                retire_unreferenced_symbols(&tx)?
+            } else {
+                0
+            };
 
         // Foreign keys are off, so nothing has refused a retirement that left a
         // row pointing at what it deleted: ask, once, before committing. Only
@@ -1478,62 +1555,32 @@ impl Store {
         if texts_retired > 0 {
             refuse_dangling_references(&tx, "unresolved_texts")?;
         }
+        if symbols_retired > 0 {
+            refuse_dangling_references(&tx, "symbols")?;
+        }
 
         // FTS5 deletes only tombstone their postings; without a merge the freed
         // space stays inside the index and the prune reclaims nothing there.
         //
-        // Only when this prune removed full-text rows. Until v28 every prune
-        // removed a whole generation's worth, so the merge was unconditional --
-        // and it is a rewrite of every segment, which is not a cost to pay for a
-        // prune that deleted nothing from the index. A one-file edit retires one
-        // payload's rows, and the rows it adds are a small new segment the
-        // index merges on its own schedule.
-        //
-        // A one-file edit does remove rows, though: the edited file's previous
-        // payload. `optimize` rewrites the whole index whatever the number is,
-        // so it waits until the removed rows are a share of the index worth
-        // rewriting it for, with a periodic pass so that a long run of small
-        // edits cannot hold its tombstones for ever.
-        if fts_rows_removed > 0 && Self::full_text_merge_is_due(&tx, fts_rows_removed)? {
-            tx.execute("INSERT INTO nodes_fts(nodes_fts) VALUES('optimize')", [])?;
-            tx.execute("INSERT INTO ask_fts(ask_fts) VALUES('optimize')", [])?;
+        // Only when this prune removed full-text rows, and then a bounded
+        // `merge` and not `optimize`. `optimize` rewrites every segment, 23 MiB
+        // on DevCouncil, and a one-file edit retires one payload's rows; the
+        // merge picks up segments that have accumulated and, in an index that
+        // counts its deletions (`contentless_delete`), one with a tenth or more
+        // of its rows deleted, and leaves the rest where it is.
+        if fts_rows_removed > 0 {
+            for index in ["nodes_fts", "ask_fts", "ask_body_fts"] {
+                tx.execute(
+                    &format!("INSERT INTO {index}({index}, rank) VALUES('merge', 500)"),
+                    [],
+                )?;
+            }
         }
 
         tx.commit()?;
         conn.restore()?;
         Ok(pruned_count)
     }
-
-    /// Whether a prune that removed `rows_removed` full-text rows should rewrite
-    /// the full-text indexes, rather than leave the tombstones to FTS5's own
-    /// incremental merges.
-    ///
-    /// True for a removal of at least one row in [`Self::FTS_OPTIMIZE_SHARE`] of
-    /// the latest generation's symbols, for every
-    /// [`Self::FTS_OPTIMIZE_EVERY`]th generation, and whenever the latest
-    /// generation records no symbol count to compare against.
-    fn full_text_merge_is_due(conn: &Connection, rows_removed: usize) -> Result<bool> {
-        let latest: Option<(i64, Option<i64>)> = conn
-            .query_row(
-                "SELECT g.id, (SELECT s.node_count FROM generation_status_summary s
-                                WHERE s.generation_id = g.id)
-                   FROM generations g ORDER BY g.id DESC LIMIT 1",
-                [],
-                |row| Ok((row.get(0)?, row.get(1)?)),
-            )
-            .optional()?;
-        let Some((generation, Some(symbols))) = latest else {
-            return Ok(true);
-        };
-        let removed = i64::try_from(rows_removed).unwrap_or(i64::MAX);
-        Ok(generation % Self::FTS_OPTIMIZE_EVERY == 0
-            || removed.saturating_mul(Self::FTS_OPTIMIZE_SHARE) >= symbols)
-    }
-
-    /// See [`Self::full_text_merge_is_due`]: one twentieth of the index.
-    const FTS_OPTIMIZE_SHARE: i64 = 20;
-    /// See [`Self::full_text_merge_is_due`].
-    const FTS_OPTIMIZE_EVERY: i64 = 32;
 
     /// Drop cached extractions no retained generation can still use (SC7).
     ///

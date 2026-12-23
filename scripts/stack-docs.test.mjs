@@ -33,7 +33,7 @@ function copyDevCouncilFixture(dst) {
 test("committed DevCouncil stack docs match release-train and schema-versions manifests", () => {
   const manifest = loadStackManifest(REPO_ROOT);
   assert.equal(manifest.schemas.workbench_schema, 20);
-  assert.equal(manifest.schemas.min_reader_schema_version, 30);
+  assert.equal(manifest.schemas.min_reader_schema_version, 47);
   // The release-train summary must follow the schema-versions manifest, which
   // dc-parity pins to devmap_query::contract::HOST_CONTRACT_VERSION. A
   // hard-coded number here once let the two files disagree (3 vs 4).

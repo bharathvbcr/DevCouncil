@@ -113,10 +113,22 @@ fn seed_current_store(db_path: &Path) {
         VALUES ((1 << 24) | 0, 'helper', 'a.py::helper', 'a.py'),
                ((3 << 24) | 0, 'main', 'b.py::main', 'b.py');
 
-        INSERT INTO payload_literals
-            (payload_id, line, span_start, value, qualified_name, symbol_name)
-        VALUES (1, 2, 20, 'event:open', 'a.py::helper', 'helper'),
-               (3, 4, 40, 'event:open', 'b.py::main', 'main');
+        -- Literal sites and edges as v47 stores them: the owner and the two
+        -- ends are ids into `symbols`, the labels ids into `edge_terms`. One
+        -- site keeps its short name as the tail of the owner's name and one
+        -- holds a name that is not that tail, so both spellings cross every
+        -- rung.
+        INSERT INTO symbols (name) VALUES ('a.py::helper'), ('b.py::main');
+        -- `Calls` is a label the schema pins and seeds; `Exact` is not one
+        -- of the resolver's kinds, so it takes the first unpinned id.
+        INSERT INTO edge_terms (id, text) VALUES (64, 'Exact');
+
+        INSERT INTO literal_sites
+            (payload_id, line, span_start, value, owner_symbol_id, name_tail, symbol_name)
+        VALUES (1, 2, 20, 'event:open',
+                (SELECT id FROM symbols WHERE name = 'a.py::helper'), 6, NULL),
+               (3, 4, 40, 'event:open',
+                (SELECT id FROM symbols WHERE name = 'b.py::main'), NULL, 'entry');
 
         INSERT INTO digest_rows
             (file_id, edge_rows, edge_lo, edge_hi, unresolved_rows, unresolved_lo,
@@ -127,28 +139,33 @@ fn seed_current_store(db_path: &Path) {
         -- validity ranges since v18 and are not insertable; the rows live in
         -- `edge_rows` and `unresolved_rows`. `valid_to` NULL means "still
         -- valid", which for a store with one generation is every row.
-        INSERT INTO edge_rows
-            (source_file_id, target_file_id, source_symbol, target_symbol,
-             edge_kind, confidence, resolution, candidate_total, valid_from, valid_to)
-        VALUES (3, 1, 'b.py::main', 'a.py::helper', 'Calls', 0.9, 'Exact', NULL, 1, NULL);
+        INSERT INTO edge_ranges
+            (source_file_id, target_file_id, source_symbol_id, target_symbol_id,
+             edge_kind_id, confidence, resolution_id, candidate_total, valid_from, valid_to)
+        VALUES (3, 1, (SELECT id FROM symbols WHERE name = 'b.py::main'),
+                (SELECT id FROM symbols WHERE name = 'a.py::helper'),
+                (SELECT id FROM edge_terms WHERE text = 'Calls'), 0.9,
+                (SELECT id FROM edge_terms WHERE text = 'Exact'), NULL, 1, NULL);
 
         -- The ledger's three interned columns, seeded as v22 stores them. The
         -- reason and the classification go into the pool the same statement
         -- reads them back out of, so the reduction down to v21 has real text to
         -- materialise rather than a dangling id.
         INSERT INTO unresolved_texts (text) VALUES ('no candidate'), ('unresolved');
-        INSERT INTO unresolved_rows
-            (source_file_id, source_symbol, callee_name, reason_id, classification_id, receiver,
+        INSERT INTO unresolved_ledger
+            (source_file_id, source_symbol_id, callee_name, reason_id, classification_id, receiver,
              valid_from, valid_to)
-        VALUES (3, 'b.py::main', 'mystery',
+        VALUES (3, (SELECT id FROM symbols WHERE name = 'b.py::main'), 'mystery',
                 (SELECT id FROM unresolved_texts WHERE text = 'no candidate'),
                 (SELECT id FROM unresolved_texts WHERE text = 'unresolved'),
                 'obj', 1, NULL);
 
-        INSERT INTO generation_dead_symbols
-            (generation_id, ordinal, file_path, symbol_name, confidence,
-             is_exempt, exemption_reason)
-        VALUES (1, 0, 'a.py', 'a.py::helper', 0.9, 0, NULL);
+        -- Dead rows as v47 stores them: a list, and the generation that has it.
+        INSERT INTO dead_lists (generation_id, list_id) VALUES (1, 1);
+        INSERT INTO dead_reports
+            (list_id, ordinal, file_id, symbol_name, confidence,
+             is_exempt, exemption_reason_id)
+        VALUES (1, 0, (SELECT id FROM paths WHERE path = 'a.py'), 'a.py::helper', 0.9, 0, NULL);
 
         INSERT INTO generation_coverage_gaps (generation_id, gap, path, reason)
         VALUES (1, 'ParseFailed', 'c.rs', 'grammar refused');
@@ -189,26 +206,23 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
-        // MIGRATION_V45_TO_V46: scoped attribution buckets stored once per set.
-        // Materialise the view back into the per-generation table it replaced.
-        46 => {
-            "CREATE TABLE attribution_buckets_v45 (
-                 generation_id  INTEGER NOT NULL REFERENCES generations(id) ON DELETE CASCADE,
-                 scope_kind     TEXT NOT NULL CHECK (scope_kind IN ('file', 'package', 'lang')),
-                 scope_id       TEXT NOT NULL,
-                 callee_name    TEXT NOT NULL,
-                 sites_json     TEXT NOT NULL,
-                 overflow_count INTEGER NOT NULL CHECK (overflow_count >= 0),
-                 PRIMARY KEY (generation_id, scope_kind, scope_id, callee_name)
-             ) WITHOUT ROWID;
-             INSERT INTO attribution_buckets_v45
-                 SELECT * FROM generation_scoped_attribution_buckets;
-             DROP VIEW generation_scoped_attribution_buckets;
-             DROP TABLE generation_attribution_sets;
-             DROP TABLE attribution_bucket_rows;
-             ALTER TABLE attribution_buckets_v45
-                 RENAME TO generation_scoped_attribution_buckets;"
-        }
+        // MIGRATION_V46_TO_V47 and its later parts: the
+        // symbol dictionary, the three backing tables and the views over
+        // them. Dead rows, clone blocks, edges and literal sites are
+        // materialised back into the tables
+        // v18 and v28 made. For the ledger, materialise the view back into the
+        // flat-symbol table v31 left, with every reason written out as the
+        // sentence it stands for (`generation_unresolved.reason` is that
+        // sentence, so the pool is refilled from the same expansion), drop the
+        // templates, and put the four indexes and the v22 view back.
+        47 => v27_shape::REDUCE_V47_TO_V46,
+        // MIGRATION_V45_TO_V46: scoped attribution buckets stored once per set,
+        // behind a view. Nothing to undo here: v47 retires the two set tables
+        // and leaves `generation_scoped_attribution_buckets` the table v43
+        // made, and the reduction above drops the runs that took their place,
+        // so the store is already in the shape v45 had. The rung runs again on
+        // the way back up (the table is there, the runs are not).
+        46 => "",
         // MIGRATION_V44_TO_V45: `ask_body_fts` virtual table.
         45 => "DROP TABLE IF EXISTS ask_body_fts;",
         // MIGRATION_V43_TO_V44: precomputed graph-intelligence summary tables.
@@ -1532,11 +1546,13 @@ fn migrating_the_ledger_preserves_every_column_and_not_only_the_count() {
         for (ordinal, (file, symbol, callee, reason, class, receiver, from, to)) in
             seeded.iter().enumerate()
         {
+            conn.execute("INSERT OR IGNORE INTO symbols (name) VALUES (?1)", [symbol])
+                .unwrap();
             conn.execute(
-                "INSERT INTO unresolved_rows
-                     (unresolved_id, source_file_id, source_symbol, callee_name,
+                "INSERT INTO unresolved_ledger
+                     (unresolved_id, source_file_id, source_symbol_id, callee_name,
                       reason_id, classification_id, receiver, valid_from, valid_to)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                 VALUES (?1, ?2, (SELECT id FROM symbols WHERE name = ?3), ?4, ?5, ?6, ?7, ?8, ?9)",
                 rusqlite::params![
                     ordinal as i64 + 1,
                     file,

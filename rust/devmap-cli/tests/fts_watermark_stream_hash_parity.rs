@@ -2,7 +2,7 @@
 //! `store:fts_check` timing stage, and `generation_analysis_meta`.
 //!
 //! Fails on `DevCouncil@06a94bd2c` (before the fix) and passes after the fix
-//! while preserving `MIN_READER_SCHEMA_VERSION == 30`.
+//! while preserving `MIN_READER_SCHEMA_VERSION == 47`.
 
 use rusqlite::Connection;
 use std::path::{Path, PathBuf};
@@ -53,7 +53,7 @@ fn has_stage(stages: &[serde_json::Value], name: &str) -> bool {
 
 #[test]
 fn unchanged_build_and_status_use_fts_watermark_stream_hash_and_analysis_meta() {
-    assert_eq!(devmap_store::MIN_READER_SCHEMA_VERSION, 30);
+    assert_eq!(devmap_store::MIN_READER_SCHEMA_VERSION, 47);
 
     let dir = TestTempDir::new("cli_fts_wm_parity");
     let repo = dir.path().join("repo");
@@ -91,7 +91,7 @@ fn unchanged_build_and_status_use_fts_watermark_stream_hash_and_analysis_meta() 
     );
 
     // Verify additive tables exist and are populated after commit, and
-    // `reader_compat` still records floor 30.
+    // `reader_compat` still records floor 47.
     {
         let conn = Connection::open(&db).expect("open db");
         let watermark_rows: i64 = conn
@@ -115,7 +115,7 @@ fn unchanged_build_and_status_use_fts_watermark_stream_hash_and_analysis_meta() 
                 |r| r.get(0),
             )
             .expect("reader_compat");
-        assert_eq!(floor, 30);
+        assert_eq!(floor, 47);
     }
 
     // 2. Unchanged build: must report unchanged=true, include store:fts_check,

@@ -16,6 +16,9 @@ use devmap_resolve::Resolver;
 use devmap_store::{GenerationWriteOpts, Store};
 use rusqlite::{params, Connection};
 
+#[path = "support/indexed_text.rs"]
+mod indexed_text;
+
 fn tmp_dir(label: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let stamp = SystemTime::now()
@@ -109,9 +112,10 @@ fn test_fts5_chunked_batching_boundary_counts() {
             .unwrap();
 
         if count > 0 {
+            indexed_text::attach(&conn);
             let mut stmt = conn
                 .prepare(
-                    "SELECT rowid, name, qualified_name, path FROM nodes_fts ORDER BY rowid ASC",
+                    "SELECT rowid_ref, name, qualified_name, path FROM temp.indexed_text ORDER BY rowid_ref ASC",
                 )
                 .unwrap();
             let mut rows = stmt.query([]).unwrap();
@@ -124,7 +128,7 @@ fn test_fts5_chunked_batching_boundary_counts() {
                 let path: String = row.get(3).unwrap();
 
                 let expected_rowid = (payload_id << 24) | (ord as i64);
-                let expected_name = format!("sym_{count}_{ord}");
+                let expected_name = indexed_text::words(&format!("sym_{count}_{ord}"));
 
                 assert_eq!(
                     rowid, expected_rowid,
@@ -139,7 +143,8 @@ fn test_fts5_chunked_batching_boundary_counts() {
                     "qname mismatch at ord {ord} for total count {count}"
                 );
                 assert_eq!(
-                    path, file_path,
+                    path,
+                    indexed_text::words(&file_path),
                     "path mismatch at ord {ord} for total count {count}"
                 );
 
@@ -322,7 +327,7 @@ fn test_unresolved_call_chunked_batching_remainders() {
                      FROM unresolved_rows u
                      JOIN unresolved_texts ur ON ur.id = u.reason_id
                      JOIN unresolved_texts uc ON uc.id = u.classification_id
-                     ORDER BY u.rowid ASC",
+                     ORDER BY u.unresolved_id ASC",
                 )
                 .unwrap();
             let mut rows = stmt.query([]).unwrap();

@@ -138,7 +138,7 @@ func Kickoff() {
 
 #[test]
 fn disk_streamed_cold_build_matches_non_chunked_queries_and_preserves_inc2_sidecars() {
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 47);
 
     let (extractions, manifests) = build_fixture_corpus();
     let limits = ResolutionLimits::default();

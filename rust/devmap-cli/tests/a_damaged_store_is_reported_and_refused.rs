@@ -187,14 +187,14 @@ pub(crate) fn assert_untouched(what: &str, db: &Path, before: &Identity) {
 /// Every shadow table of the full-text index, and the two tables that hold which
 /// rows belong to which generation. A page of any of them can be the one that
 /// breaks: the term index and postings (`_data`, `_idx`) fail a search, the rest
-/// (`_content`, `_docsize`, `_config`) fail the structure around it, and since
+/// (`_docsize`, `_config`) fail the structure around it (there is no `_content`
+/// since schema 47: the index keeps no text), and since
 /// schema 28 the generation-to-row map (`nodes_fts_map`, a view) is carried by
 /// `file_rows` (the validity range of each file's payload) and `payload_nodes`
 /// (the symbols of each payload), which are the b-trees to damage.
-const INDEX_TABLES: [&str; 7] = [
+const INDEX_TABLES: [&str; 6] = [
     "nodes_fts_data",
     "nodes_fts_idx",
-    "nodes_fts_content",
     "nodes_fts_docsize",
     "nodes_fts_config",
     "file_rows",
@@ -418,16 +418,15 @@ fn status_answers_over_every_combination_of_full_text_index_damage() {
     let confined: &[&[&str]] = &[
         &["nodes_fts_config"],
         &["nodes_fts_config", "nodes_fts_data"],
-        &["nodes_fts_config", "nodes_fts_content"],
+        &["nodes_fts_config", "nodes_fts_docsize"],
         &["nodes_fts_config", "nodes_fts_idx", "nodes_fts_docsize"],
         &[
-            "nodes_fts_content",
             "nodes_fts_data",
             "nodes_fts_idx",
             "nodes_fts_docsize",
             "nodes_fts_config",
         ],
-        &["nodes_fts_content"],
+        &["nodes_fts_data"],
         &["nodes_fts_idx"],
         &["nodes_fts_docsize"],
     ];
@@ -480,10 +479,9 @@ fn status_answers_over_every_combination_of_full_text_index_damage() {
     }
 }
 
-const FTS_SHADOW_TABLES: [&str; 5] = [
+const FTS_SHADOW_TABLES: [&str; 4] = [
     "nodes_fts_data",
     "nodes_fts_idx",
-    "nodes_fts_content",
     "nodes_fts_docsize",
     "nodes_fts_config",
 ];

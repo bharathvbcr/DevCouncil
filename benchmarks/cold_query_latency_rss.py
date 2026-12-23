@@ -114,10 +114,21 @@ def inspect_store(db: Path) -> dict:
             (gen_id, gen_id),
         ).fetchone()[0]
         attr_rows = 0
+        # Since schema 47 the buckets are stored in runs and the per-bucket table
+        # stays empty.
+        has_runs = conn.execute(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type='table' AND name='attribution_chunks'"
+        ).fetchone()[0]
         has_attr = conn.execute(
             "SELECT COUNT(*) FROM sqlite_master WHERE type IN ('table', 'view') AND name='generation_scoped_attribution_buckets'"
         ).fetchone()[0]
-        if has_attr:
+        if has_runs:
+            attr_rows = conn.execute(
+                "SELECT COALESCE(SUM(bucket_count), 0) FROM attribution_chunks"
+                " WHERE valid_from <= ? AND (valid_to IS NULL OR ? < valid_to)",
+                (gen_id, gen_id),
+            ).fetchone()[0]
+        elif has_attr:
             attr_rows = conn.execute(
                 "SELECT COUNT(*) FROM generation_scoped_attribution_buckets WHERE generation_id = ?",
                 (gen_id,),

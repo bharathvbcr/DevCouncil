@@ -3,7 +3,7 @@
 //! - Explained classes never enter `generation_scoped_attribution_buckets`
 //! - Bounded top-`SUMMARY_UNATTRIBUTED_SITES_PER_KEY` sample sites + exact `overflow_count`
 //! - Package-scoped (`package`) vs unpackaged (`lang`) bucketing + `file` bucketing
-//! - Generation pruning deletes `generation_scoped_attribution_buckets` rows
+//! - Generation pruning deletes the stored `attribution_chunks` runs
 //! - Incremental generation updates and `DeltaStore` scoped bucket round-trip / cascade
 
 use devmap_analyze::analyze;
@@ -77,9 +77,9 @@ fn manifest(package_id: &str, root_dir: &str, declared_deps: &[&str]) -> Package
 
 #[test]
 fn schema_version_and_reader_floor_stay_v30_compatible() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 46);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
-    assert_eq!(SCHEMA_READER_FLOORS.last(), Some(&(46, 30)));
+    assert_eq!(CURRENT_SCHEMA_VERSION, 47);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 47);
+    assert_eq!(SCHEMA_READER_FLOORS.last(), Some(&(47, 47)));
 
     let dir = tmp_dir("compat");
     let db = dir.join("devmap.sqlite");
@@ -238,19 +238,38 @@ fn pruning_deletes_old_generation_scoped_attribution_buckets() {
     let conn = Connection::open(&db).unwrap();
     let pruned_rows: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM generation_scoped_attribution_buckets WHERE generation_id = ?1",
+            "SELECT COALESCE(SUM(bucket_count), 0) FROM attribution_chunks
+              WHERE valid_from <= ?1 AND (valid_to IS NULL OR valid_to > ?1)
+                AND EXISTS (SELECT 1 FROM generations WHERE id = ?1)",
             [pruned],
             |r| r.get(0),
         )
         .unwrap();
     let latest_rows: i64 = conn
         .query_row(
-            "SELECT COUNT(*) FROM generation_scoped_attribution_buckets WHERE generation_id = ?1",
+            "SELECT COALESCE(SUM(bucket_count), 0) FROM attribution_chunks
+              WHERE valid_from <= ?1 AND (valid_to IS NULL OR valid_to > ?1)
+                AND EXISTS (SELECT 1 FROM generations WHERE id = ?1)",
             [latest],
             |r| r.get(0),
         )
         .unwrap();
     assert_eq!(pruned_rows, 0, "pruned generation buckets must be deleted");
+    assert!(
+        store.scoped_attribution_index(pruned).unwrap().is_none(),
+        "a pruned generation has no buckets to read"
+    );
+    // One run serves every generation it is valid for; what a prune takes is a
+    // run that ended before the oldest one kept.
+    let unreachable: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM attribution_chunks
+              WHERE valid_to <= (SELECT MIN(id) FROM generations)",
+            [],
+            |r| r.get(0),
+        )
+        .unwrap();
+    assert_eq!(unreachable, 0, "no run outlives every generation it served");
     assert!(latest_rows > 0, "latest generation buckets must remain");
 }
 
@@ -342,11 +361,12 @@ fn incremental_generation_and_delta_store_buckets_stay_accurate() {
     assert!(after_remove.is_empty());
 }
 
-/// Since v46 a build that leaves the attribution inputs alone names the set
-/// the previous generation reads instead of copying it, and the set lives until
-/// the last generation that names it is pruned.
+/// A build that leaves the attribution inputs alone writes no bucket: v46 named
+/// the previous generation's set instead of copying it, and since v47 the runs
+/// stay open over it. Either way the buckets outlive the generation that wrote
+/// them for as long as a retained one reads them, and no longer.
 #[test]
-fn an_unchanged_bucket_set_is_shared_and_outlives_the_generation_that_wrote_it() {
+fn unchanged_buckets_are_shared_and_outlive_the_generation_that_wrote_them() {
     let dir = tmp_dir("shared-set");
     let db = dir.join("devmap.sqlite");
     let store = Store::open(&db).unwrap();
@@ -376,42 +396,44 @@ fn an_unchanged_bucket_set_is_shared_and_outlives_the_generation_that_wrote_it()
             .unwrap()
     };
     let conn = Connection::open(&db).unwrap();
-    let set_of = |generation: u32| -> i64 {
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |r| r.get(0)).unwrap() };
+    let read_by = |generation: u32| -> i64 {
         conn.query_row(
-            "SELECT set_id FROM generation_attribution_sets WHERE generation_id = ?1",
+            "SELECT COALESCE(SUM(bucket_count), 0) FROM attribution_chunks
+              WHERE valid_from <= ?1 AND (valid_to IS NULL OR valid_to > ?1)
+                AND EXISTS (SELECT 1 FROM generations WHERE id = ?1)",
             [generation],
             |r| r.get(0),
         )
         .unwrap()
     };
-    let rows_in = |sql: &str, id: i64| -> i64 { conn.query_row(sql, [id], |r| r.get(0)).unwrap() };
-    const SET: &str = "SELECT COUNT(*) FROM attribution_bucket_rows WHERE set_id = ?1";
-    const READ: &str =
-        "SELECT COUNT(*) FROM generation_scoped_attribution_buckets WHERE generation_id = ?1";
+    const RUNS: &str = "SELECT COUNT(*) FROM attribution_chunks";
+    const WRITTEN_BY_FIRST: &str =
+        "SELECT COUNT(*) FROM attribution_chunks WHERE valid_from = (SELECT MIN(valid_from) FROM attribution_chunks)";
 
     let first = save(&calling, &[]);
-    let written = rows_in(SET, i64::from(first));
-    assert!(written > 0, "fixture precondition: there are buckets");
+    let runs = count(RUNS);
+    let written = read_by(first);
+    assert!(runs > 0 && written > 0, "fixture precondition: there are buckets");
     let mut latest = first;
     for _ in 0..=GENERATION_RETENTION {
         latest = save(&calling, &["src/caller.py"]);
-        assert_eq!(set_of(latest), i64::from(first), "carried by reference");
+        assert_eq!(read_by(latest), written, "carried, not rewritten");
     }
     assert_eq!(
-        rows_in(
-            "SELECT COUNT(*) FROM attribution_bucket_rows WHERE ?1 > 0",
-            1
-        ),
-        written,
+        count(RUNS),
+        runs,
         "one copy however many generations read it"
     );
+    assert_eq!(count(WRITTEN_BY_FIRST), runs);
 
-    // The generation that wrote the set goes; the ones reading it do not.
+    // The generation that wrote the runs goes; the ones reading them do not.
     store
         .prune_generations_except_latest(GENERATION_RETENTION)
         .unwrap();
-    assert_eq!(rows_in(READ, i64::from(first)), 0);
-    assert_eq!(rows_in(READ, i64::from(latest)), written);
+    assert_eq!(read_by(first), 0);
+    assert_eq!(read_by(latest), written);
+    assert_eq!(count(RUNS), runs);
     assert!(store
         .scoped_attribution_index(latest)
         .unwrap()
@@ -419,14 +441,29 @@ fn an_unchanged_bucket_set_is_shared_and_outlives_the_generation_that_wrote_it()
             .get(AttributionScopeKind::Lang, "python", "ping")
             .is_some()));
 
-    // An edit that changes the buckets writes a set of its own, and the old one
-    // is reclaimed with its last reader.
+    // An edit that changes the buckets ends the runs it replaces, and they are
+    // reclaimed with their last reader.
+    let before_edit = latest;
     for _ in 0..GENERATION_RETENTION {
         latest = save(&silent, &["src/caller.py"]);
-        assert_ne!(set_of(latest), i64::from(first));
     }
+    assert!(
+        count("SELECT COUNT(*) FROM attribution_chunks WHERE valid_to IS NOT NULL") > 0,
+        "the edit ended at least one run"
+    );
+    assert!(store
+        .scoped_attribution_index(latest)
+        .unwrap()
+        .is_none_or(|index| index
+            .get(AttributionScopeKind::Lang, "python", "ping")
+            .is_none()));
     store
         .prune_generations_except_latest(GENERATION_RETENTION)
         .unwrap();
-    assert_eq!(rows_in(SET, i64::from(first)), 0);
+    assert_eq!(read_by(before_edit), 0);
+    assert_eq!(
+        count("SELECT COUNT(*) FROM attribution_chunks WHERE valid_to IS NOT NULL"),
+        0,
+        "a run that ended before the oldest retained generation is gone"
+    );
 }

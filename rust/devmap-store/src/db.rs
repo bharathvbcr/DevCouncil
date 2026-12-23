@@ -12,6 +12,7 @@ use rusqlite::types::ToSql;
 use rusqlite::{params_from_iter, Connection, Result};
 use std::collections::{BTreeMap, BTreeSet};
 
+mod ask_postings;
 mod breaking_cache;
 mod delta_reuse;
 mod resolver_store;
@@ -43,6 +44,7 @@ mod migrate;
 mod open;
 mod pending;
 mod query;
+mod symbols;
 mod write;
 #[cfg(feature = "parse")]
 pub(crate) use write::serialize_payload;
@@ -3166,7 +3168,12 @@ fn append_kinds(sql: &mut String, params: &mut Vec<Box<dyn ToSql>>, kinds: &[Str
 /// The literal sites of one generation, as `l`, under the file row `r` that
 /// brings each payload into it. Binds the generation with the first `?`; a
 /// caller adds `JOIN paths p ON p.id = r.file_id` for the path.
-pub(crate) const LITERAL_SITES: &str = "payload_literals l
+///
+/// Over the backing table, so the owner is `l.owner_symbol_id` and its short
+/// name `l.name_tail`/`l.symbol_name` ([`literal_owner_short_name`]); the
+/// `payload_literals` view would look the owner's name up for every row a
+/// statement sorts or filters, including the ones it then discards.
+pub(crate) const LITERAL_SITES: &str = "literal_sites l
      JOIN file_rows r ON r.payload_id = l.payload_id
      JOIN generations g
        ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)";
@@ -3203,6 +3210,7 @@ pub struct AskFtsOptions<'a> {
     pub names_only: bool,
     /// When `true` (stacked worktree delta merging), populates `doc_freqs` and
     /// `avg_doc_len` so delta candidates can be scored on the same BM25 scale.
+    /// When `false` the page's `avg_doc_len` is only a default.
     pub need_bm25_stats: bool,
 }
 
@@ -3232,14 +3240,15 @@ pub struct AskFtsCandidate {
     pub symbol: StoredSymbol,
     /// Positive lexical relevance score (higher is better).
     pub score: f32,
-    /// Pre-tokenized `name` terms from `ask_fts`.
+    /// The words of `name`, as `ask_fts` indexes them.
     pub name_tokens: String,
-    /// Pre-tokenized `qualified_name` terms from `ask_fts`.
+    /// The words of `qualified_name`, as `ask_fts` indexes them.
     pub qualified_name_tokens: String,
-    /// Pre-tokenized `docstring` terms from `ask_fts`.
-    pub docstring_tokens: String,
-    /// Pre-tokenized bounded symbol `body` terms from `ask_body_fts`.
-    pub body_tokens: String,
+    /// The `coverage_probe_terms` found in the symbol's docstring or body.
+    ///
+    /// Which of the words asked about are there, and not the text: the indexes
+    /// have stored none since schema 47. Empty in names-only mode.
+    pub text_terms: BTreeSet<String>,
 }
 
 /// Candidate page and corpus-level term presence returned by `ask_fts`.
@@ -3304,6 +3313,35 @@ fn literal_predicate(generation: u32, query: &str, exact: bool) -> (String, Vec<
         "instr(l.value, ?) > 0"
     };
     (predicate.to_string(), params)
+}
+
+/// A literal site's owner short name, from the two columns `literal_sites`
+/// keeps it in: the text itself, or the last `name_tail` characters of the
+/// owner's qualified name. The Rust spelling of the `payload_literals` view's
+/// `COALESCE(symbol_name, substr(name, -name_tail))`.
+pub(crate) fn literal_owner_short_name(
+    qualified_name: &str,
+    name_tail: Option<i64>,
+    symbol_name: Option<String>,
+) -> Result<String> {
+    if let Some(name) = symbol_name {
+        return Ok(name);
+    }
+    let tail = name_tail
+        .and_then(|tail| usize::try_from(tail).ok())
+        .filter(|tail| *tail > 0)
+        .ok_or_else(|| {
+            refusal(format!(
+                "a literal site owned by {qualified_name:?} holds neither a short name nor \
+                 a usable name_tail ({name_tail:?})"
+            ))
+        })?;
+    let start = qualified_name
+        .char_indices()
+        .rev()
+        .nth(tail - 1)
+        .map_or(0, |(at, _)| at);
+    Ok(qualified_name[start..].to_string())
 }
 
 /// The stored byte span of a symbol row, or a refusal naming the row.
@@ -3475,10 +3513,10 @@ pub fn checked_min_confidence(value: f32) -> Result<f32> {
 /// `the_schema_gate_names_every_column_the_current_schema_creates` builds a
 /// fresh store and fails if any column of these tables is missing here, so a
 /// future migration cannot add a column and silently leave the gate behind.
-/// FTS5's *shadow* tables (`nodes_fts_data`, `_idx`, `_content`, `_docsize`,
-/// `_config`) are deliberately absent — SQLite owns their layout and it is not
-/// this crate's to assert. `nodes_fts` itself is this crate's DDL and is
-/// searched by column name, so it is asserted.
+/// FTS5's *shadow* tables (`nodes_fts_data`, `_idx`, `_docsize`, `_config`)
+/// are deliberately absent — SQLite owns their layout and it is not this
+/// crate's to assert. `nodes_fts` itself is this crate's DDL and is searched by
+/// column name, so it is asserted.
 /// One stored extraction payload, as `file_payloads` holds it.
 ///
 /// A struct rather than eight positional parameters: five of the eight are
@@ -3667,6 +3705,11 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "confidence",
             "resolution",
             "candidate_total",
+            // v47: the ids the store's own readers decode in Rust.
+            "source_symbol_id",
+            "target_symbol_id",
+            "edge_kind_id",
+            "resolution_id",
         ],
     ),
     // The v17 payload split's two base tables. They were validated only
@@ -3731,6 +3774,55 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "valid_to",
         ],
     ),
+    // v47's symbol dictionary and the ledger's backing table. `unresolved_rows`
+    // above is a view over these since v47, and `PRAGMA table_info` on a view
+    // says nothing about what it is over.
+    ("symbols", &["id", "name"]),
+    (
+        "unresolved_ledger",
+        &[
+            "unresolved_id",
+            "source_file_id",
+            "source_symbol_id",
+            "callee_name",
+            "reason_id",
+            "classification_id",
+            "receiver",
+            "valid_from",
+            "valid_to",
+        ],
+    ),
+    // The second half of v47: `edge_rows` and `payload_literals` above are
+    // views over these, for the same reason.
+    ("edge_terms", &["id", "text"]),
+    (
+        "edge_ranges",
+        &[
+            "edge_id",
+            "source_file_id",
+            "target_file_id",
+            "source_symbol_id",
+            "target_symbol_id",
+            "edge_kind_id",
+            "confidence",
+            "resolution_id",
+            "candidate_total",
+            "valid_from",
+            "valid_to",
+        ],
+    ),
+    (
+        "literal_sites",
+        &[
+            "payload_id",
+            "span_start",
+            "value",
+            "owner_symbol_id",
+            "line",
+            "name_tail",
+            "symbol_name",
+        ],
+    ),
     // v22's interning pool. Listed for the reason v17's and v18's base tables
     // are: the `generation_unresolved` view joins it, and `PRAGMA table_info`
     // on a view says nothing about what the view is *over*, so a migration that
@@ -3755,6 +3847,56 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
         &["generation_id", "format_version", "snapshot_blob"],
     ),
     (
+        "attribution_chunks",
+        &[
+            "chunk_id",
+            "scope_kind",
+            "scope_id",
+            "first_callee",
+            "bucket_count",
+            "valid_from",
+            "valid_to",
+            "buckets",
+        ],
+    ),
+    ("dead_labels", &["id", "text"]),
+    ("dead_lists", &["generation_id", "list_id"]),
+    (
+        "dead_reports",
+        &[
+            "list_id",
+            "ordinal",
+            "file_id",
+            "symbol_name",
+            "confidence",
+            "is_exempt",
+            "exemption_reason_id",
+            "evidence_sites",
+            "evidence_path_id",
+            "evidence_byte",
+            "test_reachability_id",
+            "test_caller_count",
+        ],
+    ),
+    ("clone_block_kinds", &["id", "text"]),
+    (
+        "clone_block_sites",
+        &[
+            "payload_id",
+            "ord_in_file",
+            "owner_symbol_id",
+            "name_tail",
+            "owner_name",
+            "kind_id",
+            "span_start",
+            "span_end",
+            "body_exact",
+            "body_structural",
+            "body_nodes",
+            "body_sketch",
+        ],
+    ),
+    (
         "generation_scoped_attribution_buckets",
         &[
             "generation_id",
@@ -3765,20 +3907,6 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "overflow_count",
         ],
     ),
-    // v46's backing tables, listed for the reason v17's and v18's are: the
-    // relation above is a view over them.
-    (
-        "attribution_bucket_rows",
-        &[
-            "set_id",
-            "scope_kind",
-            "scope_id",
-            "callee_name",
-            "sites_json",
-            "overflow_count",
-        ],
-    ),
-    ("generation_attribution_sets", &["generation_id", "set_id"]),
     (
         "generation_intel_meta",
         &[
@@ -3873,6 +4001,7 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "evidence_byte",
             "test_reachability",
             "test_caller_count",
+            "file_id",
         ],
     ),
     (

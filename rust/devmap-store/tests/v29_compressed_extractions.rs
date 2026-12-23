@@ -218,9 +218,7 @@ fn reduce_to_v28(db: &Path) {
          DROP INDEX IF EXISTS idx_edge_rows_missing_resolution;
          DROP TABLE IF EXISTS generation_edge_snapshots;
          DROP TABLE IF EXISTS generation_summary_snapshots;
-         DROP VIEW IF EXISTS generation_scoped_attribution_buckets;
-         DROP TABLE IF EXISTS generation_attribution_sets;
-         DROP TABLE IF EXISTS attribution_bucket_rows;
+         DROP TABLE IF EXISTS generation_scoped_attribution_buckets;
          DROP TABLE IF EXISTS generation_status_summary;
          ALTER TABLE generations DROP COLUMN policy_rule_set;
          ALTER TABLE file_payloads DROP COLUMN entry_wiring_json;
@@ -233,8 +231,8 @@ fn reduce_to_v28(db: &Path) {
 #[test]
 fn a_new_store_holds_every_extraction_as_a_frame_with_its_entry_wiring() {
     let (dir, db) = written_store("frames");
-    assert_eq!(CURRENT_SCHEMA_VERSION, 46);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 47);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 47);
     assert_eq!(
         one::<i64>(&db, "PRAGMA user_version"),
         i64::from(CURRENT_SCHEMA_VERSION)

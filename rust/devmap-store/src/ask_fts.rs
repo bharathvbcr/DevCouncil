@@ -6,12 +6,12 @@
 
 use std::collections::{BTreeSet, HashMap};
 
-/// Maximum number of pre-tokenized docstring terms stored per symbol in
+/// Maximum number of pre-tokenized docstring terms indexed per symbol in
 /// `ask_fts`. Bounds on-disk SQLite database growth against pathological or
 /// auto-generated docstrings while keeping full coverage of normal docstrings.
 pub const MAX_ASK_FTS_DOCSTRING_TOKENS: usize = 256;
 
-/// Maximum number of pre-tokenized body terms stored per symbol in
+/// Maximum number of pre-tokenized body terms indexed per symbol in
 /// `ask_body_fts`. Bounds on-disk SQLite database growth and incremental write
 /// latency while capturing string literals, error messages, and config keys.
 pub const MAX_ASK_FTS_BODY_TOKENS: usize = 512;
@@ -253,9 +253,6 @@ pub fn bm25_score_columns_with_body(
     doc_freqs: &HashMap<String, f64>,
     names_only: bool,
 ) -> f32 {
-    const K1: f64 = 1.2;
-    const B: f64 = 0.75;
-
     let mut weighted_tf: HashMap<&str, f64> = HashMap::new();
     let mut doc_len = 0.0f64;
 
@@ -290,6 +287,33 @@ pub fn bm25_score_columns_with_body(
         }
     }
 
+    bm25_score_from_counts(
+        query_terms,
+        |_, term| weighted_tf.get(term).copied(),
+        doc_len,
+        total_docs,
+        avg_doc_len,
+        doc_freqs,
+    )
+}
+
+/// The score [`bm25_score_columns_with_body`] gives, from counts that are
+/// already taken: `weighted_tf(position, term)` is how often the query term at
+/// `position` occurs, weighted per column, and `None` when it does not.
+///
+/// One formula for a symbol read out of the index and for one tokenized from a
+/// worktree edit, because the two are ranked against each other.
+pub(crate) fn bm25_score_from_counts(
+    query_terms: &[String],
+    weighted_tf: impl Fn(usize, &str) -> Option<f64>,
+    doc_len: f64,
+    total_docs: f64,
+    avg_doc_len: f64,
+    doc_freqs: &HashMap<String, f64>,
+) -> f32 {
+    const K1: f64 = 1.2;
+    const B: f64 = 0.75;
+
     if doc_len == 0.0 {
         return 0.0;
     }
@@ -300,11 +324,11 @@ pub fn bm25_score_columns_with_body(
     let mut score = 0.0f64;
     let mut matched_any = false;
 
-    for term in query_terms {
+    for (position, term) in query_terms.iter().enumerate() {
         if !seen_query.insert(term.as_str()) {
             continue;
         }
-        let Some(&tf) = weighted_tf.get(term.as_str()) else {
+        let Some(tf) = weighted_tf(position, term.as_str()) else {
             continue;
         };
         matched_any = true;

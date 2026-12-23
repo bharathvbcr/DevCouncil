@@ -1,5 +1,5 @@
 //! Integration tests for schema v43 precomputed graph-intelligence tables:
-//! - Additive v42->v43 migration preserving `MIN_READER_SCHEMA_VERSION == 30`
+//! - Additive v42->v43 migration preserving `MIN_READER_SCHEMA_VERSION == 47`
 //! - Full and incremental build population of `generation_intel_meta`,
 //!   `generation_god_nodes`, `generation_import_cycles`, and
 //!   `generation_file_coupling`
@@ -80,8 +80,8 @@ fn run_pipeline(
 
 #[test]
 fn v43_schema_populates_precomputed_intel_tables_and_preserves_v30_floor() {
-    assert_eq!(CURRENT_SCHEMA_VERSION, 46);
-    assert_eq!(MIN_READER_SCHEMA_VERSION, 30);
+    assert_eq!(CURRENT_SCHEMA_VERSION, 47);
+    assert_eq!(MIN_READER_SCHEMA_VERSION, 47);
 
     let dir = tmp_dir("populate");
     let db = dir.join("devmap.sqlite");
@@ -104,7 +104,7 @@ fn v43_schema_populates_precomputed_intel_tables_and_preserves_v30_floor() {
     let user_ver: i32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(user_ver, 46);
+    assert_eq!(user_ver, 47);
 
     let reader_floor: i32 = conn
         .query_row(
@@ -113,7 +113,7 @@ fn v43_schema_populates_precomputed_intel_tables_and_preserves_v30_floor() {
             |r| r.get(0),
         )
         .unwrap();
-    assert_eq!(reader_floor, 30);
+    assert_eq!(reader_floor, 47);
 
     let (god_total, cycle_total, coupling_total): (i64, i64, i64) = conn
         .query_row(
@@ -265,7 +265,7 @@ fn v42_store_migrates_cleanly_to_v43() {
     let user_ver: i32 = conn
         .query_row("PRAGMA user_version", [], |r| r.get(0))
         .unwrap();
-    assert_eq!(user_ver, 46);
+    assert_eq!(user_ver, 47);
     for table in [
         "generation_intel_meta",
         "generation_god_nodes",

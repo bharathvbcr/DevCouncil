@@ -235,10 +235,19 @@ fn edge_only_paths_live_until_their_last_retained_edge_range_ends() {
         .unwrap();
     fixture
         .inspect
+        .execute_batch(
+            "INSERT OR IGNORE INTO symbols (name) VALUES ('source'), ('target');
+             INSERT OR IGNORE INTO edge_terms (id, text) VALUES (100, 'call');",
+        )
+        .unwrap();
+    fixture
+        .inspect
         .execute(
-            "INSERT INTO edge_rows (source_file_id,target_file_id,source_symbol,target_symbol,
-                               edge_kind,confidence,valid_from,valid_to)
-         VALUES (?1,?2,'source','target','call',1,?3,NULL)",
+            "INSERT INTO edge_ranges (source_file_id,target_file_id,source_symbol_id,
+                               target_symbol_id,edge_kind_id,confidence,valid_from,valid_to)
+         VALUES (?1,?2,(SELECT id FROM symbols WHERE name = 'source'),
+                 (SELECT id FROM symbols WHERE name = 'target'),
+                 (SELECT id FROM edge_terms WHERE text = 'call'),1,?3,NULL)",
             rusqlite::params![source, target, latest],
         )
         .unwrap();
@@ -280,13 +289,14 @@ fn plant_ledger(inspect: &Connection, rows: usize, texts: usize, paths: usize) {
              INSERT INTO unresolved_texts (text) SELECT 'planted-text-' || i FROM n;
              WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i + 1 < {paths})
              INSERT INTO paths (path) SELECT 'planted/path-' || i || '.py' FROM n;
+             INSERT OR IGNORE INTO symbols (name) VALUES ('sym');
              WITH RECURSIVE n(k) AS (SELECT 0 UNION ALL SELECT k + 1 FROM n WHERE k + 1 < {rows})
-             INSERT INTO unresolved_rows
-                 (source_file_id, source_symbol, callee_name, reason_id, classification_id,
+             INSERT INTO unresolved_ledger
+                 (source_file_id, source_symbol_id, callee_name, reason_id, classification_id,
                   receiver, valid_from, valid_to)
              SELECT (SELECT id FROM paths
                       WHERE path = 'planted/path-' || ((k % {texts}) * {paths} / {texts}) || '.py'),
-                    'sym', 'callee_' || (k % 97),
+                    (SELECT id FROM symbols WHERE name = 'sym'), 'callee_' || (k % 97),
                     (SELECT id FROM unresolved_texts WHERE text = 'planted-text-' || (k % {texts})),
                     (SELECT id FROM unresolved_texts
                       WHERE text = 'planted-text-' || ((k + 1) % {texts})),
@@ -387,12 +397,13 @@ fn a_retirement_that_would_dangle_a_ledger_row_fails_loudly_and_rolls_back() {
         .inspect
         .execute_batch(
             "INSERT INTO unresolved_texts (id, text) VALUES (1000000, 'dangler');
+             INSERT INTO symbols (id, name) VALUES (1000000, 's');
              CREATE TRIGGER dangle AFTER DELETE ON paths
              BEGIN
-                 INSERT INTO unresolved_rows
-                     (source_file_id, source_symbol, callee_name, reason_id,
+                 INSERT INTO unresolved_ledger
+                     (source_file_id, source_symbol_id, callee_name, reason_id,
                       classification_id, receiver, valid_from, valid_to)
-                 VALUES (OLD.id, 's', 'c', 1000000, 1000000, NULL, 1, NULL);
+                 VALUES (OLD.id, 1000000, 'c', 1000000, 1000000, NULL, 1, NULL);
              END;",
         )
         .unwrap();
@@ -529,12 +540,14 @@ fn the_rewritten_anti_joins_select_the_ids_the_union_forms_selected() {
          INSERT INTO digest_rows
             (file_id, edge_rows, edge_lo, edge_hi, unresolved_rows, unresolved_lo,
              unresolved_hi, valid_from, valid_to) VALUES (3, 0, 0, 0, 0, 0, 0, 1, NULL);
-         INSERT INTO edge_rows (source_file_id, target_file_id, source_symbol, target_symbol,
-                                edge_kind, confidence, valid_from, valid_to)
-            VALUES (4, 5, 's', 't', 'call', 1, 1, NULL);
-         INSERT INTO unresolved_rows (source_file_id, source_symbol, callee_name, reason_id,
-                                      classification_id, receiver, valid_from, valid_to)
-            VALUES (6, 's', 'a', 1, 3, NULL, 1, NULL), (6, 's', 'b', 3, 2, NULL, 1, NULL);",
+         INSERT INTO symbols (id, name) VALUES (1, 's'), (2, 't');
+         INSERT INTO edge_terms (id, text) VALUES (100, 'call');
+         INSERT INTO edge_ranges (source_file_id, target_file_id, source_symbol_id,
+                                  target_symbol_id, edge_kind_id, confidence, valid_from, valid_to)
+            VALUES (4, 5, 1, 2, 100, 1, 1, NULL);
+         INSERT INTO unresolved_ledger (source_file_id, source_symbol_id, callee_name, reason_id,
+                                         classification_id, receiver, valid_from, valid_to)
+            VALUES (6, 1, 'a', 1, 3, NULL, 1, NULL), (6, 1, 'b', 3, 2, NULL, 1, NULL);",
     )
     .unwrap();
 

@@ -1,0 +1,99 @@
+{
+  "schema_version": 1,
+  "run_id": "20261223-devmap-schema47",
+  "run_date": "2026-12-23",
+  "session_id": "20261223-devmap-schema47",
+  "title": "DevMap 0.2.5 (schema 47) on the DevCouncil scripts tree, no peers",
+  "report_path": "REPORT.md",
+  "raw_paths": [
+    "summary.json",
+    "provenance.json",
+    "binaries.json",
+    "binaries-after.json",
+    "measurements.jsonl"
+  ],
+  "host": "Linux x64 (4 cores, 16 GB RAM)",
+  "repeat_count": 6,
+  "interleaved": true,
+  "primary_statistic": "min",
+  "tools": {
+    "devmap": {
+      "label": "DevMap 0.2.5 (schema 47)",
+      "version": "devmap 0.2.5 (store schema 47, code graph schema 2, extract schema 150, stack lease format 3, resolution reuse epoch 41, build e45f68a19289)",
+      "sha256": "74de21405d3e65ba209d2e2cab9b87a107053f73da860a21558d8d6705ffdc70",
+      "interface": "CLI"
+    }
+  },
+  "corpora": [
+    {
+      "name": "devcouncil_scripts",
+      "commit": "0f47187b",
+      "files": 66
+    }
+  ],
+  "metrics": [
+    {
+      "corpus": "devcouncil_scripts",
+      "stage": "cold",
+      "tool": "devmap",
+      "unit": "s",
+      "n": 1,
+      "min": 0.6097898590014665,
+      "median": 0.6097898590014665,
+      "max": 0.6097898590014665,
+      "peak_rss_mib": 110.6,
+      "store_mib": 8
+    },
+    {
+      "corpus": "devcouncil_scripts",
+      "stage": "refresh",
+      "tool": "devmap",
+      "unit": "s",
+      "n": 6,
+      "min": 0.11888677700335393,
+      "median": 0.12348349400053849,
+      "max": 0.13043873599963263
+    },
+    {
+      "corpus": "devcouncil_scripts",
+      "stage": "edit",
+      "tool": "devmap",
+      "unit": "s",
+      "n": 6,
+      "min": 0.13261997800145764,
+      "median": 0.1377459405011905,
+      "max": 0.14489960700302618
+    },
+    {
+      "corpus": "devcouncil_scripts",
+      "stage": "query_search",
+      "tool": "devmap",
+      "unit": "ms",
+      "n": 12,
+      "min": 24.83062299870653,
+      "median": 25.546396002027905,
+      "max": 27.382428001146764
+    }
+  ],
+  "accuracy": {
+    "devmap": {
+      "defs_passed": 12,
+      "defs_total": 12,
+      "edit_passed": 6,
+      "edit_total": 6,
+      "languages": [
+        "Rust",
+        "Go",
+        "TypeScript",
+        "Python"
+      ]
+    }
+  },
+  "load_gate": {
+    "max_load": 8,
+    "passed": true,
+    "min_load": 1.654296875,
+    "max_observed_load": 1.654296875,
+    "sessions": 1
+  }
+}

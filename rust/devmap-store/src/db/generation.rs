@@ -153,9 +153,14 @@ pub(super) fn keyed_ledger_sql(
             "u.callee_name",
             format!("u.callee_name IN ({placeholders})"),
         ),
+        // Through the dictionary to the id, so the search is the partial
+        // index over `source_symbol_id`; a name the dictionary does not hold
+        // has no rows.
         LedgerKey::SourceSymbol => (
-            "u.source_symbol",
-            format!("u.source_symbol IN ({placeholders})"),
+            "s.name",
+            format!(
+                "u.source_symbol_id IN (SELECT id FROM symbols WHERE name IN ({placeholders}))"
+            ),
         ),
         LedgerKey::SourceFile => (
             "p.path",
@@ -186,14 +191,15 @@ pub(super) fn keyed_ledger_sql(
         format!(
             "SELECT key, path, source_symbol, receiver, class, rn, callee_name FROM (
                  SELECT {column} AS key, p.path AS path,
-                        u.source_symbol AS source_symbol, u.receiver AS receiver,
+                        s.name AS source_symbol, u.receiver AS receiver,
                         c.text AS class, u.callee_name AS callee_name,
                         ROW_NUMBER() OVER (
                             PARTITION BY {column}
-                            ORDER BY p.path, u.source_symbol, u.unresolved_id
+                            ORDER BY p.path, s.name, u.unresolved_id
                         ) AS rn
-                 FROM unresolved_rows u
+                 FROM unresolved_ledger u
                  JOIN paths p            ON p.id = u.source_file_id
+                 JOIN symbols s          ON s.id = u.source_symbol_id
                  JOIN unresolved_texts c ON c.id = u.classification_id
                  WHERE {key_filter}
                    {validity_filter}
@@ -205,15 +211,16 @@ pub(super) fn keyed_ledger_sql(
     } else {
         format!(
             "SELECT {column} AS key, p.path AS path,
-                    u.source_symbol AS source_symbol, u.receiver AS receiver,
+                    s.name AS source_symbol, u.receiver AS receiver,
                     c.text AS class, u.callee_name AS callee_name
-             FROM unresolved_rows u
+             FROM unresolved_ledger u
              JOIN paths p            ON p.id = u.source_file_id
+             JOIN symbols s          ON s.id = u.source_symbol_id
              JOIN unresolved_texts c ON c.id = u.classification_id
              WHERE {key_filter}
                {validity_filter}
                {class_filter}
-             ORDER BY key, p.path, u.source_symbol, u.unresolved_id"
+             ORDER BY key, p.path, s.name, u.unresolved_id"
         )
     }
 }
@@ -542,30 +549,67 @@ impl Store {
         if !exists {
             return Ok(None);
         }
+        // The ids, with the names read once each and the rows ordered here: the
+        // `edge_rows` view would look both names up for every row before the
+        // sort. The order is the one the statement used to ask SQLite for —
+        // text by its bytes, an absent resolution first.
+        let mut names = super::symbols::SymbolNames::default();
+        let mut terms = super::symbols::EdgeTermIds::default();
+        terms.load(&conn)?;
         let mut stmt = conn.prepare(
-            "SELECT sp.path, tp.path, e.source_symbol, e.target_symbol,
-                    e.edge_kind, e.confidence, e.resolution
-               FROM edge_rows e
+            "SELECT sp.path, tp.path, e.source_symbol_id, e.target_symbol_id,
+                    e.edge_kind_id, e.confidence, e.resolution_id
+               FROM edge_ranges e
                JOIN paths sp ON sp.id = e.source_file_id
                JOIN paths tp ON tp.id = e.target_file_id
               WHERE e.valid_from <= ?1
                 AND (e.valid_to IS NULL OR ?1 < e.valid_to)
-                AND CAST(ROUND(e.confidence * 1000.0) AS INTEGER) >= ?2
-              ORDER BY sp.path, tp.path, e.source_symbol, e.target_symbol,
-                       e.edge_kind, e.confidence, e.resolution",
+                AND CAST(ROUND(e.confidence * 1000.0) AS INTEGER) >= ?2",
         )?;
-        let rows = stmt.query_map(params![generation_id, floor_millis], |row| {
-            Ok(crate::StoredEdge {
-                source_file: row.get(0)?,
-                target_file: row.get(1)?,
-                source_symbol: row.get(2)?,
-                target_symbol: row.get(3)?,
-                edge_kind: row.get(4)?,
-                confidence: row.get::<_, f64>(5)? as f32,
-                resolution: row.get(6)?,
-            })
-        })?;
-        let edges: Vec<crate::StoredEdge> = rows.collect::<Result<_>>()?;
+        let mut rows = stmt.query(params![generation_id, floor_millis])?;
+        let mut keyed: Vec<(f64, crate::StoredEdge)> = Vec::new();
+        while let Some(row) = rows.next()? {
+            let source: i64 = row.get(2)?;
+            let target: i64 = row.get(3)?;
+            names.ensure(&conn, source)?;
+            names.ensure(&conn, target)?;
+            let confidence: f64 = row.get(5)?;
+            let resolution = match row.get::<_, Option<i64>>(6)? {
+                Some(id) => Some(terms.text(id)?.to_string()),
+                None => None,
+            };
+            keyed.push((
+                confidence,
+                crate::StoredEdge {
+                    source_file: row.get(0)?,
+                    target_file: row.get(1)?,
+                    source_symbol: names.get(source)?.to_string(),
+                    target_symbol: names.get(target)?.to_string(),
+                    edge_kind: terms.text(row.get(4)?)?.to_string(),
+                    confidence: confidence as f32,
+                    resolution,
+                },
+            ));
+        }
+        drop(rows);
+        drop(stmt);
+        keyed.sort_by(|(left_confidence, left), (right_confidence, right)| {
+            left.source_file
+                .cmp(&right.source_file)
+                .then_with(|| left.target_file.cmp(&right.target_file))
+                .then_with(|| left.source_symbol.cmp(&right.source_symbol))
+                .then_with(|| left.target_symbol.cmp(&right.target_symbol))
+                .then_with(|| left.edge_kind.cmp(&right.edge_kind))
+                // SQLite's order for two REALs: a NaN is stored as NULL, which
+                // the column refuses, and the two zeroes compare equal.
+                .then_with(|| {
+                    left_confidence
+                        .partial_cmp(right_confidence)
+                        .unwrap_or(std::cmp::Ordering::Equal)
+                })
+                .then_with(|| left.resolution.cmp(&right.resolution))
+        });
+        let edges: Vec<crate::StoredEdge> = keyed.into_iter().map(|(_, edge)| edge).collect();
         Ok(Some(edges))
     }
 
@@ -1221,7 +1265,11 @@ impl Store {
     /// no external SQLite write has mutated `generations.analysis_json` since the
     /// last verified commit). In-memory stores have no file/WAL watermark to
     /// detect direct SQL mutations and fall back to `generations.analysis_json`.
-    fn analysis_meta_trusted(&self, conn: &rusqlite::Connection, generation: u32) -> Result<bool> {
+    pub(super) fn analysis_meta_trusted(
+        &self,
+        conn: &rusqlite::Connection,
+        generation: u32,
+    ) -> Result<bool> {
         if self.db_path.is_none() {
             return Ok(false);
         }
@@ -1641,23 +1689,28 @@ impl Store {
     /// whole edge set, not a count.
     pub fn latest_edges_for_test(&self) -> Result<Vec<String>> {
         let conn = lock_conn(&self.conn)?;
+        let mut names = super::symbols::SymbolNames::default();
         let mut stmt = conn.prepare(
-            "SELECT source_symbol, target_symbol, edge_kind, printf('%.5f', confidence)
+            "SELECT source_symbol_id, target_symbol_id, edge_kind, printf('%.5f', confidence)
              FROM generation_edges
              WHERE generation_id = (SELECT max(id) FROM generations)",
         )?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok(format!(
-                    "{}>{}:{}:{}",
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, String>(2)?,
-                    row.get::<_, String>(3)?
-                ))
-            })?
-            .collect::<Result<Vec<_>>>()?;
-        Ok(rows)
+        let mut rows = stmt.query([])?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let source: i64 = row.get(0)?;
+            let target: i64 = row.get(1)?;
+            names.ensure(&conn, source)?;
+            names.ensure(&conn, target)?;
+            out.push(format!(
+                "{}>{}:{}:{}",
+                names.get(source)?,
+                names.get(target)?,
+                row.get_ref(2)?.as_str()?,
+                row.get_ref(3)?.as_str()?
+            ));
+        }
+        Ok(out)
     }
 
     /// Shorter alias for [`Self::latest_generation_repo_root`].
@@ -4286,7 +4339,8 @@ generation {latest}; run `devmap status` to re-verify",
             return Ok(None);
         };
         let mut stmt = snapshot.prepare(&format!(
-            "SELECT l.value FROM {} WHERE l.qualified_name = ?2",
+            "SELECT l.value FROM {}
+              WHERE l.owner_symbol_id = (SELECT id FROM symbols WHERE name = ?2)",
             crate::db::LITERAL_SITES
         ))?;
         for name in qualified_names {
@@ -4344,7 +4398,7 @@ generation {latest}; run `devmap status` to re-verify",
             if persisted == Some(0) {
                 let has_mismatch: bool = snapshot.query_row(
                     &format!(
-                        "SELECT EXISTS(SELECT 1 FROM edge_rows WHERE {})",
+                        "SELECT EXISTS(SELECT 1 FROM edge_ranges WHERE {})",
                         crate::schema::EDGE_CONFIDENCE_MISMATCH_PREDICATE_SQL
                     ),
                     [],
@@ -5859,8 +5913,8 @@ mod generation_checks_staleness {
         let changed = write(
             &f,
             writer,
-            "UPDATE edge_rows SET confidence = 0.2
-              WHERE valid_to IS NULL AND resolution IS NOT NULL",
+            "UPDATE edge_ranges SET confidence = 0.2
+              WHERE valid_to IS NULL AND resolution_id IS NOT NULL",
         );
         assert!(changed > 0, "the fixture must hold a resolved edge");
         assert_eq!(

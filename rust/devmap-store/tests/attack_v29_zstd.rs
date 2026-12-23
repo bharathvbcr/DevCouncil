@@ -130,9 +130,7 @@ fn reduce_to_v28(db: &Path) {
          DROP INDEX IF EXISTS idx_edge_rows_confidence_mismatch;
          DROP INDEX IF EXISTS idx_edge_rows_missing_resolution;
          DROP TABLE IF EXISTS generation_edge_snapshots;
-         DROP VIEW IF EXISTS generation_scoped_attribution_buckets;
-         DROP TABLE IF EXISTS generation_attribution_sets;
-         DROP TABLE IF EXISTS attribution_bucket_rows;
+         DROP TABLE IF EXISTS generation_scoped_attribution_buckets;
          DROP TABLE IF EXISTS ask_body_fts;
          DROP TABLE IF EXISTS generation_status_summary;
          ALTER TABLE generations DROP COLUMN policy_rule_set;

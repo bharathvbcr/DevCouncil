@@ -16,9 +16,11 @@ use crate::schema::{
     MIGRATION_V36_TO_V37_TABLE, MIGRATION_V37_TO_V38, MIGRATION_V38_TO_V39, MIGRATION_V39_TO_V40,
     MIGRATION_V39_TO_V40_BYTES_COLUMN, MIGRATION_V3_TO_V4, MIGRATION_V40_TO_V41,
     MIGRATION_V41_TO_V42, MIGRATION_V42_TO_V43, MIGRATION_V43_TO_V44, MIGRATION_V44_TO_V45,
-    MIGRATION_V45_TO_V46, MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6,
-    MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10,
-    MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
+    MIGRATION_V45_TO_V46, MIGRATION_V46_TO_V47, MIGRATION_V47_EDGES_AND_LITERALS,
+    MIGRATION_V47_GENERATION_COPIES, MIGRATION_V47_RETIRE_ATTRIBUTION_SETS, MIGRATION_V4_TO_V5,
+    MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8,
+    MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE,
+    SEED_REBIND_TABLE, V47_FULL_TEXT_INDEXES, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -303,7 +305,14 @@ impl Store {
     /// The v31 rung: add the live-source index and the partial
     /// `source_symbol` index on `unresolved_rows` ([`MIGRATION_V30_TO_V31`]).
     fn migrate_to_v31(conn: &Connection) -> Result<()> {
-        conn.execute_batch(MIGRATION_V30_TO_V31)
+        // Not over a view: a store re-stamped to an earlier version and walked
+        // up carries v47's `unresolved_rows` view, and indexing a view is an
+        // error even under `IF NOT EXISTS`. Such a store already has both
+        // indexes, on the backing table.
+        if Self::relation_is_table(conn, "unresolved_rows")? {
+            conn.execute_batch(MIGRATION_V30_TO_V31)?;
+        }
+        Ok(())
     }
 
     /// The v32 rung: create `ask_fts` and backfill pre-tokenized symbol names,
@@ -413,7 +422,16 @@ impl Store {
     /// The v33 rung: create the precomputed edge-snapshot and generation status
     /// summary tables ([`MIGRATION_V32_TO_V33`]).
     fn migrate_to_v33(conn: &Connection) -> Result<()> {
-        conn.execute_batch(MIGRATION_V32_TO_V33)?;
+        // Not over a view: see `apply_validity_range_tables`.
+        let views = Self::v47_views_present(conn)?;
+        if views.is_empty() {
+            conn.execute_batch(MIGRATION_V32_TO_V33)?;
+        } else {
+            conn.execute_batch(&crate::schema::batch_without_indexes_on(
+                MIGRATION_V32_TO_V33,
+                &views,
+            ))?;
+        }
         Ok(())
     }
 
@@ -581,13 +599,363 @@ impl Store {
     /// Guarded on the shape, not on the stamp, for the reason the v22 rung is:
     /// of two processes racing one mid-chain store up the ladder, the second
     /// arrives after the first has already replaced the table this reads.
+    ///
+    /// The old name is a table again from v47 on, empty, beside
+    /// `attribution_chunks`. A store that has the chunks is past this rung
+    /// whatever its stamp says, and is left alone: running the batch there would
+    /// put the v46 tables back with no rows in them, and the v47 rung would then
+    /// take "no rows" for what every generation holds.
     fn migrate_to_v46(conn: &Connection) -> Result<()> {
-        if Self::relation_is_table(conn, "generation_scoped_attribution_buckets")? {
+        if Self::relation_is_table(conn, "generation_scoped_attribution_buckets")?
+            && !Self::relation_exists(conn, "attribution_chunks")?
+        {
             conn.execute_batch(MIGRATION_V45_TO_V46)?;
             // The dropped table held a full copy for each generation, which
             // the next few builds would otherwise carry as free pages.
             Self::release_free_pages(conn)?;
         }
+        Ok(())
+    }
+
+    /// Run [`VALIDITY_RANGE_TABLES`] on a store that may already be past it.
+    ///
+    /// The batch is idempotent by `IF NOT EXISTS` except in one place: it
+    /// indexes `unresolved_rows`, and a store re-stamped down from v47 or later
+    /// and walked back up has a view of that name, which SQLite refuses to
+    /// index before it ever asks whether the index exists. Such a store
+    /// already carries the index, on the backing table, so the one statement
+    /// is left out for it.
+    fn apply_validity_range_tables(conn: &Connection) -> Result<()> {
+        let views = Self::v47_views_present(conn)?;
+        if views.is_empty() {
+            return conn.execute_batch(VALIDITY_RANGE_TABLES);
+        }
+        conn.execute_batch(&crate::schema::batch_without_indexes_on(
+            VALIDITY_RANGE_TABLES,
+            &views,
+        ))
+    }
+
+    /// Which of the three names v47 turned into views are views in this store.
+    ///
+    /// Empty for every store below v47 and for a fresh one mid-creation, so a
+    /// rung that asks runs its batch as written.
+    fn v47_views_present(conn: &Connection) -> Result<Vec<&'static str>> {
+        let mut views = Vec::new();
+        for name in ["unresolved_rows", "edge_rows", "payload_literals"] {
+            if Self::relation_exists(conn, name)? && !Self::relation_is_table(conn, name)? {
+                views.push(name);
+            }
+        }
+        Ok(views)
+    }
+
+    /// The v47 rung: create `symbols`, move the unresolved ledger onto
+    /// `unresolved_ledger` behind an `unresolved_rows` view
+    /// ([`MIGRATION_V46_TO_V47`]), and rewrite the reasons the moved rows carry
+    /// onto templates.
+    ///
+    /// Guarded on the shape, not on the stamp, the way the v22 rung is and for
+    /// the same reason: two processes opening one mid-chain store race through
+    /// the ladder, and the loser arrives here after the winner has already
+    /// replaced the table this batch reads from.
+    ///
+    /// A ledger that comes out shorter than it went in would read as calls
+    /// that resolved, so the rows are counted on both sides of the move and a
+    /// difference refuses the migration inside the transaction that made it.
+    fn migrate_to_v47(conn: &Connection) -> Result<()> {
+        if Self::relation_is_table(conn, "unresolved_rows")? {
+            let before: i64 =
+                conn.query_row("SELECT COUNT(*) FROM unresolved_rows", [], |row| row.get(0))?;
+            conn.execute_batch(MIGRATION_V46_TO_V47)?;
+            let after: i64 =
+                conn.query_row("SELECT COUNT(*) FROM unresolved_ledger", [], |row| {
+                    row.get(0)
+                })?;
+            if before != after {
+                return Err(refusal(format!(
+                    "moving the unresolved-call ledger onto interned symbols lost rows: \
+                     {before} before, {after} after; the store has been left unmigrated"
+                )));
+            }
+        }
+        Self::compact_ledger_reasons(conn)?;
+        Self::move_edges_and_literals_onto_symbols(conn)?;
+        Self::share_generation_copies(conn)?;
+        Self::drop_full_text_copies(conn)
+    }
+
+    /// The fourth part of the v47 rung ([`V47_FULL_TEXT_INDEXES`]): the three
+    /// full-text indexes without their copies of the text.
+    ///
+    /// Guarded on the shape and counted on both sides like the parts before it:
+    /// a symbol missing from an index is one that search reports as absent.
+    fn drop_full_text_copies(conn: &Connection) -> Result<()> {
+        for (index, columns, create) in V47_FULL_TEXT_INDEXES {
+            // Only an index that keeps its text has a `_content` table.
+            if !Self::relation_exists(conn, &format!("{index}_content"))? {
+                continue;
+            }
+            let count = |relation: &str| -> Result<i64> {
+                conn.query_row(&format!("SELECT COUNT(*) FROM {relation}"), [], |row| {
+                    row.get(0)
+                })
+            };
+            let before = count(index)?;
+            if before == 0 {
+                conn.execute_batch(&format!("DROP TABLE {index}; {create}"))?;
+                continue;
+            }
+            conn.execute_batch(&format!(
+                "ALTER TABLE {index} RENAME TO {index}_moving;
+                 {create}
+                 INSERT INTO {index} (rowid, {columns})
+                 SELECT rowid, {columns} FROM {index}_moving ORDER BY rowid;
+                 DROP TABLE {index}_moving;"
+            ))?;
+            let after = count(index)?;
+            if before != after {
+                return Err(refusal(format!(
+                    "moving the full-text index {index} off its copy of the text lost rows: \
+                     {before} before, {after} after; the store has been left unmigrated"
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// The third part of the v47 rung ([`MIGRATION_V47_GENERATION_COPIES`]):
+    /// dead lists, attribution buckets and clone blocks onto the tables that
+    /// hold each of them once, and the superseded generations' dead lists out
+    /// of `analysis_json`.
+    ///
+    /// Guarded on the shape and counted on both sides like the parts before it.
+    fn share_generation_copies(conn: &Connection) -> Result<()> {
+        let dead_is_table = Self::relation_is_table(conn, "generation_dead_symbols")?;
+        let blocks_are_table = Self::relation_is_table(conn, "payload_clone_blocks")?;
+        if !dead_is_table && !blocks_are_table {
+            return Ok(());
+        }
+        if dead_is_table != blocks_are_table {
+            return Err(refusal(
+                "the store holds one of generation_dead_symbols and payload_clone_blocks as a \
+                 table and the other as a view; schema 47 moves both at once and cannot finish a \
+                 store left between the two",
+            ));
+        }
+        let count = |relation: &str| -> Result<i64> {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {relation}"), [], |row| {
+                row.get(0)
+            })
+        };
+        let before = (
+            count("generation_dead_symbols")?,
+            count("payload_clone_blocks")?,
+        );
+        conn.execute_batch(MIGRATION_V47_GENERATION_COPIES)?;
+        let after = (
+            count("generation_dead_symbols")?,
+            count("payload_clone_blocks")?,
+        );
+        if before != after {
+            return Err(refusal(format!(
+                "moving dead lists and clone blocks onto shared rows lost some: \
+                 (dead, blocks) {before:?} before, {after:?} after; the store has been left \
+                 unmigrated"
+            )));
+        }
+        crate::attribution_chunks::convert_bucket_rows(conn)?;
+        // A store that walked the v46 rung reads its buckets through a view over
+        // the two set tables; the rows are runs now, so the three go. A store
+        // that was stamped 46 without them has the v43 table, emptied above.
+        if !Self::relation_is_table(conn, "generation_scoped_attribution_buckets")? {
+            conn.execute_batch(MIGRATION_V47_RETIRE_ATTRIBUTION_SETS)?;
+        }
+        let latest: Option<i64> =
+            conn.query_row("SELECT MAX(id) FROM generations", [], |row| row.get(0))?;
+        if let Some(latest) = latest {
+            Self::drop_superseded_dead_lists(conn, latest)?;
+        }
+        Ok(())
+    }
+
+    /// Take the dead-symbol list out of the analysis document of every
+    /// generation before `latest`.
+    ///
+    /// The list is 8.2 of the document's 8.6 MB on DevCouncil and
+    /// `generation_dead_symbols` holds it too. Only the newest generation's
+    /// document is ever read as a whole summary (`Store::latest_analysis`, in
+    /// this binary and in every binary back to the reader floor), so that one
+    /// keeps it and a superseded one does not. The field goes rather than
+    /// becoming `[]`: a summary without it does not parse, where an empty list
+    /// would read as a generation with no dead code.
+    pub(super) fn drop_superseded_dead_lists(conn: &Connection, latest: i64) -> Result<usize> {
+        conn.execute(
+            "UPDATE generations
+                SET analysis_json = json_remove(analysis_json, '$.dead_symbols')
+              WHERE id < ?1
+                AND CASE WHEN json_valid(analysis_json)
+                         THEN json_type(analysis_json, '$.dead_symbols') IS NOT NULL
+                         ELSE 0 END",
+            params![latest],
+        )
+    }
+
+    /// The second half of the v47 rung ([`MIGRATION_V47_EDGES_AND_LITERALS`]):
+    /// resolved edges onto `edge_ranges` and literal sites onto
+    /// `literal_sites`.
+    ///
+    /// Guarded on the shape for the reason the first half is. The two tables
+    /// are moved by one batch, so both are asked about: a store with one moved
+    /// and not the other was not left that way by this ladder, and is refused
+    /// rather than guessed at.
+    ///
+    /// Counted on both sides, and compared through the views as well: an edge
+    /// or a literal site that did not survive the move would read as code that
+    /// is not there, and a name that did not resolve to an id would come back
+    /// through the view as NULL.
+    fn move_edges_and_literals_onto_symbols(conn: &Connection) -> Result<()> {
+        let edges_are_table = Self::relation_is_table(conn, "edge_rows")?;
+        let literals_are_table = Self::relation_is_table(conn, "payload_literals")?;
+        if !edges_are_table && !literals_are_table {
+            return Ok(());
+        }
+        if edges_are_table != literals_are_table {
+            return Err(refusal(
+                "the store holds one of edge_rows and payload_literals as a table and the \
+                 other as a view; schema 47 moves both at once and cannot finish a store \
+                 left between the two",
+            ));
+        }
+        let count = |conn: &Connection, relation: &str| -> Result<i64> {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {relation}"), [], |row| {
+                row.get(0)
+            })
+        };
+        let before = (count(conn, "edge_rows")?, count(conn, "payload_literals")?);
+        conn.execute_batch(MIGRATION_V47_EDGES_AND_LITERALS)?;
+        let after = (count(conn, "edge_ranges")?, count(conn, "literal_sites")?);
+        if before != after {
+            return Err(refusal(format!(
+                "moving edges and literal sites onto interned symbols lost rows: \
+                 (edges, literals) {before:?} before, {after:?} after; the store has been \
+                 left unmigrated"
+            )));
+        }
+        let unnamed: i64 = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM edge_rows
+                      WHERE source_symbol IS NULL OR target_symbol IS NULL OR edge_kind IS NULL)
+                  + (SELECT COUNT(*) FROM edge_ranges e
+                      WHERE e.resolution_id IS NOT NULL
+                        AND NOT EXISTS (SELECT 1 FROM edge_terms t WHERE t.id = e.resolution_id))
+                  + (SELECT COUNT(*) FROM payload_literals
+                      WHERE qualified_name IS NULL OR symbol_name IS NULL)",
+            [],
+            |row| row.get(0),
+        )?;
+        if unnamed != 0 {
+            return Err(refusal(format!(
+                "moving edges and literal sites onto interned symbols left {unnamed} rows \
+                 naming a symbol or label the store does not hold; the store has been left \
+                 unmigrated"
+            )));
+        }
+        Ok(())
+    }
+
+    /// Rewrite every ledger row whose reason is still a whole sentence onto the
+    /// template the writer stores for it, then retire the sentences nothing
+    /// names any more.
+    ///
+    /// The template comes from `devmap_resolve::ledger_reason_template`, the
+    /// same function the writer calls, so the first build after the migration
+    /// finds its own rows by id. The view's `reason` column is unchanged by
+    /// this: `expand_ledger_reason_text` of the template is the sentence, and
+    /// a text for which that does not hold is left as it was.
+    ///
+    /// Idempotent: a reason that is already a template is skipped, so a second
+    /// pass over a compacted ledger reads the pool and changes nothing.
+    fn compact_ledger_reasons(conn: &Connection) -> Result<()> {
+        let mut pool: std::collections::HashMap<String, i64> = std::collections::HashMap::new();
+        let mut sentences: std::collections::HashMap<i64, String> =
+            std::collections::HashMap::new();
+        {
+            let mut stmt = conn.prepare("SELECT id, text FROM unresolved_texts")?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let id: i64 = row.get(0)?;
+                let text: String = row.get(1)?;
+                if !text.starts_with(devmap_resolve::LEDGER_REASON_TEMPLATE_MARK) {
+                    sentences.insert(id, text.clone());
+                }
+                pool.insert(text, id);
+            }
+        }
+        let mut moves: Vec<(i64, i64)> = Vec::new();
+        {
+            let mut insert_text =
+                conn.prepare("INSERT INTO unresolved_texts (text) VALUES (?1)")?;
+            let mut stmt = conn.prepare(
+                "SELECT u.unresolved_id, u.reason_id, u.callee_name, p.path
+                   FROM unresolved_ledger u
+                   JOIN paths p ON p.id = u.source_file_id
+                  ORDER BY u.unresolved_id",
+            )?;
+            let mut rows = stmt.query([])?;
+            let mut template = String::new();
+            while let Some(row) = rows.next()? {
+                let reason_id: i64 = row.get(1)?;
+                let Some(sentence) = sentences.get(&reason_id) else {
+                    continue;
+                };
+                let callee = row.get_ref(2)?.as_str()?;
+                let path = row.get_ref(3)?.as_str()?;
+                template.clear();
+                template.push_str(sentence);
+                devmap_resolve::ledger_reason_template(&mut template, callee, path);
+                if template == *sentence {
+                    continue;
+                }
+                let template_id = match pool.get(template.as_str()) {
+                    Some(id) => *id,
+                    None => {
+                        insert_text.execute(params![template.as_str()])?;
+                        let id = conn.last_insert_rowid();
+                        pool.insert(template.clone(), id);
+                        id
+                    }
+                };
+                moves.push((row.get(0)?, template_id));
+            }
+        }
+        if moves.is_empty() {
+            return Ok(());
+        }
+        {
+            let mut update = conn
+                .prepare("UPDATE unresolved_ledger SET reason_id = ?2 WHERE unresolved_id = ?1")?;
+            for (unresolved_id, template_id) in &moves {
+                update.execute(params![unresolved_id, template_id])?;
+            }
+        }
+        // The sentences are now unreferenced, and there is one per call site
+        // (114,576 on DevCouncil). `foreign_keys` is on and cannot be turned
+        // off inside the migration's transaction, so each delete from the pool
+        // asks whether a ledger row still names that text, and with no index on
+        // either referencing column that question is a scan of the whole
+        // ledger: measured, the delete below did not finish in ten minutes.
+        // Two indexes that live for exactly this statement answer it by probe
+        // instead; the retention prune avoids the same cost by switching the
+        // constraint off, which it can do because it owns its transaction.
+        conn.execute_batch(
+            "CREATE INDEX v47_ledger_reason_tmp ON unresolved_ledger(reason_id);
+             CREATE INDEX v47_ledger_class_tmp ON unresolved_ledger(classification_id);
+             DELETE FROM unresolved_texts
+              WHERE id NOT IN (SELECT reason_id FROM unresolved_ledger)
+                AND id NOT IN (SELECT classification_id FROM unresolved_ledger);
+             DROP INDEX v47_ledger_reason_tmp;
+             DROP INDEX v47_ledger_class_tmp;",
+        )?;
         Ok(())
     }
 
@@ -873,6 +1241,13 @@ impl Store {
         if !conn.is_readonly(rusqlite::MAIN_DB)? {
             conn.execute_batch(FTS_INTEGRITY_WATERMARK_TABLE)?;
             conn.execute_batch(GENERATION_ANALYSIS_META_TABLE)?;
+            for column in crate::schema::GENERATION_ANALYSIS_META_EXTRACTS {
+                if !Self::has_column(conn, "generation_analysis_meta", column)? {
+                    conn.execute_batch(&format!(
+                        "ALTER TABLE generation_analysis_meta ADD COLUMN {column} TEXT;"
+                    ))?;
+                }
+            }
             conn.execute_batch(DELTA_REUSE_TABLES)?;
         }
         Ok(())
@@ -1317,6 +1692,7 @@ impl Store {
             Self::migrate_to_v44(tx)?;
             Self::migrate_to_v45(tx)?;
             Self::migrate_to_v46(tx)?;
+            Self::migrate_to_v47(tx)?;
             // That rung drops the six flat tables the batches above just made
             // empty, which on a store with no content yet leaves their pages
             // on the freelist: a brand-new file that already reads as "worth
@@ -1588,7 +1964,7 @@ impl Store {
             }
             // Unconditional, and idempotent by `IF NOT EXISTS`: the v18 shape
             // must exist at the end of this rung however the store arrived.
-            tx.execute_batch(VALIDITY_RANGE_TABLES)?;
+            Self::apply_validity_range_tables(tx)?;
             if carry_edges {
                 tx.execute_batch(MIGRATION_V17_TO_V18_BACKFILL_EDGES)?;
             }
@@ -1701,7 +2077,9 @@ impl Store {
         if version == 23 {
             // `CREATE INDEX IF NOT EXISTS`, so a racing opener that already
             // built it makes this a no-op rather than a failure.
-            conn.execute_batch(MIGRATION_V23_TO_V24)?;
+            if Self::relation_is_table(conn, "unresolved_rows")? {
+                conn.execute_batch(MIGRATION_V23_TO_V24)?;
+            }
             conn.execute("PRAGMA user_version = 24", [])?;
             version = 24;
         }
@@ -1825,6 +2203,11 @@ impl Store {
             Self::migrate_to_v46(conn)?;
             conn.execute("PRAGMA user_version = 46", [])?;
             version = 46;
+        }
+        if version == 46 {
+            Self::migrate_to_v47(conn)?;
+            conn.execute("PRAGMA user_version = 47", [])?;
+            version = 47;
         }
         if version != CURRENT_SCHEMA_VERSION {
             return Err(Self::unsupported_schema(store, version));

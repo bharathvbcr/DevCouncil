@@ -71,7 +71,7 @@ fn run(
     Connection::open(without)?.execute_batch("DROP INDEX IF EXISTS idx_unresolved_rows_callee")?;
     let built = Instant::now();
     Connection::open(with)?.execute_batch(
-        "CREATE INDEX IF NOT EXISTS idx_unresolved_rows_callee ON unresolved_rows(callee_name)",
+        "CREATE INDEX IF NOT EXISTS idx_unresolved_rows_callee ON unresolved_ledger(callee_name)",
     )?;
     let index_build = built.elapsed();
     let (size_without, size_with) = (

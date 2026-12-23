@@ -759,22 +759,22 @@ fn a_row_whose_validity_range_is_inverted_cannot_be_written() {
     for (label, sql) in [
         (
             "valid_to equal to valid_from",
-            "UPDATE edge_rows SET valid_to = valid_from
+            "UPDATE edge_ranges SET valid_to = valid_from
               WHERE edge_id = (SELECT MIN(edge_id) FROM edge_rows)",
         ),
         (
             "valid_to below valid_from",
-            "UPDATE edge_rows SET valid_to = valid_from - 1
+            "UPDATE edge_ranges SET valid_to = valid_from - 1
               WHERE edge_id = (SELECT MIN(edge_id) FROM edge_rows)",
         ),
         (
             "a NULL valid_from",
-            "UPDATE edge_rows SET valid_from = NULL
+            "UPDATE edge_ranges SET valid_from = NULL
               WHERE edge_id = (SELECT MIN(edge_id) FROM edge_rows)",
         ),
         (
             "an inverted range on the ledger",
-            "UPDATE unresolved_rows SET valid_to = valid_from
+            "UPDATE unresolved_ledger SET valid_to = valid_from
               WHERE unresolved_id = (SELECT MIN(unresolved_id) FROM unresolved_rows)",
         ),
     ] {

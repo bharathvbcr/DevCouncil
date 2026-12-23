@@ -1,6 +1,6 @@
 {
   "schema_version": 4,
-  "updated_date": "2026-12-21",
+  "updated_date": "2026-12-23",
   "tools": [
     {
       "id": "devmap",
@@ -144,34 +144,34 @@
       "tool_id": "devmap",
       "dimension_id": "index_build_incremental_time",
       "status": "verified",
-      "summary": "1.96 s cold (n=1), 0.40 s 1-file edit (min of 6 rounds) on devcouncil_scripts (schema 45, 73 files)",
+      "summary": "0.61 s cold (n=1), 0.12 s unchanged refresh, 0.13 s 1-file edit (min of 6 rounds) on devcouncil_scripts (schema 47, 66 files); DevMap-only session, not the peers' host or corpus revision",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-23",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/competition/20261223-devmap-schema47/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261223-devmap-schema47/summary.json"
     },
     {
       "tool_id": "devmap",
       "dimension_id": "query_latency",
       "status": "verified",
-      "summary": "56.8 ms CLI symbol search median on devcouncil_scripts (schema 45; min 55.4, max 58.4 ms, 6 samples)",
+      "summary": "24.8-27.4 ms CLI symbol search (med 25.5 ms, 12 samples) on devcouncil_scripts (schema 47); DevMap-only session, not the peers' host or corpus revision",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-23",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/competition/20261223-devmap-schema47/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261223-devmap-schema47/summary.json"
     },
     {
       "tool_id": "devmap",
       "dimension_id": "store_size",
       "status": "verified",
-      "summary": "18 MiB SQLite store on devcouncil_scripts (schema 45)",
+      "summary": "8 MiB SQLite store on devcouncil_scripts (schema 47, 66 files)",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-23",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-sixtool/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-sixtool/summary.json"
+      "source_ref": "benchmarks/results/competition/20261223-devmap-schema47/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261223-devmap-schema47/summary.json"
     },
     {
       "tool_id": "devmap",
@@ -187,12 +187,12 @@
       "tool_id": "devmap",
       "dimension_id": "install_footprint",
       "status": "verified",
-      "summary": "Single native devmap binary; 52 MiB cold peak RSS on an 846-file fixture (schema 45), rising with repository size",
+      "summary": "Single native devmap binary; 111 MiB cold peak RSS on devcouncil_scripts (schema 47, 66 files), rising with repository size",
       "pinned_version": "0.2.5",
-      "verified_date": "2026-12-21",
+      "verified_date": "2026-12-23",
       "source_type": "reproduced_run",
-      "source_ref": "benchmarks/results/competition/20261221-parity-refresh/REPORT.md",
-      "manifest_ref": "benchmarks/results/competition/20261221-parity-refresh/summary.json"
+      "source_ref": "benchmarks/results/competition/20261223-devmap-schema47/REPORT.md",
+      "manifest_ref": "benchmarks/results/competition/20261223-devmap-schema47/summary.json"
     },
     {
       "tool_id": "devmap",

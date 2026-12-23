@@ -924,6 +924,9 @@ pub fn strip_staged_literals(staged: &Path) -> Result<()> {
         conn.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA secure_delete = ON;")?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for table in [
+            // Since schema 47 the sites live here and `payload_literals` is a
+            // view over it, which the `type = 'table'` probe below skips.
+            "literal_sites",
             "payload_literals",
             "generation_literals",
             "extraction_cache",
@@ -1022,11 +1025,32 @@ pub fn strip_staged_literals(staged: &Path) -> Result<()> {
             |row| row.get(0),
         )?;
         if has_ask_fts > 0 {
-            tx.execute(
-                "UPDATE ask_fts SET docstring = '' WHERE docstring <> ''",
-                [],
+            // The index stores no text to blank a column of, so it is emptied
+            // and refilled from the symbol names; `delete-all` drops every
+            // segment, where a row delete would leave the words in place until
+            // the next merge.
+            tx.execute("INSERT INTO ask_fts(ask_fts) VALUES('delete-all')", [])?;
+            let mut names =
+                tx.prepare("SELECT payload_id, ord_in_file, name, qualified_name FROM payload_nodes ORDER BY payload_id, ord_in_file")?;
+            let mut insert = tx.prepare(
+                "INSERT INTO ask_fts (rowid, name, qualified_name, docstring) VALUES (?1, ?2, ?3, '')",
             )?;
-            tx.execute("INSERT INTO ask_fts(ask_fts) VALUES('optimize')", [])?;
+            let mut rows = names.query([])?;
+            while let Some(row) = rows.next()? {
+                let payload_id: i64 = row.get(0)?;
+                let ord_in_file: i64 = row.get(1)?;
+                let words = |column: usize| -> rusqlite::Result<String> {
+                    Ok(crate::ask_fts::tokenize_for_fts(
+                        row.get_ref(column)?.as_str()?,
+                        None,
+                    ))
+                };
+                insert.execute(rusqlite::params![
+                    (payload_id << crate::schema::NODE_ORD_BITS) | ord_in_file,
+                    words(2)?,
+                    words(3)?,
+                ])?;
+            }
         }
         tx.commit()?;
 

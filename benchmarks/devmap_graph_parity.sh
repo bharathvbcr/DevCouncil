@@ -46,13 +46,19 @@ FROM edge_rows e JOIN paths ps ON ps.id = e.source_file_id JOIN paths pt ON pt.i
 WHERE e.valid_to IS NULL
 ORDER BY ps.path, e.source_symbol, pt.path, e.target_symbol, e.edge_kind, ifnull(e.resolution,''), e.confidence, ifnull(e.candidate_total,'');" > "$OUT/edges.tsv" 2> "$OUT/edges.err"
 
+# The reason as readers see it. Since store schema 47 a reason that names its
+# row's callee or file is stored as a template (first character char(1), then
+# char(1) for the quoted callee and char(2) for the path); a store older than
+# that holds no such text, so the same expression dumps both and the dumps of
+# an old and a new binary stay comparable.
+REASON="CASE WHEN substr(r.text,1,1) = char(1) THEN replace(replace(substr(r.text,2),char(1),char(92,34)||u.callee_name||char(92,34)),char(2),p.path) ELSE r.text END"
 sqlite3 -separator "$TAB" "$DB" "
 SELECT $(esc 'p.path'), $(esc 'u.source_symbol'), $(esc 'u.callee_name'), $(esc "ifnull(u.receiver,'')"),
-       $(esc 'r.text'), $(esc 'c.text')
+       $(esc "$REASON"), $(esc 'c.text')
 FROM unresolved_rows u JOIN paths p ON p.id = u.source_file_id
 JOIN unresolved_texts r ON r.id = u.reason_id JOIN unresolved_texts c ON c.id = u.classification_id
 WHERE u.valid_to IS NULL
-ORDER BY p.path, u.source_symbol, u.callee_name, ifnull(u.receiver,''), r.text, c.text;" > "$OUT/unresolved.tsv" 2> "$OUT/unresolved.err"
+ORDER BY p.path, u.source_symbol, u.callee_name, ifnull(u.receiver,''), $REASON, c.text;" > "$OUT/unresolved.tsv" 2> "$OUT/unresolved.err"
 
 sqlite3 -separator "$TAB" "$DB" "
 SELECT $(esc 'd.file_path'), $(esc 'd.symbol_name'), printf('%.4f', d.confidence),
