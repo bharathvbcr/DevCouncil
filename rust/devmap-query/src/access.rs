@@ -547,7 +547,6 @@ pub(crate) fn symbol_matches_target(symbol: &str, target: &str) -> bool {
 mod tests {
     use std::sync::Arc;
 
-    use devmap_extract::extract_file;
     use devmap_resolve::model::Resolution;
 
     use super::*;
@@ -566,6 +565,27 @@ mod tests {
             }),
             None,
         )
+    }
+
+    /// An extraction with nothing in it, built without the parser so these
+    /// tests also run with the `parse` feature off.
+    fn empty_extraction(file_path: &str) -> Extraction {
+        serde_json::from_value(serde_json::json!({
+            "file_path": file_path,
+            "language": "rust",
+            "content_hash": 0,
+            "engine": "ConfigScanner",
+            "parse_outcome": "Clean",
+            "symbols": [],
+            "imports": [],
+            "calls": [],
+            "references": [],
+            "routes": [],
+            "literals": [],
+            "diagnostics": [],
+            "exports": []
+        }))
+        .unwrap()
     }
 
     /// A cancellation that lands after the last file load has no loader call
@@ -587,7 +607,7 @@ mod tests {
                 |path| {
                     loads += 1;
                     cancel.cancel();
-                    Ok(Some(extract_file(path, "")))
+                    Ok(Some(empty_extraction(path)))
                 },
             )
             .expect_err("a cancelled hydration must not answer");
