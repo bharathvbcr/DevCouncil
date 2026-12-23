@@ -10,6 +10,10 @@
 //!   `delta_resolution_meta`, all per-file rows in `delta_file_state`, and the
 //!   inverted `(bucket_id, file_id)` index in `delta_bucket_deps`, while
 //!   clearing any pending `delta_resolver_patches`.
+//! - `deps_blob` and `delta_bucket_deps` hold a file's reads of what *another*
+//!   file's edit can change (`devmap_resolve::resolver::cross_file_buckets`).
+//!   Its reads of its own rows are left out: those rows move only when the file
+//!   is indexed again, and then it is resolved again whatever it had read.
 //! - On narrow incremental/delta builds below
 //!   [`DELTA_RESOLVER_PATCH_COMPACT_THRESHOLD`], only changed/invalidated files
 //!   are updated in `delta_file_state` and `delta_bucket_deps`, and a small

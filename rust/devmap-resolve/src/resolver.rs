@@ -15,6 +15,7 @@ use deps::{Fingerprint, TableId, TrackedMap, TrackedSet, TrackedValue, TrackedVe
 mod gotypes;
 mod jsobjects;
 mod lazy_store;
+pub use deps::cross_file_buckets;
 pub use lazy_store::{
     ResolverDeltaPatch, ResolverExportedShards, ResolverShardStore, RESOLVER_INDEX_MAGIC,
 };
@@ -1430,7 +1431,7 @@ impl Resolver {
     #[inline]
     pub(super) fn bucket_fingerprint(&self, bucket_id: u64) -> u64 {
         self.bucket_fingerprints
-            .get(&bucket_id)
+            .get(&deps::recorded_bucket(bucket_id))
             .copied()
             .unwrap_or(deps::ABSENT_FINGERPRINT)
     }

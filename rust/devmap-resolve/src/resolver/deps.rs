@@ -125,8 +125,121 @@ impl Hasher for IdentityHasher {
 pub(super) type BucketSet = HashSet<u64, BuildHasherDefault<IdentityHasher>>;
 pub(super) type BucketMap = HashMap<u64, u64, BuildHasherDefault<IdentityHasher>>;
 
+/// Set on a recorded bucket ID when the read was of a row the reading file owns
+/// (see [`own_file_key_mode`]).
+///
+/// Such a row changes in a delta only when its file is indexed again, and a
+/// file indexed again is resolved again whatever it read, so the inverted
+/// index that finds the readers of a mutated bucket has no use for it. It stays
+/// in the per-file list, because a full build does rebuild the row and a cached
+/// resolution must notice when that gave a different one.
+///
+/// The flag sits on the read and not on the bucket: when the same 28-bit bucket
+/// is also read for a key another file owns, both IDs are recorded.
+const OWN_FILE_READ: u64 = 1 << 32;
+
+/// The recorded reads that another file's edit can invalidate, as bucket IDs.
+pub fn cross_file_buckets(index_deps: &[(u64, u64)]) -> Vec<u64> {
+    index_deps
+        .iter()
+        .map(|&(id, _)| id)
+        .filter(|id| id & OWN_FILE_READ == 0)
+        .collect()
+}
+
+/// The bucket a recorded read names, without the mark of who owns the row.
+#[inline]
+pub(super) const fn recorded_bucket(id: u64) -> u64 {
+    id & !OWN_FILE_READ
+}
+
+/// How `table` spells the owning file into its keys, for the tables whose rows
+/// are written only while that file is indexed: the ones `resolver-state.sqlite`
+/// keeps in per-file shards, of which a delta rewrites the changed files' alone.
+///
+/// `InertValues` is sharded by file too, but a post-pass over every file fills
+/// it, so its reads are never taken for the reader's own.
+const fn own_file_key_mode(table: TableId) -> Option<FileKeyMode> {
+    match table {
+        TableId::FileSymbols
+        | TableId::PathModuleBindings
+        | TableId::PySearchDirs
+        | TableId::RustSiteScope
+        | TableId::RustImplRowFiles
+        | TableId::ImportBindings
+        | TableId::CstyleIncludedFiles
+        | TableId::ExternalImports
+        | TableId::UnindexedLocalImports
+        | TableId::ExternalModuleRoots
+        | TableId::LocalModuleRoots
+        | TableId::RustCargoExternalRoots
+        | TableId::PythonImportBinds
+        | TableId::PyFactsExtracted
+        | TableId::JsObjects
+        | TableId::GoPackageByFile
+        | TableId::SwiftModuleByFile
+        | TableId::JvmPackageByFile
+        | TableId::RustCrateOfFile
+        | TableId::RustInlineModules
+        | TableId::RustSignatures
+        | TableId::UnexportedSymbols
+        | TableId::SharedIdentities
+        | TableId::ReturnTypes
+        | TableId::QualifiedNames
+        | TableId::SymbolParents
+        | TableId::ScopeChildren
+        | TableId::ScopeLocals
+        | TableId::UppercaseLocalNames
+        | TableId::ValueImports
+        | TableId::ModuleValueTypes
+        | TableId::ModuleValueMembers
+        | TableId::ModuleValueFactories
+        | TableId::RustImportTargets
+        | TableId::RustCfgBodies
+        | TableId::RustMethodImpls
+        | TableId::RustLocalBindings
+        | TableId::SvelteStoreBindings
+        | TableId::SvelteStoreFactories
+        | TableId::PythonBases
+        | TableId::PythonDecorated
+        | TableId::PythonClassEnclosers
+        | TableId::PythonScopedImportBindings
+        | TableId::PythonAmbiguousScopedImports
+        | TableId::PyLocalRebindings
+        | TableId::PyMultiBoundLocals
+        | TableId::PyCallableParams
+        | TableId::PyAttrAssigns
+        | TableId::PyTupleUnpacks
+        | TableId::PyReturnShapes
+        | TableId::PyFixtures
+        | TableId::PyFixtureFunctions
+        | TableId::PyParametrizedParams
+        | TableId::KotlinFnFacts
+        | TableId::KotlinBindingTypeArgs
+        | TableId::CppTemplateFnFacts
+        | TableId::CppBindingTypeArgs
+        | TableId::SwiftUnassignedTypeMentions => Some(FileKeyMode::DirectOrTuple),
+        TableId::ReceiverTypes
+        | TableId::ScopedReceiverTypes
+        | TableId::PoisonedReceiverKeys
+        | TableId::DeclaredTypes
+        | TableId::FieldInitializers => Some(FileKeyMode::ColonPrefix),
+        _ => None,
+    }
+}
+
+/// One recorder: the IDs read since it was pushed, and the file they are read
+/// for when it is known.
+#[derive(Default)]
+struct RecorderFrame {
+    ids: BucketSet,
+    /// `None` for a frame that captures reads to be replayed for whichever
+    /// file asks next: no row is that reader's own.
+    owner: Option<String>,
+}
+
 thread_local! {
-    static RECORDER_STACK: RefCell<Vec<BucketSet>> = const { RefCell::new(Vec::new()) };
+    static RECORDER_STACK: RefCell<Vec<RecorderFrame>> = const { RefCell::new(Vec::new()) };
 }
 
 /// RAII guard that pushes a fresh thread-local dependency bucket set onto the
@@ -138,7 +251,19 @@ pub(super) struct DepRecordGuard {
 impl DepRecordGuard {
     pub(super) fn push() -> Self {
         RECORDER_STACK.with(|stack| {
-            stack.borrow_mut().push(BucketSet::default());
+            stack.borrow_mut().push(RecorderFrame::default());
+        });
+        Self { active: true }
+    }
+
+    /// [`Self::push`] for the resolution of `file`, whose reads of its own rows
+    /// are marked as such.
+    pub(super) fn push_for_file(file: &str) -> Self {
+        RECORDER_STACK.with(|stack| {
+            stack.borrow_mut().push(RecorderFrame {
+                ids: BucketSet::default(),
+                owner: Some(file.to_string()),
+            });
         });
         Self { active: true }
     }
@@ -150,9 +275,9 @@ impl DepRecordGuard {
         self.active = false;
         let set = RECORDER_STACK.with(|stack| {
             let mut stack = stack.borrow_mut();
-            let popped = stack.pop().unwrap_or_default();
+            let popped = stack.pop().unwrap_or_default().ids;
             if let Some(parent) = stack.last_mut() {
-                parent.extend(popped.iter().copied());
+                parent.ids.extend(popped.iter().copied());
             }
             popped
         });
@@ -177,7 +302,31 @@ impl Drop for DepRecordGuard {
 pub(super) fn record_bucket(id: u64) {
     RECORDER_STACK.with(|stack| {
         if let Some(top) = stack.borrow_mut().last_mut() {
-            top.insert(id);
+            top.ids.insert(id);
+        }
+    });
+}
+
+/// Record a read of `key` in `table`, whose bucket ID is `id`.
+#[inline]
+fn record_key_read<Q: LazyKey + ?Sized>(table: TableId, id: u64, key: &Q) {
+    RECORDER_STACK.with(|stack| {
+        if let Some(top) = stack.borrow_mut().last_mut() {
+            let own = top.owner.as_deref().is_some_and(|owner| {
+                own_file_key_mode(table).and_then(|mode| mode.extract_file(key)) == Some(owner)
+            });
+            top.ids.insert(if own { id | OWN_FILE_READ } else { id });
+        }
+    });
+}
+
+/// Record a scan of `file`'s own group of rows in a per-file `table`.
+#[inline]
+fn record_file_group_read(table: TableId, id: u64, file: &str) {
+    RECORDER_STACK.with(|stack| {
+        if let Some(top) = stack.borrow_mut().last_mut() {
+            let own = own_file_key_mode(table).is_some() && top.owner.as_deref() == Some(file);
+            top.ids.insert(if own { id | OWN_FILE_READ } else { id });
         }
     });
 }
@@ -191,7 +340,7 @@ pub(super) fn record_buckets(ids: &[u64]) {
     }
     RECORDER_STACK.with(|stack| {
         if let Some(top) = stack.borrow_mut().last_mut() {
-            top.extend(ids.iter().copied());
+            top.ids.extend(ids.iter().copied());
         }
     });
 }
@@ -1126,7 +1275,7 @@ impl<K: Ord, V> TrackedMap<K, V> {
         Q: LazyKey + ?Sized,
     {
         let bucket = bucket_id(self.table, key);
-        record_bucket(bucket);
+        record_key_read(self.table, bucket, key);
         let Some(backing) = self.lazy.as_ref() else {
             return self.inner.get(key);
         };
@@ -1162,7 +1311,7 @@ impl<K: Ord, V> TrackedMap<K, V> {
         Q: LazyKey + ?Sized,
     {
         let bucket = bucket_id(self.table, key);
-        record_bucket(bucket);
+        record_key_read(self.table, bucket, key);
         let Some(backing) = self.lazy.as_ref() else {
             return self.inner.get_key_value(key);
         };
@@ -1198,7 +1347,7 @@ impl<K: Ord, V> TrackedMap<K, V> {
         Q: LazyKey + ?Sized,
     {
         let bucket = bucket_id(self.table, key);
-        record_bucket(bucket);
+        record_key_read(self.table, bucket, key);
         let Some(backing) = self.lazy.as_ref() else {
             return self.inner.contains_key(key);
         };
@@ -1262,7 +1411,7 @@ impl<K: Ord, V> TrackedMap<K, V> {
         F: Fn(&str) -> bool,
     {
         if groups_colon_keys_by_file(self.table) && !file.contains(':') {
-            record_bucket(colon_file_scan_group(self.table, file));
+            record_file_group_read(self.table, colon_file_scan_group(self.table, file), file);
         } else {
             record_bucket(whole_bucket_id(self.table));
         }
@@ -1486,7 +1635,7 @@ impl<K: Ord> TrackedSet<K> {
         K: Borrow<Q>,
         Q: LazyKey + ?Sized,
     {
-        record_bucket(bucket_id(self.table, value));
+        record_key_read(self.table, bucket_id(self.table, value), value);
         let Some(backing) = self.lazy.as_ref() else {
             return self.inner.contains(value);
         };
@@ -1536,10 +1685,11 @@ impl TrackedSet<(String, String, String)> {
     /// table it is the whole one, as `.range(...)` records.
     pub(super) fn any_in_file_scope(&self, file: &str, scope: &str) -> bool {
         if self.table == TableId::ScopeLocals {
-            record_bucket(scan_group_bucket_id(self.table, |h| {
+            let group = scan_group_bucket_id(self.table, |h| {
                 file.hash(h);
                 scope.hash(h);
-            }));
+            });
+            record_file_group_read(self.table, group, file);
         } else {
             record_bucket(whole_bucket_id(self.table));
         }
@@ -1939,5 +2089,59 @@ mod tests {
             guard.finish_sorted(),
             vec![whole_bucket_id(TableId::ReceiverTypes)]
         );
+    }
+
+    /// A file's reads of its own rows are kept for a full build's cache and
+    /// left out of what another file's edit can invalidate; a miss, a row of
+    /// another file, a table no file owns and a captured read are all kept.
+    #[test]
+    fn only_a_files_reads_of_its_own_rows_are_left_out_of_the_cross_file_set() {
+        let mut types = TrackedMap::new(TableId::DeclaredTypes);
+        types.insert("a.rs:A:x@type".to_string(), "X".to_string());
+        types.insert("b.rs:B:y@type".to_string(), "Y".to_string());
+        let mut names: TrackedMap<String, String> = TrackedMap::new(TableId::SymbolIndex);
+        names.insert("a.rs".to_string(), "a".to_string());
+        let mut inert: TrackedSet<String> = TrackedSet::new(TableId::InertValues);
+        inert.insert("a.rs::V".to_string());
+        let types_id = |key: &str| bucket_id(TableId::DeclaredTypes, key);
+
+        let guard = DepRecordGuard::push_for_file("a.rs");
+        let _ = types.get("a.rs:A:x@type");
+        let _ = types.get("a.rs:A:gone@type");
+        let _ = types.any_key_with_colon_prefix("a.rs", "a.rs:", |_| true);
+        let _ = types.get("b.rs:B:y@type");
+        let _ = names.get("a.rs");
+        let _ = inert.contains("a.rs::V");
+        let captured = {
+            let inner = DepRecordGuard::push();
+            let _ = types.get("a.rs:A:z@type");
+            inner.finish_sorted()
+        };
+        let recorded: Vec<(u64, u64)> = guard
+            .finish_sorted()
+            .into_iter()
+            .map(|id| (id, 0))
+            .collect();
+
+        let mut expected = vec![
+            types_id("b.rs:B:y@type"),
+            bucket_id(TableId::SymbolIndex, "a.rs"),
+            bucket_id(TableId::InertValues, "a.rs::V"),
+            types_id("a.rs:A:z@type"),
+        ];
+        expected.sort_unstable();
+        assert_eq!(captured, vec![types_id("a.rs:A:z@type")]);
+        assert_eq!(cross_file_buckets(&recorded), expected);
+        let every: BTreeSet<u64> = recorded
+            .iter()
+            .map(|&(id, _)| recorded_bucket(id))
+            .collect();
+        for own in [
+            types_id("a.rs:A:x@type"),
+            types_id("a.rs:A:gone@type"),
+            colon_file_scan_group(TableId::DeclaredTypes, "a.rs"),
+        ] {
+            assert!(every.contains(&own));
+        }
     }
 }

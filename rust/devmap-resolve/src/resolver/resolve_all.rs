@@ -833,7 +833,7 @@ impl ResolutionChunkSink for InMemoryChunkSink {
         for file in chunk {
             self.file_index_deps.insert(
                 file.file_path.to_string(),
-                file.index_deps.iter().map(|(b, _)| *b).collect(),
+                deps::cross_file_buckets(&file.index_deps),
             );
             if !file.reused {
                 self.produced.insert(
@@ -1615,10 +1615,8 @@ impl Resolver {
         for (ext, (file_edges, file_unresolved, file_packages, index_deps)) in
             targets.iter().zip(per_file)
         {
-            meta.file_index_deps.insert(
-                ext.file_path.clone(),
-                index_deps.into_iter().map(|(b, _)| b).collect(),
-            );
+            meta.file_index_deps
+                .insert(ext.file_path.clone(), deps::cross_file_buckets(&index_deps));
             new_edges.extend(file_edges);
             new_unresolved.extend(file_unresolved);
             for (package, files) in file_packages {
@@ -1770,10 +1768,9 @@ impl Resolver {
         for (ext, (file_edges, file_unresolved, file_packages, index_deps)) in
             targets.iter().zip(per_file)
         {
-            prior_state.file_index_deps.insert(
-                ext.file_path.clone(),
-                index_deps.into_iter().map(|(b, _)| b).collect(),
-            );
+            prior_state
+                .file_index_deps
+                .insert(ext.file_path.clone(), deps::cross_file_buckets(&index_deps));
             new_edges.extend(file_edges);
             new_unresolved.extend(file_unresolved);
             for (package, files) in file_packages {
@@ -1861,7 +1858,7 @@ impl Resolver {
         limits: ResolutionLimits,
         global_candidates: &Mutex<GlobalCandidateCache>,
     ) -> Result<FileResolution, ResolutionLimitError> {
-        let dep_guard = deps::DepRecordGuard::push();
+        let dep_guard = deps::DepRecordGuard::push_for_file(&ext.file_path);
         let mut local_candidates: BTreeMap<(&str, bool), Arc<GlobalCandidates>> = BTreeMap::new();
         let mut rust_cache = super::rust_site_scope::RustPathCache::default();
         let mut edges: Vec<ResolvedEdge> = Vec::new();

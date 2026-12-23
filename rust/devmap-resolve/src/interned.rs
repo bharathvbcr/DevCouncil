@@ -1054,8 +1054,10 @@ impl ResolutionChunkSink for InterningResolutionChunkSink {
         for file in chunk {
             let path_id = self.interner.intern_path(file.file_path);
             if self.collect_deps {
-                self.file_index_deps
-                    .push((path_id, file.index_deps.iter().map(|(b, _)| *b).collect()));
+                self.file_index_deps.push((
+                    path_id,
+                    crate::resolver::cross_file_buckets(&file.index_deps),
+                ));
             }
             for edge in &file.edges {
                 self.edges.push(InternedResolvedEdge::from_resolved(

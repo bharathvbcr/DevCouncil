@@ -1603,7 +1603,7 @@ impl ResolutionChunkSink for DiskResolutionChunkSink {
             let delta_rows: Result<Vec<DeltaStateChunkRow>, String> = chunk
                 .par_iter()
                 .map(|file| {
-                    let bucket_ids: Vec<u64> = file.index_deps.iter().map(|(b, _)| *b).collect();
+                    let bucket_ids = devmap_resolve::resolver::cross_file_buckets(&file.index_deps);
                     let deps_blob = crate::db::encode_raw_deps_blob(&bucket_ids);
                     let unresolved_blob = crate::db::encode_zst_bincode(&file.unresolved)?;
                     Ok((file.file_path.to_string(), deps_blob, unresolved_blob))
@@ -1629,7 +1629,7 @@ impl ResolutionChunkSink for DiskResolutionChunkSink {
 
         for file in chunk {
             if self.deps_enc.is_some() {
-                let bucket_ids: Vec<u64> = file.index_deps.iter().map(|(b, _)| *b).collect();
+                let bucket_ids = devmap_resolve::resolver::cross_file_buckets(&file.index_deps);
                 chunk_deps.push((file.file_path.to_string(), bucket_ids));
             }
             if !file.reused {
