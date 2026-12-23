@@ -44,8 +44,11 @@ test("committed DevCouncil stack docs match release-train and schema-versions ma
     manifest.schemas.host_contract_version,
     schemaVersions.devmap_formats.host_contract_version,
   );
+  assert.ok(
+    manifest.repos.DevCouncil.required_schema_keys.includes("host_contract_version"),
+  );
   assert.equal(
-    manifest.repos.DevCouncil.required_schemas.host_contract_version,
+    manifest.resolvedSchemas.DevCouncil.host_contract_version,
     schemaVersions.devmap_formats.host_contract_version,
   );
   assert.equal(manifest.repos.Manvi.go_mod.has_replace_directives, false);
