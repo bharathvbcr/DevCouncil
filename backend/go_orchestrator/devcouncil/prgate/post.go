@@ -296,18 +296,13 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 		return failClosed("devcouncil pr-gate: live PR head repo ID does not match metadata")
 	}
 
-	// Post commit status on the verified PR head SHA.
-	if err := client.CreateCommitStatus(ctx, cfg.Owner, cfg.Repo, meta.HeadSHA, rep.StatusState, rep.StatusDescription); err != nil {
-		return fmt.Errorf("devcouncil pr-gate: post commit status: %w", err)
-	}
-
-	// Post or update the bot-authored sticky PR comment (both same-repo and fork PRs).
-	if _, _, err := client.UpsertStickyComment(ctx, cfg.Owner, cfg.Repo, meta.PRNumber, mdText); err != nil {
-		return fmt.Errorf("devcouncil pr-gate: upsert sticky comment: %w", err)
-	}
-
 	// Optional Manvi inline review artifact (pr-review.json). When present,
-	// enforce symlink/size/JSON/SHA/scrubbing checks fail-closed before posting.
+	// enforce symlink/size/JSON/SHA/scrubbing checks fail-closed before any
+	// GitHub write API call.
+	var (
+		hasReview   bool
+		scrubbedReq PullRequestReviewRequest
+	)
 	reviewPath := filepath.Join(cfg.ArtifactsDir, "pr-review.json")
 	if _, statErr := os.Lstat(reviewPath); statErr == nil {
 		reviewBytes, err := ReadRegularFileBounded(reviewPath, MaxReviewArtifactBytes)
@@ -324,17 +319,32 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 		if reviewedHeadSHA != "" && reviewedHeadSHA != meta.HeadSHA {
 			return failClosed("devcouncil pr-gate: review artifact head_sha does not match metadata head_sha")
 		}
-		scrubbedReq, err := ScrubPullRequestReviewRequest(ctx, reviewReq, cfg.Scrubber)
+		scrubbedReq, err = ScrubPullRequestReviewRequest(ctx, reviewReq, cfg.Scrubber)
 		if err != nil {
 			return failClosed("devcouncil pr-gate: review egress scrubbing failed")
 		}
-		if len(scrubbedReq.Comments) > 0 || scrubbedReq.Body != "" {
-			if _, err := client.CreatePullRequestReview(ctx, cfg.Owner, cfg.Repo, meta.PRNumber, scrubbedReq); err != nil {
-				return fmt.Errorf("devcouncil pr-gate: post pull request review: %w", err)
-			}
-		}
+		hasReview = len(scrubbedReq.Comments) > 0 || scrubbedReq.Body != ""
 	} else if !errors.Is(statErr, os.ErrNotExist) {
 		return failClosed("devcouncil pr-gate: unable to inspect review artifact")
+	}
+
+	// Post or update the bot-authored sticky PR comment (both same-repo and fork PRs)
+	// before posting the commit status so any failure can fail closed.
+	if _, _, err := client.UpsertStickyComment(ctx, cfg.Owner, cfg.Repo, meta.PRNumber, mdText); err != nil {
+		return failClosed("devcouncil pr-gate: upsert sticky comment failed")
+	}
+
+	// Post the scrubbed Manvi inline PR review before posting the commit status.
+	if hasReview {
+		if _, err := client.CreatePullRequestReview(ctx, cfg.Owner, cfg.Repo, meta.PRNumber, scrubbedReq); err != nil {
+			return failClosed("devcouncil pr-gate: post pull request review failed")
+		}
+	}
+
+	// Post commit status on the verified PR head SHA last so branch protection
+	// only sees a success status after all artifacts and reviews publish cleanly.
+	if err := client.CreateCommitStatus(ctx, cfg.Owner, cfg.Repo, meta.HeadSHA, rep.StatusState, rep.StatusDescription); err != nil {
+		return fmt.Errorf("devcouncil pr-gate: post commit status: %w", err)
 	}
 
 	return nil
