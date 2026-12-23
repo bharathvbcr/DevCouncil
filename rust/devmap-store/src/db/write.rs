@@ -812,11 +812,16 @@ impl Store {
         let source_code = spilled
             .map(|s| s.source_code.as_deref())
             .unwrap_or(extraction.source_code.as_deref());
-        let is_secret_file = devmap_extract::secret::is_secret_path(&extraction.file_path);
-        let has_non_file_symbols = extraction
-            .symbols
-            .iter()
-            .any(|s| s.kind != devmap_extract::model::SymbolKind::File);
+        let (is_secret_file, has_non_file_symbols) = {
+            let _charge = charge(&mut spent.fts);
+            (
+                devmap_extract::secret::is_secret_path(&extraction.file_path),
+                extraction
+                    .symbols
+                    .iter()
+                    .any(|s| s.kind != devmap_extract::model::SymbolKind::File),
+            )
+        };
         for (ord_in_file, sym) in extraction.symbols.iter().enumerate() {
             let fts_rowid = Self::fts_rowid(payload_id, ord_in_file)?;
             {
@@ -850,6 +855,8 @@ impl Store {
                     sketch_blob,
                 ])?;
             }
+            // Splitting the text into search words is most of the cost of these rows.
+            let tokenize_charge = charge(&mut spent.fts);
             fts_chunk.push((fts_rowid, sym.name.as_str(), sym.qualified_name.as_str()));
             let ask_name = crate::ask_fts::tokenize_for_fts(&sym.name, None);
             let ask_qname = crate::ask_fts::tokenize_for_fts(&sym.qualified_name, None);
@@ -882,6 +889,7 @@ impl Store {
                 };
                 ask_body_fts_chunk.push((fts_rowid, ask_body));
             }
+            drop(tokenize_charge);
             if fts_chunk.len() == FTS_CHUNK_SIZE {
                 let _charge = charge(&mut spent.fts);
                 let mut params_vec: Vec<&dyn ToSql> = Vec::with_capacity(FTS_CHUNK_SIZE * 4);
@@ -1459,7 +1467,11 @@ impl Store {
         };
         let gen_id = tx_result?;
         restored?;
-        Self::record_fts_watermark(&conn, self.db_path.as_deref(), gen_id, true)?;
+        {
+            // A second commit, with its own sync: the first one's span is closed.
+            let _charge = charge(&mut spent.commit);
+            Self::record_fts_watermark(&conn, self.db_path.as_deref(), gen_id, true)?;
+        }
         if let Ok(mut cache) = self.docstrings_cache.lock() {
             *cache = None;
         }
@@ -2052,17 +2064,22 @@ impl Store {
                             let route_sites_bytes = route_sites
                                 .as_ref()
                                 .map(|s| i64::try_from(s.source_bytes).unwrap_or(i64::MAX));
-                            let file_id = Self::ensure_path_id_cached(
-                                &tx,
-                                &mut path_ids,
-                                &extraction.file_path,
-                            )?;
+                            let file_id = {
+                                let _charge = charge(&mut spent.payloads);
+                                Self::ensure_path_id_cached(
+                                    &tx,
+                                    &mut path_ids,
+                                    &extraction.file_path,
+                                )?
+                            };
                             // The identity this payload was produced with, so a stored
                             // row is usable as a cache fallback without discarding the
                             // staleness guarantee the cache key exists to enforce (SC8).
                             // Since v17 it is also the payload's own key.
-                            let identity =
-                                devmap_extract::cache::CacheKey::for_extraction(extraction);
+                            let identity = {
+                                let _charge = charge(&mut spent.payloads);
+                                devmap_extract::cache::CacheKey::for_extraction(extraction)
+                            };
                             let (payload_id, payload_state) = {
                                 let _charge = charge(&mut spent.payloads);
                                 Self::ensure_payload_id(
@@ -3138,6 +3155,7 @@ impl Store {
         // v36: normalized architectural layers, subsystems, file membership,
         // and cross-subsystem edges so live queries never read `analysis_json`.
         let (arch_layer_ranks, arch_subsystem_layers) = {
+            let _charge = charge(&mut spent.architecture);
             let mut carried_arch = None;
             if scope_by_digest
                 && !edges_changed
@@ -3751,12 +3769,6 @@ impl Store {
                     fresh_unresolved_digests = fold_unresolved_digests(&source_ids, resolution);
                 }
 
-                // Global live-row count check via covering indexes (`idx_unresolved_rows_callee`
-                // via SQLite's fast `Count` opcode minus `idx_unresolved_rows_closed`),
-                // falling back to a per-file live-row count scan only on mismatch.
-                let mut unresolved_global_count_matches = false;
-                let mut live_unresolved_rows: std::collections::HashMap<u32, u64> =
-                    std::collections::HashMap::new();
                 if let Some(ref streamed_unresolved) = sidecars.streamed_unresolved {
                     let ledger_table_empty: bool = tx.query_row(
                         "SELECT NOT EXISTS(SELECT 1 FROM unresolved_rows)",
@@ -5712,8 +5724,9 @@ impl Store {
                             ])?;
                         }
                     }
-                    let unresolved_inputs: Vec<crate::summary_snapshot::SummaryUnresolvedInput<'_>> =
-                        if scoped_resolution_slice {
+                    let unresolved_inputs: Vec<
+                        crate::summary_snapshot::SummaryUnresolvedInput<'_>,
+                    > = if scoped_resolution_slice {
                         live_unresolved_for_scoped
                             .as_deref()
                             .unwrap_or(&[])
@@ -5738,16 +5751,17 @@ impl Store {
                             })
                             .collect()
                     };
-                let summary_snapshot = crate::summary_snapshot::GenerationSummarySnapshot::build(
-                    gen_id,
-                    &live_file_inputs,
-                    live_symbol_names,
-                    &unresolved_inputs,
-                )
-                .map_err(refusal)?;
-                let summary_blob = summary_snapshot.encode_snapshot().map_err(refusal)?;
-                tx.execute(
-                    "INSERT OR REPLACE INTO generation_summary_snapshots
+                    let summary_snapshot =
+                        crate::summary_snapshot::GenerationSummarySnapshot::build(
+                            gen_id,
+                            &live_file_inputs,
+                            live_symbol_names,
+                            &unresolved_inputs,
+                        )
+                        .map_err(refusal)?;
+                    let summary_blob = summary_snapshot.encode_snapshot().map_err(refusal)?;
+                    tx.execute(
+                        "INSERT OR REPLACE INTO generation_summary_snapshots
                  (generation_id, format_version, snapshot_blob)
                  VALUES (?1, ?2, ?3)",
                         params![
@@ -6747,7 +6761,6 @@ impl Store {
         }
         loop_result
     }
-
 
     /// Load all live resolved edges from `edge_rows WHERE valid_to IS NULL`
     /// inside an active commit transaction. Only called when
