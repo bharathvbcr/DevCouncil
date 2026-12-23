@@ -6,6 +6,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -13,14 +14,15 @@ import (
 )
 
 type fakePostClient struct {
-	livePR          *PullRequestInfo
-	livePRErr       error
-	statusCalls     []statusCall
-	commentCalls    []commentCall
-	reviewCalls     []reviewCall
-	callOrder       []string
-	createStatusErr error
-	createReviewErr error
+	livePR           *PullRequestInfo
+	livePRErr        error
+	statusCalls      []statusCall
+	commentCalls     []commentCall
+	reviewCalls      []reviewCall
+	callOrder        []string
+	createStatusErr  error
+	upsertCommentErr error
+	createReviewErr  error
 }
 
 type reviewCall struct {
@@ -61,6 +63,9 @@ func (f *fakePostClient) CreateCommitStatusWithContext(_ context.Context, owner,
 func (f *fakePostClient) UpsertStickyComment(_ context.Context, owner, repo string, prNumber int, body string) (int64, bool, error) {
 	f.commentCalls = append(f.commentCalls, commentCall{owner, repo, prNumber, body})
 	f.callOrder = append(f.callOrder, "comment")
+	if f.upsertCommentErr != nil {
+		return 0, false, f.upsertCommentErr
+	}
 	return 1, true, nil
 }
 
@@ -376,14 +381,15 @@ func TestValidateAndPostArtifactsPostsScrubbedInlineReview(t *testing.T) {
 	if strings.Contains(got.req.Comments[0].Body, awsKey) {
 		t.Fatalf("inline comment body leaked secret: %q", got.req.Comments[0].Body)
 	}
-	// Verify devcouncil/manvi-review status is posted last, after inline review.
+	// Verify sticky comment is posted before devcouncil/pr-gate status, and
+	// devcouncil/manvi-review status is posted last, after inline review.
 	wantOrder := []string{
-		"status:" + StatusContext + ":success",
 		"comment",
+		"status:" + StatusContext + ":success",
 		"review",
 		"status:" + ManviReviewStatusContext + ":success",
 	}
-	if strings.Join(client.callOrder, ",") != strings.Join(wantOrder, ",") {
+	if !reflect.DeepEqual(client.callOrder, wantOrder) {
 		t.Fatalf("callOrder = %v, want %v", client.callOrder, wantOrder)
 	}
 }
@@ -447,6 +453,41 @@ func TestValidateAndPostArtifactsManviReviewStatusFailureKeepsStaticGateGreen(t 
 	}
 }
 
+func TestValidateAndPostArtifactsStickyCommentErrorFailsClosed(t *testing.T) {
+	headSHA := strings.Repeat("8", 40)
+	baseSHA := strings.Repeat("9", 40)
+	dir := t.TempDir()
+	writeValidArtifacts(t, dir, headSHA, baseSHA, 99, 500, 100)
+
+	client := &fakePostClient{
+		livePR: &PullRequestInfo{
+			Number:     99,
+			State:      "open",
+			HeadSHA:    headSHA,
+			BaseSHA:    baseSHA,
+			HeadRepoID: 500,
+			BaseRepoID: 100,
+		},
+		upsertCommentErr: errors.New("github POST comment failed (HTTP 500)"),
+	}
+
+	err := ValidateAndPostArtifacts(context.Background(), client, PostConfig{
+		ArtifactsDir:          dir,
+		Owner:                 "octo",
+		Repo:                  "repo",
+		BaseRepoID:            100,
+		WorkflowRunHeadSHA:    headSHA,
+		WorkflowRunHeadRepoID: 500,
+		AnalysisResult:        "success",
+	})
+	if err == nil || !strings.Contains(err.Error(), "upsert sticky comment failed") {
+		t.Fatalf("err = %v, want upsert sticky comment failed", err)
+	}
+	if len(client.statusCalls) != 1 || client.statusCalls[0].context != StatusContext || client.statusCalls[0].state != "error" {
+		t.Fatalf("expected single fail-closed error status on %s, got %+v", StatusContext, client.statusCalls)
+	}
+}
+
 func TestValidateAndPostArtifactsManviReviewFailClosedCases(t *testing.T) {
 	headSHA := strings.Repeat("7", 40)
 	baseSHA := strings.Repeat("8", 40)
@@ -501,6 +542,34 @@ func TestValidateAndPostArtifactsManviReviewFailClosedCases(t *testing.T) {
 				}
 			},
 			wantErrSub: "malformed pr-review.json",
+		},
+		{
+			name: "oversized pr-review.json posts error to devcouncil/manvi-review",
+			setup: func(t *testing.T, dir string, _ *fakePostClient, _ *PostConfig) {
+				writeReviewStatus(t, dir, headSHA)
+				big := make([]byte, MaxReviewArtifactBytes+1)
+				for i := range big {
+					big[i] = 'a'
+				}
+				if err := os.WriteFile(filepath.Join(dir, "pr-review.json"), big, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErrSub: "review artifact exceeded size cap",
+		},
+		{
+			name: "symlinked pr-review.json posts error to devcouncil/manvi-review",
+			setup: func(t *testing.T, dir string, _ *fakePostClient, _ *PostConfig) {
+				writeReviewStatus(t, dir, headSHA)
+				target := filepath.Join(t.TempDir(), "real-review.json")
+				if err := os.WriteFile(target, []byte(`{"summary":"ok"}`), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, filepath.Join(dir, "pr-review.json")); err != nil {
+					t.Skip("symlinks unsupported")
+				}
+			},
+			wantErrSub: "invalid review artifact",
 		},
 		{
 			name: "mismatched pr-review.json head SHA posts error to devcouncil/manvi-review",

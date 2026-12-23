@@ -1,5 +1,7 @@
 import assert from "node:assert/strict";
-import { existsSync, readFileSync, readdirSync } from "node:fs";
+import { spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, it } from "node:test";
@@ -1091,5 +1093,61 @@ describe("check:workflows adversarial pins", () => {
     assert.deepEqual(npmPackagesByName('npm install --prefix "$t" --no-audit'), ["package.json ranges via npm install"]);
     assert.deepEqual(npmPackagesByName("echo hi # npm install left-pad"), []);
     assert.deepEqual(npmPackagesByName("npm install --omit dev --prefix /t"), ["package.json ranges via npm install"]);
+  });
+
+  it("setup-rust installs from the checkout it belongs to, not the workspace root", { skip: process.platform === "win32" }, () => {
+    const action = readFileSync(new URL("../.github/actions/setup-rust/action.yml", import.meta.url), "utf8");
+    const script = action
+      .slice(action.indexOf("      run: |\n") + "      run: |\n".length)
+      .split("\n")
+      .map((line) => line.replace(/^ {8}/, ""))
+      .join("\n");
+    assert.match(script, /rustup toolchain install/);
+    const workspace = realpathSync(mkdtempSync(path.join(os.tmpdir(), "setup-rust-")));
+    try {
+      const bin = path.join(workspace, "bin");
+      mkdirSync(bin);
+      for (const tool of ["rustup", "rustc", "cargo"]) {
+        writeFileSync(path.join(bin, tool), `#!/bin/sh\necho "${tool} in $PWD"\n`, { mode: 0o755 });
+      }
+      // consumer-compat.yml checks DevCouncil out into a subdirectory;
+      // every other workflow checks it out at the workspace root.
+      for (const checkout of [path.join(workspace, "devcouncil"), workspace]) {
+        const actionPath = path.join(checkout, ".github", "actions", "setup-rust");
+        mkdirSync(actionPath, { recursive: true });
+        const run = () =>
+          spawnSync("bash", ["-c", script], {
+            cwd: workspace,
+            encoding: "utf8",
+            env: { PATH: `${bin}:/usr/bin:/bin`, GITHUB_ACTION_PATH: actionPath, TARGETS: "" },
+          });
+        assert.notEqual(run().status, 0, "a checkout without rust-toolchain.toml must fail");
+        writeFileSync(path.join(checkout, "rust-toolchain.toml"), "");
+        const result = run();
+        assert.equal(result.status, 0, result.stdout + result.stderr);
+        assert.ok(result.stdout.includes(`rustup in ${checkout}\n`), result.stdout);
+      }
+    } finally {
+      rmSync(workspace, { recursive: true, force: true });
+    }
+  });
+
+  it("a workflow that fixes GOTOOLCHAIN=local installs the Go that go.work requires", () => {
+    const root = fileURLToPath(new URL("..", import.meta.url));
+    const goLine = (rel) => readFileSync(path.join(root, rel), "utf8").match(/^go (\S+)/m)?.[1];
+    const required = goLine("go.work");
+    assert.ok(required, "go.work declares a go version");
+    let checked = 0;
+    for (const name of workflowFiles(path.join(root, ".github/workflows"))) {
+      const text = readFileSync(path.join(root, ".github/workflows", name), "utf8");
+      // With GOTOOLCHAIN=local already in its environment, setup-go reads the
+      // file's `go` line and ignores its `toolchain` line.
+      if (!/^env:\n(?:[ #].*\n|\n)*? {2}GOTOOLCHAIN: local$/m.test(text)) continue;
+      for (const [, rel] of text.matchAll(/^\s+go-version-file: (\S+)$/gm)) {
+        assert.equal(goLine(rel), required, `${name}: ${rel} selects a Go older than go.work accepts`);
+        checked += 1;
+      }
+    }
+    assert.ok(checked > 0, "pr-gate-post.yml fixes GOTOOLCHAIN=local for the whole workflow");
   });
 });

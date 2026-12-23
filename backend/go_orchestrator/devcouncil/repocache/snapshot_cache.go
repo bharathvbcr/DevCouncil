@@ -26,6 +26,11 @@ const (
 	SnapshotStoreFileName    = "devmap.sqlite"
 	SnapshotArchiveFileName  = "snapshot.tar.gz"
 	SnapshotManifestFileName = "manifest.json"
+
+	// SnapshotResolverSidecarFileName is the resolver state an incremental
+	// build starts from. devmap.sqlite names it by digest, so without it the
+	// first build over a restored snapshot resolves every file.
+	SnapshotResolverSidecarFileName = "resolver-snapshot.bin.zst"
 )
 
 var (
@@ -292,12 +297,12 @@ func (c *SnapshotCache) Put(key SnapshotKey, srcStoreDir string) error {
 		}
 	}()
 
-	candidateNames := make([]string, 0, 2+len(snapshotSidecarSuffixes))
+	candidateNames := make([]string, 0, 3+len(snapshotSidecarSuffixes))
 	candidateNames = append(candidateNames, SnapshotStoreFileName)
 	for _, suffix := range snapshotSidecarSuffixes {
 		candidateNames = append(candidateNames, SnapshotStoreFileName+suffix)
 	}
-	candidateNames = append(candidateNames, SnapshotArchiveFileName)
+	candidateNames = append(candidateNames, SnapshotResolverSidecarFileName, SnapshotArchiveFileName)
 
 	var (
 		filesMeta  []snapshotFileMeta

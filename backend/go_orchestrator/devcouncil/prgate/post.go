@@ -439,19 +439,20 @@ func ValidateAndPostArtifacts(ctx context.Context, client PostClient, cfg PostCo
 		return failClosed("devcouncil pr-gate: live PR head repo ID does not match metadata")
 	}
 
+	// Post or update the bot-authored sticky PR comment (both same-repo and fork PRs)
+	// before posting the static gate commit status so any failure can fail closed.
+	if _, _, err := client.UpsertStickyComment(ctx, cfg.Owner, cfg.Repo, meta.PRNumber, mdText); err != nil {
+		return failClosed("devcouncil pr-gate: upsert sticky comment failed")
+	}
+
 	// Post static gate commit status on the verified PR head SHA.
 	if err := client.CreateCommitStatus(ctx, cfg.Owner, cfg.Repo, meta.HeadSHA, rep.StatusState, rep.StatusDescription); err != nil {
 		return fmt.Errorf("devcouncil pr-gate: post commit status: %w", err)
 	}
 
-	// Post or update the bot-authored sticky PR comment (both same-repo and fork PRs).
-	if _, _, err := client.UpsertStickyComment(ctx, cfg.Owner, cfg.Repo, meta.PRNumber, mdText); err != nil {
-		return fmt.Errorf("devcouncil pr-gate: upsert sticky comment: %w", err)
-	}
-
 	// Publish Manvi inline review and dedicated `devcouncil/manvi-review` commit
 	// status last, failing closed to `error` on `devcouncil/manvi-review` on any
-	// validation, scrubbing, or API error.
+	// validation, scrubbing, or API error without overwriting `devcouncil/pr-gate`.
 	if wantReviewStatus {
 		if reviewValidationErr != "" {
 			return failClosedReview(reviewValidationErr)

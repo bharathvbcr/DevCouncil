@@ -429,6 +429,7 @@ func runPRGateAction(args []string) int {
 
 	// 2. Validate binary directory, required tools, optional dcredact, optional manvi, and coverage path.
 	var devmapBin, dcverifyBin, dcredactBin, manviBin, coverageReal string
+	var dcredactScrubber *redact.Scrubber
 	if mode != "off" {
 		if strings.TrimSpace(binDirFlag) == "" {
 			emitWorkflowError("devcouncil pr-gate: binary-dir does not exist")
@@ -469,7 +470,8 @@ func runPRGateAction(args []string) int {
 		if dcredactCandidate == "" {
 			dcredactCandidate = filepath.Join(binDirReal, "dcredact")
 		}
-		dcredactScrubber, dcredactErr := redact.ResolveStrict(redact.StrictOptions{
+		var dcredactErr error
+		dcredactScrubber, dcredactErr = redact.ResolveStrict(redact.StrictOptions{
 			Root:                repoReal,
 			ExplicitPath:        dcredactCandidate,
 			ExtraUntrustedRoots: untrustedRoots,
@@ -685,8 +687,8 @@ func runPRGateAction(args []string) int {
 				emitWorkflowError("DevCouncil PR Gate: " + err.Error())
 				return prgate.ExitError
 			}
-			var scrubber *redact.Scrubber
-			if dcredactBin != "" {
+			scrubber := dcredactScrubber
+			if scrubber == nil && dcredactBin != "" {
 				scrubber, err = resolvePRGateDCRedact(repoReal, dcredactBin, false)
 				if err != nil {
 					emitWorkflowError("DevCouncil PR Gate: " + err.Error())
@@ -698,35 +700,54 @@ func runPRGateAction(args []string) int {
 				Token:    githubTokenFromEnv(),
 				Scrubber: scrubber,
 			}
+			failClosedGate := func(desc string) int {
+				emitWorkflowError(desc)
+				if rep.ShouldPost && postStatus {
+					if statusErr := client.CreateCommitStatus(ctx, owner, repoName, headFlag, "error", desc); statusErr != nil {
+						emitWorkflowError("DevCouncil PR Gate: " + statusErr.Error())
+					}
+				}
+				if wantPostReviewStatus {
+					if statusErr := client.CreateCommitStatusWithContext(ctx, owner, repoName, headFlag, prgate.ManviReviewStatusContext, "error", desc); statusErr != nil {
+						emitWorkflowError("DevCouncil PR Gate: " + statusErr.Error())
+					}
+				}
+				return prgate.ExitError
+			}
+			failClosedReview := func(desc string) int {
+				emitWorkflowError(desc)
+				if wantPostReviewStatus {
+					if statusErr := client.CreateCommitStatusWithContext(ctx, owner, repoName, headFlag, prgate.ManviReviewStatusContext, "error", desc); statusErr != nil {
+						emitWorkflowError("DevCouncil PR Gate: " + statusErr.Error())
+					}
+				}
+				return prgate.ExitError
+			}
+			prNumber, _ := parsePositiveInt(prNumberFlag)
+			if rep.ShouldPost && postComment && prNumber > 0 && mdText != "" {
+				if _, _, err := client.UpsertStickyComment(ctx, owner, repoName, prNumber, mdText); err != nil {
+					return failClosedGate("devcouncil pr-gate: upsert sticky comment failed")
+				}
+			}
 			if rep.ShouldPost && postStatus {
 				if err := client.CreateCommitStatus(ctx, owner, repoName, headFlag, rep.StatusState, rep.StatusDescription); err != nil {
 					emitWorkflowError("DevCouncil PR Gate: " + err.Error())
 					return prgate.ExitError
 				}
 			}
-			prNumber, _ := parsePositiveInt(prNumberFlag)
-			if rep.ShouldPost && postComment && prNumber > 0 && mdText != "" {
-				if _, _, err := client.UpsertStickyComment(ctx, owner, repoName, prNumber, mdText); err != nil {
-					emitWorkflowError("DevCouncil PR Gate: " + err.Error())
-					return prgate.ExitError
-				}
-			}
 			if wantPostReview && prNumber > 0 {
 				if reqToPost, ok := boundPRGateReviewRequest(*reviewReq); ok {
-					if _, err := client.CreatePullRequestReview(ctx, owner, repoName, prNumber, reqToPost); err != nil {
-						if wantPostReviewStatus {
-							_ = client.CreateCommitStatusWithContext(
-								ctx,
-								owner,
-								repoName,
-								headFlag,
-								prgate.ManviReviewStatusContext,
-								"error",
-								"devcouncil manvi-review: failed to post pull request review",
-							)
+					if reqToPost.CommitID != headFlag {
+						return failClosedReview("devcouncil manvi-review: review artifact head_sha does not match head SHA")
+					}
+					scrubbedReviewReq, err := prgate.ScrubPullRequestReviewRequest(ctx, reqToPost, scrubber)
+					if err != nil {
+						return failClosedReview("devcouncil manvi-review: review egress scrubbing failed")
+					}
+					if len(scrubbedReviewReq.Comments) > 0 || scrubbedReviewReq.Body != "" {
+						if _, err := client.CreatePullRequestReview(ctx, owner, repoName, prNumber, scrubbedReviewReq); err != nil {
+							return failClosedReview("devcouncil manvi-review: failed to post pull request review")
 						}
-						emitWorkflowError("DevCouncil PR Gate: " + err.Error())
-						return prgate.ExitError
 					}
 				}
 			}
@@ -872,7 +893,7 @@ func runPRGatePost(args []string) int {
 		githubAPIBase        string
 	)
 	fs.StringVar(&artifactsDir, "artifacts-dir", os.Getenv("ART_DIR"), "directory containing downloaded pr-gate-meta.json, pr-gate.json, and pr-gate.md")
-	fs.StringVar(&dcredactFlag, "dcredact", "", "path outside untrusted roots to dcredact binary for fail-closed egress scrubbing (required)")
+	fs.StringVar(&dcredactFlag, "dcredact", os.Getenv("DCREDACT_PATH"), "path to trusted dcredact binary for fail-closed egress scrubbing (must be outside workspace/repo)")
 	fs.StringVar(&reviewModeFlag, "review-mode", os.Getenv("REVIEW_MODE"), "optional review mode: gate-only or manvi-review")
 	fs.StringVar(&githubRepository, "github-repository", os.Getenv("GITHUB_REPOSITORY"), "owner/repo")
 	fs.StringVar(&baseRepoIDFlag, "base-repo-id", os.Getenv("GITHUB_REPO_ID"), "numeric base repository ID")
@@ -907,14 +928,15 @@ func runPRGatePost(args []string) int {
 		return prgate.ExitError
 	}
 	var untrustedRoots []string
-	if trimmedArt := strings.TrimSpace(artifactsDir); trimmedArt != "" {
-		untrustedRoots = append(untrustedRoots, trimmedArt)
-	}
 	if ws := strings.TrimSpace(os.Getenv("GITHUB_WORKSPACE")); ws != "" {
 		untrustedRoots = append(untrustedRoots, ws)
 	}
+	if art := strings.TrimSpace(artifactsDir); art != "" {
+		untrustedRoots = append(untrustedRoots, art)
+	}
+	cwd, _ := os.Getwd()
 	scrubber, err := redact.ResolveStrict(redact.StrictOptions{
-		Root:                strings.TrimSpace(artifactsDir),
+		Root:                cwd,
 		ExplicitPath:        dcredactPath,
 		ExtraUntrustedRoots: untrustedRoots,
 		AllowLocalFallback:  false,

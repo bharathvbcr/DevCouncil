@@ -176,6 +176,14 @@ func TestRunPRGateActionRejectsInvalidReviewModeAndUntrustedManvi(t *testing.T) 
 			t.Fatalf("write %s: %v", name, err)
 		}
 	}
+	dcredactBin := makeFakeDCRedactForPRGate(t)
+	dcredactBytes, err := os.ReadFile(dcredactBin)
+	if err != nil {
+		t.Fatalf("read fake dcredact: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "dcredact"), dcredactBytes, 0o755); err != nil {
+		t.Fatalf("write dcredact: %v", err)
+	}
 	repoDir := filepath.Join(tmp, "repo")
 	if err := os.MkdirAll(repoDir, 0o755); err != nil {
 		t.Fatalf("mkdir repo: %v", err)
@@ -248,6 +256,14 @@ func TestRunPRGateActionManviReviewForkSafetyAndSameRepoPost(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(binDir, name), []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 			t.Fatalf("write %s: %v", name, err)
 		}
+	}
+	dcredactBin := makeFakeDCRedactForPRGate(t)
+	dcredactBytes, err := os.ReadFile(dcredactBin)
+	if err != nil {
+		t.Fatalf("read fake dcredact: %v", err)
+	}
+	if err := os.WriteFile(filepath.Join(binDir, "dcredact"), dcredactBytes, 0o755); err != nil {
+		t.Fatalf("write dcredact: %v", err)
 	}
 	fakeManvi := filepath.Join(binDir, "manvi")
 	secretToken := "ghp_1234567890abcdefghijklmnopqrstuvwxyz"
@@ -331,46 +347,46 @@ JSON
 	}
 }
 
-func TestRunManviReviewActionStripsGitHubTokens(t *testing.T) {
+func TestRunManviReviewActionStripsGitHubTokensFromEnv(t *testing.T) {
+	t.Setenv("GITHUB_TOKEN", "ghs_secret_github_token_12345")
+	t.Setenv("GH_TOKEN", "ghp_secret_gh_token_67890")
+
 	tmp := t.TempDir()
 	envFile := filepath.Join(tmp, "env.txt")
 	fakeManvi := filepath.Join(tmp, "manvi")
 	script := `#!/bin/sh
 set -eu
-printf 'GITHUB_TOKEN=%s\nGH_TOKEN=%s\n' "${GITHUB_TOKEN:-}" "${GH_TOKEN:-}" > "` + envFile + `"
-cat <<'JSON'
-{"summary":"ok","comments":[]}
-JSON
+{
+  printf 'GITHUB_TOKEN=%s\n' "${GITHUB_TOKEN-__UNSET__}"
+  printf 'GH_TOKEN=%s\n' "${GH_TOKEN-__UNSET__}"
+} > "` + envFile + `"
+printf '{"summary":"ok","comments":[]}\n'
 `
 	if err := os.WriteFile(fakeManvi, []byte(script), 0o755); err != nil {
 		t.Fatalf("write fake manvi: %v", err)
 	}
 
-	t.Setenv("GITHUB_TOKEN", "ghs_must_not_leak_to_manvi")
-	t.Setenv("GH_TOKEN", "ghp_must_not_leak_to_manvi")
-
-	repoDir := filepath.Join(tmp, "repo")
-	if err := os.MkdirAll(repoDir, 0o755); err != nil {
-		t.Fatalf("mkdir repo: %v", err)
-	}
-
-	if _, _, err := runManviReviewAction(context.Background(), manviReviewActionOptions{
+	_, _, err := runManviReviewAction(context.Background(), manviReviewActionOptions{
 		ManviBin: fakeManvi,
-		RepoRoot: repoDir,
+		RepoRoot: tmp,
 		BaseSHA:  strings.Repeat("a", 40),
 		HeadSHA:  strings.Repeat("b", 40),
 		Timeout:  15 * time.Second,
-	}); err != nil {
-		t.Fatalf("runManviReviewAction: %v", err)
+	})
+	if err != nil {
+		t.Fatalf("runManviReviewAction error: %v", err)
 	}
 
-	gotEnvBytes, err := os.ReadFile(envFile)
+	gotBytes, err := os.ReadFile(envFile)
 	if err != nil {
 		t.Fatalf("read env file: %v", err)
 	}
-	gotEnv := string(gotEnvBytes)
-	if gotEnv != "GITHUB_TOKEN=\nGH_TOKEN=\n" {
-		t.Fatalf("expected GITHUB_TOKEN and GH_TOKEN to be stripped, got:\n%s", gotEnv)
+	got := string(gotBytes)
+	if !strings.Contains(got, "GITHUB_TOKEN=__UNSET__\n") {
+		t.Fatalf("expected GITHUB_TOKEN to be stripped from manvi env, got:\n%s", got)
+	}
+	if !strings.Contains(got, "GH_TOKEN=__UNSET__\n") {
+		t.Fatalf("expected GH_TOKEN to be stripped from manvi env, got:\n%s", got)
 	}
 }
 
@@ -499,21 +515,132 @@ func TestRunPRGateActionManviReviewFailureWritesStatusArtifactAndPostsSeparateSt
 	}
 }
 
-func TestRunPRGatePostFailsClosedOnMissingOrInvalidDCRedact(t *testing.T) {
-	headSHA := strings.Repeat("d", 40)
-	baseSHA := strings.Repeat("e", 40)
-
-	var apiCalls int
+func TestRunPRGateActionSameRepoReviewAPIErrorFailsClosed(t *testing.T) {
+	var callOrder []string
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		apiCalls++
-		w.WriteHeader(http.StatusOK)
+		body, _ := io.ReadAll(r.Body)
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/comments"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/comments"):
+			callOrder = append(callOrder, "comment")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":101,"body":"ok"}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/reviews"):
+			callOrder = append(callOrder, "review")
+			w.WriteHeader(http.StatusUnprocessableEntity)
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/statuses/"):
+			var p struct {
+				Context string `json:"context"`
+				State   string `json:"state"`
+			}
+			_ = json.Unmarshal(body, &p)
+			callOrder = append(callOrder, "status:"+p.Context+":"+p.State)
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
 	}))
 	defer srv.Close()
 
-	artDir := t.TempDir()
+	repoDir, git := setupPRGateRepo(t)
+	writeRepoFile(t, repoDir, "app.go", "package app\nfunc Run() int { return 1 }\n")
+	git("add", ".")
+	git("commit", "-m", "base")
+	baseSHA := git("rev-parse", "HEAD")
+
+	writeRepoFile(t, repoDir, "app.go", "package app\nfunc Run() int { return 2 }\n")
+	git("add", ".")
+	git("commit", "-m", "head")
+	headSHA := git("rev-parse", "HEAD")
+
+	binDir := makeFakeBinDirForPRGateAction(t, baseSHA, headSHA, e2eCleanDCVerify)
+	manviScript := `#!/bin/sh
+printf '{"reviewed_head_sha":"` + headSHA + `","summary":"Review summary","comments":[{"path":"app.go","line":2,"body":"Check return value"}]}\n'
+`
+	if err := os.WriteFile(filepath.Join(binDir, "manvi"), []byte(manviScript), 0o755); err != nil {
+		t.Fatalf("write fake manvi: %v", err)
+	}
+
+	tmp := t.TempDir()
+	t.Setenv("GITHUB_TOKEN", "test-token")
+	t.Setenv("GITHUB_OUTPUT", filepath.Join(tmp, "gh-output"))
+
+	exitCode := runPRGateAction([]string{
+		"--mode", "enforce",
+		"--review-mode", "manvi-review",
+		"--repo", repoDir,
+		"--workspace", repoDir,
+		"--bin-dir", binDir,
+		"--base", baseSHA,
+		"--head", headSHA,
+		"--out-dir", filepath.Join(tmp, "out"),
+		"--github-repository", "o/r",
+		"--github-repo-id", "100",
+		"--pr-head-repo-id", "100",
+		"--pr-number", "7",
+		"--github-api-base", srv.URL,
+	})
+	if exitCode != prgate.ExitError {
+		t.Fatalf("exitCode = %d, want %d", exitCode, prgate.ExitError)
+	}
+	wantOrder := "comment,status:" + prgate.StatusContext + ":success,review,status:" + prgate.ManviReviewStatusContext + ":error"
+	if strings.Join(callOrder, ",") != wantOrder {
+		t.Fatalf("callOrder = %v, want %s", callOrder, wantOrder)
+	}
+}
+
+func TestRunPRGatePostRequiresValidExternalDCRedact(t *testing.T) {
+	headSHA := strings.Repeat("d", 40)
+	baseSHA := strings.Repeat("e", 40)
+
+	var requests int
+	var callOrder []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests++
+		body, _ := io.ReadAll(r.Body)
+		switch {
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/pulls/7"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"number":7,"state":"open","head":{"sha":"` + headSHA + `","repo":{"id":500}},"base":{"sha":"` + baseSHA + `","repo":{"id":100}}}`))
+		case r.Method == http.MethodGet && strings.HasSuffix(r.URL.Path, "/comments"):
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`[]`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/comments"):
+			callOrder = append(callOrder, "comment")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":101,"body":"ok"}`))
+		case r.Method == http.MethodPost && strings.HasSuffix(r.URL.Path, "/reviews"):
+			callOrder = append(callOrder, "review")
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":102}`))
+		case r.Method == http.MethodPost && strings.Contains(r.URL.Path, "/statuses/"):
+			var p struct {
+				Context string `json:"context"`
+				State   string `json:"state"`
+			}
+			_ = json.Unmarshal(body, &p)
+			callOrder = append(callOrder, "status:"+p.Context+":"+p.State)
+			w.WriteHeader(http.StatusCreated)
+		default:
+			w.WriteHeader(http.StatusOK)
+		}
+	}))
+	defer srv.Close()
+
+	tmp := t.TempDir()
+	artDir := filepath.Join(tmp, "artifacts")
+	wsDir := filepath.Join(tmp, "workspace")
+	if err := os.MkdirAll(artDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(wsDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
 	metaBytes, err := prgate.MarshalMeta(prgate.PRMeta{
 		Schema:     prgate.MetaSchemaVersion,
-		PRNumber:   42,
+		PRNumber:   7,
 		HeadSHA:    headSHA,
 		BaseSHA:    baseSHA,
 		HeadRepoID: 500,
@@ -536,58 +663,71 @@ func TestRunPRGatePostFailsClosedOnMissingOrInvalidDCRedact(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(artDir, "pr-gate.json"), repBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(artDir, "pr-gate.md"), []byte(prgate.StickyMarker+"\npassed\n"), 0o644); err != nil {
+	if err := os.WriteFile(filepath.Join(artDir, "pr-gate.md"), []byte(prgate.StickyMarker+"\n### DevCouncil PR Gate: Passed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	revBytes, _ := json.Marshal(map[string]any{
+		"reviewed_head_sha": headSHA,
+		"summary":           "Looks good",
+	})
+	if err := os.WriteFile(filepath.Join(artDir, "pr-review.json"), revBytes, 0o644); err != nil {
 		t.Fatal(err)
 	}
 
-	// Untrusted dcredact inside artDir must be rejected.
-	untrustedInArt := filepath.Join(artDir, "dcredact")
-	if err := os.WriteFile(untrustedInArt, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+	artDcredact := filepath.Join(artDir, "dcredact")
+	if err := os.WriteFile(artDcredact, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Untrusted dcredact inside GITHUB_WORKSPACE must also be rejected.
-	workspaceDir := t.TempDir()
-	untrustedInWS := filepath.Join(workspaceDir, "dcredact")
-	if err := os.WriteFile(untrustedInWS, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+	wsDcredact := filepath.Join(wsDir, "dcredact")
+	if err := os.WriteFile(wsDcredact, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
 
 	t.Setenv("GITHUB_TOKEN", "test-token")
-	t.Setenv("GITHUB_WORKSPACE", workspaceDir)
+	t.Setenv("GITHUB_WORKSPACE", wsDir)
+	t.Setenv("DCREDACT_PATH", "")
 
-	cases := []struct {
-		name     string
-		dcredact string
-	}{
-		{name: "missing --dcredact", dcredact: ""},
-		{name: "nonexistent --dcredact", dcredact: filepath.Join(t.TempDir(), "does-not-exist")},
-		{name: "dcredact inside artifacts dir", dcredact: untrustedInArt},
-		{name: "dcredact inside GITHUB_WORKSPACE", dcredact: untrustedInWS},
+	baseArgs := []string{
+		"--artifacts-dir", artDir,
+		"--github-repository", "o/r",
+		"--base-repo-id", "100",
+		"--workflow-run-head-sha", headSHA,
+		"--workflow-run-head-repo-id", "500",
+		"--analysis-result", "success",
+		"--github-api-base", srv.URL,
 	}
 
-	for _, tc := range cases {
+	for _, tc := range []struct {
+		name      string
+		extraArgs []string
+	}{
+		{name: "missing --dcredact"},
+		{name: "nonexistent --dcredact", extraArgs: []string{"--dcredact", filepath.Join(tmp, "missing-dcredact")}},
+		{name: "artifacts-dir --dcredact", extraArgs: []string{"--dcredact", artDcredact}},
+		{name: "workspace-local --dcredact", extraArgs: []string{"--dcredact", wsDcredact}},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
-			apiCalls = 0
-			args := []string{
-				"--artifacts-dir", artDir,
-				"--github-repository", "o/r",
-				"--base-repo-id", "100",
-				"--workflow-run-head-sha", headSHA,
-				"--workflow-run-head-repo-id", "500",
-				"--analysis-result", "success",
-				"--github-api-base", srv.URL,
-			}
-			if tc.dcredact != "" {
-				args = append(args, "--dcredact", tc.dcredact)
-			}
-			code := runPRGatePost(args)
-			if code != prgate.ExitError {
+			requests = 0
+			args := append(append([]string{}, baseArgs...), tc.extraArgs...)
+			if code := runPRGatePost(args); code != prgate.ExitError {
 				t.Fatalf("runPRGatePost exit code = %d, want %d", code, prgate.ExitError)
 			}
-			if apiCalls != 0 {
-				t.Fatalf("runPRGatePost made %d GitHub API calls despite invalid --dcredact; must fail closed before posting", apiCalls)
+			if requests != 0 {
+				t.Fatalf("expected zero GitHub API requests on invalid --dcredact, got %d", requests)
 			}
 		})
+	}
+
+	// Happy path with valid external dcredact.
+	validDcredact := makeFakeDCRedactForPRGate(t)
+	callOrder = nil
+	args := append(append([]string{}, baseArgs...), "--dcredact", validDcredact)
+	if code := runPRGatePost(args); code != 0 {
+		t.Fatalf("runPRGatePost with valid --dcredact exit code = %d, want 0", code)
+	}
+	wantOrder := "comment,status:" + prgate.StatusContext + ":success,review,status:" + prgate.ManviReviewStatusContext + ":success"
+	if strings.Join(callOrder, ",") != wantOrder {
+		t.Fatalf("callOrder = %v, want %s", callOrder, wantOrder)
 	}
 }
 

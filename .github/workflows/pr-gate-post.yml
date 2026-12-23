@@ -92,7 +92,9 @@ jobs:
       - name: Set up Go (from trusted default branch; no cache save in workflow_run)
         uses: actions/setup-go@d8cbb8045d7f43706b9177cceb36c1f91a6644d5 # v7.1.0
         with:
-          go-version-file: backend/go_orchestrator/go.mod
+          # GOTOOLCHAIN=local above makes setup-go ignore a `toolchain` line, and
+          # the host module's `go` line is a floor older than go.work requires.
+          go-version-file: go.work
           cache: false
 
       - name: Set up Rust (from trusted default branch)
@@ -233,7 +235,7 @@ jobs:
           name: pr-gate-artifacts
           path: ${{ runner.temp }}/pr-gate-artifacts
 
-      - name: Download trusted devcouncil binary from analysis job
+      - name: Download trusted devcouncil and dcredact binaries from analysis job
         id: dl_bin
         continue-on-error: true
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
