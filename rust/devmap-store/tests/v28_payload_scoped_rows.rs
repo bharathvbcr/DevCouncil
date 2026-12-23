@@ -32,6 +32,9 @@ use rusqlite::Connection;
 #[path = "support/v27_shape.rs"]
 mod v27_shape;
 
+#[path = "support/indexed_text.rs"]
+mod indexed_text;
+
 fn tmp_dir(label: &str) -> PathBuf {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let stamp = SystemTime::now()
@@ -136,9 +139,10 @@ fn read_generation(conn: &Connection, generation: u32) -> Vec<String> {
            FROM generation_file_digests d JOIN paths p ON p.id = d.file_id
           WHERE d.generation_id = ?1",
         "SELECT 'fts|' || f.name || '|' || f.qualified_name || '|' || f.path
-           FROM nodes_fts_map m JOIN nodes_fts f ON f.rowid = m.rowid_ref
+           FROM nodes_fts_map m JOIN temp.indexed_text f ON f.rowid_ref = m.rowid_ref
           WHERE m.generation_id = ?1",
     ];
+    indexed_text::attach(conn);
     let mut rows = Vec::new();
     for sql in queries {
         let mut stmt = conn.prepare(sql).unwrap();
@@ -730,6 +734,7 @@ fn a_snapshot_held_across_commits_and_prunes_keeps_reading_its_generation() {
 
     let mut reader = Connection::open(&db).unwrap();
     let snapshot = reader.transaction().unwrap();
+    indexed_text::attach(&snapshot);
     let before = {
         let mut stmt = snapshot
             .prepare(
@@ -737,7 +742,7 @@ fn a_snapshot_held_across_commits_and_prunes_keeps_reading_its_generation() {
                    FROM generation_nodes n WHERE n.generation_id = ?1
                  UNION ALL
                  SELECT 'fts|' || f.qualified_name
-                   FROM nodes_fts_map m JOIN nodes_fts f ON f.rowid = m.rowid_ref
+                   FROM nodes_fts_map m JOIN temp.indexed_text f ON f.rowid_ref = m.rowid_ref
                   WHERE m.generation_id = ?1
                  UNION ALL
                  SELECT 'literal|' || l.value FROM generation_literals l
@@ -777,7 +782,7 @@ fn a_snapshot_held_across_commits_and_prunes_keeps_reading_its_generation() {
                    FROM generation_nodes n WHERE n.generation_id = ?1
                  UNION ALL
                  SELECT 'fts|' || f.qualified_name
-                   FROM nodes_fts_map m JOIN nodes_fts f ON f.rowid = m.rowid_ref
+                   FROM nodes_fts_map m JOIN temp.indexed_text f ON f.rowid_ref = m.rowid_ref
                   WHERE m.generation_id = ?1
                  UNION ALL
                  SELECT 'literal|' || l.value FROM generation_literals l
@@ -1018,6 +1023,7 @@ struct FileRows {
 
 fn file_rows(db: &Path, generation: u32, path: &str) -> FileRows {
     let conn = Connection::open(db).unwrap();
+    indexed_text::attach(&conn);
     let collect = |sql: &str| -> Vec<String> {
         let mut rows: Vec<String> = conn
             .prepare(sql)
@@ -1041,9 +1047,11 @@ fn file_rows(db: &Path, generation: u32, path: &str) -> FileRows {
               WHERE l.generation_id = ?1 AND p.path = ?2",
         ),
         fts: collect(
-            "SELECT f.name || '|' || f.qualified_name
-               FROM nodes_fts_map m JOIN nodes_fts f ON f.rowid = m.rowid_ref
-              WHERE m.generation_id = ?1 AND f.path = ?2",
+            "SELECT f.name || '|' || f.qualified_name || '|' || f.path
+               FROM nodes_fts_map m JOIN temp.indexed_text f ON f.rowid_ref = m.rowid_ref
+               JOIN file_payloads fp ON fp.payload_id = m.rowid_ref >> 24
+               JOIN paths p ON p.id = fp.file_id
+              WHERE m.generation_id = ?1 AND p.path = ?2",
         ),
     }
 }

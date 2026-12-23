@@ -3506,10 +3506,10 @@ pub fn checked_min_confidence(value: f32) -> Result<f32> {
 /// `the_schema_gate_names_every_column_the_current_schema_creates` builds a
 /// fresh store and fails if any column of these tables is missing here, so a
 /// future migration cannot add a column and silently leave the gate behind.
-/// FTS5's *shadow* tables (`nodes_fts_data`, `_idx`, `_content`, `_docsize`,
-/// `_config`) are deliberately absent — SQLite owns their layout and it is not
-/// this crate's to assert. `nodes_fts` itself is this crate's DDL and is
-/// searched by column name, so it is asserted.
+/// FTS5's *shadow* tables (`nodes_fts_data`, `_idx`, `_docsize`, `_config`)
+/// are deliberately absent — SQLite owns their layout and it is not this
+/// crate's to assert. `nodes_fts` itself is this crate's DDL and is searched by
+/// column name, so it is asserted.
 /// One stored extraction payload, as `file_payloads` holds it.
 ///
 /// A struct rather than eight positional parameters: five of the eight are
