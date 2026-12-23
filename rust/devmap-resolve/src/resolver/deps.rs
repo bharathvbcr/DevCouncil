@@ -102,13 +102,6 @@ pub(super) const fn non_zero(h: u64) -> u64 {
     }
 }
 
-/// Combine two fingerprints when two distinct keys happen to share a bucket ID
-/// (or when folding order-independent entries).
-#[inline]
-pub(super) const fn combine_fingerprints(a: u64, b: u64) -> u64 {
-    non_zero(splitmix64(a).wrapping_add(splitmix64(b)))
-}
-
 /// Fast identity hasher for pre-hashed `u64` bucket IDs.
 #[derive(Default)]
 pub(super) struct IdentityHasher(u64);
@@ -370,8 +363,9 @@ pub(super) enum TableId {
 }
 
 /// Bitmask bounding per-key dependency bucket IDs to a 28-bit space
-/// (`268,435,456` buckets). Collisions are already sound because
-/// [`put_fingerprint`] combines fingerprints deterministically; bounding the
+/// (`268,435,456` buckets). Collisions are sound because a bucket's
+/// fingerprint is the sum of its entries' terms ([`add_bucket_term`]): it
+/// changes when any one of them does, and only then. Bounding the
 /// bucket space to 28 bits cuts sorted delta-varint `deps_blob` storage from
 /// ~43.1 MiB to ~14.8 MiB on large corpora with negligible false-positive
 /// invalidation (~1 in 268M per bucket pair).
@@ -395,15 +389,83 @@ pub(super) fn whole_bucket_id(table: TableId) -> u64 {
     WHOLE_BUCKET_BASE | (table as u64)
 }
 
-/// Insert `(bucket, fp)` into `out`, combining deterministically if `bucket`
-/// was already populated (guards soundness even in the event of a 64-bit hash
-/// collision).
+/// Add `term` to the running sum held for `bucket`.
+///
+/// A bucket's fingerprint is the wrapping sum of what each of its entries
+/// contributes, so two keys that share a 28-bit bucket ID (or a key and a scan
+/// group, see [`LazyKey::scan_group`]) can each be taken out and put back on
+/// their own. A delta update that knows one entry's old and new contribution
+/// then arrives at the very sum a cold index computes, whatever else lives in
+/// the bucket. A sum of zero is an empty bucket and is not stored.
+#[inline]
+pub(super) fn add_bucket_term(out: &mut BucketMap, bucket: u64, term: u64) {
+    if term == 0 {
+        return;
+    }
+    match out.entry(bucket) {
+        std::collections::hash_map::Entry::Occupied(mut slot) => {
+            let sum = slot.get().wrapping_add(term);
+            if sum == ABSENT_FINGERPRINT {
+                slot.remove();
+            } else {
+                *slot.get_mut() = sum;
+            }
+        }
+        std::collections::hash_map::Entry::Vacant(slot) => {
+            slot.insert(term);
+        }
+    }
+}
+
+/// Add `fp` to `bucket`'s fingerprint (see [`add_bucket_term`]).
 #[inline]
 pub(super) fn put_fingerprint(out: &mut BucketMap, bucket: u64, fp: u64) {
-    let fp = non_zero(fp);
-    out.entry(bucket)
-        .and_modify(|existing| *existing = combine_fingerprints(*existing, fp))
-        .or_insert(fp);
+    add_bucket_term(out, bucket, non_zero(fp));
+}
+
+/// Domain tag separating scan-group bucket IDs from per-key ones.
+const SCAN_GROUP_DOMAIN: u8 = 0x03;
+
+/// Mixed into an entry's key hash for what it contributes to its scan group,
+/// so that contribution never cancels the one it makes to its own key bucket
+/// when both land in the same 28-bit bucket.
+const SCAN_GROUP_SALT: u64 = 0xa076_1d64_78bd_642f;
+
+/// Bucket ID of the scan group `parts` names in `table`.
+///
+/// A scan group is the set of keys one prefix scan can see: every
+/// `"{file}:..."` key of one file, every member of one `(family, type)`,
+/// every local of one `(file, scope)`. A reader that scans a group and looks
+/// only at its keys records this bucket instead of the whole table, and the
+/// bucket's fingerprint changes exactly when a key enters or leaves the group.
+#[inline]
+pub(super) fn scan_group_bucket_id(table: TableId, parts: impl FnOnce(&mut DetHasher)) -> u64 {
+    let mut h = DetHasher::new();
+    SCAN_GROUP_DOMAIN.hash(&mut h);
+    (table as u16).hash(&mut h);
+    parts(&mut h);
+    h.finish() & KEY_BUCKET_MASK
+}
+
+/// The scan group of a `"{file}:..."` key in `table`.
+#[inline]
+pub(super) fn colon_file_scan_group(table: TableId, file: &str) -> u64 {
+    scan_group_bucket_id(table, |h| file.hash(h))
+}
+
+/// What a present key contributes to its scan group's bucket.
+#[inline]
+const fn scan_group_term(key_hash: u64) -> u64 {
+    entry_acc_term(key_hash ^ SCAN_GROUP_SALT, PRESENT_FINGERPRINT)
+}
+
+/// Whether `table`'s `"{file}:..."` keys are grouped by file for prefix scans.
+#[inline]
+const fn groups_colon_keys_by_file(table: TableId) -> bool {
+    matches!(
+        table,
+        TableId::DeclaredTypes | TableId::ScopedReceiverTypes | TableId::FieldInitializers
+    )
 }
 
 /// Deterministic content fingerprint for index values.
@@ -583,6 +645,14 @@ pub(super) trait LazyKey: Ord + Hash {
     fn type_group_shard(&self, _num_shards: u16) -> u16 {
         0
     }
+
+    /// Bucket ID of the scan group this key belongs to in `table`, for the
+    /// tables whose prefix scans record a group instead of the whole table
+    /// (see [`scan_group_bucket_id`]). The reader of such a scan must derive
+    /// the same ID from what it scans for.
+    fn scan_group(&self, _table: TableId) -> Option<u64> {
+        None
+    }
 }
 
 impl LazyKey for str {
@@ -599,6 +669,15 @@ impl LazyKey for str {
     #[inline]
     fn double_colon_prefix_file(&self) -> Option<&str> {
         self.split_once("::").map(|(f, _)| f)
+    }
+
+    #[inline]
+    fn scan_group(&self, table: TableId) -> Option<u64> {
+        if !groups_colon_keys_by_file(table) {
+            return None;
+        }
+        self.colon_prefix_file()
+            .map(|file| colon_file_scan_group(table, file))
     }
 }
 
@@ -617,6 +696,11 @@ impl LazyKey for String {
     fn double_colon_prefix_file(&self) -> Option<&str> {
         self.split_once("::").map(|(f, _)| f)
     }
+
+    #[inline]
+    fn scan_group(&self, table: TableId) -> Option<u64> {
+        self.as_str().scan_group(table)
+    }
 }
 
 impl<A: Ord + Hash> LazyKey for (String, A) {
@@ -631,6 +715,16 @@ impl<A: Ord + Hash, B: Ord + Hash> LazyKey for (String, A, B) {
     fn file_path_key(&self) -> Option<&str> {
         Some(self.0.as_str())
     }
+
+    #[inline]
+    fn scan_group(&self, table: TableId) -> Option<u64> {
+        (table == TableId::ScopeLocals).then(|| {
+            scan_group_bucket_id(table, |h| {
+                self.0.hash(h);
+                self.1.hash(h);
+            })
+        })
+    }
 }
 
 impl LazyKey for (LangFamily, String) {}
@@ -640,6 +734,20 @@ impl LazyKey for (LangFamily, String, String) {
     fn type_group_shard(&self, num_shards: u16) -> u16 {
         type_group_shard_id(self.0, &self.1, num_shards)
     }
+
+    #[inline]
+    fn scan_group(&self, table: TableId) -> Option<u64> {
+        (table == TableId::TypeMethods).then(|| type_scan_group(table, self.0, &self.1))
+    }
+}
+
+/// The scan group of `(family, type_name)`'s members in `table`.
+#[inline]
+pub(super) fn type_scan_group(table: TableId, family: LangFamily, type_name: &str) -> u64 {
+    scan_group_bucket_id(table, |h| {
+        family.hash(h);
+        type_name.hash(h);
+    })
 }
 
 impl LazyKey for super::structural::StructuralKey {}
@@ -680,6 +788,71 @@ pub(super) const fn entry_acc_term(key_hash: u64, value_fp: u64) -> u64 {
 #[inline]
 pub(super) const fn whole_fingerprint_from_meta(meta: TableMeta) -> u64 {
     non_zero(splitmix64(meta.acc ^ splitmix64(meta.len as u64)))
+}
+
+/// The bucket IDs a refresh of `key` in `table` may write: its own, and its
+/// scan group's when it has one. A lazily loaded fingerprint shard must be in
+/// memory for each before [`TrackedMap::refresh_key_fingerprint`] runs.
+pub(super) fn refresh_bucket_ids<K: LazyKey + ?Sized>(
+    table: TableId,
+    key: &K,
+) -> (u64, Option<u64>) {
+    (bucket_id(table, key), key.scan_group(table))
+}
+
+/// Replace what one entry contributes to its buckets and to `meta`.
+///
+/// `new` is the entry's value fingerprint now and `before` holds the one it
+/// had ([`ABSENT_FINGERPRINT`] on either side for an absent key). Only this
+/// entry's own terms move, so a second key sharing the 28-bit bucket neither
+/// makes an unchanged key look edited nor has its contribution lost.
+fn refresh_entry<K: LazyKey + ?Sized>(
+    table: TableId,
+    key: &K,
+    before: &BucketMap,
+    new: u64,
+    meta: &mut TableMeta,
+    fps: &mut BucketMap,
+    mutated: &mut BucketSet,
+) {
+    let key_hash = entry_key_hash(table, key);
+    let old = before.get(&key_hash).copied().unwrap_or(ABSENT_FINGERPRINT);
+    if old == new {
+        return;
+    }
+    let term = |fp: u64| {
+        if fp == ABSENT_FINGERPRINT {
+            0
+        } else {
+            entry_acc_term(key_hash, fp)
+        }
+    };
+    let moved = term(new).wrapping_sub(term(old));
+    meta.acc = meta.acc.wrapping_add(moved);
+    let bid = bucket_id(table, key);
+    add_bucket_term(fps, bid, moved);
+    mutated.insert(bid);
+    let (was, is) = (old != ABSENT_FINGERPRINT, new != ABSENT_FINGERPRINT);
+    if was != is {
+        if is {
+            meta.len += 1;
+        } else {
+            meta.len = meta.len.saturating_sub(1);
+        }
+        if let Some(group) = key.scan_group(table) {
+            let group_term = scan_group_term(key_hash);
+            add_bucket_term(
+                fps,
+                group,
+                if is {
+                    group_term
+                } else {
+                    group_term.wrapping_neg()
+                },
+            );
+            mutated.insert(group);
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -914,9 +1087,9 @@ impl<K: Ord, V> TrackedMap<K, V> {
     fn refuse_walk_when_lazy(&self, walk: &str) {
         if let Some(backing) = self.lazy.as_ref() {
             let table = self.table;
-            backing.errors().record(|| {
-                format!("{walk} over the whole of lazily loaded table {table:?}")
-            });
+            backing
+                .errors()
+                .record(|| format!("{walk} over the whole of lazily loaded table {table:?}"));
         }
     }
 
@@ -1077,13 +1250,22 @@ impl<K: Ord, V> TrackedMap<K, V> {
 
     /// Lazy-safe prefix predicate for `{file}:...`-keyed tables (e.g.
     /// `declared_types`, `scoped_receiver_types`, `field_initializers`).
-    /// Records the exact same `whole_bucket_id` as `.range(prefix..)`.
+    ///
+    /// `pred` sees keys only, so what it answers depends on which keys `file`
+    /// has in this table and on nothing else. Where the table groups its keys
+    /// by file that is one scan-group bucket; anywhere else, and for a path
+    /// holding a `:` (whose keys cannot be told from another file's), it is
+    /// the whole table, as `.range(prefix..)` records.
     pub(super) fn any_key_with_colon_prefix<F>(&self, file: &str, prefix: &str, pred: F) -> bool
     where
         K: Borrow<str>,
         F: Fn(&str) -> bool,
     {
-        record_bucket(whole_bucket_id(self.table));
+        if groups_colon_keys_by_file(self.table) && !file.contains(':') {
+            record_bucket(colon_file_scan_group(self.table, file));
+        } else {
+            record_bucket(whole_bucket_id(self.table));
+        }
         if let Some(LazyMapBacking::File { cache, select, .. }) = self.lazy.as_ref() {
             if !cache.is_hydrated(file) {
                 let Some(shard) = cache.get_or_load(file) else {
@@ -1109,11 +1291,17 @@ impl<K: Ord, V> TrackedMap<K, V> {
 }
 
 impl<V> TrackedMap<(LangFamily, String, String), V> {
-    /// Lazy-safe check for whether any method exists for `(family, type_name)`.
-    /// Records the exact same `whole_bucket_id` as `.range(...)`, while touching
-    /// only the single shard holding `(family, type_name)`.
+    /// Lazy-safe check for whether any method exists for `(family, type_name)`,
+    /// touching only the single shard holding `(family, type_name)`.
+    ///
+    /// The answer depends on that type's member names alone: on `type_methods`
+    /// that is the type's scan-group bucket, on any other table the whole one.
     pub(super) fn any_in_type_group(&self, family: LangFamily, type_name: &str) -> bool {
-        record_bucket(whole_bucket_id(self.table));
+        if self.table == TableId::TypeMethods {
+            record_bucket(type_scan_group(self.table, family, type_name));
+        } else {
+            record_bucket(whole_bucket_id(self.table));
+        }
         let lower = (family, type_name.to_string(), String::new());
         if let Some(LazyMapBacking::Shared { cache, mode }) = self.lazy.as_ref() {
             let shard_id = mode.shard_id(self.table, &lower);
@@ -1134,14 +1322,16 @@ impl<V> TrackedMap<(LangFamily, String, String), V> {
     }
 }
 
-impl<K: Ord + Hash, V: Fingerprint> TrackedMap<K, V> {
+impl<K: LazyKey, V: Fingerprint> TrackedMap<K, V> {
     pub(super) fn write_fingerprints(&self, out: &mut BucketMap) -> TableMeta {
         let mut acc = 0u64;
         for (k, v) in &self.inner {
-            let bid = bucket_id(self.table, k);
-            let vfp = fingerprint_of(v);
-            put_fingerprint(out, bid, vfp);
-            acc = acc.wrapping_add(entry_acc_term(entry_key_hash(self.table, k), vfp));
+            let term = entry_acc_term(entry_key_hash(self.table, k), fingerprint_of(v));
+            add_bucket_term(out, bucket_id(self.table, k), term);
+            if let Some(group) = k.scan_group(self.table) {
+                add_bucket_term(out, group, scan_group_term(entry_key_hash(self.table, k)));
+            }
+            acc = acc.wrapping_add(term);
         }
         let meta = TableMeta {
             len: self.inner.len(),
@@ -1155,39 +1345,41 @@ impl<K: Ord + Hash, V: Fingerprint> TrackedMap<K, V> {
         meta
     }
 
-    /// Recompute the bucket fingerprint for a single key (or remove it if absent),
-    /// update `meta` in O(1), and record the mutated bucket ID if the fingerprint changed.
-    pub(super) fn refresh_key_fingerprint<Q>(
-        &self,
-        key: &Q,
-        meta: &mut TableMeta,
-        fps: &mut BucketMap,
-        mutated: &mut BucketSet,
-    ) where
+    /// Record `key`'s value fingerprint as it stands now, unless one is
+    /// already on record: the "before" that [`Self::refresh_key_fingerprint`]
+    /// takes out of the key's bucket once the table has been edited. Call it
+    /// for every key an edit may add, change or remove, before the edit.
+    pub(super) fn note_fingerprint<Q>(&self, key: &Q, before: &mut BucketMap)
+    where
         K: Borrow<Q>,
         Q: Ord + Hash + ?Sized,
     {
-        let bid = bucket_id(self.table, key);
-        let old = fps.get(&bid).copied().unwrap_or(ABSENT_FINGERPRINT);
-        let new = match self.inner.get(key) {
-            Some(v) => fingerprint_of(v),
-            None => ABSENT_FINGERPRINT,
-        };
-        if old != new {
-            let kh = entry_key_hash(self.table, key);
-            if old != ABSENT_FINGERPRINT {
-                meta.acc = meta.acc.wrapping_sub(entry_acc_term(kh, old));
-                meta.len = meta.len.saturating_sub(1);
-            }
-            if new == ABSENT_FINGERPRINT {
-                fps.remove(&bid);
-            } else {
-                meta.acc = meta.acc.wrapping_add(entry_acc_term(kh, new));
-                meta.len += 1;
-                fps.insert(bid, new);
-            }
-            mutated.insert(bid);
-        }
+        before
+            .entry(entry_key_hash(self.table, key))
+            .or_insert_with(|| {
+                self.inner
+                    .get(key)
+                    .map_or(ABSENT_FINGERPRINT, fingerprint_of)
+            });
+    }
+
+    /// Move `key`'s bucket (and its scan group's, and `meta`) from the value
+    /// fingerprint noted in `before` to the one the table holds now, and
+    /// record the buckets whose fingerprint changed. A key with nothing noted
+    /// was absent before the edit.
+    pub(super) fn refresh_key_fingerprint(
+        &self,
+        key: &K,
+        before: &BucketMap,
+        meta: &mut TableMeta,
+        fps: &mut BucketMap,
+        mutated: &mut BucketSet,
+    ) {
+        let new = self
+            .inner
+            .get(key)
+            .map_or(ABSENT_FINGERPRINT, fingerprint_of);
+        refresh_entry(self.table, key, before, new, meta, fps, mutated);
     }
 
     /// Recompute only the whole-table bucket fingerprint in O(1) from
@@ -1329,9 +1521,9 @@ impl<K: Ord> TrackedSet<K> {
         record_bucket(whole_bucket_id(self.table));
         if let Some(backing) = self.lazy.as_ref() {
             let table = self.table;
-            backing.errors().record(|| {
-                format!("range over the whole of lazily loaded table {table:?}")
-            });
+            backing
+                .errors()
+                .record(|| format!("range over the whole of lazily loaded table {table:?}"));
         }
         self.inner.range(range)
     }
@@ -1339,9 +1531,18 @@ impl<K: Ord> TrackedSet<K> {
 
 impl TrackedSet<(String, String, String)> {
     /// Lazy-safe check for whether any entry exists in `(file, scope, _)`.
-    /// Records the exact same `whole_bucket_id` as `.range(...)`.
+    ///
+    /// On `scope_locals` that is the scope's scan-group bucket; on any other
+    /// table it is the whole one, as `.range(...)` records.
     pub(super) fn any_in_file_scope(&self, file: &str, scope: &str) -> bool {
-        record_bucket(whole_bucket_id(self.table));
+        if self.table == TableId::ScopeLocals {
+            record_bucket(scan_group_bucket_id(self.table, |h| {
+                file.hash(h);
+                scope.hash(h);
+            }));
+        } else {
+            record_bucket(whole_bucket_id(self.table));
+        }
         let lower = (file.to_string(), scope.to_string(), String::new());
         if let Some(LazySetBacking::File { cache, select, .. }) = self.lazy.as_ref() {
             if !cache.is_hydrated(file) {
@@ -1361,16 +1562,16 @@ impl TrackedSet<(String, String, String)> {
     }
 }
 
-impl<K: Ord + Hash> TrackedSet<K> {
+impl<K: LazyKey> TrackedSet<K> {
     pub(super) fn write_fingerprints(&self, out: &mut BucketMap) -> TableMeta {
         let mut acc = 0u64;
         for k in &self.inner {
-            let bid = bucket_id(self.table, k);
-            put_fingerprint(out, bid, PRESENT_FINGERPRINT);
-            acc = acc.wrapping_add(entry_acc_term(
-                entry_key_hash(self.table, k),
-                PRESENT_FINGERPRINT,
-            ));
+            let term = entry_acc_term(entry_key_hash(self.table, k), PRESENT_FINGERPRINT);
+            add_bucket_term(out, bucket_id(self.table, k), term);
+            if let Some(group) = k.scan_group(self.table) {
+                add_bucket_term(out, group, scan_group_term(entry_key_hash(self.table, k)));
+            }
+            acc = acc.wrapping_add(term);
         }
         let meta = TableMeta {
             len: self.inner.len(),
@@ -1384,38 +1585,38 @@ impl<K: Ord + Hash> TrackedSet<K> {
         meta
     }
 
-    pub(super) fn refresh_key_fingerprint<Q>(
-        &self,
-        key: &Q,
-        meta: &mut TableMeta,
-        fps: &mut BucketMap,
-        mutated: &mut BucketSet,
-    ) where
+    /// The set's [`TrackedMap::note_fingerprint`].
+    pub(super) fn note_fingerprint<Q>(&self, key: &Q, before: &mut BucketMap)
+    where
         K: Borrow<Q>,
         Q: Ord + Hash + ?Sized,
     {
-        let bid = bucket_id(self.table, key);
-        let old = fps.get(&bid).copied().unwrap_or(ABSENT_FINGERPRINT);
+        before
+            .entry(entry_key_hash(self.table, key))
+            .or_insert_with(|| {
+                if self.inner.contains(key) {
+                    PRESENT_FINGERPRINT
+                } else {
+                    ABSENT_FINGERPRINT
+                }
+            });
+    }
+
+    /// The set's [`TrackedMap::refresh_key_fingerprint`].
+    pub(super) fn refresh_key_fingerprint(
+        &self,
+        key: &K,
+        before: &BucketMap,
+        meta: &mut TableMeta,
+        fps: &mut BucketMap,
+        mutated: &mut BucketSet,
+    ) {
         let new = if self.inner.contains(key) {
             PRESENT_FINGERPRINT
         } else {
             ABSENT_FINGERPRINT
         };
-        if old != new {
-            let kh = entry_key_hash(self.table, key);
-            if old != ABSENT_FINGERPRINT {
-                meta.acc = meta.acc.wrapping_sub(entry_acc_term(kh, old));
-                meta.len = meta.len.saturating_sub(1);
-            }
-            if new == ABSENT_FINGERPRINT {
-                fps.remove(&bid);
-            } else {
-                meta.acc = meta.acc.wrapping_add(entry_acc_term(kh, new));
-                meta.len += 1;
-                fps.insert(bid, new);
-            }
-            mutated.insert(bid);
-        }
+        refresh_entry(self.table, key, before, new, meta, fps, mutated);
     }
 
     pub(super) fn refresh_whole_fingerprint_from_meta(
@@ -1591,5 +1792,152 @@ mod tests {
         assert_eq!(outer_ids.len(), 2);
         assert!(outer_ids.contains(&bucket_id(TableId::ReexportChains, "a.ts::foo")));
         assert!(outer_ids.contains(&bucket_id(TableId::ReexportChains, "x.ts::bar")));
+    }
+
+    /// Two `declared_types`-shaped keys that share a 28-bit bucket.
+    fn colliding_keys(table: TableId) -> (String, String) {
+        let mut seen: HashMap<u64, String> = HashMap::new();
+        for i in 0..2_000_000u32 {
+            let key = format!("src/f{i}.rs:Owner:field{i}@type");
+            if let Some(other) = seen.insert(bucket_id(table, &key), key.clone()) {
+                return (other, key);
+            }
+        }
+        panic!("no 28-bit bucket collision among two million keys");
+    }
+
+    fn cold_fingerprints(map: &TrackedMap<String, String>) -> (BucketMap, TableMeta) {
+        let mut fps = BucketMap::default();
+        let meta = map.write_fingerprints(&mut fps);
+        (fps, meta)
+    }
+
+    /// A file re-indexed with nothing changed must mutate no bucket, even
+    /// when one of its keys shares a bucket with another file's key. The
+    /// refresh used to compare the key's own fingerprint against the bucket's
+    /// combined one, call the key edited, and so dirty the whole table: one
+    /// appended comment re-resolved every file that had scanned it.
+    #[test]
+    fn an_unchanged_key_in_a_shared_bucket_mutates_nothing() {
+        let table = TableId::DeclaredTypes;
+        let (left, right) = colliding_keys(table);
+        let mut map = TrackedMap::new(table);
+        map.insert(left.clone(), "Left".to_string());
+        map.insert(right.clone(), "Right".to_string());
+        map.insert("src/other.rs:T:x@type".to_string(), "X".to_string());
+        let (mut fps, mut meta) = cold_fingerprints(&map);
+        let cold = fps.clone();
+
+        // The delta path: note, remove, put the same value back, refresh.
+        let mut before = BucketMap::default();
+        map.note_fingerprint(left.as_str(), &mut before);
+        map.remove(left.as_str());
+        map.insert(left.clone(), "Left".to_string());
+        let mut mutated = BucketSet::default();
+        map.refresh_key_fingerprint(&left, &before, &mut meta, &mut fps, &mut mutated);
+
+        assert!(mutated.is_empty(), "an unchanged key mutated {mutated:?}");
+        assert_eq!(fps, cold);
+        assert_eq!(meta, cold_fingerprints(&map).1);
+    }
+
+    /// Editing, removing and re-adding one of two keys in a shared bucket
+    /// leaves exactly the fingerprints a cold index of the result computes,
+    /// and reports the bucket (and, when the key set changed, the file's scan
+    /// group) as mutated each time.
+    #[test]
+    fn a_refreshed_key_in_a_shared_bucket_matches_a_cold_index() {
+        let table = TableId::DeclaredTypes;
+        let (left, right) = colliding_keys(table);
+        let shared = bucket_id(table, &left);
+        let left_file = left.split_once(':').expect("file-prefixed key").0;
+        let group = colon_file_scan_group(table, left_file);
+        let mut map = TrackedMap::new(table);
+        map.insert(left.clone(), "Left".to_string());
+        map.insert(right.clone(), "Right".to_string());
+        let (mut fps, mut meta) = cold_fingerprints(&map);
+
+        let mut step = |map: &mut TrackedMap<String, String>,
+                        edit: &dyn Fn(&mut TrackedMap<String, String>),
+                        group_moves: bool| {
+            let mut before = BucketMap::default();
+            map.note_fingerprint(left.as_str(), &mut before);
+            edit(map);
+            let mut mutated = BucketSet::default();
+            map.refresh_key_fingerprint(&left, &before, &mut meta, &mut fps, &mut mutated);
+            assert!(mutated.contains(&shared));
+            assert_eq!(mutated.contains(&group), group_moves);
+            map.refresh_whole_fingerprint_from_meta(meta, &mut fps, &mut mutated);
+            let (cold_fps, cold_meta) = cold_fingerprints(map);
+            assert_eq!(fps, cold_fps);
+            assert_eq!(meta, cold_meta);
+        };
+        step(
+            &mut map,
+            &|map| {
+                map.insert(left.clone(), "Edited".to_string());
+            },
+            false,
+        );
+        step(
+            &mut map,
+            &|map| {
+                map.remove(left.as_str());
+            },
+            true,
+        );
+        step(
+            &mut map,
+            &|map| {
+                map.insert(left.clone(), "Back".to_string());
+            },
+            true,
+        );
+    }
+
+    /// A prefix scan over one file's keys depends on that file's key set and
+    /// on nothing else in the table.
+    #[test]
+    fn a_file_prefix_scan_depends_on_that_files_keys_only() {
+        let table = TableId::DeclaredTypes;
+        let mut map = TrackedMap::new(table);
+        map.insert("a.rs:A:x@type".to_string(), "X".to_string());
+        map.insert("b.rs:B:y@type".to_string(), "Y".to_string());
+        let (fps_v1, _) = cold_fingerprints(&map);
+
+        let guard = DepRecordGuard::push();
+        assert!(map.any_key_with_colon_prefix("a.rs", "a.rs:", |key| key.ends_with(":x@type")));
+        let recorded = guard.finish_sorted();
+        assert_eq!(recorded, vec![colon_file_scan_group(table, "a.rs")]);
+        let read = |fps: &BucketMap| -> Vec<u64> {
+            recorded
+                .iter()
+                .map(|bid| fps.get(bid).copied().unwrap_or(ABSENT_FINGERPRINT))
+                .collect()
+        };
+
+        // Another file's keys, and this file's values, are not what was read.
+        map.insert("b.rs:B:z@type".to_string(), "Z".to_string());
+        map.insert("a.rs:A:x@type".to_string(), "Other".to_string());
+        assert_eq!(read(&cold_fingerprints(&map).0), read(&fps_v1));
+
+        // A key entering or leaving this file's group is.
+        map.insert("a.rs:A:w@type".to_string(), "W".to_string());
+        assert_ne!(read(&cold_fingerprints(&map).0), read(&fps_v1));
+        map.remove("a.rs:A:w@type");
+        assert_eq!(read(&cold_fingerprints(&map).0), read(&fps_v1));
+
+        // A path holding `:` cannot be told from another file's keys, and an
+        // ungrouped table has no group to read: both record the whole table.
+        let guard = DepRecordGuard::push();
+        let _ = map.any_key_with_colon_prefix("c:d.rs", "c:d.rs:", |_| true);
+        assert_eq!(guard.finish_sorted(), vec![whole_bucket_id(table)]);
+        let ungrouped: TrackedMap<String, String> = TrackedMap::new(TableId::ReceiverTypes);
+        let guard = DepRecordGuard::push();
+        let _ = ungrouped.any_key_with_colon_prefix("a.rs", "a.rs:", |_| true);
+        assert_eq!(
+            guard.finish_sorted(),
+            vec![whole_bucket_id(TableId::ReceiverTypes)]
+        );
     }
 }
