@@ -235,7 +235,12 @@ use super::*;
 /// unresolved rows are stale.
 /// 41: a Swift name is vetoed as an SDK or prelude name only by a declaration
 /// its file can name, so stored Swift unresolved classes are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "41";
+/// 43: the `poisoned_receiver_keys` entries for field initializers are keyed
+/// file-first (`{file}:field-initializer...`), as the rest of that table is.
+/// The delta index evicts a file's entries by that prefix and missed the old
+/// spelling, so a store indexed before this can hold a poison its file no
+/// longer earns, and edges a full build would draw are missing from it.
+pub const RESOLUTION_REUSE_EPOCH: &str = "43";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

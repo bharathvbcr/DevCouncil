@@ -63,6 +63,27 @@ pub trait ResolverShardStore: Send + Sync {
     fn bytes_read(&self) -> u64;
 }
 
+/// The first failure a lazily loaded [`Resolver`] met while answering from its
+/// shard store.
+///
+/// A table lookup returns `Option`, so a shard that cannot be read or decoded,
+/// or one missing for an indexed file, would otherwise read as "no such
+/// entry" and resolve to a different graph than a full build with no error
+/// raised. The failure is kept here instead, and the caller asks
+/// [`Resolver::lazy_error`] before it trusts what the resolver produced.
+#[derive(Default)]
+pub(super) struct LazyErrorLatch(OnceLock<String>);
+
+impl LazyErrorLatch {
+    pub(super) fn record(&self, message: impl FnOnce() -> String) {
+        let _ = self.0.get_or_init(message);
+    }
+
+    pub(super) fn get(&self) -> Option<&str> {
+        self.0.get().map(String::as_str)
+    }
+}
+
 /// All Category A per-file table entries belonging to a single indexed file.
 #[allow(clippy::type_complexity)]
 #[derive(Default, Serialize, Deserialize)]
@@ -143,6 +164,78 @@ pub(super) struct FileResolverShard {
     pub(super) swift_unassigned_type_mentions: BTreeMap<(String, String, String), u32>,
 }
 
+impl FileResolverShard {
+    /// Entry count of every table this shard holds a slice of, in field order.
+    fn table_lens(&self) -> [(&'static str, usize); 64] {
+        [
+            ("file_symbols", self.file_symbols.len()),
+            ("path_module_bindings", self.path_module_bindings.len()),
+            ("py_search_dirs", self.py_search_dirs.len()),
+            ("rust_site_scope", self.rust_site_scope.len()),
+            ("rust_impl_row_files", self.rust_impl_row_files.len()),
+            ("import_bindings", self.import_bindings.len()),
+            ("cstyle_included_files", self.cstyle_included_files.len()),
+            ("external_imports", self.external_imports.len()),
+            ("unindexed_local_imports", self.unindexed_local_imports.len()),
+            ("external_module_roots", self.external_module_roots.len()),
+            ("local_module_roots", self.local_module_roots.len()),
+            ("rust_cargo_external_roots", self.rust_cargo_external_roots.len()),
+            ("python_import_binds", self.python_import_binds.len()),
+            ("py_facts_extracted", self.py_facts_extracted.len()),
+            ("js_objects", self.js_objects.len()),
+            ("go_package_by_file", self.go_package_by_file.len()),
+            ("swift_module_by_file", self.swift_module_by_file.len()),
+            ("jvm_package_by_file", self.jvm_package_by_file.len()),
+            ("rust_crate_of_file", self.rust_crate_of_file.len()),
+            ("rust_inline_modules", self.rust_inline_modules.len()),
+            ("inert_values", self.inert_values.len()),
+            ("receiver_types", self.receiver_types.len()),
+            ("scoped_receiver_types", self.scoped_receiver_types.len()),
+            ("poisoned_receiver_keys", self.poisoned_receiver_keys.len()),
+            ("declared_types", self.declared_types.len()),
+            ("field_initializers", self.field_initializers.len()),
+            ("rust_signatures", self.rust_signatures.len()),
+            ("unexported_symbols", self.unexported_symbols.len()),
+            ("shared_identities", self.shared_identities.len()),
+            ("return_types", self.return_types.len()),
+            ("qualified_names", self.qualified_names.len()),
+            ("symbol_parents", self.symbol_parents.len()),
+            ("scope_children", self.scope_children.len()),
+            ("scope_locals", self.scope_locals.len()),
+            ("uppercase_local_names", self.uppercase_local_names.len()),
+            ("value_imports", self.value_imports.len()),
+            ("module_value_types", self.module_value_types.len()),
+            ("module_value_members", self.module_value_members.len()),
+            ("module_value_factories", self.module_value_factories.len()),
+            ("rust_import_targets", self.rust_import_targets.len()),
+            ("rust_cfg_bodies", self.rust_cfg_bodies.len()),
+            ("rust_method_impls", self.rust_method_impls.len()),
+            ("rust_local_bindings", self.rust_local_bindings.len()),
+            ("svelte_store_bindings", self.svelte_store_bindings.len()),
+            ("svelte_store_factories", self.svelte_store_factories.len()),
+            ("python_bases", self.python_bases.len()),
+            ("python_decorated", self.python_decorated.len()),
+            ("python_class_enclosers", self.python_class_enclosers.len()),
+            ("python_scoped_import_bindings", self.python_scoped_import_bindings.len()),
+            ("python_ambiguous_scoped_imports", self.python_ambiguous_scoped_imports.len()),
+            ("py_local_rebindings", self.py_local_rebindings.len()),
+            ("py_multi_bound_locals", self.py_multi_bound_locals.len()),
+            ("py_callable_params", self.py_callable_params.len()),
+            ("py_attr_assigns", self.py_attr_assigns.len()),
+            ("py_tuple_unpacks", self.py_tuple_unpacks.len()),
+            ("py_return_shapes", self.py_return_shapes.len()),
+            ("py_fixtures", self.py_fixtures.len()),
+            ("py_fixture_functions", self.py_fixture_functions.len()),
+            ("py_parametrized_params", self.py_parametrized_params.len()),
+            ("kotlin_fn_facts", self.kotlin_fn_facts.len()),
+            ("kotlin_binding_type_args", self.kotlin_binding_type_args.len()),
+            ("cpp_template_fn_facts", self.cpp_template_fn_facts.len()),
+            ("cpp_binding_type_args", self.cpp_binding_type_args.len()),
+            ("swift_unassigned_type_mentions", self.swift_unassigned_type_mentions.len()),
+        ]
+    }
+}
+
 /// Lock-free, 100% safe on-demand cache of per-file [`FileResolverShard`]s.
 pub(super) struct FileShardCache {
     store: Arc<dyn ResolverShardStore>,
@@ -156,10 +249,15 @@ pub(super) struct FileShardCache {
     /// Cached read-only shards loaded on demand via `OnceLock`, handing out
     /// `&FileResolverShard` with zero locking and zero `unsafe`.
     slots: Box<[OnceLock<Option<Box<FileResolverShard>>>]>,
+    errors: Arc<LazyErrorLatch>,
 }
 
 impl FileShardCache {
-    pub(super) fn new(store: Arc<dyn ResolverShardStore>, mut known_files: Vec<String>) -> Self {
+    pub(super) fn new(
+        store: Arc<dyn ResolverShardStore>,
+        mut known_files: Vec<String>,
+        errors: Arc<LazyErrorLatch>,
+    ) -> Self {
         known_files.sort();
         known_files.dedup();
         let n = known_files.len();
@@ -176,7 +274,12 @@ impl FileShardCache {
             known_files,
             hydrated,
             slots,
+            errors,
         }
+    }
+
+    pub(super) fn errors(&self) -> &LazyErrorLatch {
+        &self.errors
     }
 
     #[inline]
@@ -211,12 +314,24 @@ impl FileShardCache {
     pub(super) fn get_or_load(&self, file: &str) -> Option<&FileResolverShard> {
         let idx = self.file_index(file)?;
         self.slots[idx]
-            .get_or_init(|| self.load_from_store(file).ok().flatten().map(Box::new))
+            .get_or_init(|| match self.load_from_store(file) {
+                Ok(shard) => shard.map(Box::new),
+                Err(error) => {
+                    self.errors.record(|| error);
+                    None
+                }
+            })
             .as_deref()
     }
 
+    /// The stored shard of `file`. Every indexed file has one, so a missing
+    /// row for a known file is an error, not an empty shard; a file the index
+    /// does not know has none.
     pub(super) fn load_from_store(&self, file: &str) -> Result<Option<FileResolverShard>, String> {
         let Some(bytes) = self.store.load_file_shard(file)? else {
+            if self.contains_known_file(file) {
+                return Err(format!("resolver state has no shard for indexed file {file}"));
+            }
             return Ok(None);
         };
         let shard: FileResolverShard = bincodec::from_bytes(&bytes)
@@ -233,10 +348,16 @@ pub(super) struct SharedShardCache<K: Ord, V> {
     decode: fn(&[u8]) -> Result<BTreeMap<K, V>, String>,
     hydrated: Box<[AtomicBool]>,
     slots: Box<[OnceLock<Option<Box<BTreeMap<K, V>>>>]>,
+    errors: Arc<LazyErrorLatch>,
 }
 
 impl<K: Ord + DeserializeOwned, V: DeserializeOwned> SharedShardCache<K, V> {
-    pub(super) fn new(table: TableId, num_shards: u16, store: Arc<dyn ResolverShardStore>) -> Self {
+    pub(super) fn new(
+        table: TableId,
+        num_shards: u16,
+        store: Arc<dyn ResolverShardStore>,
+        errors: Arc<LazyErrorLatch>,
+    ) -> Self {
         let n = usize::from(num_shards.max(1));
         let hydrated = (0..n)
             .map(|_| AtomicBool::new(false))
@@ -252,11 +373,16 @@ impl<K: Ord + DeserializeOwned, V: DeserializeOwned> SharedShardCache<K, V> {
             decode: |bytes| bincodec::from_bytes(bytes).map_err(|e| e.to_string()),
             hydrated,
             slots,
+            errors,
         }
     }
 }
 
 impl<K: Ord, V> SharedShardCache<K, V> {
+    pub(super) fn errors(&self) -> &LazyErrorLatch {
+        &self.errors
+    }
+
     #[inline]
     pub(super) fn is_hydrated(&self, shard_id: u16) -> bool {
         self.hydrated
@@ -272,8 +398,14 @@ impl<K: Ord, V> SharedShardCache<K, V> {
 
     pub(super) fn get_or_load(&self, shard_id: u16) -> Option<&BTreeMap<K, V>> {
         let slot = self.slots.get(usize::from(shard_id))?;
-        slot.get_or_init(|| self.load_from_store(shard_id).ok().flatten().map(Box::new))
-            .as_deref()
+        slot.get_or_init(|| match self.load_from_store(shard_id) {
+            Ok(shard) => shard.map(Box::new),
+            Err(error) => {
+                self.errors.record(|| error);
+                None
+            }
+        })
+        .as_deref()
     }
 
     pub(super) fn load_from_store(&self, shard_id: u16) -> Result<Option<BTreeMap<K, V>>, String> {
@@ -429,6 +561,7 @@ pub(super) struct LazyResolverRuntime {
     pub(super) dirty_bucket_shards: BTreeSet<u16>,
     pub(super) pass2_universe: Pass2Universe,
     pub(super) rust_file_glob_specifiers: BTreeMap<String, Vec<String>>,
+    pub(super) errors: Arc<LazyErrorLatch>,
 }
 
 fn encode_bincode<T: Serialize>(value: &T) -> Result<Vec<u8>, String> {
@@ -595,6 +728,17 @@ impl Resolver {
             .map_or(0, |rt| rt.store.bytes_read())
     }
 
+    /// The first failure this lazily loaded resolver met while reading its
+    /// shard store, or a read it cannot answer from the shards it holds.
+    /// `None` for an in-memory resolver.
+    ///
+    /// A resolver that reports one may have answered a lookup as "absent"
+    /// where a full build finds an entry: what it resolved, and the patch it
+    /// would export, must be discarded for a full build.
+    pub fn lazy_error(&self) -> Option<&str> {
+        self.lazy_runtime.as_ref().and_then(|rt| rt.errors.get())
+    }
+
     /// Returns `true` when this resolver is backed by a lazy shard store.
     pub fn is_lazy(&self) -> bool {
         self.lazy_runtime.is_some()
@@ -641,7 +785,13 @@ impl Resolver {
         if rt.file_cache.is_hydrated(file) {
             return Ok(());
         }
-        let shard = rt.file_cache.load_from_store(file)?;
+        let shard = match rt.file_cache.load_from_store(file) {
+            Ok(shard) => shard,
+            Err(error) => {
+                rt.errors.record(|| error.clone());
+                return Err(error);
+            }
+        };
         rt.file_cache.mark_hydrated(file);
         let Some(shard) = shard else {
             return Ok(());
@@ -992,6 +1142,76 @@ impl Resolver {
         s
     }
 
+    /// Entry count of every per-file table, in [`FileResolverShard`] field order.
+    fn file_table_lens(&self) -> [(&'static str, usize); 64] {
+        [
+            ("file_symbols", self.file_symbols.as_untracked().len()),
+            ("path_module_bindings", self.path_module_bindings.as_untracked().len()),
+            ("py_search_dirs", self.py_search_dirs.as_untracked().len()),
+            ("rust_site_scope", self.rust_site_scope.as_untracked().len()),
+            ("rust_impl_row_files", self.rust_impl_row_files.as_untracked().len()),
+            ("import_bindings", self.import_bindings.as_untracked().len()),
+            ("cstyle_included_files", self.cstyle_included_files.as_untracked().len()),
+            ("external_imports", self.external_imports.as_untracked().len()),
+            ("unindexed_local_imports", self.unindexed_local_imports.as_untracked().len()),
+            ("external_module_roots", self.external_module_roots.as_untracked().len()),
+            ("local_module_roots", self.local_module_roots.as_untracked().len()),
+            ("rust_cargo_external_roots", self.rust_cargo_external_roots.as_untracked().len()),
+            ("python_import_binds", self.python_import_binds.as_untracked().len()),
+            ("py_facts_extracted", self.py_facts_extracted.as_untracked().len()),
+            ("js_objects", self.js_objects.as_untracked().len()),
+            ("go_package_by_file", self.go_package_by_file.as_untracked().len()),
+            ("swift_module_by_file", self.swift_module_by_file.as_untracked().len()),
+            ("jvm_package_by_file", self.jvm_package_by_file.as_untracked().len()),
+            ("rust_crate_of_file", self.rust_crate_of_file.as_untracked().len()),
+            ("rust_inline_modules", self.rust_inline_modules.as_untracked().len()),
+            ("inert_values", self.inert_values.as_untracked().len()),
+            ("receiver_types", self.receiver_types.as_untracked().len()),
+            ("scoped_receiver_types", self.scoped_receiver_types.as_untracked().len()),
+            ("poisoned_receiver_keys", self.poisoned_receiver_keys.as_untracked().len()),
+            ("declared_types", self.declared_types.as_untracked().len()),
+            ("field_initializers", self.field_initializers.as_untracked().len()),
+            ("rust_signatures", self.rust_signatures.as_untracked().len()),
+            ("unexported_symbols", self.unexported_symbols.as_untracked().len()),
+            ("shared_identities", self.shared_identities.as_untracked().len()),
+            ("return_types", self.return_types.as_untracked().len()),
+            ("qualified_names", self.qualified_names.as_untracked().len()),
+            ("symbol_parents", self.symbol_parents.as_untracked().len()),
+            ("scope_children", self.scope_children.as_untracked().len()),
+            ("scope_locals", self.scope_locals.as_untracked().len()),
+            ("uppercase_local_names", self.uppercase_local_names.as_untracked().len()),
+            ("value_imports", self.value_imports.as_untracked().len()),
+            ("module_value_types", self.module_value_types.as_untracked().len()),
+            ("module_value_members", self.module_value_members.as_untracked().len()),
+            ("module_value_factories", self.module_value_factories.as_untracked().len()),
+            ("rust_import_targets", self.rust_import_targets.as_untracked().len()),
+            ("rust_cfg_bodies", self.rust_cfg_bodies.as_untracked().len()),
+            ("rust_method_impls", self.rust_method_impls.as_untracked().len()),
+            ("rust_local_bindings", self.rust_local_bindings.as_untracked().len()),
+            ("svelte_store_bindings", self.svelte_store_bindings.as_untracked().len()),
+            ("svelte_store_factories", self.svelte_store_factories.as_untracked().len()),
+            ("python_bases", self.python_bases.as_untracked().len()),
+            ("python_decorated", self.python_decorated.as_untracked().len()),
+            ("python_class_enclosers", self.python_class_enclosers.as_untracked().len()),
+            ("python_scoped_import_bindings", self.python_scoped_import_bindings.as_untracked().len()),
+            ("python_ambiguous_scoped_imports", self.python_ambiguous_scoped_imports.as_untracked().len()),
+            ("py_local_rebindings", self.py_local_rebindings.as_untracked().len()),
+            ("py_multi_bound_locals", self.py_multi_bound_locals.as_untracked().len()),
+            ("py_callable_params", self.py_callable_params.as_untracked().len()),
+            ("py_attr_assigns", self.py_attr_assigns.as_untracked().len()),
+            ("py_tuple_unpacks", self.py_tuple_unpacks.as_untracked().len()),
+            ("py_return_shapes", self.py_return_shapes.as_untracked().len()),
+            ("py_fixtures", self.py_fixtures.as_untracked().len()),
+            ("py_fixture_functions", self.py_fixture_functions.as_untracked().len()),
+            ("py_parametrized_params", self.py_parametrized_params.as_untracked().len()),
+            ("kotlin_fn_facts", self.kotlin_fn_facts.as_untracked().len()),
+            ("kotlin_binding_type_args", self.kotlin_binding_type_args.as_untracked().len()),
+            ("cpp_template_fn_facts", self.cpp_template_fn_facts.as_untracked().len()),
+            ("cpp_binding_type_args", self.cpp_binding_type_args.as_untracked().len()),
+            ("swift_unassigned_type_mentions", self.swift_unassigned_type_mentions.as_untracked().len()),
+        ]
+    }
+
     /// Export a cold-built [`Resolver`] into partitioned, indexed shards ready
     /// for parallel zstd compression and persistence in `resolver-state.sqlite`.
     pub fn export_indexed_shards(&self) -> Result<ResolverExportedShards, String> {
@@ -1186,7 +1406,15 @@ impl Resolver {
 
         // Build per-file shards in parallel using Rayon.
         let all_files: Vec<&String> = self.file_symbols.as_untracked().keys().collect();
-        let file_shards: Vec<(String, Vec<u8>, Vec<u8>)> = all_files
+        // A lazy lookup finds a `{file}:...` key's shard by the text before
+        // its first `:`, so a path holding one cannot be found again.
+        if let Some(path) = all_files.iter().find(|path| path.contains(':')) {
+            return Err(format!(
+                "indexed path {path} contains ':', which the indexed resolver state cannot key"
+            ));
+        }
+        type CountedShard = ((String, Vec<u8>, Vec<u8>), [usize; 64]);
+        let counted: Vec<CountedShard> = all_files
             .par_iter()
             .map(|&file| {
                 let digest = self
@@ -1197,9 +1425,31 @@ impl Resolver {
                 let digest_bytes = encode_bincode(&digest)?;
                 let shard = self.collect_single_file_shard(file);
                 let shard_bytes = encode_bincode(&shard)?;
-                Ok((file.clone(), digest_bytes, shard_bytes))
+                Ok((
+                    (file.clone(), digest_bytes, shard_bytes),
+                    shard.table_lens().map(|(_, len)| len),
+                ))
             })
             .collect::<Result<Vec<_>, String>>()?;
+        // Every entry of a per-file table must land in the shard of the file
+        // its key names. One that does not (a key that is not file-first, or
+        // names a file with no shard) would be absent from every lazy lookup
+        // while a full build still reads it, so the export is refused.
+        let mut exported = [0usize; 64];
+        for (_, lens) in &counted {
+            for (total, len) in exported.iter_mut().zip(lens) {
+                *total += len;
+            }
+        }
+        for ((table, held), exported) in self.file_table_lens().into_iter().zip(exported) {
+            if held != exported {
+                return Err(format!(
+                    "resolver table {table} holds {held} entries but its file shards hold {exported}"
+                ));
+            }
+        }
+        let file_shards: Vec<(String, Vec<u8>, Vec<u8>)> =
+            counted.into_iter().map(|(shard, _)| shard).collect();
 
         // Export shared-table shards.
         let mut shared_shards = Vec::new();
@@ -1286,36 +1536,47 @@ impl Resolver {
             .flat_map(|v| v.iter().cloned())
             .collect();
 
-        let file_cache = Arc::new(FileShardCache::new(Arc::clone(&store), known_files));
+        let errors = Arc::new(LazyErrorLatch::default());
+        let file_cache = Arc::new(FileShardCache::new(
+            Arc::clone(&store),
+            known_files,
+            Arc::clone(&errors),
+        ));
         let symbol_index_cache = Arc::new(SharedShardCache::new(
             TableId::SymbolIndex,
             SYMBOL_INDEX_SHARDS,
             Arc::clone(&store),
+            Arc::clone(&errors),
         ));
         let type_methods_cache = Arc::new(SharedShardCache::new(
             TableId::TypeMethods,
             TYPE_METHODS_SHARDS,
             Arc::clone(&store),
+            Arc::clone(&errors),
         ));
         let type_fields_cache = Arc::new(SharedShardCache::new(
             TableId::TypeFields,
             TYPE_FIELDS_SHARDS,
             Arc::clone(&store),
+            Arc::clone(&errors),
         ));
         let selector_symbols_cache = Arc::new(SharedShardCache::new(
             TableId::SelectorSymbols,
             SELECTOR_SYMBOLS_SHARDS,
             Arc::clone(&store),
+            Arc::clone(&errors),
         ));
         let go_package_symbols_cache = Arc::new(SharedShardCache::new(
             TableId::GoPackageSymbols,
             GO_PACKAGE_SYMBOLS_SHARDS,
             Arc::clone(&store),
+            Arc::clone(&errors),
         ));
         let go_package_methods_cache = Arc::new(SharedShardCache::new(
             TableId::GoPackageMethods,
             GO_PACKAGE_METHODS_SHARDS,
             Arc::clone(&store),
+            Arc::clone(&errors),
         ));
 
         let mut resolver = Self::new();
@@ -1593,6 +1854,7 @@ impl Resolver {
             dirty_bucket_shards: BTreeSet::new(),
             pass2_universe: header.pass2_universe,
             rust_file_glob_specifiers: header.rust_file_glob_specifiers,
+            errors,
         });
 
         Ok(resolver)

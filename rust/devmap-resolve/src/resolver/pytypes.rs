@@ -744,16 +744,25 @@ impl Resolver {
         let package = format!("{tail}/__init__.py");
         let nested_module = format!("/{module}");
         let nested_package = format!("/{package}");
-        let namesakes = self
-            .file_symbols
-            .keys()
-            .filter(|path| {
-                **path == module
-                    || **path == package
-                    || path.ends_with(&nested_module)
-                    || path.ends_with(&nested_package)
-            })
-            .count();
+        // Counted from `py_files_by_name`, which holds every indexed `.py`
+        // path by basename and is whole on a lazily loaded resolver, where
+        // `file_symbols` holds only the files a delta has read. The answer
+        // changes with the set of indexed files, so the read is recorded
+        // against the whole of `file_symbols` as a walk of its keys would be.
+        self.file_symbols.record_whole_table_read();
+        let count_named = |basename: &str, exact: &str, nested: &str| {
+            self.py_files_by_name
+                .get(basename)
+                .map_or(0, |paths| {
+                    paths
+                        .iter()
+                        .filter(|path| *path == exact || path.ends_with(nested))
+                        .count()
+                })
+        };
+        let module_basename = module.rsplit('/').next().unwrap_or(&module);
+        let namesakes = count_named(module_basename, &module, &nested_module)
+            + count_named("__init__.py", &package, &nested_package);
         if namesakes > 1 {
             return None;
         }

@@ -479,14 +479,30 @@ fn hydrate_bucket_shard(
     if !rt.hydrated_bucket_shards.insert(sid) {
         return Ok(());
     }
-    if let Some(bytes) = rt.store.load_bucket_shard(sid)? {
-        let entries = super::lazy_store::decode_bucket_shard(sid, &bytes)
-            .map_err(|e| format!("decode bucket fingerprint shard {sid}: {e}"))?;
-        for (k, v) in entries {
-            fps.insert(k, v);
+    // A shard that cannot be read is latched as well as returned: it is
+    // already marked hydrated and dirty, so the resolver's patch would write
+    // the truncated shard back. `update_extractions_delta` reads the latch
+    // before it reports the index as applied.
+    let loaded = rt.store.load_bucket_shard(sid).and_then(|bytes| {
+        bytes
+            .map(|bytes| {
+                super::lazy_store::decode_bucket_shard(sid, &bytes)
+                    .map_err(|e| format!("decode bucket fingerprint shard {sid}: {e}"))
+            })
+            .transpose()
+    });
+    match loaded {
+        Ok(entries) => {
+            for (k, v) in entries.into_iter().flatten() {
+                fps.insert(k, v);
+            }
+            Ok(())
+        }
+        Err(error) => {
+            rt.errors.record(|| error.clone());
+            Err(error)
         }
     }
-    Ok(())
 }
 
 /// Refresh a set of keys in a `TrackedMap`, updating `table_meta` in O(1) and,
@@ -1837,6 +1853,11 @@ impl Resolver {
             &mut mutated,
         );
 
+        if let Some(error) = self.lazy_error() {
+            return DeltaIndexOutcome::FallbackRequired(format!(
+                "resolver state could not be read: {error}"
+            ));
+        }
         let mutated_buckets = Self::into_sorted_buckets(mutated);
         let resolver_mutated =
             !mutated_buckets.is_empty() || inert_values_changed || surface_digests_changed;

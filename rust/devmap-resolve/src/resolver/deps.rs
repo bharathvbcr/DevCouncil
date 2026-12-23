@@ -730,6 +730,15 @@ pub(super) enum LazyMapBacking<K: Ord, V> {
     },
 }
 
+impl<K: Ord, V> LazyMapBacking<K, V> {
+    fn errors(&self) -> &super::lazy_store::LazyErrorLatch {
+        match self {
+            Self::File { cache, .. } => cache.errors(),
+            Self::Shared { cache, .. } => cache.errors(),
+        }
+    }
+}
+
 impl<K: Ord, V> fmt::Debug for LazyMapBacking<K, V> {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -767,6 +776,14 @@ pub(super) enum LazySetBacking<K: Ord> {
         mode: FileKeyMode,
         select: fn(&super::lazy_store::FileResolverShard) -> &BTreeSet<K>,
     },
+}
+
+impl<K: Ord> LazySetBacking<K> {
+    fn errors(&self) -> &super::lazy_store::LazyErrorLatch {
+        match self {
+            Self::File { cache, .. } => cache.errors(),
+        }
+    }
 }
 
 impl<K: Ord> fmt::Debug for LazySetBacking<K> {
@@ -867,12 +884,32 @@ impl<K: Ord, V> TrackedMap<K, V> {
 
     pub(super) fn iter(&self) -> std::collections::btree_map::Iter<'_, K, V> {
         record_bucket(whole_bucket_id(self.table));
+        self.refuse_walk_when_lazy("iter");
         self.inner.iter()
     }
 
     pub(super) fn keys(&self) -> std::collections::btree_map::Keys<'_, K, V> {
         record_bucket(whole_bucket_id(self.table));
+        self.refuse_walk_when_lazy("keys");
         self.inner.keys()
+    }
+
+    /// Record a read that depends on the whole table without walking it, for
+    /// an answer taken from another table that mirrors this one's key set.
+    pub(super) fn record_whole_table_read(&self) {
+        record_bucket(whole_bucket_id(self.table));
+    }
+
+    /// A walk of a lazily loaded table sees only the shards a delta hydrated,
+    /// so its answer can differ from a full build's. Latch that as an error:
+    /// the caller discards what this resolver produced for a full build.
+    fn refuse_walk_when_lazy(&self, walk: &str) {
+        if let Some(backing) = self.lazy.as_ref() {
+            let table = self.table;
+            backing.errors().record(|| {
+                format!("{walk} over the whole of lazily loaded table {table:?}")
+            });
+        }
     }
 
     pub(super) fn is_empty(&self) -> bool {
@@ -1018,6 +1055,7 @@ impl<K: Ord, V> TrackedMap<K, V> {
         R: RangeBounds<T>,
     {
         record_bucket(whole_bucket_id(self.table));
+        self.refuse_walk_when_lazy("range");
         self.inner.range(range)
     }
 
@@ -1270,6 +1308,12 @@ impl<K: Ord> TrackedSet<K> {
         R: RangeBounds<T>,
     {
         record_bucket(whole_bucket_id(self.table));
+        if let Some(backing) = self.lazy.as_ref() {
+            let table = self.table;
+            backing.errors().record(|| {
+                format!("range over the whole of lazily loaded table {table:?}")
+            });
+        }
         self.inner.range(range)
     }
 }

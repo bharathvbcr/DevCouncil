@@ -1090,6 +1090,15 @@ fn run_build(
                                                     limits,
                                                     seams_touched,
                                                 ) {
+                                                // A lazy lookup that failed read as "no such
+                                                // entry": what was resolved is not what a full
+                                                // build resolves, so none of it is kept.
+                                                Ok(_) if delta_resolver.lazy_error().is_some() => {
+                                                    progress.display.diagnostic(format_args!(
+                                                        "resolver delta: resolver state could not be read ({}), falling back to full build",
+                                                        delta_resolver.lazy_error().unwrap_or_default()
+                                                    ));
+                                                }
                                                 Ok(patch) => {
                                                     let delta_usage = patch.usage;
                                                     let resolver_degraded_reason =

@@ -431,8 +431,7 @@ impl Resolver {
                 .all(|(_, kind, _, _)| *kind == SymbolKind::Interface)
             && !self
                 .type_methods
-                .keys()
-                .any(|(fam, ty, _)| *fam == LangFamily::Rust && ty == "Result")
+                .any_in_type_group(LangFamily::Rust, "Result")
         {
             return false;
         }

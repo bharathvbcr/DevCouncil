@@ -3558,7 +3558,7 @@ impl Resolver {
     ) -> Option<String> {
         if self
             .poisoned_receiver_keys
-            .contains(&format!("field-initializer-unowned:{file}:{field}"))
+            .contains(&unowned_field_initializer_poison(file, field))
         {
             return None;
         }
@@ -3623,11 +3623,11 @@ impl Resolver {
         };
         let Some(owner) = self.python_owning_class(file, scope) else {
             self.poisoned_receiver_keys
-                .insert(format!("field-initializer-unowned:{file}:{field}"));
+                .insert(unowned_field_initializer_poison(file, field));
             return;
         };
         let key = format!("{file}:{file}::{owner}:{field}");
-        let poison = format!("field-initializer:{key}");
+        let poison = field_initializer_poison(file, &key);
         if self.poisoned_receiver_keys.contains(&poison) {
             return;
         }
@@ -3678,11 +3678,11 @@ impl Resolver {
         };
         let Some(owner) = self.jsts_enclosing_or_self_class(file, scope) else {
             self.poisoned_receiver_keys
-                .insert(format!("field-initializer-unowned:{file}:{field}"));
+                .insert(unowned_field_initializer_poison(file, field));
             return;
         };
         let key = format!("{file}:{file}::{owner}:{field}");
-        let poison = format!("field-initializer:{key}");
+        let poison = field_initializer_poison(file, &key);
         if self.poisoned_receiver_keys.contains(&poison) {
             return;
         }
@@ -4362,4 +4362,20 @@ impl Resolver {
             }
         }
     }
+}
+
+/// The `poisoned_receiver_keys` entry for a field whose initializers conflict
+/// or name a shadowed callee. `key` is the field's `field_initializers` key.
+///
+/// File-first like every key of that table: the delta index evicts a file's
+/// entries by its `{file}:` prefix, and the lazy resolver state finds an entry
+/// through the file its key starts with.
+fn field_initializer_poison(file: &str, key: &str) -> String {
+    format!("{file}:field-initializer:{key}")
+}
+
+/// The `poisoned_receiver_keys` entry for a field name assigned outside any
+/// class in `file`. File-first for the reason [`field_initializer_poison`] is.
+fn unowned_field_initializer_poison(file: &str, field: &str) -> String {
+    format!("{file}:field-initializer-unowned:{field}")
 }
