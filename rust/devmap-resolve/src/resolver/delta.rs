@@ -157,6 +157,16 @@ pub(super) fn compute_global_surface_hash(ext: &Extraction) -> u64 {
                 1u8.hash(&mut h);
                 m.facts_version.hash(&mut h);
                 m.defined.fingerprint(&mut h);
+                // `RustFileScope::root_macro_statics`, which globs of the file
+                // read from other files.
+                for call in m.calls.iter().filter(|call| !call.declares.is_empty()) {
+                    call.declares.fingerprint(&mut h);
+                }
+                m.inert.len().hash(&mut h);
+                for inert in &m.inert {
+                    inert.name.fingerprint(&mut h);
+                    inert.invokes.fingerprint(&mut h);
+                }
                 m.macro_use.hash(&mut h);
                 m.macro_use_mods.fingerprint(&mut h);
                 m.extern_crates.len().hash(&mut h);

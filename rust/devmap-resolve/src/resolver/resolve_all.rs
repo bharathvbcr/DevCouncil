@@ -3466,6 +3466,20 @@ impl Resolver {
                                 call.caller_symbol.as_deref(),
                                 &call.callee_name,
                             )
+                            .or_else(|| {
+                                // Two declarations of the name in this file,
+                                // in different modules: the scope walk names
+                                // the one in scope at the call.
+                                (family == LangFamily::Rust)
+                                    .then(|| {
+                                        self.rust_own_identity_at(
+                                            &ext.file_path,
+                                            &call.callee_name,
+                                            Site::of(call.span.start_byte),
+                                        )
+                                    })
+                                    .flatten()
+                            })
                             .filter(|_| {
                                 !self.rust_same_file_rung_declines(
                                     family,
