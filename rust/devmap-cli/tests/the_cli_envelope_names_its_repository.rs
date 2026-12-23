@@ -67,7 +67,7 @@ fn mcp(root: &Path, tool: &str, arguments: Value) -> Value {
     let mut child = Command::new(devmap())
         .arg("--root")
         .arg(root)
-        .arg("mcp")
+        .args(["mcp", "--tools", "all"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
         .stderr(Stdio::null())

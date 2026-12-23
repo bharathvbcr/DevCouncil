@@ -127,6 +127,8 @@ jobs:
       - name: Setup Rust (GitPulse)
         if: matrix.consumer == 'gitpulse'
         uses: ./devcouncil/.github/actions/setup-rust
+        with:
+          working-directory: devcouncil
 
       - name: Run GitPulse live dcgrep compatibility suite
         if: matrix.consumer == 'gitpulse'
@@ -177,6 +179,8 @@ jobs:
       - name: Setup Rust (Jarvis)
         if: matrix.consumer == 'jarvis'
         uses: ./devcouncil/.github/actions/setup-rust
+        with:
+          working-directory: devcouncil
 
       - name: Build jarvis backend binary
         if: matrix.consumer == 'jarvis'
@@ -192,8 +196,8 @@ jobs:
           JARVIS_LIVE_COMPAT: '1'
           JARVIS_TEST_BACKEND: ${{ runner.temp }}/jarvis
           JARVIS_TEST_ROOT: ${{ github.workspace }}/consumer
-          PATH: ${{ runner.temp }}/dc-bins:${{ env.PATH }}
         run: |
+          export PATH="$RUNNER_TEMP/dc-bins:$PATH"
           cargo test --manifest-path desktop/Cargo.toml -p jarvis-workbench --lib \
             transport::tests::live_backend_handshake_entrypoint -- --nocapture
 

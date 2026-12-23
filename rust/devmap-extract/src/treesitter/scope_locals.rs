@@ -2561,6 +2561,37 @@ pub(super) fn python_self_field_binding(
     .then(|| format!("self.{}", get_node_text(attribute, source)))
 }
 
+/// `self.<field>: T`, as `(the field's type slot, T)`, when `T` is one dotted name: a
+/// container, optional or quoted annotation is not a class to look a method up
+/// in (`z6_a_generic_field_annotation_binds_nothing`).
+pub(super) fn python_self_field_annotation(
+    assignment: Node,
+    source: &str,
+) -> Option<(String, String)> {
+    let annotation = assignment.child_by_field_name("type")?;
+    let left = assignment
+        .child_by_field_name("left")
+        .filter(|left| left.kind() == "attribute")?;
+    let object = left.child_by_field_name("object")?;
+    let attribute = left.child_by_field_name("attribute")?;
+    let written = annotation
+        .named_child(0)
+        .filter(|only| annotation.named_child_count() == 1 && python_is_dotted_name(*only))?;
+    (object.kind() == "identifier"
+        && get_node_text(object, source) == "self"
+        && python_self_names_an_instance(assignment, source))
+    .then(|| {
+        (
+            format!(
+                "self.{}{}",
+                get_node_text(attribute, source),
+                crate::model::PYTHON_FIELD_TYPE_SLOT
+            ),
+            get_node_text(written, source),
+        )
+    })
+}
+
 /// `name` or `a.b.c`, with nothing but identifiers in it.
 pub(crate) fn python_is_dotted_name(node: Node) -> bool {
     match node.kind() {
@@ -2877,10 +2908,20 @@ pub(super) fn simple_binding_name(mut node: Node, source: &str) -> Option<String
 /// used to carry no `assigned_to`. Without that binding, `reader.read()`
 /// cannot dispatch on `Reader` and falls to AmbiguousGlobal the moment a
 /// second type also declares `read` — the MarkDev save/highlight shape.
+///
+/// A type written inside a collection, tuple or function type is not what the
+/// parameter holds: `cs: [Command.Type]` is an array, and `m: [String: Item]`
+/// was recorded as a `String`.
 pub(super) fn swift_parameter_bound_from_type(node: Node, source: &str) -> Option<String> {
     let mut current = node;
     for _ in 0..8 {
         let parent = bounded_parent(current)?;
+        if matches!(
+            parent.kind(),
+            "array_type" | "dictionary_type" | "tuple_type" | "function_type"
+        ) {
+            return None;
+        }
         if parent.kind() == "parameter" {
             let mut cursor = parent.walk();
             if !cursor.goto_first_child() {

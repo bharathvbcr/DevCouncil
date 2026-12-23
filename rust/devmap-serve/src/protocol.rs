@@ -4352,10 +4352,28 @@ pub(crate) fn dispatch_with_stacked(
                     since: since.as_deref(),
                     delta,
                 };
-                let mut payload =
-                    serde_json::to_value(engine.clones_with_options(budget, &options)?)?;
+                let report = engine.clones_with_options(budget, &options)?;
+                let mut completeness = devmap_query::CompositeCompleteness::from_responses([
+                    devmap_query::ResponseCompleteness::from(&report.groups),
+                ]);
+                if report.lsh_incomplete {
+                    completeness.push_caveat(devmap_query::HonestyCaveat::coverage_gap(
+                        devmap_query::HonestyCategory::CoverageGap,
+                        Some(report.lsh_candidates_affected),
+                        format!(
+                            "near-clone LSH skipped {} oversized bucket(s) affecting {} candidate(s)",
+                            report.lsh_buckets_skipped, report.lsh_candidates_affected
+                        ),
+                    ));
+                }
+                let mut payload = serde_json::to_value(report)?;
                 if let Some(obj) = payload.as_object_mut() {
                     obj.insert("check".to_string(), json!("clones"));
+                    if let Value::Object(comp_map) = serde_json::to_value(&completeness)? {
+                        for (k, v) in comp_map {
+                            obj.insert(k, v);
+                        }
+                    }
                 }
                 Ok(payload)
             }
@@ -4473,9 +4491,20 @@ fn unavailable_graph_health(
     budget: u32,
     stale: bool,
     stale_reason: Option<String>,
+    source_freshness: devmap_query::SourceFreshness,
 ) -> Value {
     let reason_str = reason.into();
-    json!({
+    let mut completeness = devmap_query::CompositeCompleteness {
+        truncated: false,
+        source_freshness,
+        ..devmap_query::CompositeCompleteness::default()
+    };
+    completeness.push_caveat(devmap_query::HonestyCaveat::coverage_gap(
+        devmap_query::HonestyCategory::CoverageGap,
+        None,
+        reason_str.clone(),
+    ));
+    let mut payload = json!({
         "check": "graph_health",
         "index_state": index_state,
         "recovery_action": devmap_store::RecoveryAction::build_index(),
@@ -4506,7 +4535,15 @@ fn unavailable_graph_health(
         "hotspots_truncated": false,
         "hotspots_churn_truncated": false,
         "unavailable": [],
-    })
+    });
+    if let (Some(obj), Ok(Value::Object(comp_map))) =
+        (payload.as_object_mut(), serde_json::to_value(&completeness))
+    {
+        for (k, v) in comp_map {
+            obj.insert(k, v);
+        }
+    }
+    payload
 }
 
 fn estimate_graph_health_item_tokens(item: &Value) -> u32 {
@@ -4522,6 +4559,10 @@ fn load_graph_health_from_store(
     stacked: Option<&devmap_query::stacked::StackedStore>,
     budget: u32,
 ) -> anyhow::Result<Value> {
+    let source_freshness = match stacked {
+        Some(stacked) if stacked.has_delta_changes() => stacked.delta_source_freshness(),
+        _ => devmap_query::SourceFreshness::from_store(store.query_source_freshness()),
+    };
     let (stale, stale_reason) = match stacked {
         Some(stacked) if stacked.has_delta_changes() => {
             let overlay = stacked.overlay();
@@ -4549,6 +4590,7 @@ fn load_graph_health_from_store(
                     budget,
                     stale,
                     stale_reason,
+                    source_freshness,
                 ));
             }
         },
@@ -4563,6 +4605,7 @@ fn load_graph_health_from_store(
             budget,
             stale,
             stale_reason,
+            source_freshness,
         ));
     }
     let raw = match std::fs::read_to_string(&path) {
@@ -4575,6 +4618,7 @@ fn load_graph_health_from_store(
                 budget,
                 stale,
                 stale_reason,
+                source_freshness,
             ));
         }
     };
@@ -4588,6 +4632,7 @@ fn load_graph_health_from_store(
                 budget,
                 stale,
                 stale_reason,
+                source_freshness,
             ));
         }
     };
@@ -4599,9 +4644,35 @@ fn load_graph_health_from_store(
             budget,
             stale,
             stale_reason,
+            source_freshness,
         ));
     };
     let rust_meta = meta.get("devmap_rust").and_then(Value::as_object);
+
+    // A build without `--manifest` advances the store and leaves this file
+    // behind, so the file's own generation has to match the store's. Any
+    // mismatch counts, since a rebuilt store restarts numbering. The oversized
+    // export stub records the id directly under `meta`.
+    let generation_id = rust_meta
+        .and_then(|m| m.get("generation_id"))
+        .or_else(|| meta.get("generation_id"))
+        .and_then(Value::as_i64);
+    let latest_generation = store.latest_generation_id()?.map(i64::from);
+    let (stale, stale_reason) = if generation_id.is_some() && generation_id == latest_generation {
+        (stale, stale_reason)
+    } else {
+        let name = |id: Option<i64>| id.map_or_else(|| "unknown".to_string(), |id| id.to_string());
+        let mismatch = format!(
+            "code_graph.json is from generation {}; the store is at generation {} — run `devmap build --manifest` to refresh graph_health",
+            name(generation_id),
+            name(latest_generation)
+        );
+        let reason = match stale_reason {
+            Some(stacked_reason) => format!("{stacked_reason}; {mismatch}"),
+            None => mismatch,
+        };
+        (true, Some(reason))
+    };
 
     let god_nodes = meta
         .get("god_nodes")
@@ -4701,9 +4772,6 @@ fn load_graph_health_from_store(
             "hotspots were not computed in this code_graph.json".to_string();
     }
 
-    let generation_id = rust_meta
-        .and_then(|m| m.get("generation_id"))
-        .and_then(Value::as_i64);
     let analysis_status = rust_meta
         .and_then(|m| m.get("analysis_status"))
         .and_then(Value::as_str)
@@ -4714,7 +4782,30 @@ fn load_graph_health_from_store(
         .cloned()
         .unwrap_or_default();
 
-    Ok(json!({
+    let hotspots_churn_truncated = bool_field("hotspots_churn_truncated");
+    let mut completeness = devmap_query::CompositeCompleteness {
+        truncated: god_nodes_truncated
+            || circular_imports_truncated
+            || hotspots_truncated
+            || hotspots_churn_truncated,
+        source_freshness,
+        ..devmap_query::CompositeCompleteness::default()
+    };
+    if let Some(reason) = stale_reason.as_deref() {
+        completeness.push_caveat(devmap_query::HonestyCaveat::coverage_gap(
+            devmap_query::HonestyCategory::StaleStore,
+            None,
+            reason,
+        ));
+    }
+    if hotspots_churn_truncated {
+        completeness.push_caveat(devmap_query::HonestyCaveat::coverage_gap(
+            devmap_query::HonestyCategory::CoverageGap,
+            None,
+            "git churn history window was truncated; hotspot churn counts and scores are a lower bound",
+        ));
+    }
+    let mut payload = json!({
         "check": "graph_health",
         "available": true,
         "reason": null,
@@ -4741,9 +4832,18 @@ fn load_graph_health_from_store(
         "hotspots_shown": hotspots_shown,
         "hotspots_total": hotspots_total,
         "hotspots_truncated": hotspots_truncated,
-        "hotspots_churn_truncated": bool_field("hotspots_churn_truncated"),
+        "hotspots_churn_truncated": hotspots_churn_truncated,
         "unavailable": unavailable,
-    }))
+    });
+    if let (Some(obj), Value::Object(comp_map)) = (
+        payload.as_object_mut(),
+        serde_json::to_value(&completeness)?,
+    ) {
+        for (k, v) in comp_map {
+            obj.insert(k, v);
+        }
+    }
+    Ok(payload)
 }
 
 async fn write_envelope<S>(stream: &mut S, envelope: &Envelope) -> anyhow::Result<()>

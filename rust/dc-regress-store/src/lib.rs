@@ -1709,13 +1709,13 @@ mod tests {
         #[test]
         fn multi_seed_impacted_and_hoisted_affected_tests_preserve_parity() {
             let root = temp_dir("multi-seed-parity");
-            fs::create_dir_all(root.join("src")).unwrap();
-            fs::create_dir_all(root.join("tests")).unwrap();
+            fs::create_dir_all(root.join("app/src")).unwrap();
+            fs::create_dir_all(root.join("app/tests")).unwrap();
 
             // Create > MAX_NEIGHBOR_TARGETS seeds so affected_tests spans
             // multiple chunks while reusing one hoisted latest_test_entry_symbols.
             let seed_count = devmap_query::MAX_NEIGHBOR_TARGETS + 4;
-            let mut lib_src = String::new();
+            let mut lib_src = String::from("pub mod callers;\n");
             let mut caller_src = String::new();
             let mut test_src = String::new();
             let mut seeds = Vec::with_capacity(seed_count);
@@ -1725,28 +1725,28 @@ mod tests {
                     "pub fn caller_{i}() -> i32 {{ crate::leaf_{i}() }}\n"
                 ));
                 test_src.push_str(&format!(
-                    "#[test]\nfn test_leaf_{i}() {{ assert_eq!(caller_{i}(), {i}); }}\n"
+                    "#[test]\nfn test_leaf_{i}() {{ assert_eq!(app::callers::caller_{i}(), {i}); }}\n"
                 ));
-                seeds.push(format!("src/lib.rs::leaf_{i}"));
+                seeds.push(format!("app/src/lib.rs::leaf_{i}"));
             }
-            fs::write(root.join("src/lib.rs"), lib_src).unwrap();
-            fs::write(root.join("src/callers.rs"), caller_src).unwrap();
-            fs::write(root.join("tests/all_test.rs"), test_src).unwrap();
+            fs::write(root.join("app/src/lib.rs"), lib_src).unwrap();
+            fs::write(root.join("app/src/callers.rs"), caller_src).unwrap();
+            fs::write(root.join("app/tests/all_test.rs"), test_src).unwrap();
 
             let db_path = root.join("index.sqlite");
             let store = Store::open(&db_path).unwrap();
             let extractions = vec![
                 devmap_extract::extract_file(
-                    "src/lib.rs",
-                    &fs::read_to_string(root.join("src/lib.rs")).unwrap(),
+                    "app/src/lib.rs",
+                    &fs::read_to_string(root.join("app/src/lib.rs")).unwrap(),
                 ),
                 devmap_extract::extract_file(
-                    "src/callers.rs",
-                    &fs::read_to_string(root.join("src/callers.rs")).unwrap(),
+                    "app/src/callers.rs",
+                    &fs::read_to_string(root.join("app/src/callers.rs")).unwrap(),
                 ),
                 devmap_extract::extract_file(
-                    "tests/all_test.rs",
-                    &fs::read_to_string(root.join("tests/all_test.rs")).unwrap(),
+                    "app/tests/all_test.rs",
+                    &fs::read_to_string(root.join("app/tests/all_test.rs")).unwrap(),
                 ),
             ];
             let mut resolver = devmap_resolve::Resolver::new();
@@ -1780,7 +1780,7 @@ mod tests {
                 devmap_query::MAX_NAMESAKE_NAMES
             );
             for i in 0..seed_count {
-                let expected = format!("src/callers.rs::caller_{i}");
+                let expected = format!("app/src/callers.rs::caller_{i}");
                 assert!(
                     impacted.iter().any(|e| e.qualified_name == expected),
                     "missing {expected} from multi-seed impacted: {impacted:?}"
@@ -1789,14 +1789,14 @@ mod tests {
 
             // An unmatched seed must still be reported, by name.
             let mut with_missing = seeds.clone();
-            with_missing.push("src/lib.rs::does_not_exist".to_string());
+            with_missing.push("app/src/lib.rs::does_not_exist".to_string());
             let (_, missing_completeness) = graph.impacted(&with_missing, depth);
             let missing_reason = missing_completeness
                 .reason()
                 .expect("unmatched seed must mark impacted as incomplete with a reason");
             assert!(
                 missing_reason.contains("unmatched target")
-                    && missing_reason.contains("src/lib.rs::does_not_exist"),
+                    && missing_reason.contains("app/src/lib.rs::does_not_exist"),
                 "unmatched seed must be named in the impacted reason: {missing_reason}"
             );
 
@@ -1809,7 +1809,7 @@ mod tests {
                 "expected complete affected_tests: {tests_completeness:?}"
             );
             assert!(
-                tests.iter().any(|t| t.path == "tests/all_test.rs"),
+                tests.iter().any(|t| t.path == "app/tests/all_test.rs"),
                 "expected tests/all_test.rs in hoisted affected_tests: {tests:?}"
             );
 

@@ -224,6 +224,7 @@ fn file_rate_contrib<R: ResolutionView>(
                 *res,
                 Resolution::AmbiguousGlobal { .. }
                     | Resolution::LanguageServerDispatch { .. }
+                    | Resolution::ScipDispatch { .. }
                     | Resolution::Dispatch { .. }
             ) && !seen_fanouts.insert(res as *const Resolution)
             {
@@ -464,7 +465,9 @@ pub fn update_resolution_rate_incremental<R: ResolutionView>(
         affected_files,
         deleted_files,
     )
-    .unwrap_or_else(|| crate::resolution_rate::resolution_rate_view(new_extractions, new_resolution))
+    .unwrap_or_else(|| {
+        crate::resolution_rate::resolution_rate_view(new_extractions, new_resolution)
+    })
 }
 
 fn update_clone_coverage_incremental(

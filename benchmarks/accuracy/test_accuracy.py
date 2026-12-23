@@ -1432,6 +1432,7 @@ class AccuracyMetricsTest(unittest.TestCase):
 
         def _write_fixture(root: Path, *, run_date: str = "2026-12-21", repeats: int = 3, repos: list[str] | None = None, null_spread: bool = False) -> tuple[Path, Path]:
             repos = repos if repos is not None else ["lz4", "gson"]
+            root.mkdir(parents=True, exist_ok=True)
             corpus_path = root / "corpus.json"
             corpus_path.write_text(json.dumps({"repositories": [{"name": "lz4"}, {"name": "gson"}]}))
             results_dir = root / "results"
@@ -1489,6 +1490,91 @@ class AccuracyMetricsTest(unittest.TestCase):
             ok_null, errs_null, _ = cf.validate_accuracy_freshness(res_null, corp_null, as_of_date=date(2026, 12, 21))
             self.assertFalse(ok_null)
             self.assertTrue(any("micro_recall" in e for e in errs_null), errs_null)
+
+    def test_local_peer_adapters_use_transitive_impact_commands(self) -> None:
+        wt = Path("/tmp/wt")
+        st = Path("/tmp/st")
+
+        graphify = ra.PEER_ADAPTER_REGISTRY["graphify"]
+        g_cmd = graphify.query_cmd(Path("/usr/bin/graphify"), wt, st, "proj", "target", "src/lib.py")
+        self.assertIsNotNone(g_cmd)
+        assert g_cmd is not None
+        self.assertIn("affected", g_cmd)
+        self.assertIn("--depth", g_cmd)
+        self.assertEqual(g_cmd[g_cmd.index("--depth") + 1], "3")
+
+        cbm = ra.PEER_ADAPTER_REGISTRY["codebase-memory-mcp"]
+        cbm_cmd = cbm.query_cmd(Path("/usr/bin/codebase-memory-mcp"), wt, st, "proj", "target", "src/lib.py")
+        self.assertIsNotNone(cbm_cmd)
+        assert cbm_cmd is not None
+        self.assertIn("trace_call_path", cbm_cmd)
+        self.assertIn("--depth", cbm_cmd)
+        self.assertEqual(cbm_cmd[cbm_cmd.index("--depth") + 1], "3")
+
+        cg = ra.PEER_ADAPTER_REGISTRY["codegraph"]
+        cg_cmd = cg.query_cmd(Path("/usr/bin/codegraph"), wt, st, "proj", "target", "src/lib.py")
+        self.assertIsNotNone(cg_cmd)
+        assert cg_cmd is not None
+        self.assertIn("callers", cg_cmd)
+        self.assertIn("--json", cg_cmd)
+
+    def test_extract_peer_caller_files_handles_graphify_text_and_cbm_json(self) -> None:
+        import tempfile
+
+        with tempfile.TemporaryDirectory() as tmp:
+            wt = Path(tmp)
+            (wt / "src").mkdir()
+            (wt / "src" / "lib.py").write_text("def target(): pass\n")
+            (wt / "src" / "caller.py").write_text("from src.lib import target\n")
+            (wt / "src" / "test_caller.py").write_text("import src.caller\n")
+
+            graphify_text = (
+                "Affected nodes (depth <= 3):\n"
+                "  - use_it (src/caller.py:12)\n"
+                "  - test_use_it [src/test_caller.py:4:1]\n"
+                "  - target (src/lib.py:1)\n"
+            )
+            self.assertEqual(
+                ra.extract_peer_caller_files(graphify_text, wt, "src/lib.py"),
+                ["src/caller.py", "src/test_caller.py"],
+            )
+
+            cbm_json = json.dumps(
+                {
+                    "call_chain": [
+                        {"file_path": "src/caller.py", "function": "use_it"},
+                        {"file_path": "src/test_caller.py", "function": "test_use_it"},
+                        {"file_path": "src/lib.py", "function": "target"},
+                    ]
+                }
+            )
+            self.assertEqual(
+                ra.extract_peer_caller_files(cbm_json, wt, "src/lib.py"),
+                ["src/caller.py", "src/test_caller.py"],
+            )
+
+    def test_parse_peer_adapters_local_group_discovers_installed_local_peers(self) -> None:
+        import tempfile
+        from unittest import mock
+
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            fake_cg = root / "codegraph"
+            fake_gf = root / "graphify"
+            for bin_file in (fake_cg, fake_gf):
+                bin_file.write_text("#!/bin/sh\nexit 0\n")
+                bin_file.chmod(0o755)
+
+            def _fake_which(name: str) -> str | None:
+                if name == "codegraph":
+                    return str(fake_cg)
+                if name == "graphify":
+                    return str(fake_gf)
+                return None
+
+            with mock.patch.object(ra.shutil, "which", side_effect=_fake_which):
+                parsed = ra.parse_peer_adapters(["local"])
+            self.assertEqual([a.name for a, _ in parsed], ["codegraph", "graphify"])
 
 
 if __name__ == "__main__":

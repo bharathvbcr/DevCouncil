@@ -43,7 +43,7 @@ func TestOnePassReadsAPatternAsTryingEveryWayDoes(t *testing.T) {
 	}
 	// Built around a real name, so that near misses are as common as hits.
 	for range patterns {
-		name := strings.TrimPrefix(protectedNames[random.IntN(len(protectedNames))].name, anyStem)
+		name := strings.TrimPrefix(protectedNames()[random.IntN(len(protectedNames()))].name, anyStem)
 		var b strings.Builder
 		for i := range len(name) {
 			switch random.IntN(8) {
@@ -92,7 +92,7 @@ func TestOnePassAgreesOnEveryShortPattern(t *testing.T) {
 
 func TestPositionsOfAProtectedNameFitInAWord(t *testing.T) {
 	t.Parallel()
-	for _, n := range protectedNames {
+	for _, n := range protectedNames() {
 		if len(n.name) == 0 || len(n.name) > 63 {
 			t.Errorf("%q is %d bytes: firstStart keeps its positions, and its end, in 64 bits", n.name, len(n.name))
 		}
@@ -147,7 +147,7 @@ func slowAimedComponent(part string) (protectedName, bool) {
 	open := strings.ContainsRune("*?[", rune(part[0]))
 	// A dot and nothing else asks for every dotfile.
 	dotfiles := part[0] == '.' && spelled == 1
-	for _, n := range protectedNames {
+	for _, n := range protectedNames() {
 		needed := (len(n.name) + 1) / 2
 		switch {
 		case open && n.rule != RuleSecretPath:

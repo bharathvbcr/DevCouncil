@@ -111,7 +111,7 @@ mod unix_tests {
     #[tokio::test]
     async fn cache_sync_config_handoff_runs_attach_pull_and_reports_active_phase() {
         let dir = std::env::temp_dir().join(format!(
-            "devmap-cache-sync-test-{}-{}",
+            "dm-sync-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
@@ -199,7 +199,7 @@ mod unix_tests {
     #[tokio::test]
     async fn settled_drain_triggers_debounced_cache_push() {
         let dir = std::env::temp_dir().join(format!(
-            "devmap-cache-push-test-{}-{}",
+            "dm-push-{}-{}",
             std::process::id(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)

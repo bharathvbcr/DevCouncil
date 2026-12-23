@@ -52,6 +52,10 @@ devmap-store = { path = ".", default-features = false, features = ["test-hooks"]
 name = "retention_churn"
 required-features = ["parse"]
 
+[[test]]
+name = "store_size_profiler"
+required-features = ["parse"]
+
 # Builds its generations from extracted source.
 [[test]]
 name = "symbols_for_file"
@@ -266,5 +270,9 @@ required-features = ["parse"]
 # Not `[lints] workspace = true`: its SQLite generation handling and the CSR graph use unsafe blocks, and the workspace's
 # `unsafe_code = "forbid"` would refuse that. Clippy is held at the workspace's
 # level.
+[[test]]
+name = "raw_opens_keep_sqlite_locks"
+required-features = ["parse"]
+
 [lints.clippy]
 all = "warn"

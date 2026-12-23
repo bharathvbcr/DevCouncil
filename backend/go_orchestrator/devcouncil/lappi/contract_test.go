@@ -33,6 +33,7 @@ type lappiCallerRecordSchema struct {
 		Admission           string   `json:"admission"`
 		StoreRelativeToHome string   `json:"store_relative_to_home"`
 		HeldOutMarkers      []string `json:"held_out_markers"`
+		StoreFileExtension  string   `json:"store_file_extension"`
 		MaxRecordBytes      int      `json:"max_record_bytes"`
 		MaxDayFileBytes     int64    `json:"max_day_file_bytes"`
 		MaxStoreBytes       int64    `json:"max_store_bytes"`
@@ -75,6 +76,7 @@ type lappiGoldenBundle struct {
 		Admission           string   `json:"admission"`
 		StoreRelativeToHome string   `json:"store_relative_to_home"`
 		HeldOutMarkers      []string `json:"held_out_markers"`
+		StoreFileExtension  string   `json:"store_file_extension"`
 		MaxRecordBytes      int      `json:"max_record_bytes"`
 		MaxDayFileBytes     int64    `json:"max_day_file_bytes"`
 		MaxStoreBytes       int64    `json:"max_store_bytes"`
@@ -108,6 +110,13 @@ type lappiGoldenBundle struct {
 			AppendBytes   int   `json:"append_bytes"`
 			MaxStoreBytes int64 `json:"max_store_bytes"`
 		} `json:"store_over_cap"`
+		StoreAccounting struct {
+			Files []struct {
+				Path  string `json:"path"`
+				Bytes int64  `json:"bytes"`
+			} `json:"files"`
+			CountedBytes int64 `json:"counted_bytes"`
+		} `json:"store_accounting"`
 		HeldOutPathCases []struct {
 			RelativePath string `json:"relative_path"`
 			Allowed      bool   `json:"allowed"`
@@ -272,6 +281,9 @@ func TestCanonicalLappiContractConstantsAndSchemas(t *testing.T) {
 	gotMarkers := heldOutMarkers[:]
 	if !reflect.DeepEqual(gotMarkers, rc.HeldOutMarkers) || !reflect.DeepEqual(gotMarkers, gc.HeldOutMarkers) {
 		t.Fatalf("held_out_markers drift: go=%v schema=%v golden=%v", gotMarkers, rc.HeldOutMarkers, gc.HeldOutMarkers)
+	}
+	if rc.StoreFileExtension != ".jsonl" || gc.StoreFileExtension != ".jsonl" {
+		t.Fatalf("store_file_extension drift: schema=%q golden=%q, want \".jsonl\"", rc.StoreFileExtension, gc.StoreFileExtension)
 	}
 	if rc.MaxRecordBytes != MaxRecordBytes || gc.MaxRecordBytes != MaxRecordBytes {
 		t.Fatalf("MaxRecordBytes drift: go=%d schema=%d golden=%d", MaxRecordBytes, rc.MaxRecordBytes, gc.MaxRecordBytes)
@@ -440,6 +452,15 @@ func TestCanonicalLappiTaskRegistryAndPRTriageVectors(t *testing.T) {
 		prTask.EscalateOption != PRTriageDecisionEscalate ||
 		!reflect.DeepEqual(prTask.Slots, PRTriageSlots()) {
 		t.Fatalf("pr.triage.v1 drift: schema=%+v go_slots=%+v", prTask, PRTriageSlots())
+	}
+
+	// Verify gitpulse.commit_type is registered in the unified task registry.
+	commitTask, ok := tasksSchema.Tasks.Tasks["gitpulse.commit_type"]
+	if !ok {
+		t.Fatalf("tasks.schema.json missing %q", "gitpulse.commit_type")
+	}
+	if commitTask.SchemaVersion != 1 || commitTask.Route != "generic" || len(commitTask.Slots) != 1 || commitTask.Slots[0].Name != "commit_type" {
+		t.Fatalf("gitpulse.commit_type drift: schema=%+v", commitTask)
 	}
 
 	// Validate pr.triage.v1 request vectors.
@@ -775,5 +796,32 @@ func TestCanonicalPRTriageContractAndGoldenVectors(t *testing.T) {
 				t.Fatalf("Backend = %q, want %q", out.Backend, vec.ExpectedBackend)
 			}
 		})
+	}
+}
+
+// The store cap counts every regular file directly in the store folder. The
+// Rust client is held to the same golden example.
+func TestGoldenStoreAccounting(t *testing.T) {
+	golden := loadJSONFile[lappiGoldenBundle](t, filepath.Join(protocolsLappiDir(t), "golden.v1.json"))
+	vector := golden.CapErrorVectors.StoreAccounting
+	if len(vector.Files) == 0 {
+		t.Fatal("golden cap_error_vectors.store_accounting is empty")
+	}
+	dir := t.TempDir()
+	for _, f := range vector.Files {
+		path := filepath.Join(dir, filepath.FromSlash(f.Path))
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, make([]byte, f.Bytes), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	got, err := dirBytes(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != vector.CountedBytes {
+		t.Fatalf("dirBytes = %d, want %d", got, vector.CountedBytes)
 	}
 }

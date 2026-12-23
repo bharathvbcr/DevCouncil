@@ -3,19 +3,26 @@ package prgate
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
+
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/dc/redact"
 )
 
 type fakePostClient struct {
-	livePR          *PullRequestInfo
-	livePRErr       error
-	statusCalls     []statusCall
-	commentCalls    []commentCall
-	reviewCalls     []reviewCall
-	createStatusErr error
+	livePR           *PullRequestInfo
+	livePRErr        error
+	statusCalls      []statusCall
+	commentCalls     []commentCall
+	reviewCalls      []reviewCall
+	callOrder        []string
+	createStatusErr  error
+	upsertCommentErr error
+	createReviewErr  error
 }
 
 type reviewCall struct {
@@ -43,16 +50,25 @@ func (f *fakePostClient) GetPullRequest(_ context.Context, _, _ string, _ int) (
 
 func (f *fakePostClient) CreateCommitStatus(_ context.Context, owner, repo, sha, state, desc string) error {
 	f.statusCalls = append(f.statusCalls, statusCall{owner, repo, sha, state, desc})
+	f.callOrder = append(f.callOrder, "status:"+state)
 	return f.createStatusErr
 }
 
 func (f *fakePostClient) UpsertStickyComment(_ context.Context, owner, repo string, prNumber int, body string) (int64, bool, error) {
 	f.commentCalls = append(f.commentCalls, commentCall{owner, repo, prNumber, body})
+	f.callOrder = append(f.callOrder, "comment")
+	if f.upsertCommentErr != nil {
+		return 0, false, f.upsertCommentErr
+	}
 	return 1, true, nil
 }
 
 func (f *fakePostClient) CreatePullRequestReview(_ context.Context, owner, repo string, prNumber int, req PullRequestReviewRequest) (*PullRequestReviewResponse, error) {
 	f.reviewCalls = append(f.reviewCalls, reviewCall{owner, repo, prNumber, req})
+	f.callOrder = append(f.callOrder, "review")
+	if f.createReviewErr != nil {
+		return nil, f.createReviewErr
+	}
 	return &PullRequestReviewResponse{ID: int64(len(f.reviewCalls))}, nil
 }
 
@@ -358,5 +374,179 @@ func TestValidateAndPostArtifactsPostsScrubbedInlineReview(t *testing.T) {
 	}
 	if strings.Contains(got.req.Comments[0].Body, awsKey) {
 		t.Fatalf("inline comment body leaked secret: %q", got.req.Comments[0].Body)
+	}
+	wantOrder := []string{"comment", "review", "status:success"}
+	if !reflect.DeepEqual(client.callOrder, wantOrder) {
+		t.Fatalf("publish order = %v, want %v", client.callOrder, wantOrder)
+	}
+}
+
+func TestValidateAndPostArtifactsReviewFailClosedBeforeWrites(t *testing.T) {
+	headSHA := strings.Repeat("5", 40)
+	baseSHA := strings.Repeat("6", 40)
+	otherSHA := strings.Repeat("7", 40)
+
+	cases := []struct {
+		name       string
+		setup      func(t *testing.T, dir string)
+		scrubber   *redact.Scrubber
+		wantErrSub string
+	}{
+		{
+			name: "malformed pr-review.json",
+			setup: func(t *testing.T, dir string) {
+				if err := os.WriteFile(filepath.Join(dir, "pr-review.json"), []byte("{not-valid-json"), 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErrSub: "malformed pr-review.json",
+		},
+		{
+			name: "oversized pr-review.json",
+			setup: func(t *testing.T, dir string) {
+				big := make([]byte, MaxReviewArtifactBytes+1)
+				for i := range big {
+					big[i] = 'a'
+				}
+				if err := os.WriteFile(filepath.Join(dir, "pr-review.json"), big, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErrSub: "review artifact exceeded size cap",
+		},
+		{
+			name: "symlinked pr-review.json",
+			setup: func(t *testing.T, dir string) {
+				target := filepath.Join(t.TempDir(), "real-review.json")
+				if err := os.WriteFile(target, []byte(`{"summary":"ok"}`), 0o644); err != nil {
+					t.Fatal(err)
+				}
+				if err := os.Symlink(target, filepath.Join(dir, "pr-review.json")); err != nil {
+					t.Skip("symlinks unsupported")
+				}
+			},
+			wantErrSub: "invalid review artifact",
+		},
+		{
+			name: "SHA-mismatched pr-review.json",
+			setup: func(t *testing.T, dir string) {
+				b, _ := json.Marshal(map[string]any{
+					"reviewed_head_sha": otherSHA,
+					"summary":           "stale review",
+				})
+				if err := os.WriteFile(filepath.Join(dir, "pr-review.json"), b, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			wantErrSub: "review artifact head_sha does not match",
+		},
+		{
+			name: "unscrubbable pr-review.json",
+			setup: func(t *testing.T, dir string) {
+				b, _ := json.Marshal(map[string]any{
+					"reviewed_head_sha": headSHA,
+					"summary":           "needs strict dcredact scrubbing",
+				})
+				if err := os.WriteFile(filepath.Join(dir, "pr-review.json"), b, 0o644); err != nil {
+					t.Fatal(err)
+				}
+			},
+			scrubber:   &redact.Scrubber{RequireBinary: true},
+			wantErrSub: "review egress scrubbing failed",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			writeValidArtifacts(t, dir, headSHA, baseSHA, 99, 500, 100)
+			tc.setup(t, dir)
+
+			client := &fakePostClient{
+				livePR: &PullRequestInfo{
+					Number:     99,
+					State:      "open",
+					HeadSHA:    headSHA,
+					BaseSHA:    baseSHA,
+					HeadRepoID: 500,
+					BaseRepoID: 100,
+				},
+			}
+
+			err := ValidateAndPostArtifacts(context.Background(), client, PostConfig{
+				ArtifactsDir:          dir,
+				Owner:                 "octo",
+				Repo:                  "repo",
+				BaseRepoID:            100,
+				WorkflowRunHeadSHA:    headSHA,
+				WorkflowRunHeadRepoID: 500,
+				AnalysisResult:        "success",
+				Scrubber:              tc.scrubber,
+			})
+			if err == nil || !strings.Contains(err.Error(), tc.wantErrSub) {
+				t.Fatalf("err = %v, want substring %q", err, tc.wantErrSub)
+			}
+			if len(client.commentCalls) != 0 {
+				t.Fatalf("invalid pr-review.json must prevent sticky comment write, got %+v", client.commentCalls)
+			}
+			if len(client.reviewCalls) != 0 {
+				t.Fatalf("invalid pr-review.json must prevent review write, got %+v", client.reviewCalls)
+			}
+			if len(client.statusCalls) != 1 || client.statusCalls[0].state != "error" || client.statusCalls[0].sha != headSHA {
+				t.Fatalf("expected single fail-closed error status, got %+v", client.statusCalls)
+			}
+		})
+	}
+}
+
+func TestValidateAndPostArtifactsReviewAPIErrorFailsClosed(t *testing.T) {
+	headSHA := strings.Repeat("8", 40)
+	baseSHA := strings.Repeat("9", 40)
+	dir := t.TempDir()
+	writeValidArtifacts(t, dir, headSHA, baseSHA, 99, 500, 100)
+
+	reviewBytes, err := json.Marshal(map[string]any{
+		"reviewed_head_sha": headSHA,
+		"summary":           "Review summary",
+		"comments": []map[string]any{
+			{"path": "pkg/service.go", "line": 10, "body": "Check error"},
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(dir, "pr-review.json"), reviewBytes, 0o644); err != nil {
+		t.Fatal(err)
+	}
+
+	client := &fakePostClient{
+		livePR: &PullRequestInfo{
+			Number:     99,
+			State:      "open",
+			HeadSHA:    headSHA,
+			BaseSHA:    baseSHA,
+			HeadRepoID: 500,
+			BaseRepoID: 100,
+		},
+		createReviewErr: errors.New("github POST pull request review failed (HTTP 422)"),
+	}
+
+	err = ValidateAndPostArtifacts(context.Background(), client, PostConfig{
+		ArtifactsDir:          dir,
+		Owner:                 "octo",
+		Repo:                  "repo",
+		BaseRepoID:            100,
+		WorkflowRunHeadSHA:    headSHA,
+		WorkflowRunHeadRepoID: 500,
+		AnalysisResult:        "success",
+	})
+	if err == nil || !strings.Contains(err.Error(), "post pull request review failed") {
+		t.Fatalf("err = %v, want post pull request review failed", err)
+	}
+	if len(client.reviewCalls) != 1 {
+		t.Fatalf("reviewCalls = %d, want 1", len(client.reviewCalls))
+	}
+	if len(client.statusCalls) != 1 || client.statusCalls[0].state != "error" || client.statusCalls[0].sha != headSHA {
+		t.Fatalf("expected single fail-closed error status (never success), got %+v", client.statusCalls)
 	}
 }
