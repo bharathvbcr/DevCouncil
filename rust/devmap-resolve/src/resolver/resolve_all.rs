@@ -239,7 +239,9 @@ use super::*;
 /// its own crate declares (`rust_names_same_type_in_crate`), and a member filed
 /// under the bare name by another crate's type is not this crate's
 /// (`rust_member_is_a_namesakes`), so stored Rust edges and unresolved rows are
-/// stale.
+/// stale. The persisted resolver snapshot also changed for Go: neither the
+/// per-file surface digest nor the Go model's function signatures hold byte
+/// spans, so digests and models stored by an earlier epoch are not comparable.
 pub const RESOLUTION_REUSE_EPOCH: &str = "42";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
