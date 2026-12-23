@@ -82,6 +82,10 @@ var hostShapes = []hostShape{
 	// Every entry at once, for every worktree. Asking first and keeping a copy
 	// are the host's to do: the line says nothing about either.
 	{"stash clear", "stash clear", dc.OpDelete},
+	// Puts a saved entry on the list and changes no other. Git takes a merge or
+	// an annotated tag for an entry as well, and an id does not say which it is:
+	// a host names only commits it finds in its own copy.
+	{"stash store", "stash store -m <text> <oid>", dc.OpWrite},
 	{"bisect reset", "bisect reset", dc.OpWrite},
 	{"mailbox action", "am { --abort | --continue | --skip }", dc.OpWrite},
 
