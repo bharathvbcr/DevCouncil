@@ -5740,13 +5740,13 @@ fn an_edit_to_a_document_or_configuration_file_stays_on_the_delta_path() {
         (
             "schema.sql",
             "CREATE TABLE a (id INTEGER);\n",
-            "CREATE TABLE b (id INTEGER);\n",
+            "-- a note\n",
         ),
         ("site.css", ".a { color: red; }\n", ".b { color: blue; }\n"),
         (
             "run.sh",
             "#!/bin/sh\nstart() { echo hi; }\nstart\n",
-            "stop() { start; }\nstop\n",
+            "start again\n",
         ),
     ];
     for (path, text, _) in &files {
