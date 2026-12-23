@@ -100,7 +100,7 @@ func RedirectWrites(command string) (RedirectSet, error) {
 func RedirectWritesInRoot(command, root string) (RedirectSet, error) {
 	var found redirectFindings
 	memo := scanMemo{}
-	readings, truncated := lineReadings(command)
+	readings, asPrograms, truncated := lineReadings(command)
 	finish := func(set RedirectSet) RedirectSet {
 		// A word whose expansion can steer the path (see escapingPathWord) is
 		// reported beside the targets, bounded like them, and makes the set
@@ -134,6 +134,19 @@ func RedirectWritesInRoot(command, root string) (RedirectSet, error) {
 			continue
 		}
 		found.mergeFrom(one)
+	}
+	for _, reading := range asPrograms {
+		one, err := redirectTargetsMemo(reading, root, 0, memo)
+		if err != nil {
+			return RedirectSet{}, err
+		}
+		// Only what such a reading cannot read is new in it: the program is
+		// unknown there, so every file it names is named above.
+		found.mergeFrom(redirectFindings{
+			opaque:       one.opaque,
+			opaqueReason: strings.ReplaceAll(one.opaqueReason, unpeeledMark, ""),
+			unjudged:     strings.ReplaceAll(one.unjudged, unpeeledMark, ""),
+		})
 	}
 	distinct, deletes, overflow := dedupeWriteTargets(found.targets, found.deleted, maxRedirectTargets)
 	if overflow {
