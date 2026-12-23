@@ -31,7 +31,11 @@ pub fn render_snapshot(ring: &Ring) -> usize {
 }
 "#;
 
+const TAURI_LIB_RS: &str = "pub mod sysload;\n";
+
 const SYSLOAD_MOD_RS: &str = r#"
+pub mod webcontent;
+
 pub fn init() -> usize {
     1
 }
@@ -55,6 +59,8 @@ const AUTH_INIT_PY: &str =
     "def check_token():\n    return True\n\n\ndef require_auth():\n    return check_token()\n";
 
 const WEBCONTENT_TEST_RS: &str = r#"
+use src_tauri::sysload::webcontent::{snapshot, Ring};
+
 #[test]
 fn test_webcontent_snapshot() {
     let ring = Ring { len: 1 };
@@ -122,6 +128,7 @@ fn req(query: &str, depth: usize) -> Request<String> {
 #[test]
 fn module_and_type_qualified_queries_resolve_across_every_surface() {
     let (store, extractions, resolution) = build_fixture(&[
+        ("src-tauri/src/lib.rs", TAURI_LIB_RS),
         ("src-tauri/src/sysload/webcontent.rs", WEBCONTENT_RS),
         ("src-tauri/src/sysload/mod.rs", SYSLOAD_MOD_RS),
         ("src/ui/panel/index.ts", PANEL_INDEX_TS),
@@ -307,6 +314,7 @@ fn module_and_type_qualified_queries_resolve_across_every_surface() {
 #[test]
 fn ambiguous_type_method_is_refused_until_qualified_by_module_or_file() {
     let (store, extractions, resolution) = build_fixture(&[
+        ("src-tauri/src/lib.rs", TAURI_LIB_RS),
         ("src-tauri/src/sysload/webcontent.rs", WEBCONTENT_RS),
         ("src/other/ring.rs", OTHER_RING_RS),
     ]);
@@ -361,6 +369,7 @@ fn ambiguous_type_method_is_refused_until_qualified_by_module_or_file() {
 #[test]
 fn trace_between_reports_only_walked_attribution_gaps() {
     let (store, _, _) = build_fixture(&[
+        ("src-tauri/src/lib.rs", TAURI_LIB_RS),
         ("src-tauri/src/sysload/webcontent.rs", WEBCONTENT_RS),
         ("unrelated.py", UNRELATED_PY),
     ]);
