@@ -283,18 +283,17 @@ func peelCommand(words []shellWord) commandPeel {
 			p.at = guessCommandWord(words, i+1)
 			return p
 		}
-		if word.quotedHead {
-			p.at = i
-			return p
-		}
-		if isAssignmentWord(word.text) || shellReservedPrefixes[word.text] {
+		// A word that begins inside quotes is no assignment, reserved word or
+		// redirection. It still names the program it spells, a wrapper included:
+		// `"env" rm x` and `\nice rm x` run rm.
+		if !word.quotedHead && (isAssignmentWord(word.text) || shellReservedPrefixes[word.text]) {
 			continue
 		}
 		if n := zshPrefix(words, i); n > 0 {
 			i += n - 1
 			continue
 		}
-		if operand, isRedirect := redirectionPrefix(word.text); isRedirect {
+		if operand, isRedirect := redirectionPrefix(word.text); isRedirect && !word.quotedHead {
 			if operand {
 				i++
 			}

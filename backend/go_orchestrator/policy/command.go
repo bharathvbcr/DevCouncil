@@ -1817,21 +1817,16 @@ func reparsingCommandWord(command string) (string, bool) {
 	words := shellWords(command)
 	for i := 0; i < len(words); i++ {
 		word := words[i]
-		if word.quotedHead {
-			// The word begins inside quotes, so its first character is data
-			// rather than syntax: `">"` is a filename and `"FOO=1"` is a
-			// command named FOO=1, neither an operator nor an assignment. It
-			// can still *be* the command word — sh runs `"eval"` and `\eval`
-			// alike — so it is matched here before the scan stops.
-			if reparsingBuiltins[word.text] {
-				return word.text, true
-			}
-			return "", false
+		if reparsingBuiltins[word.text] {
+			return word.text, true
 		}
-		if isAssignmentWord(word.text) {
+		// A word that begins inside quotes is data rather than syntax there:
+		// `">"` is a filename and `"FOO=1"` is a command named FOO=1, neither an
+		// operator nor an assignment. It can still name a wrapper.
+		if !word.quotedHead && isAssignmentWord(word.text) {
 			continue
 		}
-		if operand, isRedirect := redirectionPrefix(word.text); isRedirect {
+		if operand, isRedirect := redirectionPrefix(word.text); isRedirect && !word.quotedHead {
 			// `> out eval …` puts the target in the next word; `2>out eval …`
 			// carries it in this one. Stepping over the wrong number of words
 			// is how `> out eval` read `>` as the command and stopped looking.
@@ -1844,14 +1839,14 @@ func reparsingCommandWord(command string) (string, bool) {
 			i += n - 1
 			continue
 		}
-		// `command eval …` and `builtin eval …` reach the builtin through a
-		// wrapper, so the search continues past them rather than stopping on a
-		// word that is not itself the thing being run.
-		if word.text == "command" || word.text == "builtin" {
-			continue
-		}
-		if reparsingBuiltins[word.text] {
-			return word.text, true
+		// `command eval …` and `time eval …` reach the builtin through a wrapper,
+		// so the search continues past them and their options rather than
+		// stopping on a word that is not itself the thing being run.
+		if spec, ok := wrapperSpecs[wrapperName(word.text)]; ok {
+			if next := peelWrapper(words, i, spec, &commandPeel{}); next > 0 {
+				i = next - 1
+				continue
+			}
 		}
 		return "", false
 	}
