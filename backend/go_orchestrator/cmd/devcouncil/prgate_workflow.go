@@ -648,7 +648,7 @@ func runPRGateAction(args []string) int {
 			}
 			var scrubber *redact.Scrubber
 			if dcredactBin != "" {
-				scrubber, err = resolvePRGateDCRedact(repoReal, dcredactBin)
+				scrubber, err = resolvePRGateDCRedact(repoReal, dcredactBin, false)
 				if err != nil {
 					emitWorkflowError("DevCouncil PR Gate: " + err.Error())
 					return prgate.ExitError

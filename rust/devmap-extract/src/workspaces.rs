@@ -164,13 +164,17 @@ pub fn parse_pnpm_workspace(source: &str) -> Result<Option<Vec<String>>, String>
 fn strip_yaml_comment(line: &str) -> &str {
     let mut in_single = false;
     let mut in_double = false;
+    // YAML starts a comment at a `#` only at the line's start or after a space:
+    // `packages/c#x` is a name.
+    let mut after_space = true;
     for (idx, ch) in line.char_indices() {
         match ch {
             '\'' if !in_double => in_single = !in_single,
             '"' if !in_single => in_double = !in_double,
-            '#' if !in_single && !in_double => return &line[..idx],
+            '#' if after_space && !in_single && !in_double => return &line[..idx],
             _ => {}
         }
+        after_space = ch.is_ascii_whitespace();
     }
     line
 }
@@ -491,6 +495,14 @@ mod tests {
         );
         assert!(parse_pnpm_workspace("packages: ['a/*',\n  'b']\n").is_err());
         assert!(parse_pnpm_workspace("packages:\n  - 'a/*\n").is_err());
+    }
+
+    #[test]
+    fn a_pnpm_comment_starts_only_after_a_space() {
+        assert_eq!(
+            parse_pnpm_workspace("# top\npackages: # list\n  - packages/c#x # one\n  - 'b #y'\n"),
+            Ok(Some(vec!["packages/c#x".to_string(), "b #y".to_string()]))
+        );
     }
 
     #[test]

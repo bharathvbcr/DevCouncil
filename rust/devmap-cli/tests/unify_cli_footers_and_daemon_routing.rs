@@ -656,7 +656,7 @@ fn all_21_query_commands_emit_stale_index_warning_once() {
 }
 
 #[test]
-fn status_default_text_is_under_2kib_and_json_respects_max_json_bytes_4096() {
+fn status_default_text_is_under_2kib_and_json_respects_max_json_bytes() {
     let dir = TempDir::new("status-bounds");
     let root = dir.path();
     let db = root.join("index.sqlite");
@@ -723,25 +723,26 @@ fn status_default_text_is_under_2kib_and_json_respects_max_json_bytes_4096() {
     );
     assert!(!text_out.stdout.contains(&0x1b), "no raw ESC bytes");
 
-    // 2. `devmap status --json --max-json-bytes 4096` stays at or below 4096 bytes.
+    // 2. `devmap status --json --max-json-bytes 5120` stays at or below 5120 bytes:
+    // above what `status` needs with every list cut away, below the whole answer.
     let json_out = Command::new(bin())
         .arg("--db")
         .arg(&db)
-        .args(["--json", "--max-json-bytes", "4096", "status"])
+        .args(["--json", "--max-json-bytes", "5120", "status"])
         .current_dir(root)
         .output()
         .expect("run devmap status --json");
     assert!(
         json_out.status.success(),
-        "devmap status --json --max-json-bytes 4096 failed:\nstdout: {}\nstderr: {}",
+        "devmap status --json --max-json-bytes 5120 failed:\nstdout: {}\nstderr: {}",
         String::from_utf8_lossy(&json_out.stdout),
         String::from_utf8_lossy(&json_out.stderr)
     );
     let json_raw = String::from_utf8_lossy(&json_out.stdout);
     let trimmed = json_raw.trim();
     assert!(
-        trimmed.len() <= 4096,
-        "status --json exceeded 4096 bytes: {} bytes",
+        trimmed.len() <= 5120,
+        "status --json exceeded 5120 bytes: {} bytes",
         trimmed.len()
     );
     let parsed: serde_json::Value =

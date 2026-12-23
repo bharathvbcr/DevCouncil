@@ -682,7 +682,6 @@ fn resolver_snapshot_sidecar_enforces_empty_sql_blob_retention_vacuum_and_fail_c
     let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
 
-
 #[test]
 fn scoped_delta_edge_loader_and_preserved_resolver_snapshot() {
     let db = scratch_db("scoped-loader-preserved-blob");
@@ -804,48 +803,47 @@ fn an_unmutated_build_after_a_patched_one_keeps_delta_state_eligible() {
     let ext_a2 = extract_file("src/a.py", "def fa():\n    return 2\n");
     let ext_b = extract_file("src/b.py", "def fb():\n    return 3\n");
 
-    let save = |a: &devmap_extract::Extraction,
-                full: bool,
-                patch: Option<DeltaResolverPatchPersist>| {
-        let exts = vec![a.clone(), ext_b.clone()];
-        let mut resolver = Resolver::new();
-        resolver.index_extractions(&exts);
-        let res = resolver.resolve_all(&exts).unwrap();
-        let ana = analyze(&exts, &res);
-        let mut deps = BTreeMap::from([("src/a.py".to_string(), vec![11u64])]);
-        if full {
-            deps.insert("src/b.py".to_string(), vec![11]);
-        }
-        let seam = SeamIndexState::from_extractions(&exts);
-        store
-            .save_generation_with_opts(
-                &exts,
-                &res,
-                &ana,
-                GenerationWriteOpts {
-                    affected_paths: if full {
-                        Vec::new()
-                    } else {
-                        vec!["src/a.py".to_string()]
+    let save =
+        |a: &devmap_extract::Extraction, full: bool, patch: Option<DeltaResolverPatchPersist>| {
+            let exts = vec![a.clone(), ext_b.clone()];
+            let mut resolver = Resolver::new();
+            resolver.index_extractions(&exts);
+            let res = resolver.resolve_all(&exts).unwrap();
+            let ana = analyze(&exts, &res);
+            let mut deps = BTreeMap::from([("src/a.py".to_string(), vec![11u64])]);
+            if full {
+                deps.insert("src/b.py".to_string(), vec![11]);
+            }
+            let seam = SeamIndexState::from_extractions(&exts);
+            store
+                .save_generation_with_opts(
+                    &exts,
+                    &res,
+                    &ana,
+                    GenerationWriteOpts {
+                        affected_paths: if full {
+                            Vec::new()
+                        } else {
+                            vec!["src/a.py".to_string()]
+                        },
+                        architecture: Some(devmap_store::derive_generation_architecture(
+                            0, &exts, &res, &ana,
+                        )),
+                        delta_state: Some(DeltaGenerationPersist {
+                            resolver_snapshot_blob: full
+                                .then(|| encode_resolver_snapshot_zst(&resolver).unwrap()),
+                            resolver_patch: patch,
+                            seam_state_blob: encode_seam_state_zst(&seam).unwrap(),
+                            limits_json: serialize_delta_limits_json(&limits).unwrap(),
+                            usage_json: serialize_delta_usage_json(Default::default()).unwrap(),
+                            affected_file_deps: deps,
+                            full_replace_file_state: full,
+                        }),
+                        ..Default::default()
                     },
-                    architecture: Some(devmap_store::derive_generation_architecture(
-                        0, &exts, &res, &ana,
-                    )),
-                    delta_state: Some(DeltaGenerationPersist {
-                        resolver_snapshot_blob: full
-                            .then(|| encode_resolver_snapshot_zst(&resolver).unwrap()),
-                        resolver_patch: patch,
-                        seam_state_blob: encode_seam_state_zst(&seam).unwrap(),
-                        limits_json: serialize_delta_limits_json(&limits).unwrap(),
-                        usage_json: serialize_delta_usage_json(Default::default()).unwrap(),
-                        affected_file_deps: deps,
-                        full_replace_file_state: full,
-                    }),
-                    ..Default::default()
-                },
-            )
-            .unwrap()
-    };
+                )
+                .unwrap()
+        };
 
     save(&ext_a1, true, None);
     save(
