@@ -142,12 +142,6 @@ fn devcouncil_scripts_store_size_profiler_stays_below_14_mib() {
         cold_total_bytes,
         cold_total_bytes as f64 / (1024.0 * 1024.0)
     );
-    // Explained unresolved classes should share canonical reason strings instead
-    // of creating thousands of per-file/per-callee entries in unresolved_texts.
-    assert!(
-        unresolved_texts_count < 1000,
-        "expected unresolved_texts to stay compact (< 1000), got {unresolved_texts_count}"
-    );
 
     // One-file incremental edit + prune + vacuum_if_needed.
     let edit_target = corpus_dir.join("check-workflows.mjs");

@@ -1590,47 +1590,13 @@ pub struct UnresolvedAnalysisAccumulator {
     ambiguous_call_sites: Vec<AmbiguousCallSite>,
     implicit_override_sites: Vec<(String, String, String)>,
     distinct_ledger_texts: std::collections::BTreeSet<String>,
+    seen_reasons: std::collections::HashSet<String>,
     scratch: String,
-}
-
-/// Format the interned `unresolved_texts` reason string for one ledger row.
-///
-/// Explained classes (`Builtin`, `HostGlobal`, `External`, `NoNamesake`) account
-/// for >90% of `unresolved_rows` on typical repositories and carry per-file,
-/// per-callee diagnostic text that would otherwise explode `unresolved_texts`
-/// and its unique index. Canonicalizing their `Resolution::Unresolved` reason to
-/// the already-interned classification label eliminates tens of thousands of
-/// redundant strings while preserving full diagnostic text for genuine
-/// attribution gaps (`Unresolved`, `UninferredReceiver`, `LocalBinding`,
-/// `UnresolvedMember`).
-pub fn format_ledger_reason(class_label: &str, resolution: &Resolution, out: &mut String) {
-    use std::fmt::Write as _;
-    out.clear();
-    if matches!(
-        class_label,
-        "builtin" | "host_global" | "external" | "no_namesake"
-    ) {
-        if let Resolution::Unresolved { reason } = resolution {
-            if reason.starts_with("no resolution ladder rung matched ")
-                || reason.starts_with("no resolution rung matched ")
-            {
-                out.push_str(class_label);
-                return;
-            }
-        }
-    }
-    match resolution {
-        Resolution::Unresolved { reason } => {
-            let _ = write!(out, "Unresolved {{ reason: {reason:?} }}");
-        }
-        other => {
-            let _ = write!(out, "{other:?}");
-        }
-    }
 }
 
 impl UnresolvedAnalysisAccumulator {
     pub fn record(&mut self, row: &UnresolvedReference) {
+        use std::fmt::Write as _;
         self.total_unresolved += 1;
         self.tier_counts.record(&row.class);
         self.budget_gaps.record(row);
@@ -1691,13 +1657,22 @@ impl UnresolvedAnalysisAccumulator {
         }
 
         // Track distinct `unresolved_texts` strings for deterministic Stage 4 interning.
-        format_ledger_reason(
-            row.class.label(),
-            row.resolution.as_ref(),
-            &mut self.scratch,
-        );
-        if !self.distinct_ledger_texts.contains(self.scratch.as_str()) {
-            self.distinct_ledger_texts.insert(self.scratch.clone());
+        match row.resolution.as_ref() {
+            Resolution::Unresolved { reason } => {
+                if !self.seen_reasons.contains(reason.as_str()) {
+                    self.seen_reasons.insert(reason.clone());
+                    self.scratch.clear();
+                    let _ = write!(self.scratch, "Unresolved {{ reason: {reason:?} }}");
+                    self.distinct_ledger_texts.insert(self.scratch.clone());
+                }
+            }
+            other => {
+                self.scratch.clear();
+                let _ = write!(self.scratch, "{other:?}");
+                if !self.distinct_ledger_texts.contains(self.scratch.as_str()) {
+                    self.distinct_ledger_texts.insert(self.scratch.clone());
+                }
+            }
         }
         let label = row.class.label();
         if !self.distinct_ledger_texts.contains(label) {
@@ -1714,6 +1689,7 @@ impl UnresolvedAnalysisAccumulator {
         self.ambiguous_call_sites.clear();
         self.implicit_override_sites.clear();
         self.distinct_ledger_texts.clear();
+        self.seen_reasons.clear();
     }
 
     pub fn finish(self) -> UnresolvedAnalysisSummary {

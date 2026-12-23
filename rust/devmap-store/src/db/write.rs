@@ -3496,22 +3496,37 @@ impl Store {
                                     if !changed_set.contains(&fid) {
                                         continue;
                                     }
+                                    use std::fmt::Write as _;
                                     let unresolved = resolution.unresolved_at(unres_idx);
-                                    scratch.clear();
-                                    devmap_resolve::model::format_ledger_reason(
-                                        unresolved.class.label(),
-                                        unresolved.resolution,
-                                        &mut scratch,
-                                    );
-                                    let reason_slot = if let Some(slot) =
-                                        by_reason.get(scratch.as_str())
-                                    {
-                                        *slot
-                                    } else {
-                                        let slot =
-                                            slot_for(&scratch, &mut slot_of_text, &mut slot_text)?;
-                                        by_reason.insert(std::rc::Rc::from(scratch.as_str()), slot);
-                                        slot
+                                    let reason_slot = match unresolved.resolution {
+                                        devmap_resolve::model::Resolution::Unresolved {
+                                            reason,
+                                        } => {
+                                            if let Some(slot) = by_reason.get(reason.as_str()) {
+                                                *slot
+                                            } else {
+                                                scratch.clear();
+                                                let _ = write!(
+                                                    scratch,
+                                                    "Unresolved {{ reason: {reason:?} }}"
+                                                );
+                                                let slot = slot_for(
+                                                    &scratch,
+                                                    &mut slot_of_text,
+                                                    &mut slot_text,
+                                                )?;
+                                                by_reason.insert(
+                                                    std::rc::Rc::from(reason.as_str()),
+                                                    slot,
+                                                );
+                                                slot
+                                            }
+                                        }
+                                        other => {
+                                            scratch.clear();
+                                            let _ = write!(scratch, "{other:?}");
+                                            slot_for(&scratch, &mut slot_of_text, &mut slot_text)?
+                                        }
                                     };
                                     reason_slots[slot_idx] = reason_slot;
                                     class_slots[slot_idx] = slot_for(
@@ -3811,6 +3826,7 @@ impl Store {
                             let mut sql_err: Option<rusqlite::Error> = None;
 
                             let stream_res = streamed_unresolved.for_each_chunk(|chunk| {
+                                use std::fmt::Write as _;
                                 for unresolved in &chunk {
                                     let file_id = match last_path.as_ref() {
                                         Some((seen, id)) if seen == &unresolved.source_file => *id,
@@ -3830,11 +3846,20 @@ impl Store {
                                             }
                                         },
                                     };
-                                    devmap_resolve::model::format_ledger_reason(
-                                        unresolved.class.label(),
-                                        unresolved.resolution.as_ref(),
-                                        &mut reason_scratch,
-                                    );
+                                    reason_scratch.clear();
+                                    match unresolved.resolution.as_ref() {
+                                        devmap_resolve::model::Resolution::Unresolved {
+                                            reason,
+                                        } => {
+                                            let _ = write!(
+                                                reason_scratch,
+                                                "Unresolved {{ reason: {reason:?} }}"
+                                            );
+                                        }
+                                        other => {
+                                            let _ = write!(reason_scratch, "{other:?}");
+                                        }
+                                    }
                                     let Some(&reason_id) = text_id_of.get(reason_scratch.as_str())
                                     else {
                                         return Err(format!(
@@ -3904,6 +3929,7 @@ impl Store {
                         let mut sql_err: Option<rusqlite::Error> = None;
 
                         let stream_res = streamed_unresolved.for_each_chunk(|chunk| {
+                            use std::fmt::Write as _;
                             if chunk.is_empty() {
                                 return Ok(());
                             }
@@ -3937,11 +3963,18 @@ impl Store {
                                 seen_file_ids.insert(file_id);
                                 chunk_file_set.insert(file_id);
                                 chunk_source_ids.push(file_id);
-                                devmap_resolve::model::format_ledger_reason(
-                                    unresolved.class.label(),
-                                    unresolved.resolution.as_ref(),
-                                    &mut reason_scratch,
-                                );
+                                reason_scratch.clear();
+                                match unresolved.resolution.as_ref() {
+                                    devmap_resolve::model::Resolution::Unresolved { reason } => {
+                                        let _ = write!(
+                                            reason_scratch,
+                                            "Unresolved {{ reason: {reason:?} }}"
+                                        );
+                                    }
+                                    other => {
+                                        let _ = write!(reason_scratch, "{other:?}");
+                                    }
+                                }
                                 let Some(&reason_id) = text_id_of.get(reason_scratch.as_str())
                                 else {
                                     return Err(format!(
@@ -4291,17 +4324,26 @@ impl Store {
                             if unchanged_unresolved_files.contains(&source_ids[index]) {
                                 continue;
                             }
-                            devmap_resolve::model::format_ledger_reason(
-                                unresolved.class.label(),
-                                unresolved.resolution,
-                                &mut scratch,
-                            );
-                            let reason_slot = if let Some(slot) = by_reason.get(scratch.as_str()) {
-                                *slot
-                            } else {
-                                let slot = slot_for(&scratch, &mut slot_of_text, &mut slot_text)?;
-                                by_reason.insert(std::rc::Rc::from(scratch.as_str()), slot);
-                                slot
+                            use std::fmt::Write as _;
+                            let reason_slot = match unresolved.resolution {
+                                devmap_resolve::model::Resolution::Unresolved { reason } => {
+                                    if let Some(slot) = by_reason.get(reason.as_str()) {
+                                        *slot
+                                    } else {
+                                        scratch.clear();
+                                        let _ =
+                                            write!(scratch, "Unresolved {{ reason: {reason:?} }}");
+                                        let slot =
+                                            slot_for(&scratch, &mut slot_of_text, &mut slot_text)?;
+                                        by_reason.insert(std::rc::Rc::from(reason.as_str()), slot);
+                                        slot
+                                    }
+                                }
+                                other => {
+                                    scratch.clear();
+                                    let _ = write!(scratch, "{other:?}");
+                                    slot_for(&scratch, &mut slot_of_text, &mut slot_text)?
+                                }
                             };
                             reason_slots[index] = reason_slot;
 
@@ -6930,11 +6972,18 @@ fn unresolved_tuple_at<'a, R: ResolutionView>(
 
 #[cfg(feature = "parse")]
 #[derive(Hash)]
+enum UnresolvedReasonDigest<'a> {
+    Unresolved(&'a str),
+    Other(&'a str),
+}
+
+#[cfg(feature = "parse")]
+#[derive(Hash)]
 struct UnresolvedDigestTuple<'a> {
     source_file_id: u32,
     source_symbol: &'a str,
     callee_name: &'a str,
-    reason: &'a str,
+    reason: UnresolvedReasonDigest<'a>,
     classification: &'a str,
     receiver: Option<&'a str>,
 }
@@ -6946,16 +6995,22 @@ fn absorb_unresolved_digest(
     unresolved: UnresolvedRef<'_>,
     scratch: &mut String,
 ) {
-    devmap_resolve::model::format_ledger_reason(
-        unresolved.class.label(),
-        unresolved.resolution,
-        scratch,
-    );
+    use std::fmt::Write as _;
+    let reason = match unresolved.resolution {
+        devmap_resolve::model::Resolution::Unresolved { reason } => {
+            UnresolvedReasonDigest::Unresolved(reason.as_str())
+        }
+        other => {
+            scratch.clear();
+            let _ = write!(scratch, "{other:?}");
+            UnresolvedReasonDigest::Other(scratch.as_str())
+        }
+    };
     let tuple = UnresolvedDigestTuple {
         source_file_id,
         source_symbol: unresolved.source_symbol,
         callee_name: unresolved.callee_name,
-        reason: scratch.as_str(),
+        reason,
         classification: unresolved.class.label(),
         receiver: unresolved.receiver,
     };
