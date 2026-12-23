@@ -1484,10 +1484,9 @@ fn check_store_holds_key(store: &Store, key: &BaseKey, what: &str) -> Result<()>
 ///
 /// What is and is not verified about the base's sha256 (read from the code, not
 /// assumed): it is computed at publish (`publish_base_snapshot`), re-checked
-/// when a cache entry is reused (`verify_base_dir`), and then recorded, not
-/// recomputed, at admission (`admit_shared_blob`): admission holds the blob to
-/// its key (generation, HEAD, root, epoch), so bytes changed after publish under
-/// the same key are not noticed there.
+/// when a cache entry is reused (`verify_base_dir`), and recomputed at admission
+/// (`admit_shared_blob`), which holds the blob to its key (generation, HEAD,
+/// root, epoch) and to that sha256.
 /// After that the lane's file is held to the lease only by its stat tuple
 /// (`check_identity`), at open and at `materialize_seeded_store`, which
 /// re-hashes the CSR sidecar (`verify_csr_content`) but not the base. Ruling
@@ -1621,14 +1620,37 @@ fn require_child_absent(dir: &PinnedDir, name: &str, what: &str) -> Result<()> {
     }
 }
 
+/// The record of `file`, once its bytes hash to `expected`. Hash and identity
+/// are read from one descriptor, and the identity must be the same before and
+/// after: bytes changed during the read would leave a record of a file nobody
+/// hashed.
+fn verified_record(file: &File, expected: &str, name: &str, what: &str) -> Result<FileRecord> {
+    let before = file_record(file, expected.to_string())?;
+    let actual =
+        sha256_of_open_file(file).with_context(|| format!("while hashing {name} of {what}"))?;
+    if actual != expected {
+        bail!(
+            "{name} of {what} fails its sha256 check: published as {expected} but it hashes to {actual}"
+        );
+    }
+    if file_record(file, actual)? != before {
+        bail!("{name} of {what} changed while it was being hashed");
+    }
+    Ok(before)
+}
+
 /// Admit one content-addressed shared blob in place (Format 3) with zero file
 /// copies into the lane directory.
 ///
 /// The blob directory is pinned with `O_DIRECTORY|O_NOFOLLOW`, checked for
 /// absent SQLite sidecars, each file is opened relative to it and verified
 /// sealed (`0444`), and the open SQLite handle is checked against `key`
-/// (generation, `HEAD`, donor root, epoch). The resulting [`FileRecord`]s pin
-/// the exact inode/device/size/timestamps of the shared immutable blob so every
+/// (generation, `HEAD`, donor root, epoch). Then each file is hashed through that
+/// same descriptor and must have the sha256 the publisher computed
+/// ([`verified_record`]), so a file swapped in after publish is refused even
+/// when it carries the donor's own key. That reads the whole base once per
+/// provision. The resulting [`FileRecord`]s pin the exact
+/// inode/device/size/timestamps of the shared immutable blob so every
 /// subsequent query open validates descriptor identity in O(1) without rehashing.
 fn admit_shared_blob(
     entry: &Path,
@@ -1650,12 +1672,17 @@ fn admit_shared_blob(
         check_store_holds_key(&admitted, key, &what)
             .context("the shared base blob changed while it was being admitted")?;
     }
-    let sqlite_record = file_record(&sqlite_file, published.base_sqlite_sha256.clone())?;
+    let sqlite_record = verified_record(
+        &sqlite_file,
+        &published.base_sqlite_sha256,
+        BASE_SQLITE,
+        &what,
+    )?;
 
     let csr_record = match &published.csr_sha256 {
         Some(expected) => {
             let csr_file = open_entry(BASE_CSR)?;
-            Some(file_record(&csr_file, expected.clone())?)
+            Some(verified_record(&csr_file, expected, BASE_CSR, &what)?)
         }
         None => {
             require_child_absent(&dir, BASE_CSR, &what)?;
@@ -11115,9 +11142,9 @@ mod tests {
         )
         .unwrap();
         set_dir_mode(&imp_dir, 0o555).unwrap();
-        // The swap lands after publish returned `entry` and before admission. What
-        // refuses it is the key, not the sha: admission does not hash the bytes, so
-        // an impostor with the donor's own key would pass here.
+        // The swap lands after publish returned `entry` and before admission. The
+        // key is checked first and refuses it; an impostor with the donor's own key
+        // is `admission_refuses_changed_bytes_under_the_donors_own_key`.
         assert!(a2_swap(&entry, &imp_dir));
         // Held to the key publish computed (the entry's own manifest is never
         // read), the impostor's graph is refused.
@@ -11965,6 +11992,63 @@ mod tests {
         assert!(
             StackedStore::open(&lanes[2]).is_err(),
             "missing shared CAS store must be refused"
+        );
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// The key says which build a store came from, not that its bytes are the
+    /// published ones: a store changed after publish keeps generation, `HEAD`,
+    /// root and epoch. Only the sha256 tells them apart, for the CSR as well.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn admission_refuses_changed_bytes_under_the_donors_own_key() {
+        let root = temp_repo_dir("admit-same-key");
+        let anchor = root.join("anchor");
+        seed_indexed_git_repo(&anchor);
+        let (entry, manifest) = publish_base_snapshot(&anchor).unwrap();
+        let key = BaseKey::of_manifest(&manifest).unwrap();
+        let admit = || {
+            admit_shared_blob(&entry, &key, &manifest)
+                .map(|_| ())
+                .map_err(|e| format!("{e:#}"))
+        };
+        admit().expect("an honest entry is admitted");
+
+        let sqlite = entry.join(BASE_SQLITE);
+        let honest = fs::read(&sqlite).unwrap();
+        make_tree_writable(&entry);
+        set_file_writable(&sqlite).unwrap();
+        {
+            let conn = rusqlite::Connection::open(&sqlite).unwrap();
+            conn.execute_batch("CREATE TABLE planted (x);").unwrap();
+        }
+        set_file_readonly(&sqlite).unwrap();
+        // The changed store still answers for the donor's key.
+        let store = Store::open_immutable_snapshot(&sqlite, None).unwrap();
+        check_store_holds_key(&store, &key, "the changed store").expect("the key still matches");
+        drop(store);
+        let err = admit().expect_err("changed bytes under the donor's key were admitted");
+        assert!(
+            err.contains("base.sqlite of") && err.contains("sha256 check"),
+            "{err}"
+        );
+
+        set_file_writable(&sqlite).unwrap();
+        fs::write(&sqlite, &honest).unwrap();
+        set_file_readonly(&sqlite).unwrap();
+        admit().expect("the published bytes are admitted again");
+
+        let csr = entry.join(BASE_CSR);
+        assert!(manifest.csr_sha256.is_some(), "the fixture publishes a CSR");
+        let mut bytes = fs::read(&csr).unwrap();
+        *bytes.last_mut().unwrap() ^= 1;
+        set_file_writable(&csr).unwrap();
+        fs::write(&csr, &bytes).unwrap();
+        set_file_readonly(&csr).unwrap();
+        let err = admit().expect_err("a changed CSR was admitted");
+        assert!(
+            err.contains("base.sqlite.csr of") && err.contains("sha256 check"),
+            "{err}"
         );
         let _ = remove_readonly_tree(&root);
     }
