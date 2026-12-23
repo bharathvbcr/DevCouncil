@@ -725,35 +725,6 @@ impl Store {
         Ok(None)
     }
 
-    /// Whether the tables behind `nodes_fts` can be read, asked without opening
-    /// the index itself.
-    pub(super) fn nodes_fts_tables_are_sound(
-        conn: &rusqlite::Connection,
-    ) -> rusqlite::Result<bool> {
-        let read = || -> rusqlite::Result<bool> {
-            for table in Self::FTS_SHADOW_TABLES {
-                if Self::relation_is_table(conn, table)?
-                    && Self::table_damage(conn, table)?.is_some()
-                {
-                    return Ok(false);
-                }
-            }
-            conn.query_row(
-                "SELECT EXISTS (SELECT 1 FROM nodes_fts_config WHERE k = 'version')",
-                [],
-                |row| row.get(0),
-            )
-        };
-        match read() {
-            Err(error)
-                if error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt) =>
-            {
-                Ok(false)
-            }
-            answer => answer,
-        }
-    }
-
     /// Whether `error`, or anything it wraps, is SQLite's `SQLITE_CORRUPT`.
     ///
     /// By error *code*, never by message: `fts_failure` and `refusal` re-wrap

@@ -2244,7 +2244,8 @@ CREATE VIRTUAL TABLE IF NOT EXISTS ask_body_fts USING fts5(
 /// Compatibility views keep the old relation names, columns and ids, so the
 /// reader floor stays at 30. They are written for the planner as well as the
 /// result: a symbol is left-joined by its integer key, so `callee_name = ?`
-/// still drives from an index and `COUNT(*)` still omits the join.
+/// still drives from an index. A bare `COUNT(*)` does pay for the joins; no
+/// reader asks for one on a hot path.
 ///
 /// The tables and the swap of each piece are separate batches because the rung
 /// copies rows between them (`Store::migrate_to_v47`).
@@ -2577,19 +2578,6 @@ CREATE INDEX IF NOT EXISTS idx_edge_rows_missing_resolution
  WHERE valid_to IS NULL AND resolution IS NULL;
 "#;
 
-/// `nodes_fts` without its copy of the text it indexes.
-///
-/// No reader asks it for a column, so `name`, `qualified_name` and `path` were
-/// stored a second time to be read by nothing. `contentless_delete` keeps
-/// `DELETE` by rowid, which is how a payload's rows leave. `ask_fts` and
-/// `ask_body_fts` are read by column and keep theirs.
-pub const V47_NODES_FTS: &str = r#"
-DROP TABLE IF EXISTS nodes_fts;
-CREATE VIRTUAL TABLE nodes_fts USING fts5(
-    name, qualified_name, path, content='', contentless_delete=1, tokenize='unicode61'
-);
-"#;
-
 /// The version check behind every query's freshness note reads three short
 /// columns per file. In the table each sits on a page with that file's
 /// document; here they are together.
@@ -2896,7 +2884,6 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     V47_LITERAL_INDEXES,
     V47_EDGE_TABLES,
     V47_EDGE_SWAP,
-    V47_NODES_FTS,
     V47_PAYLOAD_VERSION_INDEX,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
@@ -2944,21 +2931,6 @@ fn without_sql_comments(sql: &str) -> String {
         .join("\n")
 }
 
-/// The indexes the current schema declares, read out of the DDL that creates
-/// them.
-///
-/// **Derived, because the alternative rotted once already.** `REQUIRED_SCHEMA`
-/// is a hand-written second copy of the column list and stayed correct only
-/// because a test compares it to a live store; an index list written the same
-/// way would need the same test and would have had none, which is precisely how
-/// `MIGRATION_V16_TO_V17` came to drop `idx_generation_files_cache_identity`
-/// and create no successor for it. Nothing reported that, because
-/// `validate_schema` checked columns and an index is not a column.
-///
-/// Parsing our own `const` is a real derivation rather than a guess: the text
-/// scanned is the text executed, in this crate, and
-/// `the_index_gate_reads_every_index_the_schema_creates` pins the parse against
-/// a store SQLite actually built.
 /// `batch` without its `CREATE INDEX` statements on relations v47 turned into
 /// views, for a rung re-run over a store that already has them.
 pub fn without_indexes_on_views(batch: &str) -> String {
@@ -3037,6 +3009,21 @@ pub fn declared_index_statements() -> Vec<String> {
     statements
 }
 
+/// The indexes the current schema declares, read out of the DDL that creates
+/// them.
+///
+/// **Derived, because the alternative rotted once already.** `REQUIRED_SCHEMA`
+/// is a hand-written second copy of the column list and stayed correct only
+/// because a test compares it to a live store; an index list written the same
+/// way would need the same test and would have had none, which is precisely how
+/// `MIGRATION_V16_TO_V17` came to drop `idx_generation_files_cache_identity`
+/// and create no successor for it. Nothing reported that, because
+/// `validate_schema` checked columns and an index is not a column.
+///
+/// Parsing our own `const` is a real derivation rather than a guess: the text
+/// scanned is the text executed, in this crate, and
+/// `the_index_gate_reads_every_index_the_schema_creates` pins the parse against
+/// a store SQLite actually built.
 pub fn declared_index_names() -> Vec<String> {
     let mut names: Vec<String> = declared_index_statements()
         .iter()

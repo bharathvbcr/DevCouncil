@@ -217,15 +217,6 @@ SELECT g.id          AS generation_id,
     ON g.id >= r.valid_from
    AND (r.valid_to IS NULL OR g.id < r.valid_to)
   JOIN payload_literals l ON l.payload_id = r.payload_id;
-DROP TABLE nodes_fts;
-CREATE VIRTUAL TABLE nodes_fts USING fts5(
-    name, qualified_name, path, tokenize='unicode61'
-);
-INSERT INTO nodes_fts (rowid, name, qualified_name, path)
-    SELECT (n.payload_id << 24) | n.ord_in_file, n.name, n.qualified_name, p.path
-      FROM payload_nodes n
-      JOIN file_payloads f ON f.payload_id = n.payload_id
-      JOIN paths p ON p.id = f.file_id;
 CREATE TABLE delta_bucket_deps (
     bucket_id INTEGER NOT NULL,
     file_id INTEGER NOT NULL,

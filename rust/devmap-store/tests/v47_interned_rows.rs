@@ -185,61 +185,94 @@ fn a_v45_store_with_reasons_and_no_rows_migrates_with_its_symbol_index() {
     let _ = fs::remove_dir_all(&dir);
 }
 
-fn index_keeps_its_own_text(conn: &Connection) -> bool {
-    conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE name = 'nodes_fts_content')",
-        [],
-        |row| row.get(0),
-    )
-    .unwrap()
+/// Waylode 0.2.0-beta.2 reads at schema 30 and is admitted by the floor, so
+/// what it sends must be answered. These are its statements for `status` and
+/// for a search, copied from its `db/generation.rs` and `db/query.rs`.
+#[test]
+fn a_schema_30_reader_is_answered_by_the_search_index() {
+    let dir = scratch("reader-30");
+    let db = dir.join("store.sqlite");
+    let store = Store::open(&db).unwrap();
+    commit(&store, &extractions(0));
+    let conn = Connection::open(&db).unwrap();
+    let count = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+
+    let symbols = count("SELECT COUNT(*) FROM payload_nodes");
+    assert!(symbols > 0);
+    for shadow in ["nodes_fts_content", "nodes_fts_docsize"] {
+        assert_eq!(count(&format!("SELECT COUNT(*) FROM {shadow}")), symbols);
+    }
+    assert_eq!(
+        count(
+            "SELECT COUNT(*)
+               FROM generations g
+               JOIN file_rows r
+                 ON g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)
+               JOIN payload_nodes n ON n.payload_id = r.payload_id
+               JOIN nodes_fts f ON f.rowid = ((n.payload_id << 24) | n.ord_in_file)
+              WHERE g.id = 1"
+        ),
+        symbols
+    );
+    let found: (String, String, String) = conn
+        .query_row(
+            "SELECT name, qualified_name, path
+               FROM nodes_fts
+              WHERE (nodes_fts.rowid >> 24) IN (
+                        SELECT r.payload_id
+                          FROM generations g
+                          JOIN file_rows r
+                            ON g.id >= r.valid_from
+                           AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                         WHERE g.id = 1)
+                AND nodes_fts MATCH '\"lib_0\"'
+              ORDER BY rowid
+              LIMIT 10",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )
+        .unwrap();
+    assert_eq!((found.0.as_str(), found.2.as_str()), ("lib_0", "lib.py"));
+    let _ = fs::remove_dir_all(&dir);
 }
 
-/// The symbol index is rebuilt without the text it copied, and one too damaged
-/// to rebuild is left for `repair_fts` rather than refusing the whole store.
+/// The migration carries the search index across unread, so one that is
+/// damaged neither blocks it nor costs the answers that never touch it.
 #[test]
-fn the_symbol_index_loses_its_text_and_a_damaged_one_waits_for_repair() {
+fn a_damaged_search_index_migrates_and_can_be_repaired() {
     let dir = scratch("fts");
-    for damaged in [false, true] {
-        let db = dir.join(format!("store-{damaged}.sqlite"));
-        {
-            let store = Store::open(&db).unwrap();
-            commit(&store, &extractions(0));
-        }
-        {
-            let conn = Connection::open(&db).unwrap();
-            conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
-            assert!(index_keeps_its_own_text(&conn), "the v45 layout");
-            if damaged {
-                let (root, page): (i64, i64) = conn
-                    .query_row(
-                        "SELECT rootpage, (SELECT page_size FROM pragma_page_size)
-                           FROM sqlite_master WHERE name = 'nodes_fts_docsize'",
-                        [],
-                        |row| Ok((row.get(0)?, row.get(1)?)),
-                    )
-                    .unwrap();
-                conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-                    .unwrap();
-                drop(conn);
-                let (root, page) = (root as u64, page as u64);
-                use std::os::unix::fs::FileExt;
-                let file = fs::OpenOptions::new().write(true).open(&db).unwrap();
-                file.write_all_at(&vec![0xff; page as usize], (root - 1) * page)
-                    .unwrap();
-            }
-        }
+    let db = dir.join("store.sqlite");
+    {
         let store = Store::open(&db).unwrap();
-        assert!(!moved_rows(&db)[0].is_empty(), "the edges read either way");
-        if damaged {
-            assert!(index_keeps_its_own_text(&Connection::open(&db).unwrap()));
-            store.repair_fts().unwrap();
-        }
-        assert!(!index_keeps_its_own_text(&Connection::open(&db).unwrap()));
-        let found = store.search_fts("lib_0", 10).unwrap();
-        assert_eq!(found.len(), 1, "damaged: {damaged}");
-        assert_eq!(found[0].2, "lib.py");
-        assert!(store.search_fts("no_such_symbol", 10).unwrap().is_empty());
+        commit(&store, &extractions(0));
     }
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
+        let (root, page): (i64, i64) = conn
+            .query_row(
+                "SELECT rootpage, (SELECT page_size FROM pragma_page_size)
+                   FROM sqlite_master WHERE name = 'nodes_fts_docsize'",
+                [],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .unwrap();
+        conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
+            .unwrap();
+        drop(conn);
+        let (root, page) = (root as u64, page as u64);
+        use std::os::unix::fs::FileExt;
+        let file = fs::OpenOptions::new().write(true).open(&db).unwrap();
+        file.write_all_at(&vec![0xff; page as usize], (root - 1) * page)
+            .unwrap();
+    }
+    let store = Store::open(&db).unwrap();
+    assert!(!moved_rows(&db)[0].is_empty(), "the edges read either way");
+    store.repair_fts().unwrap();
+    let found = store.search_fts("lib_0", 10).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].2, "lib.py");
+    assert!(store.search_fts("no_such_symbol", 10).unwrap().is_empty());
     let _ = fs::remove_dir_all(&dir);
 }
 

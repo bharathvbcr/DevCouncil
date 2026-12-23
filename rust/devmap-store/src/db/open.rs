@@ -668,7 +668,14 @@ impl Store {
             latest_extractions_rows_decoded: std::sync::atomic::AtomicU64::new(0),
         };
         if !read_only && stamped != 0 && stamped != CURRENT_SCHEMA_VERSION {
-            store.vouch_for_a_migrated_index()?;
+            // The migration has committed. A check that could not run leaves the
+            // index unvouched for, which the next reader or build looks into.
+            if let Err(error) = store.vouch_for_a_migrated_index() {
+                store.withhold_fts_vouch();
+                eprintln!(
+                    "devmap-store: could not check the search index after migrating: {error}"
+                );
+            }
         }
         Ok(store)
     }

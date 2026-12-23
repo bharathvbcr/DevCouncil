@@ -33,17 +33,17 @@ impl Store {
         };
         let read = || -> Result<Vec<(String, String, String)>> {
             let mut stmt = snapshot.prepare(&format!(
-                "SELECT n.name, n.qualified_name, p.path
+                "SELECT name, qualified_name, path
                      FROM nodes_fts
-                     CROSS JOIN payload_nodes n
-                       ON n.payload_id = {FTS_PAYLOAD_SQL} AND n.ord_in_file = {FTS_ORD_SQL}
-                     JOIN file_rows r ON r.payload_id = n.payload_id
-                     JOIN generations g
-                       ON g.id = ?1 AND g.id >= r.valid_from
-                      AND (r.valid_to IS NULL OR g.id < r.valid_to)
-                     JOIN paths p ON p.id = r.file_id
-                     WHERE nodes_fts MATCH ?2
-                     ORDER BY nodes_fts.rowid
+                     WHERE {FTS_PAYLOAD_SQL} IN (
+                               SELECT r.payload_id
+                                 FROM generations g
+                                 JOIN file_rows r
+                                   ON g.id >= r.valid_from
+                                  AND (r.valid_to IS NULL OR g.id < r.valid_to)
+                                WHERE g.id = ?1)
+                       AND nodes_fts MATCH ?2
+                     ORDER BY rowid
                      LIMIT ?3"
             ))?;
             let match_q = fts_match_query(query)?;

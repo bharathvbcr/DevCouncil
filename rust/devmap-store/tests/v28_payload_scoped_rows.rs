@@ -116,22 +116,6 @@ fn count(db: &Path, sql: &str) -> i64 {
         .unwrap_or_else(|error| panic!("{sql}: {error}"))
 }
 
-/// `temp.indexed(doc, terms)`: every term the symbol index holds for a rowid,
-/// by column and position. The index keeps no copy of its text, so the terms
-/// are what can be compared.
-fn read_indexed_terms(conn: &Connection) {
-    conn.execute_batch(
-        "DROP TABLE IF EXISTS temp.indexed;
-         DROP TABLE IF EXISTS temp.indexed_terms;
-         CREATE VIRTUAL TABLE temp.indexed_terms USING fts5vocab(main, nodes_fts, instance);
-         CREATE TEMP TABLE indexed AS
-         SELECT doc, group_concat(col || ':' || term, ' ' ORDER BY col, \"offset\", term) AS terms
-           FROM temp.indexed_terms GROUP BY doc;
-         DROP TABLE temp.indexed_terms;",
-    )
-    .unwrap();
-}
-
 /// Everything one generation reads through the compatibility views, by path
 /// text so the ids a store happens to have handed out do not matter.
 fn read_generation(conn: &Connection, generation: u32) -> Vec<String> {
@@ -153,11 +137,10 @@ fn read_generation(conn: &Connection, generation: u32) -> Vec<String> {
                 || '|' || d.unresolved_hi
            FROM generation_file_digests d JOIN paths p ON p.id = d.file_id
           WHERE d.generation_id = ?1",
-        "SELECT 'fts|' || t.terms
-           FROM nodes_fts_map m JOIN temp.indexed t ON t.doc = m.rowid_ref
+        "SELECT 'fts|' || f.name || '|' || f.qualified_name || '|' || f.path
+           FROM nodes_fts_map m JOIN nodes_fts f ON f.rowid = m.rowid_ref
           WHERE m.generation_id = ?1",
     ];
-    read_indexed_terms(conn);
     let mut rows = Vec::new();
     for sql in queries {
         let mut stmt = conn.prepare(sql).unwrap();
@@ -747,15 +730,14 @@ fn a_snapshot_held_across_commits_and_prunes_keeps_reading_its_generation() {
 
     let mut reader = Connection::open(&db).unwrap();
     let snapshot = reader.transaction().unwrap();
-    read_indexed_terms(&snapshot);
     let before = {
         let mut stmt = snapshot
             .prepare(
                 "SELECT 'node|' || n.qualified_name || '|' || n.span_start
                    FROM generation_nodes n WHERE n.generation_id = ?1
                  UNION ALL
-                 SELECT 'fts|' || t.terms
-                   FROM nodes_fts_map m JOIN temp.indexed t ON t.doc = m.rowid_ref
+                 SELECT 'fts|' || f.qualified_name
+                   FROM nodes_fts_map m JOIN nodes_fts f ON f.rowid = m.rowid_ref
                   WHERE m.generation_id = ?1
                  UNION ALL
                  SELECT 'literal|' || l.value FROM generation_literals l
@@ -788,15 +770,14 @@ fn a_snapshot_held_across_commits_and_prunes_keeps_reading_its_generation() {
         "the generation the reader began on is gone for every new connection"
     );
 
-    read_indexed_terms(&snapshot);
     let after = {
         let mut stmt = snapshot
             .prepare(
                 "SELECT 'node|' || n.qualified_name || '|' || n.span_start
                    FROM generation_nodes n WHERE n.generation_id = ?1
                  UNION ALL
-                 SELECT 'fts|' || t.terms
-                   FROM nodes_fts_map m JOIN temp.indexed t ON t.doc = m.rowid_ref
+                 SELECT 'fts|' || f.qualified_name
+                   FROM nodes_fts_map m JOIN nodes_fts f ON f.rowid = m.rowid_ref
                   WHERE m.generation_id = ?1
                  UNION ALL
                  SELECT 'literal|' || l.value FROM generation_literals l
@@ -1037,7 +1018,6 @@ struct FileRows {
 
 fn file_rows(db: &Path, generation: u32, path: &str) -> FileRows {
     let conn = Connection::open(db).unwrap();
-    read_indexed_terms(&conn);
     let collect = |sql: &str| -> Vec<String> {
         let mut rows: Vec<String> = conn
             .prepare(sql)
@@ -1061,12 +1041,9 @@ fn file_rows(db: &Path, generation: u32, path: &str) -> FileRows {
               WHERE l.generation_id = ?1 AND p.path = ?2",
         ),
         fts: collect(
-            "SELECT t.terms
-               FROM nodes_fts_map m JOIN temp.indexed t ON t.doc = m.rowid_ref
-               JOIN file_rows r ON r.payload_id = m.rowid_ref >> 24
-                AND r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
-               JOIN paths p ON p.id = r.file_id
-              WHERE m.generation_id = ?1 AND p.path = ?2",
+            "SELECT f.name || '|' || f.qualified_name
+               FROM nodes_fts_map m JOIN nodes_fts f ON f.rowid = m.rowid_ref
+              WHERE m.generation_id = ?1 AND f.path = ?2",
         ),
     }
 }

@@ -578,7 +578,7 @@ impl Store {
     ///
     /// Separated so in-place repair and the clean-clone fallback share the
     /// exact same symbol query and rowid encoding.
-    pub(super) fn populate_fts_in_tx(tx: &Connection) -> Result<()> {
+    fn populate_fts_in_tx(tx: &Connection) -> Result<()> {
         let collected = Self::read_fts_source_rows(tx)?;
         Self::insert_fts_rows(tx, &collected)
     }
@@ -645,15 +645,19 @@ impl Store {
         };
 
         let mut conn = lock_conn(&self.conn)?;
-        if !Self::relation_is_table(&conn, "nodes_fts")? {
-            return Err(refusal(
-                "this store has no `nodes_fts` table to repair; it is not a current \
-                 DevMap store — run `devmap build`",
-            ));
-        }
-        // The declared layout, not the stored one: a store whose index was too
-        // damaged to rebuild when it migrated still has the old one.
-        let definition = crate::schema::V47_NODES_FTS;
+        let definition: String = conn
+            .query_row(
+                "SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'nodes_fts'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| {
+                refusal(
+                    "this store has no `nodes_fts` table to repair; it is not a current \
+                     DevMap store — run `devmap build`",
+                )
+            })?;
 
         let is_corrupt = |error: &rusqlite::Error| {
             error.sqlite_error_code() == Some(rusqlite::ErrorCode::DatabaseCorrupt)
@@ -687,7 +691,14 @@ impl Store {
 
         let in_place = (|| -> Result<InPlaceOutcome> {
             let tx = conn.transaction()?;
-            if let Err(error) = tx.execute_batch(definition) {
+            if let Err(error) = tx.execute_batch("DROP TABLE nodes_fts") {
+                return if is_corrupt(&error) {
+                    Ok(InPlaceOutcome::NeedsCleanClone(error))
+                } else {
+                    Err(error)
+                };
+            }
+            if let Err(error) = tx.execute_batch(&definition) {
                 return if is_corrupt(&error) {
                     Ok(InPlaceOutcome::NeedsCleanClone(error))
                 } else {
@@ -752,7 +763,7 @@ impl Store {
             self.repair_fts_by_clean_clone(
                 &mut conn,
                 db_path,
-                definition,
+                &definition,
                 ask_definition.as_deref(),
                 ask_body_definition.as_deref(),
             )?;
