@@ -318,6 +318,34 @@ impl Store {
         Ok(true)
     }
 
+    /// Move the watermark a save recorded past what this process wrote after it
+    /// (prunes, the vacuum, the build's own history row), so the next build does
+    /// not read the whole index again over its predecessor's housekeeping.
+    /// Call under the writer lock. Without a whole-index watermark for the
+    /// latest generation there is nothing to move.
+    pub fn renew_fts_watermark(&self) -> rusqlite::Result<()> {
+        use rusqlite::OptionalExtension;
+        let conn = super::lock_conn(&self.conn)?;
+        if self.read_only || !Self::relation_is_table(&conn, "fts_integrity_watermark")? {
+            return Ok(());
+        }
+        let Some(latest) = Self::latest_generation_id_locked(&conn)? else {
+            return Ok(());
+        };
+        let verified: Option<i64> = conn
+            .query_row(
+                "SELECT generation_id FROM fts_integrity_watermark
+                  WHERE singleton = 1 AND whole_verified = 1",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if verified == Some(i64::from(latest)) {
+            Self::record_fts_watermark(&conn, self.db_path.as_deref(), latest, true)?;
+        }
+        Ok(())
+    }
+
     /// Persist a verified FTS5 integrity watermark for `generation_id` on
     /// writable connections. Strictly a no-op for in-memory, read-only, or
     /// immutable connections.
@@ -396,8 +424,17 @@ impl Store {
                     0,
                     0,
                 )?;
-                let busy: i64 =
-                    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0))?;
+                // A reader keeps the WAL from being emptied for as long as it
+                // reads. That case is handled below, so do not wait for it with
+                // the connection's own timeout.
+                let timeout: i64 = conn.query_row("PRAGMA busy_timeout", [], |row| row.get(0))?;
+                conn.busy_timeout(std::time::Duration::ZERO)?;
+                let truncated =
+                    conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |row| row.get(0));
+                conn.busy_timeout(std::time::Duration::from_millis(
+                    u64::try_from(timeout).unwrap_or(0),
+                ))?;
+                let busy: i64 = truncated?;
                 if busy != 0 {
                     checkpoint_busy = true;
                     break;

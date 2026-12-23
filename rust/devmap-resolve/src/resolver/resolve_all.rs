@@ -233,7 +233,9 @@ use super::*;
 /// `rust_call_unique_rung_declines` decline `RustOrigin::Glob` when no in-repo
 /// glob import in scope resolves to `target_file`. Stored Rust edges and
 /// unresolved rows are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "40";
+/// 41: a Swift name is vetoed as an SDK or prelude name only by a declaration
+/// its file can name, so stored Swift unresolved classes are stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "41";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///

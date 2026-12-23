@@ -34,7 +34,7 @@ use devmap_query::{
 };
 use devmap_resolve::model::ResolutionResult;
 use devmap_resolve::Resolver;
-use devmap_serve::mcp::{handle_line, StoreSlot};
+use devmap_serve::mcp::{handle_line, StoreSlot, ToolSet};
 use devmap_serve::{handle_stream, Daemon, DEFAULT_DRAIN_BATCH_LIMIT, PROTOCOL_VERSION};
 use devmap_store::{
     current_git_head, discovery_refusals, over_limit_inventory, GenerationWriteOpts, Store,
@@ -595,7 +595,8 @@ impl SuiteAState {
         let store = Arc::new(Store::open(&db_path).expect("open suite-a store"));
         let (extractions, resolution, gen_id) =
             build_generation_from_disk(&store, &root).expect("initial build");
-        let slot = Arc::new(StoreSlot::ready(&db_path, Arc::clone(&store)));
+        let slot =
+            Arc::new(StoreSlot::ready(&db_path, Arc::clone(&store)).with_tool_set(ToolSet::All));
         Self {
             root,
             shadow_root,
@@ -2359,7 +2360,8 @@ fn run_suite_b_scenario(
         }
 
         // 5. Cross-transport parity for `blast` and `suspects` (Direct == IPC == MCP)
-        let slot = Arc::new(StoreSlot::ready(&db_path, Arc::clone(&store)));
+        let slot =
+            Arc::new(StoreSlot::ready(&db_path, Arc::clone(&store)).with_tool_set(ToolSet::All));
         let direct_blast = normalize_transport_json(serde_json::to_value(&blast_last).unwrap());
         let ipc_blast_raw = match rt.block_on(ipc_request(
             "DualityCheck",
@@ -3720,7 +3722,9 @@ class Ledger:
 
     let store = Arc::new(Store::open_in_memory().expect("open in-memory store"));
     let _ = build_generation_from_disk(&store, root).expect("build generation");
-    let slot = Arc::new(StoreSlot::ready(root.join("index.db"), Arc::clone(&store)));
+    let slot = Arc::new(
+        StoreSlot::ready(root.join("index.db"), Arc::clone(&store)).with_tool_set(ToolSet::All),
+    );
 
     let edited = "class Ledger:\n    def keep(self):\n        return 2\n";
     let budget = 4_000u32;
