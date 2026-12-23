@@ -486,15 +486,17 @@ fn a_new_refusal_with_no_source_change_is_not_still_current() {
 fn a_standing_manifest_refusal_keeps_the_warm_path_warm() {
     let root = fixture("warm-standing");
     std::fs::write(root.join("a.py"), "def a():\n    return 1\n").unwrap();
-    std::fs::create_dir_all(root.join("build/m")).unwrap();
-    std::fs::write(root.join("build/m/go.mod"), "module example.com/m\n").unwrap();
-    if !lock(&root.join("build/m/go.mod")) {
+    // Not under `build/`: an untracked build-output directory is pruned by the
+    // path policy, so a manifest there is never read and cannot be refused.
+    std::fs::create_dir_all(root.join("mods/m")).unwrap();
+    std::fs::write(root.join("mods/m/go.mod"), "module example.com/m\n").unwrap();
+    if !lock(&root.join("mods/m/go.mod")) {
         return;
     }
     let first = json(&root, &["--json", "build", "."]);
     let second = json(&root, &["--json", "build", "."]);
     let status = json(&root, &["--json", "status"]);
-    unlock(&root.join("build/m/go.mod"));
+    unlock(&root.join("mods/m/go.mod"));
     assert_eq!(
         first["discovery_refused_files"], 1,
         "fixture precondition: the refusal is recorded: {first}"
@@ -519,7 +521,9 @@ fn many_manifest_refusals_are_counted_in_full_and_sampled_honestly() {
     std::fs::write(root.join("a.py"), "def a():\n    return 1\n").unwrap();
     let mut locked = Vec::new();
     for index in 0..MANY {
-        let dir = root.join(format!("build/m{index:03}"));
+        // Not under `build/`: an untracked build-output directory is pruned by the
+        // path policy, so a manifest there is never read and cannot be refused.
+        let dir = root.join(format!("mods/m{index:03}"));
         std::fs::create_dir_all(&dir).unwrap();
         let manifest = dir.join("go.mod");
         std::fs::write(&manifest, format!("module example.com/m{index}\n")).unwrap();
