@@ -64,6 +64,12 @@ async fn an_untracked_registry_answers_across_its_repositories_with_every_root_n
         search["source_freshness"]["fresh"].is_null(),
         "no tree was walked, so freshness is not claimed: {search}"
     );
+    assert!(
+        search["source_freshness"]["reason"]
+            .as_str()
+            .is_some_and(|why| why.contains("`devmap workspace list --check-freshness`")),
+        "`workspace list` walks no tree without the flag: {search}"
+    );
     assert_eq!(search["repos_queried"], json!(2), "{search}");
     let from_lib = search["items"]
         .as_array()
