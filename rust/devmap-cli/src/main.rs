@@ -93,6 +93,9 @@ macro_rules! outln {
     };
 }
 
+#[cfg(test)]
+include!("../../testsupport/scratch.rs");
+
 mod agent_install;
 mod agents;
 mod cache_archive;

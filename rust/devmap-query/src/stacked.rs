@@ -9054,17 +9054,7 @@ mod tests {
     #[cfg(feature = "parse")]
     fn temp_repo_dir(tag: &str) -> PathBuf {
         hold_git_path_shared();
-        static NEXT: AtomicU64 = AtomicU64::new(1);
-        let id = NEXT.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "devmap-stacked-test-{}-{}-{}",
-            tag,
-            std::process::id(),
-            id
-        ));
-        let _ = remove_readonly_tree(&dir);
-        fs::create_dir_all(&dir).unwrap();
-        dir
+        crate::testdir::create(&format!("stacked-{tag}"))
     }
 
     #[cfg(feature = "parse")]

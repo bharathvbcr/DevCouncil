@@ -1607,12 +1607,7 @@ mod tests {
     use std::sync::atomic::{AtomicU64, Ordering};
 
     fn scratch_path(tag: &str) -> PathBuf {
-        static SEQ: AtomicU64 = AtomicU64::new(1);
-        let id = SEQ.fetch_add(1, Ordering::Relaxed);
-        std::env::temp_dir().join(format!(
-            "devmap-merge-queue-test-{tag}-{}-{id}",
-            std::process::id()
-        ))
+        crate::testdir::unused_path(&format!("merge-queue-{tag}"))
     }
 
     fn build_csr(node_count: u32, edges: &[(u32, u32)]) -> CsrGraphReader {

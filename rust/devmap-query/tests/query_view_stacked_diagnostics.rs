@@ -4,7 +4,6 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use devmap_analyze::analyze;
 use devmap_extract::extract_file;
@@ -14,30 +13,15 @@ use devmap_query::{
 use devmap_resolve::Resolver;
 use devmap_store::{GenerationWriteOpts, Store};
 
-static NEXT_ID: AtomicU64 = AtomicU64::new(1);
-
 struct TempDirGuard(PathBuf);
 
 impl TempDirGuard {
     fn new(label: &str) -> Self {
-        let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!(
-            "devmap-query-view-{label}-{}-{id}",
-            std::process::id()
-        ));
-        let _ = std::fs::remove_dir_all(&dir);
-        std::fs::create_dir_all(&dir).expect("create temp dir");
-        Self(dir)
+        Self(crate::testdir::create(&format!("query-view-{label}")))
     }
 
     fn path(&self) -> &Path {
         &self.0
-    }
-}
-
-impl Drop for TempDirGuard {
-    fn drop(&mut self) {
-        let _ = std::fs::remove_dir_all(&self.0);
     }
 }
 

@@ -4,22 +4,11 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
 
 fn temp_root(tag: &str) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .expect("clock must be after epoch")
-        .as_nanos();
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let root = std::env::temp_dir().join(format!(
-        "devmap-bloat-intel-{tag}-{}-{stamp}-{seq}",
-        std::process::id()
-    ));
+    let root = crate::testdir::create(&format!("bloat-intel-{tag}"));
     fs::create_dir_all(root.join("src")).expect("create fixture tree");
     root
 }

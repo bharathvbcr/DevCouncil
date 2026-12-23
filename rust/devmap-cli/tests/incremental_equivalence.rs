@@ -76,7 +76,7 @@ fn dead(root: &std::path::Path) -> Vec<String> {
 /// cold, and require the graphs to be equal.
 #[test]
 fn an_incremental_build_equals_a_cold_build() {
-    let root = std::env::temp_dir().join(format!("devmap-incr-{}", std::process::id()));
+    let root = crate::testdir::create("incr");
     let src = root.join("src");
     std::fs::create_dir_all(&src).unwrap();
     std::fs::write(src.join("a.py"), "def a():\n    return helper()\n").unwrap();
@@ -132,8 +132,7 @@ fn an_incremental_build_equals_a_cold_build() {
 /// the dead-code rows a consumer reads.
 #[test]
 fn an_incremental_build_equals_a_cold_build_in_analysis_too() {
-    let root = std::env::temp_dir().join(format!("devmap-incr-analysis-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = crate::testdir::create("incr-analysis");
     let src = root.join("src");
     std::fs::create_dir_all(&src).unwrap();
 
@@ -403,8 +402,7 @@ fn drop_stored_edges(root: &std::path::Path, keep_source: &str, drop_count: usiz
 /// cold answer rather than a mix of two kernels.
 #[test]
 fn a_generation_from_an_older_extractor_is_rebuilt_not_refused() {
-    let root = std::env::temp_dir().join(format!("devmap-aged-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = crate::testdir::create("aged");
     write_fixture(&root.join("src"), 20);
     build(&root);
 
@@ -421,7 +419,7 @@ fn a_generation_from_an_older_extractor_is_rebuilt_not_refused() {
     .unwrap();
     build(&root);
 
-    let scratch = std::env::temp_dir().join(format!("devmap-aged-cold-{}", std::process::id()));
+    let scratch = crate::testdir::create("aged-cold");
     assert_eq!(
         generation(&root),
         cold_generation(&root, &scratch),
@@ -447,8 +445,7 @@ fn a_generation_from_an_older_extractor_is_rebuilt_not_refused() {
 /// than from the generation before it.
 #[test]
 fn stored_edges_that_disagree_with_a_fresh_resolution_are_replaced_not_carried() {
-    let root = std::env::temp_dir().join(format!("devmap-drift-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = crate::testdir::create("drift");
     write_fixture(&root.join("src"), 20);
     build(&root);
 
@@ -461,7 +458,7 @@ fn stored_edges_that_disagree_with_a_fresh_resolution_are_replaced_not_carried()
     .unwrap();
     build(&root);
 
-    let scratch = std::env::temp_dir().join(format!("devmap-drift-cold-{}", std::process::id()));
+    let scratch = crate::testdir::create("drift-cold");
     assert_eq!(
         generation(&root),
         cold_generation(&root, &scratch),
@@ -476,8 +473,7 @@ fn stored_edges_that_disagree_with_a_fresh_resolution_are_replaced_not_carried()
 /// unknown is not a match. Fail closed: rebuild rather than reuse.
 #[test]
 fn a_generation_with_no_recorded_identity_is_rebuilt_not_reused() {
-    let root = std::env::temp_dir().join(format!("devmap-nullid-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = crate::testdir::create("nullid");
     write_fixture(&root.join("src"), 20);
     build(&root);
 
@@ -491,7 +487,7 @@ fn a_generation_with_no_recorded_identity_is_rebuilt_not_reused() {
     .unwrap();
     build(&root);
 
-    let scratch = std::env::temp_dir().join(format!("devmap-nullid-cold-{}", std::process::id()));
+    let scratch = crate::testdir::create("nullid-cold");
     assert_eq!(
         generation(&root),
         cold_generation(&root, &scratch),
@@ -534,8 +530,8 @@ impl Lcg {
 /// path might diverge, which is the part that kept being wrong.
 #[test]
 fn an_incremental_build_equals_a_cold_build_under_random_churn() {
-    let root = std::env::temp_dir().join(format!("devmap-churn-{}", std::process::id()));
-    let scratch = std::env::temp_dir().join(format!("devmap-churn-cold-{}", std::process::id()));
+    let root = crate::testdir::create("churn");
+    let scratch = crate::testdir::create("churn-cold");
     let _ = std::fs::remove_dir_all(&root);
     let src = root.join("src");
     write_fixture(&src, 12);
@@ -672,8 +668,7 @@ fn an_incremental_build_equals_a_cold_build_under_random_churn() {
 /// builds.
 #[test]
 fn an_explicit_affected_list_over_an_aged_store_still_equals_a_cold_build() {
-    let root = std::env::temp_dir().join(format!("devmap-explicit-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = crate::testdir::create("explicit");
     write_fixture(&root.join("src"), 20);
     build(&root);
 
@@ -697,7 +692,7 @@ fn an_explicit_affected_list_over_an_aged_store_still_equals_a_cold_build() {
         String::from_utf8_lossy(&out.stderr)
     );
 
-    let scratch = std::env::temp_dir().join(format!("devmap-explicit-cold-{}", std::process::id()));
+    let scratch = crate::testdir::create("explicit-cold");
     assert_eq!(
         generation(&root),
         cold_generation(&root, &scratch),
@@ -725,8 +720,7 @@ fn an_explicit_affected_list_over_an_aged_store_still_equals_a_cold_build() {
 /// file with the contents it already had.
 #[test]
 fn an_unchanged_tree_over_an_aged_store_is_still_rebuilt() {
-    let root = std::env::temp_dir().join(format!("devmap-unchanged-aged-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&root);
+    let root = crate::testdir::create("unchanged-aged");
     write_fixture(&root.join("src"), 20);
     build(&root);
 
@@ -736,8 +730,7 @@ fn an_unchanged_tree_over_an_aged_store_is_still_rebuilt() {
     // Not one byte of the tree changes.
     build(&root);
 
-    let scratch =
-        std::env::temp_dir().join(format!("devmap-unchanged-aged-cold-{}", std::process::id()));
+    let scratch = crate::testdir::create("unchanged-aged-cold");
     assert_eq!(
         generation(&root),
         cold_generation(&root, &scratch),

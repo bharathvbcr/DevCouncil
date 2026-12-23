@@ -4268,7 +4268,6 @@ fn backup_beside(path: &Path, content: &[u8]) -> io::Result<PathBuf> {
 #[cfg(test)]
 mod plugin_asset_tests {
     use super::*;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     /// Absolute on the platform under test (see `claude::absolute_fixture_slashed`).
     const EXE: &str = if cfg!(windows) {
@@ -4280,16 +4279,7 @@ mod plugin_asset_tests {
     const DRIVE: &str = if cfg!(windows) { "C:" } else { "" };
 
     fn scratch(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "devmap-plugin-assets-{label}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+        crate::testdir::create(&format!("plugin-assets-{label}"))
     }
 
     fn plan_assets(plugin: &Path, read_only: bool, force: bool) -> anyhow::Result<PluginAssets> {
@@ -4730,7 +4720,6 @@ pub(crate) fn registered_devmap_command(
 mod tests {
     use super::*;
     use clap::ValueEnum;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     /// An executable path that is absolute on the platform under test.
     fn fixture_exe(unix_path: &str) -> PathBuf {
@@ -4738,16 +4727,7 @@ mod tests {
     }
 
     fn scratch(label: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "devmap-integrate-{label}-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        fs::create_dir_all(&dir).unwrap();
-        dir
+        crate::testdir::create(&format!("integrate-{label}"))
     }
 
     /// The name clap accepts for a host and the name this code prints for it

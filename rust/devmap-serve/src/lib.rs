@@ -1,3 +1,6 @@
+#[cfg(test)]
+include!("../../testsupport/scratch.rs");
+
 pub mod admission;
 mod binary_identity;
 #[cfg(test)]

@@ -18,23 +18,9 @@ use rusqlite::Connection;
 use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 fn tmp_dir(label: &str) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let stamp = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap()
-        .as_nanos();
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "devmap-v43-{label}-{}-{stamp}-{seq}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+    testdir::create(&format!("v43-buckets-{label}"))
 }
 
 fn run_pipeline(
@@ -341,3 +327,5 @@ fn incremental_generation_and_delta_store_buckets_stay_accurate() {
     let after_remove = delta.load_scoped_attribution_buckets().unwrap();
     assert!(after_remove.is_empty());
 }
+
+include!("../../testsupport/scratch.rs");

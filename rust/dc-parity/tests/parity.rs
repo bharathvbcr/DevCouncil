@@ -117,9 +117,7 @@ fn cli_json_output_and_exit_codes() {
 fn live_probes_with_fake_binaries_and_vendor_check_mismatches() {
     use std::os::unix::fs::PermissionsExt;
 
-    let tmp = std::env::temp_dir().join(format!("dc-parity-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
+    let tmp = testdir::create("parity");
 
     let owner = OwnerSchemas::compiled();
 
@@ -312,11 +310,7 @@ fn live_probes_with_fake_binaries_and_vendor_check_mismatches() {
 #[test]
 fn manifest_rejects_missing_or_mismatched_host_contract_version() {
     let owner = OwnerSchemas::compiled();
-    let tmp = std::env::temp_dir().join(format!(
-        "dc-parity-manifest-host-contract-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let tmp = testdir::create("parity-host");
     let manifest_dir = tmp.join("protocols").join("schema-versions");
     std::fs::create_dir_all(&manifest_dir).unwrap();
     let manifest_path = manifest_dir.join("v1.json");
@@ -375,11 +369,7 @@ fn manifest_rejects_missing_or_mismatched_host_contract_version() {
 #[test]
 fn manifest_rejects_missing_or_mismatched_csr_graph_version() {
     let owner = OwnerSchemas::compiled();
-    let tmp = std::env::temp_dir().join(format!(
-        "dc-parity-manifest-csr-graph-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let tmp = testdir::create("parity-csr");
     let manifest_dir = tmp.join("protocols").join("schema-versions");
     std::fs::create_dir_all(&manifest_dir).unwrap();
     let manifest_path = manifest_dir.join("v1.json");
@@ -437,12 +427,7 @@ fn devmap_probe_rejects_missing_or_mismatched_host_contract_version() {
     use std::os::unix::fs::PermissionsExt;
 
     let owner = OwnerSchemas::compiled();
-    let tmp = std::env::temp_dir().join(format!(
-        "dc-parity-devmap-host-contract-{}",
-        std::process::id()
-    ));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
+    let tmp = testdir::create("parity-devmap-host");
 
     let make_script = |name: &str, body: &str| -> PathBuf {
         let p = tmp.join(name);
@@ -519,8 +504,7 @@ fn devmap_probe_rejects_missing_or_mismatched_host_contract_version() {
 #[test]
 fn pin_checks_detect_drift_across_all_newly_added_constants_and_vendored_host_contract() {
     let owner = OwnerSchemas::compiled();
-    let tmp = std::env::temp_dir().join(format!("dc-parity-pin-drift-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
+    let tmp = testdir::create("parity-pin-drift");
     let fake_dc = tmp.join("DevCouncil");
     let fake_manvi = tmp.join("Manvi");
     std::fs::create_dir_all(fake_dc.join("protocols/schema-versions")).unwrap();
@@ -828,9 +812,7 @@ fn pin_checks_detect_drift_across_all_newly_added_constants_and_vendored_host_co
 
 #[test]
 fn manvi_pin_checks_dc_verify_schema_and_flags_stale_pin() {
-    let tmp = std::env::temp_dir().join(format!("dc-parity-pin-test-{}", std::process::id()));
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).unwrap();
+    let tmp = testdir::create("parity-pin");
 
     let owner = OwnerSchemas::compiled();
     let fake_dc = tmp.join("DevCouncil");
@@ -1027,3 +1009,5 @@ fn manvi_pin_checks_dc_verify_schema_and_flags_stale_pin() {
 
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+include!("../../testsupport/scratch.rs");

@@ -296,14 +296,7 @@ fn bloat_and_graph_intel_surface_partial_corpus_caveats_on_precomputed_and_live_
     };
 
     // 1. Persisted store with precomputed intel (exercises bloat + precomputed graph_intel).
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .expect("clock after epoch")
-        .as_nanos();
-    let db = std::env::temp_dir().join(format!(
-        "devmap-bloat-intel-partial-{}-{stamp}.sqlite",
-        std::process::id()
-    ));
+    let db = crate::testdir::create("bloat-partial").join("store.sqlite");
     let precomputed_store = Store::open(&db).expect("open precomputed store");
     precomputed_store
         .save_generation(&extractions, &resolution, &analysis)

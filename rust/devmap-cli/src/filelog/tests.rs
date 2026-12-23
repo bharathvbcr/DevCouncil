@@ -21,15 +21,7 @@ const DAY: u64 = 86_400;
 const NOW: u64 = 1_795_860_000;
 
 fn scratch(label: &str) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let dir = std::env::temp_dir().join(format!(
-        "devmap-filelog-{label}-{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir
+    crate::testdir::create(&format!("filelog-{label}"))
 }
 
 fn touch(dir: &Path, name: &str, bytes: usize, mtime: SystemTime) -> PathBuf {

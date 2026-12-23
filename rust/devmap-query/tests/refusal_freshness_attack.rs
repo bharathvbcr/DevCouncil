@@ -10,7 +10,6 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use devmap_analyze::analyze;
 use devmap_extract::extract_tree_with_report;
@@ -27,15 +26,9 @@ const DUP2: &str = "def twin_two(y):\n    acc = 0\n    for thing in y:\n        
 const LITS: &str = "NEEDLE = \"needle-literal-xyz\"\n\n\ndef uses():\n    return NEEDLE\n";
 
 fn tmp_dir(label: &str) -> PathBuf {
-    static COUNTER: AtomicU64 = AtomicU64::new(0);
-    let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
-    let dir = std::env::temp_dir().join(format!(
-        "devmap-refusal-fresh-{label}-{}-{seq}",
-        std::process::id()
-    ));
-    let _ = fs::remove_dir_all(&dir);
-    fs::create_dir_all(&dir).unwrap();
-    dir.canonicalize().unwrap()
+    crate::testdir::create(&format!("refusal-{label}"))
+        .canonicalize()
+        .unwrap()
 }
 
 fn git(root: &Path, args: &[&str]) {

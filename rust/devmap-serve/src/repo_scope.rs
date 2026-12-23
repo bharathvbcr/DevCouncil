@@ -1560,16 +1560,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     fn scratch_file(tag: &str) -> PathBuf {
-        let dir = std::env::temp_dir().join(format!(
-            "devmap-store-lru-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-        std::fs::create_dir_all(&dir).unwrap();
-        let file = dir.join("store.sqlite");
+        let file = crate::testdir::create(&format!("store-lru-{tag}")).join("store.sqlite");
         std::fs::write(&file, b"first").unwrap();
         file
     }
@@ -2056,14 +2047,7 @@ mod tests {
     }
 
     fn setup_stacked_lane_fixture(tag: &str) -> (PathBuf, PathBuf) {
-        let root = std::env::temp_dir().join(format!(
-            "devmap-lane-cache-{tag}-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
+        let root = crate::testdir::create(&format!("lane-cache-{tag}"));
         let anchor = root.join("anchor");
         std::fs::create_dir_all(anchor.join("src")).unwrap();
         std::fs::write(
