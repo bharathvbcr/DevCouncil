@@ -1,5 +1,4 @@
-#[path = "../../devmap-store/tests/support/v45_shape.rs"]
-mod v45_shape;
+use crate::attack_dsr_quarantine_ownership::v45_shape;
 
 use std::process::Command;
 

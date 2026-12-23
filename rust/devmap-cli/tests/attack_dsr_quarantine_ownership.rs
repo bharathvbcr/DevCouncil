@@ -139,7 +139,7 @@ fn a_store_that_fails_to_open_corrupt_is_refused_for_another_worktree_by_a_relat
 #[path = "../../devmap-store/tests/support/v27_shape.rs"]
 mod v27_shape;
 #[path = "../../devmap-store/tests/support/v45_shape.rs"]
-mod v45_shape;
+pub(crate) mod v45_shape;
 
 /// What a refused build must leave of another worktree's schema-27 store.
 struct Schema27Store {
