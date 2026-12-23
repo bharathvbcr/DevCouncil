@@ -35,13 +35,14 @@ func lineReadings(command string) (readings []string, truncated bool) {
 // `repeat` and its count. They have no options, so the word behind them is the
 // command, and what it may do is judged as if it stood alone.
 func zshPrefix(words []shellWord, i int) int {
-	if words[i].quotedHead {
-		return 0
-	}
-	switch words[i].text {
-	case "noglob", "nocorrect", "-":
+	switch text := words[i].text; {
+	case text == "noglob" || text == "-":
 		return 1
-	case "repeat":
+	case words[i].quotedHead:
+		// The other two are reserved words, which a quoted word is not.
+	case text == "nocorrect":
+		return 1
+	case text == "repeat":
 		// The count may be written `$(( 1 + 1 ))`, which is several words here.
 		n, open := 2, 0
 		for j := i + 1; j < len(words); j++ {

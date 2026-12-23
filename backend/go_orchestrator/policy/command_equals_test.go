@@ -109,8 +109,8 @@ func TestAPrefixOfZshLeavesTheCommandItsJudgement(t *testing.T) {
 	for _, tt := range refusedPrograms {
 		want := gate.EvaluateCommand(tt.program+" "+tt.rest, nil)
 		for _, prefix := range prefixes {
-			if tt.program == "eval" && (strings.Contains(prefix, "time") || strings.HasPrefix(prefix, "e") || strings.ContainsAny(prefix, "!{d")) {
-				continue // behind these a plain eval is not found either
+			if tt.program == "eval" && strings.ContainsAny(prefix, "!{d") {
+				continue // behind a reserved word a plain eval is not found either
 			}
 			for _, before := range []string{"", "="} {
 				line := prefix + before + tt.program + " " + tt.rest
@@ -144,6 +144,58 @@ func TestAPrefixOfZshLeavesTheCommandItsJudgement(t *testing.T) {
 		want := gate.evaluate(line, nil, 0)
 		if got := gate.EvaluateCommand(line, nil); !sameAnswer(got, want) || got.Severity == Hard {
 			t.Errorf("%q: %+v", line, got)
+		}
+	}
+}
+
+// Quoting the name of a wrapper changes nothing about what it runs.
+func TestAQuotedWrapperIsTheWrapper(t *testing.T) {
+	gate := CommandGate{HardRules: true, Root: t.TempDir()}
+	spell := []func(string) string{
+		func(w string) string { return `"` + w + `"` },
+		func(w string) string { return "'" + w + "'" },
+		func(w string) string { return `\` + w },
+		func(w string) string { return `"` + w[:1] + `"` + w[1:] },
+		func(w string) string { return `"/usr/bin/` + w + `"` },
+	}
+	for wrapper := range commandWrappers {
+		if strings.HasPrefix(wrapper, "-") {
+			continue
+		}
+		for _, tt := range refusedPrograms {
+			plain := gate.EvaluateCommand(wrapper+" "+tt.program+" "+tt.rest, nil)
+			for _, quoted := range spell {
+				line := "FOO=1 " + quoted(wrapper) + " " + tt.program + " " + tt.rest
+				if got := gate.EvaluateCommand(line, nil); severer(plain, got) || refusesForWhatItDoes(plain) && got.Rule != plain.Rule {
+					t.Errorf("%q: %s %s, want %s %s", line, got.Severity, got.Rule, plain.Severity, plain.Rule)
+				}
+			}
+		}
+		for _, command := range []string{"rm -rf /", "tee .env", "cp a /etc/x"} {
+			want, err := RedirectWrites(wrapper + " " + command)
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, quoted := range spell {
+				got, err := RedirectWrites(quoted(wrapper) + " " + command)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if !reflect.DeepEqual(got.Targets, want.Targets) || got.Opaque != want.Opaque || (got.Unjudged == "") != (want.Unjudged == "") {
+					t.Errorf("%s %s: %+v, want %+v", quoted(wrapper), command, got, want)
+				}
+			}
+		}
+	}
+	for _, line := range []string{"time eval ls", "exec eval ls", `"builtin" eval ls`, `\command eval ls`, "exec -a x eval ls", "time -p eval ls", `"noglob" eval ls`, `\eval ls`} {
+		if d := gate.EvaluateCommand(line, nil); d.Rule != RuleCommandReparse || d.Severity != Hard {
+			t.Errorf("%q: %+v, want what a plain eval gets", line, d)
+		}
+	}
+	// What is quoted and no wrapper is what it was, and so is a name that is only mentioned.
+	for _, line := range []string{`"FOO=1" ls`, `"then" ls`, `">" ls`, `"repeat" 1 ls`, "command -v eval", "time ls eval", "echo time eval", `grep "env" a.txt`} {
+		if d := gate.EvaluateCommand(line, nil); d.Severity == Hard {
+			t.Errorf("%q: %+v", line, d)
 		}
 	}
 }
