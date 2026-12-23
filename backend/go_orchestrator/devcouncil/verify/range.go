@@ -118,14 +118,15 @@ type RangeResult struct {
 	BaseSHA  string `json:"base_sha"`
 	HeadSHA  string `json:"head_sha"`
 
-	DiffEmpty        bool                 `json:"diff_empty"`
-	ChangedFiles     []string             `json:"changed_files,omitempty"`
-	UnscannedPaths   []string             `json:"unscanned_paths,omitempty"`
-	SensitiveFiles   []string             `json:"sensitive_files,omitempty"`
-	DependencyFiles  []string             `json:"dependency_files,omitempty"`
-	BinarySuppressed []string             `json:"binary_suppressed,omitempty"`
-	BinaryPaths      []string             `json:"binary_paths,omitempty"`
-	MovedGitlinks    []proc.GitlinkChange `json:"moved_gitlinks,omitempty"`
+	DiffEmpty         bool                 `json:"diff_empty"`
+	ChangedFiles      []string             `json:"changed_files,omitempty"`
+	FirstChangedLines map[string]int       `json:"first_changed_lines,omitempty"`
+	UnscannedPaths    []string             `json:"unscanned_paths,omitempty"`
+	SensitiveFiles    []string             `json:"sensitive_files,omitempty"`
+	DependencyFiles   []string             `json:"dependency_files,omitempty"`
+	BinarySuppressed  []string             `json:"binary_suppressed,omitempty"`
+	BinaryPaths       []string             `json:"binary_paths,omitempty"`
+	MovedGitlinks     []proc.GitlinkChange `json:"moved_gitlinks,omitempty"`
 
 	Gaps             []Gap `json:"gaps,omitempty"`
 	BlockingGapCount int   `json:"blocking_gap_count"`
@@ -157,6 +158,79 @@ type PrecomputedRangeHandoff struct {
 	HeadSHA      string      `json:"head_sha"`
 	GateMode     string      `json:"gate_mode"`
 	Result       RangeResult `json:"result"`
+}
+
+// ParseFirstChangedLines extracts the first positive new-side line number for
+// each changed file in a unified git diff. Returns nil when no positive lines
+// are found.
+func ParseFirstChangedLines(diff string) map[string]int {
+	if strings.TrimSpace(diff) == "" {
+		return nil
+	}
+	out := make(map[string]int)
+	curFile := ""
+	curLine := 0
+	for _, raw := range strings.Split(strings.ReplaceAll(diff, "\r\n", "\n"), "\n") {
+		if strings.HasPrefix(raw, "diff --git ") {
+			curFile = ""
+			curLine = 0
+			continue
+		}
+		if strings.HasPrefix(raw, "+++ b/") {
+			curFile = normalizeSlashPath(strings.TrimPrefix(raw, "+++ b/"))
+			curLine = 0
+			continue
+		}
+		if strings.HasPrefix(raw, "+++ /dev/null") {
+			curFile = ""
+			curLine = 0
+			continue
+		}
+		if curFile == "" {
+			continue
+		}
+		if strings.HasPrefix(raw, "@@ ") {
+			plus := strings.Index(raw, " +")
+			if plus < 0 {
+				continue
+			}
+			rest := raw[plus+2:]
+			end := strings.IndexAny(rest, ", ")
+			if end < 0 {
+				continue
+			}
+			n := 0
+			for i := 0; i < end; i++ {
+				c := rest[i]
+				if c < '0' || c > '9' {
+					n = 0
+					break
+				}
+				n = n*10 + int(c-'0')
+			}
+			curLine = n
+			if n > 0 {
+				if _, exists := out[curFile]; !exists {
+					out[curFile] = n
+				}
+			}
+			continue
+		}
+		if curLine > 0 {
+			if strings.HasPrefix(raw, "+") && !strings.HasPrefix(raw, "+++") {
+				if prev, exists := out[curFile]; !exists || prev == 0 {
+					out[curFile] = curLine
+				}
+				curLine++
+			} else if strings.HasPrefix(raw, " ") {
+				curLine++
+			}
+		}
+	}
+	if len(out) == 0 {
+		return nil
+	}
+	return out
 }
 
 // IsSensitivePRPath reports whether path controls gate policy, git diff
@@ -714,22 +788,23 @@ func RunRange(ctx context.Context, in RangeInput) RangeResult {
 	}
 
 	res := RangeResult{
-		GateMode:         mode,
-		BaseSHA:          in.BaseSHA,
-		HeadSHA:          in.HeadSHA,
-		DiffEmpty:        in.State.Empty,
-		ChangedFiles:     copySorted(in.State.Changed),
-		UnscannedPaths:   copySorted(in.State.UnscannedPaths),
-		SensitiveFiles:   copySorted(in.State.SensitiveFiles),
-		DependencyFiles:  copySorted(in.State.DependencyFiles),
-		BinarySuppressed: copySorted(in.State.BinarySuppressed),
-		BinaryPaths:      copySorted(in.State.BinaryPaths),
-		MovedGitlinks:    append([]proc.GitlinkChange(nil), in.State.MovedGitlinks...),
-		Gaps:             []Gap{},
-		StubAllowed:      []Gap{},
-		RigorApplied:     []string{},
-		Degraded:         []RangeDegraded{},
-		Checks:           []CheckStatus{},
+		GateMode:          mode,
+		BaseSHA:           in.BaseSHA,
+		HeadSHA:           in.HeadSHA,
+		DiffEmpty:         in.State.Empty,
+		ChangedFiles:      copySorted(in.State.Changed),
+		FirstChangedLines: ParseFirstChangedLines(in.State.Diff),
+		UnscannedPaths:    copySorted(in.State.UnscannedPaths),
+		SensitiveFiles:    copySorted(in.State.SensitiveFiles),
+		DependencyFiles:   copySorted(in.State.DependencyFiles),
+		BinarySuppressed:  copySorted(in.State.BinarySuppressed),
+		BinaryPaths:       copySorted(in.State.BinaryPaths),
+		MovedGitlinks:     append([]proc.GitlinkChange(nil), in.State.MovedGitlinks...),
+		Gaps:              []Gap{},
+		StubAllowed:       []Gap{},
+		RigorApplied:      []string{},
+		Degraded:          []RangeDegraded{},
+		Checks:            []CheckStatus{},
 	}
 
 	if mode == "off" {

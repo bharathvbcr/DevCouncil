@@ -233,6 +233,57 @@ func TestEvaluateStructuralDiagnosticsFailsClosedOnIncomplete(t *testing.T) {
 	}
 }
 
+func TestEvaluateStructuralDiagnosticsPopulatesPositiveLineNumbers(t *testing.T) {
+	diag := sampleDiagnosticsEnvelope()
+	// Add a dead symbol without Evidence.FirstLine to test changed-line fallback.
+	diag.Dead.Items = append(diag.Dead.Items, devmap.DeadSymbol{
+		Name:       "NoEvidenceDead",
+		FilePath:   "pkg/changed.go",
+		Confidence: 0.8,
+	})
+
+	changedLines := map[string]int{"pkg/changed.go": 42}
+	res := EvaluateStructuralDiagnosticsWithLines("T-LINES", diag, nil, []string{"pkg/changed.go"}, "advisory", changedLines)
+	if len(res.Gaps) == 0 {
+		t.Fatalf("expected structural gaps, got none")
+	}
+	for _, g := range res.Gaps {
+		if g.Line == nil || *g.Line <= 0 {
+			t.Fatalf("gap %s (%s) missing positive Line: %+v", g.ID, g.GapType, g)
+		}
+		switch g.GapType {
+		case "duplicate_code":
+			if *g.Line != 20 {
+				t.Fatalf("duplicate_code expected SpanStart=20, got %d", *g.Line)
+			}
+		case "unwired_file", "stranded_code", "structural_bloat":
+			if *g.Line != 42 {
+				t.Fatalf("%s expected firstChangedLine=42, got %d", g.GapType, *g.Line)
+			}
+		}
+	}
+
+	// Without changedLines, fallback must still be positive (1) rather than nil/0.
+	fallbackRes := EvaluateStructuralDiagnostics("T-FALLBACK", diag, nil, []string{"pkg/changed.go"}, "advisory")
+	for _, g := range fallbackRes.Gaps {
+		if g.Line == nil || *g.Line <= 0 {
+			t.Fatalf("fallback gap %s (%s) missing positive Line: %+v", g.ID, g.GapType, g)
+		}
+	}
+}
+
+func TestParseFirstChangedLines(t *testing.T) {
+	diff := "diff --git a/pkg/a.go b/pkg/a.go\n--- a/pkg/a.go\n+++ b/pkg/a.go\n@@ -10,2 +15,3 @@ func A() {\n context\n+added\n" +
+		"diff --git a/pkg/b.go b/pkg/b.go\nnew file mode 100644\n--- /dev/null\n+++ b/pkg/b.go\n@@ -0,0 +1,2 @@\n+package b\n"
+	got := ParseFirstChangedLines(diff)
+	if got["pkg/a.go"] != 15 {
+		t.Fatalf("pkg/a.go = %d, want 15", got["pkg/a.go"])
+	}
+	if got["pkg/b.go"] != 1 {
+		t.Fatalf("pkg/b.go = %d, want 1", got["pkg/b.go"])
+	}
+}
+
 type panicStructuralClient struct{}
 
 func (panicStructuralClient) Status(context.Context) (*devmap.Status, error) {
