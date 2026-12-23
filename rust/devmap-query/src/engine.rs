@@ -1194,6 +1194,89 @@ impl<'a> StoreQueryEngine<'a> {
         self.exit(|| self.traverse(req, true, min_rung, access_modes))
     }
 
+    /// [`Self::impact`], with the direct accesses its token budget hid put back.
+    ///
+    /// The walk `devmap access` and `devmap writers` classify is budgeted, and
+    /// its budget ranks edges by confidence and path, not by what they do. A
+    /// field read from enough places crowds out its one writer, and the answer
+    /// to "who writes this" was then an empty list with a caveat beside it.
+    ///
+    /// When edges were hidden, the one-hop walk is taken again without a
+    /// budget and every hidden direct edge whose access mode can be read is
+    /// appended with that mode. Both walks resolve the target the same way, so
+    /// a namesake `impact` keeps apart is not merged in, and each appended edge
+    /// is one the first walk counted as hidden: it moves from `hidden` (and
+    /// from the depth-1 omissions) to `shown`, leaving `total` as it was. An
+    /// edge whose mode could not be read, because its file is past the
+    /// hydration budget or does not say, stays hidden. `tokens_used` stays the
+    /// budgeted walk's.
+    pub fn impact_with_direct_accesses(
+        &self,
+        req: Request<String>,
+    ) -> anyhow::Result<Response<ResolvedEdge>> {
+        self.exit(|| {
+            let generation = self.generation_edges_with_id()?.map(|(id, _)| id);
+            let direct = Request {
+                query: req.query.clone(),
+                token_budget: u32::MAX,
+                min_confidence: req.min_confidence,
+                max_depth: req.max_depth.min(1),
+            };
+            let mut response = self.traverse(req, true, None, None)?;
+            if response.hidden == 0 {
+                return Ok(response);
+            }
+            let key = |edge: &ResolvedEdge| {
+                (
+                    edge.source_file.clone(),
+                    edge.target_file.clone(),
+                    edge.source_symbol.clone(),
+                    edge.target_symbol.clone(),
+                    edge.edge_kind,
+                )
+            };
+            let mut seen: HashSet<_> = response.items.iter().map(key).collect();
+            let (references, mut found): (Vec<_>, Vec<_>) = self
+                .traverse(direct, true, None, None)?
+                .items
+                .into_iter()
+                .filter(|edge| {
+                    matches!(edge.edge_kind, EdgeKind::References | EdgeKind::TaintFlow)
+                        && seen.insert(key(edge))
+                })
+                .partition(|edge| edge.edge_kind == EdgeKind::References);
+            let (references, _, _) = self.narrow_by_access(
+                references,
+                Some(&[
+                    devmap_resolve::model::AccessMode::Read,
+                    devmap_resolve::model::AccessMode::Write,
+                    devmap_resolve::model::AccessMode::ReadWrite,
+                ]),
+            )?;
+            found.extend(references);
+            // Two walks over two generations do not describe one set of edges,
+            // so nothing can be moved between their counts.
+            if self.generation_edges_with_id()?.map(|(id, _)| id) != generation {
+                return Ok(response);
+            }
+            let moved = u32::try_from(found.len())
+                .unwrap_or(u32::MAX)
+                .min(response.hidden);
+            found.truncate(moved as usize);
+            response.items.extend(found);
+            response.shown += moved;
+            response.hidden -= moved;
+            response.truncated = response.hidden > 0;
+            if let Some(omitted) = response.honesty.omitted_by_depth.get_mut(&1) {
+                *omitted = omitted.saturating_sub(moved as usize);
+                if *omitted == 0 {
+                    response.honesty.omitted_by_depth.remove(&1);
+                }
+            }
+            Ok(response)
+        })
+    }
+
     /// [`Self::impact`], with the reached symbols banded by distance.
     ///
     /// The flat edge list answers *what*; the bands answer *how far*, and until

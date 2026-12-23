@@ -3800,7 +3800,7 @@ pub(crate) fn dispatch_with_stacked(
         } => {
             if targets.is_empty() {
                 let single = target.unwrap_or_default();
-                let resp = engine.impact(Request {
+                let resp = engine.impact_with_direct_accesses(Request {
                     query: single.clone(),
                     token_budget: budget,
                     min_confidence: 0.0,
@@ -3823,7 +3823,7 @@ pub(crate) fn dispatch_with_stacked(
                 let mut reports = Vec::with_capacity(targets.len());
                 for sym in &targets {
                     cancel.check()?;
-                    let resp = engine.impact(Request {
+                    let resp = engine.impact_with_direct_accesses(Request {
                         query: sym.clone(),
                         token_budget: budget,
                         min_confidence: 0.0,
@@ -3866,7 +3866,7 @@ pub(crate) fn dispatch_with_stacked(
             budget,
             limit,
         } => {
-            let resp = engine.impact(Request {
+            let resp = engine.impact_with_direct_accesses(Request {
                 query: target.clone(),
                 token_budget: budget,
                 min_confidence: 0.0,
