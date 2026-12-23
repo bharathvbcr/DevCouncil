@@ -27,6 +27,16 @@ fn scratch_dir(tag: &str) -> PathBuf {
 }
 
 fn build_route_store(tag: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf, Store) {
+    build_route_store_with_status(tag, files, None)
+}
+
+/// [`build_route_store`], with the generation's analysis status overridden
+/// when `status` is given.
+fn build_route_store_with_status(
+    tag: &str,
+    files: &[(&str, &str)],
+    status: Option<devmap_analyze::AnalysisStatus>,
+) -> (PathBuf, PathBuf, Store) {
     let dir = scratch_dir(tag);
     let root = dir.join("repo");
     let mut extractions = Vec::new();
@@ -41,7 +51,10 @@ fn build_route_store(tag: &str, files: &[(&str, &str)]) -> (PathBuf, PathBuf, St
     let mut resolver = Resolver::new();
     resolver.index_extractions(&extractions);
     let resolution = resolver.resolve_all(&extractions).unwrap();
-    let analysis = analyze(&extractions, &resolution);
+    let mut analysis = analyze(&extractions, &resolution);
+    if let Some(status) = status {
+        analysis.status = status;
+    }
 
     let store = Store::open_in_memory().unwrap();
     store
@@ -208,4 +221,60 @@ fn route_commands_omit_honesty_when_scan_is_complete_and_clean() {
     assert!(routes.get("honesty").is_none(), "{routes}");
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// A route nothing calls, read by a complete client scan, is `none_observed`
+/// only when the generation behind it was analysed completely. With a partial
+/// analysis the same zero is `unknown`: routes and handlers come from that
+/// generation, and absence in an incomplete corpus is not evidence.
+#[test]
+fn api_impact_does_not_report_none_observed_over_a_partial_analysis() {
+    let files: &[(&str, &str)] = &[(
+        "api/server.js",
+        "function getQuiet(req, res) {\n\
+             res.json({ id: 1 });\n\
+         }\n\
+         app.get('/api/quiet', getQuiet);\n",
+    )];
+    let budget = ScanBudget::default();
+
+    let (clean_dir, clean_root, clean_store) = build_route_store("impact-clean", files);
+    let clean =
+        api_impact_from_store(&clean_root, &clean_store, &budget, "/api/quiet").expect("clean");
+    assert_eq!(clean["found"], true, "{clean}");
+    assert_eq!(clean["scan"]["complete"], true, "{clean}");
+    assert_eq!(clean["consumers"].as_array().map(Vec::len), Some(0));
+    assert_eq!(clean["risk"], "none_observed", "{clean}");
+
+    let (partial_dir, partial_root, partial_store) = build_route_store_with_status(
+        "impact-partial",
+        files,
+        Some(devmap_analyze::AnalysisStatus::Partial {
+            reason: "1 file(s) failed to parse".to_string(),
+        }),
+    );
+    let partial = api_impact_from_store(&partial_root, &partial_store, &budget, "/api/quiet")
+        .expect("partial");
+    assert_eq!(partial["found"], true, "{partial}");
+    // The client scan itself finished: only the corpus behind it is short.
+    assert_eq!(partial["scan"]["complete"], true, "{partial}");
+    assert_eq!(partial["consumers"].as_array().map(Vec::len), Some(0));
+    assert_eq!(partial["risk"], "unknown", "{partial}");
+    let reason = partial["risk_reason"].as_str().unwrap();
+    assert!(
+        reason.contains("corpus analysis is incomplete")
+            && reason.contains("1 file(s) failed to parse")
+            && reason.contains("not evidence"),
+        "{reason}"
+    );
+    // The band and the envelope are the same reading of the same status.
+    assert!(
+        partial["walk_incomplete"]
+            .as_str()
+            .is_some_and(|w| w.contains("the analysis is partial")),
+        "{partial}"
+    );
+
+    let _ = std::fs::remove_dir_all(&clean_dir);
+    let _ = std::fs::remove_dir_all(&partial_dir);
 }
