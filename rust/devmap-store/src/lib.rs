@@ -90,6 +90,7 @@ pub use scoped_attribution::{
     ScopedAttributionBucket, ScopedAttributionIndex, ScopedAttributionSite,
     ScopedAttributionStreamBuilder, ScopedBucketKey,
 };
+pub use seed::{snapshot_files, STORE_FILE_NAME};
 pub use summary_snapshot::{
     GenerationSummarySnapshot, GenerationSummarySnapshotBuilder, SummaryFileInput, SummaryFileMeta,
     SummaryUnattributedSite, SummaryUnresolvedInput, SUMMARY_SNAPSHOT_FORMAT_VERSION,

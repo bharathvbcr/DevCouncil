@@ -2014,6 +2014,35 @@ impl Store {
         ))
     }
 
+    /// Read the latest `wired_to_edges_blob`, preferring `delta_patch_meta`
+    /// (populated by narrow patched builds and post-patch unmutated builds)
+    /// and falling back to `delta_resolution_meta` when absent or on legacy
+    /// stores without `delta_patch_meta`.
+    fn read_latest_wired_to_edges_blob(conn: &rusqlite::Connection) -> Result<Vec<u8>, String> {
+        let patch_wired_to: Option<Vec<u8>> =
+            if Self::relation_is_table(conn, "delta_patch_meta").map_err(|e| e.to_string())? {
+                conn.query_row(
+                    "SELECT wired_to_edges_blob FROM delta_patch_meta WHERE singleton = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .optional()
+                .map_err(|e| format!("read delta_patch_meta wired_to_edges_blob: {e}"))?
+            } else {
+                None
+            };
+        match patch_wired_to {
+            Some(blob) => Ok(blob),
+            None => conn
+                .query_row(
+                    "SELECT wired_to_edges_blob FROM delta_resolution_meta WHERE singleton = 1",
+                    [],
+                    |row| row.get(0),
+                )
+                .map_err(|e| format!("read delta wired_to_edges_blob from SQLite: {e}")),
+        }
+    }
+
     /// Load [`ResolutionEdgesSnapshot`] (non-`WiredTo` edges and unresolved
     /// references in deterministic `source_file` order) plus the previous
     /// generation's `WiredTo` edges from SQLite, decoding per-file blobs in
@@ -2024,28 +2053,7 @@ impl Store {
         type RawEdgeBlobs = Vec<(Vec<u8>, Vec<u8>)>;
         let (wired_to_blob, raw_rows): (Vec<u8>, RawEdgeBlobs) = {
             let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
-            let patch_wired_to: Option<Vec<u8>> =
-                if Self::relation_is_table(&conn, "delta_patch_meta").map_err(|e| e.to_string())? {
-                    conn.query_row(
-                        "SELECT wired_to_edges_blob FROM delta_patch_meta WHERE singleton = 1",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .optional()
-                    .map_err(|e| format!("read delta_patch_meta wired_to_edges_blob: {e}"))?
-                } else {
-                    None
-                };
-            let wired_to_blob: Vec<u8> = match patch_wired_to {
-                Some(blob) => blob,
-                None => conn
-                    .query_row(
-                        "SELECT wired_to_edges_blob FROM delta_resolution_meta WHERE singleton = 1",
-                        [],
-                        |row| row.get(0),
-                    )
-                    .map_err(|e| format!("read delta wired_to_edges_blob from SQLite: {e}"))?,
-            };
+            let wired_to_blob = Self::read_latest_wired_to_edges_blob(&conn)?;
             let mut stmt = conn
                 .prepare(
                     "SELECT d.edges_blob, d.unresolved_blob
@@ -2104,13 +2112,7 @@ impl Store {
     ) -> Result<(InternedResolutionResult, Vec<ResolvedEdge>), String> {
         let (wired_to_blob, ordered_file_ids): (Vec<u8>, Vec<i64>) = {
             let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
-            let wired_to_blob: Vec<u8> = conn
-                .query_row(
-                    "SELECT wired_to_edges_blob FROM delta_resolution_meta WHERE singleton = 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|e| format!("read delta wired_to_edges_blob from SQLite: {e}"))?;
+            let wired_to_blob = Self::read_latest_wired_to_edges_blob(&conn)?;
             let mut stmt = conn
                 .prepare(
                     "SELECT d.file_id, p.path
@@ -2212,13 +2214,7 @@ impl Store {
         type RawEdgeBlobs = Vec<(String, Vec<u8>, Vec<u8>)>;
         let (wired_to_blob, mut raw_rows): (Vec<u8>, RawEdgeBlobs) = {
             let conn = lock_conn(&self.conn).map_err(|e| e.to_string())?;
-            let wired_to_blob: Vec<u8> = conn
-                .query_row(
-                    "SELECT wired_to_edges_blob FROM delta_resolution_meta WHERE singleton = 1",
-                    [],
-                    |row| row.get(0),
-                )
-                .map_err(|e| format!("read delta wired_to_edges_blob from SQLite: {e}"))?;
+            let wired_to_blob = Self::read_latest_wired_to_edges_blob(&conn)?;
             let mut raw = Vec::with_capacity(paths.len());
             if !paths.is_empty() {
                 let path_vec: Vec<&str> = paths.iter().map(String::as_str).collect();

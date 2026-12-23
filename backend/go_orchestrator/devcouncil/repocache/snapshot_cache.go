@@ -37,6 +37,9 @@ const (
 	// generation, so without it the first build over a restored snapshot
 	// resolves every file.
 	SnapshotResolverStateFileName = "resolver-state.sqlite"
+
+	snapshotKeyHashVersion        = "snapshot-v2"
+	snapshotManifestFormatVersion = 2
 )
 
 var (
@@ -52,8 +55,32 @@ var (
 		"-journal",
 		".csr",
 		".artifacts.json",
+		".fts-watermark",
 	}
 )
+
+// DefaultSnapshotFiles returns the version-skew fallback list of flat relative
+// store filenames staged by SnapshotCache.Put when an older `devmap` binary
+// does not emit `snapshot_files` in `devmap --json status`.
+func DefaultSnapshotFiles() []string {
+	files := make([]string, 0, 3+len(snapshotSidecarSuffixes))
+	files = append(files, SnapshotStoreFileName)
+	for _, suffix := range snapshotSidecarSuffixes {
+		files = append(files, SnapshotStoreFileName+suffix)
+	}
+	files = append(files, SnapshotResolverStateFileName, SnapshotResolverSidecarFileName)
+	return files
+}
+
+func validateSnapshotFileName(name string) error {
+	if name == "" || name == "." || name == ".." ||
+		strings.Contains(name, "/") ||
+		strings.Contains(name, "\\") ||
+		strings.Contains(name, "..") {
+		return fmt.Errorf("invalid snapshot file name %q", name)
+	}
+	return nil
+}
 
 // SnapshotKey uniquely identifies a standalone BaseSHA devmap.sqlite snapshot,
 // strictly partitioned by tenant (installationID, owner, repo) and salted with
@@ -89,8 +116,8 @@ func (k SnapshotKey) Valid() bool {
 func (k SnapshotKey) Hash() string {
 	n := k.normalize()
 	h := sha256.New()
-	fmt.Fprintf(h, "snapshot-v1\x00%d\x00%s\x00%s\x00%s\x00%s\x00%d",
-		n.InstallationID, n.Owner, n.Repo, n.BaseSHA, n.DevMapVersion, n.SchemaVersion)
+	fmt.Fprintf(h, "%s\x00%d\x00%s\x00%s\x00%s\x00%s\x00%d",
+		snapshotKeyHashVersion, n.InstallationID, n.Owner, n.Repo, n.BaseSHA, n.DevMapVersion, n.SchemaVersion)
 	return hex.EncodeToString(h.Sum(nil))
 }
 
@@ -193,7 +220,7 @@ func (c *SnapshotCache) loadExisting() error {
 			continue
 		}
 		var m snapshotManifest
-		if err := json.Unmarshal(raw, &m); err != nil || m.FormatVersion != 1 || m.KeyHash != name || !m.Key.Valid() || len(m.Files) == 0 {
+		if err := json.Unmarshal(raw, &m); err != nil || m.FormatVersion != snapshotManifestFormatVersion || m.KeyHash != name || !m.Key.Valid() || len(m.Files) == 0 {
 			_ = forceRemoveAll(fullPath)
 			continue
 		}
@@ -270,7 +297,13 @@ func (c *SnapshotCache) SnapshotDir(key SnapshotKey) (string, bool) {
 
 // Put atomically publishes a standalone `devmap.sqlite` (and any present
 // sidecars) from srcStoreDir into the read-only snapshot cache.
-func (c *SnapshotCache) Put(key SnapshotKey, srcStoreDir string) error {
+//
+// Callers may pass optional extraFiles declared by `devmap --json status`
+// (`snapshot_files`). When extraFiles is empty, Put falls back to
+// DefaultSnapshotFiles() so older `devmap` binaries remain compatible during
+// rollout. Every candidate entry is validated to be a flat regular filename
+// without path separators, parent traversal, or symlink targets before staging.
+func (c *SnapshotCache) Put(key SnapshotKey, srcStoreDir string, extraFiles ...string) error {
 	if c == nil {
 		return nil
 	}
@@ -278,13 +311,61 @@ func (c *SnapshotCache) Put(key SnapshotKey, srcStoreDir string) error {
 	if !k.Valid() {
 		return errors.New("invalid snapshot cache key")
 	}
-	srcDB := filepath.Join(srcStoreDir, SnapshotStoreFileName)
-	dbInfo, err := os.Stat(srcDB)
-	if err != nil || dbInfo.IsDir() || dbInfo.Size() < int64(len(sqliteHeaderMagic)) {
-		return fmt.Errorf("source devmap.sqlite unavailable or invalid in %s", srcStoreDir)
+
+	var rawCandidates []string
+	if len(extraFiles) > 0 {
+		rawCandidates = make([]string, 0, 2+len(extraFiles))
+		rawCandidates = append(rawCandidates, SnapshotStoreFileName)
+		rawCandidates = append(rawCandidates, extraFiles...)
+		rawCandidates = append(rawCandidates, SnapshotArchiveFileName)
+	} else {
+		defaults := DefaultSnapshotFiles()
+		rawCandidates = make([]string, 0, 1+len(defaults))
+		rawCandidates = append(rawCandidates, defaults...)
+		rawCandidates = append(rawCandidates, SnapshotArchiveFileName)
 	}
-	if err := verifySQLiteHeader(srcDB); err != nil {
-		return fmt.Errorf("source devmap.sqlite header check failed: %w", err)
+
+	candidateNames := make([]string, 0, len(rawCandidates))
+	seen := make(map[string]struct{}, len(rawCandidates))
+	for _, name := range rawCandidates {
+		if err := validateSnapshotFileName(name); err != nil {
+			return err
+		}
+		if _, dup := seen[name]; dup {
+			continue
+		}
+		seen[name] = struct{}{}
+		candidateNames = append(candidateNames, name)
+	}
+
+	// Validate all present candidate files up front before creating any staging
+	// directory so path-traversal entries, symlinks, or non-regular files fail
+	// closed without staging partial artifacts.
+	presentNames := make([]string, 0, len(candidateNames))
+	for _, name := range candidateNames {
+		srcPath := filepath.Join(srcStoreDir, name)
+		info, statErr := os.Lstat(srcPath)
+		if statErr != nil {
+			if errors.Is(statErr, os.ErrNotExist) {
+				if name == SnapshotStoreFileName {
+					return fmt.Errorf("source devmap.sqlite unavailable or invalid in %s", srcStoreDir)
+				}
+				continue
+			}
+			return statErr
+		}
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("invalid snapshot file %q: must be a regular file", name)
+		}
+		if name == SnapshotStoreFileName {
+			if info.Size() < int64(len(sqliteHeaderMagic)) {
+				return fmt.Errorf("source devmap.sqlite unavailable or invalid in %s", srcStoreDir)
+			}
+			if err := verifySQLiteHeader(srcPath); err != nil {
+				return fmt.Errorf("source devmap.sqlite header check failed: %w", err)
+			}
+		}
+		presentNames = append(presentNames, name)
 	}
 
 	keyHash := k.Hash()
@@ -303,18 +384,11 @@ func (c *SnapshotCache) Put(key SnapshotKey, srcStoreDir string) error {
 		}
 	}()
 
-	candidateNames := make([]string, 0, 4+len(snapshotSidecarSuffixes))
-	candidateNames = append(candidateNames, SnapshotStoreFileName)
-	for _, suffix := range snapshotSidecarSuffixes {
-		candidateNames = append(candidateNames, SnapshotStoreFileName+suffix)
-	}
-	candidateNames = append(candidateNames, SnapshotResolverStateFileName, SnapshotResolverSidecarFileName, SnapshotArchiveFileName)
-
 	var (
 		filesMeta  []snapshotFileMeta
 		totalBytes int64
 	)
-	for _, name := range candidateNames {
+	for _, name := range presentNames {
 		srcPath := filepath.Join(srcStoreDir, name)
 		info, statErr := os.Lstat(srcPath)
 		if statErr != nil {
@@ -326,11 +400,8 @@ func (c *SnapshotCache) Put(key SnapshotKey, srcStoreDir string) error {
 			}
 			return statErr
 		}
-		if info.Mode()&os.ModeSymlink != 0 || info.IsDir() {
-			if name == SnapshotStoreFileName {
-				return fmt.Errorf("invalid %s file mode", SnapshotStoreFileName)
-			}
-			continue
+		if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+			return fmt.Errorf("invalid snapshot file %q: must be a regular file", name)
 		}
 		dstPath := filepath.Join(stageDir, name)
 		size, digest, copyErr := copyFileAndHash(srcPath, dstPath, 0o600)
@@ -355,7 +426,7 @@ func (c *SnapshotCache) Put(key SnapshotKey, srcStoreDir string) error {
 
 	now := c.now().UTC()
 	manifest := snapshotManifest{
-		FormatVersion:  1,
+		FormatVersion:  snapshotManifestFormatVersion,
 		Key:            k,
 		KeyHash:        keyHash,
 		TotalBytes:     totalBytes,
@@ -459,8 +530,8 @@ func (c *SnapshotCache) Restore(key SnapshotKey, dstStoreDir string) (bool, erro
 
 	hasDB := false
 	for _, fm := range files {
-		if fm.Name == "" || strings.Contains(fm.Name, "/") || strings.Contains(fm.Name, "\\") || fm.Name == "." || fm.Name == ".." {
-			restoreErr = fmt.Errorf("invalid snapshot file name %q", fm.Name)
+		if err := validateSnapshotFileName(fm.Name); err != nil {
+			restoreErr = err
 			break
 		}
 		if fm.Name == SnapshotStoreFileName {

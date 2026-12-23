@@ -1,7 +1,8 @@
 name: Set up Rust
 description: >-
-  Install the toolchain rust-toolchain.toml at the repository root pins, with
-  its components. No workflow names a channel: dtolnay/rust-toolchain selects
+  Install the toolchain that rust-toolchain.toml pins, with its components. The
+  file is read from the checkout this action belongs to, which consumer-compat
+  puts in a subdirectory of the workspace. No workflow names a channel: dtolnay/rust-toolchain selects
   a toolchain from its own ref (`@stable`) or an explicit input and does not
   read rust-toolchain.toml, so an unpinned `stable` could drift under
   `-D warnings` and turn main red without a commit. Needs a checkout first.
@@ -22,6 +23,7 @@ runs:
         TARGETS: ${{ inputs.targets }}
       run: |
         set -euo pipefail
+        cd "$GITHUB_ACTION_PATH/../../.."
         test -f rust-toolchain.toml || { echo "::error::rust-toolchain.toml is missing; checkout must run first"; exit 1; }
         # With no arguments rustup installs the toolchain, profile and
         # components that rust-toolchain.toml selects for this directory.

@@ -9,9 +9,11 @@ const (
 	// for cached read-only standalone BaseSHA devmap.sqlite snapshots.
 	DefaultSnapshotCacheMaxBytes = repocache.DefaultSnapshotCacheMaxBytes
 
-	snapshotStoreFileName    = repocache.SnapshotStoreFileName
-	snapshotArchiveFileName  = repocache.SnapshotArchiveFileName
-	snapshotManifestFileName = repocache.SnapshotManifestFileName
+	snapshotStoreFileName           = repocache.SnapshotStoreFileName
+	snapshotResolverStateFileName   = repocache.SnapshotResolverStateFileName
+	snapshotResolverSidecarFileName = repocache.SnapshotResolverSidecarFileName
+	snapshotArchiveFileName         = repocache.SnapshotArchiveFileName
+	snapshotManifestFileName        = repocache.SnapshotManifestFileName
 )
 
 // ErrSnapshotTooLarge aliases repocache.ErrSnapshotTooLarge.

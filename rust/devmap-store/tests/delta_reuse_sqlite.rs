@@ -951,3 +951,213 @@ fn an_unmutated_build_after_a_patched_one_keeps_delta_state_eligible() {
     drop(store);
     let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
+
+#[test]
+fn all_delta_edge_loaders_read_patched_wired_to_edges_and_fall_back() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use devmap_extract::EdgeKind;
+    use devmap_resolve::{Resolution, ResolvedEdge};
+
+    let db = scratch_db("delta-loaders-patched-wired-to");
+    let store = Store::open(&db).unwrap();
+    let limits = ResolutionLimits::default();
+
+    let ext_a1 = extract_file("src/a.py", "def fa():\n    return 1\n");
+    let ext_a2 = extract_file("src/a.py", "def fa():\n    return 2\n");
+    let ext_b = extract_file("src/b.py", "def fb():\n    return 3\n");
+
+    let make_wired_to = |detail: &str| {
+        ResolvedEdge::resolved(
+            "go/runner/runner.go".to_string(),
+            "rust/src/main.rs".to_string(),
+            "Run".to_string(),
+            "rust/src/main.rs".to_string(),
+            EdgeKind::WiredTo,
+            Arc::new(Resolution::UniqueNamespaced {
+                target_symbol: "rust/src/main.rs".to_string(),
+                target_file: "rust/src/main.rs".to_string(),
+            }),
+            Some(detail.to_string()),
+        )
+    };
+
+    let wired_summary =
+        |edges: &[ResolvedEdge]| -> Vec<(String, String, String, String, Option<String>)> {
+            edges
+                .iter()
+                .map(|e| {
+                    (
+                        e.source_file.clone(),
+                        e.target_file.clone(),
+                        e.source_symbol.clone(),
+                        e.target_symbol.clone(),
+                        e.details.clone(),
+                    )
+                })
+                .collect()
+        };
+
+    let manifests = devmap_extract::ProjectManifests::default();
+    let save_with_wired = |a: &devmap_extract::Extraction,
+                           full: bool,
+                           patch: Option<devmap_resolve::resolver::ResolverDeltaPatch>,
+                           wired_edges: Vec<ResolvedEdge>| {
+        let exts = vec![a.clone(), ext_b.clone()];
+        let mut resolver = Resolver::new();
+        resolver.index_project_manifests(&manifests);
+        resolver.index_extractions(&exts);
+        let mut res = resolver.resolve_all(&exts).unwrap();
+        res.edges.extend(wired_edges);
+        let ana = analyze(&exts, &res);
+        let mut deps = BTreeMap::from([("src/a.py".to_string(), vec![11u64])]);
+        if full {
+            deps.insert("src/b.py".to_string(), vec![11]);
+        }
+        let seam = SeamIndexState::from_extractions(&exts);
+        let mut seam_entries =
+            BTreeMap::from([("src/a.py".to_string(), seam.file_entry("src/a.py"))]);
+        if full {
+            seam_entries.insert("src/b.py".to_string(), seam.file_entry("src/b.py"));
+        }
+        store
+            .save_generation_with_opts(
+                &exts,
+                &res,
+                &ana,
+                GenerationWriteOpts {
+                    affected_paths: if full {
+                        Vec::new()
+                    } else {
+                        vec!["src/a.py".to_string()]
+                    },
+                    architecture: Some(devmap_store::derive_generation_architecture(
+                        0, &exts, &res, &ana,
+                    )),
+                    delta_state: Some(DeltaGenerationPersist {
+                        resolver_state_file: None,
+                        resolver_exported_shards: full
+                            .then(|| resolver.export_indexed_shards().unwrap()),
+                        resolver_delta_patch: patch,
+                        seam_file_entries: seam_entries,
+                        limits_json: serialize_delta_limits_json(&limits).unwrap(),
+                        usage_json: serialize_delta_usage_json(Default::default()).unwrap(),
+                        affected_file_deps: deps,
+                        full_replace_file_state: full,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    };
+
+    let assert_all_loaders_wired_to = |store: &Store, expected: &[ResolvedEdge], context: &str| {
+        let expected_summary = wired_summary(expected);
+
+        let (_full_edges, full_wired) = store.load_delta_resolution_edges().unwrap();
+        assert_eq!(
+            wired_summary(&full_wired),
+            expected_summary,
+            "{context}: load_delta_resolution_edges mismatch"
+        );
+
+        let (_interned, interned_wired) = store
+            .load_delta_resolution_edges_interned(&HashSet::new())
+            .unwrap();
+        assert_eq!(
+            wired_summary(&interned_wired),
+            expected_summary,
+            "{context}: load_delta_resolution_edges_interned mismatch"
+        );
+
+        let scoped_paths = BTreeSet::from(["src/a.py".to_string()]);
+        let (_scoped_edges, scoped_wired) = store
+            .load_delta_resolution_edges_for_paths(&scoped_paths)
+            .unwrap();
+        assert_eq!(
+            wired_summary(&scoped_wired),
+            expected_summary,
+            "{context}: load_delta_resolution_edges_for_paths mismatch"
+        );
+    };
+
+    // 1. Base generation: `delta_patch_meta` is empty, so all three loaders
+    //    fall back to `delta_resolution_meta`.
+    let base_wired = vec![make_wired_to("process_invocation:base-bin")];
+    save_with_wired(&ext_a1, true, None, base_wired.clone());
+    assert_eq!(store.delta_resolver_patch_count().unwrap(), 0);
+    assert_all_loaders_wired_to(
+        &store,
+        &base_wired,
+        "base generation (empty delta_patch_meta)",
+    );
+    let base_wired_blob: Vec<u8> = {
+        let conn = Connection::open(&db).unwrap();
+        conn.query_row(
+            "SELECT wired_to_edges_blob FROM delta_resolution_meta WHERE singleton = 1",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap()
+    };
+
+    // 2. Incremental patched generation: updated `WiredTo` edges are persisted
+    //    and visible across all three delta loaders.
+    let patched_wired = vec![make_wired_to("process_invocation:patched-bin")];
+    let shard_patch = {
+        let mut lazy_resolver = store
+            .load_delta_resolver(&devmap_extract::ProjectManifests::default())
+            .unwrap();
+        let outcome = lazy_resolver.update_extractions_delta(
+            std::slice::from_ref(&ext_a2),
+            std::slice::from_ref(&ext_a1),
+            &[],
+        );
+        let mutated = matches!(
+            outcome,
+            devmap_resolve::resolver::DeltaIndexOutcome::Applied { .. }
+        );
+        lazy_resolver.take_dirty_shard_patch(mutated).unwrap()
+    };
+    save_with_wired(&ext_a2, false, Some(shard_patch), patched_wired.clone());
+    assert_eq!(store.delta_resolver_patch_count().unwrap(), 0);
+    assert_all_loaders_wired_to(&store, &patched_wired, "patched generation");
+
+    // 3. Unmutated incremental generation: clears `WiredTo` edges across all
+    //    three delta loaders.
+    let cleared_wired: Vec<ResolvedEdge> = Vec::new();
+    save_with_wired(&ext_a2, false, None, cleared_wired.clone());
+    assert_eq!(store.delta_resolver_patch_count().unwrap(), 0);
+    assert_all_loaders_wired_to(&store, &cleared_wired, "unmutated post-patch generation");
+
+    // 4. Legacy store with a `delta_patch_meta` row: all three loaders prefer
+    //    `delta_patch_meta.wired_to_edges_blob` over `delta_resolution_meta`.
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute(
+            "INSERT INTO delta_patch_meta (
+                singleton, generation_id, usage_json, seam_state_blob, wired_to_edges_blob
+             ) SELECT 1, generation_id, usage_json, seam_state_blob, ?1
+               FROM delta_resolution_meta WHERE singleton = 1",
+            [base_wired_blob.as_slice()],
+        )
+        .unwrap();
+    }
+    assert_all_loaders_wired_to(&store, &base_wired, "legacy delta_patch_meta override");
+
+    // 5. Legacy store without `delta_patch_meta` table: all three loaders must
+    //    succeed and fall back to `delta_resolution_meta`.
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("DROP TABLE delta_patch_meta", []).unwrap();
+    }
+    assert_all_loaders_wired_to(
+        &store,
+        &cleared_wired,
+        "legacy store without delta_patch_meta",
+    );
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(db.parent().unwrap());
+}
