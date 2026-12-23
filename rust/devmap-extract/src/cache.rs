@@ -1279,7 +1279,11 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// payload holds none, so a query asked to apply suppressions would hide
 /// nothing in a file served from the cache, and an older reader does not know
 /// the variant.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "150";
+/// v151 leaves a C# local declared with two types in sibling blocks without a
+/// declared type, and withholds or redacts `HttpClientCallSite::url` as
+/// literals already are. A v150 payload types the second block's uses by the
+/// first declaration, and may hold a credential written in a request URL.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "151";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
