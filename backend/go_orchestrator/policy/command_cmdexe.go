@@ -1004,7 +1004,9 @@ func (s *redirectScan) descendCmdStrings(command string) error {
 func NamesCmdProgram(line string) bool { return namesCmdProgram(line) }
 
 // namesCmdProgram is NamesCmdProgram.
-func namesCmdProgram(line string) bool { return namesCmdProgramAt(line, 0) }
+func namesCmdProgram(line string) bool {
+	return namesCmdProgramAt(line, 0) || namesCmdProgramAt(withProgramsNamed(line), 0)
+}
 
 // namesCmdProgramAt is namesCmdProgram at a substitution nesting depth. A span
 // nested past maxSubstitutionDepth, or one the scanner cannot close, answers
