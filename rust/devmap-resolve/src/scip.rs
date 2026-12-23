@@ -140,6 +140,10 @@ pub struct ScipPassReport {
     pub sites_resolved: usize,
     pub edges_added: usize,
     pub sites_left_unresolved: usize,
+    /// Eligible sites the pass never looked up, because its time ran out or no
+    /// index could be read. They are not sites the indexes had no answer for.
+    #[serde(default)]
+    pub sites_not_examined: usize,
     pub elapsed_ms: u64,
 }
 
@@ -272,12 +276,16 @@ fn next_field<'a>(buf: &'a [u8], pos: &mut usize) -> Result<Option<(u32, WireVal
             Ok(Some((field_num, WireValue::Fixed)))
         }
         2 => {
-            let len = read_varint(buf, pos)? as usize;
-            if *pos + len > buf.len() {
-                return Err("truncated length-delimited field in SCIP index".into());
-            }
-            let slice = &buf[*pos..*pos + len];
-            *pos += len;
+            let len = read_varint(buf, pos)?;
+            // A corrupt length can exceed the address space, so never add it
+            // to `pos` unchecked.
+            let end = usize::try_from(len)
+                .ok()
+                .and_then(|len| pos.checked_add(len))
+                .filter(|end| *end <= buf.len())
+                .ok_or("truncated length-delimited field in SCIP index")?;
+            let slice = &buf[*pos..end];
+            *pos = end;
             Ok(Some((field_num, WireValue::Bytes(slice))))
         }
         5 => {
@@ -498,6 +506,7 @@ pub fn enrich_with_scip_indexes(
     let mut report = ScipPassReport {
         eligible_sites: eligible_indices.len(),
         sites_left_unresolved: resolution.unresolved.len(),
+        sites_not_examined: eligible_indices.len(),
         ..ScipPassReport::default()
     };
 
@@ -663,6 +672,7 @@ pub fn enrich_with_scip_indexes(
         if Instant::now() >= deadline {
             break;
         }
+        report.sites_not_examined -= 1;
         let site = &resolution.unresolved[index];
         let Some((key, source, byte)) = sources
             .get_key_value(site.source_file.as_str())

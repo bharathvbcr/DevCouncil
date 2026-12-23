@@ -504,6 +504,11 @@ pub enum Resolution {
     /// or writing `Generic`, which
     /// [`LangFamily::admits`](crate::model::LangFamily::admits) defines as inert
     /// — an edge whose own evidence says cross-file resolution was refused.
+    UniqueNamespaced {
+        target_symbol: String,
+        target_file: String,
+    },
+    // Stored blobs name a variant by its position: add new ones at the end.
     /// One target an offline SCIP index named under `DEVMAP_EXP_HYBRID_ENRICH=1`.
     ///
     /// `indexer` / `indexer_version` travel on the edge payload (`details` and
@@ -525,10 +530,6 @@ pub enum Resolution {
         candidates: Arc<[(String, String)]>,
         indexer: String,
         indexer_version: String,
-    },
-    UniqueNamespaced {
-        target_symbol: String,
-        target_file: String,
     },
 }
 

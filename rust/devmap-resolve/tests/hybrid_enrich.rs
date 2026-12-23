@@ -276,6 +276,50 @@ fn scip_enrichment_handles_missing_and_corrupt_indexes_without_fallback() {
 }
 
 #[test]
+fn a_length_beyond_the_index_is_an_error_not_a_panic() {
+    for len in [3, u64::from(u32::MAX), u64::MAX] {
+        let mut raw = Vec::new();
+        encode_varint((2 << 3) | 2, &mut raw);
+        encode_varint(len, &mut raw);
+        raw.extend_from_slice(b"ab");
+        let err = decode_scip_bytes(&raw).expect_err("a corrupt length");
+        assert!(err.contains("truncated"), "{len}: {err}");
+    }
+}
+
+#[test]
+fn sites_a_spent_budget_left_unread_are_reported() {
+    let source = "export function run(obj: any) { return obj.mystery(); }\n";
+    // A declaration of the name elsewhere makes the site one an index could answer.
+    let defs = "export class Service {\n  mystery(): number { return 1; }\n}\n";
+    let extractions = vec![
+        extract_file("defs.ts", defs),
+        extract_file("caller.ts", source),
+    ];
+    let sources = BTreeMap::from([
+        ("defs.ts".to_string(), defs.to_string()),
+        ("caller.ts".to_string(), source.to_string()),
+    ]);
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
+    let mut resolution = resolver.resolve_all(&extractions).expect("resolve");
+
+    let report = enrich_with_scip_indexes(
+        &extractions,
+        &sources,
+        &mut resolution,
+        &ScipEnrichmentConfig {
+            index_paths: vec![std::path::PathBuf::from("index.scip")],
+            pass_budget: Duration::ZERO,
+            ..ScipEnrichmentConfig::default()
+        },
+    );
+    assert!(report.eligible_sites > 0, "{report:?}");
+    assert_eq!(report.sites_not_examined, report.eligible_sites);
+    assert_eq!(report.indexes[0].did_not_run, Some(ScipDidNotRun::TimedOut));
+}
+
+#[test]
 fn scip_eligibility_restricts_to_uninferred_receiver_and_unresolved_member() {
     let defs_src = "export class Target {\n  dynCall(): void {}\n}\n";
     let src = "export function run(obj: any) {\n  obj.dynCall();\n  unknownBareCall();\n}\n";
