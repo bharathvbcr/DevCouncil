@@ -8412,6 +8412,7 @@ fn merge_generation_edges(
     cancel: &crate::cancel::Cancel,
 ) -> Result<GenerationEdges> {
     merge_generation_edges_with_cap(
+        root,
         base_index,
         overlay,
         base,
@@ -8423,6 +8424,7 @@ fn merge_generation_edges(
 
 /// [`merge_generation_edges`] with an explicit per-file neighbour cap.
 fn merge_generation_edges_with_cap(
+    root: &Path,
     base_index: &GenerationEdges,
     overlay: &WorktreeOverlay,
     base: &Store,
@@ -16777,6 +16779,7 @@ mod tests {
             .unwrap()
             .unwrap();
         merge_generation_edges_with_cap(
+            &stacked.worktree_root,
             &base_index,
             stacked.overlay(),
             stacked.base_store(),
@@ -17298,6 +17301,7 @@ mod tests {
         let aborted = crate::cancel::Cancel::new();
         aborted.cancel();
         assert!(merge_generation_edges_with_cap(
+            &stacked.worktree_root,
             &base_index,
             stacked.overlay(),
             stacked.base_store(),
