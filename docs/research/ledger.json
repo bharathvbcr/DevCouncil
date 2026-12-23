@@ -61,6 +61,16 @@
       "hypothesis_summary": "Extending merge_queue.rs behind DEVMAP_EXP_SEMANTIC_CONFLICT with static left-right interference checks (arXiv:2310.04269) and scoped alias filtering (arXiv:2507.20081) improves semantic conflict F1 over the git merge-tree plus CSR dirty-bitmap baseline by at least 0.10 on a labeled multi-language merge corpus without exceeding the 15 s merge-queue budget.",
       "owning_loop": "devmap-query",
       "study_path": "docs/research/semantic-conflict-prediction.md"
+    },
+    {
+      "study_id": "suspects-fusion",
+      "repository": "DevCouncil",
+      "flag_name": "DEVMAP_EXP_SUSPECTS_FUSION",
+      "flag_kind": "env",
+      "status": "active",
+      "hypothesis_summary": "Replacing hard SymptomAmbiguous zero-candidate refusals with bounded multi-target cone union (capped at 32) and fusing static cone rank with symptom-file git blame recency via deterministic integer RRF beats the git blame recency baseline on Hit@5 and MRR across the 8-repository external corpus.",
+      "owning_loop": "dc-regress",
+      "study_path": "docs/research/suspects-fusion.md"
     }
   ]
 }

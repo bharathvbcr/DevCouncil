@@ -67,6 +67,7 @@ pub mod safe_fs;
 pub mod scan_stat;
 pub mod seams;
 pub mod secret;
+mod source_memo;
 /// The bounded subprocess runner, re-exported at the path its callers have
 /// always used by the kernel crates. The implementation lives in `dc-proc`
 /// because nothing in this crate uses it, and `dc-verify` and `dc-regress`
@@ -182,6 +183,7 @@ pub use paths::{
     registered_worktrees_of_common_dir, repo_map_path, same_registered_repo, stack_delta_path,
     stack_lease_path, state_dir, store_path, workspace_path,
 };
+pub use source_memo::SourceHashMemo;
 pub use swifttargets::SwiftTarget;
 #[cfg(feature = "parse")]
 pub use treesitter::{extract_treesitter, linked_grammar_count, linked_grammar_keys};
@@ -2728,11 +2730,38 @@ pub fn hash_source_streaming_with_limit(
     path: &Path,
     byte_limit: u64,
 ) -> std::io::Result<(u64, u64)> {
+    hash_source_and_stat(path, byte_limit).map(|(hash, bytes, _)| (hash, bytes))
+}
+
+/// [`hash_source_streaming_with_limit`], with the metadata `path` resolved to
+/// once its last byte had been read.
+fn hash_source_and_stat(path: &Path, byte_limit: u64) -> std::io::Result<(u64, u64, fs::Metadata)> {
+    // One buffer per thread: a tree scan hashes thousands of files, most of
+    // them a few KB, and clearing 64 KiB for each was a quarter of `status`.
+    // Only the bytes a read reported are looked at, so what the previous file
+    // left behind is never seen.
+    thread_local! {
+        static BUFFER: std::cell::RefCell<Vec<u8>> =
+            std::cell::RefCell::new(vec![0u8; HASH_CHUNK_BYTES + 4]);
+    }
+    BUFFER.with_borrow_mut(|buf| hash_source_through(path, byte_limit, buf))
+}
+
+/// Bytes [`hash_source_streaming`] reads at a time.
+const HASH_CHUNK_BYTES: usize = 64 * 1024;
+
+/// `buf` holds [`HASH_CHUNK_BYTES`] and 4 more, which carry an incomplete
+/// trailing UTF-8 sequence across chunks.
+fn hash_source_through(
+    path: &Path,
+    byte_limit: u64,
+    buf: &mut [u8],
+) -> std::io::Result<(u64, u64, fs::Metadata)> {
     use std::io::Read;
 
     const FNV_OFFSET_BASIS: u64 = 0xcbf29ce484222325;
     const FNV_PRIME: u64 = 0x100000001b3;
-    const CHUNK_BYTES: usize = 64 * 1024;
+    const CHUNK_BYTES: usize = HASH_CHUNK_BYTES;
 
     let byte_limit = byte_limit.min(MAX_SOURCE_BYTES);
     let refused = |reason: &str| std::io::Error::new(std::io::ErrorKind::InvalidData, reason);
@@ -2757,8 +2786,6 @@ pub fn hash_source_streaming_with_limit(
 
     let mut hash = FNV_OFFSET_BASIS;
     let mut total_bytes: u64 = 0;
-    // Extra 4 bytes carry an incomplete trailing UTF-8 sequence across chunks.
-    let mut buf = [0u8; CHUNK_BYTES + 4];
     let mut pending_len: usize = 0;
     let mut limited = file.by_ref().take(byte_limit + 1);
 
@@ -2818,7 +2845,7 @@ pub fn hash_source_streaming_with_limit(
         }
     }
 
-    Ok((fold_length(hash, total_bytes), total_bytes))
+    Ok((fold_length(hash, total_bytes), total_bytes, current))
 }
 
 pub fn scan_tree(root: &Path) -> anyhow::Result<ScannedTree> {
@@ -2897,7 +2924,7 @@ pub struct ScannedTreeHashesAndManifests {
 pub fn scan_tree_hashes_and_manifests(
     root: &Path,
 ) -> anyhow::Result<ScannedTreeHashesAndManifests> {
-    scan_tree_hashes_and_manifests_inner(root, None, None, None, None)
+    scan_tree_hashes_and_manifests_inner(root, None, None, None, None, None)
 }
 
 /// Progress-aware single-pass combined counterpart of [`scan_tree_with_progress`]
@@ -2907,7 +2934,7 @@ pub fn scan_tree_hashes_and_manifests_with_progress(
     root: &Path,
     progress: Option<&progress::FileProgress>,
 ) -> anyhow::Result<ScannedTreeHashesAndManifests> {
-    scan_tree_hashes_and_manifests_inner(root, progress, None, None, None)
+    scan_tree_hashes_and_manifests_inner(root, progress, None, None, None, None)
 }
 
 /// [`scan_tree_hashes_and_manifests_with_progress`], reading only the files
@@ -2920,7 +2947,7 @@ pub fn scan_tree_hashes_and_manifests_with_stat_cache(
     progress: Option<&progress::FileProgress>,
     stats: &mut scan_stat::ScanStatCache,
 ) -> anyhow::Result<ScannedTreeHashesAndManifests> {
-    scan_tree_hashes_and_manifests_inner(root, progress, None, None, Some(stats))
+    scan_tree_hashes_and_manifests_inner(root, progress, None, None, Some(stats), None)
 }
 
 /// Cancellable single-pass source hash and project manifest traversal.
@@ -2928,7 +2955,7 @@ pub fn scan_tree_hashes_and_manifests_cancellable(
     root: &Path,
     cancel: &std::sync::atomic::AtomicBool,
 ) -> anyhow::Result<ScannedTreeHashesAndManifests> {
-    scan_tree_hashes_and_manifests_inner(root, None, Some(cancel), None, None)
+    scan_tree_hashes_and_manifests_inner(root, None, Some(cancel), None, None, None)
 }
 
 /// Cancellable and byte-bounded single-pass source hash and project manifest
@@ -2938,7 +2965,29 @@ pub fn scan_tree_hashes_and_manifests_bounded(
     cancel: &std::sync::atomic::AtomicBool,
     max_source_bytes: u64,
 ) -> anyhow::Result<ScannedTreeHashesAndManifests> {
-    scan_tree_hashes_and_manifests_inner(root, None, Some(cancel), Some(max_source_bytes), None)
+    scan_tree_hashes_and_manifests_inner(
+        root,
+        None,
+        Some(cancel),
+        Some(max_source_bytes),
+        None,
+        None,
+    )
+}
+
+/// [`scan_tree_hashes_and_manifests`], optionally cancellable and byte-bounded,
+/// that reads only the files `memo` cannot vouch for and remembers the rest.
+///
+/// For a process that checks one tree again and again. The walk, its refusals
+/// and the hashes are the ones an unremembered scan gives; see
+/// [`SourceHashMemo`] for when a file is not read again.
+pub fn scan_tree_hashes_and_manifests_remembered(
+    root: &Path,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+    max_source_bytes: Option<u64>,
+    memo: &SourceHashMemo,
+) -> anyhow::Result<ScannedTreeHashesAndManifests> {
+    scan_tree_hashes_and_manifests_inner(root, None, cancel, max_source_bytes, None, Some(memo))
 }
 
 fn hash_candidates_parallel(
@@ -2948,6 +2997,7 @@ fn hash_candidates_parallel(
     cancel: Option<&std::sync::atomic::AtomicBool>,
     max_source_bytes: Option<u64>,
     stats: Option<&mut scan_stat::ScanStatCache>,
+    memo: Option<source_memo::RootMemo<'_>>,
 ) -> anyhow::Result<ScannedTreeHashes> {
     if let Some(progress) = progress {
         progress.start(candidates.len());
@@ -2982,8 +3032,14 @@ fn hash_candidates_parallel(
                 return Ok((relative, hash, Some(stat), true));
             }
             // Streamed through a fixed buffer: the same checks as
-            // `read_source`, without ever holding the file's text.
-            let result = match hash_source_streaming(&absolute) {
+            // `read_source`, without ever holding the file's text. The bytes
+            // of a remembered hash count against the budget as if read, so a
+            // bounded scan answers the same however often it is asked.
+            let read = match &memo {
+                Some(memo) => memo.hash(&relative, &absolute),
+                None => hash_source_streaming(&absolute),
+            };
+            let result = match read {
                 Ok((hash, bytes)) => {
                     bytes_read.fetch_add(bytes, std::sync::atomic::Ordering::Relaxed);
                     // Metadata that moved during the read describes no one
@@ -3010,6 +3066,10 @@ fn hash_candidates_parallel(
     }
     if let Some(limit_bytes) = max_source_bytes.filter(|_| over_budget()) {
         return Err(ScanBudgetExceeded { limit_bytes }.into());
+    }
+
+    if let Some(memo) = memo {
+        memo.keep();
     }
 
     let mut hashes = Vec::with_capacity(read.len());
@@ -3047,7 +3107,15 @@ fn scan_tree_hashes_inner(
     max_source_bytes: Option<u64>,
 ) -> anyhow::Result<ScannedTreeHashes> {
     let (candidates, report) = walk_candidates(root, cancel)?;
-    hash_candidates_parallel(candidates, report, None, cancel, max_source_bytes, None)
+    hash_candidates_parallel(
+        candidates,
+        report,
+        None,
+        cancel,
+        max_source_bytes,
+        None,
+        None,
+    )
 }
 
 fn scan_tree_hashes_and_manifests_inner(
@@ -3056,6 +3124,7 @@ fn scan_tree_hashes_and_manifests_inner(
     cancel: Option<&std::sync::atomic::AtomicBool>,
     max_source_bytes: Option<u64>,
     stats: Option<&mut scan_stat::ScanStatCache>,
+    memo: Option<&SourceHashMemo>,
 ) -> anyhow::Result<ScannedTreeHashesAndManifests> {
     let (candidates, report, manifests) = walk_candidates_and_manifests(root, cancel)?;
     let hashes = hash_candidates_parallel(
@@ -3065,6 +3134,7 @@ fn scan_tree_hashes_and_manifests_inner(
         cancel,
         max_source_bytes,
         stats,
+        memo.map(|memo| memo.for_root(root)),
     )?;
     Ok(ScannedTreeHashesAndManifests { hashes, manifests })
 }

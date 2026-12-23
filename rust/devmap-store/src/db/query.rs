@@ -4,10 +4,10 @@ use super::{
     checked_span, decode_stored_outcome, distinct_kinds, fts_match_query, literal_predicate,
     lock_conn, refusal, sqlite_limit, stored_symbol_from_row, AskFtsCandidate, AskFtsOptions,
     AskFtsPage, CallersPage, DeadFilter, DeadPage, EdgeSide, FileEdges, GenerationKindStats,
-    IndexedFiles, KeywordNarrowing, LiteralPage, PathRanks, PrecomputedIntelMeta, SearchNarrowing,
-    SearchPage, Store, StoredEdge, StoredFile, StoredLiteral, StoredSymbol, StoredSymbolDefinition,
-    ASK_BODY_FTS_ORD_SQL, ASK_BODY_FTS_PAYLOAD_SQL, ASK_FTS_ORD_SQL, ASK_FTS_PAYLOAD_SQL,
-    FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
+    IndexedFiles, Keyed, KeywordNarrowing, LiteralPage, PathRanks, PrecomputedIntelMeta,
+    SearchNarrowing, SearchPage, Store, StoredEdge, StoredFile, StoredLiteral, StoredSymbol,
+    StoredSymbolDefinition, ASK_BODY_FTS_ORD_SQL, ASK_BODY_FTS_PAYLOAD_SQL, ASK_FTS_ORD_SQL,
+    ASK_FTS_PAYLOAD_SQL, FTS_ORD_SQL, FTS_PAYLOAD_SQL, LITERAL_SITES,
 };
 use crate::edge_index::{EdgeOrder, GenerationEdges, GenerationEdgesBuilder};
 use crate::schema::{MAX_NODES_PER_PAYLOAD, NODE_ORD_BITS};
@@ -22,6 +22,39 @@ use rusqlite::types::ToSql;
 use rusqlite::OptionalExtension;
 use rusqlite::{params, params_from_iter, Connection, Result};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+/// An analysis document's own text with `dead_symbols` and `communities` cut
+/// out, from its first and last bytes and the text its `status` was written as.
+/// `None` unless both cuts are proven; see [`Store::analysis_excerpt_in`].
+pub(super) fn analysis_excerpt(status_json: &str, head: &[u8], tail: &[u8]) -> Option<String> {
+    let find = |haystack: &[u8], needle: &[u8]| {
+        haystack
+            .windows(needle.len())
+            .position(|window| window == needle)
+    };
+    // Up to and including the comma before the first array.
+    let cut = find(head, b"\"dead_symbols\":[")?;
+    let head = std::str::from_utf8(&head[..cut]).ok()?;
+    if !head.starts_with('{') || head[1..].contains(['{', '[', '\\']) || !head.ends_with(',') {
+        return None;
+    }
+    let status = format!(",\"status\":{status_json},");
+    let from = find(tail, status.as_bytes())? + 1;
+    let tail = std::str::from_utf8(&tail[from..]).ok()?;
+    let excerpt = format!("{head}{tail}");
+    serde_json::from_str::<serde::de::IgnoredAny>(&excerpt).ok()?;
+    Some(excerpt)
+}
+
+/// Every path `qualified_name` could start with: itself, which is how a file's
+/// own node is named, and what precedes each `::` in it. More than one only
+/// when the path or the symbol part holds a `::` of its own.
+fn declaring_path_candidates(qualified_name: &str) -> impl Iterator<Item = &str> {
+    qualified_name
+        .match_indices("::")
+        .map(|(at, _)| &qualified_name[..at])
+        .chain(std::iter::once(qualified_name))
+}
 
 impl Store {
     pub fn search_fts(&self, query: &str, limit: usize) -> Result<Vec<(String, String, String)>> {
@@ -87,6 +120,16 @@ impl Store {
             return Ok(Vec::new());
         };
         Self::all_symbols_in(&snapshot, gen)
+    }
+
+    /// [`Self::all_symbols`] of a generation the caller already holds. `None`
+    /// when the store no longer does.
+    pub fn all_symbols_in_generation(&self, generation: u32) -> Result<Option<Vec<StoredSymbol>>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(None);
+        };
+        Self::all_symbols_in(&snapshot, generation).map(Some)
     }
 
     /// Semantic ranking needs all symbols, qualified by the same snapshot's
@@ -905,6 +948,19 @@ impl Store {
         &self,
         stop: &mut dyn FnMut() -> bool,
     ) -> Result<Option<Vec<Extraction>>> {
+        self.latest_extractions_as_until(stop)
+    }
+
+    /// [`Self::latest_extractions_until`], each stored document deserialized
+    /// into the caller's `T` instead of the whole [`Extraction`].
+    ///
+    /// For a reader that uses a few of its fields: every field `T` does not
+    /// declare is stepped over rather than allocated. The document is still
+    /// read to its end, so one that is not JSON is refused as before.
+    pub fn latest_extractions_as_until<T: serde::de::DeserializeOwned + Send>(
+        &self,
+        stop: &mut dyn FnMut() -> bool,
+    ) -> Result<Option<Vec<T>>> {
         use rayon::prelude::*;
 
         let raw_rows: Vec<(crate::payload_codec::StoredDocument, String)> = {
@@ -945,7 +1001,7 @@ impl Store {
             if stop() {
                 return Ok(None);
             }
-            let decoded: Result<Vec<Extraction>> = chunk
+            let decoded: Result<Vec<T>> = chunk
                 .into_par_iter()
                 .map(|(doc, path)| {
                     let json = doc.into_json(&path)?;
@@ -1710,39 +1766,61 @@ impl Store {
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
-    fn edges_for_file_in(
+    pub(super) fn edges_for_file_in(
         snapshot: &Connection,
         gen: u32,
         path: &str,
         min_confidence: f32,
         side: EdgeSide,
     ) -> Result<Vec<StoredEdge>> {
-        let mut stmt = snapshot.prepare(
+        let Some(file_id) = snapshot
+            .query_row(
+                "SELECT id FROM paths WHERE path = ?1",
+                params![path],
+                |row| row.get::<_, i64>(0),
+            )
+            .optional()?
+        else {
+            return Ok(Vec::new());
+        };
+        // One indexed column per arm. `source = ? OR target = ?` is one
+        // statement SQLite answers by walking every edge of the generation
+        // through the paths join. The second arm leaves out the edges the first
+        // already returned, so an edge inside the file is read once.
+        let arms = match side {
+            EdgeSide::Outbound => {
+                "SELECT * FROM generation_edges
+                 WHERE generation_id = ?1 AND source_file_id = ?2"
+            }
+            EdgeSide::Either => {
+                "SELECT * FROM generation_edges
+                 WHERE generation_id = ?1 AND source_file_id = ?2
+                 UNION ALL
+                 SELECT * FROM generation_edges
+                 WHERE generation_id = ?1 AND target_file_id = ?2 AND source_file_id <> ?2"
+            }
+        };
+        let mut stmt = snapshot.prepare(&format!(
             "SELECT sp.path, tp.path, e.source_symbol, e.target_symbol,
                     e.edge_kind, e.confidence, e.resolution
-             FROM generation_edges e
+             FROM ({arms}) e
              JOIN paths sp ON sp.id = e.source_file_id
              JOIN paths tp ON tp.id = e.target_file_id
-             WHERE e.generation_id = ?1
-               AND (sp.path = ?2 OR (?4 AND tp.path = ?2))
-               AND CAST(ROUND(e.confidence * 1000) AS INTEGER) >= CAST(ROUND(?3 * 1000) AS INTEGER)
+             WHERE CAST(ROUND(e.confidence * 1000) AS INTEGER) >= CAST(ROUND(?3 * 1000) AS INTEGER)
              ORDER BY e.confidence DESC, sp.path, tp.path,
-                      e.source_symbol, e.target_symbol, e.edge_kind",
-        )?;
-        let rows = stmt.query_map(
-            params![gen, path, min_confidence, side == EdgeSide::Either],
-            |row| {
-                Ok(StoredEdge {
-                    source_file: row.get(0)?,
-                    target_file: row.get(1)?,
-                    source_symbol: row.get(2)?,
-                    target_symbol: row.get(3)?,
-                    edge_kind: row.get(4)?,
-                    confidence: row.get(5)?,
-                    resolution: row.get(6)?,
-                })
-            },
-        )?;
+                      e.source_symbol, e.target_symbol, e.edge_kind, e.ordinal"
+        ))?;
+        let rows = stmt.query_map(params![gen, file_id, min_confidence], |row| {
+            Ok(StoredEdge {
+                source_file: row.get(0)?,
+                target_file: row.get(1)?,
+                source_symbol: row.get(2)?,
+                target_symbol: row.get(3)?,
+                edge_kind: row.get(4)?,
+                confidence: row.get(5)?,
+                resolution: row.get(6)?,
+            })
+        })?;
         rows.collect()
     }
 
@@ -2162,6 +2240,11 @@ impl Store {
     ///
     /// If a symbol name appears multiple times at `generation`, `true` wins
     /// (fail-closed: any exported definition requires exported-scope probing).
+    ///
+    /// A qualified name starts with the path of the file that declares it, so
+    /// each name is looked up in that file's own rows. Only a name no indexed
+    /// path is a prefix of is looked for across the generation, which reads
+    /// every node row: nothing indexes `payload_nodes.qualified_name`.
     pub fn symbol_export_status_at_generation(
         &self,
         generation: u32,
@@ -2192,7 +2275,39 @@ impl Store {
                 .filter(|s| seen.insert(*s))
                 .collect()
         };
-        for chunk in unique.chunks(Self::MAX_CALLER_BATCH) {
+        let mut unplaced: Vec<&str> = Vec::new();
+        {
+            let mut file_id = snapshot.prepare("SELECT id FROM paths WHERE path = ?1")?;
+            let mut declared = snapshot.prepare(
+                "SELECT MAX(n.is_exported)
+                   FROM file_rows r
+                   JOIN payload_nodes n ON n.payload_id = r.payload_id
+                  WHERE r.file_id = ?1
+                    AND r.valid_from <= ?2 AND (r.valid_to IS NULL OR r.valid_to > ?2)
+                    AND n.qualified_name = ?3",
+            )?;
+            for name in &unique {
+                let mut placed = false;
+                for path in declaring_path_candidates(name) {
+                    let Some(id) = file_id
+                        .query_row(params![path], |row| row.get::<_, i64>(0))
+                        .optional()?
+                    else {
+                        continue;
+                    };
+                    placed = true;
+                    let exported: Option<i64> =
+                        declared.query_row(params![id, gen_i64, name], |row| row.get(0))?;
+                    if let Some(exported) = exported {
+                        *out.entry((*name).to_string()).or_insert(false) |= exported != 0;
+                    }
+                }
+                if !placed {
+                    unplaced.push(name);
+                }
+            }
+        }
+        for chunk in unplaced.chunks(Self::MAX_CALLER_BATCH) {
             let placeholders = vec!["?"; chunk.len()].join(", ");
             let sql = format!(
                 "SELECT n.qualified_name, MAX(n.is_exported)
@@ -2647,6 +2762,8 @@ impl Store {
         snapshot: &Connection,
         generation: u32,
     ) -> Result<Option<AnalysisDisclosure>> {
+        // The disclosure as the writer set it aside, when the store vouches
+        // for that row; otherwise out of the document.
         if let Some(json) = self.analysis_extract_in(snapshot, generation, "disclosure_json")? {
             return serde_json::from_str::<AnalysisDisclosure>(&json)
                 .map(Some)
@@ -2654,22 +2771,110 @@ impl Store {
                     refusal(format!("stored generation analysis is invalid: {error}"))
                 });
         }
-        let raw: Option<String> = snapshot
-            .query_row(
-                "SELECT json_remove(analysis_json, '$.dead_symbols', '$.communities')
-                 FROM generations WHERE id = ?1",
-                params![generation],
-                |row| row.get(0),
-            )
-            .optional()?;
         // Into the disclosure, not the whole summary: the summary embeds a
         // second copy of the dead-symbol list, so parsing it here would undo
         // the bound above. See `AnalysisDisclosure`.
-        raw.map(|json| {
-            serde_json::from_str::<AnalysisDisclosure>(&json)
-                .map_err(|error| refusal(format!("stored generation analysis is invalid: {error}")))
-        })
-        .transpose()
+        self.bounded_analysis_in(snapshot, generation)?
+            .map(|json| {
+                serde_json::from_str::<AnalysisDisclosure>(&json).map_err(|error| {
+                    refusal(format!("stored generation analysis is invalid: {error}"))
+                })
+            })
+            .transpose()
+    }
+
+    /// One generation's analysis document without its two unbounded arrays, or
+    /// `None` when there is no such generation. The one read behind the
+    /// disclosure, the dead clusters and the unwired scan.
+    ///
+    /// Held per (generation, stamp, age) in `Store::generation_checks`: one
+    /// `ask` or `explore` asks for it two or three times, `dead` for all three
+    /// parts of it, and every ask cost a parse of the whole document. A refusal
+    /// is not held, so a corrupt document errors on every read.
+    fn bounded_analysis_in(
+        &self,
+        snapshot: &Connection,
+        generation: u32,
+    ) -> Result<Option<std::sync::Arc<str>>> {
+        let stamp = Self::connection_stamp(snapshot)?;
+        if let Ok(checks) = self.generation_checks.lock() {
+            if let Some(json) = Keyed::holds(&checks.bounded_analysis, generation, stamp) {
+                return Ok(Some(std::sync::Arc::clone(json)));
+            }
+        }
+        let excerpt = if self.analysis_meta_trusted(snapshot, generation)? {
+            Self::analysis_excerpt_in(snapshot, generation)?
+        } else {
+            None
+        };
+        let json = match excerpt {
+            Some(json) => Some(json),
+            None => snapshot
+                .query_row(
+                    "SELECT json_remove(analysis_json, '$.dead_symbols', '$.communities')
+                     FROM generations WHERE id = ?1",
+                    params![generation],
+                    |row| row.get::<_, String>(0),
+                )
+                .optional()?,
+        };
+        let Some(json) = json.map(std::sync::Arc::<str>::from) else {
+            return Ok(None);
+        };
+        if let Ok(mut checks) = self.generation_checks.lock() {
+            checks.bounded_analysis =
+                Some(Keyed::new(generation, stamp, std::sync::Arc::clone(&json)));
+        }
+        Ok(Some(json))
+    }
+
+    /// Bytes read from each end of an analysis document by
+    /// [`Self::analysis_excerpt_in`]. What follows the two arrays is 32 KB on
+    /// this repository.
+    const ANALYSIS_HEAD_BYTES: i64 = 256;
+    const ANALYSIS_TAIL_BYTES: i64 = 256 * 1024;
+
+    /// The same document [`Self::bounded_analysis_in`] gets from SQLite's
+    /// `json_remove`, cut out of the stored text instead of parsed out of it.
+    ///
+    /// `json_remove` parses all 8.6 MB of this repository's document to return
+    /// 32 KB. The two arrays sit side by side after three counters and before
+    /// `status`, and `generation_analysis_meta` holds the exact text this
+    /// generation's `status` was written as, so both cuts can be found without
+    /// reading what lies between them.
+    ///
+    /// Only for a document [`Self::analysis_meta_trusted`] vouches for, which is
+    /// what says that the part not looked at is still the JSON this store
+    /// wrote. Given that, the cuts are proven and not guessed: the head is
+    /// refused if anything in it opens a second object or an array, so
+    /// `"dead_symbols":` in it is a top-level key; and the tail must close
+    /// exactly one object at the document's last byte, which a `"status":`
+    /// inside a nested object could not. Anything else is `None`, and the
+    /// caller asks SQLite.
+    pub(super) fn analysis_excerpt_in(
+        snapshot: &Connection,
+        generation: u32,
+    ) -> Result<Option<String>> {
+        if !Self::relation_is_table(snapshot, "generation_analysis_meta")? {
+            return Ok(None);
+        }
+        let row: Option<(String, Vec<u8>, Vec<u8>)> = snapshot
+            .query_row(
+                "SELECT m.status_json,
+                        substr(CAST(g.analysis_json AS BLOB), 1, ?2),
+                        substr(CAST(g.analysis_json AS BLOB), -?3)
+                   FROM generations g
+                   JOIN generation_analysis_meta m ON m.generation_id = g.id
+                  WHERE g.id = ?1",
+                params![
+                    generation,
+                    Self::ANALYSIS_HEAD_BYTES,
+                    Self::ANALYSIS_TAIL_BYTES
+                ],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        Ok(row.and_then(|(status, head, tail)| analysis_excerpt(&status, &head, &tail)))
     }
 
     /// One part of `generation`'s analysis document from
@@ -2707,61 +2912,57 @@ impl Store {
     /// empty scan, and the two must not render alike — an empty list is "the
     /// pass ran and found nothing", which is a finding.
     ///
-    /// Read with its own `json_extract` rather than through
-    /// `AnalysisDisclosure`, which is deserialized on search, edge and status
-    /// paths that have no use for a cluster list and would pay for parsing one.
+    /// Read from the part the writer set aside in `generation_analysis_meta`
+    /// where the store vouches for it, and otherwise deserialized on its own
+    /// out of the bounded document rather than through `AnalysisDisclosure`,
+    /// which search, edge and status paths read and which has no use for a
+    /// cluster list.
     fn dead_clusters_in(
         &self,
         snapshot: &Connection,
         generation: u32,
     ) -> Result<Option<DeadClusterScan>> {
-        let raw: Option<String> =
-            match self.analysis_extract_in(snapshot, generation, "dead_clusters_json")? {
-                Some(json) => Some(json),
-                None => snapshot
-                    .query_row(
-                        "SELECT json_extract(analysis_json, '$.dead_clusters')
-                         FROM generations WHERE id = ?1",
-                        params![generation],
-                        |row| row.get(0),
-                    )
-                    .optional()?
-                    .flatten(),
-            };
-        let Some(raw) = raw else {
+        #[derive(serde::Deserialize)]
+        struct Clusters {
+            #[serde(default)]
+            dead_clusters: Option<DeadClusterScan>,
+        }
+        if let Some(raw) = self.analysis_extract_in(snapshot, generation, "dead_clusters_json")? {
+            return serde_json::from_str::<DeadClusterScan>(&raw)
+                .map(Some)
+                .map_err(|error| refusal(format!("stored dead-cluster scan is invalid: {error}")));
+        }
+        let Some(json) = self.bounded_analysis_in(snapshot, generation)? else {
             return Ok(None);
         };
         // A malformed blob is an error, not an absence, for the same reason
         // `analysis_disclosure_in` refuses to round one to the other.
-        serde_json::from_str::<DeadClusterScan>(&raw)
-            .map(Some)
+        serde_json::from_str::<Clusters>(&json)
+            .map(|found| found.dead_clusters)
             .map_err(|error| refusal(format!("stored dead-cluster scan is invalid: {error}")))
     }
 
     /// The unwired-file scan one generation's analysis recorded.
     ///
     /// `None` means no analysis row or a generation written before `unwired`
-    /// existed — never an empty scan. Read with its own `json_extract` so
+    /// existed — never an empty scan. Deserialized on its own so
     /// unrelated query paths never pay to parse it.
     fn unwired_in(&self, snapshot: &Connection, generation: u32) -> Result<Option<UnwiredScan>> {
-        let raw: Option<String> =
-            match self.analysis_extract_in(snapshot, generation, "unwired_json")? {
-                Some(json) => Some(json),
-                None => snapshot
-                    .query_row(
-                        "SELECT json_extract(analysis_json, '$.unwired')
-                         FROM generations WHERE id = ?1",
-                        params![generation],
-                        |row| row.get(0),
-                    )
-                    .optional()?
-                    .flatten(),
-            };
-        let Some(raw) = raw else {
+        #[derive(serde::Deserialize)]
+        struct Unwired {
+            #[serde(default)]
+            unwired: Option<UnwiredScan>,
+        }
+        if let Some(raw) = self.analysis_extract_in(snapshot, generation, "unwired_json")? {
+            return serde_json::from_str::<UnwiredScan>(&raw)
+                .map(Some)
+                .map_err(|error| refusal(format!("stored unwired scan is invalid: {error}")));
+        }
+        let Some(json) = self.bounded_analysis_in(snapshot, generation)? else {
             return Ok(None);
         };
-        serde_json::from_str::<UnwiredScan>(&raw)
-            .map(Some)
+        serde_json::from_str::<Unwired>(&json)
+            .map(|found| found.unwired)
             .map_err(|error| refusal(format!("stored unwired scan is invalid: {error}")))
     }
 

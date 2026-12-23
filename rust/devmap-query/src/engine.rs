@@ -50,7 +50,9 @@ use self::hits::{
     cap_source_span, hit_from_stored, literal_site_tokens, resolve_skeleton_path,
     scope_report_from_narrowing, LITERAL_PAGE_CAP,
 };
-pub(crate) use self::hits::{search_hit_tokens, skeleton_symbol, skeleton_symbol_tokens};
+pub(crate) use self::hits::{
+    search_hit_tokens, skeleton_symbol, skeleton_symbol_tokens, SkeletonSource,
+};
 pub use self::hits::{EVIDENCE_TEST_BUDGET_SHARE, EVIDENCE_TEST_DEPTH};
 #[cfg(all(test, feature = "parse"))]
 use self::trace::shortest_path;
@@ -6420,7 +6422,9 @@ path, or `file::symbol` for both `from` and `to`"
             let mut items: Vec<SkeletonSymbol> = extraction
                 .symbols
                 .iter()
-                .map(|sym| skeleton_symbol(&path, sym, withheld.as_deref(), line_index.as_ref()))
+                .map(|sym| {
+                    skeleton_symbol(&path, sym.into(), withheld.as_deref(), line_index.as_ref())
+                })
                 .collect();
             // Stable order: declaration order in the file (by start byte), then name.
             items.sort_by(|a, b| {
@@ -6495,10 +6499,13 @@ path, or `file::symbol` for both `from` and `to`"
                 Some(scope) => Some(scope.resolve(&files, scope_root.as_deref())?),
                 None => None,
             };
-            let extractions = latest_extractions_cancellable(self.store, &self.cancel)?;
+            let files: Vec<crate::repo_map::RepoMapFile> = self
+                .store
+                .latest_extractions_as_until(&mut || self.cancel.check().is_err())?
+                .ok_or_else(|| anyhow::Error::new(crate::cancel::QueryCancelled))?;
             let edges = self.generation_edges()?;
             crate::repo_map::build_repo_map(
-                &extractions,
+                &files,
                 edges.as_deref(),
                 source_root.as_deref(),
                 query,
@@ -7270,7 +7277,7 @@ path, or `file::symbol` for both `from` and `to`"
                 let root_path = PathBuf::from(hybrid_root.as_deref().unwrap_or_default());
                 let query_owned = query.to_string();
                 Some(thread_scope.spawn(move || {
-                    dc_grep::ranked_search(&dc_grep::RankedRequest {
+                    dc_grep::ranked_search_published(&dc_grep::RankedRequest {
                         query: query_owned,
                         root: root_path,
                         path: String::new(),
@@ -7351,7 +7358,7 @@ path, or `file::symbol` for both `from` and `to`"
         probe_terms: &[String],
         symbol_scope: Option<&crate::scope::SymbolScope>,
         scope: Option<&crate::scope::ResolvedScope>,
-        lex_result: Option<Result<dc_grep::RankedResponse, String>>,
+        lex_result: Option<Result<Option<dc_grep::RankedResponse>, String>>,
     ) -> anyhow::Result<(
         Response<SymbolHit>,
         Vec<String>,
@@ -7386,14 +7393,18 @@ path, or `file::symbol` for both `from` and `to`"
                         crate::hybrid::lexical_unavailable_caveat(&err),
                     ));
                 }
-                // dc-grep answers a repository with no published `lexical.bin`
-                // from a bounded live scan (`fallback_used`, nothing indexed)
-                // rather than an error. That scan is not the body index this
+                // No published `lexical.bin`. `ranked_search` would answer from
+                // a bounded live scan instead, which is not the body index this
                 // fusion is calibrated against: it stops at a file and time
                 // budget, and it reads whatever sits in the tree. `ask` keeps
-                // its documented degradation instead: symbol and call-graph
-                // ranking, with the caveat naming the missing index.
-                Ok(lex_resp) if lex_resp.fallback_used && lex_resp.files_indexed == 0 => {
+                // its documented degradation: symbol and call-graph ranking,
+                // with the caveat naming the missing index, and no scan. An
+                // index that holds no file at all answers the same way.
+                Ok(found)
+                    if found
+                        .as_ref()
+                        .is_none_or(|resp| resp.fallback_used && resp.files_indexed == 0) =>
+                {
                     lex_caveat = Some(crate::honesty::HonestyCaveat::note(
                         crate::honesty::HonestyCategory::SearchScope,
                         crate::hybrid::lexical_unavailable_caveat(
@@ -7401,7 +7412,8 @@ path, or `file::symbol` for both `from` and `to`"
                         ),
                     ));
                 }
-                Ok(lex_resp) => {
+                Ok(None) => {}
+                Ok(Some(lex_resp)) => {
                     if !lex_resp.files.is_empty() && lex_resp.stale_files == lex_resp.files.len() {
                         lex_caveat = Some(crate::honesty::HonestyCaveat::coverage_gap(
                             crate::honesty::HonestyCategory::StaleStore,
@@ -9043,8 +9055,16 @@ fn stored_edge_to_resolved(edge: StoredEdge) -> anyhow::Result<ResolvedEdge> {
 /// `Fallback`, or `Skipped`) or `decl_gaps` is non-empty, and `None`
 /// otherwise so cleanly parsed files omit `walk_incomplete` from JSON.
 pub(crate) fn skeleton_walk_incomplete(extraction: &Extraction) -> Option<String> {
-    let parse_reason = if extraction.parse_outcome.may_have_lost_declarations() {
-        match &extraction.parse_outcome {
+    declarations_incomplete(&extraction.parse_outcome, extraction.decl_gaps.len())
+}
+
+/// [`skeleton_walk_incomplete`] from the two facts it is decided on.
+pub(crate) fn declarations_incomplete(
+    parse_outcome: &ParseOutcome,
+    decl_gaps: usize,
+) -> Option<String> {
+    let parse_reason = if parse_outcome.may_have_lost_declarations() {
+        match parse_outcome {
             ParseOutcome::Clean => None,
             ParseOutcome::Partial {
                 error_ranges,
@@ -9095,12 +9115,8 @@ pub(crate) fn skeleton_walk_incomplete(extraction: &Extraction) -> Option<String
         None
     };
 
-    let gap_reason = (!extraction.decl_gaps.is_empty()).then(|| {
-        format!(
-            "{} declaration gap(s); some declarations may be missing",
-            extraction.decl_gaps.len()
-        )
-    });
+    let gap_reason = (decl_gaps != 0)
+        .then(|| format!("{decl_gaps} declaration gap(s); some declarations may be missing"));
 
     devmap_analyze::combine_reasons(parse_reason, gap_reason)
 }

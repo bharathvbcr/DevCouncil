@@ -50,6 +50,9 @@ impl SeedMethod {
     }
 }
 
+/// Canonical SQLite database filename for a DevMap store.
+pub const STORE_FILE_NAME: &str = "devmap.sqlite";
+
 /// The sidecars that follow a store: its CSR graph, the artifact stamp the
 /// manifest writes beside it, the FTS5 integrity watermark metadata token, and
 /// the metadata of the files the last builds read ([`SCAN_STATS_SUFFIX`]).
@@ -67,6 +70,23 @@ pub const SCAN_STATS_SUFFIX: &str = ".scan-stats";
 /// The SQLite files that follow a store while it is open or after a crash.
 /// A left-over one is replayed into whatever store is next placed beside it.
 pub const SQLITE_SIDECARS: [&str; 3] = ["-wal", "-shm", "-journal"];
+
+/// Return the canonical flat relative filenames required for a local warm-start
+/// snapshot of a DevMap store (`devmap.sqlite`, SQLite sidecars, store
+/// sidecars, and the local resolver snapshot sidecar).
+///
+/// This is the single source of truth shared with `devmap --json status` so
+/// external snapshot caches (such as Go's `SnapshotCache`) automatically pick
+/// up added or renamed store sidecars without duplicating filename allowlists.
+pub fn snapshot_files() -> Vec<String> {
+    let mut files = Vec::with_capacity(2 + SQLITE_SIDECARS.len() + STORE_SIDECARS.len());
+    files.push(STORE_FILE_NAME.to_string());
+    for suffix in SQLITE_SIDECARS.into_iter().chain(STORE_SIDECARS) {
+        files.push(format!("{STORE_FILE_NAME}{suffix}"));
+    }
+    files.push(crate::RESOLVER_SNAPSHOT_SIDECAR_NAME.to_string());
+    files
+}
 
 /// `path` with `suffix` appended to its file name (`devmap.sqlite` + `-wal`).
 pub fn sidecar(path: &Path, suffix: &str) -> PathBuf {
@@ -2161,5 +2181,42 @@ mod tests {
             "a failure is surfaced"
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn snapshot_files_lists_canonical_flat_store_and_sidecar_names() {
+        let files = snapshot_files();
+        assert_eq!(files.first().map(String::as_str), Some(STORE_FILE_NAME));
+        assert!(
+            files
+                .iter()
+                .any(|f| f == crate::RESOLVER_SNAPSHOT_SIDECAR_NAME),
+            "snapshot_files must include {}: {files:?}",
+            crate::RESOLVER_SNAPSHOT_SIDECAR_NAME
+        );
+        for suffix in SQLITE_SIDECARS.into_iter().chain(STORE_SIDECARS) {
+            let expected = format!("{STORE_FILE_NAME}{suffix}");
+            assert!(
+                files.iter().any(|f| f == &expected),
+                "snapshot_files missing {expected}: {files:?}"
+            );
+        }
+        let unique: std::collections::BTreeSet<&str> = files.iter().map(String::as_str).collect();
+        assert_eq!(
+            unique.len(),
+            files.len(),
+            "snapshot_files has duplicates: {files:?}"
+        );
+        for name in &files {
+            assert!(
+                !name.is_empty()
+                    && name != "."
+                    && name != ".."
+                    && !name.contains('/')
+                    && !name.contains('\\')
+                    && !name.contains(".."),
+                "snapshot_files entry must be a flat filename, got {name:?}"
+            );
+        }
     }
 }

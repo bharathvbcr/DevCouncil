@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log/slog"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +14,7 @@ import (
 	"time"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc/devmap"
+	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/devcouncil/prgate/pipeline"
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/testsupport"
 )
 
@@ -654,5 +656,176 @@ func TestSeedCheckoutFromBaseSnapshotExecutesIncrementalDeltaBuild(t *testing.T)
 	}
 	if !payload.DeltaIndexUsed || !payload.IncrementalAnalysis || payload.FilesResolved != 1 {
 		t.Fatalf("expected SQLite-backed incremental delta build (files_resolved=1), got %+v\nraw:\n%s", payload, string(rawOut))
+	}
+}
+
+func TestVersionSkewFallbackCachesResolverSnapshotWhenStatusOmitsSnapshotFiles(t *testing.T) {
+	realDevMap := testsupport.Devmap(t)
+	fx, baseSHA, headSHA, sibConflictSHA, _ := setupShiftedOffsetMergeQueueFixture(t)
+
+	// Simulate an older devmap binary whose `status` JSON omits `snapshot_files`.
+	legacyWrapper := filepath.Join(t.TempDir(), "devmap-legacy")
+	legacyScript := fmt.Sprintf(`#!/bin/sh
+sub=""
+for arg in "$@"; do
+  case "$arg" in
+    --*) ;;
+    *) sub="$arg"; break ;;
+  esac
+done
+if [ "$sub" = "status" ]; then
+  out="$(%q "$@")"
+  rc=$?
+  printf '%%s\n' "$out" | sed 's/,"snapshot_files":\[[^]]*\]//g; s/"snapshot_files":\[[^]]*\],//g'
+  exit $rc
+fi
+exec %q "$@"
+`, realDevMap, realDevMap)
+	if err := os.WriteFile(legacyWrapper, []byte(legacyScript), 0o755); err != nil {
+		t.Fatalf("write legacy devmap wrapper: %v", err)
+	}
+
+	snapCache, err := NewSnapshotCache(t.TempDir(), 256<<20)
+	if err != nil {
+		t.Fatalf("NewSnapshotCache: %v", err)
+	}
+	runner := &CLIRunner{
+		DevMapBin:     legacyWrapper,
+		BuildIndex:    true,
+		Timeout:       2 * time.Minute,
+		SnapshotCache: snapCache,
+	}
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+
+	req := RunRequest{
+		InstallationID: 702,
+		Owner:          "acme",
+		Repo:           "legacy-skew",
+		CloneURL:       fx.cloneURL,
+		BaseRef:        "main",
+		BaseSHA:        baseSHA,
+		HeadSHA:        headSHA,
+		PullNumber:     21,
+		EventType:      "pull_request",
+		Siblings: []SiblingPR{
+			{Number: 22, BaseSHA: baseSHA, HeadSHA: sibConflictSHA},
+		},
+	}
+	checkout, err := runner.prepareCheckout(ctx, req)
+	if err != nil {
+		t.Fatalf("prepareCheckout: %v", err)
+	}
+	defer checkout.cleanup()
+
+	// Confirm the legacy wrapper omits snapshot_files.
+	key, declaredFiles, ok := runner.snapshotKeyAndFilesForBase(ctx, checkout, req)
+	if !ok {
+		t.Fatalf("snapshotKeyAndFilesForBase returned ok=false")
+	}
+	if len(declaredFiles) != 0 {
+		t.Fatalf("expected legacy wrapper to omit snapshot_files, got %v", declaredFiles)
+	}
+
+	// Stage 4 builds BaseSHA and publishes via SnapshotCache.Put using the
+	// version-skew fallback list, which must still stage resolver-snapshot.bin.zst.
+	plan, _ := runner.runMergeQueuePlanStage(ctx, checkout, req, DedupReport{})
+	if plan == nil || !plan.Verified {
+		t.Fatalf("runMergeQueuePlanStage plan = %+v, want verified", plan)
+	}
+	snapDir, found := snapCache.SnapshotDir(key)
+	if !found {
+		t.Fatalf("expected cached BaseSHA snapshot for key %+v", key)
+	}
+	if _, err := os.Stat(filepath.Join(snapDir, snapshotResolverSidecarFileName)); err != nil {
+		t.Fatalf("expected version-skew fallback to cache %s: %v", snapshotResolverSidecarFileName, err)
+	}
+}
+
+func TestPipelineReturnsBuildReportAndWarnIfSeededColdBuild(t *testing.T) {
+	realDevMap := testsupport.Devmap(t)
+	fx, baseSHA, headSHA, _, _ := setupShiftedOffsetMergeQueueFixture(t)
+
+	// Verify pipeline.Run surfaces *devmap.BuildReport when BuildIndex is true.
+	workDir := t.TempDir()
+	runGit(t, workDir, "clone", fx.cloneURL, ".")
+	runGit(t, workDir, "checkout", "--detach", headSHA)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	pipeRes := pipeline.Run(ctx, pipeline.Options{
+		Root:        workDir,
+		BaseSHA:     baseSHA,
+		HeadSHA:     headSHA,
+		Mode:        "enforce",
+		DevMapBin:   realDevMap,
+		DCVerifyBin: writeFakeDCVerify(t, ""),
+		BuildIndex:  true,
+		Timeout:     2 * time.Minute,
+	})
+	if pipeRes.BuildReport == nil {
+		t.Fatalf("expected pipeline.Result.BuildReport to be non-nil when BuildIndex=true")
+	}
+	if len(pipeRes.BuildReport.Stats) == 0 {
+		t.Fatalf("expected pipeline.Result.BuildReport.Stats to be populated")
+	}
+
+	// Verify CLIRunner.warnIfSeededColdBuild emits a structured warning only on
+	// cold fallbacks (not incremental or unchanged builds).
+	var logBuf bytes.Buffer
+	runner := &CLIRunner{
+		Logger: slog.New(slog.NewJSONHandler(&logBuf, nil)),
+	}
+	req := RunRequest{
+		Owner:   "acme",
+		Repo:    "demo",
+		BaseSHA: baseSHA,
+		HeadSHA: headSHA,
+	}
+
+	// Incremental build -> no warning.
+	runner.warnIfSeededColdBuild(req, &devmap.BuildReport{
+		Stats: map[string]any{
+			"delta_index_used":     true,
+			"incremental_analysis": true,
+			"files_resolved":       float64(1),
+		},
+	})
+	if logBuf.Len() != 0 {
+		t.Fatalf("unexpected warning for incremental build: %s", logBuf.String())
+	}
+
+	// Unchanged build -> no warning.
+	runner.warnIfSeededColdBuild(req, &devmap.BuildReport{
+		Stats: map[string]any{
+			"unchanged": true,
+		},
+	})
+	if logBuf.Len() != 0 {
+		t.Fatalf("unexpected warning for unchanged build: %s", logBuf.String())
+	}
+
+	// Cold rebuild fallback -> structured WARN log.
+	runner.warnIfSeededColdBuild(req, &devmap.BuildReport{
+		Stats: map[string]any{
+			"delta_index_used":     false,
+			"incremental_analysis": false,
+			"files_resolved":       float64(42),
+			"files_indexed":        float64(42),
+		},
+	})
+	var record map[string]any
+	if err := json.Unmarshal(bytes.TrimSpace(logBuf.Bytes()), &record); err != nil {
+		t.Fatalf("unmarshal structured warning log: %v\nraw: %s", err, logBuf.String())
+	}
+	if record["level"] != "WARN" {
+		t.Fatalf("log level = %v, want WARN", record["level"])
+	}
+	if record["delta_index_used"] != false {
+		t.Fatalf("delta_index_used = %v, want false", record["delta_index_used"])
+	}
+	if record["owner"] != "acme" || record["repo"] != "demo" {
+		t.Fatalf("unexpected repo fields in warning log: %v", record)
 	}
 }

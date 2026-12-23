@@ -72,8 +72,8 @@ pub use index::{
     SearchIndex, build_index, compact_index,
 };
 pub use lexical::{
-    RankedHit, RankedRequest, RankedResponse, ranked_engines, ranked_search, ranked_vocabularies,
-    wordpiece_ids,
+    RankedHit, RankedRequest, RankedResponse, ranked_engines, ranked_search,
+    ranked_search_published, ranked_vocabularies, wordpiece_ids,
 };
 
 /// The on-disk schema version of the ranked lexical index (`lexical.bin`).

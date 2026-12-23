@@ -2239,24 +2239,62 @@ fn collapse_whitespace(sql: &str) -> String {
     sql.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-/// The views a fresh store defines, `(name, sql)`, built once by running the
-/// schema's own batches in a throwaway in-memory database.
+/// The views a fresh store defines, `(name, sql)`, as SQLite stores their text.
+///
+/// Every open compares the store's views to these, so this runs once in every
+/// process that opens one. Only the statements that define a view are run, in
+/// an empty in-memory database: SQLite does not resolve the tables a view names
+/// until it is read, and running the whole schema to get the same few rows was
+/// nine tenths of an open. `declared_views_are_the_ones_a_whole_schema_defines`
+/// compares the two.
 fn declared_views() -> &'static [(String, String)] {
     static VIEWS: std::sync::OnceLock<Vec<(String, String)>> = std::sync::OnceLock::new();
     VIEWS.get_or_init(|| {
-        let conn = Connection::open_in_memory().expect("an in-memory database opens");
-        for batch in crate::schema::FRESH_SCHEMA_BATCHES {
-            conn.execute_batch(batch)
-                .expect("the schema's own batches run on an empty database");
-        }
-        let mut stmt = conn
-            .prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'view' ORDER BY name")
-            .expect("sqlite_schema is readable");
-        let rows = stmt
-            .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-            .expect("sqlite_schema is readable")
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .expect("sqlite_schema rows decode");
-        rows
+        views_defined_by(
+            crate::schema::FRESH_SCHEMA_BATCHES
+                .iter()
+                .flat_map(|batch| view_statements(batch)),
+        )
     })
+}
+
+/// The `CREATE VIEW` and `DROP VIEW` statements of a schema batch, in order. No
+/// view in the schema holds a `;` or an unbalanced quote in its text; the test
+/// that compares the result to the whole schema's would say so.
+fn view_statements(batch: &str) -> impl Iterator<Item = &str> {
+    batch
+        .match_indices("CREATE VIEW ")
+        .chain(batch.match_indices("DROP VIEW "))
+        .map(|(at, _)| at)
+        .collect::<std::collections::BTreeSet<_>>()
+        .into_iter()
+        .filter_map(|at| batch[at..].find(';').map(|end| &batch[at..=at + end]))
+}
+
+/// Run `batches` in a throwaway in-memory database and list the views it holds.
+fn views_defined_by<'a>(batches: impl IntoIterator<Item = &'a str>) -> Vec<(String, String)> {
+    let conn = Connection::open_in_memory().expect("an in-memory database opens");
+    for batch in batches {
+        conn.execute_batch(batch)
+            .expect("the schema's own batches run on an empty database");
+    }
+    let mut stmt = conn
+        .prepare("SELECT name, sql FROM sqlite_schema WHERE type = 'view' ORDER BY name")
+        .expect("sqlite_schema is readable");
+    let rows = stmt
+        .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
+        .expect("sqlite_schema is readable")
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .expect("sqlite_schema rows decode");
+    rows
+}
+
+#[cfg(test)]
+mod declared_view_tests {
+    #[test]
+    fn declared_views_are_the_ones_a_whole_schema_defines() {
+        let whole = super::views_defined_by(crate::schema::FRESH_SCHEMA_BATCHES.iter().copied());
+        assert!(!whole.is_empty(), "the schema defines views");
+        assert_eq!(super::declared_views(), whole);
+    }
 }

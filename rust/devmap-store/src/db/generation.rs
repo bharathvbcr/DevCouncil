@@ -1601,6 +1601,36 @@ impl Store {
         Ok(Some(rows))
     }
 
+    /// The symbols `generation` holds for `path`, in the order
+    /// [`Self::all_symbols`] lists them. `None` when the store no longer holds
+    /// `generation`; an empty list is a file it does not index or that declares
+    /// nothing.
+    pub fn symbols_for_file_in_generation(
+        &self,
+        generation: u32,
+        path: &str,
+    ) -> Result<Option<Vec<StoredSymbol>>> {
+        let conn = lock_conn(&self.conn)?;
+        let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
+            return Ok(None);
+        };
+        let mut stmt = snapshot.prepare(
+            "SELECT n.name, n.qualified_name, n.kind, p.path,
+                    n.span_start, n.span_end, n.is_exported, f.content_hash
+             FROM paths p
+             JOIN file_rows r ON r.file_id = p.id
+              AND r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+             JOIN payload_nodes n ON n.payload_id = r.payload_id
+             JOIN file_payloads f ON f.payload_id = r.payload_id
+             WHERE p.path = ?2
+             ORDER BY r.row_id, n.ord_in_file",
+        )?;
+        let rows = stmt
+            .query_map(params![generation, path], stored_symbol_from_row)?
+            .collect::<Result<Vec<_>>>()?;
+        Ok(Some(rows))
+    }
+
     /// Symbols declared across a batch of `paths` in the latest generation.
     ///
     /// `None` when the store holds no generation. An empty `rows_by_path` with
@@ -3028,17 +3058,16 @@ generation {latest}; run `devmap status` to re-verify",
         if let Some(error) = stopped() {
             return Err(error);
         }
-        let scan = match (cancel, max_source_bytes) {
-            (Some(flag), Some(limit)) => devmap_extract::scan_tree_hashes_and_manifests_bounded(
-                Path::new(&root),
-                flag,
-                limit,
-            ),
-            (Some(flag), None) => {
-                devmap_extract::scan_tree_hashes_and_manifests_cancellable(Path::new(&root), flag)
-            }
-            (None, _) => devmap_extract::scan_tree_hashes_and_manifests(Path::new(&root)),
-        };
+        // Shared by every store of this process: the daemon answers from a pool
+        // of handles, and they all describe one tree. A bound without a flag
+        // was never applied, and still is not.
+        static HASHES: devmap_extract::SourceHashMemo = devmap_extract::SourceHashMemo::new();
+        let scan = devmap_extract::scan_tree_hashes_and_manifests_remembered(
+            Path::new(&root),
+            cancel,
+            max_source_bytes.filter(|_| cancel.is_some()),
+            &HASHES,
+        );
         let (scanned, manifests) = match scan {
             Ok(combined) => (combined.hashes, combined.manifests),
             // A walk the caller stopped is not a walk that found a problem:
@@ -3567,7 +3596,7 @@ generation {latest}; run `devmap status` to re-verify",
     ///
     /// Read before the rows a held answer is computed from, so a commit that
     /// lands in between can only make the answer look older than it is.
-    fn connection_stamp(conn: &rusqlite::Connection) -> Result<ConnectionStamp> {
+    pub(super) fn connection_stamp(conn: &rusqlite::Connection) -> Result<ConnectionStamp> {
         Ok(ConnectionStamp {
             data_version: conn.query_row("PRAGMA data_version", [], |row| row.get(0))?,
             changes: conn.total_changes(),
@@ -4343,22 +4372,43 @@ generation {latest}; run `devmap status` to re-verify",
     /// `.metal` file's unread region can only be missing from such a walk if a
     /// reached symbol names one. `None` when the store no longer holds
     /// `generation`, which the caller must treat as "could not check".
+    ///
+    /// Each symbol comes with the file it is declared in, which is where its
+    /// literals are: nothing indexes them by symbol, so a lookup by name alone
+    /// reads every literal in the store. A symbol whose name does not start
+    /// with that file is looked up the slow way rather than missed.
     pub fn writes_identifier_literal_in(
         &self,
         generation: u32,
-        qualified_names: &[&str],
+        symbols: &[(&str, &str)],
     ) -> Result<Option<bool>> {
         let conn = lock_conn(&self.conn)?;
         let Some(snapshot) = Self::generation_snapshot(&conn, generation)? else {
             return Ok(None);
         };
-        let mut stmt = snapshot.prepare(&format!(
+        let mut anywhere = snapshot.prepare(&format!(
             "SELECT l.value FROM {}
               WHERE l.owner_symbol_id = (SELECT id FROM symbols WHERE name = ?2)",
             crate::db::LITERAL_SITES
         ))?;
-        for name in qualified_names {
-            let mut rows = stmt.query(params![i64::from(generation), name])?;
+        let mut in_file = snapshot.prepare(
+            "SELECT l.value
+               FROM paths p
+               JOIN file_rows r ON r.file_id = p.id
+                AND r.valid_from <= ?1 AND (r.valid_to IS NULL OR ?1 < r.valid_to)
+               JOIN literal_sites l ON l.payload_id = r.payload_id
+              WHERE p.path = ?3
+                AND l.owner_symbol_id = (SELECT id FROM symbols WHERE name = ?2)",
+        )?;
+        for (name, file) in symbols {
+            let declared_there = name
+                .strip_prefix(file)
+                .is_some_and(|rest| rest.is_empty() || rest.starts_with("::"));
+            let mut rows = if declared_there {
+                in_file.query(params![i64::from(generation), name, file])?
+            } else {
+                anywhere.query(params![i64::from(generation), name])?
+            };
             while let Some(row) = rows.next()? {
                 let value: String = row.get(0)?;
                 let mut chars = value.chars();

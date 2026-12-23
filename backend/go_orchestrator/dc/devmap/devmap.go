@@ -348,6 +348,7 @@ type Status struct {
 	QueryReady            bool           `json:"query_ready"`
 	ContentBearingKeys    []string       `json:"content_bearing_keys,omitempty"`
 	PathKeys              []string       `json:"path_keys,omitempty"`
+	SnapshotFiles         []string       `json:"snapshot_files,omitempty"`
 	CoverageGaps          map[string]any `json:"coverage_gaps,omitempty"`
 }
 
