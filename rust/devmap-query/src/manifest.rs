@@ -2155,8 +2155,13 @@ fn classify_file_role(
             WiringKind::ScriptEntry
             | WiringKind::TargetRoot
             | WiringKind::ToolConfig
-            | WiringKind::Launcher
-            | WiringKind::ConfigEntryPoint => true,
+            | WiringKind::Launcher => true,
+            // A framework's route root says which directory holds the routes,
+            // not that the manifest or config naming it is an entry point.
+            WiringKind::ConfigEntryPoint => {
+                devmap_extract::framework_registry::parse_route_root_target(&w.target_symbol)
+                    .is_none()
+            }
             WiringKind::RuntimeEntryPoint => {
                 !devmap_extract::wiring::is_test_harness_reason(&w.details)
             }
