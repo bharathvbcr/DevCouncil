@@ -8,6 +8,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 	"unicode"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/dc"
@@ -352,14 +353,16 @@ func (r *hostRequest) gitDirectoryHolds(dir placedDir) bool {
 }
 
 // gitsOwnName is every name git, or Waylode, gives something in a git directory.
-var gitsOwnName = regexp.MustCompile(`(?i)^(?:(?:[a-z_]+_)?head|[a-z_]+_(?:msg|editmsg|mode|rr|log|names|start|terms|run|expected_rev|ancestors_ok|first_parent)|` +
-	`auto_merge|.*\.(?:lock|pid|log)|sharedindex\..*|config(?:\.worktree)?|annex|branches|commondir|description|fsmonitor--daemon.*|gitdir|gitpulse|hooks|` +
-	`index|info|lfs|locked|logs|modules|objects|packed-refs|rebase-apply|rebase-merge|refs|reftable|rr-cache|sequencer|shallow|svn|waylode|worktrees)$`)
+var gitsOwnName = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`(?i)^(?:(?:[a-z_]+_)?head|[a-z_]+_(?:msg|editmsg|mode|rr|log|names|start|terms|run|expected_rev|ancestors_ok|first_parent)|` +
+		`auto_merge|.*\.(?:lock|pid|log)|sharedindex\..*|config(?:\.worktree)?|annex|branches|commondir|description|fsmonitor--daemon.*|gitdir|gitpulse|hooks|` +
+		`index|info|lfs|locked|logs|modules|objects|packed-refs|rebase-apply|rebase-merge|refs|reftable|rr-cache|sequencer|shallow|svn|waylode|worktrees)$`)
+})
 
 // isGitsOwnName reports whether name, in the git directory dir, is one of git's
 // or another spelling of one that is there.
 func isGitsOwnName(dir, name string) bool {
-	if gitsOwnName.MatchString(name) || strings.ContainsFunc(name, func(r rune) bool { return unicode.Is(unicode.Cf, r) }) {
+	if gitsOwnName().MatchString(name) || strings.ContainsFunc(name, func(r rune) bool { return unicode.Is(unicode.Cf, r) }) {
 		return true
 	}
 	at, err := os.Stat(filepath.Join(dir, name))
@@ -372,7 +375,7 @@ func isGitsOwnName(dir, name string) bool {
 	}
 	return slices.ContainsFunc(entries, func(entry fs.DirEntry) bool {
 		info, err := os.Stat(filepath.Join(dir, entry.Name()))
-		return err == nil && gitsOwnName.MatchString(entry.Name()) && os.SameFile(info, at)
+		return err == nil && gitsOwnName().MatchString(entry.Name()) && os.SameFile(info, at)
 	})
 }
 
@@ -425,7 +428,9 @@ const verifyCheckoutShape = "verify checkout reset"
 
 // verifyCheckoutName is every name Waylode gives one. It numbers them from 1
 // and never pads.
-var verifyCheckoutName = regexp.MustCompile(`^worktree(?:-(?:slot-)?[1-9][0-9]{0,2})?$`)
+var verifyCheckoutName = sync.OnceValue(func() *regexp.Regexp {
+	return regexp.MustCompile(`^worktree(?:-(?:slot-)?[1-9][0-9]{0,2})?$`)
+})
 
 // makesVerifyCheckout reports whether argv is, word for word, the command that
 // makes one of those checkouts: `git worktree add --detach <path> <commit id>`.
@@ -441,7 +446,7 @@ func makesVerifyCheckout(root string, argv []string) bool {
 func isVerifyCheckoutPath(root, path string) bool {
 	name := filepath.Base(path)
 	if !filepath.IsAbs(path) || hasDotComponent(path) || filepath.Clean(path) != filepath.FromSlash(path) ||
-		!verifyCheckoutName.MatchString(name) {
+		!verifyCheckoutName().MatchString(name) {
 		return false
 	}
 	common, disk := "", newHostRequest(root)
