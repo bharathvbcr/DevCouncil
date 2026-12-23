@@ -5770,6 +5770,93 @@ fn an_edit_to_a_document_or_configuration_file_stays_on_the_delta_path() {
     let _ = std::fs::remove_dir_all(&root);
 }
 
+/// A console script named in `pyproject.toml` exempts a function of another
+/// file. Adding, retargeting or removing one changes no edge, no unresolved
+/// reference and no symbol, and the verdict that moves belongs to a file the
+/// build did not extract, so the dead-symbol rows of the previous generation
+/// must not be carried over the fresh analysis.
+#[test]
+fn a_console_script_edit_in_pyproject_moves_the_dead_verdict_like_a_cold_build() {
+    const HEAD: &str = "[project]\nname = \"demo\"\nversion = \"0.1\"\n\n[project.scripts]\n";
+    let cases: [(&str, &str, &str, [bool; 2]); 4] = [
+        (
+            "added",
+            "x = \"pkg.cli:a\"\n",
+            "x = \"pkg.cli:a\"\ny = \"pkg.cli:b\"\n",
+            [true, true],
+        ),
+        (
+            "retargeted",
+            "x = \"pkg.cli:a\"\n",
+            "x = \"pkg.cli:b\"\n",
+            [false, true],
+        ),
+        (
+            "removed",
+            "x = \"pkg.cli:a\"\ny = \"pkg.cli:b\"\n",
+            "x = \"pkg.cli:a\"\n",
+            [true, false],
+        ),
+        (
+            "untouched",
+            "x = \"pkg.cli:a\"\n",
+            "x = \"pkg.cli:a\"\n# a note\n",
+            [true, false],
+        ),
+    ];
+    for (name, before, after, exempt) in cases {
+        let label = format!("pyproject-script-{name}");
+        let root = scratch(&label);
+        write_fixture(&root.join("src"), 4);
+        std::fs::create_dir_all(root.join("pkg")).unwrap();
+        std::fs::write(root.join("pkg/__init__.py"), "").unwrap();
+        std::fs::write(
+            root.join("pkg/cli.py"),
+            "def a():\n    return 1\n\n\ndef b():\n    return 2\n",
+        )
+        .unwrap();
+        std::fs::write(root.join("pyproject.toml"), format!("{HEAD}{before}")).unwrap();
+        let cold = build_json(&root);
+        assert_eq!(cold["delta_index_used"].as_bool(), Some(false), "{label}");
+
+        std::fs::write(root.join("pyproject.toml"), format!("{HEAD}{after}")).unwrap();
+        let out = build_json(&root);
+        assert_eq!(
+            out["delta_index_used"].as_bool(),
+            Some(true),
+            "{label}: {out}"
+        );
+        let verdicts: Vec<bool> = ["a", "b"]
+            .iter()
+            .map(|symbol| {
+                let prefix = format!("pkg/cli.py::{symbol} ");
+                let row = dead(&root)
+                    .into_iter()
+                    .find(|row| row.starts_with(&prefix))
+                    .unwrap_or_else(|| panic!("{label}: no dead-symbol row for {symbol}"));
+                row.contains("exempt=true")
+            })
+            .collect();
+        assert_eq!(
+            verdicts, exempt,
+            "{label}: which of a and b the scripts table exempts"
+        );
+        // The rows are carried when nothing moved them, and only then.
+        assert_eq!(
+            out["persist_fast_path"]["dead_symbols_carried"].as_bool(),
+            Some(name == "untouched"),
+            "{label}: {out}"
+        );
+        assert_store_parity_with_cold(&root, &label);
+
+        // A build that changes nothing keeps the verdict, as it would after a
+        // cold build.
+        let _ = build_json(&root);
+        assert_store_parity_with_cold(&root, &format!("{label}-again"));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
 /// The stat cache beside the store saves reading a file whose metadata did not
 /// move, and never hides an edit: not one that keeps the size, not one that
 /// also puts the modification time back, and not when the cache is damaged.

@@ -4689,21 +4689,7 @@ impl Store {
                 && packages_unchanged
             {
                 if let Some(prev) = prev_gen {
-                    let prev_dead_count: i64 = tx.query_row(
-                        "SELECT COUNT(*) FROM generation_dead_symbols WHERE generation_id = ?1",
-                        params![prev],
-                        |row| row.get(0),
-                    )?;
-                    let fresh_paths: std::collections::HashSet<&str> =
-                        fresh.iter().map(|e| e.file_path.as_str()).collect();
-                    if prev_dead_count as usize == analysis.dead_symbols.len()
-                        && dead_symbols_match_prev_for_files(
-                            &tx,
-                            prev,
-                            &analysis.dead_symbols,
-                            &fresh_paths,
-                        )?
-                    {
+                    if dead_symbols_match_prev(&tx, prev, &analysis.dead_symbols)? {
                         tx.execute(
                             "INSERT INTO generation_dead_symbols
                              (generation_id, ordinal, file_path, symbol_name, confidence, is_exempt,
@@ -7322,79 +7308,59 @@ fn packages_match_prev(
     Ok(prev_deps == cur_deps)
 }
 
+/// Whether the previous generation's dead-symbol rows are exactly the rows this
+/// analysis would write, ordinal for ordinal.
+///
+/// Every row is compared, not only the rows of the files this build extracted.
+/// A verdict belongs to the file that declares the symbol, and what decides it
+/// can sit in another file: `[project.scripts]` in `pyproject.toml` exempts a
+/// function of `m.py`, and an edit to that table changes no edge, no
+/// unresolved reference, no symbol and no row of `pyproject.toml` itself.
 #[cfg(feature = "parse")]
-fn dead_symbols_match_prev_for_files(
+fn dead_symbols_match_prev(
     tx: &rusqlite::Transaction<'_>,
     prev_gen: u32,
     dead_symbols: &[devmap_analyze::model::DeadSymbolReport],
-    fresh_paths: &std::collections::HashSet<&str>,
 ) -> Result<bool> {
-    type DeadRow = (
-        u32,
-        String,
-        String,
-        i64,
-        i32,
-        Option<String>,
-        Option<i64>,
-        Option<String>,
-        Option<i64>,
-        Option<String>,
-        Option<i64>,
-    );
     let mut stmt = tx.prepare_cached(
         "SELECT ordinal, file_path, symbol_name, confidence, is_exempt,
                 exemption_reason, evidence_sites, evidence_path, evidence_byte,
                 test_reachability, test_caller_count
            FROM generation_dead_symbols
-          WHERE generation_id = ?1 AND file_path = ?2
+          WHERE generation_id = ?1
           ORDER BY ordinal",
     )?;
-    for &path in fresh_paths {
-        let mut prev_rows: Vec<DeadRow> = Vec::new();
-        let mut rows = stmt.query(params![prev_gen, path])?;
-        while let Some(row) = rows.next()? {
-            let conf: f64 = row.get(3)?;
-            prev_rows.push((
-                row.get(0)?,
-                row.get(1)?,
-                row.get(2)?,
-                (conf * 1000.0).round() as i64,
-                row.get(4)?,
-                row.get(5)?,
-                row.get(6)?,
-                row.get(7)?,
-                row.get(8)?,
-                row.get(9)?,
-                row.get(10)?,
-            ));
-        }
-        let cur_rows: Vec<DeadRow> = dead_symbols
-            .iter()
-            .enumerate()
-            .filter(|(_, d)| d.file_path == path)
-            .map(|(ordinal, dead)| {
-                let evidence = dead.evidence.as_ref();
-                (
-                    ordinal as u32,
-                    dead.file_path.clone(),
-                    dead.symbol_name.clone(),
-                    confidence_millis(dead.confidence),
-                    dead.is_exempt as i32,
-                    dead.exemption_reason.clone(),
-                    evidence.map(|e| e.sites as i64),
-                    evidence.and_then(|e| e.first_path.clone()),
-                    evidence.and_then(|e| e.first_byte.map(|b| b as i64)),
-                    dead.test_reachability.map(|r| r.as_str().to_string()),
-                    dead.test_caller_count.map(|c| c as i64),
-                )
-            })
-            .collect();
-        if prev_rows != cur_rows {
+    let mut rows = stmt.query(params![prev_gen])?;
+    let mut fresh = dead_symbols.iter().enumerate();
+    while let Some(row) = rows.next()? {
+        let Some((ordinal, dead)) = fresh.next() else {
+            return Ok(false);
+        };
+        let evidence = dead.evidence.as_ref();
+        let text = |index: usize| -> rusqlite::Result<Option<&str>> {
+            match row.get_ref(index)? {
+                rusqlite::types::ValueRef::Null => Ok(None),
+                value => Ok(Some(value.as_str()?)),
+            }
+        };
+        let same = row.get::<_, i64>(0)? == ordinal as i64
+            && text(1)? == Some(dead.file_path.as_str())
+            && text(2)? == Some(dead.symbol_name.as_str())
+            && (row.get::<_, f64>(3)? * 1000.0).round() as i64
+                == confidence_millis(dead.confidence)
+            && row.get::<_, i32>(4)? == dead.is_exempt as i32
+            && text(5)? == dead.exemption_reason.as_deref()
+            && row.get::<_, Option<i64>>(6)? == evidence.map(|e| e.sites as i64)
+            && text(7)? == evidence.and_then(|e| e.first_path.as_deref())
+            && row.get::<_, Option<i64>>(8)?
+                == evidence.and_then(|e| e.first_byte.map(|b| b as i64))
+            && text(9)? == dead.test_reachability.map(|r| r.as_str())
+            && row.get::<_, Option<i64>>(10)? == dead.test_caller_count.map(|c| c as i64);
+        if !same {
             return Ok(false);
         }
     }
-    Ok(true)
+    Ok(fresh.next().is_none())
 }
 
 /// One SQLite statement bound without rusqlite's per-row `ToSql` copy.
