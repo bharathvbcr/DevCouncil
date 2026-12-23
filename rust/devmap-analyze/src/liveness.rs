@@ -3651,16 +3651,12 @@ fn rust_reexported_symbols<R: ResolutionView>(
 /// -> `.../shapes/circle.rs` or `.../shapes/circle/mod.rs`).
 fn rust_file_matches_spec(target_file: &str, spec: &str) -> bool {
     let mut cleaned = spec.trim();
-    loop {
-        if let Some(rest) = cleaned
-            .strip_prefix("crate::")
-            .or_else(|| cleaned.strip_prefix("self::"))
-            .or_else(|| cleaned.strip_prefix("super::"))
-        {
-            cleaned = rest;
-        } else {
-            break;
-        }
+    while let Some(rest) = cleaned
+        .strip_prefix("crate::")
+        .or_else(|| cleaned.strip_prefix("self::"))
+        .or_else(|| cleaned.strip_prefix("super::"))
+    {
+        cleaned = rest;
     }
     if cleaned.is_empty() {
         return false;
