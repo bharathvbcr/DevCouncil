@@ -256,7 +256,8 @@ func (g CommandGate) EvaluateCommand(command string, task *dc.Task) (d Decision)
 // backstop on cost, not a style rule.
 const maxCommandBytes = 128 << 10
 
-func (g CommandGate) evaluate(command string, task *dc.Task, depth int) Decision {
+// evaluateClauses judges each command of a line.
+func (g CommandGate) evaluateClauses(command string, task *dc.Task, depth int) Decision {
 	parts := SplitCommandChain(command)
 	if len(parts) > 1 {
 		// Every clause is judged, and the refusal reported is the most
@@ -1811,8 +1812,8 @@ func hasHeredoc(command string) bool {
 //
 // The word is dequoted before comparison, because sh removes quotes before it
 // decides what to run: `\eval`, `"eval"` and `'ev'al` all invoke the builtin.
-// Leading VAR=value assignments are stepped over for the same reason — they
-// precede the command word without being it.
+// Leading VAR=value assignments and reserved words (`{`, `then`) are stepped over
+// for the same reason — they precede the command word without being it.
 func reparsingCommandWord(command string) (string, bool) {
 	words := shellWords(command)
 	for i := 0; i < len(words); i++ {
@@ -1823,7 +1824,7 @@ func reparsingCommandWord(command string) (string, bool) {
 		// A word that begins inside quotes is data rather than syntax there:
 		// `">"` is a filename and `"FOO=1"` is a command named FOO=1, neither an
 		// operator nor an assignment. It can still name a wrapper.
-		if !word.quotedHead && isAssignmentWord(word.text) {
+		if !word.quotedHead && (isAssignmentWord(word.text) || shellReservedPrefixes[word.text]) {
 			continue
 		}
 		if operand, isRedirect := redirectionPrefix(word.text); isRedirect && !word.quotedHead {
