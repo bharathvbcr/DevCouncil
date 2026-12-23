@@ -10,6 +10,7 @@ import (
 	"runtime"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/bharathvbcr/DevCouncil/backend/go_orchestrator/proc"
@@ -1249,20 +1250,40 @@ func isPassingTestLine(t string) bool {
 	return strings.HasPrefix(t, "(pass) ") || strings.HasPrefix(t, "✓ ") || strings.HasPrefix(t, "✔ ")
 }
 
-// failCountLine returns the N of a "fail N" summary line: "ℹ fail N" (node
-// spec reporter), "# fail N" (TAP) or a bare "fail N" at the start of the line.
-// The two marked forms may also follow the "<task>: " label that workspace
-// runners (pnpm -r, turbo) put before each line of a package's output.
+// failCountLine returns the N of the "fail N" counts on a runner line: "ℹ fail N"
+// (node spec reporter), "# fail N" (TAP) or a bare "fail N", behind whatever
+// label a script runner puts before each line ("web:test: ", "[test] ",
+// "web | "). hasGenericJSTestPassSummary takes "pass N" at any position, so
+// the only "fail N" ignored here is one inside a sentence, with a word on both
+// sides of it: "simulating fail 3 of the retry loop".
 func failCountLine(t string) int {
-	for _, form := range []string{"ℹ fail ", "# fail "} {
-		if i := strings.Index(t, form); i == 0 || (i > 0 && strings.HasSuffix(t[:i], ": ")) {
-			return countAfterPrefix(t[i:], form)
+	const form = "fail "
+	total := 0
+	for pos := 0; ; {
+		i := strings.Index(t[pos:], form)
+		if i < 0 {
+			return total
 		}
+		before := strings.TrimSpace(t[:pos+i])
+		pos += i + len(form)
+		fields := strings.Fields(t[pos:])
+		if len(fields) == 0 {
+			return total
+		}
+		n, ok := parseNonNegInt(fields[0])
+		if !ok {
+			continue
+		}
+		if len(fields) > 1 {
+			prev, _ := utf8.DecodeLastRuneInString(before)
+			next, _ := utf8.DecodeRuneInString(fields[1])
+			// Unicode classes the marker "ℹ" as a letter.
+			if unicode.IsLetter(prev) && prev != 'ℹ' && unicode.IsLetter(next) {
+				continue
+			}
+		}
+		total += n
 	}
-	if strings.HasPrefix(t, "fail ") {
-		return countAfterPrefix(t, "fail ")
-	}
-	return 0
 }
 
 func hasBunTestFailSummary(text string) bool {

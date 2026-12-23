@@ -444,6 +444,46 @@ func TestInspectTestRunnerOutcomeRejectsMixedPassAndFailMarkers(t *testing.T) {
 			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "web:test: # pass 1\nweb:test: # fail 1\n", OutputCaptured: true},
 		},
 		{
+			name: "npm test bracket labelled node fail count",
+			cmd:  "npm test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "[test] ℹ pass 1\n[test] ℹ fail 1\n", OutputCaptured: true},
+		},
+		{
+			name: "npm test bracket labelled TAP fail count",
+			cmd:  "npm test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "[test] # pass 1\n[test] # fail 1\n", OutputCaptured: true},
+		},
+		{
+			name: "npm test pipe labelled TAP fail count",
+			cmd:  "npm test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "a | # pass 1\na | # fail 1\n", OutputCaptured: true},
+		},
+		{
+			name: "npm test box-drawing labelled node fail count",
+			cmd:  "npm test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "│ ℹ pass 1\n│ ℹ fail 1\n", OutputCaptured: true},
+		},
+		{
+			name: "npm test word labelled node fail count",
+			cmd:  "npm test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "web ℹ pass 1\nweb ℹ fail 1 of 2\n", OutputCaptured: true},
+		},
+		{
+			name: "npm test colon labelled bare fail count",
+			cmd:  "npm test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "a test: pass 1\na test: fail 1\n", OutputCaptured: true},
+		},
+		{
+			name: "npm test word labelled bare fail count",
+			cmd:  "npm test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "web pass 1\nweb fail 1\n", OutputCaptured: true},
+		},
+		{
+			name: "npm test prose before a fail count on one line",
+			cmd:  "npm test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "# pass 1\nafter fail 2 times | # fail 1\n", OutputCaptured: true},
+		},
+		{
 			name: "PASS line does not hide a fail count",
 			cmd:  "npm test",
 			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "PASS 1 passed, 1 failed\n", OutputCaptured: true},
@@ -526,6 +566,16 @@ func TestInspectTestRunnerOutcomeRejectsMixedPassAndFailMarkers(t *testing.T) {
 			name: "npm mocha passing title with fail N",
 			cmd:  "npm test",
 			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "  ✓ handles fail 3 times\n  1 passing (12ms)\n", OutputCaptured: true},
+		},
+		{
+			name: "npm test labelled node zero fail",
+			cmd:  "npm test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "[test] ℹ pass 1\n[test] ℹ fail 0\n", OutputCaptured: true},
+		},
+		{
+			name: "npm test labelled passing title with fail N",
+			cmd:  "npm test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "[test] ✔ handles fail 3 times\n[test] ℹ pass 1\n[test] ℹ fail 0\n", OutputCaptured: true},
 		},
 		{
 			name: "npm log line with fail N inside prose",
