@@ -237,9 +237,9 @@ use super::*;
 /// its file can name, so stored Swift unresolved classes are stale.
 /// 42: Enforces Go package boundaries (requiring same-package or dot-import)
 /// and JS/TS ES-module boundaries (declining cross-module bare UniqueGlobal
-/// leaks unless target is an ambient `.d.ts` or HTML script) in
-/// `unique_global_is_out_of_scope`. Stored Go and JS/TS edges and unresolved
-/// rows are stale.
+/// call leaks unless target is an ambient `.d.ts` or HTML script) in
+/// `bare_call_module_boundary_out_of_scope`. Stored Go and JS/TS edges and
+/// unresolved rows are stale.
 pub const RESOLUTION_REUSE_EPOCH: &str = "42";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
@@ -4192,19 +4192,22 @@ impl Resolver {
                         target_f,
                         target_identity,
                         true,
-                    ) && !self.plain_c_caller_declines_method(
-                        family,
-                        devmap_extract::model::code_language_of(&ext.language, &ext.engine),
-                        &call.callee_name,
-                        target_f,
-                        target_identity,
-                    ) && !self.rust_call_unique_rung_declines(
-                        family,
-                        &ext.file_path,
-                        &call.callee_name,
-                        target_f,
-                        Site::of(call.span.start_byte),
-                    ) {
+                    ) && !self.bare_call_module_boundary_out_of_scope(ext, family, target_f)
+                        && !self.plain_c_caller_declines_method(
+                            family,
+                            devmap_extract::model::code_language_of(&ext.language, &ext.engine),
+                            &call.callee_name,
+                            target_f,
+                            target_identity,
+                        )
+                        && !self.rust_call_unique_rung_declines(
+                            family,
+                            &ext.file_path,
+                            &call.callee_name,
+                            target_f,
+                            Site::of(call.span.start_byte),
+                        )
+                    {
                         match self.rust_item_visible_at(
                             family,
                             &ext.file_path,
