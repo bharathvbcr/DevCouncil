@@ -96,7 +96,12 @@ func TestStandaloneAlternatesBaseCheckoutWarmMirrorAndEphemeral(t *testing.T) {
 				t.Fatalf("expected verified conflicts Stage 4 plan, got %+v", plan)
 			}
 
-			baseWorktreeDir := filepath.Join(workDir, "base-worktree")
+			baseWorktrees, err := filepath.Glob(filepath.Join(workDir, "base-worktree-*"))
+			if err != nil || len(baseWorktrees) != 1 {
+				checkout.cleanup()
+				t.Fatalf("expected 1 base-worktree-* dir under %q, got %v (err=%v)", workDir, baseWorktrees, err)
+			}
+			baseWorktreeDir := baseWorktrees[0]
 			dotGitInfo, err := os.Stat(filepath.Join(baseWorktreeDir, ".git"))
 			if err != nil || !dotGitInfo.IsDir() {
 				checkout.cleanup()
@@ -200,7 +205,7 @@ func TestVerifyBaseDriftDisjointUsesAlternatesWithoutMirrorWorktreeEntries(t *te
 	script := fmt.Sprintf(`#!/bin/sh
 set -eu
 case "$PWD" in
-  */reuse-base-worktree)
+  */reuse-base-worktree*)
     if [ -d %q ]; then
       ls -A %q >> %q || true
     fi
@@ -273,10 +278,10 @@ exec %q "$@"
 		t.Fatalf("expected verifyBaseDriftDisjointWithDevMap to return true for disjoint base drift")
 	}
 
-	reuseDir := filepath.Join(checkout2.workDir, "reuse-base-worktree")
-	if _, err := os.Stat(reuseDir); !os.IsNotExist(err) {
+	reuseDirs, err := filepath.Glob(filepath.Join(checkout2.workDir, "reuse-base-worktree*"))
+	if err != nil || len(reuseDirs) != 0 {
 		checkout2.cleanup()
-		t.Fatalf("expected reuse-base-worktree %q to be removed after verification, stat err=%v", reuseDir, err)
+		t.Fatalf("expected reuse-base-worktree* dirs to be removed after verification, found %v (err=%v)", reuseDirs, err)
 	}
 
 	if rawProbe, err := os.ReadFile(probeOut); err == nil {

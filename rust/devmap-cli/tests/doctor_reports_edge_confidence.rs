@@ -275,11 +275,15 @@ fn mutate_sealed_base(base_sqlite: &Path, mutate: impl FnOnce(&Path)) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
+        // SQLite writes its journal beside the file, in a directory sealed too.
+        let dir = base_sqlite.parent().unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o755)).unwrap();
         std::fs::set_permissions(base_sqlite, std::fs::Permissions::from_mode(0o644)).unwrap();
     }
     #[cfg(not(unix))]
     {
         let mut perms = original_perms.clone();
+        #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
         std::fs::set_permissions(base_sqlite, perms).unwrap();
     }
@@ -288,6 +292,12 @@ fn mutate_sealed_base(base_sqlite: &Path, mutate: impl FnOnce(&Path)) {
     drop_sidecars(base_sqlite);
 
     std::fs::set_permissions(base_sqlite, original_perms).unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = base_sqlite.parent().unwrap();
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o555)).unwrap();
+    }
 }
 
 fn smash_page_of(db: &Path, table: &str) {

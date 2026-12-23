@@ -474,6 +474,64 @@ func (l *RepoLease) Unlock() {
 	}
 }
 
+// AddDetachedWorktree attaches a detached git worktree at worktreeDir for
+// commitSHA against the pinned bare mirror, serialized under the per-mirror
+// mutex with hardened git flags.
+func (l *RepoLease) AddDetachedWorktree(ctx context.Context, env []string, worktreeDir, commitSHA string) error {
+	if l == nil || l.entry == nil || strings.TrimSpace(l.entry.mirrorDir) == "" {
+		return errors.New("repo lease is not active")
+	}
+	if strings.TrimSpace(worktreeDir) == "" {
+		return errors.New("worktree directory is required")
+	}
+	if strings.TrimSpace(commitSHA) == "" {
+		return errors.New("commit SHA is required")
+	}
+	if len(env) == 0 {
+		env = StartupNoAuthGitEnv()
+	}
+	entry := l.entry
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	_, err := RunHardenedGit(ctx, entry.mirrorDir, env, "worktree", "add", "--detach", "--force", worktreeDir, commitSHA)
+	return err
+}
+
+// RemoveWorktree forcefully detaches worktreeDir from the pinned bare mirror,
+// serialized under the per-mirror mutex with hardened git flags.
+func (l *RepoLease) RemoveWorktree(ctx context.Context, env []string, worktreeDir string) error {
+	if l == nil || l.entry == nil || strings.TrimSpace(l.entry.mirrorDir) == "" {
+		return errors.New("repo lease is not active")
+	}
+	if strings.TrimSpace(worktreeDir) == "" {
+		return errors.New("worktree directory is required")
+	}
+	if len(env) == 0 {
+		env = StartupNoAuthGitEnv()
+	}
+	entry := l.entry
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	_, err := RunHardenedGit(ctx, entry.mirrorDir, env, "worktree", "remove", "--force", worktreeDir)
+	return err
+}
+
+// PruneWorktrees prunes stale worktree administrative metadata from the pinned
+// bare mirror, serialized under the per-mirror mutex with hardened git flags.
+func (l *RepoLease) PruneWorktrees(ctx context.Context, env []string) error {
+	if l == nil || l.entry == nil || strings.TrimSpace(l.entry.mirrorDir) == "" {
+		return errors.New("repo lease is not active")
+	}
+	if len(env) == 0 {
+		env = StartupNoAuthGitEnv()
+	}
+	entry := l.entry
+	entry.mu.Lock()
+	defer entry.mu.Unlock()
+	_, err := RunHardenedGit(ctx, entry.mirrorDir, env, "worktree", "prune")
+	return err
+}
+
 // Release unpins the mirror, updates its tracked disk size and LRU timestamp,
 // and triggers bounded eviction if needed.
 func (l *RepoLease) Release() {
