@@ -390,7 +390,19 @@ pub(super) fn collect_rust_item_facts(root: Node, source: &str) -> RustItemFacts
             // can declare items and `use`s for that block as well. One inside
             // an expression cannot.
             "macro_invocation" => {
-                for (_, receiver_expr) in super::calls::rust_macro_calls(node, source, "") {
+                // Reading a macro's calls parses its body, which the main walk
+                // has done already. The answer only matters for a receiver
+                // that opens with `super`, written inside an inline module.
+                let may_absorb = source
+                    .get(node.byte_range())
+                    .is_some_and(|text| text.contains("super"))
+                    && rust_inline_module_depth(node) > 0;
+                let macro_calls_inside = if may_absorb {
+                    super::calls::rust_macro_calls(node, source, "")
+                } else {
+                    Vec::new()
+                };
+                for (_, receiver_expr) in macro_calls_inside {
                     let (_, spent) = rust_absorb_inline_super_with_spent(node, receiver_expr);
                     if spent > 0 {
                         absorbed_super_sites.push((node.start_byte(), spent));
