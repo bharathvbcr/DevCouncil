@@ -123,8 +123,12 @@ func redactAuthorization(s string, rules *logRules) string {
 				continue
 			}
 			start, end = end+next[2], end+next[3]
-		} else if next != nil && looksLikeCredential(s[end+next[2]:end+next[3]]) {
+		} else if next != nil && !strings.HasPrefix(s[end+next[2]:], "[REDACTED") && looksLikeCredential(s[end+next[2]:end+next[3]]) {
 			end += next[3]
+		}
+		// A word stops before "]", so one that holds a marker lacks its bracket.
+		if strings.Contains(s[start:end], "[REDACTED") && end < len(s) && s[end] == ']' {
+			end++
 		}
 		b.WriteString(s[last:start])
 		b.WriteString(markerAuth)

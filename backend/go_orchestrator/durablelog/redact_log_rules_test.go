@@ -16,8 +16,10 @@ func TestRedactLogOnlyRules(t *testing.T) {
 		auth = "[REDACTED:auth-header]"
 		pem  = "[REDACTED:private-key]"
 		sk   = "[REDACTED:sk-key]"
+		ghp  = "[REDACTED:github-token]"
 	)
 	opaque := "Zx9" + "kQ27vT" + "mB41pLw8"
+	vendor := "ghp" + "_" + strings.Repeat("a1B2", 9)
 	letters := "zxkq" + "vtmb" + "plwn"
 	begin := "-----BEGIN " + "PRIVATE KEY-----"
 	body := "MIIEvQIBADANBg" + "kqhkiG9w0BAQEF"
@@ -31,6 +33,9 @@ func TestRedactLogOnlyRules(t *testing.T) {
 		{"auth_no_scheme", "Authorization: " + opaque + " status=401", "Authorization: " + auth + " status=401", opaque},
 		{"auth_no_scheme_letters", "Authorization: " + letters, "Authorization: " + auth, letters},
 		{"auth_unknown_scheme", "Authorization: ApiKey " + opaque + " status=401", "Authorization: " + auth + " status=401", opaque},
+		{"auth_unknown_scheme_vendor_token", "Authorization: ApiKey " + vendor + " status=401", "Authorization: " + auth + " " + ghp + " status=401", vendor},
+		{"auth_unknown_scheme_prefixed_vendor_token", "Authorization: ApiKey v1:" + vendor + " status=401", "Authorization: " + auth + " status=401", vendor},
+		{"auth_no_scheme_prefixed_vendor_token", "Authorization: v1:" + vendor + " status=401", "Authorization: " + auth + " status=401", vendor},
 		{"auth_json", `{"Authorization":"` + opaque + `","n":1}`, `{"Authorization":"` + auth + `","n":1}`, opaque},
 		{"auth_escaped_json", `body="{\"Authorization\":\"` + opaque + `\"}"`, `body="{\"Authorization\":\"` + auth + `\"}"`, opaque},
 		{"auth_go_header_map", "map[Authorization:[" + opaque + "] Accept:[*/*]]", "map[Authorization:[" + auth + "] Accept:[*/*]]", opaque},
@@ -110,7 +115,7 @@ func TestRedactPrivateKeyAcrossInputCut(t *testing.T) {
 func TestRedactIsIdempotentAcrossRules(t *testing.T) {
 	frags := []string{
 		"Authorization: ", "Authorization:[", `"authorization":"`, "Bearer ", "basic ", "ApiKey ", "token=", "tokens: ",
-		"Zx9" + "kQ27vTmB41pLw8 ", "sk-" + "a1b2c3d4e5f6a7b8 ", "word ", "12345678 ", "status=401 ", "] ", `" `, "\n",
+		"Zx9" + "kQ27vTmB41pLw8 ", "sk-" + "a1b2c3d4e5f6a7b8 ", "ghp" + "_" + strings.Repeat("a1B2", 9) + " ", "v1:", "word ", "12345678 ", "status=401 ", "] ", `" `, "\n",
 	}
 	for _, a := range frags {
 		for _, b := range frags {
