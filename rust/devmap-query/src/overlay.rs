@@ -407,6 +407,49 @@ fn stored_symbol_key(row: &StoredSymbol) -> &str {
     }
 }
 
+/// `rows` re-measured on `base_ext`: each stored symbol with the span its
+/// namesake has in the base text `base_ext` was extracted from.
+///
+/// A stored span is a byte range of the content the index read. When hunks are
+/// measured on a different base text (a target that branched from a commit
+/// older than the indexed one), those ranges name other lines, and often other
+/// symbols. The base text's own extraction says where each symbol is there.
+///
+/// A stored symbol the base text does not declare is left out: it was added
+/// after the base, so no hunk on the base text can touch it. `None` when the
+/// re-measurement cannot be trusted and the caller must mark the file whole:
+/// the base did not parse cleanly with a grammar, or it declares one of the
+/// stored names more than once.
+#[cfg(feature = "parse")]
+pub(crate) fn respan_stored_symbols_on_base(
+    rows: &[StoredSymbol],
+    base_ext: &Extraction,
+) -> Option<Vec<StoredSymbol>> {
+    use devmap_extract::model::{ExtractionEngine, ParseOutcome};
+    if !matches!(base_ext.parse_outcome, ParseOutcome::Clean)
+        || !matches!(base_ext.engine, ExtractionEngine::TreeSitter { .. })
+    {
+        return None;
+    }
+    let base_map = index_unique_extracted_symbols(&base_ext.symbols);
+    let mut respanned = Vec::with_capacity(rows.len());
+    for row in rows {
+        if row.kind.eq_ignore_ascii_case("file") {
+            continue;
+        }
+        match base_map.get(stored_symbol_key(row)) {
+            Some(Some(symbol)) => respanned.push(StoredSymbol {
+                span_start: symbol.span.start_byte,
+                span_end: symbol.span.end_byte,
+                ..row.clone()
+            }),
+            Some(None) => return None,
+            None => {}
+        }
+    }
+    Some(respanned)
+}
+
 /// Returns `true` when `row`'s declaration changed between `base_map` and `target_map`,
 /// when either side has `declaration_hash == None`, when the symbol was deleted, or when
 /// the symbol key is missing or ambiguous (fail closed).

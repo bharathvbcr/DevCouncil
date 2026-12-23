@@ -9593,15 +9593,17 @@ pub(crate) fn collect_target_dirty_nodes(
         }
 
         let spec = format!("{merge_base_sha}:{rel_path}");
-        let base_source_opt = run_git_checked(git_dir, &["show", &spec])
-            .ok()
-            .and_then(|bytes| {
-                if bytes.contains(&0) {
-                    None
-                } else {
-                    String::from_utf8(bytes).ok()
-                }
-            });
+        let base_blob = run_git_checked(git_dir, &["show", &spec]).ok();
+        let base_identity = base_blob
+            .as_deref()
+            .map(devmap_extract::source_identity_bytes);
+        let base_source_opt = base_blob.and_then(|bytes| {
+            if bytes.contains(&0) {
+                None
+            } else {
+                String::from_utf8(bytes).ok()
+            }
+        });
 
         #[cfg(feature = "parse")]
         let target_source_opt = read_target_file_text(git_dir, is_worktree, target, &rel_path);
@@ -9649,6 +9651,52 @@ pub(crate) fn collect_target_dirty_nodes(
                 &mut node_symbols,
             );
             continue;
+        };
+
+        // The spans in `rows` are byte offsets into the content the index
+        // read. The hunks are measured on the merge-base text, and where that
+        // is other bytes (the target branched from a commit older than the
+        // indexed one, or the index was built over an uncommitted edit) the
+        // stored spans name the wrong lines. The merge-base text's own
+        // extraction places the symbols there; without one, the file is
+        // marked whole.
+        let base_is_indexed_content = rows.first().map(|row| row.content_hash) == base_identity;
+        #[cfg(feature = "parse")]
+        let respanned = if base_is_indexed_content {
+            None
+        } else {
+            let on_base = parsed_pair.as_ref().and_then(|(base_ext, _)| {
+                crate::overlay::respan_stored_symbols_on_base(&rows, base_ext)
+            });
+            let Some(on_base) = on_base else {
+                insert_file_wide_nodes(
+                    lookup,
+                    &rel_path,
+                    &rows,
+                    &mut dirty,
+                    &mut declaration_changed,
+                    &mut node_symbols,
+                );
+                continue;
+            };
+            Some(on_base)
+        };
+        #[cfg(feature = "parse")]
+        let span_rows = respanned.as_deref().unwrap_or(&rows);
+        #[cfg(not(feature = "parse"))]
+        let span_rows = {
+            if !base_is_indexed_content {
+                insert_file_wide_nodes(
+                    lookup,
+                    &rel_path,
+                    &rows,
+                    &mut dirty,
+                    &mut declaration_changed,
+                    &mut node_symbols,
+                );
+                continue;
+            }
+            &rows[..]
         };
 
         cancel.check()?;
@@ -9707,7 +9755,7 @@ pub(crate) fn collect_target_dirty_nodes(
         }
 
         let hunk_res =
-            crate::overlay::resolve_hunk_touched_symbols_detailed(base_source, &rows, &hunks);
+            crate::overlay::resolve_hunk_touched_symbols_detailed(base_source, span_rows, &hunks);
         if hunk_res.has_unparsed {
             insert_file_wide_nodes(
                 lookup,
@@ -9751,7 +9799,7 @@ pub(crate) fn collect_target_dirty_nodes(
                     target_source,
                     base_ext,
                     target_ext,
-                    &rows,
+                    span_rows,
                     &hunk_res.matched,
                 )
             } else {
@@ -20952,6 +21000,135 @@ pub fn beta(y: i32) -> i32 {
             "expected QueryCancelled, got: {err:#}"
         );
         assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 7);
+
+        let _ = remove_readonly_tree(&root);
+    }
+
+    /// Both lanes branched from a commit older than the indexed one, and the
+    /// indexed commit inserted `gamma` above `alpha`. The stored spans are
+    /// byte offsets into the indexed text, so on the lanes' merge-base text
+    /// they landed the `alpha` hunks on `gamma`. The symbols are placed by the
+    /// merge-base text's own extraction instead; where that text does not
+    /// parse, the file is marked whole.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn semantic_conflicts_base_older_than_the_index_does_not_misplace_hunks() {
+        let root = temp_repo_dir("sem-stale-base");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let old_src = "\
+pub fn alpha() -> i32 {
+    let a = 1;
+    let b = 2;
+    a + b
+}
+
+pub fn beta() -> i32 {
+    let y = 2;
+    y + 2
+}
+";
+        // Does not parse at the fork point: an unclosed brace after `second`.
+        let broken_src = "\
+pub fn first() -> i32 {
+    let p = 1;
+    p
+}
+
+pub fn second() -> i32 {
+    let q = 2;
+    q
+}
+
+pub fn third() -> i32 {
+";
+        fs::write(anchor.join("src/shared.rs"), old_src).unwrap();
+        fs::write(anchor.join("src/broken.rs"), broken_src).unwrap();
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "c1"]);
+        let c1 = git_head(&anchor);
+
+        // Both lanes branch from C1. In shared.rs both edit alpha; in
+        // broken.rs they edit different functions.
+        run_git_ok(&anchor, &["checkout", "-b", "branch-a"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            old_src.replace("let a = 1;", "let a = 10;"),
+        )
+        .unwrap();
+        fs::write(
+            anchor.join("src/broken.rs"),
+            broken_src.replace("let p = 1;", "let p = 10;"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit alpha a"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "branch-b"]);
+        fs::write(
+            anchor.join("src/shared.rs"),
+            old_src.replace("let b = 2;", "let b = 20;"),
+        )
+        .unwrap();
+        fs::write(
+            anchor.join("src/broken.rs"),
+            broken_src.replace("let q = 2;", "let q = 20;"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit alpha b"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+
+        // C2 inserts a long function above alpha and repairs broken.rs, and
+        // the index is built there.
+        let new_src = format!(
+            "pub fn gamma() -> i32 {{\n    let g1 = 1;\n    let g2 = 2;\n    let g3 = 3;\n    \
+             let g4 = 4;\n    let g5 = 5;\n    let g6 = 6;\n    g1 + g2 + g3 + g4 + g5 + g6\n}}\n\n{old_src}"
+        );
+        fs::write(anchor.join("src/shared.rs"), new_src).unwrap();
+        fs::write(
+            anchor.join("src/broken.rs"),
+            format!("{broken_src}    3\n}}\n"),
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "c2"]);
+        index_tree(&anchor, &["src/broken.rs", "src/shared.rs"]);
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+        let report =
+            query_semantic_conflicts(&anchor, &store, "branch-a", "branch-b", Some("main"), 16)
+                .unwrap();
+
+        assert!(report.csr_graph_available);
+        assert_eq!(
+            report.merge_base_a.as_deref(),
+            Some(c1.as_str()),
+            "premise: the lanes' merge base is older than the indexed commit: {report:?}"
+        );
+        let direct_in = |file: &str| -> BTreeSet<&str> {
+            report
+                .direct_symbols
+                .iter()
+                .filter(|s| s.file_path == file)
+                .map(|s| {
+                    s.qualified_name
+                        .rsplit("::")
+                        .next()
+                        .unwrap_or(&s.qualified_name)
+                })
+                .collect()
+        };
+        assert_eq!(
+            direct_in("src/shared.rs"),
+            BTreeSet::from(["alpha"]),
+            "both lanes edit alpha and nothing else in shared.rs: {report:?}"
+        );
+        // The fork-point text of broken.rs cannot place its symbols, so the
+        // lanes' disjoint edits there are reported, not silently dropped.
+        let broken = direct_in("src/broken.rs");
+        assert!(
+            broken.contains("first") && broken.contains("second") && broken.contains("third"),
+            "an unplaceable base text marks the file whole: {report:?}"
+        );
 
         let _ = remove_readonly_tree(&root);
     }
