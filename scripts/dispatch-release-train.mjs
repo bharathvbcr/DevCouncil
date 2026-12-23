@@ -20,7 +20,7 @@ import { spawnSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { readManifest, verifyManifest } from "../packages/shared-contracts/index.mjs";
+import { computeManifestDigest, readManifest, sha256Hex, verifyManifest, verifyReleaseTrainManifest } from "../packages/shared-contracts/index.mjs";
 
 const DEFAULT_ROOT = path.resolve(path.dirname(fileURLToPath(import.meta.url)), "..");
 const TAG_RE = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(?:-[0-9A-Za-z.-]+)?$/;
@@ -157,22 +157,42 @@ export function dispatchReleaseTrain({
       `fail-closed: @bharathvbcr/shared-contracts manifest verification failed: ${contractsCheck.errors.join("; ")}`,
     );
   }
+  const releaseTrainCheck = verifyReleaseTrainManifest(contractsDir, {
+    repoReleaseTrainPath: manifestPath,
+  });
+  if (!releaseTrainCheck.ok) {
+    throw new Error(
+      `fail-closed: release-train/v1.json verification failed: ${releaseTrainCheck.errors.join("; ")}`,
+    );
+  }
   const contractsManifest = readManifest(contractsDir);
   const contracts = {
     package: contractsManifest.package,
     version: contractsManifest.version,
     manifest_digest: contractsManifest.digest,
     schema_versions_digest: contractsManifest.files?.["schema-versions/v1.json"] ?? "",
+    release_train_digest: contractsManifest.files?.["release-train/v1.json"] ?? "",
   };
   if (!contracts.schema_versions_digest) {
     throw new Error("fail-closed: @bharathvbcr/shared-contracts manifest.json missing schema-versions/v1.json digest");
+  }
+  if (!contracts.release_train_digest) {
+    throw new Error("fail-closed: @bharathvbcr/shared-contracts manifest.json missing release-train/v1.json digest");
   }
 
   let manifestUpdated = false;
   if (updateManifest) {
     const updatedTrain = applyVerifiedReleaseToManifest(train, repoName, tag);
     if (!dryRun) {
-      fs.writeFileSync(manifestPath, `${JSON.stringify(updatedTrain, null, 2)}\n`, "utf8");
+      const text = `${JSON.stringify(updatedTrain, null, 2)}\n`;
+      fs.writeFileSync(manifestPath, text, "utf8");
+      // The bundled copy must stay byte-identical, and its digests with it, or
+      // every later manifest check (gen-docs runs next) refuses the promotion.
+      fs.writeFileSync(path.join(contractsDir, "release-train", "v1.json"), text, "utf8");
+      const promoted = readManifest(contractsDir);
+      promoted.files["release-train/v1.json"] = sha256Hex(text);
+      promoted.digest = computeManifestDigest(promoted);
+      fs.writeFileSync(path.join(contractsDir, "manifest.json"), `${JSON.stringify(promoted, null, 2)}\n`, "utf8");
     }
     manifestUpdated = true;
   }
@@ -219,6 +239,8 @@ export function dispatchReleaseTrain({
       `client_payload[contracts_manifest_digest]=${contracts.manifest_digest}`,
       "-f",
       `client_payload[schema_versions_digest]=${contracts.schema_versions_digest}`,
+      "-f",
+      `client_payload[release_train_digest]=${contracts.release_train_digest}`,
     ];
     if (!dryRun) {
       const env = { ...process.env };
