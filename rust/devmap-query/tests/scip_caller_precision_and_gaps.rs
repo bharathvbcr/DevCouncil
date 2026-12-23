@@ -89,15 +89,17 @@ fn impact_preserves_caller_precision_across_python_go_rust_and_typescript() {
     assert_eq!(ts_callers, vec!["ts_caller.ts::run"]);
 }
 
+/// A declaration that is not exported by name still leaves its file as a value,
+/// so an untyped call in another file may reach it and the walk stays open.
 #[test]
-fn non_exported_ts_helper_does_not_get_spurious_walk_incomplete_from_unrelated_file() {
+fn a_private_ts_helper_exported_inside_an_object_keeps_the_walk_open() {
     let store = build_store(&[
         (
             "src/core.ts",
-            "function internalHelper(x: number): number {\n  return x + 1;\n}\n\nexport function publicApi(x: number): number {\n  return internalHelper(x);\n}\n",
+            "function internalHelper(x: number): number {\n  return x + 1;\n}\n\nconst api = { internalHelper };\nexport default api;\n",
         ),
         (
-            "src/unrelated.ts",
+            "src/user.ts",
             "export function other(obj: any): number {\n  return obj.internalHelper(42);\n}\n",
         ),
     ]);
@@ -106,9 +108,5 @@ fn non_exported_ts_helper_does_not_get_spurious_walk_incomplete_from_unrelated_f
         .impact(impact_req("src/core.ts::internalHelper", 2))
         .expect("impact src/core.ts::internalHelper");
     assert_eq!(resp.resolution, ResolutionAvailability::Available);
-    assert!(
-        resp.walk_incomplete.is_none(),
-        "private file-level TS helper must not be flagged walk_incomplete by an unrelated file's untyped call, got: {:?}",
-        resp.walk_incomplete
-    );
+    assert!(resp.walk_incomplete.is_some(), "{:?}", resp.items);
 }

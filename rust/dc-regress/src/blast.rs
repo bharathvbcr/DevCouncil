@@ -1108,32 +1108,31 @@ fn is_non_code_metadata_path(path: &str) -> bool {
     let file_name = lower.rsplit('/').next().unwrap_or(lower.as_str());
     if matches!(
         file_name,
-        ".gitignore"
-            | ".gitattributes"
-            | ".editorconfig"
-            | ".nvmrc"
-            | ".node-version"
-            | ".python-version"
-            | ".ruby-version"
-            | ".clang-format"
-            | "codeowners"
+        ".gitignore" | ".gitattributes" | ".editorconfig" | ".clang-format" | "codeowners"
     ) {
         return true;
     }
-    if file_name.starts_with("license")
-        || file_name.starts_with("copying")
-        || file_name.starts_with("notice")
-        || file_name.starts_with("changelog")
-        || file_name.starts_with("changes")
-        || file_name.starts_with("authors")
-        || file_name.starts_with("contributors")
-    {
-        return true;
-    }
-    matches!(
-        file_name.rsplit('.').next(),
-        Some("md" | "mdx" | "markdown" | "txt" | "rst" | "adoc")
-    ) && file_name.contains('.')
+    // The whole name must match, with at most a documentation extension:
+    // `changes.rs`, `notice.ts` and `requirements.txt` are not prose. MDX can
+    // hold code, and version files choose the toolchain.
+    let (stem, is_prose) = match file_name.rsplit_once('.') {
+        None => (file_name, false),
+        Some((stem, "md" | "markdown" | "rst" | "adoc")) => (stem, true),
+        Some((stem, "txt")) => (stem, false),
+        Some(_) => return false,
+    };
+    is_prose
+        || matches!(
+            stem,
+            "license"
+                | "licence"
+                | "copying"
+                | "notice"
+                | "changelog"
+                | "changes"
+                | "authors"
+                | "contributors"
+        )
 }
 
 /// Whether an unattributed range is benign and should not flip `complete` to
@@ -2403,6 +2402,23 @@ mod tests {
         };
         assert!(is_benign_unattributed(&changelog, true));
         assert!(!is_benign_unattributed(&changelog, false));
+
+        for path in ["LICENSE", "docs/NOTICE.txt", "guide.rst", ".gitignore"] {
+            assert!(is_non_code_metadata_path(path), "{path}");
+        }
+        for path in [
+            "src/changes.rs",
+            "notice.ts",
+            "license-check.py",
+            "requirements.txt",
+            "CMakeLists.txt",
+            "docs/page.mdx",
+            ".nvmrc",
+            ".python-version",
+            "Makefile",
+        ] {
+            assert!(!is_non_code_metadata_path(path), "{path}");
+        }
 
         let unindexed_source = UnattributedChange {
             path: "packages/zod/src/v4/core/errors.ts".into(),

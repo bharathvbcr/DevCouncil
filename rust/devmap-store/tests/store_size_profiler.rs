@@ -79,7 +79,8 @@ fn devcouncil_scripts_store_size_profiler_stays_below_14_mib() {
         "expected devcouncil_scripts to contain >= 50 files, got {}",
         extractions.len()
     );
-    let resolver = Resolver::new();
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&extractions);
     let resolution = resolver
         .resolve_all(&extractions)
         .expect("resolve scripts corpus");
@@ -156,7 +157,8 @@ fn devcouncil_scripts_store_size_profiler_stays_below_14_mib() {
         std::fs::write(&edit_target, content).expect("write edit target");
         let (extractions2, _discovery2) =
             extract_tree_with_report(&corpus_dir).expect("re-extract corpus");
-        let resolver2 = Resolver::new();
+        let mut resolver2 = Resolver::new();
+        resolver2.index_extractions(&extractions2);
         let resolution2 = resolver2
             .resolve_all(&extractions2)
             .expect("re-resolve scripts corpus");

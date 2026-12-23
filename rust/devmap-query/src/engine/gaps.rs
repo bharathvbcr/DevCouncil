@@ -1392,11 +1392,7 @@ impl StoreQueryEngine<'_> {
             }
             // Fail-closed: if export status is missing, treat as exported.
             let is_exported = export_map.get(node.as_str()).copied().unwrap_or(true);
-            let is_member = node
-                .split_once("::")
-                .is_some_and(|(_, sym)| sym.contains('.'));
-            let scopes =
-                allowed_scopes_for_symbol_kind(file, is_exported, is_member, manifests, importers);
+            let scopes = allowed_scopes_for_symbol(file, is_exported, manifests, importers);
             scopes_by_name
                 .entry(bare.to_string())
                 .or_default()
@@ -1741,10 +1737,9 @@ impl StoreQueryEngine<'_> {
 ///   owning `package` and all dependent packages from `generation_package_deps`
 ///   (or `lang` fallback when `file` is outside any indexed package manifest).
 /// - `LangFamily::Generic` is inert and never adds a `lang` bucket.
-pub(super) fn allowed_scopes_for_symbol_kind(
+pub(super) fn allowed_scopes_for_symbol(
     file: &str,
     is_exported: bool,
-    is_member: bool,
     manifests: &devmap_extract::PackageManifestSet,
     importers: &std::collections::HashMap<String, BTreeSet<String>>,
 ) -> BTreeSet<(devmap_store::AttributionScopeKind, String)> {
@@ -1752,15 +1747,6 @@ pub(super) fn allowed_scopes_for_symbol_kind(
 
     let mut scopes = BTreeSet::new();
     scopes.insert((AttributionScopeKind::File, file.to_string()));
-
-    // A non-exported, file-level JS/TS declaration is strictly module-private:
-    // no other file can import or invoke it directly. (Methods on an unexported
-    // class remain package/lang-scoped because an instance can be returned from
-    // an exported factory.)
-    let family = family_of_path(file);
-    if !is_exported && !is_member && family == LangFamily::JsTs {
-        return scopes;
-    }
 
     if is_exported {
         if let Some(importing_files) = importers.get(file) {
@@ -1777,8 +1763,11 @@ pub(super) fn allowed_scopes_for_symbol_kind(
                 scopes.insert((AttributionScopeKind::Package, dep.package_id.clone()));
             }
         }
-    } else if family != LangFamily::Generic {
-        scopes.insert((AttributionScopeKind::Lang, family.scope_id().to_string()));
+    } else {
+        let family = family_of_path(file);
+        if family != LangFamily::Generic {
+            scopes.insert((AttributionScopeKind::Lang, family.scope_id().to_string()));
+        }
     }
 
     scopes

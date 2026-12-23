@@ -2462,13 +2462,9 @@ path, or `file::symbol` for both `from` and `to`"
                 let mut allowed = BTreeSet::new();
                 for (sym, file) in sym_files {
                     let is_exported = export_map.get(sym.as_str()).copied().unwrap_or(true);
-                    let is_member = sym
-                        .split_once("::")
-                        .is_some_and(|(_, tail)| tail.contains('.'));
-                    allowed.extend(gaps::allowed_scopes_for_symbol_kind(
+                    allowed.extend(gaps::allowed_scopes_for_symbol(
                         file,
                         is_exported,
-                        is_member,
                         &manifests,
                         &importers,
                     ));
