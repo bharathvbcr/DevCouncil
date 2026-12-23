@@ -1,6 +1,10 @@
 package devmap
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"path"
+	"strings"
+)
 
 // BlastSignalClass is the canonical fail-closed classification of a single
 // DevMap blast completeness signal (from Unavailable, Unattributed, or an
@@ -89,19 +93,54 @@ type BlastClassification struct {
 // Mirrors rust/dc-regress/src/blast.rs::is_benign_unattributed:
 //   - outside_every_symbol with non_symbol_kind "whitespace" or "comment" -> true
 //   - outside_every_symbol with non_symbol_kind "import" -> hasSeeds
+//   - file_not_indexed on a known non-code path (docs, lockfiles, configs, assets) -> hasSeeds
 //   - everything else (including empty or unknown non_symbol_kind) -> false
 func IsBenignUnattributed(u BlastUnattributed, hasSeeds bool) bool {
-	if u.Reason != "outside_every_symbol" {
-		return false
-	}
-	switch u.NonSymbolKind {
-	case "whitespace", "comment":
-		return true
-	case "import":
-		return hasSeeds
+	switch u.Reason {
+	case "outside_every_symbol":
+		switch u.NonSymbolKind {
+		case "whitespace", "comment":
+			return true
+		case "import":
+			return hasSeeds
+		default:
+			return false
+		}
+	case "file_not_indexed":
+		return hasSeeds && isNonCodePath(u.Path)
 	default:
 		return false
 	}
+}
+
+// isNonCodePath mirrors rust/devmap-extract/src/ast_classify.rs::is_non_code_path.
+func isNonCodePath(p string) bool {
+	norm := strings.ReplaceAll(p, "\\", "/")
+	fileName := strings.ToLower(path.Base(norm))
+	switch fileName {
+	case "license", "license.md", "license.txt", "copying", "notice",
+		"changelog", "changelog.md", "readme", "readme.md", "authors",
+		"codeowners", ".gitignore", ".gitattributes", ".dockerignore",
+		".editorconfig", ".npmrc", ".nvmrc", ".prettierrc",
+		"cargo.lock", "package-lock.json", "yarn.lock", "pnpm-lock.yaml",
+		"poetry.lock", "go.sum", "gemfile.lock", "composer.lock", "flake.lock":
+		return true
+	}
+
+	// Match Rust Path::extension semantics: a leading dot on a dotfile is not
+	// an extension, and the extension is the substring after the last dot.
+	if dot := strings.LastIndexByte(fileName, '.'); dot > 0 && dot+1 < len(fileName) {
+		switch fileName[dot+1:] {
+		case "md", "markdown", "mdx", "txt", "rst", "adoc", "asciidoc", "org",
+			"json", "jsonc", "json5", "jsonl", "yaml", "yml", "toml",
+			"ini", "cfg", "conf", "lock", "csv", "tsv", "xml", "svg",
+			"png", "jpg", "jpeg", "gif", "webp", "ico", "pdf",
+			"woff", "woff2", "ttf", "eot", "snap", "patch", "diff",
+			"env", "example", "sample":
+			return true
+		}
+	}
+	return false
 }
 
 // ClassifyCompleteness classifies this blast's completeness signals using the

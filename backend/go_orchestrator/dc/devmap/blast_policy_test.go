@@ -159,7 +159,23 @@ func TestIsBenignUnattributedAndCompletenessExemption(t *testing.T) {
 	t.Run("non_outside_reason_with_non_symbol_kind_fails_closed", func(t *testing.T) {
 		u := BlastUnattributed{Path: "pkg/a.go", Reason: "file_not_indexed", NonSymbolKind: "whitespace"}
 		if IsBenignUnattributed(u, true) {
-			t.Fatal("non-outside_every_symbol reason must never be benign")
+			t.Fatal("code file_not_indexed must never be benign")
+		}
+	})
+
+	t.Run("seeded_non_code_file_not_indexed_is_benign", func(t *testing.T) {
+		for _, p := range []string{"README.md", "docs/guide.md", "Cargo.lock", ".gitignore", "config/app.yaml"} {
+			u := BlastUnattributed{Path: p, Reason: "file_not_indexed"}
+			if !IsBenignUnattributed(u, true) {
+				t.Fatalf("IsBenignUnattributed(file_not_indexed %q, hasSeeds=true) = false, want true", p)
+			}
+			cls := ClassifyBlastCompleteness(true, nil, []BlastUnattributed{u}, true)
+			if cls.UnattributedMismatch || len(cls.Signals) != 0 {
+				t.Fatalf("seeded non-code %q: got %+v, want clean classification", p, cls)
+			}
+			if IsBenignUnattributed(u, false) {
+				t.Fatalf("IsBenignUnattributed(file_not_indexed %q, hasSeeds=false) = true, want false", p)
+			}
 		}
 	})
 
