@@ -1131,4 +1131,23 @@ describe("check:workflows adversarial pins", () => {
       rmSync(workspace, { recursive: true, force: true });
     }
   });
+
+  it("a workflow that fixes GOTOOLCHAIN=local installs the Go that go.work requires", () => {
+    const root = fileURLToPath(new URL("..", import.meta.url));
+    const goLine = (rel) => readFileSync(path.join(root, rel), "utf8").match(/^go (\S+)/m)?.[1];
+    const required = goLine("go.work");
+    assert.ok(required, "go.work declares a go version");
+    let checked = 0;
+    for (const name of workflowFiles(path.join(root, ".github/workflows"))) {
+      const text = readFileSync(path.join(root, ".github/workflows", name), "utf8");
+      // With GOTOOLCHAIN=local already in its environment, setup-go reads the
+      // file's `go` line and ignores its `toolchain` line.
+      if (!/^env:\n(?:[ #].*\n|\n)*? {2}GOTOOLCHAIN: local$/m.test(text)) continue;
+      for (const [, rel] of text.matchAll(/^\s+go-version-file: (\S+)$/gm)) {
+        assert.equal(goLine(rel), required, `${name}: ${rel} selects a Go older than go.work accepts`);
+        checked += 1;
+      }
+    }
+    assert.ok(checked > 0, "pr-gate-post.yml fixes GOTOOLCHAIN=local for the whole workflow");
+  });
 });
