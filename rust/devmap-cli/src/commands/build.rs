@@ -1981,7 +1981,9 @@ fn run_build(
             for line in report.status_lines() {
                 progress.display.diagnostic(format_args!("{line}"));
             }
-            lsp_report = Some(report);
+            // The totals above include work re-applied from the cache; keep the
+            // reused share with them so the JSON can tell it from fresh work.
+            lsp_report = Some((report, applied));
             drop(sources);
         } else {
             drop(reused_lsp_files);
@@ -2647,11 +2649,18 @@ fn run_build(
                 "progress_output": progress.display.output_json(),
                 // `null` when `--lsp` was not asked for: a caller must
                 // tell "not requested" from "ran and added zero edges".
-                "lsp": lsp_report.as_ref().map(|report| {
+                "lsp": lsp_report.as_ref().map(|(report, reused)| {
                     serde_json::json!({
                         "edges_added": report.edges_added,
                         "sites_resolved": report.sites_resolved,
                         "sites_left_unresolved": report.sites_left_unresolved,
+                        // The part of this build's language-server work taken
+                        // from the reuse cache: files not asked about again,
+                        // and how much of `edges_added` and `sites_resolved`
+                        // came from them.
+                        "reused_files": reused.files_reused,
+                        "reused_edges": reused.edges_reused,
+                        "reused_sites": reused.sites_reused,
                         "servers": report.servers.iter().map(lsp_server_json).collect::<Vec<_>>(),
                         "skipped_languages": report
                             .skipped_languages

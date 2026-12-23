@@ -1268,7 +1268,12 @@ pub const ANALYZER_VERSION: &str = env!("CARGO_PKG_VERSION");
 /// v148 visits Rust `union_item` nodes, so a `union` emits a `Struct` symbol
 /// and its `Field` symbols have a parent that exists. A v147 Rust payload holds
 /// the fields alone.
-pub const EXTRACTION_SCHEMA_VERSION: &str = "148";
+/// v149 classifies destructuring targets and loop targets that name an existing
+/// variable as writes and Rust `&mut` borrows as read-writes, and emits the
+/// targets that had no reference: `({ a } = obj)`, `for (x of xs)`,
+/// `for i = range xs`. A v148 payload records the first group as reads and lacks
+/// the second.
+pub const EXTRACTION_SCHEMA_VERSION: &str = "149";
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {

@@ -1,11 +1,12 @@
+use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
 use tracing::{debug, info, warn};
 
 use devmap_extract::{
-    collect_project_manifests, collect_sources_with_report, extract_file, source_identity,
-    DiscoverySkipReason, PathPolicy, MAX_SOURCE_BYTES,
+    collect_project_manifests_with_policy, collect_sources_with_report, extract_file,
+    source_identity, DiscoverySkipReason, PathPolicy, MAX_SOURCE_BYTES,
 };
 use devmap_resolve::lsp::{
     enrich_with_language_servers_with_reuse, site_is_lsp_eligible, LspEnrichmentConfig, LSP_SERVERS,
@@ -562,6 +563,27 @@ fn drain_pause(bytes: u64, budget: u64) -> Duration {
     // range, and a counter is not a value to trust with a panic.
     let seconds = (bytes as f64 / budget.max(1) as f64).min(MAX_DRAIN_PAUSE.as_secs_f64());
     Duration::from_secs_f64(seconds)
+}
+
+/// Whether a stored refusal names something no pass reads any more because an
+/// excluded directory holds it.
+///
+/// The directory rule is asked about the refusal's *parent*, never about the
+/// path itself: a refusal is usually a file or a symlink, and a tracked symlink
+/// called `build` or `target` is a real coverage gap that the directory rule
+/// would otherwise mistake for build output. The path itself counts only when
+/// it is a real directory on disk, which is the row an unreadable
+/// `CACHEDIR.TAG` leaves for the directory that holds it.
+fn refusal_lies_in_excluded_dir(root: &Path, policy: &PathPolicy, rel_path: &str) -> bool {
+    let parent_excluded = Path::new(rel_path)
+        .parent()
+        .and_then(Path::to_str)
+        .filter(|parent| !parent.is_empty())
+        .is_some_and(|parent| policy.evaluate_dir(parent).is_some());
+    parent_excluded
+        || (policy.evaluate_dir(rel_path).is_some()
+            && std::fs::symlink_metadata(root.join(rel_path))
+                .is_ok_and(|metadata| metadata.is_dir()))
 }
 
 impl Daemon {
@@ -1872,7 +1894,7 @@ impl Daemon {
         // failure about the pass as a whole is fatal; an unreadable
         // `CACHEDIR.TAG` is charged as a refusal of its directory, as discovery
         // charges it, so it costs the inventory a row and not the drain.
-        let manifests = collect_project_manifests(&self.root)?;
+        let manifests = collect_project_manifests_with_policy(&self.root, &policy)?;
         let package_manifests =
             devmap_extract::PackageManifestSet::from_project_manifests(&manifests);
         // A moved HEAD used to force a full re-extraction because carry-forward
@@ -1919,6 +1941,8 @@ impl Daemon {
                 // how a repaired file leaves the inventory on the very drain that
                 // reads it.
                 let stored = self.store.latest_discovery_inventory()?;
+                let in_excluded_dir =
+                    |path: &str| refusal_lies_in_excluded_dir(&self.root, &policy, path);
                 let mut inventory: std::collections::BTreeMap<String, String> = stored
                     .refusals
                     .into_iter()
@@ -1927,6 +1951,11 @@ impl Daemon {
                     // every pass, never by the watcher, so its old row goes once
                     // the pass above has read it.
                     .filter(|refusal| !manifests.repaired(&refusal.path))
+                    // Nor is a path inside an excluded directory read by either
+                    // pass, so a row an older build stored for one would be
+                    // carried forever. A config there that a live `extends`
+                    // reaches is refused again by the manifest pass below.
+                    .filter(|refusal| !in_excluded_dir(&refusal.path))
                     .map(|refusal| (refusal.path, refusal.reason))
                     .collect();
                 inventory.extend(refused.clone());

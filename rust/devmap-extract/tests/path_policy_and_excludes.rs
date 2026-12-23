@@ -6,8 +6,11 @@
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
-use devmap_extract::collect_sources_with_report;
 use devmap_extract::subprocess::{git, run_bounded, Bounds, GIT_HEAD_DEADLINE};
+use devmap_extract::{
+    collect_project_manifests, collect_project_manifests_with_policy, collect_sources_with_report,
+    PackageManifestSet, PathPolicy,
+};
 
 fn scratch_git_repo(tag: &str) -> PathBuf {
     let root = std::env::temp_dir().join(format!(
@@ -199,4 +202,228 @@ fn canonical_is_test_path_does_not_match_test_substring_inside_identifiers() {
     assert!(!devmap_extract::is_test_path("src/attest_service.rs"));
     assert!(!devmap_extract::is_test_path("src/latest_state.py"));
     assert!(!devmap_extract::is_test_path("src/testimony.rs"));
+}
+
+#[test]
+fn manifest_discovery_matches_source_discovery_path_policy_exclusions() {
+    let root = scratch_git_repo("manifest-policy-parity");
+
+    // Real tracked packages that must be discovered.
+    write(
+        &root,
+        "crates/real/Cargo.toml",
+        "[package]\nname = \"real_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&root, "crates/real/src/lib.rs", "pub fn real() {}\n");
+    write(
+        &root,
+        "src/build/Cargo.toml",
+        "[package]\nname = \"tracked_build_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(&root, "src/build/src/lib.rs", "pub fn tracked() {}\n");
+
+    // dir:testdata (even when tracked in git, PathPolicy always excludes dir:testdata).
+    write(
+        &root,
+        "rust/testdata/accuracy/swift_pkg/Package.swift",
+        "// swift-tools-version:5.9\nimport PackageDescription\nlet package = Package(name: \"SwiftFixture\", targets: [.target(name: \"SwiftFixture\")])\n",
+    );
+    write(
+        &root,
+        "rust/testdata/accuracy/swift_pkg/Sources/SwiftFixture/App.swift",
+        "struct App {}\n",
+    );
+    write(
+        &root,
+        "rust/testdata/accuracy/gradle_pkg/settings.gradle",
+        "rootProject.name = 'fixture'\ninclude ':app'\n",
+    );
+    write(
+        &root,
+        "rust/testdata/accuracy/rust_pkg/Cargo.toml",
+        "[package]\nname = \"testdata_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &root,
+        "rust/testdata/accuracy/rust_pkg/src/lib.rs",
+        "pub fn fixture() {}\n",
+    );
+
+    // default_prefix: vendor/grammars (excluded even when tracked).
+    write(
+        &root,
+        "vendor/grammars/tree-sitter-foo/Cargo.toml",
+        "[package]\nname = \"grammar_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &root,
+        "vendor/grammars/tree-sitter-foo/src/lib.rs",
+        "pub fn grammar() {}\n",
+    );
+
+    // Track the above files in git.
+    run_git(
+        &root,
+        [
+            "add",
+            "crates/real/Cargo.toml",
+            "crates/real/src/lib.rs",
+            "src/build/Cargo.toml",
+            "src/build/src/lib.rs",
+            "rust/testdata/accuracy/swift_pkg/Package.swift",
+            "rust/testdata/accuracy/swift_pkg/Sources/SwiftFixture/App.swift",
+            "rust/testdata/accuracy/gradle_pkg/settings.gradle",
+            "rust/testdata/accuracy/rust_pkg/Cargo.toml",
+            "rust/testdata/accuracy/rust_pkg/src/lib.rs",
+            "vendor/grammars/tree-sitter-foo/Cargo.toml",
+            "vendor/grammars/tree-sitter-foo/src/lib.rs",
+        ],
+    );
+    run_git(&root, ["commit", "-q", "-m", "initial"]);
+
+    // Untracked excluded directory (`build/`).
+    write(
+        &root,
+        "build/gen_crate/Cargo.toml",
+        "[package]\nname = \"untracked_build_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+    write(
+        &root,
+        "build/gen_crate/src/lib.rs",
+        "pub fn generated() {}\n",
+    );
+
+    // Source discovery excludes testdata, vendor/grammars, and untracked build/.
+    let (sources, report) = collect_sources_with_report(&root).expect("source discovery runs");
+    let source_paths: BTreeSet<String> = sources.into_iter().map(|(path, _)| path).collect();
+    assert!(source_paths.contains("crates/real/src/lib.rs"));
+    assert!(source_paths.contains("src/build/src/lib.rs"));
+    assert!(
+        source_paths
+            .iter()
+            .all(|p| !p.contains("testdata") && !p.starts_with("vendor/grammars") && !p.starts_with("build/")),
+        "source discovery must exclude testdata, vendor/grammars, and untracked build/: {source_paths:?}"
+    );
+    let excluded_dirs: BTreeSet<String> = report
+        .excluded_by_policy()
+        .map(|(path, _)| path.clone())
+        .collect();
+    assert!(
+        excluded_dirs.contains("rust/testdata")
+            && excluded_dirs.contains("vendor/grammars")
+            && excluded_dirs.contains("build"),
+        "source discovery must record excluded directories: {excluded_dirs:?}"
+    );
+
+    // Manifest discovery must have exact policy parity with source discovery.
+    let manifests = collect_project_manifests(&root).expect("manifest discovery runs");
+    let packages = PackageManifestSet::from_project_manifests(&manifests);
+    let crate_dirs: BTreeSet<&str> = manifests
+        .rust_crates
+        .iter()
+        .map(|krate| krate.dir.as_str())
+        .collect();
+    assert_eq!(
+        crate_dirs,
+        BTreeSet::from(["crates/real", "src/build"]),
+        "manifest walk must include tracked real/build crates and exclude testdata, vendor/grammars, and untracked build/"
+    );
+    assert!(
+        manifests.swift_targets.is_empty(),
+        "excluded testdata swift fixture must not produce swift targets: {:?}",
+        manifests.swift_targets
+    );
+    assert!(
+        manifests.gradle_modules.is_empty(),
+        "excluded testdata gradle fixture must not produce gradle modules: {:?}",
+        manifests.gradle_modules
+    );
+    assert!(
+        packages
+            .packages
+            .iter()
+            .all(|pkg| !pkg.root_dir.contains("testdata")
+                && !pkg.root_dir.starts_with("vendor/grammars")
+                && !pkg.root_dir.starts_with("build")),
+        "PackageManifestSet must not contain any policy-excluded packages: {:?}",
+        packages.packages
+    );
+    // Manifest walk must not duplicate excluded_by_policy coverage gaps in refusals.
+    assert!(
+        manifests.refusals.iter().all(|(_, reason)| !matches!(
+            reason,
+            devmap_extract::model::DiscoverySkipReason::ExcludedByPolicy { .. }
+        )),
+        "manifest walk must not record duplicate ExcludedByPolicy gaps: {:?}",
+        manifests.refusals
+    );
+
+    // Fixture-rooted walk: pointing collect_project_manifests directly at a testdata
+    // fixture directory must NEVER prune walk_root itself.
+    let swift_fixture_root = root.join("rust/testdata/accuracy/swift_pkg");
+    let fixture_manifests =
+        collect_project_manifests(&swift_fixture_root).expect("fixture-rooted manifest walk runs");
+    assert!(
+        !fixture_manifests.swift_targets.is_empty(),
+        "fixture-rooted walk must still discover Package.swift targets"
+    );
+
+    let rust_fixture_root = root.join("rust/testdata/accuracy/rust_pkg");
+    let rust_fixture_manifests =
+        collect_project_manifests(&rust_fixture_root).expect("rust fixture-rooted walk runs");
+    assert_eq!(
+        rust_fixture_manifests.rust_crates.len(),
+        1,
+        "fixture-rooted walk must still discover Cargo.toml at walk_root"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn manifest_discovery_respects_env_exclude_prefixes_via_path_policy() {
+    let root = scratch_git_repo("manifest-env-excludes");
+    write(
+        &root,
+        "services/keep/go.mod",
+        "module example.com/keep\n\ngo 1.22\n",
+    );
+    write(
+        &root,
+        "custom_out/generated/go.mod",
+        "module example.com/generated\n\ngo 1.22\n",
+    );
+    write(
+        &root,
+        "custom_out/generated/Cargo.toml",
+        "[package]\nname = \"env_excluded_crate\"\nversion = \"0.1.0\"\nedition = \"2021\"\n",
+    );
+
+    // Without custom env_excludes, both directories are discovered.
+    let baseline = collect_project_manifests(&root).expect("baseline manifest walk");
+    assert_eq!(baseline.go_modules.len(), 2);
+    assert_eq!(baseline.rust_crates.len(), 1);
+
+    // With custom env_excludes ("custom_out"), custom_out/ is pruned.
+    let policy =
+        PathPolicy::with_env_excludes(vec!["custom_out".to_string()]).with_root_tracking(&root);
+    let filtered =
+        collect_project_manifests_with_policy(&root, &policy).expect("policy-filtered walk");
+    let module_prefixes: BTreeSet<&str> = filtered
+        .go_modules
+        .iter()
+        .map(|m| m.prefix.as_str())
+        .collect();
+    assert_eq!(
+        module_prefixes,
+        BTreeSet::from(["example.com/keep"]),
+        "env_exclude prefix must prune custom_out/go.mod"
+    );
+    assert!(
+        filtered.rust_crates.is_empty(),
+        "env_exclude prefix must prune custom_out/generated/Cargo.toml: {:?}",
+        filtered.rust_crates
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
 }
