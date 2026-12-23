@@ -118,15 +118,122 @@ pub const REDUCE_V28_TO_V27: &str = "DROP INDEX idx_file_payloads_digest_identit
          SELECT (n.generation_id << 32) | n.ordinal, n.name, n.qualified_name, p.path
            FROM generation_nodes n JOIN paths p ON p.id = n.file_id;";
 
-/// v47's symbol dictionary, the ledger's backing table and the two views over
-/// it, put back into the shape v31 left: `unresolved_rows` a table holding
-/// `source_symbol` as text, every reason a whole sentence in `unresolved_texts`,
-/// and the four indexes and the v22 view over it.
-///
-/// The sentences are refilled from the same expansion `generation_unresolved`
-/// applies, so the reduced store reads exactly the ledger the v47 one did.
+/// The edge and literal half of the v47 reduction, as a literal so that
+/// [`REDUCE_V47_TO_V46`] can hold it and a test that walks further down without
+/// touching the ledger can run it alone.
+macro_rules! reduce_v47_edges_and_literals {
+    () => {
+        "CREATE TABLE edge_flat AS SELECT * FROM edge_rows;
+         DROP VIEW edge_rows;
+         DROP VIEW generation_edges;
+         DROP TABLE edge_ranges;
+         DROP TABLE edge_terms;
+         CREATE TABLE edge_rows (
+             edge_id         INTEGER PRIMARY KEY,
+             source_file_id  INTEGER NOT NULL REFERENCES paths(id),
+             target_file_id  INTEGER NOT NULL REFERENCES paths(id),
+             source_symbol   TEXT NOT NULL,
+             target_symbol   TEXT NOT NULL,
+             edge_kind       TEXT NOT NULL,
+             confidence      REAL NOT NULL,
+             resolution      TEXT,
+             candidate_total INTEGER,
+             valid_from      INTEGER NOT NULL,
+             valid_to        INTEGER,
+             CHECK (valid_to IS NULL OR valid_to > valid_from)
+         );
+         INSERT INTO edge_rows
+             (edge_id, source_file_id, target_file_id, source_symbol, target_symbol,
+              edge_kind, confidence, resolution, candidate_total, valid_from, valid_to)
+         SELECT edge_id, source_file_id, target_file_id, source_symbol, target_symbol,
+                edge_kind, confidence, resolution, candidate_total, valid_from, valid_to
+           FROM edge_flat ORDER BY edge_id;
+         DROP TABLE edge_flat;
+         CREATE INDEX idx_edge_rows_source ON edge_rows(source_file_id);
+         CREATE INDEX idx_edge_rows_target ON edge_rows(target_file_id);
+         CREATE INDEX idx_edge_rows_closed
+             ON edge_rows(valid_to) WHERE valid_to IS NOT NULL;
+         CREATE INDEX idx_edge_rows_confidence_mismatch
+             ON edge_rows(valid_from)
+          WHERE valid_to IS NULL AND resolution IS NOT NULL
+            AND CAST(ROUND(confidence * 1000) AS INTEGER) != CASE resolution
+                WHEN 'SameFile' THEN 1000
+                WHEN 'SamePackage' THEN 1000
+                WHEN 'ImportScoped' THEN 1000
+                WHEN 'ReceiverType' THEN 1000
+                WHEN 'LanguageServer' THEN 900
+                WHEN 'UniqueGlobal' THEN 900
+                WHEN 'AmbiguousGlobal' THEN 200
+                WHEN 'LanguageServerDispatch' THEN 200
+                WHEN 'Dispatch' THEN 400
+                WHEN 'Unresolved' THEN 200
+                WHEN 'Structural' THEN 1000
+                ELSE -1 END;
+         CREATE INDEX idx_edge_rows_missing_resolution
+             ON edge_rows(valid_from)
+          WHERE valid_to IS NULL AND resolution IS NULL;
+         CREATE VIEW generation_edges AS
+         SELECT g.id            AS generation_id,
+                e.edge_id       AS ordinal,
+                e.source_file_id  AS source_file_id,
+                e.target_file_id  AS target_file_id,
+                e.source_symbol   AS source_symbol,
+                e.target_symbol   AS target_symbol,
+                e.edge_kind       AS edge_kind,
+                e.confidence      AS confidence,
+                e.resolution      AS resolution,
+                e.candidate_total AS candidate_total
+           FROM edge_rows e
+           JOIN generations g
+             ON g.id >= e.valid_from
+            AND (e.valid_to IS NULL OR g.id < e.valid_to);
+         CREATE TABLE literal_flat AS SELECT * FROM payload_literals;
+         DROP VIEW payload_literals;
+         DROP TABLE literal_sites;
+         CREATE TABLE payload_literals (
+             payload_id     INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+             line           INTEGER NOT NULL,
+             span_start     INTEGER NOT NULL,
+             value          TEXT NOT NULL,
+             qualified_name TEXT NOT NULL,
+             symbol_name    TEXT NOT NULL,
+             PRIMARY KEY (payload_id, span_start, value, qualified_name)
+         ) WITHOUT ROWID;
+         INSERT INTO payload_literals
+             (payload_id, line, span_start, value, qualified_name, symbol_name)
+         SELECT payload_id, line, span_start, value, qualified_name, symbol_name
+           FROM literal_flat;
+         DROP TABLE literal_flat;
+         CREATE INDEX idx_payload_literals_value ON payload_literals (value);
+"
+    };
+}
+
+/// `edge_rows` and `payload_literals` back as tables holding their own text,
+/// without the `edge_ranges`, `edge_terms` and `literal_sites` tables v47 put
+/// behind them. The older reductions rebuild or drop those two relations as
+/// tables, so every walk below v47 starts here. `symbols` stays: the ledger
+/// half of the reduction is what drops it.
 #[allow(dead_code)]
-pub const REDUCE_V47_TO_V46: &str = "INSERT OR IGNORE INTO unresolved_texts (text)
+pub const REDUCE_V47_EDGES_AND_LITERALS: &str = reduce_v47_edges_and_literals!();
+
+/// v47 undone: edges and literal sites back in the tables v18 and v28 made,
+/// with names and labels as text, their indexes back over those tables and the
+/// v33 predicates over the `resolution` text; then the symbol dictionary, the
+/// ledger's backing table and the two views over it put back into the shape v31
+/// left — `unresolved_rows` a table holding `source_symbol` as text, every
+/// reason a whole sentence in `unresolved_texts`, and the four indexes and the
+/// v22 view over it.
+///
+/// Edges and literals go first: they are read back through `edge_rows` and
+/// `payload_literals`, which need `symbols` until the last of it is copied
+/// out. The sentences are refilled from the same expansion
+/// `generation_unresolved` applies, so the reduced store reads exactly the
+/// ledger the v47 one did.
+#[allow(dead_code)]
+pub const REDUCE_V47_TO_V46: &str = concat!(
+    reduce_v47_edges_and_literals!(),
+    "         INSERT OR IGNORE INTO unresolved_texts (text)
          SELECT DISTINCT replace(replace(substr(r.text, 2), char(1),
                                          '\\\"' || u.callee_name || '\\\"'),
                                  char(2), p.path)
@@ -192,4 +299,5 @@ pub const REDUCE_V47_TO_V46: &str = "INSERT OR IGNORE INTO unresolved_texts (tex
             AND (u.valid_to IS NULL OR g.id < u.valid_to)
            JOIN paths p            ON p.id = u.source_file_id
            JOIN unresolved_texts r ON r.id = u.reason_id
-           JOIN unresolved_texts c ON c.id = u.classification_id;";
+           JOIN unresolved_texts c ON c.id = u.classification_id;"
+);

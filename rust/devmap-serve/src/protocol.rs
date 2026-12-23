@@ -8454,10 +8454,12 @@ mod hardening_limit_tests {
         let changed = {
             let conn = rusqlite::Connection::open(&db).unwrap();
             conn.execute(
-                "UPDATE edge_rows SET confidence = 0.2
-                 WHERE valid_to IS NULL
-                   AND edge_kind = 'Calls'
-                   AND resolution IN ('ImportScoped', 'SameFile', 'UniqueGlobal', 'ReceiverType')",
+                "UPDATE edge_ranges SET confidence = 0.2
+                 WHERE edge_id IN (
+                   SELECT edge_id FROM edge_rows
+                    WHERE valid_to IS NULL
+                      AND edge_kind = 'Calls'
+                      AND resolution IN ('ImportScoped', 'SameFile', 'UniqueGlobal', 'ReceiverType'))",
                 [],
             )
             .unwrap()

@@ -1,4 +1,5 @@
-//! Ids for the shared `symbols` dictionary (schema v47).
+//! Ids for the shared `symbols` dictionary and the `edge_terms` label pool
+//! (schema v47).
 
 use rusqlite::{params, Connection, OptionalExtension, Result};
 
@@ -15,6 +16,7 @@ use rusqlite::{params, Connection, OptionalExtension, Result};
 /// Scoped to the transaction it was first used in. The ids it hands out are
 /// only as durable as that transaction, so it must not outlive one that rolled
 /// back.
+#[cfg(feature = "parse")]
 #[derive(Default)]
 pub(super) struct SymbolIds {
     ids: std::collections::HashMap<Box<str>, i64>,
@@ -22,6 +24,7 @@ pub(super) struct SymbolIds {
     dictionary_was_empty: Option<bool>,
 }
 
+#[cfg(feature = "parse")]
 impl SymbolIds {
     pub(super) fn id(&mut self, conn: &Connection, name: &str) -> Result<i64> {
         if let Some((seen, id)) = self.last.as_ref() {
@@ -65,5 +68,118 @@ impl SymbolIds {
         conn.prepare_cached("INSERT INTO symbols (name) VALUES (?1)")?
             .execute(params![name])?;
         Ok(conn.last_insert_rowid())
+    }
+}
+
+/// The `edge_terms` pool, both ways, for one transaction or snapshot: a label
+/// to its id for a writer, an id to its label for a reader that scans
+/// `edge_ranges` and spells the labels out itself.
+///
+/// The pool is a few dozen rows, so it is read whole the first time it is
+/// asked. A label it does not hold is given the next id at or above
+/// [`crate::schema::FIRST_UNPINNED_EDGE_TERM_ID`]: the ids below are the ones
+/// the schema pins, which the partial-index predicate over
+/// `edge_ranges.resolution_id` and the views name by number.
+#[derive(Default)]
+pub(crate) struct EdgeTermIds {
+    loaded: bool,
+    ids: std::collections::HashMap<Box<str>, i64>,
+    texts: std::collections::HashMap<i64, Box<str>>,
+    highest: i64,
+}
+
+impl EdgeTermIds {
+    pub(crate) fn load(&mut self, conn: &Connection) -> Result<()> {
+        if self.loaded {
+            return Ok(());
+        }
+        let mut stmt = conn.prepare("SELECT id, text FROM edge_terms")?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let text: Box<str> = row.get(1)?;
+            self.highest = self.highest.max(id);
+            self.ids.insert(text.clone(), id);
+            self.texts.insert(id, text);
+        }
+        self.loaded = true;
+        Ok(())
+    }
+
+    #[cfg(feature = "parse")]
+    pub(crate) fn id(&mut self, conn: &Connection, text: &str) -> Result<i64> {
+        self.load(conn)?;
+        if let Some(id) = self.ids.get(text) {
+            return Ok(*id);
+        }
+        let id = self
+            .highest
+            .max(crate::schema::FIRST_UNPINNED_EDGE_TERM_ID - 1)
+            + 1;
+        conn.prepare_cached("INSERT INTO edge_terms (id, text) VALUES (?1, ?2)")?
+            .execute(params![id, text])?;
+        self.highest = id;
+        self.ids.insert(Box::from(text), id);
+        self.texts.insert(id, Box::from(text));
+        Ok(id)
+    }
+
+    /// The label `id` stands for. [`Self::load`] first.
+    ///
+    /// An id the pool does not hold is refused: read as "no label" it would
+    /// make a labelled edge compare equal to one stored without a resolution.
+    pub(crate) fn text(&self, id: i64) -> Result<&str> {
+        self.texts
+            .get(&id)
+            .map(|text| text.as_ref())
+            .ok_or_else(|| {
+                crate::db::refusal(format!(
+                    "an edge row names edge_terms id {id}, which the store does not hold"
+                ))
+            })
+    }
+}
+
+/// Names for `symbols.id`s, for a reader that scans rows holding ids.
+///
+/// A scan of edges or literal sites meets each name many times over — 286,251
+/// edges on DevCouncil name 68,968 symbols — so the dictionary is asked once
+/// per id and the answer kept, where a join or a view column would look the
+/// name up again for every row.
+#[derive(Default)]
+pub(crate) struct SymbolNames {
+    names: std::collections::HashMap<i64, Box<str>>,
+}
+
+impl SymbolNames {
+    /// Make `id`'s name available to [`Self::get`]. Refuses an id the
+    /// dictionary does not hold rather than dropping the row that names it.
+    pub(crate) fn ensure(&mut self, conn: &Connection, id: i64) -> Result<()> {
+        if self.names.contains_key(&id) {
+            return Ok(());
+        }
+        let name: Option<Box<str>> = conn
+            .prepare_cached("SELECT name FROM symbols WHERE id = ?1")?
+            .query_row(params![id], |row| row.get(0))
+            .optional()?;
+        match name {
+            Some(name) => {
+                self.names.insert(id, name);
+                Ok(())
+            }
+            None => Err(crate::db::refusal(format!(
+                "a stored row names symbols id {id}, which the store does not hold"
+            ))),
+        }
+    }
+
+    /// The name of an id [`Self::ensure`] has seen.
+    pub(crate) fn get(&self, id: i64) -> Result<&str> {
+        self.names
+            .get(&id)
+            .map(|name| name.as_ref())
+            .ok_or_else(|| {
+                crate::db::refusal(format!("symbols id {id} was read before it was resolved"))
+            })
     }
 }

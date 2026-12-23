@@ -498,11 +498,15 @@ fn a_prune_retires_symbols_and_templates_nothing_names() {
     store.prune_generations_except_latest(1).unwrap();
     assert_eq!(view_rows(&db), expected(&last));
     assert_eq!(
-        count(&db, "SELECT COUNT(*) FROM symbols"),
         count(
             &db,
-            "SELECT COUNT(DISTINCT source_symbol_id) FROM unresolved_ledger"
+            "SELECT COUNT(*) FROM symbols
+              WHERE id NOT IN (SELECT source_symbol_id FROM unresolved_ledger)
+                AND id NOT IN (SELECT source_symbol_id FROM edge_ranges)
+                AND id NOT IN (SELECT target_symbol_id FROM edge_ranges)
+                AND id NOT IN (SELECT owner_symbol_id FROM literal_sites)"
         ),
+        0,
         "a symbol outlived every row that named it"
     );
     assert_eq!(

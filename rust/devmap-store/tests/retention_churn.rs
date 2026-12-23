@@ -235,10 +235,19 @@ fn edge_only_paths_live_until_their_last_retained_edge_range_ends() {
         .unwrap();
     fixture
         .inspect
+        .execute_batch(
+            "INSERT OR IGNORE INTO symbols (name) VALUES ('source'), ('target');
+             INSERT OR IGNORE INTO edge_terms (id, text) VALUES (100, 'call');",
+        )
+        .unwrap();
+    fixture
+        .inspect
         .execute(
-            "INSERT INTO edge_rows (source_file_id,target_file_id,source_symbol,target_symbol,
-                               edge_kind,confidence,valid_from,valid_to)
-         VALUES (?1,?2,'source','target','call',1,?3,NULL)",
+            "INSERT INTO edge_ranges (source_file_id,target_file_id,source_symbol_id,
+                               target_symbol_id,edge_kind_id,confidence,valid_from,valid_to)
+         VALUES (?1,?2,(SELECT id FROM symbols WHERE name = 'source'),
+                 (SELECT id FROM symbols WHERE name = 'target'),
+                 (SELECT id FROM edge_terms WHERE text = 'call'),1,?3,NULL)",
             rusqlite::params![source, target, latest],
         )
         .unwrap();
@@ -531,10 +540,11 @@ fn the_rewritten_anti_joins_select_the_ids_the_union_forms_selected() {
          INSERT INTO digest_rows
             (file_id, edge_rows, edge_lo, edge_hi, unresolved_rows, unresolved_lo,
              unresolved_hi, valid_from, valid_to) VALUES (3, 0, 0, 0, 0, 0, 0, 1, NULL);
-         INSERT INTO edge_rows (source_file_id, target_file_id, source_symbol, target_symbol,
-                                edge_kind, confidence, valid_from, valid_to)
-            VALUES (4, 5, 's', 't', 'call', 1, 1, NULL);
-         INSERT INTO symbols (id, name) VALUES (1, 's');
+         INSERT INTO symbols (id, name) VALUES (1, 's'), (2, 't');
+         INSERT INTO edge_terms (id, text) VALUES (100, 'call');
+         INSERT INTO edge_ranges (source_file_id, target_file_id, source_symbol_id,
+                                  target_symbol_id, edge_kind_id, confidence, valid_from, valid_to)
+            VALUES (4, 5, 1, 2, 100, 1, 1, NULL);
          INSERT INTO unresolved_ledger (source_file_id, source_symbol_id, callee_name, reason_id,
                                          classification_id, receiver, valid_from, valid_to)
             VALUES (6, 1, 'a', 1, 3, NULL, 1, NULL), (6, 1, 'b', 3, 2, NULL, 1, NULL);",

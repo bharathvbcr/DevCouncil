@@ -16,10 +16,10 @@ use crate::schema::{
     MIGRATION_V36_TO_V37_TABLE, MIGRATION_V37_TO_V38, MIGRATION_V38_TO_V39, MIGRATION_V39_TO_V40,
     MIGRATION_V39_TO_V40_BYTES_COLUMN, MIGRATION_V3_TO_V4, MIGRATION_V40_TO_V41,
     MIGRATION_V41_TO_V42, MIGRATION_V42_TO_V43, MIGRATION_V43_TO_V44, MIGRATION_V44_TO_V45,
-    MIGRATION_V45_TO_V46, MIGRATION_V46_TO_V47, MIGRATION_V4_TO_V5,
-    MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7, MIGRATION_V7_TO_V8,
-    MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION, READER_COMPAT_TABLE,
-    SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
+    MIGRATION_V45_TO_V46, MIGRATION_V46_TO_V47, MIGRATION_V47_EDGES_AND_LITERALS,
+    MIGRATION_V4_TO_V5, MIGRATION_V4_TO_V5_EDGE_INDEXES, MIGRATION_V5_TO_V6, MIGRATION_V6_TO_V7,
+    MIGRATION_V7_TO_V8, MIGRATION_V8_TO_V9, MIGRATION_V9_TO_V10, MIN_READER_SCHEMA_VERSION,
+    READER_COMPAT_TABLE, SEED_REBIND_TABLE, VALIDITY_RANGE_TABLES,
 };
 use rusqlite::OptionalExtension;
 use rusqlite::{params, Connection, Result, TransactionBehavior};
@@ -421,7 +421,16 @@ impl Store {
     /// The v33 rung: create the precomputed edge-snapshot and generation status
     /// summary tables ([`MIGRATION_V32_TO_V33`]).
     fn migrate_to_v33(conn: &Connection) -> Result<()> {
-        conn.execute_batch(MIGRATION_V32_TO_V33)?;
+        // Not over a view: see `apply_validity_range_tables`.
+        let views = Self::v47_views_present(conn)?;
+        if views.is_empty() {
+            conn.execute_batch(MIGRATION_V32_TO_V33)?;
+        } else {
+            conn.execute_batch(&crate::schema::batch_without_indexes_on(
+                MIGRATION_V32_TO_V33,
+                &views,
+            ))?;
+        }
         Ok(())
     }
 
@@ -592,21 +601,28 @@ impl Store {
     /// already carries the index, on the backing table, so the one statement
     /// is left out for it.
     fn apply_validity_range_tables(conn: &Connection) -> Result<()> {
-        const LEDGER_CLOSED_INDEX: &str = "CREATE INDEX IF NOT EXISTS idx_unresolved_rows_closed
-    ON unresolved_rows(valid_to) WHERE valid_to IS NOT NULL;";
-        if Self::relation_exists(conn, "unresolved_rows")?
-            && !Self::relation_is_table(conn, "unresolved_rows")?
-        {
-            let batch = VALIDITY_RANGE_TABLES.replace(LEDGER_CLOSED_INDEX, "");
-            if batch.len() == VALIDITY_RANGE_TABLES.len() {
-                return Err(refusal(
-                    "the v18 batch no longer declares idx_unresolved_rows_closed the way \
-                     the ladder expects; it cannot be replayed over the v47 ledger view",
-                ));
-            }
-            return conn.execute_batch(&batch);
+        let views = Self::v47_views_present(conn)?;
+        if views.is_empty() {
+            return conn.execute_batch(VALIDITY_RANGE_TABLES);
         }
-        conn.execute_batch(VALIDITY_RANGE_TABLES)
+        conn.execute_batch(&crate::schema::batch_without_indexes_on(
+            VALIDITY_RANGE_TABLES,
+            &views,
+        ))
+    }
+
+    /// Which of the three names v47 turned into views are views in this store.
+    ///
+    /// Empty for every store below v47 and for a fresh one mid-creation, so a
+    /// rung that asks runs its batch as written.
+    fn v47_views_present(conn: &Connection) -> Result<Vec<&'static str>> {
+        let mut views = Vec::new();
+        for name in ["unresolved_rows", "edge_rows", "payload_literals"] {
+            if Self::relation_exists(conn, name)? && !Self::relation_is_table(conn, name)? {
+                views.push(name);
+            }
+        }
+        Ok(views)
     }
 
     /// The v46 rung: reserved, and empty ([`MIGRATION_V45_TO_V46`]).
@@ -644,7 +660,70 @@ impl Store {
                 )));
             }
         }
-        Self::compact_ledger_reasons(conn)
+        Self::compact_ledger_reasons(conn)?;
+        Self::move_edges_and_literals_onto_symbols(conn)
+    }
+
+    /// The second half of the v47 rung ([`MIGRATION_V47_EDGES_AND_LITERALS`]):
+    /// resolved edges onto `edge_ranges` and literal sites onto
+    /// `literal_sites`.
+    ///
+    /// Guarded on the shape for the reason the first half is. The two tables
+    /// are moved by one batch, so both are asked about: a store with one moved
+    /// and not the other was not left that way by this ladder, and is refused
+    /// rather than guessed at.
+    ///
+    /// Counted on both sides, and compared through the views as well: an edge
+    /// or a literal site that did not survive the move would read as code that
+    /// is not there, and a name that did not resolve to an id would come back
+    /// through the view as NULL.
+    fn move_edges_and_literals_onto_symbols(conn: &Connection) -> Result<()> {
+        let edges_are_table = Self::relation_is_table(conn, "edge_rows")?;
+        let literals_are_table = Self::relation_is_table(conn, "payload_literals")?;
+        if !edges_are_table && !literals_are_table {
+            return Ok(());
+        }
+        if edges_are_table != literals_are_table {
+            return Err(refusal(
+                "the store holds one of edge_rows and payload_literals as a table and the \
+                 other as a view; schema 47 moves both at once and cannot finish a store \
+                 left between the two",
+            ));
+        }
+        let count = |conn: &Connection, relation: &str| -> Result<i64> {
+            conn.query_row(&format!("SELECT COUNT(*) FROM {relation}"), [], |row| {
+                row.get(0)
+            })
+        };
+        let before = (count(conn, "edge_rows")?, count(conn, "payload_literals")?);
+        conn.execute_batch(MIGRATION_V47_EDGES_AND_LITERALS)?;
+        let after = (count(conn, "edge_ranges")?, count(conn, "literal_sites")?);
+        if before != after {
+            return Err(refusal(format!(
+                "moving edges and literal sites onto interned symbols lost rows: \
+                 (edges, literals) {before:?} before, {after:?} after; the store has been \
+                 left unmigrated"
+            )));
+        }
+        let unnamed: i64 = conn.query_row(
+            "SELECT (SELECT COUNT(*) FROM edge_rows
+                      WHERE source_symbol IS NULL OR target_symbol IS NULL OR edge_kind IS NULL)
+                  + (SELECT COUNT(*) FROM edge_ranges e
+                      WHERE e.resolution_id IS NOT NULL
+                        AND NOT EXISTS (SELECT 1 FROM edge_terms t WHERE t.id = e.resolution_id))
+                  + (SELECT COUNT(*) FROM payload_literals
+                      WHERE qualified_name IS NULL OR symbol_name IS NULL)",
+            [],
+            |row| row.get(0),
+        )?;
+        if unnamed != 0 {
+            return Err(refusal(format!(
+                "moving edges and literal sites onto interned symbols left {unnamed} rows \
+                 naming a symbol or label the store does not hold; the store has been left \
+                 unmigrated"
+            )));
+        }
+        Ok(())
     }
 
     /// Rewrite every ledger row whose reason is still a whole sentence onto the

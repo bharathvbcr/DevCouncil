@@ -92,6 +92,72 @@ impl Drop for ForeignKeysOff<'_> {
     }
 }
 
+/// Every column that stores a `symbols.id`, as a statement that reads it. All
+/// of them are `NOT NULL`.
+const SYMBOL_REFERENCES: &[&str] = &[
+    "SELECT source_symbol_id FROM edge_ranges",
+    "SELECT target_symbol_id FROM edge_ranges",
+    "SELECT source_symbol_id FROM unresolved_ledger",
+    "SELECT owner_symbol_id FROM literal_sites",
+];
+
+/// The most `symbols.id`s the sweep marks in memory: one bit each, 32 MiB.
+/// Ids are never reused, so a store can pass this only after that many names
+/// have come and gone; past it the sweep is the anti-join it replaced.
+const SYMBOL_SWEEP_MARK_LIMIT: i64 = 1 << 28;
+
+/// Delete every `symbols` row no stored row names, and say how many went.
+///
+/// One pass over each referencing column marks the ids in use; the dictionary
+/// is then read once and what is unmarked is deleted by key. An id a row names
+/// that the dictionary could not hold is not this function's to judge: it is
+/// left unmarked, deletes nothing, and `refuse_dangling_references` and the
+/// open-time checks are what report it.
+fn retire_unreferenced_symbols(tx: &Connection) -> Result<usize> {
+    let highest: Option<i64> = tx.query_row("SELECT MAX(id) FROM symbols", [], |row| row.get(0))?;
+    let Some(highest) = highest else {
+        return Ok(0);
+    };
+    if !(0..SYMBOL_SWEEP_MARK_LIMIT).contains(&highest) {
+        let unreferenced = SYMBOL_REFERENCES
+            .iter()
+            .map(|select| format!("id NOT IN ({select})"))
+            .collect::<Vec<_>>()
+            .join(" AND ");
+        return tx.execute(&format!("DELETE FROM symbols WHERE {unreferenced}"), []);
+    }
+    let mut named = vec![0u64; highest as usize / 64 + 1];
+    for select in SYMBOL_REFERENCES {
+        let mut stmt = tx.prepare(select)?;
+        let mut rows = stmt.query([])?;
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            if (0..=highest).contains(&id) {
+                named[id as usize / 64] |= 1 << (id as usize % 64);
+            }
+        }
+    }
+    let unnamed: Vec<i64> = {
+        let mut stmt = tx.prepare("SELECT id FROM symbols")?;
+        let mut rows = stmt.query([])?;
+        let mut unnamed = Vec::new();
+        while let Some(row) = rows.next()? {
+            let id: i64 = row.get(0)?;
+            let marked = (0..=highest).contains(&id)
+                && named[id as usize / 64] & (1 << (id as usize % 64)) != 0;
+            if !marked {
+                unnamed.push(id);
+            }
+        }
+        unnamed
+    };
+    let mut delete = tx.prepare("DELETE FROM symbols WHERE id = ?1")?;
+    for id in &unnamed {
+        delete.execute([id])?;
+    }
+    Ok(unnamed.len())
+}
+
 /// Refuse, by naming the first offender, when any table's foreign key to
 /// `parent` has a row whose parent no longer exists.
 ///
@@ -1036,7 +1102,7 @@ impl Store {
             .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM payload_clone_blocks WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
-        tx.prepare_cached("DELETE FROM payload_literals WHERE payload_id = ?1")?
+        tx.prepare_cached("DELETE FROM literal_sites WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
         tx.prepare_cached("DELETE FROM payload_routes WHERE payload_id = ?1")?
             .execute(params![payload_id])?;
@@ -1341,8 +1407,8 @@ impl Store {
         // made SQLite plan every *read* as a MULTI-INDEX OR over 102,083 rowid
         // lookups and cost a cold `impact` 40 ms — see `VALIDITY_RANGE_TABLES`.
         let cutoff = *retained.iter().min().expect("retained is non-empty");
-        tx.execute(
-            "DELETE FROM edge_rows WHERE valid_to IS NOT NULL AND valid_to <= ?1",
+        let edge_rows_deleted = tx.execute(
+            "DELETE FROM edge_ranges WHERE valid_to IS NOT NULL AND valid_to <= ?1",
             params![cutoff],
         )?;
         let ledger_rows_deleted = tx.execute(
@@ -1350,7 +1416,7 @@ impl Store {
             params![cutoff],
         )?;
 
-        tx.execute(
+        let file_rows_deleted = tx.execute(
             "DELETE FROM file_rows WHERE valid_to IS NOT NULL AND valid_to <= ?1",
             params![cutoff],
         )?;
@@ -1398,8 +1464,8 @@ impl Store {
             "DELETE FROM paths WHERE id NOT IN (SELECT file_id FROM file_payloads)
                 AND id NOT IN (SELECT file_id FROM file_rows)
                 AND id NOT IN (SELECT file_id FROM digest_rows)
-                AND id NOT IN (SELECT source_file_id FROM edge_rows)
-                AND id NOT IN (SELECT target_file_id FROM edge_rows)
+                AND id NOT IN (SELECT source_file_id FROM edge_ranges)
+                AND id NOT IN (SELECT target_file_id FROM edge_ranges)
                 AND id NOT IN (SELECT source_file_id FROM unresolved_ledger)",
             [],
         )?;
@@ -1442,22 +1508,24 @@ impl Store {
 
         // The symbol dictionary, retired the same way and under the same
         // condition as the text pool: a name becomes unreferenced only when a
-        // row naming it goes, and `source_symbol_id` is written once, at
-        // insert. The column is `NOT NULL`, so `NOT IN` has no NULL trap.
+        // row naming it goes, and every id column below is written once, at
+        // insert. Three relations name a symbol — the ledger's source, an
+        // edge's two ends and a literal site's owner — and a literal site goes
+        // only with its payload, which goes only when a file row did. Every
+        // column is `NOT NULL`, so `NOT IN` has no NULL trap.
         //
-        // Every relation that comes to store a `symbols.id` joins this
-        // anti-join, and the condition, exactly as `paths` lists its relations
-        // above; `refuse_dangling_references` below is what fails the prune if
-        // one is forgotten.
-        let symbols_retired = if ledger_rows_deleted > 0 {
-            tx.execute(
-                "DELETE FROM symbols
-                  WHERE id NOT IN (SELECT source_symbol_id FROM unresolved_ledger)",
-                [],
-            )?
-        } else {
-            0
-        };
+        // Marked and swept here rather than asked of SQLite as one `NOT IN` per
+        // column: that builds four transient indexes, one over every edge
+        // twice, on every prune that deleted a row. Every relation that comes
+        // to store a `symbols.id` joins `SYMBOL_REFERENCES`;
+        // `refuse_dangling_references` below is what fails the prune if one is
+        // forgotten.
+        let symbols_retired =
+            if ledger_rows_deleted > 0 || edge_rows_deleted > 0 || file_rows_deleted > 0 {
+                retire_unreferenced_symbols(&tx)?
+            } else {
+                0
+            };
 
         // Foreign keys are off, so nothing has refused a retirement that left a
         // row pointing at what it deleted: ask, once, before committing. Only

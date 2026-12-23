@@ -394,7 +394,7 @@ fn partial_indexes_are_used_by_query_planner_and_match_resolution_kinds() {
     let plan_missing_res: Vec<String> = conn
         .prepare(
             "EXPLAIN QUERY PLAN SELECT EXISTS(
-                SELECT 1 FROM edge_rows WHERE valid_to IS NULL AND resolution IS NULL
+                SELECT 1 FROM edge_ranges WHERE valid_to IS NULL AND resolution_id IS NULL
             )",
         )
         .unwrap()
@@ -410,21 +410,26 @@ fn partial_indexes_are_used_by_query_planner_and_match_resolution_kinds() {
     );
 
     // 3. Confidence mismatch partial index matches every ResolutionKind::ALL entry
+    // v47 stores the kind as its pinned `edge_terms` id, so the ladder is over
+    // ids: each kind's id is read from the pool by its label.
     let ladder: String = ResolutionKind::ALL
         .iter()
         .map(|kind| {
-            format!(
-                " WHEN '{}' THEN {}",
-                kind.label(),
-                kind.confidence().to_millis()
-            )
+            let id: i64 = conn
+                .query_row(
+                    "SELECT id FROM edge_terms WHERE text = ?1",
+                    [kind.label()],
+                    |row| row.get(0),
+                )
+                .unwrap_or_else(|error| panic!("{} is not pinned: {error}", kind.label()));
+            format!(" WHEN {id} THEN {}", kind.confidence().to_millis())
         })
         .collect();
     let mismatch_sql = format!(
         "EXPLAIN QUERY PLAN SELECT EXISTS(
-            SELECT 1 FROM edge_rows
-             WHERE valid_to IS NULL AND resolution IS NOT NULL
-               AND CAST(ROUND(confidence * 1000) AS INTEGER) != CASE resolution{ladder} ELSE -1 END
+            SELECT 1 FROM edge_ranges
+             WHERE valid_to IS NULL AND resolution_id IS NOT NULL
+               AND CAST(ROUND(confidence * 1000) AS INTEGER) != CASE resolution_id{ladder} ELSE -1 END
         )"
     );
     let plan_mismatch: Vec<String> = conn

@@ -349,7 +349,7 @@ fn v43_diagnostics_and_intel_do_not_touch_file_payloads_or_edge_snapshots() {
 fn out_of_band_edge_rows_anomaly_triggers_fallback() {
     let (_repo, db, _store) = build_git_fixture("anomaly");
     let conn = Connection::open(&db).unwrap();
-    conn.execute("UPDATE edge_rows SET resolution = NULL", [])
+    conn.execute("UPDATE edge_ranges SET resolution_id = NULL", [])
         .unwrap();
 
     let store = Store::open_read_only(&db).unwrap();

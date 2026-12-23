@@ -92,11 +92,30 @@ fn seed_generation_with_edges(
     for (src_file, tgt_file, src_sym, tgt_sym, conf) in edges {
         let sf_id = get_or_insert_path(src_file);
         let tf_id = get_or_insert_path(tgt_file);
+        // Schema 47 holds an edge's names and labels as ids into `symbols`
+        // and `edge_terms`; `edge_rows` is the view that spells them out.
         conn.execute(
-            "INSERT INTO edge_rows
-                (source_file_id, target_file_id, source_symbol, target_symbol,
-                 edge_kind, confidence, resolution, candidate_total, valid_from, valid_to)
-             VALUES (?1, ?2, ?3, ?4, 'Calls', ?5, 'exact', 1, ?6, NULL)",
+            "INSERT OR IGNORE INTO symbols (name) VALUES (?1), (?2)",
+            rusqlite::params![src_sym, tgt_sym],
+        )
+        .unwrap();
+        conn.execute_batch(
+            "INSERT OR IGNORE INTO edge_terms (id, text)
+             SELECT MAX(MAX(id), 63) + 1, 'Calls' FROM edge_terms
+              WHERE NOT EXISTS (SELECT 1 FROM edge_terms WHERE text = 'Calls');
+             INSERT OR IGNORE INTO edge_terms (id, text)
+             SELECT MAX(MAX(id), 63) + 1, 'exact' FROM edge_terms
+              WHERE NOT EXISTS (SELECT 1 FROM edge_terms WHERE text = 'exact');",
+        )
+        .unwrap();
+        conn.execute(
+            "INSERT INTO edge_ranges
+                (source_file_id, target_file_id, source_symbol_id, target_symbol_id,
+                 edge_kind_id, confidence, resolution_id, candidate_total, valid_from, valid_to)
+             VALUES (?1, ?2, (SELECT id FROM symbols WHERE name = ?3),
+                     (SELECT id FROM symbols WHERE name = ?4),
+                     (SELECT id FROM edge_terms WHERE text = 'Calls'), ?5,
+                     (SELECT id FROM edge_terms WHERE text = 'exact'), 1, ?6, NULL)",
             rusqlite::params![sf_id, tf_id, src_sym, tgt_sym, conf, gen_id],
         )
         .unwrap();

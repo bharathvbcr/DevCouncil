@@ -244,15 +244,22 @@ fn stage_store(label: &str, older_extractor: bool) -> ScratchDir {
     // SQL is required because `Store` has no public API to inject a forged
     // pre-split cross-family edge directly into an existing generation.
     let conn = rusqlite::Connection::open(db_path(&root)).unwrap();
+    conn.execute_batch(
+        "INSERT OR IGNORE INTO symbols (name)
+         VALUES ('java/Cls.java::Cls.h'), ('c/lib.c::only_c');",
+    )
+    .unwrap();
     let added = conn
         .execute(
-            "INSERT INTO edge_rows
-               (source_file_id, target_file_id, source_symbol, target_symbol,
-                edge_kind, confidence, resolution, candidate_total, valid_from, valid_to)
+            "INSERT INTO edge_ranges
+               (source_file_id, target_file_id, source_symbol_id, target_symbol_id,
+                edge_kind_id, confidence, resolution_id, candidate_total, valid_from, valid_to)
              SELECT (SELECT id FROM paths WHERE path = 'java/Cls.java'),
                     (SELECT id FROM paths WHERE path = 'c/lib.c'),
-                    'java/Cls.java::Cls.h', 'c/lib.c::only_c', 'Calls', 0.9,
-                    'UniqueGlobal', NULL, max(id), NULL
+                    (SELECT id FROM symbols WHERE name = 'java/Cls.java::Cls.h'),
+                    (SELECT id FROM symbols WHERE name = 'c/lib.c::only_c'),
+                    (SELECT id FROM edge_terms WHERE text = 'Calls'), 0.9,
+                    (SELECT id FROM edge_terms WHERE text = 'UniqueGlobal'), NULL, max(id), NULL
              FROM generations",
             [],
         )

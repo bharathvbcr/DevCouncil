@@ -554,7 +554,8 @@ impl Store {
         let total =
             u32::try_from(count).map_err(|_| rusqlite::Error::IntegralValueOutOfRange(0, count))?;
         let page_sql = format!(
-            "SELECT p.path, l.line, l.span_start, l.value, l.qualified_name, l.symbol_name
+            "SELECT p.path, l.line, l.span_start, l.value, l.owner_symbol_id, l.name_tail,
+                    l.symbol_name
              FROM {LITERAL_SITES}
              JOIN paths p ON p.id = r.file_id
              WHERE {predicate}
@@ -564,19 +565,27 @@ impl Store {
         let limit = i64::try_from(page_cap.max(1)).unwrap_or(i64::MAX);
         params.push(Box::new(limit));
         let mut stmt = snapshot.prepare(&page_sql)?;
-        let rows = stmt.query_map(params_from_iter(params.iter()), |row| {
-            Ok(StoredLiteral {
+        // The owner's name is read once per owner on the page, after the sort
+        // and the cap have chosen the page: literals of one symbol sit together.
+        let mut names = super::symbols::SymbolNames::default();
+        let mut rows = stmt.query(params_from_iter(params.iter()))?;
+        let mut out = Vec::new();
+        while let Some(row) = rows.next()? {
+            let owner: i64 = row.get(4)?;
+            names.ensure(&snapshot, owner)?;
+            let qualified_name = names.get(owner)?;
+            out.push(StoredLiteral {
                 file_path: row.get(0)?,
                 line: u32::try_from(row.get::<_, i64>(1)?).unwrap_or(u32::MAX),
                 span_start: u32::try_from(row.get::<_, i64>(2)?).unwrap_or(u32::MAX),
                 value: row.get(3)?,
-                qualified_name: row.get(4)?,
-                symbol_name: row.get(5)?,
-            })
-        })?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row?);
+                symbol_name: super::literal_owner_short_name(
+                    qualified_name,
+                    row.get(5)?,
+                    row.get(6)?,
+                )?,
+                qualified_name: qualified_name.to_string(),
+            });
         }
         Ok(Some(LiteralPage { total, rows: out }))
     }
@@ -1511,10 +1520,10 @@ impl Store {
                  FROM generation_edges e
                  JOIN paths sp ON sp.id = e.source_file_id
                  WHERE e.generation_id = ?1
-                   AND e.edge_kind = 'Calls'
+                   AND e.edge_kind_id = (SELECT id FROM edge_terms WHERE text = 'Calls')
                    AND sp.path <> ?2
                    AND CAST(ROUND(e.confidence * 1000) AS INTEGER) >= CAST(ROUND(?3 * 1000) AS INTEGER)
-                   AND e.target_symbol IN ({placeholders})"
+                   AND e.target_symbol_id IN (SELECT id FROM symbols WHERE name IN ({placeholders}))"
             );
             let mut stmt = snapshot.prepare(&sql)?;
             let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 3);
@@ -1581,10 +1590,10 @@ impl Store {
                  JOIN paths sp ON sp.id = e.source_file_id
                  JOIN paths tp ON tp.id = e.target_file_id
                  WHERE e.generation_id = ?1
-                   AND e.edge_kind = 'Calls'
+                   AND e.edge_kind_id = (SELECT id FROM edge_terms WHERE text = 'Calls')
                    AND sp.path <> ?2
                    AND CAST(ROUND(e.confidence * 1000) AS INTEGER) >= CAST(ROUND(?3 * 1000) AS INTEGER)
-                   AND e.target_symbol IN ({placeholders})"
+                   AND e.target_symbol_id IN (SELECT id FROM symbols WHERE name IN ({placeholders}))"
             );
             let mut stmt = snapshot.prepare(&sql)?;
             let mut bound: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(chunk.len() + 3);
@@ -1838,7 +1847,8 @@ impl Store {
         let sql = format!(
             "SELECT source_symbol, target_symbol, edge_kind
              FROM generation_edges
-             WHERE generation_id = ?1 AND edge_kind IN ({placeholders})"
+             WHERE generation_id = ?1
+               AND edge_kind_id IN (SELECT id FROM edge_terms WHERE text IN ({placeholders}))"
         );
         let mut stmt = conn.prepare(&sql)?;
         let mut params_vec: Vec<rusqlite::types::Value> = Vec::with_capacity(kinds.len() + 1);
@@ -2558,14 +2568,28 @@ impl Store {
         let file_ranks: Vec<u32> = (0..paths.len())
             .map(|rank| builder.intern_file(paths.path_of(rank as u32)))
             .collect();
+        // The ids, not the view's text columns: 286,251 edges on DevCouncil name
+        // 68,968 symbols, so each name is looked up once here where the view
+        // would look it up for every row that carries it.
+        let mut names = super::symbols::SymbolNames::default();
+        let mut terms = super::symbols::EdgeTermIds::default();
+        terms.load(&snapshot)?;
         let mut stmt = snapshot.prepare(
-            "SELECT e.source_file_id, e.target_file_id, e.source_symbol,
-                    e.target_symbol, e.edge_kind, e.confidence, e.resolution
+            "SELECT e.source_file_id, e.target_file_id, e.source_symbol_id,
+                    e.target_symbol_id, e.edge_kind_id, e.confidence, e.resolution_id
              FROM generation_edges e
              WHERE e.generation_id = ?1",
         )?;
         let mut rows = stmt.query(params![gen])?;
         while let Some(row) = rows.next()? {
+            let source_symbol: i64 = row.get(2)?;
+            let target_symbol: i64 = row.get(3)?;
+            names.ensure(&snapshot, source_symbol)?;
+            names.ensure(&snapshot, target_symbol)?;
+            let resolution = match row.get::<_, Option<i64>>(6)? {
+                Some(id) => Some(terms.text(id)?),
+                None => None,
+            };
             // `rank_of` refuses an edge whose `paths` row is gone rather than
             // dropping it, which is what the `INNER JOIN` this replaced did:
             // an edge set with holes in it under a successful status, whose
@@ -2576,11 +2600,11 @@ impl Store {
                 .push_ranked(
                     source_file,
                     target_file,
-                    row.get_ref(2)?.as_str()?,
-                    row.get_ref(3)?.as_str()?,
-                    row.get_ref(4)?.as_str()?,
+                    names.get(source_symbol)?,
+                    names.get(target_symbol)?,
+                    terms.text(row.get(4)?)?,
                     row.get(5)?,
-                    row.get_ref(6)?.as_str_or_null()?,
+                    resolution,
                 )
                 .map_err(|error| refusal(error.to_string()))?;
         }
@@ -2785,8 +2809,8 @@ impl Store {
     fn has_live_edge_anomaly(snapshot: &Connection) -> Result<bool> {
         snapshot.query_row(
             &format!(
-                "SELECT EXISTS(SELECT 1 FROM edge_rows WHERE {})
-                     OR EXISTS(SELECT 1 FROM edge_rows WHERE {})",
+                "SELECT EXISTS(SELECT 1 FROM edge_ranges WHERE {})
+                     OR EXISTS(SELECT 1 FROM edge_ranges WHERE {})",
                 crate::schema::EDGE_MISSING_RESOLUTION_PREDICATE_SQL,
                 crate::schema::EDGE_CONFIDENCE_MISMATCH_PREDICATE_SQL,
             ),

@@ -83,9 +83,131 @@ const ASK_BODY_FTS_50_SQL: &str = concat!(
 );
 
 #[cfg(feature = "parse")]
-const LITERAL_INSERT_SQL: &str = "INSERT OR IGNORE INTO payload_literals
-    (payload_id, line, span_start, value, qualified_name, symbol_name)
- VALUES (?1, ?2, ?3, ?4, ?5, ?6)";
+const LITERAL_INSERT_SQL: &str = "INSERT OR IGNORE INTO literal_sites
+    (payload_id, line, span_start, value, owner_symbol_id, name_tail, symbol_name)
+ VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)";
+
+/// How a literal's owner short name is stored beside the owner's `symbols.id`:
+/// `(name_tail, symbol_name)`, exactly one of them set.
+///
+/// The short name is nearly always the end of the qualified one, and is then
+/// stored as the number of characters it takes from that end — the
+/// `payload_literals` view cuts it back out with `substr(name, -name_tail)`.
+/// Kept as text when it is not that tail, when it is empty (`substr(x, -0)` is
+/// the whole of `x`), or when either name holds a NUL, which SQL's `length`
+/// and `substr` stop at.
+#[cfg(feature = "parse")]
+fn literal_owner_name<'a>(
+    qualified_name: &str,
+    symbol_name: &'a str,
+) -> (Option<i64>, Option<&'a str>) {
+    if !symbol_name.is_empty()
+        && qualified_name.ends_with(symbol_name)
+        && !qualified_name.as_bytes().contains(&0)
+    {
+        if let Ok(tail) = i64::try_from(symbol_name.chars().count()) {
+            return (Some(tail), None);
+        }
+    }
+    (None, Some(symbol_name))
+}
+
+/// Insert one open edge row for `generation`, resolving its two names through
+/// `symbols` and its two labels through `edge_terms`.
+#[cfg(feature = "parse")]
+fn insert_edge_row(
+    tx: &Connection,
+    symbol_ids: &mut super::symbols::SymbolIds,
+    edge_term_ids: &mut super::symbols::EdgeTermIds,
+    tuple: &super::EdgeTuple<'_>,
+    generation: u32,
+) -> Result<()> {
+    let source = symbol_ids.id(tx, tuple.source_symbol.as_ref())?;
+    let target = symbol_ids.id(tx, tuple.target_symbol.as_ref())?;
+    let kind = edge_term_ids.id(tx, tuple.edge_kind.as_ref())?;
+    let resolution = match tuple.resolution.as_deref() {
+        Some(label) => Some(edge_term_ids.id(tx, label)?),
+        None => None,
+    };
+    // `prepare_cached` so this INSERT is compiled once per transaction rather
+    // than once per edge: it is the writer's highest-frequency statement on a
+    // cold build, one execution per resolved edge.
+    tx.prepare_cached(
+        "INSERT INTO edge_ranges (source_file_id, target_file_id, source_symbol_id,
+                                  target_symbol_id, edge_kind_id, confidence, resolution_id,
+                                  candidate_total, valid_from, valid_to)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
+    )?
+    .execute(params![
+        tuple.source_file_id,
+        tuple.target_file_id,
+        source,
+        target,
+        kind,
+        f64::from_bits(tuple.confidence),
+        resolution,
+        tuple.candidate_total,
+        generation,
+    ])?;
+    Ok(())
+}
+
+/// One live `edge_ranges` row as the tuple the fresh resolution is compared
+/// against: `edge_id, source_file_id, target_file_id, source_symbol_id,
+/// target_symbol_id, edge_kind_id, confidence, resolution_id, candidate_total`.
+///
+/// The names and labels are the stored text, read through `symbols` and
+/// `edge_terms` once per id. A label is never round-tripped through
+/// `ResolutionKind`: a spelling this binary does not know would come back
+/// `None` from the enum and then compare equal to a row that genuinely has no
+/// resolution, which is a carried-forward row the reader would label
+/// `Reconstructed` while the writer thought it matched.
+#[cfg(feature = "parse")]
+fn live_edge_tuple(
+    tx: &Connection,
+    row: &rusqlite::Row<'_>,
+    names: &mut super::symbols::SymbolNames,
+    terms: &super::symbols::EdgeTermIds,
+) -> Result<super::EdgeTuple<'static>> {
+    let source: i64 = row.get(3)?;
+    let target: i64 = row.get(4)?;
+    names.ensure(tx, source)?;
+    names.ensure(tx, target)?;
+    let resolution = match row.get::<_, Option<i64>>(7)? {
+        Some(id) => Some(std::borrow::Cow::Owned(terms.text(id)?.to_string())),
+        None => None,
+    };
+    Ok(super::EdgeTuple {
+        source_file_id: row.get(1)?,
+        target_file_id: row.get(2)?,
+        source_symbol: std::borrow::Cow::Owned(names.get(source)?.to_string()),
+        target_symbol: std::borrow::Cow::Owned(names.get(target)?.to_string()),
+        edge_kind: std::borrow::Cow::Owned(terms.text(row.get(5)?)?.to_string()),
+        confidence: row.get::<_, f64>(6)?.to_bits(),
+        resolution,
+        candidate_total: row.get(8)?,
+    })
+}
+
+/// Insert one literal site, resolving its owner through `symbols`.
+#[cfg(feature = "parse")]
+fn insert_literal_site(
+    tx: &Connection,
+    symbol_ids: &mut super::symbols::SymbolIds,
+    payload_id: i64,
+    line: i64,
+    span_start: i64,
+    value: &str,
+    qualified_name: &str,
+    symbol_name: &str,
+) -> Result<()> {
+    let owner = symbol_ids.id(tx, qualified_name)?;
+    let (name_tail, kept_name) = literal_owner_name(qualified_name, symbol_name);
+    tx.prepare_cached(LITERAL_INSERT_SQL)?.execute(params![
+        payload_id, line, span_start, value, owner, name_tail, kept_name,
+    ])?;
+    Ok(())
+}
 
 /// How many extractions may be handed to the serializer threads, per thread,
 /// ahead of the one being inserted. The window of a write is this times the
@@ -623,15 +745,15 @@ impl Store {
         // payload is the only place a literal lives, so there is no per-
         // generation copy to reach separately.
         let mut withhold = tx.prepare(
-            "INSERT OR IGNORE INTO payload_literals
-                (payload_id, line, span_start, value, qualified_name, symbol_name)
-             SELECT payload_id, line, span_start, ?2, qualified_name, symbol_name
-               FROM payload_literals
+            "INSERT OR IGNORE INTO literal_sites
+                (payload_id, line, span_start, value, owner_symbol_id, name_tail, symbol_name)
+             SELECT payload_id, line, span_start, ?2, owner_symbol_id, name_tail, symbol_name
+               FROM literal_sites
               WHERE payload_id IN (SELECT payload_id FROM file_payloads WHERE file_id = ?1)
                 AND value <> ?2",
         )?;
         let mut drop_values = tx.prepare(
-            "DELETE FROM payload_literals
+            "DELETE FROM literal_sites
               WHERE payload_id IN (SELECT payload_id FROM file_payloads WHERE file_id = ?1)
                 AND value <> ?2",
         )?;
@@ -738,6 +860,7 @@ impl Store {
         extraction: &Extraction,
         route_sites: Option<&devmap_extract::route_sites::ScannedRouteSites>,
         spilled: Option<&crate::reuse_cache::SpilledFilePayload>,
+        symbol_ids: &mut super::symbols::SymbolIds,
         spent: &mut WriteBreakdown,
     ) -> Result<()> {
         let clone_blocks_slice: &[devmap_extract::model::ExtractedCloneBlock] = spilled
@@ -979,14 +1102,16 @@ impl Store {
             if lit.value.is_empty() || lit.value.as_bytes().contains(&0) {
                 continue;
             }
-            tx.prepare_cached(LITERAL_INSERT_SQL)?.execute(params![
+            insert_literal_site(
+                tx,
+                symbol_ids,
                 payload_id,
                 i64::from(lit.line),
                 i64::try_from(lit.start_byte).unwrap_or(i64::MAX),
-                lit.value,
-                lit.enclosing_qualified_name,
-                lit.enclosing_name,
-            ])?;
+                &lit.value,
+                &lit.enclosing_qualified_name,
+                &lit.enclosing_name,
+            )?;
         }
         for (ord_in_file, route) in extraction.routes.iter().enumerate() {
             let node_id = route.node_id(&extraction.file_path);
@@ -1520,6 +1645,18 @@ impl Store {
         spent: &mut WriteBreakdown,
     ) -> Result<u32> {
         let tx = conn.transaction_with_behavior(Self::GENERATION_TX_BEHAVIOR)?;
+        // `symbols.id` for every name this transaction writes — literal owners,
+        // edge endpoints, ledger sources. One cache for the whole commit: the
+        // dictionary has one writer, and two caches would each believe a name
+        // the other had inserted was still missing.
+        #[cfg(feature = "parse")]
+        let mut symbol_ids = super::symbols::SymbolIds::default();
+        #[cfg(feature = "parse")]
+        let mut edge_term_ids = super::symbols::EdgeTermIds::default();
+        // Names for the ids of the live edge rows this commit reads back to
+        // compare against the fresh resolution.
+        #[cfg(feature = "parse")]
+        let mut live_symbol_names = super::symbols::SymbolNames::default();
         if let Some(root) = &opts.repo_root {
             Self::bind_repo_root_in(&tx, &Self::normalized_repo_root(Path::new(root))?)?;
         }
@@ -1782,7 +1919,7 @@ impl Store {
                     });
                 if inserting_literals {
                     let literals_table_empty: bool = tx.query_row(
-                        "SELECT NOT EXISTS(SELECT 1 FROM payload_literals)",
+                        "SELECT NOT EXISTS(SELECT 1 FROM literal_sites)",
                         [],
                         |row| row.get(0),
                     )?;
@@ -1882,6 +2019,7 @@ impl Store {
                         extraction,
                         route_sites.as_ref(),
                         spilled_ref.as_ref(),
+                        &mut symbol_ids,
                         spent,
                     )?;
                     drop(spilled_ref);
@@ -1917,7 +2055,7 @@ impl Store {
                 if loop_result.is_ok() {
                     tx.execute_batch(
                         "CREATE INDEX IF NOT EXISTS idx_payload_literals_value
-                            ON payload_literals (value)",
+                            ON literal_sites(value)",
                     )?;
                 }
             }
@@ -1934,6 +2072,7 @@ impl Store {
                 &open_rows,
                 &mut path_ids,
                 &mut member_files,
+                &mut symbol_ids,
                 spent,
             )?;
         } else {
@@ -2010,7 +2149,7 @@ impl Store {
                         });
                         if inserting_literals {
                             let literals_table_empty: bool = tx.query_row(
-                                "SELECT NOT EXISTS(SELECT 1 FROM payload_literals)",
+                                "SELECT NOT EXISTS(SELECT 1 FROM literal_sites)",
                                 [],
                                 |row| row.get(0),
                             )?;
@@ -2091,6 +2230,7 @@ impl Store {
                                 extraction,
                                 route_sites.as_ref(),
                                 None,
+                                &mut symbol_ids,
                                 spent,
                             )?;
                             // This file's membership as a delta: nothing when its open
@@ -2128,7 +2268,7 @@ impl Store {
                         if loop_result.is_ok() {
                             tx.execute_batch(
                                 "CREATE INDEX IF NOT EXISTS idx_payload_literals_value
-                                    ON payload_literals (value)",
+                                    ON literal_sites(value)",
                             )?;
                         }
                     }
@@ -2386,9 +2526,9 @@ impl Store {
                 .map(|digest| digest.rows)
                 .fold(0u64, u64::saturating_add);
             let total_edges: i64 =
-                tx.query_row("SELECT COUNT(*) FROM edge_rows", [], |row| row.get(0))?;
+                tx.query_row("SELECT COUNT(*) FROM edge_ranges", [], |row| row.get(0))?;
             let closed_edges: i64 = tx.query_row(
-                "SELECT COUNT(*) FROM edge_rows WHERE valid_to IS NOT NULL",
+                "SELECT COUNT(*) FROM edge_ranges WHERE valid_to IS NOT NULL",
                 [],
                 |row| row.get(0),
             )?;
@@ -2476,11 +2616,12 @@ impl Store {
                             .map(|(_, src_f_id, _)| !changed_set.contains(src_f_id))
                             .collect();
                         let mut close_edges: Vec<i64> = Vec::new();
+                        edge_term_ids.load(&tx)?;
                         for chunk in changed_scoped_files.chunks(SCOPED_IN_CHUNK_SIZE) {
                             let sql = format!(
-                                "SELECT edge_id, source_file_id, target_file_id, source_symbol,
-                                        target_symbol, edge_kind, confidence, resolution, candidate_total
-                                 FROM edge_rows
+                                "SELECT edge_id, source_file_id, target_file_id, source_symbol_id,
+                                        target_symbol_id, edge_kind_id, confidence, resolution_id, candidate_total
+                                 FROM edge_ranges
                                  WHERE source_file_id IN ({}) AND valid_to IS NULL",
                                 placeholders(chunk.len()),
                             );
@@ -2488,18 +2629,12 @@ impl Store {
                             let mut rows = stmt.query(params_from_iter(chunk.iter().copied()))?;
                             while let Some(row) = rows.next()? {
                                 let edge_id: i64 = row.get(0)?;
-                                let live = EdgeTuple {
-                                    source_file_id: row.get(1)?,
-                                    target_file_id: row.get(2)?,
-                                    source_symbol: std::borrow::Cow::Owned(row.get(3)?),
-                                    target_symbol: std::borrow::Cow::Owned(row.get(4)?),
-                                    edge_kind: std::borrow::Cow::Owned(row.get(5)?),
-                                    confidence: row.get::<_, f64>(6)?.to_bits(),
-                                    resolution: row
-                                        .get::<_, Option<String>>(7)?
-                                        .map(std::borrow::Cow::Owned),
-                                    candidate_total: row.get(8)?,
-                                };
+                                let live = live_edge_tuple(
+                                    &tx,
+                                    row,
+                                    &mut live_symbol_names,
+                                    &edge_term_ids,
+                                )?;
                                 let still_valid = claim_matching_candidate(
                                     &scoped_buckets,
                                     &scoped_chain,
@@ -2513,17 +2648,12 @@ impl Store {
                             }
                         }
                         let mut close = tx.prepare_cached(
-                            "UPDATE edge_rows SET valid_to = ?2 WHERE edge_id = ?1 AND valid_to IS NULL",
+                            "UPDATE edge_ranges SET valid_to = ?2 WHERE edge_id = ?1 AND valid_to IS NULL",
                         )?;
                         for edge_id in &close_edges {
                             close.execute(params![edge_id, gen_id])?;
                         }
-                        let mut insert = tx.prepare_cached(
-                            "INSERT INTO edge_rows (source_file_id, target_file_id, source_symbol,
-                                                    target_symbol, edge_kind, confidence, resolution,
-                                                    candidate_total, valid_from, valid_to)
-                             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
-                        )?;
+
                         let mut inserted_count = 0usize;
                         for (slot, &(edge_idx, src_f_id, tgt_f_id)) in
                             scoped_entries.iter().enumerate()
@@ -2537,17 +2667,13 @@ impl Store {
                                 src_f_id,
                                 tgt_f_id,
                             );
-                            insert.execute(params![
-                                tuple.source_file_id,
-                                tuple.target_file_id,
-                                tuple.source_symbol.as_ref(),
-                                tuple.target_symbol.as_ref(),
-                                tuple.edge_kind.as_ref(),
-                                f64::from_bits(tuple.confidence),
-                                tuple.resolution.as_deref(),
-                                tuple.candidate_total,
+                            insert_edge_row(
+                                &tx,
+                                &mut symbol_ids,
+                                &mut edge_term_ids,
+                                &tuple,
                                 gen_id,
-                            ])?;
+                            )?;
                             inserted_count += 1;
                         }
                         edges_changed = !close_edges.is_empty() || inserted_count > 0;
@@ -2647,9 +2773,9 @@ impl Store {
                 // Compute live edge count via covering indexes (`idx_edge_rows_source`
                 // and `idx_edge_rows_closed`) to avoid a full table scan of `edge_rows`.
                 let total_edges: i64 =
-                    tx.query_row("SELECT COUNT(*) FROM edge_rows", [], |row| row.get(0))?;
+                    tx.query_row("SELECT COUNT(*) FROM edge_ranges", [], |row| row.get(0))?;
                 let closed_edges: i64 = tx.query_row(
-                    "SELECT COUNT(*) FROM edge_rows WHERE valid_to IS NOT NULL",
+                    "SELECT COUNT(*) FROM edge_ranges WHERE valid_to IS NOT NULL",
                     [],
                     |row| row.get(0),
                 )?;
@@ -2661,8 +2787,8 @@ impl Store {
                         .keys()
                         .map(|file_id| (*file_id, 0))
                         .collect();
-                    let mut stmt =
-                        tx.prepare("SELECT source_file_id FROM edge_rows WHERE valid_to IS NULL")?;
+                    let mut stmt = tx
+                        .prepare("SELECT source_file_id FROM edge_ranges WHERE valid_to IS NULL")?;
                     let mut rows = stmt.query([])?;
                     while let Some(row) = rows.next()? {
                         // A file this build resolved nothing for is not a candidate to
@@ -2741,30 +2867,14 @@ impl Store {
             // ids that need closing, not a second copy of the generation.
             let mut close_edges: Vec<i64> = Vec::new();
             {
+                edge_term_ids.load(&tx)?;
                 let mut process_edge_row = |row: &rusqlite::Row<'_>| -> Result<()> {
                     let source_file_id: u32 = row.get(1)?;
                     if unchanged_edge_files.contains(&source_file_id) {
                         return Ok(());
                     }
                     let edge_id: i64 = row.get(0)?;
-                    let live = EdgeTuple {
-                        source_file_id,
-                        target_file_id: row.get(2)?,
-                        source_symbol: std::borrow::Cow::Owned(row.get(3)?),
-                        target_symbol: std::borrow::Cow::Owned(row.get(4)?),
-                        edge_kind: std::borrow::Cow::Owned(row.get(5)?),
-                        confidence: row.get::<_, f64>(6)?.to_bits(),
-                        // The stored label verbatim, never round-tripped through
-                        // `ResolutionKind`: a spelling this binary does not know
-                        // would come back `None` from the enum and then compare
-                        // equal to a row that genuinely has no resolution, which is
-                        // a carried-forward row the reader would label
-                        // `Reconstructed` while the writer thought it matched.
-                        resolution: row
-                            .get::<_, Option<String>>(7)?
-                            .map(std::borrow::Cow::Owned),
-                        candidate_total: row.get(8)?,
-                    };
+                    let live = live_edge_tuple(&tx, row, &mut live_symbol_names, &edge_term_ids)?;
                     let still_valid = claim_matching_candidate(
                         &edge_buckets,
                         &edge_chain,
@@ -2787,9 +2897,9 @@ impl Store {
                         total_stored_live_files,
                     ) {
                         let mut stmt = tx.prepare(
-                            "SELECT edge_id, source_file_id, target_file_id, source_symbol,
-                                target_symbol, edge_kind, confidence, resolution, candidate_total
-                         FROM edge_rows WHERE valid_to IS NULL",
+                            "SELECT edge_id, source_file_id, target_file_id, source_symbol_id,
+                                        target_symbol_id, edge_kind_id, confidence, resolution_id, candidate_total
+                                 FROM edge_ranges WHERE valid_to IS NULL",
                         )?;
                         let mut rows = stmt.query([])?;
                         while let Some(row) = rows.next()? {
@@ -2798,9 +2908,9 @@ impl Store {
                     } else {
                         for chunk in changed_live_files.chunks(SCOPED_IN_CHUNK_SIZE) {
                             let sql = format!(
-                            "SELECT edge_id, source_file_id, target_file_id, source_symbol,
-                                    target_symbol, edge_kind, confidence, resolution, candidate_total
-                             FROM edge_rows
+                            "SELECT edge_id, source_file_id, target_file_id, source_symbol_id,
+                                        target_symbol_id, edge_kind_id, confidence, resolution_id, candidate_total
+                                 FROM edge_ranges
                              WHERE source_file_id IN ({}) AND valid_to IS NULL",
                             placeholders(chunk.len()),
                         );
@@ -2813,9 +2923,9 @@ impl Store {
                     }
                 } else {
                     let mut stmt = tx.prepare(
-                        "SELECT edge_id, source_file_id, target_file_id, source_symbol,
-                            target_symbol, edge_kind, confidence, resolution, candidate_total
-                     FROM edge_rows WHERE valid_to IS NULL",
+                        "SELECT edge_id, source_file_id, target_file_id, source_symbol_id,
+                                        target_symbol_id, edge_kind_id, confidence, resolution_id, candidate_total
+                                 FROM edge_ranges WHERE valid_to IS NULL",
                     )?;
                     let mut rows = stmt.query([])?;
                     while let Some(row) = rows.next()? {
@@ -2825,7 +2935,7 @@ impl Store {
             }
             {
                 let mut close = tx.prepare_cached(
-                    "UPDATE edge_rows SET valid_to = ?2 WHERE edge_id = ?1 AND valid_to IS NULL",
+                    "UPDATE edge_ranges SET valid_to = ?2 WHERE edge_id = ?1 AND valid_to IS NULL",
                 )?;
                 for edge_id in &close_edges {
                     close.execute(params![edge_id, gen_id])?;
@@ -2835,12 +2945,7 @@ impl Store {
                 // highest-frequency statement on a cold build — one execution per
                 // resolved edge, 102,083 of them here — and on an incremental build
                 // it now runs for the delta alone.
-                let mut insert = tx.prepare_cached(
-                    "INSERT INTO edge_rows (source_file_id, target_file_id, source_symbol,
-                                        target_symbol, edge_kind, confidence, resolution,
-                                        candidate_total, valid_from, valid_to)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, NULL)",
-                )?;
+
                 // In emission order, and only the copies the live set did not
                 // already supply: a tuple wanted three times and valid twice is
                 // inserted once, at the position of its first occurrence.
@@ -2853,17 +2958,7 @@ impl Store {
                         continue;
                     }
                     let tuple = edge_tuple_ref(edge, &kind_labels, src_f_id, tgt_f_id);
-                    insert.execute(params![
-                        tuple.source_file_id,
-                        tuple.target_file_id,
-                        tuple.source_symbol.as_ref(),
-                        tuple.target_symbol.as_ref(),
-                        tuple.edge_kind.as_ref(),
-                        f64::from_bits(tuple.confidence),
-                        tuple.resolution.as_deref(),
-                        tuple.candidate_total,
-                        gen_id,
-                    ])?;
+                    insert_edge_row(&tx, &mut symbol_ids, &mut edge_term_ids, &tuple, gen_id)?;
                     inserted_count += 1;
                     changed_edge_source_paths.insert(edge.source_file.to_string());
                 }
@@ -3356,10 +3451,6 @@ impl Store {
         // block it is filled in is scoped to the charge it belongs to.
         let mut fresh_unresolved_digests: std::collections::HashMap<u32, RowSetDigest> =
             std::collections::HashMap::new();
-        // `symbols.id` for each row's `source_symbol`, resolved as rows are
-        // inserted. One cache for the whole ledger write, whichever of the
-        // paths below runs.
-        let mut ledger_symbols = super::symbols::SymbolIds::default();
         let mut used_scoped_unresolved_digests = false;
         let mut unresolved_changed = true;
         {
@@ -3611,7 +3702,7 @@ impl Store {
                                 stmt.bind_i64(1, i64::from(tuple.source_file_id))?;
                                 stmt.bind_i64(
                                     2,
-                                    ledger_symbols.id(&tx, tuple.source_symbol.as_ref())?,
+                                    symbol_ids.id(&tx, tuple.source_symbol.as_ref())?,
                                 )?;
                                 stmt.bind_text(3, tuple.callee_name.as_ref())?;
                                 stmt.bind_i64(4, tuple.reason_id)?;
@@ -3833,7 +3924,7 @@ impl Store {
                                         insert_stmt.bind_i64(1, i64::from(file_id))?;
                                         insert_stmt.bind_i64(
                                             2,
-                                            ledger_symbols
+                                            symbol_ids
                                                 .id(&tx, unresolved.source_symbol.as_str())?,
                                         )?;
                                         insert_stmt
@@ -4016,7 +4107,7 @@ impl Store {
                                     }
                                     let u = &chunk[idx];
                                     insert_stmt.bind_i64(1, i64::from(chunk_source_ids[idx]))?;
-                                    insert_stmt.bind_i64(2, ledger_symbols.id(&tx, u.source_symbol.as_str())?)?;
+                                    insert_stmt.bind_i64(2, symbol_ids.id(&tx, u.source_symbol.as_str())?)?;
                                     insert_stmt.bind_text(3, u.callee_name.as_str())?;
                                     insert_stmt.bind_i64(4, chunk_reason_ids[idx])?;
                                     insert_stmt.bind_i64(5, chunk_class_ids[idx])?;
@@ -4578,7 +4669,7 @@ impl Store {
                             &class_ids,
                             resolution,
                             gen_id,
-                            &mut ledger_symbols,
+                            &mut symbol_ids,
                         )?;
                         if rebuild_ledger_indexes {
                             tx.execute_batch(crate::schema::UNRESOLVED_LEDGER_INDEXES)?;
@@ -5186,10 +5277,11 @@ impl Store {
                 } else if scoped_resolution_slice {
                     let mut snapshot_builder =
                         crate::edge_index::GenerationEdgesBuilder::with_capacity(edge_ord as usize);
+                    edge_term_ids.load(&tx)?;
                     let mut stmt = tx.prepare(
-                        "SELECT sp.path, tp.path, e.source_symbol, e.target_symbol,
-                                e.edge_kind, e.confidence, e.resolution
-                           FROM edge_rows e
+                        "SELECT sp.path, tp.path, e.source_symbol_id, e.target_symbol_id,
+                                e.edge_kind_id, e.confidence, e.resolution_id
+                           FROM edge_ranges e
                            JOIN paths sp ON sp.id = e.source_file_id
                            JOIN paths tp ON tp.id = e.target_file_id
                           WHERE e.valid_to IS NULL
@@ -5199,11 +5291,18 @@ impl Store {
                     while let Some(row) = rows.next()? {
                         let source_file: String = row.get(0)?;
                         let target_file: String = row.get(1)?;
-                        let source_symbol: String = row.get(2)?;
-                        let target_symbol: String = row.get(3)?;
-                        let kind_label: String = row.get(4)?;
+                        let source_id: i64 = row.get(2)?;
+                        let target_id: i64 = row.get(3)?;
+                        live_symbol_names.ensure(&tx, source_id)?;
+                        live_symbol_names.ensure(&tx, target_id)?;
+                        let source_symbol = live_symbol_names.get(source_id)?;
+                        let target_symbol = live_symbol_names.get(target_id)?;
+                        let kind_label = edge_term_ids.text(row.get(4)?)?;
                         let confidence: f64 = row.get(5)?;
-                        let res_label: Option<String> = row.get(6)?;
+                        let res_label: Option<&str> = match row.get::<_, Option<i64>>(6)? {
+                            Some(id) => Some(edge_term_ids.text(id)?),
+                            None => None,
+                        };
                         let sf = snapshot_builder.intern_file(&source_file);
                         let tf = snapshot_builder.intern_file(&target_file);
                         snapshot_builder
@@ -6072,6 +6171,7 @@ impl Store {
         open_rows: &std::collections::HashMap<u32, (i64, i64)>,
         path_ids: &mut std::collections::HashMap<String, u32>,
         member_files: &mut std::collections::HashSet<u32>,
+        symbol_ids: &mut super::symbols::SymbolIds,
         spent: &mut WriteBreakdown,
     ) -> Result<()> {
         struct StagedCursor<'s, T, F> {
@@ -6142,7 +6242,7 @@ impl Store {
             let inserting_literals = stage.has_insertable_literals_excluding(&skip_paths)?;
             if inserting_literals {
                 let literals_table_empty: bool = tx.query_row(
-                    "SELECT NOT EXISTS(SELECT 1 FROM payload_literals)",
+                    "SELECT NOT EXISTS(SELECT 1 FROM literal_sites)",
                     [],
                     |row| row.get(0),
                 )?;
@@ -6579,18 +6679,19 @@ impl Store {
 
                     {
                         let _charge = charge(&mut spent.literals);
-                        let mut lit_stmt = tx.prepare_cached(LITERAL_INSERT_SQL)?;
                         while let Some((line, span_start, value, qualified_name, symbol_name)) =
                             literals_cursor.next_for_ord(ord)?
                         {
-                            lit_stmt.execute(params![
+                            insert_literal_site(
+                                tx,
+                                symbol_ids,
                                 payload_id,
                                 line,
                                 span_start,
-                                value,
-                                qualified_name,
-                                symbol_name,
-                            ])?;
+                                &value,
+                                &qualified_name,
+                                &symbol_name,
+                            )?;
                         }
                     }
 
@@ -6690,7 +6791,7 @@ impl Store {
             if loop_result.is_ok() {
                 tx.execute_batch(
                     "CREATE INDEX IF NOT EXISTS idx_payload_literals_value
-                        ON payload_literals (value)",
+                        ON literal_sites(value)",
                 )?;
             }
         }
@@ -6708,10 +6809,13 @@ impl Store {
     ) -> Result<Vec<ResolvedEdge>> {
         let label_to_kind: std::collections::HashMap<&str, EdgeKind> =
             kind_labels.iter().map(|(k, v)| (v.as_str(), *k)).collect();
+        let mut names = super::symbols::SymbolNames::default();
+        let mut terms = super::symbols::EdgeTermIds::default();
+        terms.load(tx)?;
         let mut stmt = tx.prepare(
-            "SELECT sp.path, tp.path, e.source_symbol, e.target_symbol,
-                    e.edge_kind, e.confidence
-               FROM edge_rows e
+            "SELECT sp.path, tp.path, e.source_symbol_id, e.target_symbol_id,
+                    e.edge_kind_id, e.confidence
+               FROM edge_ranges e
                JOIN paths sp ON sp.id = e.source_file_id
                JOIN paths tp ON tp.id = e.target_file_id
               WHERE e.valid_to IS NULL
@@ -6722,12 +6826,16 @@ impl Store {
         while let Some(row) = rows.next()? {
             let source_file: String = row.get(0)?;
             let target_file: String = row.get(1)?;
-            let source_symbol: String = row.get(2)?;
-            let target_symbol: String = row.get(3)?;
-            let kind_str: String = row.get(4)?;
+            let source_id: i64 = row.get(2)?;
+            let target_id: i64 = row.get(3)?;
+            names.ensure(tx, source_id)?;
+            names.ensure(tx, target_id)?;
+            let source_symbol = names.get(source_id)?.to_string();
+            let target_symbol = names.get(target_id)?.to_string();
+            let kind_str = terms.text(row.get(4)?)?;
             let confidence: f64 = row.get(5)?;
             let edge_kind =
-                match label_to_kind.get(kind_str.as_str()).copied() {
+                match label_to_kind.get(kind_str).copied() {
                     Some(kind) => kind,
                     None => serde_json::from_str::<EdgeKind>(&format!("\"{kind_str}\"")).map_err(
                         |err| refusal(format!("invalid persisted edge_kind '{kind_str}': {err}")),

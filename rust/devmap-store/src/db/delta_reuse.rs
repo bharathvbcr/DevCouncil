@@ -2126,7 +2126,7 @@ impl Store {
                     .map_err(|e| e.to_string())?;
                 let live_edges: i64 = snapshot
                     .query_row(
-                        "SELECT COUNT(*) FROM edge_rows WHERE valid_to IS NULL",
+                        "SELECT COUNT(*) FROM edge_ranges WHERE valid_to IS NULL",
                         [],
                         |row| row.get(0),
                     )

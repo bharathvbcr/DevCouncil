@@ -1837,30 +1837,90 @@ CREATE VIRTUAL TABLE IF NOT EXISTS ask_fts USING fts5(
 pub(crate) const UNCONVERTED_PAYLOAD_PREDICATE_SQL: &str =
     "typeof(extraction_json) <> 'blob' OR entry_wiring_json IS NULL";
 
+/// The confidence each resolution kind is written with, in thousandths, and
+/// the `edge_terms.id` v47 pins for the kind.
+///
+/// One table for the three places that have to agree: the seed rows of
+/// `edge_terms` in [`MIGRATION_V47_EDGES_AND_LITERALS`], the partial-index
+/// predicate over `edge_ranges.resolution_id`
+/// ([`EDGE_CONFIDENCE_MISMATCH_PREDICATE_SQL`]) and the text predicate a v33
+/// store carries (`MIGRATION_V32_TO_V33`). The ids are part of the schema: a
+/// kind added later takes the next free id below
+/// [`FIRST_UNPINNED_EDGE_TERM_ID`] in a rung of its own.
+pub const EDGE_RESOLUTION_TERMS: &[(i64, &str, i64)] = &[
+    (1, "SameFile", 1000),
+    (2, "SamePackage", 1000),
+    (3, "ImportScoped", 1000),
+    (4, "ReceiverType", 1000),
+    (5, "LanguageServer", 900),
+    (6, "UniqueGlobal", 900),
+    (7, "AmbiguousGlobal", 200),
+    (8, "LanguageServerDispatch", 200),
+    (9, "Dispatch", 400),
+    (10, "Unresolved", 200),
+    (11, "Structural", 1000),
+];
+
+/// The `edge_terms.id` v47 pins for each edge kind, by the label the writer
+/// stores (`EdgeKind`'s `Debug` spelling).
+///
+/// Pinned so the `edge_rows` and `generation_edges` views can spell a kind out
+/// with a `CASE` on the row instead of a lookup in the pool per row. A kind
+/// added later is written under an unpinned id and read through the pool until
+/// a rung pins it.
+pub const EDGE_KIND_TERMS: &[(i64, &str)] = &[
+    (32, "Imports"),
+    (33, "Calls"),
+    (34, "Contains"),
+    (35, "Defines"),
+    (36, "Instantiates"),
+    (37, "Extends"),
+    (38, "Implements"),
+    (39, "SubscribesTo"),
+    (40, "HandlesRoute"),
+    (41, "Registers"),
+    (42, "WiredTo"),
+    (43, "MemberOf"),
+    (44, "DependsOn"),
+    (45, "TaintFlow"),
+    (46, "References"),
+];
+
+/// The first `edge_terms.id` handed to a text the schema does not pin: an edge
+/// kind or a resolution label this schema does not know. Everything below is
+/// reserved for [`EDGE_RESOLUTION_TERMS`] and [`EDGE_KIND_TERMS`], so an
+/// unknown label can never take an id the mismatch predicate gives a
+/// confidence to or a view spells out as something else.
+pub const FIRST_UNPINNED_EDGE_TERM_ID: i64 = 64;
+
 /// Exact `WHERE` predicate shared by `idx_edge_rows_confidence_mismatch`,
 /// `Store::edge_confidence_mismatches`, and `Store::latest_edge_snapshot_uncached`
-/// so SQLite detects out-of-band `edge_rows` confidence/resolution mutations in O(1).
+/// so SQLite detects out-of-band `edge_ranges` confidence/resolution mutations in O(1).
+///
+/// Over `resolution_id` since v47; the ids are [`EDGE_RESOLUTION_TERMS`], and
+/// an id that table does not pin is a mismatch whatever the confidence, as an
+/// unknown label was.
 pub(crate) const EDGE_CONFIDENCE_MISMATCH_PREDICATE_SQL: &str = "\
-valid_to IS NULL AND resolution IS NOT NULL \
-AND CAST(ROUND(confidence * 1000) AS INTEGER) != CASE resolution \
-WHEN 'SameFile' THEN 1000 \
-WHEN 'SamePackage' THEN 1000 \
-WHEN 'ImportScoped' THEN 1000 \
-WHEN 'ReceiverType' THEN 1000 \
-WHEN 'LanguageServer' THEN 900 \
-WHEN 'UniqueGlobal' THEN 900 \
-WHEN 'AmbiguousGlobal' THEN 200 \
-WHEN 'LanguageServerDispatch' THEN 200 \
-WHEN 'Dispatch' THEN 400 \
-WHEN 'Unresolved' THEN 200 \
-WHEN 'Structural' THEN 1000 \
+valid_to IS NULL AND resolution_id IS NOT NULL \
+AND CAST(ROUND(confidence * 1000) AS INTEGER) != CASE resolution_id \
+WHEN 1 THEN 1000 \
+WHEN 2 THEN 1000 \
+WHEN 3 THEN 1000 \
+WHEN 4 THEN 1000 \
+WHEN 5 THEN 900 \
+WHEN 6 THEN 900 \
+WHEN 7 THEN 200 \
+WHEN 8 THEN 200 \
+WHEN 9 THEN 400 \
+WHEN 10 THEN 200 \
+WHEN 11 THEN 1000 \
 ELSE -1 END";
 
 /// Exact `WHERE` predicate shared by `idx_edge_rows_missing_resolution` and
-/// `Store::latest_edge_snapshot_uncached` so out-of-band `resolution = NULL`
+/// `Store::latest_edge_snapshot_uncached` so out-of-band `resolution_id = NULL`
 /// edits are detected in O(1).
 pub(crate) const EDGE_MISSING_RESOLUTION_PREDICATE_SQL: &str =
-    "valid_to IS NULL AND resolution IS NULL";
+    "valid_to IS NULL AND resolution_id IS NULL";
 
 /// v33: persist precomputed `GenerationEdges` binary snapshots and per-generation
 /// status summary counters inside `devmap.sqlite` so cold CLI graph queries and
@@ -2269,7 +2329,51 @@ pub const INDEXES_REDECLARED_BY_V47: &[&str] = &[
     "idx_unresolved_rows_callee",
     "idx_unresolved_rows_live_source",
     "idx_unresolved_rows_source_symbol",
+    "idx_edge_rows_source",
+    "idx_edge_rows_target",
+    "idx_edge_rows_closed",
+    "idx_edge_rows_confidence_mismatch",
+    "idx_edge_rows_missing_resolution",
+    "idx_payload_literals_value",
 ];
+
+/// The tables v47 moved rows onto. Their old names — `unresolved_rows`,
+/// `edge_rows`, `payload_literals` — are views since, and a view cannot be
+/// indexed.
+pub const V47_BACKING_TABLES: &[&str] = &["unresolved_ledger", "edge_ranges", "literal_sites"];
+
+/// Whether an index statement is declared over one of
+/// [`V47_BACKING_TABLES`].
+fn indexes_a_v47_backing_table(statement: &str) -> bool {
+    V47_BACKING_TABLES
+        .iter()
+        .any(|table| statement.contains(&format!(" {table}(")))
+}
+
+/// `batch` without the `CREATE INDEX` statements over any relation in
+/// `relations`.
+///
+/// For replaying an older rung over a store that is already past v47 — one
+/// re-stamped to an earlier version and walked back up. There the old names
+/// are views, SQLite refuses to index a view before it asks whether the index
+/// exists, and the store already carries each index on the backing table.
+/// Comments are dropped first, so prose cannot be read as a statement.
+pub fn batch_without_indexes_on(batch: &str, relations: &[&str]) -> String {
+    without_sql_comments(batch)
+        .split(';')
+        .filter(|statement| {
+            let text = statement.trim_start();
+            let is_index =
+                text.starts_with("CREATE INDEX") || text.starts_with("CREATE UNIQUE INDEX");
+            !(is_index
+                && relations.iter().any(|relation| {
+                    text.contains(&format!(" ON {relation}("))
+                        || text.contains(&format!(" ON {relation} ("))
+                }))
+        })
+        .collect::<Vec<_>>()
+        .join(";")
+}
 
 /// v47: a shared symbol dictionary, and the unresolved ledger moved onto it.
 ///
@@ -2388,6 +2492,233 @@ CREATE INDEX IF NOT EXISTS idx_unresolved_rows_live_source
     ON unresolved_ledger(source_file_id);
 CREATE INDEX IF NOT EXISTS idx_unresolved_rows_source_symbol
     ON unresolved_ledger(source_symbol_id) WHERE valid_to IS NULL;
+"#;
+
+/// v47, second half: resolved edges and literal sites moved onto the symbol
+/// dictionary. Part of the v47 rung, run straight after
+/// [`MIGRATION_V46_TO_V47`].
+///
+/// # Edges
+///
+/// Measured on DevCouncil (286,251 rows): `edge_rows` 49.0 MiB at 163 bytes a
+/// row, of which the two qualified names were 36.9 MB over 68,968 distinct
+/// values and the kind and resolution labels 5.0 MB over 11 and 7.
+///
+/// * `edge_ranges` is the backing table: `edge_rows` with each name replaced
+///   by its `symbols.id` and each label by an `edge_terms.id`.
+/// * `edge_terms` is the label pool. The resolution kinds take the ids
+///   [`EDGE_RESOLUTION_TERMS`] pins, because the two partial indexes that
+///   catch an out-of-band edit are predicates on the row and cannot join a
+///   pool; the edge kinds take the ids [`EDGE_KIND_TERMS`] pins; every other
+///   text takes an id from [`FIRST_UNPINNED_EDGE_TERM_ID`] up.
+/// * `edge_rows` stays, as a view with the columns the table had. A pinned
+///   label is spelled out by a `CASE` on the row and only an unpinned one is
+///   looked up, so reading a label costs what reading the column did.
+/// * `generation_edges` is the same view under the range predicate, with the
+///   four ids beside the text they stand for so a reader can filter on an id
+///   and leave the name unread. The five indexes keep their names.
+///
+/// # Literal sites
+///
+/// `payload_literals` was 64.6 MiB and its value index 44.0 MiB for 8.2 MB of
+/// literal text (373,366 rows): the owner's qualified name was repeated on
+/// every row, again in every index entry because the index of a
+/// `WITHOUT ROWID` table carries the primary key, and the owner's short name
+/// beside it although it is the tail of the qualified one in all but 84 rows.
+///
+/// * `literal_sites` is the backing table. The owner is a `symbols.id`; the
+///   short name is `name_tail`, the number of characters it takes from the end
+///   of the owner's name, or `symbol_name` itself where it is not that tail.
+///   Exactly one of the two is set.
+/// * `payload_literals` stays as a view with the columns the table had, and
+///   `generation_literals` keeps reading it. `idx_payload_literals_value`
+///   keeps its name.
+///
+/// # The views
+///
+/// A name is read by a scalar subquery, not a join. A reader that does not
+/// select the column does not pay for it — `COUNT(*)` over `generation_edges`
+/// touches `symbols` not at all — and the planner has one table to order, so
+/// rows come back in the order they did when the names were columns.
+///
+/// # Why older readers are not refused
+///
+/// As for the ledger: every relation, column and index name a v30..v46 reader
+/// uses is still there and answers with the same values.
+pub const MIGRATION_V47_EDGES_AND_LITERALS: &str = r#"
+CREATE TABLE IF NOT EXISTS edge_terms (
+    id   INTEGER PRIMARY KEY,
+    text TEXT NOT NULL UNIQUE
+);
+
+INSERT OR IGNORE INTO edge_terms (id, text) VALUES
+    (1, 'SameFile'),
+    (2, 'SamePackage'),
+    (3, 'ImportScoped'),
+    (4, 'ReceiverType'),
+    (5, 'LanguageServer'),
+    (6, 'UniqueGlobal'),
+    (7, 'AmbiguousGlobal'),
+    (8, 'LanguageServerDispatch'),
+    (9, 'Dispatch'),
+    (10, 'Unresolved'),
+    (11, 'Structural'),
+    (32, 'Imports'),
+    (33, 'Calls'),
+    (34, 'Contains'),
+    (35, 'Defines'),
+    (36, 'Instantiates'),
+    (37, 'Extends'),
+    (38, 'Implements'),
+    (39, 'SubscribesTo'),
+    (40, 'HandlesRoute'),
+    (41, 'Registers'),
+    (42, 'WiredTo'),
+    (43, 'MemberOf'),
+    (44, 'DependsOn'),
+    (45, 'TaintFlow'),
+    (46, 'References');
+
+INSERT INTO edge_terms (id, text)
+SELECT (SELECT MAX(MAX(id), 63) FROM edge_terms) + ROW_NUMBER() OVER (ORDER BY t.text), t.text
+  FROM (SELECT edge_kind AS text FROM edge_rows
+         UNION
+        SELECT resolution FROM edge_rows WHERE resolution IS NOT NULL) t
+ WHERE t.text NOT IN (SELECT text FROM edge_terms);
+
+INSERT OR IGNORE INTO symbols (name)
+SELECT source_symbol FROM edge_rows
+ UNION
+SELECT target_symbol FROM edge_rows
+ UNION
+SELECT qualified_name FROM payload_literals
+ ORDER BY 1;
+
+CREATE TABLE edge_ranges (
+    edge_id          INTEGER PRIMARY KEY,
+    source_file_id   INTEGER NOT NULL REFERENCES paths(id),
+    target_file_id   INTEGER NOT NULL REFERENCES paths(id),
+    source_symbol_id INTEGER NOT NULL REFERENCES symbols(id),
+    target_symbol_id INTEGER NOT NULL REFERENCES symbols(id),
+    edge_kind_id     INTEGER NOT NULL REFERENCES edge_terms(id),
+    confidence       REAL NOT NULL,
+    resolution_id    INTEGER REFERENCES edge_terms(id),
+    candidate_total  INTEGER,
+    valid_from       INTEGER NOT NULL,
+    valid_to         INTEGER,
+    CHECK (valid_to IS NULL OR valid_to > valid_from)
+);
+
+INSERT INTO edge_ranges
+    (edge_id, source_file_id, target_file_id, source_symbol_id, target_symbol_id,
+     edge_kind_id, confidence, resolution_id, candidate_total, valid_from, valid_to)
+SELECT e.edge_id, e.source_file_id, e.target_file_id,
+       (SELECT s.id FROM symbols s WHERE s.name = e.source_symbol),
+       (SELECT s.id FROM symbols s WHERE s.name = e.target_symbol),
+       (SELECT t.id FROM edge_terms t WHERE t.text = e.edge_kind),
+       e.confidence,
+       (SELECT t.id FROM edge_terms t WHERE t.text = e.resolution),
+       e.candidate_total, e.valid_from, e.valid_to
+  FROM edge_rows e
+ ORDER BY e.edge_id;
+
+DROP VIEW IF EXISTS generation_edges;
+DROP TABLE edge_rows;
+
+CREATE VIEW edge_rows AS
+SELECT e.edge_id         AS edge_id,
+       e.source_file_id  AS source_file_id,
+       e.target_file_id  AS target_file_id,
+       (SELECT s.name FROM symbols s WHERE s.id = e.source_symbol_id) AS source_symbol,
+       (SELECT s.name FROM symbols s WHERE s.id = e.target_symbol_id) AS target_symbol,
+       CASE e.edge_kind_id WHEN 32 THEN 'Imports' WHEN 33 THEN 'Calls' WHEN 34 THEN 'Contains' WHEN 35 THEN 'Defines' WHEN 36 THEN 'Instantiates' WHEN 37 THEN 'Extends' WHEN 38 THEN 'Implements' WHEN 39 THEN 'SubscribesTo' WHEN 40 THEN 'HandlesRoute' WHEN 41 THEN 'Registers' WHEN 42 THEN 'WiredTo' WHEN 43 THEN 'MemberOf' WHEN 44 THEN 'DependsOn' WHEN 45 THEN 'TaintFlow' WHEN 46 THEN 'References' ELSE (SELECT t.text FROM edge_terms t WHERE t.id = e.edge_kind_id) END AS edge_kind,
+       e.confidence      AS confidence,
+       CASE e.resolution_id WHEN 1 THEN 'SameFile' WHEN 2 THEN 'SamePackage' WHEN 3 THEN 'ImportScoped' WHEN 4 THEN 'ReceiverType' WHEN 5 THEN 'LanguageServer' WHEN 6 THEN 'UniqueGlobal' WHEN 7 THEN 'AmbiguousGlobal' WHEN 8 THEN 'LanguageServerDispatch' WHEN 9 THEN 'Dispatch' WHEN 10 THEN 'Unresolved' WHEN 11 THEN 'Structural' ELSE (SELECT t.text FROM edge_terms t WHERE t.id = e.resolution_id) END AS resolution,
+       e.candidate_total AS candidate_total,
+       e.valid_from      AS valid_from,
+       e.valid_to        AS valid_to
+  FROM edge_ranges e;
+
+CREATE VIEW generation_edges AS
+SELECT g.id              AS generation_id,
+       e.edge_id         AS ordinal,
+       e.source_file_id  AS source_file_id,
+       e.target_file_id  AS target_file_id,
+       (SELECT s.name FROM symbols s WHERE s.id = e.source_symbol_id) AS source_symbol,
+       (SELECT s.name FROM symbols s WHERE s.id = e.target_symbol_id) AS target_symbol,
+       CASE e.edge_kind_id WHEN 32 THEN 'Imports' WHEN 33 THEN 'Calls' WHEN 34 THEN 'Contains' WHEN 35 THEN 'Defines' WHEN 36 THEN 'Instantiates' WHEN 37 THEN 'Extends' WHEN 38 THEN 'Implements' WHEN 39 THEN 'SubscribesTo' WHEN 40 THEN 'HandlesRoute' WHEN 41 THEN 'Registers' WHEN 42 THEN 'WiredTo' WHEN 43 THEN 'MemberOf' WHEN 44 THEN 'DependsOn' WHEN 45 THEN 'TaintFlow' WHEN 46 THEN 'References' ELSE (SELECT t.text FROM edge_terms t WHERE t.id = e.edge_kind_id) END AS edge_kind,
+       e.confidence      AS confidence,
+       CASE e.resolution_id WHEN 1 THEN 'SameFile' WHEN 2 THEN 'SamePackage' WHEN 3 THEN 'ImportScoped' WHEN 4 THEN 'ReceiverType' WHEN 5 THEN 'LanguageServer' WHEN 6 THEN 'UniqueGlobal' WHEN 7 THEN 'AmbiguousGlobal' WHEN 8 THEN 'LanguageServerDispatch' WHEN 9 THEN 'Dispatch' WHEN 10 THEN 'Unresolved' WHEN 11 THEN 'Structural' ELSE (SELECT t.text FROM edge_terms t WHERE t.id = e.resolution_id) END AS resolution,
+       e.candidate_total AS candidate_total,
+       e.source_symbol_id AS source_symbol_id,
+       e.target_symbol_id AS target_symbol_id,
+       e.edge_kind_id    AS edge_kind_id,
+       e.resolution_id   AS resolution_id
+  FROM edge_ranges e
+  JOIN generations g
+    ON g.id >= e.valid_from
+   AND (e.valid_to IS NULL OR g.id < e.valid_to);
+
+CREATE INDEX IF NOT EXISTS idx_edge_rows_source ON edge_ranges(source_file_id);
+CREATE INDEX IF NOT EXISTS idx_edge_rows_target ON edge_ranges(target_file_id);
+CREATE INDEX IF NOT EXISTS idx_edge_rows_closed
+    ON edge_ranges(valid_to) WHERE valid_to IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_edge_rows_confidence_mismatch
+    ON edge_ranges(valid_from)
+ WHERE valid_to IS NULL AND resolution_id IS NOT NULL
+   AND CAST(ROUND(confidence * 1000) AS INTEGER) != CASE resolution_id
+       WHEN 1 THEN 1000
+       WHEN 2 THEN 1000
+       WHEN 3 THEN 1000
+       WHEN 4 THEN 1000
+       WHEN 5 THEN 900
+       WHEN 6 THEN 900
+       WHEN 7 THEN 200
+       WHEN 8 THEN 200
+       WHEN 9 THEN 400
+       WHEN 10 THEN 200
+       WHEN 11 THEN 1000
+       ELSE -1 END;
+CREATE INDEX IF NOT EXISTS idx_edge_rows_missing_resolution
+    ON edge_ranges(valid_from)
+ WHERE valid_to IS NULL AND resolution_id IS NULL;
+
+CREATE TABLE literal_sites (
+    payload_id      INTEGER NOT NULL REFERENCES file_payloads(payload_id),
+    span_start      INTEGER NOT NULL,
+    value           TEXT NOT NULL,
+    owner_symbol_id INTEGER NOT NULL REFERENCES symbols(id),
+    line            INTEGER NOT NULL,
+    name_tail       INTEGER,
+    symbol_name     TEXT,
+    PRIMARY KEY (payload_id, span_start, value, owner_symbol_id),
+    CHECK ((name_tail IS NULL) <> (symbol_name IS NULL)),
+    CHECK (name_tail IS NULL OR name_tail > 0)
+) WITHOUT ROWID;
+
+INSERT INTO literal_sites
+    (payload_id, span_start, value, owner_symbol_id, line, name_tail, symbol_name)
+SELECT l.payload_id, l.span_start, l.value,
+       (SELECT s.id FROM symbols s WHERE s.name = l.qualified_name),
+       l.line,
+       CASE WHEN l.symbol_name <> '' AND instr(l.symbol_name, char(0)) = 0 AND instr(l.qualified_name, char(0)) = 0 AND substr(l.qualified_name, -length(l.symbol_name)) = l.symbol_name THEN length(l.symbol_name) END,
+       CASE WHEN l.symbol_name <> '' AND instr(l.symbol_name, char(0)) = 0 AND instr(l.qualified_name, char(0)) = 0 AND substr(l.qualified_name, -length(l.symbol_name)) = l.symbol_name THEN NULL ELSE l.symbol_name END
+  FROM payload_literals l
+ ORDER BY l.payload_id, l.span_start, l.value, l.qualified_name;
+
+DROP TABLE payload_literals;
+
+CREATE VIEW payload_literals AS
+SELECT l.payload_id AS payload_id,
+       l.line       AS line,
+       l.span_start AS span_start,
+       l.value      AS value,
+       (SELECT s.name FROM symbols s WHERE s.id = l.owner_symbol_id) AS qualified_name,
+       COALESCE(l.symbol_name, substr((SELECT s.name FROM symbols s WHERE s.id = l.owner_symbol_id), -l.name_tail)) AS symbol_name
+  FROM literal_sites l;
+
+CREATE INDEX IF NOT EXISTS idx_payload_literals_value
+    ON literal_sites(value);
 "#;
 
 pub const CURRENT_SCHEMA_VERSION: i32 = 47;
@@ -2677,6 +3008,9 @@ pub const FRESH_SCHEMA_BATCHES: &[&str] = &[
     // v47 adds `symbols` and moves the unresolved ledger onto
     // `unresolved_ledger`, leaving `unresolved_rows` as a view.
     MIGRATION_V46_TO_V47,
+    // Still v47: resolved edges onto `edge_ranges` and literal sites onto
+    // `literal_sites`, leaving `edge_rows` and `payload_literals` as views.
+    MIGRATION_V47_EDGES_AND_LITERALS,
     // Not a rung: no `user_version` bump. Every writer open creates it — the
     // fresh path and the ladder alike — so both still land on one schema.
     READER_COMPAT_TABLE,
@@ -2781,7 +3115,7 @@ pub fn declared_index_statements() -> Vec<String> {
             // v47 declares these again over the backing table; the earlier
             // text names what is now a view and must not be replayed.
             if INDEXES_REDECLARED_BY_V47.contains(&index_name_of(body))
-                && !statement.contains(" unresolved_ledger(")
+                && !indexes_a_v47_backing_table(&statement)
             {
                 continue;
             }

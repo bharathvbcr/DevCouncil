@@ -342,7 +342,7 @@ fn a_stored_resolution_kind_beats_the_reconstruction_a_row_would_support() {
         let conn = rusqlite::Connection::open(&db).unwrap();
         // `generation_edges` is a view over the validity ranges since v18
         // and is not updatable; the column lives on `edge_rows`.
-        conn.execute("UPDATE edge_rows SET resolution = NULL", [])
+        conn.execute("UPDATE edge_ranges SET resolution_id = NULL", [])
             .unwrap();
     }
     let reread = Store::open(&db).unwrap();
@@ -438,7 +438,8 @@ fn a_stored_confidence_that_contradicts_its_stored_kind_is_counted_not_trusted()
         let conn = rusqlite::Connection::open(&db).unwrap();
         let changed = conn
             .execute(
-                "UPDATE edge_rows SET confidence = 0.2 WHERE resolution = 'ImportScoped'",
+                "UPDATE edge_ranges SET confidence = 0.2
+                  WHERE resolution_id = (SELECT id FROM edge_terms WHERE text = 'ImportScoped')",
                 [],
             )
             .unwrap();
@@ -477,7 +478,7 @@ fn a_stored_confidence_that_contradicts_its_stored_kind_is_counted_not_trusted()
         let conn = rusqlite::Connection::open(&db).unwrap();
         // `generation_edges` is a view over the validity ranges since v18
         // and is not updatable; the column lives on `edge_rows`.
-        conn.execute("UPDATE edge_rows SET resolution = NULL", [])
+        conn.execute("UPDATE edge_ranges SET resolution_id = NULL", [])
             .unwrap();
     }
     let reread = Store::open(&db).unwrap();
@@ -558,10 +559,17 @@ fn an_unknown_resolution_label_counts_as_a_confidence_mismatch() {
 
     {
         let conn = rusqlite::Connection::open(&db).unwrap();
+        // A label no binary writes takes an id the schema does not pin.
+        conn.execute(
+            "INSERT INTO edge_terms (id, text) VALUES (120, 'NotARealKind')",
+            [],
+        )
+        .unwrap();
         let changed = conn
             .execute(
-                "UPDATE edge_rows SET resolution = 'NotARealKind'
-                 WHERE valid_to IS NULL AND edge_kind = 'Calls'",
+                "UPDATE edge_ranges SET resolution_id = 120
+                 WHERE edge_id IN (SELECT edge_id FROM edge_rows
+                                    WHERE valid_to IS NULL AND edge_kind = 'Calls')",
                 [],
             )
             .unwrap();

@@ -915,6 +915,9 @@ pub fn strip_staged_literals(staged: &Path) -> Result<()> {
         conn.execute_batch("PRAGMA trusted_schema = OFF; PRAGMA secure_delete = ON;")?;
         let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         for table in [
+            // Since schema 47 the sites live here and `payload_literals` is a
+            // view over it, which the `type = 'table'` probe below skips.
+            "literal_sites",
             "payload_literals",
             "generation_literals",
             "extraction_cache",

@@ -1048,7 +1048,7 @@ fn rows_deleted_behind_the_write_path_are_written_again() {
         let conn = Connection::open(&db).unwrap();
         let edges = conn
             .execute(
-                "DELETE FROM edge_rows WHERE edge_id IN (
+                "DELETE FROM edge_ranges WHERE edge_id IN (
                    SELECT e.edge_id FROM edge_rows e
                     JOIN paths p ON p.id = e.source_file_id
                    WHERE e.valid_to IS NULL AND p.path <> 'mod_1.py' LIMIT 5)",
@@ -1358,7 +1358,7 @@ fn isolated_edge_or_unresolved_deletions_trigger_mismatch_fallback() {
             let conn = Connection::open(&db).unwrap();
             let deleted = if delete_edges_only {
                 conn.execute(
-                    "DELETE FROM edge_rows WHERE edge_id IN (
+                    "DELETE FROM edge_ranges WHERE edge_id IN (
                        SELECT e.edge_id FROM edge_rows e
                         JOIN paths p ON p.id = e.source_file_id
                        WHERE e.valid_to IS NULL AND p.path <> 'mod_0.py' LIMIT 2)",

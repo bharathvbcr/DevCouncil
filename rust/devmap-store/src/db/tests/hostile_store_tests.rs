@@ -31,8 +31,8 @@ fn tampered_store(label: &str, sql: &str) -> std::path::PathBuf {
     path
 }
 
-const PERSISTENCE_TRIGGER: &str = "CREATE TRIGGER inject AFTER INSERT ON payload_literals
-     BEGIN UPDATE payload_literals SET value = 'INJECTED-BY-SHIPPED-STORE'
+const PERSISTENCE_TRIGGER: &str = "CREATE TRIGGER inject AFTER INSERT ON literal_sites
+     BEGIN UPDATE literal_sites SET value = 'INJECTED-BY-SHIPPED-STORE'
       WHERE payload_id = NEW.payload_id AND span_start = NEW.span_start; END;";
 
 const SPINNING_TRIGGER: &str = "CREATE TRIGGER spin AFTER INSERT ON generations BEGIN

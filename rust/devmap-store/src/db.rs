@@ -36,7 +36,6 @@ mod migrate;
 mod open;
 mod pending;
 mod query;
-#[cfg(feature = "parse")]
 mod symbols;
 mod write;
 #[cfg(feature = "parse")]
@@ -3161,7 +3160,12 @@ fn append_kinds(sql: &mut String, params: &mut Vec<Box<dyn ToSql>>, kinds: &[Str
 /// The literal sites of one generation, as `l`, under the file row `r` that
 /// brings each payload into it. Binds the generation with the first `?`; a
 /// caller adds `JOIN paths p ON p.id = r.file_id` for the path.
-pub(crate) const LITERAL_SITES: &str = "payload_literals l
+///
+/// Over the backing table, so the owner is `l.owner_symbol_id` and its short
+/// name `l.name_tail`/`l.symbol_name` ([`literal_owner_short_name`]); the
+/// `payload_literals` view would look the owner's name up for every row a
+/// statement sorts or filters, including the ones it then discards.
+pub(crate) const LITERAL_SITES: &str = "literal_sites l
      JOIN file_rows r ON r.payload_id = l.payload_id
      JOIN generations g
        ON g.id = ? AND g.id >= r.valid_from AND (r.valid_to IS NULL OR g.id < r.valid_to)";
@@ -3299,6 +3303,35 @@ fn literal_predicate(generation: u32, query: &str, exact: bool) -> (String, Vec<
         "instr(l.value, ?) > 0"
     };
     (predicate.to_string(), params)
+}
+
+/// A literal site's owner short name, from the two columns `literal_sites`
+/// keeps it in: the text itself, or the last `name_tail` characters of the
+/// owner's qualified name. The Rust spelling of the `payload_literals` view's
+/// `COALESCE(symbol_name, substr(name, -name_tail))`.
+pub(crate) fn literal_owner_short_name(
+    qualified_name: &str,
+    name_tail: Option<i64>,
+    symbol_name: Option<String>,
+) -> Result<String> {
+    if let Some(name) = symbol_name {
+        return Ok(name);
+    }
+    let tail = name_tail
+        .and_then(|tail| usize::try_from(tail).ok())
+        .filter(|tail| *tail > 0)
+        .ok_or_else(|| {
+            refusal(format!(
+                "a literal site owned by {qualified_name:?} holds neither a short name nor \
+                 a usable name_tail ({name_tail:?})"
+            ))
+        })?;
+    let start = qualified_name
+        .char_indices()
+        .rev()
+        .nth(tail - 1)
+        .map_or(0, |(at, _)| at);
+    Ok(qualified_name[start..].to_string())
 }
 
 /// The stored byte span of a symbol row, or a refusal naming the row.
@@ -3661,6 +3694,11 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "confidence",
             "resolution",
             "candidate_total",
+            // v47: the ids the store's own readers decode in Rust.
+            "source_symbol_id",
+            "target_symbol_id",
+            "edge_kind_id",
+            "resolution_id",
         ],
     ),
     // The v17 payload split's two base tables. They were validated only
@@ -3741,6 +3779,37 @@ const REQUIRED_SCHEMA: &[(&str, &[&str])] = &[
             "receiver",
             "valid_from",
             "valid_to",
+        ],
+    ),
+    // The second half of v47: `edge_rows` and `payload_literals` above are
+    // views over these, for the same reason.
+    ("edge_terms", &["id", "text"]),
+    (
+        "edge_ranges",
+        &[
+            "edge_id",
+            "source_file_id",
+            "target_file_id",
+            "source_symbol_id",
+            "target_symbol_id",
+            "edge_kind_id",
+            "confidence",
+            "resolution_id",
+            "candidate_total",
+            "valid_from",
+            "valid_to",
+        ],
+    ),
+    (
+        "literal_sites",
+        &[
+            "payload_id",
+            "span_start",
+            "value",
+            "owner_symbol_id",
+            "line",
+            "name_tail",
+            "symbol_name",
         ],
     ),
     // v22's interning pool. Listed for the reason v17's and v18's base tables

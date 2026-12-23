@@ -151,14 +151,17 @@ fn store_with_a_stale_edge(label: &str) -> Fixture {
         "fixture precondition: the daemon's own generation is current"
     );
 
+    fixture.exec("INSERT OR IGNORE INTO symbols (name) VALUES ('other.py::g'), ('lib.py::helper')");
     let added = fixture.exec(
-        "INSERT INTO edge_rows
-           (source_file_id, target_file_id, source_symbol, target_symbol,
-            edge_kind, confidence, resolution, candidate_total, valid_from, valid_to)
+        "INSERT INTO edge_ranges
+           (source_file_id, target_file_id, source_symbol_id, target_symbol_id,
+            edge_kind_id, confidence, resolution_id, candidate_total, valid_from, valid_to)
          SELECT (SELECT id FROM paths WHERE path = 'other.py'),
                 (SELECT id FROM paths WHERE path = 'lib.py'),
-                'other.py::g', 'lib.py::helper', 'Calls', 0.9,
-                'UniqueGlobal', NULL, max(id), NULL
+                (SELECT id FROM symbols WHERE name = 'other.py::g'),
+                (SELECT id FROM symbols WHERE name = 'lib.py::helper'),
+                (SELECT id FROM edge_terms WHERE text = 'Calls'), 0.9,
+                (SELECT id FROM edge_terms WHERE text = 'UniqueGlobal'), NULL, max(id), NULL
          FROM generations",
     );
     assert_eq!(added, 1, "the stale edge was staged");

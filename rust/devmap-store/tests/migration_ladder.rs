@@ -113,10 +113,22 @@ fn seed_current_store(db_path: &Path) {
         VALUES ((1 << 24) | 0, 'helper', 'a.py::helper', 'a.py'),
                ((3 << 24) | 0, 'main', 'b.py::main', 'b.py');
 
-        INSERT INTO payload_literals
-            (payload_id, line, span_start, value, qualified_name, symbol_name)
-        VALUES (1, 2, 20, 'event:open', 'a.py::helper', 'helper'),
-               (3, 4, 40, 'event:open', 'b.py::main', 'main');
+        -- Literal sites and edges as v47 stores them: the owner and the two
+        -- ends are ids into `symbols`, the labels ids into `edge_terms`. One
+        -- site keeps its short name as the tail of the owner's name and one
+        -- holds a name that is not that tail, so both spellings cross every
+        -- rung.
+        INSERT INTO symbols (name) VALUES ('a.py::helper'), ('b.py::main');
+        -- `Calls` is a label the schema pins and seeds; `Exact` is not one
+        -- of the resolver's kinds, so it takes the first unpinned id.
+        INSERT INTO edge_terms (id, text) VALUES (64, 'Exact');
+
+        INSERT INTO literal_sites
+            (payload_id, line, span_start, value, owner_symbol_id, name_tail, symbol_name)
+        VALUES (1, 2, 20, 'event:open',
+                (SELECT id FROM symbols WHERE name = 'a.py::helper'), 6, NULL),
+               (3, 4, 40, 'event:open',
+                (SELECT id FROM symbols WHERE name = 'b.py::main'), NULL, 'entry');
 
         INSERT INTO digest_rows
             (file_id, edge_rows, edge_lo, edge_hi, unresolved_rows, unresolved_lo,
@@ -127,17 +139,19 @@ fn seed_current_store(db_path: &Path) {
         -- validity ranges since v18 and are not insertable; the rows live in
         -- `edge_rows` and `unresolved_rows`. `valid_to` NULL means "still
         -- valid", which for a store with one generation is every row.
-        INSERT INTO edge_rows
-            (source_file_id, target_file_id, source_symbol, target_symbol,
-             edge_kind, confidence, resolution, candidate_total, valid_from, valid_to)
-        VALUES (3, 1, 'b.py::main', 'a.py::helper', 'Calls', 0.9, 'Exact', NULL, 1, NULL);
+        INSERT INTO edge_ranges
+            (source_file_id, target_file_id, source_symbol_id, target_symbol_id,
+             edge_kind_id, confidence, resolution_id, candidate_total, valid_from, valid_to)
+        VALUES (3, 1, (SELECT id FROM symbols WHERE name = 'b.py::main'),
+                (SELECT id FROM symbols WHERE name = 'a.py::helper'),
+                (SELECT id FROM edge_terms WHERE text = 'Calls'), 0.9,
+                (SELECT id FROM edge_terms WHERE text = 'Exact'), NULL, 1, NULL);
 
         -- The ledger's three interned columns, seeded as v22 stores them. The
         -- reason and the classification go into the pool the same statement
         -- reads them back out of, so the reduction down to v21 has real text to
         -- materialise rather than a dangling id.
         INSERT INTO unresolved_texts (text) VALUES ('no candidate'), ('unresolved');
-        INSERT INTO symbols (name) VALUES ('b.py::main');
         INSERT INTO unresolved_ledger
             (source_file_id, source_symbol_id, callee_name, reason_id, classification_id, receiver,
              valid_from, valid_to)
@@ -190,8 +204,10 @@ fn reduce_one_rung(conn: &Connection, from_version: i32) {
         // as `CREATE_SCHEMA_V3` defines it: it names `generation_file_rows`,
         // which SQLite re-parses when a table is renamed into that name.
         28 => v27_shape::REDUCE_V28_TO_V27,
-        // MIGRATION_V46_TO_V47: the symbol dictionary, the ledger's backing
-        // table and the two views over it. Materialise the view back into the
+        // MIGRATION_V46_TO_V47 and MIGRATION_V47_EDGES_AND_LITERALS: the
+        // symbol dictionary, the three backing tables and the views over
+        // them. Edges and literal sites are materialised back into the tables
+        // v18 and v28 made. For the ledger, materialise the view back into the
         // flat-symbol table v31 left, with every reason written out as the
         // sentence it stands for (`generation_unresolved.reason` is that
         // sentence, so the pool is refilled from the same expansion), drop the
