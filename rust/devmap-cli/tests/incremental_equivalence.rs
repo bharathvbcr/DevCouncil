@@ -4644,7 +4644,6 @@ fn indexed_delta_tables_skip_snapshot_rewrite_replay_patches_compact_and_match_c
     let _ = std::fs::remove_dir_all(&root);
 }
 
-
 /// A 1-file body-only delta build must keep Stage 2 and Stage 3 scoped to
 /// affected files: it decodes only the affected `delta_file_state` and
 /// `file_payloads.extraction_json` rows, skips re-encoding and rewriting

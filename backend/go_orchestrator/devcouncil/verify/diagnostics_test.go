@@ -270,8 +270,8 @@ func TestEvaluateStructuralDiagnosticsRepoGapVsScopeGapAndExactSpans(t *testing.
 			},
 			DeadClusters: []devmap.DeadCluster{
 				{
-					ClusterID:  1,
-					Members:    []string{"pkg/a.go::cycleA", "pkg/a.go::cycleB"},
+					ClusterID: 1,
+					Members:   []string{"pkg/a.go::cycleA", "pkg/a.go::cycleB"},
 					MemberSpans: []devmap.DeadClusterMember{
 						{ID: "pkg/a.go::cycleA", FilePath: "pkg/a.go", SymbolName: "cycleA", SpanStart: 28, SpanEnd: 31},
 						{ID: "pkg/a.go::cycleB", FilePath: "pkg/a.go", SymbolName: "cycleB", SpanStart: 33, SpanEnd: 36},
