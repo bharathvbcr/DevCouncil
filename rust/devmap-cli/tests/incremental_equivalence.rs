@@ -3320,6 +3320,8 @@ fn warm_daemon_incremental_build_matches_cold_full_across_all_query_methods() {
         ]);
         cmd.args(extra);
         cmd.env("DEVMAP_IPC_PATH", &sock);
+        // The default 12 ms probe reads a slow runner's live daemon as wedged.
+        cmd.env("DEVMAP_DAEMON_PROBE_TIMEOUT_MS", "10000");
         let out = cmd.output().expect("warm devmap build");
         assert!(
             out.status.success(),
@@ -3638,6 +3640,7 @@ fn default_daemon_rejects_ipc_build_and_cli_falls_back_locally() {
             "never",
         ])
         .env("DEVMAP_IPC_PATH", &sock)
+        .env("DEVMAP_DAEMON_PROBE_TIMEOUT_MS", "10000")
         .output()
         .expect("run devmap build");
     assert!(
@@ -4822,4 +4825,189 @@ fn scoped_stage2_stage3_decodes_only_affected_rows_and_matches_cold() {
     assert_full_build_and_query_parity_with_cold(&root, "scoped-stage2-stage3-surface-edit");
 
     let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn patched_wired_to_edges_three_generation_parity_with_cold() {
+    fn subsystem_edges(root: &std::path::Path) -> Vec<(String, String, i64)> {
+        let conn = rusqlite::Connection::open(db_path(root)).unwrap();
+        let gen_id: i64 = conn
+            .query_row("SELECT MAX(id) FROM generations", [], |r| r.get(0))
+            .unwrap();
+        let mut stmt = conn
+            .prepare(
+                "SELECT source_subsystem, target_subsystem, edge_count
+                   FROM generation_subsystem_edges
+                  WHERE generation_id = ?1
+                  ORDER BY source_subsystem, target_subsystem",
+            )
+            .unwrap();
+        stmt.query_map([gen_id], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, i64>(2)?,
+            ))
+        })
+        .unwrap()
+        .map(|r| r.unwrap())
+        .collect()
+    }
+
+    fn run_case(label: &str, start_wired: bool) {
+        let root = scratch(label);
+        let _ = std::fs::remove_dir_all(&root);
+        let rust_src = root.join("rust").join("src");
+        let go_runner = root.join("go").join("runner");
+        let ts_src = root.join("src");
+        std::fs::create_dir_all(&rust_src).unwrap();
+        std::fs::create_dir_all(&go_runner).unwrap();
+        std::fs::create_dir_all(&ts_src).unwrap();
+
+        std::fs::write(
+            root.join("rust").join("Cargo.toml"),
+            "[package]\nname = \"worker-pkg\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n\
+             [[bin]]\nname = \"worker-bin\"\npath = \"src/main.rs\"\n",
+        )
+        .unwrap();
+        std::fs::write(
+            rust_src.join("main.rs"),
+            "fn run_worker() -> i32 { 42 }\nfn main() { let _ = run_worker(); }\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            root.join("go.mod"),
+            "module example.com/wiredparity\n\ngo 1.22\n",
+        )
+        .unwrap();
+        std::fs::write(
+            go_runner.join("runner.go"),
+            "package runner\n\nimport \"os/exec\"\n\nfunc Run(binary string) {\n\t_ = exec.Command(binary, \"--check\")\n}\n",
+        )
+        .unwrap();
+
+        std::fs::write(
+            ts_src.join("math.ts"),
+            "export function compute(x: number): number { return x + 1; }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            ts_src.join("consumer.ts"),
+            "import { compute } from './math';\nexport function runTs(n: number): number { return compute(n); }\n",
+        )
+        .unwrap();
+
+        // Keep `const identity` as the same Go symbol (so `global_surface_hash`
+        // stays stable and the delta fast path applies) while toggling a
+        // private TypeScript helper in `src/math.ts` so Gen 2 mutates the
+        // resolver index and writes a narrow patch row into
+        // `delta_resolver_patches` + `delta_patch_meta`, leaving
+        // `delta_resolution_meta.wired_to_edges_blob` at Gen 1.
+        let write_state = |wired: bool, helper_suffix: &str| {
+            let hints = if wired {
+                "package runner\n\nconst identity = \"worker-bin\"\n"
+            } else {
+                "package runner\n\nconst identity = \"other-tool\"\n"
+            };
+            std::fs::write(go_runner.join("hints.go"), hints).unwrap();
+            std::fs::write(
+                ts_src.join("math.ts"),
+                format!(
+                    "function helper_{helper_suffix}(v: number): number {{ return v; }}\n\
+                     export function compute(x: number): number {{ return helper_{helper_suffix}(x) + 1; }}\n"
+                ),
+            )
+            .unwrap();
+        };
+
+        // Gen 1 (cold): base state (`start_wired`).
+        write_state(start_wired, "gen1");
+        let gen1 = build_json(&root);
+        assert_eq!(
+            gen1["delta_index_used"].as_bool(),
+            Some(false),
+            "{label}: gen1 must be a cold build: {gen1}"
+        );
+
+        // Gen 2 (narrow incremental): flip `hints.go` to `!start_wired` and
+        // mutate a private TS helper in `src/math.ts`, writing the updated
+        // `WiredTo` edges only to `delta_patch_meta`.
+        write_state(!start_wired, "gen2");
+        let gen2 = build_json(&root);
+        assert_eq!(
+            gen2["delta_index_used"].as_bool(),
+            Some(true),
+            "{label}: gen2 must use delta fast path: {gen2}"
+        );
+        {
+            let store = devmap_store::Store::open(db_path(&root)).unwrap();
+            assert!(
+                store.delta_resolver_patch_count().unwrap() > 0,
+                "{label}: gen2 precondition failed: expected narrow resolver patch row"
+            );
+        }
+
+        // Gen 3 (narrow incremental): revert ONLY `hints.go` back to
+        // `start_wired` (leaving `src/math.ts` unchanged so symbol spans stay
+        // identical and Stage 2/3 remain eligible for the scoped fast path).
+        // If delta edge loaders read stale `delta_resolution_meta` instead of
+        // `delta_patch_meta`, prev_wired_to == new_wired_to and scoped guards
+        // skip full-corpus fallback, diverging from a clean build.
+        write_state(start_wired, "gen2");
+        let gen3 = build_json(&root);
+        assert_eq!(
+            gen3["delta_index_used"].as_bool(),
+            Some(true),
+            "{label}: gen3 must use delta fast path: {gen3}"
+        );
+
+        let inc_edges = graph(&root);
+        let wired_count = inc_edges
+            .iter()
+            .filter(|row| row.contains("WiredTo"))
+            .count();
+        let expected_wired = usize::from(start_wired);
+        assert_eq!(
+            wired_count, expected_wired,
+            "{label}: expected {expected_wired} WiredTo edge(s) after gen3, got {inc_edges:?}"
+        );
+
+        // Full store + standard CLI parity check against a clean cold build.
+        assert_full_build_and_query_parity_with_cold(&root, label);
+
+        // Additional cross-language parity checks: `generation_subsystem_edges`,
+        // `devmap architecture`, `devmap impact`, and `devmap deps` on the
+        // process-invocation seam endpoints.
+        let cold_root = scratch(&format!("{label}-extra-cold"));
+        let _ = std::fs::remove_dir_all(&cold_root);
+        copy_tree(&root, &cold_root);
+        build(&cold_root);
+
+        assert_eq!(
+            subsystem_edges(&root),
+            subsystem_edges(&cold_root),
+            "{label}: generation_subsystem_edges diverged between incremental and cold build"
+        );
+        for query_args in [
+            &["architecture"][..],
+            &["impact", "rust/src/main.rs"][..],
+            &["deps", "go/runner/runner.go"][..],
+        ] {
+            assert_eq!(
+                run_query_json(&root, query_args),
+                run_query_json(&cold_root, query_args),
+                "{label}: CLI query {:?} diverged between incremental and cold build",
+                query_args
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&cold_root);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    // Case A: 0 -> 1 -> 0 WiredTo edges
+    run_case("wired-to-3gen-case-a-0-1-0", false);
+    // Case B: 1 -> 0 -> 1 WiredTo edges
+    run_case("wired-to-3gen-case-b-1-0-1", true);
 }
