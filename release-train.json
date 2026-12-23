@@ -8,7 +8,7 @@
     "max_days": 7
   },
   "toolchains": {
-    "go": "1.27.5",
+    "go": "1.27.0",
     "go_toolchain": "go1.27.5",
     "rust": "1.100.0"
   },
