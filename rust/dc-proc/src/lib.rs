@@ -252,7 +252,7 @@ where
     let mut command = resolved.command();
     command
         .arg("-C")
-        .arg(root)
+        .arg(plain_path(root))
         .args(filters)
         .args(guarded_args(args));
     git_env(&mut command);
@@ -440,7 +440,7 @@ impl ObjectQuarantine {
         I: IntoIterator<Item = S>,
         S: AsRef<OsStr>,
     {
-        let mut command = git_with_program(program, &plain_path(root), args)?;
+        let mut command = git_with_program(program, root, args)?;
         self.apply(&mut command);
         Ok(command)
     }
@@ -453,7 +453,6 @@ impl Drop for ObjectQuarantine {
 }
 
 fn resolve_common_objects_dir(repo: &Path) -> Result<PathBuf, Failure> {
-    let repo = &plain_path(repo);
     let mut cmd = git(repo, ["rev-parse", "--git-common-dir"])?;
     let captured = run_bounded(
         &mut cmd,
@@ -890,7 +889,7 @@ struct RepositoryConfig {
 fn probe_repository_config(git: &Resolved, root: &Path) -> Result<RepositoryConfig, Failure> {
     let program = git.path().display().to_string();
     let mut command = git.command();
-    command.arg("-C").arg(root).args([
+    command.arg("-C").arg(plain_path(root)).args([
         "config",
         "--show-scope",
         "-z",
@@ -3742,6 +3741,43 @@ mod tests {
             after_fsck, before_fsck,
             "quarantined merge-tree must not add dangling objects to .git/objects"
         );
+    }
+
+    // Meaningful on Windows, where the canonical spelling of a folder starts
+    // with `\\?\`; elsewhere the two spellings are one.
+    #[test]
+    fn a_canonical_root_reaches_git_spelled_plainly() {
+        let tmp = std::env::temp_dir().join(format!("dc-proc-plain-root-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let init = Command::new("git")
+            .current_dir(&tmp)
+            .args(["init", "-q"])
+            .status()
+            .expect("git runs");
+        assert!(init.success());
+
+        let canonical = std::fs::canonicalize(&tmp).unwrap();
+        let mut command =
+            git(&canonical, ["rev-parse", "--is-inside-work-tree"]).expect("build git cmd");
+        let args: Vec<&OsStr> = command.get_args().collect();
+        let folder = args
+            .iter()
+            .position(|arg| arg.to_str() == Some("-C"))
+            .expect("the command names its folder");
+        assert_eq!(args[folder + 1], plain_path(&canonical).as_os_str());
+        let captured = run_bounded(
+            &mut command,
+            Bounds {
+                deadline: Duration::from_secs(30),
+                stdout_cap: 4096,
+                stderr_cap: 4096,
+            },
+        )
+        .expect("git runs in the canonical root");
+        assert!(captured.status.success(), "{}", captured.stderr_trimmed());
+        assert_eq!(String::from_utf8_lossy(&captured.stdout).trim(), "true");
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]
