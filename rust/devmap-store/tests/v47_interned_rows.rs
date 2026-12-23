@@ -8,10 +8,12 @@ use devmap_extract::{extract_file, Extraction, SymbolKind};
 use devmap_resolve::Resolver;
 use devmap_store::payload_stage::PayloadStagingDb;
 use devmap_store::reuse_cache::SpilledExtractionPayloads;
-use devmap_store::{GenerationSidecars, GenerationWriteOpts, Store};
+use devmap_store::{GenerationSidecars, GenerationWriteOpts, Store, CURRENT_SCHEMA_VERSION};
 use rusqlite::Connection;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::{Duration, Instant};
 
 fn scratch(label: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("devmap-v47-{label}-{}", std::process::id()));
@@ -140,6 +142,134 @@ fn a_v45_store_migrates_in_place_and_answers_as_it_did() {
         }
     }
     assert_eq!(moved_rows(&db), moved_rows(&never_migrated));
+    let _ = fs::remove_dir_all(&dir);
+}
+
+const UPGRADE_DB: &str = "DEVMAP_V47_UPGRADE_DB";
+const UPGRADE_ARGS: [&str; 4] = ["--exact", "upgrading_process", "--ignored", "--nocapture"];
+
+/// The child of the interrupted-upgrade tests: open one store, which upgrades it.
+///
+/// A process of its own, because an unwinding thread rolls back through
+/// rusqlite's `Drop` and would show Rust's destructors, not SQLite's recovery.
+#[test]
+#[ignore = "child process for the interrupted-upgrade tests in this file"]
+fn upgrading_process() {
+    let Some(db) = std::env::var_os(UPGRADE_DB) else {
+        return;
+    };
+    match Store::open(Path::new(&db)) {
+        Ok(_) => println!("UPGRADED"),
+        Err(error) => println!("REFUSED {error}"),
+    }
+}
+
+/// A closed v45 store whose upgrade writes megabytes of log, and its rows.
+fn large_v45_store(db: &Path) -> Vec<Vec<String>> {
+    {
+        let store = Store::open(db).unwrap();
+        commit(&store, &extractions(0));
+    }
+    {
+        let conn = Connection::open(db).unwrap();
+        conn.execute_batch(v45_shape::REDUCE_V47_TO_V45).unwrap();
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000)
+             INSERT INTO payload_literals
+                 (payload_id, line, span_start, value, qualified_name, symbol_name)
+             SELECT (SELECT MIN(payload_id) FROM file_payloads), i, 1000000 + i,
+                    printf('filler-%0200d', i), 'app.py::filler', 'filler'
+               FROM n;",
+        )
+        .unwrap();
+    }
+    assert_eq!(schema_version(db), 45);
+    moved_rows(db)
+}
+
+fn schema_version(db: &Path) -> i32 {
+    Connection::open(db)
+        .unwrap()
+        .query_row("PRAGMA user_version", [], |row| row.get(0))
+        .unwrap()
+}
+
+/// An interrupted upgrade left the v45 store as it was, and the next open
+/// finishes the job.
+fn assert_whole_then_upgrades(db: &Path, before: &[Vec<String>]) {
+    assert_eq!(schema_version(db), 45);
+    assert_eq!(moved_rows(db), before);
+    drop(Store::open(db).expect("the next open upgrades the store"));
+    assert_eq!(schema_version(db), CURRENT_SCHEMA_VERSION);
+    assert_eq!(moved_rows(db), before);
+    let conn = Connection::open(db).unwrap();
+    assert_eq!(rows(&conn, "PRAGMA integrity_check"), ["Text([111, 107])"]);
+}
+
+#[test]
+fn an_upgrade_killed_halfway_leaves_the_v45_store_whole() {
+    let dir = scratch("killed-upgrade");
+    let original = dir.join("v45.sqlite");
+    let before = large_v45_store(&original);
+    let mut halfway = 0;
+    // An upgrade can finish before the kill arrives; that attempt shows nothing.
+    for attempt in 0..40 {
+        if halfway == 3 {
+            break;
+        }
+        let db = dir.join(format!("store-{attempt}.sqlite"));
+        let log = dir.join(format!("store-{attempt}.sqlite-wal"));
+        fs::copy(&original, &db).unwrap();
+        let logged = || fs::metadata(&log).map_or(0, |meta| meta.len());
+        let mut child = Command::new(std::env::current_exe().unwrap())
+            .args(UPGRADE_ARGS)
+            .env(UPGRADE_DB, &db)
+            .stdout(std::process::Stdio::null())
+            .spawn()
+            .expect("spawn the upgrading process");
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while logged() < 256 * 1024 && child.try_wait().unwrap().is_none() {
+            if Instant::now() > deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                panic!("the upgrade wrote nothing for a minute");
+            }
+            std::thread::sleep(Duration::from_micros(100));
+        }
+        let _ = child.kill();
+        child.wait().unwrap();
+        if logged() == 0 || schema_version(&db) != 45 {
+            continue;
+        }
+        halfway += 1;
+        assert_whole_then_upgrades(&db, &before);
+    }
+    assert_eq!(halfway, 3, "no kill landed while the upgrade was writing");
+    let _ = fs::remove_dir_all(&dir);
+}
+
+/// The file-size limit stands in for a full disk: SQLite's write fails partway
+/// through the log, as it does when the space runs out.
+#[cfg(unix)]
+#[test]
+fn an_upgrade_that_runs_out_of_room_leaves_the_v45_store_whole() {
+    let dir = scratch("full-upgrade");
+    let db = dir.join("store.sqlite");
+    let before = large_v45_store(&db);
+    let output = Command::new("sh")
+        .args(["-c", "trap '' XFSZ; ulimit -f 2048 && exec \"$0\" \"$@\""])
+        .arg(std::env::current_exe().unwrap())
+        .args(UPGRADE_ARGS)
+        .env(UPGRADE_DB, &db)
+        .output()
+        .expect("spawn the upgrading process");
+    let said = String::from_utf8_lossy(&output.stdout);
+    assert!(
+        said.contains("REFUSED"),
+        "the upgrade had to fail: {said}\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_whole_then_upgrades(&db, &before);
     let _ = fs::remove_dir_all(&dir);
 }
 
