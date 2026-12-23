@@ -408,6 +408,56 @@ func TestInspectTestRunnerOutcomeRejectsMixedPassAndFailMarkers(t *testing.T) {
 				OutputCaptured: true,
 			},
 		},
+		{
+			name: "bun test passing title and real fail count",
+			cmd:  "bun test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "(pass) retries after 2 fail attempts [0.10ms]\n(fail) adds [0.20ms]\n 1 pass\n 1 fail\nRan 2 tests across 1 file. [1.00ms]\n", OutputCaptured: true},
+		},
+		{
+			name: "npm test passing titles and real node fail count",
+			cmd:  "npm test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "✔ rejects after 3 failed attempts (1.2ms)\n✖ adds (0.3ms)\nℹ tests 2\nℹ pass 1\nℹ fail 1\n", OutputCaptured: true},
+		},
+		{
+			name: "npm test passing titles and real mocha failing count",
+			cmd:  "npm test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "  ✓ handles fail 3 times\n  1) adds\n  1 passing (12ms)\n  1 failing\n", OutputCaptured: true},
+		},
+		{
+			name: "npm test TAP fail count",
+			cmd:  "npm test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "ok 1 - adds\nnot ok 2 - subtracts\n# pass 1\n# fail 1\n", OutputCaptured: true},
+		},
+		{
+			name: "npm test bare fail count",
+			cmd:  "npm test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "pass 1\nfail 1\n", OutputCaptured: true},
+		},
+		{
+			name: "pnpm recursive labelled node fail count",
+			cmd:  "pnpm test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "packages/a test: ℹ pass 1\npackages/a test: ℹ fail 1\n", OutputCaptured: true},
+		},
+		{
+			name: "npm test turbo labelled TAP fail count",
+			cmd:  "npm test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "web:test: # pass 1\nweb:test: # fail 1\n", OutputCaptured: true},
+		},
+		{
+			name: "PASS line does not hide a fail count",
+			cmd:  "npm test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "PASS 1 passed, 1 failed\n", OutputCaptured: true},
+		},
+		{
+			name: "ok line does not hide a fail count",
+			cmd:  "npm test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "ok 1 passed, 1 failed\n", OutputCaptured: true},
+		},
+		{
+			name: "cross-marked line does not hide a fail count",
+			cmd:  "bun test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "✗ 1 pass\n✗ 1 fail\n", OutputCaptured: true},
+		},
 	}
 
 	for _, tc := range mixedCases {
@@ -456,6 +506,31 @@ func TestInspectTestRunnerOutcomeRejectsMixedPassAndFailMarkers(t *testing.T) {
 			name: "unittest clean OK",
 			cmd:  "python3 -m unittest discover",
 			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "Ran 3 tests in 0.001s\n\nOK\n", OutputCaptured: true},
+		},
+		{
+			name: "bun passing title with a fail count",
+			cmd:  "bun test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "(pass) retries after 2 fail attempts [0.10ms]\n 1 pass\n 0 fail\nRan 1 test across 1 file. [1.00ms]\n", OutputCaptured: true},
+		},
+		{
+			name: "bun tty passing title with a failed count",
+			cmd:  "bun test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "✓ reports 2 failed uploads [0.10ms]\n 1 pass\n 0 fail\nRan 1 test across 1 file. [1.00ms]\n", OutputCaptured: true},
+		},
+		{
+			name: "npm node passing title with a failed count",
+			cmd:  "npm test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "✔ rejects after 3 failed attempts (1.2ms)\nℹ tests 1\nℹ pass 1\nℹ fail 0\n", OutputCaptured: true},
+		},
+		{
+			name: "npm mocha passing title with fail N",
+			cmd:  "npm test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "  ✓ handles fail 3 times\n  1 passing (12ms)\n", OutputCaptured: true},
+		},
+		{
+			name: "npm log line with fail N inside prose",
+			cmd:  "npm test",
+			out:  verify.CommandOutcome{ExitCode: 0, Stdout: "simulating fail 3 of the retry loop\nℹ tests 1\nℹ pass 1\nℹ fail 0\n", OutputCaptured: true},
 		},
 	}
 

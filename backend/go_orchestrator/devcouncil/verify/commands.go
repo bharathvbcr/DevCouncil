@@ -1240,9 +1240,37 @@ func hasBunTestPassSummary(text string) bool {
 	return false
 }
 
+// isPassingTestLine reports whether a trimmed runner line is the report of one
+// passed test, whose title is free text: "(pass) retries after 2 fail attempts"
+// is not a failure count. The list is closed on purpose. Every line it matches
+// is hidden from the failed-count checks, so looser starts such as "ok " or
+// "PASS " stay out.
+func isPassingTestLine(t string) bool {
+	return strings.HasPrefix(t, "(pass) ") || strings.HasPrefix(t, "✓ ") || strings.HasPrefix(t, "✔ ")
+}
+
+// failCountLine returns the N of a "fail N" summary line: "ℹ fail N" (node
+// spec reporter), "# fail N" (TAP) or a bare "fail N" at the start of the line.
+// The two marked forms may also follow the "<task>: " label that workspace
+// runners (pnpm -r, turbo) put before each line of a package's output.
+func failCountLine(t string) int {
+	for _, form := range []string{"ℹ fail ", "# fail "} {
+		if i := strings.Index(t, form); i == 0 || (i > 0 && strings.HasSuffix(t[:i], ": ")) {
+			return countAfterPrefix(t[i:], form)
+		}
+	}
+	if strings.HasPrefix(t, "fail ") {
+		return countAfterPrefix(t, "fail ")
+	}
+	return 0
+}
+
 func hasBunTestFailSummary(text string) bool {
 	for _, line := range strings.Split(text, "\n") {
 		t := strings.TrimSpace(line)
+		if isPassingTestLine(t) {
+			continue
+		}
 		if positiveCountBeforeWord(t, "fail") > 0 || positiveCountBeforeWord(t, "failed") > 0 {
 			return true
 		}
@@ -1272,10 +1300,13 @@ func hasGenericJSTestFailSummary(text string) bool {
 	}
 	for _, line := range strings.Split(text, "\n") {
 		t := strings.TrimSpace(line)
+		if isPassingTestLine(t) {
+			continue
+		}
 		if positiveCountBeforeWord(t, "failed") > 0 || positiveCountBeforeWord(t, "failing") > 0 || positiveCountBeforeWord(t, "fail") > 0 {
 			return true
 		}
-		if countAfterPrefix(t, "fail ") > 0 {
+		if failCountLine(t) > 0 {
 			return true
 		}
 	}
