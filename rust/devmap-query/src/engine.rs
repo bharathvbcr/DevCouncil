@@ -519,6 +519,12 @@ impl<'a> StoreQueryEngine<'a> {
         self
     }
 
+    /// The flag this engine answers under, for the query paths that live in
+    /// other modules and run their own long loops.
+    pub(crate) fn cancel(&self) -> &Cancel {
+        &self.cancel
+    }
+
     /// The one exit of every public method that returns a [`Response`] or a
     /// report built of them.
     ///

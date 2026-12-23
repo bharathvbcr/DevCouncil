@@ -9453,16 +9453,27 @@ pub(crate) struct TargetDirtyCollection {
     pub(crate) truncated: bool,
 }
 
+/// The nodes of the base graph `target` dirties relative to its merge base
+/// with `base_ref`, and the symbols and edges it adds.
+///
+/// Runs up to four git processes per changed file, for as many as
+/// [`MAX_CONFLICT_DELTA_FILES`] files. `cancel` is checked before the
+/// merge-base and file-listing calls, at the top of every per-file iteration
+/// and before the per-file diff, so a caller that stopped waiting stops the
+/// loop at the next file instead of leaving it to spawn git to the end.
 pub(crate) fn collect_target_dirty_nodes(
     repo_root: &Path,
     store: &Store,
     lookup: &crate::overlay::CsrDigestLookup,
     base_ref: &str,
     target: &str,
+    cancel: &crate::cancel::Cancel,
 ) -> Result<TargetDirtyCollection> {
     let target_path = Path::new(target);
     let is_worktree = target_path.is_dir();
     let git_dir = if is_worktree { target_path } else { repo_root };
+
+    cancel.check()?;
 
     let (commit_sha, merge_base_sha) = if is_worktree {
         let mb_bytes =
@@ -9497,6 +9508,7 @@ pub(crate) fn collect_target_dirty_nodes(
     };
 
     let mut delta_map: HashMap<String, ConflictDeltaKind> = HashMap::new();
+    cancel.check()?;
     if is_worktree {
         let diff_out = run_git_checked(
             git_dir,
@@ -9548,6 +9560,9 @@ pub(crate) fn collect_target_dirty_nodes(
         deltas.iter().map(|(p, _)| p.clone()).collect();
 
     for (rel_path, kind) in deltas {
+        // Several git processes per file: a caller that stopped waiting stops
+        // the loop before the next one starts.
+        cancel.check()?;
         if kind == ConflictDeltaKind::Added {
             delta.added_files.insert(rel_path.clone());
             #[cfg(feature = "parse")]
@@ -9636,6 +9651,7 @@ pub(crate) fn collect_target_dirty_nodes(
             continue;
         };
 
+        cancel.check()?;
         let diff_bytes = if is_worktree {
             run_git_checked(
                 git_dir,
@@ -9864,6 +9880,10 @@ pub(crate) fn verify_store_matches_base_sha(
 /// spans, parses added and modified files on-demand into delta symbols and call edges, and
 /// checks direct overlaps (including path-level add/add collisions) plus 1-hop caller/callee
 /// adjacency.
+///
+/// Answers under a flag nobody trips. A caller that can give up builds the
+/// engine itself: `StoreQueryEngine::new(store).with_cancel(cancel)
+/// .semantic_conflicts(..)` stops the per-file git loop when `cancel` trips.
 pub fn query_semantic_conflicts(
     repo_root: &Path,
     store: &Store,
@@ -9885,6 +9905,10 @@ pub(crate) fn query_semantic_conflicts_inner(
     limit: usize,
 ) -> Result<crate::overlay::SemanticConflictsReport> {
     let store = engine.store();
+    // The engine's own flag: the IPC dispatcher builds the engine with the
+    // request's `Cancel`, which the request timeout trips.
+    let cancel = engine.cancel();
+    cancel.check()?;
     let explicit_base = base_ref
         .map(str::trim)
         .filter(|s| !s.is_empty())
@@ -9988,8 +10012,8 @@ pub(crate) fn query_semantic_conflicts_inner(
     }
 
     let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr_reader);
-    let col_a = collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_a)?;
-    let col_b = collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_b)?;
+    let col_a = collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_a, cancel)?;
+    let col_b = collect_target_dirty_nodes(repo_root, store, &lookup, &base_sha, target_b, cancel)?;
 
     #[cfg(feature = "parse")]
     let diagnostic_note: Option<String> = None;
@@ -19325,8 +19349,15 @@ pub fn beta(value: i32) -> i32 {
             .unwrap()
             .expect("csr sidecar");
         let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr);
-        let col_a =
-            collect_target_dirty_nodes(&anchor, &store, &lookup, "main", "branch-a").unwrap();
+        let col_a = collect_target_dirty_nodes(
+            &anchor,
+            &store,
+            &lookup,
+            "main",
+            "branch-a",
+            &crate::cancel::Cancel::new(),
+        )
+        .unwrap();
 
         let dirty_names_a: Vec<&str> = col_a
             .node_symbols
@@ -19407,8 +19438,15 @@ pub fn beta(value: i32) -> i32 {
             .unwrap()
             .expect("csr sidecar");
         let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr);
-        let col =
-            collect_target_dirty_nodes(&anchor, &store, &lookup, "main", "branch-broken").unwrap();
+        let col = collect_target_dirty_nodes(
+            &anchor,
+            &store,
+            &lookup,
+            "main",
+            "branch-broken",
+            &crate::cancel::Cancel::new(),
+        )
+        .unwrap();
 
         let dirty_names: Vec<&str> = col
             .node_symbols
@@ -19565,8 +19603,15 @@ pub fn beta(value: i32) -> i32 {
         let csr = CsrGraphReader::from_bytes(writer.build().unwrap()).unwrap();
         let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr);
 
-        let col =
-            collect_target_dirty_nodes(&anchor, &store, &lookup, "main", "branch-top").unwrap();
+        let col = collect_target_dirty_nodes(
+            &anchor,
+            &store,
+            &lookup,
+            "main",
+            "branch-top",
+            &crate::cancel::Cancel::new(),
+        )
+        .unwrap();
         assert!(
             col.dirty.contains(0) && col.dirty.contains(1),
             "without parse feature, top-level edit must fail closed to file-wide marking: dirty={:?}",
@@ -20624,9 +20669,15 @@ pub fn beta(y: i32) -> i32 {
 
         git(&["checkout", "main"]);
 
-        let col1 =
-            collect_target_dirty_nodes(&root, &store, &lookup, &base_sha, "add-import-and-sibling")
-                .unwrap();
+        let col1 = collect_target_dirty_nodes(
+            &root,
+            &store,
+            &lookup,
+            &base_sha,
+            "add-import-and-sibling",
+            &crate::cancel::Cancel::new(),
+        )
+        .unwrap();
         assert!(
             col1.dirty.is_empty(),
             "adding import + new sibling fn must not mark untouched CSR symbols dirty: {:?}",
@@ -20634,17 +20685,30 @@ pub fn beta(y: i32) -> i32 {
         );
         assert!(col1.declaration_changed.is_empty());
 
-        let col2 =
-            collect_target_dirty_nodes(&root, &store, &lookup, &base_sha, "add-other-sibling")
-                .unwrap();
+        let col2 = collect_target_dirty_nodes(
+            &root,
+            &store,
+            &lookup,
+            &base_sha,
+            "add-other-sibling",
+            &crate::cancel::Cancel::new(),
+        )
+        .unwrap();
         assert!(
             col2.dirty.is_empty(),
             "second branch adding import + new sibling fn must not mark untouched CSR symbols dirty: {:?}",
             col2.node_symbols
         );
 
-        let col_broken =
-            collect_target_dirty_nodes(&root, &store, &lookup, &base_sha, "syntax-error").unwrap();
+        let col_broken = collect_target_dirty_nodes(
+            &root,
+            &store,
+            &lookup,
+            &base_sha,
+            "syntax-error",
+            &crate::cancel::Cancel::new(),
+        )
+        .unwrap();
         assert!(
             !col_broken.dirty.is_empty(),
             "syntax error with outside-span hunk must fail closed to file-wide dirty marking"
@@ -20654,8 +20718,15 @@ pub fn beta(y: i32) -> i32 {
             "fail-closed file-wide fallback must mark all dirty nodes in declaration_changed"
         );
 
-        let col_removed_import =
-            collect_target_dirty_nodes(&root, &store, &lookup, &base_sha, "remove-import").unwrap();
+        let col_removed_import = collect_target_dirty_nodes(
+            &root,
+            &store,
+            &lookup,
+            &base_sha,
+            "remove-import",
+            &crate::cancel::Cancel::new(),
+        )
+        .unwrap();
         assert!(
             !col_removed_import.dirty.is_empty(),
             "removing a file-scope import must fail closed to file-wide dirty marking"
@@ -20765,8 +20836,15 @@ pub fn beta(y: i32) -> i32 {
         let csr = CsrGraphReader::from_bytes(writer.build().unwrap()).unwrap();
         let lookup = crate::overlay::CsrDigestLookup::from_reader(&csr);
 
-        let col =
-            collect_target_dirty_nodes(&root, &store, &lookup, &base_sha, "add-import").unwrap();
+        let col = collect_target_dirty_nodes(
+            &root,
+            &store,
+            &lookup,
+            &base_sha,
+            "add-import",
+            &crate::cancel::Cancel::new(),
+        )
+        .unwrap();
         assert!(
             col.dirty.contains(0),
             "--no-default-features must fail closed to file-wide dirty marking on outside-span hunks"
@@ -20779,5 +20857,102 @@ pub fn beta(y: i32) -> i32 {
         drop(csr);
         drop(store);
         let _ = fs::remove_dir_all(&root);
+    }
+
+    /// A caller that stops waiting stops the per-file git loop: the query
+    /// returns `QueryCancelled` at the check that saw the cancel, instead of
+    /// starting git for every remaining changed file. The merge-queue planner
+    /// runs the same collection and stops the same way, rather than reporting
+    /// the abandoned plan as a degraded one.
+    #[cfg(all(feature = "parse", unix))]
+    #[test]
+    fn semantic_conflicts_stop_collecting_when_the_caller_cancels() {
+        let root = temp_repo_dir("sem-cancel");
+        let anchor = root.join("anchor");
+        fs::create_dir_all(anchor.join("src")).unwrap();
+        let rels: Vec<String> = (0..20).map(|i| format!("src/f{i:02}.rs")).collect();
+        for (i, rel) in rels.iter().enumerate() {
+            fs::write(
+                anchor.join(rel),
+                format!("pub fn f{i:02}() -> i32 {{\n    {i}\n}}\n"),
+            )
+            .unwrap();
+        }
+        run_git_ok(&anchor, &["init", "-b", "main"]);
+        run_git_ok(&anchor, &["add", "."]);
+        run_git_ok(&anchor, &["commit", "-m", "init"]);
+        let rel_refs: Vec<&str> = rels.iter().map(String::as_str).collect();
+        index_tree(&anchor, &rel_refs);
+
+        run_git_ok(&anchor, &["checkout", "-b", "branch-a"]);
+        for (i, rel) in rels.iter().enumerate() {
+            fs::write(
+                anchor.join(rel),
+                format!("pub fn f{i:02}() -> i32 {{\n    {}\n}}\n", i + 100),
+            )
+            .unwrap();
+        }
+        run_git_ok(&anchor, &["commit", "-am", "edit all"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+        run_git_ok(&anchor, &["checkout", "-b", "branch-b"]);
+        fs::write(
+            anchor.join("src/f00.rs"),
+            "pub fn f00() -> i32 {\n    7\n}\n",
+        )
+        .unwrap();
+        run_git_ok(&anchor, &["commit", "-am", "edit f00"]);
+        run_git_ok(&anchor, &["checkout", "main"]);
+
+        let store = Store::open(store_path(&anchor)).unwrap();
+
+        // Uncancelled, the whole of branch-a costs far more consultations than
+        // the cancelled run is allowed: the premise that the loop is long.
+        let (free, free_checks) = counting_cancel(None);
+        let report = crate::StoreQueryEngine::new(&store)
+            .with_cancel(free)
+            .semantic_conflicts(&anchor, "branch-a", "branch-b", Some("main"), 16)
+            .unwrap();
+        assert!(report.direct_dirty_node_overlap >= 1, "{report:?}");
+        let full = free_checks.load(std::sync::atomic::Ordering::SeqCst);
+        assert!(
+            full >= 2 * rels.len(),
+            "expected two checks per changed file, saw {full}"
+        );
+
+        let (cancel, checks) = counting_cancel(Some(7));
+        let err = crate::StoreQueryEngine::new(&store)
+            .with_cancel(cancel)
+            .semantic_conflicts(&anchor, "branch-a", "branch-b", Some("main"), 16)
+            .expect_err("a cancelled conflict query must fail");
+        assert!(
+            err.downcast_ref::<crate::cancel::QueryCancelled>()
+                .is_some(),
+            "expected QueryCancelled, got: {err:#}"
+        );
+        assert_eq!(
+            checks.load(std::sync::atomic::Ordering::SeqCst),
+            7,
+            "the loop must stop at the check that saw the cancel"
+        );
+
+        let (cancel, checks) = counting_cancel(Some(7));
+        let targets = ["branch-a".to_string(), "branch-b".to_string()];
+        let opts = crate::merge_queue::MergeQueuePlanOptions {
+            base_ref: Some("main".to_string()),
+            include_merge_tree: false,
+            ..Default::default()
+        };
+        let err = crate::StoreQueryEngine::new(&store)
+            .with_cancel(cancel)
+            .merge_queue_plan(&anchor, &targets, &opts)
+            .expect_err("a cancelled plan is not a degraded plan");
+        assert!(
+            err.downcast_ref::<crate::cancel::QueryCancelled>()
+                .is_some(),
+            "expected QueryCancelled, got: {err:#}"
+        );
+        assert_eq!(checks.load(std::sync::atomic::Ordering::SeqCst), 7);
+
+        let _ = remove_readonly_tree(&root);
     }
 }
