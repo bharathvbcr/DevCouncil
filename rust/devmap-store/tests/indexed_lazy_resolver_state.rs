@@ -589,10 +589,12 @@ fn single_file_inc2_reads_under_5mib_and_peak_rss_under_250mib() {
 /// 3. Fallback and v30 read-only compatibility test.
 #[test]
 fn manifest_corruption_global_surface_fallback_and_v30_compat() {
+    // `delta_seam_file_state` is additive and raised no floor. The floor is 47
+    // for schema 47's own reasons (see `SCHEMA_READER_FLOORS`).
     assert_eq!(
         devmap_store::schema::MIN_READER_SCHEMA_VERSION,
-        30,
-        "additive delta_seam_file_state must preserve MIN_READER_SCHEMA_VERSION = 30"
+        47,
+        "additive delta_seam_file_state must not move MIN_READER_SCHEMA_VERSION"
     );
 
     let db = scratch_db("fallback-and-v30");
@@ -675,7 +677,7 @@ fn manifest_corruption_global_surface_fallback_and_v30_compat() {
     );
     drop(lazy);
 
-    // (d) v30 read-only consumers remain unaffected.
+    // (d) read-only consumers remain unaffected.
     let ro = Store::open_read_only(&db).unwrap();
     let gen = ro.latest_generation_id().unwrap();
     assert!(gen.is_some());
@@ -683,7 +685,7 @@ fn manifest_corruption_global_surface_fallback_and_v30_compat() {
         ro.generation_summary_snapshot(gen.unwrap())
             .unwrap()
             .is_some(),
-        "v30 read-only consumer must read generation summary cleanly"
+        "a read-only consumer must read the generation summary cleanly"
     );
     drop(ro);
 
