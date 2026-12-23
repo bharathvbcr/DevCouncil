@@ -951,3 +951,246 @@ fn an_unmutated_build_after_a_patched_one_keeps_delta_state_eligible() {
     drop(store);
     let _ = std::fs::remove_dir_all(db.parent().unwrap());
 }
+
+/// The three loaders of the previous generation's `WiredTo` edges agree after
+/// a cold build, after a delta build that changes the edges, after one that
+/// clears them, and on a store with no `delta_patch_meta` table.
+#[test]
+fn all_delta_edge_loaders_read_the_latest_wired_to_edges() {
+    use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use devmap_extract::EdgeKind;
+    use devmap_resolve::{Resolution, ResolvedEdge};
+
+    let db = scratch_db("delta-loaders-latest-wired-to");
+    let store = Store::open(&db).unwrap();
+    let limits = ResolutionLimits::default();
+    let manifests = devmap_extract::ProjectManifests::default();
+
+    let ext_a1 = extract_file("src/a.py", "def fa():\n    return 1\n");
+    let ext_a2 = extract_file("src/a.py", "def fa():\n    return 2\n");
+    let ext_b = extract_file("src/b.py", "def fb():\n    return 3\n");
+
+    let make_wired_to = |detail: &str| {
+        ResolvedEdge::resolved(
+            "go/runner/runner.go".to_string(),
+            "rust/src/main.rs".to_string(),
+            "Run".to_string(),
+            "rust/src/main.rs".to_string(),
+            EdgeKind::WiredTo,
+            Arc::new(Resolution::UniqueNamespaced {
+                target_symbol: "rust/src/main.rs".to_string(),
+                target_file: "rust/src/main.rs".to_string(),
+            }),
+            Some(detail.to_string()),
+        )
+    };
+    let summary = |edges: &[ResolvedEdge]| -> Vec<(String, String, Option<String>)> {
+        edges
+            .iter()
+            .map(|e| {
+                (
+                    e.source_file.clone(),
+                    e.target_file.clone(),
+                    e.details.clone(),
+                )
+            })
+            .collect()
+    };
+    let assert_all_loaders = |expected: &[ResolvedEdge], context: &str| {
+        let expected = summary(expected);
+        let (_, full) = store.load_delta_resolution_edges().unwrap();
+        assert_eq!(summary(&full), expected, "{context}: full loader");
+        let (_, interned) = store
+            .load_delta_resolution_edges_interned(&HashSet::new())
+            .unwrap();
+        assert_eq!(summary(&interned), expected, "{context}: interned loader");
+        let scoped = BTreeSet::from(["src/a.py".to_string()]);
+        let (_, for_paths) = store
+            .load_delta_resolution_edges_for_paths(&scoped)
+            .unwrap();
+        assert_eq!(summary(&for_paths), expected, "{context}: scoped loader");
+    };
+
+    // 1. Cold build with one `WiredTo` edge.
+    let base_wired = vec![make_wired_to("process_invocation:base-bin")];
+    {
+        let exts = vec![ext_a1.clone(), ext_b.clone()];
+        let mut resolver = Resolver::new();
+        resolver.index_project_manifests(&manifests);
+        resolver.index_extractions(&exts);
+        let mut res = resolver.resolve_all(&exts).unwrap();
+        res.edges.extend(base_wired.clone());
+        let ana = analyze(&exts, &res);
+        let seam = SeamIndexState::from_extractions(&exts);
+        store
+            .save_generation_with_opts(
+                &exts,
+                &res,
+                &ana,
+                GenerationWriteOpts {
+                    architecture: Some(devmap_store::derive_generation_architecture(
+                        0, &exts, &res, &ana,
+                    )),
+                    delta_state: Some(DeltaGenerationPersist {
+                        resolver_state_file: None,
+                        resolver_exported_shards: Some(resolver.export_indexed_shards().unwrap()),
+                        resolver_delta_patch: None,
+                        seam_file_entries: seam
+                            .to_file_entries()
+                            .into_iter()
+                            .map(|(p, e)| (p, Some(e)))
+                            .collect(),
+                        limits_json: serialize_delta_limits_json(&limits).unwrap(),
+                        usage_json: serialize_delta_usage_json(Default::default()).unwrap(),
+                        affected_file_deps: BTreeMap::from([
+                            ("src/a.py".to_string(), vec![11u64]),
+                            ("src/b.py".to_string(), vec![11u64]),
+                        ]),
+                        full_replace_file_state: true,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    }
+    assert_all_loaders(&base_wired, "cold generation");
+
+    // A delta generation carrying `wired`, with `src/a.py` as the one changed file.
+    let save_delta = |a: &devmap_extract::Extraction, wired: &[ResolvedEdge]| {
+        let exts = vec![a.clone(), ext_b.clone()];
+        let resolver = store.load_delta_resolver(&manifests).unwrap();
+        let mut res = resolver.resolve_all(&exts).unwrap();
+        drop(resolver);
+        res.edges.extend(wired.iter().cloned());
+        let ana = analyze(&exts, &res);
+        store
+            .save_generation_with_opts(
+                &exts,
+                &res,
+                &ana,
+                GenerationWriteOpts {
+                    affected_paths: vec!["src/a.py".to_string()],
+                    architecture: Some(devmap_store::derive_generation_architecture(
+                        0, &exts, &res, &ana,
+                    )),
+                    delta_state: Some(DeltaGenerationPersist {
+                        resolver_state_file: None,
+                        resolver_exported_shards: None,
+                        resolver_delta_patch: None,
+                        seam_file_entries: BTreeMap::new(),
+                        limits_json: serialize_delta_limits_json(&limits).unwrap(),
+                        usage_json: serialize_delta_usage_json(Default::default()).unwrap(),
+                        affected_file_deps: BTreeMap::from([(
+                            "src/a.py".to_string(),
+                            vec![11u64],
+                        )]),
+                        full_replace_file_state: false,
+                    }),
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+    };
+
+    // 2. A delta build that changes the edge.
+    let changed_wired = vec![make_wired_to("process_invocation:changed-bin")];
+    save_delta(&ext_a2, &changed_wired);
+    assert_eq!(store.delta_resolver_patch_count().unwrap(), 0);
+    assert_all_loaders(&changed_wired, "delta generation that changes the edge");
+
+    // 3. A delta build that removes it.
+    save_delta(&ext_a1, &[]);
+    assert_all_loaders(&[], "delta generation that removes the edge");
+
+    // 4. And one that brings it back.
+    save_delta(&ext_a2, &base_wired);
+    assert_all_loaders(&base_wired, "delta generation that restores the edge");
+
+    // 5. A store without `delta_patch_meta`: every loader reads
+    //    `delta_resolution_meta`.
+    {
+        let conn = Connection::open(&db).unwrap();
+        conn.execute("DROP TABLE delta_patch_meta", []).unwrap();
+    }
+    assert_all_loaders(&base_wired, "store without delta_patch_meta");
+
+    drop(store);
+    let _ = std::fs::remove_dir_all(db.parent().unwrap());
+}
+
+/// Staging files a dead process left beside the store are removed when the
+/// next resolver state is staged; a live process's are not.
+#[test]
+fn staging_a_resolver_state_sweeps_the_staging_files_of_dead_processes() {
+    let db = scratch_db("resolver-state-temp-sweep");
+    let dir = db.parent().unwrap().to_path_buf();
+    // The pid of a process that has exited and been reaped.
+    let dead = {
+        let mut child = if cfg!(windows) {
+            let mut command = std::process::Command::new("cmd");
+            command.args(["/C", "exit"]);
+            command
+        } else {
+            std::process::Command::new("true")
+        }
+        .spawn()
+        .unwrap();
+        let pid = child.id();
+        child.wait().unwrap();
+        pid
+    };
+    let own = std::process::id();
+    let orphans = [
+        format!("resolver-state.sqlite.{dead}.0.tmp"),
+        format!("resolver-state.sqlite.{dead}.0.tmp-journal"),
+        format!("resolver-state.sqlite.{dead}.swap.tmp"),
+        format!("resolver-snapshot.bin.zst.tmp.{dead}.3"),
+    ];
+    let kept = [
+        format!("resolver-state.sqlite.{own}.999.tmp"),
+        "resolver-state.sqlite".to_string(),
+        "resolver-state.sqlite-journal".to_string(),
+        format!("resolver-state.sqlite.{dead}.note"),
+        format!("other.{dead}.0.tmp"),
+    ];
+    for name in orphans.iter().chain(&kept) {
+        std::fs::write(dir.join(name), b"x").unwrap();
+    }
+
+    let exts = vec![extract_file("src/a.py", "def fa():\n    return 1\n")];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&exts);
+    let staged =
+        devmap_store::write_indexed_resolver_state_to_temp_file(&resolver, Some(&db)).unwrap();
+
+    for name in &orphans {
+        assert!(!dir.join(name).exists(), "{name} was left behind");
+    }
+    for name in &kept {
+        assert!(dir.join(name).exists(), "{name} was swept");
+    }
+    assert!(staged.path().is_file());
+    let staged_path = staged.path().to_path_buf();
+    drop(staged);
+    assert!(
+        !staged_path.exists(),
+        "a staged state that was never committed removes itself"
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+/// The cold export refuses an indexed path with a `:` in it: a lazy lookup
+/// finds a `{file}:...` key by the text before its first `:`.
+#[test]
+fn a_path_with_a_colon_is_refused_by_the_indexed_export() {
+    let exts = vec![
+        extract_file("src/a.py", "def fa():\n    return 1\n"),
+        extract_file("src/odd:name.py", "def fo():\n    return 2\n"),
+    ];
+    let mut resolver = Resolver::new();
+    resolver.index_extractions(&exts);
+    let error = resolver.export_indexed_shards().unwrap_err();
+    assert!(error.contains("src/odd:name.py"), "{error}");
+}
