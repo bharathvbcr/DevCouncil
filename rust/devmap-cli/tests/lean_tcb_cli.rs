@@ -62,7 +62,7 @@ fn devmap_lean_tcb_reports_sound_and_unsound_specs_and_enforces_strict_exit() {
         serde_json::from_slice(&ok_out.stdout).expect("parse sound json");
     assert_eq!(ok_json["sound"], true);
     assert_eq!(ok_json["verification_tier"], "lexical_only");
-    assert_eq!(ok_json["walk_incomplete"], false);
+    assert!(ok_json["walk_incomplete"].is_null());
     assert_eq!(ok_json["files_audited"], 1);
     assert_eq!(ok_json["unsound_files"], 0);
     assert_eq!(ok_json["files"][0]["verification_tier"], "lexical_only");
@@ -105,7 +105,7 @@ fn devmap_lean_tcb_reports_sound_and_unsound_specs_and_enforces_strict_exit() {
             .expect("run devmap lean-tcb with symlink");
         let sym_json: serde_json::Value =
             serde_json::from_slice(&sym_out.stdout).expect("parse symlink json");
-        assert_eq!(sym_json["walk_incomplete"], true);
+        assert!(sym_json["walk_incomplete"].is_string());
         assert_eq!(sym_json["sound"], false);
     }
 }
