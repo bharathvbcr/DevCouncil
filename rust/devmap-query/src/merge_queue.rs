@@ -240,6 +240,25 @@ impl MergeQueuePlanReport {
             compatible_batches: Vec::new(),
         }
     }
+
+    /// A truncated plan cannot claim verification or a conflict verdict, also
+    /// when the plan is already degraded for another reason: both are reported.
+    fn fail_closed_when_truncated(&mut self) {
+        if !self.truncated {
+            return;
+        }
+        self.status = "degraded".to_string();
+        self.verified = false;
+        self.has_conflicts = None;
+        let truncation = format!(
+            "merge-queue plan truncated ({} of {} targets analyzed within cap/budget)",
+            self.targets_analyzed, self.targets_requested
+        );
+        self.degraded_reason = Some(match self.degraded_reason.take() {
+            Some(reason) => format!("{reason}; {truncation}"),
+            None => truncation,
+        });
+    }
 }
 
 /// Pre-collected target state for pure graph-based merge-queue planning.
@@ -586,16 +605,7 @@ pub(crate) fn plan_merge_queue_inner_with_git_program_and_quarantine_dir(
     );
     report.targets_requested = targets.len();
     report.truncated = report.truncated || truncated;
-    if report.truncated && report.degraded_reason.is_none() {
-        // Fail-closed: a truncated plan cannot claim full verification.
-        report.status = "degraded".to_string();
-        report.verified = false;
-        report.has_conflicts = None;
-        report.degraded_reason = Some(format!(
-            "merge-queue plan truncated ({} of {} targets analyzed within cap/budget)",
-            report.targets_analyzed, report.targets_requested
-        ));
-    }
+    report.fail_closed_when_truncated();
     apply_head_drift(&mut report);
     Ok(report)
 }
@@ -3523,5 +3533,32 @@ pub fn handle(v: i32) -> i32 {
             !spawned,
             "git merge-tree must never be spawned when quarantine setup fails"
         );
+    }
+
+    #[test]
+    fn a_truncated_plan_gives_no_conflict_verdict_even_when_already_degraded() {
+        for earlier in [None, Some("no parser in this build")] {
+            let mut report =
+                MergeQueuePlanReport::degraded(&["a".to_string(), "b".to_string()], None, "");
+            report.degraded_reason = earlier.map(str::to_string);
+            report.has_conflicts = Some(false);
+            report.targets_analyzed = 1;
+
+            report.fail_closed_when_truncated();
+            assert_eq!(report.has_conflicts, Some(false), "not truncated");
+            assert_eq!(report.degraded_reason.as_deref(), earlier);
+
+            report.truncated = true;
+            report.verified = true;
+            report.fail_closed_when_truncated();
+            assert_eq!(report.has_conflicts, None);
+            assert!(!report.verified);
+            assert_eq!(report.status, "degraded");
+            let reason = report.degraded_reason.expect("a truncated plan says why");
+            assert!(reason.contains("truncated (1 of 2 targets"), "{reason}");
+            if let Some(earlier) = earlier {
+                assert!(reason.starts_with(earlier), "{reason}");
+            }
+        }
     }
 }
