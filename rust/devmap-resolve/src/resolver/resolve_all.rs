@@ -235,7 +235,12 @@ use super::*;
 /// unresolved rows are stale.
 /// 41: a Swift name is vetoed as an SDK or prelude name only by a declaration
 /// its file can name, so stored Swift unresolved classes are stale.
-pub const RESOLUTION_REUSE_EPOCH: &str = "41";
+/// 42: a Rust field or return type that several crates declare names the one
+/// its own crate declares (`rust_names_same_type_in_crate`), and a member filed
+/// under the bare name by another crate's type is not this crate's
+/// (`rust_member_is_a_namesakes`), so stored Rust edges and unresolved rows are
+/// stale.
+pub const RESOLUTION_REUSE_EPOCH: &str = "42";
 
 /// How the reuse cache's per-file blobs are encoded on disk.
 ///
@@ -2477,7 +2482,23 @@ impl Resolver {
                         self.inherited_method(family, &class_type, &call.callee_name)
                             .map(|(file, symbol, _)| (file, symbol))
                     })
-                    .flatten();
+                    .flatten()
+                    .filter(|(file, _)| {
+                        family != LangFamily::Rust
+                            || !self.rust_member_is_a_namesakes(
+                                &ext.file_path,
+                                &class_type,
+                                file,
+                                call.span.start_byte,
+                            )
+                            || Self::rust_receiver_type_may_be_foreign(
+                                ext,
+                                call.caller_symbol.as_deref(),
+                                recv,
+                                site_binding,
+                                &class_type,
+                            )
+                    });
                     // Failing that, the one a Rust blanket impl
                     // supplies — see `rust_blanket_method` for its tier.
                     let blanket = (family == LangFamily::Rust
